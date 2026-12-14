@@ -72,6 +72,7 @@
       verified_with: "4.16.0"
     scratch_root: "$HOME/.hpc-bridge"
     endpoint_name: anvil-mep
+    node_exchange: direct           # compute node reached the hosted exchange directly, no proxy, 2026-12-13
   defaults:
     partition: shared               # the template's own default; charged per core-hour
     walltime: "00:15:00"
@@ -151,6 +152,7 @@
       interface: ib0
       env_setup: "module load anaconda/2024.02-py311 && source {venv}/bin/activate"
       scratch_root: "/anvil/scratch/{user}/.hpc-bridge"
+      node_exchange: direct         # compute node reached the hosted exchange directly, no proxy, 2026-12-13
     defaults:
       partition: debug
       walltime: "00:30:00"

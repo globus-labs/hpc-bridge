@@ -208,6 +208,16 @@ ARGS=(
   -v "$RUNS_HOST":/work/hpc-bridge/agentic/runs   # provenance bundles survive the --rm container
   -v "$KEY":/run/secrets/test_key:ro
 )
+# HPCB_JAIL_CODE=mount: THIS checkout's code (src, skills, the harness and the scenarios) mounted read-only over the
+# image's — a cell runs this checkout on an older jail image (HPCB_JAIL_IMAGE, with HPCB_SKIP_BUILD=1) with no rebuild
+# and no download. uv neither syncs nor goes online (UV_NO_SYNC, UV_OFFLINE): the image's venv runs the mounted code as
+# it is (its editable install points at src/), where a sync would rebuild the project and fetch its build backend. A
+# dependency this code added since the image was built is then missing and the server fails to start: rebuild then.
+if [ "${HPCB_JAIL_CODE:-}" = mount ]; then
+  for d in src skills agentic/harness agentic/scenarios; do ARGS+=( -v "$REPO_ROOT/$d:/work/hpc-bridge/$d:ro" ); done
+  ARGS+=( -e UV_OFFLINE=1 -e UV_NO_SYNC=1 -e HPCB_JAIL_CODE=mount )
+  echo "jail code: this checkout's src, skills, harness and scenarios mounted over image $JAIL_IMAGE (uv offline)"
+fi
 if [ "$OPERATOR" = "hermes" ]; then
   # The hermes operator: the ALCF bearer (minted above), the model knobs, and a per-run HERMES_HOME so its
   # state.db (the trace source) is fresh + co-located under the run dir. HPCB_OPERATOR selects the runner.
@@ -372,8 +382,9 @@ if [ -n "${HPCB_KNOB_NODE_ACTIONS:-}" ]; then
   NODE_REQ="$RUNS_HOST/.node-actions-$RUNID"
   NODE_HOSTS="$(python3 -c 'import json, sys; print(",".join(json.loads(sys.argv[1]).get("login_hosts") or ["login"]))' "$HPCB_T_CAPS_JSON")"
   trap 'stop_netns; stop_exchange; stop_nodes' EXIT   # replaced below by the full trap; covers an exit between here and there
+  # --exchange: the cell's own exchange container (above), which a steward cell's `exchange_off` stops
   python3 "$REPO_ROOT/agentic/harness/node_actions.py" --req "$NODE_REQ" --user "$SSH_USER" --hosts "$NODE_HOSTS" \
-    --parent-pid "$$" &
+    --parent-pid "$$" ${EXCHANGE:+--exchange "$EXCHANGE"} &
   NODE_PID=$!
   ARGS+=( -e HPCB_NODE_ACTIONS="/work/hpc-bridge/agentic/runs/.node-actions-$RUNID" )
   echo "node actions: served on the host for login nodes $NODE_HOSTS (pid $NODE_PID)"

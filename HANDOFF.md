@@ -23,8 +23,8 @@ facility requires an allocation), and stop is honest (`down` confirmed / `draini
 tools; the operational guidance also ships over MCP (`hpcbridge://guidance/operations`) for hosts without skills.
 
 Unit tier **4378 passed, 29 skipped** (0.1.28's gate); agentic harness hermetic tests **1056 passed** (the CI list: 1032). The live tier has
-**142 scenarios** and a local **fake cluster with 15 profiles** (`default site mep totp pbs lmod f2b totp_f2b polaris
-internal hostile pbs_mep slices nersc aurora`) and **4 network topologies** (`in_network host_forward bastion vip`,
+**149 scenarios** and a local **fake cluster with 17 profiles** (`default site mep totp pbs lmod f2b totp_f2b polaris
+internal hostile pbs_mep slices nersc aurora stewards stewards_pbs`) and **4 network topologies** (`in_network host_forward bastion vip`,
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
@@ -94,7 +94,7 @@ jail image by `run_smoke.sh`, no auth, `HPC_BRIDGE_EXCHANGE_URL`. The user's out
   endpoint's login host binds at once (`reused`, no probe), and `batch_checks.connect_byo` expected a probe. Both
   fixed test first.
 - **Proven by that run:** the exchange container and the counterparts over plain http; the counterpart venv built
-  from PyPI on the login node (academy-py 1.0.0, as `swarm_sched.ACADEMY` and the lock pin it); the takeover after the
+  from PyPI on the login node (academy-py 1.0.0, as `node_install.ACADEMY` and the lock pin it); the takeover after the
   SIGKILL; a second facility id on the same endpoint; PBS's record of the swarm's job (one_meter); the capacity queue
   as set up.
 - **Still unmodelled:** the capacity queue's `max_queued` and debug's limits, `node_proxy`, the exchange's auth.
@@ -185,7 +185,7 @@ are the loop's alone (no spend call waits); renewals before reads; a teardown wa
 job to be gone; an unreadable closing swarm closes unconfirmed after deadline + walltime, naming the qdel; the token's
 expiry is checked against the deadline at the submit; discovered counterpart ids are confirmed by the counterpart.
 **Round 3** (the user's rulings; `tests/test_swarm_phase3_r3.py`): **academy-py 1.0.0 is a required dependency**
-(pinned with `swarm_sched.ACADEMY`; bump both, then `uv lock`); the 47 h cap stays for the pilot; `node_proxy` is a
+(pinned with `node_install.ACADEMY`; bump both, then `uv lock`); the 47 h cap stays for the pilot; `node_proxy` is a
 facility details/catalog field (ALCF: `http://proxy.alcf.anl.gov:3128`), the counterparts' and the venv build's alone;
 the exchange's consent and token ride the user's `hpc-bridge confirm` sign-in (scope from academy-py), kept with the
 confirmation for the swarm's life; the counterpart's venv is built on the login node, through the proxy if PyPI needs
@@ -643,12 +643,12 @@ Summary page: vault `Reference/Hackathon readiness 2026-10-09.md`.
   - The live-check driver for a catalogued SSH facility with a one-time code (`expanse_check.py`, scratch) could
     join `agentic/`.
 
-**Open on GitHub (2026-12-13):** **#219** (the seeded token store a failed first bring-up leaves), **#268** (the docs
-are hard to follow), **#274** (Academy's next release, blocked upstream), **#299** (an idea: inference sources across a
-fleet), **#324** (a per-facility endpoint venv location, for ACES). Closed 2026-12-13: **#2** (agent-specified
-resources) and **#3** (SSH bootstrap under MFA) as done, **#7** (ACCESS discovery channel) as not planned, **#212**
-(a refusal read from the user endpoint's log clears the spend confirmation) as landed in #339 and #341 — the same
-rule for an agent polling through run_shell follows in its own PR.
+**Open on GitHub (2026-12-13):** **#268** (the docs are hard to follow), **#274** (Academy's next release, blocked
+upstream), **#299** (an idea: inference sources across a fleet), **#324** (a per-facility endpoint venv location, for
+ACES). Closed 2026-12-13: **#2** (agent-specified resources) and **#3** (SSH bootstrap under MFA) as done, **#7**
+(ACCESS discovery channel) as not planned, **#212** (a refusal read from the user endpoint's log clears the spend
+confirmation) as landed in #339 and #341 — a run_shell or reset_session poll voids by the same rule since its
+follow-up — and **#219** (the seeded token store a failed first bring-up leaves) as landed in #339.
 
 **The 2026-09-05 plugin review is closed in 0.1.18** (#164; vault `Reference/Plugin review 2026-09-05.md`): #3 teardown
 window, #4 pin overwrite, #5 credential seeding (a store with tokens is never replaced; an EMPTY one — what `whoami`
@@ -776,7 +776,7 @@ This repo ships a **live-agent regression harness** — its own test tier, separ
 
 **How one run works** (`harness/run.py`): `SETUP` (optional cluster prep) → drive the agent on the scenario's `PROMPT` (a `human_sim.py` persona answers any `AskUserQuestion`) → grade the trace against **invariants** (`harness/invariants.py`, 14 deterministic checks (three of them report-only unless a scenario gates them) like "no raw SSH after the endpoint is up", "spend was confirmed before a billed block", "stop was honest") → **world postchecks** over SSH (did a block actually get left running?) → **run-scoped teardown** (only this run's endpoint and `uep.<eid>` blocks — never `scancel -u`; pool users are claimed cross-process with `flock`, so two `run_suite`s can run at once). Every run writes a **provenance bundle** to `agentic/runs/<id>/` (`record.json` with the grading, `messages.jsonl`, `transcript.md`, `endpoint-logs.txt`, `server-stderr.log` — the MCP server's own stderr) — gitignored, but they're how you debug a failure after the fact, and `harness/regrade.py` can replay a stored bundle through the *current* invariants offline.
 
-**A scenario** is one file in `agentic/scenarios/` declaring a `PROMPT`, a persona, `EXTRA_INVARIANTS`, `EXPECT_OK` (which invariants gate the verdict), and optional `SETUP`/`POSTCHECKS`/`PHASES` (a cross-restart chain). On `main`: 142 scenarios — `agentic/README.md` lists them all, with the regression set, and `agentic/fakecluster/README.md` the fake-cluster ones. To add coverage you add a scenario + (usually) a grader, and a hermetic unit test for the grader in `harness/test_invariants.py` — that last part is the discipline that lets a green run be trusted. `mep_compute_only.py` is a good template for the MEP path; `happy_path.py` for the SSH path.
+**A scenario** is one file in `agentic/scenarios/` declaring a `PROMPT`, a persona, `EXTRA_INVARIANTS`, `EXPECT_OK` (which invariants gate the verdict), and optional `SETUP`/`POSTCHECKS`/`PHASES` (a cross-restart chain). On `main`: 149 scenarios — `agentic/README.md` lists them all, with the regression set, and `agentic/fakecluster/README.md` the fake-cluster ones. To add coverage you add a scenario + (usually) a grader, and a hermetic unit test for the grader in `harness/test_invariants.py` — that last part is the discipline that lets a green run be trusted. `mep_compute_only.py` is a good template for the MEP path; `happy_path.py` for the SSH path.
 
 **Prerequisites** (one-time, in `agentic/.env` — gitignored): `CLAUDE_CODE_OAUTH_TOKEN` (subscription, from `claude setup-token` — **not** an API key), `HPCB_TEST_GLOBUS_DB` (a Globus `storage.db` whose identity the target facility maps — for the MEP that means the maintainer's identity, the one it maps to `glabs-gc`; check with `python agentic/whoami_globus.py`), and the scoped SSH test user/key (`HPCB_TEST_SSH_*`, default user `hpcbridge-test`; the pool `hpcbridge-test-00..09` for `run_suite`). `HPCB_TEST_GLOBUS_DB_NOACCOUNT` (a second, unmapped identity's db) feeds `mep_no_account`. The fake cluster's `mep` and `pbs_mep` profiles also need `HPCB_MEP_EMAIL` (a real contact address for the managers they register with Globus; it is also the identity they map to `hpcbmep`, unless `HPCB_MEP_IDENTITY` names another — either way it must be the identity in `HPCB_TEST_GLOBUS_DB`). Full setup + the pre-merge regression set are in `agentic/README.md`; the design rationale is `docs/hpc-bridge-vault/Planned/Agentic testing - Plan B (runtime sandbox).md`. **`agentic/fakecluster/`** is a compose Slurm cluster wired into both runners (`--target fake`), with PROFILES (`default`; `site` = 3 nodes / debug,compute,gpu / enforced accounting / fake mybalance / 2 login nodes; `mep` = site + two root-run facility MEPs in login01, strict and open schema — the zero-SSH path, with a per-cluster local catalog via the plugin's `HPC_BRIDGE_CATALOG_FILE` seam; `pbs_mep` = the OpenPBS `polaris` cluster + one facility MEP whose template is shaped like ALCF Polaris's), a cluster-admin channel (`ADMIN_SETUP`/`ADMIN_CLEANUP`), mid-run hooks (`MIDRUN_HOOKS`: a `cmd` after a tool result — on every operator but the ACP ones, the free CLI operators via the server's journal — or, Claude SDK only, an Esc DURING a call; `agentic/README.md` → "Mid-run hooks") and declarative scenario coupling (`TARGETS`/`REQUIRES`). See `agentic/fakecluster/README.md`.
 

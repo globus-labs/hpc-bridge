@@ -760,6 +760,11 @@ class Compute(BaseModel):
     @classmethod
     def _safe_node_proxy(cls, v: str | None) -> str | None:
         return validate_node_proxy(v)
+    # whether the compute nodes reach the exchange a job's steward reports to (hpc_bridge.stewards; vault
+    # `Planned/Stewards.md` §10): `direct`; `proxy` (through `node_proxy`); `none` (never reached: no steward is ever
+    # placed there). Unset is unknown, and unknown means try — through `node_proxy` if set, else direct: a steward that
+    # cannot connect costs the payload nothing.
+    node_exchange: Literal["direct", "proxy", "none"] | None = None
     # Facility-MEP entries only: renames for the user_endpoint_config keys hpc-bridge itself picks names for
     # (account/partition/walltime/max_workers_per_node/nodes_per_block/init_blocks/max_blocks/interface —
     # see MEPFacility.from_entry's `opts` dict). A facility's OWN template picks these names, case-sensitive,
@@ -1450,6 +1455,7 @@ class CatalogEntry(BaseModel):
             "amqp_port": self.compute.amqp_port,
             "scheduler_options": self.compute.scheduler_options,
             "node_proxy": self.compute.node_proxy,
+            "node_exchange": self.compute.node_exchange,
             "scratch_root": self.compute.scratch_root,
             "scheduler": self.compute.scheduler,
             "cpus_per_node": self.defaults.cpus_per_node,

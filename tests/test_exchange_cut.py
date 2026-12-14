@@ -80,11 +80,20 @@ class CuttingExchange:
                 self.open.pop(t, None)
 
         app.middlewares.append(listens)
+        # a subclass's own (tests/test_steward_exchange.py): `first` ahead of Academy's authentication (headers only:
+        # it clones the request), `last` after it (they may read the body)
+        first, last = self.middlewares()
+        for m in reversed(first):
+            app.middlewares.insert(0, m)
+        app.middlewares.extend(last)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
         await site.start()
         return f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"   # type: ignore[union-attr]
+
+    def middlewares(self) -> tuple[list, list]:
+        return [], []
 
     def streams(self, box: str | None = None) -> int:
         return sum(1 for b, _ in self.open.values() if box is None or b == str(box))

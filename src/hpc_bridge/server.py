@@ -36,6 +36,7 @@ from . import (
     resources,
     scheduler_ops,
     session_shell,
+    stewards,
     swarm,
     swarm_nodes,
     swarm_sched,
@@ -262,6 +263,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         personal_route=binding.pinned_offer(),   # a pinned facility endpoint's personal route, where it has one
         route_chosen=binding.pinned_choice(),    # the pinned route is the session's choice: a connect is not asked
         reach=REACH,
+        stewards=STEWARDS,
     )
     try:
         yield app
@@ -351,6 +353,10 @@ mcp = FastMCP("endpoint", lifespan=lifespan, instructions=_server_instructions()
 # opt-in, read ONCE here as the server starts (HPC_BRIDGE_REACH, config.reach): a change needs a restart. Off, the
 # default, the server registers the REPL tools and those that manage reach work (`_register_tools`, at the end).
 REACH = config.reach()
+# Whether the jobs hpc-bridge writes start a steward (hpc_bridge.stewards), read ONCE here as the server starts
+# (config.stewards, its one reader): a change needs a restart. Carried as AppCtx.stewards.
+STEWARDS = config.stewards()
+STEWARD_CLOSE_S = 5.0   # what a connect, a stop or a teardown spends closing ended records' mailboxes, at most
 
 
 # The tool-call journal (opt-in: HPC_BRIDGE_JOURNAL=<path>). One JSON line per call — tool, arguments, the result the
@@ -715,6 +721,55 @@ async def _ensure_up_pass(
     reserved = app.block_reserved.pop(shape, None)   # the envelope's reservation this confirmation made, if any
     if isinstance(asked, EndpointStatus):
         return asked
+    # the steward of a block this yes may ask for is placed BEFORE the locked step that draws its block request — the
+    # exchange and the login shape are never called under app.lock — and one no block took has its mailbox terminated
+    # (hpc_bridge.stewards; stewards off: nothing, and no await)
+    prep = await _prepare_steward(app, shape, asked, confirm_spend=confirm_spend)
+    try:
+        return await _ensure_up_steps(app, shape, asked, reserved, confirm_spend=confirm_spend, recheck=recheck,
+                                      prep=prep)
+    finally:
+        await stewards.discard(app, prep)
+
+
+async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
+                           confirm_spend: bool) -> stewards.Prepared | None:
+    """The placement of the steward of the block this call may ask for (stewards.prepare_block), off the lock: its
+    config as the call's terms read now — the shape's config (or a new one's) with the partition, account, size and
+    walltime the call names, which `_apply_terms` sets under the lock. Stewards off, no yes, the login shape: None. So
+    is a yes this pass certainly answers before any block request is drawn, read here without the lock, so no
+    placement (up to 30 s) is made only to be discarded: the account floor with no account named or set, a reap whose
+    spend question comes first, no Globus login stored. (A yes that `earlier.must_ask` stops, asking about an earlier
+    server's block first, still prepares: whether it asks depends on the terms the lock applies.)"""
+    if not (app.stewards and confirm_spend) or shape == "login":
+        return None
+    rt = app.shapes.get(shape)
+    now = dict(rt.user_endpoint_config) if rt is not None else warmth._seed_uec(app, shape)
+    after = dict(now)
+    for key, value in (("partition", asked.partition), ("account", asked.account), ("walltime", asked.walltime)):
+        if value is not None:
+            after[key] = value
+    for key, value in asked.sizing.items():
+        if value is None:
+            after.pop(key, None)
+        else:
+            after[key] = value
+    if rt is not None and rt.spend_confirmed and after == now:
+        return None   # no new block request may be drawn (as prepare_block reads it): nothing more to ask
+    if getattr(app.facility, "account_required", False) and not after.get("account"):
+        return None   # warmth._provision answers needs_account first
+    if rt is not None and rt.reap.why is not None and not rt.reap.told:
+        return None   # …or the spend question the reap's finding asks
+    if app.login_flow is not None and await asyncio.to_thread(app.login_flow.login_required):
+        return None   # …or LoginNeededError (the login gate runs, and the pass after it prepares)
+    return await stewards.prepare_block(app, shape, after, confirm_spend=confirm_spend, changes=after != now)
+
+
+async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any, *, confirm_spend: bool,
+                           recheck: bool, prep: stewards.Prepared | None) -> EndpointStatus | _NeedsLogin:
+    """`_ensure_up_pass` once its arguments are checked: the earlier blocks read, the terms applied, the block
+    provisioned under the lock (`prep`, the call's prepared steward placement, rides that locked step:
+    stewards.PREPARED), and the answer shaped."""
     if shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False):
         # a spend question or a new block may follow: what an EARLIER server left billing on this endpoint, read from
         # the scheduler again when the last read is stale (off the lock: the read rides the login shape); no endpoint id
@@ -730,6 +785,7 @@ async def _ensure_up_pass(
             # it stands for the block these terms now name (a switch just started a fresh one), never a later block:
             # a reap, a rejection or a switch starts another Block (jobs._link_block; review round 3, R3-B1)
             rt.block.reservation = reserved
+        placed = stewards.PREPARED.set(prep)   # warmth._fresh_block takes it if it draws a block request
         try:
             # force_canary: a status probe must re-verify the worker (and kick a cold block),
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
@@ -748,6 +804,8 @@ async def _ensure_up_pass(
             # _provision stopped the clock: a down leaves none running
             return _down_status(app.state.endpoint_id, applied,
                                 _answer_notice(app, rt, applied, _hpc_bridge_error(exc)))
+        finally:
+            stewards.PREPARED.reset(placed)
         answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend)
         # the block's config and a read bound to this endpoint, as they stand under the lock (a re-bind after it
         # cannot redirect the read)
@@ -1153,16 +1211,16 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     facility has none, so it is skipped there; the #37 failure-signal path for a MEP is the dispatch-error suffix
     already on the notice.) While the block provisions, its scheduler job is the newest pilot the probe lists for this
     endpoint (the one its verdict names). Where its verdict quotes a refusal its user endpoint logged, the answer may
-    instead be the final `down` of `_void_logged_refusal` (#212)."""
+    instead be a final `down`: the void of `_void_logged_refusal` (#212)."""
     st = pending.status
     notice, eid = st.notice, st.endpoint_id
     if st.status == "provisioning" and pending.billable and eid and _has_login_shape(app):
         block = rt.block   # the block the probe reads (read before it, as the probe reads it)
         found, probe = await _probe_cold_block(app, shape, rt, eid, pending.elapsed)
-        if probe is not None and probe.refused:
-            down = await _void_logged_refusal(app, shape, rt, eid, block, applied, pending.repaired)
-            if down is not None:
-                return down
+        if probe is not None and probe.refused:   # its own probe: it looks whatever a concurrent call does
+            voided = await _void_logged_refusal(app, shape, rt, eid, block)
+            if voided is not None:
+                return _down_status(eid, applied, _answer_notice(app, rt, applied, pending.repaired + voided))
         broken = rt.last_canary is not None and broken_endpoint_env(rt.last_canary.error)
         if found and not (broken and probe is not None and probe.category == "rejected"):
             # (an endpoint that could not start its user endpoint submitted nothing: the empty queue is that, not a
@@ -1179,8 +1237,7 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     return st
 
 
-async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block: Block, applied: _Applied,
-                               repaired: str) -> EndpointStatus | None:
+async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block: Block) -> str | None:
     """#212, the user's decision D1. The probe quoted a refusal of these terms from the block request's own user
     endpoint log: the lost-result race (upstream globus/globus-compute#2217) — that user endpoint failed our check with
     bad state and its report never left it, so the service lists the check as queued. Left alone, the runner sends a
@@ -1199,12 +1256,24 @@ async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: s
       0, a job receipt or a timeout, whose job may exist (#212's Part 1).
 
     The void is then FINAL, like the stop's own `lost` (warmth._void_lost_refusal): the check's verdict is recorded
-    once, the re-ask and stop_endpoint reuse it, nothing reads the log again, and the answer is a `down` no later stop
-    contradicts (it sees the same verdict: "nothing to cancel"). A block after it needs a fresh yes and is a new block
-    request. What it takes on trust is what the stop takes: a wrong void needs the Globus Compute service both to
+    once, the re-ask and stop_endpoint reuse it, nothing reads the log again, and the answer says it in words no later
+    stop contradicts (it sees the same verdict: "nothing to cancel"). A block after it needs a fresh yes and is a new
+    block request. What it takes on trust is what the stop takes: a wrong void needs the Globus Compute service both to
     deliver a check to that user endpoint's queue more than about a second after returning its task id AND its start
-    request to reach the manager more than 35 s late. Short of any condition: None, and the answer stays as it was —
-    likely REJECTED, `provisioning`, the confirmation kept. One look per answer, bounded by `_EVIDENCE_TIMEOUT_S`."""
+    request to reach the manager more than 35 s late.
+
+    Returns the void's words (`_logged_refusal_notice`), which each caller's answer carries: ensure_endpoint_up's `down`
+    (`_finish_answer`) and run_shell's / reset_session's `failed` (`_cold_answer`) — one rule, one verdict. Concurrent
+    calls may each look; the lock's second reading makes a double void impossible. Short of any condition: None, and the
+    answer stays as it was — likely REJECTED, `provisioning` / `cold_start`, the confirmation kept.
+
+    A look whose evidence command came back (void or not), or was cut off at `_EVIDENCE_TIMEOUT_S` — its command may
+    still be queued on the login worker, where `_login_busy` cannot see it, and another would queue behind it — spends
+    the look of the probe of this block recorded before it was sent (`_spend_look`). So sequential polls inside the
+    reuse window send at most one evidence command per probe (one that completes or is cut off at 25 s); a cancelled
+    one may be sent again, and a cheap condition, which touches no login node, spends nothing. Bounded: the record's
+    flush and read at 5 s each, the look at `_EVIDENCE_TIMEOUT_S`; the look is read-only, so a cancelled answer leaves
+    nothing behind."""
     fac = app.facility
     if not (getattr(fac, "fresh_ueps", False) is True and getattr(fac, "logs_block_requests", False) is True
             and getattr(fac, "compute_init_blocks", None) == 0):
@@ -1228,10 +1297,17 @@ async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: s
         return None   # too recent for its user endpoint's fate to be settled: the evidence would say so
     try:
         cmd = scheduler_ops._uep_evidence_cmd(eid, [n], refusal=n)
-        out = await asyncio.wait_for(_login_runner(app)(cmd), timeout=_EVIDENCE_TIMEOUT_S)
-    except (ValueError, TimeoutError):   # (ValueError: an endpoint id that is not a UUID — no command is built)
+    except ValueError:   # an endpoint id that is not a UUID: no command is built
         return None
-    if out.phase != "complete" or out.exit_code != 0:
+    try:
+        out = await asyncio.wait_for(_login_runner(app)(cmd), timeout=_EVIDENCE_TIMEOUT_S)
+    except TimeoutError:
+        out = None   # cut off: its command may still be queued on the login worker, where `_login_busy` cannot see it
+    if out is not None and out.phase != "complete":
+        return None
+    async with app.lock:   # it ran to completion, void or not, or was cut off: the look of its probe is spent
+        _spend_look(rt, block, mono)
+    if out is None or out.exit_code != 0:
         return None
     stdout = out.stdout or ""
     found = scheduler_ops._read_uep_evidence(stdout, eid, wanted)
@@ -1247,8 +1323,7 @@ async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: s
             return None
         warmth._void_lost_refusal(app, rt, eid, checks, answer)
         lost = [(c, ev.uep or "", ev.bad_at or "") for c, ev in zip(checks, evidence, strict=True)]
-        return _down_status(eid, applied,
-                            _answer_notice(app, rt, applied, repaired + _logged_refusal_notice(app, rt, answer, lost)))
+        return _logged_refusal_notice(app, rt, answer, lost)
 
 
 def _queued_pilot(probe: scheduler_ops.PilotProbe | None) -> str | None:
@@ -1298,8 +1373,8 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
     # record can tell one that answered DURING the probe
     probe_block, answered = rt.block, rt.block.warm_confirmed_at
     # the block request names its user endpoint's log, where the probe may read a refusal's own words (quoted: this
-    # read alone is not conclusive, so nothing is voided on it — only on the stop's own evidence:
-    # `_void_logged_refusal`)
+    # read alone is not conclusive, so nothing is voided on it — only on the stop's own evidence, which a refusal of
+    # these terms lets the caller look for: `_void_logged_refusal`)
     found, probe = await scheduler_ops._augment_provisioning(app, eid, "", elapsed, _login_runner(app),
                                                              confirmed_at=rt.confirmed_at,
                                                              block=rt.user_endpoint_config.get("hpcb_block"),
@@ -1308,7 +1383,9 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
     async with app.lock:
         if (elapsed >= PROVISION_GRACE_S and app.state.endpoint_id == eid and app.shapes.get(shape) is rt
                 and warmth._same_block(rt, probe_block)):
-            rt.probe_said = (probe_block, time.monotonic(), found)  # for run_shell's cold answer (_cold_answer)
+            # for run_shell's cold answer (_cold_answer): its words, and whether they quoted a refusal of these terms —
+            # its look owed until one comes back or is cut off (`_spend_look`)
+            rt.probe_said = (probe_block, time.monotonic(), found, probe is not None and probe.refused)
         if probe is not None and probe.category != "unknown":
             if probe.subject:
                 # the block's pilot, as the answer names it (`block_job_id`): this session's own block from here, so
@@ -1327,6 +1404,30 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
                 # 2026-10-15, slurm_worker_died).
                 warmth._record_dead_pilot(app, shape, rt, eid, probe_block, answered, *probe.dead, probe.jobs)
     return found, probe
+
+
+def _look_owed(rt: ShapeRuntime, block: Block) -> bool:
+    """The last probe of `block` (`probe_said`) quoted a refusal of these terms whose look (`_void_logged_refusal`) is
+    not yet spent (`_spend_look`): a poll that reuses its words may take it (`_cold_answer`). Callers hold app.lock."""
+    said = rt.probe_said
+    return said is not None and said[0] is block and said[3]
+
+
+def _spend_look(rt: ShapeRuntime, block: Block, sent: float) -> None:
+    """A look with the stop's evidence, sent at `sent` (time.monotonic()), came back or was cut off: the last probe of
+    `block`, if recorded before then, has had its look — a poll reusing its words sends no other (the reuse window keeps
+    polls off the login shape's one worker), and a probe after the window may look again. A probe recorded since keeps
+    its own. Callers hold app.lock."""
+    said = rt.probe_said
+    if said is not None and said[0] is block and said[1] <= sent and said[3]:
+        rt.probe_said = (said[0], said[1], said[2], False)
+
+
+def _login_busy(app: AppCtx) -> bool:
+    """The login shape's one worker has work in flight (a command counted in `inflight`, a live task): a probe or a look
+    sent now would wait behind it. Callers hold app.lock."""
+    login = app.shapes.get("login")
+    return login is not None and (login.inflight > 0 or bool(_live_task_handles(app, "login")))
 
 
 def _dropped_term_status(app: AppCtx, shape: str, dropped: str) -> EndpointStatus:
@@ -1577,9 +1678,11 @@ async def _connect_facility(
 ) -> ConnectFacilityResult:
     """The connect flow lives in connect.py; this wrapper injects the login-shape runner (resolved from
     this module at call time, so a test that patches server._run_shell reaches the allocation listing). At bind, the
-    swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility)."""
+    swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility), and
+    the mailboxes of ended records an earlier process's stewards left are closed (stewards.close_ended)."""
     res = await connect._connect_facility(app, facility, ssh_host, details, route=route, run_login=_login_runner(app))
     swarm_nodes.ensure_loop(app)
+    await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
     return res
 
 
@@ -2221,6 +2324,7 @@ async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | N
         st = await _stop_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
     except LoginNeededError:
         return await _stop_without_login(app, app.state.endpoint_id)
+    await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the stop ended: its stewards' mailboxes
     return _whole_call(st, "stop", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
 
 
@@ -2586,6 +2690,29 @@ def _seeded_store_kept(app: AppCtx) -> str:
             "connect_facility; teardown_endpoint removes it")
 
 
+def _drained(app: AppCtx, checks: list[SentCheck], problem: str | None) -> bool:
+    """Nothing of ours may still be queued on the endpoint, by what this process knows without asking the service:
+    every task of ours there known resolved (its own future, or a lookup of this session), the record of them trusted,
+    no batch submit of unknown fate. (Our own work on the block refused the stop before this.) The drain a steward's
+    `end()` waits for: a queued task makes a replacement block within a minute (A4)."""
+    return (problem is None and batch.unknown_note(app) is None
+            and all(warmth._locally_resolved(c) or warmth._check_key(c) in app.resolved_checks for c in checks))
+
+
+def _kept_requests() -> tuple[int, ...]:
+    """The block requests this stop's release keeps (scheduler_ops.RELEASE_KEEP: a handed-off pool's), whose stewards
+    are never sent `end()` either."""
+    keep = scheduler_ops.RELEASE_KEEP.get()
+    return tuple(keep[1]) if keep is not None else ()
+
+
+def _steward_share(deadline: float) -> float:
+    """What a stop's `end()` to its block stewards may spend (stewards.STOP_READ_S + STOP_END_S at most): never the
+    time its release keeps (STOP_RELEASE_SHARE_S before the call's deadline)."""
+    return max(0.0, min(stewards.STOP_READ_S + stewards.STOP_END_S,
+                        deadline - time.monotonic() - STOP_RELEASE_SHARE_S))
+
+
 async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | None) -> EndpointStatus:
     """`_stop_endpoint_blocks`: `said` gets the release's line when the scheduler confirmed it."""
     eid = app.state.endpoint_id
@@ -2643,6 +2770,12 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
     # refuses — releasing the block would not end it (the endpoint starts another block to run it).
     if refusal := await _lost_command_refusal(app, eid, checks, fresh, call_deadline):
         return refusal
+    # A steward in the session's block cancels its own job first (stewards.end_blocks; design §9) — only once nothing
+    # of ours can still be queued there (a queued task makes a replacement block: A4), within its own share of the
+    # call's budget. The release below runs as ever: its listing alone says `down`, and the answer is the one a stop
+    # with no steward gives for that listing.
+    if app.stewards and _drained(app, checks, store_problem):
+        await stewards.end_blocks(app, eid, keep=_kept_requests(), budget_s=_steward_share(call_deadline))
     # Cancel the scheduler block over the login shape (AMQP) — no SSH. OFF the lock: the release rides run_shell.
     started = time.monotonic()
     settled = await _release_until_settled(app, eid, checks, wait, call_deadline, fresh=fresh)
@@ -3197,6 +3330,7 @@ async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str
                              agent: Agent = IMPLICIT) -> EndpointStatus:
     """teardown_endpoint (`_teardown_once`); a question it comes back with names the whole call (`_whole_call`)."""
     st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+    await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the teardown ended: its stewards' mailboxes
     return _whole_call(st, "teardown", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
 
 
@@ -3704,6 +3838,7 @@ async def _run_teardown(app: AppCtx, fac, machine: str | None, eid: str) -> Endp
     raises — _await_teardown returns its result to whichever call is waiting."""
     try:
         await warmth._settle_env_repairs(app)   # the repair the claim cancelled: unwound before anything here runs
+        await _teardown_steward_end(app, eid)   # a steward cancels its block's own job first, once drained
         # halt spend first (a confirmed stop is stop_endpoint's job); what the release achieved is reported
         confirmed, _detail = await scheduler_ops._release_blocks_over_login(app, eid, _login_runner(app))
         app.teardown_release = bool(confirmed)
@@ -3718,6 +3853,28 @@ async def _run_teardown(app: AppCtx, fac, machine: str | None, eid: str) -> Endp
         return await _finish_teardown(app, eid, fac=fac)
     except Exception as exc:  # noqa: BLE001 - a waiting call must get a structured answer, never an exception
         return _teardown_failed(app, eid, _raised("teardown", exc), fac=fac)
+
+
+async def _teardown_steward_end(app: AppCtx, eid: str) -> None:
+    """The teardown's `end()` to the stewards of the session's block records (stewards.end_blocks), before its
+    release, only after a drain as the stop's (`_drained`): every task of ours on the endpoint known resolved — this
+    process's, and the record's on disk (read off the loop, at most 5 s) — no batch submit of unknown fate, nothing of
+    ours on the block. Bounded (stewards.STOP_READ_S + STOP_END_S); the release runs as ever and its answer is
+    unchanged. Stewards off: nothing. Never raises: the teardown goes on whatever this did."""
+    if not app.stewards:
+        return
+    try:
+        await warmth._flush_all(app, timeout=5.0)
+        disk = await warmth._read_checks(eid, 5.0)
+        async with app.lock:
+            rt = app.shapes.get(DEFAULT_SHAPE)
+            drained = (warmth._unresolved_count(app, eid, disk) == 0 and batch.in_flight_note(app) is None
+                       and _block_work(app, then="teardown_endpoint") is None
+                       and _drained(app, warmth._current_checks(app, rt), None))
+        if drained:
+            await stewards.end_blocks(app, eid, keep=_kept_requests())
+    except Exception as exc:  # noqa: BLE001 - a witness's step: the release decides what is torn down
+        print(f"hpc-bridge: the teardown's steward step failed ({type(exc).__name__}: {exc})", file=sys.stderr)
 
 
 def _release_words(app: AppCtx, *, sentence: bool = False) -> str:
@@ -4158,8 +4315,13 @@ async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockSt
     agent polling run_shell learns it too, not "allocating nodes…" forever (Perlmutter report, 2026-10-29): the last
     probe of this cold spell on these terms while it is under `_COLD_PROBE_REUSE_S` old (ensure_endpoint_up's or an
     earlier answer's), else a probe of its own, bounded by `_COLD_PROBE_WAIT_S` and skipped while the login shape is
-    busy. The phase stays cold_start: nothing is voided on a probe. The grace clock starts here too, as on
-    ensure_endpoint_up's first cold poll."""
+    busy. On the probe's read alone the phase stays cold_start. Where it quoted a refusal of these terms (`probe_said`
+    keeps whether it did, until its look is spent: `_look_owed`), the answer may instead be the void
+    ensure_endpoint_up's would be (`_void_logged_refusal`, #212's D1: the same look, words and recorded verdict), said
+    `failed` with the block cold, as a REJECTED check is (`_cold_outcome`): a poll does not leave the old yes for the
+    runner to send a check again on. The look is skipped while the login shape is busy as it would start (read again
+    then: the probe took up to `_COLD_PROBE_WAIT_S`), and stays owed for the next poll. The grace clock starts here too,
+    as on ensure_endpoint_up's first cold poll."""
     out = _cold_outcome(block, rt.last_canary, app=app, rt=rt)
     eid = app.state.endpoint_id
     if out.phase != "cold_start" or not eid or not _billable(rt) or not rt.spend_confirmed or not _has_login_shape(app):
@@ -4168,22 +4330,29 @@ async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockSt
         if app.shapes.get(shape) is not rt or app.state.endpoint_id != eid:
             return out
         now = time.monotonic()
-        if rt.block.cold_since is None:
-            rt.block.cold_since = now
-        since, elapsed, seen = rt.block.cold_since, now - rt.block.cold_since, rt.probe_said
-        login = app.shapes.get("login")
-        busy = login is not None and (login.inflight > 0 or bool(_live_task_handles(app, "login")))
+        probed = rt.block   # the block the probe reads (read before it, as the probe reads it)
+        if probed.cold_since is None:
+            probed.cold_since = now
+        since = probed.cold_since
+        elapsed, seen = now - since, rt.probe_said
+        busy = _login_busy(app)
     if elapsed < PROVISION_GRACE_S:
         return out
-    if seen is not None and seen[0] is rt.block and seen[1] >= since and now - seen[1] < _COLD_PROBE_REUSE_S:
-        found = seen[2]
+    if seen is not None and seen[0] is probed and seen[1] >= since and now - seen[1] < _COLD_PROBE_REUSE_S:
+        found, refused = seen[2], seen[3]
     elif busy:  # its one worker is running a command: a probe would wait behind it
-        found = ""
+        found, refused = "", False
     else:
         try:
-            found = (await asyncio.wait_for(_probe_cold_block(app, shape, rt, eid, elapsed), _COLD_PROBE_WAIT_S))[0]
+            found, probe = await asyncio.wait_for(_probe_cold_block(app, shape, rt, eid, elapsed), _COLD_PROBE_WAIT_S)
         except TimeoutError:
-            found = ""
+            found, probe = "", None
+        refused = probe is not None and probe.refused
+    if refused:
+        async with app.lock:   # as the look would start: the agent may have started a login command meanwhile
+            look = not _login_busy(app) and _look_owed(rt, probed)
+        if look and (voided := await _void_logged_refusal(app, shape, rt, eid, probed)) is not None:
+            return ShellOutcome(phase="failed", block_state="cold", notice="scheduler compute shape: " + voided)
     if found:
         out.notice = f"{out.notice} {found}" if out.notice else found
     return out

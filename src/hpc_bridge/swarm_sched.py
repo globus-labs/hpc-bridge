@@ -8,17 +8,16 @@ qsub, reserved at its whole worst case in the swarm's own envelope). The job's s
 (hpc_bridge.counterpart; the first node's, the lead, in the script's foreground). Every close path ends the job
 through `end_job` (`qdel <its id>`, never `-u`), and the swarm stays `closing` until the scheduler lists it no more.
 
-The pieces: the counterpart laid down over the login shape (`lay_down`); the frozen job script (`job_script`, with
-`launch_line` the one pluggable line that starts a counterpart on another node); the scheduler's word (`_read_job`,
-`lookup`); the submit, claimed in one transaction (`ensure_job`), and a submit no call is deciding (`settle_claim`);
-`end_job`, a drain's steps and the stop's (`run_stops`); the sweeper (`sweep`); a closed swarm's own login session and
-mailbox; the stop's question (`live`, `for_stop`). The exchange is hpc_bridge.exchange's.
+The pieces: the counterpart laid down over the login shape (`lay_down`; the install's command and the credential's
+write are hpc_bridge.node_install's); the frozen job script (`job_script`, with `launch_line` the one pluggable line
+that starts a counterpart on another node); the scheduler's word (`_read_job`, `lookup`); the submit, claimed in one
+transaction (`ensure_job`), and a submit no call is deciding (`settle_claim`); `end_job`, a drain's steps and the
+stop's (`run_stops`); the sweeper (`sweep`); a closed swarm's own login session and mailbox; the stop's question
+(`live`, `for_stop`). The exchange is hpc_bridge.exchange's.
 """
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import inspect
 import json
 import math
@@ -26,10 +25,9 @@ import re
 import secrets
 import shlex
 import time
-from pathlib import Path
 from typing import Any, NamedTuple
 
-from . import batch, jobs, meter, row_engine, session_shell
+from . import batch, jobs, meter, node_install, row_engine, session_shell
 from .agents import Agent
 from .context import AppCtx
 from .exchange import exchange_of, exchange_scope
@@ -40,8 +38,6 @@ CALL_TIMEOUT_S = 10.0             # every call to a counterpart is bounded: a de
 LOGIN_WAIT_S = 120.0              # a login-shape command on another facility's endpoint (the loop's reads there)
 GONE_WAIT_S = 60.0                # a teardown that cancels a swarm reads its job this long for it to be gone…
 GONE_POLL_S = 2.0                 # …this often
-COUNTERPART_DIR = ".hpc-bridge/counterpart"   # in the facility home
-ACADEMY = "academy-py==1.0.0"
 
 # Where a closing swarm's stop is (the ledger's `stop`; "none" while it is open). `run_stops` takes it a step a look:
 #   drain_due  a drain is owed (D15), counted from `stop_at`: TERM every command once — or, nothing running, qdel_due
@@ -108,54 +104,7 @@ def deadline_of(led: Ledger, row: dict[str, Any]) -> float | None:
     return float(r[0]) + min(float(_terms(row).deadline_hours), SWARM_MAX_HOURS) * 3600.0
 
 
-# ---- the counterpart, laid down over the login shape -----------------------------------------------------------------
-
-def _shipped() -> bytes:
-    from . import counterpart
-
-    return Path(counterpart.__file__).read_bytes()
-
-
-def _install_lock_s() -> int:
-    """How long an install waits for another's lock: a login task's own ceiling (the first is killed by then)."""
-    from .config import _task_ceiling_s
-    from .shapes import shape_config
-
-    return int(_task_ceiling_s(shape_config("login")))
-
-
-def install_cmd(cfg: dict[str, Any]) -> str:
-    """One POSIX command for the free login shape: the counterpart's directory (0700), counterpart.py (the shipped
-    file, written again only when its sha256 differs), its venv with academy-py (built once, ON THE LOGIN NODE, with
-    the user's `uv`, a Python >= 3.10; marked `.ready` when whole), counterpart.json. The venv build reaches PyPI
-    directly, and when that fails and the facility names a `node_proxy`, once more through it (ALCF's login nodes may
-    need it) — the proxy is set for that build alone."""
-    src = _shipped()
-    sha = hashlib.sha256(src).hexdigest()
-    b64 = base64.b64encode(src).decode()
-    cfg64 = base64.b64encode(json.dumps(cfg, sort_keys=True).encode()).decode()
-    build = (f'rm -rf "$d/venv" && "$u" venv "$d/venv" --python ">=3.10" && "$u" pip install --python '
-             f'"$d/venv/bin/python" "{ACADEMY}" && touch "$d/venv/.ready"')
-    if cfg.get("proxy"):
-        p = shlex.quote(str(cfg["proxy"]))
-        build = (f"{{ {build}; }} || ( export https_proxy={p} http_proxy={p} HTTPS_PROXY={p} HTTP_PROXY={p}; "
-                 f"{build} )")
-    return (f'umask 077; d="$HOME/{COUNTERPART_DIR}"; mkdir -p "$d" && chmod 700 "$d" '
-            '|| { echo "HPCB_CP_FAILED cannot create $d"; exit 0; }; '
-            # one install at a time per facility home (two collects, or a restart's resend, never race on the venv's
-            # rm -rf): where the login node has flock (util-linux), the second waits for the first — at most an install
-            # task's own ceiling, as envs' builds wait (by then the first was killed) — then finds .ready
-            f'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w {_install_lock_s()} 9; '
-            'h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) '
-            '| cut -c1-64); '
-            f'if [ "$h" != "{sha}" ]; then printf %s \'{b64}\' | base64 --decode > "$d/counterpart.py.new" '
-            '&& mv "$d/counterpart.py.new" "$d/counterpart.py"; fi; '
-            'if [ ! -f "$d/venv/.ready" ]; then u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
-            f'{{ {build}; }} '
-            '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '
-            f"printf %s '{cfg64}' | base64 --decode > \"$d/counterpart.json\"; "
-            'echo HPCB_CP_READY')
-
+# ---- the counterpart, laid down over the login shape (the install itself: hpc_bridge.node_install) -------------------
 
 # The swarm core's own login sessions, apart from Jobs mode's internal one: its reads in one, each swarm's qsub in a
 # session of its own — a qsub task held up (Compute's rate limit, or an answer that never comes) then blocks neither
@@ -170,7 +119,11 @@ def _submit_session(sid: str) -> str:
 def _install_task(app: AppCtx, sid: str) -> tuple[str, Any] | None:
     """(its id, its handle): the install an earlier collect of swarm `sid` left in the swarm's own login session — the
     one its qsub uses later — still a task of THIS process: running, or done and not yet read. A restart loses it."""
-    session = _submit_session(sid)
+    return _session_task(app, _submit_session(sid))
+
+
+def _session_task(app: AppCtx, session: str) -> tuple[str, Any] | None:
+    """(its id, its handle): the task an earlier call left in login session `session`, still this process's."""
     return next(((tid, h) for tid, h in app.tasks.items() if h.session_id == session), None)
 
 
@@ -234,40 +187,33 @@ def _when(t: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(t))
 
 
-async def _write_token(app: AppCtx, tok: str) -> None:
-    """The exchange token into the counterparts' 0600 file, by a FUNCTION task on the login shape: never in a
-    shell's text (another user's `ps` on the login node would show it). The function goes as its source
-    (`runner.submit_function`), the secret as its argument: the endpoint has no hpc_bridge, and Python 3.14's dill
-    cannot pickle code. Written once: it outlives the swarm (`_token_for`)."""
-    from . import counterpart, warmth
-
-    runner = warmth._runner_for(app, "login")
-    fut = runner.submit_function(counterpart.write_secret, f"{COUNTERPART_DIR}/credential", tok)
-    await asyncio.to_thread(fut.result, 120)
-
-
 async def lay_down(app: AppCtx, ex: Any, tok: str | None, sid: str) -> tuple[str, str] | None:
-    """The counterpart on the facility home, and the token. None when ready; else (what, why): "running" — its install
-    still runs on the login node past the sync-wait (retryable: nothing is decided, the next collect reads that same
-    task); "failed" — why not, in the outcome's own words (`_install_why`).
+    """The counterpart on the facility home, and the token. None when ready; else (what, why), as `install` says. The
+    install runs in the swarm's own login session, so another swarm's never holds it up."""
+    if (laid := await install(app, ex.url, _submit_session(sid))) is not None:
+        return laid
+    if tok:   # written once: the swarm's token outlives the swarm (`_token_for`)
+        await node_install.write_credential(app, tok)
+    return None
 
-    The install runs in the swarm's own login session, so another swarm's never holds it up. A collect reads the one an
-    earlier collect of this swarm left there (`_install_task`, at once: a collect spends at most one sync-wait) instead
-    of sending a second copy beside it — within this process (a restart loses the task; the install's lock then keeps
-    two from racing). One past its task's ceiling (counted from its submit) may only be queued behind other login work,
-    and is still being set up, as `_poll_task` says of any task; past the ceiling and the grace for a lost task
-    (`warmth._overdue`, the same rule) it has failed. The install is idempotent, so one that did not run (`failed`
-    with no marker: never sent, or lost on its way) is sent once more at once. An HPCB_CP_FAILED is a real failure
-    (the venv build): never retried."""
+
+async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, str] | None:
+    """The node program's install (node_install.install_cmd) on the facility home, over the login shape in login
+    session `session` (a swarm's own; the stewards' own). None when ready; else (what, why): "running" — it still runs
+    on the login node past the sync-wait (retryable: nothing is decided, the next call reads that same task); "failed" —
+    why not, in the outcome's own words (`_install_why`).
+
+    A call reads the install an earlier call left in that session (`_session_task`, at once: a call spends at most one
+    sync-wait) instead of sending a second copy beside it — within this process (a restart loses the task; the
+    install's lock then keeps two from racing). One past its task's ceiling (counted from its submit) may only be queued
+    behind other login work, and is still being set up, as `_poll_task` says of any task; past the ceiling and the grace
+    for a lost task (`warmth._overdue`, the same rule) it has failed. The install is idempotent, so one that did not
+    run (`failed` with no marker: never sent, or lost on its way) is sent once more at once. An HPCB_CP_FAILED is a real
+    failure (the venv build): never retried."""
     from . import server, warmth
 
-    cfg: dict[str, Any] = {"exchange": ex.url}
-    # the facility's `node_proxy` (its details or catalog entry: the one way in) is the counterpart's alone
-    if (proxy := getattr(getattr(app.facility, "profile", None), "node_proxy", None)):
-        cfg["proxy"] = str(proxy)
-    cmd = install_cmd(cfg)
-    session = _submit_session(sid)
-    earlier = _install_task(app, sid)
+    cmd = node_install.install_cmd(node_install.node_config(app, exchange_url))
+    earlier = _session_task(app, session)
     if earlier is not None and warmth._overdue(earlier[1]):
         return "failed", (f"its install, task {earlier[0]}, has had no result past its ~{int(earlier[1].ceiling_s)} s "
                           f"ceiling and {int(warmth._LOST_TASK_GRACE_S)} s more: presumed lost")
@@ -280,8 +226,6 @@ async def lay_down(app: AppCtx, ex: Any, tok: str | None, sid: str) -> tuple[str
     if "HPCB_CP_READY" not in text:
         m = re.search(r"HPCB_CP_FAILED (.*)", text)
         return "failed", m.group(1) if m else _install_why(out)
-    if tok:
-        await _write_token(app, tok)
     return None
 
 
@@ -339,7 +283,7 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
         f"__hpcb_dir={row_engine.quoted_dir(jobs.job_dir(app, job_id))}",
         'cd "$__hpcb_dir" || exit 1',
         *scrub,
-        f'__hpcb_cp="$HOME/{COUNTERPART_DIR}"',
+        f'__hpcb_cp="$HOME/{node_install.COUNTERPART_DIR}"',
         f"__hpcb_job={native}",
         "# the job's nodes, in order: node i is line i+1",
         hosts,

@@ -1,0 +1,460 @@
+# Stewards: design
+
+> [!abstract] In one line
+> Designed 2026-12-13, not built. A **steward** is the second role of the one shipped node program ([[counterpart]]): a small Academy agent that a job or block hpc-bridge writes starts beside its payload, never as a Globus Compute task. It gives hpc-bridge a first-hand channel per job: events (`started`, `heartbeat` every 30 s, `exit`, `ending`) into a mailbox on the exchange, and the actions `status()`, `checkpoint(sig)` and `end()` (a cancel of its own job only). It witnesses; the scheduler stays the record. It starts behind one flag, `HPC_BRIDGE_STEWARDS`, and "no steward" is a first-class path everywhere. The spike evidence is [[Job stewards]]; this note is what the builders follow.
+
+_Design note, 2026-12-13, against `main` at 0b53d56 and the structure the node-roles refactor (step 2, branch `refactor/node-roles`) is building: a shared core in `counterpart.py` (exchange registration, the JSON-only `RuntimeConfig`, the credential read, the start-up push, signals, `guard_listen`), a swarm role, a role per launch, and the facility-home install (venv, credential, config; today `swarm_sched.install_cmd`, `lay_down`, `_write_token`) moved to a shared module, now `node_install.py` (#350), called "the install module" below. The user's decisions of 2026-12-13 are taken as given. No product code._
+
+## 0. The calls in brief
+
+1. **One node program, two roles.** `swarm` is today's counterpart. `steward` has no command shell and **no dead-man switch**: a job or block runs on while the laptop sleeps, and its walltime and idle release bound it.
+2. **One flag**, `HPC_BRIDGE_STEWARDS`, read in one place, its default a module constant. Every rule of §1 is written so that flipping that constant is the whole change.
+3. **One mailbox per record**: a Jobs-mode job, a block request, a campaign. Not per server or per envelope (§4).
+4. **Two new ledger tables** (`steward_box`, `steward`). No existing table gains a column; steward evidence never writes a job, block, campaign or envelope row (§5).
+5. **A steward may say "running" or "ended" first-hand.** Silence, `INACTIVE` or a failed call only sends hpc-bridge to the scheduler. `down` and billing stay the scheduler's (§6).
+6. **Tonight:** step 3 (a steward in `submit_job` jobs on SSH routes) and step 4 (SSH blocks, plus `StewardChannel` proven against the scheduler). Facility endpoints, arrays, small slices and rotation come later (§12).
+7. **The token, default for tonight:** with the flag on, hpc-bridge's own Globus login also asks for the exchange's scope. An existing user consents once more. A job that outlasts the token's 48 h gets no steward until rotation exists. **A decision for the user** (§8, §13 Q1).
+
+```mermaid
+flowchart LR
+  S[hpc-bridge server] -- "placement: token file (0600), mailbox, job.sh line / worker_init snippet" --> L[login shape]
+  J[job.sh or block] -- "starts, as a direct child" --> W[steward]
+  W -- "started · heartbeat · exit · ending" --> M[(record's mailbox<br/>on the exchange)]
+  S -- "read (bounded), dedup by agent+seq" --> M
+  S -- "status() · checkpoint() · end() (bounded)" --> W
+  S -- "the record: squeue / sacct / qstat" --> L
+```
+
+## 1. Rules for every step
+
+**The flag.**
+- **R1. One flag, read once.** `HPC_BRIDGE_STEWARDS` is read by `config.stewards()` only, with its default in `config.STEWARDS_DEFAULT = False`. It follows the precedent of `config.reach()`: 1/true/yes/on and 0/false/no/off, anything else off with a line on stderr. `server.STEWARDS = config.stewards()` reads it once at start, and `AppCtx.stewards` carries it. Nothing else reads the environment variable. Making stewards the default means changing that constant, plus the consent note of §8.
+- **R2. "No steward" is a first-class path.** Every placement can answer "none" with a reason (§5 `why_none`). Every reader takes absent evidence as the normal case. A facility whose compute nodes cannot reach the exchange (`node_exchange: none`, §10) never gets a steward.
+- **R3. The same records, state rules and stop paths, with the flag on or off.**
+  - No existing table gains a column. Steward evidence never writes `job`, `block`, `campaign` or `envelope` rows, never changes a `job.state`, charge or hold, and never sets a `native_id`.
+  - With the flag off, every new `job.sh` and every new user-endpoint config is byte for byte today's.
+  - A record that already has a steward keeps its steward key in its config whatever the flag of the process restoring it (§7, the warning).
+  - A steward may make a step happen **sooner**. It never adds, removes or reorders a decision: the same questions, the same states, `down` only from the scheduler's listing.
+- **R4. Tests run under both settings.** The affected test modules use a fixture parametrized on `app.stewards` (False, True). CI runs the agentic harness suite once more with `HPC_BRIDGE_STEWARDS=1`. A test asserts that the flag-off `job.sh` and wire configs are unchanged.
+- **R5. No product wording says "opt-in" or "experimental"**, and no answer names the flag. A grep test pins both.
+
+**The user's principles, applied.**
+- **Familiar HPC words:** a steward says "running on `<host>` since T", "exited 3", "cancelled", "walltime". It never says "lease", "dead-man", "heartbeat lost".
+- **Discovery-first:** answers state what a steward reported and when. The agent decides what to do.
+- **Consumer-agnostic:** nothing in the event schema or the answers names a consumer.
+- **The scheduler bills:** the meter's sacct/qstat reading is the only source of charge, commitment and release.
+
+## 2. The steward role (the node program)
+
+**What each role runs.**
+
+| | `swarm` (unchanged) | `steward` (new) |
+|---|---|---|
+| Started by | the swarm's job script, one per node | one line of `job.sh`, or a block's `worker_init` |
+| Shell for an agent | yes (`run`, `poll`, `signal`, `reset`) | **no** (refused as `no action`) |
+| Lease and dead-man switch | yes (`renew`, `Node.tick`) | **no** |
+| Pushes | one `started` | `started`, `heartbeat` every 30 s, `exit`, `ending` (§3) |
+| Actions | through the one `call` action (`serve`) | `status`, `checkpoint`, `end` through the **same** `call` action, so `AcademyExchange.call` reaches both roles unchanged |
+| Ends | when the lead stops (the job ends) | when the payload's exit is reported, on SIGTERM, or when the job script exits (PDEATHSIG) |
+
+**Its configuration.** Two parts, neither holding a secret:
+- **The facility-wide file** the install module writes over the login shape: today's `counterpart.json`, with `exchange` (the URL) and `proxy` (the facility's `node_proxy`, for the steward's own traffic only, A8). Both roles share it, because a swarm's node program and a job's steward share one facility home. The role is therefore never in this file.
+- **Per launch, as arguments** (ids and paths only):
+  - `--role steward`;
+  - `--mailbox <uuid>`: the record's mailbox (§4);
+  - `--record <ref>`: a label for logs and events; the server maps by mailbox, never by this;
+  - `--dir <dir>`: the job's directory, or `~/.hpc-bridge/counterpart/jobs/<native id>` for a block;
+  - `--walltime-s <n>`;
+  - `--payload`: there is a payload exit to watch (job.sh), absent for a block;
+  - `--t0 <epoch>`: the job script's start, for the timings;
+  - `--hb-s <s>`: default 30.
+
+**Its job identity, read from the environment at start.**
+- **Scheduler and job:** `SLURM_JOB_ID`, else `PBS_JOBID`. With neither, it exits at once: there is no job to witness.
+- **Array task:** `SLURM_ARRAY_TASK_ID`, else `PBS_ARRAY_INDEX`. A Slurm task's own cancel id is `<SLURM_ARRAY_JOB_ID>_<task>`; a PBS subjob's is its `PBS_JOBID`. Arrays get no steward before step 6, but the identity code handles them now, as the spike's `identity` did.
+- **The end time:** `SLURM_JOB_END_TIME` where Slurm sets it, else its own start plus `--walltime-s`. Its own start is the job script's first lines, so that end is a little later than `stime` plus the walltime: inside the 5 s tolerance that decides `walltime` (§3). No `qstat` from the node.
+- **Host:** `socket.gethostname()`.
+
+**Where `exit_code` comes from.** `jobs.job_script` already writes the payload's exit code to `exit_code[.<task>]` beside `job.sh`. With `--payload`, the steward watches that file every 0.5 s. Once it appears, the steward pushes `exit` with `rc` (null if the file cannot be read as a number) and shuts down. A block has no payload exit: it reports only `ending`.
+
+**Actions** (JSON arguments only):
+- **`status()`:** its identity, its clock, `uptime_s`, `remaining_s` (end time minus now), `rc`, the `ending` reason if any, and its `seq`.
+- **`checkpoint(sig)`:**
+  - `sig` must be one of USR1, USR2, TERM, INT, CONT, STOP; anything else is refused.
+  - The signal goes to the payload, meaning the batch shell's other children (the spike's `siblings`), never the steward or its parent. `job.sh` runs the payload no differently.
+  - A block refuses: it has no payload of its own.
+- **`end()`:**
+  - It answers first. 0.2 s later it runs `scancel <its cancel id>` or `qdel <its PBS_JOBID>`, and nothing else: never `-u`, never another id.
+  - It notes that the cancel is its own, so the SIGTERM that follows reports reason `end`.
+  - With no job id it refuses.
+
+**Hardening.** Each item below is the spike's behaviour (`spikes/steward/steward.py`), made product code:
+- **`PR_SET_PDEATHSIG`.** It sets the signal to SIGUSR2 first thing, and exits at once if its parent is already init. Without it, a steward stuck connecting outlived its job by 13 s (A2).
+  - It must be a **direct child** of the batch shell: one simple command before `&`, no `&&` list, no subshell. `if …; then cmd & fi` is fine.
+  - **Steward role only, never the shared core:** a swarm's ssh-launched counterparts (`swarm_sched.LAUNCHERS`) would die with their ssh.
+- **The `steward.up` marker.** Once registered, it writes `<dir>/steward.up[.<task>]` with its agent id and time. `job.sh` waits for its exit report only if that file exists, and never more than 15 s, so an exchange that is down costs a job nothing (A2 `noexchange`: 3.0 s, not 18).
+- **A credential others can read is refused.** It uses the shared core's `read_credential`: mode 0600 and owned by the user, else no credential. With an authenticated exchange, the registration then fails: silence, the job unharmed.
+- **A rewritten credential is read again.** It checks the file's mtime every 2 s and updates the **same** headers dict that `HttpExchangeFactory` holds, so the transport's next session, opened after a 403, sends the new token (A7: no restart; the new token on every request 1.5–1.7 s after the revoke).
+- **A SIGTERM before the agent is up is remembered** (the spike's `_EARLY`) and reported once the agent is up.
+- **Academy's heartbeat and listener are kept alive.** A supervising `@loop` restarts the client's heartbeat task when it has died ([#343](https://github.com/globus-labs/hpc-bridge/issues/343), below). The listener is kept alive by the shared core's `guard_listen` ([#274](https://github.com/globus-labs/hpc-bridge/issues/274), academy#421). If its Runtime ends anyway (for example a 403 with no new credential), the steward exits: silence. Registering again is step 6's, with rotation.
+
+**Academy 1.0.0's gaps and our workarounds.**
+
+| Gap | Issue | Workaround (name it in the code, drop it with the fix) |
+|---|---|---|
+| The client's heartbeat task stops for good after one network error | [#343](https://github.com/globus-labs/hpc-bridge/issues/343) | Liveness is **our push heartbeat**: hpc-bridge never reads the exchange's own heartbeat or `INACTIVE`. The steward's supervising loop also restarts the task (`ExchangeClient._heartbeat_task` done ⇒ `_start_heartbeat()`), so the exchange's view stays honest for a human |
+| `Handle.action` has no timeout | [#344](https://github.com/globus-labs/hpc-bridge/issues/344) | Every call is wrapped in `asyncio.wait_for(…, swarm_sched.CALL_TIMEOUT_S)`, as `AcademyExchange.call` already does. Many calls run concurrently (at most 50 at a time), never serially: a serial pull stalled 90 s on dead stewards (A6) |
+| Registration needs a user mailbox | [#345](https://github.com/globus-labs/hpc-bridge/issues/345) | Open a user client with no listener, register, close it: what `counterpart.main` already does. Each steward leaves one extra closed mailbox on the exchange |
+| The Python backend never expires a mailbox | [#346](https://github.com/globus-labs/hpc-bridge/issues/346) | hpc-bridge terminates every steward's mailbox, and the record's, once the scheduler says the record ended (§4 "Closing") |
+| A client closing mid-request logs a `CancelledError` traceback at ERROR | [#347](https://github.com/globus-labs/hpc-bridge/issues/347) | The `academy.exchange.cloud.client` logger is set to CRITICAL in the steward (as the spike did) and around the server's client closes (`exchange._close_client`) |
+
+## 3. Events
+
+Every event is one JSON object, sent as the swarm's `started` already is: an `ActionRequest(action="event", pargs=(ev,))` posted to the record's mailbox with `agent_exchange_client.send` (`counterpart.main`'s pattern). It is not an acknowledged call to a live collector: there is no collector process.
+
+| Field | In | What |
+|---|---|---|
+| `v` | all | 1 |
+| `kind` | all | `started` · `heartbeat` · `exit` · `ending` |
+| `agent` | all | the steward's Academy agent id |
+| `seq` | all | per agent: 1 for `started`, then +1 for each event. Never reused |
+| `t` | all | the steward's clock at sending; shown only, never used for liveness |
+| `record` | all | the `--record` label |
+| `scheduler`, `job`, `task`, `host` | all | §2 identity (`task` null outside arrays) |
+| `end_time` | `started` | its job's end as it read it, or null |
+| `timings` | `started` | `t0` (the job script's start), `t_proc` (the interpreter up), `t_imported`, `t_registered`, `t_running` |
+| `rc` | `exit` | the payload's exit code, or null when unreadable |
+| `reason`, `signal`, `t_signal` | `ending` | see below |
+
+**Reasons for `ending`:**
+- `end`: its own `end()` cancelled the job;
+- `walltime`: a SIGTERM at or after `end_time − 5 s`;
+- `signal`: any other SIGTERM, such as the user's or hpc-bridge's scancel, or a block's idle release by parsl. hpc-bridge knows when the cancel was its own;
+- `script_exited`: PDEATHSIG, meaning the job script exited before the steward reported. It then exits within 20 s.
+
+**Sending rules.**
+- One event at a time, in order.
+- A `started`, `exit` or `ending` whose POST failed is sent again within 10 s (an `ending` within 15 s, inside KillWait: A2 measured 5–7 ms). A failed heartbeat is not resent: the next one supersedes it.
+- **Dropping duplicates:** the server keeps `last_seq` per agent and drops any event with `seq ≤ last_seq` (A6 lost acknowledgements for events that had arrived).
+
+**Start-up timings to expect:**
+- 0.23–0.27 s from the job script's start to `started` received, warm, and 0.88 s on a cold venv (A2);
+- 17 s on Polaris, through the proxy on a first connection (A9);
+- registration takes 4–12 ms.
+
+So **no conclusion is ever drawn from a `started` that has not come yet.** Its absence is "no steward evidence", not lateness.
+
+## 4. Mailboxes
+
+**Decision: one mailbox per record.** That means per Jobs-mode `job` row, per block request (`block` row: endpoint plus request), and per `campaign`. The server makes it with `AcademyExchange.new_mailbox` (a registration with no runtime behind it, as swarms do) when the steward is placed. Its id goes into the job script or the block's `worker_init`. Every steward of that record (a block request's replacement blocks, a pool's several blocks) sends there. Swarms keep their own per-swarm mailbox.
+
+Why not one per server identity, or one per envelope:
+- **Reads after a restart.** All three survive a restart: the mailbox lives on the exchange, and any process of the user's identity reads it. Only a process sharing the ledger knows its id, so two machines never take each other's events.
+- **Growth.**
+  - Heartbeats wait in a mailbox until read: 2 a minute per steward while no server reads.
+  - With a mailbox per record, the backlog is bounded by that record's walltime (a 24 h job: 2,880 messages). Closing the mailbox when the record ends **discards** it unread.
+  - A shared mailbox (per server or per envelope) has no such bound: it can only be drained, message by message, whatever ended long ago. An envelope also covers neither REPL blocks nor jobs outside it.
+- **Reading cost.** A mailbox per record means one short listen per open record. Those run concurrently (at most 50) with a time budget. Today's counts are a handful of records; A5's 5,000-steward pull took 2.5 s.
+- **Closing.** A record's mailbox has a natural end, its record's. A shared one never closes.
+- **Isolation.** The mailbox id in a block's `worker_init` makes that config the record's own. On SSH that is already true (`hpcb_block`). On a facility endpoint it is what keeps one session's `end()` off another session's block ([#178](https://github.com/globus-labs/hpc-bridge/issues/178)'s sibling problem; §13 Q5).
+
+**Reading.**
+- `exchange.read_events(mailbox, keep, *, budget_s)` generalises `read_started`: a listen on a transport of its own (as `read_started` does) hands **every** kind to `keep` the moment it is read.
+- A read takes the message off the exchange, so `keep` writes it to the ledger before the next one, as `swarm_nodes._hear_started` does.
+- It stops when the mailbox is empty (a 1 s idle listen) or the budget is spent. What is left waits for the next read.
+- `read_started` stays, for swarms, as the `started`-only filter.
+
+Who reads, and when (no new loop in steps 3–4):
+
+| Who reads | Which records | Budget |
+|---|---|---|
+| `status(job-…)` | that job | 3 s |
+| `status()` (the list) | none: it reads only the ledger | — |
+| `poll_task` | the session block's record, while it is provisioning and no `started` has been read | 1 s |
+| `stop_endpoint`, `teardown_endpoint` | the records they stop | 5 s in all |
+| the campaign loop (`pool._loop` via `pool.tick`), for SSH campaigns from step 4 | that campaign | 1 s per tick |
+
+The server's own exchange client is `exchange_of(app)`. With the flag on, it adopts the login's exchange token (§8) whenever no token is adopted or the adopted one expires within an hour. A swarm's token and the login's are the same identity and scope, so swarms are not affected.
+
+**Closing.**
+- **When:** once the scheduler says the record ended:
+  - a job row in `JOB_ENDED` (by the meter's reading);
+  - a block row with `ended_at` set (by `Ledger.end_blocks`'s callers);
+  - a campaign `closed`.
+- **Who:** any server process that sees it, through one idempotent sweep, `stewards.close_ended(app)`. It runs from `status`, the stop, teardown and `connect_facility`, so a restart closes what a gone server left, as `swarm_sched.end_mailboxes` does.
+- **How:** one last read (3 s), then terminate every steward agent of the record (a gone one is a no-op) and the record's mailbox, then set `steward_box.closed_at`.
+- **Why it is needed:** a cleanly ending steward closes its own mailbox (Academy's `terminate_on_success`); a killed node's stays `INACTIVE` forever (A2, [#346](https://github.com/globus-labs/hpc-bridge/issues/346)).
+
+## 5. The ledger
+
+Two new tables in `ledger._SCHEMA` (`create table if not exists`, so an existing ledger gains them on open). **No migration is needed**: the user does not need backward compatibility. The builder notes the two tables in the CHANGELOG. No existing table changes (R3).
+
+```sql
+create table if not exists steward_box (     -- one per record a steward was considered for (flag on only)
+  kind text not null,          -- 'job' | 'block' | 'campaign'
+  ref text not null,           -- job.id | '<block.endpoint_id>/<block.request>' | campaign.id
+  mailbox text,                -- the record's mailbox; null: no steward
+  why_none text,               -- null when mailbox is set; else unreachable | array | small | consent |
+                               --   token_short | installing | install_failed | mailbox | not_rendered
+  exchange text,               -- the URL the mailbox lives on
+  created_at real not null,
+  read_at real,                -- our last read of it that succeeded (our clock)
+  read_error text,             -- why the last read failed; cleared by a success
+  closed_at real,              -- it and its stewards' mailboxes terminated
+  primary key (kind, ref)
+);
+create table if not exists steward (           -- one per steward heard (its `started`)
+  agent text primary key,      -- its Academy agent id
+  kind text not null,
+  ref text not null,           -- its record (steward_box)
+  native text,                 -- the scheduler job; an array task as <id>_<task>
+  host text,
+  end_time real,               -- as it read it
+  started_at real,             -- when its `started` was read (our clock)
+  last_seq integer not null default 0,
+  last_heard real,             -- our clock, at the read that took its newest event
+  state text not null,         -- 'up' | 'exited' | 'ending'
+  rc integer,                  -- from `exit`
+  reason text,                 -- from `ending`
+  ended_at real                -- when its `exit` or `ending` was read
+);
+create index if not exists steward_by_ref on steward (kind, ref);
+```
+
+**Rules.**
+- With the flag off, no row is written. With it on, every placement writes its row: a mailbox, or why there is none.
+- Heartbeats only move `last_heard` and `last_seq`. There is no row per heartbeat and no growth with time.
+- Methods on `Ledger`, each its own transaction:
+  - `add_steward_box`;
+  - `steward_box(kind, ref)`;
+  - `hear(kind, ref, event, at)`: the dedup by `seq ≤ last_seq` and the state move, in one statement;
+  - `stewards_of(kind, ref)`;
+  - `boxes_to_close(now)`: open boxes whose record has ended (a join on the three record tables);
+  - `close_box`;
+  - `read_result(kind, ref, ok, error)`.
+
+## 6. Liveness, and where steward evidence enters
+
+One reader, `stewards.evidence(led, kind, ref, now)`, gives each steward of a record one of these values:
+
+| Evidence | When | What it allows |
+|---|---|---|
+| `running` | a `started` read, no `exit`/`ending`, and heard within `SILENT_S` (90 s = 3 × 30 s) before our last successful read | "running on `<host>` since T", first-hand |
+| `exited` / `ending` | that event read | "its payload exited `<rc>` at T" / "ending at T (walltime / cancelled / a signal)", first-hand |
+| `silent` | up, but nothing for `SILENT_S` before a read of ours that **succeeded** | **only** a look at the scheduler. The fact may be stated ("its steward was last heard at T; the scheduler lists it RUNNING"), never a conclusion |
+| `unread` | our last read failed, or is older than `SILENT_S` | nothing: the scheduler only |
+| `none` | no row, no mailbox, or no `started` read | nothing: the scheduler only |
+
+Silence counts only after a read of ours that succeeded. A sleeping laptop or an exchange outage is our silence, not the steward's. A dead node's job stayed `RUNNING` for 7 minutes in the scheduler (A2), and a revoked credential left a live job with a silent steward (A7). `INACTIVE` and `discover()` are never read for liveness ([#343](https://github.com/globus-labs/hpc-bridge/issues/343), A2).
+
+**Per answer:**
+
+| Answer | May (first-hand) | May not |
+|---|---|---|
+| `status(job-…)` | after its usual `jobs.tick`, add the evidence in words: running on H since T / exited rc at T, "the scheduler's accounting follows" / ending (reason) at T | change `job.state`, charged, committed or the envelope's hold; call a job lost or ended on silence |
+| `poll_task`, compute block provisioning | add "the block's job J is running on H since T; its worker is starting" | call the block warm (warm = a worker answered); skip or end the canary; change the provisioning clock; skip the scheduler probe (`scheduler_ops._augment_provisioning_notice` runs as today) |
+| `stop_endpoint` (SSH) | send `end()` to the session block's live stewards before the login-shape release (§9); quote `ending` events in the answer | answer `down` without the release's listing; skip the release; touch a campaign's or a handoff's blocks |
+| `teardown_endpoint` (SSH) | as the stop | as the stop |
+| `run_batch` / campaign admission | nothing in steps 3–4. Later, at most hold back sends to a block whose steward reported `ending` | admit more; settle a row; extend a block's life |
+| a restarted server's earlier blocks ([[earlier]]) | name an earlier block as running first-hand | skip its scheduler read (`earlier.verify`) |
+
+## 7. Where a steward starts, per mode (the code today)
+
+**Placement.** `stewards.place(app, kind, ref, *, walltime_s, footprint_ok) -> Placement(mailbox | None, why_none)` asks, in order, stopping at the first "none":
+1. Is the flag on? If not: no row, no steward.
+2. `node_exchange`, from the registry (§10): `none` gives `unreachable`. Unknown means try.
+3. The mode's rule: an array gives `array`; a job too small gives `small` (step 3's footprint rule below).
+4. The token (§8): `consent` when there is no exchange token; `token_short` when its life left is less than `walltime_s` plus 1 h.
+5. **The install:**
+   - The install module's command (`install_cmd`) runs over the login shape in a **login session of its own** (`_hpc-bridge-steward`, as the swarm's `_submit_session`), so Jobs mode's internal session is never held and `jobs._login_free` never reads busy. Its marker is `.ready`.
+   - Still running after the sync-wait: `installing`. The next placement reads that same task, as `lay_down` reads `_install_task`.
+   - `HPCB_CP_FAILED`: `install_failed`.
+6. **The token file:** written through a function task, `counterpart.write_secret`, as `node_install.write_credential` does. It is skipped when this process's last write already covers `walltime_s` plus 1 h.
+7. **The mailbox:** `new_mailbox`, bounded at `CALL_TIMEOUT_S`. Failure gives `mailbox`.
+
+The whole placement is bounded at 30 s. Never call the exchange or the login shape under `app.lock`.
+
+**Step 3's footprint rule.** A steward costs 77–80 MB per process (A5). A job gets one when it holds whole nodes, or when its memory per node is at least `STEWARD_MIN_MEM_GB = 4.0`. That memory is `spec.memory_gb` when stated, else the partition's per-core share times `cores` (`resources._slice_memory`). Unknown counts as small. At 4 GB, 80 MB is 2 %. Smaller jobs wait for step 6's shared process (§13 Q2).
+
+**Per mode:**
+
+| Mode | Where, in the code today | Steward | When |
+|---|---|---|---|
+| `submit_job` on an SSH route | `jobs._write_and_submit` calls `stewards.place(app, "job", job_id, …)` **before** `jobs.job_script` builds the text, because the line is part of the frozen, hashed script. `job_script` takes the placement and adds the lines below | one per job (not arrays: `array`) | **step 3, tonight** |
+| An array job | the same | none (`array`) until step 6: one shared process per node | step 6 |
+| The session's compute block on SSH (REPL; `run_batch` rows ride it) | `warmth._fresh_block`, where a new `hpcb_block` is drawn, sets the steward key from a placement prepared **before** the locked step. A prepared placement left unused has its mailbox terminated | one per block job of the request | **step 4, tonight** |
+| An SSH campaign pool | `pool`'s open: the campaign's config (`campaign.uec`, kept whole in the ledger) carries the steward key | one per pool block; a witness, with `LoginShapeChannel` still the stop | **step 4** (split it out as 4b if step 4 runs long) |
+| A facility endpoint's blocks and pools | `MEPFacility.dispatch_uec`, only where its template renders `worker_init` (`MEPFacility.renders("worker_init")`, and a strict schema lists it, as `pool.fit_facility_pool` checks for `hpcb_pool`) | per pool block first | step 5 |
+| Swarms | `swarm_sched.job_script` | none: their counterpart is the `swarm` role | unchanged |
+
+**The `job.sh` lines (step 3).**
+- First line after the directives, only when a steward is placed: `__hpcb_t0=$(date +%s.%N)`.
+- After `__hpcb_dir` and `__hpcb_task` are set, and before the scrub, the cwd and the session env:
+
+```bash
+# the job's steward: a direct child of this script, never a Compute task; it dies with the script
+__hpcb_sw=; __hpcb_nh="$HOME/.hpc-bridge/counterpart"; if [ -x "$__hpcb_nh/venv/bin/python" ] && [ -f "$__hpcb_nh/counterpart.json" ]; then "$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" --role steward --mailbox <uuid> --record <job id> --payload --walltime-s <n> --t0 "$__hpcb_t0" --dir "$__hpcb_dir" </dev/null >>"$__hpcb_dir/steward${__hpcb_task:+.$__hpcb_task}.log" 2>&1 & __hpcb_sw=$!; fi
+```
+
+- After `echo "$__hpcb_rc" > …/exit_code…`, and before `exit "$__hpcb_rc"`:
+
+```bash
+# a steward that registered reports the exit code, then ends: wait for it, never more than 15 s
+if [ -n "$__hpcb_sw" ] && [ -e "$__hpcb_dir/steward.up${__hpcb_task:+.$__hpcb_task}" ]; then for __hpcb_i in $(seq 150); do kill -0 "$__hpcb_sw" 2>/dev/null || break; sleep 0.1; done; fi
+```
+
+The paths and the program's name are today's (`node_install.COUNTERPART_DIR`); use wherever step 2 puts them. The line names a path and ids, never a value (A7).
+
+**The `worker_init` snippet (step 4).**
+- **Where:** carried in the runtime config under one key (`stewards.KEY`) and turned into wire text only in `SlurmFacility.dispatch_uec` ([[facility-remote]]; Slurm and PBS), **after** its substitution of `endpoint_worker_init`: `worker_init = snippet + "; " + own` (own may be empty). The key is popped there, as `resources.WORKERS` is mapped there.
+- **The text:**
+
+```text
+__hpcb_nh=$HOME/.hpc-bridge/counterpart; __hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID$PBS_JOBID; mkdir -p $__hpcb_sd; $__hpcb_nh/venv/bin/python $__hpcb_nh/counterpart.py --role steward --mailbox <uuid> --record <ref> --walltime-s <n> --dir $__hpcb_sd </dev/null >>$__hpcb_sd/steward.log 2>&1 & :
+```
+
+- **Its checks:**
+  - It must pass A9's `snippet_problems` (`spikes/steward/tier2/a9.py`): unchanged under JSON escaping; no quotes, braces, `#`, `: ` or backslash; no leading YAML indicator; and it ends with `& :`, so the `; ` after it parses (A4).
+  - The steward is a direct child of the batch shell, so PDEATHSIG holds.
+  - The proxy reaches the steward only (through `counterpart.json`), never the workers (A8).
+  - It takes no worker and starts no block, and the block idle-releases on time (A3).
+- **The ref:** `blk-<hpcb_block>` or the campaign's id.
+- **Its directory** under `jobs/` holds one block's log and marker. The install prunes entries older than 7 days.
+
+> [!warning] A block's config must stay byte for byte the same for the record's life
+> The snippet carries the record's mailbox id, and the web service keys user endpoints on the config. A config sent without it, or with another id, goes to a **new user endpoint and a new block**: two blocks billing.
+> - `earlier.adopt`, which restores `hpcb_block` from the ledger for a restarted server, must restore the steward key from `steward_box` too, **whatever this process's flag** (R3).
+> - `earlier._same_config` must compare configs with it.
+> - A test pins the wire hash (`earlier.wire_hash`) across a restart, with the flag on in the first server and off in the second.
+
+## 8. The token (a decision for the user)
+
+**What exists.**
+- **Swarms:** `confirm.sign_in` asks for `confirm.SCOPES` plus `exchange.exchange_scope()`. The token, 48 h with no refresh token, is kept in `swarm_confirm.exchange_token`. `swarm_sched._token_for` refuses a swarm that would outlive it, and `_write_token` writes it into the 0600 file.
+- **REPL blocks** are confirmed by the agent's `confirm_spend=True`, with no sign-in step of the user's. So stewards need another source.
+
+**Default for tonight (A): the exchange's scope joins hpc-bridge's own Globus login when the flag is on.**
+- **The scope:** `login.required_scopes()` adds `exchange_scope()` (resource server and scope) when `config.stewards()` is on and an exchange scope applies. An exchange of the user's own with no auth needs none.
+- **It covers both logins:** browser (`_default_app_factory`'s `UserApp`) and paste (`login_flow_manager`). The exchange's refresh token lands in the Compute SDK's own `storage.db`.
+- **A steward's token** is a freshly refreshed access token for that resource server: the app's authorizer, refreshed as `LoginFlow.check_stored_login(force_refresh=True)` does. It is good for 48 h from the placement.
+- **It never leaves the laptop except as that one access token in the 0600 file.** `credentials.build_minimal_storage_db` copies only the Compute and Auth records to the login node, so the exchange's refresh token stays local.
+- **An existing user's consent:** their stored login lacks the new scope, so `LoginFlow.login_required()` turns true. Their next call that checks the login answers `needs_login` once: one browser round trip, on a consent page that names the Academy exchange. With the flag off, nothing changes. When the default flips, every existing user consents once; the release notes say so.
+- **Tonight's live test needs the user's sign-in once** (with the flag on). Without it, the live run proves only the fallback path (`consent`).
+
+**The 48 h limit.**
+- At placement, a job whose `walltime_s` plus 1 h exceeds the token's life left gets **no steward** (`token_short`). That is the fallback path, not an error. Rotation (step 6) lifts it.
+- **The credential file is one per facility home.** A later placement rewrites it, and running stewards read it again (§2), so later submits refresh earlier jobs' credential for free.
+- A job queued past every token's life starts a steward that fails at once: silence, the job unharmed (A7).
+- **On facility endpoints** (no free login shape), the token goes in the payload of a confirmed task, into the same 0600 file (A9's `put_token`, proven on Polaris). The steward then waits for a valid credential before it registers (step 5).
+
+**The alternative (B):** keep the login gate at its minimum and request the exchange's scope only on the login itself. The check instance would hold the minimum and the login instance both. An existing login without the scope then means no steward (`consent`), and a way to ask for the added consent is needed. It never blocks a user, but costs a second scope set and a new prompt path. **Recommendation: A** (§13 Q1).
+
+## 9. Stopping
+
+**`pool.StewardChannel`** sits behind `pool.StopChannel`, beside `LoginShapeChannel`:
+- **`end(app, camp)`:**
+  - **Drain first**: nothing of the campaign holds a slot (`Ledger.campaign_holding`), and the last send and the abort are at least `pool.SEND_GRACE_S` old. Otherwise it answers "not drained" and sends nothing, because a queued or in-flight task makes a replacement block within 22–67 s (A4, A9).
+  - Then `end()` goes to every steward of the campaign's mailbox whose evidence is `running`: concurrently, each call bounded.
+  - It returns `Ended(said)`.
+- **`listing(app, camp)`:**
+  - It reads the mailbox. `jobs` are the block jobs not yet ended first-hand: stewards `running` or `silent`, plus `campaign.blocks_seen` jobs with no steward.
+  - `ok` is our read's success. `procs` is 0; `exited` is None, because there is no manager log.
+  - Because `exited` is None, `pool._abort_step` can **never** settle `down` on this listing alone: by construction, silence or the stewards alone never close a campaign.
+- **Step 4 builds it and proves it on SSH**, where the login shape can check it: a fake-cluster test aborts an SSH campaign through `StewardChannel.end`, then `LoginShapeChannel.listing` must list none of its jobs. In the product, `pool.channel_for` still returns `LoginShapeChannel` on SSH, because killing the pool's user endpoint first is strictly better there and `end()` cannot do it. Step 5 wires `StewardChannel` for facility-endpoint campaigns, where `channel_for` returns None today (drain-only).
+
+**`stop_endpoint` and teardown on SSH blocks (step 4, tonight).**
+- **Where:** `server._release_blocks` and `_teardown_endpoint_blocks`, after admission is paused, the config retired and `_busy_block_refusal` passed, right **before** `scheduler_ops._release_blocks_over_login`.
+- **What:** `end()` goes to each `running` steward of the session's own block records on this endpoint. Never a campaign's or a handoff's: their own stop questions cover them (`RELEASE_KEEP`). The calls run concurrently, 10 s in all, inside `config.STOP_CALL_BUDGET_S`.
+- **Then the release runs as today.** Its listing (`released …`) and `_release_until_settled` stay the evidence for `down`. A refused or timed-out `end()` changes nothing in the answer, and neither does an `ending` heard. The answer may quote the `ending` events.
+- **What it buys:** the cancel happens about 0.3 s after the call (A2), and every SSH stop proves `end()` against the scheduler before step 5 relies on it.
+
+**Facility endpoints (step 5, later).**
+- `server._stop_mep` drains as today (draining-only, [#24](https://github.com/globus-labs/hpc-bridge/issues/24), [#178](https://github.com/globus-labs/hpc-bridge/issues/178)). Once nothing of ours is queued or running, it sends `end()` to each block steward heard live.
+- The answer names each block job that reported `ending` (reason `end`) as ended first-hand, and those that did not as still billing until their idle release or walltime. Whether such a stop may ever answer `down` is §13 Q4. The default is no.
+- A campaign there gets `StewardChannel`, so an abort is no longer refused by name.
+
+## 10. Registry fields
+
+- **`Compute.node_exchange: Literal["direct", "proxy", "none"] | None`** (in `catalog/entry.py`, on the entry's and a `PersonalRoute`'s `compute`):
+  - `proxy` uses the existing `Compute.node_proxy` (validated by `validate_node_proxy`; the install already passes it to `counterpart.json`).
+  - `none`: never placed (`unreachable`).
+  - **Unset means unknown, and unknown means try:** through `node_proxy` if set, else direct. A steward that cannot connect costs the payload nothing (A2 `noexchange`) and the node about 80 MB for at most the 30 s connect timeout.
+  - Known today: Polaris `proxy` (A8). Anvil is being checked.
+  - The live runner (`live/`) can record what it saw, for curation.
+- **No field for "the template renders `worker_init`".** It is read from the facility's published template at attach (`MEPFacility.renders`, `template_render.renders`), as campaign pools already are, so a registry field could only drift. For example, the fake `mep` profile's strict manager, Anvil's shape, takes no `worker_init`: no steward on that route. Polaris renders it (A9).
+
+## 11. Tests, per tier
+
+- **Unit (hermetic, `python -m pytest -q`), both settings (R4).**
+  - The steward role's pure core, driven as `counterpart.Node` is, with a fake clock and environment:
+    - identity (Slurm, PBS, array), end time, `seq`, the four reasons;
+    - the `exit_code` watch;
+    - `checkpoint`'s signal set and targets;
+    - `end()`'s command (a stub `scancel`/`qdel` on PATH), sent after its answer and only its own id;
+    - no dead-man switch (an hour without calls: still up); every swarm action refused.
+  - The server side against `tests/swarm_world.py`'s `FakeExchange`, extended with mailboxes holding all kinds:
+    - placement and each `why_none`;
+    - `read_events` with the dedup;
+    - each evidence value and the words for it;
+    - `close_ended` (idempotent; after a restart);
+    - R3's property: the same meter readings give the same job, block and envelope rows with and without steward events.
+  - Text:
+    - flag-off `job.sh` and wire configs byte-identical to today's;
+    - flag-on `job.sh` passes `bash -n` and holds no token;
+    - the snippet passes `snippet_problems` and renders through the real `_SLURM_TEMPLATE` and `_PBS_TEMPLATE`.
+  - `job.sh` under bash with the fake scheduler (`tests/fake_sched.py`): the 15 s wait only after `steward.up`, and the payload runs when the steward fails.
+  - The R5 grep.
+- **Local exchange (Academy's own server on 127.0.0.1; the `tests/test_exchange_cut.py` pattern).**
+  - The shipped `counterpart.py --role steward` `main()`, run as a node runs it: registers, and sends `started`, heartbeats and `exit` into a mailbox `new_mailbox` made; another client reads each once.
+  - A 0644 credential is refused. A rewritten credential is used after a 403, with a tap as in `spikes/steward/exchange_tap.py`.
+  - The heartbeat task is restarted after a cut ([#343](https://github.com/globus-labs/hpc-bridge/issues/343)). The listener survives a cut and a stall (`guard_listen`).
+  - `end()` runs the stub with its own id. PDEATHSIG is tested on Linux CI only.
+- **Fake cluster** (`agentic/fakecluster`):
+  - **New layered profiles:** `stewards` (base `default`, `exchange = "academy"`, as `aurora` declares it, so `run_smoke.sh` starts Academy's exchange per cell) and `stewards_pbs` (base `pbs`).
+  - **Spike results that become scripted scenarios:**
+    - A2 `normal` → `steward_job_exit` (rc 3; sacct FAILED 3:0 agrees);
+    - `scancel` → `steward_job_cancel` (through `cancel(job, "abort")`);
+    - `walltime` → `steward_job_walltime` (TIMEOUT);
+    - `noexchange` → `steward_no_exchange` (the exchange container stopped: the job runs and its answers read as with the flag off);
+    - `kill` → `steward_node_lost` (`docker kill` of the node: silence, the scheduler still RUNNING, never ended or `down`);
+    - A3 → `steward_block_idles_out` (step 4);
+    - SSH `StewardChannel` → `steward_channel_ssh_abort` (step 4);
+    - A4 → `steward_end_drains_first` on `pbs_mep` plus an exchange (step 5).
+  - Every existing cell of `default`, `pbs`, `site` and `mep` also passes with `HPC_BRIDGE_STEWARDS=1` (for example `job_promote_track_cancel`, `stop_asks_every_kind`, `idle_release_kill`, `campaign_abort_with_backlog`, `queued_check_relaunch`).
+  - A5 (scale) stays a one-off benchmark, not a scenario. A6 and A7 belong to the local-exchange tier.
+- **Agentic harness** (`agentic/harness`, hermetic; part of every gate):
+  - The whole suite under both settings; it pins product wording.
+  - A new invariant: no answer calls a job ended, lost or `down` on silence, and every first-hand "ended" quotes an event that was read.
+  - No live agent runs unprompted.
+- **Live.**
+  - **Anvil tonight** (small CPU tests approved):
+    1. The flag on, and the user's one sign-in for the exchange's scope (§8).
+    2. Step 3: `submit_job` with 2 cores (4 GB, which passes the footprint rule) for 5 minutes on a per-core partition, payload `sleep 30; exit 3`. Expect `started` within about 30 s of RUNNING, `exit` rc 3, `status` first-hand, sacct FAILED 3:0, and the mailbox closed after.
+    3. A second job cancelled with `cancel(job, "abort")`: `ending` reason `signal`, sacct CANCELLED.
+    4. Step 4: the smallest session block, then `stop_endpoint`. Expect `end()` followed by the release's `released none` or the remainder, and `down` from the listing.
+    5. If Anvil's compute nodes cannot reach the exchange, the same runs prove the fallback (no steward heard; answers as with the flag off), and Anvil's entry is proposed `node_exchange: none` (a registry change, for the user).
+  - **Polaris** for step 5 (A9 in product form).
+
+## 12. The PR plan
+
+| Step | What | Files | Acceptance |
+|---|---|---|---|
+| **2** | The refactor (in flight): shared core, swarm role, role per launch, install module | `counterpart.py`, `swarm_sched.py`, the new install module, tests | no behaviour change: the swarm suite, `test_exchange_cut.py` and the swarm cells pass unchanged |
+| **3** | A steward in `submit_job` jobs on SSH routes | `config.py` (`stewards()`, `STEWARDS_DEFAULT`), `server.py` (`STEWARDS`), `context.py` (`AppCtx.stewards`), `counterpart.py` (the steward role), **new `stewards.py`** (placement, token, mailbox, reads, evidence, words, `close_ended`), `exchange.py` (`read_events`; `exchange_of` adopting the login token), `login.py` (`required_scopes` with the flag), `ledger.py` (two tables, methods), `jobs.py` (`_write_and_submit`, `job_script`, `status`), the install module (steward use), `catalog/entry.py` (`node_exchange`), the vault (`Modules/stewards`, [[counterpart]], [[jobs]], [[ledger]], [[exchange]], [[Configuration]]), CHANGELOG | §11 unit and local-exchange items for jobs; the fake-cluster `steward_job_*` and `steward_no_exchange`/`steward_node_lost` on `stewards` and `stewards_pbs`; the harness suite under both settings; Anvil live steps 1–3 |
+| **4** | SSH blocks, plus `StewardChannel` | `warmth.py` (`_fresh_block`, a placement prepared before the lock), `facility/remote.py` (`SlurmFacility.dispatch_uec`: key → snippet), `earlier.py` (`adopt`, `_same_config`), `server.py` (`_release_blocks`, `_teardown_endpoint_blocks`, `poll_task` words), `pool.py` (`StewardChannel`; the campaign's key at open; reads in `pool.tick`) | the snippet's text and template tests; the wire hash stable across a restart (flag on, then off); `steward_block_idles_out` (A3); stop and teardown answers identical to flag-off for the same listing; `steward_channel_ssh_abort`; Anvil live step 4 |
+| **5** | Facility endpoints | `facility/mep.py` (`dispatch_uec`, where `worker_init` renders), `stewards.py` (install and token by a confirmed task; the steward waits for its credential), `pool.py` (`channel_for` → `StewardChannel` for facility campaigns), `server.py` (`_stop_mep`: drain, then `end()`) | `steward_end_drains_first` (A4) on `pbs_mep`; the strict `mep` manager gets no steward (`not_rendered`); Polaris live (A9) |
+| **6** | Rotation, one-core slices and arrays | `stewards.py` (rewrite the credential within every 24 h while a steward-bearing record is open: free over the login shape on SSH; on facility endpoints by a confirmed task or an untested `rotate(token)` action); `counterpart.py` (one shared steward process per node serving many agents, as A5's `--count`: 128 in about 90 MB; register again after a 403 once a new credential is in place) | `token_short` lifted; an array of 500 at about +0.4 % (A5); one process per node |
+| **7** | The dashboard (a telemetry role reading the same mailboxes) | — | out of scope here |
+
+## 13. Open questions for the user
+
+1. **The token's source (decision needed).** A: the exchange's scope joins hpc-bridge's login when the flag is on, so existing users consent once. B: requested at login but not required, so no steward until the user adds it. **Recommend A**: one conditional, no new prompt path. Tonight's live Anvil test needs your one sign-in either way.
+2. **The footprint threshold.** No steward for jobs under 4 GB per node until step 6. **Recommend 4 GB** (80 MB is 2 % of it).
+3. **`node_exchange` unknown.** **Recommend try** (the payload pays nothing), with the live runner recording what it saw.
+4. **May a facility-endpoint stop or campaign close on stewards' first-hand `ending` alone?** A block whose steward never reported cannot be ruled out. **Recommend no:** name each block as ended first-hand; `down` and closing keep today's evidence (or the deadline). Revisit after step 5's live run.
+5. **Facility endpoints' session block.** The snippet's mailbox id makes each confirmation its own user endpoint, so two sessions with the same config no longer share one block: more blocks, but `end()` can never hit a sibling's block ([#178](https://github.com/globus-labs/hpc-bridge/issues/178)). **Recommend stewards in facility campaign pools first** (they are already their own user endpoint, `hpcb_pool`) and the session block after you decide.
+6. **`end()` before the release on SSH stops.** It is an extra exchange call; the outcome is unchanged and it proves `end()` before step 5. **Recommend yes**; the alternative is witness-only on SSH.
+7. **When to flip the default.** **Recommend:** after step 5 is live on two facilities and one clean sweep with the flag on, with the re-consent said in the release notes.
+
+## See also
+[[Job stewards]] (the evidence: A0–A9) · [[Agent swarms]] (§10, the counterpart) · [[counterpart]] · [[exchange]] · [[jobs]] · [[pool]] (`StopChannel`) · [[ledger]] · [[earlier]] · [[warmth]] · [[login]] · [[Facility catalog]] · [[Batch and swarm execution]] (phase 3b)

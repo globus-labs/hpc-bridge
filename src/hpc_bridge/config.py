@@ -80,6 +80,34 @@ def reach() -> bool:
     return False
 
 
+# Whether a job hpc-bridge writes starts a steward beside its payload (vault `Modules/stewards.md`). This constant is
+# the default; changing it (and the consent note of `Planned/Stewards.md` §8) is the whole change.
+STEWARDS_DEFAULT = False
+
+
+def stewards() -> bool:
+    """HPC_BRIDGE_STEWARDS: whether the jobs hpc-bridge writes start a steward, a small agent beside the payload that
+    reports to the exchange first-hand (hpc_bridge.stewards). Read once, when the server starts (server.STEWARDS,
+    carried as AppCtx.stewards): a change needs a restart. The one reader of the variable. 1/true/yes/on turns it on
+    and 0/false/no/off turns it off; unset or empty is STEWARDS_DEFAULT; anything else is STEWARDS_DEFAULT, said on
+    stderr."""
+    v = env("HPC_BRIDGE_STEWARDS")
+    if v is None:
+        return STEWARDS_DEFAULT
+    if v.lower() in _ON:
+        return True
+    if v.lower() in _OFF:
+        return False
+    if v not in _SAID_INVALID:   # said once per process (login.required_scopes reads it on every call)
+        _SAID_INVALID.add(v)
+        print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_STEWARDS={v!r}; using the default ({int(STEWARDS_DEFAULT)})",
+              file=sys.stderr)
+    return STEWARDS_DEFAULT
+
+
+_SAID_INVALID: set[str] = set()
+
+
 def catalog_file() -> str | None:
     """A LOCAL catalog (seed-format YAML file or directory) that replaces the registry entirely — a dev/test seam:
     the agentic fake cluster's facility MEPs get fresh UUIDs per cluster and cannot live in the public registry, and a
