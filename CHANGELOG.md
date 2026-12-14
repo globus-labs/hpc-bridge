@@ -388,7 +388,11 @@ installed plugin only when that version changes); git tags mark releases.
     anything (a session's next block on the same terms reopens its record);
   - the live runner's steward check gains `--route facility` (Anvil's facility endpoint: two session blocks on the
     same terms, each stopped through its steward; the pool a run of its own beside one block, as its worst case alone
-    is 0.73 SU of the 1 SU bound), with its dry run, spend refusals, and an envelope whose max_jobs counts every block.
+    is 0.73 SU of the 1 SU bound), with its dry run, spend refusals, and an envelope whose max_jobs counts every block;
+  - the fake cluster gains the layered profile `stewards_pbs_mep` (`pbs_mep` + an exchange + stewards on; the venv built
+    on the login node at boot; its queues said whole-node, as Polaris's) and the scripted cell
+    `steward_end_drains_first` (A4 in product form: no `end()` while a check of ours is queued; once drained, the block
+    ended through its steward and nothing relaunched), passed end to end on a side stack, 2026-12-14.
   With stewards off, every facility config, wire hash and answer is byte for byte what it was, and nothing is written
   or sent. No migration (no backward compatibility): a credential written by an earlier build has no `credential.exp`
   and is tried as before.

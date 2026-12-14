@@ -43,10 +43,11 @@
 # stand-in (agentic/harness/signin_standin.py).
 # `stewards` and `stewards_pbs` are script-only too: the steward cells (Planned/Stewards.md §11), each with Academy's
 # exchange server for the cell and HPC_BRIDGE_STEWARDS=1 for its server (the profile's `stewards = "on"`); the job cells
-# run on both, the SSH block cells on `stewards` alone.
+# run on both, the SSH block cells on `stewards` alone. `stewards_pbs_mep` (`pbs_mep` + the same) is script-only too: a
+# facility endpoint's block and its steward (Planned/Stewards.md §14, step 5); it needs what `pbs_mep` needs.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MODELS="claude-opus-5"; PROFILES="default,site,totp,pbs,lmod,f2b,totp_f2b,polaris,internal,hostile,mep,pbs_mep,slices,nersc,returning,topology,aurora,stewards,stewards_pbs"
+MODELS="claude-opus-5"; PROFILES="default,site,totp,pbs,lmod,f2b,totp_f2b,polaris,internal,hostile,mep,pbs_mep,slices,nersc,returning,topology,aurora,stewards,stewards_pbs,stewards_pbs_mep"
 OPERATORS=""; PAID_ONLY=""
 while [ $# -gt 0 ]; do case "$1" in --models) MODELS="$2"; shift 2;; --profiles) PROFILES="$2"; shift 2;;
   --operators) OPERATORS="$2"; shift 2;; --paid-only) PAID_ONLY=1; shift;; *) echo "unknown arg $1"; exit 2;; esac; done
@@ -143,6 +144,7 @@ steward_no_exchange           scripted only: a script_cell on `stewards` and on 
 steward_node_lost             scripted only: a script_cell on `stewards` and on `stewards_pbs` (stewards, Planned/Stewards.md §11)
 steward_block_idles_out       scripted only: a script_cell on `stewards` (stewards, Planned/Stewards.md §11: SSH blocks)
 steward_channel_ssh_abort     scripted only: a script_cell on `stewards` (stewards, Planned/Stewards.md §11: SSH blocks)
+steward_end_drains_first      scripted only: a script_cell on `stewards_pbs_mep` (stewards, Planned/Stewards.md §14: facility endpoints)
 EXCLUDED
 }
 
@@ -259,6 +261,7 @@ script_only() {  # script_only <profile>: the scripted cells of a profile no age
     aurora) echo "swarm_open_out_of_band swarm_shared_assign_release swarm_guard_rails swarm_abort_scoped swarm_stop_asks swarm_bound_facility swarm_one_meter swarm_started_after_restart swarm_stop_scoped swarm_reach_off" ;;   # swarm phase 4
     stewards) echo "steward_job_exit steward_job_cancel steward_job_walltime steward_no_exchange steward_node_lost steward_block_idles_out steward_channel_ssh_abort" ;;   # stewards (Planned/Stewards.md §11)
     stewards_pbs) echo "steward_job_exit steward_job_cancel steward_job_walltime steward_no_exchange steward_node_lost" ;;   # the job cells on PBS
+    stewards_pbs_mep) echo "steward_end_drains_first" ;;   # a facility endpoint's block (Planned/Stewards.md §14)
   esac
 }
 

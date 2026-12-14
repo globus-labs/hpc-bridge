@@ -62,7 +62,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 149 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 150 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -138,6 +138,7 @@ agentic/
                            `stewards` — "Steward cells" below): steward_job_exit · steward_job_cancel ·
                              steward_job_walltime · steward_no_exchange · steward_node_lost · steward_block_idles_out ·
                              steward_channel_ssh_abort
+                           stewards on a facility endpoint (scripted, `stewards_pbs_mep`; step 5): steward_end_drains_first
                            manual only (retired from sweeps; run by hand): aurora_pbs_bringup · idle_release_kill
   runs/                  ← per-run provenance bundles (gitignored): record.json ·
                            messages.jsonl (full stream incl. thinking) · transcript.md ·
@@ -584,6 +585,24 @@ HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_s
 `HPCB_JAIL_IMAGE=<an existing image> HPCB_SKIP_BUILD=1`. It mounts this checkout's `src`, `skills`, `agentic/harness` and
 `agentic/scenarios` read-only over the image's, and runs the server's `uv run` with `UV_NO_SYNC=1 UV_OFFLINE=1`. The
 image's venv must already hold every dependency the code needs: a missing one fails the server's start.
+
+**A facility endpoint's steward** (step 5, `Planned/Stewards.md` §14): one more scripted cell, `steward_end_drains_first`,
+on the layered profile `stewards_pbs_mep` (`pbs_mep` + an exchange + stewards on; it needs what `pbs_mep` needs:
+`HPCB_MEP_EMAIL` and the owner's Globus login). The profile builds the node program's venv on the mapped account's home
+from the login node at boot (`setup.d/login-stewards.sh`), and its catalog says its queues hand out whole nodes, as
+Polaris's do (so the footprint rule places a steward). The cell: with the session's queue held (a check of ours queued),
+`stop_endpoint` sends no `end()` (NO CANCEL WAS ISSUED); with the queue released, the same terms again (the session's
+steward key: the same user endpoint and block), its steward's `steward.up` read by a command on the block, then
+`stop_endpoint` — drained, `end()` accepted, the answer leading with CANCELLED BY ITS STEWARD and naming the job — and 90
+s with no block of the mapped account queued or running. Run end to end on a side stack (2026-12-14, this checkout
+mounted on `hpc-bridge-agentic-stopask`): RESULT OK — `not_drained_no_end`, `drained_end_named`,
+`steward_evidence_first_hand`, `world:steward_ended_no_relaunch` (job `1.pbsserver` ended by its steward, nothing
+relaunched).
+
+```bash
+agentic/fakecluster/bin/up.sh --profile stewards_pbs_mep
+HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep ./agentic/run_smoke.sh steward_end_drains_first
+```
 
 ## Agent cells: sizing and envs driven by a model (`harness/agent_cells.py`, `harness/agent_checks.py`)
 
