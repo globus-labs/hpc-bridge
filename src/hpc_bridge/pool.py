@@ -98,7 +98,9 @@ SEND_GRACE_S = 60.0            # an abort is `down` only this long after the las
                                # submit revived a user endpoint and a block in ~18 s)
 REST_EVERY_S = 10.0            # how often a restarted server pulls the chunks it holds no future for
 STEWARD_READ_EVERY_S = 10.0    # how often a campaign's own server reads its stewards' mailbox (hpc_bridge.stewards)
-STEWARD_READ_S = 1.0           # …within this
+# …within this: a real read is a round trip, then a 1 s idle listen that says the mailbox is empty, and stewards.read
+# keeps 1 s of its budget as the listen's own margin — at 1 s an empty mailbox's read could never succeed
+STEWARD_READ_S = 3.0
 PHASE = {"open": "open", "paused": "needs_confirmation", "aborting": "draining", "closed": "closed"}
 _KEYS = frozenset({"max_blocks", "walltime", "task_walltime_s", "partition", "account", "nodes", "cores", "memory_gb",
                    "gpus", "whole_node", "workers_per_node", "max_idletime"})
@@ -1980,7 +1982,9 @@ async def tick(app: AppCtx, cid: str) -> dict[str, Any] | None:
 async def _read_stewards(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
     """The campaign's stewards' mailbox, read by its own server at most every STEWARD_READ_EVERY_S, within
     STEWARD_READ_S (hpc_bridge.stewards: what they say is kept in the steward table, never in a campaign, batch or row
-    record — it settles nothing). Stewards off, no mailbox, or closed: nothing."""
+    record — it settles nothing). So a pass of `tick` spends at most STEWARD_READ_S (3 s) more, one pass in ten
+    seconds at most, only in the campaign's own session, never under app.lock. Stewards off, no mailbox, or closed:
+    nothing."""
     if not (app.stewards and _mine(app, camp) and camp["state"] != "closed"):
         return
     if _now() - live.steward_read < STEWARD_READ_EVERY_S:

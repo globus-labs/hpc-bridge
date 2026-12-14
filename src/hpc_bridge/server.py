@@ -736,7 +736,11 @@ async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
                            confirm_spend: bool) -> stewards.Prepared | None:
     """The placement of the steward of the block this call may ask for (stewards.prepare_block), off the lock: its
     config as the call's terms read now — the shape's config (or a new one's) with the partition, account, size and
-    walltime the call names, which `_apply_terms` sets under the lock. Stewards off, no yes, the login shape: None."""
+    walltime the call names, which `_apply_terms` sets under the lock. Stewards off, no yes, the login shape: None. So
+    is a yes this pass certainly answers before any block request is drawn, read here without the lock, so no
+    placement (up to 30 s) is made only to be discarded: the account floor with no account named or set, a reap whose
+    spend question comes first, no Globus login stored. (A yes that `earlier.must_ask` stops, asking about an earlier
+    server's block first, still prepares: whether it asks depends on the terms the lock applies.)"""
     if not (app.stewards and confirm_spend) or shape == "login":
         return None
     rt = app.shapes.get(shape)
@@ -750,6 +754,14 @@ async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
             after.pop(key, None)
         else:
             after[key] = value
+    if rt is not None and rt.spend_confirmed and after == now:
+        return None   # no new block request may be drawn (as prepare_block reads it): nothing more to ask
+    if getattr(app.facility, "account_required", False) and not after.get("account"):
+        return None   # warmth._provision answers needs_account first
+    if rt is not None and rt.reap.why is not None and not rt.reap.told:
+        return None   # …or the spend question the reap's finding asks
+    if app.login_flow is not None and await asyncio.to_thread(app.login_flow.login_required):
+        return None   # …or LoginNeededError (the login gate runs, and the pass after it prepares)
     return await stewards.prepare_block(app, shape, after, confirm_spend=confirm_spend, changes=after != now)
 
 

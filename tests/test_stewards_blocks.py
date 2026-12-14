@@ -205,9 +205,10 @@ def test_a_config_with_no_steward_key_is_sent_byte_for_byte_as_before(prof, over
 
 # ---- the parsl batch shell under bash ------------------------------------------------------------------------------
 
-# parsl's SlurmProvider submit script, as its template writes it (parsl/providers/slurm/template.py): the directives,
-# then `${worker_init}`, `export JOBNAME`, the launcher's command (a foreground process here: SrunLauncher's srun, or
-# SimpleLauncher's worker pool), then `exit $?`.
+# parsl's submit script, its shape as parsl 2026.10.26 writes it (the reviewer read it from a local venv; the test venv
+# has no parsl, so the shape is encoded here): the provider's template — the directives, `${worker_init}`, `export
+# JOBNAME`, then `${user_script}`, with no `exit $?` after it — and the launcher's user script (SingleNodeLauncher's
+# shape: `set -e`, each worker started in the background, then a `wait` for each, then its own exit).
 _PARSL_SCRIPT = """#!/bin/bash
 #SBATCH --job-name=parsl.test.block-0
 #SBATCH --nodes=1
@@ -217,14 +218,40 @@ _PARSL_SCRIPT = """#!/bin/bash
 
 export JOBNAME="parsl.test.block-0"
 
-"{worker}"
+set -e
+export CORES=$(getconf _NPROCESSORS_ONLN)
+WORKERCOUNT=1
+FAILONANY=0
+PIDS=""
 
-# Required to propagate Slurm exit code back to the evaluating shell
-exit $?
+CMD() {{
+"{worker}"
+}}
+for COUNT in $(seq 1 1 $WORKERCOUNT); do
+    CMD $COUNT &
+    PIDS="$PIDS $!"
+done
+
+ALLFAILED=1
+ANYFAILED=0
+for PID in $PIDS ; do
+    wait $PID
+    if [ "$?" != "0" ]; then
+        ANYFAILED=1
+    else
+        ALLFAILED=0
+    fi
+done
+
+if [ "$FAILONANY" == "1" ]; then
+    exit $ANYFAILED
+else
+    exit $ALLFAILED
+fi
 """
 
-# The steward, stood in for: it registers (steward.up), and on SIGTERM takes STEWARD_SEND_S to send its `ending`
-# (an `events` line), then exits. `ignore`: it never ends on a SIGTERM. It gives up on its own after 60 s.
+# The steward, stood in for: it registers (steward.up), and on SIGTERM takes {send} s to send its `ending` (an `events`
+# line), then exits. HPCB_TEST_IGNORE_TERM: it never ends on a SIGTERM. It gives up on its own after 60 s.
 _STUB_STEWARD = """#!/bin/bash
 d=; for a in "$@"; do [ "$p" = --dir ] && d=$a; p=$a; done
 echo $$ > "$d/steward.pid"; echo $PPID > "$d/steward.ppid"
@@ -234,7 +261,7 @@ if [ -n "$HPCB_TEST_IGNORE_TERM" ]; then trap '' TERM; else
 for i in $(seq 600); do sleep 0.1; done
 """
 
-# The workers' launcher, stood in for: ends on SIGTERM (the default action), or after HPCB_TEST_WORK_S on its own.
+# A worker, stood in for: ends on SIGTERM (the default action), or after HPCB_TEST_WORK_S on its own (exit 0).
 _STUB_WORKER = """#!/bin/bash
 echo $$ > "$HPCB_TEST_DIR/worker.pid"
 end=$(( $(date +%s) + ${HPCB_TEST_WORK_S:-60} ))
@@ -244,9 +271,11 @@ echo done > "$HPCB_TEST_DIR/worker.done"
 
 
 class _Block:
-    """One block's batch script run under bash as Slurm runs it: its own process group (the step's cgroup, for the
-    test), the stand-ins above, SLURM_JOB_ID set. `cancel()` is Slurm's scancel with proctrack/cgroup — a SIGTERM to
-    every process of the step; `reap()` is slurmstepd once the batch shell has exited: SIGKILL to whatever is left."""
+    """One block's batch script run under bash: its own process group (the job's processes, for the test), the
+    stand-ins above, SLURM_JOB_ID set. `term()` is a SIGTERM with a grace — Slurm's at the walltime or a preemption,
+    PBS's qdel or walltime — to every process of the job; `kill_now()` is a plain Slurm scancel, which kills the step's
+    processes at once; `reap()` is the scheduler once the batch shell has exited (slurmstepd killing the step's
+    leftovers, or the grace's end): SIGKILL to whatever is left."""
 
     def __init__(self, tmp: Path, *, own: str = "true", send_s: float = 0.5, **env: str) -> None:
         self.tmp = tmp
@@ -278,12 +307,15 @@ class _Block:
             time.sleep(0.05)
         raise AssertionError(f"{name} never appeared")
 
-    def cancel(self) -> None:
+    def term(self) -> None:
         for p in (self.proc.pid, self.pid("worker.pid"), self.pid("steward.pid")):
             try:
                 os.kill(p, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+
+    def kill_now(self) -> None:
+        self.reap()
 
     def ended_within(self, s: float) -> float:
         t0 = time.monotonic()
@@ -322,39 +354,55 @@ def block(tmp_path):
         b.close()
 
 
-def _registered(b: _Block, within: float = 10.0) -> None:
+def _up(b: _Block, within: float = 10.0) -> int:
+    """The stand-in steward registered and the worker started; the worker's pid."""
+    b.pid("steward.pid")
     end = time.monotonic() + within
     while not (b.dir / "steward.up").exists():
         assert time.monotonic() < end, "the stand-in steward never registered"
         time.sleep(0.05)
+    return b.pid("worker.pid")
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-def test_a_cancel_lets_the_blocks_steward_send_its_ending_before_the_step_is_reaped(block):
+def test_a_term_with_a_grace_lets_the_steward_send_its_ending_before_the_job_is_reaped(block):
+    """The walltime's SIGTERM (or a preemption's, or PBS's qdel): the shell holds it until its launcher has ended,
+    waits for the steward's report, then dies of the same signal, as it would with no steward."""
     b = block()
-    b.pid("steward.pid")
+    worker = _up(b)
     assert b.pid("steward.ppid") == b.proc.pid                       # a direct child of the batch shell
-    worker = b.pid("worker.pid")
-    _registered(b)
-    b.cancel()
+    b.term()
     took = b.ended_within(stewards.BLOCK_WAIT_S + 5)
-    b.reap()                                                          # slurmstepd: the step's leftovers, killed
+    b.reap()                                                          # the step's leftovers, killed
     assert b.events() == "ending\n"                                   # it got out first
     assert took < stewards.BLOCK_WAIT_S                               # the steward's report, not the bound
-    assert not (b.tmp / "worker.done").exists()                       # the workers ended on Slurm's own SIGTERM
+    assert b.proc.returncode == -signal.SIGTERM                       # it died of the signal, never exit 143
+    assert not (b.tmp / "worker.done").exists()                       # the worker ended on the scheduler's TERM
     with pytest.raises(ProcessLookupError):
         os.kill(worker, 0)
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-def test_without_the_traps_the_step_is_reaped_before_the_ending_goes(block):
-    """The control (today's live finding, 2026-12-14): a batch shell that dies at once on the SIGTERM ends the step,
-    and the steward is killed before its `ending` is sent."""
+def test_a_plain_scancel_kills_at_once_so_the_steward_reports_nothing_and_nothing_waits(block):
+    """Slurm's plain scancel (an idle release, a stop's release, a steward's own end()) gives no TERM first: the step's
+    processes die at once. The steward reports nothing — the scheduler's CANCELLED, and on a stop the end() answer, are
+    the record — and nothing of hpc-bridge's keeps the job a moment longer."""
+    b = block()
+    _up(b)
+    b.kill_now()
+    assert b.ended_within(5) < 1.0
+    assert b.proc.returncode == -signal.SIGKILL
+    time.sleep(0.8)                                                   # (longer than the stand-in's send)
+    assert b.events() == ""
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_without_the_traps_a_term_with_a_grace_loses_the_ending(block):
+    """The control (the live finding, 2026-12-14): a batch shell that dies at once on the SIGTERM ends the job, and the
+    steward is killed before its `ending` goes."""
     b = block(own="trap - TERM EXIT", send_s=2.0)   # (2 s to send: the reap comes long before)
-    b.pid("steward.pid")
-    b.pid("worker.pid")
-    _registered(b)
-    b.cancel()
+    _up(b)
+    b.term()
     b.ended_within(5)
     b.reap()
     assert b.events() == ""
@@ -364,13 +412,12 @@ def test_without_the_traps_the_step_is_reaped_before_the_ending_goes(block):
 def test_the_wait_is_bounded_when_the_steward_never_ends(block, monkeypatch):
     monkeypatch.setattr(stewards, "BLOCK_WAIT_S", 2)
     b = block(HPCB_TEST_IGNORE_TERM="1")
-    b.pid("steward.pid")
-    b.pid("worker.pid")
-    _registered(b)
-    b.cancel()
+    _up(b)
+    b.term()
     took = b.ended_within(10)
-    # BLOCK_WAIT_S by `date +%s` (whole seconds: it ends within its last second), then the shell exits
+    # BLOCK_WAIT_S by `date +%s` (whole seconds: it ends within its last second), then the shell dies of the signal
     assert stewards.BLOCK_WAIT_S - 1 <= took < stewards.BLOCK_WAIT_S + 3
+    assert b.proc.returncode == -signal.SIGTERM
     b.reap()
 
 
@@ -380,11 +427,12 @@ def test_a_normal_end_and_an_unregistered_steward_wait_for_nothing(block, monkey
     ended = block(HPCB_TEST_WORK_S="1")                               # the launcher ends on its own: no SIGTERM
     ended.pid("steward.pid")
     assert ended.ended_within(15) < 8                                 # no wait (it would be ≥ 11 s)
+    assert ended.proc.returncode == 0                                 # parsl's own exit, unchanged
     ended.reap()
     silent = block(HPCB_TEST_IGNORE_TERM="1", HPCB_TEST_NO_REGISTER="1")   # never registered: no wait for it
     silent.pid("steward.pid")
     silent.pid("worker.pid")
-    silent.cancel()
+    silent.term()
     assert silent.ended_within(15) < 8
     silent.reap()
 
@@ -526,7 +574,7 @@ async def test_no_steward_is_first_class_the_config_is_the_flag_off_one(monkeypa
     assert on.compute.canaries == off.compute.canaries                # A3: no task more for a steward
 
 
-async def test_an_unused_placement_has_its_mailbox_terminated(monkeypatch, hub, no_login):
+async def test_a_yes_the_account_floor_stops_places_nothing(monkeypatch, hub, no_login):
     fac = _SlurmWire()
     app = _server(monkeypatch, fac, earlier_dead=False)
     _on(monkeypatch, app, hub)
@@ -534,10 +582,26 @@ async def test_an_unused_placement_has_its_mailbox_terminated(monkeypatch, hub, 
     fac.account_required = True                                       # the yes stops at the account floor
     st = await _ensure_endpoint_up(app, confirm_spend=True)
     assert st.status == "needs_account"
-    made = [b for b, kind in hub.box_kinds.items() if kind == "block"]
-    assert len(made) == 1 and hub.ended == made                       # prepared, unused: terminated
+    assert hub.box_kinds == {} and hub.ended == []                    # read off the lock first: nothing placed
     assert Ledger.open()._con.execute("select count(*) from steward_box").fetchone()[0] == 0
     assert stewards.KEY not in _uec(app)
+
+
+async def test_an_unused_placement_has_its_mailbox_terminated(monkeypatch, hub, no_login):
+    """A yes on other terms while an earlier server's block bills: it prepares (the terms the lock applies decide
+    whether it asks), asks first, starts nothing — and its mailbox goes."""
+    fac = _SlurmWire()
+    s1 = await _confirmed(monkeypatch, fac, on=False, hub=hub)
+    n = _uec(s1)["hpcb_block"]
+    s2 = _server(monkeypatch, fac)
+    _on(monkeypatch, s2, hub)
+    await _connect(s2, _listing(n=n))
+    _scripted_login(monkeypatch, probes=[_listing(n=n)])
+    st = await _ensure_endpoint_up(s2, partition="other", confirm_spend=True)
+    assert st.status == "needs_confirmation" and "block job 40" in st.notice
+    made = [b for b, kind in hub.box_kinds.items() if kind == "block"]
+    assert len(made) == 1 and hub.ended == made                       # prepared, unused: terminated
+    assert stewards.KEY not in _uec(s2)
 
 
 async def test_a_yes_on_a_confirmed_block_prepares_nothing(monkeypatch, hub, no_login):
@@ -574,6 +638,53 @@ async def test_the_wire_hash_is_stable_across_a_restart_flag_off_then_on(monkeyp
     assert _built(s2)[-1] == _built(s1)[-1]
     prepared = [b for b, kind in hub.box_kinds.items() if kind == "block"]
     assert prepared and hub.ended == prepared                         # its own placement, unused: terminated
+
+
+async def test_adopt_never_reads_the_key_again_a_failed_read_there_cannot_drop_it(monkeypatch, hub, no_login):
+    """`reuse_for` matched the earlier block WITH its recorded key; adopt sets that very key. A read of the record that
+    would fail inside adopt (injected: every read from adopt on raises) changes nothing: the same config, the same
+    user endpoint, no second block (review round 1, P3)."""
+    fac = _SlurmWire()
+    s1 = await _confirmed(monkeypatch, fac, on=True, hub=hub)
+    uec1, n = dict(_uec(s1)), _uec(s1)["hpcb_block"]
+    recorded = _record()["uec_hash"]
+    real, real_adopt, in_adopt = stewards.recorded_key, earlier.adopt, []
+
+    def flaky(led, eid, request):
+        if in_adopt:
+            raise RuntimeError("database is locked")
+        return real(led, eid, request)
+
+    def adopt(app, rt, reuse):
+        in_adopt.append(1)
+        try:
+            return real_adopt(app, rt, reuse)
+        finally:
+            in_adopt.clear()
+
+    monkeypatch.setattr(stewards, "recorded_key", flaky)
+    monkeypatch.setattr(earlier, "adopt", adopt)
+    s2 = await _confirmed(monkeypatch, fac, on=True, hub=hub, earlier_dead=True, listing=_listing(n=n))
+    uec2 = _uec(s2)
+    assert uec2["hpcb_block"] == n and uec2[stewards.KEY] == uec1[stewards.KEY]
+    assert earlier.wire_hash(s2, uec2) == recorded and _built(s2)[-1] == _built(s1)[-1]
+
+
+async def test_a_record_whose_key_cannot_be_read_is_asked_about_never_reused(monkeypatch, hub, no_login):
+    fac = _SlurmWire()
+    s1 = await _confirmed(monkeypatch, fac, on=True, hub=hub)
+    n = _uec(s1)["hpcb_block"]
+
+    def unreadable(led, eid, request):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(stewards, "recorded_key", unreadable)
+    s2 = _server(monkeypatch, fac)
+    await _connect(s2, _listing(n=n))
+    _scripted_login(monkeypatch, probes=[_listing(n=n)])
+    st = await _ensure_endpoint_up(s2, confirm_spend=True)
+    assert st.status == "needs_confirmation" and "second block beside it" in st.notice   # asked, nothing started
+    assert s2.compute.canaries == 0
 
 
 async def test_same_config_compares_with_the_recorded_key(monkeypatch, hub, no_login):
@@ -623,6 +734,8 @@ async def test_a_stop_sends_end_first_and_answers_as_with_no_steward(monkeypatch
             assert steward.asked == [("end", {})]
             kinds = [entry[0] for entry in log]
             assert kinds.index("end") < kinds.index("release")        # end() first, then the release as ever
+            ref = f"{EID}/{steward.identity['record'].removeprefix('blk-')}"
+            assert Ledger.open().steward_box("block", ref)["closed_at"] is not None   # down: its box closed with it
     assert answers[True] == answers[False]                            # the same listing: the same answer
     assert answers[True]["status"] == "down" and answers[True]["spend_stopped"] is True
 
@@ -716,6 +829,47 @@ async def test_end_blocks_reaches_only_this_endpoints_session_blocks_within_its_
     app.stewards = False
     monkeypatch.setattr(batch, "ledger_if_any", lambda a: (_ for _ in ()).throw(AssertionError("read")))
     assert await stewards.end_blocks(app, EID) == []                  # stewards off: not even the ledger is read
+
+
+async def test_end_goes_only_to_current_stewards_a_silent_one_costs_the_stop_nothing(monkeypatch, hub, no_login):
+    """On Slurm a plain scancel kills a block's steward with no `ending`, so every ended block leaves one `up`. A stop
+    calls only the stewards its read shows current — heard within SILENT_S before that read — so the dead ones cost it
+    nothing (review round 1, P2): one read long ago, and one whose backlog of old heartbeats is read only now."""
+    from hpc_bridge.context import AppCtx
+    from tests.fakes import FakeFacility
+
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app.state.endpoint_id = EID
+    _on(monkeypatch, app, hub)
+    led = batch.ledger_of(app)
+
+    def box(ref: str) -> _Steward:
+        m = hub.new_mailbox("block")
+        led.add_steward_box("block", ref, mailbox=m, why_none=None, exchange=hub.url)
+        return _Steward(hub, m, job="900")
+
+    long_ago = box(f"{EID}/77")
+    long_ago.started()
+    await stewards.read(app, "block", f"{EID}/77")
+    led._con.execute("update steward set last_heard = last_heard - 3600, started_at = started_at - 3600")
+    backlog = box(f"{EID}/78")
+    old = time.time() - 3600
+    backlog.started(t=old)
+    backlog.heartbeat(t=old + 30)                                     # its last words, an hour ago, unread till now
+    for s in (long_ago, backlog):
+        hub.dead.add(s.agent)
+    t0 = time.monotonic()
+    assert await stewards.end_blocks(app, EID, budget_s=4.0) == []
+    assert time.monotonic() - t0 < 1.0                                # not the budget: nobody was called
+    assert [c for c in hub.calls if c[1] == "end"] == []
+    assert stewards.current(led, "block", f"{EID}/78") == []          # read now, but its own clock says an hour ago
+    live = box(f"{EID}/79")
+    live.started()
+    assert await stewards.end_blocks(app, EID, budget_s=4.0) == [live.agent]
+    hub.read_fails = "the exchange is unreachable"                    # a read that failed: nobody is current
+    assert stewards.current(led, "block", f"{EID}/79") == [live.agent]
+    await stewards.read(app, "block", f"{EID}/79")
+    assert stewards.current(led, "block", f"{EID}/79") == []
 
 
 # ---- campaigns: the key at open, the reads, StewardChannel -------------------------------------------------------------
@@ -850,6 +1004,40 @@ async def test_a_campaigns_stewards_are_read_by_its_own_server_at_most_every_ten
     w.app.stewards = True
     await pool._read_stewards(w.app, {**camp, "session": "another"}, live)
     assert hub.reads == [m, m]                                        # another session's campaign: not read here
+
+
+class _RealTimingRead:
+    """The world's exchange, its read_events timed as AcademyExchange.read_events is: a transport made (a round trip,
+    0.2 s here), then an idle listen of 1 s before an empty mailbox is known to be empty."""
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    async def read_events(self, mailbox, keep, *, budget_s):
+        async with asyncio.timeout(budget_s + 2.0):
+            await asyncio.sleep(0.2)
+            await self.inner.read_events(mailbox, keep, budget_s=budget_s)
+            await asyncio.sleep(1.0)
+
+
+async def test_a_campaigns_periodic_read_succeeds_on_an_empty_mailbox_within_its_bound(monkeypatch, hub, tmp_path,
+                                                                                     no_login):
+    w = _campaign_world(tmp_path)
+    _on(monkeypatch, w.app, hub)
+    w.app.exchange = _RealTimingRead(w.app.exchange)
+    camp = _campaign_row(w.app, state="open")
+    m = hub.new_mailbox("campaign")
+    led = batch.ledger_of(w.app)
+    led.add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
+    t0 = time.monotonic()
+    await pool._read_stewards(w.app, camp, pool._Live(camp["id"], None, "h"))
+    took = time.monotonic() - t0
+    box = led.steward_box("campaign", camp["id"])
+    assert box["read_at"] is not None and box["read_error"] is None   # (at 1 s it could never succeed: review P1)
+    assert took <= pool.STEWARD_READ_S + 0.5                          # what a tick spends on it, at most
 
 
 def test_the_install_prunes_what_block_stewards_leave():

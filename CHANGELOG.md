@@ -257,24 +257,40 @@ installed plugin only when that version changes); git tags mark releases.
     `app.lock`), and `warmth._fresh_block` takes it when it draws the block request: the config carries the key
     `hpcb_steward` (the record's mailbox and its label, `blk-<request>`), and the block's row is written (or why
     none: `small` under the 4 GB rule, `installing` when nothing was prepared). A placement no block took has its
-    mailbox terminated. An SSH campaign's open does the same for its pool (`camp-…`), in the config it keeps whole;
+    mailbox terminated; a yes that certainly stops first (the account floor, a reap's spend question, no Globus login)
+    places nothing (one `earlier.must_ask` stops still does: it depends on the terms the lock applies). An SSH
+    campaign's open does the same for its pool (`camp-…`), in the config it keeps whole;
   - the key becomes worker_init text only at the wire (`SlurmFacility.dispatch_uec`): `<snippet>; <the endpoint's own
     worker_init>`. The snippet starts the steward as a direct child of parsl's batch shell (`--role steward`, no
     `--payload`), its log under `~/.hpc-bridge/counterpart/jobs/<job id>` (the install prunes what is older than 7
     days), ids and a path only. It passes the facility templates' rules (A9's checker) and ends with `& :`;
-  - a cancelled block's steward was killed before its `ending` went (live on Anvil, proctrack/cgroup, 2026-12-14: the
-    batch shell died at once on the SIGTERM, the step ended, slurmstepd killed what was left) → the snippet defers
-    the batch shell's SIGTERM (`trap __hpcb_t=1 TERM`; the workers still end on Slurm's own) and, on its exit after
-    one, waits at most 15 s by the clock for a steward that registered (`trap __hpcb_w EXIT`). A normal end waits for
-    nothing; the scheduler's SIGKILL after KillWait still ends everything;
-  - **a block's config is the same for its record's life:** a restarted server restores the key from the record
-    (`earlier.adopt`, `stewards.recorded_key`) whatever its own flag, and `earlier._same_config` compares with it — a
-    config sent without it, or with another mailbox, would go to a new user endpoint and a second block;
+  - a SIGTERM that comes with a grace — Slurm's at the walltime (then KillWait) or a preemption's, PBS's qdel or
+    walltime (then kill_delay) — killed the block's steward before its `ending` went (live on Anvil, proctrack/cgroup,
+    2026-12-14: the batch shell died at once, the step ended, its leftovers were killed) → the snippet defers the batch
+    shell's SIGTERM (`trap __hpcb_t=1 TERM`; the workers still end on the scheduler's own, and parsl's launcher goes on
+    as with any worker's death) and, on its exit after one, waits at most 15 s by the clock for a steward that
+    registered, then dies of the same signal, as it would with no steward (`trap __hpcb_w EXIT`; the re-raise is a
+    safeguard for PBS Pro — OpenPBS records 271 on a qdel either way). A normal end waits for nothing; the scheduler's
+    SIGKILL after its grace still ends everything. On PBS a block so ends a few seconds later after a qdel (~7 s
+    measured on OpenPBS) and at kill_delay at the latest after its walltime. A plain Slurm scancel — an idle release,
+    a stop's release, a steward's own `end()` — gives no TERM first and kills the step at once: the steward reports
+    nothing and nothing waits; the scheduler's CANCELLED, and on a stop the `end()` answer, are the record;
+  - **a block's config is the same for its record's life:** a restarted server compares with the key its record
+    holds (`earlier._matched`, `stewards.recorded_key`) whatever its own flag, and adopts the block with that very key
+    (`earlier.Reuse`: never read a second time, so a read failing there cannot drop it — review round 1); a record whose
+    key cannot be read is asked about, never reused. A config sent without its key, or with another mailbox, would go
+    to a new user endpoint and a second block;
   - stop_endpoint and teardown_endpoint on SSH send `end()` to the stewards of the session's block records on the
     endpoint (never a campaign's, nor a block request the release keeps) right before the release — only once nothing
-    of ours can still be queued there (a queued task makes a replacement block, A4) and within 15 s. The release runs
-    as ever; its listing alone says `down`, and the answer is the one a stop with no steward gives for that listing;
-  - a campaign's own server reads its stewards' mailbox at most every 10 s (1 s each), into the steward table only;
+    of ours can still be queued there (a queued task makes a replacement block, A4), within 15 s, and only to the
+    stewards its read shows current (heard within 90 s before that read, which succeeded; one whose own newest event
+    is older, a backlog read only now, is not): a plain scancel leaves every ended block's steward `up` and silent,
+    and calling those would spend the whole budget for nothing (review round 1). The release runs as ever; its listing
+    alone says `down` — which ends the block records and closes their mailboxes in the same stop — and the answer is
+    the one a stop with no steward gives for that listing;
+  - a campaign's own server reads its stewards' mailbox at most every 10 s, within 3 s (a read is a round trip and a
+    1 s idle listen: at 1 s an empty mailbox's read never succeeded — review round 1), into the steward table only: a
+    pass of the campaign's loop spends at most 3 s more, once in ten seconds, only in its own session;
   - `pool.StewardChannel` (a `StopChannel`): `end` only once the campaign is drained, then `end()` to its stewards;
     `listing` reads the mailbox and reports `exited` None, so silence or the stewards alone never close a campaign or
     make it `down`. `channel_for` still returns `LoginShapeChannel` on SSH; facility endpoints are a later step.

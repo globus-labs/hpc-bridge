@@ -29,7 +29,8 @@ This module, for Jobs-mode jobs on SSH routes:
 - `KEY` / `snippet` / `into_wire`: the steward key rides the runtime config and becomes worker_init text only at the
   wire (facility/remote.py `dispatch_uec`): `snippet; <the config's own worker_init>`. The block's config must stay
   byte for byte the same for the record's life — the web service keys user endpoints on it — so a restarted server
-  restores the key from the record (`recorded_key`, earlier.adopt), whatever its own flag.
+  compares with the key its record holds and adopts the block with that very key (`recorded_key`,
+  earlier._matched / earlier.Reuse), whatever its own flag.
 - `end_blocks` / `end_stewards`: a stop's or teardown's `end()` to the stewards of the session's block records, only
   after a drain (the caller's), before the release — which still runs, and alone decides `down`.
 
@@ -61,6 +62,7 @@ from .ledger import Ledger
 STEWARD_MIN_MEM_GB = 4.0      # a steward costs ~80 MB a process (A5): a job gets one at 4 GB a node or more (2 %)
 PLACE_BUDGET_S = 30.0         # the whole placement, at most
 SILENT_S = 90.0               # 3 × the steward's 30 s heartbeat: silence counts past it, after a read that succeeded
+HEARD_SKEW_S = 120.0          # `current`'s allowance for the steward's clock against ours
 READ_S = 3.0                  # status(job-…)'s read of its mailbox, and close_ended's last read
 ASK_S = 3.0                   # status(job-…)'s `status()` call to a steward it heard start: the only "running" there is
 STATUS_S = 6.0                # all a status(job-…) spends on its steward — the read, the ask, the close — at most
@@ -302,17 +304,27 @@ def snippet(mailbox: str, record: str, walltime_s: float) -> str:
 
     - its directory, counterpart/jobs/<the job's id> (the install prunes it after 7 days), an earlier run's
       `steward.up` removed (a requeued job keeps its id);
-    - the shell's SIGTERM deferred (`trap __hpcb_t=1 TERM`): on a cancel, an `end()`, an idle release or the walltime,
-      Slurm signals every process of the batch step, and a batch shell that died at once ended the step, whose
-      remaining processes slurmstepd then killed — the steward before its `ending` went (live on Anvil,
-      proctrack/cgroup, 2026-12-14). The workers keep the default action (a caught signal's trap is not inherited) and
-      still end on Slurm's own SIGTERM; the shell carries on once its foreground launcher has ended;
-    - on its exit after a SIGTERM (`trap __hpcb_w EXIT`), while a background job of the shell lives (the steward), a
-      wait of at most BLOCK_WAIT_S — and only when the steward registered (`steward.up`), so an exchange that is down
-      costs nothing. A normal end (no SIGTERM) waits for nothing. The scheduler's own SIGKILL after its KillWait still
-      ends all of it: nothing here keeps a block past that;
+    - the shell's SIGTERM deferred (`trap __hpcb_t=1 TERM`), for a SIGTERM that comes with a grace: Slurm's at the
+      walltime (TERM, then KillWait) or a preemption's, PBS's qdel or walltime (TERM, then kill_delay). It reaches
+      every process of the job, and a batch shell that died of it at once ended the step, whose leftovers the
+      scheduler then killed — the steward before its `ending` went (Anvil, proctrack/cgroup, 2026-12-14). The workers
+      keep the default action (a caught signal's trap is not inherited) and end on the scheduler's own SIGTERM; parsl's
+      launcher then goes on as with any worker's death (its `wait` returns; under its `set -e` the shell exits);
+    - on the shell's exit after such a SIGTERM (`trap __hpcb_w EXIT`), a wait of at most BLOCK_WAIT_S by the clock
+      while a background job of the shell lives — the steward, and any worker still ending — only when the steward
+      registered (`steward.up`), so an exchange that is down costs nothing; then the trap removed and the same signal
+      sent again, so the shell dies of it as it would with no steward (the scheduler records what it records today:
+      a safeguard for PBS Pro, where a normal exit 143 could read as a failure; OpenPBS records 271 either way). A
+      normal end (no SIGTERM) waits for nothing. The scheduler's own SIGKILL after its grace still ends all of it:
+      nothing here keeps a block past KillWait or kill_delay. On PBS a block so ends a few seconds after a qdel (its
+      workers' end and the steward's report), and at kill_delay after its walltime at the latest;
     - the steward, ONE simple command before `&`, so it is a direct child of the batch shell (PDEATHSIG); the text
       ends with `& :`, so the `; ` and the config's own worker_init after it parse (A4).
+
+    A plain Slurm scancel gives no TERM first: it kills the step's processes at once (live on Anvil, 2026-12-14; it is
+    how parsl idle-releases a block, how a stop's release cancels it, and what a steward's own `end()` runs). Then the
+    steward reports nothing and nothing here waits: the record of a cancel is the scheduler's, and on a stop the
+    steward's `end()` answer, `cancelling <job>`, is the first-hand word.
 
     No proxy here: counterpart.json gives the steward its own (the workers never get it). The text passes the facility
     templates' rules (`snippet_problems` in tests/test_stewards_blocks.py): unchanged by JSON escaping, no quote, brace,
@@ -326,9 +338,9 @@ def snippet(mailbox: str, record: str, walltime_s: float) -> str:
     if secs < 1:
         raise ValueError(f"a steward's walltime is at least a second, not {walltime_s!r}")
     nh = f"$HOME/{node_install.COUNTERPART_DIR}"
-    wait = (f"__hpcb_w() if [ x$__hpcb_t = x1 ] && [ -e $__hpcb_sd/steward.up ]; then "
+    wait = (f"__hpcb_w() if [ x$__hpcb_t = x1 ]; then if [ -e $__hpcb_sd/steward.up ]; then "
             f"__hpcb_e=$(( $(date +%s) + {int(BLOCK_WAIT_S)} )); while kill -0 $(jobs -p) 2>/dev/null && "
-            "[ $(date +%s) -lt $__hpcb_e ]; do sleep 0.2; done; fi")
+            "[ $(date +%s) -lt $__hpcb_e ]; do sleep 0.2; done; fi; trap - TERM; kill -s TERM $$; fi")
     return (f"__hpcb_nh={nh}; __hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID$PBS_JOBID; mkdir -p $__hpcb_sd; "
             f"rm -f $__hpcb_sd/steward.up; __hpcb_t=; {wait}; trap __hpcb_w EXIT; trap __hpcb_t=1 TERM; "
             f"$__hpcb_nh/venv/bin/python $__hpcb_nh/counterpart.py --role steward --mailbox {box} --record {record} "
@@ -374,7 +386,7 @@ def set_key(uec: dict[str, Any], key: Mapping[str, str] | None) -> None:
 def recorded_key(led: Ledger, eid: str, request: str) -> dict[str, str] | None:
     """The steward key block request `request` of endpoint `eid` was sent with, as its record says (`steward_box`):
     None when it had none (no box, a box with no mailbox, or a request keyed by its config: no steward ever). What a
-    restarted server restores (earlier.adopt) and compares with (earlier._same_config), WHATEVER its own flag: the
+    restarted server compares with (earlier._matched) and adopts the block with, WHATEVER its own flag: the
     config must be the block's own, byte for byte, or its check goes to a NEW user endpoint and a new block (design §7,
     the warning)."""
     if not str(request).isdigit():
@@ -493,13 +505,32 @@ async def discard(app: AppCtx, prep: Prepared | None) -> None:
 
 # ---- ending a block's job through its steward ---------------------------------------------------------------------
 
+def current(led: Ledger, kind: str, ref: str) -> list[str]:
+    """The stewards of record (`kind`, `ref`) its last read shows current — the design's "running": its `started` read,
+    no `exit` or `ending`, and heard within SILENT_S before our last read, which succeeded (a read that failed: none).
+    One whose own newest event is older than that, by its own clock, at our read (with HEARD_SKEW_S for the two clocks)
+    is a backlog read only now — heartbeats wait in a mailbox until read, so a dead steward's last ones read late look
+    fresh by our clock — and is not current either. A hint for whom to call, never a conclusion: nothing is said of a
+    steward from it."""
+    box = led.steward_box(kind, ref)
+    if box is None or box.get("read_error") or box.get("read_at") is None:
+        return []
+    read_at = float(box["read_at"])
+    return [str(s["agent"]) for s in led.stewards_of(kind, ref)
+            if s["state"] == "up" and s.get("started_at") is not None
+            and read_at - float(s.get("last_heard") or 0.0) <= SILENT_S
+            and (s.get("t_last") is None or read_at - float(s["t_last"]) <= SILENT_S + HEARD_SKEW_S)]
+
+
 async def end_stewards(app: AppCtx, kind: str, refs: Iterable[str], *, budget_s: float) -> list[str]:
     """`end()` to the stewards of records (`kind`, each of `refs`) — the caller has drained them first (a queued
     task makes a replacement block: A4). Each record's mailbox is read (STOP_READ_S in all, at most), then every
-    steward heard start with no `exit` or `ending` read is called `end()`, concurrently (CALLS_AT_ONCE at a time), every
-    call bounded by what is left of `budget_s`; a gone one answers nothing in time. Returns the agents whose `end()`
-    was accepted (their answer names the job they cancel). Changes no record: the scheduler's listing stays the
-    evidence of an end. Never call it under app.lock."""
+    steward that read shows current (`current`: the design's "running" — heard within SILENT_S before that read, which
+    succeeded) is called `end()`, concurrently (CALLS_AT_ONCE at a time), every call bounded by what is left of
+    `budget_s`. A silent one is not called: on Slurm a plain scancel (an idle release, a stop's release, an `end()`)
+    kills a block's steward with no `ending`, so every ended block leaves one `up` that would only answer nothing in
+    time. Returns the agents whose `end()` was accepted (their answer names the job they cancel). Changes no record:
+    the scheduler's listing stays the evidence of an end. Never call it under app.lock."""
     led = batch.ledger_if_any(app)
     if led is None or budget_s <= 0.1:
         return []
@@ -514,8 +545,7 @@ async def end_stewards(app: AppCtx, kind: str, refs: Iterable[str], *, budget_s:
                                               return_exceptions=True), read_s + 0.5)
     except Exception:  # noqa: BLE001 - reads cut off: what was kept is kept; the stewards heard before are called
         pass
-    agents = [s["agent"] for r in open_refs for s in led.stewards_of(kind, r)
-              if s["state"] == "up" and s.get("started_at") is not None]
+    agents = [a for r in open_refs for a in current(led, kind, r)]
     left = deadline - time.monotonic()
     if not agents or left <= 0.1:
         return []

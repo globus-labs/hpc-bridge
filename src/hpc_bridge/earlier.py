@@ -40,7 +40,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import binding, config, scheduler_ops
 from .catalog.entry import CatalogEntry
@@ -555,44 +555,58 @@ def _forget(app: AppCtx, eid: str, request: str) -> None:
 # --- reused on the same terms, else asked about ---------------------------------------------------------------------
 
 
-def _steward_key(app: AppCtx, b: EarlierBlock) -> dict[str, str] | None:
-    """The steward key b's block request was sent with (hpc_bridge.stewards: its record's mailbox), or None — whatever
-    this process's own flag. A ledger that cannot be read gives None: a block that had one then reads as other terms
-    (asked about, never reused under another config)."""
-    from . import stewards
+class Reuse(NamedTuple):
+    """An earlier block a new block request takes over (`reuse_for`), with the steward key its config matched with:
+    `adopt` sets that very key, never one read again (a read that failed there would adopt the request under another
+    config — a new user endpoint, a second block)."""
 
-    try:
-        return stewards.recorded_key(_ledger(app), b.endpoint_id, b.request)
-    except Exception:  # noqa: BLE001 - unread: compared without it
-        return None
+    block: EarlierBlock
+    steward: dict[str, str] | None
 
 
-def _same_config(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
-    """`uec` would ask for b's user endpoint: the config it would send, with b's block request — and b's steward key,
-    as its record says, or none (a block's config is byte for byte the same for its life: hpc_bridge.stewards) — is
-    b's."""
+def _matched(app: AppCtx, b: EarlierBlock, uec: dict) -> tuple[bool, dict[str, str] | None]:
+    """(whether `uec` would ask for b's user endpoint, the steward key that comparison put in): the config it would
+    send, with b's block request — and b's steward key as its record says, or none, WHATEVER this process's flag (a
+    block's config is byte for byte the same for its life: hpc_bridge.stewards) — is b's. A record whose steward key
+    cannot be read is never the same config: asked about, never reused under another one."""
     from . import stewards
 
     if not b.uec_hash:
-        return False
+        return False, None
+    try:
+        key = stewards.recorded_key(_ledger(app), b.endpoint_id, b.request)
+    except Exception:  # noqa: BLE001 - its key unread: never matched, so never adopted without it
+        return False, None
     cand = dict(uec)
     n = block_number(int(b.request)) if b.request.isdigit() else None
     if n is not None:
         cand["hpcb_block"] = n
-    stewards.set_key(cand, _steward_key(app, b))
-    return wire_hash(app, cand) == b.uec_hash
+    stewards.set_key(cand, key)
+    return wire_hash(app, cand) == b.uec_hash, key
 
 
-def _reusable(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
+def _same_config(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
+    """`uec` would ask for b's user endpoint (`_matched`)."""
+    return _matched(app, b, uec)[0]
+
+
+def _reuse(app: AppCtx, b: EarlierBlock, uec: dict) -> Reuse | None:
     """A yes on `uec` can take b's block: read from the scheduler on an SSH endpoint, not a held request (`b.held`:
     its check failed on a submit that may have queued a job — a check to it would submit another, #212), no pilot of it
     held or refused as submitted (never starts), and the same config (with b's block request in it: an endpoint of this
-    plugin; an endpoint of an earlier plugin keys its user endpoints on the config alone, so the same config IS b's)."""
+    plugin; an endpoint of an earlier plugin keys its user endpoints on the config alone, so the same config IS b's) —
+    with the steward key that match was made with."""
     if b.mep or not b.verified or b.held:
-        return False
+        return None
     if any(state in ("H", "N") for _job, state, _r, _w in b.jobs):
-        return False
-    return _same_config(app, b, uec)
+        return None
+    same, key = _matched(app, b, uec)
+    return Reuse(b, key) if same else None
+
+
+def _reusable(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
+    """A yes on `uec` can take b's block (`_reuse`)."""
+    return _reuse(app, b, uec) is not None
 
 
 def _keys(b: EarlierBlock) -> set[str]:
@@ -608,28 +622,29 @@ def _billing(app: AppCtx) -> list[EarlierBlock]:
     return list(view.blocks) if view is not None else []
 
 
-def reuse_for(app: AppCtx, rt: ShapeRuntime) -> EarlierBlock | None:
-    """The earlier block a NEW block request on these terms takes over, if any (warmth._provision, in place of a fresh
-    block request)."""
-    return next((b for b in _billing(app) if _reusable(app, b, rt.user_endpoint_config)), None)
+def reuse_for(app: AppCtx, rt: ShapeRuntime) -> Reuse | None:
+    """The earlier block a NEW block request on these terms takes over, if any, with the steward key its config matched
+    with (warmth._provision, in place of a fresh block request)."""
+    return next((r for b in _billing(app) if (r := _reuse(app, b, rt.user_endpoint_config)) is not None), None)
 
 
-def adopt(app: AppCtx, rt: ShapeRuntime, b: EarlierBlock) -> None:
-    """Take block `b` over: its block request (so the check lands on its user endpoint, and its block) and its steward
-    key as its record says, or none, WHATEVER this process's flag — the config `_same_config` matched, byte for byte:
-    one sent without b's key, or with another mailbox, goes to a NEW user endpoint and a new block (hpc_bridge.stewards)
-    —, its age (a block dated by its scheduler job keeps its walltime: `AppCtx.job_seen_since`), and the record (this
-    server's now: the caller records the request). Callers hold app.lock."""
+def adopt(app: AppCtx, rt: ShapeRuntime, reuse: Reuse) -> None:
+    """Take block `reuse.block` over: its block request (so the check lands on its user endpoint, and its block) and
+    the steward key its config matched with (`reuse.steward`, or none) — WHATEVER this process's flag, and never read
+    again: the config `_matched` compared is the one sent, byte for byte; one sent without the block's key, or with
+    another mailbox, would go to a NEW user endpoint and a new block (hpc_bridge.stewards) —, its age (a block dated by
+    its scheduler job keeps its walltime: `AppCtx.job_seen_since`), and the record (this server's now: the caller
+    records the request). Callers hold app.lock."""
     from . import stewards
 
+    b = reuse.block
     eid = app.state.endpoint_id
     assert eid is not None
     if b.request.isdigit():   # (a config-keyed request is the same config already: nothing to set)
         rt.user_endpoint_config["hpcb_block"] = int(b.request)
         rt.runner_stale = True
-    key = _steward_key(app, b)
-    if key != rt.user_endpoint_config.get(stewards.KEY):
-        stewards.set_key(rt.user_endpoint_config, key)
+    if reuse.steward != rt.user_endpoint_config.get(stewards.KEY):
+        stewards.set_key(rt.user_endpoint_config, reuse.steward)
         rt.runner_stale = True
     job = b.jobs[0][0] if b.jobs else b.job
     if job and job == b.job and b.up_at is not None:

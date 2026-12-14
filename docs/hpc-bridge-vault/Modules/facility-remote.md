@@ -68,8 +68,10 @@
 > `dispatch_uec` pops it first (never sent as it is) and, on a compute config, after the endpoint's own worker_init is
 > chosen, sends `worker_init = <stewards.snippet>; <that worker_init>` (`stewards.into_wire`; the snippet alone where it
 > is empty). A config without the key is sent exactly as before (pinned against a frozen copy). The snippet runs in
-> parsl's batch shell: it defers the shell's SIGTERM and, after one, waits at most 15 s for a registered steward to
-> report, so the step is not reaped before its `ending` (live on Anvil, 2026-12-14).
+> parsl's batch shell: it defers a SIGTERM that comes with a grace (Slurm's walltime or preemption, PBS's qdel or
+> walltime) and, after one, waits at most 15 s for a registered steward to report, then dies of the same signal, so
+> the job is not reaped before its `ending` (live on Anvil, 2026-12-14). A plain Slurm scancel kills at once: no
+> `ending`, no wait. On PBS a block ends a few seconds later after a qdel, at kill_delay at the latest.
 >
 > **The workers follow the block** (batch row sizing, 2026-11-04): `dispatch_uec` renders `max_workers_per_node` as a
 > batch-derived block's slots + 1 ([[resources]] `WORKERS`, `hpcb_workers` in the runtime config, dropped at the wire),
