@@ -3,7 +3,7 @@
 > [!abstract] In one line
 > Designed 2026-12-13, not built. A **steward** is the second role of the one shipped node program ([[counterpart]]): a small Academy agent that a job or block hpc-bridge writes starts beside its payload, never as a Globus Compute task. It gives hpc-bridge a first-hand channel per job: events (`started`, `heartbeat` every 30 s, `exit`, `ending`) into a mailbox on the exchange, and the actions `status()`, `checkpoint(sig)` and `end()` (a cancel of its own job only). It witnesses; the scheduler stays the record. It starts behind one flag, `HPC_BRIDGE_STEWARDS`, and "no steward" is a first-class path everywhere. The spike evidence is [[Job stewards]]; this note is what the builders follow.
 
-_Design note, 2026-12-13, against `main` at 0b53d56 and the structure the node-roles refactor (step 2, branch `refactor/node-roles`) is building: a shared core in `counterpart.py` (exchange registration, the JSON-only `RuntimeConfig`, the credential read, the start-up push, signals, `guard_listen`), a swarm role, a role per launch, and the facility-home install (venv, credential, config; today `swarm_sched.install_cmd`, `lay_down`, `_write_token`) moved to a shared module, called "the install module" below. The user's decisions of 2026-12-13 are taken as given. No product code._
+_Design note, 2026-12-13, against `main` at 0b53d56 and the structure the node-roles refactor (step 2, branch `refactor/node-roles`) is building: a shared core in `counterpart.py` (exchange registration, the JSON-only `RuntimeConfig`, the credential read, the start-up push, signals, `guard_listen`), a swarm role, a role per launch, and the facility-home install (venv, credential, config; today `swarm_sched.install_cmd`, `lay_down`, `_write_token`) moved to a shared module, now `node_install.py` (#350), called "the install module" below. The user's decisions of 2026-12-13 are taken as given. No product code._
 
 ## 0. The calls in brief
 
@@ -269,7 +269,7 @@ Silence counts only after a read of ours that succeeded. A sleeping laptop or an
    - The install module's command (`install_cmd`) runs over the login shape in a **login session of its own** (`_hpc-bridge-steward`, as the swarm's `_submit_session`), so Jobs mode's internal session is never held and `jobs._login_free` never reads busy. Its marker is `.ready`.
    - Still running after the sync-wait: `installing`. The next placement reads that same task, as `lay_down` reads `_install_task`.
    - `HPCB_CP_FAILED`: `install_failed`.
-6. **The token file:** written through a function task, `counterpart.write_secret`, as `swarm_sched._write_token` does. It is skipped when this process's last write already covers `walltime_s` plus 1 h.
+6. **The token file:** written through a function task, `counterpart.write_secret`, as `node_install.write_credential` does. It is skipped when this process's last write already covers `walltime_s` plus 1 h.
 7. **The mailbox:** `new_mailbox`, bounded at `CALL_TIMEOUT_S`. Failure gives `mailbox`.
 
 The whole placement is bounded at 30 s. Never call the exchange or the login shape under `app.lock`.
@@ -303,7 +303,7 @@ __hpcb_sw=; __hpcb_nh="$HOME/.hpc-bridge/counterpart"; if [ -x "$__hpcb_nh/venv/
 if [ -n "$__hpcb_sw" ] && [ -e "$__hpcb_dir/steward.up${__hpcb_task:+.$__hpcb_task}" ]; then for __hpcb_i in $(seq 150); do kill -0 "$__hpcb_sw" 2>/dev/null || break; sleep 0.1; done; fi
 ```
 
-The paths and the program's name are today's (`swarm_sched.COUNTERPART_DIR`); use wherever step 2 puts them. The line names a path and ids, never a value (A7).
+The paths and the program's name are today's (`node_install.COUNTERPART_DIR`); use wherever step 2 puts them. The line names a path and ids, never a value (A7).
 
 **The `worker_init` snippet (step 4).**
 - **Where:** carried in the runtime config under one key (`stewards.KEY`) and turned into wire text only in `SlurmFacility.dispatch_uec` ([[facility-remote]]; Slurm and PBS), **after** its substitution of `endpoint_worker_init`: `worker_init = snippet + "; " + own` (own may be empty). The key is popped there, as `resources.WORKERS` is mapped there.
