@@ -479,14 +479,15 @@ async def test_a_job_with_no_steward_placed_has_the_flag_off_script(tmp_path, mo
 _STUB = r"""#!/bin/sh
 # a stand-in steward ($STEWARD_MODE): records its argv; `up` registers (steward.up) and ends 1 s after the payload's
 # exit code appears; `hang` registers and never ends; `fail` exits at once, never registered; `noreg` never registers
-# and never ends (an exchange down this run: it keeps trying)
+# and never ends (an exchange down this run: it keeps trying); `hang` and `noreg` give up after 60 s, so a test that
+# dies early leaves no process behind
 dir=""; prev=""
 for a in "$@"; do [ "$prev" = "--dir" ] && dir="$a"; prev="$a"; done
 printf '%s\n' "$*" >> "$HOME/steward.argv"
 case "${STEWARD_MODE:-up}" in
   fail) exit 1;;
-  noreg) echo $$ > "$dir/steward.pid"; while :; do sleep 1; done;;
-  hang) echo "agent t" > "$dir/steward.up"; echo $$ > "$dir/steward.pid"; while :; do sleep 1; done;;
+  noreg) echo $$ > "$dir/steward.pid"; for _ in $(seq 60); do sleep 1; done;;
+  hang) echo "agent t" > "$dir/steward.up"; echo $$ > "$dir/steward.pid"; for _ in $(seq 60); do sleep 1; done;;
   up) echo "agent t" > "$dir/steward.up"
       while [ ! -e "$dir/exit_code" ]; do sleep 0.05; done; sleep 1; echo reported >> "$dir/steward.reported";;
 esac
