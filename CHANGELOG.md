@@ -173,6 +173,12 @@ installed plugin only when that version changes); git tags mark releases.
     `register`: bounded at 60 s, its user client's close error swallowed; nothing else of a swarm changes. The stdlib-only
     test now pins that the file's one scheduler command is the steward's `end()` (`Steward.end_command`), which no
     swarm code reaches.
+  - review round 1 (node side): no exception from the exchange path is logged except by its type and a response
+    error's status and path (`counterpart.why`): aiohttp's `ClientResponseError` repr carries the request's
+    `Authorization` header. Both roles' logs also pass a last-line filter on every handler (`Redact`, `redact_logs`)
+    that removes any `Bearer` value and every credential the process read. `end()` checks again right before its
+    cancel runs and skips it once the payload exited (`status()` says what it did: `cancel`). `checkpoint(sig)` goes
+    to the payload's processes, not job.sh's `( eval … )` subshell. No heartbeat follows an `exit` or `ending`.
 - **A steward beside each `submit_job` job on an SSH route, behind `HPC_BRIDGE_STEWARDS` (default off)** (vault
   `Modules/stewards.md`, `Planned/Stewards.md` step 3; `src/hpc_bridge/stewards.py`, `config.py`, `context.py`,
   `server.py`, `jobs.py`, `ledger.py`, `exchange.py`, `login.py`, `swarm_sched.py`, `catalog/entry.py`,
