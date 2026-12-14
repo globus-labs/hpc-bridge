@@ -491,13 +491,17 @@ case "${STEWARD_MODE:-up}" in
   up) echo "agent t" > "$dir/steward.up"
       while [ ! -e "$dir/exit_code" ]; do sleep 0.05; done; sleep 1; echo reported >> "$dir/steward.reported";;
   term) trap 'echo term >> "$dir/steward.term"; sleep 1; echo reported >> "$dir/steward.reported"; exit 0' TERM
-        echo "agent t" > "$dir/steward.up"; for _ in $(seq 600); do sleep 0.1; done;;
+        echo "agent t" > "$dir/steward.up"
+        for _ in $(seq 600); do [ -e "$dir/exit_code" ] && break; sleep 0.1; done
+        sleep 1; echo reported >> "$dir/steward.reported";;
   termhang) trap 'echo term >> "$dir/steward.term"' TERM; echo $$ > "$dir/steward.pid"
             echo "agent t" > "$dir/steward.up"; for _ in $(seq 60); do sleep 1; done;;
 esac
 """
-# `term`: on SIGTERM it reports (1 s) and ends, as a steward pushes its `ending`; `termhang`: it notes the SIGTERM and
-# runs on (a steward whose push never completes)
+# `term`: on SIGTERM it reports (1 s) and ends, as a steward pushes its `ending`, else it reports the exit code once it
+# appears; `termhang`: it notes the SIGTERM and runs on (a steward whose push never completes). A background child of
+# a non-interactive shell starts with SIGINT ignored (POSIX), and an ignored signal cannot be trapped: on an INT both
+# go by the exit code, as the real steward does (Python installs no SIGINT handler when SIGINT starts ignored).
 
 
 async def _frozen(on, command: str) -> tuple[Path, str]:
@@ -554,11 +558,10 @@ async def test_job_sh_waits_at_most_15_s_for_a_steward_that_never_reports(on):
             subprocess.run(["kill", pid.read_text().strip()], check=False)
 
 
-def _cancelled(on, path: Path, mode: str, *, installed: bool = True) -> tuple[subprocess.Popen, float]:
-    """job.sh run as the job's step (a process group of its own), then SIGTERM to every process of it — a scancel, as
-    slurmstepd delivers it — once its payload (and, installed, its steward) is up. (the script, seconds to its exit)"""
-    import signal
-
+def _cancelled(on, path: Path, mode: str, *, installed: bool = True, sig: int = 15) -> tuple[subprocess.Popen, float]:
+    """job.sh run as the job's step (a process group of its own), then `sig` (SIGTERM) to every process of it — a
+    scancel, as slurmstepd delivers it — once its payload (and, installed, its steward) is up. (the script, seconds to
+    its end)"""
     if not installed:
         shutil.rmtree(on.home / node_install.COUNTERPART_DIR / "venv")
     env = {**on.login.env(), "SLURM_JOB_ID": "1001", "STEWARD_MODE": mode}
@@ -571,21 +574,24 @@ def _cancelled(on, path: Path, mode: str, *, installed: bool = True) -> tuple[su
     assert all(m.exists() for m in marks), (p.poll(), p.stderr.read() if p.poll() is not None else "")
     time.sleep(0.2)
     t0 = time.monotonic()
-    os.killpg(p.pid, signal.SIGTERM)
+    os.killpg(p.pid, sig)
     p.wait(timeout=40)
     return p, time.monotonic() - t0
 
 
-async def test_a_cancel_waits_for_the_stewards_report_before_job_sh_exits(on):
+@pytest.mark.parametrize(("sig", "rc"), [(15, 143), (2, 130)], ids=["TERM", "INT"])
+async def test_a_cancel_waits_for_the_stewards_report_then_job_sh_dies_of_the_signal(on, sig, rc):
     """Live on Anvil (proctrack/cgroup): job.sh died at the scancel's SIGTERM, its step ended, and slurmstepd killed
-    the steward before it pushed its `ending`. With the steward started, job.sh traps TERM: the payload dies of the
-    signal, job.sh writes its exit code, waits for the steward's report, then exits with the payload's code."""
+    the steward before it pushed its `ending`. With the steward started, job.sh holds the signal: the payload dies of
+    it, job.sh writes its exit code and waits for the steward's report — and then dies of the same signal, exactly as
+    with no steward, so the scheduler records the same end (review round 4: a normal exit 143 had read FAILED on
+    PBS, whose qdel'd job is Exit_status 271, CANCELLED, when the script dies of the signal)."""
     path, _ = await _frozen(on, "echo $$ > payload.started; sleep 30")
     d = path.parent
-    p, took = _cancelled(on, path, "term")
-    assert p.returncode == 143, (p.returncode, p.stderr.read())
-    assert (d / "exit_code").read_text().strip() == "143"
-    assert (d / "steward.term").exists()                                  # the steward saw the TERM itself…
+    p, took = _cancelled(on, path, "term", sig=sig)
+    assert p.returncode == -sig, (p.returncode, p.stderr.read())        # killed by the signal, as with no steward
+    assert (d / "exit_code").read_text().strip() == str(rc)
+    assert (d / "steward.term").exists() is (sig == 15)   # it saw a TERM itself; an INT it ignores (POSIX: a `&` child)
     assert (d / "steward.reported").exists() and 0.9 < took < 5, took    # …and job.sh outlived its report
 
 
@@ -593,7 +599,7 @@ async def test_a_cancel_waits_at_most_15_s_for_a_steward_that_never_reports(on):
     path, _ = await _frozen(on, "echo $$ > payload.started; sleep 30")
     try:
         p, took = _cancelled(on, path, "termhang")
-        assert p.returncode == 143 and (path.parent / "steward.term").exists()
+        assert p.returncode == -15 and (path.parent / "steward.term").exists()
         assert 13.9 < took < jobs.STEWARD_WAIT_S + 1.5, took             # inside Slurm's KillWait (30 s by default)
     finally:
         pid = path.parent / "steward.pid"

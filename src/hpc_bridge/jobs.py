@@ -1223,30 +1223,40 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float) -> tuple[str, li
     never a value: the token is in the facility home's 0600 file. A steward that fails to start or never registers
     costs the payload nothing.
 
-    Once the steward started, the script traps TERM and INT (`trap ':' TERM INT`): a scancel's SIGTERM reaches every
-    process of the job, and where Slurm tracks them by cgroup (`proctrack/cgroup`, Anvil) the batch script's exit ends
-    its step and kills what is left in it — the steward before it pushed its `ending` (live on Anvil, 2026-12-14: a
-    cancelled job's steward heard nothing out). Trapped, bash defers the signal until the payload's subshell (which
-    takes the default action: traps are reset in a subshell) has died of it; the script then writes the exit code and
-    waits for the steward's report as after any exit — at most STEWARD_WAIT_S, inside the scheduler's KillWait — and
-    exits with the payload's code. It delays the script's exit by the steward's report, nothing more."""
+    Once the steward started, the script traps TERM and INT, noting which came (`__hpcb_sig`): a scancel's SIGTERM
+    reaches every process of the job, and where Slurm tracks them by cgroup (`proctrack/cgroup`, Anvil) the batch
+    script's exit ends its step and kills what is left in it — the steward before it pushed its `ending` (live on
+    Anvil, 2026-12-14: a cancelled job's steward heard nothing out). Trapped, bash defers the signal until the payload's
+    subshell (which takes the default action: traps are reset in a subshell) has died of it; the script then writes the
+    exit code and waits for the steward's report as after any exit — at most STEWARD_WAIT_S, inside the scheduler's
+    KillWait — and then, the trap removed, sends itself the same signal: it dies of it exactly as it would with no
+    steward, so the scheduler records what it records today (a qdel'd PBS job's Exit_status 271, CANCELLED; Slurm's
+    ExitCode 0:15) — never a normal exit 143, which PBS records as FAILED (review round 4: R3, the same states with
+    stewards on or off). It delays the script's death by the steward's report, nothing more. A payload that handles or
+    ignores TERM is waited for as before (bash runs the trap only once it exits), so it gets the scheduler's grace
+    (KillWait, kill_delay) before its KILL, as the scheduler intends; nothing of hpc-bridge's runs past it."""
     if not JOB_ID.match(job_id):
         raise JobRefusal(f"invalid job id {job_id!r}")
     box = str(uuid.UUID(mailbox))
     nh = f'"$HOME/{node_install.COUNTERPART_DIR}"'
     up = '"$__hpcb_dir/steward.up${__hpcb_task:+.$__hpcb_task}"'
-    start = (f'__hpcb_sw=; rm -f {up}; __hpcb_nh=' + nh + '; if [ -x "$__hpcb_nh/venv/bin/python" ] && '
+    start = (f'__hpcb_sw=; __hpcb_sig=; rm -f {up}; __hpcb_nh=' + nh + '; if [ -x "$__hpcb_nh/venv/bin/python" ] && '
              '[ -f "$__hpcb_nh/counterpart.json" ]; then "$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" '
              f'--role steward --mailbox {box} --record {job_id} --payload --walltime-s {int(walltime_s)} '
              '--t0 "$__hpcb_t0" --dir "$__hpcb_dir" </dev/null '
-             '>>"$__hpcb_dir/steward${__hpcb_task:+.$__hpcb_task}.log" 2>&1 & __hpcb_sw=$!; trap \':\' TERM INT; fi')
+             '>>"$__hpcb_dir/steward${__hpcb_task:+.$__hpcb_task}.log" 2>&1 & __hpcb_sw=$!; '
+             "trap '__hpcb_sig=TERM' TERM; trap '__hpcb_sig=INT' INT; fi")
+    # after the wait: a signal the trap held back is sent again, the trap removed, so the script dies of it as it would
+    # have with no steward (and the scheduler records the same end)
     wait = (f'if [ -n "$__hpcb_sw" ] && [ -e {up} ]; then __hpcb_end=$(( $(date +%s) + {STEWARD_WAIT_S} )); '
-            'while kill -0 "$__hpcb_sw" 2>/dev/null && [ "$(date +%s)" -lt "$__hpcb_end" ]; do sleep 0.1; done; fi')
+            'while kill -0 "$__hpcb_sw" 2>/dev/null && [ "$(date +%s)" -lt "$__hpcb_end" ]; do sleep 0.1; done; fi; '
+            'if [ -n "$__hpcb_sig" ]; then trap - "$__hpcb_sig"; kill -s "$__hpcb_sig" $$; fi')
     return ("__hpcb_t0=$(date +%s.%N)",
             ["# the job's steward: a direct child of this script, never a Compute task; it dies with the script. Once "
-             "it runs, a TERM waits for the payload to die of it, then for the steward's report (at most 15 s)",
+             "it runs, a TERM or INT is held until the payload dies of it and the steward reports (at most 15 s)",
              start],
-            ["# a steward that registered reports the exit code, then ends: wait for it, never more than 15 s", wait])
+            ["# a steward that registered reports the exit code, then ends: wait for it, never more than 15 s; then a "
+             "signal held back ends this script as it would have", wait])
 
 
 _LOCAL_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
