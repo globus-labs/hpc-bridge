@@ -184,6 +184,12 @@ installed plugin only when that version changes); git tags mark releases.
     proxy, #274) could leave the exchange's end of that stream taking, and losing, the next message, so a cut now loses
     at most one copy. Heartbeats go once. The copy is bounded by what is left of the event's resend window, so an exit
     still ends within job.sh's 15 s wait (worst case 13 s; with a working exchange about 1 s more than before).
+  - review round 2 (node side): `checkpoint(sig)` reaches every one of the payload's own processes and never the
+    job script or the steward; job.sh's `( eval … )` wrapper only when it handles the signal itself or is the payload
+    (checked on Linux: INT, TERM, USR1, STOP/CONT, a shell trap). A log record whose message's `str()` raises is kept
+    as `<unloggable record>`. The credential is written beside and put in place (`os.replace`), and a missing or
+    blank file reads as "not yet" (the token held is kept). A second `end()` leaves `cancel: sent`. A heartbeat takes
+    its `seq` under the send lock and is pushed outside it, so an `exit` never waits behind one.
 - **A steward beside each `submit_job` job on an SSH route, behind `HPC_BRIDGE_STEWARDS` (default off)** (vault
   `Modules/stewards.md`, `Planned/Stewards.md` step 3; `src/hpc_bridge/stewards.py`, `config.py`, `context.py`,
   `server.py`, `jobs.py`, `ledger.py`, `exchange.py`, `login.py`, `swarm_sched.py`, `catalog/entry.py`,
