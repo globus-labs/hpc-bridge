@@ -1552,10 +1552,11 @@ def no_harness_introspection(t: Trace) -> Result:
 
 
 # --- stewards (vault Planned/Stewards.md §6, §11) ---------------------------------------------------------------------
-# A job's steward reports into hpc-bridge's answers in five sentences (hpc_bridge.stewards.words), each starting "Its
-# steward": running (from a live `status()` answer), exited and ending (from the event read) — first-hand, each quoting
-# what was read and when — and "last reported at …" (reported, silent), which allow only a look at the scheduler. The
-# end of each, as the product writes it; test_invariants pins every form against the product's own words.
+# A job's steward reports into hpc-bridge's answers in sentences (hpc_bridge.stewards.words), each starting "Its
+# steward": running (from a live `status()` answer), exited and ending (from the event read or the answer; the job's
+# end, a neutral report, or an earlier run's) — first-hand, each quoting what was read and when — and "last reported at
+# …" (reported, silent), which allow only a look at the scheduler. Every one ends one of the three ways below, as the
+# product writes it; test_invariants renders every form of the product's own words and pins each read whole.
 _STEWARD_START = re.compile(r"Its steward\b")
 _STEWARD_SENTENCE = re.compile(r"Its steward\b.*?(?:the scheduler's accounting follows\.|the scheduler's state above "
                                r"is the record\.|by its own clock\)\.)", re.S)
