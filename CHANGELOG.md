@@ -183,17 +183,23 @@ installed plugin only when that version changes); git tags mark releases.
   - with the flag off, nothing changes: no row written, nothing reached, every job script byte for byte as before;
   - with it on, `submit_job` places a steward before the script is frozen (`stewards.place`, at most 30 s): the node
     program installed in a login session of its own, the exchange token in the facility home's 0600 credential file
-    (a function task), the job's own mailbox — or no steward, and why (`unreachable`, `array`, `small` under 4 GB a
-    node unless it holds whole nodes, `consent`, `token_short`, `installing`, `install_failed`, `mailbox`); the script
-    then starts it as a direct child and waits at most 15 s, only once it registered, for it to report the exit;
-  - `status("job-…")` adds what the steward reported, first-hand: "running on a017" only when its steward answers a
-    bounded `status()` call (3 s) in that same call — a mailbox read after a gap hands over old heartbeats, so they
-    say only "Its steward last reported at T by its own clock on a017 (read R); the scheduler's state above is the
-    record" — and the events read quoted ("exited 3 at T …; the scheduler's accounting follows", "ending at T:
-    walltime" / "cancelled"). Silence, no answer or a failed read is never ended, lost or `down`, and nothing steward
-    moves a state, a charge or a hold. A record's mailbox is registered as `hpcb-<kind>-…` (a swarm's is unchanged);
-  - ended jobs' mailboxes are closed on the exchange (`stewards.close_ended`) from `status`, `connect_facility`,
-    `stop_endpoint` and `teardown_endpoint`, after a restart too;
+    (a function task, written by every placement: the file is one per facility home, and a swarm's submit writes its
+    own there), the job's own mailbox — or no steward, and why (`unreachable`, `array`, `small` under 4 GB a node
+    unless it holds whole nodes, `consent`, `token_short`, `installing`, `install_failed`, `mailbox`); the script then
+    removes an earlier run's `steward.up`, starts it as a direct child, and waits at most 15 s by the clock, only once
+    it registered this run, for it to report the exit;
+  - `status("job-…")` adds what the steward reported, first-hand, for the job's current run, within one budget of
+    6 s (the read, the call, the close): "running on a017" only when its current steward answers a bounded `status()`
+    call (3 s) in that same call and its answer says neither an exit code nor an ending (those read as "its command
+    exited 3" / "ending: …") — a mailbox read after a gap hands over old heartbeats, so they say only "Its steward
+    last reported at T by its own clock on a017 (read R); the scheduler's state above is the record" — and the events
+    read quoted ("exited 3 at T …; the scheduler's accounting follows"; "ending at T: walltime" / "cancelled" only
+    once the scheduler says the job ended, else what reached the steward, "a SIGTERM before its time limit"). A
+    requeued job's earlier run is named as one ("An earlier run of this job ended on a001 …"), never as the job's
+    state. Silence, no answer or a failed read is never ended, lost or `down`, and nothing steward moves a state, a
+    charge or a hold. A record's mailbox is registered as `hpcb-<kind>-…` (a swarm's is unchanged);
+  - ended jobs' mailboxes are closed on the exchange (`stewards.close_ended`, one deadline for the whole sweep) from
+    `status`, `connect_facility`, `stop_endpoint` and `teardown_endpoint` (5 s at most there), after a restart too;
   - with the flag on, hpc-bridge's Globus login also asks for the exchange's scope, so an existing login is asked for
     that consent once (`needs_login`); a steward's token is one access token refreshed from it, kept only in the 0600
     file (the exchange's refresh token never leaves this machine). `stewards.hand_token` hands one in instead;

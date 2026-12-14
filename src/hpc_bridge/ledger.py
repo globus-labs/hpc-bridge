@@ -2413,8 +2413,10 @@ class Ledger:
                 "and steward.ref = excluded.ref", row).rowcount == 1
 
     def stewards_of(self, kind: str, ref: str) -> list[dict[str, Any]]:
+        """The record's stewards, in the order they were heard start (by our read clock), then made: a requeued job's
+        current run's steward last."""
         return [dict(r) for r in self._con.execute("select * from steward where kind = ? and ref = ? order by "
-                                                   "coalesce(started_at, last_heard), agent", (kind, ref))]
+                                                   "coalesce(started_at, last_heard), rowid", (kind, ref))]
 
     def boxes_to_close(self) -> list[dict[str, Any]]:
         """The open mailboxes whose record the scheduler says ended: a job in JOB_ENDED (the meter's reading), a block

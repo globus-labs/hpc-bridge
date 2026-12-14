@@ -165,10 +165,13 @@ def test_unset_or_falsy_is_off_and_unset_is_the_default(monkeypatch, capsys, val
     assert capsys.readouterr().err == ""
 
 
-def test_an_invalid_flag_is_the_default_said_on_stderr(monkeypatch, capsys):
+def test_an_invalid_flag_is_the_default_said_on_stderr_once_per_process(monkeypatch, capsys):
+    monkeypatch.setattr(config, "_SAID_INVALID", set())
     monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "maybe")
     assert config.stewards() is config.STEWARDS_DEFAULT
     assert "'maybe'" in capsys.readouterr().err
+    assert config.stewards() is config.STEWARDS_DEFAULT and login.required_scopes()   # read again: said no more
+    assert capsys.readouterr().err == ""
 
 
 def test_the_default_is_the_one_constant_and_an_app_carries_it():
@@ -217,11 +220,13 @@ _BANNED = re.compile(r"opt-in|opt in|experimental|HPC_BRIDGE_STEWARDS|lease|dead
 def test_no_steward_wording_says_opt_in_or_experimental_or_names_the_flag():
     text = Path(stewards.__file__).read_text()
     assert not re.search(r"opt-in|experimental|HPC_BRIDGE_STEWARDS", text, re.I)
-    led_rows = [stewards.Evidence(v, host="a001", since=1.0, at=2.0, read_at=3.0, rc=3, reason=r)
-                for v in stewards.EVIDENCE for r in (None, *stewards.REASONS)]
+    led_rows = [stewards.Evidence(v, host="a001", since=1.0, at=2.0, read_at=3.0, rc=3, reason=r, earlier=x,
+                                  answered=a)
+                for v in stewards.EVIDENCE for r in (None, *stewards.REASONS) for x in (False, True)
+                for a in (False, True)]
     for e in led_rows:
-        for ended in (False, True):
-            said = stewards.words([e], ended=ended)
+        for sched in stewards.SCHED:
+            said = stewards.words([e], sched=sched)
             assert not _BANNED.search(said), said
 
 
@@ -253,12 +258,23 @@ async def test_a_placement_installs_writes_the_token_and_makes_the_records_mailb
     assert all(TOKEN not in c for c in on.login.commands)
 
 
-async def test_a_second_placement_reuses_the_install_and_the_credential_it_covers(on):
+async def test_a_second_placement_reuses_the_install_and_writes_the_credential_again(on):
     await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
     n = len(on.login.commands)
     got = await stewards.place(on.app, "job", "job-0123456789ac", walltime_s=2 * HOUR, footprint_ok=True)
     assert got.mailbox is not None and got.mailbox != _box(on, "job-0123456789ab")["mailbox"]   # one per record
-    assert len(on.login.commands) == n and len(on.login.functions) == 1
+    assert len(on.login.commands) == n                                   # no second install
+    assert [f[0] for f in on.login.functions] == ["write_secret", "write_secret"]   # one function task each
+
+
+async def test_a_swarms_credential_write_is_written_over_by_the_next_placement(on):
+    """The credential is ONE file per facility home: a swarm's submit writes its own, shorter-lived token there
+    (swarm_sched.lay_down), which a placement's memory cannot see — so every placement writes its own."""
+    await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    cred = on.home / node_install.COUNTERPART_DIR / "credential"
+    await node_install.write_credential(on.app, "swarm-credential-good-for-2-hours")
+    got = await stewards.place(on.app, "job", "job-0123456789ac", walltime_s=20 * HOUR, footprint_ok=True)
+    assert got.mailbox is not None and cred.read_text().strip() == TOKEN
 
 
 @pytest.mark.parametrize(("why", "kw"), [("array", {"array": True}), ("small", {"footprint_ok": False})])
@@ -462,12 +478,14 @@ async def test_a_job_with_no_steward_placed_has_the_flag_off_script(tmp_path, mo
 
 _STUB = r"""#!/bin/sh
 # a stand-in steward ($STEWARD_MODE): records its argv; `up` registers (steward.up) and ends 1 s after the payload's
-# exit code appears; `hang` registers and never ends; `fail` exits at once, never registered
+# exit code appears; `hang` registers and never ends; `fail` exits at once, never registered; `noreg` never registers
+# and never ends (an exchange down this run: it keeps trying)
 dir=""; prev=""
 for a in "$@"; do [ "$prev" = "--dir" ] && dir="$a"; prev="$a"; done
 printf '%s\n' "$*" >> "$HOME/steward.argv"
 case "${STEWARD_MODE:-up}" in
   fail) exit 1;;
+  noreg) echo $$ > "$dir/steward.pid"; while :; do sleep 1; done;;
   hang) echo "agent t" > "$dir/steward.up"; echo $$ > "$dir/steward.pid"; while :; do sleep 1; done;;
   up) echo "agent t" > "$dir/steward.up"
       while [ ! -e "$dir/exit_code" ]; do sleep 0.05; done; sleep 1; echo reported >> "$dir/steward.reported";;
@@ -521,8 +539,24 @@ async def test_job_sh_waits_at_most_15_s_for_a_steward_that_never_reports(on):
     path, _ = await _frozen(on, "sleep 1; exit 7")
     try:
         p, took = _run(on, path, "hang")
-        assert p.returncode == 7 and 15.0 < took < 31.0, took
+        waited = took - 1.0                                               # the payload's own second
+        assert p.returncode == 7 and 13.9 < waited < jobs.STEWARD_WAIT_S + 1.0, took   # the clock's bound
     finally:   # a real steward dies with its script (PDEATHSIG); the stand-in is ended here
+        pid = path.parent / "steward.pid"
+        if pid.exists():
+            subprocess.run(["kill", pid.read_text().strip()], check=False)
+
+
+async def test_job_sh_never_waits_on_an_earlier_runs_marker(on):
+    """A requeued job runs the same script in the same directory: an earlier run's steward.up is removed before this
+    run's steward starts, so a steward that never registers this run costs nothing."""
+    path, _ = await _frozen(on, "sleep 1; exit 0")
+    (path.parent / "steward.up").write_text('{"agent": "first-run", "t": 0}\n')   # the earlier run's steward had
+    try:
+        p, took = _run(on, path, "noreg")
+        assert p.returncode == 0 and took < 3.0, took
+        assert not (path.parent / "steward.up").exists()
+    finally:
         pid = path.parent / "steward.pid"
         if pid.exists():
             subprocess.run(["kill", pid.read_text().strip()], check=False)
@@ -633,7 +667,7 @@ async def test_heartbeats_heard_lately_say_when_it_last_reported_never_running(o
     assert said == (f"Its steward last reported at {stewards._when(hb['t'])} by its own clock on a017 (read "
                     f"{stewards._when(on.clock.t)}); the scheduler's state above is the record."), said
     assert "running" not in said
-    assert stewards.words([e], ended=True) == ""                       # the scheduler says it ended: nothing of now
+    assert stewards.words([e], sched="ended") == ""                       # the scheduler says it ended: nothing of now
 
 
 async def test_a_steward_that_answers_its_status_call_now_is_running(on, monkeypatch):
@@ -656,7 +690,7 @@ async def test_a_steward_that_answers_its_status_call_now_is_running(on, monkeyp
     said = stewards.words([e])
     assert said.startswith("Its steward answered just now: running on a017 (first-hand: its `status` answer at "
                            f"{stewards._when(on.clock.t)}; it started at {stewards._when(on.clock.t - 65)}"), said
-    assert stewards.words([e], ended=True) == ""
+    assert stewards.words([e], sched="ended") == ""
 
 
 async def test_only_the_host_of_an_answer_is_read(on, monkeypatch):
@@ -740,15 +774,17 @@ async def test_a_read_older_than_silent_s_is_unread(on):
     assert [e.value for e in _ev(on)] == ["unread"]
 
 
-@pytest.mark.parametrize(("send", "value", "said"), [
-    (lambda sw: sw.exit(3), "exited", "exited 3"),
-    (lambda sw: sw.exit(None), "exited", "exit code it could not read"),
-    (lambda sw: sw.ending("walltime"), "ending", "walltime"),
-    (lambda sw: sw.ending("signal"), "ending", "cancelled"),
-    (lambda sw: sw.ending("end"), "ending", "cancelled"),
-    (lambda sw: sw.ending("script_exited"), "ending", "job script exited"),
+@pytest.mark.parametrize(("send", "value", "ended", "listed"), [
+    (lambda sw: sw.exit(3), "exited", "exited 3", "exited 3"),
+    (lambda sw: sw.exit(None), "exited", "exit code it could not read", "exit code it could not read"),
+    (lambda sw: sw.ending("walltime"), "ending", "walltime", "the SIGTERM at its time limit"),
+    (lambda sw: sw.ending("signal"), "ending", "cancelled", "a SIGTERM before its time limit"),
+    (lambda sw: sw.ending("end"), "ending", "cancelled", "its own steward's cancel"),
+    (lambda sw: sw.ending("script_exited"), "ending", "job script exited", "job script exited"),
 ])
-async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, send, value, said):
+async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, send, value, ended, listed):
+    """The job's end ("cancelled", "walltime") only once the scheduler says it ended; while it still lists the job
+    running, what reached the steward; while it lists it queued again, an earlier run's."""
     box = await _placed(on)
     sw = on.exchange.steward(box, host="a017")
     sw.started()
@@ -756,10 +792,13 @@ async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, s
     await stewards.read(on.app, "job", "job-0123456789ab")
     [e] = _ev(on)
     assert e.value == value and e.at == ev["t"]
-    text = stewards.words([e])
-    assert said in text and f"`{ev['kind']}`" in text and "first-hand" in text, text
-    assert stewards._when(ev["t"]) in text and "on a017" in text
-    assert stewards.words([e], ended=True) == text                     # an event read stays true after the end
+    for sched, said in (("ended", ended), ("running", listed)):
+        text = stewards.words([e], sched=sched)
+        assert said in text and f"`{ev['kind']}`" in text and "first-hand" in text, text
+        assert stewards._when(ev["t"]) in text and "on a017" in text
+    assert "cancelled" not in stewards.words([e], sched="running")
+    queued = stewards.words([e], sched="queued")
+    assert queued.startswith("An earlier run of this job ended on a017") and "cancelled" not in queued, queued
 
 
 # ---- status (§6: what an answer may say) -------------------------------------------------------------------------
@@ -818,6 +857,157 @@ async def test_with_no_steward_status_says_what_it_said_before(tmp_path, monkeyp
         st = await server._status(w.app, out.job.job_id)
         answers.append((st.phase, re.sub(r"job-[0-9a-f]{12}|env-[0-9a-f]{12}|\b\d{4,}\b", "#", st.notice or "")))
     assert answers[0] == answers[1], answers
+
+
+# ---- a requeue: the evidence is the current run's ------------------------------------------------------------------
+
+async def test_a_requeued_job_running_again_reads_its_current_run_and_names_the_earlier_one(on):
+    """The first run's steward got the SIGTERM (a preemption, a node's loss); the scheduler runs the job again and the
+    second run's steward answers: never "cancelled" for a running job."""
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    on.sched.set(native, state="RUNNING", reason="None", elapsed=10)
+    box = _box(on, jid)["mailbox"]
+    first = on.exchange.steward(box, job=native, record=jid, host="a001")
+    first.started()
+    first.ending("signal")
+    second = on.exchange.steward(box, job=native, record=jid, host="a002")
+    second.started()
+    st = await server._status(on.app, jid)
+    assert st.phase == "running" and "cancelled" not in st.notice, st.notice
+    assert "Its steward answered just now: running on a002" in st.notice
+    assert "An earlier run of this job ended on a001" in st.notice and "a SIGTERM before its time limit" in st.notice
+    assert first.asked == [] and second.asked == [("status", {})]       # only the current run's steward is asked
+
+
+async def test_a_requeued_job_pending_again_never_reads_as_ended(on):
+    """Requeued and PENDING, no new steward yet: the only terminal event is the earlier run's."""
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    on.sched.set(native, state="RUNNING", reason="None", elapsed=10)
+    box = _box(on, jid)["mailbox"]
+    first = on.exchange.steward(box, job=native, record=jid, host="a001")
+    first.started()
+    await server._status(on.app, jid)
+    first.ending("signal")
+    on.sched.set(native, state="PENDING", reason="BeginTime", elapsed=0)   # the scheduler requeued it
+    st = await server._status(on.app, jid)
+    assert st.phase == "queued", st
+    notice = st.notice
+    assert "cancelled" not in notice and "ending" not in notice.split("An earlier run")[0], notice
+    assert "An earlier run of this job ended on a001" in notice, notice
+
+
+# ---- what a live answer says --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("answer", "value", "said"), [
+    ({"host": "a017", "rc": 3, "ending": "walltime", "remaining_s": -2.0}, "exited",
+     "Its steward answered just now: its command exited 3 on a017"),
+    ({"host": "a017", "rc": None, "ending": "walltime"}, "ending",
+     "Its steward answered just now: ending on a017: the SIGTERM at its time limit"),
+    ({"host": "a017", "rc": 0, "ending": None}, "exited", "its command exited 0"),
+    ({"host": "a017", "rc": None, "ending": None}, "running", "running on a017"),
+    ({"host": "a017", "rc": "3", "ending": "TERM"}, "running", "running on a017"),      # malformed: ignored
+    ({"host": "a017", "rc": True, "ending": 5}, "running", "running on a017"),
+])
+async def test_a_live_answer_that_says_the_payload_exited_or_is_ending_never_reads_as_running(on, answer, value, said):
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    on.sched.set(native, state="RUNNING", reason="None", elapsed=10)
+    sw = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid, host="a017")
+    sw.started()
+    sw.act = lambda action, args: dict(answer)                           # what counterpart.Steward.status() answers
+    st = await server._status(on.app, jid)
+    [e] = _ev(on, jid, answers={sw.agent: (answer, on.clock.t)})
+    assert e.value == value and e.answered
+    assert said in st.notice, st.notice
+    assert ("running on a017" in st.notice) is (value == "running")
+    assert "cancelled" not in st.notice and st.phase == "running"
+
+
+# ---- one budget per call ------------------------------------------------------------------------------------------
+
+async def test_close_ended_holds_its_budget_when_a_terminate_hangs(on, monkeypatch):
+    from tests.swarm_world import _ProcessClient
+
+    out = await _submit(on.app, command="sleep 30")
+    _led(on).update_job(out.job.job_id, state="done")
+
+    async def hang(self, mailbox):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(_ProcessClient, "end_mailbox", hang)
+    t0 = time.monotonic()
+    assert await stewards.close_ended(on.app, budget_s=2.0) == 0
+    assert time.monotonic() - t0 < 2.5
+    assert _box(on, out.job.job_id)["closed_at"] is None                # left for the next sweep
+
+
+async def test_close_ended_holds_its_budget_with_a_slow_login_refresh(on, monkeypatch):
+    from tests.swarm_world import _ProcessClient
+
+    out = await _submit(on.app, command="sleep 30")
+    _led(on).update_job(out.job.job_id, state="done")
+    stewards.local(on.app).token = None
+    monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: time.sleep(3))
+
+    async def hang(self, mailbox):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(_ProcessClient, "end_mailbox", hang)
+    t0 = time.monotonic()
+    await stewards.close_ended(on.app, budget_s=2.0)
+    assert time.monotonic() - t0 < 2.5
+
+
+async def test_status_with_a_hanging_exchange_stays_within_the_stewards_budget(on, monkeypatch):
+    """The read hangs and the steward's status() never answers: status spends STATUS_S (6 s) on its steward, at most."""
+    from tests.swarm_world import _ProcessClient
+
+    assert stewards.STATUS_S == 6.0
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    on.sched.set(native, state="RUNNING", reason="None", elapsed=10)
+    sw = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid)
+    sw.started()
+    await stewards.read(on.app, "job", jid)
+
+    async def hang_read(self, mailbox, keep, *, budget_s):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(_ProcessClient, "read_events", hang_read)
+    on.exchange.hangs.add(sw.agent)
+    t0 = time.monotonic()
+    st = await server._status(on.app, jid)
+    took = time.monotonic() - t0
+    assert took < stewards.STATUS_S + 1.5, took
+    assert st.phase == "running" and "running on" not in st.notice
+    assert _box(on, jid)["read_error"]                                   # the cut read failed: no evidence of silence
+
+
+async def test_a_stop_spends_at_most_its_close_budget_on_stewards(on, monkeypatch):
+    from tests.swarm_world import _ProcessClient
+
+    out = await _submit(on.app, command="sleep 30")
+    _led(on).update_job(out.job.job_id, state="done")
+
+    async def hang(self, mailbox):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(_ProcessClient, "end_mailbox", hang)
+    monkeypatch.setattr(server, "STEWARD_CLOSE_S", 1.0)
+    calls = []
+    real = stewards.close_ended
+
+    async def timed(app, *, budget_s=stewards.CLOSE_BUDGET_S):
+        t0 = time.monotonic()
+        n = await real(app, budget_s=budget_s)
+        calls.append((budget_s, time.monotonic() - t0))
+        return n
+
+    monkeypatch.setattr(stewards, "close_ended", timed)
+    await server._stop_endpoint(on.app)
+    assert calls and all(b == 1.0 and took < 1.5 for b, took in calls), calls
 
 
 # ---- R3: the same records with and without steward events --------------------------------------------------------
