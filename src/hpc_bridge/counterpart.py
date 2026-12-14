@@ -1,12 +1,12 @@
 """The counterpart: the node program, one small program per node of a job hpc-bridge starts, run in a ROLE (vault
 `Modules/counterpart.md`; `Planned/Agent swarms.md` §10).
 
-Roles: each launch names one on its command line (`--role`); none named reads as `swarm`, and a role this build does
-not have refuses to start (`role_of`). The role is never in counterpart.json: that file is one per facility home,
-shared by every job there. There is one role so far, `swarm`. The shared core is every role's: the exchange client
-(its credential, its proxy, its bounded and guarded listen stream: `connect`, `client_timeout`, `guard_listen`), one
-agent registered and run under a JSON-only Runtime (`run_agent`), each call off the event loop (`serve`), and a
-message pushed to a mailbox (`push_event`).
+Roles: a launch may name one on its command line (`--role`); none named reads as `swarm` (a swarm's job script names
+none), and a role this build does not have refuses to start (`role_of`). The role is never in counterpart.json: that
+file is one per facility home, shared by every job there. There is one role so far, `swarm`. The shared core is every
+role's: the exchange client (its credential, its proxy, its bounded and guarded listen stream: `connect`,
+`client_timeout`, `guard_listen`), one agent registered and run under a JSON-only Runtime (`run_agent`), each call off
+the event loop (`serve`), and a message pushed to a mailbox (`push_event`).
 
 The swarm role (swarm phase 3): the swarm's job script starts one counterpart on each of its nodes (the first one, the
 lead, in the script's foreground). It is the node's shell for the agent that holds the node: it runs the agent's

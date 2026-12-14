@@ -288,9 +288,11 @@ installed plugin only when that version changes); git tags mark releases.
   `parse_args`; `swarm_agent`, `run_swarm`) is apart from the shared core (`serve`, the credential, `client_timeout`,
   `guard_listen`, `read_config`, `connect`, `push_event`, `run_agent`). The facility home's install moved unchanged
   from `swarm_sched` into `node_install.py` (`COUNTERPART_DIR`, `ACADEMY`, `shipped`, `node_config`, `install_cmd`,
-  `write_credential`, the last two once `swarm_sched.install_cmd` and `_write_token`); `swarm_sched.lay_down` keeps
-  where the install runs and how it is retried. A swarm's commands, files, job script, mailbox message and answers are
-  byte for byte what they were (the install's command checked against main's).
+  `write_credential`; renamed from `swarm_sched`'s `_shipped`, `_install_lock_s` (now `_lock_s`), `install_cmd` and
+  `_write_token`, and `node_config` drawn out of `lay_down`); `swarm_sched.lay_down` keeps where the install runs and
+  how it is retried. A swarm's commands, files, job script, mailbox message and answers are byte for byte what they
+  were (the install's command checked against main's). Only the agent type it registers on the exchange is named
+  differently (`swarm_agent.<locals>.Counterpart`): nothing reads it.
 
 ### Added
 - **The live runner's billed `runs` level: one small block per route, its cost reconciled with the scheduler's own
