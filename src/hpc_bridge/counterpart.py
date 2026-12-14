@@ -1088,7 +1088,8 @@ def write_secret(rel: str, text: str, expires_at: float | None = None) -> dict[s
     return {"path": path, "mode": "0600"}
 
 
-def lay_down(rel: str, text: str, expires_at: float | None, cmd: str) -> dict[str, str]:
+def lay_down(rel: str, text: str, expires_at: float | None, cmd: str, sha: str = "",
+             laid: str = "") -> dict[str, str]:
     """On a facility endpoint's block (no login shape there): what a steward needs on the facility home, by ONE task the
     user's yes covers (hpc_bridge.stewards.lay_down_soon), sent as its SOURCE (runner.submit_function), the token as
     its argument — never in a shell's text, an environment variable or the config:
@@ -1098,9 +1099,15 @@ def lay_down(rel: str, text: str, expires_at: float | None, cmd: str) -> dict[st
     - the node program's install (`cmd`: hpc_bridge.node_install.install_cmd, python=True) STARTED in the background,
       its output in install.log, and not waited for: the task returns at once, so it holds a worker for a moment only.
       The install runs as a child of this worker, so it ends with the block at the latest; an install cut short is
-      done again by the next block's task (the install is idempotent, and locked). The steward a block's worker_init
-      started waits for the install's `.ready` and for the credential, so nothing here costs the payload a worker.
-    Returns what it did (`install`: "ready" — the venv was there already — or "started"), never the token."""
+      done again by the next block's task (the install is idempotent, and locked);
+    - the lay-down's markers (`laid`), written by that background step only once the install answered READY and the
+      counterpart.py in place has the shipped sha256 (`sha`), so after the credential above: THIS block's, in its own
+      job directory, ~/`rel`/jobs/<$SLURM_JOB_ID$PBS_JOBID> — the same words as the steward's worker_init line,
+      hpc_bridge.stewards.snippet —, which a session block's steward waits for; and the home's, ~/`rel`/`laid`, which
+      a facility pool block's steward waits for (a pool sends no task of its own). Nothing here costs the payload a
+      worker. A job directory the worker cannot name (neither variable set), or not there, gets none: no steward.
+    Returns what it did (`install`: "ready" — the venv was there already — or "started"; `laid`: the marker's job, or
+    "" when none will be written), never the token."""
     import os
     import shutil
     import subprocess
@@ -1135,9 +1142,22 @@ def lay_down(rel: str, text: str, expires_at: float | None, cmd: str) -> dict[st
     with os.fdopen(fd, "w") as fh:
         fh.write(cmd + "\n")
     os.replace(script + ".new", script)
+    plain = bool(laid and sha and "/" not in laid and laid not in (".", ".."))
+    job = os.environ.get("SLURM_JOB_ID", "") + os.environ.get("PBS_JOBID", "")   # the snippet's own words
+    named = plain and bool(job) and "/" not in job and job not in (".", "..")
+    home = os.path.join(d, laid) if plain else ""
+    marker = os.path.join(d, "jobs", job, laid) if named else ""
+    # the install, then — READY, and the shipped counterpart.py in place by its sha256 — the home's marker and this
+    # block's; the job directory is the worker_init line's (`: >` writes nothing where it is missing)
+    step = ('o=$("$0" "$1" 2>&1); printf "%s\\n" "$o"; case "$o" in *HPCB_CP_READY*) '
+            'h=$( (sha256sum "$2" 2>/dev/null || shasum -a 256 "$2" 2>/dev/null) | cut -c1-64); '
+            'if [ -n "$3" ] && [ "$h" = "$3" ]; then for m in "$4" "$5"; do [ -z "$m" ] || : > "$m"; done; fi;; esac')
+    sh = shutil.which("bash") or "/bin/sh"
     with open(os.path.join(d, "install.log"), "ab") as log:
-        subprocess.Popen([shutil.which("bash") or "/bin/sh", script], cwd=d, stdin=subprocess.DEVNULL, stdout=log,
-                         stderr=log, close_fds=True, env={**os.environ, "HPCB_PY": sys.executable})
+        subprocess.Popen([sh, "-c", step, sh, script, os.path.join(d, "counterpart.py"), sha, home, marker], cwd=d,
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True,
+                         env={**os.environ, "HPCB_PY": sys.executable})
+    out["laid"] = job if named else ""
     out["install"] = "ready" if ready else "started"
     return out
 

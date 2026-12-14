@@ -122,8 +122,7 @@ def _as_main_built_it_gzipped(main: str, src: bytes) -> str:
     """main's command with only the shipped file's transfer changed — gzip-compressed, `gzip -dc` after the decode —
     and, after the write, the file in place checked against the shipped sha256 (review round 2 of the stewards: READY
     had been answered over an older file when the write failed), and, before its last word, the block stewards' prune
-    of jobs/ (stewards step 4: node_install.PRUNE_JOBS), after this version's marker (step 5:
-    node_install.install_marker)."""
+    of jobs/ (stewards step 4: node_install.PRUNE_JOBS)."""
     from hpc_bridge import node_install
 
     plain = base64.b64encode(src).decode()
@@ -137,9 +136,7 @@ def _as_main_built_it_gzipped(main: str, src: bytes) -> str:
                'echo "HPCB_CP_FAILED counterpart.py not written"; exit 0; fi; ')
     out = out.replace(written, checked)
     assert out != main and out.count("counterpart.py not written") == 1 and out.endswith("; echo HPCB_CP_READY")
-    # (stewards step 5) this version's install marker, which a facility block's steward waits for, then the prune
-    marker = f'rm -f "$d"/cp.*; : > "$d/cp.{sha[:12]}"; '
-    return out.removesuffix("echo HPCB_CP_READY") + marker + node_install.PRUNE_JOBS + "echo HPCB_CP_READY"
+    return out.removesuffix("echo HPCB_CP_READY") + node_install.PRUNE_JOBS + "echo HPCB_CP_READY"
 
 
 def test_the_install_command_is_mains_with_the_shipped_file_gzipped(monkeypatch):

@@ -29,6 +29,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -91,16 +92,18 @@ def test_the_ssh_snippet_is_byte_for_byte_what_step_4_wrote():
         f"{MAILBOX} --record blk-7 --walltime-s 3600 --dir $__hpcb_sd </dev/null >>$__hpcb_sd/steward.log 2>&1 & :")
 
 
-def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_the_install_and_the_credential():
+def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_its_own_blocks_lay_down():
     s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
     assert snippet_problems(s) == [] and "\n" not in s and s.endswith(" & :")
     for part in (f"--mailbox {MAILBOX}", f"--record {LABEL}", "--walltime-s 300", "--cred-wait-s 300",
-                 "--dir $__hpcb_sd", f"while [ ! -e $__hpcb_nh/{node_install.install_marker()} ]",
+                 "--dir $__hpcb_sd", "rm -f $__hpcb_sd/laid; ", "while [ ! -e $__hpcb_sd/laid ]",
                  "exec $__hpcb_nh/venv/bin/python "):
-        assert part in s                                # it waits for THIS version's install (its marker)
-    assert node_install.install_marker() == "cp." + hashlib.sha256(node_install.shipped()).hexdigest()[:12]
+        assert part in s                                # it waits for ITS OWN block's lay-down (a requeue's removed)
     for never in ("token", "credential", "Bearer", "proxy", "export "):
         assert never not in s                           # ids and paths only: never a value
+    pool = stewards.snippet(MAILBOX, "camp-0123456789ab", 300, wait=True)   # a pool block: no task of its own
+    assert "while [ ! -e $__hpcb_nh/laid ]" in pool and "rm -f" not in pool.split("__hpcb_s()")[0].split(
+        "steward.up;")[1] and snippet_problems(pool) == []
     ssh = stewards.snippet(MAILBOX, LABEL, 300)
     assert s.startswith(ssh[:ssh.index("$__hpcb_nh/venv/bin/python")])   # the same traps and directory as step 4's
     assert f"blk-{uuid.UUID(MAILBOX).hex[:12]}" == LABEL
@@ -110,20 +113,38 @@ def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_the_insta
             assert subprocess.run([BASH, "-n", "-c", text], capture_output=True).returncode == 0, text
 
 
+def test_the_facility_snippet_names_no_version_so_a_build_changes_no_config(monkeypatch):
+    """Review round 2, fix B: the config SENT is the user endpoint a facility routes to — so the snippet carries no
+    build's mark (round 1's `cp.<sha12>` changed it with every counterpart.py)."""
+    s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
+    sha = hashlib.sha256(node_install.shipped()).hexdigest()
+    monkeypatch.setattr(node_install, "shipped", lambda: b"# another build of counterpart.py\n")
+    assert stewards.snippet(MAILBOX, LABEL, 300, wait=True) == s              # another build: the same text
+    assert sha[:12] not in s and "cp." not in s
+    assert stewards.shipped_sha() == hashlib.sha256(b"# another build of counterpart.py\n").hexdigest()
+
+
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-def test_the_facility_snippet_waits_for_this_versions_install_then_starts_the_steward_as_a_direct_child(tmp_path):
-    """The first block on a facility home starts before its install lands — and the home may already hold an OLDER
-    install (another version's counterpart.py, venv/.ready, counterpart.json: Anvil's home holds step 3-4's): the
-    steward waits (a sleeping shell) for THIS version's marker, then starts — exec'd, so its parent is the batch shell
-    (PDEATHSIG) — with `--cred-wait-s`; and the batch shell's own work goes on meanwhile."""
+def test_the_facility_snippet_waits_for_its_own_blocks_lay_down_then_starts_the_steward_as_a_direct_child(tmp_path):
+    """The first block on a facility home starts before its lay-down lands — and the home may already hold an OLDER
+    install and an older credential (another version's counterpart.py, venv/.ready, counterpart.json, a credential
+    with its expiry: Anvil's home holds step 3-4's), and another job's lay-down marker: the steward waits (a sleeping
+    shell) for THIS block's marker, then starts — exec'd, so its parent is the batch shell (PDEATHSIG) — with
+    `--cred-wait-s`; and the batch shell's own work goes on meanwhile."""
     home = tmp_path / "home"
     nh = home / ".hpc-bridge" / "counterpart"
     (nh / "venv" / "bin").mkdir(parents=True)
     py = nh / "venv" / "bin" / "python"
     py.write_text('#!/bin/sh\necho "$PPID $*" > "$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID/ran"\nsleep 60\n')
     py.chmod(0o755)
-    for older in ("venv/.ready", "counterpart.json", "counterpart.py", "cp.0123456789ab"):   # an older install
+    for older in ("venv/.ready", "counterpart.json", "counterpart.py", "laid"):   # an older install, the home's mark
         (nh / older).write_text("{}")
+    (nh / "credential").write_text("older-token-0123456789\n")
+    (nh / "credential.exp").write_text(f"{time.time() + 86400!r}\n")             # an older credential, still good
+    (nh / "jobs" / "4241").mkdir(parents=True)
+    (nh / "jobs" / "4241" / "laid").touch()                                       # another job's lay-down
+    (nh / "jobs" / "4242").mkdir(parents=True)
+    (nh / "jobs" / "4242" / "laid").touch()                                       # a requeued run's: removed first
     s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
     env = {"HOME": str(home), "PATH": os.environ["PATH"], "SLURM_JOB_ID": "4242"}
     shell = subprocess.Popen([BASH, "-c", f"{s}; echo payload > {tmp_path}/payload; sleep 60"], env=env,
@@ -135,8 +156,8 @@ def test_the_facility_snippet_waits_for_this_versions_install_then_starts_the_st
             time.sleep(0.1)
         assert (tmp_path / "payload").exists()          # the payload never waits on the steward
         time.sleep(6.0)                                 # past one look of the waiter
-        assert not ran.exists()                          # an older install: not what it starts — it waits
-        (nh / node_install.install_marker()).touch()     # this version's install has landed
+        assert not ran.exists()                          # what the home holds already: not what it starts — it waits
+        (nh / "jobs" / "4242" / "laid").touch()          # this block's lay-down has landed
         deadline = time.monotonic() + 12
         while not ran.exists() and time.monotonic() < deadline:
             time.sleep(0.2)
@@ -149,20 +170,49 @@ def test_the_facility_snippet_waits_for_this_versions_install_then_starts_the_st
         shell.wait()
 
 
-def test_the_install_leaves_this_versions_marker_and_only_it(tmp_path):
-    """install_cmd's last step: this version's marker (another version's removed), which the waiter reads."""
-    if BASH is None:
-        pytest.skip("needs bash")
-    cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid"})
-    assert cmd.count(f'rm -f "$d"/cp.*; : > "$d/{node_install.install_marker()}"; ') == 1
+def _laid_by(tmp_path, monkeypatch, *, cmd: str, sha: str, env: dict[str, str]) -> tuple[dict, object]:
+    """counterpart.lay_down on a home in tmp_path, its background step waited for (install.log's last word)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for k in ("SLURM_JOB_ID", "PBS_JOBID"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
     nh = tmp_path / ".hpc-bridge" / "counterpart"
-    (nh / "venv").mkdir(parents=True)
-    (nh / "venv" / ".ready").touch()                     # the venv whole already: no PyPI here
-    (nh / "cp.0123456789ab").touch()                     # an older version's marker
-    out = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, timeout=60,
-                         env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]})
-    assert "HPCB_CP_READY" in out.stdout, out.stdout + out.stderr
-    assert sorted(p.name for p in nh.glob("cp.*")) == [node_install.install_marker()]
+    for job in env.values():
+        (nh / "jobs" / job).mkdir(parents=True, exist_ok=True)   # the worker_init line made it
+    got = counterpart.lay_down(node_install.COUNTERPART_DIR, TOKEN, 2_000_000_000.0, cmd, sha, stewards.LAID)
+    deadline = time.monotonic() + 10
+    while "HPCB_DONE" not in ((nh / "install.log").read_text() if (nh / "install.log").exists() else ""):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    time.sleep(0.3)                                      # the step after the install's last word
+    return got, nh
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize("var", ["SLURM_JOB_ID", "PBS_JOBID"])
+def test_the_lay_down_marks_its_own_job_and_the_home_only_after_ready_with_the_shipped_file(tmp_path, monkeypatch, var):
+    """Review round 2, fix B: the marker the steward waits for is written by the block's own lay-down, in the job
+    directory the worker_init line names (the same words, on Slurm and PBS), only once its install answered READY with
+    the shipped counterpart.py in place by its sha256 — after the credential and its expiry."""
+    body = "# this build's counterpart.py\n"
+    sha = hashlib.sha256(body.encode()).hexdigest()
+    job = "4242" if var == "SLURM_JOB_ID" else "4242.pbsserver"
+    put = f"printf %s {shlex.quote(body)} > counterpart.py; "
+    ok, nh = _laid_by(tmp_path / "ok", monkeypatch, cmd=f"{put}echo HPCB_CP_READY; echo HPCB_DONE", sha=sha,
+                      env={var: job})
+    assert ok["laid"] == job and (nh / "jobs" / job / "laid").exists() and (nh / "laid").exists()
+    assert (nh / "credential.exp").exists() and (nh / "credential").read_text().strip() == TOKEN
+    # not READY, another file in place, or no job named: no marker of the job (none of the home either, but the last)
+    _no, nh = _laid_by(tmp_path / "failed", monkeypatch, cmd=f"{put}echo HPCB_CP_FAILED x; echo HPCB_DONE", sha=sha,
+                      env={var: job})
+    assert not (nh / "jobs" / job / "laid").exists() and not (nh / "laid").exists()
+    _other, nh = _laid_by(tmp_path / "other", monkeypatch, cmd="printf old > counterpart.py; echo HPCB_CP_READY; "
+                         "echo HPCB_DONE", sha=sha, env={var: job})
+    assert not (nh / "jobs" / job / "laid").exists() and not (nh / "laid").exists()
+    blind, nh = _laid_by(tmp_path / "blind", monkeypatch, cmd=f"{put}echo HPCB_CP_READY; echo HPCB_DONE", sha=sha,
+                         env={})
+    assert blind["laid"] == "" and not list(nh.glob("jobs/*/laid")) and (nh / "laid").exists()
 
 
 # ---- through the real templates (MEPFacility.dispatch_uec) -----------------------------------------------------------
@@ -427,6 +477,22 @@ async def test_a_restarted_server_takes_its_sessions_key_back_flag_off_then_on(m
     assert prepared and hub.ended == prepared                                 # its own placement, unused: terminated
 
 
+async def test_a_restarted_server_of_another_build_takes_its_sessions_key_back(monkeypatch, hub, no_login):
+    """Review round 2, fix B (the reviewer's probe): an upgrade between the two servers (another counterpart.py) changes
+    nothing in the config sent, so the restarted server takes the gone server's key back — one block, one record — and
+    the facility routes the same terms to the same user endpoint."""
+    s1 = await _mep(monkeypatch, hub, on=True)
+    await _yes(s1)
+    k1, eid, wire = dict(_uec(s1)[stewards.KEY]), s1.state.endpoint_id, _sent(s1)
+    monkeypatch.setattr(node_install, "shipped", lambda: b"# the next release's counterpart.py\n")
+    s2 = await _mep(monkeypatch, hub, on=True, dead=True)
+    assert stewards.facility_reattach(s2, eid, _uec(s1)) == (True, k1)
+    await _gone_view(s2)
+    await _yes(s2)                                                            # no spend question: that block
+    assert _uec(s2)[stewards.KEY] == k1 and _sent(s2) == wire                 # the same config: its user endpoint
+    assert len(Ledger.open().open_blocks(eid)) == 1
+
+
 async def test_a_record_whose_mailbox_is_closed_is_never_reused_under_that_key(monkeypatch, hub, no_login):
     app = await _mep(monkeypatch, hub, on=True)
     await _yes(app)
@@ -504,6 +570,29 @@ async def test_must_ask_reads_the_key_the_request_is_sent_with_a_block_up_keeps_
     assert earlier.must_ask(s, rt)                                            # so e's block is a second one: asked
     stewards.use_facility_block(s, "compute", rt)
     assert _uec(s)[stewards.KEY] == ks                                        # and _fresh_block keeps it, the same
+
+
+@pytest.mark.parametrize("on", [False, True], ids=["flag-off", "flag-on"])
+async def test_a_pinned_session_before_its_first_bring_up_reaches_the_gone_servers_block_as_before(monkeypatch, hub,
+                                                                                                   no_login, on):
+    """Review round 2, fix A: a facility pinned at startup (HPC_BRIDGE_MACHINE, no endpoint id bound yet) still knows
+    its endpoint (earlier.bound_eid), so the key a request will be sent with is the gone server's record's — must_ask
+    answers as main did (False: that block is the one this reaches), and the first yes goes up on it, unasked."""
+    s1 = await _mep(monkeypatch, hub, on=on)
+    await _yes(s1)
+    first, eid = _uec(s1).get(stewards.KEY), s1.state.endpoint_id
+    s2 = await _mep(monkeypatch, hub, on=on, dead=True)
+    s2.state.endpoint_id = None                                               # the pin, before its first bring-up
+    assert earlier.bound_eid(s2) == eid
+    s2.earlier.clear()
+    await earlier.refresh(s2, earlier.bound_eid(s2), None, force=True)
+    rt = warmth._shape_runtime(s2, "compute")
+    rt.user_endpoint_config["account"] = ACCOUNT
+    assert [b.request for b in earlier._billing(s2)]                          # the gone server's block, named
+    assert earlier.must_ask(s2, rt) is False                                  # as main: the block this reaches
+    assert stewards.facility_send_key(s2, "compute", rt) == ("taken", first)
+    await _yes(s2)                                                            # no spend question first
+    assert _uec(s2).get(stewards.KEY) == first and len(Ledger.open().open_blocks(eid)) == 1
 
 
 async def test_a_left_block_of_another_key_on_the_same_partition_is_not_taken_for_gone(monkeypatch, hub, no_login):
@@ -590,7 +679,8 @@ async def test_the_lay_down_is_one_function_task_on_the_block_the_token_its_argu
     await _landed(app)
     (fn, args), = app.lay.functions
     assert fn is counterpart.lay_down
-    rel, tok, exp, cmd = args
+    rel, tok, exp, cmd, sha, laid = args
+    assert sha == stewards.shipped_sha() and laid == stewards.LAID
     assert rel == node_install.COUNTERPART_DIR and tok == TOKEN and exp > time.time() + 48 * 3600
     assert TOKEN not in cmd and "HPCB_PY" in cmd and "HPCB_CP_READY" in cmd                # its install, by any Python
     assert TOKEN not in json.dumps(app.built) and all(TOKEN not in c for c in app.lay.commands)

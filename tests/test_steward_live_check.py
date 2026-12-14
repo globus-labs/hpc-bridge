@@ -477,6 +477,7 @@ def test_the_facility_dry_run_prints_its_plan_bound_and_envelope_count(short):
     assert "facility route (its multi-user endpoint, zero SSH; Slurm)" in out and "5aafb4c1-" in out
     assert "block 2      the same terms in the same session, once block 1's ending grace has passed" in out
     assert "expect the SAME steward key and config" in out and "block 1's job CANCELLED in the scheduler's" in out
+    assert "with its End within 30 s of its steward's end() answer" in out
     assert ("0.25 SU a block × 2; 0.50 SU in all (the check's cap: 1.0 SU); at most 2 session blocks; the envelope's "
             "max_jobs counts every block (2)") in out, out
     assert "  pool " not in out and ACCOUNT not in out and not (short / "state").exists()
@@ -507,28 +508,37 @@ def test_each_facility_refusal_comes_before_anything(short, args, why):
     assert not (short / "state").exists()
 
 
-def test_the_earlier_jobs_sacct_passes_on_cancelled_is_info_while_not_caught_up_and_fails_otherwise():
-    """Review round 1, fix 7: the scheduler's truth, not the steward's word — CANCELLED passes; nothing terminal yet
-    is INFO (the accounting lags); another terminal state fails."""
+def test_the_earlier_jobs_sacct_passes_only_cancelled_at_its_stewards_end_is_info_with_no_end_and_fails_otherwise():
+    """Review round 2, fix F: the scheduler's truth, held against the steward's own word — CANCELLED with its End within
+    END_WINDOW_S of the `end()` answer passes; CANCELLED at another time fails (parsl's idle release also scancels as
+    the same user); no End yet is INFO; another end fails."""
     mod = _module()
-    assert mod.sacct_state("CANCELLED by 7012\n", "41") == "CANCELLED"
-    assert mod.sacct_state("a070.anvil.rcac.purdue.edu\nsacct 41: CANCELLED\n", "41") == "CANCELLED"   # a pool row
-    assert mod.sacct_state("a070\nsacct 41: none\n", "41") is None and mod.sacct_state("", "41") is None
-    assert mod.sacct_state("RUNNING\n", "41") == "RUNNING" and mod.sacct_state("OUT_OF_MEMORY\n", "41") == "OUT_OF_MEMORY"
+    assert mod.END_WINDOW_S == 30.0
+    assert mod.sacct_cmd("41") == "SLURM_TIME_FORMAT=%s sacct -j 41 -n -X -P -o State,End"
+    assert mod.sacct_read("CANCELLED by 7012|1797278432\n", "41") == ("CANCELLED", 1797278432.0)
+    assert mod.sacct_read("a070.anvil\nsacct 41: CANCELLED by 7012|1797278432\n", "41") == ("CANCELLED", 1797278432.0)
+    assert mod.sacct_read("a070\nsacct 41: none\n", "41") == (None, None) and mod.sacct_read("", "41") == (None, None)
+    assert mod.sacct_read("RUNNING|Unknown\n", "41") == ("RUNNING", None)
+    assert mod.sacct_read("OUT_OF_MEMORY|1797278432\n", "41") == ("OUT_OF_MEMORY", 1797278432.0)
+    at = 1797278430.0
     got: list[dict] = []
 
     def ex(name, ok, detail, *, info=False):
         got.append({"name": name, "ok": bool(ok), "info": info, "detail": detail})
 
-    for state in ("CANCELLED", "RUNNING", None, "COMPLETED"):
-        mod._sacct_expectation(ex, "e", {"job": "41", "state": state, "via": "run_shell"})
-    assert [(g["ok"], g["info"]) for g in got] == [(True, False), (False, True), (False, True), (False, False)]
+    for state, end in (("CANCELLED", at + 2), ("CANCELLED", at - 25), ("CANCELLED", at + 31), ("CANCELLED", at - 90),
+                       ("CANCELLED", None), ("RUNNING", None), (None, None), ("COMPLETED", at + 1)):
+        mod._sacct_expectation(ex, "e", {"job": "41", "state": state, "end": end, "end_at": at, "via": "run_shell"})
+    assert [(g["ok"], g["info"]) for g in got] == [(True, False), (True, False), (False, False), (False, False),
+                                                   (False, True), (False, True), (False, True), (False, False)]
+    assert "another cancel" in got[2]["detail"] and "parsl's idle release" in got[3]["detail"]
 
 
 def test_the_pool_rows_command_reads_the_earlier_job_within_its_task_walltime():
     mod = _module()
     cmd = mod.pool_cmd("41")
-    assert "sacct -j 41 -n -X -o State" in cmd and cmd.count("timeout 4 ") == 1 and 'echo "sacct 41: ' in cmd
+    assert "env SLURM_TIME_FORMAT=%s sacct -j 41 -n -X -P -o State,End" in cmd and cmd.count("timeout 4 ") == 1
+    assert 'echo "sacct 41: ' in cmd
     # at its worst: 3 reads of at most 4 s, 4 s apart: 24 s, within POOL_TASK_S with a margin; else 20 s, as before
     assert mod.POOL_TASK_S - 5 >= 3 * (4 + 4) and "r=$((t0 + 20 - $(date +%s)))" in cmd
     assert mod.pool_cmd(None) == mod.pool_cmd("41; rm -rf ~") == "hostname; sleep 20"   # never an unchecked id
@@ -579,11 +589,12 @@ async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_
                         for m in re.findall(r"printf %s '?([A-Za-z0-9+/=]{8,})'? \| base64 -d", str(command)))
 
     def submit(command):                                                      # block 1's job, read from block 2
-        if "sacct -j 41 -n -X -o State" in sent(command):
+        if "SLURM_TIME_FORMAT=%s sacct -j 41 -n -X -P -o State,End" in sent(command):
             sacct_reads.append(command)
             if len(sacct_reads) > 1:                                          # the accounting catches up on read 2
-                return _DoneFuture(_Res(0, "CANCELLED by 7012\n", ""))
-            return _DoneFuture(_Res(0, "RUNNING\n", ""))
+                end = int(check.blocks[0]["end_at"]) + 2                      # 2 s after its steward's end() answer
+                return _DoneFuture(_Res(0, f"CANCELLED by 7012|{end}\n", ""))
+            return _DoneFuture(_Res(0, "RUNNING|Unknown\n", ""))
         return real_submit(command)
 
     app.lay.submit = submit
@@ -621,9 +632,10 @@ async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_
     assert b1["job"] == "41" and b2["job"] == "42" and b1["key"] == b2["key"] and b1["lay_down"] == "ready"
     assert b1["stop"]["notice"].startswith("END ACCEPTED BY ITS STEWARD") and b2["stop"]["status"] == "draining"
     assert "`scancel 41`" in b1["stop"]["notice"]                             # the user's own, if it is still listed
-    assert b2["earlier_sacct"] == {"job": "41", "state": "CANCELLED", "reads": ["RUNNING", "CANCELLED"],
+    assert b2["earlier_sacct"] == {"job": "41", "state": "CANCELLED", "end": float(int(b1["end_at"]) + 2),
+                                   "end_at": b1["end_at"], "reads": ["RUNNING", "CANCELLED"],
                                    "via": "run_shell"}                        # the scheduler's truth, read again
-    assert names["block2.earlier_job_cancelled_in_sacct"]["ok"]
-    assert "41" in check.pool["command"] and "sacct -j 41 -n -X -o State" in check.pool["command"]
+    assert names["block2.earlier_job_cancelled_at_its_steward_end"]["ok"]
+    assert "41" in check.pool["command"] and "sacct -j 41 -n -X -P -o State,End" in check.pool["command"]
     assert [e["max_jobs"] for e in envelopes] == [3, 3]                       # every block of the run counted
     assert TOKEN not in json.dumps(check.report([]), default=str)

@@ -343,6 +343,17 @@ async def _credential(app: AppCtx, tok: str, *, wait_s: float) -> None:
 BLOCK_WAIT_S = 15   # after a SIGTERM, the most a block's batch shell waits for its steward's report (as job.sh's)
 
 
+LAID = "laid"   # a facility lay-down's marker: in the block's own job directory, and the home's (counterpart.lay_down)
+
+
+def shipped_sha() -> str:
+    """The sha256 of the node program this build ships (node_install.shipped): what a lay-down checks is in place on
+    the facility home before it marks the block laid (counterpart.lay_down)."""
+    import hashlib
+
+    return hashlib.sha256(node_install.shipped()).hexdigest()
+
+
 def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False) -> str:
     """The worker_init text that starts a block's steward (design §7): one line, ids and a path only — never a value,
     never the token (that is in the facility home's 0600 file). It runs in parsl's batch shell, before the launcher:
@@ -380,14 +391,19 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
     `wait` (a facility endpoint's block: `into_facility_wire`): there the node program's install and the credential
     arrive by a task on the block itself, after its first worker answered (`lay_down_soon`), so the first block on a
     facility home starts before they land. The steward is then started by a function whose body is an `if`
-    (`__hpcb_s`), run in the background: it waits, `sleep 5` at a time, for THIS version's install marker
-    (node_install.install_marker, `cp.<sha12>`: its counterpart.py the shipped one, its venv ready, counterpart.json
-    written) — never for whatever install a facility home already holds (an older version's counterpart.py has no
-    `--cred-wait-s` and would refuse to start) — then `exec`s the steward — the same process, so the steward is still a
-    direct child of the batch shell (PDEATHSIG) — with `--cred-wait-s <the walltime>`: the steward waits for a
-    credential of known, unexpired age before it registers. A sleeping shell is all it costs while it waits; it dies
-    with the job, as everything of the job does. An install that never lands leaves no steward, and the payload
-    unharmed."""
+    (`__hpcb_s`), run in the background: it waits, `sleep 5` at a time, for a lay-down marker (`LAID`) that
+    counterpart.lay_down writes only once its install answered READY with the shipped counterpart.py in place by its
+    sha256, after it wrote the fresh credential and its expiry. A session block (its record `facility_label(mailbox)`)
+    waits for ITS OWN block's marker, `$__hpcb_sd/laid` in its job directory (a requeued run's removed first) — never
+    for whatever install or credential a facility home already holds (an older version's counterpart.py, an earlier
+    session's credential or exchange). A pool block (its record the campaign's id) sends no task of its own, so it
+    waits for the home's, `$__hpcb_nh/laid`, which every lay-down writes the same way (and a pool is placed only once
+    this process's lay-down on that home landed: `_landed_covers`). The text names no version, so the config sent —
+    and the user endpoint it reaches — is the same across builds. Then it `exec`s the steward — the
+    same process, so the steward is still a direct child of the batch shell (PDEATHSIG) — with `--cred-wait-s <the
+    walltime>`: the steward waits for a credential of known, unexpired age before it registers. A sleeping shell is all
+    it costs while it waits; it dies with the job, as everything of the job does. A lay-down that never lands (or a
+    worker that cannot name the job's directory) leaves no steward, and the payload unharmed."""
     box = str(uuid.UUID(str(mailbox)))
     if not isinstance(record, str) or not _RECORD.match(record):
         raise ValueError(f"a steward's record is a plain label, not {record!r}")
@@ -405,7 +421,9 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
     out = "</dev/null >>$__hpcb_sd/steward.log 2>&1 & :"
     if not wait:
         return f"{head}{run} --dir $__hpcb_sd {out}"
-    return (f"{head}__hpcb_s() if true; then while [ ! -e $__hpcb_nh/{node_install.install_marker()} ]; do sleep 5; "
+    own = record == facility_label(box)   # a session block: its own lay-down's marker; a pool block: the home's
+    marker = f"$__hpcb_sd/{LAID}" if own else f"$__hpcb_nh/{LAID}"
+    return (f"{head}{f'rm -f {marker}; ' if own else ''}__hpcb_s() if true; then while [ ! -e {marker} ]; do sleep 5; "
             f"done; exec {run} --cred-wait-s {secs} --dir $__hpcb_sd; fi; __hpcb_s {out}")
 
 
@@ -814,7 +832,9 @@ def facility_send_key(app: AppCtx, shape: str | None, rt: Any,
     if rt is not None and shape is not None and not key_may_change(app, shape, rt):
         kept = cfg.get(KEY)
         return "kept", dict(kept) if isinstance(kept, Mapping) else None
-    eid = app.state.endpoint_id
+    from . import earlier
+
+    eid = earlier.bound_eid(app)   # a facility pinned at startup: its own id, before the first bring-up binds it
     if not eid:
         return "fresh", None
     found, key = facility_reattach(app, eid, cfg)
@@ -845,7 +865,9 @@ def use_facility_block(app: AppCtx, shape: str, rt: Any) -> None:
     (`PREPARED`): its key set (`facility_label`), and its row written under the record's ref (`facility_ref`); or
     none, its why written. Stewards off and nothing to take over: no key, nothing written, the config byte for byte as
     before. A local ledger write only: never the exchange."""
-    eid = app.state.endpoint_id
+    from . import earlier
+
+    eid = earlier.bound_eid(app)   # the same endpoint facility_send_key read (a startup pin before its first bring-up)
     if not eid:
         return
     uec = rt.user_endpoint_config
@@ -969,7 +991,8 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
         exp = loc.token[1] if tok is not None and loc.token is not None else None
         cmd = node_install.install_cmd(node_install.node_config(app, exchange.exchange_of(app).url), python=True)
         fut = await _send_when_idle(app, shape, rt, job, counterpart.lay_down,
-                                    (node_install.COUNTERPART_DIR, tok or "", exp, cmd), time.monotonic() + walltime_s,
+                                    (node_install.COUNTERPART_DIR, tok or "", exp, cmd, shipped_sha(), LAID),
+                                    time.monotonic() + walltime_s,
                                     keep=f"{eid}/{job}")
     except Exception:  # noqa: BLE001 - never sent: nothing of it is out (a send that raised kept nothing)
         return "install_failed"

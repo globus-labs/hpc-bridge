@@ -367,10 +367,12 @@ installed plugin only when that version changes); git tags mark releases.
   - the steward starts from worker_init (`stewards.snippet(…, wait=True)`, through `MEPFacility.dispatch_uec`): its
     line first, then the config's own worker_init — only where the facility's published template renders it as an
     ADDED line and the schema's bounds hold (`facility_renders`: Anvil, Delta, Polaris and Crux do), else no steward,
-    `not_rendered`. It waits, a sleeping shell, for THIS version's install to land (its marker, `cp.<sha12>`, which the
-    install writes last — an older install on the home is not it), then is exec'd (a direct child of the batch shell)
-    with `--cred-wait-s`: it registers only once a credential of known age is there (`credential.exp` beside it, not
-    past);
+    `not_rendered`. It waits, a sleeping shell, for ITS OWN block's lay-down to land (a marker in its job directory,
+    written from the block once its install answered READY with the shipped counterpart.py in place, after the fresh
+    credential — never what the home already holds; a pool block, with no task of its own, waits for the home's), then
+    is exec'd (a direct child of the batch shell) with `--cred-wait-s`: it registers only once a credential of known
+    age is there (`credential.exp` beside it, not past). The text names no version, so the config sent — the user
+    endpoint — is the same across builds;
   - the credential and the install arrive by ONE function task on the block itself, once its first worker answered,
     once per block job (`stewards.lay_down_soon`, `counterpart.lay_down`), sent only at a moment nothing of ours holds
     the block, decided under the lock at the send (its registration made off the lock; never just ahead of a
@@ -401,8 +403,9 @@ installed plugin only when that version changes); git tags mark releases.
     same terms, each stopped through its steward, the second once the first's ending grace has passed; the pool a run
     of its own beside one block, as its worst case alone is 0.73 SU of the 1 SU bound), with its dry run, spend
     refusals, and an envelope whose max_jobs counts every block. It reads the scheduler's truth, not the steward's
-    word: block 2 (or the pool's row) runs `sacct -j <block 1's job>` while it is up — CANCELLED passes, nothing
-    terminal yet is INFO;
+    word: block 2 (or the pool's row) reads block 1's job's State and End by `sacct` while it is up — CANCELLED with its
+    End within 30 s of its steward's `end()` answer passes (parsl's idle release also scancels as the same user),
+    another time or another end fails, no End yet is INFO;
   - the fake cluster gains the layered profile `stewards_pbs_mep` (`pbs_mep` + an exchange + stewards on; the venv built
     on the login node at boot; its queues said whole-node, as Polaris's) and the scripted cell
     `steward_end_drains_first` (A4 in product form: with the block up, its steward registered and a check of ours
