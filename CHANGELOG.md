@@ -179,6 +179,11 @@ installed plugin only when that version changes); git tags mark releases.
     that removes any `Bearer` value and every credential the process read. `end()` checks again right before its
     cancel runs and skips it once the payload exited (`status()` says what it did: `cancel`). `checkpoint(sig)` goes
     to the payload's processes, not job.sh's `( eval … )` subshell. No heartbeat follows an `exit` or `ending`.
+  - a steward's `started`, `exit` and `ending` go twice, the very same event with one `seq`, 1 s apart (best effort;
+    hpc-bridge drops a `seq` it already read): a read of the record's mailbox cut mid-stream (the server's budget, a
+    proxy, #274) could leave the exchange's end of that stream taking, and losing, the next message, so a cut now loses
+    at most one copy. Heartbeats go once. The copy is bounded by what is left of the event's resend window, so an exit
+    still ends within job.sh's 15 s wait (worst case 13 s; with a working exchange about 1 s more than before).
 - **A steward beside each `submit_job` job on an SSH route, behind `HPC_BRIDGE_STEWARDS` (default off)** (vault
   `Modules/stewards.md`, `Planned/Stewards.md` step 3; `src/hpc_bridge/stewards.py`, `config.py`, `context.py`,
   `server.py`, `jobs.py`, `ledger.py`, `exchange.py`, `login.py`, `swarm_sched.py`, `catalog/entry.py`,
