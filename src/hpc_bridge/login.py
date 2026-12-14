@@ -19,6 +19,9 @@ Two constraints are load-bearing:
   same set `globus-compute-endpoint login` requests) — with refresh tokens, so it is one browser
   round-trip for the lifetime of the install. Search is NOT requested: registry reads are anonymous
   for public entries; a `visible_to`-restricted registry would ask for it lazily via the same flow.
+  With stewards on (config.stewards), the exchange's scope joins it (`required_scopes`): a steward's
+  token is the one access token `exchange_token` refreshes from this login, so an existing login is
+  asked for that consent once.
 
 Globus Auth allows native clients an implicit redirect to `localhost:<any-port>` (the SDK's own
 LocalServerLoginFlowManager relies on it), so nothing needs registering.
@@ -108,14 +111,57 @@ def required_scopes(*, include_search: bool = False) -> dict[str, list[str]]:
     resolved from the SDK so it tracks upstream; parity with `globus-compute-endpoint login`).
     `include_search=True` adds Search read — only for a registry with non-public entries; public
     entries are read anonymously, so it is not part of the default consent."""
+    from . import config
     from .credentials import _required_scopes
 
     out = {rs: list(dict.fromkeys(scopes)) for rs, scopes in _required_scopes().items()}  # deduped, ordered
+    # with stewards on (config.stewards), the exchange's scope too: a steward's token comes from this one login (vault
+    # `Planned/Stewards.md` §8, A). An exchange of the user's own with no scope set needs none. The exchange's refresh
+    # token stays on this machine: the login node's copy holds the Compute and Auth records only (credentials).
+    if config.stewards() and (x := _exchange_scope()) is not None and x[1] not in out.setdefault(x[0], []):
+        out[x[0]].append(x[1])
     if include_search:
         out.setdefault("search.api.globus.org", [])
         if SEARCH_SCOPE not in out["search.api.globus.org"]:
             out["search.api.globus.org"].append(SEARCH_SCOPE)
     return out
+
+
+def _exchange_scope() -> tuple[str, str] | None:
+    from .exchange import exchange_scope
+
+    return exchange_scope()
+
+
+def exchange_token(app_factory: Callable | None = None) -> tuple[str, float | None] | None:
+    """A freshly refreshed access token for the exchange (the stewards' credential, vault `Planned/Stewards.md` §8) and
+    when it expires, from the stored login — the app's authorizer for the exchange's resource server, refreshed as
+    `LoginFlow.check_stored_login(force_refresh=True)` does: one call to Globus Auth's token endpoint (network: call it
+    off the event loop). None when no exchange scope applies, when the stored login holds none (the user has not
+    consented to it), or when Globus Auth did not give one. Never prompts; never logs or raises the token."""
+    x = _exchange_scope()
+    if x is None:
+        return None
+    rs, scope = x
+    try:
+        app = (app_factory or _default_app_factory)(None)
+        if rs not in app.scope_requirements:   # stewards off: the stored login may still hold it (a flag flipped)
+            app.add_scope_requirements({rs: [scope]})
+        # login_required() builds and caches the authorizers with the login-on-error handler OFF (as
+        # check_stored_login): get_authorizer() below can never start the SDK's own stdin login
+        if app.login_required():
+            return None
+        authorizer = app.get_authorizer(rs)
+        invalidate = getattr(authorizer, "handle_missing_authorization", None)
+        if callable(invalidate):
+            invalidate()   # the SDK's own "this access token is no good": the ensure below refreshes it
+        authorizer.ensure_valid_token()
+        tok, exp = getattr(authorizer, "access_token", None), getattr(authorizer, "expires_at", None)
+    except Exception:  # noqa: BLE001 - no token, whatever the reason: the placement says `consent`
+        return None
+    if not isinstance(tok, str) or not tok:
+        return None
+    return tok, float(exp) if isinstance(exp, int | float) else None
 
 
 def _remote_session() -> bool:

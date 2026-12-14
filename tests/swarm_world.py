@@ -12,6 +12,9 @@ laptop cannot reach:
   is dead: every call still reaches its counterpart and runs; every answer is lost. A mailbox's read still takes its
   messages (the real one listens on a transport of its own).
   `reconnect()` (hpc-bridge rebuilding its client) is counted in `reconnects`; with `heals_on_reconnect` it ends `deaf`.
+  A record's mailbox (a job's, for its steward: hpc_bridge.stewards) holds every event kind a steward sends —
+  `started`, `heartbeat`, `exit`, `ending` — posted by a `FakeSteward` (`steward(mailbox, …)`), and `read_events`
+  takes them all; `read_fails` makes a read fail (the exchange unreachable), `mailbox_fails` a new mailbox.
 - the job's start (`FakeExchange.start`): what PBS does when the swarm's job runs — the fake scheduler marks it running
   (its `stime` the world's clock) and the FROZEN job.sh hpc-bridge submitted runs under bash, with a nodefile,
   `$PBS_JOBID` and the stub launchers on PATH. The stub `ssh` is faithful where it matters on Aurora: the remote
@@ -225,14 +228,38 @@ class FakeExchange:
         self.ended: list[str] = []               # the mailboxes hpc-bridge terminated (`end_mailbox`)
         self.end_fails: str | None = None        # set: `end_mailbox` fails with it (the exchange unreachable)
         self.adopted: list[str] = []    # the tokens hpc-bridge's own client was told to use (adopt_token)
+        self.read_fails: str | None = None      # set: `read_events` fails with it (the exchange unreachable)
+        self.mailbox_fails: str | None = None   # set: `new_mailbox` fails with it
+        self.reads: list[str] = []              # each mailbox `read_events` read, in order
         self.started: list[list[str]] = []
         self._sched: Any = None
         self._reaped: set[str] = set()
 
     def new_mailbox(self) -> str:
+        if self.mailbox_fails:
+            raise ConnectionError(self.mailbox_fails)
         box = str(uuid.uuid4())
         self.boxes[box] = []
         return box
+
+    async def read_events(self, mailbox: str, keep, *, budget_s: float) -> None:
+        """Every event waiting in `mailbox`, each taken off and handed to `keep` at once (as the real read: a transport
+        of its own, so `deaf` does not stop it); `read_fails` makes the read fail before it takes anything."""
+        self.reads.append(mailbox)
+        if self.read_fails:
+            raise ConnectionError(self.read_fails)
+        while self.boxes.get(mailbox):
+            keep(self.boxes[mailbox].pop(0))
+
+    def post(self, mailbox: str, event: Any) -> None:
+        """A message sent into `mailbox` (a steward's `push_event`; or anything else a sender put there): it waits
+        there until read."""
+        self.boxes.setdefault(mailbox, []).append(dict(event) if isinstance(event, dict) else event)
+
+    def steward(self, mailbox: str, **identity: Any) -> FakeSteward:
+        """A steward of the record whose mailbox is `mailbox` (its identity: `host`, `job`, `scheduler`, `record`,
+        `end_time`), posting its events through this exchange."""
+        return FakeSteward(self, mailbox, **identity)
 
     async def read_started(self, mailbox: str, keep) -> None:
         # deaf or not: the real read listens on a transport of its own, not hpc-bridge's dead listener
@@ -345,15 +372,61 @@ class FakeExchange:
         return made
 
 
+class FakeSteward:
+    """A job's steward as the exchange sees it (vault `Planned/Stewards.md` §3): each event one v1 JSON object with its
+    `agent`, a `seq` (1 for `started`, then +1 each), its own clock `t` (the world's clock unless given) and its job's
+    identity, posted into the record's mailbox. `again(ev)` posts an event once more (a resend after a lost
+    acknowledgement: the same seq)."""
+
+    def __init__(self, hub: FakeExchange, mailbox: str, *, host: str = "a001", job: str = "1001",
+                 scheduler: str = "slurm", record: str = "job-000000000000", end_time: float | None = None) -> None:
+        self.hub, self.mailbox = hub, mailbox
+        self.agent = str(uuid.uuid4())
+        self.seq = 0
+        self.identity = {"record": record, "scheduler": scheduler, "job": job, "task": None, "host": host}
+        self.end_time = end_time
+        self.sent: list[dict] = []
+
+    def _send(self, kind: str, t: float | None, **fields: Any) -> dict:
+        self.seq += 1
+        ev = {"v": 1, "kind": kind, "agent": self.agent, "seq": self.seq,
+              "t": self.hub.clock.t if t is None else t, **self.identity, **fields}
+        self.hub.post(self.mailbox, ev)
+        self.sent.append(ev)
+        return ev
+
+    def started(self, t: float | None = None) -> dict:
+        return self._send("started", t, end_time=self.end_time,
+                          timings={"t0": 0.0, "t_proc": 0.05, "t_imported": 0.1, "t_registered": 0.2, "t_running": 0.25})
+
+    def heartbeat(self, t: float | None = None) -> dict:
+        return self._send("heartbeat", t)
+
+    def exit(self, rc: int | None, t: float | None = None) -> dict:
+        return self._send("exit", t, rc=rc)
+
+    def ending(self, reason: str, t: float | None = None) -> dict:
+        return self._send("ending", t, reason=reason, signal="TERM", t_signal=self.hub.clock.t if t is None else t)
+
+    def again(self, ev: dict) -> None:
+        self.hub.post(self.mailbox, ev)
+
+
 class _ProcessClient:
-    """A server process's client of the FakeExchange: the calls and the token are the exchange's."""
+    """A server process's client of the FakeExchange: the calls are the exchange's; the token it was told to use is its
+    own (`token_held`), and recorded on the exchange (`adopted`)."""
 
     def __init__(self, hub: FakeExchange) -> None:
         self.hub = hub
         self.url = hub.url
+        self._held: tuple[bool, float | None] = (False, None)
 
     def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
+        self._held = (bool(tok), expires_at)
         self.hub.adopt_token(tok, expires_at)
+
+    def token_held(self) -> tuple[bool, float | None]:
+        return self._held
 
     def reconnect(self, at: float | None = None) -> None:
         self.hub.reconnect(at)
@@ -366,6 +439,9 @@ class _ProcessClient:
 
     async def read_started(self, mailbox: str, keep) -> None:
         await self.hub.read_started(mailbox, keep)
+
+    async def read_events(self, mailbox: str, keep, *, budget_s: float) -> None:
+        await self.hub.read_events(mailbox, keep, budget_s=budget_s)
 
     async def end_mailbox(self, mailbox: str) -> None:
         await self.hub.end_mailbox(mailbox)

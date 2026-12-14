@@ -1,0 +1,959 @@
+"""Stewards, hpc-bridge's side, for `submit_job` jobs on SSH routes (vault `Planned/Stewards.md`, step 3;
+`Modules/stewards.md`). Written failing first: the module and its seams did not exist on refactor/node-roles (4d673e7).
+
+What is pinned, per the design's rules (§1) and its unit items for jobs (§11):
+- R1: one flag, read only by `config.stewards()`, default `config.STEWARDS_DEFAULT`, carried as AppCtx.stewards;
+- R2/R3: "no steward" is first-class — with the flag off no row is written and job.sh is byte for byte what it was;
+  with it on, every placement can answer none (each `why_none`); steward evidence never moves a job or envelope row;
+- R4: the affected tests run under both settings (`flag`);
+- R5: no product wording says "opt-in" or "experimental", and no answer names the flag;
+- §4/§5: one mailbox per record; `read_events` with the dedup by (agent, seq); `close_ended` idempotent and after a
+  restart;
+- §6: each evidence value and its words — first-hand "running"/"exited"/"ending", silence only after a read that
+  succeeded, and never `down`, ended or lost on silence;
+- §7: placement's order and bound; the footprint rule; the job.sh lines (bash -n, no token; under bash: the 15 s wait
+  only after `steward.up`, the payload runs when the steward fails);
+- §8: the token from the login (scope with the flag on), or handed in (`stewards.hand_token`), only in the 0600 file.
+
+The world: the free login shape is this machine's bash with a fake Slurm on its PATH (tests/fake_sched.py), the stub
+`uv` of tests/swarm_world.py (the node program's install), and its FakeExchange (the record's mailbox, the stewards'
+events, posted by a FakeSteward). Nothing reaches a network, Globus or a real scheduler.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import shutil
+import stat
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from hpc_bridge import config, jobs, login, node_install, server, stewards, swarm_sched
+from hpc_bridge.ledger import Ledger, Owner
+from hpc_bridge.models import PartitionShape
+from hpc_bridge.profile import Profile
+from hpc_bridge.server import AppCtx
+from tests.fake_sched import FakeSched
+from tests.fakes import FakeFacility
+from tests.swarm_world import EID, FakeClock, FakeExchange, LoginRunner, _stubs
+
+BASH = shutil.which("bash")
+pytestmark = [pytest.mark.skipif(BASH is None, reason="needs bash")]
+
+WHOLE = PartitionShape(name="main", kind="whole_node", cores=4, memory_gb=16.0, billing={"cpu": 1.0})
+SLICED = PartitionShape(name="shared", kind="per_core", cores=4, memory_gb=16.0, mem_per_core_mb=1024,
+                        billing={"cpu": 1.0})
+TOKEN = "xchg-access-token-for-the-tests-0123456789abcdef"   # never in a script, a command or an answer
+HOUR = 3600.0
+STEWARD_MARKS = ("__hpcb_sw", "__hpcb_t0", "--role steward", "steward.up", "steward.log")
+
+
+# ---- the world ------------------------------------------------------------------------------------------------------
+
+def _world(tmp: Path, *, on: bool, node_exchange: str | None = None, exchange: FakeExchange | None = None,
+           clock: FakeClock | None = None) -> SimpleNamespace:
+    sched = FakeSched(tmp / "sched", user="u")
+    home = tmp / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    f = FakeFacility()
+    f.workers = 1
+    f.profile = SimpleNamespace(scheduler="slurm", scheduler_options=None, node_proxy=None, node_exchange=node_exchange)
+    f.partitions = [WHOLE, SLICED]
+    f.account_required = False
+    app = AppCtx(facility=f, profile=Profile(), stewards=on)
+    app.state.endpoint_id = EID
+    app.machine = "fakehpc"
+    app.scratch_root = str(tmp / "scratch")
+    app.batch_autoloop = False
+    clock = clock or FakeClock()
+    w = SimpleNamespace(tmp=tmp, sched=sched, home=home, app=app, stubs=_stubs(tmp), clock=clock)
+    w.login = LoginRunner(w)
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: w.login
+    w.exchange = exchange or FakeExchange(clock)
+    app.exchange = w.exchange.view()
+    return w
+
+
+@pytest.fixture(params=[False, True], ids=["stewards-off", "stewards-on"])
+def flag(request):
+    """R4: the affected tests run with stewards off and on."""
+    return request.param
+
+
+@pytest.fixture
+def no_login(monkeypatch):
+    """No hpc-bridge login on this machine holds the exchange's scope: login.exchange_token gives none."""
+    calls: list[int] = []
+
+    def none(app_factory=None):   # no token
+        calls.append(1)
+
+    monkeypatch.setattr(login, "exchange_token", none)
+    return calls
+
+
+@pytest.fixture
+def w(tmp_path, flag, monkeypatch, no_login):
+    """Stewards per `flag`; with them on, a token handed in (the live seam), good for 48 h."""
+    w = _world(tmp_path, on=flag)
+    monkeypatch.setattr(stewards, "_now", w.clock)
+    if flag:
+        stewards.hand_token(w.app, TOKEN, w.clock.t + 48 * HOUR)
+    return w
+
+
+@pytest.fixture
+def on(tmp_path, monkeypatch, no_login):
+    """Stewards on, a token handed in."""
+    w = _world(tmp_path, on=True)
+    monkeypatch.setattr(stewards, "_now", w.clock)
+    stewards.hand_token(w.app, TOKEN, w.clock.t + 48 * HOUR)
+    return w
+
+
+async def _submit(app, **kw):
+    kw.setdefault("command", "echo hello")
+    kw.setdefault("partition", "main")
+    kw.setdefault("walltime", "01:00:00")
+    out = await server._submit_job(app, **kw)
+    if out.phase == "needs_confirmation":
+        out = await server._submit_job(app, confirm_spend=True, **kw)
+    assert out.phase in ("queued", "running"), out
+    return out
+
+
+def _script(w, job_id: str) -> str:
+    return (Path(w.app.scratch_root) / "jobs" / job_id / "job.sh").read_text()
+
+
+def _led(w) -> Ledger:
+    from hpc_bridge import batch
+
+    return batch.ledger_of(w.app)
+
+
+def _box(w, job_id: str) -> dict | None:
+    return _led(w).steward_box("job", job_id)
+
+
+def _rows(w) -> int:
+    return int(_led(w)._con.execute("select count(*) from steward_box").fetchone()[0])
+
+
+# ---- R1: one flag, read once ---------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
+def test_a_truthy_flag_turns_stewards_on(monkeypatch, value):
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", value)
+    assert config.stewards() is True
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "false", "No", "off"])
+def test_unset_or_falsy_is_off_and_unset_is_the_default(monkeypatch, capsys, value):
+    if value is None:
+        monkeypatch.delenv("HPC_BRIDGE_STEWARDS", raising=False)
+        assert config.stewards() is config.STEWARDS_DEFAULT is False
+    else:
+        monkeypatch.setenv("HPC_BRIDGE_STEWARDS", value)
+        assert config.stewards() is False
+    assert capsys.readouterr().err == ""
+
+
+def test_an_invalid_flag_is_the_default_said_on_stderr(monkeypatch, capsys):
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "maybe")
+    assert config.stewards() is config.STEWARDS_DEFAULT
+    assert "'maybe'" in capsys.readouterr().err
+
+
+def test_the_default_is_the_one_constant_and_an_app_carries_it():
+    assert config.STEWARDS_DEFAULT is False
+    assert AppCtx(facility=FakeFacility(), profile=Profile()).stewards is config.STEWARDS_DEFAULT
+
+
+@pytest.mark.parametrize(("value", "want"), [(None, "False"), ("1", "True"), ("off", "False")])
+def test_the_server_reads_the_flag_once_when_it_starts(value, want):
+    """The real start: a fresh interpreter imports the server and builds its app through the lifespan."""
+    env = {k: v for k, v in os.environ.items() if k != "HPC_BRIDGE_STEWARDS"}
+    if value is not None:
+        env["HPC_BRIDGE_STEWARDS"] = value
+    env["PYTHONPATH"] = str(Path(server.__file__).resolve().parents[1])
+    code = ("import asyncio; from hpc_bridge import server\n"
+            "async def main():\n"
+            "    async with server.lifespan(server.mcp) as app:\n"
+            "        print(server.STEWARDS, app.stewards)\n"
+            "asyncio.run(main())")
+    p = subprocess.run([sys_executable(), "-c", code], capture_output=True, text=True, env=env, timeout=120)
+    assert p.returncode == 0, p.stderr[-2000:]
+    assert p.stdout.strip().splitlines()[-1] == f"{want} {want}", p.stdout
+
+
+def sys_executable() -> str:
+    import sys
+
+    return sys.executable
+
+
+def test_only_config_reads_the_variable():
+    """R1 and R5: the variable's name is in config.py alone among the product's files — nothing else reads it, and no
+    answer can name it."""
+    src = Path(server.__file__).resolve().parent
+    named = sorted(str(p.relative_to(src)) for p in src.rglob("*") if p.is_file() and p.suffix in (".py", ".sh", ".md",
+                                                                                                   ".yaml", ".json")
+                   and "HPC_BRIDGE_STEWARDS" in p.read_text(errors="replace"))
+    assert named == ["config.py"], named
+
+
+# ---- R5: the words ---------------------------------------------------------------------------------------------------
+
+_BANNED = re.compile(r"opt-in|opt in|experimental|HPC_BRIDGE_STEWARDS|lease|dead-man|heartbeat lost", re.I)
+
+
+def test_no_steward_wording_says_opt_in_or_experimental_or_names_the_flag():
+    text = Path(stewards.__file__).read_text()
+    assert not re.search(r"opt-in|experimental|HPC_BRIDGE_STEWARDS", text, re.I)
+    led_rows = [stewards.Evidence(v, host="a001", since=1.0, at=2.0, read_at=3.0, rc=3, reason=r)
+                for v in stewards.EVIDENCE for r in (None, *stewards.REASONS)]
+    for e in led_rows:
+        for ended in (False, True):
+            said = stewards.words([e], ended=ended)
+            assert not _BANNED.search(said), said
+
+
+# ---- placement (§7) ---------------------------------------------------------------------------------------------------
+
+async def test_with_stewards_off_placement_writes_nothing_and_reaches_nothing(tmp_path, monkeypatch, no_login):
+    w = _world(tmp_path, on=False)
+    got = await stewards.place(w.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement()
+    assert _rows(w) == 0 and w.login.commands == [] and w.login.functions == [] and w.exchange.boxes == {}
+    assert no_login == []
+
+
+async def test_a_placement_installs_writes_the_token_and_makes_the_records_mailbox(on):
+    got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got.why_none is None and str(uuid.UUID(got.mailbox)) == got.mailbox, got
+    assert got.mailbox in on.exchange.boxes
+    box = _box(on, "job-0123456789ab")
+    assert box["mailbox"] == got.mailbox and box["why_none"] is None and box["exchange"] == on.exchange.url
+    # the install, in the stewards' own login session (never Jobs mode's internal one)
+    home = on.home / node_install.COUNTERPART_DIR
+    assert (home / "venv" / "bin" / "python").exists() and (home / "counterpart.json").exists()
+    sessions = {d.name for d in (Path(on.app.scratch_root) / "sessions").iterdir()}
+    assert stewards.STEWARD_SESSION in sessions, sessions
+    # the token: in the 0600 file, by a function task alone — never in a command's text
+    cred = home / "credential"
+    assert cred.read_text().strip() == TOKEN and stat.S_IMODE(cred.stat().st_mode) == 0o600
+    assert [f[0] for f in on.login.functions] == ["write_secret"]
+    assert all(TOKEN not in c for c in on.login.commands)
+
+
+async def test_a_second_placement_reuses_the_install_and_the_credential_it_covers(on):
+    await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    n = len(on.login.commands)
+    got = await stewards.place(on.app, "job", "job-0123456789ac", walltime_s=2 * HOUR, footprint_ok=True)
+    assert got.mailbox is not None and got.mailbox != _box(on, "job-0123456789ab")["mailbox"]   # one per record
+    assert len(on.login.commands) == n and len(on.login.functions) == 1
+
+
+@pytest.mark.parametrize(("why", "kw"), [("array", {"array": True}), ("small", {"footprint_ok": False})])
+async def test_the_modes_rule_answers_none_with_why(on, why, kw):
+    args = {"walltime_s": HOUR, "footprint_ok": True, **kw}
+    got = await stewards.place(on.app, "job", "job-0123456789ab", **args)
+    assert got == stewards.Placement(None, why)
+    assert _box(on, "job-0123456789ab")["why_none"] == why and _box(on, "job-0123456789ab")["mailbox"] is None
+    assert on.login.commands == [] and on.exchange.boxes == {}
+
+
+async def test_nodes_that_cannot_reach_the_exchange_get_no_steward(tmp_path, monkeypatch, no_login):
+    w = _world(tmp_path, on=True, node_exchange="none")
+    stewards.hand_token(w.app, TOKEN, time.time() + 48 * HOUR)
+    got = await stewards.place(w.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, "unreachable") and w.login.commands == []
+
+
+@pytest.mark.parametrize("known", ["direct", "proxy", None])
+async def test_known_or_unknown_reach_is_tried(tmp_path, monkeypatch, no_login, known):
+    w = _world(tmp_path, on=True, node_exchange=known)
+    stewards.hand_token(w.app, TOKEN, time.time() + 48 * HOUR)
+    got = await stewards.place(w.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got.mailbox is not None, got
+
+
+async def test_no_exchange_token_is_consent(tmp_path, monkeypatch, no_login):
+    w = _world(tmp_path, on=True)
+    got = await stewards.place(w.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, "consent") and no_login == [1]
+    assert w.login.commands == [] and w.exchange.boxes == {}
+
+
+async def test_a_token_that_would_not_outlive_the_job_by_an_hour_is_token_short(on):
+    stewards.hand_token(on.app, TOKEN, on.clock.t + 1.5 * HOUR)
+    got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, "token_short")
+    got = await stewards.place(on.app, "job", "job-0123456789ac", walltime_s=0.25 * HOUR, footprint_ok=True)
+    assert got.mailbox is not None
+
+
+async def test_the_login_gives_the_token_when_none_was_handed_in(tmp_path, monkeypatch):
+    w = _world(tmp_path, on=True)
+    monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: ("from-login-token-abc", time.time() + 48 * HOUR))
+    got = await stewards.place(w.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got.mailbox is not None
+    assert (w.home / node_install.COUNTERPART_DIR / "credential").read_text().strip() == "from-login-token-abc"
+    assert w.exchange.adopted[-1] == "from-login-token-abc"   # the server's own client takes it too
+
+
+async def test_a_token_handed_to_place_is_used(tmp_path, monkeypatch, no_login):
+    w = _world(tmp_path, on=True)
+    got = await stewards.place(w.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True,
+                               token=("handed-token-xyz", time.time() + 48 * HOUR))
+    assert got.mailbox is not None and no_login == []
+    assert (w.home / node_install.COUNTERPART_DIR / "credential").read_text().strip() == "handed-token-xyz"
+    assert "handed-token-xyz" not in repr(w.app) and "handed-token-xyz" not in repr(stewards.local(w.app))
+
+
+async def test_an_exchange_with_no_auth_needs_no_token(tmp_path, monkeypatch, no_login):
+    monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://127.0.0.1:9/v1")   # one of the user's own, no scope set
+    monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
+    w = _world(tmp_path, on=True)
+    got = await stewards.place(w.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got.mailbox is not None and w.login.functions == [] and no_login == []
+
+
+async def test_an_install_still_running_is_installing_and_the_next_placement_waits_on_the_same_call(on, monkeypatch):
+    calls, gate = [], asyncio.Event()
+
+    async def slow(app, url, session):
+        calls.append(session)
+        assert not app.lock.locked()   # never under app.lock
+        await gate.wait()   # then installed (None)
+
+    monkeypatch.setattr(swarm_sched, "install", slow)
+    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 0.3)
+    got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, "installing")
+    got = await stewards.place(on.app, "job", "job-0123456789ac", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, "installing")
+    gate.set()
+    got = await stewards.place(on.app, "job", "job-0123456789ad", walltime_s=HOUR, footprint_ok=True)
+    assert got.mailbox is not None
+    assert calls == [stewards.STEWARD_SESSION]   # one install, never a second copy beside it
+
+
+async def test_an_install_past_the_sync_wait_is_installing(on, monkeypatch):
+    async def running(app, url, session):
+        return "running", "its install, task t-1, is still running there"
+
+    monkeypatch.setattr(swarm_sched, "install", running)
+    got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, "installing")
+
+
+async def test_a_failed_install_is_install_failed(on):
+    (on.home / ".pypi_needs_proxy").write_text("")   # the stub uv cannot reach PyPI: HPCB_CP_FAILED
+    got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, "install_failed")
+    assert on.login.functions == [] and on.exchange.boxes == {}
+
+
+async def test_a_credential_that_could_not_be_written_is_install_failed(on, monkeypatch):
+    async def refused(app, tok):
+        raise RuntimeError("the function task failed")
+
+    monkeypatch.setattr(node_install, "write_credential", refused)
+    got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, "install_failed") and on.exchange.boxes == {}
+
+
+async def test_a_mailbox_that_could_not_be_made_is_mailbox(on):
+    on.exchange.mailbox_fails = "the exchange is unreachable"
+    got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, "mailbox")
+
+
+async def test_the_whole_placement_is_bounded(on, monkeypatch):
+    async def hangs(app, url, session):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(swarm_sched, "install", hangs)
+    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 0.2)
+    t0 = time.monotonic()
+    got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert time.monotonic() - t0 < 2.0 and got.why_none == "installing"
+    stewards.local(on.app).install[1].cancel()
+
+
+@pytest.mark.parametrize(("kw", "ok"), [
+    ({"whole_node": True, "memory_gb": None, "cores": None, "shape": None}, True),     # whole nodes
+    ({"whole_node": False, "memory_gb": 4.0, "cores": 2, "shape": SLICED}, True),      # 4 GB stated
+    ({"whole_node": False, "memory_gb": 3.9, "cores": 2, "shape": SLICED}, False),
+    ({"whole_node": False, "memory_gb": None, "cores": 4, "shape": SLICED}, True),     # 4 cores × 1 GB a core
+    ({"whole_node": False, "memory_gb": None, "cores": 2, "shape": SLICED}, False),    # 2 GB
+    ({"whole_node": False, "memory_gb": None, "cores": 2, "shape": None}, False),      # unknown: small
+])
+def test_the_footprint_rule(kw, ok):
+    assert stewards.footprint_ok(**kw) is ok
+
+
+# ---- the job.sh lines (§7) -----------------------------------------------------------------------------------------
+
+async def test_with_stewards_off_job_sh_has_no_steward_line_and_no_row(tmp_path, monkeypatch, no_login):
+    w = _world(tmp_path, on=False)
+    out = await _submit(w.app)
+    text = _script(w, out.job.job_id)
+    assert not any(m in text for m in STEWARD_MARKS), text
+    assert _rows(w) == 0 and w.exchange.boxes == {}
+
+
+async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(tmp_path, monkeypatch, no_login):
+    """R3: the flag-on script, its steward lines taken out, is byte for byte the flag-off script (the same job id and
+    spec): stewards change nothing else."""
+    w = _world(tmp_path, on=True)
+    spec = jobs.spec_of(w.app, command="sleep 30; exit 3", session_id="default", account=None, partition="main",
+                        nodes=None, cores=None, memory_gb=None, gpus=None, whole_node=None, walltime="00:05:00",
+                        array=None, depends_on=None)
+    kw = {"job_id": "job-0123456789ab", "envelope_id": "env-0123456789ab", "spec": spec, "deadline": time.time()}
+    off = jobs.job_script(w.app, **kw)
+    assert off == jobs.job_script(w.app, **kw, steward=None)
+    box = str(uuid.uuid4())
+    with_sw = jobs.job_script(w.app, **kw, steward=box)
+    first, start, wait = jobs.steward_lines("job-0123456789ab", box, spec.walltime_s)
+    added = [first, *start, *wait]
+    assert [ln for ln in with_sw.split("\n") if ln not in added] == off.split("\n")
+    assert len(with_sw.split("\n")) == len(off.split("\n")) + 5
+    lines = with_sw.split("\n")
+    directives = [i for i, ln in enumerate(lines) if ln.startswith("#SBATCH")]
+    assert lines.index(first) == directives[-1] + 1                          # first after the directives
+    assert lines.index(start[1]) > lines.index('__hpcb_task="${SLURM_ARRAY_TASK_ID:-${PBS_ARRAY_INDEX:-}}"')
+    assert lines.index(start[1]) < next(i for i, ln in enumerate(lines) if "ENDPOINT_VENV_SCRUB" in ln)
+    assert lines.index(wait[1]) == next(i for i, ln in enumerate(lines) if ln.startswith('echo "$__hpcb_rc"')) + 2
+    assert lines[lines.index(wait[1]) + 1] == 'exit "$__hpcb_rc"'
+    assert f"--mailbox {box} --record job-0123456789ab --payload --walltime-s 300" in start[1]
+
+
+async def test_a_submitted_job_sh_with_a_steward_parses_and_holds_no_token(on):
+    out = await _submit(on.app, command="sleep 30; exit 3", walltime="00:05:00")
+    text = _script(on, out.job.job_id)
+    box = _box(on, out.job.job_id)
+    assert box["mailbox"] and f"--mailbox {box['mailbox']}" in text and f"--record {out.job.job_id}" in text
+    assert TOKEN not in text
+    p = subprocess.run([BASH, "-n", str(Path(on.app.scratch_root) / "jobs" / out.job.job_id / "job.sh")],
+                       capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    assert all(TOKEN not in c for c in on.login.commands)                # nor any command sent
+
+
+async def test_a_job_with_no_steward_placed_has_the_flag_off_script(tmp_path, monkeypatch, no_login):
+    """A none (here `small`) writes its row, and the job's script is exactly as with stewards off."""
+    w = _world(tmp_path, on=True)
+    stewards.hand_token(w.app, TOKEN, time.time() + 48 * HOUR)
+    out = await _submit(w.app, partition="shared", cores=1)
+    assert _box(w, out.job.job_id)["why_none"] == "small"
+    assert not any(m in _script(w, out.job.job_id) for m in STEWARD_MARKS)
+
+
+# ---- job.sh under bash ------------------------------------------------------------------------------------------------
+
+_STUB = r"""#!/bin/sh
+# a stand-in steward ($STEWARD_MODE): records its argv; `up` registers (steward.up) and ends 1 s after the payload's
+# exit code appears; `hang` registers and never ends; `fail` exits at once, never registered
+dir=""; prev=""
+for a in "$@"; do [ "$prev" = "--dir" ] && dir="$a"; prev="$a"; done
+printf '%s\n' "$*" >> "$HOME/steward.argv"
+case "${STEWARD_MODE:-up}" in
+  fail) exit 1;;
+  hang) echo "agent t" > "$dir/steward.up"; echo $$ > "$dir/steward.pid"; while :; do sleep 1; done;;
+  up) echo "agent t" > "$dir/steward.up"
+      while [ ! -e "$dir/exit_code" ]; do sleep 0.05; done; sleep 1; echo reported >> "$dir/steward.reported";;
+esac
+"""
+
+
+async def _frozen(on, command: str) -> tuple[Path, str]:
+    out = await _submit(on.app, command=command, walltime="00:05:00")
+    path = Path(on.app.scratch_root) / "jobs" / out.job.job_id / "job.sh"
+    py = on.home / node_install.COUNTERPART_DIR / "venv" / "bin" / "python"
+    py.write_text(_STUB)
+    py.chmod(0o755)
+    return path, out.job.job_id
+
+
+def _run(on, path: Path, mode: str, *, installed: bool = True) -> tuple[subprocess.CompletedProcess, float]:
+    if not installed:
+        shutil.rmtree(on.home / node_install.COUNTERPART_DIR / "venv")
+    env = {**on.login.env(), "SLURM_JOB_ID": "1001", "STEWARD_MODE": mode}
+    t0 = time.monotonic()
+    p = subprocess.run([BASH, str(path)], cwd=str(path.parent), env=env, capture_output=True, text=True, timeout=60)
+    return p, time.monotonic() - t0
+
+
+async def test_job_sh_waits_for_a_registered_steward_to_report_the_exit(on):
+    path, _ = await _frozen(on, "sleep 1; echo payload-ran > out.txt; exit 3")   # the steward is up by then
+    p, took = _run(on, path, "up")
+    d = path.parent
+    assert p.returncode == 3 and (d / "exit_code").read_text().strip() == "3"
+    assert (d / "steward.reported").exists() and 1.9 < took < 10, took   # it waited for the report, then ended
+    argv = (on.home / "steward.argv").read_text()
+    assert "--role steward" in argv and "--payload" in argv and f"--dir {d}" in argv and "--t0 " in argv
+
+
+async def test_job_sh_runs_the_payload_when_the_steward_fails_and_never_waits(on):
+    path, _ = await _frozen(on, "echo payload-ran; exit 0")
+    p, took = _run(on, path, "fail")
+    assert p.returncode == 0 and "payload-ran" in p.stdout and took < 5, (p.stdout, p.stderr, took)
+    assert not (path.parent / "steward.up").exists()
+
+
+async def test_job_sh_runs_the_payload_where_the_node_program_is_not_installed(on):
+    path, _ = await _frozen(on, "echo payload-ran; exit 5")
+    p, took = _run(on, path, "up", installed=False)
+    assert p.returncode == 5 and "payload-ran" in p.stdout and took < 5
+    assert not (on.home / "steward.argv").exists()
+
+
+async def test_job_sh_waits_at_most_15_s_for_a_steward_that_never_reports(on):
+    path, _ = await _frozen(on, "sleep 1; exit 7")
+    try:
+        p, took = _run(on, path, "hang")
+        assert p.returncode == 7 and 15.0 < took < 31.0, took
+    finally:   # a real steward dies with its script (PDEATHSIG); the stand-in is ended here
+        pid = path.parent / "steward.pid"
+        if pid.exists():
+            subprocess.run(["kill", pid.read_text().strip()], check=False)
+
+
+# ---- reading (§4) ----------------------------------------------------------------------------------------------------
+
+async def _placed(on, job_id: str = "job-0123456789ab") -> str:
+    got = await stewards.place(on.app, "job", job_id, walltime_s=HOUR, footprint_ok=True)
+    assert got.mailbox is not None
+    return got.mailbox
+
+
+async def test_a_read_keeps_every_kind_and_drops_duplicates_by_agent_and_seq(on):
+    box = await _placed(on)
+    sw = on.exchange.steward(box, host="a001", job="1001", record="job-0123456789ab", end_time=on.clock.t + 300)
+    started = sw.started()
+    hb = sw.heartbeat()
+    sw.again(hb)                 # a resend after a lost acknowledgement: the same seq
+    sw.again(started)
+    assert await stewards.read(on.app, "job", "job-0123456789ab") is True
+    [s] = _led(on).stewards_of("job", "job-0123456789ab")
+    assert (s["agent"], s["host"], s["native"], s["state"], s["last_seq"]) == (sw.agent, "a001", "1001", "up", 2)
+    assert s["started_at"] == on.clock.t and s["t_started"] == started["t"] and s["end_time"] == on.clock.t + 300
+    assert on.exchange.boxes[box] == []                    # taken off the exchange
+    sw.exit(3)
+    sw.ending("signal")
+    assert await stewards.read(on.app, "job", "job-0123456789ab") is True
+    [s] = _led(on).stewards_of("job", "job-0123456789ab")
+    assert (s["state"], s["rc"], s["reason"], s["last_seq"]) == ("ending", 3, "signal", 4)
+
+
+async def test_an_older_seq_after_a_newer_one_is_dropped(on):
+    box = await _placed(on)
+    sw = on.exchange.steward(box)
+    sw.started()
+    hb = sw.heartbeat()
+    ex = sw.exit(0)
+    on.exchange.boxes[box] = [on.exchange.boxes[box][0], ex, hb]   # the exit read before the heartbeat
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    [s] = _led(on).stewards_of("job", "job-0123456789ab")
+    assert s["state"] == "exited" and s["last_seq"] == 3 and s["rc"] == 0
+
+
+async def test_events_that_are_not_a_stewards_are_ignored(on):
+    box = await _placed(on)
+    sw = on.exchange.steward(box)
+    good = sw.started()
+    for bad in ({**good, "v": 2}, {**good, "agent": "not-a-uuid"}, {**good, "seq": True}, {**good, "seq": 0},
+                {**good, "kind": "run"}, "a string", {**good, "host": "a001; rm -rf ~", "seq": 9}):
+        on.exchange.post(box, bad)
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    rows = _led(on).stewards_of("job", "job-0123456789ab")
+    assert len(rows) == 1 and rows[0]["host"] == "a001"   # the bad host is dropped, never kept as said
+    assert rows[0]["last_seq"] == 9
+
+
+async def test_a_failed_read_says_why_and_keeps_the_last_success(on):
+    box = await _placed(on)
+    on.exchange.steward(box).started()
+    assert await stewards.read(on.app, "job", "job-0123456789ab") is True
+    ok_at = _box(on, "job-0123456789ab")["read_at"]
+    on.clock.advance(30)
+    on.exchange.read_fails = "the exchange is unreachable"
+    assert await stewards.read(on.app, "job", "job-0123456789ab") is False
+    b = _box(on, "job-0123456789ab")
+    assert b["read_at"] == ok_at and "unreachable" in b["read_error"]
+    on.exchange.read_fails = None
+    assert await stewards.read(on.app, "job", "job-0123456789ab") is True
+    assert _box(on, "job-0123456789ab")["read_error"] is None
+
+
+async def test_a_record_with_no_mailbox_is_never_read(on):
+    await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=False)
+    assert await stewards.read(on.app, "job", "job-0123456789ab") is None
+    assert await stewards.read(on.app, "job", "job-0000000000ff") is None
+    assert on.exchange.reads == []
+
+
+# ---- evidence and its words (§6) ---------------------------------------------------------------------------------
+
+def _ev(on, job="job-0123456789ab"):
+    return stewards.evidence(_led(on), "job", job, on.clock.t)
+
+
+async def test_no_steward_is_none_and_says_nothing(on):
+    assert _ev(on, "job-0000000000ff") == [stewards.Evidence("none")]               # no row
+    await stewards.place(on.app, "job", "job-0000000000fe", walltime_s=HOUR, footprint_ok=False)
+    assert _ev(on, "job-0000000000fe") == [stewards.Evidence("none")]               # no mailbox
+    await _placed(on)
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    assert _ev(on) == [stewards.Evidence("none")]                                   # no `started` read
+    assert stewards.words(_ev(on)) == ""
+
+
+async def test_a_started_steward_heard_lately_is_running_on_its_host_since_t(on):
+    box = await _placed(on)
+    sw = on.exchange.steward(box, host="a017")
+    sw.started(t=on.clock.t - 5)
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    on.clock.advance(60)
+    sw.heartbeat()
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    [e] = _ev(on)
+    assert e.value == "running" and e.host == "a017"
+    said = stewards.words([e])
+    assert "running on a017 since " + stewards._when(on.clock.t - 65) in said and "first-hand" in said, said
+    assert stewards.words([e], ended=True) == ""                       # the scheduler says it ended: nothing of now
+
+
+async def test_silence_counts_only_after_a_read_that_succeeded(on):
+    box = await _placed(on)
+    on.exchange.steward(box, host="a017").started()
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    heard = on.clock.t
+    on.clock.advance(120)
+    on.exchange.read_fails = "the laptop slept"
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    assert [e.value for e in _ev(on)] == ["unread"] and stewards.words(_ev(on)) == ""   # our silence, not its
+    on.exchange.read_fails = None
+    await stewards.read(on.app, "job", "job-0123456789ab")                               # nothing came
+    [e] = _ev(on)
+    assert e.value == "silent" and e.at == heard
+    said = stewards.words([e])
+    assert "last heard at " + stewards._when(heard) in said and "the scheduler" in said, said
+    assert not re.search(r"\b(down|lost|ended|dead|gone)\b", said, re.I), said
+
+
+async def test_a_read_older_than_silent_s_is_unread(on):
+    box = await _placed(on)
+    on.exchange.steward(box).started()
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    on.clock.advance(stewards.SILENT_S + 1)
+    assert [e.value for e in _ev(on)] == ["unread"]
+
+
+@pytest.mark.parametrize(("send", "value", "said"), [
+    (lambda sw: sw.exit(3), "exited", "exited 3"),
+    (lambda sw: sw.exit(None), "exited", "exit code it could not read"),
+    (lambda sw: sw.ending("walltime"), "ending", "walltime"),
+    (lambda sw: sw.ending("signal"), "ending", "cancelled"),
+    (lambda sw: sw.ending("end"), "ending", "cancelled"),
+    (lambda sw: sw.ending("script_exited"), "ending", "job script exited"),
+])
+async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, send, value, said):
+    box = await _placed(on)
+    sw = on.exchange.steward(box, host="a017")
+    sw.started()
+    ev = send(sw)
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    [e] = _ev(on)
+    assert e.value == value and e.at == ev["t"]
+    text = stewards.words([e])
+    assert said in text and f"`{ev['kind']}`" in text and "first-hand" in text, text
+    assert stewards._when(ev["t"]) in text and "on a017" in text
+    assert stewards.words([e], ended=True) == text                     # an event read stays true after the end
+
+
+# ---- status (§6: what an answer may say) -------------------------------------------------------------------------
+
+async def test_status_states_the_stewards_evidence_and_never_moves_a_state_on_it(w):
+    out = await _submit(w.app, command="sleep 60")
+    jid, native = out.job.job_id, out.job.native_id
+    w.sched.set(native, state="RUNNING", reason="None", elapsed=10)
+    box = _box(w, jid)
+    if w.app.stewards:
+        sw = w.exchange.steward(box["mailbox"], host="a017", job=native, record=jid)
+        sw.started()
+    st = await server._status(w.app, jid)
+    assert st.phase == "running" and st.job.state == "RUNNING"
+    if w.app.stewards:
+        assert "Its steward reports it running on a017" in st.notice, st.notice
+    else:
+        assert box is None and "steward" not in st.notice
+    w.clock.advance(stewards.SILENT_S + 30)
+    st = await server._status(w.app, jid)
+    assert st.phase == "running" and st.job.state == "RUNNING"            # silence never ends a job
+    if w.app.stewards:
+        assert "last heard at" in st.notice and "the scheduler" in st.notice, st.notice
+
+
+async def test_status_quotes_the_exit_and_the_scheduler_decides_the_state(on):
+    out = await _submit(on.app, command="sleep 30; exit 3")
+    jid, native = out.job.job_id, out.job.native_id
+    on.sched.set(native, state="RUNNING", reason="None", elapsed=10)
+    sw = on.exchange.steward(_box(on, jid)["mailbox"], host="a017", job=native, record=jid)
+    sw.started()
+    sw.exit(3)
+    st = await server._status(on.app, jid)
+    assert st.phase == "running" and st.job.state == "RUNNING"            # first-hand exit: the scheduler's state stays
+    assert "exited 3" in st.notice and "the scheduler's accounting follows" in st.notice, st.notice
+    on.sched.set(native, state="FAILED", exit="3:0", elapsed=40, end_time=time.time())
+    st = await server._status(on.app, jid)
+    assert st.phase == "failed" and "exited 3" in st.notice
+
+
+async def test_with_no_steward_status_says_what_it_said_before(tmp_path, monkeypatch, no_login):
+    """The same job and the same scheduler readings, stewards off and on with no steward heard: the same answer."""
+    answers = []
+    for i, flag in enumerate((False, True)):
+        w = _world(tmp_path / str(i), on=flag)
+        monkeypatch.setattr(stewards, "_now", w.clock)
+        if flag:
+            stewards.hand_token(w.app, TOKEN, time.time() + 48 * HOUR)
+        out = await _submit(w.app, command="sleep 60")
+        w.sched.set(out.job.native_id, state="RUNNING", reason="None", elapsed=10)
+        st = await server._status(w.app, out.job.job_id)
+        answers.append((st.phase, re.sub(r"job-[0-9a-f]{12}|env-[0-9a-f]{12}|\b\d{4,}\b", "#", st.notice or "")))
+    assert answers[0] == answers[1], answers
+
+
+# ---- R3: the same records with and without steward events --------------------------------------------------------
+
+_JOB_COLS = ("state", "sched_state", "exit_code", "charged", "committed", "meter_source", "worst_case", "reason",
+             "native_id", "ended_at", "cancel_requested")
+_ENV_COLS = ("state", "spent", "committed", "cap", "unledgered_hold")
+
+
+async def test_the_same_meter_readings_give_the_same_job_and_envelope_rows_with_and_without_steward_events(
+        tmp_path, monkeypatch, no_login):
+    got = []
+    for i, flag in enumerate((False, True)):
+        w = _world(tmp_path / str(i), on=flag)
+        monkeypatch.setattr(stewards, "_now", w.clock)
+        if flag:
+            stewards.hand_token(w.app, TOKEN, time.time() + 48 * HOUR)
+        out = await _submit(w.app, command="sleep 30; exit 3")
+        jid, native = out.job.job_id, out.job.native_id
+        sw = w.exchange.steward(_box(w, jid)["mailbox"], job=native, record=jid) if flag else None
+        w.sched.set(native, state="RUNNING", reason="None", elapsed=20)
+        if sw:
+            sw.started()
+            sw.heartbeat()
+        await server._status(w.app, jid)
+        if sw:
+            sw.exit(3)
+            sw.ending("signal")
+        end = time.time()
+        w.sched.set(native, state="FAILED", exit="3:0", elapsed=40, end_time=end)
+        await server._status(w.app, jid)
+        led = _led(w)
+        j = led.job(jid)
+        e = led.envelope(j["envelope_id"])
+        row = {c: j[c] for c in _JOB_COLS}
+        row["ended_at"] = row["ended_at"] is not None
+        row["native_id"] = row["native_id"] is not None
+        got.append((row, {c: e[c] for c in _ENV_COLS}))
+    assert got[0] == got[1], got
+
+
+# ---- closing (§4) ----------------------------------------------------------------------------------------------------
+
+async def test_close_ended_closes_a_records_mailboxes_once_the_scheduler_says_it_ended(on):
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    box = _box(on, jid)["mailbox"]
+    sw = on.exchange.steward(box, job=native, record=jid)
+    sw.started()
+    assert await stewards.close_ended(on.app) == 0                       # still live: nothing closed
+    assert on.exchange.ended == []
+    sw.exit(0)                                                          # waits for the last read
+    _led(on).update_job(jid, state="done")
+    assert await stewards.close_ended(on.app) == 1
+    assert set(on.exchange.ended) == {sw.agent, box} and _box(on, jid)["closed_at"] is not None
+    assert _led(on).stewards_of("job", jid)[0]["state"] == "exited"      # the last read took it first
+    assert await stewards.close_ended(on.app) == 0                       # idempotent
+    assert len(on.exchange.ended) == 2
+
+
+async def test_close_ended_waits_while_the_exchange_cannot_be_read(on):
+    out = await _submit(on.app, command="sleep 30")
+    jid = out.job.job_id
+    _led(on).update_job(jid, state="cancelled")
+    on.exchange.read_fails = "unreachable"
+    assert await stewards.close_ended(on.app) == 0 and _box(on, jid)["closed_at"] is None
+    on.exchange.read_fails = None
+    assert await stewards.close_ended(on.app) == 1
+
+
+async def test_close_ended_after_a_restart_closes_what_a_gone_server_left(on, tmp_path):
+    out = await _submit(on.app, command="sleep 30")
+    jid = out.job.job_id
+    box = _box(on, jid)["mailbox"]
+    on.app.ledger.close()
+    on.app.ledger = None
+    # another server process: its own app and session, nothing of the first one's memory; the same exchange
+    w2 = _world(on.tmp, on=False, exchange=on.exchange, clock=on.clock)   # stewards off now: the records keep theirs
+    w2.app.batch_owner = Owner(host=Owner.here().host, pid=os.getpid() + 100_000)
+    w2.app.ledger = Ledger.open()
+    stewards.hand_token(w2.app, TOKEN, time.time() + 48 * HOUR)
+    w2.app.ledger.update_job(jid, state="failed")
+    assert await stewards.close_ended(w2.app) == 1 and box in on.exchange.ended
+
+
+async def test_a_stop_that_cancels_the_job_closes_its_mailbox(on):
+    out = await _submit(on.app, command="sleep 60")
+    jid, native = out.job.job_id, out.job.native_id
+    on.sched.set(native, state="RUNNING", reason="None", elapsed=10)
+    box = _box(on, jid)["mailbox"]
+    on.exchange.steward(box, job=native, record=jid).started()
+    for _ in range(4):
+        st = await server._stop_endpoint(on.app, jobs="cancel")
+        if st.status == "down":
+            break
+    assert st.status == "down", st
+    assert _led(on).job(jid)["state"] == "cancelled" and _box(on, jid)["closed_at"] is not None
+    assert box in on.exchange.ended
+
+
+async def test_a_connect_closes_what_an_earlier_process_left(on, monkeypatch):
+    from hpc_bridge import connect, swarm_nodes
+
+    out = await _submit(on.app, command="sleep 60")
+    _led(on).update_job(out.job.job_id, state="done")
+
+    async def connected(app, *a, **kw):
+        return "connected"
+
+    monkeypatch.setattr(connect, "_connect_facility", connected)
+    monkeypatch.setattr(swarm_nodes, "ensure_loop", lambda app: None)
+    assert await server._connect_facility(on.app, "fakehpc") == "connected"
+    assert _box(on, out.job.job_id)["closed_at"] is not None
+
+
+async def test_a_refused_job_closes_the_mailbox_its_placement_made(on):
+    on.sched.knob(refuse=True)
+    out = await server._submit_job(on.app, command="echo x", partition="main", walltime="01:00:00")
+    out = await server._submit_job(on.app, command="echo x", partition="main", walltime="01:00:00", confirm_spend=True)
+    assert out.phase == "refused", out
+    [b] = [dict(r) for r in _led(on)._con.execute("select * from steward_box")]
+    assert b["mailbox"] and await stewards.close_ended(on.app) == 1 and b["mailbox"] in on.exchange.ended
+
+
+# ---- the login's scope and token (§8) --------------------------------------------------------------------------------
+
+def test_the_login_asks_the_exchanges_scope_only_with_stewards_on(monkeypatch):
+    from hpc_bridge.exchange import exchange_scope
+
+    monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_URL", raising=False)
+    monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
+    rs, scope = exchange_scope()
+    monkeypatch.delenv("HPC_BRIDGE_STEWARDS", raising=False)
+    off = login.required_scopes()
+    assert rs not in off and set(off) == {"auth.globus.org", "funcx_service"}
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "1")
+    got = login.required_scopes()
+    assert got[rs] == [scope] and {k: v for k, v in got.items() if k != rs} == off
+    monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://127.0.0.1:9/v1")   # the user's own, no auth: no scope
+    assert login.required_scopes() == off
+
+
+def test_the_login_floor_shipped_to_a_login_node_never_holds_the_exchange(monkeypatch):
+    """The exchange's refresh token stays on this machine: the credentials copied to a login node are the endpoint's
+    floor (credentials._required_scopes), whatever the flag."""
+    from hpc_bridge.credentials import _required_scopes
+    from hpc_bridge.exchange import exchange_scope
+
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "1")
+    assert exchange_scope()[0] not in _required_scopes()
+
+
+class _Authorizer:
+    def __init__(self) -> None:
+        self.access_token, self.expires_at, self.invalidated = "old-token", 1.0, False
+
+    def handle_missing_authorization(self) -> bool:
+        self.invalidated = True
+        return True
+
+    def ensure_valid_token(self) -> None:
+        if self.invalidated:
+            self.access_token, self.expires_at = "fresh-token", 2_000_000_000
+
+
+class _App:
+    def __init__(self, required: bool) -> None:
+        self.required, self.added, self.authorizer = required, {}, _Authorizer()
+        self.scope_requirements: dict = {}
+
+    def add_scope_requirements(self, req) -> None:
+        self.added.update(req)
+
+    def login_required(self) -> bool:
+        return self.required
+
+    def get_authorizer(self, rs):
+        assert rs in self.added
+        return self.authorizer
+
+
+def test_a_stewards_token_is_freshly_refreshed_from_the_stored_login(monkeypatch):
+    monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_URL", raising=False)
+    monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
+    app = _App(required=False)
+    assert login.exchange_token(lambda m: app) == ("fresh-token", 2_000_000_000.0)
+    assert app.authorizer.invalidated                                   # refreshed, never the cached one
+    assert login.exchange_token(lambda m: _App(required=True)) is None   # no consent to the exchange: none
+
+
+def test_no_exchange_scope_means_no_token_is_asked(monkeypatch):
+    monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
+    assert login.exchange_token(lambda m: pytest.fail("no app is built")) is None
+
+
+# ---- the registry field (§10) ----------------------------------------------------------------------------------------
+
+def test_node_exchange_is_optional_and_reaches_the_profile():
+    import yaml
+
+    from hpc_bridge.catalog.entry import CatalogEntry, Compute
+
+    assert Compute.model_fields["node_exchange"].default is None
+    seed = Path(server.__file__).resolve().parent / "catalog" / "seed" / "anvil.yaml"
+    [anvil] = [CatalogEntry.model_validate(r) for r in yaml.safe_load(seed.read_text()) if r["id"] == "anvil"]
+    personal = anvil.route("personal")
+    assert anvil.compute.node_exchange == personal.compute.node_exchange == "direct"
+    assert personal.profile_kwargs()["node_exchange"] == "direct"
+    with pytest.raises(ValueError):
+        Compute.model_validate({**anvil.compute.model_dump(), "node_exchange": "sometimes"})
+
+
+def test_exchange_of_takes_the_login_token_when_the_client_needs_one(on):
+    from hpc_bridge import exchange
+
+    on.exchange.adopted.clear()
+    exchange.exchange_of(on.app)
+    assert on.exchange.adopted == [TOKEN]
+    exchange.exchange_of(on.app)                                       # it holds a good one now: not again
+    assert on.exchange.adopted == [TOKEN]
+    on.app.exchange.adopt_token("a-swarms-token", time.time() + 600)   # one that expires within the hour
+    exchange.exchange_of(on.app)
+    assert on.exchange.adopted[-1] == TOKEN
+

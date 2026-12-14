@@ -9,8 +9,11 @@ until read, and any process of the user's Globus identity reads them (`read_star
 Everything else hpc-bridge hears of the counterparts is in their answers (a renewal's, a command's). Everything goes as
 JSON (A1): a pickled call is refused before it is read.
 
-`Exchange` is the whole of what hpc_bridge.swarm_sched and swarm_nodes use; the tests give the server their own
-(tests/swarm_world.py).
+A job's steward (hpc_bridge.stewards) pushes more: `started`, a `heartbeat` every 30 s, `exit` and `ending`, into its
+record's own mailbox, made the same way at the placement; `read_events` reads every kind, bounded by a budget.
+
+`Exchange` is the whole of what hpc_bridge.swarm_sched, swarm_nodes and stewards use; the tests give the server their
+own (tests/swarm_world.py).
 `AcademyExchange` is the real one (academy-py, a required dependency: the user's ruling of 2026-12-02): the hosted
 exchange (`HPC_BRIDGE_EXCHANGE_URL`, else Academy's). Its token is a swarm's: the user's `hpc-bridge confirm` sign-in
 asks for the exchange's scope too (`exchange_scope()`: academy-py's own `AcademyExchangeScopes` for the hosted
@@ -25,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import uuid
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -71,14 +75,37 @@ class Exchange(Protocol):
         nothing."""
         ...
 
+    async def read_events(self, mailbox: str, keep: Callable[[dict[str, Any]], None], *, budget_s: float) -> None:
+        """EVERY event waiting in `mailbox` (a steward's `started`, `heartbeat`, `exit`, `ending`), each handed to
+        `keep` the moment it is read, as `read_started` does. It stops when the mailbox is empty (an idle listen of
+        1 s) or `budget_s` is spent — what is left waits for the next read. Raises when the read itself failed (the
+        exchange unreachable, or a listen that hung past the budget): that read is no evidence of silence."""
+        ...
+
     async def end_mailbox(self, mailbox: str) -> None:
         """A closed swarm's mailbox, terminated on the exchange (nothing if it is gone)."""
         ...
 
 
+TOKEN_MARGIN_S = 3600.0   # a token that expires within this is replaced by a longer one, where this process has one
+
+
+def wants_token(ex: Any, now: float) -> bool:
+    """Does exchange client `ex` need a token: it holds none, or one that expires within TOKEN_MARGIN_S? A client that
+    cannot say (`token_held`) is taken to need one."""
+    held = getattr(ex, "token_held", None)
+    if not callable(held):
+        return True
+    tok, exp = held()
+    return not tok or (exp is not None and float(exp) - now < TOKEN_MARGIN_S)
+
+
 def exchange_of(app: AppCtx) -> Any:
     """The app's exchange, connected on first use — with the newest live swarm's token, if the ledger holds one (a
-    process that starts while a swarm runs: its calls to the counterparts need that swarm's token)."""
+    process that starts while a swarm runs: its calls to the counterparts need that swarm's token). Where this process
+    holds the login's exchange token for the stewards (hpc_bridge.stewards: refreshed from the login, or handed in), the
+    client takes it whenever it holds no token or one that expires within an hour: the same identity and scope as a
+    swarm's, so a swarm's calls are not affected."""
     if app.exchange is None:
         from . import batch
 
@@ -86,6 +113,9 @@ def exchange_of(app: AppCtx) -> Any:
         got = batch.ledger_of(app).newest_exchange_token()
         if got is not None:
             app.exchange.adopt_token(*got)
+    login_token = getattr(app.steward_local, "token", None)
+    if login_token is not None and wants_token(app.exchange, time.time()):
+        app.exchange.adopt_token(*login_token)
     return app.exchange
 
 
@@ -110,8 +140,13 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         return cls(os.environ.get("HPC_BRIDGE_EXCHANGE_URL", "").strip() or DEFAULT_URL, None)
 
     def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
-        """This client's calls use `tok` from now on (a swarm's, from the user's confirmation)."""
+        """This client's calls use `tok` from now on (a swarm's, from the user's confirmation; or the login's, for the
+        stewards)."""
         self._token, self._expires_at = tok, expires_at
+
+    def token_held(self) -> tuple[bool, float | None]:
+        """(whether this client holds a token, when it expires: None unknown) — never the token itself."""
+        return bool(self._token), self._expires_at
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token}"} if self._token else {}
@@ -173,22 +208,41 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         bound to it, through the guarded listen), each message read once and handed to `keep` at once — the ledger
         then holds it (swarm_nodes._hear_started)."""
         from academy.identifier import AgentId
-        from academy.message import ActionRequest
 
         await self._user()   # the factory, with the swarm's token
         box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
         transport = await self._factory._create_transport(mailbox_id=box)
         try:
             async for m in transport.listen(timeout=1.0):
-                body = getattr(m, "body", None)
-                if isinstance(body, dict) and body.get("kind") == "action-request":   # as the transport leaves it
-                    body = ActionRequest.model_validate(body)
-                if isinstance(body, ActionRequest) and body.action == "event":
-                    for a in body.get_args():
-                        if isinstance(a, dict) and a.get("kind") == "started":
-                            keep(a)
+                for a in _events(m):
+                    if a.get("kind") == "started":
+                        keep(a)
         except TimeoutError:
             pass
+        finally:
+            await transport.close()
+
+    async def read_events(self, mailbox: str, keep: Callable[[dict[str, Any]], None], *, budget_s: float) -> None:
+        """Every event waiting in a record's mailbox (the stewards'), handed to `keep` the moment it is read: a short
+        listen on a transport of its own, as `read_started`, which ends when the mailbox is empty (idle 1 s) or the
+        budget is spent between two messages. A listen that hangs is cut 2 s past the budget, and that read FAILED
+        (TimeoutError): no evidence of silence."""
+        from academy.identifier import AgentId
+
+        await self._user()   # the factory, with this client's token
+        box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
+        transport = await self._factory._create_transport(mailbox_id=box)
+        end = time.monotonic() + budget_s
+        try:
+            async with asyncio.timeout(budget_s + 2.0):   # its expiry raises TimeoutError out of this block: failed
+                try:
+                    async for m in transport.listen(timeout=1.0):
+                        for a in _events(m):
+                            keep(a)
+                        if time.monotonic() >= end:
+                            break
+                except TimeoutError:
+                    pass   # idle for 1 s: the mailbox is empty
         finally:
             await transport.close()
 
@@ -198,6 +252,19 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
 
         box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
         await (await self._user()).terminate(box)
+
+
+def _events(m: Any) -> list[dict[str, Any]]:   # pragma: no cover - the live client's: tests/test_exchange_cut.py
+    """The JSON events one message off a mailbox carries: an `ActionRequest(action="event")`'s arguments (the
+    counterpart's `push_event`), as the transport leaves it (a model, or its dict)."""
+    from academy.message import ActionRequest
+
+    body = getattr(m, "body", None)
+    if isinstance(body, dict) and body.get("kind") == "action-request":   # as the transport leaves it
+        body = ActionRequest.model_validate(body)
+    if not (isinstance(body, ActionRequest) and body.action == "event"):
+        return []
+    return [a for a in body.get_args() if isinstance(a, dict)]
 
 
 async def _close_client(client: Any) -> None:

@@ -530,6 +530,9 @@ class MachineProfile:
     scheduler_options: str | None = None
     # the compute nodes' proxy (swarm phase 3, A8): a swarm's counterparts and their venv build only (swarm_sched)
     node_proxy: str | None = None
+    # whether the compute nodes reach the exchange (catalog `Compute.node_exchange`): direct | proxy | none; None
+    # unknown (try). `none`: no steward is placed (hpc_bridge.stewards)
+    node_exchange: str | None = None
     scratch_root: str | None = None  # session-shell root on the shared filesystem
     scheduler: Literal["slurm", "pbs"] = "slurm"  # "slurm" | "pbs" — selects the config_template branch
     cpus_per_node: int | None = None  # PBS: emitted as PBSProProvider.cpus_per_node; Slurm: unused

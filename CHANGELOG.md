@@ -150,6 +150,35 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **A steward beside each `submit_job` job on an SSH route, behind `HPC_BRIDGE_STEWARDS` (default off)** (vault
+  `Modules/stewards.md`, `Planned/Stewards.md` step 3; `src/hpc_bridge/stewards.py`, `config.py`, `context.py`,
+  `server.py`, `jobs.py`, `ledger.py`, `exchange.py`, `login.py`, `swarm_sched.py`, `catalog/entry.py`,
+  `facility/remote.py`, the Anvil seed; proof `tests/test_stewards.py`). A steward is the node program's second role:
+  a small agent the job's own script starts beside the payload, never a Globus Compute task, which reports first-hand
+  into the job's own mailbox on the exchange (`started` and its host, a heartbeat, the payload's `exit` code,
+  `ending` on walltime or a cancel). It witnesses; the scheduler stays the record and the only source of a charge.
+  This change is hpc-bridge's side; the steward role itself is the node program's (step 3a). Old → new:
+  - with the flag off, nothing changes: no row written, nothing reached, every job script byte for byte as before;
+  - with it on, `submit_job` places a steward before the script is frozen (`stewards.place`, at most 30 s): the node
+    program installed in a login session of its own, the exchange token in the facility home's 0600 credential file
+    (a function task), the job's own mailbox — or no steward, and why (`unreachable`, `array`, `small` under 4 GB a
+    node unless it holds whole nodes, `consent`, `token_short`, `installing`, `install_failed`, `mailbox`); the script
+    then starts it as a direct child and waits at most 15 s, only once it registered, for it to report the exit;
+  - `status("job-…")` adds what the steward reported, first-hand and quoting the event read ("Its steward reports it
+    running on a017 since T", "exited 3 at T …; the scheduler's accounting follows", "ending at T: walltime" /
+    "cancelled"); silence or a failed read allows only "last heard at T … the scheduler's state above is the record"
+    — never ended, lost or `down`, and never a state, a charge or a hold;
+  - ended jobs' mailboxes are closed on the exchange (`stewards.close_ended`) from `status`, `connect_facility`,
+    `stop_endpoint` and `teardown_endpoint`, after a restart too;
+  - with the flag on, hpc-bridge's Globus login also asks for the exchange's scope, so an existing login is asked for
+    that consent once (`needs_login`); a steward's token is one access token refreshed from it, kept only in the 0600
+    file (the exchange's refresh token never leaves this machine). `stewards.hand_token` hands one in instead;
+  - the registry gains `compute.node_exchange` (`direct` | `proxy` | `none`; unset is unknown, and unknown means
+    try); Anvil is `direct`;
+  - CI runs the agentic harness once more with `HPC_BRIDGE_STEWARDS=1`.
+  - **The ledger's format changed:** two new tables, `steward_box` (one per record a steward was considered for: its
+    mailbox, or why none; our reads; when it was closed) and `steward` (one per steward heard). No existing table
+    changed; an existing ledger gains them on open, and there is no migration.
 - **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault
   `Modules/queues.md`; `src/hpc_bridge/queues.py`, `catalog/entry.py`, `terms.py`, `notices/spend.py`, `server.py`,
   `jobs.py`, the Expanse, Delta, DeltaAI and Anvil seeds; proof `tests/test_queue_awareness.py`). Discovery first:

@@ -45,10 +45,11 @@ import re
 import secrets
 import shlex
 import time
+import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
-from . import batch, earlier, meter, queues, resources, row_engine, session_shell
+from . import batch, earlier, meter, node_install, queues, resources, row_engine, session_shell, stewards
 from . import envs as env_mod  # block environments
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, facility_key, scheduler_of
@@ -1120,12 +1121,15 @@ def facility_directives(app: AppCtx, sched: str) -> list[str]:
     return [ln.strip() for ln in str(opts).splitlines() if ln.strip().startswith(prefix + " ")]
 
 
-def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadline: float) -> str:
+def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadline: float,
+               steward: str | None = None) -> str:
     """The job's frozen script: the facility's own directives (`facility_directives`), the header from the terms (every
     value checked: none can become code), the session's cwd and env as they were at submit (copied beside the script
     by the call that writes it), the command (base64), its exit code written beside the script. A Slurm job's
     `--deadline` is DEADLINE_MARK here: the writing call says the deadline in the cluster's own local time (sbatch
-    reads it so, and no TZ is forced on sbatch)."""
+    reads it so, and no TZ is forced on sbatch). `steward`: the job's mailbox when a steward was placed for it
+    (hpc_bridge.stewards) — its lines (`steward_lines`) start it beside the payload; None, and the script is exactly
+    what it was without stewards."""
     sched = scheduler_of(app)
     lines = ["#!/bin/bash", *facility_directives(app, sched)]
     if sched == "pbs":
@@ -1167,6 +1171,9 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         if spec.depends:
             lines.append(f"#SBATCH --dependency=afterok:{':'.join(spec.depends)}")
     b64 = shlex.quote(base64.b64encode(spec.command.encode()).decode())
+    sw = steward_lines(job_id, steward, spec.walltime_s) if steward is not None else None
+    if sw is not None:
+        lines.append(sw[0])   # the job script's start, first after the directives
     lines += [
         f"# hpc-bridge {job_id} (envelope {envelope_id}): frozen when it was written; its sha256 is on the ledger",
         f"__hpcb_dir={row_engine.quoted_dir(job_dir(app, job_id))}",
@@ -1174,6 +1181,8 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
     ]
     if spec.array:
         lines.append(f'{row_engine.FIELD_VAR}index="$__hpcb_task"; export {row_engine.FIELD_VAR}index')
+    if sw is not None:
+        lines += sw[1]   # the steward started, before the scrub, the cwd and the session's env
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     lines += [
         "# hpc-bridge's own endpoint venv is never the job's (session_shell.ENDPOINT_VENV_SCRUB)",
@@ -1195,9 +1204,38 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         f'( eval "$(printf %s {b64} | base64 --decode)" )',
         "__hpcb_rc=$?",
         'echo "$__hpcb_rc" > "$__hpcb_dir/exit_code${__hpcb_task:+.$__hpcb_task}"',
+        *(sw[2] if sw is not None else []),   # a steward that registered reports the exit code first
         'exit "$__hpcb_rc"',
     ]
     return "\n".join(lines) + "\n"
+
+
+STEWARD_WAIT_TENTHS = 150   # how long job.sh waits for a registered steward to report the exit: 150 × 0.1 s
+
+
+def steward_lines(job_id: str, mailbox: str, walltime_s: float) -> tuple[str, list[str], list[str]]:
+    """The job.sh lines of a job's steward (vault `Planned/Stewards.md` §7): (the job script's start, first after the
+    directives; its start, a DIRECT child of the batch shell — one simple command before `&`, so it dies with the
+    script — run only where the node program is installed, its output to steward.log beside the script; and the wait,
+    after the exit code is written, for a steward that registered (`steward.up`) to report it, never more than 15 s).
+    Ids and paths only, never a value: the token is in the facility home's 0600 file. A steward that fails to start
+    or never registers costs the payload nothing."""
+    if not JOB_ID.match(job_id):
+        raise JobRefusal(f"invalid job id {job_id!r}")
+    box = str(uuid.UUID(mailbox))
+    nh = f'"$HOME/{node_install.COUNTERPART_DIR}"'
+    start = ('__hpcb_sw=; __hpcb_nh=' + nh + '; if [ -x "$__hpcb_nh/venv/bin/python" ] && '
+             '[ -f "$__hpcb_nh/counterpart.json" ]; then "$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" '
+             f'--role steward --mailbox {box} --record {job_id} --payload --walltime-s {int(walltime_s)} '
+             '--t0 "$__hpcb_t0" --dir "$__hpcb_dir" </dev/null '
+             '>>"$__hpcb_dir/steward${__hpcb_task:+.$__hpcb_task}.log" 2>&1 & __hpcb_sw=$!; fi')
+    wait = ('if [ -n "$__hpcb_sw" ] && [ -e "$__hpcb_dir/steward.up${__hpcb_task:+.$__hpcb_task}" ]; then '
+            f'for __hpcb_i in $(seq {STEWARD_WAIT_TENTHS}); do kill -0 "$__hpcb_sw" 2>/dev/null || break; sleep 0.1; '
+            'done; fi')
+    return ("__hpcb_t0=$(date +%s.%N)",
+            ["# the job's steward: a direct child of this script, never a Compute task; it dies with the script",
+             start],
+            ["# a steward that registered reports the exit code, then ends: wait for it, never more than 15 s", wait])
 
 
 _LOCAL_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
@@ -2014,7 +2052,12 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
 async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: str, deadline: float,
                             terms: JobTerms) -> JobStatus:
     led = _ledger(app)
-    text = job_script(app, job_id=job_id, envelope_id=e["id"], spec=spec, deadline=deadline)
+    # its steward first (with stewards off: none, and nothing is written): its line is part of the frozen, hashed script
+    placed = await stewards.place(app, "job", job_id, walltime_s=spec.walltime_s, array=bool(spec.array),
+                                  footprint_ok=stewards.footprint_ok(whole_node=spec.whole_node,
+                                                                     memory_gb=spec.memory_gb, cores=spec.cores,
+                                                                     shape=spec.shape))
+    text = job_script(app, job_id=job_id, envelope_id=e["id"], spec=spec, deadline=deadline, steward=placed.mailbox)
     if (held := await _login_free(app, LOGIN_BUSY_WAIT_S)) is not None:   # a reading that outlived its wait: busy
         led.update_job(job_id, state="refused", reason="not submitted: hpc-bridge's login channel was busy")
         return JobStatus(phase="busy", reason="login_channel_busy", terms=terms,
@@ -2134,13 +2177,15 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
                                                  else "") + ": it is counted at its full walltime until sacct does.")
         if not t.ok and info.meter_source not in ("missing", "squeue"):
             note += f" (Not read just now: {t.error}; this is the ledger's last view.)"
+        said = await _steward_words(app, row)
         return BatchStatus(kind="job", phase=_PHASE.get(str(row["state"]), "queued"), job=info,  # type: ignore[arg-type]
-                           envelope=envelope_info(app, e) if e else None, notice=note + env_said + extra)
+                           envelope=envelope_info(app, e) if e else None, notice=note + said + env_said + extra)
     e = led.envelope(ident)
     if e is None:
         return _status_refused(ident, f"no envelope {ident} in the ledger")
     if e.get("facility") == facility_key(app):
         await tick(app, envelope_ids=[ident])
+    await stewards.close_ended(app)
     e = led.envelope(ident) or e
     einfo = envelope_info(app, e)
     note = (f"{ident}: {einfo.state}; {fig(einfo.spent)} spent + {fig(einfo.committed)} committed of "
@@ -2151,6 +2196,20 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
             + _unledgered_note(einfo))
     phase = einfo.state if einfo.state != "proposed" else "open"
     return BatchStatus(kind="envelope", phase=phase, envelope=einfo, notice=note + extra)
+
+
+async def _steward_words(app: AppCtx, row: dict[str, Any]) -> str:
+    """What the job's steward reported, first-hand (hpc_bridge.stewards), after the scheduler's reading: its mailbox
+    read (3 s) while the job is live, then the sweep that closes ended records' mailboxes, then the evidence in words.
+    Never a state, a charge or a hold: the scheduler's reading above is the record. "" when there is no steward to
+    speak of — no steward placed, none heard, or a read that failed — so the answer is as it would be without one."""
+    led = _ledger(app)
+    ended = str(row.get("state")) not in JOB_LIVE
+    if led.steward_box("job", row["id"]) is not None and not ended:
+        await stewards.read(app, "job", row["id"])
+    await stewards.close_ended(app)
+    said = stewards.said(led, "job", row["id"], ended=ended)
+    return f" {said}" if said else ""
 
 
 async def _env_refusal_of(app: AppCtx, row: dict[str, Any]) -> str:
