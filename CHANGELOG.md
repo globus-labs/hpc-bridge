@@ -150,6 +150,28 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **The node program's second role, `steward`: a job's witness** (the job stewards' step 3a, the node side; vault
+  `Modules/counterpart.md`, design `Planned/Stewards.md` §2, §3; `src/hpc_bridge/counterpart.py`; proof
+  `tests/test_steward_node.py`, `tests/test_steward_exchange.py`). Nothing starts it yet: the server side (placement,
+  the job.sh line, reads) comes with the `HPC_BRIDGE_STEWARDS` flag. Old → new:
+  - the counterpart had one role, `swarm` → `counterpart.py --role steward --mailbox <uuid> --record <ref> --dir
+    <dir> --walltime-s <n> [--payload] [--t0 <epoch>] [--hb-s 30]`, started by a job script beside its payload. It
+    reads its job from `SLURM_JOB_ID` / `PBS_JOBID` (with neither it does not start), pushes `started` (with start-up
+    timings), a `heartbeat` every 30 s, the payload's `exit` (from `exit_code` beside job.sh) and an `ending` with a
+    reason (`end`, `walltime`, `signal`, `script_exited`) into the record's mailbox, each with a per-steward `seq`;
+    and answers `status()`, `checkpoint(sig)` (USR1, USR2, TERM, INT, CONT or STOP to the payload) and `end()` (it
+    answers, then runs `scancel`/`qdel` of its own job only). No command shell (every swarm action is refused), no
+    dead-man switch;
+  - hardening, each Academy 1.0.0 workaround named by its issue in the code: PR_SET_PDEATHSIG (Linux; it dies with
+    the job script), a `steward.up` marker once registered, a credential others can read refused, a rewritten one read
+    again and used after a 403 with no restart, Academy's heartbeat task restarted (#343), every call bounded (#344),
+    registration through a user client closed again and tried again when the exchange cannot be reached (#345), the
+    CancelledError log record dropped (#347), and on the hosted exchange no Globus login started on a 403;
+  - the shared core: `connect` takes a headers dict the role keeps, and Academy's heartbeat interval and retries;
+    `push_event` answers whether it sent; `register` (bounded, its user client closed even when the close fails) is
+    apart from `run_agent`, which gains a `registered` callback. A swarm's behaviour is unchanged. The stdlib-only
+    test now pins that the file's one scheduler command is the steward's `end()` (`Steward.end_command`), which no
+    swarm code reaches.
 - **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault
   `Modules/queues.md`; `src/hpc_bridge/queues.py`, `catalog/entry.py`, `terms.py`, `notices/spend.py`, `server.py`,
   `jobs.py`, the Expanse, Delta, DeltaAI and Anvil seeds; proof `tests/test_queue_awareness.py`). Discovery first:
