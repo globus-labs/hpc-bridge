@@ -283,10 +283,10 @@ class ShapeRuntime:
     pilots: SeenPilots | None = None
     # What the last pilot probe past the cold-start grace added to a still-cold block's answer, as (the block it was
     # about, when — time.monotonic() —, the words; "" when it could not tell, whether they quoted a refusal of these
-    # terms — scheduler_ops.PilotProbe.refused): run_shell's cold answer reuses it for a while rather than probing on
-    # every call, and looks with the stop's evidence on a refusal as ensure_endpoint_up does (server._cold_answer). Good
-    # only for that block (`Block`: a switch, a reap and a rejection each start another) and the cold spell it was
-    # taken in (after its `cold_since`).
+    # terms — scheduler_ops.PilotProbe.refused — whose one look with the stop's evidence is still owed: cleared once it
+    # is taken, server._take_look): run_shell's cold answer reuses it for a while rather than probing on every call
+    # (server._cold_answer). Good only for that block (`Block`: a switch, a reap and a rejection each start another)
+    # and the cold spell it was taken in (after its `cold_since`).
     probe_said: tuple[Block, float, str, bool] | None = None
     # The block an earlier hpc-bridge server left running that this confirmation took over, on the same terms
     # (hpc_bridge.earlier: its block request, so the check lands on it): the answer that confirmed says so, once.

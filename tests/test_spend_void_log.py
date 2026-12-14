@@ -641,16 +641,15 @@ async def _poll(app, call: str = "run_shell"):
     return await _reset_session(app, agent_call=True)
 
 
-def _first_look_disagrees():
-    """`mangle` for `_login`: the first look's two samples disagree (a process of that user endpoint showed up between
-    them), every later look's agree."""
-    looks: list[str] = []
+class _Samples:
+    """`mangle` for `_login`: while `disagree` is set, a look's two samples disagree (a process of that user endpoint
+    showed up between them), so it settles nothing."""
 
-    def mangle(out: str) -> str:
-        looks.append(out)
-        return out.replace(f"HPCB_PS 2 {REJECTED.uuid} 0", f"HPCB_PS 2 {REJECTED.uuid} 1") if len(looks) == 1 else out
+    def __init__(self, disagree: bool = True):
+        self.disagree = disagree
 
-    return mangle
+    def __call__(self, out: str) -> str:
+        return out.replace(f"HPCB_PS 2 {REJECTED.uuid} 0", f"HPCB_PS 2 {REJECTED.uuid} 1") if self.disagree else out
 
 
 def _yes_kept(app):
@@ -692,41 +691,66 @@ async def test_a_poll_alone_voids_a_qualifying_refusal_once_and_every_answer_aft
 
 
 @needs_posix_shell
-async def test_a_poll_reusing_a_recent_refused_probe_looks_without_probing_again(monkeypatch, tmp_path):
-    # RED on adc9bff. ensure_endpoint_up's look fell short (its samples disagreed); the poll after it reuses that probe's
-    # words (the hot path's cost) and whether they quoted a refusal of these terms, so it looks again — the look, never
-    # the reused read, decides
+@pytest.mark.parametrize("first", ["run_shell", "ensure_endpoint_up"])
+async def test_a_probe_gets_one_look_and_a_probe_after_the_window_gets_its_own(monkeypatch, tmp_path, first):
+    # review round 1 — RED on a33478a: every poll reusing a refused probe whose look fell short took another look (the
+    # record's flush and read, an evidence command of up to 25 s), back to back on the login shape's one worker, which
+    # the reuse window exists to spare. At most one look per probe: the polls inside the window send nothing, and the
+    # first poll after it probes and looks again — and voids, once the evidence settles (RED on adc9bff there)
     app, runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
-    log = _login(monkeypatch, root, tmp_path, mangle=_first_look_disagrees())
-    _still_as_before(app, await _ensure_endpoint_up(app), log, runner)
-    assert _kinds(log) == ["probe", "evidence"]
-    del log[:]
+    samples = _Samples(disagree=True)                            # every look falls short until told otherwise
+    log = _login(monkeypatch, root, tmp_path, mangle=samples)
+    if first == "run_shell":
+        assert (await _poll(app)).phase == "cold_start"
+    else:
+        _still_as_before(app, await _ensure_endpoint_up(app), log, runner)
+    for _ in range(3):
+        out = await _poll(app)
+        assert out.phase == "cold_start" and _LIKELY in out.notice, (out.phase, out.notice)
+    assert _kinds(log) == ["probe", "evidence"]                  # four answers, one probe, one look
+    _yes_kept(app)
+    rt = app.shapes["compute"]
+    block, at, words, owed = rt.probe_said
+    assert owed is False                                         # its one look was taken
+    rt.probe_said = (block, at - server._COLD_PROBE_REUSE_S, words, owed)   # a minute on
+    samples.disagree = False
     out = await _poll(app)
-    assert _kinds(log) == ["evidence"]                           # no second probe
-    assert out.phase == "failed" and out.notice.startswith(_SHELL_VOIDED), out.notice
-    assert app.resolved_checks["check-1"] == "lost" and app.shapes["compute"].spend_confirmed is False
+    assert _kinds(log) == ["probe", "evidence", "probe", "evidence"]
+    assert out.phase == "failed" and out.notice.startswith(_SHELL_VOIDED), (out.phase, out.notice)
+    assert app.resolved_checks["check-1"] == "lost" and rt.spend_confirmed is False
 
 
 @needs_posix_shell
-async def test_a_poll_never_looks_while_the_login_shape_is_busy(monkeypatch, tmp_path):
-    # its one worker runs the agent's command: the look would wait behind it, as the probe would. The plain cold start
-    # (or the recent probe's words), nothing sent; the first poll with the worker free looks (RED on adc9bff there)
-    app, runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
-    log = _login(monkeypatch, root, tmp_path, mangle=_first_look_disagrees())
+async def test_a_look_is_skipped_while_the_login_shape_is_busy_as_it_would_start(monkeypatch, tmp_path):
+    # its one worker runs the agent's command: a probe or a look sent then waits behind it. Busy before the probe: no
+    # probe, no look. Busy by the time the look would start — the agent started a login command during the probe —
+    # (review round 1, RED on a33478a: the busy state read before the probe sent the look anyway): no look, and the
+    # probe's look stays owed, so the first poll with the worker free takes it (RED on adc9bff there)
+    app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
+    log = _login(monkeypatch, root, tmp_path)
     login = app.shapes["login"]
     login.inflight = 1
     out = await _poll(app)                                       # nothing recent to reuse: no probe, no look
     assert out.phase == "cold_start" and log == [], (out.phase, out.notice)
     login.inflight = 0
-    _still_as_before(app, await _ensure_endpoint_up(app), log, runner)   # a refused probe recorded, its look short
-    del log[:]
-    login.inflight = 1
-    out = await _poll(app)                                       # its words reused, and no look
-    assert out.phase == "cold_start" and _LIKELY in out.notice and log == [], (out.phase, out.notice)
+    inner = server._run_shell
+
+    async def busy_after_the_probe(a, command, **kw):
+        out = await inner(a, command, **kw)
+        if "HPCB_ERR" in command:
+            login.inflight = 1                                   # the agent's login command, started meanwhile
+        return out
+
+    monkeypatch.setattr(server, "_run_shell", busy_after_the_probe)
+    out = await _poll(app)
+    assert out.phase == "cold_start" and _LIKELY in out.notice and _kinds(log) == ["probe"], (out.phase, out.notice)
+    out = await _poll(app)                                       # still busy: its words reused, and no look
+    assert out.phase == "cold_start" and _kinds(log) == ["probe"], (out.phase, out.notice)
     _yes_kept(app)
     login.inflight = 0
-    out = await _poll(app)
-    assert out.phase == "failed" and _kinds(log) == ["evidence"], (out.phase, out.notice)
+    out = await _poll(app)                                       # free: the owed look, no second probe
+    assert out.phase == "failed" and _kinds(log) == ["probe", "evidence"], (out.phase, out.notice)
+    assert app.resolved_checks["check-1"] == "lost"
 
 
 @needs_posix_shell
@@ -775,19 +799,30 @@ async def test_a_slow_look_is_cut_off_and_the_poll_answers_the_cold_start(monkey
 
 @needs_posix_shell
 async def test_ensure_endpoint_up_and_a_poll_racing_void_once(monkeypatch, tmp_path):
-    # both look on the login node before either voids: the lock's second reading (the same block, still confirmed, the
-    # same checks unresolved) stands the later one down — one verdict, recorded once
+    # Two probes in flight at once (a poll that found no recent probe to reuse, and ensure_endpoint_up's), each with its
+    # own look owed: the first takes its look, then the second probe lands and takes its own, and both looks reach the
+    # login node before either voids. The lock's second reading (the same block, still confirmed, the same checks
+    # unresolved) stands the later void down — one verdict, recorded once. (A poll that reuses a probe whose look was
+    # taken never looks: test_a_probe_gets_one_look_and_a_probe_after_the_window_gets_its_own.)
     app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
     log = _login(monkeypatch, root, tmp_path)
     inner = server._run_shell
-    looks, both = [], asyncio.Event()
+    probes, looks = [], []
+    both_probing, first_looked, both_looking = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def meet(a, command, **kw):
+        if "HPCB_ERR" in command:                                # both read the record before either probe lands;
+            probes.append(command)                               # the second lands once the first has looked
+            if len(probes) == 2:
+                both_probing.set()
+                await asyncio.wait_for(first_looked.wait(), 10)
+            await asyncio.wait_for(both_probing.wait(), 10)
         if "HPCB_UEP" in command:
             looks.append(command)
+            first_looked.set()
             if len(looks) == 2:
-                both.set()
-            await asyncio.wait_for(both.wait(), 10)
+                both_looking.set()
+            await asyncio.wait_for(both_looking.wait(), 10)
         return await inner(a, command, **kw)
 
     monkeypatch.setattr(server, "_run_shell", meet)
@@ -800,7 +835,7 @@ async def test_ensure_endpoint_up_and_a_poll_racing_void_once(monkeypatch, tmp_p
 
     monkeypatch.setattr(warmth, "_void_lost_refusal", counted)
     res, out = await asyncio.gather(_ensure_endpoint_up(app), _poll(app))
-    assert _kinds(log).count("evidence") == 2 and len(voids) == 1, (_kinds(log), len(voids))
+    assert sorted(_kinds(log)) == ["evidence", "evidence", "probe", "probe"] and len(voids) == 1, (_kinds(log), voids)
     assert (res.status == "down") != (out.phase == "failed"), (res.status, out.phase)   # one answer carries the void
     assert app.resolved_checks["check-1"] == "lost" and Ledger.open().open_blocks(EID) == []
     cause = app.shapes["compute"].rejection.cause

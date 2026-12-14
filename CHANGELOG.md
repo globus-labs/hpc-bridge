@@ -113,8 +113,9 @@ installed plugin only when that version changes); git tags mark releases.
   by a signal".
 - **A run_shell or reset_session poll voids a refusal only the log holds by the same rule as ensure_endpoint_up**
   (#212 Part 2's follow-up; vault `Modules/server.md`, `notices.md`, `warmth.md`, `Concepts/Warmth, the canary &
-  cold-start.md`; `server._cold_answer`, `_void_logged_refusal`, `_probe_cold_block`, `ShapeRuntime.probe_said`; proof
-  the last section of `tests/test_spend_void_log.py`, red on adc9bff but for its guards). Old → new:
+  cold-start.md`; `server._cold_answer`, `_void_logged_refusal`, `_take_look`, `_login_busy`, `_probe_cold_block`,
+  `ShapeRuntime.probe_said`; proof the last section of `tests/test_spend_void_log.py`, red on adc9bff but for its
+  guards). Old → new:
   - the void above was wired into ensure_endpoint_up's answer only. An agent that waited by polling run_shell (or
     reset_session) on the compute block got `cold_start` "likely REJECTED" and the yes stood, so after
     `runner._CANARY_MAX_WAIT_S` the runner sent a check again on it, the manager started that user endpoint again, and
@@ -122,13 +123,19 @@ installed plugin only when that version changes); git tags mark releases.
     or the recent one it reuses) to the same `_void_logged_refusal` — the same conditions, the same look, the same
     recorded verdict — and a void it settles is `failed`, block `cold`, "scheduler compute shape: " and the words
     ensure_endpoint_up's `down` carries. The next poll and ensure_endpoint_up re-ask, and stop_endpoint says "nothing
-    to cancel", as after ensure_endpoint_up's void. It never looks while the login shape is busy, and a poll racing
-    ensure_endpoint_up voids once (the lock's second reading stands the later look down). Worst case added to one cold
-    answer: 50 s (the probe's 15 s, the record's flush and read at 5 s each, the look's 25 s), only where the probe
-    quoted a refusal and every cheap condition holds; the look is read-only, so a cancelled call leaves nothing behind.
+    to cancel", as after ensure_endpoint_up's void;
+  - at most one look per probe, for ensure_endpoint_up and the polls alike (`_take_look`): a poll inside the reuse
+    window (`_COLD_PROBE_REUSE_S`, 60 s) reusing a probe whose look was taken sends nothing, so the window still keeps
+    polls off the login shape's one worker; the first probe after it may look again. A look is skipped while the login
+    shape is busy as it would start (read again then, after a probe of up to 15 s) and stays owed for the next poll.
+    Two probes in flight at once may each take their look; the lock's second reading stands the later void down, so
+    the verdict is recorded once. The void adds at most 35 s to one cold answer (the record's flush and read at 5 s
+    each, the look's 25 s; the probe's 15 s was there before), only where the probe quoted a refusal and every cheap
+    condition holds; the look is read-only, so a cancelled call leaves nothing behind.
 
-  **Format change:** `ShapeRuntime.probe_said` gains a fourth field, whether the probe quoted a refusal of these terms
-  (`PilotProbe.refused`); `_void_logged_refusal` returns the void's words, not ensure_endpoint_up's answer.
+  **Format change:** `ShapeRuntime.probe_said` gains a fourth field: whether the probe quoted a refusal of these terms
+  (`PilotProbe.refused`) whose one look is still owed, cleared once it is taken; `_void_logged_refusal` returns the
+  void's words, not ensure_endpoint_up's answer.
 - **session_spend counts a block from its job's start, where hpc-bridge read it — not from the worker's first
   answer** (`warmth._scheduler_start`, `_provision`, `context.Block.scheduler_start`, `notices/block.py`
   `_spend_clock_note`, `live/runs.py` `Billed.meter_from`; proof
