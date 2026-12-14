@@ -1209,11 +1209,13 @@ async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: s
     calls may each look; the lock's second reading makes a double void impossible. Short of any condition: None, and the
     answer stays as it was — likely REJECTED, `provisioning` / `cold_start`, the confirmation kept.
 
-    A look that runs to completion — its evidence command came back, void or not — spends the look of the probe of this
-    block recorded before it was sent (`_spend_look`), so sequential polls inside the reuse window look at most once per
-    probe. Nothing else spends it: a cheap condition touches no login node, and a look cut off at `_EVIDENCE_TIMEOUT_S`
-    or cancelled with its answer settled nothing, so the look stays owed. Bounded: the record's flush and read at 5 s
-    each, the look at `_EVIDENCE_TIMEOUT_S`; the look is read-only, so a cancelled answer leaves nothing behind."""
+    A look whose evidence command came back (void or not), or was cut off at `_EVIDENCE_TIMEOUT_S` — its command may
+    still be queued on the login worker, where `_login_busy` cannot see it, and another would queue behind it — spends
+    the look of the probe of this block recorded before it was sent (`_spend_look`). So sequential polls inside the
+    reuse window send at most one evidence command per probe (one that completes or is cut off at 25 s); a cancelled
+    one may be sent again, and a cheap condition, which touches no login node, spends nothing. Bounded: the record's
+    flush and read at 5 s each, the look at `_EVIDENCE_TIMEOUT_S`; the look is read-only, so a cancelled answer leaves
+    nothing behind."""
     fac = app.facility
     if not (getattr(fac, "fresh_ueps", False) is True and getattr(fac, "logs_block_requests", False) is True
             and getattr(fac, "compute_init_blocks", None) == 0):
@@ -1237,14 +1239,17 @@ async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: s
         return None   # too recent for its user endpoint's fate to be settled: the evidence would say so
     try:
         cmd = scheduler_ops._uep_evidence_cmd(eid, [n], refusal=n)
-        out = await asyncio.wait_for(_login_runner(app)(cmd), timeout=_EVIDENCE_TIMEOUT_S)
-    except (ValueError, TimeoutError):   # (ValueError: an endpoint id that is not a UUID — no command is built)
-        return None   # (cut off, it settled nothing: the probe's look stays owed)
-    if out.phase != "complete":
+    except ValueError:   # an endpoint id that is not a UUID: no command is built
         return None
-    async with app.lock:   # it ran to completion, void or not: the look of the probe it was sent for is spent
+    try:
+        out = await asyncio.wait_for(_login_runner(app)(cmd), timeout=_EVIDENCE_TIMEOUT_S)
+    except TimeoutError:
+        out = None   # cut off: its command may still be queued on the login worker, where `_login_busy` cannot see it
+    if out is not None and out.phase != "complete":
+        return None
+    async with app.lock:   # it ran to completion, void or not, or was cut off: the look of its probe is spent
         _spend_look(rt, block, mono)
-    if out.exit_code != 0:
+    if out is None or out.exit_code != 0:
         return None
     stdout = out.stdout or ""
     found = scheduler_ops._read_uep_evidence(stdout, eid, wanted)
@@ -1321,7 +1326,7 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
         if (elapsed >= PROVISION_GRACE_S and app.state.endpoint_id == eid and app.shapes.get(shape) is rt
                 and warmth._same_block(rt, probe_block)):
             # for run_shell's cold answer (_cold_answer): its words, and whether they quoted a refusal of these terms —
-            # its look owed until one runs to completion (`_spend_look`)
+            # its look owed until one comes back or is cut off (`_spend_look`)
             rt.probe_said = (probe_block, time.monotonic(), found, probe is not None and probe.refused)
         if probe is not None and probe.category != "unknown":
             if probe.subject:
@@ -1344,17 +1349,17 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
 
 
 def _look_owed(rt: ShapeRuntime, block: Block) -> bool:
-    """The last probe of `block` (`probe_said`) quoted a refusal of these terms whose look (`_void_logged_refusal`) has
-    not yet run to completion: a poll that reuses its words may take it (`_cold_answer`). Callers hold app.lock."""
+    """The last probe of `block` (`probe_said`) quoted a refusal of these terms whose look (`_void_logged_refusal`) is
+    not yet spent (`_spend_look`): a poll that reuses its words may take it (`_cold_answer`). Callers hold app.lock."""
     said = rt.probe_said
     return said is not None and said[0] is block and said[3]
 
 
 def _spend_look(rt: ShapeRuntime, block: Block, sent: float) -> None:
-    """A look with the stop's evidence, sent at `sent` (time.monotonic()), ran to completion: the last probe of `block`,
-    if recorded before then, has had its look — a poll reusing its words sends no other (the reuse window keeps polls
-    off the login shape's one worker), and a probe after the window may look again. A probe recorded since keeps its
-    own. Callers hold app.lock."""
+    """A look with the stop's evidence, sent at `sent` (time.monotonic()), came back or was cut off: the last probe of
+    `block`, if recorded before then, has had its look — a poll reusing its words sends no other (the reuse window keeps
+    polls off the login shape's one worker), and a probe after the window may look again. A probe recorded since keeps
+    its own. Callers hold app.lock."""
     said = rt.probe_said
     if said is not None and said[0] is block and said[1] <= sent and said[3]:
         rt.probe_said = (said[0], said[1], said[2], False)
@@ -4197,7 +4202,7 @@ async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockSt
     probe of this cold spell on these terms while it is under `_COLD_PROBE_REUSE_S` old (ensure_endpoint_up's or an
     earlier answer's), else a probe of its own, bounded by `_COLD_PROBE_WAIT_S` and skipped while the login shape is
     busy. On the probe's read alone the phase stays cold_start. Where it quoted a refusal of these terms (`probe_said`
-    keeps whether it did, until a look has run to completion: `_look_owed`), the answer may instead be the void
+    keeps whether it did, until its look is spent: `_look_owed`), the answer may instead be the void
     ensure_endpoint_up's would be (`_void_logged_refusal`, #212's D1: the same look, words and recorded verdict), said
     `failed` with the block cold, as a REJECTED check is (`_cold_outcome`): a poll does not leave the old yes for the
     runner to send a check again on. The look is skipped while the login shape is busy as it would start (read again

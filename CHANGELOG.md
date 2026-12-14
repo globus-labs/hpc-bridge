@@ -124,21 +124,22 @@ installed plugin only when that version changes); git tags mark releases.
     recorded verdict — and a void it settles is `failed`, block `cold`, "scheduler compute shape: " and the words
     ensure_endpoint_up's `down` carries. The next poll and ensure_endpoint_up re-ask, and stop_endpoint says "nothing
     to cancel", as after ensure_endpoint_up's void;
-  - a probe's look is spent only once its evidence command has run to completion, void or not (`_spend_look`, for the
-    probe of that block recorded before the look was sent): a poll inside the reuse window (`_COLD_PROBE_REUSE_S`,
-    60 s) reusing a probe whose look has completed sends nothing, so the window still keeps polls off the login
-    shape's one worker; the first probe after it may look again. A cheap condition (it touches no login node), a look
-    cut off at 25 s or one cancelled with its call spends nothing, so the next poll may still take it. A poll's look is
-    skipped while the login shape is busy as it would start (read again then, after a probe of up to 15 s) and stays
-    owed. ensure_endpoint_up looks whenever its own fresh probe quoted a refusal, as before. Concurrent calls may each
-    look; the lock's second reading makes a double void impossible. Sequential polls inside the window look at most
-    once per probe, once a look has completed. The void adds at most 35 s to one cold answer (the record's flush and
-    read at 5 s each, the look's 25 s; the probe's 15 s was there before), only where the probe quoted a refusal and
-    every cheap condition holds; the look is read-only, so a cancelled call leaves nothing behind.
+  - a probe's look is spent once its evidence command comes back, void or not, or is cut off at 25 s — its command may
+    still be queued on the login worker, where the busy check cannot see it (`_spend_look`, for the probe of that block
+    recorded before the look was sent): a poll inside the reuse window (`_COLD_PROBE_REUSE_S`, 60 s) reusing a probe
+    whose look is spent sends nothing, so the window still keeps polls off the login shape's one worker; the first
+    probe after it may look again. A cheap condition (it touches no login node) or a look cancelled with its call
+    spends nothing, so the next poll may still take it. A poll's look is skipped while the login shape is busy as it
+    would start (read again then, after a probe of up to 15 s) and stays owed. ensure_endpoint_up looks whenever its
+    own fresh probe quoted a refusal, as before. Concurrent calls may each look; the lock's second reading makes a
+    double void impossible. Sequential polls inside the window send at most one evidence command per probe (one that
+    completes or is cut off at 25 s); a cancelled one may be sent again. The void adds at most 35 s to one cold answer
+    (the record's flush and read at 5 s each, the look's 25 s; the probe's 15 s was there before), only where the probe
+    quoted a refusal and every cheap condition holds; the look is read-only, so a cancelled call leaves nothing behind.
 
   **Format change:** `ShapeRuntime.probe_said` gains a fourth field: whether the probe quoted a refusal of these terms
-  (`PilotProbe.refused`) whose look is still owed, cleared once a look runs to completion; `_void_logged_refusal`
-  returns the void's words, not ensure_endpoint_up's answer.
+  (`PilotProbe.refused`) whose look is still owed, cleared once a look comes back or is cut off;
+  `_void_logged_refusal` returns the void's words, not ensure_endpoint_up's answer.
 - **session_spend counts a block from its job's start, where hpc-bridge read it — not from the worker's first
   answer** (`warmth._scheduler_start`, `_provision`, `context.Block.scheduler_start`, `notices/block.py`
   `_spend_clock_note`, `live/runs.py` `Billed.meter_from`; proof
