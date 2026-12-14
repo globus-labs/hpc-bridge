@@ -15,7 +15,7 @@ The vault's `Planned/Stewards.md` §11 "Live", step 3: a steward beside a `submi
    (ENDPOINT_NAME: never your own endpoint), then wait for the node program's install and its 0600 credential on the
    facility home — the steps every placement runs, done up front so the first job is not `installing`.
 3. Job 1, an exit: `sleep 60; exit 3` on 3 cores (the partition's default memory a core: 3 × 1896 MB passes the 4 GB
-   footprint rule), walltime 00:05:00. `status` every 15 s until it ends (at most 8 min). Expected: "running" from a
+   footprint rule), walltime 00:05:00. `status` every 15 s until it ends (at most 20 min queued, then 8 min running). Expected: "running" from a
    live status() answer while it runs; the steward's `exit` rc 3; the scheduler's FAILED 3:0 (the product's status
    and sacct over the login shape); the record's mailbox closed after (`steward_box.closed_at`).
 4. Job 2, a cancel (`--cancel-test`, on by default): `sleep 240`, the same shape; once a status says its steward is
@@ -64,7 +64,8 @@ DEFAULT_CORES = 3             # 3 × 1896 MB a core on Anvil's debug: 5.5 GB, pa
 EXIT_CMD = "sleep 60; exit 3"
 CANCEL_CMD = "sleep 240"
 POLL_S = 15
-WAIT_S = 8 * 60               # one job, from its submit to its end
+WAIT_S = 8 * 60               # one job, from when the scheduler lists it RUNNING to its end
+QUEUE_WAIT_S = 20 * 60        # one job, from its submit while the scheduler still lists it queued (debug can be busy)
 CANCEL_ANYWAY_S = 120         # job 2 listed RUNNING this long with no steward "running": cancelled all the same
 CONNECT_WAIT_S = 900          # the login node's first bring-up (a venv on a slow home filesystem)
 INSTALL_WAIT_S = 600          # the node program's install on the facility home
@@ -597,7 +598,7 @@ class Check:
         return st
 
     async def follow(self, rec: dict[str, Any], *, cancel_when_running: bool) -> None:
-        """status every POLL_S until the job ends (at most WAIT_S); job 2 is cancelled once a status says its steward
+        """status every POLL_S until the job ends (at most QUEUE_WAIT_S queued, then WAIT_S running); job 2 is cancelled once a status says its steward
         answered running (or once the scheduler has listed it RUNNING CANCEL_ANYWAY_S with no such answer)."""
         start = time.monotonic()
         running_since: float | None = None
@@ -615,8 +616,11 @@ class Check:
                 if said or late:
                     await self.cancel(rec, "its steward answered running" if said else
                                       f"listed RUNNING {CANCEL_ANYWAY_S} s with no steward answer")
-            if time.monotonic() - start > WAIT_S:
-                raise Failed(f"{rec['which']}: {rec['job_id']} did not end within {WAIT_S // 60} min")
+            if running_since is None and time.monotonic() - start > QUEUE_WAIT_S:
+                raise Failed(f"{rec['which']}: {rec['job_id']} stayed queued {QUEUE_WAIT_S // 60} min (the "
+                             "scheduler's queue, not the steward: nothing of it ran)")
+            if running_since is not None and time.monotonic() - running_since > WAIT_S:
+                raise Failed(f"{rec['which']}: {rec['job_id']} did not end within {WAIT_S // 60} min of running")
             await asyncio.sleep(max(0.0, POLL_S - (time.monotonic() - t_call)))
         await self.closed(rec)
 
