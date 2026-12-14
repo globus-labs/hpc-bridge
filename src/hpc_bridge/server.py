@@ -4216,10 +4216,11 @@ async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockSt
         if app.shapes.get(shape) is not rt or app.state.endpoint_id != eid:
             return out
         now = time.monotonic()
-        if rt.block.cold_since is None:
-            rt.block.cold_since = now
         probed = rt.block   # the block the probe reads (read before it, as the probe reads it)
-        since, elapsed, seen = probed.cold_since, now - probed.cold_since, rt.probe_said
+        if probed.cold_since is None:
+            probed.cold_since = now
+        since = probed.cold_since
+        elapsed, seen = now - since, rt.probe_said
         busy = _login_busy(app)
     if elapsed < PROVISION_GRACE_S:
         return out
