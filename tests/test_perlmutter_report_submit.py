@@ -18,7 +18,8 @@ What these tests pin, on main:
   (est_wait_s=60), forever: only ensure_endpoint_up ran the probe, and the skill tells the agent to read a
   `provisioning` / `cold_start` alike as "a worker is still warming; retry shortly". Now run_shell's cold answer carries
   the probe's words past the grace too — ensure_endpoint_up's recent probe, else one of its own, at most once a minute
-  (server._cold_answer) — and its phase stays cold_start (nothing voided on a log read).
+  (server._cold_answer) — and its phase stays cold_start (nothing voided on a log read; only on the stop's own evidence,
+  as ensure_endpoint_up's: tests/test_spend_void_log.py — the login channel here answers that look with nothing).
 - #7(a) (fixed): the probe proposed the starred default `system`, which NERSC's submit filter refuses. Now it leaves out
   partitions a job may not name (not up, RootOnly, AllowGroups without the user) and asks the scheduler, in the same
   round trip, whether it would take a block (`sbatch --test-only`, which queues nothing): the pick, with the node
@@ -152,15 +153,15 @@ async def test_6_run_shell_alone_reads_the_refusal_past_the_grace_and_reuses_it_
     assert rt.spend_confirmed is True and rt.rejection is None         # a log read voids nothing (#213)
     again = await _run_shell(app, "hostname", shape="compute")        # the next poll: the same words, no second probe
     assert again.notice == out.notice and len(probes) == 1
-    block, at, words = rt.probe_said
+    block, at, words, refused = rt.probe_said
     assert block is rt.block                                          # the words are about this block
-    rt.probe_said = (block, at - server._COLD_PROBE_REUSE_S, words)   # a minute on: it looks again
+    rt.probe_said = (block, at - server._COLD_PROBE_REUSE_S, words, refused)   # a minute on: it looks again
     await _run_shell(app, "hostname", shape="compute")
     assert len(probes) == 2
     # another block (a switch, a reap, a rejection: a fresh record) — here with the same cold spell, so only the
     # record tells them apart: never another block's words
     rt.block = dataclasses.replace(rt.block)
-    rt.probe_said = (block, time.monotonic(), "— stale words")
+    rt.probe_said = (block, time.monotonic(), "— stale words", False)
     assert "stale" not in ((await _run_shell(app, "hostname", shape="compute")).notice or "")
 
 

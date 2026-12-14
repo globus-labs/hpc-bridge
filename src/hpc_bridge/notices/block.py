@@ -285,8 +285,9 @@ def _rejected_notice(app: AppCtx, rt: ShapeRuntime, canary: CanaryResult) -> str
 
 def _logged_refusal_notice(app: AppCtx, rt: ShapeRuntime, answer: SubmitAnswer,
                            lost: Collection[tuple[SentCheck, str, str]]) -> str:
-    """ensure_endpoint_up's `down` for a refusal only the block request's user endpoint log holds, voided on the stop's
-    own evidence (#212: server._void_logged_refusal): the REJECTED answer with the reply read from that log (`answer`),
+    """The words of a refusal only the block request's user endpoint log holds, voided on the stop's own evidence (#212:
+    server._void_logged_refusal) — ensure_endpoint_up's `down`, and run_shell's / reset_session's `failed` after
+    "scheduler compute shape: ": the REJECTED answer with the reply read from that log (`answer`),
     then why it is final — the check it was sent for can never run nor start a block, in the words a stop uses for the
     same verdict (`lost`: (check, user endpoint, when its bad state was logged); stop._lost_checks_words)."""
     return (_submit_rejected_notice(None, submit=answer, terms=_submitted_terms(app, rt),
