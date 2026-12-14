@@ -1,6 +1,9 @@
-"""agentic/steward_live_check.py, the live check of a job's steward on Anvil's personal route (vault
+"""agentic/steward_live_check.py, the live check of a job's steward, and of a block's, on Anvil's personal route (vault
 `Planned/Stewards.md` §11 "Live"): its `--dry-run` and its refusals, which all come before anything reaches a
-network, and the scrubber that keeps the exchange token out of everything it prints or writes. Nothing here connects,
+network; the scrubber that keeps the exchange token out of everything it prints or writes; and its live paths run
+hermetically — the jobs against the unit tier's stewards world, the block against an SSH-shaped world with a real
+SlurmFacility's sizes (a block placed, warm, a live answer, a stop with end(); a failure mid-block stops the
+endpoint). Nothing here connects,
 submits or reads a real sign-in store: the script runs as a subprocess (its isolation sets the process's environment),
 with a placeholder Academy store and a short state dir under /tmp (its SSH sockets' path must stay short)."""
 from __future__ import annotations
@@ -51,16 +54,21 @@ def test_the_dry_run_prints_the_plan_and_its_spend_and_touches_nothing(short):
     assert "partition debug (per core; CPU=1)" in out and "hpc-bridge-steward-check-anvil-personal" in out
     assert "3 cores, 00:05:00: `sleep 60; exit 3`" in out and "`sleep 240`" in out
     assert "5.5 GB a node: a steward is placed" in out
-    assert "0.25 SU a job; 0.50 SU in all (the check's cap: 1.0 SU); at most 2 jobs" in out
+    assert ("block        3 cores, 00:05:00 on debug, through ensure_endpoint_up — expect its steward placed" in out
+            and "end() answered `cancelling <its job>`, down, CANCELLED, its mailbox closed" in out), out
+    assert ("0.25 SU a job or the block; 0.75 SU in all (2 jobs and the block; the check's cap: 1.0 SU); at most 2 "
+            "jobs and 1 block") in out, out
     assert ACCOUNT not in out and "<account>" in out                     # the account is never shown
     assert not (short / "state").exists()                                # nothing made, nothing reached
 
 
-def test_the_largest_plan_allowed_stays_under_the_cap_and_one_job_halves_it(short):
+def test_the_largest_plan_allowed_stays_at_the_cap_and_each_step_left_out_takes_its_share_off(short):
     rc, out = _run(short, "--dry-run", "--cores", "4")
-    assert rc == 0 and "0.33 SU a job; 0.67 SU in all" in out, out
+    assert rc == 0 and "0.33 SU a job or the block; 1.00 SU in all (2 jobs and the block" in out, out
     rc, out = _run(short, "--dry-run", "--no-cancel-test")
-    assert rc == 0 and "0.25 SU in all" in out and "job 2 cancel" not in out, out
+    assert rc == 0 and "0.50 SU in all (1 job and the block" in out and "job 2 cancel" not in out, out
+    rc, out = _run(short, "--dry-run", "--no-block-test")
+    assert rc == 0 and "0.25 SU a job; 0.50 SU in all (2 jobs;" in out and "  block " not in out, out
 
 
 @pytest.mark.parametrize(("args", "why"), [
@@ -74,7 +82,7 @@ def test_the_largest_plan_allowed_stays_under_the_cap_and_one_job_halves_it(shor
     (["--walltime", "01:00:00"], "--walltime 01:00:00: at most 00:05:00 a job"),
     (["--walltime", "5 min"], "--walltime '5 min': HH:MM:SS"),
     (["--partition", "wholenode"], "--partition wholenode: it hands out whole nodes"),
-    (["--partition", "highmem"], "spend: at most 2.00 SU, over the check's 1.0 SU"),    # CPU=4.0 a core-hour
+    (["--partition", "highmem"], "spend: at most 3.00 SU, over the check's 1.0 SU"),    # CPU=4.0 a core-hour
     (["--partition", "nosuch"], "--partition nosuch: not a partition the registry knows on Anvil"),
     (["--ssh-host=-oProxyCommand=x"], "--ssh-host '-oProxyCommand=x': a host name or an ssh alias"),
 ])
@@ -260,3 +268,200 @@ def test_steward_words_are_an_answers_text_from_its_steward_on():
     assert mod.steward_words("job-1 (9): RUNNING; charged 0. Its steward answered just now: running on a001 (…).") \
         == "Its steward answered just now: running on a001 (…)."
     assert mod.steward_words("job-1 (9): RUNNING; charged 0.") == "" and mod.steward_words(None) == ""
+
+
+# ---- the block (step 4) ---------------------------------------------------------------------------------------------
+
+def _sim_block(tmp_path, monkeypatch, *, fail_run_shell: bool = False, small: bool = False):
+    """The block test's live path, hermetic: a world whose facility is SSH-shaped with a REAL SlurmFacility's config
+    and sizes (tests/test_resource_requests.py's `_Sized`) and Anvil's debug shape, an endpoint of this plugin (a block
+    request of its own per block), the unit tier's fake exchange, a compute runner whose check answers from Slurm job
+    40, and the login shape scripted: the release ("released 40"), sacct (CANCELLED) and squeue (gone). The steward
+    reports as it would on the node: `started` once the block runs, a live status() from c001, and its own end()
+    answered. The jobs' steps stand aside (job 1 as placed), so the block runs as it does after them. `fail_run_shell`:
+    the command on the block raises. `small`: the footprint rule says small (no steward placed). Returns (the world's
+    pieces, the check, run's exit code, finish's)."""
+    import asyncio
+    import dataclasses
+    import json
+    import time
+    from types import SimpleNamespace
+
+    from hpc_bridge import batch, login, server, stewards
+    from hpc_bridge.facility import remote
+    from hpc_bridge.facility.remote import SlurmFacility
+    from hpc_bridge.models import PartitionShape, ShellOutcome
+    from hpc_bridge.profile import Profile
+    from tests.swarm_world import FakeClock, FakeExchange
+    from tests.test_resource_requests import _Sized
+    from tests.test_restart_block_record import _answer
+    from tests.test_server import _FakeRunner, _Res
+    from tests.test_stewards_blocks import _Steward
+
+    mod = _module()
+    debug = PartitionShape(name="debug", kind="per_core", cores=128, memory_gb=251.4, mem_per_core_mb=1896,
+                           billing={"cpu": 1.0})
+    prof = remote.MachineProfile(name="anvil", endpoint_name="hpc-bridge-steward-check-anvil-personal",
+                                 env_setup="true", interface="ib0", partition="debug", account="", worker_init="true",
+                                 partitions=(debug,))
+    real = SlurmFacility(dataclasses.replace(prof), cli=None)
+    real.takes_resources = True
+    fac = _Sized(real)
+    fac.fresh_ueps = fac.logs_block_requests = True
+    app = server.AppCtx(facility=fac, profile=Profile(), stewards=True)
+    app.state.endpoint_id = "fake-eid"
+    compute = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=_answer("40"))
+    login_runner = _FakeRunner("fake-eid", _Res(0, "", ""))
+    app.runner_factory = lambda eid, user_endpoint_config=None, **kw: (
+        compute if (user_endpoint_config or {}).get("compute") else login_runner)
+    hub = FakeExchange(FakeClock())
+    app.exchange = hub.view()
+
+    async def installed(a, deadline):
+        return None
+
+    async def written(a, tok, *, wait_s):
+        return None
+
+    monkeypatch.setattr(stewards, "_install", installed)
+    monkeypatch.setattr(stewards, "_credential", written)
+    monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: None)   # only the token handed in
+    if small:
+        monkeypatch.setattr(stewards, "block_footprint", lambda a, uec: False)
+    monkeypatch.setattr(mod, "new_app", lambda: app)
+    monkeypatch.setattr(mod, "POLL_S", 0.01)
+
+    async def connected(app_, facility, *a, **k):
+        return SimpleNamespace(phase="needs_account", notice="the login node is up")
+
+    async def torn_down(app_, *a, **k):
+        return SimpleNamespace(status="down", notice="torn down")
+
+    async def no_prepare(self):
+        return None
+
+    async def job_placed(self, which, command, *, cancel_when_running):   # the jobs' steps stand aside
+        return {"placement": {"mailbox": "job-1's"}}
+
+    monkeypatch.setattr(server, "_connect_facility", connected)
+    monkeypatch.setattr(server, "_teardown_endpoint", torn_down)
+    monkeypatch.setattr(mod.Check, "prepare", no_prepare)
+    monkeypatch.setattr(mod.Check, "run_job", job_placed)
+    log: list = []
+    world = SimpleNamespace(app=app, hub=hub, log=log, steward=None)
+
+    async def run_shell(a, command, session_id="default", shape="compute"):   # the node's and the scheduler's side
+        log.append((shape, session_id, command))
+        if shape == "compute" and command == mod.BLOCK_CMD:
+            if fail_run_shell:
+                raise RuntimeError("the block's channel broke")
+            uec = a.shapes["compute"].user_endpoint_config
+            box = batch.ledger_of(a).steward_box("block", f"fake-eid/{uec['hpcb_block']}")["mailbox"]
+            world.steward = _Steward(hub, box, job="40", host="c001", record=f"blk-{uec['hpcb_block']}", log=log)
+            world.steward.started()
+            up = json.dumps({"agent": world.steward.agent, "t": time.time()})
+            return ShellOutcome(phase="complete", exit_code=0, stdout=f"c001\n{up}\n", block_state="warm")
+        if "sacct" in command:
+            row = f"40|CANCELLED by 1000|0:15|00:00:31|cpu=3,mem=5688M,node=1|{int(time.time())}"
+            return ShellOutcome(phase="complete", exit_code=0, stdout=row + "\n", block_state="warm")
+        if "squeue -h -j" in command:
+            return ShellOutcome(phase="complete", exit_code=0, stdout="", block_state="warm")
+        if "HPCB_ERR" in command:                                       # a pilot probe: nothing listed
+            return ShellOutcome(phase="complete", exit_code=0, stdout="", block_state="warm")
+        log.append(("release", command))
+        return ShellOutcome(phase="complete", exit_code=0, stdout="released 40\n", block_state="warm")
+
+    monkeypatch.setattr(server, "_run_shell", run_shell)
+    secrets = mod.Secrets()
+    secrets.add(TOKEN)
+    secrets.mask(ACCOUNT, "<account>")
+    state = Path(os.environ["HPC_BRIDGE_STATE_DIR"])
+    plan = mod.Plan(entry=SimpleNamespace(id="anvil-personal"), ssh_host="login", partition="debug", cores=3,
+                    walltime="00:05:00", walltime_s=300, jobs=1, su_job=0.25, su_total=0.5, cpu_weight=1.0, mem_gb=5.5,
+                    steward_ok=True, state_dir=state, academy_home=tmp_path / "academy", out=tmp_path / "report.json",
+                    account=ACCOUNT, block=True, su_block=0.25)
+    check = mod.Check(plan, mod.parse([]), secrets)
+    code = asyncio.run(mod.run(check, (TOKEN, time.time() + 48 * 3600)))
+    return world, check, code, mod.finish(check, code)
+
+
+@pytest.mark.parametrize("block, max_jobs", [(True, 3), (False, 2)])
+def test_the_jobs_envelope_leaves_room_for_the_block(tmp_path, monkeypatch, block, max_jobs):
+    """Live on Anvil (2026-12-14): the jobs' envelope said max_jobs 2, and the block — a task that envelope admits —
+    was refused ("1 task(s) would make 3, over the envelope's max_jobs 2"): no block, no steward. With the block
+    test on, the envelope admits the jobs and the block."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from hpc_bridge import server
+
+    mod = _module()
+    sent: dict = {}
+
+    async def submit_job(app, **kw):
+        sent.update(kw)
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(server, "_submit_job", submit_job)
+    plan = mod.Plan(entry=SimpleNamespace(id="anvil-personal"), ssh_host="login", partition="debug", cores=3,
+                    walltime="00:05:00", walltime_s=300, jobs=2, su_job=0.25, su_total=0.75, cpu_weight=1.0,
+                    mem_gb=5.5, steward_ok=True, state_dir=tmp_path, academy_home=tmp_path / "academy",
+                    out=tmp_path / "report.json", account=ACCOUNT, block=block, su_block=0.25 if block else 0.0)
+    check = mod.Check(plan, mod.parse([]), mod.Secrets())
+    with pytest.raises(RuntimeError, match="captured"):
+        asyncio.run(check.submit("exit", "true"))
+    assert sent["envelope"]["max_jobs"] == max_jobs, sent["envelope"]
+
+
+def test_the_block_path_runs_against_the_unit_tiers_world_and_passes(tmp_path, monkeypatch, capsys):
+    """A block placed with its steward, warm, one command on it, its steward heard and answering live from its host,
+    then stop_endpoint: the steward's end() answered `cancelling 40` before the release, `down`, CANCELLED, its
+    mailbox closed — and the token nowhere."""
+    w, check, code, rc = _sim_block(tmp_path, monkeypatch)
+    out = capsys.readouterr().out
+    b = check.block
+    exps = [e for e in check.expectations([], False) if e["name"].startswith("block.")]
+    failed = [e for e in exps if not e["ok"] and not e.get("info")]
+    assert rc == 0 and code == 0 and not failed, (failed, out)
+    assert {e["name"] for e in exps} >= {"block.terms_within_the_plan", "block.steward_placed", "block.warm",
+                                        "block.steward_up_on_its_job", "block.started_heard",
+                                        "block.running_from_a_live_status_answer", "block.end_accepted",
+                                        "block.stop_down", "block.sacct_cancelled", "block.mailbox_closed"}
+    assert b["terms_problem"] is None and b["terms"]["max_charge"] == 0.25 and b["job"] == "40"
+    assert b["placement"]["key"] and b["placement"]["mailbox"] and b["ref"].startswith("fake-eid/")
+    assert b["run_shell"]["hostname"] == "c001" and b["run_shell"]["steward_up"]["agent"] == w.steward.agent
+    assert [e["answer"]["cancelling"] for e in b["end_answers"]] == ["40"]
+    kinds = [c[0] for c in w.log]
+    assert kinds.index("end") < kinds.index("release")                     # the steward's end(), then the release
+    assert "compute" not in w.app.shapes                                  # down: the block's shape dropped
+    assert b["stop"]["status"] == "down" and b["stop"]["spend_stopped"] is True and b["closed_by"] == "the stop"
+    assert b["end_to_job_end_s"] is not None and "5. the block" in out
+    names = {e["name"]: e for e in exps}
+    assert names["block.ending"]["info"] and not names["block.ending"]["ok"]   # none expected: INFO, never a FAIL
+    report = (tmp_path / "report.json").read_text()
+    assert '"verdict": "PASS"' in report and '"cancelling": "40"' in report
+    assert TOKEN not in report and TOKEN not in out and ACCOUNT not in report
+
+
+def test_a_failure_mid_block_stops_the_endpoint_and_says_so(tmp_path, monkeypatch, capsys):
+    w, check, code, rc = _sim_block(tmp_path, monkeypatch, fail_run_shell=True)
+    out = capsys.readouterr().out
+    assert code == 0 and rc == 1, out
+    assert [c for c in w.log if c[0] == "release"], w.log                 # the release ran, after the failure
+    assert "STOPPED: RuntimeError: the block's channel broke" in out and "VERDICT: FAIL" in out, out
+    b = check.block
+    assert b["stop"]["status"] == "down" and b["stopped_down"], b           # the cleanup's stop_endpoint
+    assert "stop_endpoint: down" in out.split("STOPPED")[-1]
+    assert "the block (Slurm job" not in out.split("What is left:")[-1]     # it ended: not left
+    assert TOKEN not in (tmp_path / "report.json").read_text()
+
+
+def test_a_block_with_no_steward_placed_says_why_and_stops_the_endpoint(tmp_path, monkeypatch, capsys):
+    w, check, code, rc = _sim_block(tmp_path, monkeypatch, small=True)
+    out = capsys.readouterr().out
+    b = check.block
+    assert code == 0 and rc == 1 and b["placement"]["why_none"] == "small" and "NO steward placed (small)" in out, out
+    assert b["stop"]["status"] == "down" and not any(c[0] == "compute" for c in w.log)   # nothing run on it
+    names = {e["name"]: e for e in check.expectations([], False)}
+    assert not names["block.steward_placed"]["ok"] and names["block.stop_down"]["ok"]
+    assert "block.warm" not in names
