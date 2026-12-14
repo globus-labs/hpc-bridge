@@ -23,6 +23,7 @@ tasks, normalised for ids and the shipped file's bytes): identical.
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import os
 import re
@@ -117,14 +118,26 @@ MAIN_PROXY = (
 )
 
 
-def test_the_install_command_is_the_one_main_built(monkeypatch):
+def _as_main_built_it_gzipped(main: str, src: bytes) -> str:
+    """main's command with only the shipped file's transfer changed: gzip-compressed, `gzip -dc` after the decode."""
+    plain = base64.b64encode(src).decode()
+    packed = base64.b64encode(gzip.compress(src, mtime=0)).decode()
+    out = main.replace(f"printf %s '{plain}' | base64 --decode > \"$d/counterpart.py.new\"",
+                       f"printf %s '{packed}' | base64 --decode | gzip -dc > \"$d/counterpart.py.new\"")
+    assert out != main
+    return out
+
+
+def test_the_install_command_is_mains_with_the_shipped_file_gzipped(monkeypatch):
     from hpc_bridge import node_install
 
-    monkeypatch.setattr(node_install, "shipped", lambda: b"# the shipped program\n")
+    src = b"# the shipped program\n"
+    monkeypatch.setattr(node_install, "shipped", lambda: src)
     monkeypatch.setattr(node_install, "_lock_s", lambda: 777)
     url = "https://exchange.example.invalid"
-    assert node_install.install_cmd({"exchange": url}) == MAIN_PLAIN
-    assert node_install.install_cmd({"exchange": url, "proxy": "http://proxy.example.invalid:3128"}) == MAIN_PROXY
+    assert node_install.install_cmd({"exchange": url}) == _as_main_built_it_gzipped(MAIN_PLAIN, src)
+    assert node_install.install_cmd({"exchange": url, "proxy": "http://proxy.example.invalid:3128"}) == \
+        _as_main_built_it_gzipped(MAIN_PROXY, src)
 
 
 def test_the_install_ships_counterpart_py_as_it_is():
@@ -133,8 +146,24 @@ def test_the_install_ships_counterpart_py_as_it_is():
     src = (SRC / "counterpart.py").read_bytes()
     assert node_install.shipped() == src
     cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid"})
-    assert hashlib.sha256(src).hexdigest() in cmd and base64.b64encode(src).decode() in cmd
+    assert hashlib.sha256(src).hexdigest() in cmd
+    packed = re.search(r"printf %s '([A-Za-z0-9+/=]+)' \| base64 --decode \| gzip -dc", cmd).group(1)
+    out = subprocess.run(["sh", "-c", 'printf %s "$1" | base64 --decode | gzip -dc', "sh", packed],
+                         capture_output=True, check=True).stdout
+    assert out == src                                        # the login node's own decode gives the file back whole
     assert node_install.COUNTERPART_DIR == ".hpc-bridge/counterpart" and node_install.ACADEMY == "academy-py==1.0.0"
+
+
+def test_the_install_command_fits_one_linux_argument_with_room_to_spare():
+    """session_shell base64-encodes it again (x4/3) and ShellFunction hands it to `bash -c` as ONE argument, which
+    Linux caps at 128 KiB (MAX_ARG_STRLEN): uncompressed, the node program with its steward role made it ~141 KB there
+    and the install never ran (live on Anvil, 2026-12-14)."""
+    from hpc_bridge import node_install
+
+    cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid",
+                                    "proxy": "http://proxy.example.invalid:3128"})
+    assert len(cmd.encode()) <= node_install.MAX_CMD_BYTES
+    assert len(cmd.encode()) * 4 / 3 + 16 * 1024 < 128 * 1024
 
 
 async def test_the_credential_goes_as_main_sent_it(monkeypatch):

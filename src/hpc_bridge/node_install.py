@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import hashlib
 import json
 import shlex
@@ -50,15 +51,25 @@ def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
     return cfg
 
 
+# what install_cmd may return: base64 again in session_shell (x4/3) plus its wrappers must stay under Linux's 128 KiB
+# for one argument (MAX_ARG_STRLEN), with room to spare
+MAX_CMD_BYTES = 64 * 1024
+
+
 def install_cmd(cfg: dict[str, Any]) -> str:
     """One POSIX command for the free login shape: the counterpart's directory (0700), counterpart.py (the shipped
     file, written again only when its sha256 differs), its venv with academy-py (built once, ON THE LOGIN NODE, with
     the user's `uv`, a Python >= 3.10; marked `.ready` when whole), counterpart.json (`cfg`). The venv build reaches
     PyPI directly, and when that fails and the facility names a `node_proxy`, once more through it (ALCF's login nodes
-    may need it) — the proxy is set for that build alone. It answers HPCB_CP_READY, or HPCB_CP_FAILED and why."""
+    may need it) — the proxy is set for that build alone. It answers HPCB_CP_READY, or HPCB_CP_FAILED and why.
+
+    The shipped file goes gzip-compressed (`gzip -dc` on the login node): the command reaches the worker inside
+    session_shell's base64 and ShellFunction's single `bash -c` argument, which Linux caps at 128 KiB (MAX_ARG_STRLEN);
+    uncompressed, the node program with its steward role (~78 KB) made that argument ~141 KB, and the install never
+    ran (live on Anvil, 2026-12-14). `MAX_CMD_BYTES` bounds what this returns."""
     src = shipped()
     sha = hashlib.sha256(src).hexdigest()
-    b64 = base64.b64encode(src).decode()
+    b64 = base64.b64encode(gzip.compress(src, mtime=0)).decode()
     cfg64 = base64.b64encode(json.dumps(cfg, sort_keys=True).encode()).decode()
     build = (f'rm -rf "$d/venv" && "$u" venv "$d/venv" --python ">=3.10" && "$u" pip install --python '
              f'"$d/venv/bin/python" "{ACADEMY}" && touch "$d/venv/.ready"')
@@ -74,7 +85,7 @@ def install_cmd(cfg: dict[str, Any]) -> str:
             f'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w {_lock_s()} 9; '
             'h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) '
             '| cut -c1-64); '
-            f'if [ "$h" != "{sha}" ]; then printf %s \'{b64}\' | base64 --decode > "$d/counterpart.py.new" '
+            f'if [ "$h" != "{sha}" ]; then printf %s \'{b64}\' | base64 --decode | gzip -dc > "$d/counterpart.py.new" '
             '&& mv "$d/counterpart.py.new" "$d/counterpart.py"; fi; '
             'if [ ! -f "$d/venv/.ready" ]; then u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
             f'{{ {build}; }} '
