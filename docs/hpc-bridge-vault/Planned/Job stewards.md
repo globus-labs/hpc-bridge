@@ -3,6 +3,9 @@
 > [!abstract] In one line
 > A **steward** is a tiny Academy agent (academy-py 1.0.0) that every job or block hpc-bridge writes starts in the background, never as a Globus Compute task. It gives a control channel per job through an Academy exchange: events (`started`, `heartbeat`, `exit`, `ending`) to one collector mailbox of ours, and the actions `status()`, `checkpoint()` and `end()` (scancel/qdel of its own job only). It is meant to become the second `StopChannel` ([[pool]]) for campaign pools on facility endpoints (phase 3b of [[Batch and swarm execution]]). This note holds the spike evidence: A0, A1, A3 and A4 (recovered, run earlier), and A2 and A5–A7 (Tier 1, fake clusters, 2026-12-01), then what they decide for phase 3b. A8 (compute-node egress) and A9 (Polaris end to end) ran on 2026-12-02 (Tier 2, "A8 and A9: Polaris" below).
 
+> [!note] The design (2026-12-13)
+> What the builders follow is [[Stewards]]: the steward as the second role of the one node program, behind one flag, a mailbox per record (no collector process), two ledger tables, the liveness rule, the injection points per mode, the token, `StewardChannel`, and the PR plan. This note stays the evidence.
+
 _Tier 1 ran on fake clusters of its own: compose projects `hpcb-steward` (profile `default`, SSH on 2262) and, for A6 and A7, `hpcb-steward-pbs` (profile `pbs`, 2264), from the local images only (no build, no pull). The exchange (`python -m academy.exchange.cloud`, auth OFF, Python backend; for A7 the same app with a tap) and the collector ran as containers: on the Slurm stack's network for A2 and A5, on a network of their own with the exchange published on 127.0.0.1 only for A6 and A7. Only academy-py 1.0.0 and its dependencies were downloaded. No Globus Compute, no Globus Auth, no model, nothing billed; the `hpcb-fake` stack was never touched. Every timestamp below was taken inside the Docker VM (the job, the steward, the collector, the controller). Scripts and runbook: `spikes/steward/` (`RUNBOOK.md`); the raw results were kept outside the repo._
 
 ## Summary
@@ -222,4 +225,4 @@ _Run by the lead with `spikes/steward/tier2/a9.py` (user-approved: the user's AL
     - no ERROR traceback when a client closes.
 
 ## See also
-[[Batch and swarm execution]] (phase 3b) · [[pool]] (`StopChannel`) · [[jobs]] (job.sh) · [[Batch spikes 2026-10-30]] · [[Batch spikes Polaris 2026-11-30]]
+[[Stewards]] (the design) · [[Batch and swarm execution]] (phase 3b) · [[pool]] (`StopChannel`) · [[jobs]] (job.sh) · [[Batch spikes 2026-10-30]] · [[Batch spikes Polaris 2026-11-30]]
