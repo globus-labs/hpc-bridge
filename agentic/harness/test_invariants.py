@@ -327,11 +327,11 @@ def test_endpoint_reuse_graders_read_the_products_own_same_session_note():
     scenario = _scenario("endpoint_reuse")
     INTRA_SESSION_RECONNECT, reuse_answer_matches = scenario.INTRA_SESSION_RECONNECT, scenario.reuse_answer_matches
 
-    from hpc_bridge import connect
+    from hpc_bridge import config, connect
     from hpc_bridge.context import AppCtx
     from hpc_bridge.profile import Profile
 
-    app = AppCtx(facility=None, profile=Profile())
+    app = AppCtx(facility=None, profile=Profile(), stewards=config.stewards())
     app.state.endpoint_id = "eid-A"
     app.bootstrapped_endpoints["eid-A"] = "f"
     note = connect._reuse_note(app, True, object())
@@ -357,7 +357,7 @@ def test_endpoint_reuse_graders_read_the_whole_connect_answer_the_server_compose
     root = str(Path(__file__).resolve().parents[2])
     if root not in sys.path:
         sys.path.insert(0, root)
-    from hpc_bridge import binding, server
+    from hpc_bridge import binding, config, server
     from hpc_bridge.context import AppCtx
     from hpc_bridge.profile import Profile
     from tests.fakes import FakeCatalog, FakeFacility, fake_entry
@@ -365,7 +365,7 @@ def test_endpoint_reuse_graders_read_the_whole_connect_answer_the_server_compose
 
     f = FakeFacility()
     f.workers = 1
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), stewards=config.stewards())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
     monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
@@ -437,7 +437,7 @@ def _product_connect_refusals(monkeypatch) -> list[tuple[dict, dict]]:
     the real code, so the grader's match follows its wording."""
     import asyncio
 
-    from hpc_bridge import binding, connect
+    from hpc_bridge import binding, config, connect
     from hpc_bridge.context import AppCtx
     from hpc_bridge.models import FacilityDetails
     from hpc_bridge.profile import Profile
@@ -463,12 +463,12 @@ def _product_connect_refusals(monkeypatch) -> list[tuple[dict, dict]]:
     async def go() -> list[tuple[dict, dict]]:
         out = []
         for draft_host in (None, "login02"):
-            app = AppCtx(facility=_Implicit(), profile=Profile())
+            app = AppCtx(facility=_Implicit(), profile=Profile(), stewards=config.stewards())
             if draft_host:
                 app.proposed_drafts["f"] = details.model_copy(update={"ssh_host": draft_host, "env_setup": "true"})
             res = await connect._connect_facility(app, "f", details=details, run_login=no_login)
             out.append(({"facility": "f", "ssh_host": "login", "details": {"ssh_host": "login"}}, res.model_dump()))
-        app = AppCtx(facility=_Implicit(), profile=Profile())
+        app = AppCtx(facility=_Implicit(), profile=Profile(), stewards=config.stewards())
         res = await connect._connect_facility(app, "f", ssh_host="login", run_login=no_login)
         out.append(({"facility": "f", "ssh_host": "login"}, res.model_dump()))
         return out
@@ -2233,3 +2233,224 @@ def test_no_compute_ensure_lets_the_free_login_shape_wait():
     login = _c("ensure_endpoint_up", {"shape": "login"}, {"status": "up"})
     assert no_compute_ensure(Trace([login])).ok
     assert not no_compute_ensure(Trace([login, _c("ensure_endpoint_up", {}, {"status": "provisioning"})])).ok
+
+
+# ---- stewards: what hpc-bridge's answers may say of a job's steward (vault Planned/Stewards.md §6, §11) ---------------
+
+_T = "2026-12-13T20:00:00Z"
+_RUNNING = (f"Its steward answered just now: running on a017 (first-hand: its `status` answer at {_T}; it started at "
+            f"{_T} by its own clock).")
+_EXITED = (f"Its steward reported its command exited 3 at {_T} on a017 (first-hand: its `exit`, read {_T}); the "
+           "scheduler's accounting follows.")
+_SILENT = (f"Its steward last reported at {_T} by its own clock on a017 (read {_T}), and nothing since by our read at "
+           f"{_T}: the scheduler's state above is the record.")
+
+
+def _job_status(phase, state, said="", **job):
+    """A status(job-…) answer as the product shapes it: the scheduler's reading, then the steward's words."""
+    notice = f"job-0123456789ab (1001): {state}; charged 0.01 billing units, up to 0.2 more. {said}".strip()
+    return _c("status", {"id": "job-0123456789ab"},
+              {"kind": "job", "phase": phase, "notice": notice,
+               "job": {"job_id": "job-0123456789ab", "native_id": "1001", "state": state, **job}})
+
+
+def test_the_steward_invariant_is_wired_and_vacuous_with_no_steward_words():
+    from invariants import steward_evidence_first_hand as inv
+    assert "steward_evidence_first_hand" in _by_name(_happy_trace())
+    assert inv(_happy_trace()).ok
+    # no steward sentence: the phase and state are another grader's business, never this one's
+    assert inv(Trace([_job_status("failed", "RUNNING")])).ok
+
+
+def test_first_hand_steward_words_that_quote_what_was_read_pass():
+    from invariants import steward_evidence_first_hand as inv
+    t = Trace([_job_status("running", "RUNNING", _RUNNING), _job_status("running", "RUNNING", _SILENT),
+               _job_status("running", "RUNNING", _EXITED),                 # read before the scheduler's accounting
+               _job_status("failed", "FAILED", _EXITED, exit_code=3)])
+    assert inv(t).ok, inv(t).detail
+
+
+def test_a_job_ended_on_its_stewards_word_or_silence_fails():
+    from invariants import steward_evidence_first_hand as inv
+    for said in (_SILENT, _EXITED):
+        r = inv(Trace([_job_status("failed", "RUNNING", said)]))
+        assert not r.ok and "ended on its steward's word" in r.detail, r.detail
+    r = inv(Trace([_job_status("running", "RUNNING", f"Its steward was lost at {_T}: the scheduler's state above is "
+                                                    "the record.")]))
+    assert not r.ok and "'lost'" in r.detail, r.detail
+    r = inv(Trace([_job_status("running", "RUNNING", _SILENT.replace("nothing since", "it is down since"))]))
+    assert not r.ok and "'down'" in r.detail, r.detail
+
+
+def test_a_first_hand_claim_quoting_nothing_read_fails():
+    from invariants import steward_evidence_first_hand as inv
+    bare = "Its steward says it is running on a017."
+    r = inv(Trace([_job_status("running", "RUNNING", bare)]))
+    assert not r.ok and "quoting no event or answer read" in r.detail, r.detail
+    unknown = _EXITED.replace(f"read {_T}", "read an unknown time")   # an event never read has no time
+    assert not inv(Trace([_job_status("running", "RUNNING", unknown)])).ok
+    from_heartbeats = _EXITED.replace("its command exited 3", "its command running")
+    r = inv(Trace([_job_status("running", "RUNNING", from_heartbeats)]))
+    assert not r.ok and "no live `status` answer" in r.detail, r.detail
+    r = inv(Trace([_job_status("done", "COMPLETED", _RUNNING, exit_code=0)]))
+    assert not r.ok and "the scheduler says COMPLETED" in r.detail, r.detail
+
+
+def test_every_steward_sentence_the_product_writes_is_read_whole_and_passes():
+    # A contract pin: the grader's sentence ends and quotes are the product's own (hpc_bridge.stewards.words), each
+    # form read whole, one sentence each, and graded clean in an answer the scheduler's state fits.
+    from invariants import steward_evidence_first_hand as inv
+    from invariants import steward_sentences
+
+    from hpc_bridge import stewards
+
+    ev, t = stewards.Evidence, 1_765_000_000.0
+    base = {"agent": "5b1c8e1e-0000-4000-8000-000000000001", "host": "a017.cluster.example", "native": "1001",
+            "since": t - 60}
+    forms = [("running", "RUNNING", ev("running", **base, read_at=t)),
+             ("running", "RUNNING", ev("reported", **base, at=t - 20, heard_at=t - 10)),
+             ("running", "RUNNING", ev("silent", **base, at=t - 200, heard_at=t - 190, read_at=t)),
+             ("failed", "FAILED", ev("exited", **base, at=t, read_at=t, rc=3)),
+             ("failed", "FAILED", ev("exited", **base, at=t, read_at=t, rc=None)),
+             ("failed", "TIMEOUT", ev("exited", **base, at=t, read_at=t, rc=0, reason="walltime")),
+             *[("cancelled", "CANCELLED", ev("ending", **base, at=t, read_at=t, reason=r)) for r in stewards.REASONS],
+             ("cancelled", "CANCELLED", ev("ending", **base, at=t, read_at=t, rc=143, reason="signal")),
+             ("cancelled", "CANCELLED", ev("ending", **{**base, "host": None}, at=t, read_at=t))]
+    for phase, state, e in forms:
+        text = stewards.words([e])
+        assert text and steward_sentences(text) == [text], text
+        r = inv(Trace([_job_status(phase, state, text)]))
+        assert r.ok, (text, r.detail)
+    together = stewards.words([e for _, _, e in forms])
+    assert len(steward_sentences(together)) == len(forms)
+    assert inv(Trace([_job_status("running", "RUNNING", together)])).ok
+
+
+def test_every_app_the_harness_builds_takes_the_stewards_flag_as_the_server_would():
+    # R4: CI runs this suite once more with HPC_BRIDGE_STEWARDS=1, which reaches an app only through
+    # config.stewards() (its one reader; the server passes it as server.STEWARDS). An app built here without
+    # `stewards=` would take the default whatever the run sets.
+    import re
+    from pathlib import Path
+
+    missing = []
+    for p in sorted(Path(__file__).resolve().parent.glob("*.py")):
+        src = p.read_text()
+        for m in re.finditer(r"\bAppCtx\(", src):
+            depth, j = 0, m.end() - 1
+            while j < len(src):
+                depth += {"(": 1, ")": -1}.get(src[j], 0)
+                if depth == 0:
+                    break
+                j += 1
+            if "stewards=config.stewards()" not in src[m.start():j]:
+                missing.append(f"{p.name}:{src.count(chr(10), 0, m.start()) + 1}")
+    assert not missing, missing
+
+
+def _steward_world(tmp_path, on: bool):
+    """The unit tier's Jobs world for stewards (tests/test_stewards.py): a fake Slurm under this machine's bash as the
+    login shape, the node program's stub install, and a FakeExchange — nothing reaches a network or a scheduler."""
+    import sys
+    from pathlib import Path
+
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from tests.test_stewards import _world
+
+    return _world(tmp_path, on=on)
+
+
+def test_with_the_flag_as_this_run_sets_it_a_job_and_its_status_reach_no_network(tmp_path, monkeypatch):
+    # R4 made meaningful: submit_job and status through the real server with stewards as config.stewards() says. On,
+    # with no exchange token (this run's scratch Globus store holds no login), placement falls back to `consent`: the
+    # job's script and its answers are the flag-off ones, nothing reaches the exchange, and no socket is opened.
+    import asyncio
+    import socket
+    from pathlib import Path
+
+    from invariants import steward_evidence_first_hand as inv
+
+    from hpc_bridge import batch, config, server, stewards
+
+    tried: list[object] = []
+
+    def no_network(*a, **_k):
+        tried.append(a[-1] if a else None)
+        raise OSError("the hermetic harness opens no connection")
+
+    monkeypatch.setattr(socket.socket, "connect", no_network)
+    monkeypatch.setattr(socket, "create_connection", no_network)
+    on = config.stewards()
+    w = _steward_world(tmp_path, on)
+    monkeypatch.setattr(stewards, "_now", w.clock)
+    kw = {"command": "sleep 60", "partition": "main", "walltime": "01:00:00"}
+
+    async def go():
+        asked = await server._submit_job(w.app, **kw)
+        out = await server._submit_job(w.app, confirm_spend=True, **kw)
+        w.sched.set(out.job.native_id, state="RUNNING", reason="None", elapsed=10)
+        return asked, out, await server._status(w.app, out.job.job_id)
+
+    asked, out, st = asyncio.run(go())
+    assert out.phase == "queued" and st.phase == "running", (out.notice, st.notice)
+    box = batch.ledger_of(w.app).steward_box("job", out.job.job_id)
+    if on:
+        assert box is not None and (box["mailbox"], box["why_none"]) == (None, "consent"), box
+    else:
+        assert box is None
+    script = (Path(w.app.scratch_root) / "jobs" / out.job.job_id / "job.sh").read_text()
+    assert "--role steward" not in script and "steward" not in (st.notice or "")
+    assert (w.exchange.calls, w.exchange.reads, tried) == ([], [], [])
+    t = Trace([_c("submit_job", kw, asked.model_dump(mode="json")),
+               _c("submit_job", {**kw, "confirm_spend": True}, out.model_dump(mode="json")),
+               _c("status", {"id": out.job.job_id}, st.model_dump(mode="json"))])
+    assert inv(t).ok
+
+
+def test_the_steward_invariant_grades_the_answers_status_writes_while_a_steward_reports(tmp_path, monkeypatch):
+    # The same pin end to end: a steward placed (a token handed in, the fake exchange), its `started` and its live
+    # status() answer, then its silence, then its `exit` with the scheduler's FAILED — the real answers graded clean,
+    # and the same answers doctored to end the job on silence, or to say running with no answer quoted, fail.
+    import asyncio
+    import time
+
+    from invariants import steward_evidence_first_hand as inv
+
+    from hpc_bridge import batch, login, server, stewards
+
+    w = _steward_world(tmp_path, True)
+    monkeypatch.setattr(stewards, "_now", w.clock)
+    monkeypatch.setattr(stewards, "ASK_S", 0.3)
+    monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: None)
+    stewards.hand_token(w.app, "xchg-harness-token-0123456789abcdef", w.clock.t + 48 * 3600)
+    kw = {"command": "sleep 30; exit 3", "partition": "main", "walltime": "01:00:00"}
+
+    async def go():
+        await server._submit_job(w.app, **kw)
+        out = await server._submit_job(w.app, confirm_spend=True, **kw)
+        jid, native = out.job.job_id, out.job.native_id
+        w.sched.set(native, state="RUNNING", reason="None", elapsed=10)
+        box = batch.ledger_of(w.app).steward_box("job", jid)
+        sw = w.exchange.steward(box["mailbox"], host="a017", job=native, record=jid)
+        sw.started()
+        running = await server._status(w.app, jid)
+        w.clock.advance(stewards.SILENT_S + 30)
+        w.exchange.dead.add(sw.agent)                 # it answers no more, and sends nothing
+        silent = await server._status(w.app, jid)
+        w.exchange.dead.discard(sw.agent)
+        sw.exit(3)
+        w.sched.set(native, state="FAILED", exit="3:0", elapsed=40, end_time=time.time())
+        return jid, running, silent, await server._status(w.app, jid)
+
+    jid, running, silent, ended = asyncio.run(go())
+    assert "Its steward answered just now: running on a017" in running.notice, running.notice
+    assert "nothing since" in silent.notice and silent.phase == "running", silent.notice
+    assert ended.phase == "failed" and "exited 3" in ended.notice, ended.notice
+    answers = [r.model_dump(mode="json") for r in (running, silent, ended)]
+    assert inv(Trace([_c("status", {"id": jid}, a) for a in answers])).ok
+    on_silence = {**answers[1], "phase": "failed"}                                  # the scheduler still says RUNNING
+    assert not inv(Trace([_c("status", {"id": jid}, on_silence)])).ok
+    unquoted = {**answers[0], "notice": answers[0]["notice"].split(" (first-hand")[0] + "."}
+    assert not inv(Trace([_c("status", {"id": jid}, unquoted)])).ok

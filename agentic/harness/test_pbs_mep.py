@@ -450,7 +450,7 @@ async def _drive(tmp_path, monkeypatch, *, stdout=f"JOB={JOB} QUEUE=debug\nhpcbm
     """connect -> a confirmed start on the default queue charged to hpcb -> one run -> stop, through hpc-bridge's
     real server paths against the profile's catalog entry (the HPC_BRIDGE_CATALOG_FILE seam) and template. Returns the
     trace of the tools' answers and the config each runner was built with (what went over the wire)."""
-    from hpc_bridge import binding, server
+    from hpc_bridge import binding, config, server
     from hpc_bridge.context import AppCtx
     from hpc_bridge.facility.mep import MEPFacility
     from hpc_bridge.profile import Profile
@@ -465,7 +465,7 @@ async def _drive(tmp_path, monkeypatch, *, stdout=f"JOB={JOB} QUEUE=debug\nhpcbm
     monkeypatch.setattr(binding, "_PINNED_ORIGIN", {})
     monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, pinned_host=None:
                         MEPFacility.from_entry(e, account=account or None, client_factory=_Client))
-    app = AppCtx(facility=None, profile=Profile())
+    app = AppCtx(facility=None, profile=Profile(), stewards=config.stewards())
     wire = []
 
     def factory(eid, user_endpoint_config=None, **_kw):

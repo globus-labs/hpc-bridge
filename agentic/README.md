@@ -1011,6 +1011,10 @@ harness rows (`run_completed`, `rate_limited`, `harness:prose_followups`) — so
 and `regrade.py --strict` can re-derive it. `config.build` is the image's `git describe` (what actually ran);
 `config.git_sha`/`host_head` is the host's HEAD at launch; `image_id`, `sdk_version`, `human_sim_model` are recorded.
 `no_harness_introspection` is REPORTED on every run: did the agent read the harness or the jail's env?
+`steward_evidence_first_hand` reads hpc-bridge's own answers, not the agent's (vault `Planned/Stewards.md` §6): no
+answer ends a job on its steward's word or silence, and every first-hand "running" / "exited" / "ending" quotes the
+answer or event read; vacuous with stewards off. The suite runs again in CI with `HPC_BRIDGE_STEWARDS=1`, and every
+app the harness builds takes `config.stewards()` (`test_invariants.py` pins both).
 A behaviour that should hold *everywhere* becomes a new universal invariant: add the function
 + registry entry in `invariants.py` and a synthetic-trace unit test in `test_invariants.py`
 (pure — no cluster needed). A scenario-specific expectation stays in the scenario file as an
