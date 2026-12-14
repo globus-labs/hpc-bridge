@@ -184,6 +184,12 @@ installed plugin only when that version changes); git tags mark releases.
     proxy, #274) could leave the exchange's end of that stream taking, and losing, the next message, so a cut now loses
     at most one copy. Heartbeats go once. The copy is bounded by what is left of the event's resend window, so an exit
     still ends within job.sh's 15 s wait (worst case 13 s; with a working exchange about 1 s more than before).
+  - review round 2 (node side): `checkpoint(sig)` reaches every one of the payload's own processes and never the
+    job script or the steward; job.sh's `( eval … )` wrapper only when it handles the signal itself or is the payload
+    (checked on Linux: INT, TERM, USR1, STOP/CONT, a shell trap). A log record whose message's `str()` raises is kept
+    as `<unloggable record>`. The credential is written beside and put in place (`os.replace`), and a missing or
+    blank file reads as "not yet" (the token held is kept). A second `end()` leaves `cancel: sent`. A heartbeat takes
+    its `seq` under the send lock and is pushed outside it, so an `exit` never waits behind one.
 - **A steward beside each `submit_job` job on an SSH route, behind `HPC_BRIDGE_STEWARDS` (default off)** (vault
   `Modules/stewards.md`, `Planned/Stewards.md` step 3; `src/hpc_bridge/stewards.py`, `config.py`, `context.py`,
   `server.py`, `jobs.py`, `ledger.py`, `exchange.py`, `login.py`, `swarm_sched.py`, `catalog/entry.py`,
@@ -198,20 +204,38 @@ installed plugin only when that version changes); git tags mark releases.
     (a function task, written by every placement: the file is one per facility home, and a swarm's submit writes its
     own there), the job's own mailbox — or no steward, and why (`unreachable`, `array`, `small` under 4 GB a node
     unless it holds whole nodes, `consent`, `token_short`, `installing`, `install_failed`, `mailbox`); the script then
-    removes an earlier run's `steward.up`, starts it as a direct child, and waits at most 15 s by the clock, only once
-    it registered this run, for it to report the exit;
+    removes an earlier run's `steward.up`, starts it as a direct child, holds TERM and INT (with Slurm's
+    `proctrack/cgroup` the script's exit at a TERM ends the step and kills the steward before it pushed its `ending`;
+    the trap serves a TERM with a grace — the walltime's, PBS's qdel — while a plain Slurm scancel kills the step's
+    processes at once, live on Anvil, so a cancel's CANCELLED is the scheduler's word alone), and after the payload's exit — a cancel's included — waits at most 15 s by the clock,
+    inside KillWait, only once the steward registered this run, for it to report the exit; a held signal is then sent
+    again with the trap removed, so the script dies of it as it would with no steward and the scheduler records the
+    same end (a qdel'd PBS job stays CANCELLED, Exit_status 271). A payload that handles TERM gets the scheduler's
+    grace (KillWait) before its KILL, as the scheduler intends; nothing of hpc-bridge's runs past it;
   - `status("job-…")` adds what the steward reported, first-hand, for the job's current run, within one budget of
     6 s (the read, the call, the close): "running on a017" only when its current steward answers a bounded `status()`
-    call (3 s) in that same call and its answer says neither an exit code nor an ending (those read as "its command
+    call (3 s) — asked while the scheduler lists the job RUNNING, by its own `sched_state` too (an squeue-only
+    reading leaves the ledger's state queued while the accounting lags, ~4 min on Anvil) — in that same call, and its
+    answer says neither an exit code nor an ending (those read as "its command
     exited 3" / "ending: …") — a mailbox read after a gap hands over old heartbeats, so they say only "Its steward
     last reported at T by its own clock on a017 (read R); the scheduler's state above is the record" — and the events
-    read quoted ("exited 3 at T …; the scheduler's accounting follows"; "ending at T: walltime" / "cancelled" only
-    once the scheduler says the job ended, else what reached the steward, "a SIGTERM before its time limit"). A
-    requeued job's earlier run is named as one ("An earlier run of this job ended on a001 …"), never as the job's
-    state. Silence, no answer or a failed read is never ended, lost or `down`, and nothing steward moves a state, a
-    charge or a hold. A record's mailbox is registered as `hpcb-<kind>-…` (a swarm's is unchanged);
+    read quoted. An `exit` or `ending` is the job's end ("exited 3 at T …; the scheduler's accounting follows",
+    "ending at T: walltime" / "cancelled") only when the scheduler says the job ended AND the event is that run's end
+    (its time, by the steward's clock, within 15 min before the job's end was first read or 2 min after; and its exit
+    code, or walltime with TIMEOUT, a SIGTERM with CANCELLED: an end first read hours late, or an `exit` 143 beside a
+    CANCELLED, reads neutrally); an earlier run's only when a newer run's steward
+    has started ("Its steward of an earlier run of this job …"); otherwise it is said neutrally, as the steward's
+    report at its own clock's time ("…exited 3 at T by its own clock on a017 …; the scheduler's state above is the
+    record"; "…ending at T by its own clock on a001: a SIGTERM before its time limit …") — so a reading that lags is no
+    requeue, and a requeued job whose later run had no steward is never "cancelled". Silence, no answer or a failed
+    read is never ended, lost or `down`, and nothing steward moves a state, a charge or a hold. A record's mailbox is
+    registered as `hpcb-<kind>-…` (a swarm's is unchanged);
   - ended jobs' mailboxes are closed on the exchange (`stewards.close_ended`, one deadline for the whole sweep) from
-    `status`, `connect_facility`, `stop_endpoint` and `teardown_endpoint` (5 s at most there), after a restart too;
+    `status`, `connect_facility`, `stop_endpoint` and `teardown_endpoint` (5 s at most there), after a restart too; a
+    close cut off after the record's mailbox was terminated finishes on the next sweep (a terminated mailbox's last
+    read counts as read);
+  - the node program's install answers `HPCB_CP_READY` only once the `counterpart.py` in place hashes as the shipped
+    one, else `HPCB_CP_FAILED counterpart.py not written` (a write cut short, a missing `gzip`, an older file left);
   - with the flag on, hpc-bridge's Globus login also asks for the exchange's scope, so an existing login is asked for
     that consent once (`needs_login`); a steward's token is one access token refreshed from it, kept only in the 0600
     file (the exchange's refresh token never leaves this machine). `stewards.hand_token` hands one in instead;

@@ -490,8 +490,18 @@ case "${STEWARD_MODE:-up}" in
   hang) echo "agent t" > "$dir/steward.up"; echo $$ > "$dir/steward.pid"; for _ in $(seq 60); do sleep 1; done;;
   up) echo "agent t" > "$dir/steward.up"
       while [ ! -e "$dir/exit_code" ]; do sleep 0.05; done; sleep 1; echo reported >> "$dir/steward.reported";;
+  term) trap 'echo term >> "$dir/steward.term"; sleep 1; echo reported >> "$dir/steward.reported"; exit 0' TERM
+        echo "agent t" > "$dir/steward.up"
+        for _ in $(seq 600); do [ -e "$dir/exit_code" ] && break; sleep 0.1; done
+        sleep 1; echo reported >> "$dir/steward.reported";;
+  termhang) trap 'echo term >> "$dir/steward.term"' TERM; echo $$ > "$dir/steward.pid"
+            echo "agent t" > "$dir/steward.up"; for _ in $(seq 60); do sleep 1; done;;
 esac
 """
+# `term`: on SIGTERM it reports (1 s) and ends, as a steward pushes its `ending`, else it reports the exit code once it
+# appears; `termhang`: it notes the SIGTERM and runs on (a steward whose push never completes). A background child of
+# a non-interactive shell starts with SIGINT ignored (POSIX), and an ignored signal cannot be trapped: on an INT both
+# go by the exit code, as the real steward does (Python installs no SIGINT handler when SIGINT starts ignored).
 
 
 async def _frozen(on, command: str) -> tuple[Path, str]:
@@ -546,6 +556,70 @@ async def test_job_sh_waits_at_most_15_s_for_a_steward_that_never_reports(on):
         pid = path.parent / "steward.pid"
         if pid.exists():
             subprocess.run(["kill", pid.read_text().strip()], check=False)
+
+
+def _cancelled(on, path: Path, mode: str, *, installed: bool = True, sig: int = 15) -> tuple[subprocess.Popen, float]:
+    """job.sh run as the job's step (a process group of its own), then `sig` (SIGTERM) to every process of it — a
+    scancel, as slurmstepd delivers it — once its payload (and, installed, its steward) is up. (the script, seconds to
+    its end)"""
+    if not installed:
+        shutil.rmtree(on.home / node_install.COUNTERPART_DIR / "venv")
+    env = {**on.login.env(), "SLURM_JOB_ID": "1001", "STEWARD_MODE": mode}
+    p = subprocess.Popen([BASH, str(path)], cwd=str(path.parent), env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, start_new_session=True)
+    marks = [path.parent / "payload.started", *([path.parent / "steward.up"] if installed else [])]
+    end = time.monotonic() + 15
+    while not all(m.exists() for m in marks) and time.monotonic() < end and p.poll() is None:
+        time.sleep(0.05)
+    assert all(m.exists() for m in marks), (p.poll(), p.stderr.read() if p.poll() is not None else "")
+    time.sleep(0.2)
+    t0 = time.monotonic()
+    os.killpg(p.pid, sig)
+    p.wait(timeout=40)
+    return p, time.monotonic() - t0
+
+
+@pytest.mark.parametrize(("sig", "rc"), [(15, 143), (2, 130)], ids=["TERM", "INT"])
+async def test_a_cancel_waits_for_the_stewards_report_then_job_sh_dies_of_the_signal(on, sig, rc):
+    """Live on Anvil (proctrack/cgroup): job.sh died at the scancel's SIGTERM, its step ended, and slurmstepd killed
+    the steward before it pushed its `ending`. With the steward started, job.sh holds the signal: the payload dies of
+    it, job.sh writes its exit code and waits for the steward's report — and then dies of the same signal, exactly as
+    with no steward, so the scheduler records the same end (review round 4: a normal exit 143 had read FAILED on
+    PBS, whose qdel'd job is Exit_status 271, CANCELLED, when the script dies of the signal)."""
+    path, _ = await _frozen(on, "echo $$ > payload.started; sleep 30")
+    d = path.parent
+    p, took = _cancelled(on, path, "term", sig=sig)
+    assert p.returncode == -sig, (p.returncode, p.stderr.read())        # killed by the signal, as with no steward
+    assert (d / "exit_code").read_text().strip() == str(rc)
+    assert (d / "steward.term").exists() is (sig == 15)   # it saw a TERM itself; an INT it ignores (POSIX: a `&` child)
+    assert (d / "steward.reported").exists() and 0.9 < took < 5, took    # …and job.sh outlived its report
+
+
+async def test_a_cancel_waits_at_most_15_s_for_a_steward_that_never_reports(on):
+    path, _ = await _frozen(on, "echo $$ > payload.started; sleep 30")
+    try:
+        p, took = _cancelled(on, path, "termhang")
+        assert p.returncode == -15 and (path.parent / "steward.term").exists()
+        assert 13.9 < took < jobs.STEWARD_WAIT_S + 1.5, took             # inside Slurm's KillWait (30 s by default)
+    finally:
+        pid = path.parent / "steward.pid"
+        if pid.exists():
+            subprocess.run(["kill", pid.read_text().strip()], check=False)
+
+
+async def test_with_no_steward_started_a_cancel_ends_job_sh_at_once(on):
+    """The trap is set only once the steward started: where the node program is not installed, job.sh dies of the
+    SIGTERM as it always did (and with stewards off, its script holds no trap at all)."""
+    path, _ = await _frozen(on, "echo $$ > payload.started; sleep 30")
+    p, took = _cancelled(on, path, "term", installed=False)
+    assert p.returncode == -15 and took < 3, (p.returncode, took)       # killed by the signal, untrapped
+    assert not (path.parent / "exit_code").exists()
+
+
+async def test_flag_off_job_sh_holds_no_trap(tmp_path, monkeypatch, no_login):
+    w = _world(tmp_path, on=False)
+    out = await _submit(w.app)
+    assert "trap" not in _script(w, out.job.job_id)
 
 
 async def test_job_sh_never_waits_on_an_earlier_runs_marker(on):
@@ -775,17 +849,21 @@ async def test_a_read_older_than_silent_s_is_unread(on):
     assert [e.value for e in _ev(on)] == ["unread"]
 
 
-@pytest.mark.parametrize(("send", "value", "ended", "listed"), [
-    (lambda sw: sw.exit(3), "exited", "exited 3", "exited 3"),
-    (lambda sw: sw.exit(None), "exited", "exit code it could not read", "exit code it could not read"),
-    (lambda sw: sw.ending("walltime"), "ending", "walltime", "the SIGTERM at its time limit"),
-    (lambda sw: sw.ending("signal"), "ending", "cancelled", "a SIGTERM before its time limit"),
-    (lambda sw: sw.ending("end"), "ending", "cancelled", "its own steward's cancel"),
-    (lambda sw: sw.ending("script_exited"), "ending", "job script exited", "job script exited"),
+@pytest.mark.parametrize(("send", "value", "ended_as", "code", "tied", "neutral"), [
+    (lambda sw: sw.exit(3), "exited", "FAILED", 3, "exited 3", "exited 3"),
+    (lambda sw: sw.exit(0), "exited", "COMPLETED", 0, "exited 0", "exited 0"),
+    (lambda sw: sw.exit(None), "exited", "FAILED", None, None, "exit code it could not read"),
+    (lambda sw: sw.ending("walltime"), "ending", "TIMEOUT", None, "walltime (", "the SIGTERM at its time limit"),
+    (lambda sw: sw.ending("signal"), "ending", "CANCELLED", None, "cancelled (", "a SIGTERM before its time limit"),
+    (lambda sw: sw.ending("end"), "ending", "CANCELLED", None, "cancelled (", "its own steward's cancel"),
+    (lambda sw: sw.ending("script_exited"), "ending", "FAILED", None, "job script exited", "job script exited"),
 ])
-async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, send, value, ended, listed):
-    """The job's end ("cancelled", "walltime") only once the scheduler says it ended; while it still lists the job
-    running, what reached the steward; while it lists it queued again, an earlier run's."""
+async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, send, value, ended_as, code, tied,
+                                                                           neutral):
+    """The job's end ("exited 3 …; the scheduler's accounting follows", "cancelled", "walltime") only when the scheduler
+    says the job ended AND the event is that run's end (its exit code, its end state); else — the scheduler still
+    lists it, lags, or ended it otherwise — the steward's report, neutrally: never "an earlier run", never
+    "cancelled"."""
     box = await _placed(on)
     sw = on.exchange.steward(box, host="a017")
     sw.started()
@@ -793,16 +871,41 @@ async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, s
     await stewards.read(on.app, "job", "job-0123456789ab")
     [e] = _ev(on)
     assert e.value == value and e.at == ev["t"]
-    for sched, said in (("ended", ended), ("running", listed)):
-        text = stewards.words([e], sched=sched)
-        assert said in text and f"`{ev['kind']}`" in text and "first-hand" in text, text
-        assert stewards._when(ev["t"]) in text and "on a017" in text
-    assert "cancelled" not in stewards.words([e], sched="running")
-    queued = stewards.words([e], sched="queued")
-    assert queued.startswith("An earlier run of this job ended on a017") and "cancelled" not in queued, queued
+    text = stewards.words([e], sched="ended", ended_as=ended_as, exit_code=code, ended_at=e.at)
+    if tied is not None:                                                  # tied to the run that ended: the job's end
+        assert tied in text and text.endswith("the scheduler's accounting follows."), text
+    other = [] if value == "ending" and ended_as == "FAILED" else [("ended", "PREEMPTED", 99)]  # script_exited: any end
+    for sched, as_, c in (("running", None, None), ("queued", None, None), *other,
+                          *([("ended", ended_as, code)] if tied is None else [])):
+        said = stewards.words([e], sched=sched, ended_as=as_, exit_code=c, ended_at=e.at)
+        assert neutral in said and said.endswith("the scheduler's state above is the record."), (sched, said)
+        assert "cancelled" not in said and "earlier run" not in said and "by its own clock" in said, said
+    for said in (text, stewards.words([e], sched="running")):
+        assert f"`{ev['kind']}`" in said and "first-hand" in said and stewards._when(ev["t"]) in said
+        assert "on a017" in said
 
 
 # ---- status (§6: what an answer may say) -------------------------------------------------------------------------
+
+async def test_a_job_the_scheduler_lists_running_is_asked_while_the_ledger_still_says_queued(on, monkeypatch):
+    """Live on Anvil (2026-12-14): a reading only squeue gave — the accounting lagging ~4 min — moved `sched_state` to
+    RUNNING and left the ledger's state `queued` (jobs._state_of), so no `status()` was asked and no answer said the
+    job runs. The steward is asked on the scheduler's own word too."""
+    monkeypatch.setattr(stewards, "ASK_S", 0.3)
+    out = await _submit(on.app, command="sleep 60")
+    jid, native = out.job.job_id, out.job.native_id
+    sw = on.exchange.steward(_box(on, jid)["mailbox"], host="a017", job=native, record=jid)
+    sw.started()
+    led = jobs._ledger(on.app)
+    led.update_job(jid, state="queued", sched_state="RUNNING")             # as an squeue-only reading leaves it
+    said = await jobs._steward_words(on.app, led.job(jid))
+    assert "Its steward answered just now: running on a017" in said, said
+    assert sw.asked == [("status", {})]
+    led.update_job(jid, state="queued", sched_state="PENDING")             # listed queued: never asked
+    sw.asked.clear()
+    said = await jobs._steward_words(on.app, led.job(jid))
+    assert "running on" not in said and sw.asked == [], said
+
 
 async def test_status_states_the_stewards_evidence_and_never_moves_a_state_on_it(w, monkeypatch):
     monkeypatch.setattr(stewards, "ASK_S", 0.3)
@@ -839,10 +942,102 @@ async def test_status_quotes_the_exit_and_the_scheduler_decides_the_state(on):
     sw.exit(3)
     st = await server._status(on.app, jid)
     assert st.phase == "running" and st.job.state == "RUNNING"            # first-hand exit: the scheduler's state stays
-    assert "exited 3" in st.notice and "the scheduler's accounting follows" in st.notice, st.notice
+    assert "exited 3" in st.notice and "the scheduler's state above is the record" in st.notice, st.notice
     on.sched.set(native, state="FAILED", exit="3:0", elapsed=40, end_time=time.time())
     st = await server._status(on.app, jid)
-    assert st.phase == "failed" and "exited 3" in st.notice
+    assert st.phase == "failed" and "exited 3" in st.notice and "the scheduler's accounting follows" in st.notice
+
+
+async def test_one_run_that_ended_while_the_reading_still_says_pending_is_no_earlier_run(on):
+    """A short job ran and exited between two looks; the scheduler's reading still says PENDING (sacct lags): there was
+    ONE run, said neutrally (the reviewer's round-2 shape)."""
+    out = await _submit(on.app, command="sleep 5; exit 3")
+    jid, native = out.job.job_id, out.job.native_id
+    sw = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid, host="a017")
+    sw.started()
+    sw.exit(3)
+    st = await server._status(on.app, jid)
+    assert st.job.state == "PENDING" and "earlier run" not in st.notice, st.notice
+    assert "Its steward reported its command exited 3 at" in st.notice and "by its own clock on a017" in st.notice
+    assert "the scheduler's state above is the record" in st.notice
+
+
+async def test_a_requeued_job_whose_later_run_had_no_steward_never_reads_cancelled_when_it_completed(on):
+    """Run 1 preempted (its steward's ending: a SIGTERM before its time limit); run 2 had no steward and COMPLETED:
+    run 1's ending is not tied to the run that ended (the reviewer's round-2 shape)."""
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    first = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid, host="a001")
+    first.started()
+    first.ending("signal")
+    on.sched.set(native, state="COMPLETED", exit="0:0", elapsed=40, end_time=time.time())
+    st = await server._status(on.app, jid)
+    assert st.phase == "done" and "cancelled" not in st.notice.lower(), st.notice
+    assert "a SIGTERM before its time limit" in st.notice and "the scheduler's state above is the record" in st.notice
+
+
+@pytest.mark.parametrize(("reason", "state", "said"), [("signal", "CANCELLED", "cancelled (a SIGTERM"),
+                                                       ("walltime", "TIMEOUT", "walltime (the SIGTERM")])
+async def test_an_ending_tied_to_the_end_the_scheduler_says_is_the_jobs_end(on, reason, state, said):
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    sw = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid, host="a017")
+    sw.started()
+    sw.ending(reason)
+    on.sched.set(native, state=state, exit="0:15", elapsed=40, end_time=time.time())
+    st = await server._status(on.app, jid)
+    assert said in st.notice and "the scheduler's accounting follows" in st.notice, st.notice
+
+
+@pytest.mark.parametrize(("send", "state", "exit_"), [(lambda sw, t: sw.ending("signal", t=t), "CANCELLED", "0:15"),
+                                                      (lambda sw, t: sw.exit(0, t=t), "COMPLETED", "0:0")])
+async def test_an_earlier_runs_end_hours_before_the_job_ended_never_ties(on, send, state, exit_):
+    """Run 1 preempted (or exited 0) on a001 two hours ago; run 2, with no steward, cancelled (or completed) now: run
+    1's event is outside the window before the job's end, so it is said neutrally — never "cancelled … on a001", never
+    the job's end (review round 3's shape)."""
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    first = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid, host="a001")
+    first.started(t=time.time() - 7200)
+    send(first, time.time() - 7100)
+    on.sched.set(native, state=state, exit=exit_, elapsed=600, end_time=time.time())
+    st = await server._status(on.app, jid)
+    steward = st.notice.split("Its steward", 1)[1]                      # the scheduler's own CANCELLED is before it
+    assert st.job.state == state and "cancelled" not in steward.lower(), st.notice
+    assert "the scheduler's accounting follows" not in steward and "by its own clock on a001" in steward
+    assert "the scheduler's state above is the record" in steward
+
+
+async def test_an_end_first_read_long_after_it_happened_reads_neutrally(on):
+    """The job ended (its steward's ending: a SIGTERM) and no status read it for hours: the row's `ended_at` is when
+    the end was first READ, so the tie cannot be made — said neutrally, the safe direction. Read on time, it ties."""
+    box = await _placed(on)
+    sw = on.exchange.steward(box, host="a017")
+    sw.started()
+    sw.ending("signal")
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    [e] = _ev(on)
+    on_time = stewards.words([e], sched="ended", ended_as="CANCELLED", ended_at=e.at + 30)
+    late = stewards.words([e], sched="ended", ended_as="CANCELLED", ended_at=e.at + 3 * HOUR)
+    skewed = stewards.words([e], sched="ended", ended_as="CANCELLED", ended_at=e.at - 60)   # its clock 1 min fast
+    assert "cancelled (" in on_time and "cancelled (" in skewed, (on_time, skewed)
+    assert "cancelled" not in late and "a SIGTERM before its time limit" in late, late
+    assert late.endswith("the scheduler's state above is the record.")
+    assert "cancelled" not in stewards.words([e], sched="ended", ended_as="CANCELLED", ended_at=e.at - 600)
+
+
+async def test_an_exit_143_beside_a_cancelled_reads_neutrally(on):
+    """A scancel's SIGTERM killed the payload; the steward's `exit` (rc 143) came before its `ending`, or alone: the
+    scheduler says CANCELLED and states no exit code, so the exit is never worded as the job's end."""
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    sw = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid, host="a017")
+    sw.started()
+    sw.exit(143)
+    on.sched.set(native, state="CANCELLED", exit="0:15", elapsed=40, end_time=time.time())
+    st = await server._status(on.app, jid)
+    assert "exited 143 at" in st.notice and "by its own clock on a017" in st.notice, st.notice
+    assert "the scheduler's accounting follows" not in st.notice
 
 
 async def test_with_no_steward_status_says_what_it_said_before(tmp_path, monkeypatch, no_login):
@@ -877,12 +1072,14 @@ async def test_a_requeued_job_running_again_reads_its_current_run_and_names_the_
     st = await server._status(on.app, jid)
     assert st.phase == "running" and "cancelled" not in st.notice, st.notice
     assert "Its steward answered just now: running on a002" in st.notice
-    assert "An earlier run of this job ended on a001" in st.notice and "a SIGTERM before its time limit" in st.notice
+    assert "Its steward of an earlier run of this job (a newer run's steward has started since)" in st.notice
+    assert "a SIGTERM before its time limit" in st.notice and "on a001" in st.notice
     assert first.asked == [] and second.asked == [("status", {})]       # only the current run's steward is asked
 
 
 async def test_a_requeued_job_pending_again_never_reads_as_ended(on):
-    """Requeued and PENDING, no new steward yet: the only terminal event is the earlier run's."""
+    """Requeued and PENDING, no new steward yet: the terminal event cannot be tied to a run, and no newer run's
+    steward proves a requeue — said neutrally, never "cancelled", never ended."""
     out = await _submit(on.app, command="sleep 30")
     jid, native = out.job.job_id, out.job.native_id
     on.sched.set(native, state="RUNNING", reason="None", elapsed=10)
@@ -895,8 +1092,9 @@ async def test_a_requeued_job_pending_again_never_reads_as_ended(on):
     st = await server._status(on.app, jid)
     assert st.phase == "queued", st
     notice = st.notice
-    assert "cancelled" not in notice and "ending" not in notice.split("An earlier run")[0], notice
-    assert "An earlier run of this job ended on a001" in notice, notice
+    assert "cancelled" not in notice and "earlier run" not in notice, notice
+    assert "Its steward reported it ending at" in notice and "a SIGTERM before its time limit" in notice, notice
+    assert "the scheduler's state above is the record" in notice
 
 
 # ---- what a live answer says --------------------------------------------------------------------------------------
@@ -1067,6 +1265,25 @@ async def test_close_ended_closes_a_records_mailboxes_once_the_scheduler_says_it
     assert _led(on).stewards_of("job", jid)[0]["state"] == "exited"      # the last read took it first
     assert await stewards.close_ended(on.app) == 0                       # idempotent
     assert len(on.exchange.ended) == 2
+
+
+async def test_a_close_cut_off_after_the_records_mailbox_was_terminated_finishes_next_time(on):
+    """A close cut at its deadline after the record's mailbox was terminated and before `closed_at`: the next sweep's
+    last read finds the mailbox terminated (Academy's AgentTerminatedError), counts it as read, terminates the
+    stewards' mailboxes and closes the box — never failing every later sweep."""
+    out = await _submit(on.app, command="sleep 30")
+    jid = out.job.job_id
+    box = _box(on, jid)["mailbox"]
+    sw = on.exchange.steward(box, job=out.job.native_id, record=jid)
+    sw.started()
+    await stewards.read(on.app, "job", jid)
+    _led(on).update_job(jid, state="done")
+    await on.app.exchange.end_mailbox(box)                               # where the earlier close was cut off
+    assert await stewards.read(on.app, "job", jid) is False               # a read of it raises now
+    assert "AgentTerminatedError" in _box(on, jid)["read_error"]
+    assert await stewards.close_ended(on.app) == 1
+    assert _box(on, jid)["closed_at"] is not None and sw.agent in on.exchange.ended
+    assert await stewards.close_ended(on.app) == 0
 
 
 async def test_close_ended_waits_while_the_exchange_cannot_be_read(on):

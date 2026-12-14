@@ -120,14 +120,22 @@ MAIN_PROXY = (
 
 def _as_main_built_it_gzipped(main: str, src: bytes) -> str:
     """main's command with only the shipped file's transfer changed — gzip-compressed, `gzip -dc` after the decode —
-    and, before its last word, the block stewards' prune of jobs/ (stewards step 4: node_install.PRUNE_JOBS)."""
+    and, after the write, the file in place checked against the shipped sha256 (review round 2 of the stewards: READY
+    had been answered over an older file when the write failed), and, before its last word, the block stewards' prune
+    of jobs/ (stewards step 4: node_install.PRUNE_JOBS)."""
     from hpc_bridge import node_install
 
     plain = base64.b64encode(src).decode()
     packed = base64.b64encode(gzip.compress(src, mtime=0)).decode()
+    sha = hashlib.sha256(src).hexdigest()
     out = main.replace(f"printf %s '{plain}' | base64 --decode > \"$d/counterpart.py.new\"",
                        f"printf %s '{packed}' | base64 --decode | gzip -dc > \"$d/counterpart.py.new\"")
-    assert out != main and out.endswith("; echo HPCB_CP_READY")
+    written = 'mv "$d/counterpart.py.new" "$d/counterpart.py"; fi; '
+    checked = (written + 'h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" '
+               f'2>/dev/null) | cut -c1-64); if [ "$h" != "{sha}" ]; then rm -f "$d/counterpart.py.new"; '
+               'echo "HPCB_CP_FAILED counterpart.py not written"; exit 0; fi; ')
+    out = out.replace(written, checked)
+    assert out != main and out.count("counterpart.py not written") == 1 and out.endswith("; echo HPCB_CP_READY")
     return out.removesuffix("echo HPCB_CP_READY") + node_install.PRUNE_JOBS + "echo HPCB_CP_READY"
 
 
@@ -155,6 +163,51 @@ def test_the_install_ships_counterpart_py_as_it_is():
                          capture_output=True, check=True).stdout
     assert out == src                                        # the login node's own decode gives the file back whole
     assert node_install.COUNTERPART_DIR == ".hpc-bridge/counterpart" and node_install.ACADEMY == "academy-py==1.0.0"
+
+
+@pytest.mark.parametrize("case", ["shipped", "cut_short", "no_gzip", "no_gzip_older_file"])
+def test_the_install_answers_ready_only_with_the_shipped_file_in_place(tmp_path, case):
+    """Under this machine's bash, the venv already marked ready: the shipped file written answers READY; a write cut
+    short (a partial payload) or a gzip that fails answers HPCB_CP_FAILED, leaves no .new behind, and never READY over
+    an older node program left in place (review round 2 of the stewards)."""
+    import shutil
+
+    from hpc_bridge import node_install
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("needs bash")
+    want = hashlib.sha256(node_install.shipped()).hexdigest()
+    cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid"})
+    home = tmp_path / "home"
+    d = home / node_install.COUNTERPART_DIR
+    (d / "venv").mkdir(parents=True)
+    (d / "venv" / ".ready").write_text("")
+    path = os.environ["PATH"]
+    if case == "cut_short":
+        packed = re.search(r"printf %s '([A-Za-z0-9+/=]{1000,})' \| base64 --decode \| gzip -dc", cmd).group(1)
+        cmd = cmd.replace(packed, packed[: len(packed) // 2])
+    if case.startswith("no_gzip"):
+        stub = tmp_path / "stub"
+        stub.mkdir()
+        (stub / "gzip").write_text("#!/bin/sh\necho 'gzip: not here' >&2\nexit 127\n")
+        (stub / "gzip").chmod(0o755)
+        path = f"{stub}:{path}"
+    if case == "no_gzip_older_file":
+        (d / "counterpart.py").write_text("# an older node program\n")
+    p = subprocess.run([bash, "-c", cmd], env={"HOME": str(home), "PATH": path}, capture_output=True, text=True,
+                       timeout=60)
+    out = p.stdout + p.stderr
+    cp = d / "counterpart.py"
+    if case == "shipped":
+        assert "HPCB_CP_READY" in out and hashlib.sha256(cp.read_bytes()).hexdigest() == want, out
+        return
+    assert "HPCB_CP_READY" not in out and "HPCB_CP_FAILED counterpart.py not written" in out, out
+    assert not (d / "counterpart.py.new").exists()
+    if case == "no_gzip_older_file":
+        assert cp.read_text() == "# an older node program\n"   # left as it was, and said not written
+    else:
+        assert not cp.exists()
 
 
 def test_the_install_command_fits_one_linux_argument_with_room_to_spare():

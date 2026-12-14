@@ -2326,6 +2326,45 @@ def test_every_steward_sentence_the_product_writes_is_read_whole_and_passes():
     assert inv(Trace([_job_status("running", "RUNNING", together)])).ok
 
 
+def test_every_form_of_every_steward_value_is_read_whole_before_unrelated_running_text():
+    # Every word form hpc_bridge.stewards.words can write — each value, reason and exit code, answered or read, an
+    # earlier run's, under each thing the scheduler can say (running, queued again, ended as each end, tied to the
+    # steward's run or not) — is read as ONE whole sentence, and grades clean, when the answer goes on with unrelated
+    # text that says "running" (review round 2: a sentence the grader read no end of ran on into it and false-failed).
+    from invariants import steward_evidence_first_hand as inv
+    from invariants import steward_sentences
+
+    from hpc_bridge import stewards
+
+    ev, t = stewards.Evidence, 1_765_000_000.0
+    base = {"agent": "5b1c8e1e-0000-4000-8000-000000000001", "native": "1001", "since": t - 60}
+    tail = " (Not read just now: the login channel was busy; it is running there per the last view.)"
+    scheds = [("running", "running", "RUNNING", None, None), ("queued", "queued", "PENDING", None, None),
+              *[("ended", "failed" if st != "CANCELLED" else "cancelled", st, st, code)
+                for st, code in (("FAILED", 3), ("COMPLETED", 0), ("CANCELLED", None), ("TIMEOUT", None),
+                                 ("PREEMPTED", None))]]
+    seen = 0
+    for value in stewards.EVIDENCE:
+        for reason in (None, *stewards.REASONS):
+            for rc in (None, 0, 3):
+                for answered in (False, True):
+                    for earlier in (False, True):
+                        for host in ("a017.cluster.example", None):
+                            e = ev(value, **base, host=host, at=t - 5, heard_at=t - 4, read_at=t, rc=rc,
+                                   reason=reason, answered=answered, earlier=earlier)
+                            for sched, phase, state, ended_as, code in scheds:
+                                text = stewards.words([e], sched=sched, ended_as=ended_as, exit_code=code,
+                                                      ended_at=t)
+                                if not text:
+                                    continue
+                                seen += 1
+                                assert text.startswith("Its steward") and steward_sentences(text) == [text], text
+                                assert steward_sentences(text + tail)[0] == text, text
+                                r = inv(Trace([_job_status(phase, state, text + tail)]))
+                                assert r.ok, (sched, state, text, r.detail)
+    assert seen > 500
+
+
 def test_every_app_the_harness_builds_takes_the_stewards_flag_as_the_server_would():
     # R4: CI runs this suite once more with HPC_BRIDGE_STEWARDS=1, which reaches an app only through
     # config.stewards() (its one reader; the server passes it as server.STEWARDS). An app built here without

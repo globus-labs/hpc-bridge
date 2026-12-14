@@ -592,20 +592,36 @@ def clean(ev: Any) -> dict[str, Any] | None:
 async def read(app: AppCtx, kind: str, ref: str, *, budget_s: float = READ_S) -> bool | None:
     """The record's mailbox, read (bounded by `budget_s`): each event kept in the ledger the moment it is read
     (Ledger.hear: a duplicate dropped by agent and seq). True: the read succeeded (`read_at`); False: it failed
-    (`read_error` says why); None: no open mailbox to read."""
+    (`read_error` says why), the mailbox gone from the exchange included; None: no open mailbox to read."""
+    return {"read": True, "failed": False, "gone": False, "none": None}[await _read(app, kind, ref, budget_s=budget_s)]
+
+
+def _gone(exc: BaseException) -> bool:
+    """Is `exc` the exchange saying the mailbox is terminated, or not known to it at all? (Academy's
+    MailboxTerminatedError — AgentTerminatedError on a read — or BadEntityIdError.)"""
+    try:
+        from academy.exception import BadEntityIdError, MailboxTerminatedError
+    except ImportError:  # pragma: no cover - academy-py is a required dependency
+        return False
+    return isinstance(exc, MailboxTerminatedError | BadEntityIdError)
+
+
+async def _read(app: AppCtx, kind: str, ref: str, *, budget_s: float) -> str:
+    """`read`, saying how it went: "read", "failed", "gone" (the mailbox is terminated or unknown on the exchange: a
+    close cut off after its terminate, before its box was closed), or "none" (no open mailbox to read)."""
     led = batch.ledger_if_any(app)
     if led is None:
-        return None
+        return "none"
     box = led.steward_box(kind, ref)
     if box is None or not box.get("mailbox") or box.get("closed_at") is not None:
-        return None
+        return "none"
     deadline = time.monotonic() + budget_s
     await _token(app, exchange.TOKEN_MARGIN_S, wait_s=budget_s)   # the login's, when the client's is short
     ex = exchange.exchange_of(app)
     if box.get("exchange") and box["exchange"] != ex.url:
         led.read_result(kind, ref, ok=False, error=f"its mailbox is on another exchange ({box['exchange']})",
                         now=_now())
-        return False
+        return "failed"
 
     def keep(ev: Any) -> None:
         if (got := clean(ev)) is not None:
@@ -617,9 +633,9 @@ async def read(app: AppCtx, kind: str, ref: str, *, budget_s: float = READ_S) ->
                                spend)
     except Exception as exc:  # noqa: BLE001 - a read that failed is no evidence of silence: said, and tried again
         led.read_result(kind, ref, ok=False, error=_why(exc), now=_now())
-        return False
+        return "gone" if _gone(exc) else "failed"
     led.read_result(kind, ref, ok=True, now=_now())
-    return True
+    return "read"
 
 
 # ---- a live answer ------------------------------------------------------------------------------------------------
@@ -736,64 +752,101 @@ def evidence(led: Ledger, kind: str, ref: str, now: float, answers: Answers | No
     return out or [Evidence("none")]
 
 
-# An `ending`'s reason once the scheduler says the job ended: the job's own end, in familiar words.
+# An `ending`'s reason as the end of the run the scheduler says ended (`_tied`): the job's own end, in familiar words.
 REASON_WORDS = {"walltime": "walltime (the SIGTERM at its time limit)",
                 "signal": "cancelled (a SIGTERM before its time limit)",
                 "end": "cancelled (its own steward's cancel)",
                 "script_exited": "its job script exited before the steward reported"}
-# …while the scheduler still lists the job (or for an earlier run): what reached the steward, never the job's end — a
-# SIGTERM before the time limit may be a preemption or a node's loss that the scheduler requeues.
+# …otherwise (the scheduler still lists the job, lags, or ended it otherwise): what reached the steward, never the job's
+# end — a SIGTERM before the time limit may be a preemption or a node's loss that the scheduler requeues.
 SIGNAL_WORDS = {"walltime": "the SIGTERM at its time limit",
                 "signal": "a SIGTERM before its time limit",
                 "end": "its own steward's cancel",
                 "script_exited": "its job script exited before the steward reported"}
 SCHED = ("running", "queued", "ended")
+# The scheduler's end that each `ending` reason is: its run is the one that ended (`_tied`).
+TIE_WINDOW_S = 900.0   # an event ties to the end the scheduler says only within this before the job's `ended_at`…
+TIE_SKEW_S = 120.0     # …or this after it (the steward's clock and ours)
+_ENDED_AS = {"walltime": ("TIMEOUT",), "signal": ("CANCELLED",), "end": ("CANCELLED",)}
 
 
-def _earlier(e: Evidence, where: str) -> str:
-    what = (f"its command exited {e.rc}" if e.value == "exited" and e.rc is not None
-            else "its command exited with an exit code it could not read" if e.value == "exited"
-            else SIGNAL_WORDS.get(e.reason or "", "a SIGTERM"))
-    return (f"An earlier run of this job ended {where} at {_when(e.at)} by its own clock (its steward's "
-            f"`{'exit' if e.value == 'exited' else 'ending'}`: {what}; read {_when(e.read_at)}).")
+def _tied(e: Evidence, ended_as: str | None, exit_code: int | None, ended_at: float | None) -> bool:
+    """Is this steward's `exit` or `ending` the end of the run the scheduler says ended? The ledger holds no start time
+    of the scheduler's current run, so the tie is read from the end itself, and both must hold:
+    - WHEN: the event's time (the steward's own clock) is within TIE_WINDOW_S before the job row's `ended_at` (our
+      clock when the end was first read, jobs.record_reading: at or after the real end), or at most TIE_SKEW_S after
+      it (two clocks). A requeued job's earlier run's end, hours before, never ties (review round 3: run 1 preempted
+      on a001, run 2 with no steward cancelled now, read as "cancelled … on a001"). An end first read long after it
+      happened (no status for hours) does not tie either: said neutrally — the safe direction;
+    - WHAT: an `exit` whose code is the scheduler's exit code; an `ending` whose reason is the scheduler's end
+      (walltime: TIMEOUT; a SIGTERM before it, or its own cancel: CANCELLED); `script_exited` whatever the end.
+    Anything else — a requeued job whose later run had no steward, a reading that lags, an `exit` rc 143 beside a
+    CANCELLED (the scheduler states no exit code then) — is not tied, and is said neutrally."""
+    if e.at is None or ended_at is None or not (ended_at - TIE_WINDOW_S <= e.at <= ended_at + TIE_SKEW_S):
+        return False
+    if e.value == "exited":
+        return e.rc is not None and exit_code is not None and e.rc == exit_code
+    word = (str(ended_as or "").split() or [""])[0].upper()
+    if e.reason == "script_exited":
+        return bool(word)
+    return word in _ENDED_AS.get(e.reason or "", ())
 
 
-def words(evs: list[Evidence], *, sched: str = "running") -> str:
+def words(evs: list[Evidence], *, sched: str = "running", ended_as: str | None = None,
+          exit_code: int | None = None, ended_at: float | None = None) -> str:
     """The evidence in an answer's words, first-hand and quoting what was read or answered; "" when it allows nothing
-    (none, unread). `sched` is what the scheduler says of the job now (SCHED): `running`, `queued` (listed, not
-    running: a requeued job's steward events are an earlier run's), or `ended`. Only `running` evidence says the job
-    runs now, and only from a live answer. An `ending` is the job's end ("cancelled", "walltime") only once the
-    scheduler says it ended; while it lists the job, it is what reached the steward (SIGNAL_WORDS)."""
+    (none, unread). Every sentence starts "Its steward" and ends "the scheduler's accounting follows.", "the
+    scheduler's state above is the record." or (running) "by its own clock)." — the agentic harness's invariant reads
+    them so. `sched` is what the scheduler says of the job now (SCHED: running, queued, ended); with `ended`,
+    `ended_as` is its end state (the ledger's `sched_state`), `exit_code` its exit code and `ended_at` when its end was
+    first read (the job row's: `_tied`). Only `running` evidence
+    says the job runs now, and only from a live answer. A steward's `exit` or `ending` is:
+    - an earlier run's only on positive evidence of a newer run (a newer steward started: `earlier`);
+    - the job's end ("exited 3 …; the scheduler's accounting follows", "cancelled", "walltime") only when the scheduler
+      says the job ended AND the event is tied to the run that ended (`_tied`);
+    - else said neutrally, as the steward's report at its own clock's time: "the scheduler's state above is the
+      record" — never "an earlier run" (a reading that lags is no requeue) and never "cancelled"."""
     out: list[str] = []
     live = sched != "ended"
     for e in evs:
         where = f"on {e.host}" if e.host else "on its node"
-        why = (SIGNAL_WORDS if live else REASON_WORDS).get(e.reason or "", "a SIGTERM")
-        if e.value in ("exited", "ending") and (e.earlier or (sched == "queued" and not e.answered)):
-            out.append(_earlier(e, where))
+        what = SIGNAL_WORDS.get(e.reason or "", "a SIGTERM")
+        rc = "with an exit code it could not read" if e.rc is None else str(e.rc)
+        kind = "exit" if e.value == "exited" else "ending"
+        quote = f"first-hand: its `{kind}`, read {_when(e.read_at)}"
+        if e.value in ("exited", "ending") and e.earlier:
+            told = f"its command exited {rc}" if e.value == "exited" else what
+            out.append(f"Its steward of an earlier run of this job (a newer run's steward has started since) reported "
+                       f"{told} at {_when(e.at)} by its own clock {where} ({quote}); the scheduler's state above is "
+                       "the record.")
         elif e.value == "running" and live:
             out.append(f"Its steward answered just now: running {where} (first-hand: its `status` answer at "
                        f"{_when(e.read_at)}; it started at {_when(e.since)} by its own clock).")
         elif e.value == "exited" and e.answered:
-            also = f"; ending: {why}" if e.reason else ""
+            also = f"; ending: {what}" if e.reason else ""
             out.append(f"Its steward answered just now: its command exited {e.rc} {where} (first-hand: its `status` "
                        f"answer at {_when(e.read_at)}{also}); the scheduler's accounting follows.")
         elif e.value == "ending" and e.answered:
-            out.append(f"Its steward answered just now: ending {where}: {why} (first-hand: its `status` answer at "
+            out.append(f"Its steward answered just now: ending {where}: {what} (first-hand: its `status` answer at "
                        f"{_when(e.read_at)}); the scheduler's state above is the record.")
+        elif e.value in ("exited", "ending") and sched == "ended" and _tied(e, ended_as, exit_code, ended_at):
+            why = REASON_WORDS.get(e.reason or "", "a SIGTERM")
+            if e.value == "exited":
+                also = f"; then ending: {why}" if e.reason in REASON_WORDS else ""
+                out.append(f"Its steward reported its command exited {rc} at {_when(e.at)} {where} ({quote}{also}); "
+                           "the scheduler's accounting follows.")
+            else:
+                had = f"; its command had exited {e.rc}" if e.rc is not None else ""
+                out.append(f"Its steward reported it ending at {_when(e.at)} {where}: {why} ({quote}{had}); the "
+                           "scheduler's accounting follows.")
         elif e.value == "exited":
-            rc = "with an exit code it could not read" if e.rc is None else str(e.rc)
-            also = f"; then ending: {why}" if e.reason in REASON_WORDS else ""
-            out.append(f"Its steward reported its command exited {rc} at {_when(e.at)} {where} (first-hand: its "
-                       f"`exit`, read {_when(e.read_at)}{also}); the scheduler's accounting follows.")
-        elif e.value == "ending" and live:
-            rc = f"; its command had exited {e.rc}" if e.rc is not None else ""
-            out.append(f"Its steward reported {why} at {_when(e.at)} {where} (first-hand: its `ending`, read "
-                       f"{_when(e.read_at)}{rc}); the scheduler still lists the job: its state above is the record.")
+            also = f"; then {what}" if e.reason in SIGNAL_WORDS else ""
+            out.append(f"Its steward reported its command exited {rc} at {_when(e.at)} by its own clock {where} "
+                       f"({quote}{also}); the scheduler's state above is the record.")
         elif e.value == "ending":
-            rc = f"; its command had exited {e.rc}" if e.rc is not None else ""
-            out.append(f"Its steward reported it ending at {_when(e.at)} {where}: {why} (first-hand: its `ending`, "
-                       f"read {_when(e.read_at)}{rc}); the scheduler's accounting follows.")
+            had = f"; its command had exited {e.rc}" if e.rc is not None else ""
+            out.append(f"Its steward reported it ending at {_when(e.at)} by its own clock {where}: {what} "
+                       f"({quote}{had}); the scheduler's state above is the record.")
         elif e.value == "reported" and live:
             out.append(f"Its steward last reported at {_when(e.at)} by its own clock {where} (read "
                        f"{_when(e.heard_at)}); the scheduler's state above is the record.")
@@ -804,10 +857,14 @@ def words(evs: list[Evidence], *, sched: str = "running") -> str:
     return " ".join(out)
 
 
-def said(led: Ledger, kind: str, ref: str, *, sched: str = "running", answers: Answers | None = None) -> str:
+def said(led: Ledger, kind: str, ref: str, *, sched: str = "running", answers: Answers | None = None,
+         ended_as: str | None = None, exit_code: int | None = None, ended_at: float | None = None) -> str:
     """The record's steward evidence now, in words (`evidence`, then `words`): "" when it allows nothing. `answers`:
-    the live `status()` answers this call had (`ask`); without them no steward reads as running."""
-    return words(evidence(led, kind, ref, _now(), answers), sched=sched)
+    the live `status()` answers this call had (`ask`); without them no steward reads as running. `ended_as`,
+    `exit_code` and `ended_at`: the scheduler's end state, its exit code and when its end was first read (the job
+    row's `sched_state`, `exit_code`, `ended_at`), which tie an `exit` or `ending` to the run that ended."""
+    return words(evidence(led, kind, ref, _now(), answers), sched=sched, ended_as=ended_as, exit_code=exit_code,
+                 ended_at=ended_at)
 
 
 async def look(app: AppCtx, kind: str, ref: str, *, live: bool, running: bool, budget_s: float = STATUS_S) -> Answers:
@@ -875,7 +932,12 @@ async def _close_all(app: AppCtx, led: Ledger, boxes: list[dict[str, Any]], dead
 
 
 async def _close(app: AppCtx, led: Ledger, b: dict[str, Any], deadline: float) -> bool:
-    if not await read(app, b["kind"], b["ref"], budget_s=max(0.1, min(READ_S, deadline - time.monotonic()))):
+    """One box closed: its last read, then its stewards' mailboxes and its own terminated, then `closed_at`. A last
+    read that finds the record's mailbox already terminated (or unknown) counts as read: a close cut off after that
+    terminate and before `closed_at` finishes here — terminating a gone mailbox again is a no-op — instead of failing
+    every later sweep."""
+    last = await _read(app, b["kind"], b["ref"], budget_s=max(0.1, min(READ_S, deadline - time.monotonic())))
+    if last not in ("read", "gone"):
         return False   # the exchange unreachable: tried again by the next sweep
     ex = exchange.exchange_of(app)
     ids = [s["agent"] for s in led.stewards_of(b["kind"], b["ref"])] + [str(b["mailbox"])]

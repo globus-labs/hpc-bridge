@@ -359,7 +359,7 @@ def plan_lines(p: Plan) -> list[str]:
     ]
     if p.jobs == 2:
         lines.append(f"  job 2 cancel {p.cores} cores, {p.walltime}: `{CANCEL_CMD}`, cancel(<its job id>, 'abort') once "
-                     "its steward answers running — expect ending (signal), CANCELLED, its mailbox closed")
+                     "its steward answers running — expect CANCELLED and its mailbox closed (an `ending` only if the scheduler signals first: a plain scancel kills at once)")
     if p.mem_gb is not None:
         lines.append(f"  footprint    {p.cores} cores × the partition's memory a core = {p.mem_gb:g} GB a node: "
                      + ("a steward is placed (4 GB or more)" if p.steward_ok else "under 4 GB: no steward"))
@@ -776,8 +776,8 @@ class Check:
 
         out: list[dict[str, Any]] = []
 
-        def ex(name: str, ok: Any, detail: str) -> None:
-            out.append({"name": name, "ok": bool(ok), "detail": detail})
+        def ex(name: str, ok: Any, detail: str, *, info: bool = False) -> None:
+            out.append({"name": name, "ok": bool(ok), "detail": detail, "info": info})
 
         for which, rec in self.jobs.items():
             if which not in ("exit", "cancel"):   # a job the cleanup found unanswered: in the report and `left`
@@ -812,12 +812,16 @@ class Check:
                    and alloc.get("ExitCode") == "3:0", f"sacct: {alloc.get('State')} {alloc.get('ExitCode')}")
             else:
                 reasons = [r.get("reason") for r in rows if r.get("reason")]
+                # informational: a plain scancel on Slurm kills the batch step's processes at once — no TERM first
+                # (live on Anvil, 2026-12-14: a trapped batch shell never ran its next line) — so a steward has no
+                # chance to report an `ending` on a cancel; the scheduler's CANCELLED is the record
                 ex("cancel.ending_signal", "signal" in reasons, f"the steward's `ending` reason read: "
-                                                                f"{reasons or 'none'}")
+                                                                f"{reasons or 'none'} (a plain scancel kills at once: "
+                                                                "not expected)", info=True)
                 words = stewards.REASON_WORDS["signal"]
                 quoted = any(words in (s.get("steward") or "") for s in sts)
                 ex("cancel.answer_quoted_the_ending", quoted, f"a status answer said {words!r}, first-hand" if quoted
-                   else "no status answer quoted the ending")
+                   else "no status answer quoted the ending (none expected after a plain scancel)", info=True)
                 c = rec.get("cancel") or {}
                 ex("cancel.cancelled_by_its_id_through_hpc_bridge", c.get("status") in ("down", "draining"),
                    f"cancel('{rec.get('job_id')}', 'abort'): {c.get('status')} ({c.get('why')})")
@@ -842,7 +846,8 @@ class Check:
             "token": self.token_facts, "steps": self.steps, "jobs": self.jobs, "torn_down": self.torn_down,
             "interrupted": self.interrupted, "error": self.error, "left": self.leftovers(),
             "expectations": expectations,
-            "verdict": "PASS" if expectations and all(e["ok"] for e in expectations) and not self.error else "FAIL"}
+            "verdict": "PASS" if expectations and all(e["ok"] for e in expectations if not e.get("info"))
+            and not self.error else "FAIL"}
 
 
 def _commit() -> str | None:
@@ -924,7 +929,8 @@ def finish(check: Check, code: int) -> int:
             p.out.unlink()
     check.say("\nSUMMARY")
     for e in rep["expectations"]:
-        check.say(f"  [{'PASS' if e['ok'] else 'FAIL'}] {e['name']}: {e['detail']}")
+        mark = ("INFO" if not e["ok"] else "PASS") if e.get("info") else ("PASS" if e["ok"] else "FAIL")
+        check.say(f"  [{mark}] {e['name']}: {e['detail']}")
     left = rep["left"]
     if left:
         check.say("What is left:")
