@@ -165,13 +165,14 @@ async def test_delta_facility_default_block_is_a_one_gpu_slice_costed_by_max_tre
     """Red on b02e142: Delta's default block (the entry's `cores_per_node: 1` and `--gpus-per-node=1`, on `gpuA40x4`,
     whose template renders `exclusive` false) had no shape, so it read as the facility's default size, at no known
     cost, and its worker "can use 1 CPU, though the block may hold — and bill — the whole node". It is a 1-core, 1-GPU
-    slice of a per-core partition, billed by its GPU: 500 an hour, 125 for its 15 minutes."""
+    slice of a per-core partition, billed by its GPU: 500 an hour, 125 for its 15 minutes — quoted, since the registry
+    states Delta's allocation unit (2026-12-13, tests/test_allocation_units.py), as 0.13 GPU-hours (billing ÷ 1000)."""
     app = await _session(monkeypatch, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA, eid="delta", version="4.19.0")
     r = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT)
     assert r.status == "needs_confirmation", r
     b = r.block
     assert (b.queue, b.whole_node, b.cores_per_node, b.gpus_per_node) == ("gpuA40x4", False, 1, 1), b
-    assert b.max_charge == 125.0, b
+    assert (b.max_charge, b.charge_unit) == (0.13, "GPU-hours"), b
     assert (b.charge_basis or "").startswith("max(1 core × 31.25, 0.9 GB × 8, 1 GPU × 500) × 0.25 h"), b.charge_basis
     assert "may hold — and bill — the whole node" not in (r.notice or ""), r.notice
 
@@ -179,7 +180,7 @@ async def test_delta_facility_default_block_is_a_one_gpu_slice_costed_by_max_tre
 async def test_delta_a_whole_node_sends_its_64_cores_and_costs_the_node(monkeypatch):
     """Red on b02e142: whole_node=True on Delta sent no core count (the template's 1 bound the worker to one CPU) and
     its cost was not known. Now the node's 64 cores; the terms count all of it — 64 cores, 4 GPUs and its 251.6 GB,
-    the largest of which (memory: 2012.8) bills — for 15 minutes: 503.2."""
+    the largest of which (memory: 2012.8) bills — for 15 minutes: 503.2 billing units, 0.51 GPU-hours."""
     app = await _session(monkeypatch, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA, eid="delta", version="4.19.0")
     up = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT, whole_node=True, confirm_spend=True)
     sent = app.built[-1]
@@ -187,7 +188,8 @@ async def test_delta_a_whole_node_sends_its_64_cores_and_costs_the_node(monkeypa
     assert _cpus_per_task(sent, DELTA_TEMPLATE, "4.19.0") == 64
     b = up.block
     assert (b.whole_node, b.cores_per_node, b.usable_cpus) == (True, 64, 64), b
-    assert b.max_charge == 503.2, b
+    assert (b.max_charge, b.charge_unit) == (0.51, "GPU-hours"), b
+    assert (b.charge_basis or "").endswith(" = 503.2 billing units, 1000 per GPU-hour"), b.charge_basis
 
 
 def test_delta_h200_takes_one_node_a_job():
@@ -333,18 +335,18 @@ async def test_r1_delta_personal_route_asks_its_gpu_by_default_and_gpus_0_clears
     """Red on the first cut (and on main, 9c33c7e): the personal route's default block on `gpuA40x4` went out as `partition=gpuA40x4,
     cores_per_node=8` with no GPU request — sbatch refuses it — and its terms read 125 with no GPU. Now 1 GPU by
     default, sent as `#SBATCH --gpus-per-node=1`, costed at what MAX_TRES bills (the GPU: 500 an hour, 250 for its 30
-    minutes); gpus=0 clears it."""
+    minutes: 0.25 GPU-hours); gpus=0 clears it."""
     app = _delta_personal()
     r = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT)
     assert r.status == "needs_confirmation", r
     b = r.block
     assert (b.queue, b.whole_node, b.cores_per_node, b.gpus_per_node) == ("gpuA40x4", False, 8, 1), b
-    assert b.max_charge == 250.0, b
+    assert (b.max_charge, b.charge_unit) == (0.25, "GPU-hours"), b
     assert (b.charge_basis or "").startswith("max(8 cores × 31.25, 7.8 GB × 8, 1 GPU × 500) × 0.5 h"), b.charge_basis
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert "#SBATCH --gpus-per-node=1" in (app.built[-1].get("scheduler_options") or ""), app.built[-1]
     cleared = await _ensure_endpoint_up(app, shape="compute", gpus=0)
-    assert not cleared.block.gpus_per_node and cleared.block.max_charge == 125.0, cleared.block
+    assert not cleared.block.gpus_per_node and cleared.block.max_charge == 0.13, cleared.block   # 125 billing units
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert "--gpus-per-node" not in (app.built[-1].get("scheduler_options") or ""), app.built[-1]
 
@@ -531,7 +533,7 @@ async def test_q1_the_session_switches_to_cpu_with_no_gpus_0_and_back_to_its_gpu
     cpu = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT, partition="cpu")
     assert cpu.block.queue == "cpu" and not cpu.block.gpus_per_node, cpu
     back = await _ensure_endpoint_up(app, shape="compute", partition="gpuA40x4")
-    assert back.block.gpus_per_node == 1 and back.block.max_charge == 250.0, back.block
+    assert back.block.gpus_per_node == 1 and back.block.max_charge == 0.25, back.block   # 250 billing units
     await _ensure_endpoint_up(app, shape="compute", gpus=0)
     await _ensure_endpoint_up(app, shape="compute", partition="cpu")
     again = await _ensure_endpoint_up(app, shape="compute", partition="gpuA40x4")

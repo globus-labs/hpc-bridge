@@ -763,7 +763,9 @@ class AppCtx:
     env_runner: Any = None
     env_runner_key: Any = None
     # The facility's billing unit, from its allocation listing (connect_facility: e.g. "SU"); None: not known, and the
-    # terms' cost says "billing units". Forgotten with the binding's shapes (warmth._drop_all_shapes).
+    # terms' cost says "billing units" — unless the registry states the allocation's own unit for the block's partition
+    # (catalog `Defaults.allocation_units`), which the terms convert to. Forgotten with the binding's shapes
+    # (warmth._drop_all_shapes).
     charge_unit: str | None = None
     # Where the bound facility's DEFAULT partition and account came from (the registry, an env preset, a facility you
     # bring yourself), whether its entry says an account is needed, and its account hint: recorded with the binding

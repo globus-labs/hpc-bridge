@@ -215,8 +215,10 @@ async def test_the_terms_say_the_quick_start_queue_on_a_facility_endpoint(monkey
     assert "Slurm estimates" not in res.notice   # no login shell on a facility endpoint: never an estimate there
     on = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT, partition="gpuA40x4-interactive")
     assert on.block.quick_partition is None and "For a short test" not in on.notice, on.notice
-    # the block on the lane is priced: a slice of 1 core and its GPU bills its GPU at the lane's weight (MAX_TRES)
-    assert on.block.max_charge == 250.0 and "1 GPU × 1000" in (on.block.charge_basis or ""), on.block
+    # the block on the lane is priced: a slice of 1 core and its GPU bills its GPU at the lane's weight (MAX_TRES), 250
+    # billing units, quoted in Delta's allocation unit (2026-12-13): 0.25 GPU-hours
+    assert (on.block.max_charge, on.block.charge_unit) == (0.25, "GPU-hours"), on.block
+    assert "1 GPU × 1000" in (on.block.charge_basis or ""), on.block
 
 
 async def test_no_quick_start_queue_where_the_facility_takes_no_partition(monkeypatch):

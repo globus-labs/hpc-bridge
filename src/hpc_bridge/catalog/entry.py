@@ -9,10 +9,18 @@ import unicodedata
 import uuid
 from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 from .. import queues
-from ..models import NAME, PartitionShape, RouteName, RouteSummary, validate_host, validate_node_proxy
+from ..models import (
+    NAME,
+    AllocationUnits,
+    PartitionShape,
+    RouteName,
+    RouteSummary,
+    validate_host,
+    validate_node_proxy,
+)
 from ..shapes import FACILITY_ENDPOINT_SHAPES, SHAPES
 
 
@@ -866,6 +874,49 @@ class Defaults(BaseModel):
                                     if k in names and q in names} or None
         return self
 
+    # The facility's allocation unit in Slurm's billing (models.AllocationUnits): how many billing units one unit of
+    # its allocation is, and the unit's name on a partition with GPUs and on one without — NCSA Delta's
+    # `{billing_per_unit: 1000, gpu: GPU-hours, cpu: core-hours}`. The terms quote a block's cost in it, its billing
+    # beside it (hpc_bridge.terms), and the live runner reads a bill by it. None: billing units (or the allocation
+    # listing's unit), as before. One number per facility: both routes inherit it. Read leniently: an unusable block is
+    # dropped (billing units, never a wrong unit), never the entry; `allocation_units_raw_problems` is the strict check.
+    allocation_units: AllocationUnits | None = None
+
+    @field_validator("allocation_units", mode="before")
+    @classmethod
+    def _lenient_units(cls, v: Any) -> AllocationUnits | None:
+        if isinstance(v, AllocationUnits):
+            return v
+        try:
+            return AllocationUnits.model_validate(v)
+        except (ValueError, TypeError):
+            return None
+
+
+def allocation_units_raw_problems(row: Any) -> list[str]:
+    """The curator's check of a seed row's RAW `defaults.allocation_units` (and its personal route's), before the
+    lenient read can forgive it: a mapping of `billing_per_unit` (a number above 0) and at least one of `gpu` / `cpu`
+    (a unit's name, a few plain words). A block the client would drop — and quote billing units where the curator meant
+    the allocation's unit — is refused at ingest."""
+    def mapping(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    if not isinstance(row, dict):
+        return []
+    problems: list[str] = []
+    for label, defaults in (("defaults", mapping(row.get("defaults"))),
+                            ("personal.defaults", mapping(mapping(row.get("personal")).get("defaults")))):
+        if "allocation_units" not in defaults:
+            continue
+        try:
+            AllocationUnits.model_validate(defaults["allocation_units"])
+        except (ValueError, TypeError) as exc:
+            why = "; ".join(f"{'.'.join(map(str, e['loc'])) or 'it'}: {e['msg']}" for e in exc.errors()) \
+                if isinstance(exc, ValidationError) else str(exc)
+            problems.append(f"{label}.allocation_units = {shown(defaults['allocation_units'])} is not usable "
+                            f"({why})"[:300])
+    return problems
+
 
 def quick_partition_raw_problems(row: Any) -> list[str]:
     """The curator's check of a seed row's RAW `defaults.quick_partition` (and its personal route's), before the
@@ -1408,6 +1459,7 @@ class CatalogEntry(BaseModel):
             "account_required": self.account_required,
             "partitions": tuple(self.defaults.partitions or ()),
             "quick_partition": tuple(sorted((self.defaults.quick_partition or {}).items())),
+            "allocation_units": self.defaults.allocation_units,
         }
 
 

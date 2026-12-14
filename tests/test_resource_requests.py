@@ -42,6 +42,7 @@ class _Sized(FakeFacility):
         self.profile = real.profile
         self.account_required = real.account_required
         self.partitions = real.partitions
+        self.allocation_units = getattr(real, "allocation_units", None)
         self.scheduler = real.profile.scheduler
 
     @property

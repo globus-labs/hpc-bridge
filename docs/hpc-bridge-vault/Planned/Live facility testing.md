@@ -184,8 +184,9 @@ sweep):
   call whose arguments hpc-bridge refused answers with the *current* terms, so they are always compared. The worst case
   is read in the cap's unit (`runs.price_of`): node-hours, `max_node_hours`; SU, `max_charge` where it is in SU or
   Slurm's billing units, and the cores held × hours where no memory can raise them (the larger); GPU-hours, the GPUs
-  held × hours, and `max_charge` over one GPU's billing weight where known (the larger). Not readable (a size or
-  walltime the facility keeps to itself): `runs: cost not known`, skipped.
+  held × hours, and `max_charge` over one GPU's billing weight where known (the larger). Where the terms converted the
+  cost to the registry's allocation unit (L49), their figure in the cap's unit instead — and none in another of its
+  units. Not readable (a size or walltime the facility keeps to itself): `runs: cost not known`, skipped.
 - **L35. Caps per route, and the month in a local ledger.** Each route's cap is in the gitignored local file (`runs:
   {route: {…, cap: "0.5 SU"}}`, SU / GPU-hours / node-hours), at most 2 (L5's per-run ceiling, refused at load). The
   month is 20 per facility per unit (L5), counted in `<root>/spend.json` (0600, never on the branch): a block is
@@ -280,7 +281,29 @@ maintainer approved L45–L47, and L48 is a confirmed bug):
   in the repo's own seed) charges a core-hour 4 SU, so its bill would have read 4× low and passed an understated worst
   case. The live weight is still read at reconciliation (`scontrol show partition <p> -o`; not a finite number above 0
   counts as none) and said in the result's local log, as evidence only (its public evidence keeps to the allow-list,
-  L41).
+  L41). Since L49 the constant is the registry's (`BILLING_UNITS_PER_SU` is gone).
+
+After the third billed sweep (2026-12-13; the user chose option A of three):
+- **L49. One factor, the product's: terms in the allocation's own unit.** NCSA charges Delta's allocations Slurm's
+  billing ÷ 1000 (its job accounting; the running-jobs charge factors × 1000 are the seed's weights): A100-normalised
+  GPU-hours on its GPU partitions, core-hours on `cpu`. The product had quoted Delta in raw billing units (accurate,
+  but not what a balance counts); the runner had read GPU-hours as billing ÷ the PARTITION's own GPU weight — right on
+  a 1.0 partition (gpuA40x4-interactive, ghx4: the sweeps that passed), twice the allocation's figure on gpuA40x4 and
+  UNDER it 1.5× on gpuA100x8 and 3× on gpuH200x8. Now a registry fact, `defaults.allocation_units` ([[Facility
+  catalog]]: Delta `{1000, gpu: GPU-hours, cpu: core-hours}`, DeltaAI `{1000, gpu: GPU-hours}`, Expanse `{3600, cpu:
+  SU}`), which the terms quote a block's cost in, and which the runner reads its bill by. The runner's factor is the
+  terms' own (`Billed.per_unit`, review round 1): where they converted the cost (their `charge_unit` is a registry
+  unit's name — hpc-bridge never puts one on a raw figure), the worst case is their figure in the cap's unit (in
+  another of the allocation's units, e.g. GPU-hours against an SU cap: not priced, `runs: cost not known`), and the bill
+  is billing ÷ the factor (no `billing=` in the record: not known); anywhere else main's rules exactly, the GPU's own
+  weight included (`Billed.gpu_weight`). Expanse's terms state no charge (no weights curated), so there the factor
+  applies where the registry names the cap's unit (SU) for the partition the terms name, and only reads the bill — in
+  one place now, beside Delta's. Taking the factor from the terms, never from a partition looked up apart, means a
+  template that drops the partition (the terms name none) can never read the bill ÷ the factor against a worst case in
+  raw billing units. The sweeps' figures still reconcile (pinned: Anvil 0.0125 and 0.0384 SU, Expanse
+  0.0103 SU, Delta 0.0225 and 0.0378 GPU-hours, DeltaAI 0.0095 GPU-hours; `tests/test_allocation_units.py`). The
+  runner reads the PUBLISHED registry: re-ingest before the next sweep, or Expanse's bill reads 3600× (a false
+  `spend understated`) and Delta's GPU-hours blocks are refused over their caps (billing units read as GPU-hours).
 
 ## The facilities
 

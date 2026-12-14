@@ -135,11 +135,17 @@ second one says so and runs nothing (exit 2).
    - **the reconciliation:** once the job has left the queue, the scheduler's own record for that job id (`sacct -j`,
      `qstat -x -f`) is read over a login node — the personal route's own; a facility route's over the same facility's
      personal route, after it — and checked against the worst case hpc-bridge's terms gave before the block started.
-     An SU bill is Slurm's billing over the facility's billing units per SU, a committed constant in `runs.py`
-     (`BILLING_UNITS_PER_SU`: Expanse 3600, whose partitions weigh a core-hour at `cpu=3600`; every other facility
-     1). Never the partition's live weight: elsewhere a weight is a price (Anvil's `highmem`, `CPU=4.0`, charges a
-     core-hour 4 SU). That weight is read over the same login node (`scontrol show partition <p> -o`) and said in the
-     local log, as evidence only;
+     Where hpc-bridge's terms quote the block's cost in the allocation's own unit (`allocation_units` in the
+     facility's seed: Delta's and DeltaAI's 1000 billing units to a GPU-hour, A100- or GH200-normalised — Delta's
+     gpuA100x8 weighs a GPU-hour 1500, which is 1.5 of them), the worst case is that figure in your cap's unit (in
+     another of its units — GPU-hours against an SU cap — `runs: cost not known`) and the bill is Slurm's billing over
+     the same factor (`runs.Billed.per_unit`, taken from the terms; no billing in the record: not known). Expanse's
+     terms quote no cost, and its SU bill is its billing over its seed's 3600 (its partitions weigh a core-hour at
+     `cpu=3600`). Anywhere else, one billing unit is an SU, and a GPU-hours bill the larger of the GPUs × hours and
+     the billing over one GPU's own weight. So the registry must be re-ingested before a sweep reads a facility whose
+     seed gained `allocation_units`. Never a partition's live CPU weight: elsewhere a weight is a price (Anvil's
+     `highmem`, `CPU=4.0`, charges a core-hour 4 SU). For SU that weight is read over the same login node
+     (`scontrol show partition <p> -o`) and said in the local log, as evidence only;
    - the teardown, as connects does, whatever happened. Ctrl-C mid-block stops the block first and says what may
      still bill.
 4. **Reading the result.** One test decides it: the scheduler's bill must be at most the terms' worst case (5 s of the

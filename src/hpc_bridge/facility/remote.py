@@ -33,7 +33,7 @@ from globus_compute_sdk.sdk.auth.token_storage import (
 )
 
 from ..credentials import build_minimal_storage_db
-from ..models import PartitionShape
+from ..models import AllocationUnits, PartitionShape
 from ..profile import Profile
 from ..state import EndpointRecord, LoginNodeStore
 
@@ -549,6 +549,9 @@ class MachineProfile:
     # `Defaults.quick_partition`): the terms point at it for a short test (hpc_bridge.queues). A tuple: the profile is
     # frozen and hashed.
     quick_partition: tuple[tuple[str, str], ...] = ()
+    # The registry's allocation unit in Slurm's billing (catalog `Defaults.allocation_units`): the terms quote a block's
+    # cost in it (hpc_bridge.terms). None: billing units, as a facility brought with details= has.
+    allocation_units: AllocationUnits | None = None
 
 
 def profile_from_catalog_entry(
@@ -1762,6 +1765,11 @@ class SlurmFacility:
     def quick_partition(self) -> dict[str, str]:
         """The registry's quick-start queue by the block's partition (hpc_bridge.queues reads it)."""
         return dict(self.profile.quick_partition)
+
+    @property
+    def allocation_units(self) -> AllocationUnits | None:
+        """The registry's allocation unit in Slurm's billing (hpc_bridge.terms quotes a block's cost in it)."""
+        return self.profile.allocation_units
 
     @property
     def scheduler(self) -> str:

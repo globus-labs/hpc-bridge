@@ -9,6 +9,7 @@ from pathlib import Path
 from .bundled import BundledCatalog
 from .entry import (
     account_hint_raw_problems,
+    allocation_units_raw_problems,
     defaults_extra_raw_problems,
     partitions_raw_problems,
     personal_raw_problems,
@@ -39,6 +40,7 @@ def ingest(index_id: str, seed_path: str | Path, client) -> int:
                 + defaults_extra_raw_problems(row)
                 + partitions_raw_problems(row)
                 + quick_partition_raw_problems(row)   # each quick-start queue a described partition, as the block's
+                + allocation_units_raw_problems(row)  # the allocation's unit in billing units, as the terms quote it
                 + personal_raw_problems(row))   # the personal route, which the client reads leniently
 
     bad = {e.id: probs for e in catalog.entries()
@@ -46,7 +48,8 @@ def ingest(index_id: str, seed_path: str | Path, client) -> int:
                + verification_problems(e))}
     if bad:
         raise ValueError("refusing to ingest — entry problems (worker_env / verification / account_hint / "
-                         "defaults.extra / defaults.partitions / defaults.quick_partition / personal): "
+                         "defaults.extra / defaults.partitions / defaults.quick_partition / defaults.allocation_units "
+                         "/ personal): "
                          + "; ".join(f"{eid}: {', '.join(probs)}" for eid, probs in bad.items()))
     gmeta = [
         {
