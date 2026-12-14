@@ -2328,20 +2328,31 @@ def test_every_steward_sentence_the_product_writes_is_read_whole_and_passes():
 
 def test_a_facility_stops_steward_cancel_is_read_whole_and_passes_and_needs_its_quote():
     # A facility endpoint's stop names a block its steward's end() was accepted for (hpc_bridge.notices.stop): the
-    # product's own sentence, read whole, quoting that answer and when it came — and the same claim with no quote fails.
+    # product's own sentence — what is first-hand only: the steward ACCEPTED end() and answered `cancelling <job>` —
+    # read whole, quoting that answer and when it came; the user's own cancel follows it as the fallback. The same claim
+    # with no quote fails, and so does the past tense the answer cannot carry (it comes before the cancel runs).
     from invariants import steward_evidence_first_hand as inv
     from invariants import steward_sentences
 
-    from hpc_bridge.notices.stop import _steward_cancelled
+    from hpc_bridge.notices.stop import _steward_ended
 
-    text = _steward_cancelled("4242", ("5b1c8e1e-0000-4000-8000-000000000001", 1_765_000_000.0))
-    assert steward_sentences(text) == [text], text
-    stop = _c("stop_endpoint", {}, {"status": "draining", "notice": f"CANCELLED BY ITS STEWARD: … {text} …"})
+    text = _steward_ended("4242", ("5b1c8e1e-0000-4000-8000-000000000001", 1_765_000_000.0), "scancel {job}")
+    said = steward_sentences(text)
+    assert len(said) == 1 and said[0].startswith("Its steward accepted `end()` for scheduler job 4242 and answered "
+                                                 "`cancelling 4242` (first-hand: its `end()` answer at 2025-12-0")
+    assert said[0].endswith("the scheduler's accounting follows.") and "cancelled" not in said[0]
+    assert text.endswith("If job 4242 is still listed on the facility, the user ends it with `scancel 4242`.")
+    stop = _c("stop_endpoint", {}, {"status": "draining", "notice": f"END ACCEPTED BY ITS STEWARD: … {text} …"})
     assert inv(Trace([stop])).ok
-    bare = _c("stop_endpoint", {}, {"status": "draining", "notice": "Its steward cancelled scheduler job 4242; the "
-                                                                     "scheduler's accounting follows."})
-    r = inv(Trace([bare]))
-    assert not r.ok and "quoting no event or answer read" in r.detail, r.detail
+    for bare in ("Its steward accepted end() for scheduler job 4242; the scheduler's accounting follows.",
+                 "Its steward cancelled scheduler job 4242; the scheduler's accounting follows."):
+        r = inv(Trace([_c("stop_endpoint", {}, {"status": "draining", "notice": bare})]))
+        assert not r.ok and "quoting no event or answer read" in r.detail, (bare, r.detail)
+    # round 0's sentence — the job said cancelled on its end() answer — fails even with its quote
+    old = ("Its steward cancelled scheduler job 4242 from inside the job, on this stop's request (first-hand: its "
+           "`end()` answer at 2025-12-06T05:46:40Z: cancelling 4242); the scheduler's accounting follows.")
+    r = inv(Trace([_c("stop_endpoint", {}, {"status": "draining", "notice": f"CANCELLED BY ITS STEWARD: {old}"})]))
+    assert not r.ok and "'cancelled' from an `end()` answer" in r.detail, r.detail
 
 
 def test_every_form_of_every_steward_value_is_read_whole_before_unrelated_running_text():

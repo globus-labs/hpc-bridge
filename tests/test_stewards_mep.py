@@ -25,13 +25,14 @@ facility endpoint the REAL MEPFacility with its published templates (tests/mep_f
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import hashlib
 import json
 import os
 import shutil
 import signal
 import stat
 import subprocess
-import threading
 import time
 import uuid
 
@@ -54,7 +55,7 @@ from tests.test_facility_cores import (
     _seed,
     _session,
 )
-from tests.test_server import _DoneFuture, _FakeRunner, _Res
+from tests.test_server import _DoneFuture, _FakeRunner, _PendingFuture, _Res
 from tests.test_spend_terms import _ok
 from tests.test_stewards_blocks import MAILBOX, TOKEN, _Steward, snippet_problems
 
@@ -94,8 +95,10 @@ def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_the_insta
     s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
     assert snippet_problems(s) == [] and "\n" not in s and s.endswith(" & :")
     for part in (f"--mailbox {MAILBOX}", f"--record {LABEL}", "--walltime-s 300", "--cred-wait-s 300",
-                 "--dir $__hpcb_sd", "venv/.ready", "counterpart.json", "exec $__hpcb_nh/venv/bin/python "):
-        assert part in s
+                 "--dir $__hpcb_sd", f"while [ ! -e $__hpcb_nh/{node_install.install_marker()} ]",
+                 "exec $__hpcb_nh/venv/bin/python "):
+        assert part in s                                # it waits for THIS version's install (its marker)
+    assert node_install.install_marker() == "cp." + hashlib.sha256(node_install.shipped()).hexdigest()[:12]
     for never in ("token", "credential", "Bearer", "proxy", "export "):
         assert never not in s                           # ids and paths only: never a value
     ssh = stewards.snippet(MAILBOX, LABEL, 300)
@@ -108,12 +111,19 @@ def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_the_insta
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-def test_the_facility_snippet_waits_for_the_install_then_starts_the_steward_as_a_direct_child(tmp_path):
-    """The first block on a facility home starts before the install lands: its steward waits (a sleeping shell), then
-    starts once `venv/.ready` and counterpart.json are there — exec'd, so its parent is the batch shell (PDEATHSIG) —
-    with `--cred-wait-s`, and the batch shell's own work goes on meanwhile."""
+def test_the_facility_snippet_waits_for_this_versions_install_then_starts_the_steward_as_a_direct_child(tmp_path):
+    """The first block on a facility home starts before its install lands — and the home may already hold an OLDER
+    install (another version's counterpart.py, venv/.ready, counterpart.json: Anvil's home holds step 3-4's): the
+    steward waits (a sleeping shell) for THIS version's marker, then starts — exec'd, so its parent is the batch shell
+    (PDEATHSIG) — with `--cred-wait-s`; and the batch shell's own work goes on meanwhile."""
     home = tmp_path / "home"
     nh = home / ".hpc-bridge" / "counterpart"
+    (nh / "venv" / "bin").mkdir(parents=True)
+    py = nh / "venv" / "bin" / "python"
+    py.write_text('#!/bin/sh\necho "$PPID $*" > "$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID/ran"\nsleep 60\n')
+    py.chmod(0o755)
+    for older in ("venv/.ready", "counterpart.json", "counterpart.py", "cp.0123456789ab"):   # an older install
+        (nh / older).write_text("{}")
     s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
     env = {"HOME": str(home), "PATH": os.environ["PATH"], "SLURM_JOB_ID": "4242"}
     shell = subprocess.Popen([BASH, "-c", f"{s}; echo payload > {tmp_path}/payload; sleep 60"], env=env,
@@ -124,14 +134,9 @@ def test_the_facility_snippet_waits_for_the_install_then_starts_the_steward_as_a
         while not (tmp_path / "payload").exists() and time.monotonic() < deadline:
             time.sleep(0.1)
         assert (tmp_path / "payload").exists()          # the payload never waits on the steward
-        time.sleep(1.0)
-        assert not ran.exists()                          # no install yet: no steward, a waiter only
-        (nh / "venv" / "bin").mkdir(parents=True)
-        py = nh / "venv" / "bin" / "python"
-        py.write_text('#!/bin/sh\necho "$PPID $*" > "$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID/ran"\nsleep 60\n')
-        py.chmod(0o755)
-        (nh / "counterpart.json").write_text("{}")
-        (nh / "venv" / ".ready").touch()
+        time.sleep(6.0)                                 # past one look of the waiter
+        assert not ran.exists()                          # an older install: not what it starts — it waits
+        (nh / node_install.install_marker()).touch()     # this version's install has landed
         deadline = time.monotonic() + 12
         while not ran.exists() and time.monotonic() < deadline:
             time.sleep(0.2)
@@ -142,6 +147,22 @@ def test_the_facility_snippet_waits_for_the_install_then_starts_the_steward_as_a
     finally:
         os.killpg(shell.pid, signal.SIGKILL)
         shell.wait()
+
+
+def test_the_install_leaves_this_versions_marker_and_only_it(tmp_path):
+    """install_cmd's last step: this version's marker (another version's removed), which the waiter reads."""
+    if BASH is None:
+        pytest.skip("needs bash")
+    cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid"})
+    assert cmd.count(f'rm -f "$d"/cp.*; : > "$d/{node_install.install_marker()}"; ') == 1
+    nh = tmp_path / ".hpc-bridge" / "counterpart"
+    (nh / "venv").mkdir(parents=True)
+    (nh / "venv" / ".ready").touch()                     # the venv whole already: no PyPI here
+    (nh / "cp.0123456789ab").touch()                     # an older version's marker
+    out = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, timeout=60,
+                         env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]})
+    assert "HPCB_CP_READY" in out.stdout, out.stdout + out.stderr
+    assert sorted(p.name for p in nh.glob("cp.*")) == [node_install.install_marker()]
 
 
 # ---- through the real templates (MEPFacility.dispatch_uec) -----------------------------------------------------------
@@ -207,31 +228,50 @@ def test_flag_off_a_facility_config_is_sent_byte_for_byte_as_before(eid, templat
 
 # ---- the server's world: a facility endpoint's session block ---------------------------------------------------------
 
+class _Unanswered:
+    """A Compute task's future that never resolves: a lay-down still queued at the service or its user endpoint."""
+
+    task_id = "t-laydown"
+
+    def result(self, timeout=None):
+        raise concurrent.futures.TimeoutError()
+
+    def done(self):
+        return False
+
+
 class _LayRunner(_FakeRunner):
     """A facility endpoint's runner: its check answers as scheduler job `job`; a function task (the lay-down) is
-    recorded, never run, and answered as counterpart.lay_down answers — or held (`gate`) until the test lets it go."""
+    recorded, never run, and answered as counterpart.lay_down answers — or never (`pending`: still queued). Its
+    registration (`prepare_function`) is recorded with whether app.lock was held then (`registered`)."""
 
-    def __init__(self, eid, *, job: str = "41", gate: threading.Event | None = None) -> None:
+    def __init__(self, eid, *, job: str = "41", pending: bool = False, app: AppCtx | None = None) -> None:
         super().__init__(eid, _Res(0, "ok\n", ""), canary_result=_ok(job))
         self.functions: list[tuple] = []
-        self.gate = gate
+        self.registered: list[bool] = []
+        self.lay_pending = pending     # (`pending` itself is _FakeRunner's: its shell commands' futures)
+        self.app = app
+
+    def prepare_function(self, fn):
+        self.registered.append(bool(self.app is not None and self.app.lock.locked()))
+        return "fid"
 
     def submit_function(self, fn, *args):
         self.functions.append((fn, args))
-        if self.gate is not None:
-            self.gate.wait(10)
+        if self.lay_pending:
+            return _Unanswered()
         return _DoneFuture({"dir": "~/.hpc-bridge/counterpart", "credential": "0600", "install": "ready"})
 
 
-async def _mep(monkeypatch, hub, *, on: bool, dead: bool = False, job: str = "41", gate=None, footprint=True,
-               template=POLARIS_TEMPLATE, schema=POLARIS_SCHEMA, eid="polaris") -> AppCtx:
+async def _mep(monkeypatch, hub, *, on: bool, dead: bool = False, job: str = "41", pending: bool = False,
+               footprint=True, template=POLARIS_TEMPLATE, schema=POLARIS_SCHEMA, eid="polaris") -> AppCtx:
     """One hpc-bridge server on a facility endpoint, through the real connect (its template read). `dead`: every other
-    server that wrote the ledger is gone (this one continues their session)."""
+    server that wrote the ledger is gone (this one continues their session). `pending`: its lay-down never answers."""
     app = await _session(monkeypatch, template=template, schema=schema, eid=eid)
     app.ledger = Ledger.open()
     if dead:
         app.ledger.pid_alive = lambda pid: False
-    app.lay = runner = _LayRunner(app.state.endpoint_id, job=job, gate=gate)
+    app.lay = runner = _LayRunner(app.state.endpoint_id, job=job, pending=pending, app=app)
     app.built = []
 
     def factory(e, user_endpoint_config=None, **_kw):
@@ -272,6 +312,15 @@ def _box(app: AppCtx) -> dict:
 async def _landed(app: AppCtx) -> None:
     for fut in list(stewards.local(app).laid.values()):
         await asyncio.wait_for(fut, 10)
+
+
+async def _out(app: AppCtx) -> None:
+    """The lay-down has been SENT, whether or not it has answered."""
+    for _ in range(200):
+        if app.lay.functions:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("the lay-down was never sent")
 
 
 async def test_a_facility_blocks_steward_rides_its_config_and_its_record_is_its_config(monkeypatch, hub, no_login):
@@ -358,7 +407,8 @@ async def test_a_restarted_server_takes_its_sessions_key_back_flag_on_then_off(m
     await _yes(s1)
     uec1, recorded = dict(_uec(s1)), Ledger.open().open_blocks(s1.state.endpoint_id)[0]["uec_hash"]
     s2 = await _mep(monkeypatch, hub, on=False, dead=True)                    # restarted: s1's server is gone
-    await _yes(s2)
+    assert [earlier._whose(s2, r) for r in Ledger.open().open_blocks(s1.state.endpoint_id)] == ["earlier"]
+    await _yes(s2)                                                            # none of its own: a gone server's taken
     assert _uec(s2)[stewards.KEY] == uec1[stewards.KEY]                       # restored, whatever the flag
     assert earlier.wire_hash(s2, _uec(s2)) == earlier.wire_hash(s1, uec1) == recorded
     assert _sent(s2) == _sent(s1) and len(Ledger.open().open_blocks(s1.state.endpoint_id)) == 1   # no second block
@@ -384,7 +434,94 @@ async def test_a_record_whose_mailbox_is_closed_is_never_reused_under_that_key(m
     Ledger.open().close_box("block", ref)
     found, key = stewards.facility_reattach(app, app.state.endpoint_id, _uec(app))
     assert (found, key) == (False, None)                                      # a closed mailbox cannot be sent to
-    assert stewards.recorded_key(Ledger.open(), app.state.endpoint_id, ref.split("/", 1)[1]) == first
+    with pytest.raises(LookupError):                  # nor recorded as that block's key: what reattach never sends
+        stewards.recorded_key(Ledger.open(), app.state.endpoint_id, ref.split("/", 1)[1])
+    assert first["mailbox"]
+
+
+async def _gone_view(app: AppCtx) -> None:
+    """Every other server that wrote the ledger is gone now: this server's view of earlier blocks read again."""
+    app.ledger.pid_alive = lambda pid: False
+    app.earlier.clear()
+    await earlier.refresh(app, app.state.endpoint_id, None, force=True)
+
+
+async def test_two_gone_servers_blocks_on_the_same_terms_the_yes_names_the_one_it_will_not_reach(monkeypatch, hub,
+                                                                                                 no_login):
+    """Review round 1, fix 1: a record is "the block this reaches" only if the config as sent hashes to it — the key
+    sent is the one reattach picks (the newest gone server's); the other gone server's block on the same terms is a
+    second block, named before a yes."""
+    s1 = await _mep(monkeypatch, hub, on=True, job="51")
+    await _yes(s1)
+    s2 = await _mep(monkeypatch, hub, on=True, job="52")                      # s1's server lives: its own key
+    await _yes(s2)
+    k2 = dict(_uec(s2)[stewards.KEY])
+    s3 = await _mep(monkeypatch, hub, on=True, job="52")
+    await _gone_view(s3)                                                      # both gone now
+    asked = await _ensure_endpoint_up(s3, shape="compute", account=ACCOUNT, confirm_spend=True)
+    assert asked.status == "needs_confirmation" and "scheduler job 51" in asked.notice   # never a second block unasked
+    assert s3.built == []                                                     # nothing sent on that yes
+    await _yes(s3)                                                            # named now: the yes goes on
+    assert _uec(s3)[stewards.KEY] == k2                                       # the newest gone server's key: its block
+
+
+async def test_this_sessions_own_record_is_taken_first_and_a_gone_servers_on_the_same_terms_is_named(monkeypatch, hub,
+                                                                                                    no_login):
+    """Review round 1, fix 1 and point (c): this session's own record is preferred (it continues its own user
+    endpoint); a gone server's block on the same terms is then a second block, asked about first."""
+    a = await _mep(monkeypatch, hub, on=True, job="51")
+    await _yes(a)
+    ka = dict(_uec(a)[stewards.KEY])
+    s = await _mep(monkeypatch, hub, on=True)                                 # a's server lives: s gets its own key
+    await _yes(s)
+    ks = dict(_uec(s)[stewards.KEY])
+    assert ka["mailbox"] != ks["mailbox"]
+    await _landed(s)
+    await _stop_endpoint(s)                                                   # s's block left (no steward: no end())
+    await _gone_view(s)                                                       # now a's server is gone
+    asked = await _ensure_endpoint_up(s, shape="compute", account=ACCOUNT, confirm_spend=True)
+    assert asked.status == "needs_confirmation" and "scheduler job 51" in asked.notice
+    await _yes(s)
+    assert _uec(s)[stewards.KEY] == ks                                        # its own user endpoint, never a's
+
+
+async def test_must_ask_reads_the_key_the_request_is_sent_with_a_block_up_keeps_its_own(monkeypatch, hub, no_login):
+    """Review round 1, point (b): must_ask and warmth._fresh_block read ONE answer (stewards.facility_send_key). With a
+    block up, the config's current key is kept — even where reattach alone would pick another record (here: its own
+    record's mailbox closed) — so a gone server's block on the same terms is a second block: must_ask names it."""
+    s = await _mep(monkeypatch, hub, on=True)
+    await _yes(s)
+    ks, ref = dict(_uec(s)[stewards.KEY]), _box(s)["ref"]
+    e = await _mep(monkeypatch, hub, on=True, job="51")                       # another server, the same terms
+    await _yes(e)
+    ke = dict(_uec(e)[stewards.KEY])
+    Ledger.open().close_box("block", ref)
+    await _gone_view(s)                                                       # e's server gone; s's block still up
+    rt, eid = s.shapes["compute"], s.state.endpoint_id
+    assert rt.block.since is not None
+    assert stewards.facility_reattach(s, eid, _uec(s)) == (True, ke)          # reattach alone: e's record
+    assert stewards.facility_send_key(s, "compute", rt) == ("kept", ks)       # but the request keeps its own key
+    assert earlier.must_ask(s, rt)                                            # so e's block is a second one: asked
+    stewards.use_facility_block(s, "compute", rt)
+    assert _uec(s)[stewards.KEY] == ks                                        # and _fresh_block keeps it, the same
+
+
+async def test_a_left_block_of_another_key_on_the_same_partition_is_not_taken_for_gone(monkeypatch, hub, no_login):
+    """Review round 1, fix 1: warmth._take_left is key-aware — on a facility endpoint another steward key is another
+    user endpoint, so a block it left is not "gone" because this one started on the same partition and account."""
+    import dataclasses
+
+    app = await _mep(monkeypatch, hub, on=True)
+    await _yes(app)
+    await _landed(app)
+    first = dict(_uec(app)[stewards.KEY])
+    await _stop_endpoint(app)
+    assert [b.job for b in app.left_blocks] == ["41"]
+    app.lay._canary = dataclasses.replace(app.lay._canary, worker_job="42")
+    await _yes(app, walltime="00:20:00")                                      # other terms: another key, another UEP
+    assert _uec(app)[stewards.KEY]["mailbox"] != first["mailbox"]
+    assert [b.job for b in app.left_blocks] == ["41"]                         # still named: it may still bill
+    assert app.left_blocks[0].steward == first["mailbox"]                     # (its key, as it was left)
 
 
 # ---- one mailbox for a session's successive blocks: evidence and closing ----------------------------------------------
@@ -459,6 +596,7 @@ async def test_the_lay_down_is_one_function_task_on_the_block_the_token_its_argu
     assert TOKEN not in json.dumps(app.built) and all(TOKEN not in c for c in app.lay.commands)
     eid = app.state.endpoint_id
     assert stewards.local(app).landed[eid][1] == "ready"
+    assert app.lay.registered == [False]                                      # its web call (registration): off the lock
     await _yes(app)                                                           # the same block answers again
     assert len(app.lay.functions) == 1                                        # once per block job
 
@@ -467,6 +605,105 @@ async def test_flag_off_or_no_key_lays_nothing_down(monkeypatch, hub, no_login):
     off = await _mep(monkeypatch, hub, on=False)
     await _yes(off)
     assert off.lay.functions == [] and stewards.local(off).laid == {}
+
+
+async def test_a_run_shells_check_never_sends_the_lay_down_ahead_of_its_command_it_waits_for_idle(monkeypatch, hub,
+                                                                                                   no_login):
+    """Review round 1, fix 2: the lay-down is scheduled by a run_shell's provisioning check, but sent only at an idle
+    moment decided at the send — never just ahead of (or under) that run_shell's command; deferred, never dropped."""
+    from hpc_bridge.server import _run_shell
+
+    monkeypatch.setattr(stewards, "LAY_DOWN_RETRY_S", 0.05, raising=False)
+    app = await _mep(monkeypatch, hub, on=True)
+    real = stewards.lay_down_soon
+    monkeypatch.setattr(stewards, "lay_down_soon", lambda *a: None)          # the yes's own check lays nothing down
+    await _yes(app)
+    monkeypatch.setattr(stewards, "lay_down_soon", real)
+    rt, runner = app.shapes["compute"], app.lay
+    rt.block.warm_confirmed_at = None                                         # run_shell's provisioning runs a check
+    events: list = []
+    commands: list[_PendingFuture] = []
+
+    def submit(command):
+        fut = _PendingFuture()
+        commands.append(fut)
+        events.append("command")
+        return fut
+
+    real_fn = runner.submit_function
+
+    def submit_function(fn, *args):
+        events.append(("lay-down", all(f.done() for f in commands), rt.inflight))
+        return real_fn(fn, *args)
+
+    runner.submit, runner.submit_function = submit, submit_function
+    out = await _run_shell(app, "sleep 30", shape="compute", agent_call=True)
+    assert out.task_id and commands                                           # its command out, a poll handle back
+    await asyncio.sleep(0.4)                                                  # several looks of the waiting lay-down
+    assert "command" in events and not any(isinstance(e, tuple) for e in events)   # not sent under the command
+    for f in commands:
+        f.finish(_Res(0, "", ""))
+    await _landed(app)
+    assert events[-1] == ("lay-down", True, 0)                                # sent at the next idle moment
+    assert events.index("command") < events.index(events[-1])
+
+
+async def test_a_confirm_while_a_stop_ends_the_block_is_never_answered_by_that_block(monkeypatch, hub, no_login):
+    """Review round 1, fix 3 (the probe's ordering): a stop marks the block's record "ending" under the lock before
+    it lets go; a confirm that runs while its `end()` is out never reuses that record's key — so it is never answered
+    "warm" by the block being cancelled. Accepted: the mark holds for ENDING_GRACE_S."""
+    app = await _mep(monkeypatch, hub, on=True)
+    await _yes(app)
+    await _landed(app)
+    before, ref = dict(_uec(app)[stewards.KEY]), _box(app)["ref"]
+    other = _LayRunner(app.state.endpoint_id, job="42", app=app)
+
+    def factory(e, user_endpoint_config=None, **_kw):                        # the ended block's UEP answers as job 41
+        app.built.append(dict(user_endpoint_config or {}))
+        return app.lay if (user_endpoint_config or {}).get(stewards.KEY) == before else other
+
+    app.runner_factory = factory
+    s = _heard(app, hub)
+    order: list[str] = []
+    real_call = hub.call
+
+    async def slow_call(counterpart_, action, args, *, timeout=10.0):
+        if action == "end":
+            order.append("end() sent")
+            await asyncio.sleep(0.5)                                          # the exchange round trip
+        out = await real_call(counterpart_, action, args, timeout=timeout)
+        if action == "end":
+            order.append("end() answered")
+        return out
+
+    monkeypatch.setattr(hub, "call", slow_call)
+
+    async def confirm():
+        while "end() sent" not in order:                                      # the stop let go of the lock: end() out
+            await asyncio.sleep(0.01)
+        st = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, confirm_spend=True)
+        order.append(f"confirm answered {st.status} on job {st.block_job_id}")
+        return st
+
+    stop, conf = await asyncio.gather(_stop_endpoint(app), confirm())
+    assert order[0] == "end() sent" and s.asked == [("end", {})]
+    assert conf.block_job_id != "41" and _uec(app)[stewards.KEY] != before   # never the block being ended
+    assert stop.notice.startswith("END ACCEPTED BY ITS STEWARD")
+    assert stewards.ending(app, ref)                                          # accepted: marked for the grace
+
+
+async def test_an_end_not_accepted_clears_the_ending_mark(monkeypatch, hub, no_login):
+    app = await _mep(monkeypatch, hub, on=True)
+    await _yes(app)
+    await _landed(app)
+    ref, first = _box(app)["ref"], dict(_uec(app)[stewards.KEY])
+    s = _heard(app, hub)
+    hub.dead.add(s.agent)                                                      # it answers nothing in time
+    monkeypatch.setattr(stewards, "STOP_END_S", 0.5)
+    await _stop_endpoint(app)
+    assert not stewards.ending(app, ref)                                      # not ending: its key may be taken again
+    await _yes(app)
+    assert _uec(app)[stewards.KEY] == first                                   # its own user endpoint, as before
 
 
 def test_install_cmd_for_a_compute_node_falls_back_to_the_workers_python_and_the_login_ones_is_unchanged():
@@ -521,6 +758,10 @@ def test_a_steward_waits_for_a_usable_credential_and_never_takes_a_stale_one(tmp
     counterpart.write_secret(".hpc-bridge/counterpart/credential", "no-expiry-token-0123456789")
     assert not os.path.exists(path + ".exp")                                  # an expiry not known: an old one goes
     assert counterpart.usable_credential(path) == "no-expiry-token-0123456789"
+    # review round 1, fix 6: no `.exp` is no proof it is this block's — never usable to --cred-wait-s
+    assert counterpart.usable_credential(path, need_exp=True) is None
+    assert not counterpart.wait_credential(path, 5, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+                                           clock=lambda: clock[0])
     os.remove(path)
     assert not counterpart.wait_credential(path, 5, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
                                            clock=lambda: clock[0])
@@ -544,9 +785,12 @@ async def test_a_facility_stop_drains_then_ends_the_block_through_its_steward(mo
     st = await _stop_endpoint(app)
     assert s.asked == [("end", {})]
     assert st.status == "draining" and st.spend_stopped is not True           # never `down` on a steward's word
-    assert st.notice.startswith("CANCELLED BY ITS STEWARD")
-    assert "Its steward cancelled scheduler job 41" in st.notice and "first-hand: its `end()` answer at 20" in st.notice
-    assert YOURSELF not in st.notice                                          # "cancel it yourself" gone: that block
+    assert st.notice.startswith("END ACCEPTED BY ITS STEWARD")
+    assert ("Its steward accepted `end()` for scheduler job 41 and answered `cancelling 41` (first-hand: its `end()` "
+            "answer at 20") in st.notice
+    assert "the scheduler's accounting follows" in st.notice
+    assert "cancelled" not in st.notice.lower()                              # no word the job ended: not first-hand
+    assert f"If job 41 is still listed on the facility, the user ends it with {YOURSELF}." in st.notice  # the fallback
     assert "'draining' is final" in st.notice
 
 
@@ -555,14 +799,12 @@ async def test_a_facility_stop_with_no_drain_or_no_steward_answers_as_today(monk
     await _yes(off)
     today = await _stop_endpoint(off)
     assert today.notice.startswith("NO CANCEL WAS ISSUED") and YOURSELF in today.notice
-    # the lay-down still out: a queued task would make a replacement block (A4) — no end()
-    gate = threading.Event()
-    on = await _mep(monkeypatch, hub, on=True, gate=gate)
+    # the lay-down still out (no answer yet): a queued task would make a replacement block (A4) — no end()
+    on = await _mep(monkeypatch, hub, on=True, pending=True)
     await _yes(on)
+    await _out(on)
     s = _heard(on, hub)
     held = await _stop_endpoint(on)
-    gate.set()
-    await _landed(on)
     assert s.asked == [] and held.notice.startswith("NO CANCEL WAS ISSUED") and YOURSELF in held.notice
     assert held.status == today.status == "draining"
     # no steward heard: end() goes nowhere, the answer as today
@@ -625,9 +867,12 @@ async def test_a_facility_pools_abort_is_no_longer_refused_and_ends_its_blocks_o
     batch.ledger_of(app).update_campaign(camp["id"], abort_at=time.time() - 2 * pool.SEND_GRACE_S)
     again = await pool.cancel_campaign(app, camp["id"], "abort")
     assert s.asked == [("end", {})] and again.status == "draining"            # never `down` on stewards' word
-    assert "Its steward cancelled scheduler job 501" in again.notice and "first-hand: its `end()` answer at" in \
-        again.notice
-    assert next(b.how_to_end for b in again.blocks_left if b.job_id == "501").startswith("its steward cancelled")
+    assert ("Its steward accepted `end()` for scheduler job 501 and answered `cancelling 501` (first-hand: its "
+            "`end()` answer at") in again.notice and "the scheduler's accounting follows" in again.notice
+    assert "If job 501 is still listed on the facility, the user ends it with `qdel 501`." in again.notice
+    how = next(b.how_to_end for b in again.blocks_left if b.job_id == "501")
+    assert how.startswith("its steward accepted end() and answered `cancelling 501`") and "`qdel 501`" in how
+    assert "cancelled scheduler job" not in again.notice                     # no word the job ended: not first-hand
     third = await pool.cancel_campaign(app, camp["id"], "abort")             # asked again: never called twice
     assert s.asked == [("end", {})] and third.status == "draining"
     assert batch.ledger_of(app).campaign(camp["id"])["state"] == "aborting"   # closed by its deadline, not by this

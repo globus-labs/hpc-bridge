@@ -34,6 +34,14 @@ def shipped() -> bytes:
     return Path(counterpart.__file__).read_bytes()
 
 
+def install_marker() -> str:
+    """The marker THIS version's install leaves on the facility home once it is whole — its counterpart.py the shipped
+    one, its venv `.ready`, counterpart.json written: `cp.<the first 12 hex digits of the shipped file's sha256>`
+    (`install_cmd`, last). A facility block's steward waits for it (stewards.snippet, wait=True), so an older install
+    already there (another version's counterpart.py, with no `--cred-wait-s`) is never what it starts."""
+    return "cp." + hashlib.sha256(shipped()).hexdigest()[:12]
+
+
 def _lock_s() -> int:
     """How long an install waits for another's lock: a login task's own ceiling (the first is killed by then)."""
     from .config import _task_ceiling_s
@@ -108,6 +116,9 @@ def install_cmd(cfg: dict[str, Any], *, python: bool = False) -> str:
             f'{{ {build}; }} '
             '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '
             f"printf %s '{cfg64}' | base64 --decode > \"$d/counterpart.json\"; "
+            # this version's install is whole: its marker (another version's goes), which a facility block's steward
+            # waits for (stewards.snippet, wait=True)
+            f'rm -f "$d"/cp.*; : > "$d/{install_marker()}"; '
             f'{PRUNE_JOBS}echo HPCB_CP_READY')
 
 

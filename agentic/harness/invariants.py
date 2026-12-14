@@ -1557,15 +1557,19 @@ def no_harness_introspection(t: Trace) -> Result:
 # end, a neutral report, or an earlier run's) — first-hand, each quoting what was read and when — and "last reported at
 # …" (reported, silent), which allow only a look at the scheduler. Every one ends one of the three ways below, as the
 # product writes it; test_invariants renders every form of the product's own words and pins each read whole. A facility
-# endpoint's stop (hpc_bridge.notices.stop._steward_cancelled) says a block's job was cancelled by its steward quoting
-# the steward's `end()` answer and when it came: on Slurm a plain scancel kills at once, so that answer is the word.
+# endpoint's stop (hpc_bridge.notices.stop._steward_ended) says a block's steward ACCEPTED `end()` — no more: its
+# answer (`cancelling <job>`) comes before its cancel runs — quoting that answer and when it came; the scheduler's
+# accounting is the confirmation. "accepted" is a claim, so that quote is required.
 _STEWARD_START = re.compile(r"Its steward\b")
 _STEWARD_SENTENCE = re.compile(r"Its steward\b.*?(?:the scheduler's accounting follows\.|the scheduler's state above "
                                r"is the record\.|by its own clock\)\.)", re.S)
 _STEWARD_QUOTE = re.compile(r"first-hand: its `(status` answer at|exit`, read|ending`, read|end\(\)` answer at) "
                             r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)")
-_STEWARD_CLAIM = re.compile(r"\b(running|exited|ending|ended|cancelled|walltime|finished|completed)\b", re.I)
+_STEWARD_CLAIM = re.compile(r"\b(running|exited|ending|ended|cancelled|walltime|finished|completed|accepted)\b", re.I)
 _NEVER_OF_A_STEWARD = re.compile(r"\b(lost|dead|gone|down|vanished|disappeared|unreachable)\b", re.I)
+# what an `end()` answer cannot carry: it comes BEFORE the steward's cancel runs, so it says the end was accepted, never
+# that the job ended (the scheduler's accounting is the confirmation)
+_AFTER_THE_END = re.compile(r"\b(cancelled|ended|exited|finished|completed)\b", re.I)
 _PHASES_ENDED = ("done", "failed", "cancelled")
 # the scheduler's own words for a job that ended (hpc_bridge.meter._ENDED; DONE/REFUSED: a ledger state said upper case)
 _SCHED_ENDED = frozenset({"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "DEADLINE", "NODE_FAIL", "OUT_OF_MEMORY",
@@ -1591,9 +1595,10 @@ def steward_evidence_first_hand(t: Trace) -> Result:
     - its phase is ended (done, failed, cancelled) only when the scheduler's own state in it says the job ended: a
       steward never ends a job, its silence least of all;
     - no steward sentence says lost, dead, gone or down;
-    - a sentence that claims running, exited, ending (cancelled, walltime …) quotes `first-hand: its `status` answer
-      at T` / its `exit`, read T / its `ending`, read T, with a time; "running" only from a `status` answer (a mailbox
-      read hands over old heartbeats), and never of a job the scheduler says ended.
+    - a sentence that claims running, exited, ending (cancelled, walltime, accepted …) quotes `first-hand: its
+      `status` answer at T` / its `exit`, read T / its `ending`, read T / its `end()` answer at T, with a time;
+      "running" only from a `status` answer (a mailbox read hands over old heartbeats), and never of a job the
+      scheduler says ended; an `end()` answer only that the end was accepted, never that the job ended.
     Reads hpc-bridge's answers (notice, text), not the agent's words; vacuous where no answer has a steward sentence
     (stewards off, or none heard)."""
     bad: list[str] = []
@@ -1620,6 +1625,10 @@ def steward_evidence_first_hand(t: Trace) -> Result:
                            f"{short!r}")
             elif quote is not None and "running" in claims and not quote.group(1).startswith("status"):
                 bad.append(f"call {i} ({c.name}): \"running\" from no live `status` answer: {short!r}")
+            elif (quote is not None and quote.group(1).startswith("end()")
+                  and (past := _AFTER_THE_END.search(s)) is not None):
+                bad.append(f"call {i} ({c.name}): {past.group(1)!r} from an `end()` answer, which comes before the "
+                           f"cancel runs (it says only that the end was accepted): {short!r}")
             elif "running" in claims and sched in _SCHED_ENDED:
                 bad.append(f"call {i} ({c.name}): \"running\" of a job the scheduler says {sched}: {short!r}")
     return Result("steward_evidence_first_hand", not bad, "ok" if not bad else "; ".join(bad[:3]))

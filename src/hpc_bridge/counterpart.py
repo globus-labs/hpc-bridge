@@ -958,10 +958,11 @@ def read_credential(path: str) -> str | None:
     return tok
 
 
-def usable_credential(path: str, now: float | None = None) -> str | None:
+def usable_credential(path: str, now: float | None = None, *, need_exp: bool = False) -> str | None:
     """`read_credential`'s token, unless the expiry its writer stated beside it (`<path>.exp`, epoch seconds) is past or
     nearer than CRED_MIN_LEFT_S: a stale one left on a facility home by an earlier session is not used (it would only be
-    refused by the exchange). No expiry stated, or one that cannot be read: usable (try)."""
+    refused by the exchange). No expiry stated, or one that cannot be read: usable (try) — unless `need_exp` (a facility
+    block's steward, `--cred-wait-s`): then a credential of unknown age is not usable, and is waited past."""
     tok = read_credential(path)
     if tok is None:
         return None
@@ -969,17 +970,17 @@ def usable_credential(path: str, now: float | None = None) -> str | None:
         with open(path + CRED_EXP) as fh:
             exp = float(fh.read().strip())
     except (OSError, ValueError):
-        return tok
+        return None if need_exp else tok
     return tok if exp - (time.time() if now is None else now) >= CRED_MIN_LEFT_S else None
 
 
 def wait_credential(path: str, wait_s: float, *, sleep: Callable[[float], None] = time.sleep,
                     clock: Callable[[], float] = time.monotonic) -> bool:
-    """Wait, at most `wait_s`, for a usable credential (`usable_credential`), looking every CRED_POLL_S: a facility
-    endpoint's block gets its credential by a task on the block itself, after its first worker answered (hpc_bridge.
-    stewards.lay_down_soon). True once there is one."""
+    """Wait, at most `wait_s`, for a credential of known, unexpired age (`usable_credential`, need_exp), looking every
+    CRED_POLL_S: a facility endpoint's block gets its credential by a task on the block itself, after its first worker
+    answered (hpc_bridge.stewards.lay_down_soon), which writes its expiry beside it. True once there is one."""
     until = clock() + wait_s
-    while usable_credential(path) is None:
+    while usable_credential(path, need_exp=True) is None:
         if clock() >= until:
             return False
         sleep(CRED_POLL_S)
@@ -1552,7 +1553,8 @@ def run_steward(argv: list[str]) -> None:   # pragma: no cover
             return
         headers: dict[str, str] = {}
         watch = CredentialWatch(credential_path(), headers)
-        if hosted and ("Authorization" not in headers or usable_credential(watch.path) is None):
+        if hosted and ("Authorization" not in headers
+                       or usable_credential(watch.path, need_exp=bool(cred_wait_s)) is None):
             # with no token Academy would start a Globus login for the hosted exchange — here, on a compute node
             log.warning("no usable credential at %s for the hosted exchange: no steward for this job", watch.path)
             return

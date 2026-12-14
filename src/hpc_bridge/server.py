@@ -1867,11 +1867,18 @@ async def _stop_mep(app: AppCtx, eid: str | None) -> EndpointStatus:
             if app.stewards and rt is not None and _facility_drained(app, eid, current, lost):
                 ref = stewards.facility_box(app, eid, rt.user_endpoint_config)
                 refs += [ref] if ref is not None else []
+            # marked before the lock goes: a confirmation while end() is out takes another key (another user
+            # endpoint), so no check of it is ever answered by the block being ended (stewards.facility_reattach)
+            stewards.mark_ending(app, refs)
             warmth._drop_compute_shape_locked(app)  # its spend stays in the session total (app.released_spend)
         out = _mep_stop_answer(app, eid, current, lost)
     if not refs:
         return out
-    ended = await stewards.end_facility(app, refs, budget_s=stewards.STOP_READ_S + stewards.STOP_END_S)
+    ended: dict[str, tuple[str, float]] = {}
+    try:
+        ended = await stewards.end_facility(app, refs, budget_s=stewards.STOP_READ_S + stewards.STOP_END_S)
+    finally:
+        stewards.ended_marks(app, refs, accepted=bool(ended))
     if not ended:
         return out
     async with app.lock:

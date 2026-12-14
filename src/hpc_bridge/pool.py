@@ -2713,28 +2713,33 @@ def _aborted_facility(app: AppCtx, camp: dict[str, Any], holding: int, dropped: 
     """cancel(camp, "abort") on a facility endpoint through the pool's stewards (`StewardChannel`): its config retired
     and its backlog dropped (`_begin_abort`), then — once drained — `end()` to its blocks' current stewards. The answer
     is `draining` for good, as a facility pool's always is (closing keeps today's evidence, or its deadline): each block
-    its rows reported, the ones a steward's `end()` was accepted for named as cancelled by it (first-hand: that answer),
-    and the others with the user's own qdel/scancel, as before."""
-    from .notices.stop import _same_job, _steward_cancelled
+    its rows reported, the ones a steward's `end()` was accepted for said so (first-hand: its answer, `cancelling
+    <job>`; the scheduler's accounting the confirmation, the user's own qdel/scancel the fallback if it is still
+    listed), and the others with the user's own qdel/scancel, as before."""
+    from .notices.stop import _same_job, _steward_ended
 
     cid, said = camp["id"], set()
+    cancel = "qdel {job}" if str(camp.get("scheduler") or "") == "pbs" else "scancel {job}"
     left: list[BlockLeft] = []
     lines: list[str] = []
+    accepted: set[str] = set()
     for b in _left_facility(app, camp):
         hit = next((j for j in ended.cancelled if _same_job(j, b.job_id)), None)
         if hit is None:
             left.append(b)
             continue
         said.add(hit)
-        lines.append(_steward_cancelled(str(b.job_id), ended.cancelled[hit]))
+        accepted.add(str(b.job_id))
+        lines.append(_steward_ended(str(b.job_id), ended.cancelled[hit], cancel))
         left.append(BlockLeft(job_id=b.job_id, bill_until=b.bill_until, how_to_end=(
-            "its steward cancelled it (its end() answer); the scheduler's accounting follows")))
-    lines += [_steward_cancelled(j, at) for j, at in ended.cancelled.items() if j not in said]
+            f"its steward accepted end() and answered `cancelling {b.job_id}` — the scheduler's accounting is the "
+            f"confirmation; if it is still listed, `{cancel.format(job=b.job_id)}` on the facility ends it")))
+    lines += [_steward_ended(j, at, cancel) for j, at in ended.cancelled.items() if j not in said]
     out = " ".join(lines)
     more = "" if not holding else (f" {holding} row(s) of it are still out: once they are, cancel('{cid}', 'abort') "
                                    "again sends end() to its blocks' stewards (a queued task would make a replacement "
                                    "block).")
-    rest = _blocks_words([b for b in left if not b.how_to_end.startswith("its steward cancelled")])
+    rest = _blocks_words([b for b in left if str(b.job_id) not in accepted])
     return CancelResult(id=cid, status="draining", mode="abort", backlog_dropped=dropped, in_flight=holding,
                         blocks_left=left,
                         notice=(f"{cid} aborted: its config retired, {dropped} backlog row(s) cancelled; "

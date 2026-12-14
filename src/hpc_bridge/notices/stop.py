@@ -187,13 +187,15 @@ def _same_job(a: object, b: object) -> bool:
     return bool(x and y) and (x == y or x.split(".")[0] == y.split(".")[0])
 
 
-def _steward_cancelled(job: str, agent_at: tuple[str, float]) -> str:
-    """A facility block's job its steward's `end()` was accepted for: first-hand, quoting that answer and when it came
-    (on Slurm a plain scancel kills at once: the steward reports nothing more). Never `down`: the scheduler's accounting
-    follows, and what is billed stays the scheduler's."""
+def _steward_ended(job: str, agent_at: tuple[str, float], cancel: str) -> str:
+    """A facility block's job its steward's `end()` was accepted for, said as far as it is first-hand: the steward
+    accepted `end()` and answered `cancelling <job>` at T — an answer it gives BEFORE it runs its cancel
+    (counterpart.Steward: 0.2 s later), so it is no word that the job ended. The scheduler's accounting is the
+    confirmation; the user's own cancel stays as the fallback, if the job is still listed. Never `down`."""
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(agent_at[1]))
-    return (f"Its steward cancelled scheduler job {job} from inside the job, on this stop's request (first-hand: its "
-            f"`end()` answer at {at}: cancelling {job}); the scheduler's accounting follows.")
+    return (f"Its steward accepted `end()` for scheduler job {job} and answered `cancelling {job}` (first-hand: its "
+            f"`end()` answer at {at}); the scheduler's accounting follows. If job {job} is still listed on the "
+            f"facility, the user ends it with `{cancel.format(job=job)}`.")
 
 
 def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, current: LeftBlock | None = None,
@@ -208,8 +210,10 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
     block a queued check may start is never counted. `op`: "stop" (draining, final) or "detach".
 
     `ended` (a stop, hpc_bridge.stewards.end_facility): the jobs whose steward accepted `end()` → (agent, when). That
-    block alone is named as cancelled by its steward, first-hand, in place of the user's own command; the answer then
-    leads with that, since hpc-bridge still issued no cancel of its own. Everything else is said as before."""
+    block alone is said as its steward having accepted `end()` (first-hand: its answer, `cancelling <job>`, and when),
+    the scheduler's accounting the confirmation, and the user's own cancel kept as the fallback if it is still listed;
+    the answer then leads with that, since hpc-bridge still issued no cancel of its own. Everything else is said as
+    before."""
     cancel, check, by_user = _scheduler_cmds(getattr(app.facility, "scheduler", None))
     word = queue_word(app)
     if app.worker_user:
@@ -221,8 +225,9 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
     unknown_end = f"ends it with `{cancel.format(job='<id>')}`; relay both."
     ended = dict(ended or {})
     said: set[str] = set()
-    out = [("CANCELLED BY ITS STEWARD: hpc-bridge has no cancel channel on a facility endpoint, so it issued no cancel "
-            "of its own; the block's steward cancelled its job when asked." if ended else
+    out = [("END ACCEPTED BY ITS STEWARD: hpc-bridge has no cancel channel on a facility endpoint and issued no cancel "
+            "of its own; the block's steward accepted end() for its job — the scheduler's accounting is the "
+            "confirmation." if ended else
             "NO CANCEL WAS ISSUED: hpc-bridge has no cancel channel on a facility endpoint.")]
     if lost:
         out.append(lost.strip())
@@ -232,7 +237,7 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
         hit = next((j for j in ended if b.kind == "block" and _same_job(j, b.job)), None)
         if hit is not None:
             said.add(hit)
-            out.append(_steward_cancelled(str(b.job), ended[hit]))
+            out.append(_steward_ended(str(b.job), ended[hit], cancel))
             if own and b.until is not None and state != "released":   # what is counted stays as it was (R3)
                 spend = (f"session_spend counts it to {_clock_time(b.until, now, rel=False)} (an upper bound; a "
                          "block confirmed again after a stop counts from its new confirmation).")
@@ -300,7 +305,7 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
                    f"{'that time' if one else 'those times'}, and {unknown_end}")
     for job, agent_at in ended.items():   # an accepted end() for a job no block left here names (its job id unknown)
         if job not in said:
-            out.append(_steward_cancelled(job, agent_at))
+            out.append(_steward_ended(job, agent_at, cancel))
     if not blocks:
         out.append("No block of ours is known to be running there.")
     probe = ("don't check from here (run_shell or a confirmed ensure_endpoint_up is a task that can keep the block "

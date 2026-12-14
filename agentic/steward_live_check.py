@@ -64,14 +64,22 @@ so no job, no sacct and nothing to tear down; the facility runs the endpoint.
    ONE function task to the block once its first worker answered) lands; the steward's `started` read (the first
    block on a facility home waits for the install: up to STEWARD_WAIT_S); one run_shell, `hostname; cat …/steward.up`;
    a live status() answer whose host is that hostname; then stop_endpoint — drained, then its steward's `end()`
-   answered `cancelling <the block's job>`, the answer `draining` and leading with CANCELLED BY ITS STEWARD.
-3. Block 2 (`--second-block`, on by default), in the same session, on the same terms: the SAME steward key and the
-   same config sent (its user endpoint, still up: no new one started), one block record; warm; its own steward heard
-   and answering from its host; stopped the same way.
+   answered `cancelling <the block's job>`, the answer `draining` and leading with END ACCEPTED BY ITS STEWARD (the
+   steward's word, first-hand: that it accepted end() and is cancelling; the scheduler's accounting is the
+   confirmation, read below).
+3. Block 2 (`--second-block`, on by default), in the same session, on the same terms — once the ending grace after
+   block 1's accepted end() has passed (hpc_bridge.stewards.ENDING_GRACE_S: until then no request takes that record's
+   key; nothing bills meanwhile): the SAME steward key and the same config sent (its user endpoint, still up: no new
+   one started), one block record; warm; its own steward heard and answering from its host; the scheduler's truth for
+   block 1's job read from it (`sacct -j <block 1's job> -n -X -o State`, run_shell on block 2, again every POLL_S
+   while it is up, at most SACCT_WAIT_S: expected CANCELLED; INFO, not FAIL, while the accounting has not caught up);
+   stopped the same way.
 4. The pool (`--pool-test`, off by default; with `--no-second-block`): open_campaign with one block of `--cores` for
    `--pool-walltime` (00:04:45: a row of POOL_TASK_S needs it, its drain and a 120 s margin) and a deadline
    `--pool-deadline-min` away (5: the product refuses a pool whose walltime does not fit before it) — an envelope whose
-   cap is the plan's bound and whose max_jobs counts EVERY block of the run —, one row (`hostname; sleep 20`), its pool
+   cap is the plan's bound and whose max_jobs counts EVERY block of the run —, one row (`pool_cmd`: its hostname, and
+   the scheduler's truth for block 1's job — `sacct -j <it> -n -X -o State`, read again within the row while it is not
+   yet terminal; expected CANCELLED, INFO while the accounting has not caught up), its pool
    block's steward heard, then cancel(<campaign>, 'abort') — through its stewards: `draining`, then, once drained (its
    row done and SEND_GRACE_S after the abort), its steward's `end()` accepted; never `down`. Its worst case (one block
    back to back to its deadline plus two walltimes past it: 0.73 SU at 3 cores) fits the 1 SU bound beside one session
@@ -98,8 +106,10 @@ from typing import Any
 FACILITY, ROUTE = "anvil", "personal"
 FACILITY_ROUTE = "facility"   # --route facility: Anvil's facility endpoint (step 5)
 FAC_BLOCKS = 2                # the facility route's session blocks: the second on the same terms, in the same session
-POOL_CMD = "hostname; sleep 20"
 POOL_TASK_S = 30              # the pool row's task_walltime_s (a block needs it, its drain and 120 s: 285 s at least)
+SACCT_WAIT_S = 150            # block 2's reads of block 1's job in the scheduler's accounting, while block 2 is up
+# the scheduler's truth for an earlier job, from a block (a facility route has no login shape): its allocation's state
+SACCT_STATE = "sacct -j {job} -n -X -o State"
 STEWARD_WAIT_S = 300          # a facility block's steward heard start: the install (a first venv build) and the credential
 LAYDOWN_WAIT_S = 180          # a facility block's lay-down task answered
 ABORT_AGAIN_S = 70            # the pool's abort asked again after this: end() goes once SEND_GRACE_S (60 s) has passed
@@ -499,15 +509,19 @@ def _facility_plan_lines(p: Plan, weight: str, hours: float, used: bool) -> list
         f"  account      {'<account>' if p.account else '(none)'}   partition {p.partition} (per core; {weight})",
         f"  block 1      {p.cores} cores, {p.walltime}, through ensure_endpoint_up — expect its steward key and mailbox, "
         "warm, the lay-down task landed (the credential and the install), its `started` and a live status() on its "
-        "host, then stop_endpoint: drained, end() answered `cancelling <its job>`, draining, CANCELLED BY ITS STEWARD",
+        "host, then stop_endpoint: drained, end() answered `cancelling <its job>`, draining, END ACCEPTED BY ITS "
+        "STEWARD (the steward's word; the scheduler's accounting confirms it)",
     ]
     if p.blocks > 1:
-        lines.append("  block 2      the same terms in the same session — expect the SAME steward key and config (its "
-                     "user endpoint, one record), its own steward heard and answering, then the same stop")
+        lines.append("  block 2      the same terms in the same session, once block 1's ending grace has passed "
+                     "(nothing bills meanwhile) — expect the SAME steward key and config (its user endpoint, one "
+                     "record), its own steward heard and answering, block 1's job CANCELLED in the scheduler's "
+                     "accounting (sacct from block 2, while it is up; INFO if not caught up yet), then the same stop")
     if p.pool:
         lines.append(f"  pool         1 block of {p.cores} cores, {p.pool_walltime}, deadline {p.pool_deadline_min:g} min, "
-                     f"one row `{POOL_CMD}` — expect a steward in its block, then cancel(<it>, 'abort') through its "
-                     "stewards: draining, end() accepted once drained, never down")
+                     "one row (its hostname and block 1's job in the scheduler's accounting: sacct, expect CANCELLED, "
+                     "INFO if not caught up yet) — expect a steward in its block, then cancel(<it>, 'abort') through "
+                     "its stewards: draining, end() accepted once drained, never down")
     if p.mem_gb is not None:
         lines.append(f"  footprint    {p.cores} cores × the partition's memory a core = {p.mem_gb:g} GB a node: "
                      + ("a steward is placed (4 GB or more)" if p.steward_ok else "under 4 GB: no steward"))
@@ -522,6 +536,31 @@ def _facility_plan_lines(p: Plan, weight: str, hours: float, used: bool) -> list
 
 
 # ---- the live check ---------------------------------------------------------------------------------------------------
+
+def pool_cmd(job: str | None) -> str:
+    """The pool's one row: its hostname, then — block 1's job known — the scheduler's truth for it, read again within
+    the row (at most 3 reads, each bounded to 4 s, 4 s apart) while it is not terminal; the row lasts 20 s as before
+    (`hostname; sleep 20`), and 24 s at its worst — within POOL_TASK_S."""
+    if not job or not NATIVE.match(job):
+        return "hostname; sleep 20"
+    still = "|".join(STILL)
+    read = SACCT_STATE.format(job=job)
+    return (f"t0=$(date +%s); hostname; for i in 1 2 3; do s=$(timeout 4 {read} 2>/dev/null | awk 'NR==1{{print $1}}'); "
+            f'case "$s" in {still}|"") sleep 4;; *) break;; esac; done; echo "sacct {job}: ${{s:-none}}"; '
+            'r=$((t0 + 20 - $(date +%s))); if [ "$r" -gt 0 ]; then sleep "$r"; fi')
+
+
+def sacct_state(text: str | None, job: str) -> str | None:
+    """The state `sacct -j <job> -n -X -o State` printed (its first word: "CANCELLED by 123" is CANCELLED), or None
+    (nothing yet). A pool row's tail says it on its own line, `sacct <job>: <state>`, which is read first."""
+    lines = [ln.strip() for ln in (text or "").splitlines()]
+    tagged = [ln.split(":", 1)[1].strip() for ln in lines if ln.startswith(f"sacct {job}:")]
+    for ln in tagged or lines:
+        word = (ln.split() or [""])[0].rstrip("+")
+        if re.fullmatch(r"[A-Z][A-Z_]+", word):
+            return word
+    return None
+
 
 def _iso(t: float | None) -> str | None:
     return None if t is None else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
@@ -1279,7 +1318,16 @@ class FacilityCheck(Check):
         if len(self.blocks) >= p.blocks or p.cores > MAX_CORES or p.walltime_s > MAX_WALLTIME_S:
             raise Failed("refused: past the check's hard limits")   # never reached: the plan holds them
         kw: dict[str, Any] = {"partition": p.partition, "cores": p.cores, "walltime": p.walltime, "account": p.account}
+        prev = self.blocks[-1] if self.blocks else None
         rec: dict[str, Any] = {"which": f"block{n}", "statuses": []}
+        if prev is not None and _end_accepted(prev) and prev.get("stopped_mono") is not None:
+            # the record a stop's accepted end() is ending is passed over for ENDING_GRACE_S (no check may be answered
+            # by the block being cancelled): block 2 waits it out to take the same key. Nothing bills meanwhile.
+            wait = float(stewards.ENDING_GRACE_S) - (time.monotonic() - float(prev["stopped_mono"]))
+            if wait > 0:
+                self.say(f"  +{self.t():.0f}s {rec['which']}: waiting {wait:.0f} s — {prev['which']}'s ending grace "
+                         "(its record's key is not taken while its block is being cancelled)")
+                await asyncio.sleep(wait)
         self.blocks.append(rec)
         self.block = rec   # the stop's cleanup reads the block it is on
         started = time.monotonic()
@@ -1355,8 +1403,30 @@ class FacilityCheck(Check):
         self.say(f"  +{self.t():.0f}s {rec['which']} steward: {len([r for r in rec['heard'] if r.get('started_at')])} "
                  f"heard start in its mailbox; a live status() answer from {hosts or 'none'} (the block's hostname: "
                  f"{rec['run_shell']['hostname']})")
+        if prev is not None and prev.get("job"):
+            rec["earlier_sacct"] = await self.earlier_sacct(str(prev["job"]))
         await self.stop_facility_block(rec)
         return rec
+
+    async def earlier_sacct(self, job: str) -> dict[str, Any]:
+        """The scheduler's truth for an earlier block's job, read FROM this block (run_shell: a facility route has no
+        login shape): `sacct -j <job> -n -X -o State`, again every POLL_S while it is not terminal, at most
+        SACCT_WAIT_S — all within this block's own walltime (no block more, no walltime more)."""
+        from hpc_bridge import server
+
+        reads: list[str | None] = []
+        until = time.monotonic() + SACCT_WAIT_S
+        while True:
+            out = await self.call(server._run_shell(self.app, SACCT_STATE.format(job=job), session_id=BLOCK_SESSION,
+                                                    shape="compute"), "run_shell (sacct of the earlier block)")
+            state = sacct_state(out.stdout, job) if getattr(out, "phase", None) == "complete" else None
+            reads.append(state)
+            if (state is not None and state not in STILL) or time.monotonic() + POLL_S > until:
+                break
+            await asyncio.sleep(POLL_S)
+        self.say(f"  +{self.t():.0f}s the scheduler's accounting for job {job} (sacct, from this block): "
+                 f"{reads[-1] or 'nothing yet'} after {len(reads)} read(s)")
+        return {"job": job, "state": reads[-1], "reads": reads, "via": "run_shell"}
 
     async def stop_facility_block(self, rec: dict[str, Any]) -> None:
         """stop_endpoint, with the steward `end()` answers it gets recorded (`EndRecorder`): on a facility endpoint it
@@ -1374,6 +1444,7 @@ class FacilityCheck(Check):
         rec["stop"] = {"t_s": round(started - self.t0, 1), "took_s": round(time.monotonic() - started, 1),
                        "status": st.status, "spend_stopped": st.spend_stopped, "notice": st.notice}
         rec["stopped"] = st.status in ("draining", "down")
+        rec["stopped_mono"] = time.monotonic()
         rec["end_answers"] = [{**e, "at": _iso(e["at"])} for e in log]
         self.step(f"{rec['which']}.stop", started, status=st.status, notice=st.notice, end_answers=rec["end_answers"])
         said = [e.get("answer") or e.get("error") for e in log]
@@ -1418,9 +1489,11 @@ class FacilityCheck(Check):
         rec["placement"] = {"mailbox": box.get("mailbox"), "why_none": box.get("why_none")}
         self.say(f"  +{self.t():.0f}s pool {cid}: " + (f"a steward in its blocks (mailbox {box['mailbox']})"
                                                       if box.get("mailbox") else f"NO steward ({box.get('why_none')})"))
-        b = await self.call(server._run_batch(self.app, command=POOL_CMD, rows=[{}], task_walltime_s=POOL_TASK_S,
+        earlier_job = str(self.blocks[0].get("job") or "") if self.blocks else ""
+        rec["command"] = command = pool_cmd(earlier_job)
+        b = await self.call(server._run_batch(self.app, command=command, rows=[{}], task_walltime_s=POOL_TASK_S,
                                               campaign_id=cid), "run_batch")
-        rec["batch"] = {"phase": b.phase, "notice": b.notice}
+        rec["batch"] = {"phase": b.phase, "notice": b.notice, "id": b.batch_id}
         heard_by = time.monotonic() + QUEUE_WAIT_S
         while box.get("mailbox") and time.monotonic() < heard_by:
             st = await self.call(server._status(self.app, cid), "status (campaign)")
@@ -1430,6 +1503,13 @@ class FacilityCheck(Check):
                 break
             await asyncio.sleep(POLL_S)
         rec["heard"] = batch.ledger_of(self.app).stewards_of("campaign", cid)
+        if earlier_job and b.batch_id:   # the row's own read of block 1's job (its tail): the scheduler's truth
+            row = await self.call(server._status(self.app, b.batch_id), "status (the pool's row)")
+            tail = "\n".join(r.tail for r in getattr(row, "results", None) or [])
+            rec["earlier_sacct"] = {"job": earlier_job, "state": sacct_state(tail, earlier_job), "via": "the pool's row",
+                                    "row_state": [str(r.state) for r in getattr(row, "results", None) or []]}
+            self.say(f"  +{self.t():.0f}s the scheduler's accounting for job {earlier_job} (sacct, from the pool's "
+                     f"row): {rec['earlier_sacct']['state'] or 'nothing yet'}")
         aborts: list[dict[str, Any]] = []
         rec["aborts"] = aborts
         for i in range(4):   # the first only stops admission; end() goes once drained (SEND_GRACE_S after the abort)
@@ -1471,11 +1551,16 @@ class FacilityCheck(Check):
 
     def leftovers(self) -> list[str]:
         out = []
+        confirmed = {str(r["earlier_sacct"]["job"]) for r in [*self.blocks, self.pool or {}]
+                     if (r.get("earlier_sacct") or {}).get("state") == "CANCELLED"}
         for b in self.blocks:
-            ended = any(isinstance(e.get("answer"), dict) and e["answer"].get("cancelling")
-                        for e in b.get("end_answers") or [])
-            if b.get("confirmed_at") and not ended:
-                job = b.get("job")
+            job = b.get("job")
+            if not b.get("confirmed_at") or (job and str(job) in confirmed):
+                continue
+            if _end_accepted(b):   # the steward's word only: the scheduler's accounting is the confirmation
+                out.append(f"{b['which']} (Slurm job {job}): its steward accepted end() and answered `cancelling "
+                           f"{job}`; if `squeue -j {job}` still lists it, `scancel {job}` on Anvil ends it")
+            else:
                 out.append(f"{b['which']} (Slurm job {job or 'not named'}) may still run: `scancel {job or '<its id>'}` "
                            f"on Anvil ends it (it idle-releases, or ends at its {self.plan.walltime} walltime, on its own)")
         pl = self.pool
@@ -1523,9 +1608,14 @@ class FacilityCheck(Check):
                f"no end() answer named job {job or '?'}: {[e.get('answer') or e.get('error') for e in b.get('end_answers') or []] or 'none sent'}")
             stop = b.get("stop") or {}
             notice = str(stop.get("notice") or "")
+            said = (f"Its steward accepted `end()` for scheduler job {job} and answered `cancelling {job}` (first-hand: "
+                    "its `end()` answer at")
             ex(f"{w}.stop_draining_named_first_hand", stop.get("status") == "draining" and stop.get("spend_stopped")
-               is not True and notice.startswith("CANCELLED BY ITS STEWARD") and f"`scancel {job}`" not in notice,
+               is not True and notice.startswith("END ACCEPTED BY ITS STEWARD") and said in notice
+               and f"still listed on the facility, the user ends it with `scancel {job}`" in notice,
                f"stop_endpoint: {stop.get('status')} — {_short(notice, 160)}")
+            if b.get("earlier_sacct") is not None:
+                _sacct_expectation(ex, f"{w}.earlier_job_cancelled_in_sacct", b["earlier_sacct"])
         if len(self.blocks) == 2 and all((b.get("placement") or {}).get("key") for b in self.blocks):
             b1, b2 = self.blocks
             ex("block2.same_key_and_user_endpoint", b1.get("key") == b2.get("key") and b1.get("wire_hash") ==
@@ -1554,6 +1644,8 @@ class FacilityCheck(Check):
                if ok_end else f"none accepted over {len(aborts)} abort call(s)")
             ex("pool.never_down", all(a.get("status") == "draining" for a in aborts),
                f"statuses: {[a.get('status') for a in aborts]}")
+            if pl.get("earlier_sacct") is not None:
+                _sacct_expectation(ex, "pool.earlier_job_cancelled_in_sacct", pl["earlier_sacct"])
         ex("token_never_shown", self.secrets.caught == 0 and not token_files and not report_held,
            f"{self.secrets.caught} text(s) scrubbed on the way out; state-dir files holding it: {token_files or 'none'}"
            f"; the report before its scrub: {'held it' if report_held else 'clean'}")
@@ -1573,6 +1665,24 @@ class FacilityCheck(Check):
             "expectations": expectations,
             "verdict": "PASS" if expectations and all(e["ok"] for e in expectations if not e.get("info"))
             and not self.error else "FAIL"}
+
+
+def _end_accepted(rec: dict[str, Any]) -> bool:
+    """A block's stop had its steward's `end()` accepted (an answer `cancelling <job>`)."""
+    return any(isinstance(e.get("answer"), dict) and e["answer"].get("cancelling") for e in rec.get("end_answers") or [])
+
+
+def _sacct_expectation(ex: Any, name: str, got: dict[str, Any]) -> None:
+    """The scheduler's truth for the earlier block's job: CANCELLED passes; nothing terminal yet (the accounting has
+    not caught up) is INFO, not FAIL; another terminal state fails."""
+    state, job = got.get("state"), got.get("job")
+    if state == "CANCELLED":
+        ex(name, True, f"sacct (from {got.get('via')}): job {job} CANCELLED")
+    elif state is None or state in STILL:
+        ex(name, False, f"sacct (from {got.get('via')}): job {job} {state or 'not listed yet'} — the accounting had "
+           "not caught up while it was read; not a failure", info=True)
+    else:
+        ex(name, False, f"sacct (from {got.get('via')}): job {job} {state}, not CANCELLED")
 
 
 async def run_facility(check: FacilityCheck, tok_exp: tuple[str, float]) -> int:

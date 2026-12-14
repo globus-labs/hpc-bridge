@@ -193,7 +193,9 @@ async def lay_down(app: AppCtx, ex: Any, tok: str | None, sid: str) -> tuple[str
     if (laid := await install(app, ex.url, _submit_session(sid))) is not None:
         return laid
     if tok:   # written once: the swarm's token outlives the swarm (`_token_for`)
-        await node_install.write_credential(app, tok)
+        # its expiry beside it (credential.exp), so a facility block's steward on the same home can trust its age
+        got = batch.ledger_of(app).swarm_exchange_token(sid)
+        await node_install.write_credential(app, tok, got[1] if got is not None and got[0] == tok else None)
     return None
 
 
