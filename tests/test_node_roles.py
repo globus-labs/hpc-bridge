@@ -2,8 +2,8 @@
 
 hpc_bridge.counterpart is the ONE node program for every mode, run in the role each launch names on its command line
 (`--role`), never in counterpart.json: that file is one per facility home, shared by a swarm's nodes and a job's
-steward alike. The only role so far is `swarm`. Its install in the facility home moved from swarm_sched into
-hpc_bridge.node_install.
+steward alike. Its roles are `swarm` and (since step 3a) `steward`. Its install in the facility home moved from
+swarm_sched into hpc_bridge.node_install.
 
 What it pins:
 (a) a missing role reads as `swarm` (a swarm's job script names none), and so does `--role swarm`; the swarm's own
@@ -42,10 +42,10 @@ SWARM_ARGV = ["--swarm", "swm-0123456789ab", "--job", "job-0123456789ab", "--nod
 
 # ---- (a), (b): the role ------------------------------------------------------------------------------------------------
 
-def test_the_only_role_is_swarm_and_a_missing_role_reads_as_swarm():
+def test_the_roles_are_swarm_and_steward_and_a_missing_role_reads_as_swarm():
     from hpc_bridge import counterpart
 
-    assert list(counterpart.ROLES) == ["swarm"]
+    assert list(counterpart.ROLES) == ["swarm", "steward"]   # the steward: tests/test_steward_node.py
     assert counterpart.role_of(SWARM_ARGV) == ("swarm", SWARM_ARGV)                     # none named: swarm
     assert counterpart.role_of(["--role", "swarm", *SWARM_ARGV]) == ("swarm", SWARM_ARGV)
     assert counterpart.role_of([*SWARM_ARGV, "--role=swarm"]) == ("swarm", SWARM_ARGV)
@@ -58,20 +58,20 @@ def test_a_role_this_build_does_not_have_refuses_to_start_saying_so(capsys):
     from hpc_bridge import counterpart
 
     with pytest.raises(SystemExit) as got:
-        counterpart.role_of(["--role", "steward", *SWARM_ARGV])
+        counterpart.role_of(["--role", "telemetry", *SWARM_ARGV])
     assert got.value.code == 2
     err = capsys.readouterr().err
-    assert "no role 'steward' in this counterpart (its roles: swarm): it does not start" in err, err
+    assert "no role 'telemetry' in this counterpart (its roles: swarm, steward): it does not start" in err, err
 
 
 def test_the_shipped_file_refuses_an_unknown_role_before_it_reads_anything(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
-    proc = subprocess.run([sys.executable, "-I", str(SRC / "counterpart.py"), "--role", "steward", *SWARM_ARGV],
+    proc = subprocess.run([sys.executable, "-I", str(SRC / "counterpart.py"), "--role", "telemetry", *SWARM_ARGV],
                           env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
                           capture_output=True, text=True, timeout=60, cwd=str(tmp_path))
     assert proc.returncode == 2, (proc.returncode, proc.stdout, proc.stderr)
-    assert "no role 'steward'" in proc.stderr and "Traceback" not in proc.stderr, proc.stderr
+    assert "no role 'telemetry'" in proc.stderr and "Traceback" not in proc.stderr, proc.stderr
     assert not any(home.iterdir())                                # no counterpart.json read, nothing made
 
 
