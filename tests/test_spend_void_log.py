@@ -332,13 +332,16 @@ def _odd_row(request: int, fields: dict) -> dict:
     ("this_request", {"sent_at": "soon"}, True),       # a time the void does not use reads as unknown: judged with ours
     ("this_request", {"sent_at": HUGE}, True),         # (R3-1: no OverflowError)
     ("this_request", {"ceiling_at": HUGE}, True),
+    ("this_request", {"partition": ["cpu"]}, True),    # (round 4: a term that is no string — its notice hashed it)
+    ("this_request", {"account": {"a": 1}}, True),
     ("this_request", {"taken_at": "a while ago"}, False),   # its age unknown: nothing can judge it
     ("this_request", {"taken_at": math.nan}, False),        # (R2-2: `now - nan` failed every age test)
     ("this_request", {"taken_at": HUGE}, False),            # (R3-1)
     ("this_request", {"no_id": True}, False),               # an id-less submit: no task id to judge
     ("unreadable_block", {"block": "12345"}, False),        # a block request that cannot be read may be this one
 ], ids=["another_requests_odd_sent_at", "this_requests_odd_sent_at", "this_requests_huge_sent_at",
-        "this_requests_huge_ceiling_at", "this_requests_odd_taken_at", "this_requests_nan_taken_at",
+        "this_requests_huge_ceiling_at", "this_requests_list_partition", "this_requests_object_account",
+        "this_requests_odd_taken_at", "this_requests_nan_taken_at",
         "this_requests_huge_taken_at", "this_requests_id_less_row", "an_odd_block"])
 async def test_a_malformed_row_on_the_record_never_breaks_the_answer_and_voids_only_on_what_it_can_read(
         monkeypatch, tmp_path, whose, fields, voided):
@@ -365,6 +368,10 @@ def test_a_time_on_the_record_is_a_finite_number_or_unknown_and_reading_it_never
     assert warmth._row_number(1765000000) == 1765000000.0 and warmth._row_number(0.5) == 0.5
     c = warmth._row_check({"task_id": "t-1", "sent_at": "soon", "ceiling_at": HUGE, "taken_at": math.nan, "block": 8})
     assert (c.tid, c.sent_at, c.ceiling_at, c.taken_at, c.block) == ("t-1", 0.0, None, None, 8)
+    # a partition or an account is read only as a string (round 4: a list or an object broke the notices, which hash it)
+    terms = [warmth._row_check({"task_id": "t-3", "partition": p, "account": a}).terms
+             for p, a in ((["cpu"], {"a": 1}), (7, True), ("cpu", "acct"))]
+    assert terms == [(None, None), (None, None), ("cpu", "acct")]
     # only an id-less row with no usable `sent_at` is one nothing can place
     assert warmth._unplaced({"task_id": "n-1", "no_id": True}) and warmth._unplaced(
         {"task_id": "n-1", "no_id": True, "sent_at": "soon"})
@@ -452,6 +459,18 @@ async def test_a_huge_whole_number_on_a_row_never_breaks_the_stop(monkeypatch, f
     row = {"task_id": "otherproc-huge", "sent_at": time.time() - 5, "taken_at": time.time() - 5, field: HUGE}
     res = await _stop_endpoint(_restarted_on(monkeypatch, row))
     assert res.status == "draining" and res.spend_stopped is not True, (res.status, res.notice)
+
+
+@pytest.mark.parametrize("terms", [{"partition": ["cpu"]}, {"account": {"a": 1}}], ids=["list", "object"])
+async def test_a_queued_check_whose_terms_are_no_strings_never_breaks_the_stop(monkeypatch, terms):
+    # review round 4 (pre-existing at the stop): its `draining` notice hashed the terms (stop._check_words) and raised
+    # TypeError; a term that is no string reads as none
+    from types import SimpleNamespace
+
+    row = {"task_id": "check-9", "sent_at": time.time() - 60, "taken_at": time.time() - 60, **terms}
+    queued = SimpleNamespace(get_task=lambda tid: {"pending": True, "status": "waiting-for-nodes"})
+    res = await _stop_endpoint(_restarted_on(monkeypatch, row, queued))
+    assert res.status == "draining" and "(task check-9) is still queued on the endpoint" in res.notice, res.notice
 
 
 async def test_a_queued_check_whose_taken_time_is_nan_is_looked_up_never_judged_lost(monkeypatch):

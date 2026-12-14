@@ -84,11 +84,13 @@ installed plugin only when that version changes); git tags mark releases.
   - the void forgets the lost check's answer (`last_canary`), so a re-confirm whose check is never sent (the manager
     offline) is never answered from the request before it;
   - a row on the record of checks may hold anything JSON holds (the store checks only a task id). A stop over one
-    raised when its `sent_at` was a word or any time a whole number too large for a float, said `down` over an id-less
-    row (a submit written before the service answered with an id) with no `sent_at` or an old numeric-string one, and
-    could judge a check whose `taken_at` was NaN lost; the void's own record read raised the same way → one rule
-    (`warmth._row_number`, `_row_check`, `_unplaced`): a time that is no finite JSON number — a word, a numeric string,
-    a bool, NaN, an infinity, a whole number too large for a float — reads as not known, and reading never raises. A row
+    raised when its `sent_at` was a word, any time a whole number too large for a float, or a partition or account a
+    list or an object (its notice hashes them), said `down` over an id-less row (a submit written before the service
+    answered with an id) with no `sent_at` or an old numeric-string one, and could judge a check whose `taken_at` was
+    NaN lost; the void's own record read raised the same way → one rule (`warmth._row_number`, `_row_check`,
+    `_unplaced`): a time that is no finite JSON number — a word, a numeric string, a bool, NaN, an infinity, a whole
+    number too large for a float — reads as not known, a partition or an account that is no string reads as none, and
+    reading never raises. A row
     with a task id is always adopted and looked up: a command whose ceiling is not known holds the stop, a check whose
     taken time is not known is never judged by the evidence (neither the stop nor the void settles it), and a finished
     task resolves and leaves the record. Only an id-less row with no readable `sent_at` — nothing can look it up, and no

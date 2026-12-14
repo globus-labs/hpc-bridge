@@ -2056,9 +2056,12 @@ def _row_check(row: dict) -> SentCheck:
     """A task of ours read back from the record on disk (state.SentCheckStore), as evidence: no future; its terms, its
     block request and when its task id was first seen, as written (a time `_row_number` cannot read is not known: a
     command with no known ceiling holds a stop with no end, a check with no known taken time is never judged by the
-    evidence); one written at its submit, before the service answered with an id, keyed by its row (`row_key`)."""
+    evidence; a partition or an account that is no string is none — the notices hash them); one written at its submit,
+    before the service answered with an id, keyed by its row (`row_key`)."""
     no_id = row.get("no_id") is True
-    return SentCheck(future=None, terms=(row.get("partition"), row.get("account")),
+    partition, account = row.get("partition"), row.get("account")
+    return SentCheck(future=None, terms=(partition if isinstance(partition, str) else None,
+                                         account if isinstance(account, str) else None),
                      task_id=None if no_id else row["task_id"], row_key=row["task_id"] if no_id else None,
                      sent_at=_row_number(row.get("sent_at")) or 0.0,
                      what="command" if row.get("what") == "command" else "check",
