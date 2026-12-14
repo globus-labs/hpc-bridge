@@ -221,6 +221,40 @@ installed plugin only when that version changes); git tags mark releases.
   - **The ledger's format changed:** two new tables, `steward_box` (one per record a steward was considered for: its
     mailbox, or why none; our reads; when it was closed) and `steward` (one per steward heard). No existing table
     changed; an existing ledger gains them on open, and there is no migration.
+- **A steward in each SSH compute block — the session's block (which `run_batch` rows ride) and a campaign's pool
+  blocks — behind the same flag, and `pool.StewardChannel`** (vault `Modules/stewards.md`, `warmth.md`, `earlier.md`,
+  `pool.md`, `facility-remote.md`, `server.md`; `Planned/Stewards.md` step 4; `src/hpc_bridge/stewards.py`,
+  `warmth.py`, `facility/remote.py`, `earlier.py`, `server.py`, `pool.py`, `node_install.py`, `ledger.py`,
+  `handoff.py`; proof `tests/test_stewards_blocks.py`). With the flag off nothing changes: every user-endpoint config,
+  wire hash and answer is byte for byte what it was (pinned against a frozen copy of `dispatch_uec`). Old → new, with
+  it on:
+  - a new block had no witness → `ensure_endpoint_up(confirm_spend=True)` places the block's steward BEFORE its
+    locked step (`stewards.prepare_block`: the token, the install, the credential and the mailbox, never under
+    `app.lock`), and `warmth._fresh_block` takes it when it draws the block request: the config carries the key
+    `hpcb_steward` (the record's mailbox and its label, `blk-<request>`), and the block's row is written (or why
+    none: `small` under the 4 GB rule, `installing` when nothing was prepared). A placement no block took has its
+    mailbox terminated. An SSH campaign's open does the same for its pool (`camp-…`), in the config it keeps whole;
+  - the key becomes worker_init text only at the wire (`SlurmFacility.dispatch_uec`): `<snippet>; <the endpoint's own
+    worker_init>`. The snippet starts the steward as a direct child of parsl's batch shell (`--role steward`, no
+    `--payload`), its log under `~/.hpc-bridge/counterpart/jobs/<job id>` (the install prunes what is older than 7
+    days), ids and a path only. It passes the facility templates' rules (A9's checker) and ends with `& :`;
+  - a cancelled block's steward was killed before its `ending` went (live on Anvil, proctrack/cgroup, 2026-12-14: the
+    batch shell died at once on the SIGTERM, the step ended, slurmstepd killed what was left) → the snippet defers
+    the batch shell's SIGTERM (`trap __hpcb_t=1 TERM`; the workers still end on Slurm's own) and, on its exit after
+    one, waits at most 15 s by the clock for a steward that registered (`trap __hpcb_w EXIT`). A normal end waits for
+    nothing; the scheduler's SIGKILL after KillWait still ends everything;
+  - **a block's config is the same for its record's life:** a restarted server restores the key from the record
+    (`earlier.adopt`, `stewards.recorded_key`) whatever its own flag, and `earlier._same_config` compares with it — a
+    config sent without it, or with another mailbox, would go to a new user endpoint and a second block;
+  - stop_endpoint and teardown_endpoint on SSH send `end()` to the stewards of the session's block records on the
+    endpoint (never a campaign's, nor a block request the release keeps) right before the release — only once nothing
+    of ours can still be queued there (a queued task makes a replacement block, A4) and within 15 s. The release runs
+    as ever; its listing alone says `down`, and the answer is the one a stop with no steward gives for that listing;
+  - a campaign's own server reads its stewards' mailbox at most every 10 s (1 s each), into the steward table only;
+  - `pool.StewardChannel` (a `StopChannel`): `end` only once the campaign is drained, then `end()` to its stewards;
+    `listing` reads the mailbox and reports `exited` None, so silence or the stewards alone never close a campaign or
+    make it `down`. `channel_for` still returns `LoginShapeChannel` on SSH; facility endpoints are a later step.
+  - `Ledger.open_steward_boxes(kind)`; `hpcb_steward` is never a handoff caller's to set.
 - **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault
   `Modules/queues.md`; `src/hpc_bridge/queues.py`, `catalog/entry.py`, `terms.py`, `notices/spend.py`, `server.py`,
   `jobs.py`, the Expanse, Delta, DeltaAI and Anvil seeds; proof `tests/test_queue_awareness.py`). Discovery first:

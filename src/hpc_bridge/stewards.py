@@ -21,6 +21,18 @@ This module, for Jobs-mode jobs on SSH routes:
 - `close_ended`: once the scheduler says a record ended, one last read, then its mailboxes terminated on the exchange.
   Idempotent; a restarted server closes what a gone one left.
 
+…and for SSH compute blocks (the session's block, which `run_batch` rows ride, and SSH campaign pools: step 4):
+- `prepare_block` / `use_block` / `discard`: a block's placement is prepared BEFORE the locked step that may draw its
+  block request (server `_ensure_up_pass`, off app.lock), handed to that step (`PREPARED`), and taken by
+  warmth._fresh_block when it draws one: the config's steward key (`KEY`) set, its row written. One left unused has its
+  mailbox terminated.
+- `KEY` / `snippet` / `into_wire`: the steward key rides the runtime config and becomes worker_init text only at the
+  wire (facility/remote.py `dispatch_uec`): `snippet; <the config's own worker_init>`. The block's config must stay
+  byte for byte the same for the record's life — the web service keys user endpoints on it — so a restarted server
+  restores the key from the record (`recorded_key`, earlier.adopt), whatever its own flag.
+- `end_blocks` / `end_stewards`: a stop's or teardown's `end()` to the stewards of the session's block records, only
+  after a drain (the caller's), before the release — which still runs, and alone decides `down`.
+
 "No steward" is a first-class path. With stewards off (AppCtx.stewards) `place` writes no row and reaches nothing, and
 the job's script is byte for byte what it was; with them on, every placement can answer none, and every reader takes
 absent evidence as the normal case. Steward evidence never writes a job, block, campaign or envelope row.
@@ -33,14 +45,17 @@ caller hand one in instead (a live test with no hpc-bridge login). A token is ne
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import re
 import time
 import uuid
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from . import batch, exchange, login, node_install
-from .context import AppCtx
+from .config import _parse_hhmmss
+from .context import AppCtx, _has_login_shape
 from .ledger import Ledger
 
 STEWARD_MIN_MEM_GB = 4.0      # a steward costs ~80 MB a process (A5): a job gets one at 4 GB a node or more (2 %)
@@ -52,6 +67,12 @@ STATUS_S = 6.0                # all a status(job-…) spends on its steward — 
 CLOSE_BUDGET_S = 10.0        # one close_ended sweep, at most: what it did not reach waits for the next
 CALL_TIMEOUT_S = 10.0         # one call to the exchange (as swarm_sched.CALL_TIMEOUT_S)
 STEWARD_SESSION = "_hpc-bridge-steward"   # the install's own login session: Jobs mode's internal one is never held
+STOP_READ_S = 5.0             # a stop's or teardown's reads of the records it stops, in all
+STOP_END_S = 10.0             # …and its `end()` calls, concurrently, in all
+CALLS_AT_ONCE = 50            # concurrent calls to stewards, at most (A6: a serial pull stalled on dead ones)
+DISCARD_S = 3.0               # an unused placement's mailbox terminated, at most
+UNKNOWN_WALLTIME_S = 172800   # a block whose walltime cannot be read: its steward's end time (Slurm sets its own)
+KEY = "hpcb_steward"          # a block's steward in its runtime config: {"mailbox": <uuid>, "record": <label>}
 
 EVENT_KINDS = ("started", "heartbeat", "exit", "ending")
 REASONS = ("end", "walltime", "signal", "script_exited")
@@ -62,6 +83,7 @@ EVIDENCE = ("running", "exited", "ending", "reported", "silent", "unread", "none
 
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _JOB = re.compile(r"^[0-9]{1,12}(\[[0-9]*\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,63})?$")
+_RECORD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")   # a snippet's --record: a label, plain characters only
 
 
 def _now() -> float:
@@ -173,22 +195,32 @@ async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprin
     record's mailbox (`mailbox`). Every answer but "stewards off" writes the record's
     steward_box row. Bounded at PLACE_BUDGET_S in all; never call it under app.lock. `token`: one handed in
     (`hand_token`)."""
+    got = await prepare(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, array=array, token=token)
     if not app.stewards:
-        return Placement()
-    if token is not None:
-        hand_token(app, *token)
-    step = ["unreachable"]
-    try:
-        got = await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, array=array,
-                                            step=step), PLACE_BUDGET_S)
-    except Exception:  # noqa: BLE001 - out of time, or a step that raised: no steward, and why is the step it was on
-        got = Placement(None, step[0])
+        return got
     try:
         batch.ledger_of(app).add_steward_box(kind, ref, mailbox=got.mailbox, why_none=got.why_none, now=_now(),
                                              exchange=exchange.exchange_of(app).url if got.mailbox else None)
     except Exception:  # noqa: BLE001 - a row that could not be written: no steward, as the record says nothing of one
         return Placement(None, "mailbox") if got.mailbox else got
     return got
+
+
+async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool, array: bool = False,
+                  token: tuple[str, float | None] | None = None) -> Placement:
+    """`place`'s answer, with no row written: for a record whose ref is not known yet — a block's request, drawn
+    under app.lock (`use_block` writes its row), a campaign's id (pool._open_in writes it). Stewards off:
+    `Placement()`, nothing reached. Bounded at PLACE_BUDGET_S; never call it under app.lock."""
+    if not app.stewards:
+        return Placement()
+    if token is not None:
+        hand_token(app, *token)
+    step = ["unreachable"]
+    try:
+        return await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, array=array,
+                                             step=step), PLACE_BUDGET_S)
+    except Exception:  # noqa: BLE001 - out of time, or a step that raised: no steward, and why is the step it was on
+        return Placement(None, step[0])
 
 
 async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool, array: bool,
@@ -257,6 +289,270 @@ async def _credential(app: AppCtx, tok: str, *, wait_s: float) -> None:
     and running stewards read a rewritten file again, so each placement refreshes them too. Raises when it was not
     written."""
     await asyncio.wait_for(node_install.write_credential(app, tok), wait_s)
+
+
+# ---- a compute block's steward: its worker_init snippet -----------------------------------------------------------
+
+BLOCK_WAIT_S = 15   # after a SIGTERM, the most a block's batch shell waits for its steward's report (as job.sh's)
+
+
+def snippet(mailbox: str, record: str, walltime_s: float) -> str:
+    """The worker_init text that starts a block's steward (design §7): one line, ids and a path only — never a value,
+    never the token (that is in the facility home's 0600 file). It runs in parsl's batch shell, before the launcher:
+
+    - its directory, counterpart/jobs/<the job's id> (the install prunes it after 7 days), an earlier run's
+      `steward.up` removed (a requeued job keeps its id);
+    - the shell's SIGTERM deferred (`trap __hpcb_t=1 TERM`): on a cancel, an `end()`, an idle release or the walltime,
+      Slurm signals every process of the batch step, and a batch shell that died at once ended the step, whose
+      remaining processes slurmstepd then killed — the steward before its `ending` went (live on Anvil,
+      proctrack/cgroup, 2026-12-14). The workers keep the default action (a caught signal's trap is not inherited) and
+      still end on Slurm's own SIGTERM; the shell carries on once its foreground launcher has ended;
+    - on its exit after a SIGTERM (`trap __hpcb_w EXIT`), while a background job of the shell lives (the steward), a
+      wait of at most BLOCK_WAIT_S — and only when the steward registered (`steward.up`), so an exchange that is down
+      costs nothing. A normal end (no SIGTERM) waits for nothing. The scheduler's own SIGKILL after its KillWait still
+      ends all of it: nothing here keeps a block past that;
+    - the steward, ONE simple command before `&`, so it is a direct child of the batch shell (PDEATHSIG); the text
+      ends with `& :`, so the `; ` and the config's own worker_init after it parse (A4).
+
+    No proxy here: counterpart.json gives the steward its own (the workers never get it). The text passes the facility
+    templates' rules (`snippet_problems` in tests/test_stewards_blocks.py): unchanged by JSON escaping, no quote, brace,
+    `#`, `: ` or backslash, no leading YAML indicator — which is why the exit step is a function whose body is an `if`
+    (a brace group is not allowed). Raises ValueError for a mailbox that is not a UUID, a record that is not a plain
+    label, or a walltime under a second."""
+    box = str(uuid.UUID(str(mailbox)))
+    if not isinstance(record, str) or not _RECORD.match(record):
+        raise ValueError(f"a steward's record is a plain label, not {record!r}")
+    secs = int(walltime_s)
+    if secs < 1:
+        raise ValueError(f"a steward's walltime is at least a second, not {walltime_s!r}")
+    nh = f"$HOME/{node_install.COUNTERPART_DIR}"
+    wait = (f"__hpcb_w() if [ x$__hpcb_t = x1 ] && [ -e $__hpcb_sd/steward.up ]; then "
+            f"__hpcb_e=$(( $(date +%s) + {int(BLOCK_WAIT_S)} )); while kill -0 $(jobs -p) 2>/dev/null && "
+            "[ $(date +%s) -lt $__hpcb_e ]; do sleep 0.2; done; fi")
+    return (f"__hpcb_nh={nh}; __hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID$PBS_JOBID; mkdir -p $__hpcb_sd; "
+            f"rm -f $__hpcb_sd/steward.up; __hpcb_t=; {wait}; trap __hpcb_w EXIT; trap __hpcb_t=1 TERM; "
+            f"$__hpcb_nh/venv/bin/python $__hpcb_nh/counterpart.py --role steward --mailbox {box} --record {record} "
+            f"--walltime-s {secs} --dir $__hpcb_sd </dev/null >>$__hpcb_sd/steward.log 2>&1 & :")
+
+
+def into_wire(wire: dict[str, Any], steward: Any, *, own_default: str | None) -> dict[str, Any]:
+    """A compute config as sent (`dispatch_uec`'s, after its own worker_init is chosen), with its block's steward
+    (`steward`: the popped KEY's value) started by worker_init: `<snippet>; <the config's own worker_init>` — or the
+    snippet alone where it has none (`own_default` stands for the template's default when the config carries no
+    worker_init). The walltime is the config's (UNKNOWN_WALLTIME_S where it cannot be read). A value that does not read
+    as a steward key of ours adds nothing."""
+    if not isinstance(steward, Mapping) or not isinstance(steward.get("mailbox"), str):
+        return wire
+    try:
+        text = snippet(steward["mailbox"], steward.get("record", ""),
+                       _parse_hhmmss(wire.get("walltime")) or UNKNOWN_WALLTIME_S)
+    except (TypeError, ValueError):
+        return wire
+    own = wire.get("worker_init", own_default)
+    own = "" if own is None else str(own)
+    return {**wire, "worker_init": f"{text}; {own}" if own else text}
+
+
+def key_of(mailbox: str, record: str) -> dict[str, str]:
+    """The steward key's value (KEY): the record's mailbox, and the label the steward logs and sends (`--record`)."""
+    return {"mailbox": str(uuid.UUID(str(mailbox))), "record": record}
+
+
+def block_label(request: str | int) -> str:
+    """A session block's `--record`: `blk-<its block request>`."""
+    return f"blk-{request}"
+
+
+def set_key(uec: dict[str, Any], key: Mapping[str, str] | None) -> None:
+    """`uec`'s steward key set to `key`, or removed (None)."""
+    if key is None:
+        uec.pop(KEY, None)
+    else:
+        uec[KEY] = dict(key)
+
+
+def recorded_key(led: Ledger, eid: str, request: str) -> dict[str, str] | None:
+    """The steward key block request `request` of endpoint `eid` was sent with, as its record says (`steward_box`):
+    None when it had none (no box, a box with no mailbox, or a request keyed by its config: no steward ever). What a
+    restarted server restores (earlier.adopt) and compares with (earlier._same_config), WHATEVER its own flag: the
+    config must be the block's own, byte for byte, or its check goes to a NEW user endpoint and a new block (design §7,
+    the warning)."""
+    if not str(request).isdigit():
+        return None
+    box = led.steward_box("block", f"{eid}/{request}")
+    if box is None or not box.get("mailbox"):
+        return None
+    return key_of(str(box["mailbox"]), block_label(request))
+
+
+def block_footprint(app: AppCtx, uec: Mapping[str, Any]) -> bool:
+    """The footprint rule (`footprint_ok`) for a block of compute config `uec`, by what the facility would give it
+    (terms.block_size). A size that cannot be read counts as small."""
+    from .terms import block_size
+
+    try:
+        size, shape = block_size(app, uec)
+    except Exception:  # noqa: BLE001 - a size not read: small, so no steward
+        return False
+    return footprint_ok(whole_node=size.whole_node, memory_gb=size.memory_gb, cores=size.cores, shape=shape)
+
+
+# ---- a compute block's steward: placed before the lock, taken under it --------------------------------------------
+
+@dataclass
+class Prepared:
+    """A block's placement, prepared off app.lock (`prepare_block`) for the locked step that may draw a new block
+    request (warmth._fresh_block, through `PREPARED`): the placement, the exchange its mailbox lives on, and whether a
+    block took it (`used`). One left unused has its mailbox terminated (`discard`)."""
+
+    placement: Placement
+    exchange: str | None = None
+    used: bool = False
+
+
+# The prepared placement of the call that holds app.lock now (server `_ensure_up_pass` sets it for its own locked step,
+# as scheduler_ops.RELEASE_KEEP rides a stop's own call): a context variable, so a concurrent call never sees another's.
+PREPARED: contextvars.ContextVar[Prepared | None] = contextvars.ContextVar("hpcb_steward_prepared", default=None)
+
+
+async def prepare_block(app: AppCtx, shape: str, uec: Mapping[str, Any], *, confirm_spend: bool,
+                        changes: bool) -> Prepared | None:
+    """The placement for the block a confirmation may ask for, made BEFORE its locked step (never under app.lock): only
+    with stewards on, a yes (`confirm_spend`) on a compute shape, an endpoint hpc-bridge stood up over SSH that gives
+    each block request its own user endpoint (`fresh_ueps`, where `_fresh_block` draws one), and a block request that
+    may be drawn — the shape's spend not confirmed yet, or the call `changes` its terms (a switch asks for a new one).
+    `uec`: the config the block would have, as the call's terms read before the lock (the footprint and the walltime
+    are read from it; `use_block` checks the footprint again on the config the lock leaves). None: nothing prepared."""
+    if not (app.stewards and confirm_spend and shape != "login"):
+        return None
+    rt = app.shapes.get(shape)
+    if rt is not None and rt.spend_confirmed and not changes:
+        return None
+    if not (_has_login_shape(app) and getattr(app.facility, "fresh_ueps", False) is True and app.state.endpoint_id):
+        return None
+    walltime_s = float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S)
+    got = await prepare(app, "block", walltime_s=walltime_s, footprint_ok=block_footprint(app, uec))
+    return Prepared(got, exchange.exchange_of(app).url if got.mailbox else None)
+
+
+def use_block(app: AppCtx, uec: dict[str, Any], request: int) -> None:
+    """New block request `request` drawn under app.lock (warmth._fresh_block): its steward key set from the call's
+    prepared placement (`PREPARED`) and its steward_box row written — a mailbox, or why none (`small` when the config
+    the lock left is under the footprint rule; `installing` when nothing was prepared: the endpoint was not up, or not
+    yet read, before the lock). With stewards off: the key removed and nothing written, so the config is byte for byte
+    what it was. A local ledger write only: never the exchange or the login shape."""
+    set_key(uec, None)
+    if not app.stewards:
+        return
+    prep = PREPARED.get()
+    got = prep.placement if prep is not None else Placement(None, "installing")
+    if got.mailbox and not block_footprint(app, uec):
+        got = Placement(None, "small")
+    row = Prepared(got, prep.exchange if prep is not None else None)
+    keep_box(app, "block", f"{app.state.endpoint_id}/{request}", row)   # (a row not written: no steward)
+    if row.used and prep is not None and got.mailbox:
+        prep.used = True
+        set_key(uec, key_of(got.mailbox, block_label(request)))
+
+
+async def prepare_pool(app: AppCtx, uec: Mapping[str, Any], *, walltime_s: float) -> Prepared | None:
+    """The placement for an SSH campaign's pool blocks (pool._open_in, off app.lock): one mailbox for the campaign,
+    every pool block's steward sending there. `uec`: the pool's runtime config (the footprint is read from it). None
+    with stewards off."""
+    if not app.stewards:
+        return None
+    got = await prepare(app, "campaign", walltime_s=walltime_s, footprint_ok=block_footprint(app, uec))
+    return Prepared(got, exchange.exchange_of(app).url if got.mailbox else None)
+
+
+def keep_box(app: AppCtx, kind: str, ref: str, prep: Prepared) -> None:
+    """A prepared placement's row, once its record (`kind`, `ref`) exists — a mailbox (then it is `used`), or why
+    none. One that cannot be written leaves it unused: no steward to speak of, and its mailbox is discarded."""
+    got = prep.placement
+    if got.mailbox is None and got.why_none is None:
+        return
+    try:
+        batch.ledger_of(app).add_steward_box(kind, ref, mailbox=got.mailbox, why_none=got.why_none, now=_now(),
+                                             exchange=prep.exchange if got.mailbox else None)
+    except Exception:  # noqa: BLE001 - no row: no steward to speak of
+        return
+    if got.mailbox:
+        prep.used = True
+
+
+async def discard(app: AppCtx, prep: Prepared | None) -> None:
+    """A prepared placement no block took: its mailbox terminated on the exchange, within DISCARD_S. One that cannot be
+    is harmless: nothing sends to it, and it holds nothing."""
+    if prep is None or prep.used or not prep.placement.mailbox:
+        return
+    try:
+        await asyncio.wait_for(_maybe(exchange.exchange_of(app).end_mailbox(prep.placement.mailbox)), DISCARD_S)
+    except Exception:  # noqa: BLE001 - an empty registration left on the exchange: nothing depends on it
+        pass
+
+
+# ---- ending a block's job through its steward ---------------------------------------------------------------------
+
+async def end_stewards(app: AppCtx, kind: str, refs: Iterable[str], *, budget_s: float) -> list[str]:
+    """`end()` to the stewards of records (`kind`, each of `refs`) — the caller has drained them first (a queued
+    task makes a replacement block: A4). Each record's mailbox is read (STOP_READ_S in all, at most), then every
+    steward heard start with no `exit` or `ending` read is called `end()`, concurrently (CALLS_AT_ONCE at a time), every
+    call bounded by what is left of `budget_s`; a gone one answers nothing in time. Returns the agents whose `end()`
+    was accepted (their answer names the job they cancel). Changes no record: the scheduler's listing stays the
+    evidence of an end. Never call it under app.lock."""
+    led = batch.ledger_if_any(app)
+    if led is None or budget_s <= 0.1:
+        return []
+    boxes = [led.steward_box(kind, r) for r in refs]
+    open_refs = [str(b["ref"]) for b in boxes if b is not None and b.get("mailbox") and b.get("closed_at") is None]
+    if not open_refs:
+        return []
+    deadline = time.monotonic() + budget_s
+    read_s = max(0.1, min(STOP_READ_S, budget_s / 3))
+    try:
+        await asyncio.wait_for(asyncio.gather(*(read(app, kind, r, budget_s=read_s) for r in open_refs),
+                                              return_exceptions=True), read_s + 0.5)
+    except Exception:  # noqa: BLE001 - reads cut off: what was kept is kept; the stewards heard before are called
+        pass
+    agents = [s["agent"] for r in open_refs for s in led.stewards_of(kind, r)
+              if s["state"] == "up" and s.get("started_at") is not None]
+    left = deadline - time.monotonic()
+    if not agents or left <= 0.1:
+        return []
+    ex, gate = exchange.exchange_of(app), asyncio.Semaphore(CALLS_AT_ONCE)
+
+    async def one(agent: str) -> Any:
+        async with gate:
+            bound = max(0.1, deadline - time.monotonic())
+            return await asyncio.wait_for(_maybe(ex.call(agent, "end", {}, timeout=bound)), bound)
+
+    try:
+        got = await asyncio.wait_for(asyncio.gather(*(one(a) for a in agents), return_exceptions=True), left + 0.5)
+    except Exception:  # noqa: BLE001 - out of time: whatever was sent stands; nothing is concluded from it
+        return []
+    return [a for a, g in zip(agents, got, strict=True) if isinstance(g, dict) and g.get("cancelling")]
+
+
+async def end_blocks(app: AppCtx, eid: str, *, keep: Iterable[int] = (),
+                     budget_s: float = STOP_READ_S + STOP_END_S) -> list[str]:
+    """A stop's or teardown's `end()` to the stewards of the session's block records on endpoint `eid` (design §9),
+    after the drain the caller checked and before its release: never a campaign's (its own record kind) nor a block
+    request the release keeps (`keep`: a handed-off pool's, scheduler_ops.RELEASE_KEEP). Stewards off: nothing (not
+    even the ledger is read). The release that follows still runs, and its listing alone says `down`; an `end()`
+    refused, timed out or answered changes nothing in the answer. Returns the agents whose `end()` was accepted. Never
+    raises."""
+    if not app.stewards:
+        return []
+    kept = {str(n) for n in keep}
+    try:
+        led = batch.ledger_if_any(app)
+        if led is None:
+            return []
+        refs = [b["ref"] for b in led.open_steward_boxes("block")
+                if b["ref"].startswith(f"{eid}/") and b["ref"].split("/", 1)[1] not in kept]
+        return await end_stewards(app, "block", refs, budget_s=budget_s)
+    except Exception:  # noqa: BLE001 - a ledger or an exchange that failed here: no end(), the release as ever
+        return []
 
 
 # ---- reading ------------------------------------------------------------------------------------------------------

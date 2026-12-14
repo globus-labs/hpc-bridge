@@ -2379,6 +2379,12 @@ class Ledger:
         r = self._con.execute("select * from steward_box where kind = ? and ref = ?", (kind, ref)).fetchone()
         return None if r is None else dict(r)
 
+    def open_steward_boxes(self, kind: str) -> list[dict[str, Any]]:
+        """The records of `kind` whose mailbox is open (a steward was placed, and it is not closed). Oldest first."""
+        return [dict(r) for r in self._con.execute(
+            "select * from steward_box where kind = ? and mailbox is not null and closed_at is null "
+            "order by created_at", (kind,))]
+
     def hear(self, kind: str, ref: str, event: Mapping[str, Any], at: float) -> bool:
         """One event a steward of record (`kind`, `ref`) sent, read at `at` (our clock), in ONE statement: its row made
         or moved — a heartbeat moves only `last_seq` and `last_heard`; `exit` and `ending` set the state — unless its

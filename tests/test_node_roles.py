@@ -119,13 +119,16 @@ MAIN_PROXY = (
 
 
 def _as_main_built_it_gzipped(main: str, src: bytes) -> str:
-    """main's command with only the shipped file's transfer changed: gzip-compressed, `gzip -dc` after the decode."""
+    """main's command with only the shipped file's transfer changed — gzip-compressed, `gzip -dc` after the decode —
+    and, before its last word, the block stewards' prune of jobs/ (stewards step 4: node_install.PRUNE_JOBS)."""
+    from hpc_bridge import node_install
+
     plain = base64.b64encode(src).decode()
     packed = base64.b64encode(gzip.compress(src, mtime=0)).decode()
     out = main.replace(f"printf %s '{plain}' | base64 --decode > \"$d/counterpart.py.new\"",
                        f"printf %s '{packed}' | base64 --decode | gzip -dc > \"$d/counterpart.py.new\"")
-    assert out != main
-    return out
+    assert out != main and out.endswith("; echo HPCB_CP_READY")
+    return out.removesuffix("echo HPCB_CP_READY") + node_install.PRUNE_JOBS + "echo HPCB_CP_READY"
 
 
 def test_the_install_command_is_mains_with_the_shipped_file_gzipped(monkeypatch):

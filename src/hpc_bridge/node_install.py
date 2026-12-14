@@ -66,7 +66,8 @@ def install_cmd(cfg: dict[str, Any]) -> str:
     The shipped file goes gzip-compressed (`gzip -dc` on the login node): the command reaches the worker inside
     session_shell's base64 and ShellFunction's single `bash -c` argument, which Linux caps at 128 KiB (MAX_ARG_STRLEN);
     uncompressed, the node program with its steward role (~78 KB) made that argument ~141 KB, and the install never
-    ran (live on Anvil, 2026-12-14). `MAX_CMD_BYTES` bounds what this returns."""
+    ran (live on Anvil, 2026-12-14). `MAX_CMD_BYTES` bounds what this returns. Last, it prunes what the block stewards
+    leave under jobs/ that is older than 7 days (`PRUNE_JOBS`)."""
     src = shipped()
     sha = hashlib.sha256(src).hexdigest()
     b64 = base64.b64encode(gzip.compress(src, mtime=0)).decode()
@@ -91,7 +92,11 @@ def install_cmd(cfg: dict[str, Any]) -> str:
             f'{{ {build}; }} '
             '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '
             f"printf %s '{cfg64}' | base64 --decode > \"$d/counterpart.json\"; "
-            'echo HPCB_CP_READY')
+            f'{PRUNE_JOBS}echo HPCB_CP_READY')
+
+
+# a block's steward keeps its log and marker under jobs/<its job's id> (stewards.snippet): pruned after 7 days
+PRUNE_JOBS = 'find "$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null; '
 
 
 async def write_credential(app: AppCtx, tok: str) -> None:

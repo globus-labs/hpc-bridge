@@ -43,7 +43,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from . import batch, jobs, resources, row_engine, session_shell, warmth
+from . import batch, jobs, resources, row_engine, session_shell, stewards, warmth
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound, scheduler_of
 from .facility.remote import BLOCK_MAX, BLOCK_REQUEST_LOG, block_number
@@ -97,6 +97,8 @@ IDLE_TICK_S = 10.0             # the background pass while nothing of the campai
 SEND_GRACE_S = 60.0            # an abort is `down` only this long after the last send and the abort (S5: a stray
                                # submit revived a user endpoint and a block in ~18 s)
 REST_EVERY_S = 10.0            # how often a restarted server pulls the chunks it holds no future for
+STEWARD_READ_EVERY_S = 10.0    # how often a campaign's own server reads its stewards' mailbox (hpc_bridge.stewards)
+STEWARD_READ_S = 1.0           # …within this
 PHASE = {"open": "open", "paused": "needs_confirmation", "aborting": "draining", "closed": "closed"}
 _KEYS = frozenset({"max_blocks", "walltime", "task_walltime_s", "partition", "account", "nodes", "cores", "memory_gb",
                    "gpus", "whole_node", "workers_per_node", "max_idletime"})
@@ -580,6 +582,7 @@ class _Live:
     groups: set[str] = field(default_factory=set)                # task groups on the record
     last_rest: float = 0.0
     last_abort: float = 0.0
+    steward_read: float = 0.0                                    # when its stewards' mailbox was last read
     # blocks too near their end that sent a chunk's rows back: job -> (when it has ended or idle-released, s left)
     late: dict[str, tuple[float, float]] = field(default_factory=dict)
 
@@ -1417,9 +1420,9 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
     SSH endpoint only once what else the user runs has been read into it (`jobs.first_reading`) and, on Slurm, the
     deadline said in the cluster's local time (`_deadline_local`); either not done just now answers `busy`, the yes kept
     on the open envelope — then record the campaign with its own block request and build its pool's runner. No task is
-    sent: init_blocks 0."""
+    sent: init_blocks 0. On SSH its pool blocks' steward is placed first (off app.lock), its key in the config the
+    campaign keeps whole."""
     led = _led(app)
-    eid = _eid(app)
     if not plan.facility:   # a facility endpoint's scheduler is never read (no channel): its envelope said so
         e, wait = await jobs.first_reading(app, e, call="open_campaign", done="opened")
         if wait is not None:
@@ -1442,6 +1445,8 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
     token = secrets.randbelow(BLOCK_MAX - 1) + 1
     while token in used:
         token = secrets.randbelow(BLOCK_MAX - 1) + 1
+    cid = "camp-" + secrets.token_hex(6)
+    prep: stewards.Prepared | None = None
     if plan.facility:   # a facility endpoint: its pool token (`hpcb_pool`) where its template lets one ride
         try:
             wire = (await asyncio.to_thread(fit_facility_pool, app, plan.spec, pool_token=token,
@@ -1454,7 +1459,25 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
         if local:
             runtime["scheduler_options"] = resources._with_line(runtime.get("scheduler_options"),
                                                                 f"#SBATCH --deadline={local}")
+        # a steward in each pool block, a witness (the stop stays LoginShapeChannel's): its key in the config the
+        # campaign keeps whole (hpc_bridge.stewards; stewards off: nothing, and the config as it was)
+        prep = await stewards.prepare_pool(app, runtime, walltime_s=plan.spec.walltime_s)
+        if prep is not None and prep.placement.mailbox:
+            stewards.set_key(runtime, stewards.key_of(prep.placement.mailbox, cid))
         wire = getattr(app.facility, "dispatch_uec", lambda d: d)(runtime)
+    try:
+        return await _record_open(app, e, plan, cid, token, wire, prep, limit_blocks=limit_blocks)
+    finally:
+        await stewards.discard(app, prep)   # a campaign not recorded: its steward's mailbox goes
+
+
+async def _record_open(app: AppCtx, e: dict[str, Any], plan: _Plan, cid: str, token: int, wire: dict[str, Any],
+                       prep: stewards.Prepared | None, *, limit_blocks: int | None) -> CampaignResult:
+    """`_open_in`'s last step: the worst case reserved in envelope `e`, the campaign `cid` recorded with its own block
+    request (`token`) and its config as sent (`wire`), its steward's row written once it is (`prep`), and its pool's
+    runner built."""
+    led = _led(app)
+    eid = _eid(app)
     uh = batch.uec_hash(wire)
     job_id = jobs._new_id("job")
     try:
@@ -1481,7 +1504,6 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
         return CampaignResult(phase="needs_confirmation", reason="envelope_limit", terms=plan.terms,
                               envelope=jobs.envelope_info(app, led.envelope(e["id"]) or e),
                               notice=f"The envelope does not admit this campaign: {exc}. Nothing was opened.")
-    cid = "camp-" + secrets.token_hex(6)
     terms = plan.terms.model_copy(update={"deadline": iso_utc(float(e["deadline"])) or plan.terms.deadline})
     led.add_campaign(cid, facility=jobs.facility_key(app), endpoint_id=eid, scheduler=scheduler_of(app),
                      session=app.session_token, owner=batch.owner_of(app), uec=wire, uec_hash=uh,
@@ -1491,6 +1513,8 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
                      max_idletime_s=plan.idle_s, deadline=float(e["deadline"]),
                      at_deadline=str(e.get("at_deadline") or "drain"), envelope_id=e["id"], job_id=job_id,
                      block_request=token)
+    if prep is not None:
+        stewards.keep_box(app, "campaign", cid, prep)   # its steward's row, now that its record exists
     camp = led.campaign(cid)
     assert camp is not None
     _live(app, camp)
@@ -1943,6 +1967,7 @@ async def tick(app: AppCtx, cid: str) -> dict[str, Any] | None:
                 camp, _lst, _ended = await _abort_step(app, camp)   # an at_deadline abort acts with no tool call
             if _reads(app, camp):
                 await _reconcile(app, camp, live)            # any state but closed: it only reads the service
+            await _read_stewards(app, camp, live)
             camp = led.campaign(cid) or camp
             if camp["state"] == "open" and _mine(app, camp) and _elsewhere(app, camp) is None:
                 async with app.lock:
@@ -1950,6 +1975,21 @@ async def tick(app: AppCtx, cid: str) -> dict[str, Any] | None:
     else:
         camp = _refresh(app, camp)
     return led.campaign(cid) or camp
+
+
+async def _read_stewards(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
+    """The campaign's stewards' mailbox, read by its own server at most every STEWARD_READ_EVERY_S, within
+    STEWARD_READ_S (hpc_bridge.stewards: what they say is kept in the steward table, never in a campaign, batch or row
+    record — it settles nothing). Stewards off, no mailbox, or closed: nothing."""
+    if not (app.stewards and _mine(app, camp) and camp["state"] != "closed"):
+        return
+    if _now() - live.steward_read < STEWARD_READ_EVERY_S:
+        return
+    live.steward_read = _now()
+    try:
+        await stewards.read(app, "campaign", str(camp["id"]), budget_s=STEWARD_READ_S)
+    except Exception:  # noqa: BLE001 - a read that failed is no evidence of anything: tried again next time
+        pass
 
 
 def _reads(app: AppCtx, camp: dict[str, Any]) -> bool:
@@ -2256,6 +2296,49 @@ class LoginShapeChannel:
                                                                int(camp["token"]))))
         except Exception as exc:  # noqa: BLE001 - not read: never `down`
             return Listing(False, said=f"{type(exc).__name__}: {exc}")
+
+
+class StewardChannel:
+    """A campaign's pool ended and read through its blocks' stewards (hpc_bridge.stewards; vault `Planned/Stewards.md`
+    §9) — for an endpoint whose scheduler no login shape reaches (a facility endpoint: a later step wires it there). On
+    SSH `channel_for` keeps `LoginShapeChannel`, which ends the pool's user endpoint first (`end()` cannot); this one is
+    built and proven against it here.
+
+    - `end`: only once the campaign is drained — no row of it holds a slot, and the last send and the abort are
+      SEND_GRACE_S old — since a queued or in-flight task makes a replacement block (A4); then `end()` to each of its
+      stewards heard start with no `exit` or `ending` read, concurrently, each call bounded.
+    - `listing`: its mailbox read (`ok`: the read succeeded). `jobs`: its block jobs not ended first-hand — those of its
+      stewards still up (running, or silent), and the blocks its rows reported where no steward was heard. `procs` 0
+      and `exited` None (there is no manager log here), so `_abort_step` never settles `down` on this listing:
+      silence, or the stewards alone, never close a campaign."""
+
+    name = "steward"
+
+    async def end(self, app: AppCtx, camp: dict[str, Any]) -> Ended:
+        holding = len(_led(app).campaign_holding(camp["id"]))
+        age = _now() - max(float(camp.get("abort_at") or 0.0), float(camp.get("last_send_at") or 0.0))
+        if holding or age < SEND_GRACE_S:
+            why = (f"{holding} row(s) of it still hold a slot" if holding else
+                   f"the last send or the abort was {max(0.0, age):.0f} s ago")
+            return Ended(f"not drained: {why}, and a queued or running task makes a replacement block, so no end() "
+                         "was sent")
+        done = await stewards.end_stewards(app, "campaign", [str(camp["id"])],
+                                           budget_s=stewards.STOP_READ_S + stewards.STOP_END_S)
+        return Ended(f"end() was accepted by {len(done)} steward(s) of its blocks")
+
+    async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
+        cid = str(camp["id"])
+        try:
+            ok = await stewards.read(app, "campaign", cid, budget_s=stewards.READ_S) is True
+            heard = _led(app).stewards_of("campaign", cid)
+        except Exception as exc:  # noqa: BLE001 - not read: never `down`
+            return Listing(False, said=f"{type(exc).__name__}: {exc}")
+        up = [str(s["native"]) for s in heard if s["state"] == "up" and s.get("native")]
+        known = {str(s["native"]) for s in heard if s.get("native")}
+        unheard = [str(j) for j in json.loads(camp.get("blocks_seen") or "[]") if str(j) not in known]
+        jobs_ = list(dict.fromkeys([*up, *unheard]))
+        return Listing(ok, jobs=jobs_, procs=0, exited=None,
+                       said="" if ok else "its stewards' mailbox could not be read")
 
 
 def channel_for(app: AppCtx, camp: dict[str, Any]) -> StopChannel | None:

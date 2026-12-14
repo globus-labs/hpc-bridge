@@ -2288,14 +2288,19 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     lets an idle compute user endpoint exit (`fresh_ueps`; a facility's own endpoint keeps its template, and one of an
     earlier plugin would keep every such endpoint running), a billed shape, and no block of ours up on it — a
     confirmation over a block already answering, or with our work on it, must not move to a new user endpoint and
-    abandon that block. The runner is rebuilt for the new config. Callers hold app.lock."""
+    abandon that block. The runner is rebuilt for the new config. Its steward (hpc_bridge.stewards): the placement the
+    call prepared before its lock (`stewards.PREPARED`) is taken here, in the same config — its key set, or none; with
+    stewards off nothing changes. Callers hold app.lock."""
     if not (getattr(app.facility, "fresh_ueps", False) is True and _has_login_shape(app) and _billable(rt)):
         return
     if rt.block.since is not None or rt.inflight or _live_task_handles(app, shape):
         return
+    from . import stewards
+
     # a whole number (digits only once the template renders it `| int`, whatever a config carries): the user endpoint's
     # own log names it from its start (the template's endpoint_setup line), which is how a stop finds that endpoint
-    rt.user_endpoint_config["hpcb_block"] = secrets.randbelow(_BLOCK_MAX - 1) + 1
+    rt.user_endpoint_config["hpcb_block"] = n = secrets.randbelow(_BLOCK_MAX - 1) + 1
+    stewards.use_block(app, rt.user_endpoint_config, n)   # its steward rides this config for the block's whole life
     rt.runner_stale = True
     rt.block.own_endpoint = True   # its check queues behind no earlier block's work (_billed_behind)
 

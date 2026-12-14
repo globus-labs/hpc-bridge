@@ -1840,7 +1840,15 @@ class SlurmFacility:
         here). The block's workers follow it (batch row sizing): a block derived from a batch's rows runs its slots + 1
         (`resources.WORKERS`, carried in the runtime config and mapped here); any other runs one per core it holds —
         the cores asked, or a whole node's as the partition says — and a whole node of unknown cores the ceiling
-        (sizing.WORKER_CEILING), which parsl caps at the CPUs it counts there."""
+        (sizing.WORKER_CEILING), which parsl caps at the CPUs it counts there. A block's steward (stewards.KEY, carried
+        in the runtime config and popped here, never sent as it is) becomes worker_init text, after the endpoint's own
+        worker_init is chosen: `<its snippet>; <that worker_init>` (stewards.into_wire). A config without the key is
+        sent exactly as before."""
+        from .. import stewards
+
+        steward = uec.get(stewards.KEY)
+        if stewards.KEY in uec:
+            uec = {k: v for k, v in uec.items() if k != stewards.KEY}
         if self.endpoint_worker_init is not None and "worker_init" in uec:
             uec = {**uec, "worker_init": self.endpoint_worker_init}
         if not uec.get("compute"):
@@ -1853,8 +1861,13 @@ class SlurmFacility:
             size.cores or sizing.WORKER_CEILING)
         uec = {**{k: v for k, v in uec.items() if k != resources.WORKERS}, "max_workers_per_node": workers}
         if self.profile.scheduler == "pbs":
-            return resources.pbs_wire(uec, size, resources.shape_of(self.profile.partitions, uec.get("partition")))
-        return resources.slurm_wire(uec, size)
+            wire = resources.pbs_wire(uec, size, resources.shape_of(self.profile.partitions, uec.get("partition")))
+        else:
+            wire = resources.slurm_wire(uec, size)
+        if steward is None:
+            return wire
+        own = self.endpoint_worker_init if self.endpoint_worker_init is not None else self.profile.worker_init
+        return stewards.into_wire(wire, steward, own_default=own)
 
     def block_size(self, uec: dict, *, propose: bool = True) -> Any:
         """What the compute config `uec` asks for gets on this facility (hpc_bridge.resources.effective). `propose`

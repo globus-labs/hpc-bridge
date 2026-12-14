@@ -721,6 +721,43 @@ async def _ensure_up_pass(
     reserved = app.block_reserved.pop(shape, None)   # the envelope's reservation this confirmation made, if any
     if isinstance(asked, EndpointStatus):
         return asked
+    # the steward of a block this yes may ask for is placed BEFORE the locked step that draws its block request — the
+    # exchange and the login shape are never called under app.lock — and one no block took has its mailbox terminated
+    # (hpc_bridge.stewards; stewards off: nothing, and no await)
+    prep = await _prepare_steward(app, shape, asked, confirm_spend=confirm_spend)
+    try:
+        return await _ensure_up_steps(app, shape, asked, reserved, confirm_spend=confirm_spend, recheck=recheck,
+                                      prep=prep)
+    finally:
+        await stewards.discard(app, prep)
+
+
+async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
+                           confirm_spend: bool) -> stewards.Prepared | None:
+    """The placement of the steward of the block this call may ask for (stewards.prepare_block), off the lock: its
+    config as the call's terms read now — the shape's config (or a new one's) with the partition, account, size and
+    walltime the call names, which `_apply_terms` sets under the lock. Stewards off, no yes, the login shape: None."""
+    if not (app.stewards and confirm_spend) or shape == "login":
+        return None
+    rt = app.shapes.get(shape)
+    now = dict(rt.user_endpoint_config) if rt is not None else warmth._seed_uec(app, shape)
+    after = dict(now)
+    for key, value in (("partition", asked.partition), ("account", asked.account), ("walltime", asked.walltime)):
+        if value is not None:
+            after[key] = value
+    for key, value in asked.sizing.items():
+        if value is None:
+            after.pop(key, None)
+        else:
+            after[key] = value
+    return await stewards.prepare_block(app, shape, after, confirm_spend=confirm_spend, changes=after != now)
+
+
+async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any, *, confirm_spend: bool,
+                           recheck: bool, prep: stewards.Prepared | None) -> EndpointStatus | _NeedsLogin:
+    """`_ensure_up_pass` once its arguments are checked: the earlier blocks read, the terms applied, the block
+    provisioned under the lock (`prep`, the call's prepared steward placement, rides that locked step:
+    stewards.PREPARED), and the answer shaped."""
     if shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False):
         # a spend question or a new block may follow: what an EARLIER server left billing on this endpoint, read from
         # the scheduler again when the last read is stale (off the lock: the read rides the login shape); no endpoint id
@@ -736,6 +773,7 @@ async def _ensure_up_pass(
             # it stands for the block these terms now name (a switch just started a fresh one), never a later block:
             # a reap, a rejection or a switch starts another Block (jobs._link_block; review round 3, R3-B1)
             rt.block.reservation = reserved
+        placed = stewards.PREPARED.set(prep)   # warmth._fresh_block takes it if it draws a block request
         try:
             # force_canary: a status probe must re-verify the worker (and kick a cold block),
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
@@ -754,6 +792,8 @@ async def _ensure_up_pass(
             # _provision stopped the clock: a down leaves none running
             return _down_status(app.state.endpoint_id, applied,
                                 _answer_notice(app, rt, applied, _hpc_bridge_error(exc)))
+        finally:
+            stewards.PREPARED.reset(placed)
         answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend)
         # the block's config and a read bound to this endpoint, as they stand under the lock (a re-bind after it
         # cannot redirect the read)
@@ -2595,6 +2635,29 @@ def _seeded_store_kept(app: AppCtx) -> str:
             "connect_facility; teardown_endpoint removes it")
 
 
+def _drained(app: AppCtx, checks: list[SentCheck], problem: str | None) -> bool:
+    """Nothing of ours may still be queued on the endpoint, by what this process knows without asking the service:
+    every task of ours there known resolved (its own future, or a lookup of this session), the record of them trusted,
+    no batch submit of unknown fate. (Our own work on the block refused the stop before this.) The drain a steward's
+    `end()` waits for: a queued task makes a replacement block within a minute (A4)."""
+    return (problem is None and batch.unknown_note(app) is None
+            and all(warmth._locally_resolved(c) or warmth._check_key(c) in app.resolved_checks for c in checks))
+
+
+def _kept_requests() -> tuple[int, ...]:
+    """The block requests this stop's release keeps (scheduler_ops.RELEASE_KEEP: a handed-off pool's), whose stewards
+    are never sent `end()` either."""
+    keep = scheduler_ops.RELEASE_KEEP.get()
+    return tuple(keep[1]) if keep is not None else ()
+
+
+def _steward_share(deadline: float) -> float:
+    """What a stop's `end()` to its block stewards may spend (stewards.STOP_READ_S + STOP_END_S at most): never the
+    time its release keeps (STOP_RELEASE_SHARE_S before the call's deadline)."""
+    return max(0.0, min(stewards.STOP_READ_S + stewards.STOP_END_S,
+                        deadline - time.monotonic() - STOP_RELEASE_SHARE_S))
+
+
 async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | None) -> EndpointStatus:
     """`_stop_endpoint_blocks`: `said` gets the release's line when the scheduler confirmed it."""
     eid = app.state.endpoint_id
@@ -2652,6 +2715,12 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
     # refuses — releasing the block would not end it (the endpoint starts another block to run it).
     if refusal := await _lost_command_refusal(app, eid, checks, fresh, call_deadline):
         return refusal
+    # A steward in the session's block cancels its own job first (stewards.end_blocks; design §9) — only once nothing
+    # of ours can still be queued there (a queued task makes a replacement block: A4), within its own share of the
+    # call's budget. The release below runs as ever: its listing alone says `down`, and the answer is the one a stop
+    # with no steward gives for that listing.
+    if app.stewards and _drained(app, checks, store_problem):
+        await stewards.end_blocks(app, eid, keep=_kept_requests(), budget_s=_steward_share(call_deadline))
     # Cancel the scheduler block over the login shape (AMQP) — no SSH. OFF the lock: the release rides run_shell.
     started = time.monotonic()
     settled = await _release_until_settled(app, eid, checks, wait, call_deadline, fresh=fresh)
@@ -3714,6 +3783,7 @@ async def _run_teardown(app: AppCtx, fac, machine: str | None, eid: str) -> Endp
     raises — _await_teardown returns its result to whichever call is waiting."""
     try:
         await warmth._settle_env_repairs(app)   # the repair the claim cancelled: unwound before anything here runs
+        await _teardown_steward_end(app, eid)   # a steward cancels its block's own job first, once drained
         # halt spend first (a confirmed stop is stop_endpoint's job); what the release achieved is reported
         confirmed, _detail = await scheduler_ops._release_blocks_over_login(app, eid, _login_runner(app))
         app.teardown_release = bool(confirmed)
@@ -3728,6 +3798,28 @@ async def _run_teardown(app: AppCtx, fac, machine: str | None, eid: str) -> Endp
         return await _finish_teardown(app, eid, fac=fac)
     except Exception as exc:  # noqa: BLE001 - a waiting call must get a structured answer, never an exception
         return _teardown_failed(app, eid, _raised("teardown", exc), fac=fac)
+
+
+async def _teardown_steward_end(app: AppCtx, eid: str) -> None:
+    """The teardown's `end()` to the stewards of the session's block records (stewards.end_blocks), before its
+    release, only after a drain as the stop's (`_drained`): every task of ours on the endpoint known resolved — this
+    process's, and the record's on disk (read off the loop, at most 5 s) — no batch submit of unknown fate, nothing of
+    ours on the block. Bounded (stewards.STOP_READ_S + STOP_END_S); the release runs as ever and its answer is
+    unchanged. Stewards off: nothing. Never raises: the teardown goes on whatever this did."""
+    if not app.stewards:
+        return
+    try:
+        await warmth._flush_all(app, timeout=5.0)
+        disk = await warmth._read_checks(eid, 5.0)
+        async with app.lock:
+            rt = app.shapes.get(DEFAULT_SHAPE)
+            drained = (warmth._unresolved_count(app, eid, disk) == 0 and batch.in_flight_note(app) is None
+                       and _block_work(app, then="teardown_endpoint") is None
+                       and _drained(app, warmth._current_checks(app, rt), None))
+        if drained:
+            await stewards.end_blocks(app, eid, keep=_kept_requests())
+    except Exception as exc:  # noqa: BLE001 - a witness's step: the release decides what is torn down
+        print(f"hpc-bridge: the teardown's steward step failed ({type(exc).__name__}: {exc})", file=sys.stderr)
 
 
 def _release_words(app: AppCtx, *, sentence: bool = False) -> str:
