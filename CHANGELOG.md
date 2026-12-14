@@ -169,7 +169,8 @@ installed plugin only when that version changes); git tags mark releases.
     CancelledError log record dropped (#347), and on the hosted exchange no Globus login started on a 403;
   - the shared core: `connect` takes a headers dict the role keeps, and Academy's heartbeat interval and retries;
     `push_event` answers whether it sent; `register` (bounded, its user client closed even when the close fails) is
-    apart from `run_agent`, which gains a `registered` callback. A swarm's behaviour is unchanged. The stdlib-only
+    apart from `run_agent`, which gains a `registered` callback. A swarm's registration now goes through the same
+    `register`: bounded at 60 s, its user client's close error swallowed; nothing else of a swarm changes. The stdlib-only
     test now pins that the file's one scheduler command is the steward's `end()` (`Steward.end_command`), which no
     swarm code reaches.
 - **A steward beside each `submit_job` job on an SSH route, behind `HPC_BRIDGE_STEWARDS` (default off)** (vault
