@@ -111,6 +111,24 @@ installed plugin only when that version changes); git tags mark releases.
   **Format change:** `UepEvidence` gains `life`, `PilotProbe` gains `refused`; the probe's refusal read prints one
   more row, `HPCB_LIFE <user endpoint> <line>`; a held block's durable cause may now read "its submit command was killed
   by a signal".
+- **A run_shell or reset_session poll voids a refusal only the log holds by the same rule as ensure_endpoint_up**
+  (#212 Part 2's follow-up; vault `Modules/server.md`, `notices.md`, `warmth.md`, `Concepts/Warmth, the canary &
+  cold-start.md`; `server._cold_answer`, `_void_logged_refusal`, `_probe_cold_block`, `ShapeRuntime.probe_said`; proof
+  the last section of `tests/test_spend_void_log.py`, red on adc9bff but for its guards). Old → new:
+  - the void above was wired into ensure_endpoint_up's answer only. An agent that waited by polling run_shell (or
+    reset_session) on the compute block got `cold_start` "likely REJECTED" and the yes stood, so after
+    `runner._CANARY_MAX_WAIT_S` the runner sent a check again on it, the manager started that user endpoint again, and
+    it submitted again on a yes the user had been told was refused → the cold answer hands the probe it uses (its own,
+    or the recent one it reuses) to the same `_void_logged_refusal` — the same conditions, the same look, the same
+    recorded verdict — and a void it settles is `failed`, block `cold`, "scheduler compute shape: " and the words
+    ensure_endpoint_up's `down` carries. The next poll and ensure_endpoint_up re-ask, and stop_endpoint says "nothing
+    to cancel", as after ensure_endpoint_up's void. It never looks while the login shape is busy, and a poll racing
+    ensure_endpoint_up voids once (the lock's second reading stands the later look down). Worst case added to one cold
+    answer: 50 s (the probe's 15 s, the record's flush and read at 5 s each, the look's 25 s), only where the probe
+    quoted a refusal and every cheap condition holds; the look is read-only, so a cancelled call leaves nothing behind.
+
+  **Format change:** `ShapeRuntime.probe_said` gains a fourth field, whether the probe quoted a refusal of these terms
+  (`PilotProbe.refused`); `_void_logged_refusal` returns the void's words, not ensure_endpoint_up's answer.
 - **session_spend counts a block from its job's start, where hpc-bridge read it — not from the worker's first
   answer** (`warmth._scheduler_start`, `_provision`, `context.Block.scheduler_start`, `notices/block.py`
   `_spend_clock_note`, `live/runs.py` `Billed.meter_from`; proof

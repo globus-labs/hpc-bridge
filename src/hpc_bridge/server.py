@@ -1153,16 +1153,16 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     facility has none, so it is skipped there; the #37 failure-signal path for a MEP is the dispatch-error suffix
     already on the notice.) While the block provisions, its scheduler job is the newest pilot the probe lists for this
     endpoint (the one its verdict names). Where its verdict quotes a refusal its user endpoint logged, the answer may
-    instead be the final `down` of `_void_logged_refusal` (#212)."""
+    instead be a final `down`: the void of `_void_logged_refusal` (#212)."""
     st = pending.status
     notice, eid = st.notice, st.endpoint_id
     if st.status == "provisioning" and pending.billable and eid and _has_login_shape(app):
         block = rt.block   # the block the probe reads (read before it, as the probe reads it)
         found, probe = await _probe_cold_block(app, shape, rt, eid, pending.elapsed)
         if probe is not None and probe.refused:
-            down = await _void_logged_refusal(app, shape, rt, eid, block, applied, pending.repaired)
-            if down is not None:
-                return down
+            voided = await _void_logged_refusal(app, shape, rt, eid, block)
+            if voided is not None:
+                return _down_status(eid, applied, _answer_notice(app, rt, applied, pending.repaired + voided))
         broken = rt.last_canary is not None and broken_endpoint_env(rt.last_canary.error)
         if found and not (broken and probe is not None and probe.category == "rejected"):
             # (an endpoint that could not start its user endpoint submitted nothing: the empty queue is that, not a
@@ -1179,8 +1179,7 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     return st
 
 
-async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block: Block, applied: _Applied,
-                               repaired: str) -> EndpointStatus | None:
+async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block: Block) -> str | None:
     """#212, the user's decision D1. The probe quoted a refusal of these terms from the block request's own user
     endpoint log: the lost-result race (upstream globus/globus-compute#2217) — that user endpoint failed our check with
     bad state and its report never left it, so the service lists the check as queued. Left alone, the runner sends a
@@ -1199,12 +1198,18 @@ async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: s
       0, a job receipt or a timeout, whose job may exist (#212's Part 1).
 
     The void is then FINAL, like the stop's own `lost` (warmth._void_lost_refusal): the check's verdict is recorded
-    once, the re-ask and stop_endpoint reuse it, nothing reads the log again, and the answer is a `down` no later stop
-    contradicts (it sees the same verdict: "nothing to cancel"). A block after it needs a fresh yes and is a new block
-    request. What it takes on trust is what the stop takes: a wrong void needs the Globus Compute service both to
+    once, the re-ask and stop_endpoint reuse it, nothing reads the log again, and the answer says it in words no later
+    stop contradicts (it sees the same verdict: "nothing to cancel"). A block after it needs a fresh yes and is a new
+    block request. What it takes on trust is what the stop takes: a wrong void needs the Globus Compute service both to
     deliver a check to that user endpoint's queue more than about a second after returning its task id AND its start
-    request to reach the manager more than 35 s late. Short of any condition: None, and the answer stays as it was —
-    likely REJECTED, `provisioning`, the confirmation kept. One look per answer, bounded by `_EVIDENCE_TIMEOUT_S`."""
+    request to reach the manager more than 35 s late.
+
+    Returns the void's words (`_logged_refusal_notice`), which each caller's answer carries: ensure_endpoint_up's `down`
+    (`_finish_answer`) and run_shell's / reset_session's `failed` (`_cold_answer`) — one rule, one verdict, whichever
+    asked first (the lock's second reading stands a racing second look down). Short of any condition: None, and the
+    answer stays as it was — likely REJECTED, `provisioning` / `cold_start`, the confirmation kept. One look per answer,
+    bounded: the record's flush and read at 5 s each, the look at `_EVIDENCE_TIMEOUT_S`; the look is read-only, so a
+    cancelled answer leaves nothing behind."""
     fac = app.facility
     if not (getattr(fac, "fresh_ueps", False) is True and getattr(fac, "logs_block_requests", False) is True
             and getattr(fac, "compute_init_blocks", None) == 0):
@@ -1247,8 +1252,7 @@ async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: s
             return None
         warmth._void_lost_refusal(app, rt, eid, checks, answer)
         lost = [(c, ev.uep or "", ev.bad_at or "") for c, ev in zip(checks, evidence, strict=True)]
-        return _down_status(eid, applied,
-                            _answer_notice(app, rt, applied, repaired + _logged_refusal_notice(app, rt, answer, lost)))
+        return _logged_refusal_notice(app, rt, answer, lost)
 
 
 def _queued_pilot(probe: scheduler_ops.PilotProbe | None) -> str | None:
@@ -1298,8 +1302,8 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
     # record can tell one that answered DURING the probe
     probe_block, answered = rt.block, rt.block.warm_confirmed_at
     # the block request names its user endpoint's log, where the probe may read a refusal's own words (quoted: this
-    # read alone is not conclusive, so nothing is voided on it — only on the stop's own evidence:
-    # `_void_logged_refusal`)
+    # read alone is not conclusive, so nothing is voided on it — only on the stop's own evidence, which a refusal of
+    # these terms lets the caller look for: `_void_logged_refusal`)
     found, probe = await scheduler_ops._augment_provisioning(app, eid, "", elapsed, _login_runner(app),
                                                              confirmed_at=rt.confirmed_at,
                                                              block=rt.user_endpoint_config.get("hpcb_block"),
@@ -1308,7 +1312,8 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
     async with app.lock:
         if (elapsed >= PROVISION_GRACE_S and app.state.endpoint_id == eid and app.shapes.get(shape) is rt
                 and warmth._same_block(rt, probe_block)):
-            rt.probe_said = (probe_block, time.monotonic(), found)  # for run_shell's cold answer (_cold_answer)
+            # for run_shell's cold answer (_cold_answer): its words, and whether they quoted a refusal of these terms
+            rt.probe_said = (probe_block, time.monotonic(), found, probe is not None and probe.refused)
         if probe is not None and probe.category != "unknown":
             if probe.subject:
                 # the block's pilot, as the answer names it (`block_job_id`): this session's own block from here, so
@@ -4158,8 +4163,11 @@ async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockSt
     agent polling run_shell learns it too, not "allocating nodes…" forever (Perlmutter report, 2026-10-29): the last
     probe of this cold spell on these terms while it is under `_COLD_PROBE_REUSE_S` old (ensure_endpoint_up's or an
     earlier answer's), else a probe of its own, bounded by `_COLD_PROBE_WAIT_S` and skipped while the login shape is
-    busy. The phase stays cold_start: nothing is voided on a probe. The grace clock starts here too, as on
-    ensure_endpoint_up's first cold poll."""
+    busy. On the probe's read alone the phase stays cold_start. Where it quoted a refusal of these terms (`probe_said`
+    keeps whether it did), the answer may instead be the void ensure_endpoint_up's would be (`_void_logged_refusal`,
+    #212's D1: the same look, words and recorded verdict — not while the login shape is busy), said `failed` with the
+    block cold, as a REJECTED check is (`_cold_outcome`): a poll never leaves the old yes for the runner to send a
+    check again on. The grace clock starts here too, as on ensure_endpoint_up's first cold poll."""
     out = _cold_outcome(block, rt.last_canary, app=app, rt=rt)
     eid = app.state.endpoint_id
     if out.phase != "cold_start" or not eid or not _billable(rt) or not rt.spend_confirmed or not _has_login_shape(app):
@@ -4170,20 +4178,24 @@ async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockSt
         now = time.monotonic()
         if rt.block.cold_since is None:
             rt.block.cold_since = now
-        since, elapsed, seen = rt.block.cold_since, now - rt.block.cold_since, rt.probe_said
+        probed = rt.block   # the block the probe reads (read before it, as the probe reads it)
+        since, elapsed, seen = probed.cold_since, now - probed.cold_since, rt.probe_said
         login = app.shapes.get("login")
         busy = login is not None and (login.inflight > 0 or bool(_live_task_handles(app, "login")))
     if elapsed < PROVISION_GRACE_S:
         return out
-    if seen is not None and seen[0] is rt.block and seen[1] >= since and now - seen[1] < _COLD_PROBE_REUSE_S:
-        found = seen[2]
+    if seen is not None and seen[0] is probed and seen[1] >= since and now - seen[1] < _COLD_PROBE_REUSE_S:
+        found, refused = seen[2], seen[3]
     elif busy:  # its one worker is running a command: a probe would wait behind it
-        found = ""
+        found, refused = "", False
     else:
         try:
-            found = (await asyncio.wait_for(_probe_cold_block(app, shape, rt, eid, elapsed), _COLD_PROBE_WAIT_S))[0]
+            found, probe = await asyncio.wait_for(_probe_cold_block(app, shape, rt, eid, elapsed), _COLD_PROBE_WAIT_S)
         except TimeoutError:
-            found = ""
+            found, probe = "", None
+        refused = probe is not None and probe.refused
+    if refused and not busy and (voided := await _void_logged_refusal(app, shape, rt, eid, probed)) is not None:
+        return ShellOutcome(phase="failed", block_state="cold", notice="scheduler compute shape: " + voided)
     if found:
         out.notice = f"{out.notice} {found}" if out.notice else found
     return out
