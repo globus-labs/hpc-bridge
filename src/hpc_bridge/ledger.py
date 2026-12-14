@@ -738,7 +738,8 @@ create index if not exists steward_by_ref on steward (kind, ref);
 #   terminated.
 # - steward: one per steward heard. `native`: the scheduler job (an array task as <id>_<task>); `end_time` as it read
 #   it; `started_at` / `ended_at`: when its `started` / its `exit` or `ending` was read (our clock); `t_started` /
-#   `t_ended`: its own clock in those events, `t_last` in its newest event taken (shown only, never used for liveness);
+#   `t_ended`: its own clock in those events, `t_last` in its newest event taken (shown, never a liveness verdict: only
+#   `stewards.current` reads `t_last`, to skip a dead steward's backlog when choosing whom to send `end()`);
 #   `last_seq`: the newest event taken (one at or below it is a duplicate, dropped); `last_heard`: our clock at the read
 #   that took it; `state`
 #   up | exited | ending (its newest `exit` or `ending`); `rc` from `exit`, `reason` from `ending`.

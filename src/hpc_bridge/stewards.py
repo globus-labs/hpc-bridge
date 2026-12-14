@@ -62,7 +62,8 @@ from .ledger import Ledger
 STEWARD_MIN_MEM_GB = 4.0      # a steward costs ~80 MB a process (A5): a job gets one at 4 GB a node or more (2 %)
 PLACE_BUDGET_S = 30.0         # the whole placement, at most
 SILENT_S = 90.0               # 3 × the steward's 30 s heartbeat: silence counts past it, after a read that succeeded
-HEARD_SKEW_S = 120.0          # `current`'s allowance for the steward's clock against ours
+HEARD_SKEW_S = 900.0          # `current`'s allowance for the steward's clock against ours: a node clock 15 min off
+                              # still counts a live steward (review round 2: at 120 s, ~3 min behind lost `end()`)
 READ_S = 3.0                  # status(job-…)'s read of its mailbox, and close_ended's last read
 ASK_S = 3.0                   # status(job-…)'s `status()` call to a steward it heard start: the only "running" there is
 STATUS_S = 6.0                # all a status(job-…) spends on its steward — the read, the ask, the close — at most

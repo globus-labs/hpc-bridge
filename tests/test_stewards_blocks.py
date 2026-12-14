@@ -872,6 +872,27 @@ async def test_end_goes_only_to_current_stewards_a_silent_one_costs_the_stop_not
     assert stewards.current(led, "block", f"{EID}/79") == []
 
 
+async def test_a_live_steward_on_a_node_whose_clock_runs_behind_is_still_current(monkeypatch, hub, no_login):
+    """Review round 2: `current` skips a dead steward's backlog by its own clock; at 120 s allowed, a live steward on
+    a node ~3 min behind ours lost its `end()`. 15 min (HEARD_SKEW_S) of skew still counts it; an hour-old backlog
+    does not."""
+    from hpc_bridge.context import AppCtx
+    from tests.fakes import FakeFacility
+
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app.state.endpoint_id = EID
+    _on(monkeypatch, app, hub)
+    led = batch.ledger_of(app)
+    for n, behind in ((90, 300), (91, 600)):                          # the node's clock 5 and 10 min behind ours
+        m = hub.new_mailbox("block")
+        led.add_steward_box("block", f"{EID}/{n}", mailbox=m, why_none=None, exchange=hub.url)
+        sw = _Steward(hub, m, job="901")
+        sw.started(t=time.time() - behind)
+        sw.heartbeat(t=time.time() - behind + 1)
+        await stewards.read(app, "block", f"{EID}/{n}")
+        assert stewards.current(led, "block", f"{EID}/{n}") == [sw.agent], behind
+
+
 # ---- campaigns: the key at open, the reads, StewardChannel -------------------------------------------------------------
 
 def _campaign_world(tmp_path):
