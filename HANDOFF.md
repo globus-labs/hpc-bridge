@@ -643,12 +643,12 @@ Summary page: vault `Reference/Hackathon readiness 2026-10-09.md`.
   - The live-check driver for a catalogued SSH facility with a one-time code (`expanse_check.py`, scratch) could
     join `agentic/`.
 
-**Open on GitHub (2026-12-13):** **#219** (the seeded token store a failed first bring-up leaves), **#268** (the docs
-are hard to follow), **#274** (Academy's next release, blocked upstream), **#299** (an idea: inference sources across a
-fleet), **#324** (a per-facility endpoint venv location, for ACES). Closed 2026-12-13: **#2** (agent-specified
-resources) and **#3** (SSH bootstrap under MFA) as done, **#7** (ACCESS discovery channel) as not planned, **#212**
-(a refusal read from the user endpoint's log clears the spend confirmation) as landed in #339 and #341 — the same
-rule for an agent polling through run_shell follows in its own PR.
+**Open on GitHub (2026-12-13):** **#268** (the docs are hard to follow), **#274** (Academy's next release, blocked
+upstream), **#299** (an idea: inference sources across a fleet), **#324** (a per-facility endpoint venv location, for
+ACES). Closed 2026-12-13: **#2** (agent-specified resources) and **#3** (SSH bootstrap under MFA) as done, **#7**
+(ACCESS discovery channel) as not planned, **#212** (a refusal read from the user endpoint's log clears the spend
+confirmation) as landed in #339 and #341 — a run_shell or reset_session poll voids by the same rule since its
+follow-up — and **#219** (the seeded token store a failed first bring-up leaves) as landed in #339.
 
 **The 2026-09-05 plugin review is closed in 0.1.18** (#164; vault `Reference/Plugin review 2026-09-05.md`): #3 teardown
 window, #4 pin overwrite, #5 credential seeding (a store with tokens is never replaced; an EMPTY one — what `whoami`
