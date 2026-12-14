@@ -330,8 +330,10 @@ def test_checkpoint_goes_to_a_payload_shell_that_traps_it(tmp_path):
 _MAIN = ("cd {job}; {py} -c \"import signal,subprocess,sys,time; "
          "ws=[subprocess.Popen(['sleep','30']) for _ in range(2)]; "
          "open('workers','w').write(' '.join(str(w.pid) for w in ws)); "
-         "signal.signal(signal.SIG{sig}, lambda *a: (open('got','w').write('y'), [w.kill() for w in ws], "
-         "sys.exit(5))); open('ready','w').write('y'); time.sleep(30)\"")
+         "signal.signal(signal.SIG{sig}, lambda *a: (open('got','w').write('y'), time.sleep(1), "
+         "[w.kill() for w in ws], sys.exit(5))); open('ready','w').write('y'); time.sleep(30)\"")
+# (its handler waits 1 s before it ends its workers: the steward signals in pid order, and a worker the main already
+# ended is no longer there to be signalled — CI, Linux: the INT case lost its second worker that way)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="what a process handles is read from /proc (Linux)")
