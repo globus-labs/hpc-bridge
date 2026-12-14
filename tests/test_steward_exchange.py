@@ -12,13 +12,14 @@ of the shipped file (its process is not this one).
 
 What they pin:
 (1) it registers, writes `steward.up`, sends `started`, heartbeats and its payload's `exit` into the record's mailbox,
-    each read once; it answers `status`, refuses a swarm action, still answers after its listen stream is cut
-    (`guard_listen`); its normal end leaves no ERROR and no CancelledError in its log (#347);
+    each read once — `started` and `exit` twice, one seq each (a cut read loses at most one copy), a heartbeat once;
+    it answers `status`, refuses a swarm action, still answers after its listen stream is cut (`guard_listen`); its
+    normal end leaves no ERROR and no CancelledError in its log (#347);
 (2) a credential others can read is refused: never sent, no registration, no `steward.up`, the steward gone;
 (3) a rewritten credential is used after a 403: its events go on once the old token is revoked, with no restart (A7);
 (4) Academy's heartbeat task, dead after an outage longer than its retries, is started again (#343);
 (5) end() runs the stub `scancel` with its own job's id, and the SIGTERM that follows is reported as `ending` reason
-    `end`;
+    `end` (twice, one seq);
 (6) (Linux only) it dies with its job script while still connecting (PR_SET_PDEATHSIG; A2);
 (7) (review round 1) an exchange answering 502 — whose aiohttp error carries the request's headers in its repr —
     never puts the credential in the log: not at registration (its tries, its last line), not once it is up (its
@@ -224,11 +225,15 @@ async def test_the_shipped_steward_registers_and_sends_its_events_into_the_recor
         await _until(lambda: proc.poll() is not None, s=15, what="it did not end after reporting the exit")
         assert proc.returncode == 0
         got += await _events(ex, reader, box)
-        kinds = [e["kind"] for e in got]
-        assert kinds[0] == "started" and kinds[-1] == "exit" and set(kinds[1:-1]) == {"heartbeat"}, [
-            (e["kind"], e["seq"]) for e in got]
-        seqs = [e["seq"] for e in got]
-        assert seqs[0] == 1 and seqs == sorted(set(seqs)), seqs                  # each once, in order
+        sent = [(e["kind"], e["seq"]) for e in got]
+        # `started` and `exit` each twice, one seq (a cut read loses at most one copy); a heartbeat once
+        assert sent[:2] == [("started", 1), ("started", 1)] and sent[-2:] == [sent[-1]] * 2, sent
+        assert sent[-1][0] == "exit" and {k for k, _ in sent[2:-2]} == {"heartbeat"}, sent
+        beats = [s for k, s in sent if k == "heartbeat"]
+        assert len(beats) == len(set(beats)), sent
+        once = [s for i, (_, s) in enumerate(sent) if i == 0 or sent[i - 1][1] != s]   # what hpc-bridge keeps
+        assert once == sorted(set(once)) and once[0] == 1, sent                 # in order, each seq once
+        assert got[0] == got[1] and got[-1] == got[-2]                          # the very same event, twice
         first, last = got[0], got[-1]
         assert set(first) == COMMON | {"end_time", "timings"} and first["end_time"] == end_time, first
         assert all(first["timings"][k] for k in ("t0", "t_proc", "t_imported", "t_registered", "t_running"))
@@ -377,6 +382,7 @@ async def test_end_runs_its_own_jobs_cancel_and_the_sigterm_after_it_is_reported
         assert got[0]["kind"] == "started" and got[-1]["kind"] == "ending", [e["kind"] for e in got]
         assert (got[-1]["reason"], got[-1]["signal"]) == ("end", "TERM"), got[-1]
         assert set(got[-1]) == COMMON | {"reason", "signal", "t_signal"}
+        assert got[-2] == got[-1]                                                # the ending twice, one seq
     finally:
         await _close(proc, (maker, reader), ex)
 
