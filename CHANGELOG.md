@@ -152,8 +152,8 @@ installed plugin only when that version changes); git tags mark releases.
 ### Added
 - **The node program's second role, `steward`: a job's witness** (the job stewards' step 3a, the node side; vault
   `Modules/counterpart.md`, design `Planned/Stewards.md` §2, §3; `src/hpc_bridge/counterpart.py`; proof
-  `tests/test_steward_node.py`, `tests/test_steward_exchange.py`). Nothing starts it yet: the server side (placement,
-  the job.sh line, reads) comes with the `HPC_BRIDGE_STEWARDS` flag. Old → new:
+  `tests/test_steward_node.py`, `tests/test_steward_exchange.py`). A `submit_job` job starts it when stewards are on
+  (the server side, below: placement, the job.sh line, reads). Old → new:
   - the counterpart had one role, `swarm` → `counterpart.py --role steward --mailbox <uuid> --record <ref> --dir
     <dir> --walltime-s <n> [--payload] [--t0 <epoch>] [--hb-s 30]`, started by a job script beside its payload. It
     reads its job from `SLURM_JOB_ID` / `PBS_JOBID` (with neither it does not start), pushes `started` (with start-up
