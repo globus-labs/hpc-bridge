@@ -36,6 +36,7 @@ from . import (
     resources,
     scheduler_ops,
     session_shell,
+    stewards,
     swarm,
     swarm_nodes,
     swarm_sched,
@@ -262,6 +263,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         personal_route=binding.pinned_offer(),   # a pinned facility endpoint's personal route, where it has one
         route_chosen=binding.pinned_choice(),    # the pinned route is the session's choice: a connect is not asked
         reach=REACH,
+        stewards=STEWARDS,
     )
     try:
         yield app
@@ -351,6 +353,10 @@ mcp = FastMCP("endpoint", lifespan=lifespan, instructions=_server_instructions()
 # opt-in, read ONCE here as the server starts (HPC_BRIDGE_REACH, config.reach): a change needs a restart. Off, the
 # default, the server registers the REPL tools and those that manage reach work (`_register_tools`, at the end).
 REACH = config.reach()
+# Whether the jobs hpc-bridge writes start a steward (hpc_bridge.stewards), read ONCE here as the server starts
+# (config.stewards, its one reader): a change needs a restart. Carried as AppCtx.stewards.
+STEWARDS = config.stewards()
+STEWARD_CLOSE_S = 5.0   # what a connect, a stop or a teardown spends closing ended records' mailboxes, at most
 
 
 # The tool-call journal (opt-in: HPC_BRIDGE_JOURNAL=<path>). One JSON line per call — tool, arguments, the result the
@@ -1577,9 +1583,11 @@ async def _connect_facility(
 ) -> ConnectFacilityResult:
     """The connect flow lives in connect.py; this wrapper injects the login-shape runner (resolved from
     this module at call time, so a test that patches server._run_shell reaches the allocation listing). At bind, the
-    swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility)."""
+    swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility), and
+    the mailboxes of ended records an earlier process's stewards left are closed (stewards.close_ended)."""
     res = await connect._connect_facility(app, facility, ssh_host, details, route=route, run_login=_login_runner(app))
     swarm_nodes.ensure_loop(app)
+    await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
     return res
 
 
@@ -2221,6 +2229,7 @@ async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | N
         st = await _stop_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
     except LoginNeededError:
         return await _stop_without_login(app, app.state.endpoint_id)
+    await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the stop ended: its stewards' mailboxes
     return _whole_call(st, "stop", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
 
 
@@ -3197,6 +3206,7 @@ async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str
                              agent: Agent = IMPLICIT) -> EndpointStatus:
     """teardown_endpoint (`_teardown_once`); a question it comes back with names the whole call (`_whole_call`)."""
     st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+    await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the teardown ended: its stewards' mailboxes
     return _whole_call(st, "teardown", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
 
 

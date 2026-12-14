@@ -1,7 +1,7 @@
 # node_install.py
 
 > [!abstract] Role
-> The node program's install in the facility home, `~/.hpc-bridge/counterpart/`: what every mode that starts the [[counterpart]] on a facility lays down first, over the free login shape. It builds the install's command and writes the exchange credential; where the command runs (which login session) and how a lost or slow install is retried are the caller's — today [[swarm_sched]] `lay_down`. Moved unchanged out of `swarm_sched` (the job stewards' step 2; [[Job stewards]]).
+> The node program's install in the facility home, `~/.hpc-bridge/counterpart/`: what every mode that starts the [[counterpart]] on a facility lays down first, over the free login shape. It builds the install's command and writes the exchange credential; where the command runs (which login session) and how a lost or slow install is retried are the caller's — [[swarm_sched]] `install(app, exchange_url, session)`, in a swarm's own session (`lay_down`) or the stewards' (`_hpc-bridge-steward`, [[stewards]] `place`). Moved unchanged out of `swarm_sched` (the job stewards' step 2; [[Job stewards]]).
 
 ## What it does
 

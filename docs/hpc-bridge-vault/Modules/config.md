@@ -5,6 +5,8 @@
 
 `reach()` reads `HPC_BRIDGE_REACH`, the reach tools' opt-in ([[reach]]). `1`/`true`/`yes`/`on` is on. Unset, empty or `0`/`false`/`no`/`off` is off. Anything else is off, with one line on stderr. [[server]] reads it once, at its start (`REACH`).
 
+`stewards()` reads `HPC_BRIDGE_STEWARDS`, whether the jobs hpc-bridge writes start a steward ([[stewards]]); it is the variable's one reader. Its default is the constant `STEWARDS_DEFAULT` (`False`): changing it is the whole change to make stewards the default. `1`/`true`/`yes`/`on` is on, `0`/`false`/`no`/`off` off, unset or empty the default, anything else the default with one line on stderr. [[server]] reads it once, at its start (`STEWARDS`, carried as `AppCtx.stewards`); [[login]] `required_scopes` reads it for the exchange's scope.
+
 `names_machine(*names)` is the one rule for the env presets: `HPC_BRIDGE_ACCOUNT` and `HPC_BRIDGE_PARTITION` apply only to the facility `HPC_BRIDGE_MACHINE` names ([[binding]], [[connect]]). `route()` reads `HPC_BRIDGE_ROUTE`, the route of that facility a startup pin takes (`facility` | `personal`; unset: the facility route where there is one — [[binding]] `_catalog_facility`, [[Facility routes]]).
 
 Split step 2 (2026-09-03). Before, 26 inline `os.environ.get` reads in `server.py` disagreed on `or None` — an empty `HPC_BRIDGE_ACCOUNT` reached a Slurm template as `account: ""`. Now a caller that needs a string writes `config.account() or ""`, and the twin of this module is [[Configuration]]: when one changes, change the other. Callers reach it as `config._control_settings()` ([[binding]], [[connect]]), so tests patch `config._control_settings`.

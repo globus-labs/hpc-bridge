@@ -119,7 +119,11 @@ def _submit_session(sid: str) -> str:
 def _install_task(app: AppCtx, sid: str) -> tuple[str, Any] | None:
     """(its id, its handle): the install an earlier collect of swarm `sid` left in the swarm's own login session — the
     one its qsub uses later — still a task of THIS process: running, or done and not yet read. A restart loses it."""
-    session = _submit_session(sid)
+    return _session_task(app, _submit_session(sid))
+
+
+def _session_task(app: AppCtx, session: str) -> tuple[str, Any] | None:
+    """(its id, its handle): the task an earlier call left in login session `session`, still this process's."""
     return next(((tid, h) for tid, h in app.tasks.items() if h.session_id == session), None)
 
 
@@ -184,23 +188,32 @@ def _when(t: float) -> str:
 
 
 async def lay_down(app: AppCtx, ex: Any, tok: str | None, sid: str) -> tuple[str, str] | None:
-    """The counterpart on the facility home, and the token. None when ready; else (what, why): "running" — its install
-    still runs on the login node past the sync-wait (retryable: nothing is decided, the next collect reads that same
-    task); "failed" — why not, in the outcome's own words (`_install_why`).
+    """The counterpart on the facility home, and the token. None when ready; else (what, why), as `install` says. The
+    install runs in the swarm's own login session, so another swarm's never holds it up."""
+    if (laid := await install(app, ex.url, _submit_session(sid))) is not None:
+        return laid
+    if tok:   # written once: the swarm's token outlives the swarm (`_token_for`)
+        await node_install.write_credential(app, tok)
+    return None
 
-    The install runs in the swarm's own login session, so another swarm's never holds it up. A collect reads the one an
-    earlier collect of this swarm left there (`_install_task`, at once: a collect spends at most one sync-wait) instead
-    of sending a second copy beside it — within this process (a restart loses the task; the install's lock then keeps
-    two from racing). One past its task's ceiling (counted from its submit) may only be queued behind other login work,
-    and is still being set up, as `_poll_task` says of any task; past the ceiling and the grace for a lost task
-    (`warmth._overdue`, the same rule) it has failed. The install is idempotent, so one that did not run (`failed`
-    with no marker: never sent, or lost on its way) is sent once more at once. An HPCB_CP_FAILED is a real failure
-    (the venv build): never retried."""
+
+async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, str] | None:
+    """The node program's install (node_install.install_cmd) on the facility home, over the login shape in login
+    session `session` (a swarm's own; the stewards' own). None when ready; else (what, why): "running" — it still runs
+    on the login node past the sync-wait (retryable: nothing is decided, the next call reads that same task); "failed" —
+    why not, in the outcome's own words (`_install_why`).
+
+    A call reads the install an earlier call left in that session (`_session_task`, at once: a call spends at most one
+    sync-wait) instead of sending a second copy beside it — within this process (a restart loses the task; the
+    install's lock then keeps two from racing). One past its task's ceiling (counted from its submit) may only be queued
+    behind other login work, and is still being set up, as `_poll_task` says of any task; past the ceiling and the grace
+    for a lost task (`warmth._overdue`, the same rule) it has failed. The install is idempotent, so one that did not
+    run (`failed` with no marker: never sent, or lost on its way) is sent once more at once. An HPCB_CP_FAILED is a real
+    failure (the venv build): never retried."""
     from . import server, warmth
 
-    cmd = node_install.install_cmd(node_install.node_config(app, ex.url))
-    session = _submit_session(sid)
-    earlier = _install_task(app, sid)
+    cmd = node_install.install_cmd(node_install.node_config(app, exchange_url))
+    earlier = _session_task(app, session)
     if earlier is not None and warmth._overdue(earlier[1]):
         return "failed", (f"its install, task {earlier[0]}, has had no result past its ~{int(earlier[1].ceiling_s)} s "
                           f"ceiling and {int(warmth._LOST_TASK_GRACE_S)} s more: presumed lost")
@@ -213,8 +226,6 @@ async def lay_down(app: AppCtx, ex: Any, tok: str | None, sid: str) -> tuple[str
     if "HPCB_CP_READY" not in text:
         m = re.search(r"HPCB_CP_FAILED (.*)", text)
         return "failed", m.group(1) if m else _install_why(out)
-    if tok:   # written once: the swarm's token outlives the swarm (`_token_for`)
-        await node_install.write_credential(app, tok)
     return None
 
 

@@ -61,6 +61,12 @@ jobs:
       - name: agentic grading core (hermetic)
         working-directory: agentic/harness
         run: uv run --project ../.. python -m pytest -q -n logical -W error::DeprecationWarning
+      # once more with stewards on (vault Planned/Stewards.md, R4): the suite pins product wording under both settings
+      - name: agentic grading core, stewards on (hermetic)
+        working-directory: agentic/harness
+        env:
+          HPC_BRIDGE_STEWARDS: "1"
+        run: uv run --project ../.. python -m pytest -q -n logical -W error::DeprecationWarning
 
   audit:
     name: advisories in the lock
