@@ -83,6 +83,7 @@ END_DELAY_S = 0.2          # end(): its answer first, then its own job's cancel 
 WALLTIME_SLACK_S = 5.0     # a SIGTERM at or after its end time less this is the walltime's
 RESEND_S = 10.0            # a `started` or `exit` that did not go is sent again for this long
 ENDING_RESEND_S = 15.0     # an `ending`: inside the scheduler's KillWait (A2: it arrived in 5-7 ms)
+TWICE_GAP_S = 1.0          # a `started`, `exit` or `ending` goes twice, this far apart: a cut read loses at most one
 SCRIPT_EXITED_S = 20.0     # once the job script has exited (PDEATHSIG), it is gone within this
 SHUTDOWN_S = 20.0          # once it ends (an exit or an ending sent), its own shutdown is bounded by this
 CALL_S = 10.0              # each call it makes on the exchange is bounded by this (#344)
@@ -1261,10 +1262,18 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
         async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
             return await serve(st, name, args)
 
-        async def _send(self, make: Callable[[], dict[str, Any] | None], resend_s: float) -> bool:
+        async def _send(self, make: Callable[[], dict[str, Any] | None], resend_s: float,
+                        twice: bool = False) -> bool:
             """One event, built under the lock (so `seq` is the order sent; a builder may answer none: nothing to
             send), pushed to the record's mailbox; one that does not go is sent again for `resend_s` (none: a heartbeat
-            — the next one supersedes it). Each push is bounded (#344: Academy's own calls carry no timeout)."""
+            — the next one supersedes it). Each push is bounded (#344: Academy's own calls carry no timeout).
+
+            `twice` (`started`, `exit`, `ending`): once sent, the very same event (one `seq`) goes again TWICE_GAP_S
+            later, best effort. A read of the mailbox cut mid-stream (a server's budget, a proxy, the cut #274 guards)
+            can leave the exchange's end of that stream taking the next message, which is then lost: at most one per
+            cut. Heartbeats need no copy; these events do, and hpc-bridge drops a `seq` it has already read. The copy
+            is bounded by what is left of the event's resend window (at least 1 s): the worst case to its end is
+            `resend_s` + 3 s (13 s for an exit, inside job.sh's 15 s wait; 18 s for an ending)."""
             async with self._sending:
                 ev = make()
                 if ev is None:
@@ -1274,11 +1283,16 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
                     left = deadline - time.monotonic()
                     bound = CALL_S if resend_s <= 0 else min(CALL_S, max(left, 1.0))
                     if await push_event(self, st.mailbox, ev, timeout=bound):
-                        return True
+                        break
                     if deadline - time.monotonic() <= 1.0:
                         log.warning("its %s (seq %s) did not reach the exchange", ev["kind"], ev["seq"])
                         return False
                     await asyncio.sleep(1.0)
+                if twice:   # a failed copy changes nothing: the first went
+                    await asyncio.sleep(TWICE_GAP_S)
+                    await push_event(self, st.mailbox, ev,
+                                     timeout=min(CALL_S, max(deadline - time.monotonic(), 1.0)))
+                return True
 
         def _finish(self) -> None:
             exit_within(SHUTDOWN_S)   # its mailbox closed and its client too, but never waited on longer
@@ -1290,7 +1304,7 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
                 return
             if reason == "script_exited":
                 exit_within(SCRIPT_EXITED_S)
-            await self._send(st.ending_event, ENDING_RESEND_S)
+            await self._send(st.ending_event, ENDING_RESEND_S, twice=True)
             self._finish()
 
         def _signalled(self, sig: str) -> None:
@@ -1303,7 +1317,7 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
             ev_loop = asyncio.get_running_loop()
             ev_loop.add_signal_handler(signal.SIGTERM, self._signalled, "TERM")
             ev_loop.add_signal_handler(signal.SIGUSR2, self._signalled, "USR2")   # PR_SET_PDEATHSIG's
-            await self._send(st.started, RESEND_S)
+            await self._send(st.started, RESEND_S, twice=True)
             if st.early:   # a SIGTERM that came before it was up: reported now
                 await self._ending(*st.early[0])
             while not shutdown.is_set():
@@ -1321,7 +1335,7 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
                 done, rc = st.payload_exit()
                 if done:
                     if st.claim_exit(rc):
-                        await self._send(st.exit_event, RESEND_S)
+                        await self._send(st.exit_event, RESEND_S, twice=True)
                         self._finish()
                     return
                 try:

@@ -534,6 +534,60 @@ def test_the_cancelled_error_record_of_academys_client_is_dropped_and_nothing_el
     assert counterpart.quiet_cancelled(rec(None)) is True
 
 
+def _agent(tmp_path: Path, monkeypatch, answers: list[bool]):
+    """The steward's Academy agent, built with no runtime, its pushes taken by a stand-in: each answers the next of
+    `answers` (True: sent), then True. Returns the agent, its Steward and the pushes (event, bound, when)."""
+    from hpc_bridge import counterpart
+
+    st = _steward(tmp_path)
+    st.registered("agent-uuid-1")
+    pushes: list[tuple[dict, float, float]] = []
+
+    async def push(_agent, mailbox, ev, timeout=10.0):
+        assert mailbox == MAILBOX
+        pushes.append((ev, timeout, time.monotonic()))
+        return answers.pop(0) if answers else True
+
+    monkeypatch.setattr(counterpart, "push_event", push)
+    agent = counterpart.steward_agent(st, counterpart.CredentialWatch(str(tmp_path / "none"), {}))()
+    return agent, st, pushes
+
+
+async def test_started_and_exit_go_twice_with_one_seq_and_heartbeats_once(tmp_path, monkeypatch):
+    """A read of the mailbox cut mid-stream loses at most one message: the events that matter go twice, the same
+    event (one seq) TWICE_GAP_S apart; hpc-bridge drops a seq it has read."""
+    from hpc_bridge import counterpart
+
+    agent, st, pushes = _agent(tmp_path, monkeypatch, [])
+    assert await agent._send(st.started, counterpart.RESEND_S, twice=True)
+    assert [p[0]["seq"] for p in pushes] == [1, 1] and pushes[0][0] is pushes[1][0]   # the very same event
+    assert pushes[1][2] - pushes[0][2] >= counterpart.TWICE_GAP_S
+    assert await agent._send(st.heartbeat, 0)
+    assert [(p[0]["kind"], p[0]["seq"]) for p in pushes[2:]] == [("heartbeat", 2)]   # once
+    st.claim_exit(3)
+    assert await agent._send(st.exit_event, counterpart.RESEND_S, twice=True)
+    assert [(p[0]["kind"], p[0]["seq"]) for p in pushes[3:]] == [("exit", 3), ("exit", 3)]
+    assert all(b <= counterpart.CALL_S for _, b, _t in pushes)
+
+
+async def test_the_copy_follows_only_a_sent_event_its_failure_changes_nothing_and_it_stays_in_the_window(
+        tmp_path, monkeypatch):
+    from hpc_bridge import counterpart
+
+    agent, st, pushes = _agent(tmp_path, monkeypatch, [False, True, False])   # sent on the 2nd try; the copy fails
+    assert await agent._send(st.started, counterpart.RESEND_S, twice=True)
+    assert [p[0]["seq"] for p in pushes] == [1, 1, 1]                         # a try again, then the one copy
+    (tmp_path / "b").mkdir()
+    (tmp_path / "c").mkdir()
+    agent2, st2, pushes2 = _agent(tmp_path / "b", monkeypatch, [False] * 50)   # never sent: no copy
+    t = time.monotonic()
+    assert not await agent2._send(st2.started, 2.5, twice=True)
+    assert len(pushes2) >= 2 and time.monotonic() - t < 2.5 + 1.5
+    agent3, st3, pushes3 = _agent(tmp_path / "c", monkeypatch, [False, False, True])
+    assert await agent3._send(st3.started, 2.5, twice=True)                    # sent at the window's end
+    assert pushes3[-1][1] == 1.0                                               # the copy: 1 s, not CALL_S
+
+
 def test_why_says_an_exchange_error_by_its_type_status_and_path_only():
     import aiohttp
     from multidict import CIMultiDict, CIMultiDictProxy
