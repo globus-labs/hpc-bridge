@@ -280,7 +280,7 @@ def _job_sh(tmp_path: Path, payload: str) -> tuple[Path, Path]:
     return script, job
 
 
-def _run_and_checkpoint(tmp_path: Path, payload: str) -> tuple[dict, str, Path]:
+def _run_and_checkpoint(tmp_path: Path, payload: str, sig: str = "USR1") -> tuple[dict, str, Path]:
     script, job = _job_sh(tmp_path, payload)
     proc = subprocess.Popen([shutil.which("bash") or "/bin/bash", str(script)], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
@@ -290,7 +290,7 @@ def _run_and_checkpoint(tmp_path: Path, payload: str) -> tuple[dict, str, Path]:
             assert time.monotonic() < end, "the payload never started"
             time.sleep(0.05)
         st = _steward(tmp_path, parent=proc.pid)
-        got = st.act("checkpoint", {"sig": "USR1"})
+        got = st.act("checkpoint", {"sig": sig})
         proc.wait(timeout=20)
         return got, (job / "exit_code").read_text().strip(), job
     finally:
@@ -339,7 +339,7 @@ _MAIN = ("cd {job}; {py} -c \"import signal,subprocess,sys,time; "
 def test_checkpoint_reaches_a_python_main_and_its_workers_and_its_exit_is_its_own(tmp_path, sig):
     """Review round 2: INT stopped at the subshell (bash catches SIGINT while it waits), and a main with workers of
     its own was passed over. Every one of the payload's processes gets it; job.sh records the main's own exit (5)."""
-    got, rc, job = _run_and_checkpoint(tmp_path, _MAIN.format(job=tmp_path / "job", py=sys.executable, sig=sig))
+    got, rc, job = _run_and_checkpoint(tmp_path, _MAIN.format(job=tmp_path / "job", py=sys.executable, sig=sig), sig)
     workers = {int(p) for p in (job / "workers").read_text().split()}
     assert (job / "got").exists() and rc == "5", (got, rc)
     assert workers <= set(got["signalled"]), (got, workers)
