@@ -8,30 +8,31 @@
 //   ctrl+o, and VS Code's table already leads with `summary` (Layer 1).
 // - ToolUse on a phone: the row as the engine draws it, and the summary as one quiet line under it (nothing hidden).
 // - ToolGroup on the terminal (the folded "Called plugin:hpc-bridge:endpoint 3 times"): the latest call's summary
-//   and the count, for a run of hpc-bridge calls alone; ctrl+o unfolds it as before.
+//   and the count of hpc-bridge's calls, for a run of them alone or with Claude Code's own loaders (ToolSearch,
+//   WaitForMcpServers) in it; ctrl+o unfolds it as before.
 // - The band above the prompt: one dim row of the mod's own, the bound facility, the compute block while it is up or
 //   coming up, the session's spend; no row while there is nothing to say.
 //
-// HPC_BRIDGE_DISPLAY_DEBUG=1 adds a diagnostic: what the transcript's tool sites hand the mod, written to the debug
-// log alone (`claude --debug-file <path>`): tool names and flags, never a call's input or output.
+// HPC_BRIDGE_DISPLAY_DEBUG=1 adds a diagnostic: each folded run the ToolGroup hook hears, and whether it drew the run
+// or left it to the engine, written to the debug log alone (`claude --debug-file <path>`): tool names and flags,
+// never a call's input or output.
 //
 // Where mods are off (an older Claude Code, a `-p` run that draws nothing) the plugin works as before: this module
 // is one more entry in hooks.json, beside the credential guard. The vault's Modules/display-mod.md says more.
 
-import type { On, Register } from 'claude-code'
+import type { Register } from 'claude-code'
 
-import { HPC_TOOL, asksThePerson, bandText, groupLine, nextBound, readAnswer, toolName } from './answer'
+import { HPC_TOOL, asksThePerson, bandText, groupLine, nextBound, ourCalls, readAnswer, toolName } from './answer'
 import type { Bound } from './answer'
 
 export const register: Register = on => {
   // What the band row says. It starts over on a reload: the block and the spend return with the next answer that
   // carries them, the facility with the next connect.
   let bound: Bound = {}
+  let isDiagnosing = false // HPC_BRIDGE_DISPLAY_DEBUG=1, read as the session starts
 
   on('session.start', async ($, e, next) => {
-    if ((await $.env.get('HPC_BRIDGE_DISPLAY_DEBUG')) === '1') {
-      diagnose(on)
-    }
+    isDiagnosing = (await $.env.get('HPC_BRIDGE_DISPLAY_DEBUG')) === '1'
 
     return next(e)
   })
@@ -71,8 +72,15 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'ToolGroup', props: { calls: { tool: HPC_TOOL } } }, ($, e, next) => {
     const p = e.props
-    const isOurs = p.isCallsOnly === true && p.calls.every(call => HPC_TOOL.test(call.tool))
-    const line = e.surface === 'terminal' && isOurs && !p.isExpanded ? groupLine(p.calls) : undefined
+    const ours = p.isCallsOnly === true ? ourCalls(p.calls) : undefined
+    const line = e.surface === 'terminal' && ours !== undefined && !p.isExpanded ? groupLine(ours) : undefined
+    if (isDiagnosing) {
+      const flags = (call: (typeof p.calls)[number]) => `${call.tool}${call.isRunning ? ' running' : ''}`
+        + `${call.isErrored ? ' errored' : ''}${readAnswer(call.output) === undefined ? '' : ' readable'}`
+      $.ui.log(`hpc-bridge display: ToolGroup surface=${e.surface} active=${p.isActive} expanded=${p.isExpanded} `
+        + `callsOnly=${p.isCallsOnly ?? '-'} calls=[${p.calls.map(flags).join(', ')}] `
+        + `drawn=${line === undefined ? 'engine' : `hpc-bridge (${line.count})`}`, { to: 'debug' })
+    }
     if (line === undefined) {
       return next(e)
     }
@@ -117,38 +125,4 @@ export const register: Register = on => {
 
     return ran
   }).catch(($, e, next) => next(e))
-}
-
-/**
- * The diagnostic (HPC_BRIDGE_DISPLAY_DEBUG=1): every ToolGroup the transcript draws, whatever its tools, with its
- * calls' tool names and flags; every hpc-bridge ToolUse and ToolResult with its flags and whether its answer reads;
- * and the first time each other site is drawn. Written to the debug log alone; never a call's input or output.
- */
-function diagnose(on: On) {
-  const seen = new Set<string>()
-  on('ui.render', ($, e, next) => {
-    const flag = (value: unknown) => (value === undefined ? '-' : String(value))
-    let line: string | undefined
-    if (e.component === 'ToolGroup') {
-      const p = e.props
-      const calls = p.calls.map(call =>
-        `${call.tool}${call.isRunning ? ' running' : ''}${call.isErrored ? ' errored' : ''}${call.isInterrupted ? ' interrupted' : ''}`
-        + `${readAnswer(call.output) === undefined ? '' : ' readable'}`)
-      line = `ToolGroup surface=${e.surface} active=${flag(p.isActive)} expanded=${flag(p.isExpanded)} `
-        + `callsOnly=${flag(p.isCallsOnly)} calls=[${calls.join(', ')}]`
-    } else if ((e.component === 'ToolUse' || e.component === 'ToolResult') && e.props.tool.startsWith('mcp__')) {
-      const p = e.props
-      line = `${e.component} surface=${e.surface} tool=${p.tool} expanded=${flag(p.isExpanded)} `
-        + `errored=${flag(p.isErrored)} output=${Array.isArray(p.output) ? 'array' : typeof p.output} `
-        + `readable=${readAnswer(p.output) !== undefined}`
-    } else if (!seen.has(`${e.component} ${e.surface}`)) {
-      seen.add(`${e.component} ${e.surface}`)
-      line = `site drawn: ${e.component} surface=${e.surface}`
-    }
-    if (line !== undefined) {
-      $.ui.log(`hpc-bridge display: ${line}`, { to: 'debug' })
-    }
-
-    return next(e)
-  })
 }

@@ -192,7 +192,11 @@ installed plugin only when that version changes); git tags mark releases.
     would bring a hidden field back, draw every result as before (VS Code's table already leads with `summary`);
   - a run of calls folded in the terminal, "Called plugin:hpc-bridge:endpoint 3 times" → `hpc-bridge · polaris ·
     compute block up on debug · job 1.pbsserver · session 0.42 NH  (3 calls)` (the latest finished call's summary;
-    `· 1 running` while one runs); a run with any other tool is left alone;
+    `· 1 running` while one runs). Claude Code's own loaders in the run (`ToolSearch`, which loads a deferred tool's
+    schema before its first call, and `WaitForMcpServers`) are passed over and not counted: live, every run that
+    began a session's use of a tool held `ToolSearch`, and the first build drew none of them. A run with any other
+    tool is left alone; `HPC_BRIDGE_DISPLAY_DEBUG=1` writes each run and who drew it to the debug log (tool names and
+    flags only);
   - on a phone, the engine's row whole, and a finished call's summary as one quiet line under it;
   - a dim row of the plugin's own in the band above the prompt, on every surface that draws one (never `$.ui.status`,
     which pins an amber notice with a warning glyph): `hpc-bridge · polaris · compute block warm · session 0.42 NH`

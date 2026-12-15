@@ -4,7 +4,7 @@ import { describe, expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { spend } from './answer'
+import { ourCalls, spend } from './answer'
 import { ANSWERS } from './display.fixtures'
 
 const PLUGIN = 'hpc-bridge'
@@ -189,6 +189,14 @@ describe('ToolUse: the row as the engine draws it, and on a phone the summary un
 })
 
 describe('ToolGroup: on the terminal, a run of hpc-bridge calls says its latest summary and its count', () => {
+  /** Claude Code's own steps in a run of MCP calls: a deferred tool's schema loaded, MCP servers waited for. */
+  const LOADER = (tool: 'ToolSearch' | 'WaitForMcpServers', more: Partial<Call> = {}): Call => ({
+    tool, input: { query: 'select:x' }, isRunning: false, isErrored: false, isInterrupted: false,
+    output: { matches: [], query: 'select:x', total_deferred_tools: 1 }, ...more,
+  })
+  const BASH: Call = { tool: 'Bash', input: { command: 'ls' }, isRunning: false, isErrored: false,
+    isInterrupted: false, output: { stdout: '', stderr: '' } }
+
   type Call = { tool: string; input: unknown; isRunning: boolean; isErrored: boolean; isInterrupted: boolean; output?: unknown }
 
   function call(name: Name, more: Partial<Call> = {}): Call {
@@ -223,6 +231,31 @@ describe('ToolGroup: on the terminal, a run of hpc-bridge calls says its latest 
       .toBe(`hpc-bridge · ${summaryOf('ensureUp')}  (4 calls · 1 running)`)
   })
 
+  test('Claude Code\'s loaders in the run are passed over, and only hpc-bridge\'s calls counted', async ($, on) => {
+    engineDraws(on)
+    const cases: [Call[], string][] = [
+      // seen live (2026-12-15): the deferred tool's schema loaded just before its first call
+      [[LOADER('ToolSearch'), call('listFacilities')], `hpc-bridge · ${summaryOf('listFacilities')}  (1 call)`],
+      [[LOADER('WaitForMcpServers'), LOADER('ToolSearch'), ...RUN],
+        `hpc-bridge · ${summaryOf('ensureUp')}  (3 calls)`],
+      [[LOADER('ToolSearch'), ...RUN, LOADER('ToolSearch', { isRunning: true, output: undefined })],
+        `hpc-bridge · ${summaryOf('ensureUp')}  (3 calls)`], // a loader that runs is no call of hpc-bridge's
+    ]
+    for (const [calls, want] of cases) {
+      const ui = await mountGroup($, 'terminal', calls)
+      expect((await ui.find({ type: 'Text', text: /^hpc-bridge · / }))?.text).toBe(want)
+      await ui.unmount()
+    }
+  })
+
+  test('a run is hpc-bridge\'s when nothing but Claude Code\'s loaders rides with its calls', () => {
+    const ours = call('listFacilities')
+    expect(ourCalls([LOADER('ToolSearch'), ours])).toEqual([ours])
+    expect(ourCalls([LOADER('ToolSearch')])).toBeUndefined() // a loader alone is no run of hpc-bridge's
+    expect(ourCalls([LOADER('ToolSearch'), ours, BASH])).toBeUndefined()
+    expect(ourCalls([])).toBeUndefined()
+  })
+
   test('other surfaces, any other group, an unfolded one, and one with nothing to show yet are the engine\'s', async ($, on) => {
     engineDraws(on)
     for (const surface of OTHERS) {
@@ -230,10 +263,12 @@ describe('ToolGroup: on the terminal, a run of hpc-bridge calls says its latest 
       expect(await texts(ui)).toEqual(['engine'])
       await ui.unmount()
     }
-    const bash = { tool: 'Bash', input: { command: 'ls' }, isRunning: false, isErrored: false, isInterrupted: false,
-      output: { stdout: '', stderr: '' } }
     const cases: [Call[], Record<string, unknown>][] = [
-      [[...RUN, bash], {}], // not hpc-bridge's alone
+      [[...RUN, BASH], {}], // not hpc-bridge's alone
+      [[LOADER('ToolSearch'), call('listFacilities'), BASH], {}], // a loader passes; Bash does not
+      [[LOADER('ToolSearch'), BASH], {}], // no hpc-bridge call at all
+      [[LOADER('ToolSearch')], {}], // Claude Code's loader alone
+      [[LOADER('ToolSearch'), call('listFacilities', { isRunning: true, output: undefined })], { isActive: true }],
       [RUN, { isExpanded: true }], // ctrl+o: each call its own row
       [RUN, { isCallsOnly: false }], // the group holds more than calls (an error, a hook's row)
       [RUN, { isCallsOnly: undefined }], // the surface does not say
@@ -368,7 +403,7 @@ describe('the band above the prompt: the bound facility, the compute block while
   })
 })
 
-describe('the diagnostic (HPC_BRIDGE_DISPLAY_DEBUG=1): what the tool sites hand the mod, to the debug log alone', () => {
+describe('the diagnostic (HPC_BRIDGE_DISPLAY_DEBUG=1): each folded run and what the mod did with it', () => {
   /** A session started with the flag set or not; every line the plugin logs, and where it sent it. */
   async function start($: Engine, on: On, flag: string | undefined) {
     const logged: { text: string; to: string }[] = []
@@ -384,32 +419,35 @@ describe('the diagnostic (HPC_BRIDGE_DISPLAY_DEBUG=1): what the tool sites hand 
     return logged
   }
 
-  const SKILL = { tool: 'Skill', input: { skill: 'hpc-bridge:driving-hpc' }, isRunning: false, isErrored: false,
-    isInterrupted: false, output: 'secret skill text' }
+  const LOADER = { tool: 'ToolSearch', input: { query: 'select:secret-query' }, isRunning: false, isErrored: false,
+    isInterrupted: false, output: 'secret loader text' }
+  const BASH = { tool: 'Bash', input: { command: 'cat secret' }, isRunning: false, isErrored: false,
+    isInterrupted: false, output: { stdout: 'secret', stderr: '' } }
   const OURS = { tool: ANSWERS.connectNeedsAccount.tool, input: { facility: 'secret-input' }, isRunning: false,
     isErrored: false, isInterrupted: false, output: stored('connectNeedsAccount') }
 
-  test('with the flag: every ToolGroup\'s tool names and flags, whatever its tools; never an input or output', async ($, on) => {
+  function group($: Engine, calls: unknown[]) {
+    return $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'ToolGroup',
+      props: { calls: calls as typeof OURS[], isActive: false, isExpanded: false, isCallsOnly: true } })
+  }
+
+  test('with the flag: the run\'s tool names and flags, and who drew it, to the debug log; never an input or output', async ($, on) => {
     const logged = await start($, on, '1')
-    const group = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'ToolGroup',
-      props: { calls: [SKILL, OURS, OURS], isActive: false, isExpanded: false, isCallsOnly: true } })
-    expect(await texts(group)).toEqual(['engine']) // the diagnostic draws nothing of its own
-    await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'ToolResult',
-      props: { tool_use_id: 't', tool: ANSWERS.ensureUp.tool, output: stored('ensureUp'), isErrored: false,
-        isExpanded: true } })
-    const lines = logged.map(l => l.text)
+    await group($, [LOADER, OURS, OURS])
+    await group($, [OURS, BASH])
     expect(logged.every(l => l.to === 'debug')).toBe(true)
-    expect(lines).toContain(`hpc-bridge display: ToolGroup surface=terminal active=false expanded=false callsOnly=true `
-      + `calls=[Skill, ${OURS.tool} readable, ${OURS.tool} readable]`)
-    expect(lines).toContain(`hpc-bridge display: ToolResult surface=terminal tool=${ANSWERS.ensureUp.tool} `
-      + `expanded=true errored=false output=string readable=true`)
-    expect(lines.join('\n')).not.toMatch(/secret|polaris|hostname/)
+    expect(logged.map(l => l.text)).toEqual([
+      `hpc-bridge display: ToolGroup surface=terminal active=false expanded=false callsOnly=true `
+        + `calls=[ToolSearch, ${OURS.tool} readable, ${OURS.tool} readable] drawn=hpc-bridge (2 calls)`,
+      `hpc-bridge display: ToolGroup surface=terminal active=false expanded=false callsOnly=true `
+        + `calls=[${OURS.tool} readable, Bash] drawn=engine`,
+    ])
+    expect(logged.map(l => l.text).join('\n')).not.toMatch(/secret|polaris/)
   })
 
   test('without the flag: nothing logged', async ($, on) => {
     const logged = await start($, on, undefined)
-    await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'ToolGroup',
-      props: { calls: [SKILL, OURS], isActive: false, isExpanded: false, isCallsOnly: true } })
+    await group($, [LOADER, OURS])
     expect(logged).toEqual([])
   })
 })
