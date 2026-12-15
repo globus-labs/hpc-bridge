@@ -1716,6 +1716,7 @@ async def ensure_endpoint_up(
 _WAIT_MAX_S = 90.0
 _WAIT_MARGIN_S = 10.0
 _WAIT_POLL_S = 1.0   # how often the wait reads whether the check it watches has landed (a read in memory: free)
+_wait_sleep = asyncio.sleep   # indirection: a test acts once the wait has begun, however long the first pass took
 
 
 def _wait_limit(wait_s: Any) -> float:
@@ -1754,7 +1755,7 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
     while not watch.check.done() and watch.holds(app, shape) and watch.runner.pending_check() is watch.check:
         if (left := until - time.monotonic()) <= 0:
             break
-        await asyncio.sleep(min(_WAIT_POLL_S, left))
+        await _wait_sleep(min(_WAIT_POLL_S, left))
     if not watch.holds(app, shape):
         rt = app.shapes.get(shape)
         holds_check = getattr(watch.runner, "holds_check", None)
