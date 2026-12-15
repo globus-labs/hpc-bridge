@@ -181,7 +181,16 @@ async def test_a_teardown_during_the_wait_is_never_bootstrapped_over(monkeypatch
         app.shapes.clear()
         app.facility.provisioned = False
 
-    _soon(teardown)
+    real = server._wait_sleep
+
+    async def tear_down_once_waiting(s: float) -> None:
+        # once the wait has begun, not after a fixed delay: a slow CI runner's first pass outlasted 50 ms, the teardown
+        # landed before the wait started, and the call answered with its first pass (nothing to watch) — 2026-12-15
+        if app.state.endpoint_id is not None:
+            teardown()
+        await real(s)
+
+    monkeypatch.setattr(server, "_wait_sleep", tear_down_once_waiting)
     st = await server.ensure_endpoint_up(_Ctx(app), shape=shape, confirm_spend=shape == "compute", wait_s=60)
     assert st.notice.startswith("Stopped waiting after ") and "may be out of date" in st.notice
     assert app.facility.provisioned is False and app.state.endpoint_id is None and app.shapes == {}
