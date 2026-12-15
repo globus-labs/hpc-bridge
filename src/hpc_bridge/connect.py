@@ -53,6 +53,7 @@ from .facility.remote import (
     is_interactive_auth_failure,
     key_accepted_second_factor_pending,
     offers_one_time_code,
+    same_login,
 )
 from .lifecycle import EndpointState, ProvisionResult, ensure_warm
 from .models import ROUTES, BlockTerms, ConnectFacilityResult, FacilityDetails, SpendUnit, validate_host
@@ -306,8 +307,7 @@ async def _ride_pinned_master(app: AppCtx, fac, target) -> bool:
     alias = str(getattr(target, "ssh_alias", None) or getattr(target, "host", None) or "")
     kept = app.pinned_masters.get(alias) if alias else None
     cli = getattr(fac, "cli", None)
-    if (kept is None or cli is None or kept == target or getattr(kept, "user", None) != getattr(target, "user", None)
-            or getattr(kept, "control_dir", None) != getattr(target, "control_dir", None)):
+    if kept is None or cli is None or kept == target or not same_login(kept, target):
         return False
     if not await asyncio.to_thread(_master_alive, kept):
         app.pinned_masters.pop(alias, None)   # closed (or expired): nothing to ride

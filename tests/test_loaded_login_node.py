@@ -582,3 +582,141 @@ def test_the_slurm_read_of_many_jobs_comes_back_whole_through_the_sdks_cut(tmp_p
     view = meter.parse_slurm(_sdk_cut(out))
     assert view.ok, view.error
     assert len(view.rows) == 3000 and len(view.live) == 2500 and view.clock is not None
+
+
+# ==== commit 5: the cancel's qdel and the meter's read over the user's OWN open SSH connection, and nothing else ======
+# Approved by the user, narrowly: when the login shape cannot run a scheduler command and the user's ControlMaster for
+# that facility is already open (`ssh -O check`), the cancel's qdel/scancel of OUR job ids and the meter's read go over
+# it — BatchMode, ControlMaster=no (never a new master), bounded, and the answer says so.
+
+from hpc_bridge.facility.remote import SlurmFacility, SshTarget, same_login  # noqa: E402
+
+_ALIAS = "polaris.alcf.anl.gov"
+_PIN = "140.221.112.12"
+
+
+def _alias_t(user="u", control_dir="/tmp/cm"):
+    return SshTarget(host=_ALIAS, user=user, control_dir=control_dir)
+
+
+def _pinned_t(user="u", control_dir="/tmp/cm"):
+    return SshTarget(host=_PIN, user=user, control_dir=control_dir, ssh_alias=_ALIAS, host_key_alias=_ALIAS)
+
+
+def test_same_login_is_the_same_alias_user_and_socket_directory_only():
+    assert same_login(_pinned_t(), _alias_t()) and same_login(_alias_t(), _pinned_t())
+    assert not same_login(_pinned_t(user="other"), _alias_t())
+    assert not same_login(_pinned_t(control_dir="/elsewhere"), _alias_t())
+    assert not same_login(SshTarget(host="anvil.rcac.purdue.edu", user="u", control_dir="/tmp/cm"), _alias_t())
+    assert not same_login(None, _alias_t())
+
+
+def test_a_run_over_an_open_master_never_opens_a_new_one():
+    argv = _pinned_t().argv("true", reuse_only=True)
+    words = " ".join(argv)
+    assert "ControlMaster=no" in words and "ControlMaster=auto" not in words and "ControlPersist" not in words
+    assert "BatchMode=yes" in words and "ControlPath=/tmp/cm/%C" in words and "HostName=140.221.112.12" in words
+    assert "ControlMaster=auto" in " ".join(_pinned_t().argv("true"))      # every other run: as before
+
+
+async def test_open_master_rides_the_pinned_node_the_alias_or_a_kept_pin_of_the_same_login_only(monkeypatch):
+    open_ = set()
+    monkeypatch.setattr(SshTarget, "master_alive", lambda self: self in open_)
+
+    def fac(target):
+        return SimpleNamespace(cli=SimpleNamespace(target=target), alias=_ALIAS,
+                               _alias_target=lambda: SlurmFacility._alias_target(SimpleNamespace(
+                                   cli=SimpleNamespace(target=target), alias=_ALIAS)))
+
+    assert await SlurmFacility.open_master(fac(_pinned_t())) is None          # nothing open: nothing sent
+    open_.add(_alias_t())
+    assert await SlurmFacility.open_master(fac(_pinned_t())) == _alias_t()    # the alias's own master
+    open_.clear()
+    open_.add(_pinned_t())
+    assert await SlurmFacility.open_master(fac(_alias_t()), {_ALIAS: _pinned_t()}) == _pinned_t()   # a kept pin
+    assert await SlurmFacility.open_master(fac(_alias_t()), {_ALIAS: _pinned_t(user="x")}) is None  # another user's
+    assert await SlurmFacility.open_master(fac(SshTarget(host=_ALIAS, user="u"))) is None           # no multiplexing
+
+
+class _UsersSsh:
+    """The facility's `over_open_master` on this machine: the user's ControlMaster open (or not), the script run under
+    bash with the fake scheduler on its PATH, every script recorded."""
+
+    def __init__(self, sched, home, *, open_=True):
+        self.sched, self.home, self.open, self.scripts = sched, home, open_, []
+
+    async def __call__(self, script, *, timeout, kept=None):
+        if not self.open:
+            return None
+        self.scripts.append(script)
+        env = {**self.sched.env(), "HOME": str(self.home)}
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=timeout)
+        return _ALIAS, p.returncode, p.stdout, p.stderr
+
+
+def _users_ssh(world, *, open_=True):
+    ssh = _UsersSsh(world.sched, world.tmp, open_=open_)
+    world.app.facility.over_open_master = ssh
+    return ssh
+
+
+async def test_a_cancel_the_cold_login_channel_cannot_run_goes_over_the_users_open_ssh_connection(pbs, monkeypatch):
+    job, native = await _queued_pbs(pbs)
+    ssh = _users_ssh(pbs)
+    _login_answers(monkeypatch, _COLD)
+    res = await jobs.cancel(pbs.app, job, "abort")
+    words = res.notice or ""
+    assert res.status == "down" and f"cancelled: {native}" in words, words
+    assert "over the user's own open SSH connection to polaris.alcf.anl.gov" in words, words
+    assert any(native in c for c in pbs.sched.calls("qdel"))
+    assert len(ssh.scripts) == 2 and "qdel" in ssh.scripts[0] and meter.QSTAT_MARK in ssh.scripts[1]   # cancel, read
+
+
+async def test_with_no_open_connection_nothing_is_sent_and_the_answer_is_todays(pbs, monkeypatch):
+    job, _native = await _queued_pbs(pbs)
+    ssh = _users_ssh(pbs, open_=False)
+    _login_answers(monkeypatch, _COLD)
+    res = await jobs.cancel(pbs.app, job, "abort")
+    assert res.status == "draining" and "nothing was sent" in (res.notice or "") and ssh.scripts == []
+    assert pbs.sched.calls("qdel") == []
+
+
+async def test_the_meters_read_goes_over_the_open_connection_and_says_so(pbs, monkeypatch):
+    job, _native = await _queued_pbs(pbs)
+    _users_ssh(pbs)
+    _login_answers(monkeypatch, _COLD)
+    st = await jobs.status(pbs.app, job)
+    words = st.notice or ""
+    assert "Not read just now" not in words and "open SSH connection" in words, words
+
+
+async def test_nothing_else_ever_goes_over_it(pbs, monkeypatch):
+    """A cold login shape with the user's connection open: submit_job's write and qsub never go over it — only the
+    meter's reads do; and an agent's run_shell on the login shape answers cold as before."""
+    first = await _confirmed(pbs.app, command="sleep 60", partition="workq", envelope={"cap": 20})
+    await jobs.status(pbs.app, first.job.job_id)
+    ssh = _users_ssh(pbs)
+    _login_answers(monkeypatch, _COLD)
+    from hpc_bridge import server
+
+    await server._submit_job(pbs.app, command="echo hi", partition="workq", walltime="01:00:00")
+    assert ssh.scripts and all(meter.QSTAT_MARK in s and "qsub" not in s and "job.sh" not in s for s in ssh.scripts)
+    n = len(ssh.scripts)
+    monkeypatch.setattr(server, "_ensure_warm_runner", _cold_runner)
+    out = await server._run_shell(pbs.app, "qdel 1", shape="login", agent_call=True)
+    assert out.phase == "cold_start" and len(ssh.scripts) == n
+
+
+async def _cold_runner(app, shape):
+    return "provisioning"
+
+
+async def test_a_stops_cancel_of_our_jobs_never_goes_over_it(pbs, monkeypatch):
+    """Only the cancel tool's qdel rides the user's connection: a stop's jobs="cancel" (and a deadline's abort) answer
+    from the login channel alone, as before."""
+    job, _native = await _queued_pbs(pbs)
+    ssh = _users_ssh(pbs)
+    _login_answers(monkeypatch, _COLD, only="HPCB_CANCEL_END")
+    rows = [jobs._ledger(pbs.app).job(job)]
+    out = await jobs.cancel_for_stop(pbs.app, rows)
+    assert out.failed and not any("qdel" in c for c in ssh.scripts) and pbs.sched.calls("qdel") == []

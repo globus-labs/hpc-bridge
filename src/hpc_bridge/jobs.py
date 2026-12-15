@@ -477,6 +477,43 @@ class Tick:
     readings: dict[str, meter.Reading] = field(default_factory=dict)   # job id -> reading
     error: str = ""
     busy: bool = False   # not read because a scheduler command of ours still holds the login channel: transient
+    via: str | None = None   # read over the user's own open SSH connection (`_over_users_ssh`): how, and why
+
+
+# ---- the user's own open SSH connection: the cancel's qdel/scancel and the meter's read, nothing else ----------------
+# Approved by the user (2026-12-15, #367/#368), narrowly: when hpc-bridge's login channel did not run one of these and
+# the user's shared connection (ControlMaster) to the bound facility is ALREADY open (`ssh -O check`), it runs over that
+# — BatchMode, ControlMaster=no, bounded by this — and the answer says so. Never a new login, never a prompt, never for
+# anything else (facility.remote `SlurmFacility.over_open_master`).
+SSH_FALLBACK_S = 60.0
+
+
+@dataclass
+class ViaSsh:
+    """A command run over the user's open SSH connection: what it printed (`text`, stdout then stderr), how to say it
+    went there (`via`), and, when it did not come back whole, why (`failed`)."""
+    text: str
+    via: str
+    failed: str | None = None
+
+
+async def _over_users_ssh(app: AppCtx, cmd: str, why: str) -> ViaSsh | None:
+    """`cmd` — the cancel's qdel/scancel of our job ids, or the meter's read, which hpc-bridge's login channel did not
+    run (`why`, in its words) — over the user's own shared connection to the bound facility when one is already open
+    (`over_open_master`); None when the facility has no SSH or none is open: nothing was sent."""
+    run = getattr(app.facility, "over_open_master", None)
+    if run is None or not _can_reach(app):
+        return None
+    try:
+        got = await run(cmd, timeout=SSH_FALLBACK_S, kept=app.pinned_masters)
+    except Exception as exc:  # noqa: BLE001 - its time ran out, ssh itself failed: said, never raised
+        return ViaSsh("", "over the user's own open SSH connection", failed=f"{type(exc).__name__}: {exc}"[:200])
+    if got is None:
+        return None
+    host, rc, out, err = got
+    via = f"over the user's own open SSH connection to {host}, as hpc-bridge's login channel did not answer ({why})"
+    text = f"{out or ''}\n{err or ''}"
+    return ViaSsh(text, via, failed=None if rc != 255 else (" ".join((err or "").split())[-200:] or "ssh failed"))
 
 
 def _state_of(r: meter.Reading, row: dict[str, Any]) -> str:
@@ -575,7 +612,8 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     their last count (review B3). `also_known`: jobs being adopted right now — counted by their reservation, not again
     as unledgered. `wait_s`: how long to wait for the login channel while an earlier scheduler command of ours still
     holds it (`_login_free`); a read the channel kept from running, or one still running past its own sync-wait, is
-    `busy` — transient, never a verdict."""
+    `busy` — transient, never a verdict. A read the login channel did not run goes over the user's own open SSH
+    connection when one is open (`_over_users_ssh`; `Tick.via` says so)."""
     led = _ledger(app)
     fac = facility_key(app)
     all_envs = led.envelopes(facility=fac)
@@ -597,16 +635,23 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     except Exception as exc:  # noqa: BLE001 - a cold or failed channel reads nothing; the ledger's view stands
         return Tick(False, error=f"{type(exc).__name__}: {exc}")
     raw = _text(out)
+    via = None
     if meter.END_MARK not in raw:
-        # its own read still running past the sync-wait, or the channel taken again meanwhile: the next call reads it
-        busy = getattr(out, "phase", None) == "running" or (batch.login_busy is not None
-                                                             and batch.login_busy(app) is not None)
         # in words about hpc-bridge's login channel, never the cold login shape's "allocating nodes…" (#368)
-        return Tick(False, error=(_unanswered_words(out) if _no_answer(out) else (
-            getattr(out, "notice", None) or raw.strip()[-200:] or "the login shape did not answer")), busy=busy)
+        why = (_unanswered_words(out) if _no_answer(out) else (
+            getattr(out, "notice", None) or raw.strip()[-200:] or "the login shape did not answer"))
+        ssh = await _over_users_ssh(app, cmd, why)   # the user's own open SSH connection reads it, if one is open
+        if ssh is None or meter.END_MARK not in ssh.text:
+            # its own read still running past the sync-wait, or the channel taken again meanwhile: the next call reads
+            busy = getattr(out, "phase", None) == "running" or (batch.login_busy is not None
+                                                                 and batch.login_busy(app) is not None)
+            if ssh is not None:
+                why += f"; nor did it come back {ssh.via.split(', as ')[0]} ({ssh.failed or 'no answer'})"
+            return Tick(False, error=why, busy=busy)
+        raw, via = ssh.text, ssh.via
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     now = _now()
-    t = Tick(True)
+    t = Tick(True, via=via)
     _link_block(app, led, jobs)
     if view.ok:
         # a job whose submit's fate is unknown (or a reservation whose admission did not finish): the accounting finds
@@ -1660,8 +1705,11 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
         return False, [], f"{type(exc).__name__}: {exc}"
     raw = _text(out)
     if meter.END_MARK not in raw:
-        return False, [], (_unanswered_words(out) if _no_answer(out) else
-                           raw.strip()[-200:] or "the login shape did not answer")
+        why = _unanswered_words(out) if _no_answer(out) else raw.strip()[-200:] or "the login shape did not answer"
+        ssh = await _over_users_ssh(app, cmd, why)   # the user's own open SSH connection reads it, if one is open
+        if ssh is None or meter.END_MARK not in ssh.text:
+            return False, [], why
+        raw = ssh.text
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     read_at = _now()
     since = meter.window(view, read_at, read_at)   # the envelope opens now at the earliest: nothing ended before counts
@@ -2340,6 +2388,8 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
                                                          array=bool(row.get("array_spec"))))):
             note += " " + estimate.strip()
         tool = "qstat" if scheduler_of(app) == "pbs" else "sacct"   # the accounting the meter reads (#368)
+        if t.ok and t.via:
+            note += f" (Read {t.via}.)"
         if not t.ok:
             # its row's metered_at: the last reading that listed it (one that did not never writes it: record_reading)
             note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
@@ -2364,6 +2414,8 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
             f"{_bills_note(einfo, inside=_holds_block(app, e))}."
             + ("" if einfo.owned else " Another session approved it: admitting more needs the user's yes again.")
             + _unledgered_note(einfo))
+    if t.ok and t.via:
+        note += f" (Read {t.via}.)"
     if not t.ok and (e.get("metered_at") or _has_login_shape(app)):   # (a facility endpoint's is never read)
         # its metered_at: the last reading that worked (a failed one never writes it)
         note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
@@ -2444,6 +2496,7 @@ class Cancelled:
     unrun: str | None = None
     maybe_sent: bool = False
     listed: set[str] | None = None
+    via: str | None = None   # sent over the user's own open SSH connection (`_over_users_ssh`): how, and why
 
     def why(self, native: str) -> str:
         return self.failed.get(native, "no answer")
@@ -2453,14 +2506,16 @@ _BENIGN = ("Invalid job id", "already completing or completed", "Unknown Job Id"
 
 
 async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = False,
-                   names: list[str] | None = None, listing: bool = False) -> Cancelled:
+                   names: list[str] | None = None, listing: bool = False, ssh: bool = False) -> Cancelled:
     """Cancel `natives` in ONE scheduler invocation (`scancel a b c` / `qdel a b c`), and by their name hpcb-<job id>
     the jobs of `names` whose scheduler id is unknown (a submit of unknown fate) — one login call, bounded (r3).
     `pending_only` (a job's drain): only what has not started — Slurm's `scancel --state=PENDING`; PBS's qdel has no
     such form, so the jobs and array subjobs of `natives` still queued, held or waiting are listed first (`qselect -T
     -s QHW`, which lists an array's subjobs and never its parent, whose qdel would end its running subjobs too) and
     only those are qdel'd: a running job runs on (review 2026-12, #4). A cancel by name honours it too. `listing`
-    (cancel's own): then, in the same call, which of `natives` the scheduler still lists as current (`_listed_cmd`)."""
+    (cancel's own): then, in the same call, which of `natives` the scheduler still lists as current (`_listed_cmd`).
+    `ssh` (the cancel tool's own, nothing else): a cancel the login channel did not run goes over the user's own open
+    SSH connection, when one is open (`_over_users_ssh`)."""
     ids = [n for n in natives if NATIVE_ID.fullmatch(n)]
     by_name = [n for n in (names or []) if JOB_ID.match(n)]
     if (not ids and not by_name) or not _can_reach(app):
@@ -2496,12 +2551,20 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
         why = f"{type(exc).__name__}: {exc}"
         return Cancelled(failed=dict.fromkeys(ids, why), text=str(exc), error=why)
     raw = _text(out)
+    via = None
     if "HPCB_CANCEL_END" not in raw:
         # the login channel did not run the cancel to its end — a cold login worker answers cold_start before anything
-        # is sent: said as such, never as the scheduler's answer ("cut short (rc ?)": #367)
+        # is sent: said as such, never as the scheduler's answer ("cut short (rc ?)": #367) — unless the user's own
+        # open SSH connection runs it (`_over_users_ssh`; a second qdel of a job the first ended is answered benignly)
         why = _unanswered_words(out)
-        return Cancelled(failed=dict.fromkeys(ids, why), text=raw, error=why, unrun=why, maybe_sent=_maybe_sent(out))
-    said = Cancelled(text=raw, listed=_listed(raw))
+        over = await _over_users_ssh(app, cmd, why) if ssh else None
+        if over is None or "HPCB_CANCEL_END" not in over.text:
+            if over is not None:   # it may have run there before it was cut off
+                why += f"; nor did it come back {over.via.split(', as ')[0]} ({over.failed or 'no answer'})"
+            return Cancelled(failed=dict.fromkeys(ids, why), text=raw, error=why, unrun=why,
+                             maybe_sent=_maybe_sent(out) or over is not None)
+        raw, via = over.text, over.via
+    said = Cancelled(text=raw, listed=_listed(raw), via=via)
     rc = re.search(r"HPCB_CAN_RC=(\d+)", raw)
     if ids and (rc is None or rc.group(1) != "0"):
         said.failed = _said_by_id(ids, re.findall(r"HPCB_CAN_SAID (.*)", raw), rc.group(1) if rc else None)
@@ -2628,7 +2691,7 @@ def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool =
     if refused:
         parts.append("the scheduler did NOT cancel " + ", ".join(f"{nid(j)} ({said.failed[nid(j)][:160]!r})"
                                                                   for j in refused))
-    return "; ".join(parts)
+    return "; ".join(parts) + (f" — sent {said.via}" if said.via and parts else "")
 
 
 def _end_unlisted(led: Ledger, rows: list[dict[str, Any]], listed: set[str] | None) -> None:
@@ -2736,7 +2799,7 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
                  or (j.get("state") == "reserved" and j["id"] not in app.jobs_admitting)]
         if natives or names:
             said = await _scancel(app, natives, pending_only=mode == "drain" and ident.startswith("job-"), names=names,
-                                  listing=True)
+                                  listing=True, ssh=True)
     # batch phase 3a (review round 1): an envelope's campaigns are its too — its drain drains them, its abort aborts
     # them (each its own pool only), and nothing of it is said to be over while one can still bill
     camp_left: list[CancelResult] = []
