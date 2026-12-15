@@ -1431,7 +1431,7 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
     campaign keeps whole."""
     led = _led(app)
     if not plan.facility:   # a facility endpoint's scheduler is never read (no channel): its envelope said so
-        e, wait = await jobs.first_reading(app, e, call="open_campaign", done="opened")
+        e, wait, _read = await jobs.first_reading(app, e, call="open_campaign", done="opened")
         if wait is not None:
             return _busy(app, e, plan, wait)
     if (why := jobs.unit_refusal(e, plan.unit, call="open_campaign")) is not None:   # a yes cannot fix it: refused

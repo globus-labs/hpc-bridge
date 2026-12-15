@@ -505,9 +505,12 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float)
         return False
     state = _state_of(r, j)
     upd = {"charged": r.charged, "committed": r.committed, "meter_source": r.source, "sched_state": r.state,
-           "metered_at": now, "array_counts": json.dumps(r.counts), "state": state, "reason": r.reason}
+           "array_counts": json.dumps(r.counts), "state": state, "reason": r.reason}
     if r.source not in ("missing", "squeue"):   # read: its exit code only once it ended with one (None until)
         upd["exit_code"] = r.exit_code
+        # when the meter last READ it: a reading that did not list it (a failed one makes every job `missing`) never
+        # moves it, so a stale view says its true age (`_last_read`, #368)
+        upd["metered_at"] = now
     if state not in JOB_LIVE and not j.get("ended_at"):
         upd["ended_at"] = now
     led.update_job(j["id"], **upd)
@@ -598,8 +601,9 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
         # its own read still running past the sync-wait, or the channel taken again meanwhile: the next call reads it
         busy = getattr(out, "phase", None) == "running" or (batch.login_busy is not None
                                                              and batch.login_busy(app) is not None)
-        return Tick(False, error=(getattr(out, "notice", None) or raw.strip()[-200:]
-                                  or "the login shape did not answer"), busy=busy)
+        # in words about hpc-bridge's login channel, never the cold login shape's "allocating nodes…" (#368)
+        return Tick(False, error=(_unanswered_words(out) if _no_answer(out) else (
+            getattr(out, "notice", None) or raw.strip()[-200:] or "the login shape did not answer")), busy=busy)
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     now = _now()
     t = Tick(True)
@@ -679,6 +683,17 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
 
 
 # ---- views -----------------------------------------------------------------------------------------------------------
+
+def _last_read(at: Any, now: float) -> str:
+    """How old a stale answer's view is, from the ledger's own timestamp of the last reading that worked (a job's or an
+    envelope's `metered_at`): "last read 1 h 24 m ago" — or that nothing has read it yet."""
+    if at is None:
+        return "nothing has read it yet"
+    s = max(0, int(now - float(at)))
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    age = (f"{d} d {h} h" if d else f"{h} h {m} m" if h else f"{m} m" if m else f"{s} s")
+    return f"last read {age} ago"
+
 
 def _hms(secs: float | None) -> str | None:
     if not secs:
@@ -1645,7 +1660,8 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
         return False, [], f"{type(exc).__name__}: {exc}"
     raw = _text(out)
     if meter.END_MARK not in raw:
-        return False, [], raw.strip()[-200:] or "the login shape did not answer"
+        return False, [], (_unanswered_words(out) if _no_answer(out) else
+                           raw.strip()[-200:] or "the login shape did not answer")
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     read_at = _now()
     since = meter.window(view, read_at, read_at)   # the envelope opens now at the earliest: nothing ended before counts
@@ -1810,22 +1826,42 @@ def open_envelope(app: AppCtx, req: EnvelopeRequest, p: Proposal, *, account: st
 
 
 async def first_reading(app: AppCtx, e: dict[str, Any], *, call: str, done: str
-                        ) -> tuple[dict[str, Any], tuple[str, str] | None]:
+                        ) -> tuple[dict[str, Any], tuple[str, str] | None, Tick]:
     """The meter reads before anything is admitted: the first admission into an envelope waits for ONE reading of what
-    else the user runs (review B3). (the envelope as read now, None) — or, when it has never been read and this read
-    failed, (it, (reason, words)): `busy`, transient (login_channel_busy: hpc-bridge's own channel; meter_unread: the
-    accounting), the yes kept on the open envelope — never a new spend question (review 2026-12, E1)."""
+    else the user runs (review B3). (the envelope as read now, None, this call's tick) — or, when it has never been read
+    and this read failed, (it, (reason, words), the tick): `busy`, transient (login_channel_busy: hpc-bridge's own
+    channel; meter_unread: the accounting), the yes kept on the open envelope — never a new spend question (review
+    2026-12, E1). The tick says whether THIS call read the scheduler (`_unread_refusal`)."""
     t = await tick(app, envelope_ids=[e["id"]], wait_s=LOGIN_BUSY_WAIT_S)
     e = _ledger(app).envelope(e["id"]) or e
     if t.ok or e.get("metered_at"):
-        return e, None
+        return e, None, t
     reason, why = (("login_channel_busy", f"hpc-bridge's login channel is busy ({t.error or 'no answer'})") if t.busy
                    else ("meter_unread", f"the scheduler's accounting could not be read just now "
                                          f"({t.error or 'no answer'})"))
     return e, (reason, wait_words(e, f"{why}, and envelope {e['id']} admits nothing until what else the user runs has "
                                      "been read once", call=call, done=done,
                                   tail="" if t.busy else (" If it keeps answering this, the accounting is down: tell "
-                                                          "the user." + close_words(e))))
+                                                          "the user." + close_words(e)))), t
+
+
+def _fits_at_last_charge(led: Ledger, e: dict[str, Any], need: float) -> bool:
+    """Whether a job needing `need` would fit in envelope `e` were every hold that rests on the meter's last view only
+    what that view says it had charged — the least each can hold, which a reading that finds it ended would show. (A
+    live job's hold as last read IS its worst case: what it charged plus what it can still bill; so "it would fit at
+    their last read values" can only mean at what they had charged.) Those holds: its live jobs with a scheduler id
+    (not a reservation, a campaign's or a swarm's, which hold their worst case whatever is read: `NOT_TICKED`), and the
+    jobs hpc-bridge did not start that it counted. When even that does not fit, no reading can make room: the refusal
+    is the envelope's (envelope_exhausted, #368)."""
+    held = 0.0
+    for j in led.jobs(envelope_id=e["id"]):
+        if j.get("state") in JOB_LIVE and j.get("native_id") and j.get("source") not in NOT_TICKED:
+            held += float(j.get("charged") or 0.0)
+        else:
+            held += job_hold(j)
+    un = json.loads(e.get("unledgered") or "[]")
+    held += sum(float(u.get("charged") or 0.0) for u in _counted(un, str(e.get("unit") or UNIT)))
+    return math.isfinite(held) and held + float(need) <= float(e["cap"]) + 1e-9
 
 
 def wait_words(e: dict[str, Any], why: str, *, call: str, done: str, tail: str = "") -> str:
@@ -2124,7 +2160,7 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
     if spec.walltime_s > deadline - _now():
         return _refused(f"the job's walltime ({_hms(spec.walltime_s)}) does not fit before envelope {e['id']}'s "
                         f"deadline ({iso_utc(deadline)}): it could never finish")
-    e, wait = await first_reading(app, e, call="submit_job", done="submitted")
+    e, wait, read = await first_reading(app, e, call="submit_job", done="submitted")
     if wait is not None:
         return JobStatus(phase="busy", reason=wait[0], terms=terms, envelope=envelope_info(app, e), notice=wait[1])
     if (why := unit_refusal(e, spec.unit, call="submit_job")) is not None:   # a yes cannot fix it: refused
@@ -2140,6 +2176,17 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
                         min_charge_h=spec.min_charge_h, deadline=deadline,
                         env=json.dumps(spec.env_rec) if spec.env_rec else None)
     except EnvelopeExhausted as exc:
+        if not read.ok and math.isfinite(exc.held) and _fits_at_last_charge(led, e, spec.worst_case):
+            # refused ONLY because jobs this call could not read are held at their worst case (#368): busy, the yes
+            # kept — a reading that finds some of them ended may make room — never a new spend question
+            info = envelope_info(app, led.envelope(e["id"]) or e)
+            return JobStatus(phase="busy", reason="meter_unread", terms=terms, envelope=info, notice=wait_words(
+                e, f"the scheduler could not be read just now ({read.error or 'no answer'}), and until it is, "
+                   f"envelope {e['id']} holds its jobs at their worst case: {fig_up(exc.held)} of {fig(exc.cap)} "
+                   f"{info.unit}, where this job needs {fig_up(exc.need)}. It would fit if a reading finds some of "
+                   "them ended", call="submit_job", done="submitted",
+                tail=" If it keeps answering this, the accounting is down: tell the user (they may raise the cap "
+                     "instead)." + close_words(e)))
         led.update_envelope(e["id"], state="exhausted")
         info = envelope_info(app, led.envelope(e["id"]) or e)
         if not math.isfinite(exc.held):   # the ledger failed closed on a hold it cannot read: said, never a figure
@@ -2292,19 +2339,22 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
               and (estimate := await queues.while_queued(app, str(row["native_id"]), batch.login_reader(app, bound),
                                                          array=bool(row.get("array_spec"))))):
             note += " " + estimate.strip()
+        tool = "qstat" if scheduler_of(app) == "pbs" else "sacct"   # the accounting the meter reads (#368)
+        if not t.ok:
+            # its row's metered_at: the last reading that listed it (one that did not never writes it: record_reading)
+            note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
+                     f"{_last_read(row.get('metered_at'), _now())}.)")
         if info.meter_source in ("missing", "squeue"):
-            note += (" sacct did not list it" + (" (it could not be read: " + t.error + ")" if t.error and not t.ok
-                                                 else "") + ": it is counted at its full walltime until sacct does.")
-        if not t.ok and info.meter_source not in ("missing", "squeue"):
-            note += f" (Not read just now: {t.error}; this is the ledger's last view.)"
+            note += (f" {tool} did not list it: it is counted at its full walltime until {tool} does." if t.ok else
+                     f" Until {tool} lists it, it is counted at its full walltime.")
         said = await _steward_words(app, row)
         return BatchStatus(kind="job", phase=_PHASE.get(str(row["state"]), "queued"), job=info,  # type: ignore[arg-type]
                            envelope=envelope_info(app, e) if e else None, notice=note + said + env_said + extra)
     e = led.envelope(ident)
     if e is None:
         return _status_refused(ident, f"no envelope {ident} in the ledger")
-    if e.get("facility") == facility_key(app):
-        await tick(app, envelope_ids=[ident])
+    t = (await tick(app, envelope_ids=[ident]) if e.get("facility") == facility_key(app)
+         else Tick(False, error="the envelope's facility is not the one bound here"))
     await stewards.close_ended(app, budget_s=stewards.STATUS_S)
     e = led.envelope(ident) or e
     einfo = envelope_info(app, e)
@@ -2314,6 +2364,10 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
             f"{_bills_note(einfo, inside=_holds_block(app, e))}."
             + ("" if einfo.owned else " Another session approved it: admitting more needs the user's yes again.")
             + _unledgered_note(einfo))
+    if not t.ok and (e.get("metered_at") or _has_login_shape(app)):   # (a facility endpoint's is never read)
+        # its metered_at: the last reading that worked (a failed one never writes it)
+        note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
+                 f"{_last_read(e.get('metered_at'), _now())}.)")
     phase = einfo.state if einfo.state != "proposed" else "open"
     return BatchStatus(kind="envelope", phase=phase, envelope=einfo, notice=note + extra)
 

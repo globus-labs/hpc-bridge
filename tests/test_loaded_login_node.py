@@ -318,3 +318,92 @@ async def test_a_job_still_exiting_after_the_qdel_is_said_listed_and_one_unread_
     assert again.status == "draining" and "still listed by the scheduler" not in words, words
     assert "not known" in words and native in words, words
 
+
+# ==== commit 3 (#368): the meter's words while the login channel is cold; a refusal only unread jobs cause ===========
+
+def _metered_long_ago(app, job_id, seconds):
+    """The job's (and its envelope's) last reading that worked as if made `seconds` ago."""
+    led = jobs._ledger(app)
+    row = led.job(job_id)
+    led.update_job(job_id, metered_at=time.time() - seconds)
+    led.update_envelope(row["envelope_id"], metered_at=time.time() - seconds)
+
+
+async def test_a_job_the_meter_cannot_read_names_qstat_on_pbs_and_says_how_old_the_view_is(pbs, monkeypatch):
+    job, _native = await _queued_pbs(pbs)
+    await jobs.status(pbs.app, job)                           # read once
+    _metered_long_ago(pbs.app, job, 3000)
+    pbs.sched.knob(qselect_fail=True)                         # a reading that fails: the job is "missing" since
+    await jobs.status(pbs.app, job)
+    assert jobs._ledger(pbs.app).job(job)["meter_source"] == "missing"
+    pbs.sched.knob(qselect_fail=False)
+    _login_answers(monkeypatch, _COLD)                        # and now the login channel is cold
+    st = await jobs.status(pbs.app, job)
+    words = st.notice or ""
+    assert "sacct" not in words and "qstat" in words, words
+    assert "this is the ledger's last view, last read 50 m ago" in words, words   # the last reading that WORKED
+    assert "allocating" not in words and "login channel is still starting" in words, words
+
+
+async def test_on_slurm_the_note_names_sacct(slurm):
+    out = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    slurm.sched.knob(hide_sacct=[out.job.native_id], hide_squeue=[out.job.native_id])
+    st = await jobs.status(slurm.app, out.job.job_id)
+    assert "sacct did not list it" in (st.notice or "") and "qstat" not in (st.notice or "")
+
+
+async def test_an_envelope_the_meter_cannot_read_says_it_is_the_ledgers_last_view_and_how_old(pbs, monkeypatch):
+    job, _native = await _queued_pbs(pbs)
+    await jobs.status(pbs.app, job)
+    _metered_long_ago(pbs.app, job, 2 * 3600 + 5 * 60)
+    _login_answers(monkeypatch, _COLD)
+    env = jobs._ledger(pbs.app).job(job)["envelope_id"]
+    st = await jobs.status(pbs.app, env)
+    words = st.notice or ""
+    assert "Not read just now" in words and "last read 2 h 5 m ago" in words, words
+    assert "allocating" not in words, words
+
+
+async def test_the_meters_error_never_relays_the_cold_login_shapes_allocating_words(pbs, monkeypatch):
+    await _queued_pbs(pbs)
+    _login_answers(monkeypatch, _COLD)
+    t = await jobs.tick(pbs.app)
+    assert not t.ok and "allocating" not in t.error and "login channel is still starting" in t.error, t.error
+
+
+async def test_a_job_that_fits_once_unread_jobs_are_read_is_busy_meter_unread_not_exhausted(pbs, monkeypatch):
+    """Envelope cap 10 (WORKQ: 4 units an hour). A 2-hour job (8) was read queued; then the meter cannot read. A 1-hour
+    job (4) does not fit while the unread job is held at its worst case, but would at what it had charged when last
+    read (nothing): busy, meter_unread — the yes kept, call again — never envelope_exhausted (a new spend question)."""
+    first = await _confirmed(pbs.app, command="sleep 3600", partition="workq", walltime="02:00:00",
+                             envelope={"cap": 10})
+    await jobs.status(pbs.app, first.job.job_id)               # read: queued, holding its 8
+    _login_answers(monkeypatch, _COLD)
+    from hpc_bridge import server
+
+    out = await server._submit_job(pbs.app, command="echo hi", partition="workq", walltime="01:00:00")
+    assert out.phase == "busy" and out.reason == "meter_unread", (out.phase, out.reason, out.notice)
+    assert "worst case" in (out.notice or "") and "no new yes" in (out.notice or ""), out.notice
+    env = jobs._ledger(pbs.app).envelope(first.envelope.envelope_id)
+    assert env["state"] != "exhausted", env
+
+
+async def test_a_job_that_would_not_fit_even_then_is_envelope_exhausted(pbs, monkeypatch):
+    first = await _confirmed(pbs.app, command="sleep 3600", partition="workq", walltime="02:00:00",
+                             envelope={"cap": 10})
+    await jobs.status(pbs.app, first.job.job_id)
+    _login_answers(monkeypatch, _COLD)
+    from hpc_bridge import server
+
+    out = await server._submit_job(pbs.app, command="echo hi", partition="workq", walltime="03:00:00")
+    assert out.phase == "needs_confirmation" and out.reason == "envelope_exhausted", (out.phase, out.reason)
+
+
+async def test_a_job_refused_while_the_meter_reads_fine_is_envelope_exhausted(pbs):
+    first = await _confirmed(pbs.app, command="sleep 3600", partition="workq", walltime="02:00:00",
+                             envelope={"cap": 10})
+    await jobs.status(pbs.app, first.job.job_id)
+    from hpc_bridge import server
+
+    out = await server._submit_job(pbs.app, command="echo hi", partition="workq", walltime="01:00:00")
+    assert out.phase == "needs_confirmation" and out.reason == "envelope_exhausted", (out.phase, out.reason)

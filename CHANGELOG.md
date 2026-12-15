@@ -28,6 +28,17 @@ installed plugin only when that version changes); git tags mark releases.
     scheduler still lists as current, in the same call (`qselect -u` / `squeue -u`, no history): one it lists no more
     has ended (`meter_source` "unlisted", its hold kept as last read), and "cancel sent, still listed by the scheduler"
     is said only where that read listed it — where it failed, that whether it ended is not known.
+  - (#368) a job's status note named `sacct` on PBS → `qstat` there (`sacct` on Slurm); a job the meter could not read
+    said "sacct did not list it (it could not be read: allocating nodes…)" — the last view read as the scheduler's word,
+    and the cold login shape's words as a block being allocated → every failed reading says "(Not read just now: …;
+    this is the ledger's last view, last read 50 m ago.)" (`jobs._last_read`, #369's rule, the same code) on the job's
+    and the envelope's status alike, and the meter's error is said in words about hpc-bridge's login channel
+    (`_unanswered_words`). A job's `metered_at` is now written only by a reading that listed it (a failed reading had
+    moved it, so the age would have read "just now"). A job refused only because jobs this call could not read are
+    held at their worst case — it would fit were each held at what it had charged when last read, the least it can
+    hold — answers `busy`, `meter_unread` (the yes kept, the same call again shortly) rather than
+    `envelope_exhausted`; one that would not fit even then, or refused while the meter reads fine, is
+    `envelope_exhausted` as before (`jobs._fits_at_last_charge`). Campaigns and blocks keep their refusals.
 - **A rebuild on a passcode facility asks for one sign-in, not two** (the same field report, Polaris, 2026-12-15; vault `Modules/connect.md`; `server._login_gate` / `_keep_pinned_master`, `connect._ride_pinned_master`, `AppCtx.pinned_masters`; proof `tests/test_one_signin_rebuild.py`). The teardown went over the shared connection the user opened to the endpoint's pinned login node (its address as the HostName); the bring-up after it built its target from the alias alone, whose ControlMaster socket is another (`%C` hashes the HostName), and asked for a second passcode → the teardown's gate keeps the pinned connection it rode, and the bring-up rides it while it is still open (same alias, user and socket directory; never a new login), landing on that login node and pinning it.
 - **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
   renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,
