@@ -1,0 +1,453 @@
+"""The one line a human reads first: a tool answer's headline.
+
+Every successful tool call answers with two text blocks — this headline, then the answer's JSON exactly as before —
+and the same `structuredContent` as before (the server's `_install_headlines`). An MCP host shows the content to the
+person watching; the first block tells them what happened (`polaris · compute block provisioning — allocating on debug
+· at most 0.25 NH`) before the JSON, which a host's box may cut off.
+
+A headline is ONE plain-text line, at most `MAX` characters, built deterministically from the answer's own fields and
+what the server knows of the call (`Call`: the tool, the bound facility, the shape it ran on, how long it took). It
+never carries agent-supplied free text verbatim (a command, its output, an argument echoed back), a secret, a token, a
+URL or a path: identifiers are shown only when they match the shape hpc-bridge gives them (a facility id, a queue name,
+a `job-…` id, a scheduler job id), and a notice is used only as a last resort, its first sentence scrubbed (`_gist`).
+
+One function per answer model (`_HEADLINES`), and a generic one (`_generic`) for any other answer: its status or phase
+and the gist of its notice. `headline` never raises.
+"""
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from .catalog.entry import CatalogSummary
+from .handoff import HandoffResult
+from .models import (
+    BatchStatus,
+    BlockTerms,
+    CampaignResult,
+    CancelResult,
+    ConnectFacilityResult,
+    EndpointStatus,
+    JobInfo,
+    JobStatus,
+    LoginShellResult,
+    LoginStatus,
+    NodeResult,
+    PreauthStatus,
+    ShellOutcome,
+    SwarmResult,
+)
+
+MAX = 140          # a headline's most characters (a host's tool row is about that wide)
+_SEP = " · "       # between a headline's parts
+
+
+@dataclass(frozen=True)
+class Call:
+    """What the server knows of the call beside its answer — none of it agent text. `tool`: the registered tool's name.
+    `facility`: the bound facility's key (None: nothing bound). `shape`: the shape the call ran on, when it names one of
+    the server's own (`login`, `compute`). `elapsed_s`: how long the call took, measured by the server."""
+
+    tool: str
+    facility: str | None = None
+    shape: str | None = None
+    elapsed_s: float | None = None
+
+
+def headline(result: Any, call: Call) -> str:
+    """The answer's headline: its model's own (`_HEADLINES`), else the generic one; never raises, never empty."""
+    try:
+        build = next((fn for kind, fn in _HEADLINES if isinstance(result, kind)), None)
+        if build is None and isinstance(result, list) and all(isinstance(x, CatalogSummary) for x in result):
+            build = _facilities
+        line = build(result, call) if build is not None else _generic(result, call)
+    except Exception:  # noqa: BLE001 - a headline is a courtesy: it must never fail the call
+        line = ""
+    return _fit(line) or _fit(f"{call.tool} answered")
+
+
+# ---- the safe pieces ------------------------------------------------------------------------------------------------
+
+_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")                 # a facility id, a queue, an account-free name
+_OUR_ID = re.compile(r"(?:batch|job|env|camp|swm|hnd|hoff)-[0-9a-f]{12}")   # an id hpc-bridge gave a record
+_TASK_ID = re.compile(r"(?:login|compute)-\d{1,9}")                     # a run_shell poll handle
+_REASON = re.compile(r"[a-z][a-z0-9_]{1,40}")                           # a reason the server names with a literal
+_WALLTIME = re.compile(r"(?:\d{1,3}-)?\d{1,3}:\d{2}(?::\d{2})?")
+_UNIT = re.compile(r"[A-Za-z][A-Za-z -]{0,23}")
+
+
+def _slug(value: Any, n: int = 32) -> str | None:
+    """`value` when it is a plain identifier (letters, digits, `.`, `_`, `-`), cut to `n` characters; else None."""
+    if not isinstance(value, str) or not _SLUG.fullmatch(value):
+        return None
+    return value if len(value) <= n else value[: n - 1] + "…"
+
+
+def _our_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and (_OUR_ID.fullmatch(value) or _TASK_ID.fullmatch(value)) else None
+
+
+def _reason(value: Any) -> str | None:
+    """A reason literal in words (`swarm_worker` → `swarm worker`); free text (an exception's words) is not shown."""
+    return value.replace("_", " ") if isinstance(value, str) and _REASON.fullmatch(value) else None
+
+
+def _walltime(value: Any) -> str | None:
+    return value if isinstance(value, str) and _WALLTIME.fullmatch(value) else None
+
+
+def _num(x: float) -> str:
+    """A spend or cost figure: two decimals, `<0.01` for a little, never `0.00` for something."""
+    if 0 < x < 0.01:
+        return "<0.01"
+    return f"{x:.2f}".rstrip("0").rstrip(".") if x < 100 else f"{x:.0f}"
+
+
+def _unit(unit: Any) -> str:
+    """A spend unit, short: node-hours → NH; another unit as the answer names it."""
+    if unit in (None, "node-hours"):
+        return "NH"
+    return unit if isinstance(unit, str) and _UNIT.fullmatch(unit) else ""
+
+
+def _elapsed(s: float | None) -> str | None:
+    """`2.1 s`, `45 s`, `3 min`."""
+    if s is None or s < 0:
+        return None
+    if s < 10:
+        return f"{s:.1f} s"
+    if s < 60:
+        return f"{int(s)} s"
+    return f"{int(s // 60)} min"
+
+
+def _spend(answer: Any) -> str | None:
+    """The session's spend, when the answer carries a figure above 0: `session 0.42 NH`."""
+    figure = getattr(answer, "session_spend", None)
+    if not isinstance(figure, int | float) or isinstance(figure, bool) or figure <= 0:
+        return None
+    return f"session {_num(float(figure))} {_unit(getattr(answer, 'session_spend_unit', None))}".rstrip()
+
+
+def _cost(t: BlockTerms | None) -> str | None:
+    """The most a block can cost, as its terms say: in the allocation's unit where they price it, else node-hours."""
+    if t is None:
+        return None
+    if isinstance(t.max_charge, int | float) and t.charge_unit and (unit := _unit(t.charge_unit)):
+        return f"at most {_num(float(t.max_charge))} {unit}"
+    if isinstance(t.max_node_hours, int | float):
+        return f"at most {_num(float(t.max_node_hours))} NH"
+    return None
+
+
+def _size(t: BlockTerms | None) -> str | None:
+    """A block's size and length, short: `1 node on debug for 00:15:00`."""
+    if t is None:
+        return None
+    nodes = f"{t.nodes} node{'s' if t.nodes != 1 else ''}" if isinstance(t.nodes, int) else "a block"
+    if isinstance(t.cores_asked, int) and not t.whole_node:
+        nodes = f"{t.cores_asked} core{'s' if t.cores_asked != 1 else ''}"
+    queue = _slug(t.queue)
+    length = _walltime(t.walltime)
+    return nodes + (f" on {queue}" if queue else "") + (f" for {length}" if length else "")
+
+
+_QUOTED = re.compile(r"(?<!\w)'[^'\n]{0,200}'(?!\w)|\"[^\"\n]{0,200}\"|`[^`\n]{0,200}`")
+_UNSAFE_TOKEN = re.compile(r"\S*[/\\@~$=]\S*|\S*://\S*|\b[A-Za-z0-9_-]{24,}\b")
+_FIRST_SENTENCE = re.compile(r"(.+?[.!?])(?:\s|$)", re.S)
+
+
+def _gist(notice: Any, n: int = 90) -> str | None:
+    """A notice's first sentence, scrubbed for a headline: quoted spans (a command, a name the agent gave), anything
+    path-, URL-, address- or assignment-like and long opaque strings (a token, a UUID) become `…`; cut to `n`."""
+    if not isinstance(notice, str) or not notice.strip():
+        return None
+    m = _FIRST_SENTENCE.match(notice.strip())
+    text = (m.group(1) if m else notice.strip()).rstrip(".")
+    text = _QUOTED.sub("…", text)
+    text = _UNSAFE_TOKEN.sub("…", text)
+    text = re.sub(r"[{}\[\]<>]", "", text)
+    text = re.sub(r"(?:…\s*){2,}", "… ", re.sub(r"\s+", " ", text)).strip()
+    if not text.strip("… "):
+        return None
+    return text if len(text) <= n else text[: n - 1].rsplit(" ", 1)[0] + "…"
+
+
+def _fit(line: str) -> str:
+    """One plain line of at most MAX characters: control characters and JSON brackets out (a reader that looks for the
+    first JSON value in a result's text must never find one here), cut at a word with `…`."""
+    line = re.sub(r"[\x00-\x1f\x7f{}\[\]]", " ", line or "")
+    line = re.sub(r"\s+", " ", line).strip(" ·—")
+    if len(line) <= MAX:
+        return line
+    return line[: MAX - 1].rsplit(" ", 1)[0].rstrip(" ·—,") + "…"
+
+
+def _join(*parts: str | None) -> str:
+    return _SEP.join(p for p in parts if p)
+
+
+def _lead(call: Call, facility: Any = None) -> str | None:
+    """Who the answer is about: the facility the call names in its answer when it is a plain id, else the bound one."""
+    return _slug(facility) or _slug(call.facility)
+
+
+def _job(native: Any) -> str | None:
+    """A scheduler job id: `22746797`, `1.pbsserver`, cut long."""
+    return _slug(native, 28)
+
+
+def _scheduler(name: Any) -> str:
+    return {"slurm": "Slurm", "pbs": "PBS"}.get(name, "") if isinstance(name, str) else ""
+
+
+# ---- one per answer model -------------------------------------------------------------------------------------------
+
+def _endpoint(st: EndpointStatus, call: Call) -> str:
+    if call.tool in ("stop_endpoint", "teardown_endpoint"):
+        return _stopped(st, call)
+    fac = _lead(call, st.block.facility if st.block is not None else None)
+    login = call.shape == "login"
+    what = "login node" if login else "compute block"
+    queue = _slug(st.partition) or (_slug(st.block.queue) if st.block is not None else None)
+    on = f" on {queue}" if queue and not login else ""
+    job = _job(st.block_job_id)
+    s = st.status
+    if s == "up":
+        head, more = f"{what} up{on}", f"job {job}" if job else None
+    elif s == "provisioning":
+        head = "login node coming up" if login else f"compute block provisioning — allocating{on}"
+        more = f"job {job}" if job else None
+    elif s == "needs_confirmation":
+        head, more = f"{what} needs your OK", _size(st.block)
+    elif s == "needs_account":
+        head, more = f"{what} needs an account", _size(st.block)
+    elif s == "refused":
+        head, more = "refused", _reason(st.reason) or _gist(st.notice)
+    else:   # down, draining, tearing_down
+        head, more = f"{what} {s.replace('_', ' ')}", _reason(st.reason) or _gist(st.notice, 70)
+    return _join(fac, head, more, _cost(st.block), _spend(st))
+
+
+def _stopped(st: EndpointStatus, call: Call) -> str:
+    """stop_endpoint's and teardown_endpoint's answer: did spend stop, or what still holds it."""
+    fac = _lead(call)
+    stop = call.tool == "stop_endpoint"
+    job = _job(st.block_job_id)
+    s = st.status
+    if s == "needs_confirmation":
+        asked = [f"{len(xs)} {kind}{'s' if len(xs) != 1 else ''}"
+                 for kind, xs in (("job", st.jobs), ("handoff", st.handoffs), ("swarm", st.swarms)) if xs]
+        head = f"{'stop' if stop else 'teardown'} asks first" + (f" about {', '.join(asked)}" if asked else "")
+        return _join(fac, head, "nothing changed yet", _spend(st))
+    if s == "down":
+        if st.spend_stopped is False:   # a facility endpoint's detach: its block bills on
+            head = "detached — a block may still bill"
+        elif stop:
+            head = "stopped — spend stopped" if st.spend_stopped else "stopped"
+        else:
+            head = "endpoint torn down"
+    elif s == "draining":
+        why = ("a block may still bill" if st.spend_stopped is False else "cancel not confirmed yet")
+        head = f"{'stop' if stop else 'teardown'}: draining — {why}"
+    elif s == "tearing_down":
+        head = "teardown still running"
+    elif s == "up":
+        head = f"{'stop' if stop else 'teardown'} not done — work still holds the block"
+    else:
+        head = f"{'stop' if stop else 'teardown'}: {s.replace('_', ' ')}"
+    return _join(fac, head, f"job {job}" if job else None, _spend(st))
+
+
+def _shell(out: ShellOutcome, call: Call) -> str:
+    fac = _lead(call)
+    where = f"{fac} login node" if fac and call.shape == "login" else fac
+    tool = call.tool
+    p = out.phase
+    if p == "complete":
+        took = _elapsed(call.elapsed_s) if tool != "poll_task" else None
+        if tool == "reset_session":
+            head = "session reset"
+        else:
+            head = (f"{tool} exit {out.exit_code}" if out.exit_code is not None else f"{tool} done") + (
+                f" in {took}" if took else "")
+        more = None
+    elif p == "running":
+        tid = _our_id(out.task_id)
+        head, more = "command still running", f"poll_task {tid}" if tid else None
+    elif p == "cold_start":
+        head, more = "compute block still coming up — nothing ran", None
+    elif p == "needs_confirmation":
+        head, more = "nothing ran — the compute block needs your OK", _cost(out.block)
+    elif p == "needs_account":
+        head, more = "nothing ran — needs an account", None
+    elif p == "env_building":
+        head, more = "nothing ran — its environment is still building", None
+    elif p == "refused":
+        head, more = "refused", _reason(out.reason) or _gist(out.notice)
+    else:   # failed
+        head, more = f"{tool} failed", _reason(out.reason) or _gist(out.notice, 70)
+    return _join(where, head, more, _spend(out))
+
+
+def _connect(res: ConnectFacilityResult, call: Call) -> str:
+    fac = _lead(call, res.facility)
+    p = res.phase
+    if p == "needs_account":
+        t = res.block
+        need = "account needed" if t is not None and t.account_required and not t.account else None
+        return _join(fac, "connected" + (", endpoint reused" if res.reused else ""),
+                     f"next block: {_size(t)}" if t is not None else None, need, _cost(t))
+    words = {
+        "provisioning": "bringing up the login node",
+        "needs_login": "Globus login needed",
+        "needs_preauth": "one-time SSH login needed, in your own terminal",
+        "choose_route": "two routes — choose facility or personal",
+        "proposed_facility_details": "login node probed — proposed details to review",
+        "needs_facility_details": "not in the registry — details needed",
+    }
+    if p in words:
+        return _join(fac, words[p])
+    return _join(fac, f"connect {p}", _gist(res.notice, 80))   # unsupported, failed
+
+
+def _facilities(items: list[CatalogSummary], call: Call) -> str:
+    if not items:
+        return "no facility matches"
+    ids = [i for i in (_slug(x.id, 24) for x in items) if i]
+    head = f"{len(items)} facilit{'y' if len(items) == 1 else 'ies'}"
+    return f"{head}: {', '.join(ids)}" if ids else head
+
+
+def _login(st: LoginStatus, call: Call) -> str:
+    return {"logged_in": "Globus login: signed in", "needs_login": "Globus login needed — open the link it gives",
+            "failed": "Globus login failed"}.get(st.phase, f"Globus login: {st.phase}")
+
+
+def _preauth(st: PreauthStatus, call: Call) -> str:
+    return {"opened": "SSH connection opened", "needs_terminal": "SSH login needed in your own terminal",
+            "failed": "one-time SSH login failed"}.get(st.phase, f"SSH login: {st.phase}")
+
+
+def _login_shell(out: LoginShellResult, call: Call) -> str:
+    took = _elapsed(call.elapsed_s)
+    fac = _lead(call)
+    return _join(f"{fac} login node" if fac else "login node",
+                 f"login_shell exit {out.exit_code}" + (f" in {took}" if took else ""))
+
+
+def _job_phrase(phase: str, job: JobInfo | None, scheduler: Any = None) -> str:
+    """`queued as Slurm 22746797`, `running`, `done, exit 0`."""
+    native = _job(job.native_id) if job is not None else None
+    sched = _scheduler(scheduler)
+    if phase in ("queued", "running") and native:
+        return f"{phase} as {sched + ' ' if sched else 'job '}{native}"
+    if phase in ("done", "failed") and job is not None and job.exit_code is not None:
+        return f"{phase}, exit {job.exit_code}"
+    return phase.replace("_", " ")
+
+
+def _counts(c: Any) -> str | None:
+    parts = [f"{n} {k.replace('_', ' ')}" for k in ("done", "in_flight", "backlog", "failed", "lost", "cancelled")
+             if isinstance(n := getattr(c, k, 0), int) and n]
+    return ", ".join(parts) or None
+
+
+def _batch(st: BatchStatus, call: Call) -> str:
+    rid = _our_id(st.batch_id)
+    phase = st.phase.replace("_", " ")
+    if st.kind == "job":
+        return _join(_our_id(st.job.job_id) if st.job is not None else rid, _job_phrase(st.phase, st.job))
+    if st.kind == "envelope" and st.envelope is not None:
+        e = st.envelope
+        return _join(_our_id(e.envelope_id), e.state, f"{_num(e.spent)} of {_num(e.cap)} {_unit(e.unit)} spent")
+    if st.kind == "list":
+        n = st.total if isinstance(st.total, int) else len(st.entries)
+        return f"ledger: {n} record{'s' if n != 1 else ''}"
+    if st.kind == "campaign" and st.campaign is not None:
+        return _join(_our_id(st.campaign.campaign_id), phase, _counts(st.counts))
+    if st.kind == "swarm" and st.swarm is not None:
+        n = len(st.swarm.nodes)
+        return _join(_our_id(st.swarm.swarm_id), st.swarm.state, f"{n} node{'s' if n != 1 else ''}")
+    more = _reason(st.reason) if st.phase in ("refused", "needs_confirmation", "needs_sizing") else _counts(st.counts)
+    return _join(rid or call.tool, phase, more or (f"{st.tasks} rows" if st.tasks else None), _spend(st))
+
+
+def _submitted(st: JobStatus, call: Call) -> str:
+    jid = _our_id(st.job.job_id) if st.job is not None else None
+    sched = st.terms.scheduler if st.terms is not None else None
+    if st.phase == "needs_confirmation":
+        worst = (f"worst case {_num(st.terms.worst_case)} {_unit(st.terms.unit)}" if st.terms is not None else None)
+        return _join("job needs your OK", _reason(st.reason), worst)
+    if st.phase in ("refused", "busy", "needs_account"):
+        return _join(f"submit_job {st.phase.replace('_', ' ')}", _reason(st.reason))
+    return _join(jid or "job", _job_phrase(st.phase, st.job, sched))
+
+
+def _cancelled(res: CancelResult, call: Call) -> str:
+    rid = _our_id(res.id)
+    more = f"{res.in_flight} still in flight" if res.status == "draining" and res.in_flight else None
+    left = f"{len(res.blocks_left)} block{'s' if len(res.blocks_left) != 1 else ''} may still bill" if (
+        res.blocks_left) else None
+    return _join(rid or "cancel", f"cancel ({res.mode}): {res.status}", more, left)
+
+
+def _handoff(res: HandoffResult, call: Call) -> str:
+    words = {"needs_confirmation": "needs your OK", "validating": "validating — its check is out",
+             "exported": "exported", "needs_account": "needs an account", "env_building": "environment building"}
+    return _join("handoff", words.get(res.phase, res.phase.replace("_", " ")), _reason(res.reason))
+
+
+def _campaign(res: CampaignResult, call: Call) -> str:
+    cid = _our_id(res.campaign.campaign_id) if res.campaign is not None else None
+    if res.phase == "needs_confirmation" and res.terms is not None:
+        return _join("campaign needs your OK", f"up to {res.terms.max_blocks} blocks",
+                     f"worst case {_num(res.terms.worst_case)} {_unit(res.terms.unit)}")
+    return _join(cid or "campaign", res.phase.replace("_", " "), _reason(res.reason))
+
+
+def _swarm(res: SwarmResult, call: Call) -> str:
+    sid = _our_id(res.swarm.swarm_id) if res.swarm is not None else None
+    if res.phase == "needs_confirmation":
+        size = (f"{res.terms.agents} agents, {res.terms.nodes_per_job} nodes, at most {_num(res.terms.cap)} "
+                f"{_unit(res.terms.unit)}" if res.terms is not None else None)
+        return _join(sid or "swarm", "needs the user's own confirmation in their terminal", size)
+    if res.phase == "open":
+        native = _job(res.job.native_id) if res.job is not None else None
+        return _join(sid or "swarm", "open", f"job {native}" if native else None)
+    return _join(sid or "swarm", "refused", _reason(res.reason))
+
+
+def _node(res: NodeResult, call: Call) -> str:
+    if res.phase == "assigned":
+        n = res.node.node if res.node is not None else None
+        return _join(_our_id(res.swarm_id), f"node {n} assigned" if n is not None else "node assigned",
+                     _our_id(res.handle))
+    return _join(_our_id(res.swarm_id) or "assign_node", "refused", _reason(res.reason))
+
+
+def _generic(result: Any, call: Call) -> str:
+    """Any other answer: its status or phase, and the gist of its notice."""
+    state = getattr(result, "status", None) or getattr(result, "phase", None)
+    state = state.replace("_", " ") if isinstance(state, str) and _REASON.fullmatch(state) else None
+    gist = _gist(getattr(result, "notice", None))
+    return _join(call.tool, state, gist) if state or gist else f"{call.tool} answered"
+
+
+_HEADLINES: tuple[tuple[type, Callable[[Any, Call], str]], ...] = (
+    (EndpointStatus, _endpoint),
+    (ShellOutcome, _shell),
+    (ConnectFacilityResult, _connect),
+    (LoginStatus, _login),
+    (PreauthStatus, _preauth),
+    (LoginShellResult, _login_shell),
+    (BatchStatus, _batch),
+    (JobStatus, _submitted),
+    (CancelResult, _cancelled),
+    (HandoffResult, _handoff),
+    (CampaignResult, _campaign),
+    (SwarmResult, _swarm),
+    (NodeResult, _node),
+)

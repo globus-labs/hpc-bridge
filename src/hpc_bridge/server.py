@@ -20,7 +20,7 @@ from typing import Any, Literal, NamedTuple, ParamSpec, TypeVar
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 
 from . import (
     batch,
@@ -28,6 +28,7 @@ from . import (
     config,
     connect,
     dispatch,
+    display,
     earlier,
     envs,
     handoff,
@@ -95,6 +96,7 @@ from .context import (  # noqa: F401 - re-exported: tools + tests import them fr
     _idle_release_s,
     _no_facility_bound,
     _supported_shapes,
+    facility_key,
 )
 from .cost import (  # noqa: F401 - re-exported
     _bank_warm_interval,
@@ -199,6 +201,7 @@ from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH sche
     _summarize_pilot,
 )
 from .session_shell import Session
+from .shapes import SHAPES
 from .terms import (
     block_terms,
     queue_word,
@@ -423,6 +426,57 @@ def _install_journal(server: FastMCP) -> None:
         return res
 
     tm.call_tool = call_tool  # type: ignore[method-assign]
+
+
+def _install_headlines(server: FastMCP) -> None:
+    """Every successful tool answer leads with ONE human-readable line (display.headline): its content becomes
+    [the headline, the answer's JSON exactly as before], and its `structuredContent` is exactly as before — the complete
+    answer, for any host or reader that renders from it. A tool call that raises (an error result, `isError`) is left
+    alone, and so is a call that asks for the raw answer (`convert_result` false: tests, and nothing else).
+
+    Done here, in one place, as the journal is: the tool runs unconverted, its headline is built from the model it
+    returned, and FastMCP's own conversion (`fn_metadata.convert_result`, what Tool.run applies) makes the content and
+    the structured payload, so neither changes. The journal, installed after this, still records the structured payload
+    (`_journal_result`)."""
+    tm = server._tool_manager
+    inner = tm.call_tool
+
+    async def call_tool(name: str, arguments: dict, context: Any = None, convert_result: bool = False) -> Any:
+        if not convert_result:
+            return await inner(name, arguments, context=context, convert_result=False)
+        t0 = time.monotonic()
+        raw = await inner(name, arguments, context=context, convert_result=False)
+        tool = tm.get_tool(name)
+        if tool is None:   # (inner found it: it ran)
+            raise ToolError(f"Unknown tool: {name}")
+        try:
+            out = tool.fn_metadata.convert_result(raw)
+        except Exception as exc:   # as Tool.run words a failed conversion
+            raise ToolError(f"Error executing tool {name}: {exc}") from exc
+        try:
+            call = _call_of(name, tool, arguments, context, time.monotonic() - t0)
+        except Exception:  # noqa: BLE001 - a headline is a courtesy: it never fails the call
+            call = display.Call(tool=name)
+        line = display.headline(raw, call)
+        if isinstance(out, tuple) and len(out) == 2:   # (content, structured): every hpc-bridge tool's answer
+            return [TextContent(type="text", text=line), *out[0]], out[1]
+        return out   # a CallToolResult a tool built itself: as it is
+
+    tm.call_tool = call_tool  # type: ignore[method-assign]
+
+
+def _call_of(name: str, tool: Any, arguments: dict, context: Any, elapsed_s: float) -> display.Call:
+    """What a headline may say of the call beside its answer, none of it agent text: the bound facility's key (none
+    with nothing bound), the shape it ran on (only one of the server's own), how long it took."""
+    app = _app_of((context,), {})
+    facility = None
+    if app is not None and not _no_facility_bound(app):
+        facility = facility_key(app)
+    shape = None
+    if "shape" in (getattr(tool, "parameters", None) or {}).get("properties", {}):
+        asked = (arguments or {}).get("shape", DEFAULT_SHAPE)
+        shape = asked if asked in SHAPES else None
+    return display.Call(tool=name, facility=facility, shape=shape, elapsed_s=elapsed_s)
 
 
 @mcp.resource(_GUIDANCE_URI, name="driving-hpc operational guidance", mime_type="text/markdown")
@@ -5403,6 +5457,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
         tool(assign_node)
     else:
         _refuse_reach_starts(server)
+    _install_headlines(server)   # after the refusals: a refused call raises, and an error result gets no headline
 
 
 _register_tools(mcp, reach=REACH)

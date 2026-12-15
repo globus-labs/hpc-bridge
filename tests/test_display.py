@@ -1,0 +1,340 @@
+"""Every successful tool answer leads with one line a human reads first (hpc_bridge.display; server
+`_install_headlines`): its content is [the headline, the answer's JSON exactly as before], its structuredContent exactly
+as before, and an error result as before. The headline is one plain line, at most display.MAX characters, built from
+the answer's own fields and what the server knows of the call — never agent text, a secret, a URL or a path."""
+from __future__ import annotations
+
+import json
+import re
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
+import pytest
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from pydantic import BaseModel
+
+from hpc_bridge import display, server
+from hpc_bridge.catalog.entry import CatalogSummary, RouteSummary
+from hpc_bridge.display import Call, headline
+from hpc_bridge.handoff import HandoffResult
+from hpc_bridge.models import (
+    BatchCounts,
+    BatchStatus,
+    BlockTerms,
+    CampaignInfo,
+    CampaignResult,
+    CampaignTerms,
+    CancelResult,
+    ConnectFacilityResult,
+    EndpointStatus,
+    EnvelopeInfo,
+    JobInfo,
+    JobStatus,
+    JobTerms,
+    LoginShellResult,
+    LoginStatus,
+    NodeResult,
+    PreauthStatus,
+    ShellOutcome,
+    SwarmInfo,
+    SwarmNode,
+    SwarmResult,
+    SwarmStatus,
+    SwarmTerms,
+)
+from tests.test_server import _Ctx
+
+# What must never reach a headline: a path, a URL with its query, an address, an opaque string, a command, its output
+SECRET = "hunter2-AbCdEf0123456789AbCdEf0123456789"
+NASTY = (f"Wrote /home/alice/.ssh/id_ed25519 and https://auth.globus.org/v2/oauth2?code={SECRET}. Ran `sbatch "
+         f"--wrap 'cat {SECRET}'` as alice@login1. More text.")
+FORBIDDEN = ("/home", "https", "globus.org", SECRET, "alice", "sbatch", "id_ed25519", "{", "}", "[", "]", "\n")
+
+
+def _terms(**kw) -> BlockTerms:
+    base = dict(facility="polaris", queue="debug", queue_source="registry", account="proj", account_source="this_call",
+                nodes=1, walltime="00:10:00", max_node_hours=0.17)
+    return BlockTerms(**{**base, **kw})
+
+
+def _job(**kw) -> JobInfo:
+    return JobInfo(**{"job_id": "job-0123456789ab", "native_id": "22746797", "state": "queued", **kw})
+
+
+# one sample per answer model, each with agent text, a path and a secret where a field can hold them
+SAMPLES: list[tuple[str, BaseModel, Call]] = [
+    ("connect needs_account", ConnectFacilityResult(phase="needs_account", facility="polaris", reused=True,
+                                                    block=_terms(account=None, account_required=True), notice=NASTY),
+     Call("connect_facility", facility="polaris")),
+    ("connect provisioning", ConnectFacilityResult(phase="provisioning", facility="anvil", notice=NASTY),
+     Call("connect_facility", facility="anvil")),
+    ("connect failed, free-text facility", ConnectFacilityResult(phase="failed", facility=f"my box; cat {SECRET}",
+                                                                 notice=NASTY), Call("connect_facility")),
+    ("ensure provisioning", EndpointStatus(status="provisioning", block_state="provisioning", partition="debug",
+                                           block=_terms(), notice=NASTY, session_spend=0.0,
+                                           session_spend_unit="node-hours"),
+     Call("ensure_endpoint_up", facility="polaris", shape="compute")),
+    ("ensure up", EndpointStatus(status="up", block_state="warm", partition="debug", block_job_id="1.pbsserver",
+                                 session_spend=0.42, session_spend_unit="node-hours", notice=NASTY),
+     Call("ensure_endpoint_up", facility="polaris", shape="compute")),
+    ("ensure needs_confirmation", EndpointStatus(status="needs_confirmation", block_state="cold", block=_terms(),
+                                                 notice=NASTY), Call("ensure_endpoint_up", facility="polaris")),
+    ("ensure login up", EndpointStatus(status="up", block_state="warm", notice=NASTY),
+     Call("ensure_endpoint_up", facility="anvil", shape="login")),
+    ("ensure down", EndpointStatus(status="down", block_state="cold", reason=f"RuntimeError: {SECRET}",
+                                   notice=NASTY), Call("ensure_endpoint_up", facility="anvil", shape="compute")),
+    ("stop down", EndpointStatus(status="down", block_state="cold", spend_stopped=True, notice=NASTY),
+     Call("stop_endpoint", facility="anvil")),
+    ("stop draining", EndpointStatus(status="draining", block_state="warm", spend_stopped=False,
+                                     block_job_id="1.pbsserver", notice=NASTY), Call("stop_endpoint", facility="x")),
+    ("stop asks", EndpointStatus(status="needs_confirmation", block_state="warm", jobs=[_job()], notice=NASTY),
+     Call("stop_endpoint", facility="anvil")),
+    ("teardown down", EndpointStatus(status="down", block_state="cold", notice=NASTY),
+     Call("teardown_endpoint", facility="anvil")),
+    ("run_shell complete", ShellOutcome(phase="complete", block_state="warm", exit_code=0,
+                                        stdout=f"SECRET={SECRET}\n/home/alice", notice=NASTY),
+     Call("run_shell", facility="anvil", shape="compute", elapsed_s=2.14)),
+    ("run_shell login", ShellOutcome(phase="complete", block_state="warm", exit_code=2, stderr_snippet=SECRET),
+     Call("run_shell", facility="anvil", shape="login", elapsed_s=0.4)),
+    ("run_shell running", ShellOutcome(phase="running", block_state="warm", task_id="compute-3", notice=NASTY),
+     Call("run_shell", facility="anvil", shape="compute", elapsed_s=120.0)),
+    ("run_shell failed", ShellOutcome(phase="failed", block_state="cold", reason=f"Boom: {SECRET}", notice=NASTY),
+     Call("run_shell", facility="anvil", shape="compute", elapsed_s=1.0)),
+    ("poll_task complete", ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout=SECRET),
+     Call("poll_task", facility="anvil", elapsed_s=0.2)),
+    ("login_shell", LoginShellResult(exit_code=0, stdout=SECRET, notice=NASTY),
+     Call("login_shell", facility="anvil", elapsed_s=1.3)),
+    ("authenticate", LoginStatus(phase="needs_login", login_url=f"https://auth.globus.org/x?state={SECRET}",
+                                 notice=NASTY), Call("authenticate")),
+    ("complete_preauth", PreauthStatus(phase="needs_terminal", preauth_command="ssh -o X=1 alice@login1",
+                                       notice=NASTY), Call("complete_preauth")),
+    ("status job", BatchStatus(kind="job", phase="queued", job=_job()), Call("status")),
+    ("status batch", BatchStatus(kind="batch", batch_id="batch-0123456789ab", phase="admitting", tasks=40,
+                                 counts=BatchCounts(done=12, failed=1, in_flight=4)), Call("status")),
+    ("status refused, free-text id", BatchStatus(batch_id=f"/home/{SECRET}", phase="refused",
+                                                 reason=f"ValueError: {SECRET}", notice=NASTY), Call("status")),
+    ("status envelope", BatchStatus(kind="envelope", phase="open", envelope=EnvelopeInfo(
+        envelope_id="env-0123456789ab", state="open", cap=10, spent=1.25, deadline="2026-12-15")), Call("status")),
+    ("status swarm", BatchStatus(kind="swarm", phase="open", swarm=SwarmStatus(
+        swarm_id="swm-0123456789ab", state="open", nodes=[SwarmNode(node=0, state="free")])), Call("status")),
+    ("submit_job queued", JobStatus(phase="queued", job=_job(), terms=JobTerms.model_construct(scheduler="slurm")),
+     Call("submit_job")),
+    ("submit_job needs_confirmation", JobStatus(phase="needs_confirmation", reason="envelope_needed",
+                                                terms=JobTerms.model_construct(worst_case=2.0, unit="node-hours")),
+     Call("submit_job")),
+    ("cancel", CancelResult(id="batch-0123456789ab", status="draining", in_flight=3, notice=NASTY), Call("cancel")),
+    ("export_handoff", HandoffResult(phase="refused", reason="mep_min_blocks", path="/home/alice/x", notice=NASTY),
+     Call("export_handoff")),
+    ("open_campaign", CampaignResult(phase="needs_confirmation", terms=CampaignTerms.model_construct(
+        max_blocks=4, worst_case=12.5, unit="node-hours"), notice=NASTY), Call("open_campaign")),
+    ("open_campaign open", CampaignResult(phase="open", campaign=CampaignInfo(campaign_id="camp-0123456789ab",
+                                                                              state="open", token=1)),
+     Call("open_campaign")),
+    ("open_swarm", SwarmResult(phase="needs_confirmation", terms=SwarmTerms.model_construct(
+        agents=3, nodes_per_job=3, cap=6.0, unit="node-hours"), confirm_command=f"hpc-bridge confirm {SECRET}",
+        notice=NASTY), Call("open_swarm")),
+    ("open_swarm open", SwarmResult(phase="open", swarm=SwarmInfo(swarm_id="swm-0123456789ab", state="open",
+                                                                  requested_at=1.0), job=_job()), Call("open_swarm")),
+    ("assign_node", NodeResult(phase="assigned", swarm_id="swm-0123456789ab", handle="hnd-0123456789ab",
+                               node=SwarmNode(node=2, state="assigned")), Call("assign_node")),
+]
+
+
+@pytest.mark.parametrize("label,answer,call", SAMPLES, ids=[s[0] for s in SAMPLES])
+def test_a_headline_is_one_short_plain_line_with_no_agent_text_secret_or_path(label, answer, call):
+    line = headline(answer, call)
+    assert line and len(line) <= display.MAX, line
+    assert headline(answer.model_copy(deep=True), call) == line   # deterministic: the same answer, the same line
+    for bad in FORBIDDEN:
+        assert bad not in line, (bad, line)
+
+
+def test_every_answer_model_has_its_own_headline():
+    """Each result model a tool returns is in the table (the generic line is only for anything else)."""
+    tools = FastMCP("probe")
+    server._register_tools(tools, reach=True)
+    models = set()
+    for t in tools._tool_manager.list_tools():
+        out = t.fn_metadata.output_model
+        models.add(out.__name__ if not t.fn_metadata.wrap_output else "list")
+    covered = {kind.__name__ for kind, _ in display._HEADLINES} | {"list"}
+    assert models <= covered, models - covered
+
+
+@pytest.mark.parametrize("answer,call,want", [
+    (SAMPLES[0][1], SAMPLES[0][2],
+     "polaris · connected, endpoint reused · next block: 1 node on debug for 00:10:00 · account needed · at most "
+     "0.17 NH"),
+    (SAMPLES[3][1], SAMPLES[3][2], "polaris · compute block provisioning — allocating on debug · at most 0.17 NH"),
+    (SAMPLES[4][1], SAMPLES[4][2], "polaris · compute block up on debug · job 1.pbsserver · session 0.42 NH"),
+    (SAMPLES[12][1], SAMPLES[12][2], "anvil · run_shell exit 0 in 2.1 s"),
+    (SAMPLES[13][1], SAMPLES[13][2], "anvil login node · run_shell exit 2 in 0.4 s"),
+    (SAMPLES[14][1], SAMPLES[14][2], "anvil · command still running · poll_task compute-3"),
+    (SAMPLES[20][1], SAMPLES[20][2], "job-0123456789ab · queued as job 22746797"),
+    (SAMPLES[25][1], SAMPLES[25][2], "job-0123456789ab · queued as Slurm 22746797"),
+    (SAMPLES[8][1], SAMPLES[8][2], "anvil · stopped — spend stopped"),
+    (SAMPLES[9][1], SAMPLES[9][2], "x · stop: draining — a block may still bill · job 1.pbsserver"),
+    (SAMPLES[10][1], SAMPLES[10][2], "anvil · stop asks first about 1 job · nothing changed yet"),
+])
+def test_what_a_headline_leads_with(answer, call, want):
+    assert headline(answer, call) == want
+
+
+def test_a_free_text_facility_or_id_is_never_shown():
+    """connect_facility echoes the facility argument; status a refused id: shown only when it is a plain id."""
+    assert headline(SAMPLES[2][1], SAMPLES[2][2]).startswith("connect failed")
+    assert headline(SAMPLES[2][1], Call("connect_facility", facility="anvil")).startswith("anvil · connect failed")
+    assert headline(SAMPLES[22][1], SAMPLES[22][2]) == "status · refused"
+
+
+def test_list_facilities_names_their_ids():
+    route = RouteSummary(route="facility", can="compute", needs="an account", proven="2026-12-01")
+    items = [CatalogSummary(subject=f"x:{i}", id=i, facility="F", description="d", display_name="D",
+                            provenance="curated", routes=[route], scheduler="slurm") for i in ("anvil", "polaris")]
+    assert headline(items, Call("list_facilities")) == "2 facilities: anvil, polaris"
+    assert headline([], Call("list_facilities")) == "no facility matches"
+
+
+def test_any_other_answer_gets_the_generic_line_and_a_scrubbed_gist():
+    class Other(BaseModel):
+        status: str = "draining"
+        notice: str = NASTY
+
+    line = headline(Other(), Call("some_tool"))
+    assert line.startswith("some_tool · draining · Wrote … and …"), line
+    assert all(bad not in line for bad in FORBIDDEN), line
+
+
+def test_a_headline_never_raises_and_is_never_empty():
+    class Boom:
+        @property
+        def status(self):
+            raise RuntimeError("no")
+
+    assert headline(Boom(), Call("x")) == "x answered"
+    assert headline(None, Call("x")) == "x answered"
+
+
+def test_a_long_headline_is_cut_at_a_word():
+    many = [CatalogSummary(subject=f"x:{i}", id=f"facility-number-{i:03d}", facility="F", description="d",
+                           display_name="D", provenance="curated", routes=[], scheduler="slurm") for i in range(40)]
+    line = headline(many, Call("list_facilities"))
+    assert len(line) <= display.MAX and line.endswith("…") and line.startswith("40 facilities: ")
+
+
+def test_the_gist_scrubs_quotes_paths_urls_addresses_and_opaque_strings():
+    gist = display._gist("allocating nodes on 'debug'… See /tmp/x.log, ~/.ssh/config, a=b, "
+                         "e8215b77-c6ab-4995-900e-d3798a0b90fd and `squeue -u alice`. Second sentence.")
+    assert gist is not None and "Second" not in gist
+    for bad in ("debug", "/tmp", ".ssh", "a=b", "e8215b77", "squeue"):
+        assert bad not in gist, (bad, gist)
+
+
+# ---- the central hook --------------------------------------------------------------------------------------------
+
+def _server(reach: bool = False, app=None) -> FastMCP:
+    """A server as `hpc-bridge` starts one (its tools from `_register_tools`), bound to `app`."""
+    @asynccontextmanager
+    async def life(_s):
+        yield app if app is not None else SimpleNamespace(swarms={}, ledger=None)
+
+    srv = FastMCP("endpoint", lifespan=life)
+    server._register_tools(srv, reach=reach)
+    return srv
+
+
+async def test_the_hook_leads_with_the_headline_and_keeps_the_json_and_structured_content(monkeypatch):
+    answer = ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="hi\n", session_spend=0.5,
+                          session_spend_unit="node-hours")
+
+    async def fake_poll(app, task_id, wait):
+        return answer.model_copy(deep=True)
+
+    monkeypatch.setattr(server, "_poll_task", fake_poll)
+    srv = _server()
+    tool = srv._tool_manager.get_tool("poll_task")   # the answer as FastMCP converts it, with no hook
+    content, structured = await tool.run({"task_id": "compute-1"}, context=_Ctx(SimpleNamespace()),
+                                         convert_result=True)
+    async with create_connected_server_and_client_session(srv._mcp_server) as client:
+        got = await client.call_tool("poll_task", {"task_id": "compute-1"})
+    assert not got.isError
+    assert got.structuredContent == structured                      # exactly as before
+    assert [b.text for b in got.content[1:]] == [b.text for b in content]   # the JSON, exactly as before
+    assert len(got.content) == 2 and json.loads(got.content[1].text) == structured
+    assert got.content[0].text == "poll_task exit 0 · session 0.5 NH"
+
+
+async def test_a_list_answer_keeps_every_block_after_the_headline(monkeypatch):
+    route = RouteSummary(route="personal", can="everything", needs="ssh", proven="2026-12-01")
+    items = [CatalogSummary(subject=f"x:{i}", id=i, facility="F", description="d", display_name="D",
+                            provenance="curated", routes=[route], scheduler="slurm") for i in ("anvil", "delta")]
+
+    async def two(query=""):
+        return items
+
+    monkeypatch.setattr(server, "_list_facilities", two)
+    srv = _server()
+    content, structured = await srv._tool_manager.get_tool("list_facilities").run({}, convert_result=True)
+    async with create_connected_server_and_client_session(srv._mcp_server) as client:
+        got = await client.call_tool("list_facilities", {})
+    assert got.structuredContent == structured
+    assert [b.text for b in got.content] == ["2 facilities: anvil, delta", *(b.text for b in content)]
+
+
+async def test_an_error_result_is_unchanged():
+    """A refused call (reach off: submit_job) raises: its error result is one text block, the error, no headline."""
+    async with create_connected_server_and_client_session(_server(reach=False)._mcp_server) as client:
+        got = await client.call_tool("submit_job", {"command": "sleep 60", "walltime": "00:10:00"})
+    assert got.isError and len(got.content) == 1 and got.content[0].text.startswith("Refused. Nothing ran")
+    assert got.structuredContent is None
+
+
+async def test_a_call_for_the_raw_answer_passes_straight_through(monkeypatch):
+    answer = ShellOutcome(phase="complete", block_state="warm", exit_code=0)
+
+    async def fake_poll(app, task_id, wait):
+        return answer
+
+    monkeypatch.setattr(server, "_poll_task", fake_poll)
+    srv = _server()
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=SimpleNamespace()))
+    raw = await srv._tool_manager.call_tool("poll_task", {"task_id": "compute-1"}, context=ctx)
+    assert isinstance(raw, ShellOutcome) and raw.exit_code == 0
+
+
+async def test_the_journal_still_records_the_structured_answer(tmp_path, monkeypatch):
+    monkeypatch.setenv("HPC_BRIDGE_JOURNAL", str(tmp_path / "j.jsonl"))
+    answer = ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="hi\n")
+
+    async def fake_poll(app, task_id, wait):
+        return answer.model_copy(deep=True)
+
+    monkeypatch.setattr(server, "_poll_task", fake_poll)
+    srv = _server()
+    server._install_journal(srv)
+    async with create_connected_server_and_client_session(srv._mcp_server) as client:
+        got = await client.call_tool("poll_task", {"task_id": "compute-1"})
+    row = json.loads((tmp_path / "j.jsonl").read_text())
+    assert row["result"] == got.structuredContent and "exit 0" not in json.dumps(row["result"])
+
+
+async def test_the_headline_names_the_bound_facility_and_the_shape(monkeypatch):
+    """The call's facility is the session's bound one (context.facility_key), its shape only one of the server's."""
+    from tests.test_server import _warm_app
+
+    app = _warm_app("ok")
+    app.machine = "anvil"
+
+    async def fake_run(app_, command, session_id, shape, *, agent_call=False, confirm_spend=False, agent=None):
+        return ShellOutcome(phase="complete", block_state="warm", exit_code=0)
+
+    monkeypatch.setattr(server, "_run_shell", fake_run)
+    srv = _server(app=app)
+    async with create_connected_server_and_client_session(srv._mcp_server) as client:
+        login = await client.call_tool("run_shell", {"command": "hostname", "shape": "login"})
+        odd = await client.call_tool("run_shell", {"command": "hostname", "shape": "../../etc"})
+    # (how long it took is the call's own: a loaded machine may make it "12 s" or "1 min", never part of the check)
+    assert re.fullmatch(r"anvil login node · run_shell exit 0 in (\d+(\.\d)? s|\d+ min)", login.content[0].text), (
+        login.content[0])
+    assert "etc" not in odd.content[0].text

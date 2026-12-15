@@ -179,6 +179,23 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **Every tool answer leads with one line a human reads first** (vault `Modules/display.md`, `server.md`, `Reference/
+  The MCP tools.md`; `src/hpc_bridge/display.py`, `server._install_headlines`; proof `tests/test_display.py`,
+  `agentic/harness/test_headline_results.py`). An MCP host shows a tool call's content to the person watching, and
+  cut the answer's JSON off at its box: an agent polling `connect_facility` showed rows of identical
+  `{"phase":"provisioning","facility":"polaris","reused"…`. Old → new:
+  - a successful answer's content was one text block, the answer's JSON → two: a headline (one plain line, at most 140
+    characters, e.g. `polaris · compute block provisioning — allocating on debug · at most 0.25 NH`,
+    `anvil · run_shell exit 0 in 2.1 s`, `job-0123456789ab · queued as Slurm 22746797`), then the same JSON;
+    `list_facilities` keeps its block per facility after the headline. `structuredContent` and error results are
+    unchanged, and so is the journal (it records the structured answer). Standard MCP only, the same for every host;
+  - the headline is built from the answer's own fields and what the server knows of the call (the bound facility, the
+    shape, how long it took), one function per answer model and a generic one for anything else. It never carries a
+    command, its output, an argument echoed back, a path, a URL, a login link or a secret: an identifier is shown only
+    when it matches the form hpc-bridge gives it, a `reason` only when it is a literal;
+  - a reader that parsed a result's TEXT as JSON reads past the headline (`invariants.result_json`): the Claude SDK
+    stream and transcript readers (for MCP tools only), the script operator, the CLI operators' journal rows and the
+    stop-notice reader; hermes' reader already scanned for the first JSON value, which a headline never holds.
 - **The node program's second role, `steward`: a job's witness** (the job stewards' step 3a, the node side; vault
   `Modules/counterpart.md`, design `Planned/Stewards.md` §2, §3; `src/hpc_bridge/counterpart.py`; proof
   `tests/test_steward_node.py`, `tests/test_steward_exchange.py`). A `submit_job` job starts it when stewards are on
