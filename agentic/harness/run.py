@@ -65,6 +65,7 @@ from invariants import (
     floor_graders,
     guidance_fetched,
     regrade_staged,
+    result_json,
     staged_connects,
 )
 from midrun_hooks import hook_label, hook_text, operator_refusal
@@ -755,11 +756,13 @@ _CANCELLED_RE = re.compile(rf"(?:^|\()released{_IDS}|cancelled:{_IDS}")
 
 
 def _stop_notice(result: dict | None) -> str:
+    """An answer's notice: its own field, or the notice of the JSON its text carries (after the one-line headline every
+    answer leads with: `result_json`), or the text itself."""
     r = result or {}
     if r.get("notice") is not None or not isinstance(r.get("text"), str):
         return str(r.get("notice") or "")
     try:
-        obj = json.loads(r["text"])
+        obj = result_json(r["text"])
     except ValueError:
         return r["text"]
     return str(obj.get("notice") or "") if isinstance(obj, dict) else r["text"]

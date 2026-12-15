@@ -1,5 +1,6 @@
 """Long tool calls report MCP progress while they run (Pi restarts its 60 s per-request timer on each one)."""
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -82,7 +83,7 @@ async def test_cancelling_the_call_cancels_the_work():
 async def test_run_shell_goes_through_the_heartbeat(monkeypatch):
     seen = []
 
-    async def fake_heartbeat(ctx, work, label):
+    async def fake_heartbeat(ctx, work, label, state=None):
         seen.append(label)
         return await work
 
@@ -101,6 +102,88 @@ async def test_run_shell_goes_through_the_heartbeat(monkeypatch):
     monkeypatch.setattr(server, "_run_shell", fake_run_shell)
     out = await server.run_shell("hostname", _C())
     assert out.stdout == "hostname" and seen == ["run_shell"]
+
+
+# ---- progress that says what the call is doing -------------------------------------------------------------------
+
+
+async def test_a_heartbeat_says_what_the_call_knows_it_is_doing():
+    ctx = _Ctx(enough=2)
+    told = []
+
+    async def slow():
+        await asyncio.wait_for(ctx.seen_enough.wait(), timeout=30)
+        return "done"
+
+    def state(elapsed):
+        told.append(elapsed)
+        return "allocating nodes on 'debug' — 3 min"
+
+    assert await server._heartbeat(ctx, slow(), "ensure_endpoint_up", state=state) == "done"
+    assert all(m == "ensure_endpoint_up: allocating nodes on 'debug' — 3 min" for _, m in ctx.reports), ctx.reports
+    assert told == sorted(told) and told[0] > 0   # given the call's seconds so far
+
+
+@pytest.mark.parametrize("state", [lambda t: None, lambda t: "", lambda t: 1 / 0])
+async def test_a_state_with_nothing_to_say_or_that_fails_is_the_plain_words(state):
+    ctx = _Ctx(enough=1)
+
+    async def slow():
+        await asyncio.wait_for(ctx.seen_enough.wait(), timeout=30)
+        return "done"
+
+    assert await server._heartbeat(ctx, slow(), "x", state=state) == "done"   # never fails the call
+    assert ctx.reports and all(m.startswith("x: still working (") for _, m in ctx.reports)
+
+
+def _warm(shape="compute"):
+    from tests.test_server import _warm_app
+
+    app = _warm_app("ok")
+    app.state.endpoint_id = "eid"
+    return app, server._shape_runtime(app, shape)
+
+
+def test_block_words_say_where_a_block_stands():
+    app, rt = _warm()
+    rt.block.warm_confirmed_at = None
+    rt.user_endpoint_config["partition"] = "debug"
+    rt.block.cold_since = time.monotonic() - 185
+    assert server._block_words(app, "compute", 200.0) == "allocating nodes on 'debug' — 3 min"
+    rt.block.cold_since = None   # confirmed, its first poll not answered yet
+    assert server._block_words(app, "compute", 20.0) == "starting the compute block — 20 s"
+    rt.block.warm_confirmed_at = time.monotonic()   # up: nothing better than the plain words
+    assert server._block_words(app, "compute", 20.0) is None
+
+
+def test_block_words_name_the_login_node_the_endpoint_set_up_and_a_browser_sign_in():
+    app, rt = _warm("login")
+    rt.block.warm_confirmed_at = None
+    assert server._block_words(app, "login", 30.0) == "bringing up the login node — 30 s"
+    app.state.endpoint_id = None   # the first bring-up, over SSH
+    assert server._block_words(app, "login", 30.0) == "setting up the endpoint — 30 s"
+    app.login_flow = SimpleNamespace(status=lambda: "waiting")
+    assert server._block_words(app, "login", 30.0) == "waiting for the Globus sign-in in the browser — 30 s"
+
+
+def test_a_facility_endpoint_has_no_login_node_to_name(monkeypatch):
+    app, _rt = _warm()
+    monkeypatch.setattr(server, "_has_login_shape", lambda a: False)
+    assert server._block_words(app, "login", 30.0) is None
+
+
+def test_command_words_say_a_command_runs_once_the_block_is_up():
+    app, rt = _warm()
+    rt.block.warm_confirmed_at = time.monotonic()
+    assert server._command_words(app, "compute", 45.0) is None   # nothing out: the plain words
+    rt.inflight = 1
+    assert server._command_words(app, "compute", 45.0) == "command running — 45 s"
+    rt.block.warm_confirmed_at, rt.block.cold_since = None, time.monotonic() - 70
+    assert server._command_words(app, "compute", 80.0).startswith("allocating nodes")
+
+
+def test_a_call_that_does_one_thing_says_it():
+    assert server._doing("releasing the block")(75.0) == "releasing the block — 1 min"
 
 
 def test_the_skill_frontmatter_is_strict_yaml():

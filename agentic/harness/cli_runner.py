@@ -35,7 +35,7 @@ from typing import Any
 
 import yaml
 from infra import ended_on
-from invariants import ToolCall, Trace
+from invariants import ToolCall, Trace, result_json
 from midrun_hooks import HookWatcher, fired_record, follow_journal, hook_label, trigger_text, unsupported_hook_needs
 from proctree import kill_group
 from responses_relay import start_relay
@@ -310,9 +310,9 @@ def _journal_call(row: dict) -> ToolCall:
         result: dict[str, Any] | None = {"text": row["error"], "is_error": True}
     elif isinstance(res, dict):
         result = res
-    elif isinstance(res, str):
+    elif isinstance(res, str):   # a text answer: its JSON may follow the one-line headline (result_json)
         try:
-            obj = json.loads(res)
+            obj = result_json(res)
             result = obj if isinstance(obj, dict) else {"value": obj}
         except ValueError:
             result = {"text": res}

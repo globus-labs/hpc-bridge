@@ -89,7 +89,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from invariants import ToolCall, logical_name
+from invariants import ToolCall, is_mcp_name, logical_name
 from trace_adapter import _result_to_dict
 
 # hpc-bridge's tools, as the product defines them: the functions its server registers (`tool(fn, name=…)` in
@@ -512,6 +512,7 @@ class HookWatcher:
         self.hooks = [dict(h) for h in (hooks or [])]
         self._uses: dict[str, tuple[str, dict, int]] = {}   # call id -> (logical name, input, call index)
         self._open: set[str] = set()                        # call ids started and not yet ended
+        self._mcp: set[str] = set()                         # SDK-stream call ids of MCP tools (`is_mcp_name`)
         self._counts: dict[int, int] = {}
         self._fired: set[int] = set()
         self._armed: list[dict] = []
@@ -563,16 +564,22 @@ class HookWatcher:
         return due
 
     def observe(self, msg: Any) -> list[dict]:
-        """The SDK stream: the after-hooks due after this message (during hooks it starts are armed)."""
+        """The SDK stream: the after-hooks due after this message (during hooks it starts are armed). An MCP tool's
+        result is read past hpc-bridge's one-line headline (`_result_to_dict(mcp=True)`), as the graded trace reads it."""
         due: list[dict] = []
         content = getattr(msg, "content", None)
         if not isinstance(content, list):
             return due
         for b in content:
             if hasattr(b, "name") and hasattr(b, "input") and hasattr(b, "id"):
-                self.call_started(str(b.id), getattr(b, "name", "") or "", getattr(b, "input", {}) or {})
+                raw = getattr(b, "name", "") or ""
+                if is_mcp_name(raw):
+                    self._mcp.add(str(b.id))
+                self.call_started(str(b.id), raw, getattr(b, "input", {}) or {})
             elif hasattr(b, "tool_use_id"):
-                due += self.call_ended(str(b.tool_use_id), _result_to_dict(getattr(b, "content", None)) or {})
+                cid = str(b.tool_use_id)
+                result = _result_to_dict(getattr(b, "content", None), mcp=cid in self._mcp)
+                due += self.call_ended(cid, result or {})
         return due
 
     def observe_call(self, call: ToolCall) -> list[dict]:

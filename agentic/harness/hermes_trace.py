@@ -33,7 +33,8 @@ _DECODER = json.JSONDecoder()
 
 def _first_json(text: str) -> Any | None:
     """The first JSON value in ``text`` (a result may be several JSON objects — e.g. list_facilities'
-    per-facility blocks — or JSON followed by a trailing hermes warning). Returns None if none parses."""
+    per-facility blocks — or JSON followed by a trailing hermes warning; it is led by hpc-bridge's one-line headline,
+    which never holds a bracket, so the scan passes it). Returns None if none parses."""
     for i, ch in enumerate(text):
         if ch in "{[":
             try:

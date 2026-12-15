@@ -85,6 +85,27 @@ class ToolCall:
         )
 
 
+def is_mcp_name(raw: str) -> bool:
+    """A tool name as an MCP host spells an MCP server's tool (`mcp__endpoint__run_shell`,
+    `plugin:hpc-bridge:endpoint:run_shell`), not one of the host's own (Bash, Read, AskUserQuestion)."""
+    return raw.startswith(("mcp__", "plugin:"))
+
+
+def result_json(text: str) -> Any:
+    """The JSON value an hpc-bridge result's text carries (raises ValueError when there is none). Every successful
+    hpc-bridge answer is two text blocks: a one-line human headline, then the answer's JSON exactly as the server sent
+    it before (server `_install_headlines`). A text that is not JSON as a whole — the blocks joined — is read once more
+    without its first line. Only for an hpc-bridge (MCP) result: a host's own tool whose text happens to end in JSON
+    stays text (`is_mcp_name`)."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        _headline, sep, rest = text.partition("\n")
+        if not sep:
+            raise
+        return json.loads(rest)
+
+
 def _shape(c: ToolCall) -> str:
     """The server DEFAULTS shape to "compute" when omitted (run_shell / ensure_endpoint_up
     signatures) — so an ABSENT shape key is the billed shape. Matching only an explicit
