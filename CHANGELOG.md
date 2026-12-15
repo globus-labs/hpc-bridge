@@ -6,6 +6,7 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **A rebuild on a passcode facility asks for one sign-in, not two** (the same field report, Polaris, 2026-12-15; vault `Modules/connect.md`; `server._login_gate` / `_keep_pinned_master`, `connect._ride_pinned_master`, `AppCtx.pinned_masters`; proof `tests/test_one_signin_rebuild.py`). The teardown went over the shared connection the user opened to the endpoint's pinned login node (its address as the HostName); the bring-up after it built its target from the alias alone, whose ControlMaster socket is another (`%C` hashes the HostName), and asked for a second passcode → the teardown's gate keeps the pinned connection it rode, and the bring-up rides it while it is still open (same alias, user and socket directory; never a new login), landing on that login node and pinning it.
 - **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
   renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,
   2026-12-15; vault `Modules/runner.md`, `warmth.md`, `server.md`, `notices.md`, `Concepts/Warmth, the canary &

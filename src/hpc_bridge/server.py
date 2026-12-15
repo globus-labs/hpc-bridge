@@ -4503,6 +4503,16 @@ async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac=None, machine: st
     )
 
 
+def _keep_pinned_master(app: AppCtx, target: Any) -> None:
+    """Remember an open shared connection to a PINNED login node (a HostName override on the user's alias) by that
+    alias: the teardown that went over it removes the endpoint's record, pin included, and the bring-up that follows
+    builds its target from the alias alone — another ControlMaster socket (`%C` hashes the HostName), so the user was
+    asked to sign in twice for one rebuild (Polaris, 2026-12-15). [[connect]] `_ride_pinned_master` rides it."""
+    alias = getattr(target, "ssh_alias", None)
+    if alias and alias != getattr(target, "host", None):
+        app.pinned_masters[alias] = target
+
+
 async def _login_gate(app: AppCtx, fac: Any, machine: str | None) -> tuple[str, str] | None:
     """Whether a teardown's SSH may go to the login node now — the bound teardown's (`_teardown_preauth_gate`) and the
     store a failed bring-up left (`_teardown_seeded_store`, review round 1 of #219: it had sent a BatchMode login to a
@@ -4521,6 +4531,7 @@ async def _login_gate(app: AppCtx, fac: Any, machine: str | None) -> tuple[str, 
     if target is None or not getattr(target, "control_dir", None):
         return None
     if await asyncio.to_thread(_master_alive, target):
+        _keep_pinned_master(app, target)   # a bring-up after this teardown rides it too, while it stays open
         return None  # the shared connection is open: every op rides it
     if getattr(fac, "auth_method", None) != "mfa-otp":
         # Not flagged as a one-time-code facility — but the flag exists only on curated entries. Ask the login

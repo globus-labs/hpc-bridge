@@ -699,6 +699,10 @@ class AppCtx:
     # The call that asked for the code, for complete_preauth's "now call X again" — connect_facility by default;
     # teardown_endpoint when the teardown gate asked (it is the one post-bootstrap op that must SSH).
     preauth_resume: str | None = None
+    # A shared connection (ControlMaster) this session went over to a PINNED login node, by the ssh alias it belongs to
+    # (server._login_gate records the teardown's): a bring-up on that alias rides it while it is open, instead of
+    # asking the user to sign in again for the alias itself — whose socket is another (`%C` hashes the HostName).
+    pinned_masters: dict[str, Any] = field(default_factory=dict)
     # A teardown whose login-node ops (gce stop + delete over SSH) outlived one tool call's wait: the ops run on in
     # this task; the next teardown_endpoint call reports its result (or waits again). See server._teardown_endpoint.
     teardown_task: asyncio.Task[Any] | None = None
