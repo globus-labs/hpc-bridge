@@ -20,7 +20,10 @@ installed plugin only when that version changes); git tags mark releases.
     when the node answers slowly and how long each check is now waited for. (Review round 1: never learnt from the
     first answer after a start, a long idle — `LEARN_GAP_S`, 300 s — or a renewed stream, which measure a start or a
     lag; a check left unanswered at a learnt wait puts it back to the base. A loaded node now reads cold twice, then
-    warm.)
+    warm. Review round 2 rebuilt the rule, which had stopped a human-paced session from ever learning: a sample counts
+    when the login worker answered anything — a command or a check — within its idle window before the check went out;
+    the first answer over a renewed stream is skipped (no longer spent by a look's answer); a check unanswered at a
+    learnt wait halves it toward the base; one lock guards it.)
   - (#367) a cancel the cold login channel never ran read "the scheduler did NOT cancel <id> ('the cancel was cut
     short (rc ?) before the scheduler answered for it')" → "the login channel did not run the cancel (hpc-bridge's
     login channel is still starting …): nothing was sent — call cancel(…) again shortly; the user can also end it with
@@ -34,7 +37,9 @@ installed plugin only when that version changes); git tags mark releases.
     is said only where that read listed it — where it failed, that whether it ended is not known. (Review round 1:
     such a job is `ended` — `sched_state` ENDED, no exit code, "it is not known whether the cancel or the job itself
     ended it" — never CANCELLED, which the scheduler has not said; and it keeps what it could bill, its worst case
-    when it was never read: it had dropped to 0.)
+    when it was never read: it had dropped to 0. Review round 2: it is said as ended — "has ended; up to N is held
+    until the accounting lists it" —, never as still billing; a submit its hold blocks says to wait for a reading
+    before asking to raise the cap; and the busy-vs-exhausted test counts it at its last charge.)
   - (#368) a job's status note named `sacct` on PBS → `qstat` there (`sacct` on Slurm), by the job's own scheduler; a job the meter could not read
     said "sacct did not list it (it could not be read: allocating nodes…)" — the last view read as the scheduler's word,
     and the cold login shape's words as a block being allocated → every failed reading says "(Not read just now: …;

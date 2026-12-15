@@ -981,8 +981,12 @@ def _bills_note(info: EnvelopeInfo, *, inside: bool = False) -> str:
     """What still bills: every job that can — an ended one with nothing committed is counted in `spent`, not listed
     here (the demo of 2026-11-03 listed a CANCELLED job "+ 0"). `inside`: the envelope holds a block reservation
     (`_holds_block`), so a session block beside it was not confirmed before it opened."""
-    live = [j for j in info.jobs if j.committed > 0 or j.state in ("RUNNING", "PENDING", "HELD", "RESERVED")]
-    parts = [f"{j.job_id} ({j.native_id or 'not submitted'}, {j.state}"
+    live = [j for j in info.jobs if (j.committed > 0 or j.state in ("RUNNING", "PENDING", "HELD", "RESERVED"))
+            and j.state != "ENDED"]
+    # an ended job waiting for a reading bills nothing more: it is held, as last read, until the accounting lists it
+    parts = [f"{j.job_id} ({j.native_id}) has ended; up to {fig_up(j.charged + j.committed)} is held until the "
+             "accounting lists it" for j in info.jobs if j.state == "ENDED" and j.committed > 0]
+    parts += [f"{j.job_id} ({j.native_id or 'not submitted'}, {j.state}"
              + (", adopted, no envelope deadline" if j.unheld else
                 ", adopted, no time limit of its own: counted only to the deadline" if j.source == "adopt" else "")
              + (f", held by a site limit: {j.reason}" if j.state == "PENDING" and site_limit(j.reason) else "")
@@ -2020,7 +2024,9 @@ def _fits_at_last_charge(led: Ledger, e: dict[str, Any], need: float) -> bool:
     is the envelope's (envelope_exhausted, #368)."""
     held = 0.0
     for j in led.jobs(envelope_id=e["id"]):
-        if j.get("state") in JOB_LIVE and j.get("native_id") and j.get("source") not in NOT_TICKED:
+        # a live job, or one that ended and waits for a reading (`_end_unlisted`): a reading may free its hold (r2, R2)
+        if ((j.get("state") in JOB_LIVE or j.get("state") == "ended") and j.get("native_id")
+                and j.get("source") not in NOT_TICKED):
             held += float(j.get("charged") or 0.0)
         else:
             held += job_hold(j)
@@ -2358,14 +2364,23 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
         if not math.isfinite(exc.held):   # the ledger failed closed on a hold it cannot read: said, never a figure
             return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=info,
                              notice=f"{unreadable_hold(e)} Nothing was submitted.")
+        ended_hold = sum(job_hold(j) - float(j.get("charged") or 0.0) for j in led.jobs(envelope_id=e["id"])
+                         if j.get("state") == "ended")
+        ask = ("Ask the user: raise the cap (submit_job(…, envelope={cap: …}, confirm_spend=True)) or wait for jobs to "
+               "end — never split the work to fit.")
+        if ended_hold > 0 and exc.held - ended_hold + exc.need <= exc.cap + 1e-9:
+            # what blocks it is jobs that have ended but wait for a reading (their hold, as last read): a reading that
+            # lists them frees it — wait for one before asking the user (review round 2, R3)
+            ask = (f"Its ended jobs still hold up to {fig_up(ended_hold)} until the accounting lists them, and this "
+                   f"job would fit without that: wait for a reading (status('{e['id']}') shortly), then call "
+                   "submit_job again — ask the user to raise the cap only if it still does not fit. Never split the "
+                   "work to fit.")
         return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=info,
                          notice=(f"Envelope {e['id']} is exhausted for this job: {fig_up(exc.held)} of {fig(exc.cap)} "
                                  f"{info.unit} is held and this job needs {fig_up(exc.need)} ({spec.basis}); "
                                  f"{fig_down(info.remaining)} is left, so the cap would have to be at least "
                                  f"{fig_up(exc.held + exc.need)}. What still bills: "
-                                 f"{_bills_note(info, inside=_holds_block(app, e))}. Nothing was "
-                                 "submitted. Ask the user: raise the cap (submit_job(…, envelope={cap: …}, "
-                                 "confirm_spend=True)) or wait for jobs to end — never split the work to fit."
+                                 f"{_bills_note(info, inside=_holds_block(app, e))}. Nothing was submitted. {ask}"
                                  + _unledgered_note(info)))
     except EnvelopeNotOwned:
         return JobStatus(phase="needs_confirmation", reason="envelope_new_session", terms=terms,
@@ -2494,9 +2509,14 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
         row = led.job(ident) or row
         info = job_info(row, app)
         note = f"{ident} ({row.get('native_id') or 'not submitted'}): {info.state}"
-        if info.reason:
-            note += f" ({info.reason})"
-        note += f"; charged {fig(info.charged)} {info.unit}, up to {fig_up(info.committed)} more."
+        if info.state == "ENDED":   # ended, how not known (`_end_unlisted`): held as last read, never "more" (r2, R3)
+            note = (f"{ident} ({row.get('native_id')}) has ended — the scheduler lists it no more, and it is not known "
+                    "whether the cancel or the job itself ended it; up to "
+                    f"{fig_up(info.charged + info.committed)} {info.unit} is held until the accounting lists it.")
+        else:
+            if info.reason:
+                note += f" ({info.reason})"
+            note += f"; charged {fig(info.charged)} {info.unit}, up to {fig_up(info.committed)} more."
         if info.state == "PENDING" and info.reason and site_limit(info.reason):
             note += _limit_words(info.reason, ident)
         elif (info.state == "PENDING" and row.get("native_id") and t.ok and _can_reach(app)

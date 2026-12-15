@@ -18,6 +18,7 @@ re-exports every name for imports.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import dataclasses
 import inspect
@@ -632,6 +633,12 @@ def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
             eid, user_endpoint_config=getattr(app.facility, "dispatch_uec", lambda d: d)(rt.user_endpoint_config),
             walltime=ceiling_s, timeout=sync_wait_s
         )
+        # the block's idle window: a check sent within it of the worker's last answer measures the node, not a start
+        # (runner.GlobusRunner._learn_from; review round 2, R1)
+        idle = _idle_release_s(app) or getattr(app.profile, "max_idletime_s", None)
+        if idle:
+            with contextlib.suppress(Exception):   # (a test's stand-in runner may refuse the attribute)
+                rt.runner.idle_window_s = float(idle)
         rt.runner_stale = False
         _void_warm(rt)
     return rt.runner

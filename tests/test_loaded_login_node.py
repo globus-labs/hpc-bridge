@@ -120,8 +120,8 @@ def test_the_learnt_wait_is_capped_and_eases_back_down_when_answers_are_fast_aga
     r = GlobusRunner("eid", executor_factory=lambda: None, timeout=8.0, user_endpoint_config=_LOGIN_UEC)
     assert r.check_wait(8.0) == 8.0                       # nothing learnt yet: the base
     r._canary_sent_mono = 90.0
-    r._learn_from(91.0)                                   # the first answer (a start): not learnt
-    r._canary_sent_mono = 100.0
+    r._learn_from(91.0)                                   # no proof of the worker before it (a start): not learnt
+    r._canary_sent_mono, r._proof_at_send = 100.0, 91.0   # the worker answered 9 s before this check went out
     r._learn_from(109.0)                                  # an answer after 9 s (a loaded node)
     assert r.check_wait(8.0) == pytest.approx(13.5)
     r._learn_from(100.0 + 500.0)                          # a 500 s answer: capped
@@ -790,27 +790,29 @@ async def test_r1_j_the_first_answer_after_a_start_is_not_learnt():
 async def test_r1_j_nor_the_first_answer_after_a_renewed_stream_or_a_long_idle():
     r = _runner([SLOW], _LOGIN_UEC)
     r._canary_sent_mono = 100.0
-    r._learn_from(101.0)                                   # a first answer: a start, not learnt
-    r._canary_sent_mono = 110.0
-    r._learn_from(110.0 + SLOW)                            # the next: learnt
+    r._learn_from(101.0)                                   # no proof of the worker before it: a start, not learnt
+    r._canary_sent_mono, r._proof_at_send = 110.0, 101.0
+    r._learn_from(110.0 + SLOW)                            # the worker was there 9 s before: learnt
     learnt = r.check_wait(BASE)
     assert learnt == pytest.approx(1.5 * SLOW)
-    r.renew("test")                                        # a renewed stream (a host sleep, a lost result)
-    r._canary_sent_mono = 120.0
-    r._learn_from(129.0)                                   # its lag is not the node's
+    r._ex = SimpleNamespace(shutdown=lambda **_kw: None)
+    r._swap_executor()                                     # a renewed stream (a host sleep, a lost result)
+    fut = SimpleNamespace(_hpcb_gen=(id(r), r._generation))   # the first answer over it
+    r._canary_sent_mono, r._proof_at_send = 120.0, 115.0
+    r._learn_from(129.0, fut)                              # its lag is not the node's
     assert r.check_wait(BASE) == pytest.approx(learnt)
-    r._canary_sent_mono = 130.0 + runner_mod.LEARN_GAP_S + 1
-    r._learn_from(r._canary_sent_mono + 9.0)               # after a long idle: the worker may have started again
+    r._canary_sent_mono, r._proof_at_send = 2000.0, 2000.0 - r.idle_window_s - 1
+    r._learn_from(2009.0)                                  # the worker idle past its window: it may have restarted
     assert r.check_wait(BASE) == pytest.approx(learnt)
 
 
-async def test_r1_j_a_check_unanswered_at_a_learnt_wait_drops_it_back_to_the_base():
+async def test_r2_r1_a_check_unanswered_at_a_learnt_wait_halves_it_toward_the_base():
     r = _runner([999.0], _LOGIN_UEC)
-    r._wait_learnt = 0.45                                  # learnt from earlier slow answers
+    r._wait_learnt = 0.9                                   # learnt from earlier slow answers
     t0 = time.monotonic()
     assert (await r.canary(BASE)).error == "timeout"
-    assert time.monotonic() - t0 >= 0.4                    # it waited the learnt time once…
-    assert r.check_wait(BASE) == BASE                      # …and, unanswered, goes back to the base
+    assert time.monotonic() - t0 >= 0.85                   # it waited the learnt time once…
+    assert r.check_wait(BASE) == pytest.approx((0.9 + BASE) / 2)   # …and, unanswered, halves toward the base
 
 
 async def test_r1_k_the_note_names_the_jobs_own_scheduler(pbs, monkeypatch):
@@ -1116,3 +1118,110 @@ async def test_r2_s7_the_run_goes_through_exactly_the_socket_its_check_asked(mon
     fac.open_master = lambda kept=None, *, deadline=None: SlurmFacility.open_master(fac, kept, deadline=deadline)
     got = await SlurmFacility.over_open_master(fac, "true", timeout=10)
     assert got is not None and checked == ["/tmp/cm/ab12"] and ran == checked
+
+
+
+# ---- review round 2: holds, ended state, learning ----------------------------------------------------------------------
+
+def _later(r, seconds):
+    """The agent's next call `seconds` after the last answer landed: the runner's clocks moved back by that much."""
+    r._canary_done_at -= seconds
+    r._last_proof -= seconds
+
+
+async def test_r2_r1_a_human_paced_session_learns():
+    """Calls six minutes apart (the worker still inside its 600 s idle window): the second answer is learnt, the third
+    call is warm — the round-1 rule (a gap between CHECKS of at most 300 s) never learnt here: cold all day again."""
+    r = _runner([SLOW], _LOGIN_UEC)
+    errors = []
+    for _ in range(3):
+        res = await r.canary(timeout=BASE)
+        errors.append(res.error if not res.ok else "ok")
+        await asyncio.sleep(SLOW + 0.05)
+        _later(r, 360.0)
+    assert errors == ["timeout", "timeout", "ok"], errors
+
+
+async def test_r2_r1_a_worker_kept_warm_by_commands_is_proof_enough():
+    """No check for a while — the commands' results kept the worker warm: the first check's late answer is learnt."""
+    made: list = []
+    r = _runner([0.01, SLOW], _LOGIN_UEC, made)
+    r.submit("echo kept-warm")                              # a command, answered at once
+    await asyncio.sleep(0.05)
+    assert (await r.canary(timeout=BASE)).error == "timeout"
+    await asyncio.sleep(SLOW)
+    assert r.check_wait(BASE) >= 1.4 * SLOW
+
+
+async def test_r2_r1_a_worker_idle_past_its_window_is_no_proof():
+    r = _runner([SLOW], _LOGIN_UEC)
+    r.idle_window_s = 0.01                                  # (its idle window: shorter than the gap below)
+    r.submit("echo long-ago")
+    await asyncio.sleep(SLOW + 0.1)
+    assert (await r.canary(timeout=BASE)).error == "timeout"
+    await asyncio.sleep(SLOW)
+    assert r.check_wait(BASE) == BASE                       # it waited out a restart: not learnt
+
+
+async def test_r2_r1_the_first_answer_over_a_renewed_stream_is_not_learnt_and_the_skip_is_not_spent_by_a_look():
+    r = _runner([SLOW], _LOGIN_UEC)
+    r._proof_at_send = r._canary_sent_mono = 100.0
+    r._ex = SimpleNamespace(shutdown=lambda **_kw: None)
+    r._swap_executor()                                      # renewed: generation n+1's first answer is skipped
+    old = SimpleNamespace(_hpcb_gen=(id(r), r._generation - 1))
+    r._learn_from(104.0, old)                               # a look's answer for an OLD check: measures the node
+    assert r.check_wait(BASE) == pytest.approx(6.0)
+    new = SimpleNamespace(_hpcb_gen=(id(r), r._generation))
+    r._learn_from(130.0, new)                               # the first answer over the NEW stream: not learnt
+    assert r.check_wait(BASE) == pytest.approx(6.0)
+    r._learn_from(110.0, new)                               # the next one is (10 s: 1.5 × 10, slower, raises it)
+    assert r.check_wait(BASE) == pytest.approx(15.0)
+
+
+def test_r2_r1_the_learning_state_has_one_lock():
+    import inspect
+
+    src = inspect.getsource(GlobusRunner)
+    for fn in ("_learn_from", "check_wait", "_missed", "_proof"):
+        body = inspect.getsource(getattr(GlobusRunner, fn))
+        assert "self._learn_lock" in body, fn
+    assert "_learn_lock = threading.Lock()" in src
+
+
+async def test_r2_r2_an_ended_job_waiting_for_a_reading_counts_at_its_last_charge(pbs):
+    out = await _confirmed(pbs.app, command="sleep 3600", partition="workq", envelope={"cap": 20})
+    led = jobs._ledger(pbs.app)
+    row = led.job(out.job.job_id)
+    e = led.envelope(row["envelope_id"])
+    need = float(e["cap"]) - float(row["worst_case"]) + 0.5   # fits only if the job holds its last charge (0)
+    jobs._end_unlisted(led, [row], listed=set())
+    assert jobs._fits_at_last_charge(led, led.envelope(e["id"]), need)
+
+
+async def test_r2_r3_an_ended_job_is_never_said_to_be_still_billing(slurm):
+    out = await _confirmed(slurm.app, command="sleep 60", envelope={"cap": 20})
+    slurm.sched.set(out.job.native_id.split(".")[0], state="COMPLETED", elapsed=60, start_time=time.time() - 70,
+                    exit_code=0)
+    slurm.sched.knob(hide_sacct=[out.job.native_id])
+    await jobs.cancel(slurm.app, out.job.job_id, "abort")
+    env_id = jobs._ledger(slurm.app).job(out.job.job_id)["envelope_id"]
+    st = await jobs.status(slurm.app, env_id)
+    words = st.notice or ""
+    assert f"{out.job.job_id} ({out.job.native_id}) has ended; up to" in words, words
+    assert "held until the accounting lists it" in words and "ENDED, 0 charged" not in words, words
+    js = await jobs.status(slurm.app, out.job.job_id)
+    assert "has ended" in (js.notice or "") and "up to" in (js.notice or "") and "more." not in (js.notice or ""), \
+        js.notice
+
+
+async def test_r2_r3_a_submit_its_ended_jobs_block_says_to_wait_for_a_reading(slurm):
+    out = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 6})   # 4 of 6
+    slurm.sched.set(out.job.native_id.split(".")[0], state="COMPLETED", elapsed=60, start_time=time.time() - 70,
+                    exit_code=0)
+    slurm.sched.knob(hide_sacct=[out.job.native_id])
+    await jobs.cancel(slurm.app, out.job.job_id, "abort")      # ended, held until the accounting lists it
+    from hpc_bridge import server
+
+    again = await server._submit_job(slurm.app, command="sleep 3600", partition="main", walltime="01:00:00")   # 4 more
+    words = again.notice or ""
+    assert again.reason == "envelope_exhausted" and "wait for a reading" in words, (again.reason, words)

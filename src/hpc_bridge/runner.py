@@ -277,11 +277,13 @@ _CANARY_MAX_WAIT_S = 300.0
 # wait less one, and the answer still travels back — so it landed just after each call's 8 s wait, and the login shape
 # read cold all day.
 CHECK_WAIT_FACTOR = 1.5
-# A check's answer is learnt only when the check before it was answered no longer than this before its send: the first
-# answer of a runner, or the first after a long idle (a login worker released and started again), measures that start —
-# time queued with no worker —, not the node (review round 1, J). Nor is the first answer after a renewed result stream
-# (a host sleep, a lost result: its lag is not the node's). Under the login shape's idle window (600 s by default).
-LEARN_GAP_S = 300.0
+# A check's answer is learnt only when, at its send, the login worker had shown it was there — any of this runner's
+# tasks (a command or a check) answered — within its block's idle window (`GlobusRunner.idle_window_s`: the endpoint's
+# `max_idletime`, set by warmth; this by default, the profile's default): a check with no such proof waited out a worker
+# starting (a connect, an idle release, a restart), which is not the node's answer time (review round 1, J; round 2, R1:
+# a gap between CHECKS had meant a human-paced session, or one whose commands kept the worker warm, never learnt — "cold
+# all day" again). Nor is the first answer over a renewed result stream (its lag is not the node's).
+IDLE_WINDOW_S = 600.0
 _CANARY_PARSL = "HPCB_PARSL"
 _CANARY_GCE = "HPCB_GCE"
 _CANARY_JOB = "HPCB_JOB"
@@ -774,8 +776,13 @@ class GlobusRunner:
         # `_wait_learnt`: CHECK_WAIT_FACTOR × the answers' time, eased (`_learn_from`); None until one answered.
         self.learns_wait = not shapes.billable(user_endpoint_config or {})
         self._wait_learnt: float | None = None
-        self._last_answered: float | None = None   # when the check before was answered (monotonic): `_learn_from`
-        self._learn_skip = False                   # the next answer follows a renewed stream: not learnt
+        # The learning state (`_learn_from`, `_missed`, `check_wait`, `_proof`), written from the SDK's result thread
+        # and from the event loop: one lock (review round 2, R1).
+        self._learn_lock = threading.Lock()
+        self.idle_window_s = IDLE_WINDOW_S          # the block's idle window: warmth sets the endpoint's
+        self._last_proof: float | None = None       # when one of this runner's tasks last answered (monotonic)
+        self._proof_at_send: float | None = None    # …as it stood when the current check was sent
+        self._skip_gen: int | None = None           # an Executor generation whose first answer is not learnt
         # Every canary this runner SENT that may still be queued, with when (wall clock), and the SDK Client that
         # looks a task up (`sent_checks`): a stop answers `down` only once each has resolved, since a check still
         # queued can make the endpoint start a block for it.
@@ -877,12 +884,23 @@ class GlobusRunner:
         return getattr(fut, "_hpcb_gen", None) == (id(self), self._generation) and self._ex is not None
 
     def _tag(self, fut: Any) -> Any:
-        """Mark `fut` with the generation of the Executor it went out on (`_mine`)."""
+        """Mark `fut` with the generation of the Executor it went out on (`_mine`), and count its answer — a command's
+        or a check's — as the worker's proof of life (`_proof`)."""
         try:
             fut._hpcb_gen = (id(self), self._generation)   # this runner's, this Executor's
         except AttributeError:   # a future that takes no attribute: never read as this Executor's
             pass
+        add = getattr(fut, "add_done_callback", None)
+        if callable(add):
+            add(self._proof)
         return fut
+
+    def _proof(self, fut: Any) -> None:
+        """(On the SDK's thread.) A task of this runner answered: the worker was there then (`_learn_from`)."""
+        if fut.cancelled() or fut.exception() is not None:
+            return
+        with self._learn_lock:
+            self._last_proof = time.monotonic()
 
     def renew(self, why: str, fut: Any = None) -> None:
         """Give this runner a NEW Executor — a new task group and a new result stream (its own AMQP connection) — for
@@ -898,7 +916,6 @@ class GlobusRunner:
         if fut is not None and not self._mine(fut):
             return
         self.renewed_for = why
-        self._learn_skip = True   # the next check's answer may carry the old stream's lag: not learnt (`_learn_from`)
         self._looked.clear()   # everything still out is looked up at once: the old stream may have lost its answer
         with self._ex_lock:
             if self._ex is None:
@@ -913,6 +930,8 @@ class GlobusRunner:
         old: Any = self._ex
         self._ex, self._renew_due = None, False
         self._generation += 1
+        with self._learn_lock:   # the first answer over the NEW stream may carry its start's lag: not learnt (r2, R1)
+            self._skip_gen = self._generation
         self._client = _task_client(old) or self._client   # its lookups keep working after the swap
         self.renewals += 1
         registry = getattr(old, "_function_registry", None)
@@ -1113,7 +1132,7 @@ class GlobusRunner:
         if look.state == "success":
             self._canary_done_at = answered_at(look, now, self._canary_sent_wall)
             self._rest_ok[id(fut)] = look.result
-            self._learn_from(self._canary_done_at)
+            self._learn_from(self._canary_done_at, fut)
         elif look.state == "failed":
             self._rest_failed[id(fut)] = look
 
@@ -1169,32 +1188,38 @@ class GlobusRunner:
         return CanaryResult(ok=False, error="timeout", service=seen.state if seen is not None else None,
                             out_s=out_s, task_id=tid)
 
-    def _learn_from(self, answered: float | None) -> None:
+    def _learn_from(self, answered: float | None, fut: Any = None) -> None:
         """Learn the check's wait from the current check's answer, which arrived (or, read by task id, was made) at
         `answered` (monotonic): CHECK_WAIT_FACTOR × how long it took from its send. A slower answer than the wait learnt
         so far raises it at once; a faster one halves the gap, so a login node that is fast again is waited on the base
-        time again after a few checks — and a check left unanswered at a learnt wait puts it back to the base
-        (`_missed`).
-        Not from the first answer of a runner, after a gap of more than `LEARN_GAP_S`, or after a renewed stream: those
-        measure a start or a lag. Every runner learns; only a free shape's waits use it (`check_wait`)."""
-        sent = self._canary_sent_mono
-        if answered is None or sent is None or answered < sent:
-            return
-        before, self._last_answered = self._last_answered, answered
-        skip, self._learn_skip = self._learn_skip, False
-        if skip or before is None or sent - before > LEARN_GAP_S:
-            return   # the first answer after a (re)start, a long idle or a renewed stream measures that (review r1, J)
-        target = min(CANARY_TIMEOUT_MAX_S, CHECK_WAIT_FACTOR * (answered - sent))   # (eased from the cap, never above)
-        cur = self._wait_learnt
-        self._wait_learnt = target if cur is None or target >= cur else (cur + target) / 2
+        time again after a few checks; a check left unanswered at a learnt wait halves it toward the base (`_missed`).
+        Only when the worker had shown it was there, at the check's send, within its idle window (`_proof_at_send`,
+        `idle_window_s`): else the check waited out a start. Never the first answer over a renewed stream (`fut` of the
+        generation `_skip_gen`: its lag; review round 2, R1 — the skip had gone to the look's own answer). Every runner
+        learns; only a free shape's waits use it (`check_wait`)."""
+        with self._learn_lock:
+            sent, proof = self._canary_sent_mono, self._proof_at_send
+            if answered is None or sent is None or answered < sent:
+                return
+            gen = getattr(fut, "_hpcb_gen", (None, None))[1] if fut is not None else None
+            if gen is not None and gen == self._skip_gen:
+                self._skip_gen = None
+                return   # the first answer over a renewed stream: its lag is not the node's
+            if proof is None or sent - proof > self.idle_window_s:
+                return   # no sign of the worker within its idle window: this check waited out its start
+            target = min(CANARY_TIMEOUT_MAX_S, CHECK_WAIT_FACTOR * (answered - sent))   # (eased from the cap)
+            cur = self._wait_learnt
+            self._wait_learnt = target if cur is None or target >= cur else (cur + target) / 2
 
     def check_wait(self, base: float) -> float:
         """How long this runner's next check is waited for: `base` (config.canary_timeout_s), or — on a free login-node
         shape (`learns_wait`) whose checks have answered slowly — what its own answers took (`_learn_from`), capped at
         CANARY_TIMEOUT_MAX_S (a check holds the session's lock while it waits). A billed shape's is always `base`."""
-        if not self.learns_wait or self._wait_learnt is None:
+        with self._learn_lock:
+            learnt = self._wait_learnt
+        if not self.learns_wait or learnt is None:
             return base
-        return max(base, min(CANARY_TIMEOUT_MAX_S, self._wait_learnt))
+        return max(base, min(CANARY_TIMEOUT_MAX_S, learnt))
 
     def _stale(self, now: float) -> bool:
         """The current check's answer arrived (or, read by task id, was made) more than `_CANARY_FRESH_S` ago: it says
@@ -1274,6 +1299,8 @@ class GlobusRunner:
                 return _failed_canary(exc)
             self._canary_fut, self._canary_done_at, self._canary_submitted_at = fut, None, now
             self._canary_sent_wall, self._canary_sent_mono = time.time(), time.monotonic()
+            with self._learn_lock:   # the worker's last proof of life as this check went out (`_learn_from`)
+                self._proof_at_send = self._last_proof
             self._sent = [(f, at) for f, at in self._sent if _may_be_queued(f) and not self._read(f)] + [
                 (fut, self._canary_sent_wall)]
             self._sent_blocks = {id(f): self._sent_blocks.get(id(f)) for f, _ in self._sent[:-1]}
@@ -1290,7 +1317,7 @@ class GlobusRunner:
                 if runner._canary_fut is f and id(f) not in runner._rest_ok:
                     runner._canary_done_at = time.monotonic()
                     if not f.cancelled() and f.exception() is None:   # a worker's answer: what it took is learnt
-                        runner._learn_from(runner._canary_done_at)
+                        runner._learn_from(runner._canary_done_at, f)
 
             fut.add_done_callback(_stamp)
         # The canary's own walltime is the base wait's (above: one shell function); a free login-node shape whose
@@ -1358,10 +1385,14 @@ class GlobusRunner:
 
     def _missed(self, result: CanaryResult, wait: float, base: float) -> CanaryResult:
         """`result` of a check this call waited `wait` for: one still unanswered at a LEARNT wait (longer than `base`)
-        puts the learnt wait back to the base — no answer is no evidence the node needs the longer wait (review r1, J);
-        its late answer, if it comes, is learnt again."""
+        halves the learnt wait toward the base (review round 2, R1: a reset had made one slow spike cost every call
+        after it) — no answer is no evidence the node needs the longer wait; its late answer, if it qualifies, is learnt
+        again."""
         if not result.ok and check_out_still(result) and wait > base:
-            self._wait_learnt = None
+            with self._learn_lock:
+                if self._wait_learnt is not None:
+                    half = (self._wait_learnt + base) / 2
+                    self._wait_learnt = half if half > base + 0.01 else None
         return result
 
     @staticmethod
