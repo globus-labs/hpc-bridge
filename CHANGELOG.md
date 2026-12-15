@@ -196,6 +196,11 @@ installed plugin only when that version changes); git tags mark releases.
   - a reader that parsed a result's TEXT as JSON reads past the headline (`invariants.result_json`): the Claude SDK
     stream and transcript readers (for MCP tools only), the script operator, the CLI operators' journal rows and the
     stop-notice reader; hermes' reader already scanned for the first JSON value, which a headline never holds.
+- **Every tool has a plain-English title** (vault `Modules/server.md`, `Reference/The MCP tools.md`;
+  `server._TOOL_TITLES`, `_shown`; proof `tests/test_tool_titles.py`). A host showed the tool's name
+  (`connect_facility`) → it shows its title ("Connect to a facility", "Run a shell command", "Bring up the endpoint"),
+  set as MCP's `title` and `annotations.title`. The read-only hints of `list_facilities` and `poll_task` and the
+  destructive hint of `teardown_endpoint` are kept, and no other tool gains a hint.
 - **The node program's second role, `steward`: a job's witness** (the job stewards' step 3a, the node side; vault
   `Modules/counterpart.md`, design `Planned/Stewards.md` §2, §3; `src/hpc_bridge/counterpart.py`; proof
   `tests/test_steward_node.py`, `tests/test_steward_exchange.py`). A `submit_job` job starts it when stewards are on
