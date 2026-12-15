@@ -10,7 +10,8 @@
    own).
 2. A transient "no answer" from the login channel while job.sh is written is `busy` (the same call later, no new yes,
    the reservation released) — never `refused` / `invalid` with "job.sh could not be written" said twice. A write that
-   answers why it failed stays a refusal, said once.
+   failed for good (no login, a Globus API error, a permission or quota error: review round 1) is a refusal, said once,
+   in its own words.
 3. A job's and an envelope's stale reading (the login worker down) says how old the ledger's last view is; and a stale
    view never counts one of the envelope's own jobs at less than it can bill, so it never admits past the cap.
 """
@@ -207,16 +208,45 @@ async def test_an_ssh_pbs_handoffs_config_asks_one_chunk_per_host_too(tmp_path):
     out = await _export(slurm, {"partition": "main", "walltime": "00:30:00", "nodes_per_block": 2, "max_blocks": 1})
     assert "place=" not in str(out.user_endpoint_config.get("scheduler_options") or ""), out   # Slurm: untouched
 
-# ---- 2. a write the login channel did not answer is `busy` -----------------------------------------------------------
+# ---- 2. a write the login channel did not answer is `busy`; one that failed is a refusal ------------------------------
 
-_SILENCES = {
-    "cold": ShellOutcome(phase="cold_start", block_state="cold", notice="the login shape is still warming"),
-    "timeout": ShellOutcome(phase="failed", block_state="warm", exit_code=124,
-                            notice="Command or endpoint timed out."),
-    "running": ShellOutcome(phase="running", block_state="warm", task_id="t-0001",
-                            notice="still running past the sync-wait"),
-    "raised": RuntimeError("the login worker is down"),
-}
+def _no_answers() -> dict:
+    """What a write gets back when the login channel gave NO answer — the same call later may get one."""
+    from hpc_bridge import dispatch
+    from hpc_bridge.notices.outcomes import _busy_session_outcome
+
+    return {
+        "cold": ShellOutcome(phase="cold_start", block_state="cold", notice="the login shape is still warming"),
+        "running": ShellOutcome(phase="running", block_state="warm", task_id="t-0001",
+                                notice="still running past the sync-wait", stdout="partial out"),
+        "timeout": dispatch.failure_outcome(TimeoutError(), "warm"),                    # failed, exit 124
+        "busy session": _busy_session_outcome("t-0002", "login", "_hpcb-internal", internal=True),
+        "raised timeout": TimeoutError("the login worker did not answer in time"),
+    }
+
+
+def _failures() -> dict:
+    """What a write gets back when the channel answered with a failure waiting will not clear: (the answer, the words
+    the refusal must carry, its reason)."""
+    from globus_compute_sdk.errors import TaskExecutionFailed
+
+    from hpc_bridge import dispatch
+    from hpc_bridge.login import NO_LOGIN
+    from tests.test_login_expired import _dead_refresh, _response
+
+    forbidden = __import__("globus_sdk").GlobusAPIError(_response(
+        "POST", "https://compute.api.globus.org/v3/endpoints/x/submit", 403,
+        {"code": "FORBIDDEN", "message": "endpoint is not owned by you"}, "Forbidden"))
+    return {
+        "no login": (ShellOutcome(phase="failed", block_state="warm", notice=NO_LOGIN), "call authenticate()",
+                     "login"),
+        "login expired": (dispatch.failure_outcome(_dead_refresh(), "warm"), "authenticate(force=True)", "login"),
+        "403": (dispatch.failure_outcome(forbidden, "warm"), "endpoint is not owned by you", "invalid"),
+        "task failed": (dispatch.failure_outcome(TaskExecutionFailed("Traceback: OSError: disk gone"), "warm"),
+                        "OSError: disk gone", "invalid"),
+        "raised": (RuntimeError("no login-shape channel"), "no login-shape channel", "invalid"),
+        "raised expired": (_dead_refresh(), "authenticate(force=True)", "login"),
+    }
 
 
 def _silent_write(monkeypatch, answer):
@@ -236,22 +266,25 @@ def _silent_write(monkeypatch, answer):
     return real
 
 
-@pytest.mark.parametrize("silence", sorted(_SILENCES))
+@pytest.mark.parametrize("silence", ["cold", "running", "timeout", "busy session", "raised timeout"])
 async def test_a_write_the_login_channel_did_not_answer_is_busy_and_the_same_call_submits_later(polaris, monkeypatch,
                                                                                                 silence):
     """BEFORE: refused / invalid, "job.sh could not be written: job.sh could not be written: no answer". AFTER: busy
     (login_channel_busy), the reservation released, the yes kept on the open envelope: the same call submits once the
-    channel answers — with no new yes."""
+    channel answers — with no new yes. The output the channel did return is said."""
     from hpc_bridge import jobs
 
     asked = await _submit(polaris.app, command="hostname", partition="debug-scaling")
     assert asked.phase == "needs_confirmation", asked
-    real = _silent_write(monkeypatch, _SILENCES[silence])
+    answer = _no_answers()[silence]
+    real = _silent_write(monkeypatch, answer)
     yes = await _submit(polaris.app, command="hostname", partition="debug-scaling", confirm_spend=True)
     assert yes.phase == "busy" and yes.reason == "login_channel_busy", yes
     notice = yes.notice or ""
     assert "did not answer" in notice and "no new yes is needed" in notice, notice
     assert "could not be written: job.sh could not be written" not in notice, notice
+    if silence == "running":
+        assert "partial out" in notice, notice                                  # what it did say
     assert polaris.sched.calls("qsub") == []
     led = polaris.app.ledger
     assert [j["state"] for j in led.jobs()] == ["refused"], led.jobs()          # the reservation released
@@ -260,6 +293,24 @@ async def test_a_write_the_login_channel_did_not_answer_is_busy_and_the_same_cal
     again = await _submit(polaris.app, command="hostname", partition="debug-scaling")   # no confirm_spend
     assert again.phase in ("queued", "running"), again
     assert len(polaris.sched.calls("qsub")) == 1
+
+
+@pytest.mark.parametrize("failure", ["no login", "login expired", "403", "task failed", "raised", "raised expired"])
+async def test_a_write_that_failed_for_good_is_a_refusal_in_its_own_words_never_busy(polaris, monkeypatch, failure):
+    """Review round 1 (a reviewer's probe): every non-complete outcome had become busy — no login stored, a login
+    Globus will not renew, a 403, a task that failed to execute — and the 403's own text was lost. Waiting clears none
+    of them, so an open envelope's next job met the same `busy` every time. AFTER: refused, once, in their own words
+    (a login's with how to sign in, reason `login`); the same call again is refused again, never admitted."""
+    await _confirmed(polaris.app, command="hostname", partition="debug-scaling", envelope={"cap": 10})
+    answer, words, reason = _failures()[failure]
+    _silent_write(monkeypatch, answer)
+    for _ in range(2):
+        out = await _submit(polaris.app, command="hostname", partition="debug-scaling")
+        notice = out.notice or ""
+        assert out.phase == "refused" and out.reason == reason, out
+        assert words in notice and notice.count("job.sh could not be written") == 1, notice
+    assert len(polaris.sched.calls("qsub")) == 1                                # only the first job's
+    assert all(j["state"] != "reserved" for j in polaris.app.ledger.jobs())
 
 
 async def test_a_write_that_answers_why_it_failed_stays_a_refusal_said_once(polaris, monkeypatch):
@@ -276,6 +327,38 @@ async def test_a_write_that_answers_why_it_failed_stays_a_refusal_said_once(pola
     out = await _submit(polaris.app, command="hostname", partition="debug-scaling")
     assert out.phase == "refused" and "Disk quota exceeded" in (out.notice or ""), out
     assert (out.notice or "").count("job.sh could not be written") == 1, out.notice
+    _silent_write(monkeypatch, ShellOutcome(phase="complete", block_state="warm", exit_code=0,
+                                            stdout="HPCB_JOB_EXISTS /s/jobs/job-y/job.sh bash: job.sh: No space left\n"))
+    out = await _submit(polaris.app, command="hostname", partition="debug-scaling")
+    assert out.phase == "refused" and "No space left" in (out.notice or ""), out      # what the shell said, too
+
+
+@pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root writes anywhere")
+async def test_a_write_into_an_unwritable_job_dir_says_why_never_that_job_sh_exists(polaris):
+    """Review round 1 (finding 2, pre-existing): `( set -C; … ) 2>/dev/null || echo HPCB_JOB_EXISTS` threw the shell's
+    error away, so a permission or quota failure read as "job.sh … exists". AFTER: HPCB_WRITE_FAILED with the shell's
+    own message; "exists" only when job.sh is there."""
+    import os
+
+    from hpc_bridge import jobs
+
+    jid = "job-0123456789ab"
+    d = jobs.job_dir(polaris.app, jid)
+    os.makedirs(d)
+    os.chmod(d, 0o500)
+    try:
+        with pytest.raises(jobs.JobRefusal) as got:
+            await jobs.write_job_script(polaris.app, jid, "#!/bin/bash\necho hi\n")
+    finally:
+        os.chmod(d, 0o700)
+    said = str(got.value)
+    assert not isinstance(got.value, jobs.LoginUnanswered), said
+    assert "exists" not in said and "Permission denied" in said, said
+    assert said.count("job.sh could not be written") == 1, said
+    (__import__("pathlib").Path(d) / "job.sh").write_text("#!/bin/bash\n")       # one there already: it exists
+    with pytest.raises(jobs.JobRefusal) as got:
+        await jobs.write_job_script(polaris.app, jid, "#!/bin/bash\necho hi\n")
+    assert "exists" in str(got.value), got.value
 
 
 # ---- 3. a stale reading says its age, and never admits past the cap --------------------------------------------------

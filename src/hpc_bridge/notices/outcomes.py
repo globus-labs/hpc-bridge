@@ -19,7 +19,7 @@ from .block import (
     _submit_rejected_notice,
 )
 from .connect import _no_facility_notice
-from .phrases import _hpc_bridge_error, _scheduler_cmds
+from .phrases import BUSY_IN_CALL_HEAD, BUSY_INTERNAL_HEAD, _hpc_bridge_error, _scheduler_cmds
 from .spend import _needs_account_notice, _needs_confirmation_notice
 
 
@@ -83,7 +83,7 @@ def _busy_session_outcome(task_id: str | None, shape: str, session_id: str, *, c
     if task_id is None:
         return ShellOutcome(
             phase="failed", block_state="warm", exit_code=None,
-            notice=(f"Nothing was run: session {session_id!r} on shape {shape!r} is running a command from another "
+            notice=(f"{BUSY_IN_CALL_HEAD}{session_id!r} on shape {shape!r} is running a command from another "
                     "call that is still waiting for its result. Let that call return (it hands back its result, or a "
                     "task_id to poll_task), or run in a different session_id. Two commands can't share one session's "
                     "cwd/env at once."),
@@ -91,7 +91,7 @@ def _busy_session_outcome(task_id: str | None, shape: str, session_id: str, *, c
     if internal:  # hpc-bridge's own login session: nothing the agent chose or can poll its way around
         return ShellOutcome(
             phase="failed", block_state="warm", exit_code=None,
-            notice=(f"the login channel is busy, not cold: an earlier scheduler command of hpc-bridge's own "
+            notice=(f"{BUSY_INTERNAL_HEAD}: an earlier scheduler command of hpc-bridge's own "
                     f"(task_id={task_id!r}) is still running in its login session. Try again in a little while."),
         )
     origin = f": {_CLIENT_CANCELLED}" if client_cancelled else ""

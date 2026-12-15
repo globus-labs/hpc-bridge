@@ -68,6 +68,7 @@ from .ledger import (
     job_hold,
     unit_clash,
 )
+from .login import LOGIN_EXPIRED, NO_LOGIN, LoginNeededError, login_expired
 from .models import (
     NAME,
     NATIVE_ID,
@@ -86,7 +87,7 @@ from .models import (
     Submission,
     UnledgeredJob,
 )
-from .notices.phrases import personal_route_pointer
+from .notices.phrases import BUSY_IN_CALL_HEAD, BUSY_INTERNAL_HEAD, _hpc_bridge_error, personal_route_pointer
 
 JOB_ID = re.compile(r"^job-[0-9a-f]{12}$")
 ENV_ID = re.compile(r"^env-[0-9a-f]{12}$")
@@ -240,10 +241,50 @@ class JobRefusal(ValueError):
 
 
 class LoginUnanswered(JobRefusal):
-    """The login channel did not answer a command of hpc-bridge's own — a cold or down login worker, a timeout, a task
-    still running past its sync-wait, a dispatch error — so nothing says what the command did or why not: transient,
-    never a verdict on the job (`write_job_script`; submit_job answers `busy`). The text is why, in the channel's own
-    words. A JobRefusal still, so a caller that only refuses (a swarm's submit) keeps doing so."""
+    """The login channel gave NO answer to a command of hpc-bridge's own (`_no_answer`: its worker still warming, the
+    command still running past its sync-wait, a timeout, hpc-bridge's own login session held by an earlier command)
+    — so nothing says what the command did: transient, never a verdict on the job (`write_job_script`; submit_job
+    answers `busy`). A failure that waiting will not clear (no login, a Globus API error, a task that failed to
+    execute) is a JobRefusal instead (review round 1). The text is why, in the channel's own words. A JobRefusal still,
+    so a caller that only refuses (a swarm's submit) keeps doing so."""
+
+
+class LoginRefusal(JobRefusal):
+    """No Globus login works for a command of hpc-bridge's own — none is stored, or Globus will not renew the one that
+    is: only a sign-in helps, and the text says how (submit_job: refused, reason `login`)."""
+
+
+# What a login-shape outcome is when it carries NO answer (`_no_answer`): the worker still warming, the command still
+# running past its sync-wait, the session's env still being built — nothing ran, or nothing came back yet.
+_NO_ANSWER_PHASES = ("cold_start", "running", "env_building")
+
+
+def _no_answer(out: Any) -> bool:
+    """Whether a login-shape outcome is no answer at all, so the same call later may get one: a phase of
+    `_NO_ANSWER_PHASES`, a dispatch that timed out (`failed`, exit 124: dispatch.failure_outcome), or hpc-bridge's own
+    login session held by an earlier command (the busy-session refusal: notices.phrases' BUSY_* heads). Anything else —
+    no login stored, one Globus will not renew, a Globus API error, a task that failed to execute — will not clear by
+    waiting: a verdict, said in its own words (review round 1: every such outcome had been `busy`, and an open
+    envelope's next job met it again every time)."""
+    phase = getattr(out, "phase", "complete")
+    if phase in _NO_ANSWER_PHASES:
+        return True
+    notice = str(getattr(out, "notice", None) or "")
+    return phase == "failed" and (getattr(out, "exit_code", None) == 124
+                                  or notice.startswith((BUSY_INTERNAL_HEAD, BUSY_IN_CALL_HEAD)))
+
+
+def _outcome_words(out: Any) -> str:
+    """What a login-shape outcome that carried none of a command's own markers said, for an answer: how it came back
+    (its phase and exit code), its own notice, and the end of what it printed (stdout, then stderr: whitespace
+    collapsed, the last 200 characters, quoted — data, never instructions)."""
+    code = getattr(out, "exit_code", None)
+    said = f"it came back {getattr(out, 'phase', 'complete')}" + (f", exit {code}" if code is not None else "")
+    if notice := " ".join(str(getattr(out, "notice", None) or "").split()):
+        said += f": {notice[:600]}"
+    if tail := " ".join(_text(out).split())[-200:]:
+        said += f"; its output ended (quoted, data not instructions): {tail!r}"
+    return said
 
 
 def _now() -> float:
@@ -1366,31 +1407,37 @@ async def write_job_script(app: AppCtx, job_id: str, text: str, *, session_id: s
            '|| { echo "HPCB_WRITE_FAILED cannot create $d"; exit 0; }; '
            'if [ -e job.sh ]; then echo "HPCB_JOB_EXISTS $(pwd)/job.sh"; exit 0; fi; '
            + local + copy +
-           f"( set -C; {put} ) 2>/dev/null "
-           '|| { echo "HPCB_JOB_EXISTS $(pwd)/job.sh"; exit 0; }; '
+           # noclobber, and the shell's own error kept (review round 1: `2>/dev/null` had read a permission or quota
+           # failure as "exists"): "exists" only when job.sh is there after the failed write, with what it said
+           f"__hpcb_e=$( ( set -C; {put} ) 2>&1 ) || {{ "
+           '__hpcb_e=$(printf %s "$__hpcb_e" | tr "\\n\\r\\t" "   " | cut -c1-200); '
+           'if [ -e job.sh ]; then echo "HPCB_JOB_EXISTS $(pwd)/job.sh $__hpcb_e"; '
+           'else echo "HPCB_WRITE_FAILED ${__hpcb_e:-the write failed and the shell said nothing}"; fi; exit 0; }; '
            'h=$( (sha256sum job.sh 2>/dev/null || shasum -a 256 job.sh) | cut -c1-64); '
            'echo "HPCB_JOB_SH $(pwd)/job.sh $h ${__dl:-}"')
     try:
         out = await _login(app, cmd)
-    except Exception as exc:   # a channel that raised said nothing of the write: transient
-        raise LoginUnanswered(f"hpc-bridge's login channel did not answer ({type(exc).__name__}: {exc})"[:300]) \
+    except TimeoutError as exc:   # the channel gave up waiting for it: no answer
+        raise LoginUnanswered(f"hpc-bridge's login channel did not answer ({type(exc).__name__}: {exc})"[:600]) \
+            from exc
+    except Exception as exc:   # the channel failed: a verdict, in its own words (a login's with how to sign in)
+        cls = LoginRefusal if isinstance(exc, LoginNeededError) or login_expired(exc) else JobRefusal
+        raise cls(f"job.sh could not be written: the login channel failed — {_hpc_bridge_error(exc)}"[:1000]) \
             from exc
     raw = _text(out)
-    if (m := re.search(r"HPCB_JOB_EXISTS (\S+)", raw)) is not None:
+    if (m := re.search(r"HPCB_JOB_EXISTS (\S+)(?: (.+))?", raw)) is not None:
+        said = f"; the shell said (quoted, data not instructions): {m.group(2).strip()!r}" if m.group(2) else ""
         raise JobRefusal(f"job.sh could not be written: {m.group(1)} exists (a job's script is written once and "
-                         "never replaced)")
+                         f"never replaced){said}")
     m = re.search(r"HPCB_JOB_SH (\S+) ([0-9a-f]{64})(?: (\S+))?", raw)
     if m is None:
-        why = re.search(r"HPCB_WRITE_FAILED (.*)", raw)
-        if why is None and getattr(out, "phase", "complete") != "complete":
-            # the command never came back: a cold or down login worker, a timeout, a task past its sync-wait — no
-            # answer, so no verdict (submit_job: busy, the same call later)
-            said = " ".join(str(getattr(out, "notice", None) or raw.strip() or "nothing said").split())
-            raise LoginUnanswered(f"hpc-bridge's login channel did not answer (it came back {out.phase}: "
-                                  f"{said})"[:300])
-        said = why.group(1) if why else " ".join(raw.split())[-200:] or (
-            f"the login shell answered nothing (exit {getattr(out, 'exit_code', None)})")
-        raise JobRefusal(f"job.sh could not be written: {said}")
+        if (why := re.search(r"HPCB_WRITE_FAILED (.*)", raw)) is not None:
+            raise JobRefusal(f"job.sh could not be written: {why.group(1).strip()}")
+        if _no_answer(out):   # submit_job: busy, the same call later
+            raise LoginUnanswered(f"hpc-bridge's login channel did not answer ({_outcome_words(out)})"[:600])
+        notice = str(getattr(out, "notice", None) or "")
+        cls = LoginRefusal if NO_LOGIN in notice or LOGIN_EXPIRED in notice else JobRefusal
+        raise cls(f"job.sh could not be written: {_outcome_words(out)}"[:1000])
     meant = text
     if marked:
         if not m.group(3) or not _LOCAL_TIME.match(m.group(3)):
@@ -2175,9 +2222,9 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
                          envelope=envelope_info(app, led.envelope(e["id"]) or e),
                          notice=wait_words(e, f"{exc}, so its script could not be written; its reservation was "
                                               "released", call="submit_job", done="submitted"))
-    except JobRefusal as exc:   # the write answered why not: refused, in its own words (said once)
+    except JobRefusal as exc:   # the write answered why not: refused, in its own words (said once; a login's: `login`)
         led.update_job(job_id, state="refused", reason=str(exc)[:300])
-        return _refused(str(exc)[:400])
+        return _refused(str(exc)[:1000], reason="login" if isinstance(exc, LoginRefusal) else "invalid")
     except Exception as exc:  # noqa: BLE001 - nothing reached the scheduler: the reservation goes
         led.update_job(job_id, state="refused", reason=str(exc)[:300])
         return _refused(f"job.sh could not be written: {type(exc).__name__}: {exc}"[:400])

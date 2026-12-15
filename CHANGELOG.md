@@ -29,12 +29,18 @@ installed plugin only when that version changes); git tags mark releases.
     writes its own select and place, and hpc-bridge adds none there: its blocks are one node (nodes= is refused
     there), its campaign pools one-node blocks, and Jobs and swarms are SSH-only.
 - **A write of job.sh the login channel did not answer is `busy`, not a refusal said twice** (the same report; vault
-  `Modules/jobs.md`; `jobs.LoginUnanswered`, `write_job_script`, `_write_and_submit`). A cold or down login worker,
-  a timeout, a task past its sync-wait or a channel that raised answered `refused` / `invalid`, "job.sh could not be
-  written: job.sh could not be written: no answer" → `busy` / `login_channel_busy`, "hpc-bridge's login channel did
-  not answer (…), so its script could not be written; its reservation was released" — the same call later, with no
-  new yes. A write that answered why not stays a refusal, in its own words, said once. A swarm's submit still closes
-  the swarm on either (a follow-up: vault `Modules/swarm_sched.md`).
+  `Modules/jobs.md`; `jobs.LoginUnanswered`, `LoginRefusal`, `_no_answer`, `_outcome_words`, `write_job_script`,
+  `_write_and_submit`). The login worker still warming, the write still running past its sync-wait, a timeout or
+  hpc-bridge's own login session held by an earlier command answered `refused` / `invalid`, "job.sh could not be
+  written: job.sh could not be written: no answer" → `busy` / `login_channel_busy`, "hpc-bridge's login channel
+  did not answer (it came back …), so its script could not be written; its reservation was released" — the same
+  call later, with no new yes. Every other answer is a refusal said once, in its own words (how it came back, its
+  notice, the end of its output, quoted): no Globus login, or one Globus will not renew → reason `login`, saying how
+  to sign in; a Globus API error, a task that failed to execute → `invalid`. Review round 1 had found these read as
+  `busy` too, so an open envelope's next job met them on every call. The write keeps the shell's own error: a
+  permission, quota or full-disk failure had read as "job.sh … exists" (`2>/dev/null`; pre-existing) → what the
+  shell said, and "exists" only when job.sh is there. A swarm's submit still closes the swarm on a write that
+  failed or gave no answer (a follow-up: vault `Modules/swarm_sched.md`).
 - **A stale job or envelope reading says how old the ledger's last view is** (the same report; vault
   `Modules/jobs.md`; `jobs._last_read`, `status`). "(Not read just now: …; this is the ledger's last view.)" →
   "…; this is the ledger's last view, last read 1 h 24 m ago." on a job (its `metered_at`), and on an envelope, which
