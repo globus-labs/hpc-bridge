@@ -201,6 +201,22 @@ installed plugin only when that version changes); git tags mark releases.
   (`connect_facility`) → it shows its title ("Connect to a facility", "Run a shell command", "Bring up the endpoint"),
   set as MCP's `title` and `annotations.title`. The read-only hints of `list_facilities` and `poll_task` and the
   destructive hint of `teardown_endpoint` are kept, and no other tool gains a hint.
+- **One wait instead of repeated polls: `wait_s` on `ensure_endpoint_up` and `connect_facility`** (vault
+  `Modules/server.md`, `Reference/The MCP tools.md`; `server._wait_for_block`, `_connect_and_wait`, `_after_wait`,
+  `EndpointStatus._waits`; proof `tests/test_wait_s.py`). An agent called `connect_facility` again and again while the
+  login node came up, and `ensure_endpoint_up` while a block provisioned. Old → new:
+  - each poll was a call (and a row a person had to read) → `wait_s` (default 0: one answer at once, as before; at most
+    90 s, under the 2 minutes after which a host may move a long call to the background; the 15 s heartbeat keeps a
+    client's per-request timer alive) waits server-side, looking again every 10 s as a call made again would, and
+    answers once: the block up, or anything that ends the waiting (down, a spend question, a held, likely rejected or
+    finished pilot, a login the user must open, a facility endpoint offline or allocating past 5 minutes);
+  - a wait never starts, holds, extends or confirms a block: the call's own terms and `confirm_spend` apply once, and
+    each look carries none (a block whose yes is gone meanwhile answers the spend question); a connect's look never
+    resends `details` (the session polls the config the first pass gave);
+  - the answer after a wait opens with "After waiting N s:", after what the first answer said once (a Globus login that
+    landed, a switch's or a reused block's receipt), and keeps the receipt of the call's own yes (`block`);
+  - a provisioning answer that a wait would help names it: "ensure_endpoint_up(wait_s=60) waits for it in one call",
+    and connect_facility's "… — with wait_s=60 one call waits for it."
 - **The node program's second role, `steward`: a job's witness** (the job stewards' step 3a, the node side; vault
   `Modules/counterpart.md`, design `Planned/Stewards.md` §2, §3; `src/hpc_bridge/counterpart.py`; proof
   `tests/test_steward_node.py`, `tests/test_steward_exchange.py`). A `submit_job` job starts it when stewards are on

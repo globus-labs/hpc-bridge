@@ -972,7 +972,8 @@ async def _finish(
             reused=reused,
             block=terms,
             notice=reuse_note + "bringing up the login node; call connect_facility again shortly"
-            + (" to read your allocations" if entry.allocation is not None else "") + ".",
+            + (" to read your allocations" if entry.allocation is not None else "")
+            + " — with wait_s=60 one call waits for it.",
         )
     # Blocks an EARLIER server process left on this endpoint (hpc_bridge.earlier): checked against the scheduler through
     # the login endpoint just proven (one command, only while such a record is open), and named first — so this answer
