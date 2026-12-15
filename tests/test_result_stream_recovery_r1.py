@@ -276,25 +276,28 @@ async def test_a_retired_executors_watcher_is_stopped_once_nothing_of_ours_is_pe
     svc.done(a.task_id, _Res("a\n"))
     svc.failed(b.task_id, "ManagerLost")
     await r.look_up(a)
-    assert watcher.shutdowns == [] and a.task_id not in watcher._open_futures   # a settled: taken off it
+    assert watcher.shutdowns == []                         # b still pending on it
     await r.look_up(b)
     assert watcher._open_futures == {} and watcher._open_futures_empty.is_set()
-    assert watcher.shutdowns == [{"wait": False, "cancel_futures": False}]      # nothing left: stopped
+    assert watcher.shutdowns == [{"wait": False, "cancel_futures": False}]      # all settled by looks: stopped
+    assert not a.done() and not b.done()                   # and neither SDK future was ever written
 
 
-# ---- 6. a settled future leaves its watcher ----------------------------------------------------------------------------
+# ---- 6. a look never completes an SDK future -----------------------------------------------------------------------
 
-async def test_a_future_a_look_completed_is_taken_off_the_current_watcher(monkeypatch):
+async def test_a_look_never_writes_into_the_sdk_future_so_no_watcher_can_complete_it_twice(monkeypatch):
+    # round 1 completed it in place and took it off its watcher; round 3 (T4): the SDK's own watcher may complete the
+    # same future at that very moment, so nothing of ours is ever written into it — the verdict is kept by the caller
     svc, made = _Service(), []
     r = _runner(svc, made)
-    fut = r.submit("echo a")
-    other = r.submit("echo b")
-    watcher = _Watcher("tg", [fut, other])
+    ok, bad = r.submit("echo a"), r.submit("false")
+    watcher = _Watcher("tg", [ok, bad])
     monkeypatch.setattr(runner_mod, "_sdk_watchers", lambda: [watcher])
-    svc.done(fut.task_id, _Res("a\n"), ago=1.0)
-    await r.look_up(fut)
-    assert fut.done() and fut.task_id not in watcher._open_futures   # the watcher can never complete it again
-    assert other.task_id in watcher._open_futures and not watcher._open_futures_empty.is_set()
+    svc.done(ok.task_id, _Res("a\n"), ago=1.0)
+    svc.failed(bad.task_id, "ManagerLost")
+    assert (await r.look_up(ok)).state == "success" and (await r.look_up(bad)).state == "failed"
+    assert not ok.done() and not bad.done()
+    assert set(watcher._open_futures) == {ok.task_id, bad.task_id}   # the current watcher left as it is
 
 
 # ---- 7. a thread never swaps -------------------------------------------------------------------------------------------

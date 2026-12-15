@@ -12,7 +12,7 @@ installed plugin only when that version changes); git tags mark releases.
   2026-12-15; vault `Modules/runner.md`, `warmth.md`, `server.md`, `notices.md`, `Concepts/Warmth, the canary &
   cold-start.md`; `runner.GlobusRunner.look_up` / `renew` / `look_check` / `check_landed`, `runner.stream_broke`,
   `row_engine.RestResult.completed_at`, `warmth.note_wake` / `sleep_counter` / `take_wake_note`,
-  `warmth._resolve_task(looked=)`, `server._look_up_task`, `server._fills_spend`, `notices.block._login_check_notice`;
+  `warmth._settle_handle`, `server._look_up_task`, `server._fills_spend`, `notices.block._login_check_notice`;
   proof `tests/test_result_stream_recovery.py`). After the laptop running the server slept, the login shape read
   "allocating nodes…" for 16+ minutes and the user's command was never sent; only a teardown (an MFA passcode) got the
   session going. The endpoint's own logs show its login worker ran every one of the eight checks in ~7 s and published
@@ -23,9 +23,9 @@ installed plugin only when that version changes); git tags mark releases.
     the check's (`CanaryResult.via_rest`), dated by the service's completion time, and a result the service had held
     for more than 5 s renews the runner's Executor (`renew`: a new task group and result connection for everything
     sent from then on; the runner, its checks still out, its Client and its functions are kept; nothing is re-sent,
-    nothing already sent is cancelled, and a swap that would cancel a task not yet sent waits for the next send). A
-    success completes the SDK future, as the SDK's own `_load_tasks_status` does; a failure is never set on it (the
-    SDK's watcher does not tolerate a second `set_exception`);
+    nothing already sent is cancelled, and a swap that would cancel a task not yet sent waits for the next send).
+    Nothing is ever written into the SDK's own future: a check's verdict stays in the runner, a poll handle's in a
+    future of hpc-bridge's own (review round 3);
   - a check whose future the SDK failed on the client's side alone ("SDK thread quit unexpectedly.") was handed back as
     the check's failure — "last dispatch failed: … fix the config/partition and retry" — and the runner rebuilt → the
     stream is renewed and the check looked up the same way; while the service has it pending it is still out, never
@@ -67,12 +67,19 @@ installed plugin only when that version changes); git tags mark releases.
     after its send as stale ("the service could not be read"); one sent before a long sleep is still dated hours back.
     A detected sleep voids the BILLED shapes' warm confirmations only: the free login shape stays up for the internal
     reads, the scheduler estimates and the stewards' rotation. After a sleep an open poll handle vouches for its block
-    only once its task has been looked up by task id (`warmth._prove_handles`): one the service failed meanwhile
-    resolves and the check runs; with the service unreadable the check runs. The runner builds its Executor outside its
-    lock (a thread building one had held the event loop for a web call), and a look only tries a result watcher's lock
-    (it waited 0.2 s on a watcher reconnecting); with the lock busy the future is left for a later look. A failure the
-    service holds is set on a future no watcher holds any more, as the SDK would have set it. An Executor let go before
-    its first send was taken stays on the list whose watchers are stopped (for 5 minutes).
+    only once its task has been looked up by task id (`warmth._prove_handles`): one the service ended meanwhile
+    resolves. The runner builds its Executor outside its lock (a thread building one had held the event loop for a web
+    call), and a retired result watcher's lock is only tried (a watcher reconnecting holds it across a web call). An
+    Executor let go before its first send was taken stays on the list whose watchers are stopped (for 5 minutes).
+  - (review round 3, `tests/test_result_stream_recovery_r3.py`, each red first; its rule: when in doubt, send no check
+    and never reap, and never write into the SDK's own future) open poll handles the service cannot be read for after a
+    sleep send NO check — it would queue behind our own command on the block's worker and read as the block gone,
+    reaping a live billed block — but answer `STREAM_UNKNOWN` (never a reap) and are looked up again next call. A
+    success read by task id is a success, whatever the result watcher is doing (a busy watcher had turned it into
+    "pending", then a timeout and a reap). A poll handle a look settles takes a future of hpc-bridge's own carrying the
+    service's verdict, dated by when its task ended (it was dated by the look), and leaves the record of commands sent;
+    a check's verdict stays in the runner. No result or failure is ever written into the SDK's future, which its own
+    watcher may complete at the same moment.
 - **A block submit that exited 0, printed a job receipt or timed out no longer voids the spend confirmation: its job
   may exist**
   (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;

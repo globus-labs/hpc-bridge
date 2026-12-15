@@ -89,6 +89,7 @@ from .notices.phrases import personal_route_pointer
 from .notices.spend import _spend_floor_guidance, _terms_line
 from .runner import (
     CANARY_READS_S,
+    STREAM_UNKNOWN,
     CanaryResult,
     GlobusRunner,
     Look,
@@ -563,18 +564,41 @@ def note_wake(app: AppCtx) -> float | None:
 
 async def _prove_handles(app: AppCtx, shape: str, runner: Any) -> bool:
     """After a host sleep (`ShapeRuntime.handles_unproven`): each open poll handle of the shape looked up by task id
-    (its runner's `look_up`, forced), so that one whose task ended while the result stream was dead resolves (the look
-    completes its future) and stops vouching for the block. True when every one was read — those still pending at the
-    service are running and vouch as before; False when one could not be (the service unreadable, a runner without
-    looks): then no handle vouches this time, and the check runs."""
+    (its runner's `look_up`, forced). One whose task ended while the result stream was dead is settled from the look
+    (`_settle_handle`) and stops vouching for the block; one still pending at the service is running and vouches as
+    before. True when every one was read; False when one could not be (the service unreadable, a runner without looks):
+    then the caller sends NO check — it would queue behind our command and read as the block gone — and says the state
+    is not known (review round 3, T1)."""
     for _tid, h in _live_task_handles(app, shape):
         look_up = getattr(getattr(h.runtime, "runner", None) or runner, "look_up", None)
         if not callable(look_up):
             return False
         look = await look_up(h.future, force=True)
-        if look is None or (look.state == "failed" and not h.future.done()):
+        if look is None:
             return False
+        if look.state in ("success", "failed"):
+            _settle_handle(app, h, look)
     return True
+
+
+def _settle_handle(app: AppCtx, h: TaskHandle, look: Look) -> None:
+    """A poll handle whose task's verdict a look by task id read at the service: the handle takes a future of OUR OWN
+    carrying that verdict — the SDK's future is never written from here, as its own watcher may complete it at the same
+    moment (review round 3, T4) — and is dated by when the task ended there, never by the look (T3: a command that ended
+    two hours ago had refreshed its block's proof to now). Its record of commands sent drops it: it is over."""
+    old = h.future
+    own: Future[Any] = Future()
+    try:
+        own.task_id = getattr(old, "task_id", None)   # type: ignore[attr-defined]
+    except AttributeError:
+        pass
+    if look.state == "success":
+        own.set_result(look.result)
+    else:
+        own.set_exception(service_failure(look))
+    h.future = own
+    h.done_at = answered_at(look, time.monotonic())
+    _note_command_done(app, old)
 
 
 def take_wake_note(app: AppCtx) -> str | None:
@@ -672,11 +696,15 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     # dispatch still inside its sync-wait holds no handle but counts the same (`Block.waiting`), as does a batch row
     # (`Block.rows`). Work sent on an EARLIER block (one a release dropped, a reap, a rejection or a switch ended) is no
     # news about this one, whichever kind it is: the check runs (M5 P4; review round 1 of it, P1/P2).
-    proven = True
     if rt.handles_unproven:   # a sleep since: an open handle vouches only once its task was looked up (S3)
-        proven = await _prove_handles(app, shape, runner)
-        rt.handles_unproven = not proven
-    on_block = proven and any(_same_block(rt, h.block) for _, h in _live_task_handles(app, shape))
+        if not await _prove_handles(app, shape, runner):
+            # not readable: send NO check (it would queue behind our own command on the block's worker and read as the
+            # block gone) — not known, which never reaps; the handles are looked up again next call (review round 3, T1)
+            rt.last_canary = CanaryResult(ok=False, error=STREAM_UNKNOWN)
+            _void_warm(rt)
+            return "provisioning"
+        rt.handles_unproven = False
+    on_block = any(_same_block(rt, h.block) for _, h in _live_task_handles(app, shape))
     if on_block or rt.block.waiting or rt.block.rows:
         rt.block.warm_confirmed_at = now
         rt.block.cold_since = None
@@ -3049,15 +3077,11 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
     app.tasks[task_id] = handle
     return task_id
 
-def _resolve_task(app: AppCtx, task_id: str, *, looked: Look | None = None) -> ShellOutcome | None:
+def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     """Under the caller's app.lock: shape a terminal outcome if the task is gone/cancelled/finished
     (popping it — the atomic claim, so a concurrent poll gets a benign miss), else None if it's still
-    running. Refreshes worker liveness / spend on a finished task.
-
-    `looked`: what the web service holds for it, looked up by its task id because the result stream had not brought it
-    (server._look_up_task, runner `look_up`): a failure there, or a success for a future the SDK failed on the client's
-    side alone (`stream_broke`), is the task's outcome — the service's verdict, so nothing is kept as a lost command.
-    (A success for a future still pending was completed by the look itself, and reads as any finished task.)"""
+    running. Refreshes worker liveness / spend on a finished task. (A handle whose verdict a look by task id read
+    carries it in a future of our own, dated by when it ended: `_settle_handle`.)"""
     handle = app.tasks.get(task_id)
     if handle is None:
         return ShellOutcome(
@@ -3071,28 +3095,16 @@ def _resolve_task(app: AppCtx, task_id: str, *, looked: Look | None = None) -> S
             phase="failed", block_state="warm", exit_code=None,
             notice=f"task {task_id!r} was cancelled when its block was torn down.",
         )
-    verdict = looked if looked is not None and (
-        looked.state == "failed" or (looked.state == "success" and stream_broke(fut))) else None
-    if not fut.done() and verdict is None:
+    if not fut.done():
         return None  # still running
     app.tasks.pop(task_id, None)  # atomic claim under the lock
-    if verdict is not None and verdict.state == "failed":
-        out = dispatch.failure_outcome(service_failure(verdict), "warm")
-    elif verdict is not None:
-        out = dispatch.complete_outcome(verdict.result, "warm")
-    else:
-        out = _finished_outcome(handle)
-        # its future failed on the client's side alone (not the service's verdict): the task may live on — evidence
-        runner = getattr(handle.runtime, "runner", None)
-        if stream_broke(fut) and callable(renew := getattr(runner, "renew", None)):
-            renew("the result stream failed on this machine's side", fut)   # its Executor's next send: a new one
-        _keep_lost_command(app, handle.shape, handle.runtime, fut, getattr(runner, "task_client", lambda: None)(),
-                           ceiling_s=handle.ceiling_s, sent_at=time.time() - (time.monotonic() - handle.submitted_at))
-    if looked is not None and looked.state in ("success", "failed"):
-        # read from the service: dated by when it ended there, never by the look — a done callback the look's own
-        # set_result ran stamped the look's time (review round 1, P1: a command that ended two hours ago made its
-        # block read as proven now)
-        handle.done_at = answered_at(looked, time.monotonic())
+    out = _finished_outcome(handle)
+    # its future failed on the client's side alone (not the service's verdict): the task may live on — evidence
+    runner = getattr(handle.runtime, "runner", None)
+    if stream_broke(fut) and callable(renew := getattr(runner, "renew", None)):
+        renew("the result stream failed on this machine's side", fut)   # its Executor's next send: a new one
+    _keep_lost_command(app, handle.shape, handle.runtime, fut, getattr(runner, "task_client", lambda: None)(),
+                       ceiling_s=handle.ceiling_s, sent_at=time.time() - (time.monotonic() - handle.submitted_at))
     _note_command_done(app, fut)
     if handle.guard is not None and (refused := _guard_refusal(out, handle.guard)) is not None:
         # refused on a replacement block, however late it is polled (a client-cancelled call's command included)

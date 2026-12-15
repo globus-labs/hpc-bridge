@@ -141,7 +141,7 @@ async def test_a_check_the_stream_lost_is_read_from_the_service_and_the_stream_r
     res = await r.canary(timeout=0.05)
     assert res.ok and res.via_rest and res.service == "success" and res.worker_host == "polaris-login-02"
     assert res.answered_at is not None and res.answered_at <= time.monotonic() - 7.0   # dated by the service
-    assert made[0].sent[0].done() and made[0].sent[0].result().stdout == _CANARY_OUT   # completed, as the SDK would
+    assert not made[0].sent[0].done()   # the verdict is ours to keep: the SDK's own future is never written (round 3)
     assert r.renewals == 1 and made[0].shutdowns == [{"wait": False, "cancel_futures": True}]
     assert len(made) == 1 and len(made[0].sent) == 1   # nothing re-sent; the new Executor comes with the next send
     r.submit("echo next")
@@ -166,9 +166,8 @@ async def test_a_check_the_service_failed_is_that_verdict_and_the_sdk_future_is_
     r._looked.clear()
     res = await r.canary(timeout=0.05)
     assert not res.ok and res.via_rest and res.service == "failed" and "TooManyJobFailuresError" in (res.error or "")
-    # no result watcher holds it (round 2: a look takes a settled future off its watcher first), so the service's
-    # failure is set on it as the SDK would have set it
-    assert made[0].sent[0].done() and "TooManyJobFailuresError" in str(made[0].sent[0].exception())
+    # the SDK's own future is never written from here (review round 3: its watcher may complete it at that moment)
+    assert not made[0].sent[0].done()
 
 
 async def test_a_check_out_is_looked_up_once_a_call_and_a_wait_looks_at_most_every_look_every_s():
@@ -379,7 +378,7 @@ async def test_poll_task_takes_a_failure_the_service_holds_and_keeps_no_lost_com
     svc.failed(fut.task_id, "ManagerLost: the worker died")
     polled = await _poll_task(app, out.task_id)
     assert polled.phase == "failed" and "ManagerLost" in ((polled.stderr_snippet or "") + (polled.notice or ""))
-    assert fut.done() and "ManagerLost" in str(fut.exception())   # no watcher held it: the service's failure set
+    assert not fut.done()   # the handle took a future of our own; the SDK's is never written (review round 3)
     assert warmth._commands_out(app, app.state.endpoint_id) == []   # the service's verdict: nothing lost
 
 

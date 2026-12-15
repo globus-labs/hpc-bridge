@@ -5150,23 +5150,26 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
 
 async def _look_up_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     """A poll handle's task looked up at the web service by its task id (the runner's `look_up`: a read, never a
-    send) — for a result the Executor's result stream did not bring. Its outcome when the service holds one: a success
-    (the look completed the future) or a failure, said as read from the service; None while the service has it pending,
-    when it was looked up within runner.LOOK_EVERY_S, or when it cannot be read. A future the SDK failed on the
-    client's side alone is not looked up here: it resolves as a lost command, as before (warmth._keep_lost_command)."""
+    send) — for a result the Executor's result stream did not bring. Its outcome when the service holds one (a success
+    or a failure), settled into the handle as a future of our own, dated by when it ended (warmth._settle_handle) and
+    said as read from the service; None while the service has it pending, when it was looked up within
+    runner.LOOK_EVERY_S, or when it cannot be read. A future the SDK failed on the client's side alone is not looked up
+    here: it resolves as a lost command, as before (warmth._keep_lost_command)."""
     handle = app.tasks.get(task_id)
     rt = getattr(handle, "runtime", None) if handle is not None else None
     runner = getattr(rt, "runner", None) or getattr(app.shapes.get(handle.shape) if handle else None, "runner", None)
     look_up = getattr(runner, "look_up", None)
     if handle is None or not callable(look_up) or handle.future.done():
         return None
-    look = await look_up(handle.future)
+    sdk_future = handle.future
+    look = await look_up(sdk_future)
     if look is None or look.state not in ("success", "failed"):
         return None
     async with app.lock:
-        if app.tasks.get(task_id) is not handle:
-            return None   # another poll claimed it meanwhile: this one reads as it would have
-        out = warmth._resolve_task(app, task_id, looked=look)
+        if app.tasks.get(task_id) is not handle or handle.future is not sdk_future:
+            return None   # another poll claimed or settled it meanwhile: this one reads as it would have
+        warmth._settle_handle(app, handle, look)
+        out = warmth._resolve_task(app, task_id)
     if out is not None:
         note = ("its result was read from Globus Compute by its task id: the result stream to this server had not "
                 "delivered it (hpc-bridge opened a new one for what comes next)")

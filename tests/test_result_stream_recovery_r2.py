@@ -106,16 +106,19 @@ async def test_s3_a_handle_the_service_failed_during_the_sleep_vouches_for_nothi
     assert st.status in ("up", "provisioning")
 
 
-async def test_s3_with_the_service_unreadable_the_check_runs(monkeypatch):
+async def test_s3_with_the_service_unreadable_no_check_is_sent_and_the_state_is_not_known(monkeypatch):
+    # review round 3 (T1): a check would queue behind our own command and read as the block gone — none is sent
     svc, made, app, _out, sends = await _a_command_out_then_asleep(monkeypatch)
 
     def down(ids):
         raise ConnectionError("network unreachable")
 
     svc.get_task_batch = down
-    await _ensure_endpoint_up(app, shape="login")
-    assert sum(len(m.sent) for m in made) == sends + 1           # no handle vouched: the check went out
-    assert app.shapes["login"].handles_unproven                  # and the handles are looked up again next time
+    st = await _ensure_endpoint_up(app, shape="login")
+    rt = app.shapes["login"]
+    assert sum(len(m.sent) for m in made) == sends               # no check
+    assert rt.last_canary is not None and rt.last_canary.error == STREAM_UNKNOWN and st.status == "provisioning"
+    assert rt.handles_unproven                                   # looked up again next call
 
 
 async def test_s3_a_handle_the_service_still_runs_vouches_once_it_was_looked_up(monkeypatch):
@@ -159,7 +162,7 @@ async def test_s4_two_builders_keep_one_executor():
 
 # ---- S5 ---------------------------------------------------------------------------------------------------------------
 
-async def test_s5_a_busy_watcher_never_holds_the_loop_and_the_future_is_taken_later(monkeypatch):
+async def test_s5_a_busy_watcher_never_holds_the_loop_and_a_read_success_is_never_pending(monkeypatch):
     svc, made = _Service(), []
     r = _runner(svc, made)
     fut = r.submit("echo a")
@@ -169,12 +172,11 @@ async def test_s5_a_busy_watcher_never_holds_the_loop_and_the_future_is_taken_la
     watcher._new_futures_lock.acquire()          # the watcher reconnecting: its lock held across a web call
     t0 = time.monotonic()
     look = await r.look_up(fut)
-    assert time.monotonic() - t0 < 0.15 and not fut.done()       # not waited on; the future left as it was
-    assert look is not None and look.state == "pending"
+    assert time.monotonic() - t0 < 0.15                          # never waited on
+    assert look is not None and look.state == "success"          # a success read is a success (round 3, T2)
+    assert runner_mod._release_watcher(watcher, {fut.task_id: None}) is False   # busy: tried again later, not waited
     watcher._new_futures_lock.release()
-    r._looked.clear()
-    await r.look_up(fut)
-    assert fut.done() and fut.task_id not in watcher._open_futures   # taken at the next look
+    assert runner_mod._release_watcher(watcher, {fut.task_id: None}) is True
 
 
 # ---- an Executor let go before its first send was taken ----------------------------------------------------------------
