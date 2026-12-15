@@ -225,12 +225,43 @@ async def test_a_look_that_cannot_be_made_in_time_answers_within_the_margin(monk
     _soon(lambda: _land(built[-1], _UP), 0.02)
     t0 = time.monotonic()
     st = await server._wait_for_block(app, "compute", first, started=t0, wait_s=0.5)
-    assert time.monotonic() - t0 < 5 and st.notice.startswith("Still coming up after waiting ")
-    assert "wait_s=60" not in st.notice.split("As this call began")[0]   # the check has landed: nothing to watch now
+    assert time.monotonic() - t0 < 5 and st.notice.startswith("Stopped waiting after ")
+    # review round 2 (3): its true reason — the check WAS answered; the session was busy — never "not answered yet"
+    head = st.notice.split("As this call began")[0]
+    assert "has been answered" in head and "could not read the answer in time" in head
+    assert "not been answered" not in head and "wait_s=60" not in head
+
+
+async def test_a_login_gone_during_the_wait_is_said_as_such(monkeypatch):
+    """Review round 2 (3): a look that met no stored Globus login stops saying so — not as a stop or a teardown."""
+    from hpc_bridge.login import LoginNeededError
+
+    app, built = _cold_app()
+
+    async def gone(app_):
+        raise LoginNeededError("no login")
+
+    def land_after_logout():
+        monkeypatch.setattr(warmth, "_require_login", gone)
+        _land(built[-1], _UP)
+
+    _soon(land_after_logout)
+    st = await server.ensure_endpoint_up(_Ctx(app), confirm_spend=True, wait_s=60)
+    head = st.notice.split("As this call began")[0]
+    assert st.notice.startswith("Stopped waiting after ") and "Globus login went away" in head
+    assert "teardown" not in head
 
 
 async def test_a_wait_never_confirms_a_block_whose_yes_is_gone(monkeypatch):
     app, built = _cold_app()
+    under_watch: list[bool] = []
+    real = server.queues.before_submit
+
+    async def estimate(*a, **k):
+        under_watch.append(warmth.WATCH.get() is not None)
+        return await real(*a, **k)
+
+    monkeypatch.setattr(server.queues, "before_submit", estimate)
 
     def reaped_then_landed():
         _shape_runtime(app, "compute").spend_confirmed = False   # a reap or a rejection voided the yes meanwhile
@@ -239,6 +270,7 @@ async def test_a_wait_never_confirms_a_block_whose_yes_is_gone(monkeypatch):
     _soon(reaped_then_landed)
     st = await server.ensure_endpoint_up(_Ctx(app), confirm_spend=True, wait_s=60)
     assert st.status == "needs_confirmation" and _shape_runtime(app, "compute").spend_confirmed is False
+    assert True not in under_watch   # review round 2 (2): the look's spend question reads nothing on the scheduler
 
 
 async def test_no_wait_on_a_spend_question(monkeypatch):
@@ -291,36 +323,146 @@ async def test_the_login_node_coming_up_is_one_to_wait_on_and_keeps_the_calls_ow
     assert st.status == "up" and "ignored 'debug'" in st.notice and "wait_s=60" not in st.notice
 
 
-async def test_the_real_runner_reads_its_check_out_and_never_sends_one_for_a_look():
-    """GlobusRunner.pending_check and canary(send=False), on the real runner with a stand-in Executor."""
-    import concurrent.futures
+# ---- the real GlobusRunner, with a stand-in Executor (review round 2) ------------------------------------------------
 
+class _Ex:
+    """An Executor stand-in: each submit is a future the test resolves."""
+
+    def __init__(self):
+        import concurrent.futures
+
+        self.futs: list[concurrent.futures.Future] = []
+        self._mk = concurrent.futures.Future
+
+    def submit(self, fn, **kw):
+        f = self._mk()
+        self.futs.append(f)
+        return f
+
+    def shutdown(self, *a, **k):
+        pass
+
+
+_ANSWER = SimpleNamespace(stdout="HPCB_CANARY\nHPCB_JOB 4242\n", stderr="", returncode=0)
+
+
+def _real_app() -> tuple[AppCtx, list[_Ex]]:
+    """A facility whose compute runners are real GlobusRunners on stand-in Executors (the login runner a warm fake)."""
     from hpc_bridge import runner as runner_mod
 
-    class _Ex:
-        def __init__(self):
-            self.futs: list[concurrent.futures.Future] = []
+    f = FakeFacility()
+    f.workers = 1
+    app = AppCtx(facility=f, profile=Profile())
+    exs: list[_Ex] = []
 
-        def submit(self, fn, **kw):
-            f: concurrent.futures.Future = concurrent.futures.Future()
-            self.futs.append(f)
-            return f
+    def factory(eid, user_endpoint_config=None, **kw):
+        if not (user_endpoint_config or {}).get("compute"):
+            return _FakeRunner(eid, _Res(0, "", ""))
+        ex = _Ex()
+        exs.append(ex)
+        return runner_mod.GlobusRunner(eid, executor_factory=lambda: ex, user_endpoint_config=user_endpoint_config,
+                                       timeout=kw.get("timeout", 5.0), walltime=kw.get("walltime"))
+
+    app.runner_factory = factory
+    return app, exs
+
+
+@pytest.fixture
+def _short_checks(monkeypatch):
+    monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 0.05)
+    monkeypatch.setattr(server, "_WAIT_POLL_S", 0.3)
+
+
+async def test_the_real_runner_reads_only_the_watched_check_once_and_sends_none():
+    """GlobusRunner.pending_check and read_check: a look reads that one check's own answer, once, whatever its age —
+    never another check, never a synthetic answer, never a send."""
+    from hpc_bridge import runner as runner_mod
 
     ex = _Ex()
     r = runner_mod.GlobusRunner("eid", executor_factory=lambda: ex)
-    assert r.pending_check() is None and (await r.canary(timeout=0.05, send=False)).error == "timeout"
-    assert ex.futs == []                                   # a look with nothing out sends nothing
+    assert r.pending_check() is None and r.read_check(None) is None and ex.futs == []
     assert (await r.canary(timeout=0.05)).error == "timeout" and len(ex.futs) == 1   # the call's own check: out
-    assert r.pending_check() is ex.futs[0]
-    assert (await r.canary(timeout=0.05, send=False)).error == "timeout" and len(ex.futs) == 1
-    ex.futs[0].set_exception(RuntimeError("Executor is shutdown"))
-    assert r.pending_check() is None                       # landed: nothing out to watch
-    failed = await r.canary(timeout=0.05, send=False)
-    assert not failed.ok and "Executor is shutdown" in (failed.error or "") and len(ex.futs) == 1   # handed back
-    assert (await r.canary(timeout=0.05, send=False)).error == "timeout" and len(ex.futs) == 1     # never re-sent
-    await r.canary(timeout=0.05)                           # a call's own check: sent again
-    r._canary_submitted_at = time.monotonic() - runner_mod._CANARY_MAX_WAIT_S - 1
-    assert r.pending_check() is None                       # past its time: the next call sends it again
+    check = r.pending_check()
+    assert check is ex.futs[0] and r.read_check(check) is None   # not landed: nothing to read
+    check.set_result(_ANSWER)
+    r._canary_done_at = time.monotonic() - 3600                  # landed long ago: still that check's own answer
+    got = r.read_check(check)
+    assert got is not None and got.ok and got.worker_job == "4242" and len(ex.futs) == 1
+    assert r.read_check(check) is None and len(ex.futs) == 1     # read once
+    await r.canary(timeout=0.05)                                  # a call's own check: sent again
+    failed_check = r.pending_check()
+    failed_check.set_exception(RuntimeError("Executor is shutdown"))
+    failed = r.read_check(failed_check)
+    assert failed is not None and not failed.ok and "Executor is shutdown" in (failed.error or "")
+    r2 = runner_mod.GlobusRunner("eid", executor_factory=lambda: ex)
+    await r2.canary(timeout=0.05)
+    other = r2.pending_check()
+    other.set_result(_ANSWER)
+    assert (await r2.canary(timeout=0.05)).ok                     # another reader takes the landed answer first…
+    assert r2.read_check(other) is None                           # …so a look finds it is not its to read
+    await r2.canary(timeout=0.05)
+    r2._canary_submitted_at = time.monotonic() - runner_mod._CANARY_MAX_WAIT_S - 1
+    assert r2.pending_check() is None                             # past its time: the next call sends it again
+
+
+async def test_a_check_another_call_read_first_is_not_a_reap(_short_checks):
+    """Review round 2 (1), the reviewer's probe: the watched check lands, another call (a plain ensure_endpoint_up)
+    takes the lock first and reads it — the block is up and dated. The wait's look then answers up from that state:
+    never a reap, never a synthetic answer over the real one, nothing sent."""
+    app, exs = _real_app()
+    first = await server._ensure_endpoint_up(app, confirm_spend=True)
+    assert first.status == "provisioning" and first._waits, first.notice
+    task = asyncio.create_task(server._wait_for_block(app, "compute", first, started=time.monotonic(), wait_s=5))
+    await asyncio.sleep(0.05)
+    exs[-1].futs[0].set_result(_ANSWER)
+    other = await server._ensure_endpoint_up(app)          # the concurrent call, inside the wait's 0.3 s poll gap
+    st = await task
+    rt = app.shapes["compute"]
+    assert other.status == "up"
+    assert st.status == "up" and rt.reap.why is None and rt.spend_confirmed and rt.block.since is not None
+    assert rt.last_canary is not None and rt.last_canary.ok and rt.last_canary.worker_job == "4242"
+    assert len(exs) == 1 and len(exs[-1].futs) == 1
+
+
+async def test_two_waits_on_one_check_do_not_reap_the_block(monkeypatch, _short_checks):
+    """Review round 2 (1, 2), the reviewer's probe: two calls wait on the same block; the first look reads the landed
+    check and dates the block, the second answers up from that state. Neither reads the scheduler."""
+    app, exs = _real_app()
+    await server._ensure_endpoint_up(app, confirm_spend=True)
+    seen: list[bool] = []
+    real = server.queues.before_submit
+
+    async def spy(*a, **k):
+        seen.append(warmth.WATCH.get() is not None)
+        return await real(*a, **k)
+
+    monkeypatch.setattr(server.queues, "before_submit", spy)
+    t1 = asyncio.create_task(server.ensure_endpoint_up(_Ctx(app), wait_s=5))
+    t2 = asyncio.create_task(server.ensure_endpoint_up(_Ctx(app), wait_s=5))
+    await asyncio.sleep(0.2)
+    exs[-1].futs[0].set_result(_ANSWER)
+    a, b = await t1, await t2
+    rt = app.shapes["compute"]
+    assert a.status == "up" and b.status == "up" and rt.reap.why is None and rt.spend_confirmed
+    assert True not in seen and len(exs) == 1 and len(exs[-1].futs) == 1
+
+
+async def test_a_failure_another_call_read_first_is_answered_from_its_record(_short_checks):
+    """The other reader took a landed FAILURE: the look answers from what it recorded (`last_canary`, the real one),
+    never overwriting it with a synthetic timeout."""
+    app, exs = _real_app()
+    first = await server._ensure_endpoint_up(app, confirm_spend=True)
+    task = asyncio.create_task(server._wait_for_block(app, "compute", first, started=time.monotonic(), wait_s=5))
+    await asyncio.sleep(0.05)
+    exs[-1].futs[0].set_exception(RuntimeError("Executor is shutdown"))
+    await server._ensure_endpoint_up(app)                 # the concurrent call reads the failure
+    st = await task
+    rt = app.shapes["compute"]
+    assert rt.last_canary is not None and "Executor is shutdown" in (rt.last_canary.error or "")
+    head = st.notice.split("As this call began")[0]
+    assert st.status == "provisioning" and rt.reap.why is None and len(exs) == 1   # no rebuild from the wait
+    assert "another call read the check this call waited for, and it had failed" in head
+    assert "Executor is shutdown" in head and "teardown" not in head
 
 
 @pytest.mark.parametrize("given,limit", [(0, 0.0), (None, 0.0), (-5, 0.0), (math.nan, 0.0), ("x", 0.0), (30, 30.0),

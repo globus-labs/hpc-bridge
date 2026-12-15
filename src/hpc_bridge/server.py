@@ -723,7 +723,7 @@ async def _ensure_up_once(
     if not isinstance(st, _NeedsLogin):
         return st
     if warmth.WATCH.get() is not None:
-        raise warmth.WatchMoved   # a wait's look never arms a login: the login left since the call began
+        raise warmth.WatchMoved("login")   # a wait's look never arms a login: the login left since the call began
     if (needs := await login_gate._login_for(app)) is None:   # stored now, or landed while this call waited
         st = await one_pass()
         if not isinstance(st, _NeedsLogin):
@@ -875,8 +875,10 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
         uec, read_login = dict(rt.user_endpoint_config), _login_reader(app)
     if isinstance(answer, EndpointStatus):
         # the spend question, off the lock: when Slurm estimates a block on these terms would start (free, capped,
-        # never failing the answer; only over a login shape that is up and idle, never provisioning, never by SSH)
+        # never failing the answer; only over a login shape that is up and idle, never provisioning, never by SSH) —
+        # never from a wait's look, which reads nothing on the scheduler (warmth.WATCH)
         if (answer.status == "needs_confirmation" and answer.block is not None and shape == DEFAULT_SHAPE
+                and warmth.WATCH.get() is None
                 and (estimate := await queues.before_submit(app, uec, read_login))):
             answer.notice = f"{answer.notice or ''} {estimate}".strip()
         return answer
@@ -1736,8 +1738,10 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
     - the check landed — answered or failed: ONE look reads it (`_ensure_endpoint_up` under `warmth.WATCH`: no terms, no
       confirm_spend, nothing sent, rebuilt, repaired or probed; at most `_WAIT_MARGIN_S` past the limit) and its answer
       is the call's — up, or the failure's own answer;
-    - the endpoint, runtime or runner changed under it (a stop, a teardown, a connect, a rebuild): nothing is looked at
-      (`_stopped_waiting`);
+    - the endpoint, runtime or runner changed under it (a stop, a teardown, a connect, a rebuild), the Globus login
+      left, or the look could not be made in time: nothing is read, and the answer says which (`_stopped_waiting`);
+    - another call read the landed check first: the look answers from the state that call left (warmth._confirm_worker:
+      up if it saw a worker), never reading, sending or overwriting anything;
     - the limit, or the check past the time after which the next call sends it again: the first answer, still coming up
       (`_still_coming_up`).
 
@@ -1752,7 +1756,13 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
             break
         await asyncio.sleep(min(_WAIT_POLL_S, left))
     if not watch.holds(app, shape):
-        return _stopped_waiting(first, time.monotonic() - started, shape)
+        rt = app.shapes.get(shape)
+        if app.state.endpoint_id == watch.eid and rt is watch.rt and rt.runner is watch.runner:
+            # the same runtime and runner, only marked for a rebuild: another call read the landed check and it had
+            # failed — its failure is said (what that call recorded), nothing read or rebuilt here
+            return _stopped_waiting(first, time.monotonic() - started, shape, "failed",
+                                    _dispatch_error_suffix(rt.last_canary))
+        return _stopped_waiting(first, time.monotonic() - started, shape, "moved")
     if not watch.check.done():
         return _still_coming_up(first, time.monotonic() - started, shape,
                                 out=watch.runner.pending_check() is watch.check)
@@ -1760,10 +1770,10 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
     try:
         last = await asyncio.wait_for(_ensure_endpoint_up(app, shape, agent=agent, say_env=False),
                                       timeout=max(until - time.monotonic(), 0.0) + _WAIT_MARGIN_S)
-    except warmth.WatchMoved:
-        return _stopped_waiting(first, time.monotonic() - started, shape)
+    except warmth.WatchMoved as moved:
+        return _stopped_waiting(first, time.monotonic() - started, shape, moved.args[0] if moved.args else "moved")
     except TimeoutError:   # the look could not be made in time (the session's lock held long): said, not waited out
-        return _still_coming_up(first, time.monotonic() - started, shape, out=False)
+        return _stopped_waiting(first, time.monotonic() - started, shape, "late")
     finally:
         warmth.WATCH.reset(token)
     if last.status in ("up", "provisioning") and last.block is None:
@@ -1802,13 +1812,29 @@ def _still_coming_up(first: EndpointStatus, waited_s: float, shape: str, *, out:
     return st
 
 
-def _stopped_waiting(first: EndpointStatus, waited_s: float, shape: str) -> EndpointStatus:
-    """A wait whose endpoint, runtime or runner changed under it: nothing was looked at, so the answer is the call's
-    first, saying it may be out of date — never a bring-up, a check or a submit made to find out."""
+# Why a wait stopped with nothing read (`_stopped_waiting`), each in its own words (review round 2: a look the session's
+# busy lock kept out was said as a check not answered yet, and a login gone as a stop or a teardown).
+_STOPPED_WHY = {
+    "moved": "this session's endpoint or block changed meanwhile (a stop, a teardown, a connect, or its runner "
+             "rebuilt), so nothing more was looked at and this answer may be out of date — call ensure_endpoint_up to "
+             "see where it stands.",
+    "login": "the stored Globus login went away meanwhile, so the check's answer was not read and nothing was sent — "
+             "call ensure_endpoint_up, which asks for the login first.",
+    "late": "the check this call waited for has been answered, but the session was busy with another call and this "
+            "one could not read the answer in time — call ensure_endpoint_up to see where the block stands.",
+    "failed": "another call read the check this call waited for, and it had failed{detail}. That call's answer is the "
+              "block's; call ensure_endpoint_up to see where it stands.",
+}
+
+
+def _stopped_waiting(first: EndpointStatus, waited_s: float, shape: str, why: str, detail: str = "") -> EndpointStatus:
+    """A wait that read nothing — what it watched changed under it (`moved`), another call read its check and found it
+    failed (`failed`, with that call's diagnosis: `detail`), the Globus login left (`login`), or its look could not be
+    made in time (`late`): the answer is the call's first, saying why and that it may be out of date — never a
+    bring-up, a check or a submit made to find out."""
     st = _restated(first)
-    st.notice = (f"Stopped waiting after {display.ago(waited_s)}: this session's endpoint or block changed meanwhile "
-                 "(a stop, a teardown, a connect, or its runner rebuilt), so nothing more was looked at and this "
-                 "answer may be out of date — call ensure_endpoint_up to see where it stands." + _began(first, shape))
+    said = _STOPPED_WHY.get(why, _STOPPED_WHY["moved"]).replace("{detail}", detail)
+    st.notice = f"Stopped waiting after {display.ago(waited_s)}: {said}" + _began(first, shape)
     return st
 
 

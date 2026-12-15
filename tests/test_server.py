@@ -156,13 +156,22 @@ class _FakeRunner:
         """The check still out (as GlobusRunner.pending_check): the last one sent, not resolved."""
         return self.checks[-1] if self.checks and not self.checks[-1].done() else None
 
-    async def canary(self, timeout=8.0, *, send=True):
+    def read_check(self, check):
+        """A wait's look (as GlobusRunner.read_check): the landed `check`'s answer, read once — None when it has not
+        landed, is not the last one sent, or another call read it already (`canary` hands a landed check back once)."""
+        read = self.__dict__.setdefault("read", set())
+        if not (self.checks and self.checks[-1] is check and check.done()) or id(check) in read:
+            return None
+        read.add(id(check))
+        self.reads = getattr(self, "reads", 0) + 1
+        return self._canary
+
+    async def canary(self, timeout=8.0):
         self.canaries += 1
         c = self._canary
         live = self.checks[-1] if self.checks and not self.checks[-1].done() else None
-        if not send and live is None:   # a wait's look: what landed is handed back, and nothing is sent
-            self.reads = getattr(self, "reads", 0) + 1
-            return c
+        if live is None and self.checks and self.checks[-1].done():
+            self.__dict__.setdefault("read", set()).add(id(self.checks[-1]))   # a landed check, handed back once
         if not c.ok and live is None:  # a check that does not answer is a task sent: queued (timeout), or failed
             live = _PendingFuture()
             live.task_id = f"{self.check_prefix}-{len(self.checks) + 1}"

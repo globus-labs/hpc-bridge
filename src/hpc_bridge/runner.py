@@ -722,9 +722,24 @@ class GlobusRunner:
             return None
         return fut
 
-    async def canary(self, timeout: float = 8.0, *, send: bool = True) -> CanaryResult:
-        """Confirm a WORKER answers a trivial task within `timeout`. `send=False` (a wait's look, warmth.WATCH): read
-        the check already out and never send one — with none to read, it answers as a check still queued would.
+    def read_check(self, check: Any) -> CanaryResult | None:
+        """A wait's one look (warmth.WATCH): the answer of `check`, the check the wait watched, once it has landed —
+        read once and whatever its age (it answers that very check, dated by its own landing), as `canary` would hand
+        it back. None when it has not landed, or is no longer this runner's current check: another call read it first
+        (under the session's lock), and its answer is that call's, already recorded. Never waits, never sends."""
+        current: Any = self._canary_fut
+        if check is None or current is not check or not check.done():
+            return None
+        answered_at = self._canary_done_at or time.monotonic()
+        self._canary_fut = None
+        if check.cancelled():
+            return CanaryResult(ok=False, error="canary task was cancelled")
+        if (exc := check.exception()) is not None:
+            return _failed_canary(exc)   # (a task that failed with a TimeoutError too: a result, as `canary` reads it)
+        return _canary_result(check.result(), answered_at)
+
+    async def canary(self, timeout: float = 8.0) -> CanaryResult:
+        """Confirm a WORKER answers a trivial task within `timeout`.
 
         A returned result (any) proves a worker is live — the worker-registration signal
         `manager_online()` can't give. Not-ok (never raised) => no worker yet (block still
@@ -753,8 +768,6 @@ class GlobusRunner:
                     fut = self._canary_fut = None
             elif self._canary_submitted_at is not None and now - self._canary_submitted_at > _CANARY_MAX_WAIT_S:
                 fut = self._canary_fut = None  # waited long enough: the endpoint may have lost it; ask once more
-        if fut is None and not send:
-            return CanaryResult(ok=False, error="timeout")   # a wait's look: nothing out to read, and nothing is sent
         if fut is None:
             try:
                 fut = self.executor().submit(self._shell(max(timeout - 1.0, 2.0)), script=_CANARY_CMD)

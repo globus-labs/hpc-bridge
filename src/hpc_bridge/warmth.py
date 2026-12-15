@@ -470,8 +470,9 @@ WATCH: contextvars.ContextVar[Watch | None] = contextvars.ContextVar("hpcb_watch
 
 
 class WatchMoved(Exception):   # a wait's own signal, not an error
-    """The endpoint, runtime or runner a wait watched changed under it (a stop, a teardown, a connect, a rebuild):
-    nothing is looked at, and the wait says so (server._wait_for_block)."""
+    """The endpoint, runtime or runner a wait watched changed under it (a stop, a teardown, a connect, a rebuild) — or,
+    with the argument "login", the stored Globus login left: nothing is looked at, and the wait says why
+    (server._wait_for_block)."""
 
 
 def check_out(app: AppCtx, shape: str) -> Any | None:
@@ -593,13 +594,24 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     timeout = canary_timeout_s()
     # On the record as soon as it is submitted (before the wait), and again when the wait ends — cancelled too (Esc, a
     # shutdown): a server that restarts must still see a check still queued.
-    runner.on_sent = lambda: _note_checks_sent(app, shape, rt)
-    try:
-        # a wait's look reads the check it watched, which has landed: it never sends one (warmth.WATCH)
-        result = await (runner.canary(timeout=timeout) if watch is None else runner.canary(timeout=1.0, send=False))
-    finally:
-        runner.on_sent = None
+    if watch is not None:
+        # a wait's look reads the check it watched — that check's own answer, never another — and sends none
+        read = getattr(runner, "read_check", None)
+        landed = read(watch.check) if callable(read) else None
+        if landed is None:
+            # another call read it first, under this lock: its answer is recorded (`last_canary`, the block's dates
+            # and clock), so this look answers from the state that call left — nothing read, sent or overwritten, never
+            # a reap (review round 2: a look that found nothing out had read as a warm block's check timing out)
+            return "warm" if rt.block.warm_confirmed_at is not None else "provisioning"
+        result = landed
         _note_checks_sent(app, shape, rt)
+    else:
+        runner.on_sent = lambda: _note_checks_sent(app, shape, rt)
+        try:
+            result = await runner.canary(timeout=timeout)
+        finally:
+            runner.on_sent = None
+            _note_checks_sent(app, shape, rt)
     rt.last_canary = result  # keep failures too: the error text is the diagnosis the caller needs
     if result.ok and result.worker_user:  # the account the work runs as (a facility's identity mapping): for squeue -u
         app.worker_user = result.worker_user

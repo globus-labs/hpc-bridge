@@ -204,19 +204,25 @@ installed plugin only when that version changes); git tags mark releases.
   destructive hint of `teardown_endpoint` are kept, and no other tool gains a hint.
 - **One wait instead of repeated polls: `ensure_endpoint_up(wait_s=…)`, which only watches** (vault
   `Modules/server.md`, `warmth.md`, `Reference/The MCP tools.md`; `server._wait_for_block`, `warmth.Watch`,
-  `warmth.WATCH`, `GlobusRunner.pending_check`, `canary(send=False)`, `EndpointStatus._waits`; proof
+  `warmth.WATCH`, `GlobusRunner.pending_check`, `read_check`, `EndpointStatus._waits`; proof
   `tests/test_wait_s.py`). An agent called `ensure_endpoint_up` again and again while a block provisioned (and
   `connect_facility` while the login node came up). Old → new:
   - each poll was a call (and a row a person had to read) → `wait_s` (default 0: one answer at once, as before; at most
     90 s from the call's start, under the 2 minutes after which a host may move a long call to the background; the 15
     s heartbeat keeps a client's per-request timer alive) watches the check the call's own pass left out on the block,
     read in memory every second, and answers once: up, or the check's failure, as soon as it lands; still coming up at
-    the limit; after a stop, a teardown or a connect meanwhile, the first answer saying it may be out of date;
+    the limit; after a stop, a teardown, a connect, a lost Globus login or another call reading a failed check, the
+    first answer saying which and that it may be out of date;
   - a wait only watches: it never sends a check, rebuilds a runner, bootstraps, probes or submits, so it never starts,
     holds, extends or confirms a block — the one look that reads a landed check carries no terms and no
-    `confirm_spend`, reads it with `canary(send=False)`, never rebuilds, repairs or bootstraps, adds no probe, and is
-    bounded by the limit plus 10 s, so the call answers within about 100 s (review round 1: the first cut looked again
-    with a full pass every 10 s, each rebuilding a runner a failed check had marked stale and sending a fresh check);
+    `confirm_spend`, reads only that check's own answer (`read_check`), never rebuilds, repairs or bootstraps, reads
+    nothing on the scheduler, and is bounded by the limit plus 10 s, so the call answers within about 100 s (review
+    round 1: the first cut looked again with a full pass every 10 s, each rebuilding a runner a failed check had marked
+    stale and sending a fresh check);
+  - where another call read the landed check first (a second wait, a plain call, parallel calls on one block), the
+    look answers from the state that call left — up if it saw a worker — and never reads, sends or overwrites anything
+    (review round 2: reading "nothing out" as the check timing out had marked a live, dated block reaped, its clock
+    banked and its yes voided, while the other call was told up);
   - the answer after a wait opens with how long it waited and ends "As this call began: …" with the call's first answer
     whole (what it said once, its notes on the call's own arguments), less its offer of the wait, and keeps the
     receipt of the call's own yes (`block`);
