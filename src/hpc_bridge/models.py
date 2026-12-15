@@ -480,7 +480,8 @@ class JobInfo(BaseModel):
     sacct | qstat (read), squeue (sacct did not list it: held at its full walltime), missing (neither did: the same),
     times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
     its walltime), unlisted (a job its cancel found the scheduler lists no more, with nothing in the accounting yet:
-    ended, held as last read), none (not read yet)."""
+    state ENDED — whether the cancel or the job itself ended it is not known —, held as last read, or at its worst case
+    when never read), none (not read yet)."""
 
     job_id: str
     native_id: str | None = None
@@ -870,8 +871,9 @@ class EndpointStatus(_OmitsNullReason):
 
 BatchPhase = Literal["admitting", "waiting", "needs_confirmation", "needs_sizing", "needs_account", "done", "cancelled",
                      "refused",
-                     # a job- or env- id's (batch phase 2a; status answers them in this one model)
-                     "queued", "running", "failed", "open", "exhausted", "draining", "closed",
+                     # a job- or env- id's (batch phase 2a; status answers them in this one model); `ended`: a job the
+                     # scheduler lists no more after a cancel, with no accounting yet — how it ended is not known
+                     "queued", "running", "failed", "ended", "open", "exhausted", "draining", "closed",
                      # status() with no id: the ledger's listing
                      "listed"]
 TaskState = Literal["backlog", "in_flight", "submit_unknown", "presumed_lost", "done", "failed", "lost", "cancelled"]
@@ -962,7 +964,7 @@ class BatchStatus(ToolAnswer):
     `refused` — this call was refused (`reason`), nothing was recorded or admitted.
 
     status() answers every kind of id in this one model (`kind`): a batch (`batch-…`, the fields above), a job
-    (`job-…`: `job`, `envelope`; phase queued | running | done | failed | cancelled) or an envelope (`env-…`:
+    (`job-…`: `job`, `envelope`; phase queued | running | done | failed | cancelled | ended) or an envelope (`env-…`:
     `envelope`; phase open | exhausted | draining | closed). With no id it lists the ledger (`kind` list, phase listed:
     `entries`, `total`, `next_offset`)."""
 

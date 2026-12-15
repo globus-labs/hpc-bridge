@@ -2345,7 +2345,7 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
 # ---- status and cancel of job- and env- ids --------------------------------------------------------------------------
 
 _PHASE = {"reserved": "queued", "submit_unknown": "queued", "held": "queued", "queued": "queued", "running": "running",
-          "done": "done", "failed": "failed", "cancelled": "cancelled", "refused": "refused"}
+          "done": "done", "failed": "failed", "cancelled": "cancelled", "refused": "refused", "ended": "ended"}
 
 
 def _status_refused(ident: str, why: str) -> BatchStatus:
@@ -2387,7 +2387,8 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
               and (estimate := await queues.while_queued(app, str(row["native_id"]), batch.login_reader(app, bound),
                                                          array=bool(row.get("array_spec"))))):
             note += " " + estimate.strip()
-        tool = "qstat" if scheduler_of(app) == "pbs" else "sacct"   # the accounting the meter reads (#368)
+        # the accounting the meter reads for THIS job: its own scheduler, whatever is bound now (#368; review r1, K)
+        tool = "qstat" if (row.get("scheduler") or scheduler_of(app)) == "pbs" else "sacct"
         if t.ok and t.via:
             note += f" (Read {t.via}.)"
         if not t.ok:
@@ -2668,8 +2669,8 @@ def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool =
             return (f"the login channel gave no answer to the cancel ({said.unrun}): it may or may not have reached "
                     f"the scheduler — {again} shortly to send it again and read what happened; {manual}")
         return f"the login channel did not run the cancel ({said.unrun}): nothing was sent — {again} shortly; {manual}"
-    done = [nid(j) + (" (the scheduler lists it no more)" if j.get("meter_source") == "unlisted" else "")
-            for j in after if j.get("state") == "cancelled"]
+    done = [nid(j) for j in after if j.get("state") == "cancelled"]
+    gone = [nid(j) for j in after if j.get("state") == "ended"]   # (`_end_unlisted`: ended, how not known)
     ended = [f"{nid(j)} ({j.get('sched_state') or j.get('state')})" for j in after if j.get("state") in ("done",
                                                                                                          "failed")]
     live = [j for j in after if j.get("state") in JOB_LIVE]
@@ -2680,6 +2681,9 @@ def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool =
     parts = []
     if done:
         parts.append(f"cancelled: {' '.join(done)}")
+    if gone:
+        parts.append("ended — the scheduler lists it no more, and it is not known whether the cancel or the job "
+                     f"itself ended it (its accounting does not show it yet): {' '.join(gone)}")
     if ended:
         parts.append(f"had already ended (not cancelled): {', '.join(ended)}")
     if going:
@@ -2694,18 +2698,30 @@ def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool =
     return "; ".join(parts) + (f" — sent {said.via}" if said.via and parts else "")
 
 
+# What a job the cancel's own read lists no more is said to be (`_end_unlisted`): ended — never "cancelled", which the
+# scheduler has not said (review round 1, I: one that finished by itself just before would read as cut short, and an
+# agent may run finished work again).
+UNLISTED_REASON = ("the scheduler lists it no more after the cancel: it has ended — it is not known whether the cancel "
+                   "or the job itself ended it, and its accounting does not show it yet")
+
+
 def _end_unlisted(led: Ledger, rows: list[dict[str, Any]], listed: set[str] | None) -> None:
     """The cancel's jobs its own read lists no more as current (`Cancelled.listed`) have ended (#367), whatever the
-    accounting says yet — PBS without job history keeps nothing of them, and slurmdbd may not have recorded the cancel:
-    `cancelled`, `meter_source` "unlisted". What they hold stays as the meter last read it (what one that ran billed
-    since is not known: never less); a later reading that lists them is written over it (`record_reading`)."""
+    accounting says yet — PBS without job history keeps nothing of them, and slurmdbd may not have recorded the end:
+    `ended` (`sched_state` ENDED, no exit code: not known whether the cancel or the job itself ended it — review round
+    1, I), `meter_source` "unlisted". What they hold stays what the meter last read — and a job it never read holds its
+    worst case, as before (review round 1, H: it had dropped to 0, an understated spend); a later reading that lists
+    them is written over it (`record_reading`)."""
     if listed is None:
         return
     now = _now()
     for j in rows:
         if j.get("state") in JOB_LIVE and j.get("native_id") and _base(j["native_id"]) not in listed:
-            upd = {"state": "cancelled", "sched_state": "CANCELLED", "meter_source": "unlisted", "ended_at": now,
-                   "reason": "the scheduler lists it no more after the cancel"}
+            upd: dict[str, Any] = {"state": "ended", "sched_state": "ENDED", "meter_source": "unlisted",
+                                   "ended_at": now, "exit_code": None, "reason": UNLISTED_REASON}
+            if (j.get("meter_source") or "none") == "none":   # never read: its hold was its worst case — kept
+                charged = float(j.get("charged") or 0.0)
+                upd["committed"] = max(0.0, float(j.get("worst_case") or 0.0) - charged)
             led.update_job(j["id"], **upd)
             j.update(upd)
 

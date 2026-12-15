@@ -17,7 +17,10 @@ installed plugin only when that version changes); git tags mark releases.
     nor above `CANARY_TIMEOUT_MAX_S` (120 s), easing back down as answers come fast again; the canary's own walltime is
     unchanged. A billed shape's wait is unchanged (a longer one there would only delay finding a block gone). An answer
     the result stream brings while the waiting call looks it up is that call's answer; the login shape's cold words say
-    when the node answers slowly and how long each check is now waited for.
+    when the node answers slowly and how long each check is now waited for. (Review round 1: never learnt from the
+    first answer after a start, a long idle — `LEARN_GAP_S`, 300 s — or a renewed stream, which measure a start or a
+    lag; a check left unanswered at a learnt wait puts it back to the base. A loaded node now reads cold twice, then
+    warm.)
   - (#367) a cancel the cold login channel never ran read "the scheduler did NOT cancel <id> ('the cancel was cut
     short (rc ?) before the scheduler answered for it')" → "the login channel did not run the cancel (hpc-bridge's
     login channel is still starting …): nothing was sent — call cancel(…) again shortly; the user can also end it with
@@ -28,8 +31,11 @@ installed plugin only when that version changes); git tags mark releases.
     (`meter.pbs_ended_state`; the fake PBS now answers as the probe did). The cancel reads which of its jobs the
     scheduler still lists as current, in the same call (`qselect -u` / `squeue -u`, no history): one it lists no more
     has ended (`meter_source` "unlisted", its hold kept as last read), and "cancel sent, still listed by the scheduler"
-    is said only where that read listed it — where it failed, that whether it ended is not known.
-  - (#368) a job's status note named `sacct` on PBS → `qstat` there (`sacct` on Slurm); a job the meter could not read
+    is said only where that read listed it — where it failed, that whether it ended is not known. (Review round 1:
+    such a job is `ended` — `sched_state` ENDED, no exit code, "it is not known whether the cancel or the job itself
+    ended it" — never CANCELLED, which the scheduler has not said; and it keeps what it could bill, its worst case
+    when it was never read: it had dropped to 0.)
+  - (#368) a job's status note named `sacct` on PBS → `qstat` there (`sacct` on Slurm), by the job's own scheduler; a job the meter could not read
     said "sacct did not list it (it could not be read: allocating nodes…)" — the last view read as the scheduler's word,
     and the cold login shape's words as a block being allocated → every failed reading says "(Not read just now: …;
     this is the ledger's last view, last read 50 m ago.)" (`jobs._last_read`, #369's rule, the same code) on the job's

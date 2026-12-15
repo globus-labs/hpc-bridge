@@ -92,11 +92,15 @@ async def test_a_login_check_answered_after_its_wait_makes_the_next_one_wait_lon
     r = _runner([SLOW], _LOGIN_UEC, made)
     first = await r.canary(timeout=BASE)
     assert first.error == "timeout"                       # the loaded node answered after the wait
-    await asyncio.sleep(SLOW)                             # ...and its answer landed
-    assert r.check_wait(BASE) >= 1.4 * SLOW               # learnt: ~1.5 × the answer's time
+    await asyncio.sleep(SLOW)                             # ...and its answer landed: the first, a start — not learnt
+    assert r.check_wait(BASE) == BASE
     _age(r, 31.0)                                         # the agent's next call, 31 s later: a new check goes
-    second = await r.canary(timeout=BASE)
-    assert second.ok and len(made[0].sent) == 2           # sent, and it landed inside the longer wait
+    assert (await r.canary(timeout=BASE)).error == "timeout"
+    await asyncio.sleep(SLOW)
+    assert r.check_wait(BASE) >= 1.4 * SLOW               # learnt: ~1.5 × the answer's time
+    _age(r, 31.0)
+    third = await r.canary(timeout=BASE)
+    assert third.ok and len(made[0].sent) == 3            # sent, and it landed inside the longer wait
     # the canary's own walltime is the base wait's: one shell function, never one per learnt wait
     assert list(r._shell_fns) == [2.0]
 
@@ -115,6 +119,8 @@ async def test_a_billed_shape_keeps_its_fixed_wait():
 def test_the_learnt_wait_is_capped_and_eases_back_down_when_answers_are_fast_again():
     r = GlobusRunner("eid", executor_factory=lambda: None, timeout=8.0, user_endpoint_config=_LOGIN_UEC)
     assert r.check_wait(8.0) == 8.0                       # nothing learnt yet: the base
+    r._canary_sent_mono = 90.0
+    r._learn_from(91.0)                                   # the first answer (a start): not learnt
     r._canary_sent_mono = 100.0
     r._learn_from(109.0)                                  # an answer after 9 s (a loaded node)
     assert r.check_wait(8.0) == pytest.approx(13.5)
@@ -156,7 +162,7 @@ async def test_an_answer_that_lands_while_the_call_looks_it_up_is_that_calls_ans
 
 # ---- the incident, end to end: a slow login node is warm from the second call --------------------------------------
 
-async def test_a_slow_login_node_is_warm_from_the_second_call(monkeypatch):
+async def test_a_slow_login_node_is_warm_from_the_third_call(monkeypatch):
     monkeypatch.setattr(warmth, "canary_timeout_s", lambda: BASE)
     made: list = []
     f = FakeFacility()
@@ -174,11 +180,15 @@ async def test_a_slow_login_node_is_warm_from_the_second_call(monkeypatch):
     app.runner_factory = factory
     first = await _ensure_endpoint_up(app, shape="login")
     assert first.status == "provisioning"                 # the first check is late: the wait has not learnt yet
-    await asyncio.sleep(SLOW)
+    await asyncio.sleep(SLOW)                             # (its answer, the first after a start, is not learnt)
     _age(app.shapes["login"].runner, 120.0)               # the agent comes back two minutes later
+    second = await _ensure_endpoint_up(app, shape="login")
+    assert second.status == "provisioning"                # late again: now learnt
+    await asyncio.sleep(SLOW)
+    _age(app.shapes["login"].runner, 120.0)
     up = await _ensure_endpoint_up(app, shape="login")
-    assert up.status == "up"                              # the second check waited long enough
-    assert sum(len(e.sent) for e in made) == 2
+    assert up.status == "up"                              # the third check waited long enough
+    assert sum(len(e.sent) for e in made) == 3
 
 
 def test_the_factor_is_documented_on_the_runner():
@@ -296,7 +306,7 @@ async def test_a_pbs_job_the_server_lists_no_more_after_the_qdel_has_ended(pbs):
     assert res.status == "down", res
     assert native in (res.notice or "") and "lists it no more" in (res.notice or ""), res.notice
     row = jobs._ledger(pbs.app).job(job)
-    assert row["state"] == "cancelled" and row["meter_source"] == "unlisted", row
+    assert row["state"] == "ended" and row["meter_source"] == "unlisted", row   # how it ended: not known (r1, I)
 
 
 async def test_on_slurm_a_job_squeue_lists_no_more_after_the_scancel_has_ended(slurm):
@@ -720,3 +730,88 @@ async def test_a_stops_cancel_of_our_jobs_never_goes_over_it(pbs, monkeypatch):
     rows = [jobs._ledger(pbs.app).job(job)]
     out = await jobs.cancel_for_stop(pbs.app, rows)
     assert out.failed and not any("qdel" in c for c in ssh.scripts) and pbs.sched.calls("qdel") == []
+
+
+# ==== review round 1 ===================================================================================================
+
+from hpc_bridge.ledger import job_hold  # noqa: E402
+
+_RUNNING = ShellOutcome(phase="running", block_state="warm", task_id="login-9", notice="still running")
+
+
+async def test_r1_h_a_job_the_cancel_finds_gone_keeps_what_it_could_bill_never_drops_to_nothing(pbs, monkeypatch):
+    """A job never metered (its worst case is its hold) that the cancel's read lists no more, while the meter's read
+    after the cancel gives no answer: it had dropped to a hold of 0 — an understated spend."""
+    job, native = await _queued_pbs(pbs)
+    led = jobs._ledger(pbs.app)
+    before = job_hold(led.job(job))
+    pbs.sched.set(native.split(".")[0], state="COMPLETED", elapsed=1200, start_time=time.time() - 1300, exit_code=0)
+    pbs.sched.knob(no_history=True)
+    _login_answers(monkeypatch, _RUNNING, only="HPCB_METER_END")
+    await jobs.cancel(pbs.app, job, "abort")
+    row = led.job(job)
+    assert before > 0 and job_hold(row) == pytest.approx(before), (before, job_hold(row), row)
+
+
+async def test_r1_i_a_job_that_ended_by_itself_is_never_called_cancelled(slurm):
+    """It completed on its own just before the cancel; slurmdbd has not recorded it, squeue lists it no more. Nothing
+    says the cancel ended it: it has ended, how is not known — never CANCELLED, which could have an agent run finished
+    work again."""
+    out = await _confirmed(slurm.app, command="sleep 60", envelope={"cap": 20})
+    slurm.sched.set(out.job.native_id.split(".")[0], state="COMPLETED", elapsed=60, start_time=time.time() - 70,
+                    exit_code=0)
+    slurm.sched.knob(hide_sacct=[out.job.native_id])
+    res = await jobs.cancel(slurm.app, out.job.job_id, "abort")
+    row = jobs._ledger(slurm.app).job(out.job.job_id)
+    assert row["state"] == "ended" and row["sched_state"] != "CANCELLED", row
+    words = res.notice or ""
+    assert res.status == "down" and "cancelled:" not in words, words
+    assert "not known whether the cancel or the job itself ended it" in words, words
+    st = await jobs.status(slurm.app, out.job.job_id)
+    assert st.phase == "ended" and st.job.state == "ENDED", (st.phase, st.job.state)
+
+
+async def test_r1_j_the_first_answer_after_a_start_is_not_learnt():
+    """The first check a runner sends waits out the login worker's start (a connect, an idle release, a restart): what
+    it took measures that, not the node. It is not learnt."""
+    r = _runner([2.0, 999.0], _LOGIN_UEC)
+    assert (await r.canary(BASE)).error == "timeout"
+    await asyncio.sleep(2.1)
+    assert r.check_wait(BASE) == BASE
+
+
+async def test_r1_j_nor_the_first_answer_after_a_renewed_stream_or_a_long_idle():
+    r = _runner([SLOW], _LOGIN_UEC)
+    r._canary_sent_mono = 100.0
+    r._learn_from(101.0)                                   # a first answer: a start, not learnt
+    r._canary_sent_mono = 110.0
+    r._learn_from(110.0 + SLOW)                            # the next: learnt
+    learnt = r.check_wait(BASE)
+    assert learnt == pytest.approx(1.5 * SLOW)
+    r.renew("test")                                        # a renewed stream (a host sleep, a lost result)
+    r._canary_sent_mono = 120.0
+    r._learn_from(129.0)                                   # its lag is not the node's
+    assert r.check_wait(BASE) == pytest.approx(learnt)
+    r._canary_sent_mono = 130.0 + runner_mod.LEARN_GAP_S + 1
+    r._learn_from(r._canary_sent_mono + 9.0)               # after a long idle: the worker may have started again
+    assert r.check_wait(BASE) == pytest.approx(learnt)
+
+
+async def test_r1_j_a_check_unanswered_at_a_learnt_wait_drops_it_back_to_the_base():
+    r = _runner([999.0], _LOGIN_UEC)
+    r._wait_learnt = 0.45                                  # learnt from earlier slow answers
+    t0 = time.monotonic()
+    assert (await r.canary(BASE)).error == "timeout"
+    assert time.monotonic() - t0 >= 0.4                    # it waited the learnt time once…
+    assert r.check_wait(BASE) == BASE                      # …and, unanswered, goes back to the base
+
+
+async def test_r1_k_the_note_names_the_jobs_own_scheduler(pbs, monkeypatch):
+    job, _native = await _queued_pbs(pbs)
+    pbs.sched.knob(qselect_fail=True)
+    await jobs.status(pbs.app, job)                        # read and failed: "missing"
+    pbs.sched.knob(qselect_fail=False)
+    pbs.app.facility.profile.scheduler = "slurm"           # the session bound to a Slurm facility since
+    _login_answers(monkeypatch, _COLD)
+    st = await jobs.status(pbs.app, job)
+    assert "Until qstat lists it" in (st.notice or "") and "sacct" not in (st.notice or ""), st.notice
