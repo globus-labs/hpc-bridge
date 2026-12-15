@@ -959,7 +959,10 @@ async def test_r1_e_a_cancel_by_name_alone_says_its_qdel_went_over_it(pbs, monke
     _users_ssh(pbs)
     _login_answers(monkeypatch, _COLD)
     res = await jobs.cancel(pbs.app, out.job.job_id, "abort")
-    assert "The cancel was sent over an SSH connection already open" in (res.notice or ""), res.notice
+    words = res.notice or ""
+    assert "The cancel was sent over an SSH connection already open" in words, words
+    # …and the main sentence says the cancel by name was sent — never "nothing was cancelled" (review round 3, T2)
+    assert "the cancel by name was sent" in words and "nothing was cancelled" not in words, words
 
 
 # ==== review round 2 ===================================================================================================
@@ -1073,23 +1076,24 @@ async def test_r2_s3_held_now_reads_its_facility_before_its_busy_wait(pbs, monke
 
 
 async def test_r2_s4_a_background_task_rides_nothing(pbs, monkeypatch):
-    """A task a tool call starts (a batch's loop) does not inherit the call's ride list: what it reads later is said by
-    no answer, so it never rides an SSH connection."""
-    await _queued_pbs(pbs)
+    """A task a tool call starts (a batch's loop) does not inherit the call's ride list, and a tool entry it calls in
+    turn does not start a fresh one (review round 3, T1: batch's next-block switch reaches `_ensure_endpoint_up`, a
+    `_fills_spend` entry, whose block admission read had ridden into an EndpointStatus nobody read)."""
+    from hpc_bridge import server
+
+    await _queued_pbs(pbs)                                    # an envelope open, approved by this session
     ssh = _users_ssh(pbs)
-    _login_answers(monkeypatch, _COLD)
+    _login_answers(monkeypatch, _COLD, only=meter.END_MARK)   # the login channel cold for the meter's reads
+    pbs.app.compute_choice.update(partition="workq", walltime="00:30:00")   # the session's block terms (a batch's)
     seen = {}
 
-    @jobs.says_ssh_rides
-    async def tool():
-        async def background():
-            seen["rides"] = jobs.SSH_RIDES.get()
-            seen["tick"] = await jobs.tick(pbs.app)
-        await asyncio.get_running_loop().create_task(background(), context=jobs.detached_context())
-        return SimpleNamespace(notice="answered")
+    async def background():                                   # what batch's loop does on a next-block switch
+        seen["rides"] = jobs.SSH_RIDES.get()
+        seen["st"] = await server._batch_ensure_up(pbs.app, True)
 
-    out = await tool()
-    assert seen["rides"] is None and not seen["tick"].ok and ssh.scripts == [] and out.notice == "answered"
+    await asyncio.get_running_loop().create_task(background(), context=jobs.detached_context())
+    assert seen["rides"] is jobs.DETACHED and ssh.scripts == [], (seen["rides"], len(ssh.scripts))
+    assert "SSH connection" not in (seen["st"].notice or ""), seen["st"].notice
 
 
 def test_r2_s4_the_loops_a_call_starts_are_detached(monkeypatch):
@@ -1225,3 +1229,34 @@ async def test_r2_r3_a_submit_its_ended_jobs_block_says_to_wait_for_a_reading(sl
     again = await server._submit_job(slurm.app, command="sleep 3600", partition="main", walltime="01:00:00")   # 4 more
     words = again.notice or ""
     assert again.reason == "envelope_exhausted" and "wait for a reading" in words, (again.reason, words)
+
+
+
+# ==== review round 3 ===================================================================================================
+
+class _DiedAfterStart(_UsersSsh):
+    """The ride's script began (its start marker came back), then the master died before the end: rc 255."""
+
+    async def __call__(self, script, *, timeout, kept=None):
+        self.scripts.append(script)
+        return _ALIAS, 255, "HPCB_CANCEL_BEGIN\n", "Connection to polaris.alcf.anl.gov closed by remote host."
+
+
+async def test_r3_t3_nothing_was_sent_only_when_no_start_marker_came_back(pbs, monkeypatch):
+    """rc 255 with the start marker back: the qdel may have run before the master died — "may", never "nothing was
+    sent"; rc 255 with no start marker at all: nothing ran (the round-2 case)."""
+    job, _native = await _queued_pbs(pbs)
+    pbs.app.facility.over_open_master = _DiedAfterStart(pbs.sched, pbs.tmp)
+    _login_answers(monkeypatch, _COLD)
+    res = await jobs.cancel(pbs.app, job, "abort")
+    words = res.notice or ""
+    assert "the login channel gave no answer to the cancel" in words, words      # the main sentence: "may"
+    assert "The cancel was tried over an SSH connection already open" in words, words
+    assert "The cancel could not go" not in words and "did not run the cancel" not in words, words
+    sent = pbs.app.facility.over_open_master.scripts[0]
+    assert sent.index("HPCB_CANCEL_BEGIN") < sent.index("qdel"), "the start marker comes before any scheduler command"
+
+
+def test_r3_t3_the_reads_start_markers_come_before_their_scheduler_commands():
+    p, s = meter.pbs_cmd(), meter.slurm_cmd("now-60")
+    assert p.index(meter.QSTAT_MARK) < p.index("qselect") and s.index(meter.SACCT_MARK) < s.index("sacct -X")
