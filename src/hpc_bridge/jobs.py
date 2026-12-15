@@ -86,7 +86,7 @@ from .models import (
     Submission,
     UnledgeredJob,
 )
-from .notices.phrases import personal_route_pointer
+from .notices.phrases import BUSY_IN_CALL_HEAD, BUSY_INTERNAL_HEAD, personal_route_pointer
 
 JOB_ID = re.compile(r"^job-[0-9a-f]{12}$")
 ENV_ID = re.compile(r"^env-[0-9a-f]{12}$")
@@ -237,6 +237,57 @@ BINDS = ("The envelope binds what hpc-bridge starts: submit_job's jobs, the comp
 
 class JobRefusal(ValueError):
     """submit_job's arguments cannot make a job (the reason is the text)."""
+
+
+# What a login-shape outcome is when it carries NO answer (`_no_answer`): the worker still warming, the command still
+# running past its sync-wait, the session's env still being built — nothing ran, or nothing came back yet.
+_NO_ANSWER_PHASES = ("cold_start", "running", "env_building")
+
+
+def _no_answer(out: Any) -> bool:
+    """Whether a login-shape outcome is no answer at all, so the same call later may get one: a phase of
+    `_NO_ANSWER_PHASES`, a dispatch that timed out (`failed`, exit 124: dispatch.failure_outcome), a task that lost its
+    worker or manager (`failed`, a WorkerLost / ManagerLost: batch's `_LOST`, the rule a batch row retries by — it
+    usually clears, review round 2), or hpc-bridge's own login session held by an earlier command (the busy-session
+    refusal: notices.phrases' BUSY_* heads). Anything else — no login stored, one Globus will not renew, a Globus API
+    error, a task that failed to execute — will not clear by waiting: a verdict, said in its own words (review round 1:
+    every such outcome had been `busy`, and an open envelope's next job met it again every time)."""
+    phase = getattr(out, "phase", "complete")
+    if phase in _NO_ANSWER_PHASES:
+        return True
+    notice = str(getattr(out, "notice", None) or "")
+    return phase == "failed" and (getattr(out, "exit_code", None) == 124 or batch._LOST.search(_text(out)) is not None
+                                  or notice.startswith((BUSY_INTERNAL_HEAD, BUSY_IN_CALL_HEAD)))
+
+
+def _maybe_sent(out: Any) -> bool:
+    """A login-shape outcome with no answer whose command may still have run (`_no_answer`): one still running past its
+    sync-wait, a dispatch that timed out, a worker lost under it. Every other outcome that did not run the command to
+    its end sent nothing to the scheduler: the login worker still warming (`cold_start`, the check came first), the
+    session's env still building, the busy-session refusal, or a failure before the task ran."""
+    phase = getattr(out, "phase", "complete")
+    return phase == "running" or (phase == "failed" and (getattr(out, "exit_code", None) == 124
+                                                         or batch._LOST.search(_text(out)) is not None))
+
+
+def _unanswered_words(out: Any) -> str:
+    """Why a login-shape command came back without its own answer, in words about hpc-bridge's login channel — never
+    the cold login shape's "allocating nodes…", which reads as a compute block being allocated (#368)."""
+    phase = getattr(out, "phase", "complete")
+    notice = " ".join(str(getattr(out, "notice", None) or "").split())
+    if phase == "cold_start":
+        return "hpc-bridge's login channel is still starting: its login worker has not answered a check yet"
+    if phase == "env_building":
+        return "the login session's environment is still being built"
+    if phase == "running":
+        return "it is still running in hpc-bridge's login session, past its wait"
+    if notice.startswith((BUSY_INTERNAL_HEAD, BUSY_IN_CALL_HEAD)):
+        return "an earlier command of hpc-bridge's own still holds its login session"
+    if phase == "failed" and getattr(out, "exit_code", None) == 124:
+        return "the login channel timed out"
+    if phase == "failed" and batch._LOST.search(_text(out)) is not None:
+        return "the login worker was lost under it"
+    return notice[:300] or f"the login channel answered {phase}"
 
 
 def _now() -> float:
@@ -2327,10 +2378,18 @@ class Cancelled:
     """What the scheduler said to a cancel. What the cancel DID is read from each job's state after it (`_cancel_words`)
     — scancel answers rc 0 for a job that had already ended (probe r1). `failed`: what it said of each id it was sent
     and did not cancel, when it answered non-zero (`_said_by_id`: an id it said nothing of went, as did one it said had
-    already ended). `error`: the login call itself failed — nothing was sent, a cancel by name neither."""
+    already ended). `error`: the cancel failed as a whole (the login call raised, or did not run it). `unrun`: the login
+    channel did not run the cancel to its end (#367) — why, in words about the channel (`_unanswered_words`), with
+    `maybe_sent` when it may have run anyway (`_maybe_sent`: still running past its wait, a timeout, a lost worker);
+    else nothing was sent. `listed`: the base ids of the cancel's jobs the scheduler still lists as current right after
+    it (its own read, no history: `qselect -u` / `squeue -u`), None when that read failed or was not made — a job it
+    lists no more has ended, whatever the accounting says yet."""
     failed: dict[str, str] = field(default_factory=dict)
     text: str = ""
     error: str | None = None
+    unrun: str | None = None
+    maybe_sent: bool = False
+    listed: set[str] | None = None
 
     def why(self, native: str) -> str:
         return self.failed.get(native, "no answer")
@@ -2340,13 +2399,14 @@ _BENIGN = ("Invalid job id", "already completing or completed", "Unknown Job Id"
 
 
 async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = False,
-                   names: list[str] | None = None) -> Cancelled:
+                   names: list[str] | None = None, listing: bool = False) -> Cancelled:
     """Cancel `natives` in ONE scheduler invocation (`scancel a b c` / `qdel a b c`), and by their name hpcb-<job id>
     the jobs of `names` whose scheduler id is unknown (a submit of unknown fate) — one login call, bounded (r3).
     `pending_only` (a job's drain): only what has not started — Slurm's `scancel --state=PENDING`; PBS's qdel has no
     such form, so the jobs and array subjobs of `natives` still queued, held or waiting are listed first (`qselect -T
     -s QHW`, which lists an array's subjobs and never its parent, whose qdel would end its running subjobs too) and
-    only those are qdel'd: a running job runs on (review 2026-12, #4). A cancel by name honours it too."""
+    only those are qdel'd: a running job runs on (review 2026-12, #4). A cancel by name honours it too. `listing`
+    (cancel's own): then, in the same call, which of `natives` the scheduler still lists as current (`_listed_cmd`)."""
     ids = [n for n in natives if NATIVE_ID.fullmatch(n)]
     by_name = [n for n in (names or []) if JOB_ID.match(n)]
     if (not ids and not by_name) or not _can_reach(app):
@@ -2372,6 +2432,8 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
             cmd += f"__r=$(__hb_bound {verb} {words} 2>&1); echo \"HPCB_CAN_RC=$?\"; "
         for n in by_name:
             cmd += f"__hb_bound {verb} --name=hpcb-{n} --user={_USER} >/dev/null 2>&1; "
+    if ids and listing:   # then which the scheduler still lists as current (no history): one it lists no more ended
+        cmd += _listed_cmd(scheduler_of(app), ids)
     # each line the scheduler said, on its own (one per job it answered for: `_said_by_id` reads them id by id)
     cmd += 'printf "%s\\n" "${__r:-}" | cut -c1-300 | sed "s/^/HPCB_CAN_SAID /"; echo HPCB_CANCEL_END'
     try:
@@ -2380,11 +2442,36 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
         why = f"{type(exc).__name__}: {exc}"
         return Cancelled(failed=dict.fromkeys(ids, why), text=str(exc), error=why)
     raw = _text(out)
-    said = Cancelled(text=raw)
+    if "HPCB_CANCEL_END" not in raw:
+        # the login channel did not run the cancel to its end — a cold login worker answers cold_start before anything
+        # is sent: said as such, never as the scheduler's answer ("cut short (rc ?)": #367)
+        why = _unanswered_words(out)
+        return Cancelled(failed=dict.fromkeys(ids, why), text=raw, error=why, unrun=why, maybe_sent=_maybe_sent(out))
+    said = Cancelled(text=raw, listed=_listed(raw))
     rc = re.search(r"HPCB_CAN_RC=(\d+)", raw)
     if ids and (rc is None or rc.group(1) != "0"):
         said.failed = _said_by_id(ids, re.findall(r"HPCB_CAN_SAID (.*)", raw), rc.group(1) if rc else None)
     return said
+
+
+def _listed_cmd(sched: str, ids: list[str]) -> str:
+    """The cancel's own read of which of `ids` the scheduler still lists as CURRENT, right after it: `qselect -u` (no
+    `-x`: an ended PBS job is history, or nothing at all on a server that keeps none) or `squeue -u` — one
+    `HPCB_CAN_LISTED <id>` line for each of ours (matched by its base id, digits only: NATIVE_ID), then the read's exit
+    code (`HPCB_CAN_LIST_RC`). A job it lists no more has ended (#367: a qdel'd job read as still listed)."""
+    mine = "|".join(sorted({_base(i) for i in ids}))
+    lister = f"qselect -u {_USER}" if sched == "pbs" else f"squeue -h -u {_USER} -o %i"
+    return (f"__l=$(__hb_bound {lister} 2>/dev/null); __lrc=$?; "
+            f"printf '%s\\n' \"$__l\" | grep -E '^({mine})([._[]|$)' | sed 's/^/HPCB_CAN_LISTED /'; "
+            'echo "HPCB_CAN_LIST_RC=$__lrc"; ')
+
+
+def _listed(raw: str) -> set[str] | None:
+    """The base ids `_listed_cmd` found still current, or None when its read failed (or was not made)."""
+    m = re.search(r"HPCB_CAN_LIST_RC=(\d+)", raw)
+    if m is None or m.group(1) != "0":
+        return None
+    return {_base(x) for x in re.findall(r"^HPCB_CAN_LISTED (\S+)", raw, re.M)}
 
 
 _SAID_SPLIT = re.compile(r"\s+(?=(?:scancel|qdel|qselect):)")
@@ -2446,18 +2533,33 @@ def _left(rows: list[dict[str, Any]]) -> list[BlockLeft]:
     return out
 
 
-def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool = False) -> str:
+def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool = False, sched: str = "slurm",
+                  again: str = "call cancel again") -> str:
     """What a cancel did, by each job's state AFTER it, as the meter read it — never by scancel's exit code (probe r1:
-    scancel of a job that had already ended answers rc 0 and nothing)."""
+    scancel of a job that had already ended answers rc 0 and nothing). "Still listed by the scheduler" only where the
+    cancel's own read listed it (`Cancelled.listed`); where that read failed, that whether it ended is not known. A
+    cancel the login channel did not run says so, and how the user can end the job themselves (#367)."""
     def nid(j: dict[str, Any]) -> str:
         return str(j.get("native_id"))
 
-    done = [nid(j) for j in after if j.get("state") == "cancelled"]
+    if said.unrun is not None:
+        ids = " ".join(nid(j) for j in after if j.get("state") in JOB_LIVE) or " ".join(nid(j) for j in after)
+        verb = "qdel" if sched == "pbs" else "scancel"
+        manual = (f"to end it entirely the user can run `{verb} {ids}` on the facility" if drain else
+                  f"the user can also end it with `{verb} {ids}` on the facility")
+        if said.maybe_sent:
+            return (f"the login channel gave no answer to the cancel ({said.unrun}): it may or may not have reached "
+                    f"the scheduler — {again} shortly to send it again and read what happened; {manual}")
+        return f"the login channel did not run the cancel ({said.unrun}): nothing was sent — {again} shortly; {manual}"
+    done = [nid(j) + (" (the scheduler lists it no more)" if j.get("meter_source") == "unlisted" else "")
+            for j in after if j.get("state") == "cancelled"]
     ended = [f"{nid(j)} ({j.get('sched_state') or j.get('state')})" for j in after if j.get("state") in ("done",
                                                                                                          "failed")]
     live = [j for j in after if j.get("state") in JOB_LIVE]
     refused = [j for j in live if nid(j) in said.failed]   # each message read on its own (`_said_by_id`)
-    going = [nid(j) for j in live if j not in refused]
+    rest = [j for j in live if j not in refused]
+    going = [nid(j) for j in rest if said.listed is not None]   # (one it lists no more was ended: `_end_unlisted`)
+    unread = [nid(j) for j in rest if said.listed is None]
     parts = []
     if done:
         parts.append(f"cancelled: {' '.join(done)}")
@@ -2466,10 +2568,29 @@ def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool =
     if going:
         parts.append(f"pending tasks cancelled, running ones go on: {' '.join(going)}" if drain else
                      f"cancel sent, still listed by the scheduler: {' '.join(going)}")
+    if unread:
+        parts.append(f"cancel sent; whether it has ended is not known yet — the scheduler could not be read after it: "
+                     f"{' '.join(unread)}")
     if refused:
         parts.append("the scheduler did NOT cancel " + ", ".join(f"{nid(j)} ({said.failed[nid(j)][:160]!r})"
                                                                   for j in refused))
     return "; ".join(parts)
+
+
+def _end_unlisted(led: Ledger, rows: list[dict[str, Any]], listed: set[str] | None) -> None:
+    """The cancel's jobs its own read lists no more as current (`Cancelled.listed`) have ended (#367), whatever the
+    accounting says yet — PBS without job history keeps nothing of them, and slurmdbd may not have recorded the cancel:
+    `cancelled`, `meter_source` "unlisted". What they hold stays as the meter last read it (what one that ran billed
+    since is not known: never less); a later reading that lists them is written over it (`record_reading`)."""
+    if listed is None:
+        return
+    now = _now()
+    for j in rows:
+        if j.get("state") in JOB_LIVE and j.get("native_id") and _base(j["native_id"]) not in listed:
+            upd = {"state": "cancelled", "sched_state": "CANCELLED", "meter_source": "unlisted", "ended_at": now,
+                   "reason": "the scheduler lists it no more after the cancel"}
+            led.update_job(j["id"], **upd)
+            j.update(upd)
 
 
 def _not_ours_here(app: AppCtx, ident: str, env: dict[str, Any], rows: list[dict[str, Any]],
@@ -2560,7 +2681,8 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
         names = [j["id"] for j in unsent if j.get("state") == "submit_unknown"
                  or (j.get("state") == "reserved" and j["id"] not in app.jobs_admitting)]
         if natives or names:
-            said = await _scancel(app, natives, pending_only=mode == "drain" and ident.startswith("job-"), names=names)
+            said = await _scancel(app, natives, pending_only=mode == "drain" and ident.startswith("job-"), names=names,
+                                  listing=True)
     # batch phase 3a (review round 1): an envelope's campaigns are its too — its drain drains them, its abort aborts
     # them (each its own pool only), and nothing of it is said to be over while one can still bill
     camp_left: list[CancelResult] = []
@@ -2578,13 +2700,16 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
                 camp_left.append(r)
     await tick(app, envelope_ids=[eid])
     rows = [led.job(j["id"]) or j for j in rows]
+    if acting:   # a job the cancel's own read lists no more has ended, whatever the accounting says yet (#367)
+        _end_unlisted(led, [j for j in rows if j["id"] in {t["id"] for t in targets}], said.listed)
     still = [j for j in rows if j.get("state") in JOB_LIVE and j.get("source") not in RESERVATIONS]
     e = led.envelope(eid)
     if e is not None and e["state"] == "draining" and not still and not camp_left and ident.startswith("env-") \
             and not led.campaigns(envelope_id=ident, states=("open", "paused", "aborting")):
         led.update_envelope(eid, state="closed", closed_at=_now())
     what = _cancel_words(said, [j for j in rows if j["id"] in {t["id"] for t in targets} and j.get("native_id")],
-                         drain=mode == "drain") if acting and natives else ""
+                         drain=mode == "drain", sched=scheduler_of(app),
+                         again=f"call cancel('{ident}', '{mode}') again") if acting and natives else ""
     if not what:
         what = "drained: it admits nothing more" if mode == "drain" else "nothing was cancelled"
     status_ = "draining" if still or camp_left or fac_left else "down"

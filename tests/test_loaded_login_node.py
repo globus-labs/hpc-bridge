@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import threading
+import time
 
 import pytest
 
@@ -200,3 +201,120 @@ def test_the_login_check_notice_says_the_node_answers_slowly_when_the_wait_grew(
     assert "answered its checks slowly" in words and "up to 14 s" in words and "allocating" not in words
     usual = CanaryResult(ok=False, error="timeout", service="pending", out_s=9.0, task_id="t-1", wait_s=8.0)
     assert "slowly" not in (_login_check_notice(usual) or "")
+
+
+# ==== commit 2 (#367): cancel when the login channel does not run it; a job the scheduler has ended is ended ==========
+# The worlds of tests/test_batch_phase2a.py: the login shape is this machine's bash, a fake Slurm / PBS on its PATH.
+
+from types import SimpleNamespace  # noqa: E402
+
+from hpc_bridge import jobs  # noqa: E402
+from hpc_bridge.models import ShellOutcome  # noqa: E402
+from tests.fake_sched import FakeSched  # noqa: E402
+from tests.test_batch_phase2a import WORKQ, _app, _confirmed  # noqa: E402
+
+_COLD = ShellOutcome(phase="cold_start", block_state="cold", est_wait_s=60, notice="allocating nodes…")
+
+
+@pytest.fixture
+def pbs(tmp_path):
+    sched = FakeSched(tmp_path / "sched", scheduler="pbs", user="u")
+    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched, scheduler="pbs", partitions=[WORKQ]))
+
+
+@pytest.fixture
+def slurm(tmp_path):
+    sched = FakeSched(tmp_path / "sched", user="u")
+    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched))
+
+
+def _login_answers(monkeypatch, answer, *, only=None):
+    """hpc-bridge's login channel answers `answer` (a ShellOutcome) to every command — or only to those containing
+    `only` — instead of running it: what a cold or busy login worker hands back."""
+    real = jobs._login
+
+    async def fake(app, cmd):
+        if only is None or only in cmd:
+            return answer
+        return await real(app, cmd)
+
+    monkeypatch.setattr(jobs, "_login", fake)
+
+
+async def _queued_pbs(pbs):
+    out = await _confirmed(pbs.app, command="sleep 3600", partition="workq", envelope={"cap": 20})
+    return out.job.job_id, out.job.native_id
+
+
+async def test_a_cancel_the_cold_login_channel_never_ran_says_nothing_was_sent_and_how_to_end_it(pbs, monkeypatch):
+    job, native = await _queued_pbs(pbs)
+    _login_answers(monkeypatch, _COLD)
+    res = await jobs.cancel(pbs.app, job, "abort")
+    words = res.notice or ""
+    assert res.status == "draining", res
+    assert "the login channel did not run the cancel" in words and "nothing was sent" in words, words
+    assert f"`qdel {native}`" in words and "call cancel" in words, words
+    assert "cut short" not in words and "rc ?" not in words and "allocating" not in words, words
+    assert pbs.sched.calls("qdel") == []                       # nothing reached the scheduler
+
+
+async def test_on_slurm_the_same_answer_names_scancel(slurm, monkeypatch):
+    out = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    _login_answers(monkeypatch, _COLD)
+    res = await jobs.cancel(slurm.app, out.job.job_id, "abort")
+    assert f"`scancel {out.job.native_id}`" in (res.notice or "") and "nothing was sent" in (res.notice or "")
+
+
+async def test_a_cancel_still_running_past_its_wait_says_it_may_have_reached_the_scheduler(pbs, monkeypatch):
+    job, _native = await _queued_pbs(pbs)
+    _login_answers(monkeypatch, ShellOutcome(phase="running", block_state="warm", task_id="login-7",
+                                             notice="still running"), only="HPCB_CANCEL_END")
+    res = await jobs.cancel(pbs.app, job, "abort")
+    words = res.notice or ""
+    assert "gave no answer to the cancel" in words and "may or may not have reached" in words, words
+    assert "nothing was sent" not in words and "cut short" not in words, words
+
+
+async def test_a_queued_pbs_job_qdeld_reads_cancelled_never_failed_and_the_cancel_is_down(pbs):
+    """OpenPBS ends a queued job a qdel deletes as `F` with no Exit_status and no stime (the fake cluster's own image,
+    2026-12-15): it was read FAILED — "had already ended (not cancelled)"."""
+    job, native = await _queued_pbs(pbs)
+    res = await jobs.cancel(pbs.app, job, "abort")
+    words = res.notice or ""
+    assert res.status == "down", res
+    assert f"cancelled: {native}" in words and "had already ended" not in words, words
+    row = jobs._ledger(pbs.app).job(job)
+    assert row["state"] == "cancelled" and row["sched_state"] == "CANCELLED", row
+
+
+async def test_a_pbs_job_the_server_lists_no_more_after_the_qdel_has_ended(pbs):
+    """A server with no job history: the qdel'd job vanishes from every listing. The cancel's own read of what is
+    still current (no -x) no longer lists it: it has ended."""
+    job, native = await _queued_pbs(pbs)
+    pbs.sched.knob(no_history=True)
+    res = await jobs.cancel(pbs.app, job, "abort")
+    assert res.status == "down", res
+    assert native in (res.notice or "") and "lists it no more" in (res.notice or ""), res.notice
+    row = jobs._ledger(pbs.app).job(job)
+    assert row["state"] == "cancelled" and row["meter_source"] == "unlisted", row
+
+
+async def test_on_slurm_a_job_squeue_lists_no_more_after_the_scancel_has_ended(slurm):
+    out = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    slurm.sched.knob(hide_sacct=[out.job.native_id])          # slurmdbd has not recorded the cancel yet
+    res = await jobs.cancel(slurm.app, out.job.job_id, "abort")
+    assert res.status == "down" and "lists it no more" in (res.notice or ""), res
+
+
+async def test_a_job_still_exiting_after_the_qdel_is_said_listed_and_one_unread_is_never_said_listed(pbs):
+    job, native = await _queued_pbs(pbs)
+    pbs.sched.set(native.split(".")[0], state="RUNNING", elapsed=60, start_time=time.time() - 60)
+    pbs.sched.knob(cancel_lag=5)                              # exiting (E) for a while after the qdel
+    res = await jobs.cancel(pbs.app, job, "abort")
+    assert res.status == "draining" and f"cancel sent, still listed by the scheduler: {native}" in (res.notice or "")
+    pbs.sched.knob(qselect_fail=True)                         # the scheduler cannot be read after the next qdel
+    again = await jobs.cancel(pbs.app, job, "abort")
+    words = again.notice or ""
+    assert again.status == "draining" and "still listed by the scheduler" not in words, words
+    assert "not known" in words and native in words, words
+

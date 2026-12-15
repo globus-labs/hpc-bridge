@@ -390,8 +390,13 @@ def billed_s(elapsed_s: float, min_charge_h: Any) -> float:
     return max(float(elapsed_s), float(min_charge_h or 0.0) * 3600)
 
 
-def pbs_ended_state(exit_status: Any) -> str:
-    """An ended PBS job's state, by its Exit_status: COMPLETED (0), CANCELLED (271, -3: a qdel), else FAILED."""
+def pbs_ended_state(exit_status: Any, *, started: bool = True) -> str:
+    """An ended PBS job's state, by its Exit_status: COMPLETED (0), CANCELLED (271, -3: a qdel), else FAILED — and
+    CANCELLED for one that never `started` and has no Exit_status: OpenPBS ends a queued job a qdel deletes as `F`
+    (substate 91) with no Exit_status and no stime (23.06.06, the fake cluster's own image, probed 2026-12-15). It had
+    read FAILED, so its cancel said "had already ended (not cancelled)" (#367)."""
+    if exit_status is None and not started:
+        return "CANCELLED"
     return "COMPLETED" if exit_status == 0 else "CANCELLED" if exit_status in (271, -3) else "FAILED"
 
 
@@ -427,7 +432,7 @@ def parse_pbs(out: str) -> SchedView:
         elapsed = _pbs_secs(used.get("walltime")) or 0.0
         ended_at = None
         if st in ("F", "X"):
-            state = pbs_ended_state(j.get("Exit_status"))
+            state = pbs_ended_state(j.get("Exit_status"), started=bool(j.get("stime")) or elapsed > 0)
             elapsed = _pbs_ran_s(j, elapsed, _pbs_secs(rl.get("walltime")), data.get("timestamp"))
             # with no obittime, its mtime: the server's last change to it, never before its end
             ended_at = utc_epoch(j.get("obittime")) or utc_epoch(j.get("mtime"))

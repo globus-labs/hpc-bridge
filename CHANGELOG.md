@@ -17,6 +17,17 @@ installed plugin only when that version changes); git tags mark releases.
     unchanged. A billed shape's wait is unchanged (a longer one there would only delay finding a block gone). An answer
     the result stream brings while the waiting call looks it up is that call's answer; the login shape's cold words say
     when the node answers slowly and how long each check is now waited for.
+  - (#367) a cancel the cold login channel never ran read "the scheduler did NOT cancel <id> ('the cancel was cut
+    short (rc ?) before the scheduler answered for it')" → "the login channel did not run the cancel (hpc-bridge's
+    login channel is still starting …): nothing was sent — call cancel(…) again shortly; the user can also end it with
+    `qdel <id>` on the facility" (`scancel` on Slurm); one still running past its wait, timed out or whose worker was
+    lost says it may or may not have reached the scheduler (`jobs.Cancelled.unrun`, `_maybe_sent`; `_no_answer` is
+    #369's rule, the same code). A PBS job qdel'd while queued ends `F` with no `Exit_status` and no `stime` (OpenPBS
+    23.06, probed on the fake cluster's own image) and read FAILED — "had already ended (not cancelled)" → CANCELLED
+    (`meter.pbs_ended_state`; the fake PBS now answers as the probe did). The cancel reads which of its jobs the
+    scheduler still lists as current, in the same call (`qselect -u` / `squeue -u`, no history): one it lists no more
+    has ended (`meter_source` "unlisted", its hold kept as last read), and "cancel sent, still listed by the scheduler"
+    is said only where that read listed it — where it failed, that whether it ended is not known.
 - **A rebuild on a passcode facility asks for one sign-in, not two** (the same field report, Polaris, 2026-12-15; vault `Modules/connect.md`; `server._login_gate` / `_keep_pinned_master`, `connect._ride_pinned_master`, `AppCtx.pinned_masters`; proof `tests/test_one_signin_rebuild.py`). The teardown went over the shared connection the user opened to the endpoint's pinned login node (its address as the HostName); the bring-up after it built its target from the alias alone, whose ControlMaster socket is another (`%C` hashes the HostName), and asked for a second passcode → the teardown's gate keeps the pinned connection it rode, and the bring-up rides it while it is still open (same alias, user and socket directory; never a new login), landing on that login node and pinning it.
 - **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
   renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,

@@ -479,7 +479,8 @@ class JobInfo(BaseModel):
     can still bill (a running job's remaining walltime, a queued one's full walltime), both in `unit`. `meter_source`:
     sacct | qstat (read), squeue (sacct did not list it: held at its full walltime), missing (neither did: the same),
     times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
-    its walltime), none (not read yet)."""
+    its walltime), unlisted (a job its cancel found the scheduler lists no more, with nothing in the accounting yet:
+    ended, held as last read), none (not read yet)."""
 
     job_id: str
     native_id: str | None = None
