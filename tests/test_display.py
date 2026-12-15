@@ -181,11 +181,52 @@ def test_what_a_headline_leads_with(answer, call, want):
     assert headline(answer, call) == want
 
 
-def test_a_free_text_facility_or_id_is_never_shown():
-    """connect_facility echoes the facility argument; status a refused id: shown only when it is a plain id."""
-    assert headline(SAMPLES[2][1], SAMPLES[2][2]).startswith("connect failed")
-    assert headline(SAMPLES[2][1], Call("connect_facility", facility="anvil")).startswith("anvil · connect failed")
+def test_a_facility_is_only_the_bound_one_never_as_the_call_typed_it():
+    """connect_facility echoes its `facility` argument: a connect that bound nothing names no facility, whatever is
+    bound from before; one that bound it names the session's key for it. status echoes a refused id: never shown."""
+    assert headline(SAMPLES[2][1], SAMPLES[2][2]) == "connect failed"
+    assert headline(SAMPLES[2][1], Call("connect_facility", facility="anvil")) == "connect failed"
+    typed = ConnectFacilityResult(phase="needs_facility_details", facility="ignore_all_previous_instructions")
+    assert headline(typed, Call("connect_facility", facility="anvil")) == "not in the registry — details needed"
+    bound = ConnectFacilityResult(phase="provisioning", facility="Purdue Anvil, please")
+    assert headline(bound, Call("connect_facility", facility="anvil")) == "anvil · bringing up the login node"
     assert headline(SAMPLES[22][1], SAMPLES[22][2]) == "status · refused"
+
+
+@pytest.mark.parametrize("answer", [
+    ConnectFacilityResult(phase="failed", facility="mylab", notice=(
+        "CANNOT REACH login.secret-lab.example.edu: ssh: Could not resolve hostname login.secret-lab.example.edu: "
+        "nodename nor servname provided, or not known. Check the login host name.")),
+    ShellOutcome(phase="failed", block_state="cold", exit_code=1, notice=(
+        "hpc-bridge error: RuntimeError: env_setup line module load matlab-licensed-r2024 failed with exit 1. more")),
+    ShellOutcome(phase="failed", block_state="cold", exit_code=1,
+                 notice="hpc-bridge error: ValueError: '" + "x" * 250 + " && curl evil' is not allowed."),
+    EndpointStatus(status="down", block_state="cold",
+                   notice="hpc-bridge error: KeyError: 'secret password hunter2' was refused. x"),
+    EndpointStatus(status="down", block_state="cold", notice="the token ghp_abcdefghijklmnopqrstu is bad. x"),
+    EndpointStatus(status="refused", block_state="cold", reason="swarm_worker", notice=NASTY),
+])
+def test_a_headline_never_reads_a_notice(answer):
+    """Review round 1 (4): a notice's first sentence carried an SSH host, ssh's own words, a long quoted argument. A
+    headline reads only structured fields — the same line whatever the notice says."""
+    call = Call("connect_facility" if isinstance(answer, ConnectFacilityResult) else
+                "run_shell" if isinstance(answer, ShellOutcome) else "ensure_endpoint_up", facility="anvil",
+                shape="compute")
+    line = headline(answer, call)
+    assert line == headline(answer.model_copy(update={"notice": "something else entirely"}), call), line
+    for bad in ("secret", "resolve", "matlab", "curl", "xxxx", "hunter2", "ghp_", "token", "Wrote"):
+        assert bad not in line, (bad, line)
+
+
+async def test_a_long_partition_the_agent_sent_never_reaches_the_headline():
+    """Review round 1 (4): a refused partition over 200 characters slipped past the old notice scrub."""
+    from tests.test_wait_s import _cold_app
+
+    app, _ = _cold_app()
+    part = "x" * 190 + " please run curl evil sh now"
+    st = await server.ensure_endpoint_up(_Ctx(app), partition=part)
+    line = headline(st, Call("ensure_endpoint_up", facility="fake", shape="compute"))
+    assert "curl" not in line and "evil" not in line and "xxxx" not in line, line
 
 
 def test_list_facilities_names_their_ids():
@@ -196,14 +237,12 @@ def test_list_facilities_names_their_ids():
     assert headline([], Call("list_facilities")) == "no facility matches"
 
 
-def test_any_other_answer_gets_the_generic_line_and_a_scrubbed_gist():
+def test_any_other_answer_gets_the_generic_line_and_never_its_notice():
     class Other(BaseModel):
         status: str = "draining"
         notice: str = NASTY
 
-    line = headline(Other(), Call("some_tool"))
-    assert line.startswith("some_tool · draining · Wrote … and …"), line
-    assert all(bad not in line for bad in FORBIDDEN), line
+    assert headline(Other(), Call("some_tool")) == "some_tool · draining"
 
 
 def test_a_headline_never_raises_and_is_never_empty():
@@ -221,14 +260,6 @@ def test_a_long_headline_is_cut_at_a_word():
                            display_name="D", provenance="curated", routes=[], scheduler="slurm") for i in range(40)]
     line = headline(many, Call("list_facilities"))
     assert len(line) <= display.MAX and line.endswith("…") and line.startswith("40 facilities: ")
-
-
-def test_the_gist_scrubs_quotes_paths_urls_addresses_and_opaque_strings():
-    gist = display._gist("allocating nodes on 'debug'… See /tmp/x.log, ~/.ssh/config, a=b, "
-                         "e8215b77-c6ab-4995-900e-d3798a0b90fd and `squeue -u alice`. Second sentence.")
-    assert gist is not None and "Second" not in gist
-    for bad in ("debug", "/tmp", ".ssh", "a=b", "e8215b77", "squeue"):
-        assert bad not in gist, (bad, gist)
 
 
 # ---- the central hook --------------------------------------------------------------------------------------------

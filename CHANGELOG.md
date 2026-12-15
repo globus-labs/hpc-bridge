@@ -189,10 +189,11 @@ installed plugin only when that version changes); git tags mark releases.
     `anvil · run_shell exit 0 in 2.1 s`, `job-0123456789ab · queued as Slurm 22746797`), then the same JSON;
     `list_facilities` keeps its block per facility after the headline. `structuredContent` and error results are
     unchanged, and so is the journal (it records the structured answer). Standard MCP only, the same for every host;
-  - the headline is built from the answer's own fields and what the server knows of the call (the bound facility, the
-    shape, how long it took), one function per answer model and a generic one for anything else. It never carries a
-    command, its output, an argument echoed back, a path, a URL, a login link or a secret: an identifier is shown only
-    when it matches the form hpc-bridge gives it, a `reason` only when it is a literal;
+  - the headline is built from the answer's structured fields alone — never a notice or other free text — and what
+    the server knows of the call (the bound facility, the shape, how long it took), one function per answer model and
+    a generic one for anything else. It never carries a command, its output, an argument echoed back, an SSH host, a
+    path, a URL, a login link or a secret: an identifier is shown only in the form hpc-bridge gives it, a `reason` only
+    when it is a literal, a facility only as the session's bound one (a failed connect names none);
   - a reader that parsed a result's TEXT as JSON reads past the headline (`invariants.result_json`): the Claude SDK
     stream and transcript readers (for MCP tools only), the script operator, the CLI operators' journal rows and the
     stop-notice reader; hermes' reader already scanned for the first JSON value, which a headline never holds.

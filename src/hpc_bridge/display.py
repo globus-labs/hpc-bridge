@@ -5,14 +5,15 @@ and the same `structuredContent` as before (the server's `_install_headlines`). 
 person watching; the first block tells them what happened (`polaris · compute block provisioning — allocating on debug
 · at most 0.25 NH`) before the JSON, which a host's box may cut off.
 
-A headline is ONE plain-text line, at most `MAX` characters, built deterministically from the answer's own fields and
-what the server knows of the call (`Call`: the tool, the bound facility, the shape it ran on, how long it took). It
-never carries agent-supplied free text verbatim (a command, its output, an argument echoed back), a secret, a token, a
-URL or a path: identifiers are shown only when they match the shape hpc-bridge gives them (a facility id, a queue name,
-a `job-…` id, a scheduler job id), and a notice is used only as a last resort, its first sentence scrubbed (`_gist`).
+A headline is ONE plain-text line, at most `MAX` characters, built deterministically from the answer's STRUCTURED
+fields and what the server knows of the call (`Call`: the tool, the bound facility's key, the shape it ran on, how long
+it took) — never from a notice or any other free text, so it can carry no agent-supplied text (a command, its output,
+an argument echoed back, an SSH host), no secret, token, URL or path. By construction: status, phase and reason
+literals, numbers, and identifiers only in the form hpc-bridge gives them (a queue name, a `job-…` id, a scheduler job
+id); a facility only as the session's bound facility, never as the call typed it.
 
-One function per answer model (`_HEADLINES`), and a generic one (`_generic`) for any other answer: its status or phase
-and the gist of its notice. `headline` never raises.
+One function per answer model (`_HEADLINES`), and a generic one (`_generic`) for any other answer: its tool and its
+status or phase. `headline` never raises.
 """
 from __future__ import annotations
 
@@ -157,27 +158,6 @@ def _size(t: BlockTerms | None) -> str | None:
     return nodes + (f" on {queue}" if queue else "") + (f" for {length}" if length else "")
 
 
-_QUOTED = re.compile(r"(?<!\w)'[^'\n]{0,200}'(?!\w)|\"[^\"\n]{0,200}\"|`[^`\n]{0,200}`")
-_UNSAFE_TOKEN = re.compile(r"\S*[/\\@~$=]\S*|\S*://\S*|\b[A-Za-z0-9_-]{24,}\b")
-_FIRST_SENTENCE = re.compile(r"(.+?[.!?])(?:\s|$)", re.S)
-
-
-def _gist(notice: Any, n: int = 90) -> str | None:
-    """A notice's first sentence, scrubbed for a headline: quoted spans (a command, a name the agent gave), anything
-    path-, URL-, address- or assignment-like and long opaque strings (a token, a UUID) become `…`; cut to `n`."""
-    if not isinstance(notice, str) or not notice.strip():
-        return None
-    m = _FIRST_SENTENCE.match(notice.strip())
-    text = (m.group(1) if m else notice.strip()).rstrip(".")
-    text = _QUOTED.sub("…", text)
-    text = _UNSAFE_TOKEN.sub("…", text)
-    text = re.sub(r"[{}\[\]<>]", "", text)
-    text = re.sub(r"(?:…\s*){2,}", "… ", re.sub(r"\s+", " ", text)).strip()
-    if not text.strip("… "):
-        return None
-    return text if len(text) <= n else text[: n - 1].rsplit(" ", 1)[0] + "…"
-
-
 def _fit(line: str) -> str:
     """One plain line of at most MAX characters: control characters and JSON brackets out (a reader that looks for the
     first JSON value in a result's text must never find one here), cut at a word with `…`."""
@@ -192,9 +172,10 @@ def _join(*parts: str | None) -> str:
     return _SEP.join(p for p in parts if p)
 
 
-def _lead(call: Call, facility: Any = None) -> str | None:
-    """Who the answer is about: the facility the call names in its answer when it is a plain id, else the bound one."""
-    return _slug(facility) or _slug(call.facility)
+def _lead(call: Call) -> str | None:
+    """Who the answer is about: the session's bound facility (its key: a registry entry's id, or the name a facility
+    of the user's own was given under the id rule) — never a facility as the call typed it."""
+    return _slug(call.facility)
 
 
 def _job(native: Any) -> str | None:
@@ -211,7 +192,7 @@ def _scheduler(name: Any) -> str:
 def _endpoint(st: EndpointStatus, call: Call) -> str:
     if call.tool in ("stop_endpoint", "teardown_endpoint"):
         return _stopped(st, call)
-    fac = _lead(call, st.block.facility if st.block is not None else None)
+    fac = _lead(call)
     login = call.shape == "login"
     what = "login node" if login else "compute block"
     queue = _slug(st.partition) or (_slug(st.block.queue) if st.block is not None else None)
@@ -228,9 +209,9 @@ def _endpoint(st: EndpointStatus, call: Call) -> str:
     elif s == "needs_account":
         head, more = f"{what} needs an account", _size(st.block)
     elif s == "refused":
-        head, more = "refused", _reason(st.reason) or _gist(st.notice)
+        head, more = "refused", _reason(st.reason)
     else:   # down, draining, tearing_down
-        head, more = f"{what} {s.replace('_', ' ')}", _reason(st.reason) or _gist(st.notice, 70)
+        head, more = f"{what} {s.replace('_', ' ')}", _reason(st.reason)
     return _join(fac, head, more, _cost(st.block), _spend(st))
 
 
@@ -289,15 +270,17 @@ def _shell(out: ShellOutcome, call: Call) -> str:
     elif p == "env_building":
         head, more = "nothing ran — its environment is still building", None
     elif p == "refused":
-        head, more = "refused", _reason(out.reason) or _gist(out.notice)
+        head, more = "refused", _reason(out.reason)
     else:   # failed
-        head, more = f"{tool} failed", _reason(out.reason) or _gist(out.notice, 70)
+        head, more = f"{tool} failed", _reason(out.reason)
     return _join(where, head, more, _spend(out))
 
 
 def _connect(res: ConnectFacilityResult, call: Call) -> str:
-    fac = _lead(call, res.facility)
+    """A connect's answer. The facility is named only once this connect bound it (`needs_account`, `provisioning`: the
+    session's key for it); any other answer bound nothing, and its `facility` only echoes what the call typed."""
     p = res.phase
+    fac = _lead(call) if p in ("needs_account", "provisioning") else None
     if p == "needs_account":
         t = res.block
         need = "account needed" if t is not None and t.account_required and not t.account else None
@@ -311,9 +294,7 @@ def _connect(res: ConnectFacilityResult, call: Call) -> str:
         "proposed_facility_details": "login node probed — proposed details to review",
         "needs_facility_details": "not in the registry — details needed",
     }
-    if p in words:
-        return _join(fac, words[p])
-    return _join(fac, f"connect {p}", _gist(res.notice, 80))   # unsupported, failed
+    return _join(fac, words.get(p, f"connect {p}"))   # unsupported, failed: the notice says why
 
 
 def _facilities(items: list[CatalogSummary], call: Call) -> str:
@@ -432,11 +413,10 @@ def _node(res: NodeResult, call: Call) -> str:
 
 
 def _generic(result: Any, call: Call) -> str:
-    """Any other answer: its status or phase, and the gist of its notice."""
+    """Any other answer: its tool and its status or phase (a literal); never its notice."""
     state = getattr(result, "status", None) or getattr(result, "phase", None)
     state = state.replace("_", " ") if isinstance(state, str) and _REASON.fullmatch(state) else None
-    gist = _gist(getattr(result, "notice", None))
-    return _join(call.tool, state, gist) if state or gist else f"{call.tool} answered"
+    return _join(call.tool, state) if state else f"{call.tool} answered"
 
 
 _HEADLINES: tuple[tuple[type, Callable[[Any, Call], str]], ...] = (
