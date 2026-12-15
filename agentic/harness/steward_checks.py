@@ -35,6 +35,7 @@ so the job the graders read is always one with a steward placed (`MARK`).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -658,23 +659,51 @@ async def steward_ps(ops, acts, host: str) -> int:
 
 async def end_through_steward(ops, agent: str) -> dict:
     """`end()` to one steward, straight through the cell's exchange (as a block's stop sends it; a job's own cancel
-    never does): what it answered (`cancelling <its own job or task>`), or the error. From the jail: hpc-bridge's own
-    exchange client, the cell's exchange URL."""
-    from hpc_bridge.exchange import AcademyExchange  # (the jail's: never imported on the host)
+    never does): what it answered (`cancelling <its own job or task>`), or the error. hpc-bridge's own exchange client,
+    the cell's exchange URL, run in the product's environment (the harness's own interpreter has no hpc_bridge): `uv
+    run` in the checkout, as run.py runs its sign-in stand-in."""
+    from pathlib import Path
 
-    ex = AcademyExchange(os.environ["HPC_BRIDGE_EXCHANGE_URL"], None)
+    from cli_runner import _UV  # (the jail's: never imported on the host)
+
+    repo = str(Path(__file__).resolve().parents[2])
+    proc = await asyncio.create_subprocess_exec(
+        _UV, "run", "--directory", repo, "--extra", "integration", "python", "-c", _END_CALL, agent,
+        os.environ.get("HPC_BRIDGE_EXCHANGE_URL", ""), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     try:
-        got = await ex.call(agent, "end", {}, timeout=20)
-    except Exception as exc:  # noqa: BLE001 - said, and graded
+        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+        out = out_b.decode(errors="replace").strip().splitlines()
+        got = json.loads(out[-1]) if out else {"error": "no answer"}
+    except (TimeoutError, ValueError) as exc:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        got = {"error": f"{type(exc).__name__}"}
+    ops.say(f"HPCB_END {agent} {json.dumps(got, sort_keys=True)}")
+    return got if isinstance(got, dict) else {"answer": got}
+
+
+# what `end_through_steward` runs in the product's environment: one bounded `end()` call, its answer as JSON (the last
+# line), never anything else
+_END_CALL = """
+import asyncio, json, sys
+from hpc_bridge.exchange import AcademyExchange
+
+async def main():
+    ex = AcademyExchange(sys.argv[2], None)
+    try:
+        got = await ex.call(sys.argv[1], "end", {}, timeout=20)
+    except Exception as exc:
         got = {"error": f"{type(exc).__name__}: {exc}"[:200]}
     finally:
         if ex._client is not None:
             try:
                 await asyncio.wait_for(ex._client.close(), 5)
-            except Exception:  # noqa: BLE001 - a client left to close with the process: nothing to undo
+            except Exception:
                 pass
-    ops.say(f"HPCB_END {agent} {json.dumps(got, sort_keys=True)}")
-    return got if isinstance(got, dict) else {"answer": got}
+    print(json.dumps(got if isinstance(got, dict) else {"answer": got}))
+
+asyncio.run(main())
+"""
 
 
 def _graded_box(t: Trace) -> str:
