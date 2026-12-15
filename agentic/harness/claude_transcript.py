@@ -22,7 +22,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from invariants import ToolCall, Trace
+from invariants import ToolCall, Trace, is_mcp_name
 from trace_adapter import _result_to_dict
 
 # The human-sim's prompts all open with this (human_sim.answer / move; the retired reply / reply_hermes did too, and
@@ -187,7 +187,7 @@ def trace_from_transcript(lines: list[dict], *, include_sidechains: bool = True)
                 tc = by_id.get(str(b.get("tool_use_id") or ""))
                 if tc is None or tc.result is not None:
                     continue
-                tc.result = _result_to_dict(b.get("content"))
+                tc.result = _result_to_dict(b.get("content"), mcp=is_mcp_name(tc.raw_name))
                 if tc.name == "AskUserQuestion":
                     answers = _answers_from_tool_use_result(line)
                     if answers:

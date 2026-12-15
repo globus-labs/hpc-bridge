@@ -20,7 +20,7 @@ from typing import Any, Literal, NamedTuple, ParamSpec, TypeVar
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 
 from . import (
     batch,
@@ -28,6 +28,7 @@ from . import (
     config,
     connect,
     dispatch,
+    display,
     earlier,
     envs,
     handoff,
@@ -95,6 +96,7 @@ from .context import (  # noqa: F401 - re-exported: tools + tests import them fr
     _idle_release_s,
     _no_facility_bound,
     _supported_shapes,
+    facility_key,
 )
 from .cost import (  # noqa: F401 - re-exported
     _bank_warm_interval,
@@ -134,6 +136,7 @@ from .models import (
     SwarmResult,
 )
 from .notices.block import (
+    MEP_UNSEEN_S,
     _allocating_notice,
     _billed_bounds_note,
     _block_left_s,
@@ -199,6 +202,7 @@ from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH sche
     _summarize_pilot,
 )
 from .session_shell import Session
+from .shapes import SHAPES
 from .terms import (
     block_terms,
     queue_word,
@@ -425,6 +429,57 @@ def _install_journal(server: FastMCP) -> None:
     tm.call_tool = call_tool  # type: ignore[method-assign]
 
 
+def _install_headlines(server: FastMCP) -> None:
+    """Every successful tool answer leads with ONE human-readable line (display.headline): its content becomes
+    [the headline, the answer's JSON exactly as before], and its `structuredContent` is exactly as before — the complete
+    answer, for any host or reader that renders from it. A tool call that raises (an error result, `isError`) is left
+    alone, and so is a call that asks for the raw answer (`convert_result` false: tests, and nothing else).
+
+    Done here, in one place, as the journal is: the tool runs unconverted, its headline is built from the model it
+    returned, and FastMCP's own conversion (`fn_metadata.convert_result`, what Tool.run applies) makes the content and
+    the structured payload, so neither changes. The journal, installed after this, still records the structured payload
+    (`_journal_result`)."""
+    tm = server._tool_manager
+    inner = tm.call_tool
+
+    async def call_tool(name: str, arguments: dict, context: Any = None, convert_result: bool = False) -> Any:
+        if not convert_result:
+            return await inner(name, arguments, context=context, convert_result=False)
+        t0 = time.monotonic()
+        raw = await inner(name, arguments, context=context, convert_result=False)
+        tool = tm.get_tool(name)
+        if tool is None:   # (inner found it: it ran)
+            raise ToolError(f"Unknown tool: {name}")
+        try:
+            out = tool.fn_metadata.convert_result(raw)
+        except Exception as exc:   # as Tool.run words a failed conversion
+            raise ToolError(f"Error executing tool {name}: {exc}") from exc
+        try:
+            call = _call_of(name, tool, arguments, context, time.monotonic() - t0)
+        except Exception:  # noqa: BLE001 - a headline is a courtesy: it never fails the call
+            call = display.Call(tool=name)
+        line = display.headline(raw, call)
+        if isinstance(out, tuple) and len(out) == 2:   # (content, structured): every hpc-bridge tool's answer
+            return [TextContent(type="text", text=line), *out[0]], out[1]
+        return out   # a CallToolResult a tool built itself: as it is
+
+    tm.call_tool = call_tool  # type: ignore[method-assign]
+
+
+def _call_of(name: str, tool: Any, arguments: dict, context: Any, elapsed_s: float) -> display.Call:
+    """What a headline may say of the call beside its answer, none of it agent text: the bound facility's key (none
+    with nothing bound), the shape it ran on (only one of the server's own), how long it took."""
+    app = _app_of((context,), {})
+    facility = None
+    if app is not None and not _no_facility_bound(app):
+        facility = facility_key(app)
+    shape = None
+    if "shape" in (getattr(tool, "parameters", None) or {}).get("properties", {}):
+        asked = (arguments or {}).get("shape", DEFAULT_SHAPE)
+        shape = asked if asked in SHAPES else None
+    return display.Call(tool=name, facility=facility, shape=shape, elapsed_s=elapsed_s)
+
+
 @mcp.resource(_GUIDANCE_URI, name="driving-hpc operational guidance", mime_type="text/markdown")
 def _operations_guidance() -> str:
     """The full hpc-bridge operating guidance (the driving-hpc skill) — how to select → discover → gate → provision →
@@ -567,7 +622,7 @@ async def _ensure_endpoint_up(
                 chosen = await envs.choose(app, spec)
             except envs.EnvRefusal as exc:   # a facility the call bound only now (a startup pin's first call)
                 not_looked = f" The env was not applied: {exc}."
-    if not st._nothing_set:
+    if not st._nothing_set and warmth.WATCH.get() is None:   # (never from a wait's look: it sends nothing)
         envs.resume_pending(app)   # a pending env whose build was lost: sent again, as its answer promised (R2-S3)
     rt1 = app.shapes.get(shape)
     if (confirm_spend and shape == DEFAULT_SHAPE and rt1 is not None and rt1.spend_confirmed
@@ -667,6 +722,8 @@ async def _ensure_up_once(
     st = await one_pass()
     if not isinstance(st, _NeedsLogin):
         return st
+    if warmth.WATCH.get() is not None:
+        raise warmth.WatchMoved("login")   # a wait's look never arms a login: the login left since the call began
     if (needs := await login_gate._login_for(app)) is None:   # stored now, or landed while this call waited
         st = await one_pass()
         if not isinstance(st, _NeedsLogin):
@@ -770,12 +827,16 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
     """`_ensure_up_pass` once its arguments are checked: the earlier blocks read, the terms applied, the block
     provisioned under the lock (`prep`, the call's prepared steward placement, rides that locked step:
     stewards.PREPARED), and the answer shaped."""
-    if shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False):
+    if (shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False)
+            and warmth.WATCH.get() is None):
         # a spend question or a new block may follow: what an EARLIER server left billing on this endpoint, read from
         # the scheduler again when the last read is stale (off the lock: the read rides the login shape); no endpoint id
         # yet, its facility's records are only named — warmth._provision reads them once the bring-up knows the id
         await earlier.refresh(app, earlier.bound_eid(app), _login_runner(app) if _has_login_shape(app) else None)
     async with app.lock:  # serialize provisioning/state mutation across concurrent tool calls
+        if (watch := warmth.WATCH.get()) is not None and not watch.holds(app, shape):
+            # a wait's look, after a stop, a teardown, a connect or a rebuild: nothing is created, bootstrapped or sent
+            raise warmth.WatchMoved
         rt = _shape_runtime(app, shape)
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
@@ -800,6 +861,8 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
                                                               "was asked for")
                 rt.block.reservation = prior
             return _NeedsLogin(rt, applied)
+        except warmth.WatchMoved:
+            raise   # a wait's look found what it watched gone: the wait says so (`_wait_for_block`)
         except Exception as exc:  # noqa: BLE001 - provisioning unavailable (e.g. non-Linux host)
             # _provision stopped the clock: a down leaves none running
             return _down_status(app.state.endpoint_id, applied,
@@ -812,8 +875,10 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
         uec, read_login = dict(rt.user_endpoint_config), _login_reader(app)
     if isinstance(answer, EndpointStatus):
         # the spend question, off the lock: when Slurm estimates a block on these terms would start (free, capped,
-        # never failing the answer; only over a login shape that is up and idle, never provisioning, never by SSH)
+        # never failing the answer; only over a login shape that is up and idle, never provisioning, never by SSH) —
+        # never from a wait's look, which reads nothing on the scheduler (warmth.WATCH)
         if (answer.status == "needs_confirmation" and answer.block is not None and shape == DEFAULT_SHAPE
+                and warmth.WATCH.get() is None
                 and (estimate := await queues.before_submit(app, uec, read_login))):
             answer.notice = f"{answer.notice or ''} {estimate}".strip()
         return answer
@@ -1036,12 +1101,14 @@ def _down_status(eid: str | None, applied: _Applied, notice: str | None) -> Endp
 class _Pending(NamedTuple):
     """An ensure_endpoint_up answer that `_finish_answer` completes off the lock: the answer as it stands (its notice
     not yet said), how long the block has been provisioning, whether it is billed, and what a repair of the endpoint's
-    environment did (`_env_repair_note`, which opens every answer: a `down` built off the lock opens with it too)."""
+    environment did (`_env_repair_note`, which opens every answer: a `down` built off the lock opens with it too), and
+    whether a facility endpoint reads offline (`offline`: no queue wait, so nothing for `wait_s` to wait on)."""
 
     status: EndpointStatus
     elapsed: float
     billable: bool
     repaired: str = ""
+    offline: bool = False
 
 
 def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionResult, applied: _Applied, *,
@@ -1086,6 +1153,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
                      if confirm_spend and billable and not applied.was_confirmed and rt.spend_confirmed else None)
     eid = app.state.endpoint_id
     elapsed = 0.0
+    offline = False
     status: Literal["up", "provisioning"]
     if state == "warm" and app.state.endpoint_id is not None:
         app.env_repair_handoff.pop(app.state.endpoint_id, None)   # up: nothing waits for the user's login now
@@ -1117,7 +1185,8 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         if (verdict := _cold_verdict(app, rt, state, applied, repaired, eid=eid,
                                      receipt_terms=receipt_terms)) is not None:
             return verdict
-        if not _has_login_shape(app) and rt.last_canary is None:
+        offline = not _has_login_shape(app) and rt.last_canary is None
+        if offline:
             # On a MEP a canary runs on EVERY poll whose manager gate passes (and is recorded even
             # when it fails), so "provisioning with no canary ever recorded" means the manager
             # itself reported OFFLINE — a facility outage, not a queue wait. "allocating nodes…"
@@ -1144,7 +1213,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
                         partition=applied.partition, account=applied.account,
                         block_job_id=rt.block.job if status == "up" and billable else None, block=receipt_terms,
                         notice=notice)
-    return _Pending(st, elapsed, billable, repaired)
+    return _Pending(st, elapsed, billable, repaired, offline)
 
 
 def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Applied, repaired: str, *,
@@ -1211,10 +1280,13 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     facility has none, so it is skipped there; the #37 failure-signal path for a MEP is the dispatch-error suffix
     already on the notice.) While the block provisions, its scheduler job is the newest pilot the probe lists for this
     endpoint (the one its verdict names). Where its verdict quotes a refusal its user endpoint logged, the answer may
-    instead be a final `down`: the void of `_void_logged_refusal` (#212)."""
+    instead be a final `down`: the void of `_void_logged_refusal` (#212). A wait's look (warmth.WATCH) adds none of it:
+    the probe and the estimate are the call's own first answer's, said once (`_wait_for_block`)."""
     st = pending.status
     notice, eid = st.notice, st.endpoint_id
-    if st.status == "provisioning" and pending.billable and eid and _has_login_shape(app):
+    probe: scheduler_ops.PilotProbe | None = None
+    if (st.status == "provisioning" and pending.billable and eid and _has_login_shape(app)
+            and warmth.WATCH.get() is None):
         block = rt.block   # the block the probe reads (read before it, as the probe reads it)
         found, probe = await _probe_cold_block(app, shape, rt, eid, pending.elapsed)
         if probe is not None and probe.refused:   # its own probe: it looks whatever a concurrent call does
@@ -1232,9 +1304,24 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
         if ((job := _queued_pilot(probe)) is not None
                 and (estimate := await queues.while_queued(app, job, _login_reader(app, eid), what=f"pilot {job}"))):
             notice = f"{notice} {estimate}".strip()
-    st.notice = _answer_notice(app, rt, applied, notice)
     st.preauth_command = _env_repair_preauth(app) if st.status == "provisioning" else None
+    # what a wait can watch: a check sent to the block still out (never one that failed: its failure is the answer),
+    # nothing the user must do, no verdict the probe read, and not a facility endpoint's block allocating so long that
+    # its notice asks the user to look instead
+    unseen = not _has_login_shape(app) and pending.elapsed >= MEP_UNSEEN_S
+    st._waits = (st.status == "provisioning" and st.preauth_command is None and not pending.offline and not unseen
+                 and (probe is None or probe.category in ("unknown", "starting", "queued"))
+                 and warmth.check_out(app, shape) is not None)
+    if st._waits:
+        notice = f"{notice}{_wait_advice(shape)}".strip()
+    st.notice = _answer_notice(app, rt, applied, notice)
     return st
+
+
+def _wait_advice(shape: str) -> str:
+    """The words that offer a wait where one would watch a check still out (`EndpointStatus._waits`)."""
+    shape_arg = "" if shape == DEFAULT_SHAPE else f"shape={shape!r}, "
+    return f" ensure_endpoint_up({shape_arg}wait_s=60) waits for it in one call."
 
 
 async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block: Block) -> str | None:
@@ -1460,10 +1547,13 @@ _T = TypeVar("_T")
 _HEARTBEAT_S = 15.0
 
 
-async def _heartbeat(ctx: Context, work: Awaitable[_T], label: str) -> _T:
-    """Await `work`, sending an MCP progress notification every `_HEARTBEAT_S` while it runs. A cancelled call cancels
-    the work coroutine (the semantics of awaiting it directly) — which does not cancel a command it already sent to the
-    endpoint: an agent's run_shell / reset_session keeps tracking that command (`_dispatch_counted`)."""
+async def _heartbeat(ctx: Context, work: Awaitable[_T], label: str,
+                     state: Callable[[float], str | None] | None = None) -> _T:
+    """Await `work`, sending an MCP progress notification every `_HEARTBEAT_S` while it runs. Its message says what the
+    call is doing where it knows (`state`, given the call's seconds so far: "allocating nodes on 'debug' — 3 min", from
+    `_block_words` and its kin), else "still working (N s)". A cancelled call cancels the work coroutine (the semantics
+    of awaiting it directly) — which does not cancel a command it already sent to the endpoint: an agent's run_shell /
+    reset_session keeps tracking that command (`_dispatch_counted`)."""
     task = asyncio.ensure_future(work)
     t0 = time.monotonic()
     beats = 0
@@ -1474,12 +1564,62 @@ async def _heartbeat(ctx: Context, work: Awaitable[_T], label: str) -> _T:
                 return task.result()
             beats += 1
             try:
-                await ctx.report_progress(beats, None, f"{label}: still working ({int(time.monotonic() - t0)} s)")
+                await ctx.report_progress(beats, None, f"{label}: {_beat_words(state, time.monotonic() - t0)}")
             except Exception:  # noqa: BLE001 - progress is a courtesy; it must never fail the call
                 pass
     except asyncio.CancelledError:
         task.cancel()
         raise
+
+
+def _beat_words(state: Callable[[float], str | None] | None, elapsed_s: float) -> str:
+    """A heartbeat's words: what `state` says the call is doing, else "still working (N s)". `state` reads what this
+    process holds (never a network call); a failure in it is the plain words, never a failed heartbeat."""
+    try:
+        words = state(elapsed_s) if state is not None else None
+    except Exception:  # noqa: BLE001 - a heartbeat's words are a courtesy
+        words = None
+    return words if isinstance(words, str) and words else f"still working ({int(elapsed_s)} s)"
+
+
+def _block_words(app: AppCtx, shape: str, elapsed_s: float) -> str | None:
+    """What a long call waiting on `shape` is waiting for, as this process knows it, for its heartbeat: a Globus sign-in
+    in the browser, the endpoint being set up over SSH, the login node coming up, the compute block's nodes being
+    allocated (since its first cold poll, `Block.cold_since`) or its start. None once the block is up, or when nothing
+    better than "still working" is known."""
+    took = display.ago(elapsed_s)
+    if app.login_flow is not None and app.login_flow.status() == "waiting":
+        return f"waiting for the Globus sign-in in the browser — {took}"
+    if not _has_login_shape(app):
+        if shape == "login":
+            return None
+    elif app.state.endpoint_id is None:
+        return f"setting up the endpoint — {took}"
+    rt = app.shapes.get(shape)
+    up = rt is not None and rt.block.warm_confirmed_at is not None
+    if shape == "login":
+        return None if up else f"bringing up the login node — {took}"
+    if rt is None or up:
+        return None
+    if rt.block.cold_since is not None:
+        queue = rt.user_endpoint_config.get("partition")
+        where = f" on {queue!r}" if isinstance(queue, str) and queue else ""
+        return f"allocating nodes{where} — {display.ago(time.monotonic() - rt.block.cold_since)}"
+    return f"starting the compute block — {took}" if rt.spend_confirmed else None
+
+
+def _command_words(app: AppCtx, shape: str, elapsed_s: float) -> str | None:
+    """A run_shell's or reset_session's heartbeat words: the block it waits on (`_block_words`), else, with the block up
+    and a command of the shape's out, that the command is running — for the call's seconds so far."""
+    if (words := _block_words(app, shape, elapsed_s)) is not None:
+        return words
+    rt = app.shapes.get(shape)
+    return f"command running — {display.ago(elapsed_s)}" if rt is not None and rt.inflight else None
+
+
+def _doing(words: str) -> Callable[[float], str]:
+    """A heartbeat's words for a call that does one thing the whole time: `words — <its seconds so far>`."""
+    return lambda elapsed_s: f"{words} — {display.ago(elapsed_s)}"
 
 
 @_fills_spend
@@ -1496,8 +1636,15 @@ async def ensure_endpoint_up(
     whole_node: bool | None = None,
     walltime: str | None = None,
     env: EnvRequest | None = None,
+    wait_s: float = 0.0,
 ) -> EndpointStatus:
     """Ensure the personal HPC endpoint is up; report whether its pilot block is warm.
+
+    `wait_s` (at most 90; default 0 answers at once): where the answer would be `provisioning` with a check sent to the
+    block still out (its notice then offers the wait), wait up to that many seconds for that check, and answer once —
+    up, the check's failure, or still coming up — instead of calling again and again. Waiting only watches: it never
+    sends a check, starts, holds or confirms a block; this call's own arguments (terms, confirm_spend) apply once, as
+    without it.
 
     Pass `partition` (from the discovery selection gate) to provision the scheduler block onto that
     partition; the choice persists for the session until changed (stop_endpoint keeps it; a new
@@ -1551,10 +1698,160 @@ async def ensure_endpoint_up(
     app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
     if shape == DEFAULT_SHAPE and (got := await _swarm_refusal(app, agent)) is not None:
         return _refused_endpoint(app, got[1], got[0])   # a swarm is open: a billed block is not this agent's to start
-    return await _heartbeat(ctx, _ensure_endpoint_up(
-        app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes, whole_node, env=env, agent=agent,
-        walltime=walltime,
-    ), "ensure_endpoint_up")
+
+    async def asked_then_waited() -> EndpointStatus:
+        t0 = time.monotonic()
+        first = await _ensure_endpoint_up(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
+                                          whole_node, env=env, agent=agent, walltime=walltime)
+        return await _wait_for_block(app, shape, first, started=t0, wait_s=wait_s, agent=agent)
+
+    return await _heartbeat(ctx, asked_then_waited(), "ensure_endpoint_up", state=lambda t: _block_words(app, shape, t))
+
+
+# ---- one wait instead of repeated polls (ensure_endpoint_up's `wait_s`) ----------------------------------------------
+
+# The most a call waits, counted from its start: under the 2 minutes after which a host may move a long tool call to
+# the background; the 15 s heartbeat keeps a client's per-request timer alive meanwhile (`_HEARTBEAT_S`). The one look
+# that reads a landed check gets at most `_WAIT_MARGIN_S` more, so a call answers within about 100 s.
+_WAIT_MAX_S = 90.0
+_WAIT_MARGIN_S = 10.0
+_WAIT_POLL_S = 1.0   # how often the wait reads whether the check it watches has landed (a read in memory: free)
+
+
+def _wait_limit(wait_s: Any) -> float:
+    """`wait_s` as a call may wait: 0 for none (and anything that is not a positive number), at most `_WAIT_MAX_S`."""
+    try:
+        w = float(wait_s or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return min(w, _WAIT_MAX_S) if w > 0 else 0.0
+
+
+async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, started: float, wait_s: Any,
+                          agent: Agent = IMPLICIT) -> EndpointStatus:
+    """ensure_endpoint_up's wait. It only WATCHES: the check the call's own pass left out on the block
+    (`warmth.watch_of`: the runner's `pending_check`), read in memory every `_WAIT_POLL_S` — never a check sent, a
+    runner rebuilt, a bootstrap, a probe or a submit. It waits only while its first answer is one a wait can help
+    (`EndpointStatus._waits`) and that check is still out, until `wait_s` (`_wait_limit`) since the call `started`
+    (time.monotonic()), and answers:
+
+    - the check landed — answered or failed: ONE look reads it (`_ensure_endpoint_up` under `warmth.WATCH`: no terms, no
+      confirm_spend, nothing sent, rebuilt, repaired or probed; at most `_WAIT_MARGIN_S` past the limit) and its answer
+      is the call's — up, or the failure's own answer;
+    - the endpoint, runtime or runner changed under it (a stop, a teardown, a connect, a rebuild), the Globus login
+      left, or the look could not be made in time: nothing is read, and the answer says which (`_stopped_waiting`);
+    - another call read the landed check first: the look answers from the state that call left (warmth._confirm_worker:
+      up if it saw a worker), never reading, sending or overwriting anything;
+    - the limit, or the check past the time after which the next call sends it again: the first answer, still coming up
+      (`_still_coming_up`).
+
+    Every answer after a wait says how long it waited and keeps what the call's first answer said, its notes on the
+    call's own arguments included ("As this call began: …"). `first` itself when there was nothing to watch."""
+    until = started + _wait_limit(wait_s)
+    watch = warmth.watch_of(app, shape) if first._waits else None
+    if watch is None or until <= time.monotonic():
+        return first
+    while not watch.check.done() and watch.holds(app, shape) and watch.runner.pending_check() is watch.check:
+        if (left := until - time.monotonic()) <= 0:
+            break
+        await asyncio.sleep(min(_WAIT_POLL_S, left))
+    if not watch.holds(app, shape):
+        rt = app.shapes.get(shape)
+        holds_check = getattr(watch.runner, "holds_check", None)
+        if (app.state.endpoint_id == watch.eid and rt is watch.rt and rt.runner is watch.runner
+                and watch.check.done() and callable(holds_check) and not holds_check(watch.check)):
+            # the same runtime and runner, the watched check landed and read by another call, which marked the runner
+            # for a rebuild: it had failed — its failure is said (what that call recorded), nothing read or rebuilt
+            # here. Anything else that marks a runner (a new login, a batch row's failed submit, a repair, an adopted
+            # earlier block) is said as what it is: what the wait watched changed (review round 3)
+            return _stopped_waiting(first, time.monotonic() - started, shape, "failed",
+                                    _dispatch_error_suffix(rt.last_canary))
+        return _stopped_waiting(first, time.monotonic() - started, shape, "moved")
+    if not watch.check.done():
+        return _still_coming_up(first, time.monotonic() - started, shape,
+                                out=watch.runner.pending_check() is watch.check)
+    token = warmth.WATCH.set(watch)
+    try:
+        last = await asyncio.wait_for(_ensure_endpoint_up(app, shape, agent=agent, say_env=False),
+                                      timeout=max(until - time.monotonic(), 0.0) + _WAIT_MARGIN_S)
+    except warmth.WatchMoved as moved:
+        return _stopped_waiting(first, time.monotonic() - started, shape, moved.args[0] if moved.args else "moved")
+    except TimeoutError:   # the look could not be made in time (a busy session, a slow service): said, not waited out
+        return _stopped_waiting(first, time.monotonic() - started, shape, "late")
+    finally:
+        warmth.WATCH.reset(token)
+    if last.status in ("up", "provisioning") and last.block is None:
+        last.block = first.block   # the receipt of this call's own yes (a one-call start still shows what it started)
+    return _said_after_wait(app, _after_wait(first, last, time.monotonic() - started, shape))
+
+
+def _began(first: EndpointStatus, shape: str) -> str:
+    """The call's first answer as an answer after a wait carries it — everything it said once and its notes on the
+    call's own arguments — less the offer of a wait (`_wait_advice`), which the wait has taken."""
+    said = (first.notice or "").replace(_wait_advice(shape).strip(), "").strip()
+    return f" As this call began: {said}" if said else ""
+
+
+def _after_wait(first: EndpointStatus, last: EndpointStatus, waited_s: float, shape: str) -> EndpointStatus:
+    """The answer of a wait whose look read the landed check: that look's, opening with how long it waited, then what
+    the call's first answer said (`_began`)."""
+    said = f"After waiting {display.ago(waited_s)}: {last.notice or ''}".strip()
+    last.notice = (said if said.endswith((".", "!", "?", ")")) else f"{said}.") + _began(first, shape)
+    return last
+
+
+def _restated(first: EndpointStatus) -> EndpointStatus:
+    """The call's first answer, given again after a wait: the same answer, its session spend read again at the tool
+    boundary (`_fills_spend`), not as it stood when the wait began."""
+    return EndpointStatus.model_validate(first.model_dump(exclude={"session_spend", "session_spend_unit"}))
+
+
+def _still_coming_up(first: EndpointStatus, waited_s: float, shape: str, *, out: bool) -> EndpointStatus:
+    """A wait that ended with the block still coming up: the call's first answer, saying so — and offering the wait
+    again only while the check it watched is still out (`out`; past its time the next call sends it again)."""
+    st = _restated(first)
+    again = _wait_advice(shape) if out else " The next ensure_endpoint_up looks again."
+    st.notice = (f"Still coming up after waiting {display.ago(waited_s)}: the check sent to the block has not been "
+                 f"answered yet.{again}" + _began(first, shape))
+    return st
+
+
+# Why a wait stopped with nothing read (`_stopped_waiting`), each in its own words (review round 2: a look the session's
+# busy lock kept out was said as a check not answered yet, and a login gone as a stop or a teardown).
+_STOPPED_WHY = {
+    "moved": "this session's endpoint or block changed meanwhile (a stop, a teardown, a connect, or its runner "
+             "rebuilt), so nothing more was looked at and this answer may be out of date — call ensure_endpoint_up to "
+             "see where it stands.",
+    "login": "the stored Globus login went away meanwhile, so the check's answer was not read and nothing was sent — "
+             "call ensure_endpoint_up, which asks for the login first.",
+    "late": "the check this call waited for has been answered, but this call could not read the answer in time (the "
+            "session busy with another call, or a slow service) — call ensure_endpoint_up to see where the block "
+            "stands.",
+    "failed": "another call read the check this call waited for, and it had failed{detail}. That call's answer is the "
+              "block's; call ensure_endpoint_up to see where it stands.",
+}
+
+
+def _stopped_waiting(first: EndpointStatus, waited_s: float, shape: str, why: str, detail: str = "") -> EndpointStatus:
+    """A wait that read nothing — what it watched changed under it (`moved`), another call read its check and found it
+    failed (`failed`, with that call's diagnosis: `detail`), the Globus login left (`login`), or its look could not be
+    made in time (`late`): the answer is the call's first, saying why and that it may be out of date — never a
+    bring-up, a check or a submit made to find out."""
+    st = _restated(first)
+    said = _STOPPED_WHY.get(why, _STOPPED_WHY["moved"]).replace("{detail}", detail)
+    st.notice = f"Stopped waiting after {display.ago(waited_s)}: {said}" + _began(first, shape)
+    return st
+
+
+def _said_after_wait(app: AppCtx, st: EndpointStatus) -> EndpointStatus:
+    """What the looks of a wait left unsaid (`say_env=False`), said once by its answer, as `_ensure_endpoint_up` says
+    it: a pending env's news and failure, and a Globus login that landed."""
+    if note := envs.take_note(app):
+        st.notice = f"{note} {st.notice}".strip() if st.notice else note
+    st.env_failed = st.env_failed or envs.take_failed(app)
+    _said_landed(app, st)
+    envs.mark_said(app, st.notice)
+    return st
 
 
 class RegistryUnavailable(RuntimeError):
@@ -1656,6 +1953,41 @@ async def _complete_preauth(app: AppCtx, code: str) -> PreauthStatus:
 # the spend gate is enforced by the server regardless of a host's approvals.
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 _DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+_HINTS = {"list_facilities": _READ_ONLY, "poll_task": _READ_ONLY, "teardown_endpoint": _DESTRUCTIVE}
+
+# Each tool's title: what a host shows a person in place of its name ("Run a shell command", not run_shell). MCP's
+# display order is `title`, then `annotations.title`, then the name; `_register_tools` sets both, with the hints above.
+_TOOL_TITLES = {
+    "list_facilities": "List facilities",
+    "connect_facility": "Connect to a facility",
+    "authenticate": "Sign in to Globus",
+    "complete_login": "Finish the Globus sign-in",
+    "complete_preauth": "Open the SSH login with a one-time code",
+    "ensure_endpoint_up": "Bring up the endpoint",
+    "run_shell": "Run a shell command",
+    "poll_task": "Check on a running command",
+    "reset_session": "Reset the shell session",
+    "stop_endpoint": "Stop the block (stop spending)",
+    "teardown_endpoint": "Tear down the endpoint",
+    "login_shell": "Run a command on the login node over SSH",
+    "status": "Check a batch, job or campaign",
+    "cancel": "Cancel a batch, job or campaign",
+    "run_batch": "Run a batch of tasks",
+    "submit_job": "Submit a scheduler job",
+    "export_handoff": "Hand off the endpoint",
+    "open_campaign": "Open a campaign",
+    "open_swarm": "Open an agent swarm",
+    "assign_node": "Assign a swarm node",
+}
+
+
+def _shown(name: str) -> dict[str, Any]:
+    """A tool's title and annotations as `add_tool` takes them: its title on the tool and in its annotations, with the
+    read-only or destructive hint it has (`_HINTS`) and no other."""
+    title = _TOOL_TITLES[name]
+    hints = _HINTS.get(name)
+    extra = hints.model_dump(exclude_none=True, exclude={"title"}) if hints is not None else {}
+    return {"title": title, "annotations": ToolAnnotations(title=title, **extra)}
 
 
 async def list_facilities(query: str = "") -> list[CatalogSummary]:
@@ -1718,7 +2050,8 @@ async def connect_facility(
     account is the user's to name), and returns phase="needs_account". Before the first block ask the
     user, in one question, for what they have not said (the account, whether the queue is OK): their yes
     is the spend confirmation, sent with their answer in one ensure_endpoint_up call.
-    phase="provisioning" ⇒ login node still warming — call again shortly.
+    phase="provisioning" ⇒ login node still warming — call again shortly (where its check is out, the notice offers
+    ensure_endpoint_up(shape='login', wait_s=60), which waits for it in one call).
 
     NOT in the catalog and not cached → discover, don't interrogate. Pass `ssh_host` (login
     host/alias; SSH user+key come from the environment) and the tool PROBES the login node →
@@ -1730,7 +2063,7 @@ async def connect_facility(
     terminal; never handle the secret. neither ssh_host nor details ⇒ needs_facility_details."""
     app = ctx.request_context.lifespan_context
     return await _heartbeat(ctx, _connect_facility(app, facility, ssh_host=ssh_host, details=details, route=route),
-                            "connect_facility")
+                            "connect_facility", state=lambda t: _block_words(app, "login", t))
 
 
 def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:
@@ -3372,7 +3705,8 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
     app = ctx.request_context.lifespan_context
     # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
     return with_open_work(app, await _heartbeat(ctx, _stop_endpoint(app, jobs, handoffs, campaigns, swarms,
-                                                                    agent=resolve_agent(ctx)), "stop_endpoint"))
+                                                                    agent=resolve_agent(ctx)), "stop_endpoint",
+                                                state=_doing("releasing the block")))
 
 
 @_fills_spend
@@ -4201,7 +4535,7 @@ async def teardown_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None
     # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
     return with_open_work(app, await _heartbeat(ctx, _teardown_endpoint(app, jobs, handoffs, campaigns, swarms,
                                                                         agent=resolve_agent(ctx)),
-                                                "teardown_endpoint"))
+                                                "teardown_endpoint", state=_doing("tearing down the endpoint")))
 
 
 async def _login_shell(app: AppCtx, command: str, agent: Agent = IMPLICIT) -> LoginShellResult:
@@ -4253,7 +4587,7 @@ async def login_shell(command: str, ctx: Context) -> LoginShellResult:
     channel. Only available for an SSH facility (a catalog machine via HPC_BRIDGE_MACHINE or
     connect_facility), not local dev."""
     res = await _heartbeat(ctx, _login_shell(ctx.request_context.lifespan_context, command, resolve_agent(ctx)),
-                           "login_shell")
+                           "login_shell", state=_doing("command running on the login node"))
     return dispatch.for_agent(res)  # the agent gets each stream's marked end
 
 
@@ -4805,9 +5139,10 @@ async def run_shell_reach(
             return _refused_shell(app, shape, got[1], got[0])   # a billed path in a swarm: refused at once
         if agent.foreign(session_id):
             return _foreign_session_outcome(app, shape)
+        # cut only here: _run_shell's own callers read it whole
         return dispatch.for_agent(await _heartbeat(ctx, _run_shell(
             app, command, _agent_session(agent, session_id), shape, agent_call=True, confirm_spend=confirm_spend,
-            agent=agent), "run_shell"))  # cut only here: _run_shell's own callers read it whole
+            agent=agent), "run_shell", state=lambda t: _command_words(app, shape, t)))
     except Exception as exc:  # noqa: BLE001
         return _error_outcome(exc)
 
@@ -4827,7 +5162,8 @@ async def poll_task(task_id: str, ctx: Context, wait: float = 0.0) -> ShellOutco
         if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
             return await swarm_nodes.poll(ctx.request_context.lifespan_context, resolve_agent(ctx), task_id, wait)
         return dispatch.for_agent(
-            await _heartbeat(ctx, _poll_task(ctx.request_context.lifespan_context, task_id, wait), "poll_task")
+            await _heartbeat(ctx, _poll_task(ctx.request_context.lifespan_context, task_id, wait), "poll_task",
+                             state=_doing("waiting for the task's result"))
         )
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured failure
         return _error_outcome(exc)
@@ -4846,7 +5182,8 @@ async def reset_session(
         if agent.foreign(session_id):
             return _foreign_session_outcome(app, shape)
         return dispatch.for_agent(await _heartbeat(ctx, _reset_session(
-            app, _agent_session(agent, session_id), shape, agent_call=True, agent=agent), "reset_session"))
+            app, _agent_session(agent, session_id), shape, agent_call=True, agent=agent), "reset_session",
+            state=lambda t: _command_words(app, shape, t)))
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured failure
         return _error_outcome(exc)
 
@@ -5374,23 +5711,26 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     that MANAGE reach work — status, cancel, and the stop's and teardown's answers about it — so any session can see and
     end what bills. The tools that START reach work (batches, jobs and their envelope, the endpoint handoff, campaigns
     and swarms) only with `reach` (HPC_BRIDGE_REACH=1, read once at start); without it they are not registered, and
-    run_shell takes neither a swarm's `node` nor an envelope's `confirm_spend` (`_refuse_reach_starts`)."""
-    tool = server.add_tool
+    run_shell takes neither a swarm's `node` nor an envelope's `confirm_spend` (`_refuse_reach_starts`). Each tool gets
+    its title and hints (`_shown`)."""
+    def tool(fn: Callable[..., Any], name: str | None = None, description: str | None = None) -> None:
+        server.add_tool(fn, name=name, description=description, **_shown(name or fn.__name__))
+
     tool(ensure_endpoint_up)
     tool(authenticate)
     tool(complete_login)
     tool(complete_preauth)
-    tool(list_facilities, annotations=_READ_ONLY)
+    tool(list_facilities)
     tool(connect_facility)
     tool(stop_endpoint)
-    tool(teardown_endpoint, annotations=_DESTRUCTIVE)
+    tool(teardown_endpoint)
     tool(login_shell)
     if reach:
         tool(run_shell_reach, name="run_shell",
              description=inspect.cleandoc(run_shell.__doc__ or "") + "\n\n" + inspect.cleandoc(_RUN_SHELL_REACH_DOC))
     else:
         tool(run_shell)
-    tool(poll_task, annotations=_READ_ONLY)
+    tool(poll_task)
     tool(reset_session)
     tool(status_tool, name="status")
     tool(cancel_tool, name="cancel")
@@ -5403,6 +5743,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
         tool(assign_node)
     else:
         _refuse_reach_starts(server)
+    _install_headlines(server)   # after the refusals: a refused call raises, and an error result gets no headline
 
 
 _register_tools(mcp, reach=REACH)

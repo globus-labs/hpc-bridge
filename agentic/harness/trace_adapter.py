@@ -15,7 +15,7 @@ import json
 from collections.abc import Iterable
 from typing import Any
 
-from invariants import ToolCall, Trace
+from invariants import ToolCall, Trace, is_mcp_name, result_json
 
 
 def _is_tool_use(b: Any) -> bool:
@@ -26,10 +26,11 @@ def _is_tool_result(b: Any) -> bool:
     return hasattr(b, "tool_use_id")
 
 
-def _result_to_dict(content: Any) -> dict | None:
+def _result_to_dict(content: Any, *, mcp: bool = False) -> dict | None:
     """MCP tool results arrive as a text string (usually JSON) or a list of blocks
     (live SDK objects, or dict-form when re-read from a bundle). Parse to a dict when we
-    can; otherwise wrap the raw text."""
+    can; otherwise wrap the raw text. `mcp`: an MCP tool's result (`is_mcp_name`), whose JSON may follow
+    hpc-bridge's one-line headline (`result_json`)."""
     text: str | None = None
     if isinstance(content, str):
         text = content
@@ -45,7 +46,7 @@ def _result_to_dict(content: Any) -> dict | None:
     if not text:
         return None
     try:
-        obj = json.loads(text)
+        obj = result_json(text) if mcp else json.loads(text)
         return obj if isinstance(obj, dict) else {"value": obj}
     except (json.JSONDecodeError, TypeError):
         return {"text": text}
@@ -94,7 +95,7 @@ def build_trace(
             elif _is_tool_result(b):
                 tc = by_id.get(getattr(b, "tool_use_id", None))
                 if tc is not None and tc.result is None:
-                    tc.result = _result_to_dict(getattr(b, "content", None))
+                    tc.result = _result_to_dict(getattr(b, "content", None), mcp=is_mcp_name(tc.raw_name))
                     tc.t_result = t_at
     return Trace(calls, texts, text_at)
 
@@ -152,7 +153,7 @@ def trace_from_rows(rows) -> Trace:
             elif b.get("__type__") == "ToolResultBlock":
                 tc = by_id.get(b.get("tool_use_id"))
                 if tc is not None and tc.result is None:
-                    tc.result = _result_to_dict(b.get("content"))
+                    tc.result = _result_to_dict(b.get("content"), mcp=is_mcp_name(tc.raw_name))
                     tc.t_result = t_at
     return Trace(calls, texts, text_at)
 

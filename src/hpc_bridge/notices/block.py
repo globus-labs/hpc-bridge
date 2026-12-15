@@ -308,6 +308,12 @@ def _no_account_notice(app: AppCtx | None, error: str | None, identity: str | No
         "ask the facility's support, quoting that identity. Do not call ensure_endpoint_up again until they have."
     )
 
+# How long a facility endpoint's block may allocate before the provisioning notice says what the client cannot see
+# there (a long queue, a rejection, a running block whose worker cannot answer) and asks the user to look: from then
+# on, waiting longer is no answer (server._finish_answer: no `wait_s` advice).
+MEP_UNSEEN_S = 300
+
+
 def _allocating_notice(partition: str | None, elapsed_s: float, *, facility_mep: bool,
                        stale: str | None = None, job: str | None = None, job_verified: bool = False,
                        scheduler: str | None = None, user: str | None = None) -> str:
@@ -322,7 +328,7 @@ def _allocating_notice(partition: str | None, elapsed_s: float, *, facility_mep:
     `scancel` of a wrong id can end someone else's job (#178). `user`: the local account the facility maps the
     identity to (its jobs run as that account, not the user's login name)."""
     notice = f"allocating nodes on {partition!r}…" if partition else "allocating nodes…"
-    if facility_mep and elapsed_s >= 300:
+    if facility_mep and elapsed_s >= MEP_UNSEEN_S:
         cancel, _check, by_user = _scheduler_cmds(scheduler)
         mine = by_user.format(user=user) if user else by_user.format(user="<the account the facility maps you to>")
         if job and job_verified:

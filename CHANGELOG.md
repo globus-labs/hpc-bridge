@@ -179,6 +179,57 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **Every tool answer leads with one line a human reads first** (vault `Modules/display.md`, `server.md`, `Reference/
+  The MCP tools.md`; `src/hpc_bridge/display.py`, `server._install_headlines`; proof `tests/test_display.py`,
+  `agentic/harness/test_headline_results.py`). An MCP host shows a tool call's content to the person watching, and
+  cut the answer's JSON off at its box: an agent polling `connect_facility` showed rows of identical
+  `{"phase":"provisioning","facility":"polaris","reused"…`. Old → new:
+  - a successful answer's content was one text block, the answer's JSON → two: a headline (one plain line, at most 140
+    characters, e.g. `polaris · compute block provisioning — allocating on debug · at most 0.25 NH`,
+    `anvil · run_shell exit 0 in 2.1 s`, `job-0123456789ab · queued as Slurm 22746797`), then the same JSON;
+    `list_facilities` keeps its block per facility after the headline. `structuredContent` and error results are
+    unchanged, and so is the journal (it records the structured answer). Standard MCP only, the same for every host;
+  - the headline is built from the answer's structured fields alone — never a notice or other free text — and what
+    the server knows of the call (the bound facility, the shape, how long it took), one function per answer model and
+    a generic one for anything else. It never carries a command, its output, an argument echoed back, an SSH host, a
+    path, a URL, a login link or a secret: an identifier is shown only in the form hpc-bridge gives it, a `reason` only
+    when it is a literal, a facility only as the session's bound one (a failed connect names none);
+  - a reader that parsed a result's TEXT as JSON reads past the headline (`invariants.result_json`): the Claude SDK
+    stream and transcript readers (for MCP tools only), the script operator, the CLI operators' journal rows and the
+    stop-notice reader; hermes' reader already scanned for the first JSON value, which a headline never holds.
+- **Every tool has a plain-English title** (vault `Modules/server.md`, `Reference/The MCP tools.md`;
+  `server._TOOL_TITLES`, `_shown`; proof `tests/test_tool_titles.py`). A host showed the tool's name
+  (`connect_facility`) → it shows its title ("Connect to a facility", "Run a shell command", "Bring up the endpoint"),
+  set as MCP's `title` and `annotations.title`. The read-only hints of `list_facilities` and `poll_task` and the
+  destructive hint of `teardown_endpoint` are kept, and no other tool gains a hint.
+- **One wait instead of repeated polls: `ensure_endpoint_up(wait_s=…)`, which only watches** (vault
+  `Modules/server.md`, `warmth.md`, `Reference/The MCP tools.md`; `server._wait_for_block`, `warmth.Watch`,
+  `warmth.WATCH`, `GlobusRunner.pending_check`, `read_check`, `EndpointStatus._waits`; proof
+  `tests/test_wait_s.py`). An agent called `ensure_endpoint_up` again and again while a block provisioned (and
+  `connect_facility` while the login node came up). Old → new:
+  - each poll was a call (and a row a person had to read) → `wait_s` (default 0: one answer at once, as before; at most
+    90 s from the call's start, under the 2 minutes after which a host may move a long call to the background; the 15
+    s heartbeat keeps a client's per-request timer alive) watches the check the call's own pass left out on the block,
+    read in memory every second, and answers once: up, or the check's failure, as soon as it lands; still coming up at
+    the limit; after a stop, a teardown, a connect, a lost Globus login or another call reading a failed check, the
+    first answer saying which and that it may be out of date;
+  - a wait only watches: it never sends a check, rebuilds a runner, bootstraps, probes or submits, so it never starts,
+    holds, extends or confirms a block — the one look that reads a landed check carries no terms and no
+    `confirm_spend`, reads only that check's own answer (`read_check`), never rebuilds, repairs or bootstraps, reads
+    nothing on the scheduler, and is bounded by the limit plus 10 s, so the call answers within about 100 s (review
+    round 1: the first cut looked again with a full pass every 10 s, each rebuilding a runner a failed check had marked
+    stale and sending a fresh check);
+  - where another call read the landed check first (a second wait, a plain call, parallel calls on one block), the
+    look answers from the state that call left — up if it saw a worker — and never reads, sends or overwrites anything
+    (review round 2: reading "nothing out" as the check timing out had marked a live, dated block reaped, its clock
+    banked and its yes voided, while the other call was told up);
+  - the answer after a wait opens with how long it waited and ends "As this call began: …" with the call's first answer
+    whole (what it said once, its notes on the call's own arguments), less its offer of the wait, and keeps the
+    receipt of the call's own yes (`block`);
+  - a provisioning answer with a check out offers it: "ensure_endpoint_up(wait_s=60) waits for it in one call"; never
+    beside a failed check, a verdict or a facility endpoint past its five-minute notice. `connect_facility` has no wait
+    of its own: while its login node comes up with its check out, it offers `ensure_endpoint_up(shape='login',
+    wait_s=60)` and then the connect again.
 - **The node program's second role, `steward`: a job's witness** (the job stewards' step 3a, the node side; vault
   `Modules/counterpart.md`, design `Planned/Stewards.md` §2, §3; `src/hpc_bridge/counterpart.py`; proof
   `tests/test_steward_node.py`, `tests/test_steward_exchange.py`). A `submit_job` job starts it when stewards are on
@@ -447,6 +498,12 @@ installed plugin only when that version changes); git tags mark releases.
   carry them.
 
 ### Changed
+- **A long call's progress says what it is doing** (vault `Modules/server.md`; `server._heartbeat`, `_block_words`,
+  `_command_words`, `_doing`; proof `tests/test_heartbeat.py`). Every 15 s a long call sent "<tool>: still working
+  (N s)" → it says what this process knows: `ensure_endpoint_up: allocating nodes on 'debug' — 3 min`,
+  `connect_facility: setting up the endpoint — 45 s` / `bringing up the login node — 1 min`, a Globus sign-in waiting
+  in the browser, `run_shell: command running — 2 min`, `stop_endpoint: releasing the block — 1 min`. The cadence and
+  the rule that progress never fails a call are unchanged; a call with nothing better to say keeps the old words.
 - **A block's terms quote its cost in the allocation's own unit where the registry states it: Delta and DeltaAI in
   GPU-hours (Delta's `cpu` in core-hours), billing ÷ 1000; the live runner reads its bill by the same factor** (vault
   `Concepts/Facility catalog.md`, `Modules/terms.md`, `resources.md`, `models.md`, `Planned/Live facility testing.md`

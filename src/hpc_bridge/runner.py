@@ -714,6 +714,35 @@ class GlobusRunner:
     async def run(self, command: str):
         return await wait_result(self.submit(command), self.timeout)
 
+    def pending_check(self) -> Any | None:
+        """The check still out (the canary's future: sent, not answered, and not yet past `_CANARY_MAX_WAIT_S`, after
+        which the next `canary` sends it again), or None. What a wait watches (server._wait_for_block): read only."""
+        fut, sent = self._canary_fut, self._canary_submitted_at
+        if fut is None or fut.done() or sent is None or time.monotonic() - sent > _CANARY_MAX_WAIT_S:
+            return None
+        return fut
+
+    def holds_check(self, check: Any) -> bool:
+        """`check` is still this runner's current check, its answer unread (read only: what `read_check` would read)."""
+        current: Any = self._canary_fut
+        return check is not None and current is check
+
+    def read_check(self, check: Any) -> CanaryResult | None:
+        """A wait's one look (warmth.WATCH): the answer of `check`, the check the wait watched, once it has landed —
+        read once and whatever its age (it answers that very check, dated by its own landing), as `canary` would hand
+        it back. None when it has not landed, or is no longer this runner's current check: another call read it first
+        (under the session's lock), and its answer is that call's, already recorded. Never waits, never sends."""
+        current: Any = self._canary_fut
+        if check is None or current is not check or not check.done():
+            return None
+        answered_at = self._canary_done_at or time.monotonic()
+        self._canary_fut = None
+        if check.cancelled():
+            return CanaryResult(ok=False, error="canary task was cancelled")
+        if (exc := check.exception()) is not None:
+            return _failed_canary(exc)   # (a task that failed with a TimeoutError too: a result, as `canary` reads it)
+        return _canary_result(check.result(), answered_at)
+
     async def canary(self, timeout: float = 8.0) -> CanaryResult:
         """Confirm a WORKER answers a trivial task within `timeout`.
 

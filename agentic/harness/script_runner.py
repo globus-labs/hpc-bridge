@@ -72,7 +72,7 @@ from cli_runner import (
     build_trace,
     label_servers,
 )
-from invariants import ToolCall, Trace
+from invariants import ToolCall, Trace, result_json
 from midrun_hooks import HookWatcher, fired_record, follow_journal, hook_label, trigger_text
 from server_stderr import wrap
 
@@ -135,7 +135,8 @@ def script_refusal(scen: Any) -> str | None:
 def tool_result(res: Any) -> dict:
     """A CallToolResult as the graders' dict — what cli_runner._journal_call makes of the journal's row: the tool's own
     model (structuredContent; a bare {"result": x} unwrapped, as the journal does), else its text, parsed when it is
-    JSON; an error result as {"text", "is_error": True}."""
+    JSON (after the one-line headline every answer leads with: `result_json`); an error result as
+    {"text", "is_error": True}."""
     text = "\n".join(str(t) for b in (getattr(res, "content", None) or []) if (t := getattr(b, "text", None)))
     if getattr(res, "isError", False):
         return {"text": text, "is_error": True}
@@ -144,7 +145,7 @@ def tool_result(res: Any) -> dict:
         inner = sc.get("result", sc) if set(sc) == {"result"} else sc
         return inner if isinstance(inner, dict) else {"value": inner}
     try:
-        obj = json.loads(text)
+        obj = result_json(text)
     except ValueError:
         return {"text": text}
     return obj if isinstance(obj, dict) else {"value": obj}
