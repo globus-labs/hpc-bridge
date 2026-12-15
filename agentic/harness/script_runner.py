@@ -135,7 +135,7 @@ def script_refusal(scen: Any) -> str | None:
 def tool_result(res: Any) -> dict:
     """A CallToolResult as the graders' dict — what cli_runner._journal_call makes of the journal's row: the tool's own
     model (structuredContent; a bare {"result": x} unwrapped, as the journal does), else its text, parsed when it is
-    JSON (after the one-line headline every answer leads with: `result_json`); an error result as
+    JSON (after a one-line headline, where one leads: `result_json`); an error result as
     {"text", "is_error": True}."""
     text = "\n".join(str(t) for b in (getattr(res, "content", None) or []) if (t := getattr(b, "text", None)))
     if getattr(res, "isError", False):

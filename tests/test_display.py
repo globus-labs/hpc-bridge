@@ -1,7 +1,10 @@
 """Every successful tool answer leads with one line a human reads first (hpc_bridge.display; server
-`_install_headlines`): its content is [the headline, the answer's JSON exactly as before], its structuredContent exactly
-as before, and an error result as before. The headline is one plain line, at most display.MAX characters, built from
-the answer's own fields and what the server knows of the call — never agent text, a secret, a URL or a path."""
+`_install_headlines`), once: a single-object answer as its first field, `summary` (models.ToolAnswer), its content one
+block — its JSON, the structured answer — and nothing else in it changed; a list answer (list_facilities) as a text
+block before its content; an error result as before. The headline is one plain line, at most display.MAX characters,
+built from the answer's own fields and what the server knows of the call — never agent text, a secret, a URL or a path.
+Each answer model's first four fields are the ones a person needs, scalars (FIRST_FOUR: what a host that shows a few
+fields of a structured answer shows)."""
 from __future__ import annotations
 
 import json
@@ -9,6 +12,7 @@ import re
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
+import jsonschema
 import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -42,6 +46,8 @@ from hpc_bridge.models import (
     SwarmResult,
     SwarmStatus,
     SwarmTerms,
+    ToolAnswer,
+    _OmitsNullReason,
 )
 from tests.test_server import _Ctx
 
@@ -275,7 +281,9 @@ def _server(reach: bool = False, app=None) -> FastMCP:
     return srv
 
 
-async def test_the_hook_leads_with_the_headline_and_keeps_the_json_and_structured_content(monkeypatch):
+async def test_the_hook_puts_the_headline_first_in_the_answer_once_and_keeps_the_rest(monkeypatch):
+    """A single-object answer carries the line once: as its first field, `summary`. Its content is one block, its JSON,
+    the same answer as its structuredContent; besides `summary`, everything is as FastMCP converts the tool's answer."""
     answer = ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="hi\n", session_spend=0.5,
                           session_spend_unit="node-hours")
 
@@ -290,10 +298,11 @@ async def test_the_hook_leads_with_the_headline_and_keeps_the_json_and_structure
     async with create_connected_server_and_client_session(srv._mcp_server) as client:
         got = await client.call_tool("poll_task", {"task_id": "compute-1"})
     assert not got.isError
-    assert got.structuredContent == structured                      # exactly as before
-    assert [b.text for b in got.content[1:]] == [b.text for b in content]   # the JSON, exactly as before
-    assert len(got.content) == 2 and json.loads(got.content[1].text) == structured
-    assert got.content[0].text == "poll_task exit 0 · session 0.5 NH"
+    assert got.structuredContent["summary"] == "poll_task exit 0 · session 0.5 NH"
+    assert structured["summary"] == "" and len(content) == 1             # no hook: nothing fills it
+    assert got.structuredContent == {**structured, "summary": "poll_task exit 0 · session 0.5 NH"}   # else as before
+    assert len(got.content) == 1 and json.loads(got.content[0].text) == got.structuredContent   # one block: the JSON
+    assert got.content[0].text.lstrip("{ \n").startswith('"summary": "poll_task exit 0')   # which opens with the line
 
 
 async def test_a_list_answer_keeps_every_block_after_the_headline(monkeypatch):
@@ -347,7 +356,7 @@ async def test_the_journal_still_records_the_structured_answer(tmp_path, monkeyp
     async with create_connected_server_and_client_session(srv._mcp_server) as client:
         got = await client.call_tool("poll_task", {"task_id": "compute-1"})
     row = json.loads((tmp_path / "j.jsonl").read_text())
-    assert row["result"] == got.structuredContent and "exit 0" not in json.dumps(row["result"])
+    assert row["result"] == got.structuredContent and row["result"]["summary"] == "poll_task exit 0"
 
 
 async def test_the_headline_names_the_bound_facility_and_the_shape(monkeypatch):
@@ -366,6 +375,153 @@ async def test_the_headline_names_the_bound_facility_and_the_shape(monkeypatch):
         login = await client.call_tool("run_shell", {"command": "hostname", "shape": "login"})
         odd = await client.call_tool("run_shell", {"command": "hostname", "shape": "../../etc"})
     # (how long it took is the call's own: a loaded machine may make it "12 s" or "1 min", never part of the check)
-    assert re.fullmatch(r"anvil login node · run_shell exit 0 in (\d+(\.\d)? s|\d+ min)", login.content[0].text), (
-        login.content[0])
-    assert "etc" not in odd.content[0].text
+    line = login.structuredContent["summary"]
+    assert re.fullmatch(r"anvil login node · run_shell exit 0 in (\d+(\.\d)? s|\d+ min)", line), line
+    assert "etc" not in odd.structuredContent["summary"]
+
+
+# ---- the structured answer leads with the same line, then what a person needs ---------------------------------------
+
+# Every answer model's first four fields, in declaration order: what a host that shows a structured answer as a table of
+# its first few fields shows (Claude Code's VS Code extension: four). The rule is the vault's `Modules/display.md`,
+# "Which fields lead"; a change to this table is deliberate.
+FIRST_FOUR = {
+    "EndpointStatus": ("summary", "status", "reason", "block_state"),
+    "ShellOutcome": ("summary", "phase", "reason", "exit_code"),
+    "ConnectFacilityResult": ("summary", "phase", "facility", "reused"),
+    "LoginStatus": ("summary", "phase", "login_url", "login_mode"),
+    "PreauthStatus": ("summary", "phase", "preauth_command", "notice"),
+    "LoginShellResult": ("summary", "exit_code", "stdout", "stderr_snippet"),
+    "BatchStatus": ("summary", "phase", "kind", "tasks"),
+    "CancelResult": ("summary", "status", "mode", "in_flight"),
+    "JobStatus": ("summary", "phase", "reason", "job"),
+    "HandoffResult": ("summary", "phase", "reason", "terms"),
+    "CampaignResult": ("summary", "phase", "reason", "campaign"),
+    "SwarmResult": ("summary", "phase", "reason", "confirm_command"),
+    "NodeResult": ("summary", "phase", "reason", "handle"),
+}
+# The models that leave out a `reason` that is None (models._OmitsNullReason): a host shows it exactly when there is
+# one, and without it shows these four.
+SHOWN_WITHOUT_REASON = {
+    "EndpointStatus": ("summary", "status", "block_state", "session_spend"),
+    "ShellOutcome": ("summary", "phase", "exit_code", "stdout"),
+    "JobStatus": ("summary", "phase", "job", "terms"),
+    "HandoffResult": ("summary", "phase", "terms", "path"),
+    "CampaignResult": ("summary", "phase", "campaign", "terms"),
+    "SwarmResult": ("summary", "phase", "confirm_command", "swarm"),
+    "NodeResult": ("summary", "phase", "handle", "node"),
+}
+# Scalars only among the fields a host shows first (its drawing of a nested object or a list in one cell is unknown),
+# but for the object an answer is about where its model has no scalar left to say it with — never an internal list or
+# config, an id, or the notice.
+THE_OBJECT = {("JobStatus", "job"), ("JobStatus", "terms"), ("CampaignResult", "campaign"),
+              ("CampaignResult", "terms"), ("HandoffResult", "terms"), ("SwarmResult", "swarm"), ("NodeResult", "node")}
+
+
+def _answer_tools(srv: FastMCP) -> list:
+    """Every registered tool whose answer is one model (list_facilities' list has no first field)."""
+    return [t for t in srv._tool_manager.list_tools() if not t.fn_metadata.wrap_output]
+
+
+def _is_scalar(prop: dict) -> bool:
+    """A property of an output schema that holds one value (a string, a number, a boolean, or none), not an object or
+    a list."""
+    kinds = [prop, *prop.get("anyOf", [])]
+    return not any("$ref" in k or k.get("type") in ("object", "array") for k in kinds)
+
+
+def test_every_tool_answer_leads_with_its_summary_then_what_a_person_needs():
+    tools = FastMCP("probe")
+    server._register_tools(tools, reach=True)
+    models = {}
+    for t in _answer_tools(tools):
+        model = t.fn_metadata.output_model
+        name = model.__name__
+        assert issubclass(model, ToolAnswer), t.name
+        assert tuple(model.model_fields)[:4] == FIRST_FOUR[name], (t.name, tuple(model.model_fields)[:4])
+        props = t.output_schema["properties"]   # the schema declares it, first: no key the schema lacks
+        assert next(iter(props)) == "summary" and props["summary"]["type"] == "string", t.name
+        assert "safe to show" in props["summary"]["description"].lower(), t.name
+        assert ("reason" not in t.output_schema.get("required", [])), t.name   # a left-out reason still validates
+        for f in {*FIRST_FOUR[name], *SHOWN_WITHOUT_REASON.get(name, ())}:
+            assert _is_scalar(props[f]) or (name, f) in THE_OBJECT, (t.name, f)
+        models[name] = model
+    assert set(models) == set(FIRST_FOUR)
+    assert {n for n, m in models.items() if issubclass(m, _OmitsNullReason)} == set(SHOWN_WITHOUT_REASON)
+    for name, shown in SHOWN_WITHOUT_REASON.items():
+        assert tuple(f for f in models[name].model_fields if f != "reason")[:4] == shown, name
+
+
+# A tool's required arguments, for a call through the server whose tool body is a stand-in
+_ARGS = {"complete_login": {"code": "x"}, "complete_preauth": {"code": "x"}, "connect_facility": {"facility": "anvil"},
+         "login_shell": {"command": "hostname"}, "run_shell": {"command": "hostname"},
+         "poll_task": {"task_id": "compute-1"}, "cancel": {"id": "batch-0123456789ab"},
+         "export_handoff": {"user_endpoint_config": {}}, "assign_node": {"swarm_id": "swm-0123456789ab", "worker": "w"}}
+
+
+def _one_answer_per_tool() -> dict[str, BaseModel]:
+    """A whole answer for each tool (one the tool's output schema accepts): the samples above, where they are whole."""
+    by = {label: answer for label, answer, _ in SAMPLES}
+    return {
+        "ensure_endpoint_up": by["ensure up"], "stop_endpoint": by["stop draining"],
+        "teardown_endpoint": by["teardown down"], "authenticate": by["authenticate"],
+        "complete_login": LoginStatus(phase="logged_in"), "complete_preauth": by["complete_preauth"],
+        "connect_facility": by["connect needs_account"], "login_shell": by["login_shell"],
+        "run_shell": by["run_shell failed"], "poll_task": by["run_shell running"],
+        "reset_session": ShellOutcome(phase="complete", block_state="warm"), "status": by["status batch"],
+        "run_batch": by["status refused, free-text id"], "cancel": by["cancel"],
+        "submit_job": JobStatus(phase="queued", job=_job()), "export_handoff": by["export_handoff"],
+        "open_campaign": by["open_campaign open"], "open_swarm": by["open_swarm open"],
+        "assign_node": by["assign_node"],
+    }
+
+
+def _returning(answer: BaseModel):
+    async def fn(**_kw):
+        return answer
+    return fn
+
+
+async def test_every_tool_answer_carries_its_headline_as_its_summary_and_nothing_else_changes():
+    """Through the server, for every tool: the structured answer's first field is `summary`, the headline (once: the
+    content is one block, the answer's JSON, which is the structured answer); it validates against the tool's output
+    schema; and besides `summary` it has the same keys, in the same order, with the same values as the tool's answer —
+    whose own object is never written."""
+    srv = _server(reach=True)
+    answers = _one_answer_per_tool()
+    tools = _answer_tools(srv)
+    assert {t.name for t in tools} == set(answers)
+    for t in tools:
+        t.fn = _returning(answers[t.name])   # the tool's body only: the server, the hook and FastMCP's conversion run
+    async with create_connected_server_and_client_session(srv._mcp_server) as client:
+        for t in tools:
+            answer = answers[t.name]
+            got = await client.call_tool(t.name, _ARGS.get(t.name, {}))
+            assert not got.isError, (t.name, got.content)
+            sc = got.structuredContent
+            took = re.compile(r" in (\d+(\.\d)? s|\d+ min)")   # how long the call took: the server's own clock
+            assert next(iter(sc)) == "summary" and took.sub("", sc["summary"]) == headline(answer, Call(t.name)), (
+                t.name, sc["summary"])
+            jsonschema.validate(sc, t.output_schema)
+            assert len(got.content) == 1 and json.loads(got.content[0].text) == sc, t.name
+            before = answer.model_dump(mode="json")
+            assert list(sc) == list(before), t.name
+            assert {**sc, "summary": ""} == before, t.name
+            assert answer.summary == "", t.name
+            name = type(answer).__name__
+            shown = SHOWN_WITHOUT_REASON.get(name) if "reason" not in sc else FIRST_FOUR[name]
+            assert tuple(sc)[:4] == (shown or FIRST_FOUR[name]), (t.name, tuple(sc)[:4])
+
+
+async def test_a_real_run_shell_answer_leads_with_its_summary():
+    """The whole path, the tool's own body included: run_shell on a warm login node."""
+    from tests.test_server import _warm_app
+
+    app = _warm_app("hello\n")
+    app.machine = "anvil"
+    async with create_connected_server_and_client_session(_server(app=app)._mcp_server) as client:
+        got = await client.call_tool("run_shell", {"command": "echo hello", "shape": "login"})
+    sc = got.structuredContent
+    assert tuple(sc)[:4] == ("summary", "phase", "exit_code", "stdout") and sc["stdout"] == "hello\n", sc
+    assert sc["summary"].startswith("anvil login node · run_shell exit 0"), sc["summary"]
+    assert len(got.content) == 1 and json.loads(got.content[0].text) == sc

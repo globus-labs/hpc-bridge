@@ -179,24 +179,52 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **A tool's structured answer leads with the same line, then the fields a person needs** (vault `Modules/display.md`
+  "Which fields lead", `server.md`, `models.md`, `Reference/The MCP tools.md`; `models.ToolAnswer`,
+  `server._install_headlines`; proof `tests/test_display.py`, `agentic/harness/test_headline_results.py`). A host that
+  renders `structuredContent` instead of the text — Claude Code's VS Code extension: a table of its first four fields,
+  then "N more fields" — never showed the headline, and gave one of its four rows to a UUID. Old → new:
+  - every single-object answer's first field is `summary`, the headline, declared on the model (`ToolAnswer`; its
+    schema description says it is a one-line human summary, safe to show, built only from the answer's structured
+    fields) and filled in one place, the hook, on a copy of the answer. The line is said once: such an answer's
+    content is its JSON alone, which opens with `summary` — the same answer as its `structuredContent` — and no
+    longer has a headline block before it; `list_facilities`' list (no `summary`) keeps its headline block. The
+    journal records `summary` with the rest;
+  - `submit_job`, `open_campaign` and `export_handoff` leave out a `reason` that is None (`_OmitsNullReason`), as
+    `ensure_endpoint_up`, `run_shell`, `open_swarm` and `assign_node` already did: a refusal or a question shows its
+    reason right after the state, a success its job, campaign or terms. The schema keeps `reason` optional; graders
+    read it with `.get`;
+  - the fields are declared so the first four a host shows are what a person needs, scalars (only the order moved:
+    nothing renamed or removed; the one exception, the object an answer is about where its model has no scalar left —
+    a job, a campaign, a swarm, a node, terms) — `ensure_endpoint_up`/`stop_endpoint`/`teardown_endpoint`: `status ·
+    block_state · endpoint_id · session_spend` → `summary · status · block_state · session_spend`; `status`/
+    `run_batch`: `kind · batch_id · phase · tasks` → `summary · phase · kind · tasks`; `cancel`: `id · status · mode ·
+    backlog_dropped` → `summary · status · mode · in_flight`; `submit_job`: `phase · reason · job · terms` → `summary
+    · phase · job · terms`; `open_campaign`: `phase · reason · campaign · terms` → `summary · phase · campaign ·
+    terms`; `export_handoff`: `phase · reason · terms · user_endpoint_config` → `summary · phase · terms · path`;
+    `open_swarm`: `phase · swarm · terms · digest` → `summary · phase · confirm_command · swarm`; `assign_node`:
+    `phase · swarm_id · handle · node` → `summary · phase · handle · node` (each with no `reason`; with one, it comes
+    third); every other answer gains `summary` first and keeps its order.
 - **Every tool answer leads with one line a human reads first** (vault `Modules/display.md`, `server.md`, `Reference/
   The MCP tools.md`; `src/hpc_bridge/display.py`, `server._install_headlines`; proof `tests/test_display.py`,
   `agentic/harness/test_headline_results.py`). An MCP host shows a tool call's content to the person watching, and
   cut the answer's JSON off at its box: an agent polling `connect_facility` showed rows of identical
   `{"phase":"provisioning","facility":"polaris","reused"…`. Old → new:
-  - a successful answer's content was one text block, the answer's JSON → two: a headline (one plain line, at most 140
-    characters, e.g. `polaris · compute block provisioning — allocating on debug · at most 0.25 NH`,
-    `anvil · run_shell exit 0 in 2.1 s`, `job-0123456789ab · queued as Slurm 22746797`), then the same JSON;
-    `list_facilities` keeps its block per facility after the headline. `structuredContent` and error results are
-    unchanged, and so is the journal (it records the structured answer). Standard MCP only, the same for every host;
+  - a successful answer's content was one text block, the answer's JSON → it leads with a headline (one plain line,
+    at most 140 characters, e.g. `polaris · compute block provisioning — allocating on debug · at most 0.25 NH`,
+    `anvil · run_shell exit 0 in 2.1 s`, `job-0123456789ab · queued as Slurm 22746797`), said once: a single-object
+    answer as its first field, `summary` (the entry above), its content still its JSON alone; `list_facilities` as a
+    text block before its block per facility. Error results are unchanged, and so is the journal (it records the
+    structured answer). Standard MCP only, the same for every host;
   - the headline is built from the answer's structured fields alone — never a notice or other free text — and what
     the server knows of the call (the bound facility, the shape, how long it took), one function per answer model and
     a generic one for anything else. It never carries a command, its output, an argument echoed back, an SSH host, a
     path, a URL, a login link or a secret: an identifier is shown only in the form hpc-bridge gives it, a `reason` only
     when it is a literal, a facility only as the session's bound one (a failed connect names none);
-  - a reader that parsed a result's TEXT as JSON reads past the headline (`invariants.result_json`): the Claude SDK
-    stream and transcript readers (for MCP tools only), the script operator, the CLI operators' journal rows and the
-    stop-notice reader; hermes' reader already scanned for the first JSON value, which a headline never holds.
+  - a reader that parses a result's TEXT as JSON reads past a headline block where one leads (`invariants.result_json`):
+    the Claude SDK stream and transcript readers (for MCP tools only), the script operator, the CLI operators' journal
+    rows and the stop-notice reader; hermes' reader already scanned for the first JSON value, which a headline never
+    holds.
 - **Every tool has a plain-English title** (vault `Modules/server.md`, `Reference/The MCP tools.md`;
   `server._TOOL_TITLES`, `_shown`; proof `tests/test_tool_titles.py`). A host showed the tool's name
   (`connect_facility`) → it shows its title ("Connect to a facility", "Run a shell command", "Bring up the endpoint"),
