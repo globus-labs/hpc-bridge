@@ -1122,14 +1122,15 @@ def facility_directives(app: AppCtx, sched: str) -> list[str]:
 
 
 def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadline: float,
-               steward: str | None = None) -> str:
+               steward: str | None = None, steward_host: bool = True) -> str:
     """The job's frozen script: the facility's own directives (`facility_directives`), the header from the terms (every
     value checked: none can become code), the session's cwd and env as they were at submit (copied beside the script
     by the call that writes it), the command (base64), its exit code written beside the script. A Slurm job's
     `--deadline` is DEADLINE_MARK here: the writing call says the deadline in the cluster's own local time (sbatch
     reads it so, and no TZ is forced on sbatch). `steward`: the job's mailbox when a steward was placed for it
     (hpc_bridge.stewards) — its lines (`steward_lines`) start it beside the payload; None, and the script is exactly
-    what it was without stewards."""
+    what it was without stewards. `steward_host`: this job may carry its node's shared steward process (the footprint
+    rule, stewards.footprint_ok)."""
     sched = scheduler_of(app)
     lines = ["#!/bin/bash", *facility_directives(app, sched)]
     if sched == "pbs":
@@ -1171,7 +1172,7 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         if spec.depends:
             lines.append(f"#SBATCH --dependency=afterok:{':'.join(spec.depends)}")
     b64 = shlex.quote(base64.b64encode(spec.command.encode()).decode())
-    sw = steward_lines(job_id, steward, spec.walltime_s) if steward is not None else None
+    sw = steward_lines(job_id, steward, spec.walltime_s, host_ok=steward_host) if steward is not None else None
     if sw is not None:
         lines.append(sw[0])   # the job script's start, first after the directives
     lines += [
@@ -1211,17 +1212,38 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
 
 
 STEWARD_WAIT_S = 15   # the most job.sh waits for a registered steward to report the exit, by the clock
+STEWARD_KEEP_S = 5    # how often a job's keeper looks that its node's shared steward process still runs…
+STEWARD_KEEP_MAX_S = 300   # …backing off, doubling, never past this, while its attaches leave no node process it sees
+ATTACH_STOP = 3       # the attach's exit status for "no node process can run here" (counterpart.ATTACH_STOP): it stops
 
 
-def steward_lines(job_id: str, mailbox: str, walltime_s: float) -> tuple[str, list[str], list[str]]:
-    """The job.sh lines of a job's steward (vault `Planned/Stewards.md` §7): (the job script's start, first after the
-    directives; its start, a DIRECT child of the batch shell — one simple command before `&`, so it dies with the
-    script — run only where the node program is installed, its output to steward.log beside the script, an earlier
-    run's `steward.up` removed first (a requeued job runs the same script in the same directory); and the wait, after
-    the exit code is written, for a steward that registered THIS run (`steward.up`) to report it, never more than
-    STEWARD_WAIT_S by the clock — `date +%s`, so the bound holds whatever the loop's own cost). Ids and paths only,
+def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
+                  host_ok: bool = True) -> tuple[str, list[str], list[str]]:
+    """The job.sh lines of a job's steward (vault `Planned/Stewards.md` §7, §15): (the job script's start, first after
+    the directives; its start; and the wait, after the exit code is written, for a steward that registered THIS run
+    (`steward.up`) to report it — `steward.done`, which the node's process writes once its report went — never more
+    than STEWARD_WAIT_S by the clock: `date +%s`, so the bound holds whatever the loop's own cost). Ids and paths only,
     never a value: the token is in the facility home's 0600 file. A steward that fails to start or never registers
-    costs the payload nothing.
+    costs the payload nothing. An earlier run's markers are removed first (a requeued job runs the same script in the
+    same directory).
+
+    Its start (step 6): the job's steward is an AGENT of its node's ONE shared steward process, never a process of its
+    own. A background subshell of the batch shell — the KEEPER, run only where the node program is installed, its output
+    to steward.log beside the script — runs `counterpart.py --role steward --attach`, which hands the node's spool this
+    job's request (its mailbox, record, directory, the job script's pid) and either leaves (a node process runs: it
+    takes the request) or becomes the node's process. With `host_ok` (the footprint rule: this job may carry the
+    node's process) the keeper stays, a sleeping subshell, and every STEWARD_KEEP_S looks that the node's process still
+    runs (`nodes/<node>/host.pid`, the node's name taken once from `uname -n` — the node program's own, never
+    `$HOSTNAME`, which bash keeps when sbatch exports the login node's); when it does not — the job that carried it
+    ended, and the scheduler killed what it left — it starts the next one, which takes every job's agent over as the
+    same agent. While its attaches leave no node process it can see, it backs off, doubling, its wait never past
+    STEWARD_KEEP_MAX_S — slept in slices of STEWARD_KEEP_S, each looking that the job script still runs, so the keeper
+    outlives it by one slice at most; an attach that says none can run here (ATTACH_STOP: no spool, or a home that
+    takes no lock) ends its looks. Without `host_ok` the
+    keeper attaches once and is gone: the job's steward runs once a job that may carry the node's process starts one
+    there.
+    The keeper ignores TERM and INT (the node's process may serve other jobs) and ends with the job script, or once the
+    job's report went.
 
     Once the steward started, the script traps TERM and INT, noting which came (`__hpcb_sig`): a TERM that comes with
     a grace — the walltime's (TERM, then KillWait), a preemption's, PBS's qdel (TERM, then kill_delay) — reaches every
@@ -1237,29 +1259,51 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float) -> tuple[str, li
     ExitCode 0:15) — never a normal exit 143, which PBS records as FAILED (review round 4: R3, the same states with
     stewards on or off). It delays the script's death by the steward's report, nothing more. A payload that handles or
     ignores TERM is waited for as before (bash runs the trap only once it exits), so it gets the scheduler's grace
-    (KillWait, kill_delay) before its KILL, as the scheduler intends; nothing of hpc-bridge's runs past it."""
+    (KillWait, kill_delay) before its KILL, as the scheduler intends; nothing of hpc-bridge's runs past it. The TERM
+    trap also notes the signal beside the script (`steward.term`, its time): the node's process may run in another
+    job's allocation, so the scheduler's SIGTERM to THIS job reaches its steward through that file."""
     if not JOB_ID.match(job_id):
         raise JobRefusal(f"invalid job id {job_id!r}")
     box = str(uuid.UUID(mailbox))
     nh = f'"$HOME/{node_install.COUNTERPART_DIR}"'
-    up = '"$__hpcb_dir/steward.up${__hpcb_task:+.$__hpcb_task}"'
-    start = (f'__hpcb_sw=; __hpcb_sig=; rm -f {up}; __hpcb_nh=' + nh + '; if [ -x "$__hpcb_nh/venv/bin/python" ] && '
-             '[ -f "$__hpcb_nh/counterpart.json" ]; then "$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" '
-             f'--role steward --mailbox {box} --record {job_id} --payload --walltime-s {int(walltime_s)} '
-             '--t0 "$__hpcb_t0" --dir "$__hpcb_dir" </dev/null '
-             '>>"$__hpcb_dir/steward${__hpcb_task:+.$__hpcb_task}.log" 2>&1 & __hpcb_sw=$!; '
-             "trap '__hpcb_sig=TERM' TERM; trap '__hpcb_sig=INT' INT; fi")
+    marks = " ".join(f'"$__hpcb_m.{m}$__hpcb_s"' for m in ("up", "done", "term", "state"))
+    head = (f'__hpcb_sw=; __hpcb_sig=; __hpcb_nh={nh}; __hpcb_m="$__hpcb_dir/steward"; '
+            f'__hpcb_s="${{__hpcb_task:+.$__hpcb_task}}"; rm -f {marks}')
+    attach = ('"$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" --role steward --attach '
+              f'--mailbox {box} --record {job_id} --payload --walltime-s {int(walltime_s)} --t0 "$__hpcb_t0" '
+              '--dir "$__hpcb_dir" --batch "$1"' + (" --host-ok" if host_ok else ""))
+    if host_ok:   # the keeper stays: it starts the node's process whenever none runs, until this job's report went
+        # its wait between looks is slept in slices of STEWARD_KEEP_S, each looking that the job script still runs:
+        # backed off or not, the keeper outlives its job script by one slice at most
+        keep = ("__hpcb_keep() { trap '' TERM INT; local p x up h i s n=0 "
+                f'w={STEWARD_KEEP_S}; h="$__hpcb_nh/nodes/$(uname -n)/host.pid"; '
+                'while kill -0 "$1" 2>/dev/null && [ ! -e "$__hpcb_m.done$__hpcb_s" ]; do p=; up=; '
+                '[ -r "$h" ] && read -r p x <"$h"; '
+                'case "$p" in ""|*[!0-9]*) ;; *) kill -0 "$p" 2>/dev/null && up=1;; esac; '
+                f'[ -z "$up" ] || w={STEWARD_KEEP_S}; '
+                'if [ "$n" = 0 ] || [ -z "$up" ]; then '
+                f'[ "$n" = 0 ] || w=$((w * 2)); [ "$w" -le {STEWARD_KEEP_MAX_S} ] || w={STEWARD_KEEP_MAX_S}; '
+                f'{attach}; [ "$?" = {ATTACH_STOP} ] && return 0; fi; n=1; i=$w; '
+                f'while [ "$i" -gt 0 ] && kill -0 "$1" 2>/dev/null; do s={STEWARD_KEEP_S}; [ "$i" -ge "$s" ] || s=$i; '
+                'sleep "$s"; i=$((i - s)); done; done; }')
+    else:         # it may not carry the node's process: one attach, and gone
+        keep = f"__hpcb_keep() {{ trap '' TERM INT; {attach}; }}"
+    start = ('if [ -x "$__hpcb_nh/venv/bin/python" ] && [ -f "$__hpcb_nh/counterpart.json" ]; then '
+             '__hpcb_keep $$ </dev/null >>"$__hpcb_m$__hpcb_s.log" 2>&1 & __hpcb_sw=$!; '
+             "trap '__hpcb_sig=TERM; date +%s >\"$__hpcb_m.term$__hpcb_s\"' TERM; trap '__hpcb_sig=INT' INT; fi")
     # after the wait: a signal the trap held back is sent again, the trap removed, so the script dies of it as it would
     # have with no steward (and the scheduler records the same end)
-    wait = (f'if [ -n "$__hpcb_sw" ] && [ -e {up} ]; then __hpcb_end=$(( $(date +%s) + {STEWARD_WAIT_S} )); '
-            'while kill -0 "$__hpcb_sw" 2>/dev/null && [ "$(date +%s)" -lt "$__hpcb_end" ]; do sleep 0.1; done; fi; '
+    wait = (f'if [ -n "$__hpcb_sw" ] && [ -e "$__hpcb_m.up$__hpcb_s" ]; then '
+            f'__hpcb_end=$(( $(date +%s) + {STEWARD_WAIT_S} )); while [ ! -e "$__hpcb_m.done$__hpcb_s" ] && '
+            '[ "$(date +%s)" -lt "$__hpcb_end" ]; do sleep 0.1; done; fi; '
             'if [ -n "$__hpcb_sig" ]; then trap - "$__hpcb_sig"; kill -s "$__hpcb_sig" $$; fi')
     return ("__hpcb_t0=$(date +%s.%N)",
-            ["# the job's steward: a direct child of this script, never a Compute task; it dies with the script. Once "
-             "it runs, a TERM or INT is held until the payload dies of it and the steward reports (at most 15 s)",
-             start],
-            ["# a steward that registered reports the exit code, then ends: wait for it, never more than 15 s; then a "
-             "signal held back ends this script as it would have", wait])
+            ["# the job's steward: an agent of its node's ONE shared steward process, never a Compute task — a keeper "
+             "(a background subshell) hands the node this job's request and starts the node's process where none runs. "
+             "Once it runs, a TERM or INT is held until the payload dies of it and the steward reports (at most 15 s)",
+             head, keep, start],
+            ["# a steward that registered reports the exit code (steward.done): wait for it, never more than 15 s; "
+             "then a signal held back ends this script as it would have", wait])
 
 
 _LOCAL_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
@@ -2077,11 +2121,12 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
                             terms: JobTerms) -> JobStatus:
     led = _ledger(app)
     # its steward first (with stewards off: none, and nothing is written): its line is part of the frozen, hashed script
-    placed = await stewards.place(app, "job", job_id, walltime_s=spec.walltime_s, array=bool(spec.array),
+    placed = await stewards.place(app, "job", job_id, walltime_s=spec.walltime_s,
                                   footprint_ok=stewards.footprint_ok(whole_node=spec.whole_node,
                                                                      memory_gb=spec.memory_gb, cores=spec.cores,
                                                                      shape=spec.shape))
-    text = job_script(app, job_id=job_id, envelope_id=e["id"], spec=spec, deadline=deadline, steward=placed.mailbox)
+    text = job_script(app, job_id=job_id, envelope_id=e["id"], spec=spec, deadline=deadline, steward=placed.mailbox,
+                      steward_host=placed.may_host)
     if (held := await _login_free(app, LOGIN_BUSY_WAIT_S)) is not None:   # a reading that outlived its wait: busy
         led.update_job(job_id, state="refused", reason="not submitted: hpc-bridge's login channel was busy")
         return JobStatus(phase="busy", reason="login_channel_busy", terms=terms,
@@ -2238,9 +2283,13 @@ async def _steward_words(app: AppCtx, row: dict[str, Any]) -> str:
     listed_running = (str(row.get("sched_state") or "").split() or [""])[0] in ("RUNNING", "COMPLETING")
     running = state == "running" or (state in JOB_LIVE and listed_running)
     sched = "running" if running else "queued" if state in JOB_LIVE else "ended"
-    answers = await stewards.look(app, "job", row["id"], live=state in JOB_LIVE, running=running)
-    said = stewards.said(led, "job", row["id"], sched=sched, answers=answers, ended_as=row.get("sched_state"),
-                         exit_code=row.get("exit_code"), ended_at=row.get("ended_at"))
+    # an array (step 6): a steward per task, side by side — none of them is asked (the scheduler's counts say what
+    # runs), and no task's event is tied to the job's own end (the job's row carries no task's state or exit code)
+    array = bool(row.get("array_spec"))
+    answers = await stewards.look(app, "job", row["id"], live=state in JOB_LIVE, running=running and not array)
+    said = stewards.said(led, "job", row["id"], sched=sched, answers=answers,
+                         ended_as=None if array else row.get("sched_state"),
+                         exit_code=None if array else row.get("exit_code"), ended_at=row.get("ended_at"), array=array)
     return f" {said}" if said else ""
 
 

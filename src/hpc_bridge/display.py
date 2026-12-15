@@ -1,9 +1,10 @@
 """The one line a human reads first: a tool answer's headline.
 
-Every successful tool call answers with two text blocks — this headline, then the answer's JSON exactly as before —
-and the same `structuredContent` as before (the server's `_install_headlines`). An MCP host shows the content to the
-person watching; the first block tells them what happened (`polaris · compute block provisioning — allocating on debug
-· at most 0.25 NH`) before the JSON, which a host's box may cut off.
+Every successful tool call's answer leads with this headline, once (the server's `_install_headlines`): a single-object
+answer as its own first field, `summary` (models.ToolAnswer), its content its JSON alone; a list answer as a text block
+before its blocks. An MCP host shows the content, or renders the structured answer, to the person watching; either way
+the first thing tells them what happened (`polaris · compute block provisioning — allocating on debug · at most 0.25
+NH`), before JSON a host's box may cut off or fields past the few a host's table shows.
 
 A headline is ONE plain-text line, at most `MAX` characters, built deterministically from the answer's STRUCTURED
 fields and what the server knows of the call (`Call`: the tool, the bound facility's key, the shape it ran on, how long

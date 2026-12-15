@@ -29,6 +29,7 @@ JOB_CELLS = ("steward_job_exit", "steward_job_cancel", "steward_job_walltime", "
              "steward_node_lost")
 BLOCK_CELLS = ("steward_block_idles_out", "steward_channel_ssh_abort")
 CELLS = (*JOB_CELLS, *BLOCK_CELLS)
+STEP6_CELLS = ("steward_rotation", "steward_shared_node")   # step 6 (Planned/Stewards.md §15): `stewards` only
 JOB, NATIVE, BOX = "job-0123456789ab", "41", "5f0c2d6e-0000-4000-8000-000000000001"
 AGENT = "0b1d3c4e-1111-4222-8333-444455556666"
 EID = "3a4b5c6d-7e8f-4a0b-9c1d-2e3f4a5b6c7d"
@@ -141,7 +142,8 @@ def test_the_sweep_boots_each_steward_profile_once_and_runs_its_cells_under_the_
     assert r.returncode == 0, r.stdout + r.stderr
     assert not [c for c in calls if c["tool"] == "run_suite"]
     scripted = [(c["argv"], c["profile"], c["operator"]) for c in calls if c["tool"] == "run_smoke"]
-    assert scripted == ([(c, "stewards", "script") for c in CELLS] + [(c, "stewards_pbs", "script") for c in JOB_CELLS])
+    assert scripted == ([(c, "stewards", "script") for c in (*CELLS, *STEP6_CELLS)]
+                        + [(c, "stewards_pbs", "script") for c in JOB_CELLS])
     assert [(c["tool"], c["argv"]) for c in calls if c["tool"] in ("up.sh", "down.sh")] == [
         ("up.sh", "--profile stewards"), ("down.sh", "--profile stewards --wipe"),
         ("up.sh", "--profile stewards_pbs"), ("down.sh", "--profile stewards_pbs --wipe")]
@@ -443,3 +445,140 @@ def test_pool_witnessed_holds_the_stewards_account_against_the_pool_jobs(ledger,
     assert asyncio.run(sw.pool_witnessed(ctx)).ok
     jobs.append(bc.Pilot("63", "CANCELLED", T, T + 15, T + 200))         # a pool job no steward was heard from
     assert "63" in asyncio.run(sw.pool_witnessed(ctx)).detail
+
+
+# ---- step 6 (Planned/Stewards.md §15): rotation and a 403, the shared process ---------------------------------------------
+
+@pytest.mark.parametrize("cell", STEP6_CELLS)
+def test_the_step6_cells_are_scripted_on_stewards_alone(cell):
+    mod = _mod(cell)
+    assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",) and mod.PERSONA is None
+    assert targets.meets(mod.REQUIRES, _caps("stewards"))[0], targets.meets(mod.REQUIRES, _caps("stewards"))
+    for other in ("stewards_pbs", "default", "pbs", "aurora", "site"):
+        assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
+    assert cell in _script_only("stewards") and cell not in _script_only("stewards_pbs")
+    assert "a script_cell on `stewards`" in _excluded()[cell]
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
+    assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
+    assert "steward_evidence_first_hand" in mod.EXPECT_OK
+    for fn in mod.EXTRA_INVARIANTS:
+        r = fn(Trace([]))
+        assert isinstance(r, Result) and not r.ok, r
+    assert callable(mod.SCRIPT) and mod.WORLD_CHECKS
+
+
+def test_the_step6_cells_knobs_are_test_only_and_reach_the_server_and_the_exchange():
+    import scenario_knobs
+
+    rot, shared = _mod("steward_rotation"), _mod("steward_shared_node")
+    assert rot.EXCHANGE_EXPIRY is True and rot.EXTRA_ENV["HPC_BRIDGE_STEWARD_TEST_TOKEN_S"] == str(sw.TOKEN_S)
+    assert set(rot.EXTRA_ENV) == {"HPC_BRIDGE_STEWARD_TEST_TOKEN_S"}
+    assert shared.EXTRA_ENV == {"HPC_BRIDGE_STEWARD_TEST_HOST_GB": "0"} and shared.NODE_ACTIONS is True
+    assert not getattr(shared, "EXCHANGE_EXPIRY", False)
+    import contextlib
+    import io
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        scenario_knobs.main(["steward_rotation"])
+    assert "HPCB_KNOB_EXCHANGE_EXPIRY=1" in out.getvalue()
+    text = (REPO / "agentic" / "run_smoke.sh").read_text()
+    knob = text.split('if [ -n "${HPCB_KNOB_EXCHANGE_EXPIRY:-}" ]; then', 1)[1].split("\n  fi\n", 1)[0]
+    assert "exchange_expiry.py" in knob and ":ro" in knob                # the tap, mounted read-only, in place of…
+    assert "-m academy.exchange.cloud --config /run/hpcb/exchange.toml" in text   # …Academy's own exchange otherwise
+    from hpc_bridge import config
+
+    assert {"HPC_BRIDGE_STEWARD_TEST_TOKEN_S", "HPC_BRIDGE_STEWARD_TEST_HOST_GB"} <= set(
+        config.steward_test_token_s.__doc__.split() + config.steward_test_host_gb.__doc__.split())   # (documented)
+
+
+def test_the_expiring_exchange_refuses_only_an_expired_stand_in():
+    sys.path.insert(0, str(REPO / "agentic" / "fakecluster"))
+    import exchange_expiry as ee
+
+    hexx = "0123456789abcdef0123456789abcdef"
+    assert ee.expired(f"Bearer hpcb-test.1797262000.{hexx}", 1797262001.0)
+    assert not ee.expired(f"Bearer hpcb-test.1797262000.{hexx}", 1797261999.0)   # not yet
+    for other in ("", "Bearer real-globus-token", f"Bearer hpcb-test.soon.{hexx}", f"hpcb-test.1797262000.{hexx}"):
+        assert not ee.expired(other, 1797262001.0), other                  # everything else passes untouched
+    import os
+
+    from hpc_bridge import stewards
+
+    os.environ["HPC_BRIDGE_STEWARD_TEST_TOKEN_S"] = "60"
+    try:
+        tok, exp = stewards._stand_in()
+    finally:
+        del os.environ["HPC_BRIDGE_STEWARD_TEST_TOKEN_S"]
+    assert not ee.expired(f"Bearer {tok}", exp - 1) and ee.expired(f"Bearer {tok}", exp + 1)   # the product's own
+
+
+def test_steward_ps_reads_a_compute_node_and_undoes_nothing():
+    ran: list = []
+    srv = node_actions.Server(Path("/nonexistent"), user="hpcbridge-test-00", hosts=["login"],
+                              containers=lambda: {"c1": "comp1", "login": "lg"},
+                              execute=lambda c, cmd: (ran.append((c, cmd)), (0, "HPCB_STEWARD_PS_COUNT 1"))[1])
+    rc, _out = srv.act("steward_ps", "c1")
+    assert rc == 0 and ran == [("comp1", node_actions.COMPUTE_READS["steward_ps"].replace("{user}",
+                                                                                       "hpcbridge-test-00"))]
+    assert "ps -u hpcbridge-test-00" in ran[0][1] and srv.pending_undo == {}
+    assert srv.act("steward_ps", "login")[0] == 2 and srv.act("steward_ps", "c9")[0] == 2
+
+
+def _array_words(tasks: dict[str, tuple[str, int | None]]) -> str:
+    from hpc_bridge import stewards as st
+
+    evs = [st.Evidence(value=v, agent=f"0b1d3c4e-1111-4222-8333-44445555{int(t):04d}", host="c1", task=t, rc=rc,
+                       at=T + 60, read_at=T + 61, heard_at=T + 61, since=T)
+           for t, (v, rc) in tasks.items()]
+    return st.words(evs, sched="ended")
+
+
+def test_the_step6_graders_read_the_products_own_words():
+    from invariants import steward_evidence_first_hand
+
+    said = _array_words({"0": ("exited", 0), "1": ("ending", None), "2": ("exited", 0), "3": ("reported", None)})
+    arr = _trace(_status("cancelled", said, state="CANCELLED"))
+    assert sw.array_per_task(arr).ok and steward_evidence_first_hand(arr).ok, said
+    one = _trace(_status("done", _words(**EXIT_SAID), state="FAILED", exit_code=3))
+    assert not sw.array_per_task(one).ok                               # a job's one steward: no task named
+    run = _status("running", _words(**RUN_SAID), state="RUNNING")
+    before = _status("running", "", state="RUNNING")
+    past = _trace(before, run, texts=[("HPCB_PAST_TOKEN_LIFE", 1)])
+    grader = sw.running_after("HPCB_PAST_TOKEN_LIFE", "steward_running_past_token_life")
+    assert grader(past).ok
+    assert not grader(_trace(run, before, texts=[("HPCB_PAST_TOKEN_LIFE", 1)])).ok   # running only before the mark
+    assert not grader(_trace(run)).ok                                  # the mark never said
+    rot = _trace(texts=[("HPCB_CRED_EXP 1797262240.0", 0), ("HPCB_ROTATED 1797262540.0", 0)])
+    assert sw.rotated(rot).ok
+    assert not sw.rotated(_trace(texts=[("HPCB_CRED_EXP 1797262240.0", 0), ("HPCB_ROTATED 1797262240.0", 0)])).ok
+    nodes = _trace(texts=[("HPCB_NODE_STEWARDS c1 1", 0), ("HPCB_NODE_STEWARDS c2 1", 0)])
+    assert sw.one_process_per_node(nodes).ok
+    assert not sw.one_process_per_node(_trace(texts=[("HPCB_NODE_STEWARDS c1 2", 0)])).ok
+    assert not sw.one_process_per_node(_trace()).ok
+
+
+def test_the_step6_world_checks(ledger, monkeypatch):
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards")))
+    ledger.add_steward_box("job", JOB, mailbox=BOX, why_none=None, exchange="http://x:8700", now=T)
+    ledger.hear("job", JOB, _event("started", 1, end_time=T + 1800), T + 1)
+    ledger.hear("job", JOB, _event("heartbeat", 9), T + 700)            # the same agent, its seq gone on
+    trace = _trace(_status("cancelled", "", state="CANCELLED"))
+    assert asyncio.run(sw.same_agent_throughout(_ctx(trace, []))).ok
+    again = "0b1d3c4e-1111-4222-8333-4444555566ff"
+    ledger.hear("job", JOB, {**_event("started", 1), "agent": again}, T + 701)   # a new run's steward: never wanted
+    assert not asyncio.run(sw.same_agent_throughout(_ctx(trace, []))).ok
+    # the array: one steward per task, task 1 cancelled through its own end(), the others completed
+    arr, a_box = "job-0123456789ac", "5f0c2d6e-0000-4000-8000-000000000002"
+    ledger.add_steward_box("job", arr, mailbox=a_box, why_none=None, exchange="http://x:8700", now=T)
+    for t in ("0", "1", "2", "3"):
+        agent = f"0b1d3c4e-1111-4222-8333-44445555{int(t):04d}"
+        ledger.hear("job", arr, {**_event("started", 1), "agent": agent, "job": "77", "task": t}, T + 1)
+        last = _event("ending", 2, reason="end") if t == "1" else _event("exit", 2, rc=0)
+        ledger.hear("job", arr, {**last, "agent": agent, "job": "77", "task": t}, T + 120)
+    t_arr = Trace([], texts=[f"{sw.MARK} {arr} 77 {a_box}"], text_at=[0])
+    sacct = "77_0|COMPLETED\n77_1|CANCELLED by 2000\n77_2|COMPLETED\n77_3|COMPLETED\n77_0.batch|COMPLETED"
+    assert asyncio.run(sw.array_tasks_witnessed(_ctx(t_arr, [("sacct", sacct)]), ended_task="1")).ok
+    wrong = sacct.replace("77_2|COMPLETED", "77_2|CANCELLED by 2000")   # an end() that reached another task
+    r = asyncio.run(sw.array_tasks_witnessed(_ctx(t_arr, [("sacct", wrong)]), ended_task="1"))
+    assert not r.ok and "touched no other task" in r.detail, r

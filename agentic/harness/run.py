@@ -756,8 +756,8 @@ _CANCELLED_RE = re.compile(rf"(?:^|\()released{_IDS}|cancelled:{_IDS}")
 
 
 def _stop_notice(result: dict | None) -> str:
-    """An answer's notice: its own field, or the notice of the JSON its text carries (after the one-line headline every
-    answer leads with: `result_json`), or the text itself."""
+    """An answer's notice: its own field, or the notice of the JSON its text carries (after a one-line headline, where
+    one leads: `result_json`), or the text itself."""
     r = result or {}
     if r.get("notice") is not None or not isinstance(r.get("text"), str):
         return str(r.get("notice") or "")

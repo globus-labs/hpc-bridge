@@ -448,10 +448,12 @@ def plan_of(a: argparse.Namespace, state_dir: Path | None) -> tuple[Plan | None,
                " — shorten --walltime, --pool-walltime or --pool-deadline-min" if facility and su_pool else "")
         no.append(f"spend: at most {total:.2f} SU, over the check's {MAX_SU:.1f} SU{why}")
     mem = resources._slice_memory(max(1, a.cores), shape)[0] if shape is not None else None
+    # every run has a block leg, whose steward is a process of its own: a block's floor (step 6 left jobs a lower one,
+    # for carrying their node's shared process, stewards.STEWARD_MIN_MEM_GB)
     ok = shape is not None and stewards.footprint_ok(whole_node=None, memory_gb=None, cores=max(1, a.cores),
-                                                     shape=shape)
+                                                     shape=shape, floor=stewards.BLOCK_MIN_MEM_GB)
     if shape is not None and not ok:
-        no.append(f"--cores {a.cores}: {mem} GB a node is under the footprint rule's {stewards.STEWARD_MIN_MEM_GB:g} GB, "
+        no.append(f"--cores {a.cores}: {mem} GB a node is under the footprint rule's {stewards.BLOCK_MIN_MEM_GB:g} GB, "
                   "so no steward would be placed (at least 3 cores on debug)")
     out = Path(a.out).expanduser().resolve() if a.out else (state_dir / "steward-live-report.json" if state_dir
                                                              else None)

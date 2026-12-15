@@ -134,6 +134,7 @@ from .models import (
     ShellOutcome,
     Submission,
     SwarmResult,
+    ToolAnswer,
 )
 from .notices.block import (
     MEP_UNSEEN_S,
@@ -430,14 +431,18 @@ def _install_journal(server: FastMCP) -> None:
 
 
 def _install_headlines(server: FastMCP) -> None:
-    """Every successful tool answer leads with ONE human-readable line (display.headline): its content becomes
-    [the headline, the answer's JSON exactly as before], and its `structuredContent` is exactly as before — the complete
-    answer, for any host or reader that renders from it. A tool call that raises (an error result, `isError`) is left
-    alone, and so is a call that asks for the raw answer (`convert_result` false: tests, and nothing else).
+    """Every successful tool answer leads with ONE human-readable line (display.headline), once. An answer with a
+    `summary` field (models.ToolAnswer: every single-object answer) carries it there, its first field: its content is
+    the answer's JSON alone, which opens with it — the same answer as its `structuredContent`, as MCP recommends — so a
+    host that renders either shows the line first. An answer without one (`list_facilities`' list) gets it as a text
+    block before its content. Nothing else in the answer changes. A tool call that raises (an error result, `isError`)
+    is left alone, as is a CallToolResult a tool builds itself and a call that asks for the raw answer
+    (`convert_result` false: tests, and nothing else).
 
     Done here, in one place, as the journal is: the tool runs unconverted, its headline is built from the model it
-    returned, and FastMCP's own conversion (`fn_metadata.convert_result`, what Tool.run applies) makes the content and
-    the structured payload, so neither changes. The journal, installed after this, still records the structured payload
+    returned, a copy of that model gets it as its `summary` (never the tool's own object, which a session may hold),
+    and FastMCP's own conversion (`fn_metadata.convert_result`, what Tool.run applies) makes the content and the
+    structured payload. The journal, installed after this, records the structured payload, `summary` included
     (`_journal_result`)."""
     tm = server._tool_manager
     inner = tm.call_tool
@@ -451,17 +456,20 @@ def _install_headlines(server: FastMCP) -> None:
         if tool is None:   # (inner found it: it ran)
             raise ToolError(f"Unknown tool: {name}")
         try:
-            out = tool.fn_metadata.convert_result(raw)
-        except Exception as exc:   # as Tool.run words a failed conversion
-            raise ToolError(f"Error executing tool {name}: {exc}") from exc
-        try:
             call = _call_of(name, tool, arguments, context, time.monotonic() - t0)
         except Exception:  # noqa: BLE001 - a headline is a courtesy: it never fails the call
             call = display.Call(tool=name)
         line = display.headline(raw, call)
-        if isinstance(out, tuple) and len(out) == 2:   # (content, structured): every hpc-bridge tool's answer
-            return [TextContent(type="text", text=line), *out[0]], out[1]
-        return out   # a CallToolResult a tool built itself: as it is
+        summarized = isinstance(raw, ToolAnswer)
+        if summarized:
+            raw = raw.model_copy(update={"summary": line})
+        try:
+            out = tool.fn_metadata.convert_result(raw)
+        except Exception as exc:   # as Tool.run words a failed conversion
+            raise ToolError(f"Error executing tool {name}: {exc}") from exc
+        if summarized or not (isinstance(out, tuple) and len(out) == 2):
+            return out   # the line is the answer's first field; or a CallToolResult a tool built itself, as it is
+        return [TextContent(type="text", text=line), *out[0]], out[1]   # a list answer: the line before its blocks
 
     tm.call_tool = call_tool  # type: ignore[method-assign]
 
@@ -1716,6 +1724,7 @@ async def ensure_endpoint_up(
 _WAIT_MAX_S = 90.0
 _WAIT_MARGIN_S = 10.0
 _WAIT_POLL_S = 1.0   # how often the wait reads whether the check it watches has landed (a read in memory: free)
+_wait_sleep = asyncio.sleep   # indirection: a test acts once the wait has begun, however long the first pass took
 
 
 def _wait_limit(wait_s: Any) -> float:
@@ -1754,7 +1763,7 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
     while not watch.check.done() and watch.holds(app, shape) and watch.runner.pending_check() is watch.check:
         if (left := until - time.monotonic()) <= 0:
             break
-        await asyncio.sleep(min(_WAIT_POLL_S, left))
+        await _wait_sleep(min(_WAIT_POLL_S, left))
     if not watch.holds(app, shape):
         rt = app.shapes.get(shape)
         holds_check = getattr(watch.runner, "holds_check", None)
@@ -2011,10 +2020,12 @@ async def _connect_facility(
     """The connect flow lives in connect.py; this wrapper injects the login-shape runner (resolved from
     this module at call time, so a test that patches server._run_shell reaches the allocation listing). At bind, the
     swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility), and
-    the mailboxes of ended records an earlier process's stewards left are closed (stewards.close_ended)."""
+    the mailboxes of ended records an earlier process's stewards left are closed (stewards.close_ended), and the
+    stewards' rotation starts (stewards.ensure_rotation: it ends at once with no open record to rotate for)."""
     res = await connect._connect_facility(app, facility, ssh_host, details, route=route, run_login=_login_runner(app))
     swarm_nodes.ensure_loop(app)
     await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
+    stewards.ensure_rotation(app)   # an earlier process's records still open here: their credential kept fresh
     return res
 
 
@@ -4859,6 +4870,9 @@ async def _dispatch_counted(
                 return _released_under_outcome(app, out, runner.walltime) if sent else out
             if warmth._same_block(rt, sent_block):
                 _note_dispatch(rt, out)
+                # a facility block with a steward, its credential due: a rotation rides right behind this answer
+                # (stewards.rotate_soon: scheduled, sent only if the block is idle within seconds; else nothing)
+                stewards.rotate_soon(app, shape, rt)
             else:
                 out.block_state = "cold"  # its block ended while it waited: its answer, but no news about the next
             return out

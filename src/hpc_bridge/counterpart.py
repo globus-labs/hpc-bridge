@@ -21,7 +21,9 @@ witnesses its job and nothing else: events into the record's mailbox (`started`,
 payload's `exit`, and `ending` with a reason), and three actions, `status`, `checkpoint` (a signal to the payload) and
 `end` (its own job's `scancel`/`qdel`, and only its own: `Steward.end_command`). No command shell, no dead-man
 switch: the job's walltime bounds it, and it dies with the job script (PR_SET_PDEATHSIG). A steward that cannot reach
-the exchange costs the job nothing: the payload runs regardless.
+the exchange costs the job nothing: the payload runs regardless. Step 6 (Stewards.md §15): a JOB's steward is an agent
+of its node's ONE shared steward process (`run_attach`, `_host_main`; a block's keeps a process of its own), and a
+steward whose credential the exchange refuses waits for a newer one and runs again as the same agent (`serve_steward`).
 
 This file is shipped as it is to the facility (hpc_bridge.node_install) and run with its own venv's Python: the
 standard library only at import, Academy (the exchange client) only in the functions that run on the node. `Node` is
@@ -96,6 +98,13 @@ RETRIES = 6                # Academy's retries of each request, its backoff doub
 #                            exchange outage outlived, the listen stream's reopening included (Academy's default: 1)
 CHECKPOINT_SIGNALS = ("USR1", "USR2", "TERM", "INT", "CONT", "STOP")   # checkpoint(sig): these, and no other
 PR_SET_PDEATHSIG = 1       # prctl(2)
+# ---- the steward role's shared process: one per node, serving every job's steward there (Stewards.md §15) ----
+NODES_DIR = "nodes"        # under the facility home: one directory per node, named by its host name (the node's spool)
+HOST_SCAN_S = 1.0          # the node's process looks at its spool this often
+_NODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")   # a host name the spool's directory may be named by
+# the job's identity in the environment: what an attach hands the node's process (which runs in another job's)
+IDENTITY_VARS = ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID", "SLURM_JOB_END_TIME", "PBS_JOBID",
+                 "PBS_ARRAY_ID", "PBS_ARRAY_INDEX")
 log = logging.getLogger("hpc_bridge.steward")
 
 
@@ -557,6 +566,30 @@ def payload_targets(parent: int, signum: int, me: int, tree: Mapping[int, list[i
     return sorted(out)
 
 
+def proc_start(pid: int) -> str | None:
+    """A process's start time as the kernel counts it (`/proc/<pid>/stat`, field 22): with its pid, what tells it from
+    a later process given the same pid. None where /proc cannot say (a Mac, a gone process)."""
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def pid_alive(pid: int | None, start: str | None = None) -> bool:
+    """Whether process `pid` (of this user: same node) still runs — and, with `start` (its `proc_start`), is still that
+    process, not a later one given its pid."""
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return False   # another user's: not the job script of ours it was
+    except OSError:
+        return False
+    return start is None or proc_start(pid) in (None, start)
+
+
 def _timer(delay_s: float, fn: Callable[[], None]) -> None:
     t = threading.Timer(delay_s, fn)
     t.daemon = True
@@ -572,19 +605,32 @@ class Steward:
     """One job's steward. `act(action, args)` is every call the exchange delivers (JSON in, JSON out); the events it
     pushes are built here (`started`, `heartbeat`, `exit_event`, `ending_event`), each with the next `seq`; what ends
     it is decided here (`payload_exit`, `claim_exit`, `claim_ending`). It has no timer of its own: no dead-man switch.
-    The Academy agent that runs it (`steward_agent`) does the sending and the waiting."""
+    The Academy agent that runs it (`steward_agent`) does the sending and the waiting.
+
+    Two ways it runs (Stewards.md §15). Its OWN process, a direct child of the batch shell (a block's worker_init):
+    the job script is its parent, and PR_SET_PDEATHSIG says when it exits. Or as one agent of its node's SHARED
+    process (`batch` set: a job's job.sh, step 6), which runs in another job's allocation: its job script is the
+    process `batch` (with its `batch_start`, so a later process given that pid is not taken for it), watched rather
+    than its parent; `exclude` is its keeper (job.sh's background subshell, whose tree holds the node's process), never
+    a checkpoint's target; a SIGTERM to its job reaches it through the marker job.sh's trap writes (`steward.term`);
+    and what it has said (its agent id, its last `seq`, whether `started` went, the exit-code file found at its start)
+    is kept beside job.sh (`steward.state`), so the node process that takes it over when the one serving it ends goes
+    on as the same agent, its `seq` never reused."""
 
     def __init__(self, *, mailbox: str, record: str, dir: str, walltime_s: float,  # noqa: A002
                  payload: bool = False, t0: float | None = None, hb_s: float = HB_S,
                  env: Mapping[str, str] | None = None, host: str = "", parent: int | None = None,
                  clock: Callable[[], float] = time.time, t_proc: float = T_PROC,
                  later: Callable[[float, Callable[[], None]], None] = _timer,
-                 early: list[tuple[str, float]] | None = None) -> None:
+                 early: list[tuple[str, float]] | None = None, batch: int | None = None,
+                 batch_start: str | None = None, exclude: int | None = None) -> None:
         self.id = ""                  # its Academy agent id, once registered
         self.mailbox, self.record, self.dir = mailbox, record, dir
         self.walltime_s, self.payload, self.hb_s = float(walltime_s), bool(payload), float(hb_s)
         self.host = host
-        self.parent = os.getppid() if parent is None else parent   # the job script: its other children are the payload
+        self.batch, self.batch_start, self.exclude = batch, batch_start, exclude
+        # the job script: its other children are the payload (the node's shared process: the job script it was handed)
+        self.parent = batch if batch is not None else os.getppid() if parent is None else parent
         self.clock, self.later = clock, later
         self.early = early if early is not None else []   # a SIGTERM that came before its agent was up
         ident = job_identity(os.environ if env is None else env) or {}
@@ -606,10 +652,93 @@ class Steward:
         self.t_signal: float | None = None
         self.by_end = False           # its own end() ran its job's cancel: the SIGTERM that follows is its own
         self.cancel: str | None = None   # what end() did: pending | sent | failed | skipped (its payload exited first)
-        self._exit_path = os.path.join(dir, "exit_code" + (f".{self.task}" if self.task else ""))
+        self.started_sent = False     # its `started` reached the exchange (an agent run again after a 403 sends none)
+        self.finished = False         # its terminal event went (or could not): nothing more to say
+        suffix = f".{self.task}" if self.task else ""
+        self._exit_path = os.path.join(dir, "exit_code" + suffix)
         self._exit_before = self._signature(self._exit_path)   # a requeued run's file is not its payload's
         self._empty_since: float | None = None
         self._lock = threading.RLock()   # calls run in threads (serve); the agent's loops on the event loop
+        self.state_path = os.path.join(dir, "steward.state" + suffix)   # the shared process's: what it has said
+        self.term_path = os.path.join(dir, "steward.term" + suffix)     # job.sh's trap: a SIGTERM reached the job
+        self.done_path = os.path.join(dir, "steward.done" + suffix)     # job.sh waits for it: its report went
+        if self.shared:
+            self._take_state()
+
+    @property
+    def shared(self) -> bool:
+        """It runs as one agent of its node's shared process (job.sh's), not in a process of its own."""
+        return self.batch is not None
+
+    # ---- what the node's shared process keeps of it, beside job.sh (a later process goes on as the same agent) -----
+    def _take_state(self) -> None:
+        """What an earlier node process said as this agent, this run of the job (job.sh removes the file at its start):
+        its agent id, its last `seq`, whether `started` went, and the exit-code file found when it first started. None
+        there: this is its first start."""
+        try:
+            with open(self.state_path) as fh:
+                s = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if not isinstance(s, dict) or not isinstance(s.get("agent"), str):
+            return
+        self.id = s["agent"]
+        self.seq = int(s.get("seq") or 0) if isinstance(s.get("seq"), int) else 0
+        self.started_sent = bool(s.get("started"))
+        before = s.get("exit_before")
+        self._exit_before = (int(before[0]), int(before[1]), int(before[2])) if isinstance(before, list) and len(
+            before) == 3 else None
+
+    def keep_state(self) -> None:
+        """What it has said, written whole beside job.sh (the shared process only)."""
+        if not self.shared or not self.id:
+            return
+        body = {"agent": self.id, "seq": self.seq, "started": self.started_sent,
+                "exit_before": list(self._exit_before) if self._exit_before else None}
+        try:
+            with open(self.state_path + ".new", "w") as fh:
+                fh.write(json.dumps(body) + "\n")
+            os.replace(self.state_path + ".new", self.state_path)
+        except OSError as exc:
+            log.warning("could not write %s: %s", self.state_path, exc)
+
+    def script_alive(self) -> bool:
+        """Its job script still runs: the shared process watches the job script it was handed; its own process, its
+        parent (PR_SET_PDEATHSIG says when that exits)."""
+        if self.shared:
+            return pid_alive(self.batch, self.batch_start)
+        return os.getppid() == self.parent
+
+    def term_marker(self) -> float | None:
+        """When job.sh's trap noted a SIGTERM to the job (the shared process only: the scheduler signals the job's own
+        processes, and the node's process may be another job's): the time it wrote, else the file's own."""
+        if not self.shared:
+            return None
+        try:
+            with open(self.term_path) as fh:
+                text = fh.read().strip()
+            return float(text.split()[0]) if text else os.stat(self.term_path).st_mtime
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def mark_done(self) -> None:
+        """Its report went, or could not: `steward.done` beside job.sh, which waits for it (the shared process only;
+        its own process ends instead, which job.sh sees)."""
+        self.finished = True
+        if not self.shared:
+            return
+        try:
+            with open(self.done_path, "w") as fh:
+                fh.write(f"{self.clock()}\n")
+        except OSError as exc:
+            log.warning("could not write %s: %s", self.done_path, exc)
+
+    def over(self) -> bool:
+        """Nothing more it could say: its terminal event is claimed, its payload exited, or its job script is gone."""
+        with self._lock:
+            if self.exited or self.reason is not None:
+                return True
+        return not self.script_alive() or self.payload_exit()[0]
 
     # ---- its start ------------------------------------------------------------------------------------------------
     def registered(self, agent_id: str) -> None:
@@ -619,6 +748,7 @@ class Steward:
         with self._lock:
             self.id = agent_id
             self.timings["t_registered"] = now
+            self.keep_state()
         path = os.path.join(self.dir, "steward.up" + (f".{self.task}" if self.task else ""))
         try:
             with open(path + ".new", "w") as fh:
@@ -631,6 +761,7 @@ class Steward:
     def _event(self, kind: str, **extra: Any) -> dict[str, Any]:
         with self._lock:
             self.seq += 1
+            self.keep_state()   # the shared process: the seq kept before it is sent, so a later one never reuses it
             return {"v": 1, "kind": kind, "agent": self.id, "seq": self.seq, "t": self.clock(), "record": self.record,
                     "scheduler": self.scheduler, "job": self.job, "task": self.task, "host": self.host, **extra}
 
@@ -710,7 +841,7 @@ class Steward:
             if self.exited or self.reason is not None:
                 return None
             if sig == "USR2":
-                if os.getppid() == self.parent:
+                if self.script_alive():
                     return None
                 reason = "script_exited"
             elif self.by_end:
@@ -758,7 +889,9 @@ class Steward:
             return {"refused": f"checkpoint's signal {sig!r} is not one of {', '.join(CHECKPOINT_SIGNALS)}"}
         signum = int(getattr(signal, "SIG" + name))
         sent = []
-        for pid in payload_targets(self.parent, signum, os.getpid(), process_tree()):
+        # never this steward or what it runs: its own process, or (the node's shared process) its job's keeper's tree
+        me = self.exclude if self.exclude is not None else os.getpid()
+        for pid in payload_targets(self.parent, signum, me, process_tree()):
             try:
                 os.kill(pid, signum)
                 sent.append(pid)
@@ -923,11 +1056,196 @@ def parse_steward_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--t0", type=_lenient_time)               # the job script's start, for the timings
     p.add_argument("--hb-s", type=_positive, default=HB_S)
     # a facility endpoint's block (hpc_bridge.stewards.snippet, wait=True): the credential comes by a task on the block
-    # itself, after its worker started — wait at most this long for a usable one before registering (0: read it once)
+    # itself, after its worker started — given, it registers only with a credential whose expiry is stated beside it,
+    # and waits for one (step 6: until its job ends — `wait_newer_credential`; the value, its walltime, is kept so the
+    # config sent stays the same across builds)
     p.add_argument("--cred-wait-s", type=_positive, default=None)
+    # a job's job.sh (step 6): this job's steward is an agent of its node's ONE shared process — `--attach` hands the
+    # node's spool this job's request, then leaves, or (none running, and `--host-ok`: the footprint rule lets this job
+    # carry it) becomes that process. `--batch`: the job script's pid (job.sh's $$), which the shared process watches
+    p.add_argument("--attach", action="store_true")
+    p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--host-ok", action="store_true")
     a = p.parse_args(argv)
+    if a.attach and not (a.batch and a.batch > 1):
+        p.error("--attach needs --batch <the job script's pid>")
     return {"mailbox": a.mailbox, "record": a.record, "dir": a.dir, "walltime_s": a.walltime_s,
-            "payload": a.payload, "t0": a.t0, "hb_s": a.hb_s, "cred_wait_s": a.cred_wait_s or 0.0}
+            "payload": a.payload, "t0": a.t0, "hb_s": a.hb_s, "cred_wait_s": a.cred_wait_s or 0.0,
+            "attach": a.attach, "batch": a.batch, "host_ok": a.host_ok}
+
+
+# ---- the steward role's shared process: one per node (Stewards.md §15) ---------------------------------------------
+# A job's steward does not get a process of its own: job.sh hands its node's spool a REQUEST (`attach`), and the node's
+# one shared process (the "host": the first job there whose size lets it carry it) runs an agent for each request it
+# finds — each its own Academy agent, mailbox and events, `end()` its own job's cancel only. The spool is a directory
+# per node in the facility home, `nodes/<host name>/`: `agents/<job>.json` (one request per job or array task),
+# `host.lock` (held by the node's process for its life: one at a time) and `host.pid` (its pid and start time, which
+# job.sh's keeper reads to see that one runs). The node's process runs in the allocation of the job that started it,
+# so it ends with that job (the scheduler kills what the job left); the other jobs' keepers then start the next one,
+# which takes their agents over as the same agents (`Steward.keep_state`).
+
+def node_name() -> str:
+    """This node's name as the kernel says it (`uname -n`): job.sh's keeper reads the spool by `$(uname -n)` too —
+    never `$HOSTNAME`, which bash keeps when it is inherited (sbatch's default --export=ALL carries the login
+    node's)."""
+    return os.uname().nodename
+
+
+def node_spool(hostname: str | None = None, home: str | None = None) -> str | None:
+    """This node's spool directory (made, 0700), or None where the node's name cannot name one. A directory that cannot
+    be made this time (a full home, an NFS error) raises the OSError: that is no reason to stop looking."""
+    name = hostname if hostname is not None else node_name()
+    if not _NODE.match(name or ""):
+        return None
+    d = os.path.join(home or HOME, NODES_DIR, name)
+    os.makedirs(os.path.join(d, "agents"), mode=0o700, exist_ok=True)
+    return d
+
+
+def request_key(cancel_id: str) -> str:
+    """A request's file name: the job's own cancel id (an array task's `<array>_<task>`, a PBS subjob's id), plain."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", cancel_id)[:120]
+
+
+def make_request(kw: Mapping[str, Any], env: Mapping[str, str], *, keeper: int) -> dict[str, Any] | None:
+    """What a job's attach hands its node's process: the steward's settings (ids and paths, never a secret), its job's
+    identity as the environment says it (the node's process runs in another job's), the job script it watches (`batch`,
+    and its start time) and its keeper (the attach's parent: job.sh's background subshell). None with no job."""
+    ident = job_identity(env)
+    if ident is None or not kw.get("batch"):
+        return None
+    return {"v": 1, "key": request_key(str(ident["cancel_id"])), "mailbox": kw["mailbox"], "record": kw["record"],
+            "dir": kw["dir"], "walltime_s": kw["walltime_s"], "payload": bool(kw.get("payload")), "t0": kw.get("t0"),
+            "hb_s": kw.get("hb_s", HB_S), "batch": int(kw["batch"]), "batch_start": proc_start(int(kw["batch"])),
+            "keeper": keeper, "env": {k: env[k] for k in IDENTITY_VARS if env.get(k)}}
+
+
+def write_request(spool: str, req: Mapping[str, Any]) -> str:
+    """The request written whole into the spool (a reader never finds it half written). Returns its path."""
+    path = os.path.join(spool, "agents", f"{req['key']}.json")
+    tmp = f"{path}.{os.getpid()}.new"
+    with open(tmp, "w") as fh:
+        fh.write(json.dumps(req) + "\n")
+    os.replace(tmp, path)
+    return path
+
+
+def read_requests(spool: str) -> list[dict[str, Any]]:
+    """Every request in the spool that reads as one (oldest first); a file that does not is skipped."""
+    d = os.path.join(spool, "agents")
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(".json"))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        try:
+            with open(os.path.join(d, n)) as fh:
+                r = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(r, dict) and r.get("v") == 1 and isinstance(r.get("batch"), int) and r.get("key") == n[:-5]:
+            out.append(r)
+    return out
+
+
+def same_run(req: Mapping[str, Any], batch: int | None, start: str | None) -> bool:
+    """Is request `req` the run whose job script is process `batch` started at `start` (its `proc_start`)? A requeued
+    run on the same node may be given the old pid number (wrap-around, a container's deterministic pids): the start
+    time tells the two apart."""
+    return req.get("batch") == batch and req.get("batch_start") == start
+
+
+def drop_request(spool: str, key: str, batch: int | None, start: str | None) -> None:
+    """A request removed — only while it is still the one for that run's job script (`same_run`: a requeued run's,
+    even under the old pid, is kept)."""
+    path = os.path.join(spool, "agents", f"{key}.json")
+    try:
+        with open(path) as fh:
+            if not same_run(json.load(fh), batch, start):
+                return
+        os.remove(path)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def host_alive(spool: str) -> bool:
+    """A node process runs: `host.pid`'s process is alive and still that process."""
+    try:
+        with open(os.path.join(spool, "host.pid")) as fh:
+            f = fh.read().split()
+        return pid_alive(int(f[0]), f[1] if len(f) > 1 else None)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+NO_LOCK = -1   # `take_host`: the facility home's filesystem takes no lock — no node process can be sure to be the one
+
+
+def _errname(exc: OSError) -> str:
+    """An OSError said by its errno's name (ENOSPC, EIO), never its text: a path may name a home."""
+    import errno
+
+    return errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+
+
+def _no_flock(exc: OSError) -> bool:
+    """Does `exc` say this filesystem has no flock at all (ENOSYS, EOPNOTSUPP/ENOTSUP, ENOLCK) — not that this one try
+    failed (EIO, ENOSPC, EDQUOT, a stale NFS handle: the next look may well succeed)?"""
+    import errno
+
+    return exc.errno in {errno.ENOSYS, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP), errno.ENOLCK}
+
+
+def take_host(spool: str) -> int | None:
+    """This process becomes the node's: `host.lock` held (flock, never waited on: one node process at a time) and
+    `host.pid` written. The lock's file descriptor, kept open for the process's life. None: not this time — another
+    process holds the lock, or this try failed (the lock file not made, an I/O error: said in the job's steward log,
+    with its cause), and the keeper's next look tries again. NO_LOCK: the filesystem takes no lock at all (`_no_flock`)
+    — then no node process starts, rather than two serving one node (fails safe)."""
+    import errno
+    import fcntl
+
+    try:
+        fd = os.open(os.path.join(spool, "host.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        log.warning("the node's lock file could not be made this time (%s): tried again at the next look",
+                    _errname(exc))
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        if _no_flock(exc):
+            return NO_LOCK
+        if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):   # (those: another holds it)
+            log.warning("the node's lock could not be taken this time (%s): tried again at the next look",
+                        _errname(exc))
+        return None
+    pid = os.getpid()
+    tmp = os.path.join(spool, f"host.pid.{pid}.new")
+    try:
+        with open(tmp, "w") as fh:
+            fh.write(f"{pid} {proc_start(pid) or ''}\n")
+        os.replace(tmp, os.path.join(spool, "host.pid"))
+    except OSError as exc:   # a full home: the lock let go with the descriptor, the next look tries again
+        os.close(fd)
+        log.warning("host.pid could not be written this time (%s): tried again at the next look",
+                    _errname(exc))
+        return None
+    return fd
+
+
+def steward_of(req: Mapping[str, Any], *, host: str, clock: Callable[[], float] = time.time,
+               later: Callable[[float, Callable[[], None]], None] = _timer) -> Steward:
+    """The agent a request asks the node's process for: its settings and identity from the request, its job script
+    and keeper watched rather than its parent (`Steward.shared`)."""
+    return Steward(mailbox=_uuid(str(req["mailbox"])), record=str(req["record"]), dir=str(req["dir"]),
+                   walltime_s=float(req["walltime_s"]), payload=bool(req.get("payload")),
+                   t0=_number(str(req["t0"])) if req.get("t0") is not None else None,
+                   hb_s=float(req.get("hb_s") or HB_S), env=dict(req.get("env") or {}), host=host, clock=clock,
+                   later=later, batch=int(req["batch"]), batch_start=req.get("batch_start"),
+                   exclude=int(req["keeper"]) if isinstance(req.get("keeper"), int) else None)
 
 
 # ================================================================================================================
@@ -974,19 +1292,6 @@ def usable_credential(path: str, now: float | None = None, *, need_exp: bool = F
     return tok if exp - (time.time() if now is None else now) >= CRED_MIN_LEFT_S else None
 
 
-def wait_credential(path: str, wait_s: float, *, sleep: Callable[[float], None] = time.sleep,
-                    clock: Callable[[], float] = time.monotonic) -> bool:
-    """Wait, at most `wait_s`, for a credential of known, unexpired age (`usable_credential`, need_exp), looking every
-    CRED_POLL_S: a facility endpoint's block gets its credential by a task on the block itself, after its first worker
-    answered (hpc_bridge.stewards.lay_down_soon), which writes its expiry beside it. True once there is one."""
-    until = clock() + wait_s
-    while usable_credential(path, need_exp=True) is None:
-        if clock() >= until:
-            return False
-        sleep(CRED_POLL_S)
-    return True
-
-
 # ---- the logs never hold a secret ----------------------------------------------------------------------------------
 # The job's log (a steward's steward.log, a swarm's job output) is readable wherever the job's directory is. An
 # exception from the exchange can carry the token: aiohttp's ClientResponseError (a 5xx) has the request's headers,
@@ -994,6 +1299,7 @@ def wait_credential(path: str, wait_s: float, *, sleep: Callable[[float], None] 
 # type, and a response error's status and path); and `redact_logs` puts `Redact` on every handler, the last line.
 
 _SECRETS: set[str] = set()   # every credential this process read (read_credential)
+_REFUSED: set[str] = set()   # the agents whose listen stream the exchange refused (a 403 or 401: their credential)
 _BEARER = re.compile(r"(Bearer\s+)[^\s'\"<>,;)\]}]+")
 
 
@@ -1221,6 +1527,10 @@ def guard_listen() -> None:
                 log.warning("hpc-bridge: the exchange's listen stream of %s %s (%s); listening again (academy#421)",
                             self.mailbox_id, how, why(exc))
                 await asyncio.sleep(self._retry_time_ms / 1000)
+            except Exception as exc:
+                if refused(exc):   # its credential refused: a steward runs again as itself once a newer one is in
+                    _REFUSED.add(str(getattr(self.mailbox_id, "uid", self.mailbox_id)))
+                raise
 
     guarded.hpcb_guarded = True   # type: ignore[attr-defined]
     HttpExchangeTransport.listen = guarded   # type: ignore[method-assign]
@@ -1387,11 +1697,23 @@ def run_swarm(argv: list[str]) -> None:   # pragma: no cover
 
 # ---- on the node: the steward role's agent --------------------------------------------------------------------------
 
-def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no cover
-    """The steward role's Academy agent class. Every call goes to `st` (`serve`). Its loops: `report` (`started`, then
-    a heartbeat every hb_s; SIGTERM and the job script's exit become its `ending`), `watch_exit` (the payload's exit
-    code: its `exit`, then it ends) and `keep_up` (the credential read again when rewritten; Academy's own heartbeat
-    task restarted when it has died, #343). Its events go one at a time, in order (`_send`)."""
+class Slot:
+    """The agent a steward runs as NOW — set once it is up (its `report` loop started), as the signal handlers were
+    before step 6 — and None until then: still connecting or registering, or between two runs (its credential refused,
+    a newer one awaited). A signal reaches its Steward through it (`_on_signal`)."""
+
+    def __init__(self) -> None:
+        self.agent: Any = None
+
+
+def steward_agent(st: Steward, watch: CredentialWatch, slot: Slot) -> Any:   # pragma: no cover
+    """The steward role's Academy agent class (one instance per run: an agent run again after a 403 is a new instance
+    of the same agent). Every call goes to `st` (`serve`). Its loops: `report` (`started` — or, run again, a heartbeat
+    at once —, then a heartbeat every hb_s), `watch_exit` (the payload's exit code: its `exit`; in the node's shared
+    process also job.sh's SIGTERM marker and the job script's end: its `ending`) and `keep_up` (the credential read
+    again when rewritten; Academy's own heartbeat task restarted when it has died, #343). Its events go one at a time,
+    in order (`_send`). The signals reach it from its runner (`_on_signal`), never from a handler of its own: the node's
+    shared process runs many."""
     from academy.agent import Agent, action, loop
 
     class JobSteward(Agent):
@@ -1447,31 +1769,47 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
                 log.warning("its heartbeat (seq %s) did not reach the exchange", ev["seq"])
 
         def _finish(self) -> None:
-            exit_within(SHUTDOWN_S)   # its mailbox closed and its client too, but never waited on longer
+            """Its report went: job.sh may go on (`steward.done`), and the agent ends — its own process within
+            SHUTDOWN_S, its mailbox closed (a clean end); the node's shared process runs on for the others."""
+            st.mark_done()
+            if not st.shared:
+                exit_within(SHUTDOWN_S)   # its mailbox closed and its client too, but never waited on longer
             self.agent_shutdown()
+
+        async def _terminal(self) -> None:
+            """The terminal event it claimed (its `exit`, else its `ending`), sent; then it ends."""
+            if st.exited:
+                await self._send(st.exit_event, RESEND_S, twice=True)
+            else:
+                await self._send(st.ending_event, ENDING_RESEND_S, twice=True)
+            self._finish()
 
         async def _ending(self, sig: str, t_signal: float) -> None:
             reason = st.claim_ending(sig, t_signal)
             if reason is None:
                 return
-            if reason == "script_exited":
+            if reason == "script_exited" and not st.shared:
                 exit_within(SCRIPT_EXITED_S)
-            await self._send(st.ending_event, ENDING_RESEND_S, twice=True)
-            self._finish()
+            await self._terminal()
 
-        def _signalled(self, sig: str) -> None:
-            fut = asyncio.ensure_future(self._ending(sig, time.time()))
+        def signalled(self, sig: str, t_signal: float) -> None:
+            fut = asyncio.ensure_future(self._ending(sig, t_signal))
             self._pending.add(fut)
             fut.add_done_callback(self._pending.discard)
 
         @loop
         async def report(self, shutdown: asyncio.Event) -> None:
-            ev_loop = asyncio.get_running_loop()
-            ev_loop.add_signal_handler(signal.SIGTERM, self._signalled, "TERM")
-            ev_loop.add_signal_handler(signal.SIGUSR2, self._signalled, "USR2")   # PR_SET_PDEATHSIG's
-            await self._send(st.started, RESEND_S, twice=True)
-            if st.early:   # a SIGTERM that came before it was up: reported now
+            slot.agent = self   # up: a signal from here is its own to report (`_on_signal`)
+            if not st.started_sent:
+                if await self._send(st.started, RESEND_S, twice=True):
+                    st.started_sent = True
+                    st.keep_state()
+            else:   # run again (a newer credential, or the node's next shared process): up again, said at once
+                await self._beat()
+            if st.early and st.reason is None:   # a SIGTERM that came before it was up: reported now
                 await self._ending(*st.early[0])
+            if (st.exited or st.reason is not None) and not st.finished:
+                await self._terminal()   # claimed while no agent ran (its credential refused): said now
             while not shutdown.is_set():
                 try:
                     await asyncio.wait_for(shutdown.wait(), st.hb_s)
@@ -1480,16 +1818,23 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
 
         @loop
         async def watch_exit(self, shutdown: asyncio.Event) -> None:
-            if not st.payload:   # a block's steward: no payload exit, only an ending
+            if not st.payload and not st.shared:   # a block's steward: no payload exit, only an ending
                 await shutdown.wait()
                 return
             while not shutdown.is_set():
-                done, rc = st.payload_exit()
-                if done:
-                    if st.claim_exit(rc):
-                        await self._send(st.exit_event, RESEND_S, twice=True)
-                        self._finish()
-                    return
+                if st.shared:   # the job's SIGTERM (job.sh's trap writes it before the exit code), and its end
+                    if (t := st.term_marker()) is not None:
+                        await self._ending("TERM", t)
+                        return
+                    if not st.script_alive():
+                        await self._ending("USR2", time.time())
+                        return
+                if st.payload:
+                    done, rc = st.payload_exit()
+                    if done:
+                        if st.claim_exit(rc):
+                            await self._terminal()
+                        return
                 try:
                     await asyncio.wait_for(shutdown.wait(), EXIT_POLL_S)
                 except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
@@ -1514,10 +1859,13 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
             its heartbeat task for good after one network error outlasts its retries, and the exchange then reads a
             working steward as INACTIVE. hpc-bridge never reads that for liveness (the steward's own heartbeat event
             is the liveness), but the exchange's view stays honest for a human: a task that died of an error is
-            started again. One cancelled (the client closing) or ended cleanly (its mailbox terminated) is left."""
+            started again. One cancelled (the client closing), ended cleanly (its mailbox terminated), or refused by
+            the exchange (its credential: the agent runs again once a newer one is in place) is left."""
             client = self.agent_exchange_client
             task = getattr(client, "_heartbeat_task", None)
             if task is not None and task.done() and not task.cancelled() and task.exception() is not None:
+                if refused(task.exception()):
+                    return
                 log.warning("Academy's heartbeat to the exchange had stopped (%s): started again (hpc-bridge#343)",
                             why(task.exception()))
                 client._start_heartbeat()
@@ -1539,27 +1887,295 @@ def steward_factory(cfg: dict[str, Any], headers: dict[str, str]) -> Any:
     return factory
 
 
-def run_steward(argv: list[str]) -> None:   # pragma: no cover
+# ---- the credential refused, and the agent run again as itself (step 6, part 3) -------------------------------------
+# A token the exchange rejects (it expired: a laptop asleep past its life, no rotation) ends the agent's Runtime: its
+# listen stream raises Academy's ForbiddenError (or UnauthorizedError). The steward does NOT end then: it waits for a
+# NEWER credential in the 0600 file (present, private, not past the expiry written beside it, and not the one refused),
+# then runs again as the SAME agent — its registration (its agent id) kept, its `seq` going on — so hpc-bridge reads
+# one steward that was silent a while, never a new run's. Silence in between is "unknown", never "down". An error end
+# never closes its own mailbox (`terminate_on_error` off), so the same agent can run again in it.
+
+def refused(exc: BaseException | None) -> bool:
+    """Is `exc` the exchange refusing the credential (Academy's ForbiddenError or UnauthorizedError: a 403 or a 401)?"""
+    if exc is None:
+        return False
+    try:
+        from academy.exception import ForbiddenError, UnauthorizedError
+    except ImportError:  # pragma: no cover - the node's venv has academy
+        return False
+    return isinstance(exc, ForbiddenError | UnauthorizedError)
+
+
+async def wait_newer_credential(watch: CredentialWatch, st: Steward, rejected: str | None, *, need_exp: bool,
+                                sleep: Callable[[float], Any] = asyncio.sleep) -> bool:
+    """Wait for a credential the exchange may take: present, private (`read_credential`), not past the expiry written
+    beside it (`usable_credential`; `need_exp`: a facility block's, which must have one), and not the one refused
+    (`rejected`, as the headers sent it). Looked at every CRED_POLL_S, until its job script has ended
+    (`Steward.script_alive`) — not merely its payload: a terminal event claimed meanwhile (the payload's exit, a
+    SIGTERM) is sent once the agent runs again, and job.sh's own wait for that report (at most 15 s after the exit,
+    `steward.done`) bounds how long its script lives on for it. True once there is one (it is in the headers the
+    exchange client sends)."""
+    while st.script_alive():
+        watch.check()
+        tok = usable_credential(watch.path, need_exp=need_exp)
+        if tok is not None and f"Bearer {tok}" != rejected:
+            watch.headers["Authorization"] = f"Bearer {tok}"
+            return True
+        await sleep(CRED_POLL_S)
+    return False
+
+
+def resumed(agent_id: str, name: str) -> Any:   # pragma: no cover - academy's model
+    """The registration of an agent registered before (its mailbox still open on the exchange): to run it again as
+    itself."""
+    from academy.exchange.cloud.client import HttpAgentRegistration
+    from academy.identifier import AgentId
+
+    return HttpAgentRegistration(agent_id=AgentId(uid=uuid.UUID(agent_id), name=name, role="agent"),
+                                 exchange_type="http")
+
+
+async def run_once(factory: Any, st: Steward, cls: Any, slot: Slot, name: str) -> str:   # pragma: no cover
+    """One run of the steward's agent: registered first (no agent id yet), else run again as itself (`resumed`), until
+    its Runtime ends. Why it ended: `finished` (its report went), `refused` (the exchange refused its credential, at
+    registration or once up), `over` (nothing more to say), `stopped` (anything else: one line in its log)."""
+    from academy.runtime import Runtime, RuntimeConfig
+    from academy.serialize import SerializationStrategy
+
+    json_only = SerializationStrategy.JSON
+    try:
+        if not st.id:
+            reg = await register(factory, cls, name, tries=REGISTER_TRIES)
+            st.registered(str(reg.agent_id.uid))
+        else:
+            reg = resumed(st.id, name)
+    except Exception as exc:  # noqa: BLE001 - not registered: refused (wait for a newer credential), else stopped
+        if refused(exc):
+            return "refused"
+        log.warning("the steward stops (no steward for this job from here): %s", why(exc))
+        return "stopped"
+    _REFUSED.discard(st.id)
+    agent = cls()   # (in `slot` once it is up: its `report` loop puts it there)
+    try:
+        # an error end never closes its own mailbox: the same agent runs again in it once a newer credential is in
+        cfg = RuntimeConfig(allowed_deserializers={json_only}, default_serializer=json_only, terminate_on_error=False)
+        await Runtime(agent, exchange_factory=factory, registration=reg, config=cfg).run_until_complete()
+    except Exception as exc:  # noqa: BLE001 - its Runtime ended in an error: refused, or one line said by `why`
+        if refused(exc):
+            _REFUSED.add(st.id)
+        else:
+            log.warning("the steward stops (no steward for this job from here): %s", why(exc))
+    finally:
+        slot.agent = None
+    if st.finished:
+        return "finished"
+    if st.id in _REFUSED:
+        return "refused"
+    return "over" if st.over() else "stopped"
+
+
+async def serve_steward(factory: Any, st: Steward, cls: Any, slot: Slot, name: str, watch: CredentialWatch, *,
+                        need_exp: bool) -> str:   # pragma: no cover - runs with academy
+    """The steward's agent run until it has nothing more to say: each time the exchange refuses its credential, it
+    waits for a newer one (`wait_newer_credential`) and runs again as the same agent. Returns how it ended."""
+    while True:
+        # the credential this run starts with: the one the exchange refuses if it ends refused (read now, not after —
+        # a rotation the watch picks up while the Runtime shuts down is the newer one it then waits for, not refused)
+        rejected = watch.headers.get("Authorization")
+        how = await run_once(factory, st, cls, slot, name)
+        if how != "refused":
+            if how == "stopped":
+                st.mark_done()
+            return how
+        log.warning("the exchange refused its credential: silent until a newer one is in place, then it goes on as "
+                    "the same agent")
+        if not await wait_newer_credential(watch, st, rejected, need_exp=need_exp):
+            st.mark_done()   # its job ended meanwhile: nothing more to say
+            return "over"
+        log.info("a newer credential is in place: %s", f"agent {st.id} goes on" if st.id else "registering")
+
+
+def _on_signal(st: Steward, slot: Slot, sig: str) -> None:
+    """A signal for this steward's job (`TERM`, or `USR2`: PR_SET_PDEATHSIG's, its job script gone): an agent that is
+    up claims the ending and sends it; with none up (still connecting or registering, or its credential refused) the
+    ending is only claimed — sent if the agent comes up in time. But a steward in its own process whose job script is
+    gone and whose agent is not up ends AT ONCE, as `die_with_parent` says: nothing waits for what it would say, and
+    a steward still connecting must not outlive its job (A2: reparented to init, the scheduler's tracking lost it)."""
+    now = time.time()
+    if slot.agent is not None:
+        slot.agent.signalled(sig, now)
+        return
+    reason = st.claim_ending(sig, now)
+    if reason == "script_exited" and not st.shared:
+        log.info("its job script ended before its agent was up: the steward ends")
+        os._exit(0)
+
+
+async def _steward_main(cfg: dict[str, Any], headers: dict[str, str], watch: CredentialWatch, st: Steward, *,
+                        hosted: bool, need_exp: bool) -> None:   # pragma: no cover - runs with academy
+    """A steward in its own process (a block's): its signals, then — with the hosted exchange and no usable credential
+    yet (a facility block's comes by a task on the block, after its worker started; an SSH job's, by the next
+    rotation) — a wait for one, then its agent (`serve_steward`)."""
+    slot = Slot()
+    ev_loop = asyncio.get_running_loop()
+    ev_loop.add_signal_handler(signal.SIGTERM, _on_signal, st, slot, "TERM")
+    ev_loop.add_signal_handler(signal.SIGUSR2, _on_signal, st, slot, "USR2")   # PR_SET_PDEATHSIG's
+    if hosted and usable_credential(watch.path, need_exp=need_exp) is None:
+        # with no token Academy would start a Globus login for the hosted exchange — here, on a compute node
+        log.warning("no usable credential at %s for the hosted exchange yet: waiting for one", watch.path)
+        if not await wait_newer_credential(watch, st, None, need_exp=need_exp):
+            return
+    await serve_steward(steward_factory(cfg, headers), st, steward_agent(st, watch, slot), slot,
+                        f"hpcb-steward-{st.cancel_id}", watch, need_exp=need_exp)
+
+
+async def _host_main(cfg: dict[str, Any], headers: dict[str, str], watch: CredentialWatch, spool: str, own: str,
+                     hostname: str, early: list[tuple[str, float]], *, hosted: bool) -> None:   # pragma: no cover
+    """The node's shared steward process: every request in its spool served as an agent of its own (`serve_steward`),
+    until its OWN job ends (the job whose attach started it: its keeper or job script gone). Then, its own agent's
+    report given SCRIPT_EXITED_S at most, it ends at once — no agent's mailbox closed — and the other jobs' keepers
+    start the node's next process, which takes their agents over as the same agents. A SIGTERM to this process is its
+    own job's; the other jobs' come through their markers (`Steward.term_marker`)."""
+    factory = steward_factory(cfg, headers)
+    served: dict[str, tuple[Steward, Slot, asyncio.Task[str]]] = {}
+    gone = asyncio.Event()
+
+    def signalled(sig: str) -> None:
+        if (mine := served.get(own)) is not None:
+            _on_signal(mine[0], mine[1], sig)
+        if sig == "USR2":   # its keeper is gone: its own job is ending
+            gone.set()
+
+    ev_loop = asyncio.get_running_loop()
+    ev_loop.add_signal_handler(signal.SIGTERM, signalled, "TERM")
+    ev_loop.add_signal_handler(signal.SIGUSR2, signalled, "USR2")   # PR_SET_PDEATHSIG's: its keeper
+    mine_batch: tuple[int, str | None] | None = None
+    while not gone.is_set():
+        watch.check()
+        for req in read_requests(spool):
+            key, batch, start = str(req["key"]), int(req["batch"]), req.get("batch_start")
+            cur = served.get(key)
+            if cur is not None and same_run(req, cur[0].batch, cur[0].batch_start):
+                continue   # (a pid and its start both: a requeued run given the same pid is not the run served)
+            if not pid_alive(batch, start):
+                if cur is None:   # a job script gone before it was served: nothing to witness
+                    drop_request(spool, key, batch, start)
+                continue
+            if cur is not None:   # a requeued run's request in place of the earlier run's: its agent goes
+                cur[2].cancel()
+            try:
+                st = steward_of(req, host=hostname)
+            except (KeyError, TypeError, ValueError) as exc:
+                log.warning("a request it cannot read (%s): skipped", type(exc).__name__)
+                drop_request(spool, key, batch, start)
+                continue
+            if key == own:
+                st.early, mine_batch = early, (batch, start)
+                st.timings["t_imported"] = time.time()
+            if hosted and usable_credential(watch.path) is None:
+                log.warning("no usable credential yet: %s waits for one", key)
+            slot = Slot()
+            task = asyncio.ensure_future(serve_steward(factory, st, steward_agent(st, watch, slot), slot,
+                                                       f"hpcb-steward-{st.cancel_id}", watch, need_exp=False))
+            served[key] = (st, slot, task)
+        for key, (st, _slot, task) in list(served.items()):
+            if task.done() and key != own:
+                del served[key]
+                drop_request(spool, key, st.batch, st.batch_start)
+        if mine_batch is not None and not pid_alive(*mine_batch):
+            break
+        try:
+            await asyncio.wait_for(gone.wait(), HOST_SCAN_S)
+        except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
+            pass
+    if (mine := served.get(own)) is not None:   # its own report: given SCRIPT_EXITED_S, never more
+        await asyncio.wait({mine[2]}, timeout=SCRIPT_EXITED_S)
+        drop_request(spool, own, mine[0].batch, mine[0].batch_start)
+    log.info("its own job ended: this node's steward process ends; the other jobs' keepers start the next")
+    os._exit(0)   # never a clean shutdown of the others' agents: their mailboxes stay open for the next process
+
+
+ATTACH_STOP = 3   # an attach's exit status that tells job.sh's keeper to look no more: no node process can run here
+
+
+def run_attach(kw: dict[str, Any], *, batch: int, host_ok: bool,
+               early: list[tuple[str, float]]) -> int:   # pragma: no cover
+    """A job's steward (job.sh, step 6): its request into its node's spool, then — a node process runs: it serves the
+    request at its next look; none, and this job may carry one (`host_ok`, the footprint rule): this process becomes
+    it (`take_host`, one at a time); else the job's steward starts once a job that may carry the node's process starts
+    one here. Nothing but the standard library is imported until it becomes the node process (counterpart.json, the
+    credential and Academy are read only then), so a keeper's look costs a small Python start. Returns its exit status:
+    0 — its request handed over, or not this time (the spool or the lock not made, an I/O error: said with its errno,
+    and the keeper's next look tries again) — or ATTACH_STOP (no spool can be named here, or the facility home's
+    filesystem takes no lock at all — said once, and no node process ever starts: fails safe), which ends its looks."""
+    name = node_name()
+    try:
+        spool = node_spool(name)
+    except OSError as exc:   # a full home, an NFS error: not this time — the keeper's next look tries again
+        log.warning("this node's spool could not be made this time (%s): tried again at the next look",
+                    _errname(exc))
+        return 0
+    req = make_request({**kw, "batch": batch}, os.environ, keeper=os.getppid())
+    if spool is None or req is None:
+        log.warning("no spool on this node (its name %r): no steward for this job", name)
+        return ATTACH_STOP
+    try:
+        write_request(spool, req)
+    except OSError as exc:
+        log.warning("this job's request could not be written this time (%s): tried again at the next look",
+                    _errname(exc))
+        return 0
+    if host_alive(spool):
+        return 0   # this node's steward process takes it at its next look
+    if not host_ok:
+        log.info("no steward process runs on this node yet, and this job is too small to carry one: its steward "
+                 "starts once a job that may carry it starts one here")
+        return 0
+    fd = take_host(spool)
+    if fd is None:
+        return 0   # another job's attach took it a moment ago (it serves this request too), or not this time (logged)
+    if fd == NO_LOCK:
+        log.warning("the facility home takes no lock (%s): no node may be sure it alone serves its stewards, so none "
+                    "does — no steward for this job", os.path.join(spool, "host.lock"))
+        return ATTACH_STOP
+    from academy.exchange.cloud.client import DEFAULT_EXCHANGE_URL
+
+    cfg = read_config()
+    headers: dict[str, str] = {}
+    watch = CredentialWatch(credential_path(), headers)
+    log.info("this job carries its node's steward process (%s): it serves every job's steward here", name)
+    guard_listen()
+    asyncio.run(_host_main(cfg, headers, watch, spool, str(req["key"]), name, early,
+                           hosted=cfg["exchange"] == DEFAULT_EXCHANGE_URL))
+    return 0
+
+
+def run_steward(argv: list[str]) -> int:   # pragma: no cover
     """The steward role: PR_SET_PDEATHSIG first; a SIGTERM before its agent is up remembered; its settings
-    (`parse_steward_args`); its job from the environment (none: it does not start); its exchange client, the
-    credential kept in a dict it reads again (`CredentialWatch`); its `Steward`, registered as `hpcb-steward-<id>`.
-    Whatever goes wrong is one line in its log: the job runs regardless. A facility endpoint's block (`--cred-wait-s`)
-    waits first for a usable credential on the hosted exchange (`wait_credential`: it comes by a task on the block,
-    after its worker started); one expired by its stated expiry is never used (`usable_credential`)."""
+    (`parse_steward_args`); its job from the environment (none: it does not start). Then either, `--attach` (a job's),
+    its request into its node's shared process (`run_attach`, which reads nothing more until it becomes that process)
+    — or its own process (a block's): its exchange client, the credential kept in a dict it reads again
+    (`CredentialWatch`), its `Steward`, registered as `hpcb-steward-<id>`. Whatever goes wrong is one line in its log:
+    the job runs regardless. With the hosted exchange it registers only with a usable credential (one past its stated
+    expiry is never used), and waits for one; `--cred-wait-s` (a facility endpoint's block) trusts only a credential
+    whose expiry is stated beside it. Returns its exit status (an attach's: `run_attach`)."""
     die_with_parent()
     early: list[tuple[str, float]] = []
     signal.signal(signal.SIGTERM, lambda _s, _f: early.append(("TERM", time.time())))
     kw = parse_steward_args(argv)
-    cred_wait_s = float(kw.pop("cred_wait_s") or 0.0)
+    need_exp = bool(kw.pop("cred_wait_s") or 0.0)
+    attach, batch, host_ok = kw.pop("attach"), kw.pop("batch"), kw.pop("host_ok")
     if job_identity(os.environ) is None:
         print("hpc-bridge steward: no job to witness (neither SLURM_JOB_ID nor PBS_JOBID is set): it does not start",
               file=sys.stderr)
-        return
+        return 0
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     redact_logs()   # basicConfig's handler too: the last line
     logging.getLogger("academy").setLevel(logging.WARNING)
     logging.getLogger("academy.exchange.cloud.client").addFilter(quiet_cancelled)   # hpc-bridge#347
     try:
+        if attach:
+            return run_attach(kw, batch=int(batch), host_ok=bool(host_ok), early=early)
         import socket
 
         from academy.exchange.cloud.client import DEFAULT_EXCHANGE_URL
@@ -1567,23 +2183,15 @@ def run_steward(argv: list[str]) -> None:   # pragma: no cover
         t_imported = time.time()
         cfg = read_config()
         hosted = cfg["exchange"] == DEFAULT_EXCHANGE_URL
-        if hosted and cred_wait_s and not wait_credential(credential_path(), cred_wait_s):
-            log.warning("no usable credential at %s within %.0f s: no steward for this job", credential_path(),
-                        cred_wait_s)
-            return
         headers: dict[str, str] = {}
         watch = CredentialWatch(credential_path(), headers)
-        if hosted and ("Authorization" not in headers
-                       or usable_credential(watch.path, need_exp=bool(cred_wait_s)) is None):
-            # with no token Academy would start a Globus login for the hosted exchange — here, on a compute node
-            log.warning("no usable credential at %s for the hosted exchange: no steward for this job", watch.path)
-            return
         st = Steward(**kw, host=socket.gethostname(), early=early)
         st.timings["t_imported"] = t_imported
-        run_agent(steward_factory(cfg, headers), steward_agent(st, watch), f"hpcb-steward-{st.cancel_id}",
-                  tries=REGISTER_TRIES, registered=lambda reg: st.registered(str(reg.agent_id.uid)))
+        guard_listen()
+        asyncio.run(_steward_main(cfg, headers, watch, st, hosted=hosted, need_exp=need_exp))
     except Exception as exc:  # noqa: BLE001 - a steward that cannot run costs the job nothing: one line, then gone
         log.warning("the steward stops (no steward for this job from here): %s", why(exc))
+    return 0
 
 
 # ---- the role, and main --------------------------------------------------------------------------------------------
@@ -1605,15 +2213,16 @@ def role_of(argv: list[str]) -> tuple[str, list[str]]:
 
 def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on the facility, with academy installed
     """The role's start, its logs redacted (`redact_logs`) — what escapes a role is logged through them too, said by
-    `why`, its traceback redacted: exit status 1."""
+    `why`, its traceback redacted: exit status 1. Otherwise the role's own status (a steward's attach: ATTACH_STOP
+    ends its keeper's looks), else 0."""
     redact_logs()
     role, rest = role_of(list(argv) if argv is not None else sys.argv[1:])
     try:
-        ROLES[role](rest)
+        rc = ROLES[role](rest)
     except Exception as exc:   # logged through the redacted handlers, never the interpreter's own print
         logging.getLogger("hpc_bridge.counterpart").error("the %s role stops: %s", role, why(exc), exc_info=True)
         return 1
-    return 0
+    return rc if isinstance(rc, int) else 0
 
 
 if __name__ == "__main__":   # pragma: no cover

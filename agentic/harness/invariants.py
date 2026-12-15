@@ -92,9 +92,10 @@ def is_mcp_name(raw: str) -> bool:
 
 
 def result_json(text: str) -> Any:
-    """The JSON value an hpc-bridge result's text carries (raises ValueError when there is none). Every successful
-    hpc-bridge answer is two text blocks: a one-line human headline, then the answer's JSON exactly as the server sent
-    it before (server `_install_headlines`). A text that is not JSON as a whole — the blocks joined — is read once more
+    """The JSON value an hpc-bridge result's text carries (raises ValueError when there is none). A single-object
+    answer's text is its JSON alone, which opens with its `summary`; an answer may also lead with a one-line human
+    headline in a text block of its own (server `_install_headlines`: a list answer; and every answer of the servers
+    between #361 and the summary field). A text that is not JSON as a whole — the blocks joined — is read once more
     without its first line. Only for an hpc-bridge (MCP) result: a host's own tool whose text happens to end in JSON
     stays text (`is_mcp_name`)."""
     try:

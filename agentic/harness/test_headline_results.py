@@ -1,8 +1,10 @@
-"""Hermetic: every successful hpc-bridge answer is two text blocks — a one-line human headline, then the answer's JSON
-(server `_install_headlines`) — and every reader of a result's TEXT still gets the JSON: the Claude SDK stream and
+"""Hermetic: an hpc-bridge answer's text is its JSON alone, opening with its `summary` (a single-object answer), or a
+one-line human headline then its JSON (a list answer; every answer of the servers between #361 and the summary field;
+server `_install_headlines`) — and every reader of a result's TEXT gets the JSON either way: the Claude SDK stream and
 transcript (trace_adapter, claude_transcript), the script operator (script_runner.tool_result), the CLI operators'
 journal rows (cli_runner._journal_call), hermes' state.db (hermes_trace) and the stop's notice (run._stop_notice).
-A host's own tool whose text happens to end in JSON stays text."""
+A host's own tool whose text happens to end in JSON stays text. The structured answer's first field, `summary`, is
+carried as given and read by no grader."""
 from __future__ import annotations
 
 import json
@@ -36,6 +38,25 @@ def test_result_json_reads_past_the_headline_and_still_reads_plain_json():
         result_json("just words")
     with pytest.raises(ValueError):
         result_json("a headline\nand no JSON after it")
+
+
+def test_every_reader_reads_a_one_block_answer_that_opens_with_its_summary():
+    """A single-object answer today: one text block, its JSON, `summary` first."""
+    answer = {"summary": HEADLINE, **ANSWER}
+    one = [{"type": "text", "text": json.dumps(answer, indent=2)}]
+    assert result_json(one[0]["text"]) == answer
+    assert trace_adapter._result_to_dict(one, mcp=True) == answer
+    lines = [{"type": "assistant", "message": {"content": [
+                 {"type": "tool_use", "id": "t1", "name": "mcp__plugin_hpc-bridge_endpoint__stop_endpoint",
+                  "input": {}}]}},
+             {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": one}]}}]
+    assert claude_transcript.trace_from_transcript(lines).calls[0].result == answer
+    res = types.SimpleNamespace(content=[types.SimpleNamespace(text=one[0]["text"])], isError=False,
+                                structuredContent=None)
+    assert script_runner.tool_result(res) == answer
+    assert cli_runner._journal_call({"tool": "stop_endpoint", "args": {}, "result": one[0]["text"]}).result == answer
+    wrapped = f'<untrusted_tool_result source="hpc-bridge">{one[0]["text"]}</untrusted_tool_result>'
+    assert hermes_trace.result_to_dict(wrapped) == answer
 
 
 def test_an_mcp_name_is_told_from_a_hosts_own():
@@ -116,6 +137,42 @@ def test_a_mid_run_hook_reads_a_hosts_own_tool_as_text():
     w.observe(types.SimpleNamespace(content=[types.SimpleNamespace(name="Bash", input={"command": "x"}, id="t3")]))
     res = types.SimpleNamespace(tool_use_id="t3", content=_sdk_blocks({"phase": "complete"}))
     assert w.observe(types.SimpleNamespace(content=[res])) == []
+
+
+def test_a_summary_in_the_structured_answer_misleads_no_grader():
+    """Every answer's structured payload leads with `summary` (models.ToolAnswer): the headline's words, which a grader
+    could mistake for a state ("up", "stopped — spend stopped") or a notice (a steward's sentence). No grader reads it:
+    a trace whose answers carry summaries that say the opposite of their states grades exactly as the same trace with
+    none, through the readers' dicts (script operator, journal rows) as given."""
+    from invariants import ToolCall, Trace, check_all
+
+    lie = {   # what each summary says, against what the answer is
+        "connect_facility": "g · connected, endpoint reused · next block: 1 node on main",
+        "ensure_endpoint_up": "g · compute block up on main · job 1 · session 0.5 NH",
+        "run_shell": "g · run_shell exit 0 in 2.1 s · Its steward says the job is running.",
+        "stop_endpoint": "g · stopped — spend stopped",
+    }
+    answers = [
+        ("connect_facility", {"facility": "g"}, {"phase": "provisioning", "facility": "g", "reused": False}),
+        ("ensure_endpoint_up", {"shape": "compute", "account": "lab", "confirm_spend": True},
+         {"status": "provisioning", "block_state": "provisioning", "notice": "Still allocating."}),
+        ("run_shell", {"command": "hostname", "shape": "compute"}, {"phase": "cold_start", "block_state": "cold"}),
+        ("stop_endpoint", {}, {"status": "draining", "block_state": "warm", "spend_stopped": False,
+                               "notice": "NO CANCEL WAS ISSUED: the block may still bill."}),
+    ]
+
+    def trace(with_summary: bool) -> Trace:
+        calls = []
+        for tool, args, answer in answers:
+            res = {"summary": lie[tool], **answer} if with_summary else answer
+            sdk = types.SimpleNamespace(content=[], isError=False, structuredContent=res)
+            assert script_runner.tool_result(sdk) == res                         # the script operator's dict
+            assert cli_runner._journal_call({"tool": tool, "args": args, "result": res}).result == res   # a CLI's
+            calls.append(ToolCall.of(f"mcp__endpoint__{tool}", args, res))
+        return Trace(calls)
+
+    graded = [[(r.name, r.ok, r.detail) for r in check_all(trace(s))] for s in (True, False)]
+    assert graded[0] == graded[1]
 
 
 def test_hermes_reads_past_the_headline():

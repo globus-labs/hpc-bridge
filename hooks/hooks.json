@@ -8,5 +8,6 @@
         ]
       }
     ]
-  }
+  },
+  "modules": ["./display.tsx"]
 }

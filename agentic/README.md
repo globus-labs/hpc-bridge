@@ -62,7 +62,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 150 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 152 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -139,6 +139,7 @@ agentic/
                              steward_job_walltime · steward_no_exchange · steward_node_lost · steward_block_idles_out ·
                              steward_channel_ssh_abort
                            stewards on a facility endpoint (scripted, `stewards_pbs_mep`; step 5): steward_end_drains_first
+                           stewards, step 6 (scripted, `stewards`): steward_rotation · steward_shared_node
                            manual only (retired from sweeps; run by hand): aurora_pbs_bringup · idle_release_kill
   runs/                  ← per-run provenance bundles (gitignored): record.json ·
                            messages.jsonl (full stream incl. thinking) · transcript.md ·
@@ -546,7 +547,8 @@ the flag on too. They are swept there (script only), after the agent waves.
     17 s past the limit, then KillWait: sacct says TIMEOUT.
   - **PBS.** A `qdel` is SIGTERM first (Exit_status 271: CANCELLED). A walltime is SIGTERM at the mom's poll
     (Exit_status -29, which hpc-bridge reads as FAILED), so there the walltime `ending` is said neutrally.
-- **The size.** Every steward job asks a whole node: the fake nodes' 4000 MB is under the footprint rule's 4 GB a node.
+- **The size.** Every steward job asks a whole node: the fake nodes' 4000 MB is under a block's 4 GB rule, and a one-core
+  slice (~0.9 GB) under the 1 GB a job needs to carry its node's steward process.
 - **The install.** A stack's first placement builds the node program's venv on the login node from PyPI (academy-py
   1.0.0). A job whose placement ran out of time while that built (`installing`) is cancelled, and the job is submitted
   once more after the venv's `.ready`, saying so. The graders read the job the script names (`HPCB_STEWARD_JOB`).
@@ -572,6 +574,7 @@ the flag on too. They are swept there (script only), after the agent waves.
 - **Node actions.** Three new kinds (`harness/node_actions.py`): `queue_hold` / `queue_release` (on `slurmctld` or
   `pbsserver`), `node_kill` / `node_start` (a compute node's container) and `exchange_off` (the cell's exchange
   container, whose name `run_smoke.sh` hands over as `--exchange`). The host undoes what can be undone when the cell ends.
+  Step 6 adds a read: `steward_ps` (a compute node's steward processes of the pool user, counted; it changes nothing).
 - **Tests.** Hermetic: `harness/test_steward_scenarios.py` covers the profiles, the wiring, the sweep, the node actions,
   and the graders on traces carrying the product's own words (`hpc_bridge.stewards.words`) and on a real ledger.
 
@@ -607,6 +610,24 @@ was relaunched).
 agentic/fakecluster/bin/up.sh --profile stewards_pbs_mep
 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep ./agentic/run_smoke.sh steward_end_drains_first
 ```
+
+**Step 6** (`Planned/Stewards.md` §15): two more scripted cells on `stewards`, each turning on a TEST-ONLY knob through its
+`EXTRA_ENV` (never set in real use):
+- `steward_rotation` — `HPC_BRIDGE_STEWARD_TEST_TOKEN_S=240`: the server mints a stand-in exchange token of 240 s and
+  scales every token clock to it (a rotation every ~100 s), and the cell's exchange refuses a stand-in once expired
+  (`EXCHANGE_EXPIRY = True`: run_smoke.sh runs `fakecluster/exchange_expiry.py`, Academy's own app plus that one check,
+  in place of `-m academy.exchange.cloud`). A whole-node job running ~25 minutes: its steward answers running first-hand
+  past the first token's life, and the expiry beside the credential (`credential.exp`; the credential itself is never
+  read) has moved on; then the server is killed and nothing runs for 360 s — the token lapses, the exchange refuses it,
+  the steward waits — and a new server reconnects: its steward answers running again, and the ledger holds ONE steward
+  (the same agent, never a new run's); its log on the facility says the exchange refused its credential and that the
+  same agent went on. About 25 minutes.
+- `steward_shared_node` — `HPC_BRIDGE_STEWARD_TEST_HOST_GB=0` (a fake one-core slice, ~0.9 GB, is under the 1 GB a job
+  needs to carry its node's steward process): an array of four one-core tasks and two one-core jobs; once every steward was
+  heard start, node action `steward_ps` (a root `ps` in a compute node's container, read-only) counts each node's steward
+  processes — one per node; task 1's steward is sent `end()` straight through the cell's exchange (a job's own cancel
+  never does), and only task 1 is CANCELLED in sacct, its steward's last word `ending` (reason `end`), every other task
+  COMPLETED. About 6 minutes.
 
 ## Agent cells: sizing and envs driven by a model (`harness/agent_cells.py`, `harness/agent_checks.py`)
 

@@ -732,11 +732,12 @@ create index if not exists steward_by_ref on steward (kind, ref);
 # evidence never writes a job, block, campaign or envelope row.
 # - steward_box: one per record a steward was considered for — `kind` job | block | campaign, `ref` job.id |
 #   '<block.endpoint_id>/<block.request>' | campaign.id. `mailbox`: the record's on the exchange (null: no steward,
-#   and `why_none` says why: unreachable | array | small | consent | token_short | installing | install_failed |
-#   mailbox | not_rendered). `exchange`: the URL it lives on. `read_at`: our last read of it that succeeded (our clock);
-#   `read_error`: why the last read failed, cleared by a success. `closed_at`: it and its stewards' mailboxes
-#   terminated.
-# - steward: one per steward heard. `native`: the scheduler job (an array task as <id>_<task>); `end_time` as it read
+#   and `why_none` says why: unreachable | small | consent | token_short | installing | install_failed | mailbox |
+#   not_rendered; `array`, before step 6, when an array job got none). `exchange`: the URL it lives on. `read_at`:
+#   our last read of it that succeeded (our clock); `read_error`: why the last read failed, cleared by a success.
+#   `closed_at`: it and its stewards' mailboxes terminated.
+# - steward: one per steward heard. `native`: the scheduler job (an array task as Slurm's <id>_<task>, or PBS's own
+#   subjob id <id>[<task>].<server>: one steward per task, so an array's tasks are told apart); `end_time` as it read
 #   it; `started_at` / `ended_at`: when its `started` / its `exit` or `ending` was read (our clock); `t_started` /
 #   `t_ended`: its own clock in those events, `t_last` in its newest event taken (shown, never a liveness verdict: only
 #   `stewards.current` reads `t_last`, to skip a dead steward's backlog when choosing whom to send `end()`);
@@ -2395,6 +2396,8 @@ class Ledger:
         native = event.get("job")
         if native is not None and task is not None and str(event.get("scheduler")) == "slurm":
             native = f"{native}_{task}"
+        elif native is not None and task is not None and "[]" in str(native):   # PBS: the subjob's own id
+            native = str(native).replace("[]", f"[{task}]", 1)
         t = event.get("t")
         began, ended = k == "started", k in ("exit", "ending")
         row = (str(event["agent"]), kind, ref, None if native is None else str(native), event.get("host"),
@@ -2441,6 +2444,21 @@ class Ledger:
             "and k2.ended_at is null)) or "
             "(b.kind = 'campaign' and exists (select 1 from campaign m where m.id = b.ref and m.state = 'closed'))"
             ") order by b.created_at", args)]
+
+    def open_steward_records(self, endpoint_id: str) -> list[tuple[str, str]]:
+        """The records of endpoint `endpoint_id` that carry a steward and are still open (their mailbox open, the record
+        not ended): a job of an envelope on that endpoint not in JOB_ENDED, a block record of it with no `ended_at`, a
+        campaign on it not closed — what the stewards' rotation rewrites the facility home's credential for
+        (hpc_bridge.stewards.rotate). (kind, ref), oldest first."""
+        ended = ", ".join(repr(s) for s in JOB_ENDED)
+        return [(str(r[0]), str(r[1])) for r in self._con.execute(
+            "select b.kind, b.ref from steward_box b where b.closed_at is null and b.mailbox is not null and ("
+            f"(b.kind = 'job' and exists (select 1 from job j join envelope e on e.id = j.envelope_id where "
+            f"j.id = b.ref and e.endpoint_id = ? and j.state not in ({ended}))) or "
+            "(b.kind = 'block' and exists (select 1 from block k where k.endpoint_id || '/' || k.request = b.ref "
+            "and k.endpoint_id = ? and k.ended_at is null)) or "
+            "(b.kind = 'campaign' and exists (select 1 from campaign m where m.id = b.ref and m.endpoint_id = ? "
+            "and m.state != 'closed'))) order by b.created_at", (endpoint_id, endpoint_id, endpoint_id))]
 
     def close_box(self, kind: str, ref: str, now: float | None = None) -> None:
         """The record's mailbox and its stewards' were terminated on the exchange."""
