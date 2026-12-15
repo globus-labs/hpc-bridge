@@ -21,7 +21,9 @@ witnesses its job and nothing else: events into the record's mailbox (`started`,
 payload's `exit`, and `ending` with a reason), and three actions, `status`, `checkpoint` (a signal to the payload) and
 `end` (its own job's `scancel`/`qdel`, and only its own: `Steward.end_command`). No command shell, no dead-man
 switch: the job's walltime bounds it, and it dies with the job script (PR_SET_PDEATHSIG). A steward that cannot reach
-the exchange costs the job nothing: the payload runs regardless.
+the exchange costs the job nothing: the payload runs regardless. Step 6 (Stewards.md §15): a JOB's steward is an agent
+of its node's ONE shared steward process (`run_attach`, `_host_main`; a block's keeps a process of its own), and a
+steward whose credential the exchange refuses waits for a newer one and runs again as the same agent (`serve_steward`).
 
 This file is shipped as it is to the facility (hpc_bridge.node_install) and run with its own venv's Python: the
 standard library only at import, Academy (the exchange client) only in the functions that run on the node. `Node` is
@@ -1767,9 +1769,9 @@ def steward_agent(st: Steward, watch: CredentialWatch, slot: Slot) -> Any:   # p
                     st.keep_state()
             else:   # run again (a newer credential, or the node's next shared process): up again, said at once
                 await self._beat()
-            if st.early:   # a SIGTERM that came before it was up: reported now
+            if st.early and st.reason is None:   # a SIGTERM that came before it was up: reported now
                 await self._ending(*st.early[0])
-            elif (st.exited or st.reason is not None) and not st.finished:
+            if (st.exited or st.reason is not None) and not st.finished:
                 await self._terminal()   # claimed while no agent ran (its credential refused): said now
             while not shutdown.is_set():
                 try:

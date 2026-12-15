@@ -179,6 +179,44 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **Stewards, step 6: rotation, one shared steward process per node, and an agent run again after a 403 (behind
+  `HPC_BRIDGE_STEWARDS`, default off)** (vault `Planned/Stewards.md` §15, `Modules/stewards.md`,
+  `Modules/counterpart.md`; `src/hpc_bridge/stewards.py`, `counterpart.py`, `jobs.py`, `ledger.py`, `server.py`,
+  `config.py`; proof `tests/test_stewards_step6.py`, `tests/test_steward_exchange.py`, `tests/test_stewards.py`; fake
+  cells `steward_rotation`, `steward_shared_node`). With the flag off every config, wire hash, script and answer is
+  byte for byte what it was. Old → new:
+  - a record whose walltime plus an hour outlived the 48 h exchange token got no steward (`token_short`) → while any
+    record that carries a steward is open, the facility home's 0600 credential and its `credential.exp` are rewritten
+    once the one this process wrote has under 28 h left (every ~20 h): on SSH by a function task on the free login
+    shape (a loop, every 15 min, only while the login shape is up — never brought up to rotate); on a facility
+    endpoint by ONE task to the session's block, sent only at an idle moment within 10 s of the block's own answer to
+    a command of ours (it starts no block, holds none) — and a stop's drain waits for it as for the lay-down. A
+    placement's token must now last only until the next rotation (`_cover`): `token_short` is lifted on SSH and for a
+    facility session block; a facility POOL (no task of its own) keeps it, as does a token handed in that cannot reach
+    the next rotation;
+  - the exchange refusing a steward's token (a 403/401: it lapsed while no hpc-bridge ran) ended the steward → it waits,
+    silent, for a NEWER usable credential (present, 0600, not past `credential.exp`, not the refused one) and runs
+    again as the SAME agent — its registration and mailbox kept (`terminate_on_error` off), its `seq` going on — so
+    hpc-bridge reads one steward that was silent a while, never a new run's; a credential refused at registration (a
+    loose file, an expired one) waits the same way;
+  - a job's steward was a process of its own (~80 MB), so an array got none (`array`) and a slice under 4 GB a node got
+    none (`small`) → it is an AGENT of its node's ONE shared steward process: job.sh's keeper (a background subshell)
+    runs `counterpart.py --role steward --attach`, which hands the node's spool (`~/.hpc-bridge/counterpart/nodes/
+    <host>/agents/<job>.json`) the job's request and either leaves (a node process runs) or becomes it (`host.lock`:
+    one at a time). Each agent keeps its own identity, mailbox, events and `end()` (its own job or array task only);
+    the node process runs in the allocation of the job that started it, so it ends with that job and the other jobs'
+    keepers start the next one, which takes their agents over as the same agents (`steward.state` beside job.sh).
+    `array` is gone; the footprint rule (4 GB a node) now says whether a job may CARRY its node's process
+    (`Placement.may_host`) — a job under it still gets its steward, served once a job that may carry the process runs
+    on that node. job.sh's TERM trap notes the signal beside the script (`steward.term`), and its last wait is for
+    `steward.done`. An array's status speaks of its tasks' stewards one by one (`Its steward of task N …`, at most 5
+    named, never asked, never tied to the job's end);
+  - the ledger's `steward.native` of a PBS array task is its own subjob id (`<id>[<task>].<server>`), as Slurm's is
+    `<id>_<task>` (no schema change).
+  - TEST ONLY (the fake cluster's cells): `HPC_BRIDGE_STEWARD_TEST_TOKEN_S` mints a stand-in exchange token of that life
+    and scales every token clock to it; `HPC_BRIDGE_STEWARD_TEST_HOST_GB` lowers the floor a job needs to carry its
+    node's process. The fake exchange refuses an expired stand-in (`agentic/fakecluster/exchange_expiry.py`, a
+    scenario's `EXCHANGE_EXPIRY`); node action `steward_ps` counts a compute node's steward processes.
 - **The node program's second role, `steward`: a job's witness** (the job stewards' step 3a, the node side; vault
   `Modules/counterpart.md`, design `Planned/Stewards.md` §2, §3; `src/hpc_bridge/counterpart.py`; proof
   `tests/test_steward_node.py`, `tests/test_steward_exchange.py`). A `submit_job` job starts it when stewards are on

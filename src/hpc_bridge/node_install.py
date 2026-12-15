@@ -111,8 +111,11 @@ def install_cmd(cfg: dict[str, Any], *, python: bool = False) -> str:
             f'{PRUNE_JOBS}echo HPCB_CP_READY')
 
 
-# a block's steward keeps its log and marker under jobs/<its job's id> (stewards.snippet): pruned after 7 days
-PRUNE_JOBS = 'find "$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null; '
+# a block's steward keeps its log and marker under jobs/<its job's id> (stewards.snippet): pruned after 7 days; and
+# a job's request in its node's spool (nodes/<host>/agents/, counterpart.run_attach) that no node process ever served
+# and dropped (step 6): pruned after 7 days too
+PRUNE_JOBS = ('find "$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null; '
+              'find "$d/nodes" -path "*/agents/*.json" -mtime +7 -exec rm -f {} + 2>/dev/null; ')
 
 
 async def write_credential(app: AppCtx, tok: str, expires_at: float | None = None) -> None:

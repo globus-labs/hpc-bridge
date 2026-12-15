@@ -156,6 +156,28 @@ async def test_the_rotation_loop_starts_with_a_mailbox_and_ends_with_nothing_ope
     assert looks == ["look"]
 
 
+async def test_a_blocks_or_campaigns_row_starts_the_rotation_loop_too(ssh, monkeypatch):
+    """An SSH block or campaign placed after the bind's look (which found nothing open and ended) restarts the loop:
+    its row (keep_box, which use_block calls under app.lock: a task scheduled, never awaited)."""
+    ssh.app.batch_autoloop = True
+    looks: list[str] = []
+
+    async def rotate(app):
+        looks.append("look")
+        return "none"
+
+    monkeypatch.setattr(stewards, "rotate", rotate)
+    stewards.keep_box(ssh.app, "campaign", "camp-0123456789ab",
+                      stewards.Prepared(stewards.Placement(MAILBOX, None), "http://x"))
+    task = stewards.local(ssh.app).rotation
+    assert task is not None
+    await asyncio.wait_for(task, 5)
+    assert looks == ["look"]
+    stewards.local(ssh.app).rotation = None
+    stewards.keep_box(ssh.app, "block", "e/1", stewards.Prepared(stewards.Placement(None, "small")))
+    assert stewards.local(ssh.app).rotation is None                       # no mailbox: nothing to rotate for
+
+
 # ---- part 1: rotation on a facility endpoint -------------------------------------------------------------------------
 
 async def test_a_facility_session_block_outliving_the_token_gets_a_steward_but_a_pool_does_not(monkeypatch, hub,

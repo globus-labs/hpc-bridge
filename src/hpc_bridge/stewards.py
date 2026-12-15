@@ -47,6 +47,15 @@ This module, for Jobs-mode jobs on SSH routes:
 - `end_facility`: a facility stop's `end()` (server._stop_mep, once drained) to each record's newest steward only; a
   facility pool's stop is `pool.StewardChannel`.
 
+…and step 6 (vault `Planned/Stewards.md` §15):
+- `rotate` / `ensure_rotation` / `rotate_soon`: while a record that carries a steward is open, the facility home's
+  credential is rewritten once the one this process wrote there has under ROTATE_LEFT_S left — over the free login
+  shape on SSH, by one task riding right behind a facility block's own answer — so `token_short` is lifted where it
+  rotates (`_cover`). Never a block started, held or extended to rotate.
+- a job's steward is an agent of its node's ONE shared steward process (hpc_bridge.counterpart `--attach`): `place`
+  gives a job `Placement.may_host` (whether it may carry that process) in place of `small`, and arrays get stewards,
+  their evidence per task (`evidence(…, array=True)`).
+
 "No steward" is a first-class path. With stewards off (AppCtx.stewards) `place` writes no row and reaches nothing, and
 the job's script is byte for byte what it was; with them on, every placement can answer none, and every reader takes
 absent evidence as the normal case. Steward evidence never writes a job, block, campaign or envelope row.
@@ -814,6 +823,7 @@ def keep_box(app: AppCtx, kind: str, ref: str, prep: Prepared) -> None:
         return
     if got.mailbox:
         prep.used = True
+        ensure_rotation(app)   # (a task scheduled, never awaited: safe under app.lock, where use_block calls this)
 
 
 async def discard(app: AppCtx, prep: Prepared | None) -> None:
@@ -1210,7 +1220,7 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
 
     loc = local(app)
     try:
-        tok, why = await _token(app, walltime_s + exchange.TOKEN_MARGIN_S, wait_s=PLACE_BUDGET_S)
+        tok, why = await _token(app, walltime_s + _margin(), wait_s=PLACE_BUDGET_S)
         if why is not None:
             return why
         exp = loc.token[1] if tok is not None and loc.token is not None else None
@@ -1452,7 +1462,7 @@ async def _read(app: AppCtx, kind: str, ref: str, *, budget_s: float) -> str:
     if box is None or not box.get("mailbox") or box.get("closed_at") is not None:
         return "none"
     deadline = time.monotonic() + budget_s
-    await _token(app, exchange.TOKEN_MARGIN_S, wait_s=budget_s)   # the login's, when the client's is short
+    await _token(app, _margin(), wait_s=budget_s)   # the login's, when the client's is short
     ex = exchange.exchange_of(app)
     if box.get("exchange") and box["exchange"] != ex.url:
         led.read_result(kind, ref, ok=False, error=f"its mailbox is on another exchange ({box['exchange']})",
@@ -1504,7 +1514,7 @@ async def ask(app: AppCtx, kind: str, ref: str, *, budget_s: float | None = None
     if newest is None or next(r for r in rows if r["agent"] == newest)["state"] != "up":
         return {}
     deadline = time.monotonic() + budget
-    await _token(app, exchange.TOKEN_MARGIN_S, wait_s=budget)   # the login's, when the client's is short
+    await _token(app, _margin(), wait_s=budget)   # the login's, when the client's is short
     ex = exchange.exchange_of(app)
     left = deadline - time.monotonic()
     if left <= 0.1:

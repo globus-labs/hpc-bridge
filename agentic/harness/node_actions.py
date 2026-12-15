@@ -43,6 +43,8 @@ The steward cells (harness/steward_checks.py) add three more kinds:
 - COMPUTE actions act on a compute node's container, named by its hostname (`c1`, `c2`, …): `node_kill` — `docker kill`,
   the node gone at once as if its power failed (no auto-restart: a killed container counts as stopped by hand), its
   scheduler left to notice; undone by `node_start` (`docker start`: the node boots and rejoins).
+- COMPUTE READS change nothing: `steward_ps` lists the pool user's steward processes on a compute node, and their
+  count (step 6: one shared steward process per node).
 - EXCHANGE actions act on the cell's own Academy exchange container (run_smoke.sh's `hpcb-exchange-<run id>`, handed in
   as `--exchange`), named by the host `exchange`: `exchange_off` — `docker stop` (it was started `--rm`, so it is gone:
   its name no longer resolves). Never undone: the cell's exchange ends with the cell.
@@ -99,6 +101,11 @@ QUEUE_CONTROLLERS = (CONTROLLER, "pbsserver")   # a queue action's host: Slurm's
 # COMPUTE actions: `docker <verb>` of a compute node's container, by its hostname (c1, c2, … in every compose file)
 COMPUTE_ACTIONS = {"node_kill": "kill", "node_start": "start"}
 _COMPUTE_HOST = re.compile(r"^c[0-9]{1,2}$")
+# COMPUTE READS (step 6): a root command in a compute node's container that changes nothing — `steward_ps`: the pool
+# user's steward processes on that node (`HPCB_STEWARD_PS <pid> <its command line>` each, then their count): how a cell
+# sees ONE shared steward process per node serving every job's steward there
+COMPUTE_READS = {"steward_ps": "ps -u {user} -o pid=,args= | awk '/counterpart[.]py --role steward/ "
+                               "{n++; print \"HPCB_STEWARD_PS\", $0} END {print \"HPCB_STEWARD_PS_COUNT\", n+0}'"}
 # EXCHANGE actions: `docker <verb>` of the cell's own exchange container (run_smoke.sh hands its name in: --exchange)
 EXCHANGE_ACTIONS = {"exchange_off": "stop"}
 EXCHANGE_HOST = "exchange"
@@ -223,6 +230,13 @@ class Server:
             rc, out = self._service(host, COMPUTE_ACTIONS[action])
             self._undo_after(rc, action, host)
             return rc, out
+        if action in COMPUTE_READS:
+            if not _COMPUTE_HOST.match(host):
+                return 2, f"{action} reads a compute node (c1, c2, …), not {host!r}"
+            container = self._containers().get(host)
+            if not container:
+                return 2, f"no running container answers to the hostname {host!r}"
+            return self._execute(container, COMPUTE_READS[action].replace("{user}", self.user))
         if action in EXCHANGE_ACTIONS:
             if host != EXCHANGE_HOST:
                 return 2, f"{action} acts on the cell's exchange (host {EXCHANGE_HOST!r}), not {host!r}"
@@ -243,7 +257,7 @@ class Server:
             return rc, out
         if action not in ACTIONS:
             return 2, (f"unknown node action {action!r} (have: "
-                       f"{sorted({*ACTIONS, *SERVICE_ACTIONS, *COMPUTE_ACTIONS, *EXCHANGE_ACTIONS})})")
+                       f"{sorted({*ACTIONS, *SERVICE_ACTIONS, *COMPUTE_ACTIONS, *COMPUTE_READS, *EXCHANGE_ACTIONS})})")
         if action in QUEUE_ACTIONS:
             if host not in QUEUE_CONTROLLERS:
                 return 2, f"{action} runs on the scheduler's controller ({' or '.join(QUEUE_CONTROLLERS)}), not {host!r}"

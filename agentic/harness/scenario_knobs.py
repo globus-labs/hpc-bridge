@@ -16,6 +16,8 @@
                                                    #   scenario's WORLD_CHECKS read the samples in the jail
     HPCB_KNOB_NODE_ACTIONS=1                       # NODE_ACTIONS = True -> run_smoke.sh serves the script's node actions
                                                    #   (harness/node_actions.py: a login node's sshd off / on, as root)
+    HPCB_KNOB_EXCHANGE_EXPIRY=1                    # EXCHANGE_EXPIRY = True -> the cell's exchange refuses hpc-bridge's
+                                                   #   test-only stand-in tokens once expired (fakecluster/exchange_expiry.py)
 
 Everything else a scenario declares (EXTRA_ENV, SEED_FACILITY_CACHE, …) is applied INSIDE the container
 by run.py. Scenario modules import only `invariants` (pure), so this is importable on the host."""
@@ -89,6 +91,10 @@ def main(argv: list[str]) -> int:
     # harness/node_actions.py on the host, which docker-execs into the node's container). Fake target only.
     if getattr(mod, "NODE_ACTIONS", False):
         print("HPCB_KNOB_NODE_ACTIONS=1")
+    # EXCHANGE EXPIRY (the steward rotation cell): the cell's exchange refuses hpc-bridge's test-only stand-in tokens
+    # once past their expiry (fakecluster/exchange_expiry.py, run_smoke.sh). A profile with an exchange only.
+    if getattr(mod, "EXCHANGE_EXPIRY", False):
+        print("HPCB_KNOB_EXCHANGE_EXPIRY=1")
     return 0
 
 

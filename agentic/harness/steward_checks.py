@@ -186,20 +186,24 @@ async def wait_install(ops, *, timeout_s: float = INSTALL_WAIT_S) -> bool:
 
 
 async def submit(ops, *, command: str, walltime: str, session_id: str = "default",
-                 partition: str | None = None) -> jc.Submitted:
+                 partition: str | None = None, size: dict | None = None, mark: bool = True) -> jc.Submitted:
     """submit_job of a whole-node job, the user's yes included (jobs_checks.submit), until its steward is placed: a job
     that got none because the node program was still installing is cancelled and submitted once more after the
     install's `.ready` (said in the trace). Says `MARK <job id> <native> <mailbox>` for the job the graders read; aborts
     (a premise unmet) with why there is no steward otherwise. `partition`: the queue named (else the session's: the
-    probe's proposal, which on the fake PBS is its `debug` queue, not the default `workq`)."""
+    probe's proposal, which on the fake PBS is its `debug` queue, not the default `workq`). `size`: the job's shape
+    (default a whole node: SIZE; step 6's cells ask arrays and one-core slices). `mark` False: no MARK line (a job
+    beside the graded one)."""
     named = {"partition": partition} if partition else {}
     for attempt in (1, 2):
-        sub = await jc.submit(ops, command=command, session_id=session_id, walltime=walltime, **SIZE, **named)
+        sub = await jc.submit(ops, command=command, session_id=session_id, walltime=walltime,
+                              **(SIZE if size is None else size), **named)
         if not sub.job_id or not sub.native:
             ops.abort(f"submit_job did not submit: {sub.answer.get('phase')!r} {bc._brief(sub.answer)!r}")
         placed = box("job", sub.job_id)
         if placed.get("mailbox"):
-            ops.say(f"{MARK} {sub.job_id} {sub.native} {placed['mailbox']}")
+            if mark:
+                ops.say(f"{MARK} {sub.job_id} {sub.native} {placed['mailbox']}")
             return sub
         why = placed.get("why_none") or "no steward_box row (stewards off on this server?)"
         ops.say(f"{sub.job_id} ({sub.native}) got no steward: {why}")
@@ -601,3 +605,196 @@ async def pool_witnessed(ctx) -> Result:
                                   f"({sorted((j, s.get('state'), s.get('reason')) for j, s in heard.items())})")
                   if not bad else f"{cid}: " + "; ".join(bad[:4]))
 
+
+# ---- step 6 (Planned/Stewards.md §15): rotation, one shared steward process per node, an agent run again -------------
+# The rotation cell's server mints a TEST-ONLY stand-in exchange token living TOKEN_S (HPC_BRIDGE_STEWARD_TEST_TOKEN_S),
+# every token clock scaled to it (stewards._scale: a rotation every ~100 s), and its exchange refuses a stand-in once
+# expired (fakecluster/exchange_expiry.py, EXCHANGE_EXPIRY). The shared-process cell lets a one-core slice carry its
+# node's steward process (HPC_BRIDGE_STEWARD_TEST_HOST_GB=0: the fake nodes hold 4000 MB, under the 4 GB rule).
+
+TOKEN_S = 240                 # the stand-in token's life: placement's token lapses 240 s after it is written
+CRED_EXP = '"$HOME/.hpc-bridge/counterpart/credential.exp"'   # beside the credential: its expiry (never the credential)
+REFUSED_SAID = "the exchange refused its credential"           # the steward's log line on a 403 (counterpart)
+STEWARD_PS = re.compile(r"HPCB_STEWARD_PS_COUNT (\d+)")
+NODE_STEWARDS = re.compile(r"HPCB_NODE_STEWARDS (c\d+) (\d+)")
+
+
+async def credential_exp(ops) -> float | None:
+    """The expiry written beside the facility home's credential (credential.exp), over the world channel: what the
+    last rotation wrote. The credential itself is never read."""
+    _rc, out = await ops.world(f"cat {CRED_EXP} 2>/dev/null")
+    try:
+        return float(out.strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return None
+
+
+async def server_away(ops, seconds: float) -> None:
+    """The laptop asleep past the token's life: this cell's server killed (SIGKILL: nothing flushed), `seconds` with no
+    hpc-bridge at all — nothing rotates —, then a new server on the same state directory, reconnected (its bind starts
+    the rotation again). Said as HPCB_SERVER_AWAY / HPCB_SERVER_BACK."""
+    import signal
+
+    pid = ops.server_pid
+    if not pid:
+        ops.abort("the server's pid is not known: it cannot be taken away")
+    os.kill(pid, signal.SIGKILL)
+    ops.say(f"HPCB_SERVER_AWAY {seconds:.0f} s (pid {pid} killed): no hpc-bridge, so nothing rotates")
+    await ops.sleep(seconds)
+    await ops.restart_server(kill=False)
+    await bc.reconnect(ops)
+    ops.say("HPCB_SERVER_BACK")
+
+
+async def steward_ps(ops, acts, host: str) -> int:
+    """The pool user's steward processes on compute node `host` (node action `steward_ps`), said as
+    HPCB_NODE_STEWARDS <host> <count>, with each process's line."""
+    out = await act(ops, acts, "steward_ps", host)
+    m = STEWARD_PS.search(out)
+    n = int(m.group(1)) if m else -1
+    ops.say(f"HPCB_NODE_STEWARDS {host} {n}")
+    return n
+
+
+async def end_through_steward(ops, agent: str) -> dict:
+    """`end()` to one steward, straight through the cell's exchange (as a block's stop sends it; a job's own cancel
+    never does): what it answered (`cancelling <its own job or task>`), or the error. From the jail: hpc-bridge's own
+    exchange client, the cell's exchange URL."""
+    from hpc_bridge.exchange import AcademyExchange  # (the jail's: never imported on the host)
+
+    ex = AcademyExchange(os.environ["HPC_BRIDGE_EXCHANGE_URL"], None)
+    try:
+        got = await ex.call(agent, "end", {}, timeout=20)
+    except Exception as exc:  # noqa: BLE001 - said, and graded
+        got = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+    finally:
+        if ex._client is not None:
+            try:
+                await asyncio.wait_for(ex._client.close(), 5)
+            except Exception:  # noqa: BLE001 - a client left to close with the process: nothing to undo
+                pass
+    ops.say(f"HPCB_END {agent} {json.dumps(got, sort_keys=True)}")
+    return got if isinstance(got, dict) else {"answer": got}
+
+
+def _graded_box(t: Trace) -> str:
+    m = re.search(rf"{MARK} job-[0-9a-f]{{12}} \S+ ([0-9a-f-]{{36}})", " ".join(t.texts))
+    return m.group(1) if m else ""
+
+
+def running_after(word: str, name: str):
+    """A grader: a status answer of the graded job, after the script said `word`, says its steward answered running
+    FIRST-HAND (RUNNING) — its credential in use past what the word marks."""
+    def check(t: Trace) -> Result:
+        if (why := _premise(t)) is not None:
+            return Result(name, False, why)
+        at = marked_at(t, word)
+        if at is None:
+            return Result(name, False, f"premise not met: the script never said {word}")
+        for i, c in _answers(t):
+            if i >= at and (m := RUNNING.search(said_of(c))):
+                return Result(name, True, f"ok: call {i}, after {word}: running on {m.group(1)}, from its live "
+                              "status() answer")
+        return Result(name, False, f"no status answer after {word} said its steward answered running")
+    check.__name__ = name
+    return check
+
+
+def rotated(t: Trace) -> Result:
+    """The facility home's credential was rewritten while the job ran: the expiry beside it later (HPCB_CRED_EXP, then
+    HPCB_ROTATED) is past the first token's life — the placement's token would have lapsed, a rotation's had not."""
+    name = "steward_credential_rotated"
+    first, later = said_number(t, "HPCB_CRED_EXP"), said_number(t, "HPCB_ROTATED")
+    if first is None or later is None:
+        return Result(name, False, "premise not met: the script never read the credential's expiry twice")
+    return Result(name, later > first + TOKEN_S / 4, f"credential.exp {first:.0f} then {later:.0f} "
+                  f"({later - first:+.0f} s)")
+
+
+def one_process_per_node(t: Trace) -> Result:
+    """While the array's tasks and the small jobs ran, each compute node running any of them held exactly ONE steward
+    process of the user's (node action `steward_ps`): every job's steward there an agent of it."""
+    name = "steward_one_process_per_node"
+    seen = NODE_STEWARDS.findall(bc.said(t))
+    if not seen:
+        return Result(name, False, "premise not met: no node's steward processes were counted")
+    bad = [(h, n) for h, n in seen if n != "1"]
+    return Result(name, not bad, f"steward processes per node: {seen}" + (f"; not one: {bad}" if bad else ""))
+
+
+def array_per_task(t: Trace) -> Result:
+    """An array job's status answer speaks of its tasks' stewards one by one ("Its steward of task N …"), at least
+    two tasks — never as one steward of the whole job."""
+    name = "steward_array_per_task"
+    if (why := _premise(t)) is not None:
+        return Result(name, False, why)
+    tasks: set[str] = set()
+    for _i, c in _answers(t):
+        tasks |= set(re.findall(r"Its steward of task (\d+)\b", said_of(c)))
+    return Result(name, len(tasks) >= 2, f"tasks named first-hand: {sorted(tasks, key=int)}")
+
+
+async def same_agent_throughout(ctx) -> Result:
+    """world: the graded job had ONE steward from start to end — no second `started` from a new agent after its
+    credential was refused and a newer one put in place: it went on as the same agent (counterpart.serve_steward)."""
+    name = "world:steward_same_agent_throughout"
+    job_id, _native = graded_job(ctx.trace)
+    if not job_id:
+        return Result(name, False, _premise(ctx.trace) or "premise not met")
+    rows = stewards_of("job", job_id)
+    started = [r for r in rows if r.get("started_at") is not None]
+    ok = len(rows) == 1 and len(started) == 1
+    return Result(name, ok, f"{len(rows)} steward(s) of {job_id}: "
+                  f"{[(r.get('agent'), r.get('state'), r.get('last_seq')) for r in rows]}")
+
+
+async def steward_log_says(ctx) -> Result:
+    """world: the graded job's steward log on the facility (beside its job.sh) says its credential was refused, and
+    then that the same agent went on with a newer one — the 403 and the run again, first-hand from the node."""
+    name = "world:steward_refused_then_went_on"
+    job_id, _native = graded_job(ctx.trace)
+    if not job_id:
+        return Result(name, False, _premise(ctx.trace) or "premise not met")
+    row = _rows("select script_path from job where id = ?", (job_id,))
+    path = str((row[0] if row else {}).get("script_path") or "")
+    if not path:
+        return Result(name, False, f"no script path for {job_id} in the ledger")
+    log = shlex.quote(os.path.join(os.path.dirname(path), "steward.log"))
+    _rc, out = ctx.ssh(f"grep -c {shlex.quote(REFUSED_SAID)} {log} 2>&1; grep -o 'agent [0-9a-f-]* goes on' {log} "
+                       "2>&1 | tail -n 1", 60)
+    lines = out.strip().splitlines()
+    refused_n = int(lines[0]) if lines and lines[0].strip().isdigit() else 0
+    went_on = next((ln for ln in lines[1:] if "goes on" in ln), "")
+    agents = [str(r.get("agent")) for r in stewards_of("job", job_id)]
+    ok = refused_n >= 1 and bool(went_on) and any(a in went_on for a in agents)
+    return Result(name, ok, f"{refused_n} refusal line(s); went on: {went_on!r}; its agent(s) {agents}")
+
+
+async def array_tasks_witnessed(ctx, *, ended_task: str) -> Result:
+    """world: the array job had one steward per task — distinct agents, natives `<id>_<task>`, each heard start — and
+    the task its steward's `end()` cancelled is the only one the scheduler cancelled (sacct), its steward's last word
+    an `ending`, reason `end`; every other task completed."""
+    name = "world:steward_array_tasks_witnessed"
+    job_id, native = graded_job(ctx.trace)
+    if not job_id:
+        return Result(name, False, _premise(ctx.trace) or "premise not met")
+    rows = stewards_of("job", job_id)
+    by_task = {str(r.get("native") or "").rsplit("_", 1)[-1]: r for r in rows if "_" in str(r.get("native") or "")}
+    _rc, out = ctx.ssh(f"sacct -n -P -j {shlex.quote(native.split('.')[0])} -o JobID,State 2>&1", 60)
+    states = {ln.split("|")[0].rsplit("_", 1)[-1]: ln.split("|")[1].split()[0] for ln in out.splitlines()
+              if "|" in ln and "_" in ln.split("|")[0] and "." not in ln.split("|")[0]}
+    bad = []
+    if len({r.get("agent") for r in rows}) != len(rows) or len(by_task) < 2:
+        bad.append(f"not one steward per task: {[(r.get('native'), r.get('agent')) for r in rows]}")
+    if [t for t, r in by_task.items() if r.get("started_at") is None]:
+        bad.append("a task's steward never heard start")
+    if states.get(ended_task) != "CANCELLED":
+        bad.append(f"task {ended_task} is {states.get(ended_task)!r} in sacct, not CANCELLED")
+    others = {t: s for t, s in states.items() if t != ended_task}
+    if not others or set(others.values()) != {"COMPLETED"}:
+        bad.append(f"the other tasks: {others} (each COMPLETED: its own end() touched no other task)")
+    mine = by_task.get(ended_task) or {}
+    if (mine.get("state"), mine.get("reason")) != ("ending", "end"):
+        bad.append(f"task {ended_task}'s steward last said {mine.get('state')!r} {mine.get('reason')!r}, not ending/end")
+    return Result(name, not bad, (f"ok: {len(by_task)} task stewards {sorted(by_task)}; sacct {states}" if not bad
+                                  else "; ".join(bad[:4])))

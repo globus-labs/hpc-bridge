@@ -554,10 +554,12 @@ def _mini_job(tmp_path: Path, home: Path, name: str, box: str, payload: str, env
     return proc, d
 
 
-def _attaches() -> list[int]:
-    """The live processes running the node program's attach (a node process, or an attach still handing its request)."""
+def _attaches(home: Path) -> list[int]:
+    """The live processes running this test's node program's attach (a node process, or an attach still handing its
+    request): its counterpart.py under `home` only, so another test run's never counts."""
     out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "command="], capture_output=True, text=True).stdout
-    return [int(ln.split()[0]) for ln in out.splitlines() if "--role steward --attach" in ln and "counterpart.py" in ln]
+    me = str(home / ".hpc-bridge" / "counterpart" / "counterpart.py")
+    return [int(ln.split()[0]) for ln in out.splitlines() if "--role steward --attach" in ln and me in ln]
 
 
 async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and_end_and_hands_over(tmp_path):
@@ -600,7 +602,8 @@ async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and
         host = int((spool / "host.pid").read_text().split()[0])
         # ONE steward process on the node (the other jobs' attaches handed their requests in and left; under a loaded
         # test run one may take a moment to exit)
-        await _until(lambda: _attaches() == [host], s=20, what=f"not one steward process: {_attaches()} (host {host})")
+        await _until(lambda: _attaches(home) == [host], s=20,
+                     what=f"not one steward process: {_attaches(home)} (host {host})")
         agents = {t: json.loads((d / f"steward.up{t}").read_text())["agent"]
                   for t, d in ((".1", da), (".2", db), ("", dc))}
         assert len(set(agents.values())) == 3                                    # each job its own agent
@@ -642,14 +645,14 @@ async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and
                 answered = await reader.call(agents[".2"], "status", {}, timeout=10)
                 break
         assert answered is not None and answered["cancel_id"] == "6000_2", answered
-        await _until(lambda: len(_attaches()) == 1, s=20, what=f"not one steward process after the handover: "
-                     f"{_attaches()}")
+        await _until(lambda: len(_attaches(home)) == 1, s=20, what=f"not one steward process after the handover: "
+                     f"{_attaches(home)}")
     finally:
         for p in procs:
             if p.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(p.pid, 9)
-        for pid in _attaches():
+        for pid in _attaches(home):
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, 9)
         await _close(None, (maker, reader), ex)
