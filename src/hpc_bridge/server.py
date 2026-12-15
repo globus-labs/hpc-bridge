@@ -142,6 +142,7 @@ from .notices.block import (
     _billed_bounds_note,
     _block_left_s,
     _dispatch_error_suffix,
+    _held_off_notice,
     _logged_refusal_notice,
     _login_check_notice,
     _login_expired_notice,
@@ -195,6 +196,7 @@ from .notices.stop import (
 from .profile import Profile
 from .reach import with_open_work
 from .runner import (
+    HANDLES_UNREAD,
     GlobusRunner,
     _no_account_failure,
     _submit_rejected,
@@ -1204,6 +1206,9 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
                                     scheduler=getattr(app.facility, "scheduler", None), user=app.worker_user)
         if shape == "login":   # no allocation on a login node: what the service says of its check, once looked up
             notice = _login_check_notice(rt.last_canary) or notice
+        held_off = rt.last_canary is not None and rt.last_canary.error == HANDLES_UNREAD
+        if held_off:   # after a sleep its open commands could not be read: held off, nothing is allocating (U1)
+            notice = _held_off_notice()
         if (verdict := _cold_verdict(app, rt, state, applied, repaired, eid=eid,
                                      receipt_terms=receipt_terms)) is not None:
             return verdict
@@ -1219,7 +1224,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
                 "by the facility (not hpc-bridge), so nothing here restarts it: contact the facility / "
                 "check its status page, then try again."
             )
-        notice = repaired + notice + _dispatch_error_suffix(rt.last_canary)
+        notice = repaired + notice + ("" if held_off else _dispatch_error_suffix(rt.last_canary))
     if receipt_terms is not None:   # the earlier server's block it reused, or those still billing beside it
         notice = earlier.receipt(app, rt) + (notice or "")
     if applied.ignored_partition is not None:
@@ -5099,14 +5104,21 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
         if resolved is not None:
             return resolved
         handle = app.tasks[task_id]  # resolved is None => the still-running handle is present
-        fut, ceiling_s, cancelled, reset = handle.future, handle.ceiling_s, handle.client_cancelled, handle.reset
+        ceiling_s, cancelled, reset = handle.ceiling_s, handle.client_cancelled, handle.reset
     # A poll_task call cancelled anywhere below drops nothing: the handle is only ever popped once the task resolved
     # (or its endpoint is gone), and a cancellation propagates past every await here.
     if wait > 0:
-        try:
-            await wait_result(fut, wait)
-        except Exception:  # noqa: BLE001 - the re-resolve reads the true state (done / failed / cancelled / timeout)
-            pass
+        # in slices, each on the handle's CURRENT future: another call may settle it from a look meanwhile, into a
+        # future of our own (warmth._settle_handle) — the SDK's it captured would never resolve (review round 4)
+        until = time.monotonic() + wait
+        while (left := until - time.monotonic()) > 0:
+            cur = app.tasks.get(task_id)
+            if cur is None or cur.future.done():
+                break
+            try:
+                await wait_result(cur.future, min(left, 1.0))
+            except Exception:  # noqa: BLE001 - the re-resolve reads the true state (done / failed / cancelled)
+                pass
         async with app.lock:
             resolved = _resolve_task(app, task_id)
             if resolved is not None:
@@ -5166,9 +5178,11 @@ async def _look_up_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     if look is None or look.state not in ("success", "failed"):
         return None
     async with app.lock:
-        if app.tasks.get(task_id) is not handle or handle.future is not sdk_future:
-            return None   # another poll claimed or settled it meanwhile: this one reads as it would have
-        warmth._settle_handle(app, handle, look)
+        if app.tasks.get(task_id) is not handle:
+            return None   # another poll claimed it meanwhile: this one reads as it would have
+        if handle.future is sdk_future:
+            warmth._settle_handle(app, handle, look)
+        # (else another call settled it meanwhile: its own future carries the verdict — review round 4)
         out = warmth._resolve_task(app, task_id)
     if out is not None:
         note = ("its result was read from Globus Compute by its task id: the result stream to this server had not "

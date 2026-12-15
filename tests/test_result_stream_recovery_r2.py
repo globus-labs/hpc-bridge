@@ -22,7 +22,7 @@ import pytest
 from hpc_bridge import runner as runner_mod
 from hpc_bridge import server, stewards, warmth
 from hpc_bridge.lifecycle import EndpointState
-from hpc_bridge.runner import STREAM_UNKNOWN, GlobusRunner
+from hpc_bridge.runner import HANDLES_UNREAD, STREAM_UNKNOWN, GlobusRunner
 from hpc_bridge.server import _ensure_endpoint_up, _poll_task, _run_shell
 from tests.test_result_stream_recovery import _CANARY_OUT, _DeadStream, _Res, _runner, _sent_earlier, _Service
 from tests.test_result_stream_recovery_r1 import _app, _Watcher
@@ -117,7 +117,7 @@ async def test_s3_with_the_service_unreadable_no_check_is_sent_and_the_state_is_
     st = await _ensure_endpoint_up(app, shape="login")
     rt = app.shapes["login"]
     assert sum(len(m.sent) for m in made) == sends               # no check
-    assert rt.last_canary is not None and rt.last_canary.error == STREAM_UNKNOWN and st.status == "provisioning"
+    assert rt.last_canary is not None and rt.last_canary.error == HANDLES_UNREAD and st.status == "provisioning"
     assert rt.handles_unproven                                   # looked up again next call
 
 

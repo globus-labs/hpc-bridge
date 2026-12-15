@@ -8,11 +8,12 @@ from ..config import SYNC_WAIT_S
 from ..context import AppCtx, ShapeRuntime
 from ..lifecycle import BlockState
 from ..models import ShellOutcome, Submission
-from ..runner import CanaryResult, _no_account_failure, _submit_rejected
+from ..runner import HANDLES_UNREAD, CanaryResult, _no_account_failure, _submit_rejected
 from ..scheduler_ops import _submission_refused
 from ..terms import block_terms
 from .block import (
     _dispatch_error_suffix,
+    _held_off_notice,
     _login_expired_notice,
     _no_account_notice,
     _rejected_notice,
@@ -39,6 +40,8 @@ def _cold_outcome(block: BlockState, canary: CanaryResult | None = None, *, app:
         notice = (_rejected_notice(app, rt, canary) if app is not None and rt is not None else
                   _submit_rejected_notice(canary.error, submit=canary.submit, whole=canary.block_error))
         return ShellOutcome(phase="failed", block_state=block, notice="scheduler compute shape: " + notice)
+    if canary is not None and canary.error == HANDLES_UNREAD:   # held off after a sleep: nothing is allocating
+        return ShellOutcome(phase="cold_start", block_state=block, est_wait_s=60, notice=_held_off_notice())
     return ShellOutcome(
         phase="cold_start",
         block_state=block,

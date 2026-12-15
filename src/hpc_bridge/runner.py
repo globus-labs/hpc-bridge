@@ -205,6 +205,12 @@ def answered_at(look: Look, now_mono: float, sent_wall: float | None = None) -> 
 STREAM_UNKNOWN = "the result stream failed and the service could not be read"
 
 
+# The answer when, after a host sleep, the open commands a block runs could not be looked up at the service: hpc-bridge
+# holds off sending anything to that block (a check would queue behind them and read as the block gone) — no check is
+# out, nothing is allocating, and the block is not given up (warmth._confirm_worker; review round 4, U1).
+HANDLES_UNREAD = "the block's open commands from before the sleep could not be looked up"
+
+
 def check_out_still(c: CanaryResult | None) -> bool:
     """`c` says the check may still be out: it timed out, or whether it was answered is not known (`STREAM_UNKNOWN`)."""
     return c is not None and c.error in ("timeout", STREAM_UNKNOWN)
@@ -1215,7 +1221,8 @@ class GlobusRunner:
                 return _failed_canary(exc)
             self._canary_fut, self._canary_done_at, self._canary_submitted_at = fut, None, now
             self._canary_sent_wall = time.time()
-            self._sent = [(f, at) for f, at in self._sent if _may_be_queued(f)] + [(fut, self._canary_sent_wall)]
+            self._sent = [(f, at) for f, at in self._sent if _may_be_queued(f) and not self._read(f)] + [
+                (fut, self._canary_sent_wall)]
             self._sent_blocks = {id(f): self._sent_blocks.get(id(f)) for f, _ in self._sent[:-1]}
             self._taken = {id(f): self._taken[id(f)] for f, _ in self._sent[:-1] if id(f) in self._taken}
             self._sent_blocks[id(fut)] = (self.user_endpoint_config or {}).get("hpcb_block")
@@ -1310,7 +1317,14 @@ class GlobusRunner:
         future can also fail on the client's side alone (the result watcher quitting), so the caller asks the service
         by task id (warmth._check_states)."""
         client = self.task_client()
-        return [(f, client, at) for f, at in self._sent if _may_be_queued(f)]
+        return [(f, client, at) for f, at in self._sent if _may_be_queued(f) and not self._read(f)]
+
+    def _read(self, fut: Any) -> bool:
+        """A look by task id read `fut`'s verdict at the service: it is not queued any more, whatever its SDK future
+        (left pending: never written from here) says — so it leaves `sent_checks`, the record on disk and a stop's
+        evidence (review round 4, U2)."""
+        tid = getattr(fut, "task_id", None)
+        return isinstance(tid, str) and tid in self._settled
 
     def _seen(self, fut: Any) -> tuple[float, float] | None:
         key = id(fut)

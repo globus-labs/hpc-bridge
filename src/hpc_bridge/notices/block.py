@@ -12,6 +12,7 @@ from ..context import AppCtx, SentCheck, ShapeRuntime, _has_login_shape
 from ..facility.base import _REMOTE_FS_REFUSED
 from ..login import LOGIN_EXPIRED
 from ..runner import (
+    HANDLES_UNREAD,
     SCHEDULER_WORDS_MAX,
     STREAM_UNKNOWN,
     CanaryResult,
@@ -63,6 +64,19 @@ def _worker_notice(canary: CanaryResult | None) -> str | None:
 STREAM_LOST_NOTE = ("The worker had answered, but its answer never reached this server over Globus Compute's result "
                     "stream (the connection had stopped delivering — after a laptop sleep, for one): hpc-bridge read "
                     "it from the service by its task id and opened a new result connection for what comes next")
+
+# What an answer says while, after a host sleep, a block's open commands cannot be looked up (runner.HANDLES_UNREAD).
+HANDLES_UNREAD_WORDS = ("this block is running commands sent before this machine slept, and Globus Compute could not "
+                        "be read to say whether they are still running, so hpc-bridge holds off sending anything to "
+                        "the block until it can: nothing is being allocated and the block was not given up. The next "
+                        "call looks again, and a command's own result ends it too")
+
+
+def _held_off_notice() -> str:
+    """The provisioning words for `runner.HANDLES_UNREAD`, in place of "allocating nodes…" (no check is out and nothing
+    is allocating): the block is held, not lost."""
+    return f"{HANDLES_UNREAD_WORDS[:1].upper()}{HANDLES_UNREAD_WORDS[1:]}."
+
 
 # How long the login node's worker may take to answer a check before its answer says that is not a normal start: a new
 # login user endpoint starts, scales out on its first pass (5 s) and its worker connects in well under a minute (UEP
@@ -151,6 +165,8 @@ def _dispatch_error_suffix(canary: CanaryResult | None) -> str:
     path broke — the caller must see WHY rather than keep waiting on a block that will never come."""
     if canary is None or canary.ok or not canary.error or canary.error == "timeout":
         return ""
+    if canary.error == HANDLES_UNREAD:
+        return f" — {HANDLES_UNREAD_WORDS}"
     if canary.error == STREAM_UNKNOWN:
         return (" — the result stream to this server failed before the check's answer came, and Globus Compute could "
                 "not be read to say whether it was answered: hpc-bridge opened a new result connection and looks the "

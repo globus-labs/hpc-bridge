@@ -89,7 +89,7 @@ from .notices.phrases import personal_route_pointer
 from .notices.spend import _spend_floor_guidance, _terms_line
 from .runner import (
     CANARY_READS_S,
-    STREAM_UNKNOWN,
+    HANDLES_UNREAD,
     CanaryResult,
     GlobusRunner,
     Look,
@@ -700,7 +700,7 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         if not await _prove_handles(app, shape, runner):
             # not readable: send NO check (it would queue behind our own command on the block's worker and read as the
             # block gone) — not known, which never reaps; the handles are looked up again next call (review round 3, T1)
-            rt.last_canary = CanaryResult(ok=False, error=STREAM_UNKNOWN)
+            rt.last_canary = CanaryResult(ok=False, error=HANDLES_UNREAD)
             _void_warm(rt)
             return "provisioning"
         rt.handles_unproven = False

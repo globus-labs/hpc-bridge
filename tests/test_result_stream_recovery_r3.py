@@ -2,7 +2,7 @@
 under the round's rule — WHEN IN DOUBT, SEND NO CHECK AND NEVER REAP, and never write into the SDK's own future.
 
 T1  After a sleep, open poll handles the service cannot be read for send NO check (it would queue behind our own
-    command and read as the block gone): the state is not known (`STREAM_UNKNOWN`), never a reap; looked again next call.
+    command and read as the block gone): held off (`HANDLES_UNREAD`, round 4), never a reap; looked again next call.
 T2  A success read by task id is a success, whatever the result watcher is doing — never "pending", never a timeout.
 T3  A handle a look settles is dated by when its task ended, never by the look.
 T4  Nothing of ours is ever written into the SDK's future: a check's verdict stays in the runner, a poll handle's in a
@@ -17,7 +17,7 @@ import pytest
 from hpc_bridge import runner as runner_mod
 from hpc_bridge import server, warmth
 from hpc_bridge.lifecycle import EndpointState
-from hpc_bridge.runner import STREAM_UNKNOWN, GlobusRunner
+from hpc_bridge.runner import HANDLES_UNREAD, GlobusRunner
 from hpc_bridge.server import _poll_task
 from tests.test_result_stream_recovery import _CANARY_OUT, _DeadStream, _Res, _Service
 from tests.test_result_stream_recovery_r1 import _app, _Watcher
@@ -61,7 +61,7 @@ async def test_t1_unreadable_handles_after_a_wake_send_no_check_and_never_reap_a
     state = await warmth._confirm_worker(app, "compute", force=False)
     assert state == "provisioning" and sum(len(m.sent) for m in made) == sends   # no check
     assert rt.reap.why is None and rt.block.job == "4242" and rt.spend_confirmed  # never a reap
-    assert rt.last_canary is not None and rt.last_canary.error == STREAM_UNKNOWN
+    assert rt.last_canary is not None and rt.last_canary.error == HANDLES_UNREAD
     assert rt.handles_unproven                                                   # looked up again next call
 
 

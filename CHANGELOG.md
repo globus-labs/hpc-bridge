@@ -80,6 +80,13 @@ installed plugin only when that version changes); git tags mark releases.
     service's verdict, dated by when its task ended (it was dated by the look), and leaves the record of commands sent;
     a check's verdict stays in the runner. No result or failure is ever written into the SDK's future, which its own
     watcher may complete at the same moment.
+  - (review round 4, `tests/test_result_stream_recovery_r4.py`, each red first) a check whose verdict a look read
+    leaves `sent_checks`, so it is no longer handed on as possibly queued (a retire, the record on disk, a stop's
+    evidence, a bind elsewhere). While a block's open commands from before a sleep cannot be looked up, the answer
+    says hpc-bridge holds off sending anything to that block (`runner.HANDLES_UNREAD`) — not "allocating nodes… the
+    result stream failed": no check is out and nothing is allocating. A poll whose look meets a handle another call
+    settled meanwhile resolves from the handle's own future, and `poll_task(wait=…)` waits on the handle's current
+    future (it waited the whole time on the SDK future it first read).
 - **A block submit that exited 0, printed a job receipt or timed out no longer voids the spend confirmation: its job
   may exist**
   (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;
