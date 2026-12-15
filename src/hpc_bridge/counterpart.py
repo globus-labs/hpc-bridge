@@ -1092,15 +1092,13 @@ def node_name() -> str:
 
 
 def node_spool(hostname: str | None = None, home: str | None = None) -> str | None:
-    """This node's spool directory (made, 0700), or None where the node's name cannot name one."""
+    """This node's spool directory (made, 0700), or None where the node's name cannot name one. A directory that cannot
+    be made this time (a full home, an NFS error) raises the OSError: that is no reason to stop looking."""
     name = hostname if hostname is not None else node_name()
     if not _NODE.match(name or ""):
         return None
     d = os.path.join(home or HOME, NODES_DIR, name)
-    try:
-        os.makedirs(os.path.join(d, "agents"), mode=0o700, exist_ok=True)
-    except OSError:
-        return None
+    os.makedirs(os.path.join(d, "agents"), mode=0o700, exist_ok=True)
     return d
 
 
@@ -1151,12 +1149,20 @@ def read_requests(spool: str) -> list[dict[str, Any]]:
     return out
 
 
-def drop_request(spool: str, key: str, batch: int) -> None:
-    """A request removed — only while it is still the one for job script `batch` (a requeued run's is kept)."""
+def same_run(req: Mapping[str, Any], batch: int | None, start: str | None) -> bool:
+    """Is request `req` the run whose job script is process `batch` started at `start` (its `proc_start`)? A requeued
+    run on the same node may be given the old pid number (wrap-around, a container's deterministic pids): the start
+    time tells the two apart."""
+    return req.get("batch") == batch and req.get("batch_start") == start
+
+
+def drop_request(spool: str, key: str, batch: int | None, start: str | None) -> None:
+    """A request removed — only while it is still the one for that run's job script (`same_run`: a requeued run's,
+    even under the old pid, is kept)."""
     path = os.path.join(spool, "agents", f"{key}.json")
     try:
         with open(path) as fh:
-            if json.load(fh).get("batch") != batch:
+            if not same_run(json.load(fh), batch, start):
                 return
         os.remove(path)
     except (OSError, ValueError, AttributeError):
@@ -1176,28 +1182,57 @@ def host_alive(spool: str) -> bool:
 NO_LOCK = -1   # `take_host`: the facility home's filesystem takes no lock — no node process can be sure to be the one
 
 
+def _errname(exc: OSError) -> str:
+    """An OSError said by its errno's name (ENOSPC, EIO), never its text: a path may name a home."""
+    import errno
+
+    return errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+
+
+def _no_flock(exc: OSError) -> bool:
+    """Does `exc` say this filesystem has no flock at all (ENOSYS, EOPNOTSUPP/ENOTSUP, ENOLCK) — not that this one try
+    failed (EIO, ENOSPC, EDQUOT, a stale NFS handle: the next look may well succeed)?"""
+    import errno
+
+    return exc.errno in {errno.ENOSYS, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP), errno.ENOLCK}
+
+
 def take_host(spool: str) -> int | None:
     """This process becomes the node's: `host.lock` held (flock, never waited on: one node process at a time) and
-    `host.pid` written. The lock's file descriptor, kept open for the process's life; None when another process holds
-    the lock; NO_LOCK when the filesystem takes none (ENOLCK, EOPNOTSUPP, ENOSYS: a home without flock) or the lock
-    file cannot be made — then no node process starts at all, rather than two serving one node (fails safe)."""
+    `host.pid` written. The lock's file descriptor, kept open for the process's life. None: not this time — another
+    process holds the lock, or this try failed (the lock file not made, an I/O error: said in the job's steward log,
+    with its cause), and the keeper's next look tries again. NO_LOCK: the filesystem takes no lock at all (`_no_flock`)
+    — then no node process starts, rather than two serving one node (fails safe)."""
     import errno
     import fcntl
 
     try:
         fd = os.open(os.path.join(spool, "host.lock"), os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError:
-        return NO_LOCK
+    except OSError as exc:
+        log.warning("the node's lock file could not be made this time (%s): tried again at the next look",
+                    _errname(exc))
+        return None
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         os.close(fd)
-        return None if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES) else NO_LOCK
+        if _no_flock(exc):
+            return NO_LOCK
+        if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):   # (those: another holds it)
+            log.warning("the node's lock could not be taken this time (%s): tried again at the next look",
+                        _errname(exc))
+        return None
     pid = os.getpid()
     tmp = os.path.join(spool, f"host.pid.{pid}.new")
-    with open(tmp, "w") as fh:
-        fh.write(f"{pid} {proc_start(pid) or ''}\n")
-    os.replace(tmp, os.path.join(spool, "host.pid"))
+    try:
+        with open(tmp, "w") as fh:
+            fh.write(f"{pid} {proc_start(pid) or ''}\n")
+        os.replace(tmp, os.path.join(spool, "host.pid"))
+    except OSError as exc:   # a full home: the lock let go with the descriptor, the next look tries again
+        os.close(fd)
+        log.warning("host.pid could not be written this time (%s): tried again at the next look",
+                    _errname(exc))
+        return None
     return fd
 
 
@@ -2013,13 +2048,13 @@ async def _host_main(cfg: dict[str, Any], headers: dict[str, str], watch: Creden
     while not gone.is_set():
         watch.check()
         for req in read_requests(spool):
-            key, batch = str(req["key"]), int(req["batch"])
+            key, batch, start = str(req["key"]), int(req["batch"]), req.get("batch_start")
             cur = served.get(key)
-            if cur is not None and cur[0].batch == batch:
-                continue
-            if not pid_alive(batch, req.get("batch_start")):
-                if cur is None:
-                    drop_request(spool, key, batch)   # a job script gone before it was served: nothing to witness
+            if cur is not None and same_run(req, cur[0].batch, cur[0].batch_start):
+                continue   # (a pid and its start both: a requeued run given the same pid is not the run served)
+            if not pid_alive(batch, start):
+                if cur is None:   # a job script gone before it was served: nothing to witness
+                    drop_request(spool, key, batch, start)
                 continue
             if cur is not None:   # a requeued run's request in place of the earlier run's: its agent goes
                 cur[2].cancel()
@@ -2027,10 +2062,10 @@ async def _host_main(cfg: dict[str, Any], headers: dict[str, str], watch: Creden
                 st = steward_of(req, host=hostname)
             except (KeyError, TypeError, ValueError) as exc:
                 log.warning("a request it cannot read (%s): skipped", type(exc).__name__)
-                drop_request(spool, key, batch)
+                drop_request(spool, key, batch, start)
                 continue
             if key == own:
-                st.early, mine_batch = early, (batch, req.get("batch_start"))
+                st.early, mine_batch = early, (batch, start)
                 st.timings["t_imported"] = time.time()
             if hosted and usable_credential(watch.path) is None:
                 log.warning("no usable credential yet: %s waits for one", key)
@@ -2041,7 +2076,7 @@ async def _host_main(cfg: dict[str, Any], headers: dict[str, str], watch: Creden
         for key, (st, _slot, task) in list(served.items()):
             if task.done() and key != own:
                 del served[key]
-                drop_request(spool, key, int(st.batch or 0))
+                drop_request(spool, key, st.batch, st.batch_start)
         if mine_batch is not None and not pid_alive(*mine_batch):
             break
         try:
@@ -2050,7 +2085,7 @@ async def _host_main(cfg: dict[str, Any], headers: dict[str, str], watch: Creden
             pass
     if (mine := served.get(own)) is not None:   # its own report: given SCRIPT_EXITED_S, never more
         await asyncio.wait({mine[2]}, timeout=SCRIPT_EXITED_S)
-        drop_request(spool, own, int(mine[0].batch or 0))
+        drop_request(spool, own, mine[0].batch, mine[0].batch_start)
     log.info("its own job ended: this node's steward process ends; the other jobs' keepers start the next")
     os._exit(0)   # never a clean shutdown of the others' agents: their mailboxes stay open for the next process
 
@@ -2065,15 +2100,26 @@ def run_attach(kw: dict[str, Any], *, batch: int, host_ok: bool,
     it (`take_host`, one at a time); else the job's steward starts once a job that may carry the node's process starts
     one here. Nothing but the standard library is imported until it becomes the node process (counterpart.json, the
     credential and Academy are read only then), so a keeper's look costs a small Python start. Returns its exit status:
-    0, or ATTACH_STOP (no spool can be named here, or the facility home's filesystem takes no lock — said once, and no
-    node process ever starts: fails safe), which ends the keeper's looks."""
+    0 — its request handed over, or not this time (the spool or the lock not made, an I/O error: said with its errno,
+    and the keeper's next look tries again) — or ATTACH_STOP (no spool can be named here, or the facility home's
+    filesystem takes no lock at all — said once, and no node process ever starts: fails safe), which ends its looks."""
     name = node_name()
-    spool = node_spool(name)
+    try:
+        spool = node_spool(name)
+    except OSError as exc:   # a full home, an NFS error: not this time — the keeper's next look tries again
+        log.warning("this node's spool could not be made this time (%s): tried again at the next look",
+                    _errname(exc))
+        return 0
     req = make_request({**kw, "batch": batch}, os.environ, keeper=os.getppid())
     if spool is None or req is None:
         log.warning("no spool on this node (its name %r): no steward for this job", name)
         return ATTACH_STOP
-    write_request(spool, req)
+    try:
+        write_request(spool, req)
+    except OSError as exc:
+        log.warning("this job's request could not be written this time (%s): tried again at the next look",
+                    _errname(exc))
+        return 0
     if host_alive(spool):
         return 0   # this node's steward process takes it at its next look
     if not host_ok:
@@ -2082,7 +2128,7 @@ def run_attach(kw: dict[str, Any], *, batch: int, host_ok: bool,
         return 0
     fd = take_host(spool)
     if fd is None:
-        return 0   # another job's attach took it a moment ago: it serves this request too
+        return 0   # another job's attach took it a moment ago (it serves this request too), or not this time (logged)
     if fd == NO_LOCK:
         log.warning("the facility home takes no lock (%s): no node may be sure it alone serves its stewards, so none "
                     "does — no steward for this job", os.path.join(spool, "host.lock"))

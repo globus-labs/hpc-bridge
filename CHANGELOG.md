@@ -207,9 +207,13 @@ installed plugin only when that version changes); git tags mark releases.
     none (`small`) → it is an AGENT of its node's ONE shared steward process: job.sh's keeper (a background subshell)
     runs `counterpart.py --role steward --attach`, which hands the node's spool (`~/.hpc-bridge/counterpart/nodes/
     <node>/agents/<job>.json`, the node named by `uname -n` — never an inherited `$HOSTNAME`) the job's request and
-    either leaves (a node process runs) or becomes it (`host.lock`: one at a time; a home that takes no lock gets no
-    node process at all, said once). The attach imports no Academy until it carries the process; a keeper backs off
-    (to 300 s) while its attaches show no node process. Each agent keeps its own identity, mailbox, events and `end()`
+    either leaves (a node process runs) or becomes it (`host.lock`: one at a time; a home that takes no lock at all —
+    ENOSYS, EOPNOTSUPP, ENOLCK — gets no node process, said once; a try that fails this time, a full home or an I/O
+    error, is logged with its errno and tried again at the next look). The attach imports no Academy until it carries
+    the process; a keeper backs off (its wait doubling, never past 300 s) while its attaches show no node process,
+    and sleeps in 5 s slices that each look whether its job script lives, so it outlives that script by 5 s at most.
+    A request is the run whose job script's pid AND start time it names: a requeued run given the old pid is served
+    as a new run. Each agent keeps its own identity, mailbox, events and `end()`
     (its own job or array task only); the node process runs in the allocation of the job that started it, so it ends
     with that job and the other jobs' keepers start the next one, which takes their agents over as the same agents
     (`steward.state` beside job.sh). `array` is gone; the footprint rule now says whether a job may CARRY its node's

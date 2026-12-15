@@ -512,8 +512,8 @@ async def test_a_small_jobs_script_attaches_its_steward_and_never_carries_the_no
     big = await _submit(v.app)
     assert _box(w, small.job.job_id)["mailbox"] and _box(v, big.job.job_id)["mailbox"]
     s_text, b_text = _script(w, small.job.job_id), _script(v, big.job.job_id)
-    assert "--attach" in s_text and "--host-ok" not in s_text and 'sleep "$w"' not in s_text, s_text
-    assert "--attach" in b_text and "--host-ok" in b_text and 'sleep "$w"' in b_text, b_text
+    assert "--attach" in s_text and "--host-ok" not in s_text and 'sleep "$s"' not in s_text, s_text
+    assert "--attach" in b_text and "--host-ok" in b_text and 'sleep "$s"' in b_text, b_text   # (its sliced wait)
 
 
 # ---- job.sh under bash ------------------------------------------------------------------------------------------------
