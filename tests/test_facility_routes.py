@@ -886,6 +886,55 @@ async def test_a_crux_job_carries_the_facility_filesystems_directive_before_its_
     assert head[0] == "#SBATCH --constraint=cpu" and "# a comment" not in script.split("#SBATCH --job-name")[0], head
 
 
+def _alcf_pbs_routes() -> list[tuple[str, str]]:
+    from hpc_bridge.catalog.bundled import BundledCatalog
+
+    return [(e.id, r) for e in BundledCatalog().entries()
+            if e.facility_key == "alcf" and e.compute.scheduler == "pbs" for r in e.routes()]
+
+
+def _job_head(fac: object) -> list[str]:
+    from hpc_bridge import jobs
+
+    spec = jobs.Spec(command="true", session_id="default", account="MyProject", partition="debug", nodes=1,
+                     whole_node=True, cores=32, memory_gb=None, gpus=None, walltime_s=600, tasks=1, throttle=None,
+                     array=None, depends=[], rate=1.0, per_task=2.0, worst_case=2.0, basis="", min_charge_h=None,
+                     shape=None)
+    app = AppCtx(facility=fac, profile=Profile())
+    script = jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
+    return [ln for ln in script.splitlines() if ln.startswith(("#PBS ", "#SBATCH "))]
+
+
+@pytest.mark.parametrize(("fid", "route"), _alcf_pbs_routes())
+async def test_every_alcf_route_names_its_filesystems_in_a_job_script(fid, route):
+    """Polaris's facility route (2026-12-14, the user's own session): submit_job was refused ("Resource: filesystems is
+    required to be set") — #318 carried the facility's lines from an SSH route's profile only; a facility endpoint has
+    none, and its entry left the line to the facility template's default, which only the blocks it renders get. Every
+    ALCF PBS route, either kind, names its filesystems first in a job's script."""
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from hpc_bridge.facility.remote import profile_from_catalog_entry
+
+    r = (await BundledCatalog().get(fid)).route(route)
+    if route == "facility":
+        fac: object = MEPFacility.from_entry(r)
+    else:
+        fac = FakeFacility()
+        fac.profile = profile_from_catalog_entry(r, user="x-u", account="")
+    head = _job_head(fac)
+    assert head[0].startswith("#PBS -l filesystems="), (fid, route, head)
+
+
+def test_a_facility_routes_own_size_lines_never_size_a_job():
+    """A facility endpoint's `defaults.extra` scheduler_options may size its blocks (its template sizes them, and the
+    terms read those lines): a job's script carries only the lines that set none of its terms — the job's own size is
+    the one its terms name."""
+    fac = MEPFacility("ep", "n", {"scheduler_options": "#SBATCH --constraint=cpu\n#SBATCH --mem=64G\n# a comment"},
+                      scheduler="slurm")
+    head = _job_head(fac)
+    assert head[0] == "#SBATCH --constraint=cpu", head
+    assert "#SBATCH --mem=64G" not in head, head
+
+
 def _ingested(seed: str) -> dict:
     """The one GMetaEntry the curator's ingest would publish for `seed` (every raw check passed), to a fake client."""
     from hpc_bridge.catalog.ingest import ingest
