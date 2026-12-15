@@ -407,3 +407,178 @@ async def test_a_job_refused_while_the_meter_reads_fine_is_envelope_exhausted(pb
 
     out = await server._submit_job(pbs.app, command="echo hi", partition="workq", walltime="01:00:00")
     assert out.phase == "needs_confirmation" and out.reason == "envelope_exhausted", (out.phase, out.reason)
+
+
+# ==== commit 4: the meter's read survives a large history; a cut answer says it was cut ===============================
+# A live check (2026-12-15): Polaris's meter read for a user with 28 jobs of PBS history is ~113 KB, pretty-printed one
+# attribute a line. The SDK keeps only the LAST `runner.SNIPPET_LINES` (2,001) lines of a stream: QSTAT_MARK at the top
+# was lost, `parse_pbs` found no body and said "qstat did not answer in time", and an envelope's first job was never
+# admitted (busy/meter_unread forever).
+
+import json  # noqa: E402
+import os  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+from hpc_bridge import meter  # noqa: E402
+from hpc_bridge.runner import SNIPPET_LINES  # noqa: E402
+
+
+def _polaris_job(i: int, state: str) -> dict:
+    t = time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(1797000000 + 600 * i))
+    host = "polaris-login-02.hsn.cm.polaris.alcf.anl.gov"
+    j = {
+        "Job_Name": f"hpcb-job-{i:012x}", "Job_Owner": f"someuser@{host}", "job_state": state, "queue": "preemptable",
+        "server": "polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov", "Account_Name": "Diaspora", "Checkpoint": "u",
+        "ctime": t, "Error_Path": f"{host}:/home/someuser/hpc-bridge/jobs/job-{i:012x}/hpcb-job.e{9000000 + i}",
+        "Hold_Types": "n", "Join_Path": "n", "Keep_Files": "n", "Mail_Points": "a", "mtime": t,
+        "Output_Path": f"{host}:/home/someuser/hpc-bridge/jobs/job-{i:012x}/hpcb-job.o{9000000 + i}",
+        "Priority": 0, "qtime": t, "Rerunable": "False",
+        "Resource_List": {"filesystems": "home:eagle", "ncpus": 640, "ngpus": 40, "nodect": 10,
+                          "place": "scatter:excl", "select": "10:ncpus=64:ngpus=4", "walltime": "01:15:00"},
+        "substate": 92 if state == "F" else 10, "comment": "Job run at Tue Dec 15 at 15:00 on (x3006c0s13b0n0:ncpus=64)",
+        "etime": t, "run_count": 1, "eligible_time": "00:00:00", "Submit_arguments": f"/home/someuser/job-{i}/job.sh",
+        "project": "Diaspora", "Submit_Host": host,
+        "Variable_List": {**{f"PBS_O_{k}": f"/value/of/{k.lower()}/for/job/{i}" for k in
+                             ("HOME", "LANG", "LOGNAME", "PATH", "MAIL", "SHELL", "WORKDIR", "SYSTEM", "QUEUE", "HOST")},
+                          **{f"HPCB_VAR_{n}": "x" * 30 for n in range(16)}},
+    }
+    if state in ("F", "R"):
+        j["stime"] = t
+        j["exec_host"] = "+".join(f"x3006c0s{n}b0n0/0*64" for n in range(10))
+        j["exec_vnode"] = "+".join(f"(x3006c0s{n}b0n0:ncpus=64:ngpus=4)" for n in range(10))
+        j["resources_used"] = {"cpupercent": 0, "cput": "00:00:01", "mem": "1024kb", "ncpus": 640, "vmem": "1024kb",
+                               "walltime": "00:41:46"}
+    if state == "F":
+        j["Exit_status"] = 0
+        j["obittime"] = t
+    return j
+
+
+def _history_json() -> str:
+    """28 jobs of a Polaris user's PBS history as `qstat -x -f -F json` prints it: ~118 KB, over 2,001 lines."""
+    jobs_ = {f"{9000000 + i}.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov":
+             _polaris_job(i, "F" if i < 22 else ("R" if i < 23 else "Q")) for i in range(28)}
+    # read the moment the running job (#22, started 600 × 22 s in) had used its 41 m 46 s: the clock reads true
+    return json.dumps({"timestamp": 1797000000 + 600 * 22 + 2506, "pbs_version": "2022.1.6",
+                       "pbs_server": "polaris-pbs-01", "Jobs": jobs_}, indent=4)
+
+
+def _sdk_cut(text: str) -> str:
+    """What the SDK's ShellFunction hands back of a stream: its last SNIPPET_LINES lines, read as the SDK reads them
+    (`file.readlines()`: newlines only — never str.splitlines, which also splits on RS)."""
+    import io
+
+    return "".join(io.StringIO(text).readlines()[-SNIPPET_LINES:])
+
+
+def test_the_fixture_is_the_size_the_live_check_found():
+    text = _history_json()
+    assert 100_000 < len(text) < 130_000 and len(text.splitlines()) > SNIPPET_LINES
+
+
+def test_a_cut_pbs_answer_says_it_was_cut_never_that_qstat_did_not_answer_in_time():
+    raw = f"{meter.QSTAT_MARK}\n{_history_json()}\nHPCB_QSTAT_RC=0\n{meter.END_MARK}\n"
+    view = meter.parse_pbs(_sdk_cut(raw))
+    assert not view.ok and "cut" in view.error and "did not answer in time" not in view.error, view.error
+
+
+def test_a_cut_slurm_answer_is_never_an_ok_view_with_rows_missing():
+    """Before: the sacct section's start cut away, its rows were silently empty and the view still `ok` — every job
+    hpc-bridge did not start was dropped from the envelope's count."""
+    rows = "\n".join(f"{1000 + i}|other|COMPLETED|60|60|billing=4|billing=4|cpu|acct|0:0|None|1797000000"
+                     for i in range(3000))
+    raw = (f"{meter.SACCT_MARK}\n{rows}\nHPCB_SACCT_RC=0\n{meter.SQUEUE_MARK}\nHPCB_SQUEUE_RC=0\n"
+           f"{meter.CLOCK_MARK}1797020000\n{meter.END_MARK}\n")
+    view = meter.parse_slurm(_sdk_cut(raw))
+    assert not view.ok and "cut" in view.error, (view.ok, view.error, len(view.rows))
+
+
+def _run_node(cmd: str, bindir) -> str:
+    env = {"PATH": f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}", "USER": "someuser", "HOME": str(bindir)}
+    return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, timeout=60).stdout
+
+
+def _write_in(bindir, name: str, text: str, mode: int = 0o644) -> None:
+    """Write `text` to `bindir/name` — a plain file in the test's own tmp directory, never anything a link points at:
+    a symlink there is refused (lstat first, then O_NOFOLLOW, which fails with ELOOP on one made in between). A stub
+    once followed a link to this machine's own python3 and overwrote it (2026-12-15)."""
+    if os.sep in name or name in ("", ".", ".."):
+        raise ValueError(f"not a plain name: {name!r}")
+    p = os.path.join(os.fspath(bindir), name)
+    if os.path.islink(p):
+        raise PermissionError(f"refusing to write through the symlink {p}")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    os.fchmod(fd, mode)   # the opened file itself (O_CREAT's mode is masked by the umask)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def _fake_cmd(bindir, name: str, body: str) -> None:
+    """A stub command `name` in `bindir` (a shell script; never a link to a real executable)."""
+    _write_in(bindir, name, "#!/bin/sh\n" + body, 0o755)
+
+
+def test_a_stub_is_never_written_through_a_symlink(tmp_path):
+    victim = tmp_path / "real-executable"
+    _write_in(tmp_path, "real-executable", "#!/bin/sh\necho real\n", 0o755)
+    os.symlink(victim, tmp_path / "python3")
+    with pytest.raises(PermissionError):
+        _fake_cmd(tmp_path, "python3", "exit 127\n")
+    assert victim.read_text() == "#!/bin/sh\necho real\n"          # untouched
+    with pytest.raises(ValueError):
+        _write_in(tmp_path, "../escape", "x")
+
+
+def test_the_fixture_writes_wrappers_never_links(pbs_node):
+    assert not any(p.is_symlink() for p in pbs_node.iterdir())
+
+
+@pytest.fixture
+def pbs_node(tmp_path):
+    """A login node's PATH with a PBS whose history is the 28-job fixture, and `python3` this test's own interpreter."""
+    _write_in(tmp_path, "history.json", _history_json())
+    _fake_cmd(tmp_path, "qselect", "".join(f"echo {9000000 + i}.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov\n"
+                                           for i in range(28)))
+    _fake_cmd(tmp_path, "qstat", f"cat {tmp_path / 'history.json'}\n")
+    # a wrapper script, NEVER a symlink to the interpreter: a later write to this path must not reach the interpreter
+    _fake_cmd(tmp_path, "python3", f'exec "{sys.executable}" "$@"\n')
+    return tmp_path
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_the_pbs_read_of_a_large_history_comes_back_whole_through_the_sdks_cut(pbs_node):
+    out = _run_node(meter.pbs_cmd(), pbs_node)
+    assert len(out.splitlines()) < 10 and len(out) < 40_000, (len(out.splitlines()), len(out))   # reduced, one line
+    view = meter.parse_pbs(_sdk_cut(out))
+    assert view.ok, view.error
+    assert len(view.rows) == 28 and view.clock == 1797015706.0 and view.verified
+    done = view.rows["9000000"][0]
+    assert done.state == "COMPLETED" and done.elapsed_s >= 41 * 60 + 46 and done.nodes == 10.0
+    assert view.live == {"9000022": "RUNNING"} | {str(9000000 + i): "PENDING" for i in range(23, 28)}
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_a_node_whose_python_cannot_reduce_it_sends_the_whole_answer_on_one_line(pbs_node):
+    _fake_cmd(pbs_node, "python3", "exit 127\n")             # no usable python on this node
+    _fake_cmd(pbs_node, "python", "exit 127\n")
+    out = _run_node(meter.pbs_cmd(), pbs_node)
+    assert len(out.splitlines()) < 10, len(out.splitlines())
+    view = meter.parse_pbs(_sdk_cut(out))
+    assert view.ok and len(view.rows) == 28, view.error
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_the_slurm_read_of_many_jobs_comes_back_whole_through_the_sdks_cut(tmp_path):
+    rows = "".join(f"{1000 + i}|other|COMPLETED|60|60|billing=4|billing=4|cpu|acct|0:0|None|1797000000\n"
+                   for i in range(3000))
+    _write_in(tmp_path, "sacct.out", rows)
+    _write_in(tmp_path, "squeue.out", "".join(f"{5000 + i}|PENDING|0:00|1:00:00|4|cpu|Priority|q{i}\n"
+                                              for i in range(2500)))
+    _fake_cmd(tmp_path, "sacct", f"cat {tmp_path / 'sacct.out'}\n")
+    _fake_cmd(tmp_path, "squeue", f"cat {tmp_path / 'squeue.out'}\n")
+    out = _run_node(meter.slurm_cmd("now-3600"), tmp_path)
+    view = meter.parse_slurm(_sdk_cut(out))
+    assert view.ok, view.error
+    assert len(view.rows) == 3000 and len(view.live) == 2500 and view.clock is not None

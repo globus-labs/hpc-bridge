@@ -39,6 +39,16 @@ installed plugin only when that version changes); git tags mark releases.
     hold — answers `busy`, `meter_unread` (the yes kept, the same call again shortly) rather than
     `envelope_exhausted`; one that would not fit even then, or refused while the meter reads fine, is
     `envelope_exhausted` as before (`jobs._fits_at_last_charge`). Campaigns and blocks keep their refusals.
+  - the meter's read of a large history (a live check: Polaris, 28 jobs of PBS history, ~113 KB pretty-printed) lost
+    its start marker to the SDK's line snippet (it keeps a stream's last 2,001 lines — `runner.SNIPPET_LINES`, not
+    `MAX_OUTPUT_CHARS`, which only cuts what the agent is handed): "qstat did not answer in time", and an envelope's
+    first job never admitted; on Slurm, a sacct past 2,001 lines read as an `ok` view with no rows, dropping every
+    job hpc-bridge did not start from the count → PBS's JSON is reduced on the login node to the fields the meter
+    reads and printed on one line by the node's own `python3`/`python` (a 118 KB, 2,124-line fixture comes back as
+    12 KB), or, with neither, the whole JSON with its newlines dropped; Slurm's sacct and squeue each come back on one
+    line, rows joined by RS (`meter._PBS_REDUCE`, `slurm_cmd`). A read that lost its start marker says it came back
+    cut (`meter.CUT_WORDS`), never "did not answer in time", and Slurm's is then never `ok`. `swarm_sched._named_cmd`
+    can meet the same cut: logged in the vault as a follow-up.
 - **A rebuild on a passcode facility asks for one sign-in, not two** (the same field report, Polaris, 2026-12-15; vault `Modules/connect.md`; `server._login_gate` / `_keep_pinned_master`, `connect._ride_pinned_master`, `AppCtx.pinned_masters`; proof `tests/test_one_signin_rebuild.py`). The teardown went over the shared connection the user opened to the endpoint's pinned login node (its address as the HostName); the bring-up after it built its target from the alias alone, whose ControlMaster socket is another (`%C` hashes the HostName), and asked for a second passcode → the teardown's gate keeps the pinned connection it rode, and the bring-up rides it while it is still open (same alias, user and socket directory; never a new login), landing on that login node and pinning it.
 - **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
   renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,
