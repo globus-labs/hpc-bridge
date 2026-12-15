@@ -80,7 +80,8 @@ def _login_check_notice(canary: CanaryResult | None) -> str | None:
     took = f" sent {display.ago(out)} ago" if out is not None else ""
     task = f" (task {canary.task_id})" if canary.task_id else ""
     notice = (f"bringing up the login node: the check{took} has not been answered — Globus Compute lists it as "
-              f"pending{task}, looked up by its task id, so no login worker has taken it yet.")
+              f"pending{task}, looked up by its task id: no answer has reached the service (no login worker has run "
+              "it yet, or the endpoint could not send its answer).")
     if out is not None and out >= LOGIN_SLOW_S:
         notice += (" That is longer than a login node takes to start (well under a minute): the endpoint's manager is "
                    "online, but its login user endpoint is not taking work — a worker killed or stuck on the login "
