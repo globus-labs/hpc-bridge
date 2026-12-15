@@ -57,15 +57,21 @@ installed plugin only when that version changes); git tags mark releases.
     cut (`meter.CUT_WORDS`), never "did not answer in time", and Slurm's is then never `ok`. `swarm_sched._named_cmd`
     can meet the same cut: logged in the vault as a follow-up.
   - (#367, #368; approved by the user, narrowly) with the login channel cold, only the user's own SSH could end the
-    job (`qdel` over the ControlMaster they happened to have open) → when the login channel does not run the cancel
-    tool's qdel/scancel of our job ids, or the meter's read, and the user's shared connection to the bound facility is
-    ALREADY open (`ssh -O check` on its control path: the pinned login node's, the alias's, or a kept pinned one of
-    the same alias, user and socket directory — `facility.remote.same_login`, now shared with 5c7244f's
-    `_ride_pinned_master`), it runs over that connection (`SlurmFacility.over_open_master`: BatchMode, never a prompt;
-    `ControlMaster=no`, never a master of its own; bounded at 60 s) and the answer says so ("cancelled: <id> — sent
-    over the user's own open SSH connection to <alias>, as hpc-bridge's login channel did not answer (…)"; a status:
-    "(Read over the user's own open SSH connection to …)"). With none open nothing is sent, as before. Nothing else
-    rides it — not a stop's cancel, a deadline's abort, a job's write or qsub, run_shell.
+    job (`qdel` over the ControlMaster they happened to have open) → when the login channel certainly did not run the
+    cancel tool's qdel/scancel of our job ids, or the meter's read, and a shared connection to the SAME bound facility
+    is ALREADY open, it runs over that connection, ONLY through its socket (`SlurmFacility.over_open_master`): the
+    literal socket path worked out with `ssh -G` before any override, `ssh -O check` on it, then `ssh -F /dev/null -o
+    BatchMode=yes -o ControlMaster=no -o ControlPath=<literal> -o ProxyCommand=false` — a master gone or full ends the
+    run at once with no connection anywhere; one 60 s bound for the checks and the run. Candidates: the pinned login
+    node's, the alias's, or a kept pinned one of the same alias, user and socket directory
+    (`facility.remote.same_login`, shared with 5c7244f's `_ride_pinned_master`). Never sent twice (a login outcome
+    that may have run — still running, a timeout, a lost worker — is not followed by a ride), never to a facility the
+    session re-bound to meanwhile (said so), and every answer whose reading or cancel went there says so once ("The
+    cancel was sent over an SSH connection already open to <host>, as hpc-bridge's login channel did not run it; that
+    connection's idle timer restarts with it." — the proposal, an admission, the stop's question, a cancel by name and
+    its read after included: `jobs.SSH_RIDES`, `says_ssh_rides`). With none open nothing is sent, as before. Nothing
+    else rides it — not a stop's cancel, a deadline's abort, a job's write or qsub, run_shell. (Review round 1 made it
+    mux-only, the bound shared and the words "already open": it may be the user's master or hpc-bridge's own.)
 - **A rebuild on a passcode facility asks for one sign-in, not two** (the same field report, Polaris, 2026-12-15; vault `Modules/connect.md`; `server._login_gate` / `_keep_pinned_master`, `connect._ride_pinned_master`, `AppCtx.pinned_masters`; proof `tests/test_one_signin_rebuild.py`). The teardown went over the shared connection the user opened to the endpoint's pinned login node (its address as the HostName); the bring-up after it built its target from the alias alone, whose ControlMaster socket is another (`%C` hashes the HostName), and asked for a second passcode → the teardown's gate keeps the pinned connection it rode, and the bring-up rides it while it is still open (same alias, user and socket directory; never a new login), landing on that login node and pinning it.
 - **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
   renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,

@@ -594,7 +594,7 @@ def test_the_slurm_read_of_many_jobs_comes_back_whole_through_the_sdks_cut(tmp_p
     assert len(view.rows) == 3000 and len(view.live) == 2500 and view.clock is not None
 
 
-# ==== commit 5: the cancel's qdel and the meter's read over the user's OWN open SSH connection, and nothing else ======
+# ==== commit 5: the cancel's qdel and the meter's read over an SSH connection ALREADY open, and nothing else ========
 # Approved by the user, narrowly: when the login shape cannot run a scheduler command and the user's ControlMaster for
 # that facility is already open (`ssh -O check`), the cancel's qdel/scancel of OUR job ids and the meter's read go over
 # it — BatchMode, ControlMaster=no (never a new master), bounded, and the answer says so.
@@ -621,17 +621,23 @@ def test_same_login_is_the_same_alias_user_and_socket_directory_only():
     assert not same_login(None, _alias_t())
 
 
-def test_a_run_over_an_open_master_never_opens_a_new_one():
-    argv = _pinned_t().argv("true", reuse_only=True)
+def test_a_run_over_an_open_master_goes_only_through_that_master():
+    argv = _pinned_t().mux_argv("/tmp/cm/0123abcd", "true")
     words = " ".join(argv)
+    assert argv[:3] == ["ssh", "-F", "/dev/null"]                          # no config: no jump host, no LocalCommand
     assert "ControlMaster=no" in words and "ControlMaster=auto" not in words and "ControlPersist" not in words
-    assert "BatchMode=yes" in words and "ControlPath=/tmp/cm/%C" in words and "HostName=140.221.112.12" in words
+    assert "ProxyCommand=false" in words and "BatchMode=yes" in words      # a socket gone: no connection at all
+    assert "ControlPath=/tmp/cm/0123abcd" in words and "%C" not in words   # the literal path, worked out before
     assert "ControlMaster=auto" in " ".join(_pinned_t().argv("true"))      # every other run: as before
 
 
 async def test_open_master_rides_the_pinned_node_the_alias_or_a_kept_pin_of_the_same_login_only(monkeypatch):
     open_ = set()
-    monkeypatch.setattr(SshTarget, "master_alive", lambda self: self in open_)
+    monkeypatch.setattr(SshTarget, "resolved_control_path", lambda self, timeout=10.0: f"/sock/{self.host}/{self.user}")
+    monkeypatch.setattr(SshTarget, "mux_alive", lambda self, socket, timeout=10.0: self in open_)
+
+    def _got(t):
+        return (t, f"/sock/{t.host}/{t.user}")
 
     def fac(target):
         return SimpleNamespace(cli=SimpleNamespace(target=target), alias=_ALIAS,
@@ -640,10 +646,10 @@ async def test_open_master_rides_the_pinned_node_the_alias_or_a_kept_pin_of_the_
 
     assert await SlurmFacility.open_master(fac(_pinned_t())) is None          # nothing open: nothing sent
     open_.add(_alias_t())
-    assert await SlurmFacility.open_master(fac(_pinned_t())) == _alias_t()    # the alias's own master
+    assert await SlurmFacility.open_master(fac(_pinned_t())) == _got(_alias_t())    # the alias's own master
     open_.clear()
     open_.add(_pinned_t())
-    assert await SlurmFacility.open_master(fac(_alias_t()), {_ALIAS: _pinned_t()}) == _pinned_t()   # a kept pin
+    assert await SlurmFacility.open_master(fac(_alias_t()), {_ALIAS: _pinned_t()}) == _got(_pinned_t())   # a kept pin
     assert await SlurmFacility.open_master(fac(_alias_t()), {_ALIAS: _pinned_t(user="x")}) is None  # another user's
     assert await SlurmFacility.open_master(fac(SshTarget(host=_ALIAS, user="u"))) is None           # no multiplexing
 
@@ -677,7 +683,7 @@ async def test_a_cancel_the_cold_login_channel_cannot_run_goes_over_the_users_op
     res = await jobs.cancel(pbs.app, job, "abort")
     words = res.notice or ""
     assert res.status == "down" and f"cancelled: {native}" in words, words
-    assert "over the user's own open SSH connection to polaris.alcf.anl.gov" in words, words
+    assert "The cancel was sent over an SSH connection already open to polaris.alcf.anl.gov" in words, words
     assert any(native in c for c in pbs.sched.calls("qdel"))
     assert len(ssh.scripts) == 2 and "qdel" in ssh.scripts[0] and meter.QSTAT_MARK in ssh.scripts[1]   # cancel, read
 
@@ -697,7 +703,8 @@ async def test_the_meters_read_goes_over_the_open_connection_and_says_so(pbs, mo
     _login_answers(monkeypatch, _COLD)
     st = await jobs.status(pbs.app, job)
     words = st.notice or ""
-    assert "Not read just now" not in words and "open SSH connection" in words, words
+    assert "Not read just now" not in words, words
+    assert "The scheduler was read over an SSH connection already open to polaris.alcf.anl.gov" in words, words
 
 
 async def test_nothing_else_ever_goes_over_it(pbs, monkeypatch):
@@ -815,3 +822,129 @@ async def test_r1_k_the_note_names_the_jobs_own_scheduler(pbs, monkeypatch):
     _login_answers(monkeypatch, _COLD)
     st = await jobs.status(pbs.app, job)
     assert "Until qstat lists it" in (st.notice or "") and "sacct" not in (st.notice or ""), st.notice
+
+
+# ---- review round 1: the SSH fallback ---------------------------------------------------------------------------------
+
+def test_r1_a_the_literal_socket_is_worked_out_from_the_users_config_before_any_override():
+    """`%C` hashes the ProxyJump too: the path is worked out from `ssh -G` with the user's config as it is (a pinned
+    target's HostName override included) — never with ProxyCommand=false, which names another socket."""
+    t = _pinned_t()
+    argv = t._config_argv()
+    assert argv[:2] == ["ssh", "-G"] and "ProxyCommand=false" not in argv and "-F" not in argv
+    assert "HostName=140.221.112.12" in " ".join(argv) and "ControlPath=/tmp/cm/%C" in " ".join(argv)
+    if shutil.which("ssh"):
+        path = t.resolved_control_path()
+        assert path is not None and path.startswith("/tmp/cm/") and "%" not in path, path
+
+
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs ssh")
+async def test_r1_a_a_ride_whose_master_is_gone_ends_at_once_and_connects_nowhere(tmp_path):
+    from hpc_bridge.facility.remote import mux_exec
+
+    t = SshTarget(host="hpcb-probe.invalid", user="u", control_dir=str(tmp_path))
+    t0 = time.monotonic()
+    rc, _out, err = await mux_exec(t, "/nonexistent/hpcb-gone", "echo SHOULD-NOT-RUN", timeout=20)
+    assert rc == 255 and time.monotonic() - t0 < 5.0, (rc, err)
+    assert "Connection closed" in err and "hpcb-probe.invalid" not in err   # ProxyCommand=false: no lookup, no login
+
+
+def test_r1_g_a_ride_without_a_socket_is_refused_never_a_plain_ssh():
+    with pytest.raises(ValueError):
+        _alias_t().mux_argv("", "true")
+    with pytest.raises(ValueError):
+        SshTarget(host=_ALIAS, user="u").mux_argv("", "true")
+
+
+async def test_r1_f_the_checks_and_the_run_share_one_bound(monkeypatch):
+    def slow_path(self, timeout=10.0):
+        time.sleep(min(0.4, timeout))
+        return "/sock/x"
+
+    monkeypatch.setattr(SshTarget, "resolved_control_path", slow_path)
+    monkeypatch.setattr(SshTarget, "mux_alive", lambda self, socket, timeout=10.0: False)
+    fac = SimpleNamespace(cli=SimpleNamespace(target=_pinned_t()), alias=_ALIAS,
+                          _alias_target=lambda: _alias_t())
+    fac.open_master = lambda kept=None, *, deadline=None: SlurmFacility.open_master(fac, kept, deadline=deadline)
+    t0 = time.monotonic()
+    got = await SlurmFacility.over_open_master(fac, "true", timeout=0.6, kept={_ALIAS: _pinned_t(control_dir="/tmp/cm")})
+    assert got is None and time.monotonic() - t0 < 1.2, time.monotonic() - t0   # not 3 × 10 s, nor 3 × 0.4 s
+
+
+async def test_r1_b_a_cancel_the_login_channel_may_have_run_is_never_sent_again(pbs, monkeypatch):
+    job, _native = await _queued_pbs(pbs)
+    ssh = _users_ssh(pbs)
+    _login_answers(monkeypatch, _RUNNING)                    # the login channel's qdel is still running: it WAS sent
+    res = await jobs.cancel(pbs.app, job, "abort")
+    assert not any("qdel" in s for s in ssh.scripts), ssh.scripts
+    assert "may or may not have reached the scheduler" in (res.notice or ""), res.notice
+
+
+async def test_r1_b_nor_a_read_it_may_have_run(pbs, monkeypatch):
+    job, _native = await _queued_pbs(pbs)
+    ssh = _users_ssh(pbs)
+    _login_answers(monkeypatch, ShellOutcome(phase="failed", block_state="warm", exit_code=124, notice="timed out"))
+    await jobs.status(pbs.app, job)
+    assert ssh.scripts == []
+
+
+async def test_r1_c_a_rebind_during_the_login_wait_sends_nothing_anywhere_and_says_so(pbs, monkeypatch, tmp_path):
+    import copy
+
+    job, _native = await _queued_pbs(pbs)
+    other_sched = FakeSched(tmp_path / "sched_b", scheduler="pbs", user="u")
+    other = copy.copy(pbs.app.facility)
+    other.over_open_master = _UsersSsh(other_sched, tmp_path)
+    mine = _users_ssh(pbs)
+
+    async def rebound(app, cmd):
+        app.facility, app.machine = other, "otherhpc"          # connect_facility(B) lands meanwhile
+        app.state.endpoint_id = "other-eid"
+        return _COLD
+
+    monkeypatch.setattr(jobs, "_login", rebound)
+    res = await jobs.cancel(pbs.app, job, "abort")
+    assert other_sched.calls("qdel") == [] and other.over_open_master.scripts == [] and mine.scripts == []
+    assert "bound to another facility meanwhile" in (res.notice or ""), res.notice
+    assert jobs._ledger(pbs.app).job(job)["state"] in ("queued", "held"), jobs._ledger(pbs.app).job(job)["state"]
+
+
+async def test_r1_e_a_proposal_read_over_it_says_so(pbs, monkeypatch):
+    from hpc_bridge import server
+
+    _users_ssh(pbs)
+    _login_answers(monkeypatch, _COLD)
+    out = await server._submit_job(pbs.app, command="sleep 60", partition="workq", walltime="01:00:00")
+    assert "The scheduler was read over an SSH connection already open" in (out.notice or ""), out.notice
+
+
+async def test_r1_e_an_admission_whose_first_reading_went_over_it_says_so(pbs, monkeypatch):
+    from hpc_bridge import server
+
+    await _queued_pbs(pbs)                                    # an envelope, read once
+    _users_ssh(pbs)
+    _login_answers(monkeypatch, _COLD, only=meter.END_MARK)   # its reads go over the open connection
+    out = await server._submit_job(pbs.app, command="echo hi", partition="workq", walltime="00:30:00")
+    assert "The scheduler was read over an SSH connection already open" in (out.notice or ""), (out.phase, out.notice)
+
+
+async def test_r1_e_a_stops_question_read_over_it_says_so(pbs, monkeypatch):
+    from hpc_bridge import server
+
+    _job, native = await _queued_pbs(pbs)
+    pbs.sched.set(native.split(".")[0], state="RUNNING", elapsed=60, start_time=time.time() - 60)
+    _users_ssh(pbs)
+    _login_answers(monkeypatch, _COLD, only=meter.END_MARK)
+    st = await server._stop_endpoint(pbs.app)
+    assert st.status == "needs_confirmation", st
+    assert "The scheduler was read over an SSH connection already open" in (st.notice or ""), st.notice
+
+
+async def test_r1_e_a_cancel_by_name_alone_says_its_qdel_went_over_it(pbs, monkeypatch):
+    out = await _confirmed(pbs.app, command="sleep 60", partition="workq", envelope={"cap": 20})
+    led = jobs._ledger(pbs.app)
+    led.update_job(out.job.job_id, native_id=None, state="submit_unknown")   # its submit's fate unknown: by name
+    _users_ssh(pbs)
+    _login_answers(monkeypatch, _COLD)
+    res = await jobs.cancel(pbs.app, out.job.job_id, "abort")
+    assert "The cancel was sent over an SSH connection already open" in (res.notice or ""), res.notice

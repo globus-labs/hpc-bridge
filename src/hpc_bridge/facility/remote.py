@@ -119,13 +119,11 @@ class SshTarget:
         # separate sockets with no bookkeeping.
         return f"{self.control_dir}/%C"
 
-    def argv(self, remote_cmd: str, *, reuse_only: bool = False) -> list[str]:
+    def argv(self, remote_cmd: str) -> list[str]:
         # Never-prompt (BatchMode fails fast instead of hanging on a password/MFA prompt). With an
         # explicit key we pin it (IdentitiesOnly); with none we DEFER to ~/.ssh/config's IdentityFile.
         # A pre-opened master (e.g. one Duo on an MFA facility) is reused regardless of BatchMode;
-        # ControlMaster=auto opens one non-interactively on a key host. `reuse_only` (a run over the user's own
-        # master, `SlurmFacility.over_open_master`): ControlMaster=no — it uses the master that is open and never
-        # opens or keeps one of its own.
+        # ControlMaster=auto opens one non-interactively on a key host.
         opts = ["ssh"]
         if self.key_path:
             opts += ["-i", self.key_path, "-o", "IdentitiesOnly=yes"]
@@ -139,9 +137,7 @@ class SshTarget:
         ]
         if self.host_key_alias:
             opts += ["-o", f"HostKeyAlias={self.host_key_alias}"]
-        if self.control_dir and reuse_only:
-            opts += ["-o", "ControlMaster=no", "-o", f"ControlPath={self._control_path()}"]
-        elif self.control_dir:
+        if self.control_dir:
             opts += [
                 "-o", "ControlMaster=auto",
                 "-o", f"ControlPath={self._control_path()}",
@@ -165,6 +161,58 @@ class SshTarget:
             *self._hostname_opts(),
             "--", self._destination(),
         ]
+
+    def _config_argv(self) -> list[str]:
+        """`ssh -G` for this target as `argv()` would connect — the user's config as it is (a ProxyJump, the Port, the
+        User all enter `%C`) plus our ControlPath and HostName override — read locally: no connection is made."""
+        opts = ["ssh", "-G", *(["-i", self.key_path] if self.key_path else []),
+                "-o", f"ControlPath={self._control_path()}", *self._hostname_opts()]
+        return [*opts, "--", self._destination()]
+
+    def resolved_control_path(self, timeout: float = 10.0) -> str | None:
+        """The literal socket path `argv()` would use (`ssh -G` prints `controlpath` with `%C` expanded), worked out
+        BEFORE any override — `%C` hashes the ProxyJump too, so a path worked out with `ProxyCommand=false` would name
+        another socket (OpenSSH 10.5, review round 1 of the loaded-login fix). None with multiplexing off or when ssh
+        cannot say. Blocks up to `timeout`: call it off the loop."""
+        import subprocess
+
+        if not self.control_dir:
+            return None
+        try:
+            out = subprocess.run(self._config_argv(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 timeout=timeout, check=False).stdout
+        except Exception:  # noqa: BLE001 - no ssh, a slow config: nothing known
+            return None
+        for line in out.splitlines():
+            key, _, value = line.strip().partition(" ")
+            value = value.strip()
+            if key.lower() == "controlpath" and value and value.lower() != "none" and "%" not in value:
+                return value
+        return None
+
+    def mux_argv(self, socket: str, remote_cmd: str | None = None) -> list[str]:
+        """argv that reaches the login node ONLY through the master already listening at `socket` (a literal path:
+        `resolved_control_path`) — `-O check` when `remote_cmd` is None: no config read (`-F /dev/null`), BatchMode,
+        ControlMaster=no, and ProxyCommand=false, so a socket that is gone, or a master that refuses another session
+        (MaxSessions), ends at once ("Connection closed", 255) with no connection anywhere — never a fresh login, never
+        a jump host's prompt (review round 1, A). Refused without a socket: it never builds a plain ssh (G)."""
+        if not socket:
+            raise ValueError("a run over an open master needs that master's socket path")
+        opts = ["ssh", "-F", "/dev/null", *(["-O", "check"] if remote_cmd is None else []),
+                "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", f"ControlPath={socket}",
+                "-o", "ProxyCommand=false", "--", self._destination()]
+        return opts if remote_cmd is None else [*opts, remote_cmd]
+
+    def mux_alive(self, socket: str, timeout: float = 10.0) -> bool:
+        """A master answers at the literal `socket` (`ssh -O check` on it alone: nothing is sent to the login node).
+        Blocks up to `timeout`: call it off the loop."""
+        import subprocess
+
+        try:
+            return subprocess.run(self.mux_argv(socket), stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=timeout, check=False).returncode == 0
+        except Exception:  # noqa: BLE001 - no ssh, a slow master: none known
+            return False
 
     def master_alive(self) -> bool:
         """Is a shared connection (ControlMaster) already open for this target? `ssh -O check` against its socket: never
@@ -336,8 +384,7 @@ def remote_bash(script: str, *, login: bool = False) -> str:
 
 
 async def ssh_exec(
-    target: SshTarget, script: str, *, login: bool = False, stdin: str | None = None, timeout: float = 120.0,
-    reuse_only: bool = False,
+    target: SshTarget, script: str, *, login: bool = False, stdin: str | None = None, timeout: float = 120.0
 ) -> tuple[int, str, str]:
     """Run the bash `script` on the remote host over SSH (`remote_bash`: in a login bash with `login`); returns (rc,
     stdout, stderr). rc 255 is ssh itself failing. `stdin` reaches the script.
@@ -346,9 +393,21 @@ async def ssh_exec(
     inherited it (2026-10-15, a teardown_endpoint re-call during a background teardown) either read the agent's
     next request itself, so the call never arrived, or set the shared pipe non-blocking, so the server's next read
     came back empty and its stdio loop ended as if the client had gone."""
-    cmd = remote_bash(script, login=login)
+    return await _run_ssh(target.argv(remote_bash(script, login=login)), stdin=stdin, timeout=timeout)
+
+
+async def mux_exec(target: SshTarget, socket: str, script: str, *, timeout: float) -> tuple[int, str, str]:
+    """Run the bash `script` in a login bash on the login node ONLY through the master listening at `socket`
+    (`SshTarget.mux_argv`); (rc, stdout, stderr), rc 255 when ssh itself failed — a socket gone ends there, with
+    nothing sent anywhere."""
+    return await _run_ssh(target.mux_argv(socket, remote_bash(script, login=True)), stdin=None, timeout=timeout)
+
+
+async def _run_ssh(argv: list[str], *, stdin: str | None, timeout: float) -> tuple[int, str, str]:
+    """One ssh child: `argv`, its stdin `stdin` or /dev/null (never the server's own), bounded by `timeout` (a child
+    still running then is killed and reaped)."""
     proc = await asyncio.create_subprocess_exec(
-        *(target.argv(cmd, reuse_only=True) if reuse_only else target.argv(cmd)),   # (a stand-in target takes one arg)
+        *argv,
         stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -2548,37 +2607,48 @@ class SlurmFacility:
         alias = self.alias or target.ssh_alias or target.host
         return replace(target, host=alias, host_key_alias=None, ssh_alias=None)
 
-    async def open_master(self, kept: Mapping[str, Any] | None = None) -> SshTarget | None:
-        """A shared connection (ControlMaster) to this facility that is ALREADY open, as `ssh -O check` on its control
-        path says (`SshTarget.master_alive`: nothing is sent to the login node): the CLI's own target (the endpoint's
-        pinned login node, when pinned), else the alias's, else a pinned one this session kept (`kept`:
-        AppCtx.pinned_masters) that is the same sign-in (`same_login`: alias, user, socket directory). None with
-        multiplexing off, or none open. Blocks up to 10 s a target: run off the loop (it is, per check)."""
+    async def open_master(self, kept: Mapping[str, Any] | None = None, *,
+                          deadline: float | None = None) -> tuple[SshTarget, str] | None:
+        """A shared connection (ControlMaster) to this facility that is ALREADY open — (its target, its literal socket
+        path) — as `ssh -O check` on that literal path says (`SshTarget.resolved_control_path`, `mux_alive`: nothing is
+        sent to the login node): the CLI's own target (the endpoint's pinned login node, when pinned), else the
+        alias's, else a pinned one this session kept (`kept`: AppCtx.pinned_masters) that is the same sign-in
+        (`same_login`: alias, user, socket directory). It may be the user's master or one hpc-bridge's own SSH left open
+        (ControlPersist): the two share the path. None with multiplexing off, none open, or `deadline` (monotonic)
+        reached — every check shares it (review round 1, F)."""
         target = getattr(self.cli, "target", None)
         if target is None or not getattr(target, "control_dir", None):
             return None
+        end = time.monotonic() + 30.0 if deadline is None else deadline
         tried = [target, *([self._alias_target()] if _is_pinned(target) else [])]
         held = (kept or {}).get(str(target.ssh_alias or target.host))
         if held is not None and same_login(held, target) and held not in tried:
             tried.append(held)
         for t in tried:
-            if await asyncio.to_thread(t.master_alive):
-                return t
+            if (left := end - time.monotonic()) <= 0:
+                return None
+            socket = await asyncio.to_thread(t.resolved_control_path, min(10.0, left))
+            if not socket or (left := end - time.monotonic()) <= 0:
+                continue
+            if await asyncio.to_thread(t.mux_alive, socket, min(10.0, left)):
+                return t, socket
         return None
 
     async def over_open_master(self, script: str, *, timeout: float,
                                kept: Mapping[str, Any] | None = None) -> tuple[str, int, str, str] | None:
-        """Run bash `script` in a login shell over the user's OWN shared connection, when one is already open
-        (`open_master`): BatchMode (never a prompt), ControlMaster=no (it never opens or keeps a master of its own),
-        bounded by `timeout`. (the alias it went to, rc, stdout, stderr), or None when none is open — nothing was sent.
-        Only [[jobs]]' cancel of our job ids and the meter's read call it, when the login shape could not run them
-        (#367, #368: approved by the user for exactly that). A master that closes between the check and the run is
-        the one window left: ssh then tries the alias directly, once, in BatchMode — it fails at a second factor and
-        keeps nothing."""
-        t = await self.open_master(kept)
-        if t is None:
-            return None
-        rc, out, err = await ssh_exec(t, script, login=True, timeout=timeout, reuse_only=True)
+        """Run bash `script` in a login bash on this facility's login node ONLY through an SSH connection already open
+        (`open_master`, then `mux_exec`: the literal socket, `-F /dev/null`, BatchMode, ControlMaster=no,
+        ProxyCommand=false — a master that closed since its check, or refuses another session, ends the run at once
+        with no connection anywhere: never a fresh login, never a jump host's prompt). The checks and the run share
+        `timeout`. (the alias it went to, rc, stdout, stderr), or None when none is open — nothing was sent. Only
+        [[jobs]]' cancel of our job ids and the meter's read call it, when the login shape could not run them (#367,
+        #368: approved by the user for exactly that). A run is a session on that master: it restarts its idle timer."""
+        deadline = time.monotonic() + timeout
+        got = await self.open_master(kept, deadline=deadline)
+        if got is None or (left := deadline - time.monotonic()) <= 1.0:
+            return None   # none open, or no time left to run it: nothing sent
+        t, socket = got
+        rc, out, err = await mux_exec(t, socket, script, timeout=left)
         return str(t.ssh_alias or t.host), rc, out, err
 
     async def ride_master_on_node(self) -> None:

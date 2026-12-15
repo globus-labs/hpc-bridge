@@ -536,7 +536,9 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
     async def answered(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         if (before := _app_of(args, kwargs)) is not None:
             warmth.note_wake(before)   # a sleep since the last call: the result streams are renewed before any send
-        out = await tool(*args, **kwargs)
+        # every scheduler read or cancel that went over an SSH connection already open meanwhile — a stop's question,
+        # a block's admission, an adoption — is said in this answer (jobmode.says_ssh_rides; review round 1, E)
+        out = await jobmode.says_ssh_rides(tool)(*args, **kwargs)
         if isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus)) and (app := _app_of(args, kwargs)) is not None:
             warmth._settle_left_behind(app)
             with_session_spend(app, out)

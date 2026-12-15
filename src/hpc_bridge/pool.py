@@ -1267,6 +1267,7 @@ def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spe
     return None
 
 
+@jobs.says_ssh_rides   # its envelope's first reading may go over an SSH connection already open: said (review r1, E)
 async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
                         campaign_id: str | None = None, agent_id: str = "", exclude_jobs: Any = None
                         ) -> CampaignResult:
