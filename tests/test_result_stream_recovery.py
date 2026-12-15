@@ -153,12 +153,18 @@ async def test_a_check_the_service_failed_is_that_verdict_and_the_sdk_future_is_
     assert not made[0].sent[0].done()
 
 
-async def test_a_check_is_looked_up_at_most_every_look_every_s():
+async def test_a_check_out_is_looked_up_once_a_call_and_a_wait_looks_at_most_every_look_every_s():
     svc, made = _Service(), []
     r = _runner(svc, made)
     for _ in range(4):
         assert (await r.canary(timeout=0.02)).error == "timeout"
-    assert svc.reads == [["tid-1-1"]] and len(made[0].sent) == 1   # one look, one check
+    # one look a call (the first after its wait, each later one before anything else: its answer's age decides whether
+    # a new check is sent — review round 1, P1), and one check
+    assert svc.reads == [["tid-1-1"]] * 4 and len(made[0].sent) == 1
+    check = r.pending_check()
+    await r.look_check(check)
+    await r.look_check(check)                        # a wait's looks: within LOOK_EVERY_S, none
+    assert len(svc.reads) == 4
 
 
 async def test_a_check_whose_future_the_sdk_failed_is_looked_up_never_handed_back_as_its_failure():

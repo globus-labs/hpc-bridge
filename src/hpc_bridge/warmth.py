@@ -97,7 +97,9 @@ from .runner import (
     _scheduler_refused,
     _submit_rejected,
     _transient_dispatch_failure,
+    answered_at,
     broken_endpoint_env,
+    check_out_still,
     may_have_queued,
     never_sent,
     queued_cause,
@@ -540,10 +542,16 @@ def note_wake(app: AppCtx) -> float | None:
         if callable(renew):
             renew("this machine slept")
             renewed += 1
-    if renewed:
+    # a block confirmed seconds before the sleep must not pass the warm window after it (review round 1, #8): the next
+    # command on each shape is preceded by a check. Its spend confirmation, identity and clock are untouched.
+    warm = [rt for rt in app.shapes.values() if rt.block.warm_confirmed_at is not None]
+    for rt in warm:
+        _void_warm(rt)
+    if renewed or warm:
         app.wake_note = (f"This machine was asleep for about {display.ago(slept)} since the last call: hpc-bridge "
-                         "renewed its result connections to Globus Compute (a sleep can end them without a word), and "
-                         "looks up by task id any result they missed.")
+                         "renewed its result connections to Globus Compute (a sleep can end them without a word), "
+                         "looks up by task id any result they missed, and checks each block again before its next "
+                         "command.")
     return slept
 
 
@@ -728,9 +736,12 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     # proof of life. Clearing it here took the replacement under the old confirmation (live 2026-10-13: job 112
     # scancel'd, a check failed with TaskExecutionFailed, job 113 then used without asking).
     _void_warm(rt)
-    if result.error == "timeout":
-        rt.transient_conflicts = 0  # the submit was ACCEPTED (a normal cold-start wait) — not a conflict streak
-    if result.error and result.error != "timeout":
+    if check_out_still(result):
+        # the submit was ACCEPTED (a normal cold-start wait) — not a conflict streak. STREAM_UNKNOWN (the result stream
+        # broke and the service could not be read) is no timeout — never a reap (above) — and no broken dispatch path:
+        # the runner renewed its stream already, so nothing is rebuilt (review round 1, P2)
+        rt.transient_conflicts = 0
+    if result.error and not check_out_still(result):
         # A NON-timeout failure means the dispatch path itself broke — e.g. the web service rejected
         # the submit (a user_endpoint_config the endpoint's schema refuses, a bad partition), after
         # which the SDK Executor shuts ITSELF down and every later submit raises `Executor is
@@ -2688,7 +2699,7 @@ def _check_queued(rt: ShapeRuntime) -> bool:
     if getattr(rt.runner, "canary_pending", False) is True:
         return True
     c = rt.last_canary
-    return c is not None and c.error == "timeout" and rt.block.warm_confirmed_at is None
+    return check_out_still(c) and rt.block.warm_confirmed_at is None
 
 def _work_on_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """Work of ours may still be on the block: a task whose end is not stamped yet (running, or presumed lost but never
@@ -3048,11 +3059,14 @@ def _resolve_task(app: AppCtx, task_id: str, *, looked: Look | None = None) -> S
         # its future failed on the client's side alone (not the service's verdict): the task may live on — evidence
         runner = getattr(handle.runtime, "runner", None)
         if stream_broke(fut) and callable(renew := getattr(runner, "renew", None)):
-            renew("the result stream failed on this machine's side")   # the next send gets a new one
+            renew("the result stream failed on this machine's side", fut)   # its Executor's next send: a new one
         _keep_lost_command(app, handle.shape, handle.runtime, fut, getattr(runner, "task_client", lambda: None)(),
                            ceiling_s=handle.ceiling_s, sent_at=time.time() - (time.monotonic() - handle.submitted_at))
-    if verdict is not None and handle.done_at is None:
-        handle.done_at = time.monotonic()   # (no done callback stamped it: the stream never brought it)
+    if looked is not None and looked.state in ("success", "failed"):
+        # read from the service: dated by when it ended there, never by the look — a done callback the look's own
+        # set_result ran stamped the look's time (review round 1, P1: a command that ended two hours ago made its
+        # block read as proven now)
+        handle.done_at = answered_at(looked, time.monotonic())
     _note_command_done(app, fut)
     if handle.guard is not None and (refused := _guard_refusal(out, handle.guard)) is not None:
         # refused on a replacement block, however late it is polled (a client-cancelled call's command included)

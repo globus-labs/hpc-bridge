@@ -47,6 +47,21 @@ installed plugin only when that version changes); git tags mark releases.
     where no sleep-counting clock exists) costs one new Executor. Batch, campaign and swarm runners are not renewed on
     a sleep: they pull their results by REST already. The work in flight across the sleep is still the known limit
     (the spend clock pauses: the decisions of 2026-12-06); this is the recovery after it.
+  - (review round 1, `tests/test_result_stream_recovery_r1.py`, each red first) an answer read by task id is dated by
+    when the service says it was made, and — like any answer — one older than 30 s only says the block was up then: a
+    check whose future the SDK failed client-side no longer read as `up` from a two-hour-old answer (a new check is
+    sent), and a command read late refreshes its block's proof to when it ended, not to the look. A check whose stream
+    broke and that the service could not be read for is `STREAM_UNKNOWN` — never a timeout, so a warm billed block is
+    never reaped or the runner rebuilt for it — and the login words claim a look by task id only when this call read
+    one. A wait meets such a check as still out and looks it up (it read the SDK's failure as the check's). Only a
+    result the CURRENT Executor lost renews it (a retired one's no longer replaced a healthy one); a renewed Executor
+    takes its predecessor's function ids with no POST /v3/functions; a future a look settled is taken off its result
+    watcher (the high-assurance path completed it a second time); a retired Executor's result watcher, which SDK 4.18
+    never stops by itself, is stopped once nothing of ours is pending on it; `prepare_function`, off the event loop,
+    never swaps the Executor. After a detected sleep every shape's warm confirmation is voided (not its spend
+    confirmation): the next command is preceded by a check, and the wake note says so. A check an earlier call left
+    out is looked up once per call (before anything else, so its answer's age decides whether a new check goes);
+    within a wait, at most every 10 s.
 - **A block submit that exited 0, printed a job receipt or timed out no longer voids the spend confirmation: its job
   may exist**
   (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;

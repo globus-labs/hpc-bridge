@@ -13,6 +13,7 @@ from ..facility.base import _REMOTE_FS_REFUSED
 from ..login import LOGIN_EXPIRED
 from ..runner import (
     SCHEDULER_WORDS_MAX,
+    STREAM_UNKNOWN,
     CanaryResult,
     SubmitAnswer,
     _identity_from_error,
@@ -150,6 +151,10 @@ def _dispatch_error_suffix(canary: CanaryResult | None) -> str:
     path broke — the caller must see WHY rather than keep waiting on a block that will never come."""
     if canary is None or canary.ok or not canary.error or canary.error == "timeout":
         return ""
+    if canary.error == STREAM_UNKNOWN:
+        return (" — the result stream to this server failed before the check's answer came, and Globus Compute could "
+                "not be read to say whether it was answered: hpc-bridge opened a new result connection and looks the "
+                "check up again on the next call (not a config problem)")
     if cause := broken_endpoint_env(canary.error):
         return (f" — the endpoint could not start a user endpoint ({cause}): the environment it runs from is broken "
                 "(its venv deleted or damaged), not the config, the partition or the queue, and no block was "

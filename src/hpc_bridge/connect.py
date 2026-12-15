@@ -1351,7 +1351,7 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
     import shlex
 
     from .discovery import _probe_script, parse_probe
-    from .runner import _transient_dispatch_failure
+    from .runner import STREAM_UNKNOWN, _transient_dispatch_failure
     from .shapes import shape_config
 
     found = await _online_for_host(app, facility, host)
@@ -1371,6 +1371,8 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
             if check.ok:
                 break
             error = str(check.error or "")
+            if error == STREAM_UNKNOWN:
+                error = "timeout"   # whether it was answered is not known: waited on like a check still queued
             if error != "timeout" and not _transient_dispatch_failure(error):
                 return f"your endpoint {name} ({eid}) is listed online and {_answered(error)}"
             busy = busy or (error if error != "timeout" else "")

@@ -4888,7 +4888,7 @@ async def _dispatch_counted(
                     return out
         except Exception as exc:  # noqa: BLE001 - the submit or the task failed: a structured outcome, never a raise
             if stream_broke(fut) and callable(renew := getattr(runner, "renew", None)):
-                renew("the result stream failed on this machine's side")   # the next send gets a new one
+                renew("the result stream failed on this machine's side", fut)   # its Executor's next send: a new one
             out = dispatch.failure_outcome(exc, "warm")
         else:
             out = dispatch.complete_outcome(res, "warm")
