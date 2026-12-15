@@ -58,6 +58,12 @@ jobs:
       # Not `auto`: with psutil installed (a core dependency) it counts physical cores, which may be 2 on a 4-vCPU runner.
       - name: unit tier (hermetic)
         run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
+      # once more with stewards on (vault Planned/Stewards.md, R4): every test holds under both settings, so a change that
+      # only breaks with the flag on is caught here, not by the first user who turns it on
+      - name: unit tier, stewards on (hermetic)
+        env:
+          HPC_BRIDGE_STEWARDS: "1"
+        run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
       - name: agentic grading core (hermetic)
         working-directory: agentic/harness
         run: uv run --project ../.. python -m pytest -q -n logical -W error::DeprecationWarning
