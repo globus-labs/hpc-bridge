@@ -31,6 +31,29 @@ def _quick(monkeypatch):
     monkeypatch.setattr(server, "_WAIT_POLL_S", 0.01)
 
 
+# What a test makes happen DURING a wait (a check landing, a teardown, a logout…), queued by `_soon` and started at the
+# wait's first poll — never on a wall-clock timer from the call's start: a slow CI runner's first pass outlasted 50 ms,
+# the event landed before the wait began, and three tests failed at random (2026-12-15, py3.11 runners).
+_DURING_THE_WAIT: list[tuple[float, object]] = []
+
+
+@pytest.fixture(autouse=True)
+def _events_start_with_the_wait(monkeypatch):
+    _DURING_THE_WAIT.clear()
+    real = server._wait_sleep
+
+    async def sleep(s: float) -> None:
+        loop = asyncio.get_running_loop()
+        while _DURING_THE_WAIT:
+            delay, fn = _DURING_THE_WAIT.pop(0)
+            loop.call_later(delay, fn)  # type: ignore[arg-type]
+        await real(s)
+
+    monkeypatch.setattr(server, "_wait_sleep", sleep)
+    yield
+    _DURING_THE_WAIT.clear()
+
+
 def _cold_app(pilots: str = "", *, compute: bool = True) -> tuple[AppCtx, list[_FakeRunner]]:
     """A facility whose block is still coming up (its check times out, so it stays out); its login runner answers the
     pilot probe with `pilots`. The runners of the watched shape are returned (compute, or the login shape's with
@@ -66,7 +89,8 @@ def _spy(monkeypatch) -> list[dict]:
 
 
 def _soon(fn, delay: float = 0.05) -> None:
-    asyncio.get_running_loop().call_later(delay, fn)
+    """`fn` runs `delay` after the wait has begun (its first poll: `_events_start_with_the_wait`)."""
+    _DURING_THE_WAIT.append((delay, fn))
 
 
 def _land(runner: _FakeRunner, answer: CanaryResult) -> None:
@@ -181,16 +205,7 @@ async def test_a_teardown_during_the_wait_is_never_bootstrapped_over(monkeypatch
         app.shapes.clear()
         app.facility.provisioned = False
 
-    real = server._wait_sleep
-
-    async def tear_down_once_waiting(s: float) -> None:
-        # once the wait has begun, not after a fixed delay: a slow CI runner's first pass outlasted 50 ms, the teardown
-        # landed before the wait started, and the call answered with its first pass (nothing to watch) — 2026-12-15
-        if app.state.endpoint_id is not None:
-            teardown()
-        await real(s)
-
-    monkeypatch.setattr(server, "_wait_sleep", tear_down_once_waiting)
+    _soon(teardown)
     st = await server.ensure_endpoint_up(_Ctx(app), shape=shape, confirm_spend=shape == "compute", wait_s=60)
     assert st.notice.startswith("Stopped waiting after ") and "may be out of date" in st.notice
     assert app.facility.provisioned is False and app.state.endpoint_id is None and app.shapes == {}
