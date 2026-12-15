@@ -78,6 +78,46 @@ def test_a_journal_row_holding_text_is_read_past_its_headline():
     assert call.result == ANSWER
 
 
+def _sdk_blocks(answer: dict) -> list:
+    return [types.SimpleNamespace(type="text", text="polaris · run_shell exit 0 in 2.1 s"),
+            types.SimpleNamespace(type="text", text=json.dumps(answer, indent=2))]
+
+
+def test_a_mid_run_hook_on_the_sdk_stream_fires_on_a_headline_first_phase():
+    """midrun_hooks.HookWatcher.observe (the SDK operator's hook feed, runner.py): `when_phase` reads the answer."""
+    import midrun_hooks
+
+    w = midrun_hooks.HookWatcher([{"name": "cancel", "after_tool": "run_shell", "when_phase": "complete", "cmd": "x"}])
+    w.observe(types.SimpleNamespace(content=[types.SimpleNamespace(name="mcp__endpoint__run_shell",
+                                                                   input={"command": "echo hi"}, id="t1")]))
+    res = types.SimpleNamespace(tool_use_id="t1", content=_sdk_blocks({"phase": "complete", "exit_code": 0}))
+    due = w.observe(types.SimpleNamespace(content=[res]))
+    assert [h["name"] for h in due] == ["cancel"] and due[0]["result"]["exit_code"] == 0
+
+
+def test_a_mid_run_hook_on_the_sdk_stream_reads_the_endpoint_past_the_headline():
+    import midrun_hooks
+
+    w = midrun_hooks.HookWatcher([{"name": "rev", "after_tool": "ensure_endpoint_up", "when_endpoint": True,
+                                   "cmd": "x"}])
+    w.observe(types.SimpleNamespace(content=[types.SimpleNamespace(name="mcp__endpoint__ensure_endpoint_up",
+                                                                   input={"confirm_spend": True}, id="t2")]))
+    res = types.SimpleNamespace(tool_use_id="t2",
+                                content=_sdk_blocks({"status": "provisioning", "endpoint_id": "eid-1"}))
+    due = w.observe(types.SimpleNamespace(content=[res]))
+    assert [h["name"] for h in due] == ["rev"] and w.endpoint_ids == ["eid-1"]
+
+
+def test_a_mid_run_hook_reads_a_hosts_own_tool_as_text():
+    """A host's own tool (Bash) whose output ends in JSON stays text for the hooks too."""
+    import midrun_hooks
+
+    w = midrun_hooks.HookWatcher([{"name": "h", "after_tool": "Bash", "when_phase": "complete", "cmd": "x"}])
+    w.observe(types.SimpleNamespace(content=[types.SimpleNamespace(name="Bash", input={"command": "x"}, id="t3")]))
+    res = types.SimpleNamespace(tool_use_id="t3", content=_sdk_blocks({"phase": "complete"}))
+    assert w.observe(types.SimpleNamespace(content=[res])) == []
+
+
 def test_hermes_reads_past_the_headline():
     wrapped = f'<untrusted_tool_result source="hpc-bridge">{JOINED}</untrusted_tool_result>'
     assert hermes_trace.result_to_dict(wrapped) == ANSWER
