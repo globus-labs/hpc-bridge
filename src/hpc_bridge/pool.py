@@ -2644,6 +2644,12 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
         camp = led.campaign(cid) or camp
     if camp["state"] == "aborting":
         camp, lst, ended = await _abort_step(app, camp)
+    elif mode == "abort" and camp["state"] == "closed" and isinstance(ch, StewardChannel):
+        # its last row's return closed it past its deadline, and a block of it may still be up, idle until the facility
+        # releases it (the Anvil live check, 2026-12-14): its steward is the one channel that ends it, as an open
+        # campaign's abort would, under the same drained rule (`StewardChannel.end`); the campaign stays closed
+        ended = await ch.end(app, camp)
+        lst = await ch.listing(app, camp)
     else:
         lst, ended = await _listing(app, camp), Ended("")
     holding = len(led.campaign_holding(cid))

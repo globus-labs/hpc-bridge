@@ -994,6 +994,26 @@ async def test_a_facility_pools_abort_is_no_longer_refused_and_ends_its_blocks_o
     assert batch.ledger_of(app).campaign(camp["id"])["state"] == "aborting"   # closed by its deadline, not by this
 
 
+async def test_a_closed_facility_pools_abort_still_ends_the_block_its_steward_runs(monkeypatch, hub, no_login):
+    """The Anvil live check (2026-12-14): the pool's deadline paused it while its block queued; the block started and
+    ran the row, and the row's return closed the campaign (paused past its deadline, nothing out). Every abort after
+    found it closed and sent no end(), and the block idled until the facility released it. A closed facility pool's
+    abort still goes through its stewards, under the same drained rule, and it stays closed."""
+    app = await _mep(monkeypatch, hub, on=True)
+    camp = _facility_campaign(app, state="closed")
+    m = hub.new_mailbox("campaign")
+    batch.ledger_of(app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
+    s = _Steward(hub, m, job="501", record=camp["id"])
+    s.started()
+    s.heartbeat()
+    drained = await pool.cancel_campaign(app, camp["id"], "drain")
+    assert s.asked == [] and drained.status == "draining"                    # a drain sends nothing
+    r = await pool.cancel_campaign(app, camp["id"], "abort")
+    assert s.asked == [("end", {})] and r.status == "draining", r.notice
+    assert "answered `cancelling 501`" in r.notice and "Its reservation ended at its deadline." in r.notice
+    assert batch.ledger_of(app).campaign(camp["id"])["state"] == "closed"
+
+
 async def test_an_envelopes_abort_aborts_its_facility_pool_through_its_stewards_and_stays_final(monkeypatch, hub,
                                                                                                  no_login):
     from hpc_bridge.server import _cancel
