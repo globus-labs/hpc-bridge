@@ -190,25 +190,32 @@ installed plugin only when that version changes); git tags mark releases.
     once the one this process wrote has under 28 h left (every ~20 h): on SSH by a function task on the free login
     shape (a loop, every 15 min, only while the login shape is up — never brought up to rotate); on a facility
     endpoint by ONE task to the session's block, sent only at an idle moment within 10 s of the block's own answer to
-    a command of ours (it starts no block, holds none) — and a stop's drain waits for it as for the lay-down. A
-    placement's token must now last only until the next rotation (`_cover`): `token_short` is lifted on SSH and for a
-    facility session block; a facility POOL (no task of its own) keeps it, as does a token handed in that cannot reach
-    the next rotation;
+    a command of ours — the deadline taken at that answer, the token's refresh waited for only inside it (a refresh it
+    cuts short runs on and is kept for the next ride) — so it starts no block, holds none, and moves the block's idle
+    release by those seconds at most, about once a day (accepted by the user, 2026-12-14); a stop's drain waits for it
+    as for the lay-down. A placement's token — and a facility session block's lay-down — must now last only until the
+    next rotation (`_cover`): `token_short` is lifted on SSH and for a facility session block; a facility POOL (no task
+    of its own) keeps it, as does a token handed in that cannot reach the next rotation;
   - the exchange refusing a steward's token (a 403/401: it lapsed while no hpc-bridge ran) ended the steward → it waits,
     silent, for a NEWER usable credential (present, 0600, not past `credential.exp`, not the refused one) and runs
     again as the SAME agent — its registration and mailbox kept (`terminate_on_error` off), its `seq` going on — so
     hpc-bridge reads one steward that was silent a while, never a new run's; a credential refused at registration (a
-    loose file, an expired one) waits the same way;
+    loose file, an expired one) waits the same way. The refused one is the credential the run started with; the wait
+    lasts while the job script lives, so an exit or ending claimed meanwhile is still reported (job.sh's own 15 s wait
+    bounds it);
   - a job's steward was a process of its own (~80 MB), so an array got none (`array`) and a slice under 4 GB a node got
     none (`small`) → it is an AGENT of its node's ONE shared steward process: job.sh's keeper (a background subshell)
     runs `counterpart.py --role steward --attach`, which hands the node's spool (`~/.hpc-bridge/counterpart/nodes/
-    <host>/agents/<job>.json`) the job's request and either leaves (a node process runs) or becomes it (`host.lock`:
-    one at a time). Each agent keeps its own identity, mailbox, events and `end()` (its own job or array task only);
-    the node process runs in the allocation of the job that started it, so it ends with that job and the other jobs'
-    keepers start the next one, which takes their agents over as the same agents (`steward.state` beside job.sh).
-    `array` is gone; the footprint rule (4 GB a node) now says whether a job may CARRY its node's process
-    (`Placement.may_host`) — a job under it still gets its steward, served once a job that may carry the process runs
-    on that node. job.sh's TERM trap notes the signal beside the script (`steward.term`), and its last wait is for
+    <node>/agents/<job>.json`, the node named by `uname -n` — never an inherited `$HOSTNAME`) the job's request and
+    either leaves (a node process runs) or becomes it (`host.lock`: one at a time; a home that takes no lock gets no
+    node process at all, said once). The attach imports no Academy until it carries the process; a keeper backs off
+    (to 300 s) while its attaches show no node process. Each agent keeps its own identity, mailbox, events and `end()`
+    (its own job or array task only); the node process runs in the allocation of the job that started it, so it ends
+    with that job and the other jobs' keepers start the next one, which takes their agents over as the same agents
+    (`steward.state` beside job.sh). `array` is gone; the footprint rule now says whether a job may CARRY its node's
+    process (`Placement.may_host`) at 1 GB a node (`STEWARD_MIN_MEM_GB = 1.0`, the user's call of 2026-12-14; a
+    block's own process keeps 4 GB, `BLOCK_MIN_MEM_GB`) — a job under it still gets its steward, served once a job
+    that may carry the process runs on that node. job.sh's TERM trap notes the signal beside the script (`steward.term`), and its last wait is for
     `steward.done`. An array's status speaks of its tasks' stewards one by one (`Its steward of task N …`, at most 5
     named, never asked, never tied to the job's end);
   - the ledger's `steward.native` of a PBS array task is its own subjob id (`<id>[<task>].<server>`), as Slurm's is

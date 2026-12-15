@@ -422,7 +422,22 @@ async def test_the_whole_placement_is_bounded(on, monkeypatch):
     ({"whole_node": False, "memory_gb": None, "cores": 2, "shape": SLICED}, False),    # 2 GB
     ({"whole_node": False, "memory_gb": None, "cores": 2, "shape": None}, False),      # unknown: small
 ])
-def test_the_footprint_rule(kw, ok):
+def test_the_footprint_rule_of_a_blocks_own_process(kw, ok):
+    """A block's own steward process: 4 GB a node (BLOCK_MIN_MEM_GB: 80 MB is 2 %)."""
+    assert stewards.footprint_ok(**kw, floor=stewards.BLOCK_MIN_MEM_GB) is ok
+
+
+@pytest.mark.parametrize(("kw", "ok"), [
+    ({"whole_node": True, "memory_gb": None, "cores": None, "shape": None}, True),
+    ({"whole_node": False, "memory_gb": 1.0, "cores": 1, "shape": SLICED}, True),      # 1 GB stated
+    ({"whole_node": False, "memory_gb": 0.9, "cores": 1, "shape": SLICED}, False),
+    ({"whole_node": False, "memory_gb": None, "cores": 1, "shape": SLICED}, True),     # one core × 1 GB a core
+    ({"whole_node": False, "memory_gb": None, "cores": 1, "shape": None}, False),      # unknown: small
+])
+def test_the_footprint_rule_for_carrying_a_nodes_shared_process(kw, ok):
+    """A job may carry its node's shared steward process at 1 GB a node (STEWARD_MIN_MEM_GB: the user's call,
+    2026-12-14)."""
+    assert stewards.STEWARD_MIN_MEM_GB == 1.0 and stewards.BLOCK_MIN_MEM_GB == 4.0
     assert stewards.footprint_ok(**kw) is ok
 
 
@@ -488,17 +503,17 @@ async def test_a_job_with_no_steward_placed_has_the_flag_off_script(tmp_path, mo
 
 async def test_a_small_jobs_script_attaches_its_steward_and_never_carries_the_nodes_process(tmp_path, monkeypatch,
                                                                                            no_login):
-    """Step 6: a one-core slice under the footprint rule gets its steward as an agent of its node's shared process:
+    """Step 6: a slice under the footprint rule (0.5 GB) gets its steward as an agent of its node's shared process:
     its keeper attaches ONCE (no `--host-ok`, no loop); a whole-node job's keeper may carry the process and stays."""
     w, v = _world(tmp_path / "a", on=True), _world(tmp_path / "b", on=True)
     for x in (w, v):
         stewards.hand_token(x.app, TOKEN, time.time() + 48 * HOUR)
-    small = await _submit(w.app, partition="shared", cores=1)
+    small = await _submit(w.app, partition="shared", cores=1, memory_gb=0.5)   # under the 1 GB carrier floor
     big = await _submit(v.app)
     assert _box(w, small.job.job_id)["mailbox"] and _box(v, big.job.job_id)["mailbox"]
     s_text, b_text = _script(w, small.job.job_id), _script(v, big.job.job_id)
-    assert "--attach" in s_text and "--host-ok" not in s_text and "sleep 5" not in s_text, s_text
-    assert "--attach" in b_text and "--host-ok" in b_text and "sleep 5" in b_text, b_text
+    assert "--attach" in s_text and "--host-ok" not in s_text and 'sleep "$w"' not in s_text, s_text
+    assert "--attach" in b_text and "--host-ok" in b_text and 'sleep "$w"' in b_text, b_text
 
 
 # ---- job.sh under bash ------------------------------------------------------------------------------------------------

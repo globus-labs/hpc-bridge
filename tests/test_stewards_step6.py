@@ -298,7 +298,7 @@ async def test_the_knob_gives_a_token_even_where_no_scope_applies(tmp_path, monk
 
 
 def test_the_host_floor_knob(monkeypatch):
-    kw = {"whole_node": False, "memory_gb": 1.0, "cores": 1, "shape": None}
+    kw = {"whole_node": False, "memory_gb": 0.5, "cores": 1, "shape": None}
     monkeypatch.delenv("HPC_BRIDGE_STEWARD_TEST_HOST_GB", raising=False)
     assert stewards.footprint_ok(**kw) is False
     monkeypatch.setenv("HPC_BRIDGE_STEWARD_TEST_HOST_GB", "0")
@@ -547,3 +547,226 @@ def test_attach_needs_the_job_scripts_pid():
         counterpart.parse_steward_args([*base, "--attach"])
     got = counterpart.parse_steward_args([*base, "--attach", "--batch", "4242", "--host-ok"])
     assert (got["attach"], got["batch"], got["host_ok"]) == (True, 4242, True)
+
+
+# ---- review round 1 ------------------------------------------------------------------------------------------------
+
+def _keeper(tmp_path: Path, monkeypatch, *, stub: str, hostname: str | None, run_s: int = 7,
+            live_host: bool = True) -> int:
+    """job.sh's own steward lines (host_ok) around a `run_s` payload, the node program a stub that counts its starts
+    (`stub`: its body after the count), a node process already named in nodes/<uname -n>/host.pid when `live_host`.
+    `hostname`: an inherited HOSTNAME (sbatch's --export=ALL carries the login node's). Returns how many attaches ran."""
+    monkeypatch.setattr(jobs, "STEWARD_KEEP_S", 1)
+    t0, start, wait = jobs.steward_lines("job-0123456789ab", MAILBOX, 3600, host_ok=True)
+    nh = tmp_path / "home" / ".hpc-bridge" / "counterpart"
+    (nh / "venv" / "bin").mkdir(parents=True)
+    count = tmp_path / "attaches"
+    py = nh / "venv" / "bin" / "python"
+    py.write_text(f"#!/bin/sh\necho x >> {count}\n{stub}\n")
+    py.chmod(0o755)
+    (nh / "counterpart.py").write_text("")
+    (nh / "counterpart.json").write_text("{}")
+    live = subprocess.Popen(["sleep", "60"])
+    try:
+        if live_host:
+            spool = nh / "nodes" / os.uname().nodename
+            spool.mkdir(parents=True)
+            (spool / "host.pid").write_text(f"{live.pid} 0\n")
+        job = tmp_path / "job"
+        job.mkdir()
+        (tmp_path / "job.sh").write_text("\n".join(["#!/bin/bash", t0, f"__hpcb_dir={job}", "__hpcb_task=",
+                                                    *start[1:], f"sleep {run_s}", "__hpcb_rc=0", *wait[1:],
+                                                    'exit "$__hpcb_rc"']) + "\n")
+        env = {k: v for k, v in os.environ.items() if k != "HOSTNAME"}
+        env["HOME"] = str(tmp_path / "home")
+        if hostname is not None:
+            env["HOSTNAME"] = hostname
+        subprocess.run(["bash", str(tmp_path / "job.sh")], env=env, check=True, timeout=60)
+        time.sleep(1.5)
+    finally:
+        live.kill()
+    return len(count.read_text().splitlines()) if count.exists() else 0
+
+
+@pytest.mark.parametrize("hostname", [None, "login04.example.org"])
+def test_the_keeper_names_its_node_as_the_node_program_does_never_by_an_inherited_hostname(tmp_path, monkeypatch,
+                                                                                           hostname):
+    """Review round 1, #1: an inherited HOSTNAME (bash keeps it) named another node's spool, so the keeper never found
+    the node process and attached every look for the job's life. It reads `$(uname -n)` — node_name()'s."""
+    assert _keeper(tmp_path, monkeypatch, stub="exit 0", hostname=hostname) == 1
+    assert counterpart.node_name() == os.uname().nodename
+
+
+def test_a_keeper_backs_off_while_its_attaches_leave_no_node_process_it_can_see(tmp_path, monkeypatch):
+    """None appears (a lost race every time, a spool it cannot read): its looks double, 1, 2, 4 … s, not every 1 s."""
+    n = _keeper(tmp_path, monkeypatch, stub="exit 0", hostname=None, live_host=False)
+    assert 2 <= n <= 4, n                                                     # every look (1 s) would be ~7
+
+
+def test_an_attach_that_says_none_can_run_here_ends_the_keepers_looks(tmp_path, monkeypatch):
+    stop = counterpart.ATTACH_STOP
+    assert stop == jobs.ATTACH_STOP
+    assert _keeper(tmp_path, monkeypatch, stub=f"exit {stop}", hostname=None, live_host=False) == 1
+
+
+def test_a_home_without_flock_is_no_lock_never_another_process_holding_it(tmp_path, monkeypatch):
+    """Review round 1, #1: any flock error read as "another took it", so host.pid was never written and every keeper
+    looped. ENOLCK/EOPNOTSUPP: NO_LOCK (the attach says so once and stops its keeper: fails safe); EWOULDBLOCK/EAGAIN:
+    another node process holds it."""
+    import errno
+    import fcntl
+
+    spool = counterpart.node_spool("c1", home=str(tmp_path))
+    for code, want in ((errno.ENOLCK, counterpart.NO_LOCK), (errno.EOPNOTSUPP, counterpart.NO_LOCK),
+                       (errno.EWOULDBLOCK, None), (errno.EAGAIN, None)):
+        def refuse(_fd, _op, code=code):
+            raise OSError(code, os.strerror(code))
+
+        monkeypatch.setattr(fcntl, "flock", refuse)
+        assert counterpart.take_host(spool) == want, code
+        assert not (Path(spool) / "host.pid").exists()
+
+
+def test_an_attach_imports_no_academy_before_it_carries_the_node_process(tmp_path):
+    """Review round 1, #1: an attach that hands its request to a live node process reads nothing heavy — with Academy
+    unimportable it still writes its request and exits 0."""
+    home = tmp_path / "home"
+    d = home / ".hpc-bridge" / "counterpart"
+    d.mkdir(parents=True)
+    cp = d / "counterpart.py"
+    cp.write_text(Path(counterpart.__file__).read_text())
+    live = subprocess.Popen(["sleep", "60"])
+    batch = subprocess.Popen(["sleep", "60"])
+    try:
+        spool = d / "nodes" / os.uname().nodename
+        spool.mkdir(parents=True)
+        (spool / "host.pid").write_text(f"{live.pid} {counterpart.proc_start(live.pid) or ''}\n")
+        code = ("import runpy, sys; sys.modules['academy'] = None; sys.argv = sys.argv[1:]; "
+                "runpy.run_path(sys.argv[0], run_name='__main__')")
+        argv = [sys.executable, "-I", "-c", code, str(cp), "--role", "steward", "--attach", "--mailbox", MAILBOX,
+                "--record", "job-0123456789ab", "--payload", "--walltime-s", "600", "--dir", str(tmp_path),
+                "--batch", str(batch.pid), "--host-ok"]
+        env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), **SLURM_TASK}
+        p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0, (p.stdout, p.stderr)
+        assert "steward stops" not in p.stderr and "Traceback" not in p.stderr, p.stderr
+        assert json.loads((spool / "agents" / "6000_2.json").read_text())["batch"] == batch.pid
+    finally:
+        live.kill()
+        batch.kill()
+
+
+async def test_a_facility_block_outliving_the_token_is_laid_down_by_the_rotations_cover(monkeypatch, hub, no_login):
+    """Review round 1, #2: a 50 h facility session block got its mailbox (`_cover`) but its lay-down — the only writer
+    of its credential and its job's `laid` marker — still asked walltime + 1 h: token_short, so its steward waited
+    forever. The lay-down asks the rotation's cover too."""
+    app = await _mep(monkeypatch, hub, on=True)
+    await _yes(app)
+    await _landed(app)
+    stewards.local(app).token = None
+    stewards.hand_token(app, TOKEN, time.time() + 48 * HOUR)
+    placed = await stewards.prepare(app, "block", walltime_s=50 * HOUR, footprint_ok=True, facility=True)
+    assert placed.mailbox is not None
+    rt = app.shapes["compute"]
+    got = await stewards._lay_down(app, "compute", rt, app.state.endpoint_id, str(rt.block.job), 50 * HOUR)
+    assert got in ("ready", "started"), got
+    (fn, args) = app.lay.functions[-1]
+    assert fn is counterpart.lay_down and args[5] == stewards.LAID          # the marker its steward waits for
+
+
+async def test_a_rides_deadline_is_counted_from_the_blocks_answer_and_a_cut_refresh_lands_for_the_next(monkeypatch,
+                                                                                                    hub):
+    """Review round 1, #3: the ride's 10 s were counted after the token's refresh (up to 30 s), so a rotation could
+    go ~40 s after the block's answer. Now the deadline is the answer's: a slow refresh past it sends nothing — and that
+    refresh, not dropped, lands for the next answer's ride, which sends at once."""
+    from hpc_bridge.server import _run_shell
+
+    monkeypatch.setattr(stewards, "LAY_DOWN_RETRY_S", 0.05)
+    monkeypatch.setattr(stewards, "ROTATE_RIDE_S", 0.5)
+    app = await _mep(monkeypatch, hub, on=True)
+    await _yes(app)
+    await _landed(app)
+    eid = app.state.endpoint_id
+    stewards.local(app).written[eid] = (time.time() - 21 * HOUR, time.time() + 3600)    # due
+    stewards.local(app).token = None
+    stewards.hand_token(app, TOKEN, time.time() + 20 * HOUR)                           # short of 29 h: refreshed
+    fresh = "fresh-" + TOKEN
+
+    def slow(app_factory=None):
+        time.sleep(1.5)
+        return fresh, time.time() + 48 * HOUR
+
+    monkeypatch.setattr(login, "exchange_token", slow)
+    sent = len(app.lay.functions)
+    await _run_shell(app, "true", shape="compute", agent_call=True)
+    await asyncio.sleep(2.5)
+    assert len(app.lay.functions) == sent                                    # past its ride: nothing sent
+    assert stewards.local(app).token[0] == fresh                             # the refresh landed all the same
+    t = time.monotonic()
+    await _run_shell(app, "true", shape="compute", agent_call=True)          # the next answer
+    while len(app.lay.functions) == sent and time.monotonic() - t < 3:
+        await asyncio.sleep(0.05)
+    (fn, args), = app.lay.functions[sent:]
+    assert fn is counterpart.write_secret and args[1] == fresh and time.monotonic() - t < 1.0
+
+
+async def test_the_refused_credential_is_the_one_its_run_started_with(tmp_path, monkeypatch):
+    """Review round 1, #4: `rejected` was read from the live headers after the Runtime shut down — a rotation the watch
+    took in that window was then the one waited past, silent until the next rotation. It is the run's start."""
+    path = tmp_path / "credential"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    os.write(fd, b"tok-B\n")
+    os.close(fd)
+    headers: dict[str, str] = {}
+    watch = counterpart.CredentialWatch(str(path), headers)
+    headers["Authorization"] = "Bearer tok-A"                                 # the run starts with A
+    runs: list[str] = []
+
+    async def run_once(factory, st, cls, slot, name):
+        runs.append(headers["Authorization"])
+        if len(runs) == 1:
+            headers["Authorization"] = "Bearer tok-B"                         # the watch took the rotation meanwhile
+            return "refused"                                                  # …and the refusal was A's
+        st.finished = True
+        return "finished"
+
+    monkeypatch.setattr(counterpart, "run_once", run_once)
+    p = _sleeper()
+    try:
+        st = _shared(tmp_path, p.pid)
+        how = await asyncio.wait_for(counterpart.serve_steward(None, st, None, counterpart.Slot(), "n", watch,
+                                                               need_exp=False), 5)
+    finally:
+        p.kill()
+    assert how == "finished" and runs == ["Bearer tok-A", "Bearer tok-B"]     # B taken at once, never waited past
+
+
+async def test_a_terminal_event_claimed_while_refused_waits_for_a_credential_until_its_job_script_ends(tmp_path):
+    """Review round 1, #5: the wait gave up as soon as the payload exited or an ending was claimed, so the "send it
+    once the agent runs again" branch never ran. It waits while the job script lives (job.sh's own 15 s wait for the
+    report bounds it), then gives up."""
+    path = tmp_path / "credential"
+    headers: dict[str, str] = {}
+    watch = counterpart.CredentialWatch(str(path), headers)
+    p = _sleeper()
+    try:
+        st = _shared(tmp_path, p.pid)
+        assert st.claim_exit(3) and st.over()                                 # its payload exited: claimed, unsent
+        looks: list[int] = []
+
+        async def sleep(_s):
+            looks.append(1)
+            if len(looks) == 2:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+                os.write(fd, b"tok-new\n")
+                os.close(fd)
+
+        assert await counterpart.wait_newer_credential(watch, st, None, need_exp=False, sleep=sleep)
+        assert len(looks) == 2 and headers["Authorization"] == "Bearer tok-new"   # waited on, past the payload's exit
+        path.unlink()
+        p.kill()
+        p.wait()
+        assert not await counterpart.wait_newer_credential(watch, st, "Bearer tok-new", need_exp=False, sleep=sleep)
+    finally:
+        if p.poll() is None:
+            p.kill()

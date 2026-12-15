@@ -862,13 +862,13 @@ def test_a_steward_waits_for_a_usable_credential_and_never_takes_a_stale_one(tmp
     assert counterpart.usable_credential(path) is None                       # an earlier session's, expired
     rewrites = iter([None, ("fresh-token-0123456789", time.time() + 3600)])
 
-    class _Job:   # a steward with something to say for `looks` more looks (step 6: it waits until its job ends)
+    class _Job:   # a steward whose job script lives `looks` more looks (step 6: it waits until its job ends)
         def __init__(self, looks: int) -> None:
             self.looks = looks
 
-        def over(self) -> bool:
+        def script_alive(self) -> bool:
             self.looks -= 1
-            return self.looks < 0
+            return self.looks >= 0
 
     async def sleep(_s):
         nxt = next(rewrites, None)

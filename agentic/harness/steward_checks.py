@@ -24,8 +24,11 @@ shell trapping TERM, and a payload `( sleep 300 )`):
 - `docker kill` of a compute node (A2, 2026-12-01, re-read here): its steward goes silent; Slurm lists the job RUNNING
   for minutes (SlurmdTimeout=300). A killed container is not restarted by Docker (it counts as stopped by hand).
 
-THE SIZE: every steward job asks a whole node (`whole_node=True`). The fake nodes declare 4000 MB, under the footprint
-rule's 4 GB a node (stewards.STEWARD_MIN_MEM_GB), so a slice of one gets no steward (`small`).
+THE SIZE: every steward job of steps 3–5's cells asks a whole node (`whole_node=True`), so it may carry its node's steward
+process itself (step 6: a job under the carrier floor, stewards.STEWARD_MIN_MEM_GB = 1 GB a node, still gets its steward
+but waits for a node process another job carries — a fake one-core slice, 4000 MB over 4 cores, is ~0.9 GB; the
+shared-node cell lowers the floor through its test-only knob). A block's own process keeps 4 GB
+(stewards.BLOCK_MIN_MEM_GB): the fake nodes' 4000 MB is under it, so a block cell asks whole nodes too.
 
 THE INSTALL: a stack's first placement builds the node program's venv on the login node from PyPI (academy-py 1.0.0);
 a placement that runs out of its 30 s while it builds answers `installing` and its job goes with no steward. `submit`

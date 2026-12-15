@@ -82,7 +82,9 @@ from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape
 from .ledger import Ledger
 
-STEWARD_MIN_MEM_GB = 4.0      # a steward costs ~80 MB a process (A5): a job gets one at 4 GB a node or more (2 %)
+# The footprint rule's floors (memory a node). A steward PROCESS costs ~80 MB (A5), charged to the job it runs in.
+STEWARD_MIN_MEM_GB = 1.0      # a job may CARRY its node's shared steward process (step 6; the user's call, 2026-12-14)
+BLOCK_MIN_MEM_GB = 4.0        # a block gets its own steward process (worker_init): 80 MB is 2 % of 4 GB (§13 Q2)
 PLACE_BUDGET_S = 30.0         # the whole placement, at most
 SILENT_S = 90.0               # 3 × the steward's 30 s heartbeat: silence counts past it, after a read that succeeded
 HEARD_SKEW_S = 900.0          # `current`'s allowance for the steward's clock against ours: a node clock 15 min off
@@ -152,6 +154,7 @@ class Local:
     written: dict[str, tuple[float, float | None]] = field(default_factory=dict)
     rotation: Any = None                                      # the SSH rotation loop's task
     rotating: set[str] = field(default_factory=set)          # facility endpoints with a rotation on its way
+    refreshing: Any = field(default=None, repr=False)         # the login refresh in flight (`_token`): one at a time
 
 
 def local(app: AppCtx) -> Local:
@@ -202,23 +205,39 @@ def _stand_in() -> tuple[str, float] | None:
     return f"hpcb-test.{int(exp)}.{uuid.uuid4().hex}", exp
 
 
+def _keep_refreshed(loc: Local, fut: asyncio.Future[Any]) -> None:
+    """A login refresh landed (`_token`): its token kept when it outlives the one held. Never shown; never raises."""
+    try:
+        got = None if fut.cancelled() else fut.result()
+    except Exception:  # noqa: BLE001 - a refresh that failed: the one held stays
+        return
+    if isinstance(got, tuple) and got and (loc.token is None or not _short(got, float(loc.token[1] or 0.0))):
+        loc.token = got
+
+
 async def _token(app: AppCtx, cover_s: float, *, wait_s: float) -> tuple[str | None, str | None]:
     """(the exchange token, None) good for `cover_s` more seconds, or (None, why): `consent` — none at all (the stored
     login holds no exchange scope); `token_short` — the one held expires sooner. No exchange scope applies (an exchange
     of the user's own with no auth): (None, None), and none is needed. Refreshed from the login (`login.exchange_token`,
-    off the event loop, at most `wait_s`) only when the one held does not cover. (The test-only knob's stand-in, minted
-    here, in place of the login's: `_stand_in`.)"""
+    off the event loop, waited for at most `wait_s`) only when the one held does not cover. A refresh the wait cuts
+    short is not dropped: it runs on (one at a time, `Local.refreshing`) and its token is kept when it lands
+    (`_keep_refreshed`), so a caller with a short wait — a facility rotation's 10-s ride — finds it next time. (The
+    test-only knob's stand-in, minted here, in place of the login's: `_stand_in`.)"""
     loc = local(app)
     stand_in = _stand_in() is not None
     if exchange.exchange_scope() is None and not stand_in:
         return None, None
     until = _now() + cover_s
     if loc.token is None or _short(loc.token, until):
-        try:
-            got = _stand_in() if stand_in else await asyncio.wait_for(asyncio.to_thread(login.exchange_token),
-                                                                       max(0.1, wait_s))
-        except Exception:  # noqa: BLE001 - no fresh token in time: the one held, if any, decides
-            got = None
+        got = _stand_in() if stand_in else None
+        if not stand_in:
+            if loc.refreshing is None or loc.refreshing.done():
+                loc.refreshing = asyncio.ensure_future(asyncio.to_thread(login.exchange_token))
+                loc.refreshing.add_done_callback(lambda f: _keep_refreshed(loc, f))
+            try:
+                got = await asyncio.wait_for(asyncio.shield(loc.refreshing), max(0.1, wait_s))
+            except Exception:  # noqa: BLE001 - no fresh token in time: the one held, if any, decides
+                got = None
         if got is not None and (loc.token is None or not _short(got, float(loc.token[1] or 0.0))):
             loc.token = got
     if loc.token is None:
@@ -242,15 +261,19 @@ class Placement:
     may_host: bool = True
 
 
-def footprint_ok(*, whole_node: bool | None, memory_gb: float | None, cores: int | None, shape: Any) -> bool:
-    """The footprint rule: a job holds whole nodes, or at least STEWARD_MIN_MEM_GB a node — `memory_gb` when stated,
-    else the partition's per-core share times its cores (resources._slice_memory). Unknown counts as small.
+def footprint_ok(*, whole_node: bool | None, memory_gb: float | None, cores: int | None, shape: Any,
+                 floor: float | None = None) -> bool:
+    """The footprint rule: whole nodes, or at least `floor` a node — `memory_gb` when stated, else the partition's
+    per-core share times its cores (resources._slice_memory). Unknown counts as small.
 
     What it decides (step 6, design §15): a steward process costs its node ~80 MB once, plus ~0.09 MB for each agent it
-    serves (A5), and the scheduler charges that process to the job whose allocation it runs in. So a JOB under the rule
-    still gets its steward — an agent of its node's shared process, ~0.09 MB — but never carries that process itself
-    (`Placement.may_host`): at 4 GB a node, the process's 80 MB is 2 % of the job that carries it, as before. A BLOCK
-    (its own steward process: a block's worker_init) under the rule still gets none (`small`)."""
+    serves (A5), and the scheduler charges that process to the job whose allocation it runs in.
+    - A JOB (`floor` None: STEWARD_MIN_MEM_GB, 1 GB — the user's call, 2026-12-14; or the test-only knob) always gets
+      its steward, an agent of its node's shared process (~0.09 MB); the rule says only whether it may CARRY that
+      process (`Placement.may_host`): at 1 GB the process is ~8 % of the smallest job that may carry it, ~4 % of a
+      2 GB one-core slice, 2 % of 4 GB.
+    - A BLOCK (its own steward process, its worker_init) passes `floor=BLOCK_MIN_MEM_GB` (4 GB: 2 %, §13 Q2): under it,
+      none (`small`)."""
     from .config import steward_test_host_gb
 
     if whole_node is True:
@@ -260,8 +283,10 @@ def footprint_ok(*, whole_node: bool | None, memory_gb: float | None, cores: int
         from .resources import _slice_memory
 
         mem = _slice_memory(int(cores or 1), shape)[0]
-    floor = steward_test_host_gb()   # (a test-only knob; None in every real use)
-    return mem is not None and float(mem) >= (STEWARD_MIN_MEM_GB if floor is None else floor)
+    if floor is None:
+        knob = steward_test_host_gb()   # (a test-only knob for the carrier rule; None in every real use)
+        floor = STEWARD_MIN_MEM_GB if knob is None else knob
+    return mem is not None and float(mem) >= floor
 
 
 def _node_exchange(app: AppCtx) -> str | None:
@@ -534,26 +559,29 @@ def rotate_soon(app: AppCtx, shape: str, rt: Any) -> None:
         return
     loc = local(app)
     loc.rotating.add(eid)
-    fut = asyncio.ensure_future(_rotate_facility(app, shape, rt, eid, str(job)))
+    until = time.monotonic() + ROTATE_RIDE_S   # from the block's answer: the ride never goes later than this
+    fut = asyncio.ensure_future(_rotate_facility(app, shape, rt, eid, str(job), until))
     fut.add_done_callback(lambda _f: loc.rotating.discard(eid))
 
 
-async def _rotate_facility(app: AppCtx, shape: str, rt: Any, eid: str, job: str) -> str:
-    """`rotate_soon`'s task: the token (refreshed when short), the write sent at an idle moment within ROTATE_RIDE_S
-    (`_send_when_idle`, its future kept as the block's newest task of ours: a stop's drain waits for it), its answer
+async def _rotate_facility(app: AppCtx, shape: str, rt: Any, eid: str, job: str, until: float) -> str:
+    """`rotate_soon`'s task: the token (refreshed when short), the write sent at an idle moment before `until` (its
+    ride's deadline, taken when the block answered: ROTATE_RIDE_S after it — the refresh and the send both inside it;
+    `_send_when_idle`, its future kept as the block's newest task of ours: a stop's drain waits for it), its answer
     awaited at most ROTATE_SEND_S. Returns `rotated`, or why not (`consent`, `token_short`, `not_sent`, `failed`,
     `pending`). Never raises; the token is never shown."""
     from . import counterpart
 
     try:
-        tok, why = await _token(app, (ROTATE_LEFT_S + 3600.0) * _scale(), wait_s=PLACE_BUDGET_S)
+        # a refresh the ride cuts short goes on in the background, and lands for the next answer's ride (`_token`)
+        tok, why = await _token(app, (ROTATE_LEFT_S + 3600.0) * _scale(), wait_s=until - time.monotonic())
         if why is not None or tok is None:
             return why or "failed"
         held = local(app).token
         exp = held[1] if held is not None and held[0] == tok else None
         fut = await _send_when_idle(app, shape, rt, job, counterpart.write_secret,
-                                    (f"{node_install.COUNTERPART_DIR}/credential", tok, exp),
-                                    time.monotonic() + ROTATE_RIDE_S, keep=f"{eid}/{job}")
+                                    (f"{node_install.COUNTERPART_DIR}/credential", tok, exp), until,
+                                    keep=f"{eid}/{job}")
     except Exception:  # noqa: BLE001 - never sent: nothing of it is out
         return "failed"
     if fut is None:
@@ -723,15 +751,16 @@ def recorded_key(led: Ledger, eid: str, request: str) -> dict[str, str] | None:
 
 
 def block_footprint(app: AppCtx, uec: Mapping[str, Any]) -> bool:
-    """The footprint rule (`footprint_ok`) for a block of compute config `uec`, by what the facility would give it
-    (terms.block_size). A size that cannot be read counts as small."""
+    """The footprint rule (`footprint_ok`, a block's floor: BLOCK_MIN_MEM_GB) for a block of compute config `uec`, by
+    what the facility would give it (terms.block_size). A size that cannot be read counts as small."""
     from .terms import block_size
 
     try:
         size, shape = block_size(app, uec)
     except Exception:  # noqa: BLE001 - a size not read: small, so no steward
         return False
-    return footprint_ok(whole_node=size.whole_node, memory_gb=size.memory_gb, cores=size.cores, shape=shape)
+    return footprint_ok(whole_node=size.whole_node, memory_gb=size.memory_gb, cores=size.cores, shape=shape,
+                        floor=BLOCK_MIN_MEM_GB)
 
 
 # ---- a compute block's steward: placed before the lock, taken under it --------------------------------------------
@@ -1220,7 +1249,9 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
 
     loc = local(app)
     try:
-        tok, why = await _token(app, walltime_s + _margin(), wait_s=PLACE_BUDGET_S)
+        # the session block's credential is rotated by tasks riding behind its answers: its lay-down's token must
+        # last only until the next rotation can replace it, as its placement's (`_cover`) — never walltime + 1 h
+        tok, why = await _token(app, _cover(walltime_s, rotates=True), wait_s=PLACE_BUDGET_S)
         if why is not None:
             return why
         exp = loc.token[1] if tok is not None and loc.token is not None else None

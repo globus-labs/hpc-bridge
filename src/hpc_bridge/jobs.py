@@ -1212,7 +1212,9 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
 
 
 STEWARD_WAIT_S = 15   # the most job.sh waits for a registered steward to report the exit, by the clock
-STEWARD_KEEP_S = 5    # how often a job's keeper looks that its node's shared steward process still runs
+STEWARD_KEEP_S = 5    # how often a job's keeper looks that its node's shared steward process still runs…
+STEWARD_KEEP_MAX_S = 300   # …backing off, doubling up to this, while its attaches leave no node process it can see
+ATTACH_STOP = 3       # the attach's exit status for "no node process can run here" (counterpart.ATTACH_STOP): it stops
 
 
 def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
@@ -1231,9 +1233,13 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
     job's request (its mailbox, record, directory, the job script's pid) and either leaves (a node process runs: it
     takes the request) or becomes the node's process. With `host_ok` (the footprint rule: this job may carry the
     node's process) the keeper stays, a sleeping subshell, and every STEWARD_KEEP_S looks that the node's process still
-    runs (`nodes/$HOSTNAME/host.pid`); when it does not — the job that carried it ended, and the scheduler killed what
-    it left — it starts the next one, which takes every job's agent over as the same agent. Without `host_ok` the keeper
-    attaches once and is gone: the job's steward runs once a job that may carry the node's process starts one there.
+    runs (`nodes/<node>/host.pid`, the node's name taken once from `uname -n` — the node program's own, never
+    `$HOSTNAME`, which bash keeps when sbatch exports the login node's); when it does not — the job that carried it
+    ended, and the scheduler killed what it left — it starts the next one, which takes every job's agent over as the
+    same agent. While its attaches leave no node process it can see, it backs off, doubling up to STEWARD_KEEP_MAX_S;
+    an attach that says none can run here (ATTACH_STOP: the home takes no lock) ends its looks. Without `host_ok` the
+    keeper attaches once and is gone: the job's steward runs once a job that may carry the node's process starts one
+    there.
     The keeper ignores TERM and INT (the node's process may serve other jobs) and ends with the job script, or once the
     job's report went.
 
@@ -1265,11 +1271,15 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
               f'--mailbox {box} --record {job_id} --payload --walltime-s {int(walltime_s)} --t0 "$__hpcb_t0" '
               '--dir "$__hpcb_dir" --batch "$1"' + (" --host-ok" if host_ok else ""))
     if host_ok:   # the keeper stays: it starts the node's process whenever none runs, until this job's report went
-        keep = ("__hpcb_keep() { trap '' TERM INT; local p x up n=0; "
+        keep = ("__hpcb_keep() { trap '' TERM INT; local p x up h n=0 "
+                f'w={STEWARD_KEEP_S}; h="$__hpcb_nh/nodes/$(uname -n)/host.pid"; '
                 'while kill -0 "$1" 2>/dev/null && [ ! -e "$__hpcb_m.done$__hpcb_s" ]; do p=; up=; '
-                '[ -r "$__hpcb_nh/nodes/$HOSTNAME/host.pid" ] && read -r p x <"$__hpcb_nh/nodes/$HOSTNAME/host.pid"; '
+                '[ -r "$h" ] && read -r p x <"$h"; '
                 'case "$p" in ""|*[!0-9]*) ;; *) kill -0 "$p" 2>/dev/null && up=1;; esac; '
-                f'if [ "$n" = 0 ] || [ -z "$up" ]; then {attach}; fi; n=1; sleep {STEWARD_KEEP_S}; done; }}')
+                f'[ -z "$up" ] || w={STEWARD_KEEP_S}; '
+                'if [ "$n" = 0 ] || [ -z "$up" ]; then '
+                f'[ "$n" = 0 ] || [ "$w" -ge {STEWARD_KEEP_MAX_S} ] || w=$((w * 2)); '
+                f'{attach}; [ "$?" = {ATTACH_STOP} ] && return 0; fi; n=1; sleep "$w"; done; }}')
     else:         # it may not carry the node's process: one attach, and gone
         keep = f"__hpcb_keep() {{ trap '' TERM INT; {attach}; }}"
     start = ('if [ -x "$__hpcb_nh/venv/bin/python" ] && [ -f "$__hpcb_nh/counterpart.json" ]; then '
