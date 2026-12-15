@@ -49,7 +49,7 @@ Layer 1 made the line part of the answer (`summary`, its first field), for any h
 > [!warning] The mod's own tests run locally only
 > CI has no Claude Code, so it never runs `claude plugin test` or the type-check: run both before a change to `hooks/` lands. What CI does run, the unit tier's `tests/test_display_mod.py`, checks that hooks.json names the module beside the guard, that `HPC_TOOL` meets every tool's name and no other server's, and that the recorded answers are what the server answers today (re-record, then re-run the mod's tests). It guards the answers' shapes and summaries, not the mod's logic.
 
-Type-check (TypeScript 5.4 or newer) against the engine's declarations, `claude-code.d.ts`, which the engine writes for the build that runs (the plugin-authoring skill names its path): the `tsconfig.json` in that file's header, kept outside the plugin, its `include` naming that file and `hooks/`.
+Type-check (TypeScript 5.4 or newer) against the engine's declarations for the build that runs. A `claude --plugin-dir .` session lays them in `.claude-plugin/types/` (its own `.gitignore` keeps them out of git) with a `tsconfig.json` there, and the repository's `tsconfig.json` — the file the engine itself writes beside a mod that has none, committed so such a session leaves the checkout clean — extends it: then `tsc -p .`. Without a session, use the `tsconfig.json` in the header of the plugin-authoring skill's `claude-code.d.ts`, kept outside the plugin, its `include` naming that file and `hooks/`.
 
 ## See also
 [[display]] · [[server]] · [[Plugin packaging]] · [[The MCP tools]] · [[Cross-harness portability]]

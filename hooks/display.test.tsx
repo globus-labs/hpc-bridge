@@ -13,9 +13,6 @@ const ALL = ['terminal', ...OTHERS] as const
 type Surface = (typeof ALL)[number]
 type Name = keyof typeof ANSWERS
 
-// The kit's runtime has timers; the API's declarations (no DOM, no Node) do not name them.
-declare function setTimeout(callback: () => void, ms: number): unknown
-
 /** What Claude Code stores as an MCP call's output (ToolUse/ToolResult `output`): its structured content's JSON. */
 function stored(name: Name): string {
   const result = ANSWERS[name].result
