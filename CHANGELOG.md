@@ -71,7 +71,14 @@ installed plugin only when that version changes); git tags mark releases.
     connection's idle timer restarts with it." — the proposal, an admission, the stop's question, a cancel by name and
     its read after included: `jobs.SSH_RIDES`, `says_ssh_rides`). With none open nothing is sent, as before. Nothing
     else rides it — not a stop's cancel, a deadline's abort, a job's write or qsub, run_shell. (Review round 1 made it
-    mux-only, the bound shared and the words "already open": it may be the user's master or hpc-bridge's own.)
+    mux-only, the bound shared and the words "already open": it may be the user's master or hpc-bridge's own. Review
+    round 2: it rides only on POSITIVE evidence that the login channel never handed the command on — a broken result
+    stream, a `complete` cut short and an over-limit result had read as "nothing sent", and a qdel ran twice; every
+    attempt is said with what came of it — sent; could not go, nothing sent; or tried and did not come back, "may or
+    may not have reached the scheduler", with the host and the cause ("it ran past its 60 s bound") —, a cancel by name
+    alone included; a background task a call starts never rides (no answer would say it); `_held_now` reads its
+    facility before its busy wait; `agentic/fakecluster/bin/ssh_fallback_cell.py` checks it by hand against the fake
+    cluster's OpenPBS.)
 - **A rebuild on a passcode facility asks for one sign-in, not two** (the same field report, Polaris, 2026-12-15; vault `Modules/connect.md`; `server._login_gate` / `_keep_pinned_master`, `connect._ride_pinned_master`, `AppCtx.pinned_masters`; proof `tests/test_one_signin_rebuild.py`). The teardown went over the shared connection the user opened to the endpoint's pinned login node (its address as the HostName); the bring-up after it built its target from the alias alone, whose ControlMaster socket is another (`%C` hashes the HostName), and asked for a second passcode → the teardown's gate keeps the pinned connection it rode, and the bring-up rides it while it is still open (same alias, user and socket directory; never a new login), landing on that login node and pinning it.
 - **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
   renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,

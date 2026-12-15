@@ -2043,7 +2043,7 @@ def _start_loop(app: AppCtx, cid: str) -> None:
     if live is None or not app.batch_autoloop or (live.loop is not None and not live.loop.done()):
         return
     try:
-        live.loop = asyncio.get_running_loop().create_task(_loop(app, cid))
+        live.loop = asyncio.get_running_loop().create_task(_loop(app, cid), context=jobs.detached_context())
     except RuntimeError:
         live.loop = None
 

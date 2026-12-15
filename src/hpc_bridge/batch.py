@@ -1554,7 +1554,10 @@ def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
 def _start_loop(app: AppCtx, run: _Run) -> None:
     if not app.batch_autoloop or (run.loop is not None and not run.loop.done()):
         return
-    run.loop = asyncio.get_running_loop().create_task(_loop(app, run.batch_id))
+    from .jobs import detached_context  # (jobs imports this module)
+
+    # never the starting call's ride list: what the loop reads later is said by no answer (jobs.SSH_RIDES, r2 S4)
+    run.loop = asyncio.get_running_loop().create_task(_loop(app, run.batch_id), context=detached_context())
 
 
 async def _loop(app: AppCtx, bid: str) -> None:

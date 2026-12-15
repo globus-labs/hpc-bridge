@@ -162,24 +162,27 @@ class SshTarget:
             "--", self._destination(),
         ]
 
-    def _config_argv(self) -> list[str]:
+    def _config_argv(self, config: str | None = None) -> list[str]:
         """`ssh -G` for this target as `argv()` would connect — the user's config as it is (a ProxyJump, the Port, the
-        User all enter `%C`) plus our ControlPath and HostName override — read locally: no connection is made."""
-        opts = ["ssh", "-G", *(["-i", self.key_path] if self.key_path else []),
+        User all enter `%C`), or `config` (`-F`: a test's own file), plus our ControlPath and HostName override. It
+        opens no connection, but it EVALUATES that config like every other ssh hpc-bridge runs — a `Match exec` there
+        runs."""
+        opts = ["ssh", "-G", *(["-F", config] if config else []), *(["-i", self.key_path] if self.key_path else []),
                 "-o", f"ControlPath={self._control_path()}", *self._hostname_opts()]
         return [*opts, "--", self._destination()]
 
-    def resolved_control_path(self, timeout: float = 10.0) -> str | None:
+    def resolved_control_path(self, timeout: float = 10.0, *, config: str | None = None) -> str | None:
         """The literal socket path `argv()` would use (`ssh -G` prints `controlpath` with `%C` expanded), worked out
         BEFORE any override — `%C` hashes the ProxyJump too, so a path worked out with `ProxyCommand=false` would name
-        another socket (OpenSSH 10.5, review round 1 of the loaded-login fix). None with multiplexing off or when ssh
-        cannot say. Blocks up to `timeout`: call it off the loop."""
+        another socket (OpenSSH 10.5, review round 1 of the loaded-login fix). `config`: an ssh config file in place of
+        the user's (tests). None with multiplexing off or when ssh cannot say. Blocks up to `timeout`: call it off the
+        loop."""
         import subprocess
 
         if not self.control_dir:
             return None
         try:
-            out = subprocess.run(self._config_argv(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            out = subprocess.run(self._config_argv(config), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                  timeout=timeout, check=False).stdout
         except Exception:  # noqa: BLE001 - no ssh, a slow config: nothing known
             return None

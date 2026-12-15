@@ -831,11 +831,21 @@ def test_r1_a_the_literal_socket_is_worked_out_from_the_users_config_before_any_
     target's HostName override included) — never with ProxyCommand=false, which names another socket."""
     t = _pinned_t()
     argv = t._config_argv()
-    assert argv[:2] == ["ssh", "-G"] and "ProxyCommand=false" not in argv and "-F" not in argv
+    assert argv[:2] == ["ssh", "-G"] and "ProxyCommand=false" not in argv and "-F" not in argv   # the user's config
     assert "HostName=140.221.112.12" in " ".join(argv) and "ControlPath=/tmp/cm/%C" in " ".join(argv)
-    if shutil.which("ssh"):
-        path = t.resolved_control_path()
-        assert path is not None and path.startswith("/tmp/cm/") and "%" not in path, path
+
+
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs ssh")
+def test_r2_s6_the_literal_socket_from_an_explicit_config_never_the_developers(tmp_path):
+    """Hermetic: `ssh -G` reads a scratch config (`-F`), never ~/.ssh/config (a `Match exec` there would run). A
+    ProxyJump in it changes the path: it is worked out from the config as it is, before any override."""
+    _write_in(tmp_path, "plain", "Host *\n  User u\n")
+    _write_in(tmp_path, "jump", "Host *\n  User u\n  ProxyJump bastion.invalid\n")
+    t = _pinned_t()
+    assert "-F" in t._config_argv(str(tmp_path / "plain"))
+    plain = t.resolved_control_path(config=str(tmp_path / "plain"))
+    jump = t.resolved_control_path(config=str(tmp_path / "jump"))
+    assert plain and jump and plain.startswith("/tmp/cm/") and "%" not in plain and plain != jump, (plain, jump)
 
 
 @pytest.mark.skipif(shutil.which("ssh") is None, reason="needs ssh")
@@ -948,3 +958,161 @@ async def test_r1_e_a_cancel_by_name_alone_says_its_qdel_went_over_it(pbs, monke
     _login_answers(monkeypatch, _COLD)
     res = await jobs.cancel(pbs.app, out.job.job_id, "abort")
     assert "The cancel was sent over an SSH connection already open" in (res.notice or ""), res.notice
+
+
+# ==== review round 2 ===================================================================================================
+
+from hpc_bridge import dispatch  # noqa: E402
+
+
+class _TaskExecutionFailed(Exception):
+    pass
+
+
+def test_r2_s1_a_ride_goes_only_on_positive_evidence_that_nothing_was_sent():
+    from hpc_bridge.notices.phrases import BUSY_INTERNAL_HEAD
+
+    never = [_COLD, ShellOutcome(phase="env_building", block_state="warm"),
+             ShellOutcome(phase="failed", block_state="warm", notice=f"{BUSY_INTERNAL_HEAD}: an earlier command")]
+    marked = ShellOutcome(phase="failed", block_state="cold", notice="login expired")
+    marked._sent_nothing = True                              # (the server: its session was never readied)
+    may = [dispatch.failure_outcome(RuntimeError("SDK thread quit unexpectedly."), "warm"),   # a broken stream
+           dispatch.failure_outcome(_TaskExecutionFailed("MaxResultSizeExceeded(12000000, 10485760)"), "warm"),
+           ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="cut"),     # no end marker
+           _RUNNING, ShellOutcome(phase="failed", block_state="warm", exit_code=124)]
+    assert all(jobs._sent_nothing(o) for o in [*never, marked])
+    assert not any(jobs._sent_nothing(o) for o in may)
+
+
+async def test_r2_s1_a_cancel_whose_login_task_ran_before_its_stream_broke_is_never_sent_again(pbs, monkeypatch):
+    job, native = await _queued_pbs(pbs)
+    ssh = _users_ssh(pbs)
+    real = jobs._login
+
+    async def ran_then_stream_broke(app, cmd):
+        if "HPCB_CANCEL_END" in cmd:
+            await real(app, cmd)                             # the task ran on the login worker: its qdel went
+            return dispatch.failure_outcome(RuntimeError("SDK thread quit unexpectedly."), "warm")
+        return await real(app, cmd)
+
+    monkeypatch.setattr(jobs, "_login", ran_then_stream_broke)
+    res = await jobs.cancel(pbs.app, job, "abort")
+    assert not any("qdel" in s for s in ssh.scripts) and len(pbs.sched.calls("qdel")) == 1, pbs.sched.calls("qdel")
+    assert native in (res.notice or "")
+
+
+class _RanThenExpired(_UsersSsh):
+    async def __call__(self, script, *, timeout, kept=None):
+        await super().__call__(script, timeout=timeout, kept=kept)   # the remote ran it…
+        raise TimeoutError()                                         # …and the client's bound ran out
+
+
+async def test_r2_s2_a_cancel_by_name_whose_ride_expired_says_it_may_have_reached_the_scheduler(pbs, monkeypatch):
+    out = await _confirmed(pbs.app, command="sleep 60", partition="workq", envelope={"cap": 20})
+    jobs._ledger(pbs.app).update_job(out.job.job_id, native_id=None, state="submit_unknown")
+    pbs.app.facility.over_open_master = _RanThenExpired(pbs.sched, pbs.tmp)
+    pbs.app.facility.cli = SimpleNamespace(target=_alias_t())
+    _login_answers(monkeypatch, _COLD)
+    res = await jobs.cancel(pbs.app, out.job.job_id, "abort")
+    words = res.notice or ""
+    assert "may or may not have reached the scheduler" in words and "nothing was cancelled" not in words, words
+    assert (f"The cancel was tried over an SSH connection already open to {_ALIAS}" in words
+            and "it ran past its 60 s bound" in words and "TimeoutError" not in words), words
+
+
+class _ClosedBeforeRun(_UsersSsh):
+    """The master's socket refused the run: ssh exits 255 with nothing printed."""
+
+    async def __call__(self, script, *, timeout, kept=None):
+        self.scripts.append(script)
+        return _ALIAS, 255, "", "Control socket connect(/tmp/cm/x): Connection refused"
+
+
+class _RanNoMarker(_UsersSsh):
+    async def __call__(self, script, *, timeout, kept=None):
+        self.scripts.append(script)
+        return _ALIAS, 1, "HPCB_CAN_RC=1\n", "bash: line 1: killed"
+
+
+async def test_r2_s5_a_ride_is_said_by_what_came_of_it_never_sent_beside_not_back(pbs, monkeypatch):
+    job, _native = await _queued_pbs(pbs)
+    pbs.app.facility.over_open_master = _ClosedBeforeRun(pbs.sched, pbs.tmp)
+    _login_answers(monkeypatch, _COLD)
+    res = await jobs.cancel(pbs.app, job, "abort")
+    words = res.notice or ""
+    assert "nothing was sent" in words and "could not go over an SSH connection already open" in words, words
+    assert "may or may not" not in words and "was sent over" not in words, words
+    pbs.app.facility.over_open_master = _RanNoMarker(pbs.sched, pbs.tmp)
+    again = await jobs.cancel(pbs.app, job, "abort")
+    words = again.notice or ""
+    assert "may or may not have reached the scheduler" in words and "did not come back (exit 1" in words, words
+    assert not ("was sent over" in words and "did not come back" in words), words
+
+
+async def test_r2_s3_held_now_reads_its_facility_before_its_busy_wait(pbs, monkeypatch, tmp_path):
+    import copy
+
+    await _queued_pbs(pbs)
+    other_sched = FakeSched(tmp_path / "sched_b", scheduler="pbs", user="u")
+    other = copy.copy(pbs.app.facility)
+    other.over_open_master = _UsersSsh(other_sched, tmp_path)
+    mine = _users_ssh(pbs)
+
+    async def busy_then_rebound(app, wait_s):
+        app.facility, app.machine = other, "otherhpc"         # connect_facility(B) lands while the read waits its turn
+        app.state.endpoint_id = "other-eid"
+
+    monkeypatch.setattr(jobs, "_login_free", busy_then_rebound)
+    _login_answers(monkeypatch, _COLD)
+    jobs.SSH_RIDES.set([])                                    # (inside a tool call)
+    read, _rows, why = await jobs._held_now(pbs.app, ["acct"], [], 3600.0, wait_s=30.0)
+    assert not read and mine.scripts == [] and other.over_open_master.scripts == [], why
+    assert "bound to another facility meanwhile" in why, why
+
+
+async def test_r2_s4_a_background_task_rides_nothing(pbs, monkeypatch):
+    """A task a tool call starts (a batch's loop) does not inherit the call's ride list: what it reads later is said by
+    no answer, so it never rides an SSH connection."""
+    await _queued_pbs(pbs)
+    ssh = _users_ssh(pbs)
+    _login_answers(monkeypatch, _COLD)
+    seen = {}
+
+    @jobs.says_ssh_rides
+    async def tool():
+        async def background():
+            seen["rides"] = jobs.SSH_RIDES.get()
+            seen["tick"] = await jobs.tick(pbs.app)
+        await asyncio.get_running_loop().create_task(background(), context=jobs.detached_context())
+        return SimpleNamespace(notice="answered")
+
+    out = await tool()
+    assert seen["rides"] is None and not seen["tick"].ok and ssh.scripts == [] and out.notice == "answered"
+
+
+def test_r2_s4_the_loops_a_call_starts_are_detached(monkeypatch):
+    import inspect
+
+    from hpc_bridge import batch, pool, server, swarm_nodes
+
+    for fn in (batch._start_loop, swarm_nodes.ensure_loop, server._teardown_endpoint_blocks):
+        assert "detached_context()" in inspect.getsource(fn), fn
+    assert "create_task(_loop(app, cid), context=jobs.detached_context())" in inspect.getsource(pool)
+
+
+async def test_r2_s7_the_run_goes_through_exactly_the_socket_its_check_asked(monkeypatch):
+    from hpc_bridge.facility import remote
+
+    checked, ran = [], []
+    monkeypatch.setattr(SshTarget, "resolved_control_path", lambda self, timeout=10.0, *, config=None: "/tmp/cm/ab12")
+    monkeypatch.setattr(SshTarget, "mux_alive", lambda self, socket, timeout=10.0: checked.append(socket) or True)
+
+    async def mux_exec(target, socket, script, *, timeout):
+        ran.append(socket)
+        return 0, "ok", ""
+
+    monkeypatch.setattr(remote, "mux_exec", mux_exec)
+    fac = SimpleNamespace(cli=SimpleNamespace(target=_pinned_t()), alias=_ALIAS, _alias_target=lambda: _alias_t())
+    fac.open_master = lambda kept=None, *, deadline=None: SlurmFacility.open_master(fac, kept, deadline=deadline)
+    got = await SlurmFacility.over_open_master(fac, "true", timeout=10)
+    assert got is not None and checked == ["/tmp/cm/ab12"] and ran == checked

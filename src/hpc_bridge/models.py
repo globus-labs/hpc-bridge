@@ -688,6 +688,9 @@ class ShellOutcome(_OmitsNullReason):
     # Internal, never serialized: a `failed` outcome the worker itself answered (a result over Compute's size limit:
     # it ran the command) — a liveness proof, so warmth must not void the block's confirmation for it.
     _worker_answered: bool = PrivateAttr(default=False)
+    # The command was never handed to a worker: the call gave up or refused before readying its session (a cold check,
+    # a refusal) — positive evidence that nothing ran (jobs._sent_nothing: only then may a cancel be sent another way)
+    _sent_nothing: bool = PrivateAttr(default=False)
 
 
 class HandoffRef(BaseModel):

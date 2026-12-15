@@ -4228,7 +4228,8 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             # a repair a cancelled call left running is cancelled here (no await: the claim stays one step) and the
             # teardown task waits for it to unwind before the login-node ops (review round 2, 2026-10-31)
             warmth._abandon_env_repairs(app)
-            task = app.teardown_task = asyncio.create_task(_run_teardown(app, app.facility, app.machine, eid))
+            task = app.teardown_task = asyncio.create_task(_run_teardown(app, app.facility, app.machine, eid),
+                                                           context=jobmode.detached_context())   # (no rides: r2 S4)
     return await _await_teardown(app, task)
 
 
@@ -4983,6 +4984,7 @@ async def _run_shell(
         return _env_outcome(app, shape, use)
     ready = await _ready_session(app, shape, session_id, agent, agent_call=agent_call, read=read)
     if isinstance(ready, ShellOutcome):
+        ready._sent_nothing = True   # its session was never readied: nothing handed to a worker (jobs._sent_nothing)
         return _said_landed(app, ready) if agent_call else ready
     runner, session, rt, guard = ready
     try:

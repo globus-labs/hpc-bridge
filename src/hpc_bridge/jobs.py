@@ -262,14 +262,21 @@ def _no_answer(out: Any) -> bool:
                                   or notice.startswith((BUSY_INTERNAL_HEAD, BUSY_IN_CALL_HEAD)))
 
 
-def _maybe_sent(out: Any) -> bool:
-    """A login-shape outcome with no answer whose command may still have run (`_no_answer`): one still running past its
-    sync-wait, a dispatch that timed out, a worker lost under it. Every other outcome that did not run the command to
-    its end sent nothing to the scheduler: the login worker still warming (`cold_start`, the check came first), the
-    session's env still building, the busy-session refusal, or a failure before the task ran."""
+def _sent_nothing(out: Any) -> bool:
+    """POSITIVE evidence that the login call never handed its command to a login worker: it gave up or refused before
+    any task was submitted — the cold check unanswered (`cold_start`), the session's env still building
+    (`env_building`), the busy-session refusal, or an outcome the server marked so (`ShellOutcome._sent_nothing`: its
+    session was never readied). Every other outcome without the command's own end marker may have run it — a command
+    still running, a timeout, a lost worker, a result stream that broke on this machine, a `complete` cut short, a
+    result over the size limit ("The command RAN") — and is never sent again (review round 2, S1: the old test of
+    "may have run" missed the broken stream, and a qdel ran twice)."""
+    if getattr(out, "_sent_nothing", False):
+        return True
     phase = getattr(out, "phase", "complete")
-    return phase == "running" or (phase == "failed" and (getattr(out, "exit_code", None) == 124
-                                                         or batch._LOST.search(_text(out)) is not None))
+    if phase in ("cold_start", "env_building"):
+        return True
+    notice = str(getattr(out, "notice", None) or "")
+    return phase == "failed" and notice.startswith((BUSY_INTERNAL_HEAD, BUSY_IN_CALL_HEAD))
 
 
 def _unanswered_words(out: Any) -> str:
@@ -483,16 +490,40 @@ class Tick:
 
 # ---- an SSH connection already open: the cancel's qdel/scancel and the meter's read, nothing else --------------------
 # Approved by the user (2026-12-15, #367/#368), narrowly: when hpc-bridge's login channel did not run one of these —
-# and certainly sent nothing (`_maybe_sent`: never twice) — and a shared connection (ControlMaster) to the SAME bound
-# facility is ALREADY open (`ssh -O check` on its literal socket), it runs over that — mux only: no config, BatchMode,
-# ControlMaster=no, ProxyCommand=false, one bound for the checks and the run — and every answer whose reading or cancel
-# went there says so (`SSH_RIDES`). Never a new login, never a prompt, never for anything else
-# (facility.remote `SlurmFacility.over_open_master`). The master may be the user's or one hpc-bridge's own SSH left
-# open (ControlPersist): they share the path, so the words say "an SSH connection already open".
+# and there is positive evidence it never handed it on (`_sent_nothing`: never twice) — and a shared connection
+# (ControlMaster) to the SAME bound facility is ALREADY open (`ssh -O check` on its literal socket), it runs over that
+# — mux only: no config, BatchMode, ControlMaster=no, ProxyCommand=false, one bound for the checks and the run — and
+# every answer whose reading or cancel went there says so, with what came of it (`SSH_RIDES`). Never a new login, never
+# a prompt, never for anything else, never where no answer will say it (a background task: no ride list)
+# (facility.remote `SlurmFacility.over_open_master`). The master may be the user's or one hpc-bridge's own SSH left open
+# (ControlPersist): they share the path, so the words say "an SSH connection already open".
 SSH_FALLBACK_S = 60.0
-# The rides of the current tool call — (what, the host) — that its answer must say (`says_ssh_rides`); None outside one.
-SSH_RIDES: contextvars.ContextVar[list[tuple[str, str]] | None] = contextvars.ContextVar("hpcb_ssh_rides",
-                                                                                          default=None)
+
+
+@dataclass(frozen=True)
+class Ride:
+    """One command sent over an SSH connection already open: the cancel's or the meter's read (`kind`: "cancel",
+    "read"), the host, and what came of it (`outcome`): "done" — its end marker came back; "none" — the connection
+    closed before anything ran (rc 255, no output): nothing was sent there; "may" — anything else, a bound that ran out
+    included: it may or may not have run (`cause`: why it did not come back)."""
+    kind: str
+    host: str
+    outcome: str
+    cause: str = ""
+
+
+# The rides of the current tool call that its answer must say (`says_ssh_rides`); None outside one — and in a background
+# task (`detached_context`), where no answer would say it, so nothing rides (review round 2, S4).
+SSH_RIDES: contextvars.ContextVar[list[Ride] | None] = contextvars.ContextVar("hpcb_ssh_rides", default=None)
+
+
+def detached_context() -> contextvars.Context:
+    """The context a background task is started in when a tool call starts it (a batch's, a campaign's, a swarm's loop,
+    a teardown's ops): the call's own, less its ride list — what the task reads later is said by no answer, so it never
+    rides an SSH connection (review round 2, S4: a batch loop's block admission had ridden into a list nobody read)."""
+    ctx = contextvars.copy_context()
+    ctx.run(SSH_RIDES.set, None)
+    return ctx
 
 
 def says_ssh_rides(fn: Any) -> Any:
@@ -513,65 +544,89 @@ def says_ssh_rides(fn: Any) -> Any:
     return wrapped
 
 
-def ride_words(what: str, host: str) -> str:
-    """One ride, said: what went (`what`: "The scheduler was read", "The cancel was sent") and where."""
-    return (f"{what} over an SSH connection already open to {host}, as hpc-bridge's login channel did not run it; "
-            "that connection's idle timer restarts with it")
+def ride_words(r: Ride) -> str:
+    """One ride, said with what came of it — never "was sent" beside "did not come back" (review round 2, S5)."""
+    where = f"an SSH connection already open to {r.host}"
+    if r.outcome == "done":
+        what = "The cancel was sent" if r.kind == "cancel" else "The scheduler was read"
+        return (f"{what} over {where}, as hpc-bridge's login channel did not run it; that connection's idle timer "
+                "restarts with it")
+    what = "The cancel" if r.kind == "cancel" else "The scheduler's read"
+    if r.outcome == "none":
+        return f"{what} could not go over {where} ({r.cause}): nothing was sent there"
+    tail = "it may or may not have reached the scheduler" if r.kind == "cancel" else "nothing was read"
+    return (f"{what} was tried over {where}, as hpc-bridge's login channel did not run it, and did not come back "
+            f"({r.cause}): {tail}")
 
 
-def with_ssh_rides(out: Any, rides: list[tuple[str, str]]) -> Any:
+def with_ssh_rides(out: Any, rides: list[Ride]) -> Any:
     """`out` with each ride of `rides` said in its notice (once each; an answer with no notice is returned as it is)."""
     if not rides or not hasattr(out, "notice"):
         return out
-    words = " ".join(f"({ride_words(what, host)}.)" for what, host in dict.fromkeys(rides))
+    words = " ".join(f"({ride_words(r)}.)" for r in dict.fromkeys(rides))
     out.notice = f"{out.notice} {words}" if out.notice else words
     return out
 
 
 @dataclass
 class ViaSsh:
-    """A command an SSH connection already open was asked to run: what it printed (`text`, stdout then stderr), the
-    host it went to, and why it did not come back whole (`failed`) or was not sent at all (`sent` False)."""
+    """What became of a command an SSH connection already open was asked to run: its output (`text`, stdout then
+    stderr), the host, and its `outcome` — a `Ride`'s ("done", "may", "none"), or "refused" (nothing tried: `cause`)."""
     text: str
     host: str
-    failed: str | None = None
-    sent: bool = True
+    outcome: str
+    cause: str = ""
 
 
-async def _over_users_ssh(app: AppCtx, cmd: str, *, what: str, facility: Any, endpoint: str | None) -> ViaSsh | None:
-    """`cmd` — the cancel's qdel/scancel of our job ids, or the meter's read, which hpc-bridge's login channel certainly
-    did not run — over an SSH connection already open to the facility it was meant for (`facility`, `endpoint`: read by
-    the caller before its login call); None when that facility has no SSH or none is open: nothing was sent. If the
-    session was bound elsewhere meanwhile (the login call can take minutes, with no lock), nothing is sent and it says
-    so (`sent` False: review round 1, C — a qdel had gone to the new facility's master). A ride is recorded for the
-    tool's answer (`SSH_RIDES`)."""
+def _ssh_host(facility: Any) -> str:
+    """The name a ride over `facility`'s connection is said with: its target's alias (or host), else "the facility"."""
+    t = getattr(getattr(facility, "cli", None), "target", None)
+    return str(getattr(t, "ssh_alias", None) or getattr(t, "host", None) or "the facility")
+
+
+async def _over_users_ssh(app: AppCtx, cmd: str, *, kind: str, marker: str, facility: Any,
+                          endpoint: str | None) -> ViaSsh | None:
+    """`cmd` — the cancel's qdel/scancel of our job ids, or the meter's read (`kind`), which hpc-bridge's login channel
+    never handed on (`_sent_nothing`) — over an SSH connection already open to the facility it was meant for
+    (`facility`, `endpoint`: read by the caller first of all); None when that facility has no SSH, none is open, or no
+    answer will say it (no ride list: a background task — review round 2, S4): nothing was sent. If the session was
+    bound elsewhere meanwhile, nothing is sent and it says so (outcome "refused": review round 1, C). Every attempt is
+    recorded with what came of it (`Ride`, review round 2, S2/S5): done only when `marker` came back; a connection
+    closed before anything ran (rc 255, no output) sent nothing; anything else — a bound that ran out included — may
+    have run."""
     run = getattr(facility, "over_open_master", None)
-    if run is None:
+    rides = SSH_RIDES.get()
+    if run is None or rides is None:
         return None
     if app.facility is not facility or app.state.endpoint_id != endpoint:
-        return ViaSsh("", "", failed="the session was bound to another facility meanwhile: nothing was sent over SSH",
-                      sent=False)
+        return ViaSsh("", "", "refused",
+                      "the session was bound to another facility meanwhile: nothing was sent over SSH")
     try:
         got = await run(cmd, timeout=SSH_FALLBACK_S, kept=app.pinned_masters)
-    except Exception as exc:  # noqa: BLE001 - its time ran out, ssh itself failed: said, never raised
-        return ViaSsh("", "", failed=f"{type(exc).__name__}: {exc}"[:200])
+    except Exception as exc:  # noqa: BLE001 - its bound ran out, ssh itself failed: said, never raised
+        cause = (f"it ran past its {SSH_FALLBACK_S:.0f} s bound" if isinstance(exc, TimeoutError) else
+                 " ".join(f"{type(exc).__name__}: {exc}".split())[:200])
+        rides.append(Ride(kind, _ssh_host(facility), "may", cause))
+        return ViaSsh("", _ssh_host(facility), "may", cause)
     if got is None:
         return None
     host, rc, out, err = got
-    if (rides := SSH_RIDES.get()) is not None:
-        rides.append((what, host))
     text = f"{out or ''}\n{err or ''}"
-    return ViaSsh(text, host, failed=None if rc != 255 else (" ".join((err or "").split())[-200:] or "ssh failed"))
+    said = " ".join((err or "").split())[-200:]
+    if marker in text:
+        outcome, cause = "done", ""
+    elif rc == 255 and not (out or "").strip():
+        outcome, cause = "none", said or "the connection closed before anything ran"
+    else:
+        outcome, cause = "may", f"exit {rc}" + (f": {said}" if said else "")
+    rides.append(Ride(kind, host, outcome, cause))
+    return ViaSsh(text, host, outcome, cause)
 
 
-def _no_ride(ssh: ViaSsh | None) -> str:
-    """What an SSH connection asked to run a command that did not come back says, for the answer ("" when none was)."""
-    if ssh is None:
-        return ""
-    if not ssh.sent:
-        return f"; {ssh.failed}"
-    return (f"; nor did it come back over an SSH connection already open to {ssh.host or 'the facility'} "
-            f"({ssh.failed or 'no answer'})")
+def _refused_ride(ssh: ViaSsh | None) -> str:
+    """A ride refused before anything was tried (a re-bind), said beside the login channel's own words; "" else (a
+    ride that was tried is said by the answer itself: `SSH_RIDES`)."""
+    return f"; {ssh.cause}" if ssh is not None and ssh.outcome == "refused" else ""
 
 
 def _state_of(r: meter.Reading, row: dict[str, Any]) -> str:
@@ -699,13 +754,13 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
         why = (_unanswered_words(out) if _no_answer(out) else (
             getattr(out, "notice", None) or raw.strip()[-200:] or "the login shape did not answer"))
         # an SSH connection already open reads it — only when the login channel certainly sent nothing (r1, B)
-        ssh = (None if _maybe_sent(out) else
-               await _over_users_ssh(app, cmd, what="The scheduler was read", facility=facility, endpoint=endpoint))
-        if ssh is None or meter.END_MARK not in ssh.text:
+        ssh = (await _over_users_ssh(app, cmd, kind="read", marker=meter.END_MARK, facility=facility,
+                                     endpoint=endpoint) if _sent_nothing(out) else None)
+        if ssh is None or ssh.outcome != "done":
             # its own read still running past the sync-wait, or the channel taken again meanwhile: the next call reads
             busy = getattr(out, "phase", None) == "running" or (batch.login_busy is not None
                                                                  and batch.login_busy(app) is not None)
-            return Tick(False, error=why + _no_ride(ssh), busy=busy)
+            return Tick(False, error=why + _refused_ride(ssh), busy=busy)
         raw = ssh.text
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     now = _now()
@@ -1745,11 +1800,13 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
     """What the jobs hpc-bridge did not start hold on this facility right now — the reading a NEW envelope's proposal
     stands on (live 2026-11-01: a proposal at exactly the job's worst case, a leftover job of the user's counted by the
     yes, and the yes refused itself). (read, those jobs as the meter counts them, why not read). `wait_s`: as tick's."""
+    # the facility and endpoint this read is for, read first of all — before the wait for a busy channel, which a
+    # connect_facility can land during (`_over_users_ssh`; review round 2, S3)
+    facility, endpoint = app.facility, app.state.endpoint_id
     if not _can_reach(app):
         return False, [], "no login channel"
     if wait_s > 0 and (held := await _login_free(app, wait_s)) is not None:
         return False, [], _busy_words(held, wait_s)
-    facility, endpoint = app.facility, app.state.endpoint_id   # the ones this read is for (`_over_users_ssh`)
     led = _ledger(app)
     sched = scheduler_of(app)
     envs = led.envelopes(facility=facility_key(app))
@@ -1765,10 +1822,10 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
     raw = _text(out)
     if meter.END_MARK not in raw:
         why = _unanswered_words(out) if _no_answer(out) else raw.strip()[-200:] or "the login shape did not answer"
-        ssh = (None if _maybe_sent(out) else   # an SSH connection already open reads it, when nothing was sent (r1, B)
-               await _over_users_ssh(app, cmd, what="The scheduler was read", facility=facility, endpoint=endpoint))
-        if ssh is None or meter.END_MARK not in ssh.text:
-            return False, [], why + _no_ride(ssh)
+        ssh = (await _over_users_ssh(app, cmd, kind="read", marker=meter.END_MARK, facility=facility,
+                                     endpoint=endpoint) if _sent_nothing(out) else None)   # (never twice: r2, S1)
+        if ssh is None or ssh.outcome != "done":
+            return False, [], why + _refused_ride(ssh)
         raw = ssh.text
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     read_at = _now()
@@ -2545,10 +2602,10 @@ class Cancelled:
     and did not cancel, when it answered non-zero (`_said_by_id`: an id it said nothing of went, as did one it said had
     already ended). `error`: the cancel failed as a whole (the login call raised, or did not run it). `unrun`: the login
     channel did not run the cancel to its end (#367) — why, in words about the channel (`_unanswered_words`), with
-    `maybe_sent` when it may have run anyway (`_maybe_sent`: still running past its wait, a timeout, a lost worker);
-    else nothing was sent. `listed`: the base ids of the cancel's jobs the scheduler still lists as current right after
-    it (its own read, no history: `qselect -u` / `squeue -u`), None when that read failed or was not made — a job it
-    lists no more has ended, whatever the accounting says yet."""
+    `maybe_sent` unless there is positive evidence nothing was sent (`_sent_nothing`), or when a ride over an SSH
+    connection may have run it. `listed`: the base ids of the cancel's jobs the scheduler still lists as current right
+    after it (its own read, no history: `qselect -u` / `squeue -u`), None when that read failed or was not made — a job
+    it lists no more has ended, whatever the accounting says yet."""
     failed: dict[str, str] = field(default_factory=dict)
     text: str = ""
     error: str | None = None
@@ -2616,13 +2673,13 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
         # already open runs it (`_over_users_ssh`), and only when the login channel certainly sent nothing: never twice
         # (review round 1, B)
         why = _unanswered_words(out)
-        maybe = _maybe_sent(out)
-        over = (await _over_users_ssh(app, cmd, what="The cancel was sent", facility=facility, endpoint=endpoint)
-                if ssh and not maybe else None)
-        if over is None or "HPCB_CANCEL_END" not in over.text:
-            why += _no_ride(over)
+        nothing = _sent_nothing(out)   # positive evidence it was never handed on: else it may have run (r2, S1)
+        over = (await _over_users_ssh(app, cmd, kind="cancel", marker="HPCB_CANCEL_END", facility=facility,
+                                      endpoint=endpoint) if ssh and nothing else None)
+        if over is None or over.outcome != "done":
+            why += _refused_ride(over)   # (a ride that was tried is said by the answer, with what came of it)
             return Cancelled(failed=dict.fromkeys(ids, why), text=raw, error=why, unrun=why,
-                             maybe_sent=maybe or (over is not None and over.sent))   # (it may have run there)
+                             maybe_sent=not nothing or (over is not None and over.outcome == "may"))
         raw = over.text
     said = Cancelled(text=raw, listed=_listed(raw))
     rc = re.search(r"HPCB_CAN_RC=(\d+)", raw)
@@ -2903,6 +2960,11 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     what = _cancel_words(said, [j for j in rows if j["id"] in {t["id"] for t in targets} and j.get("native_id")],
                          drain=mode == "drain", sched=scheduler_of(app),
                          again=f"call cancel('{ident}', '{mode}') again") if acting and natives else ""
+    if not what and acting and said.unrun is not None:   # a cancel by name alone the login channel did not run (r2, S2)
+        what = (f"the cancel by name may or may not have reached the scheduler ({said.unrun}) — call cancel('{ident}', "
+                f"'{mode}') again shortly" if said.maybe_sent else
+                f"the login channel did not run the cancel by name ({said.unrun}): nothing was sent — call "
+                f"cancel('{ident}', '{mode}') again shortly")
     if not what:
         what = "drained: it admits nothing more" if mode == "drain" else "nothing was cancelled"
     status_ = "draining" if still or camp_left or fac_left else "down"
