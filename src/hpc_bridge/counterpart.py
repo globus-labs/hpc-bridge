@@ -1056,7 +1056,9 @@ def parse_steward_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--t0", type=_lenient_time)               # the job script's start, for the timings
     p.add_argument("--hb-s", type=_positive, default=HB_S)
     # a facility endpoint's block (hpc_bridge.stewards.snippet, wait=True): the credential comes by a task on the block
-    # itself, after its worker started — wait at most this long for a usable one before registering (0: read it once)
+    # itself, after its worker started — given, it registers only with a credential whose expiry is stated beside it,
+    # and waits for one (step 6: until its job ends — `wait_newer_credential`; the value, its walltime, is kept so the
+    # config sent stays the same across builds)
     p.add_argument("--cred-wait-s", type=_positive, default=None)
     # a job's job.sh (step 6): this job's steward is an agent of its node's ONE shared process — `--attach` hands the
     # node's spool this job's request, then leaves, or (none running, and `--host-ok`: the footprint rule lets this job
@@ -1242,19 +1244,6 @@ def usable_credential(path: str, now: float | None = None, *, need_exp: bool = F
     except (OSError, ValueError):
         return None if need_exp else tok
     return tok if exp - (time.time() if now is None else now) >= CRED_MIN_LEFT_S else None
-
-
-def wait_credential(path: str, wait_s: float, *, sleep: Callable[[float], None] = time.sleep,
-                    clock: Callable[[], float] = time.monotonic) -> bool:
-    """Wait, at most `wait_s`, for a credential of known, unexpired age (`usable_credential`, need_exp), looking every
-    CRED_POLL_S: a facility endpoint's block gets its credential by a task on the block itself, after its first worker
-    answered (hpc_bridge.stewards.lay_down_soon), which writes its expiry beside it. True once there is one."""
-    until = clock() + wait_s
-    while usable_credential(path, need_exp=True) is None:
-        if clock() >= until:
-            return False
-        sleep(CRED_POLL_S)
-    return True
 
 
 # ---- the logs never hold a secret ----------------------------------------------------------------------------------

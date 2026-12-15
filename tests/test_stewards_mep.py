@@ -860,27 +860,38 @@ def test_a_steward_waits_for_a_usable_credential_and_never_takes_a_stale_one(tmp
     counterpart.write_secret(".hpc-bridge/counterpart/credential", "stale-token-0123456789", time.time() - 10)
     path = str(tmp_path / ".hpc-bridge" / "counterpart" / "credential")
     assert counterpart.usable_credential(path) is None                       # an earlier session's, expired
-    clock = [0.0]
     rewrites = iter([None, ("fresh-token-0123456789", time.time() + 3600)])
 
-    def sleep(s):
-        clock[0] += s
+    class _Job:   # a steward with something to say for `looks` more looks (step 6: it waits until its job ends)
+        def __init__(self, looks: int) -> None:
+            self.looks = looks
+
+        def over(self) -> bool:
+            self.looks -= 1
+            return self.looks < 0
+
+    async def sleep(_s):
         nxt = next(rewrites, None)
         if nxt is not None:
             counterpart.write_secret(".hpc-bridge/counterpart/credential", *nxt)
 
-    assert counterpart.wait_credential(path, 30, sleep=sleep, clock=lambda: clock[0])
+    async def nothing(_s):
+        return None
+
+    def waits(job: _Job, sleeper=nothing) -> bool:
+        watch = counterpart.CredentialWatch(path, {})
+        return asyncio.run(counterpart.wait_newer_credential(watch, job, None, need_exp=True, sleep=sleeper))
+
+    assert waits(_Job(30), sleep)
     assert counterpart.usable_credential(path) == "fresh-token-0123456789"
     counterpart.write_secret(".hpc-bridge/counterpart/credential", "no-expiry-token-0123456789")
     assert not os.path.exists(path + ".exp")                                  # an expiry not known: an old one goes
     assert counterpart.usable_credential(path) == "no-expiry-token-0123456789"
     # review round 1, fix 6: no `.exp` is no proof it is this block's — never usable to --cred-wait-s
     assert counterpart.usable_credential(path, need_exp=True) is None
-    assert not counterpart.wait_credential(path, 5, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
-                                           clock=lambda: clock[0])
+    assert not waits(_Job(5))                                                 # waited past, until its job ended
     os.remove(path)
-    assert not counterpart.wait_credential(path, 5, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
-                                           clock=lambda: clock[0])
+    assert not waits(_Job(5))
 
 
 # ---- the facility stop: drain first, then end() ------------------------------------------------------------------------
