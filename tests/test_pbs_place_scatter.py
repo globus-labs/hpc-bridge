@@ -1,0 +1,331 @@
+"""A user's agent on 0.1.35, Polaris personal route (PBS), 2026-12-14/15 — three findings, each a failing test first.
+
+1. Whole nodes on PBS hold one host each. PBS counts a node's CPUs as it sees them (Polaris: 64 — 32 cores × 2
+   threads; Crux: 256 for 128 cores), so a chunk of the catalog's cores is part of a node to it: `submit_job(nodes=10,
+   partition="debug-scaling")` wrote `select=10:ncpus=32` with `place=excl` alone and ran on 5 hosts, each listed twice,
+   while the meter charged 10 × walltime. A whole-node PBS request now asks `place=scatter:excl` — each chunk on its
+   own host, no other job there — on every path that writes one: a job (arrays too), a swarm, a block of hpc-bridge's
+   own template on an SSH route. Nodes asked are then nodes held, and the node-hour terms stay right. The catalog's
+   cores stay the physical count.
+2. A transient "no answer" from the login channel while job.sh is written is `busy` (the same call later, no new yes,
+   the reservation released) — never `refused` / `invalid` with "job.sh could not be written" said twice. A write that
+   answers why it failed stays a refusal, said once.
+3. A job's and an envelope's stale reading (the login worker down) says how old the ledger's last view is; and a stale
+   view never counts one of the envelope's own jobs at less than it can bill, so it never admits past the cap.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+from types import SimpleNamespace
+
+import pytest
+
+from hpc_bridge.models import PartitionShape, ShellOutcome
+from hpc_bridge.profile import Profile
+from hpc_bridge.server import AppCtx
+from tests.fake_sched import FakeSched
+from tests.fakes import FakeFacility
+from tests.test_batch_phase2a import _app, _confirmed, _submit
+
+_BASH = shutil.which("bash")
+pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
+
+# Polaris's queues as the catalog says them: whole nodes of 32 cores (PBS counts 64), no charge weights (node-hours)
+SCALING = PartitionShape(name="debug-scaling", kind="whole_node", cores=32, memory_gb=512, gpus=4)
+# a PBS queue that hands out slices, whose default place is exclusive (a slice must ask to share)
+WORKQ = PartitionShape(name="workq", kind="per_core", cores=64, memory_gb=256.0, place="free:shared")
+OPENQ = PartitionShape(name="openq", kind="per_core", cores=64, memory_gb=256.0)
+
+
+def _pbs_heads(text: str) -> list[str]:
+    return [ln for ln in text.splitlines() if ln.startswith("#PBS ")]
+
+
+@pytest.fixture
+def polaris(tmp_path):
+    sched = FakeSched(tmp_path / "sched", scheduler="pbs", user="u")
+    return SimpleNamespace(tmp=tmp_path, sched=sched,
+                           app=_app(tmp_path, sched, scheduler="pbs", partitions=[SCALING, WORKQ, OPENQ]))
+
+
+# ---- 1. whole nodes: one chunk per host ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("array", [None, "0-3"])
+async def test_a_whole_node_multi_node_pbs_job_asks_one_chunk_per_host_and_is_costed_by_its_nodes(polaris, array):
+    """BEFORE: `#PBS -l select=10:ncpus=32` and `#PBS -l place=excl` — PBS packed two 32-CPU chunks on each 64-CPU host
+    (5 hosts) and the meter charged 10. AFTER: `place=scatter:excl`, so 10 chunks are 10 hosts: the 10 node-hours an
+    hour the terms count are what the job holds."""
+    kw = {"array": array} if array else {}
+    out = await _confirmed(polaris.app, command="hostname", partition="debug-scaling", nodes=10, **kw)
+    job = polaris.sched.job(out.job.native_id)
+    heads = _pbs_heads(job["script"])
+    assert "#PBS -l select=10:ncpus=32" in heads, heads                  # the catalog's cores: the physical count
+    assert "#PBS -l place=scatter:excl" in heads, heads                  # each chunk a host of its own
+    assert "#PBS -l place=excl" not in heads, heads
+    assert out.terms.unit == "node-hours" and out.terms.rate == pytest.approx(10.0), out.terms   # nodes asked = held
+    tasks = 4 if array else 1
+    assert out.job.worst_case == pytest.approx(10.0 * tasks), out.job                        # 10 nodes × 1 h a task
+    if array:
+        assert "#PBS -J 0-3" in heads, heads
+
+
+async def test_a_single_whole_node_pbs_job_asks_the_same_placement():
+    """One chunk, scattered and exclusive, is one host with no other job on it: the same line for every whole-node job,
+    whatever PBS counts as a node's CPUs (the Crux route's script: 128 cores, PBS counts 256)."""
+    from hpc_bridge import jobs
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from hpc_bridge.facility.remote import profile_from_catalog_entry
+
+    fac = FakeFacility()
+    fac.profile = profile_from_catalog_entry((await BundledCatalog().get("crux")).route("personal"), user="x-u",
+                                             account="")
+    app = AppCtx(facility=fac, profile=Profile())
+    spec = jobs.Spec(command="true", session_id="default", account="MyProject", partition="debug", nodes=1,
+                     whole_node=True, cores=128, memory_gb=None, gpus=None, walltime_s=3600, tasks=1, throttle=None,
+                     array=None, depends=[], rate=1.0, per_task=1.0, worst_case=1.0, basis="", min_charge_h=None,
+                     shape=None)
+    heads = _pbs_heads(jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec,
+                                       deadline=0.0))
+    assert {"#PBS -l select=1:ncpus=128", "#PBS -l place=scatter:excl"} <= set(heads), heads
+
+
+async def test_a_multi_node_pbs_slice_job_spreads_its_chunks_over_distinct_hosts(polaris):
+    """N slices are N hosts too (the rule a block of hpc-bridge's own template already followed): `scatter`, `:shared`
+    where the queue's default place is exclusive — and one slice on such a queue asks to share, as a block's does."""
+    two = await _confirmed(polaris.app, command="hostname", partition="workq", nodes=2, cores=4,
+                           envelope={"cap": 1000})
+    heads = _pbs_heads(polaris.sched.job(two.job.native_id)["script"])
+    assert "#PBS -l select=2:ncpus=4" in heads and "#PBS -l place=scatter:shared" in heads, heads
+    one = await _confirmed(polaris.app, command="hostname", partition="workq", cores=4)
+    assert "#PBS -l place=free:shared" in _pbs_heads(polaris.sched.job(one.job.native_id)["script"])
+    openq = await _confirmed(polaris.app, command="hostname", partition="openq", nodes=2, cores=4)
+    assert "#PBS -l place=scatter" in _pbs_heads(polaris.sched.job(openq.job.native_id)["script"])
+    single = await _confirmed(polaris.app, command="hostname", partition="openq", cores=4)
+    assert not [h for h in _pbs_heads(polaris.sched.job(single.job.native_id)["script"]) if "place=" in h]
+
+
+def test_a_swarms_pbs_job_asks_one_whole_host_per_chunk(tmp_path):
+    """A swarm's request, as the user confirms it and as its script carries it: `select=N` with `place=scatter:excl`
+    (it already did; pinned beside the other paths)."""
+    from hpc_bridge import swarm, swarm_sched
+    from hpc_bridge.models import SwarmTerms
+
+    req = swarm._request_line("pbs", 10, "01:00:00", "debug-scaling", "MyProject")
+    assert req.split()[:5] == ["qsub", "-l", "select=10", "-l", "place=scatter:excl"], req
+    terms = SwarmTerms(scheduler="pbs", coordinator="agent-a", agents=10, jobs=1, nodes_per_job=10,
+                       walltime="01:00:00", queue="debug-scaling", request=req, hours_per_agent=1, deadline_hours=1,
+                       cap=10, rate=1, worst_case=10)
+    app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler_options="#PBS -l filesystems=home")),
+                          scratch_root=str(tmp_path / "scratch"))
+    row = {"id": "swm-0123456789ab", "terms": json.dumps(terms.model_dump(mode="json"))}
+    heads = _pbs_heads(swarm_sched.job_script(app, row, job_id="job-0123456789ab", envelope_id="env-0123456789ab",
+                                              mailbox="0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", deadline_at=2e9))
+    assert {"#PBS -l select=10", "#PBS -l place=scatter:excl"} <= set(heads), heads
+
+
+def _polaris_personal():
+    import asyncio
+
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from hpc_bridge.facility.remote import SlurmFacility, profile_from_catalog_entry
+
+    entry = asyncio.run(BundledCatalog().get("polaris")).route("personal")
+    fac = SlurmFacility(profile_from_catalog_entry(entry, user="u", account="MyProject"), cli=None)
+    fac.takes_resources = True
+    return fac
+
+
+def _rendered(fac, **request) -> dict:
+    """The block's provider as the endpoint's manager renders it (its sanitizer, then Jinja), from `dispatch_uec`."""
+    import jinja2
+    import yaml
+
+    from hpc_bridge.shapes import shape_config
+    from tests.test_resource_templates import _sanitize
+
+    tmpl, defaults = fac.config_template(Profile(mode="batch"))
+    wire = fac.dispatch_uec({**defaults, **shape_config("compute"), **request})
+    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    return yaml.safe_load(env.from_string(tmpl).render(**_sanitize(wire)))["engine"]["provider"]
+
+
+def test_an_ssh_multi_node_whole_node_block_asks_one_chunk_per_host_and_its_terms_count_its_nodes():
+    """hpc-bridge's own PBS template on an SSH route (Polaris's personal route): parsl writes `select=<nodes>:ncpus=
+    <cpus_per_node>` itself and has no placement setting, so the placement rides scheduler_options, after the
+    facility's own `filesystems=` line. BEFORE: no place at all — the queue's default placement could pack the chunks.
+    AFTER: `place=scatter:excl`; the terms' 10 node-hours an hour are the 10 hosts held."""
+    from hpc_bridge import resources
+
+    fac = _polaris_personal()
+    p = _rendered(fac, partition="debug-scaling", nodes_per_block=10)
+    assert (p["nodes_per_block"], p["cpus_per_node"]) == (10, 32), p                 # select=10:ncpus=32
+    assert p["scheduler_options"] == "#PBS -l filesystems=home\n#PBS -l place=scatter:excl", p
+    size = fac.block_size({"compute": True, "partition": "debug-scaling", "nodes_per_block": 10})
+    assert resources.rate_of(size, SCALING, "pbs")[:2] == (10.0, "node-hours")
+    one = _rendered(fac, partition="debug")
+    assert one["scheduler_options"] == "#PBS -l filesystems=home\n#PBS -l place=scatter:excl", one   # one host, alone
+
+
+def test_parsl_writes_the_scattered_select_into_the_submit_script(tmp_path, monkeypatch):
+    """Through parsl itself where it is importable (the locked version): its script carries the select, then the
+    placement among the template's lines."""
+    from tests.test_resource_templates import _parsl_script
+
+    _cmd, script, launcher = _parsl_script(_polaris_personal(), tmp_path, monkeypatch, partition="debug-scaling",
+                                           nodes_per_block=10)
+    assert "#PBS -l select=10:ncpus=32" in script and "#PBS -l place=scatter:excl" in script, script
+    assert launcher == "SimpleLauncher"
+
+
+
+async def test_an_ssh_pbs_handoffs_config_asks_one_chunk_per_host_too(tmp_path):
+    """export_handoff on an SSH route: the consumer's pool renders hpc-bridge's own PBS template from the record's config
+    (sent as it is, no wire mapping), so the config carries the placement itself — BEFORE none, and parsl's
+    `select=<nodes>:ncpus=…` could share a host among the chunks while the terms counted every node. The terms are
+    unchanged: N whole nodes, N node-hours an hour."""
+    from tests.test_handoff_phase2b import _export, _ssh_app
+
+    app = _ssh_app(tmp_path, scheduler="pbs", partitions=(SCALING,))
+    uec = {"partition": "debug-scaling", "walltime": "00:30:00", "nodes_per_block": 4, "max_blocks": 1}
+    ask = await _export(app, uec)
+    assert ask.phase == "needs_confirmation", ask
+    assert ask.user_endpoint_config["scheduler_options"].endswith("#PBS -l place=scatter:excl"), ask.user_endpoint_config
+    assert ask.terms.nodes_per_block == 4 and ask.terms.unit == "node-hours" and ask.terms.rate == pytest.approx(4.0)
+    slurm = _ssh_app(tmp_path / "s", partitions=(PartitionShape(name="main", kind="whole_node", cores=4,
+                                                                  billing={"cpu": 1.0}),))
+    out = await _export(slurm, {"partition": "main", "walltime": "00:30:00", "nodes_per_block": 2, "max_blocks": 1})
+    assert "place=" not in str(out.user_endpoint_config.get("scheduler_options") or ""), out   # Slurm: untouched
+
+# ---- 2. a write the login channel did not answer is `busy` -----------------------------------------------------------
+
+_SILENCES = {
+    "cold": ShellOutcome(phase="cold_start", block_state="cold", notice="the login shape is still warming"),
+    "timeout": ShellOutcome(phase="failed", block_state="warm", exit_code=124,
+                            notice="Command or endpoint timed out."),
+    "running": ShellOutcome(phase="running", block_state="warm", task_id="t-0001",
+                            notice="still running past the sync-wait"),
+    "raised": RuntimeError("the login worker is down"),
+}
+
+
+def _silent_write(monkeypatch, answer):
+    """The login channel answers every command but the one that writes job.sh as it does; that one gets `answer`."""
+    from hpc_bridge import jobs
+
+    real = jobs._login
+
+    async def login(app, cmd):
+        if "HPCB_JOB_SH" in cmd:
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        return await real(app, cmd)
+
+    monkeypatch.setattr(jobs, "_login", login)
+    return real
+
+
+@pytest.mark.parametrize("silence", sorted(_SILENCES))
+async def test_a_write_the_login_channel_did_not_answer_is_busy_and_the_same_call_submits_later(polaris, monkeypatch,
+                                                                                                silence):
+    """BEFORE: refused / invalid, "job.sh could not be written: job.sh could not be written: no answer". AFTER: busy
+    (login_channel_busy), the reservation released, the yes kept on the open envelope: the same call submits once the
+    channel answers — with no new yes."""
+    from hpc_bridge import jobs
+
+    asked = await _submit(polaris.app, command="hostname", partition="debug-scaling")
+    assert asked.phase == "needs_confirmation", asked
+    real = _silent_write(monkeypatch, _SILENCES[silence])
+    yes = await _submit(polaris.app, command="hostname", partition="debug-scaling", confirm_spend=True)
+    assert yes.phase == "busy" and yes.reason == "login_channel_busy", yes
+    notice = yes.notice or ""
+    assert "did not answer" in notice and "no new yes is needed" in notice, notice
+    assert "could not be written: job.sh could not be written" not in notice, notice
+    assert polaris.sched.calls("qsub") == []
+    led = polaris.app.ledger
+    assert [j["state"] for j in led.jobs()] == ["refused"], led.jobs()          # the reservation released
+    assert [e["state"] for e in led.envelopes()] == ["open"]                    # the yes stays on it
+    monkeypatch.setattr(jobs, "_login", real)
+    again = await _submit(polaris.app, command="hostname", partition="debug-scaling")   # no confirm_spend
+    assert again.phase in ("queued", "running"), again
+    assert len(polaris.sched.calls("qsub")) == 1
+
+
+async def test_a_write_that_answers_why_it_failed_stays_a_refusal_said_once(polaris, monkeypatch):
+    await _confirmed(polaris.app, command="hostname", partition="debug-scaling", envelope={"cap": 10})
+    _silent_write(monkeypatch, ShellOutcome(phase="complete", block_state="warm", exit_code=0,
+                                            stdout="HPCB_WRITE_FAILED cannot create /scratch/jobs/job-x\n"))
+    out = await _submit(polaris.app, command="hostname", partition="debug-scaling")
+    assert out.phase == "refused", out
+    notice = out.notice or ""
+    assert notice.count("job.sh could not be written") == 1 and "cannot create /scratch/jobs/job-x" in notice, notice
+    assert len(polaris.sched.calls("qsub")) == 1                                # only the first job's
+    _silent_write(monkeypatch, ShellOutcome(phase="complete", block_state="warm", exit_code=1,
+                                            stderr_snippet="mkdir: Disk quota exceeded"))
+    out = await _submit(polaris.app, command="hostname", partition="debug-scaling")
+    assert out.phase == "refused" and "Disk quota exceeded" in (out.notice or ""), out
+    assert (out.notice or "").count("job.sh could not be written") == 1, out.notice
+
+
+# ---- 3. a stale reading says its age, and never admits past the cap --------------------------------------------------
+
+def _login_down(monkeypatch):
+    """The login worker down: every scheduler read hpc-bridge sends fails before it runs."""
+    from hpc_bridge import jobs
+
+    async def login(app, cmd):
+        raise RuntimeError("the login worker is down")
+
+    monkeypatch.setattr(jobs, "_login", login)
+
+
+async def test_a_stale_job_and_envelope_reading_says_how_old_the_ledgers_last_view_is(polaris, monkeypatch):
+    from hpc_bridge import jobs, server
+
+    out = await _confirmed(polaris.app, command="hostname", partition="debug-scaling", envelope={"cap": 10})
+    jid, eid = out.job.job_id, out.envelope.envelope_id
+    read = await server._status(polaris.app, jid)
+    assert "Not read just now" not in (read.notice or ""), read.notice
+    led = polaris.app.ledger
+    assert led.job(jid)["meter_source"] not in ("missing", "squeue", "none"), led.job(jid)
+    then = jobs._now() - (3600 + 24 * 60 + 5)
+    led.update_job(jid, metered_at=then)
+    led.update_envelope(eid, metered_at=then)
+    _login_down(monkeypatch)
+    st = await server._status(polaris.app, jid)
+    assert "Not read just now" in (st.notice or "") and "last read 1 h 24 m ago" in (st.notice or ""), st.notice
+    env = await server._status(polaris.app, eid)
+    assert "Not read just now" in (env.notice or "") and "last read 1 h 24 m ago" in (env.notice or ""), env.notice
+
+
+def test_the_age_is_said_in_plain_units():
+    from hpc_bridge import jobs
+
+    assert jobs._last_read(None, 100.0) == "nothing has read it yet"
+    assert jobs._last_read(100.0, 145.0) == "last read 45 s ago"
+    assert jobs._last_read(100.0, 100.0 + 12 * 60 + 9) == "last read 12 m ago"
+    assert jobs._last_read(100.0, 100.0 + 3600 + 24 * 60) == "last read 1 h 24 m ago"
+    assert jobs._last_read(100.0, 100.0 + 2 * 86400 + 3 * 3600 + 59) == "last read 2 d 3 h ago"
+
+
+async def test_a_stale_reading_never_counts_the_envelopes_own_running_job_below_what_it_can_bill(polaris, monkeypatch):
+    """The last view read one job RUNNING, half charged; then the login worker went down, and the job ended unread. Its
+    hold stays charged + what it can still bill (its whole walltime's worth), so a second job that fits only if the
+    first's remaining hour were dropped is not admitted: the stale view never admits past the cap."""
+    from hpc_bridge import jobs, server
+
+    first = await _confirmed(polaris.app, command="sleep 3600", partition="debug-scaling", nodes=2,
+                             walltime="02:00:00", envelope={"cap": 5})                  # 2 nodes × 2 h = 4 of 5
+    eid = first.envelope.envelope_id
+    native = first.job.native_id
+    polaris.sched.set(native, state="RUNNING", start_time=jobs._now() - 3600)        # one of its two hours used
+    read = await server._status(polaris.app, first.job.job_id)
+    assert read.job.charged == pytest.approx(2.0, abs=0.05) and read.job.state == "RUNNING", read.job
+    polaris.sched.set(native, state="COMPLETED", end_time=jobs._now())               # it ends, unread
+    _login_down(monkeypatch)
+    held = jobs.envelope_info(polaris.app, polaris.app.ledger.envelope(eid))
+    assert held.spent + held.committed == pytest.approx(4.0, abs=0.05), held          # never less than it can bill
+    out = await _submit(polaris.app, command="hostname", partition="debug-scaling", walltime="02:00:00")   # needs 2
+    assert out.phase == "needs_confirmation" and out.reason == "envelope_exhausted", out
+    assert len(polaris.sched.calls("qsub")) == 1

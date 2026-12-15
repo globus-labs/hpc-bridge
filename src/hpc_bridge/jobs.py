@@ -239,6 +239,13 @@ class JobRefusal(ValueError):
     """submit_job's arguments cannot make a job (the reason is the text)."""
 
 
+class LoginUnanswered(JobRefusal):
+    """The login channel did not answer a command of hpc-bridge's own — a cold or down login worker, a timeout, a task
+    still running past its sync-wait, a dispatch error — so nothing says what the command did or why not: transient,
+    never a verdict on the job (`write_job_script`; submit_job answers `busy`). The text is why, in the channel's own
+    words. A JobRefusal still, so a caller that only refuses (a swarm's submit) keeps doing so."""
+
+
 def _now() -> float:
     return time.time()
 
@@ -628,6 +635,17 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
 
 
 # ---- views -----------------------------------------------------------------------------------------------------------
+
+def _last_read(at: Any, now: float) -> str:
+    """How old a stale answer's view is, from the ledger's own timestamp of the last reading that worked (a job's or an
+    envelope's `metered_at`): "last read 1 h 24 m ago" — or that nothing has read it yet."""
+    if at is None:
+        return "nothing has read it yet"
+    s = max(0, int(now - float(at)))
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    age = (f"{d} d {h} h" if d else f"{h} h {m} m" if h else f"{m} m" if m else f"{s} s")
+    return f"last read {age} ago"
+
 
 def _hms(secs: float | None) -> str | None:
     if not secs:
@@ -1141,8 +1159,13 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         if spec.gpus:
             sel += f":ngpus={spec.gpus}"
         lines += [f"#PBS -N hpcb-{job_id}", f"#PBS -l select={sel}", f"#PBS -l walltime={_hms(spec.walltime_s)}"]
-        if spec.whole_node:
-            lines.append("#PBS -l place=excl")
+        # one chunk per host: whole nodes scatter:excl (PBS counts more CPUs on a node than the catalog's cores, so
+        # place=excl alone packed two chunks a host), N slices scattered, a slice shared where the queue's default
+        # place is exclusive (resources.pbs_place, the rule a block of hpc-bridge's own template follows)
+        place = resources.pbs_place(whole=spec.whole_node, nodes=spec.nodes,
+                                    share=spec.shape.place if spec.shape is not None else None)
+        if place:
+            lines.append(f"#PBS -l place={place}")
         if spec.partition:
             lines.append(f"#PBS -q {spec.partition}")
         if spec.account:
@@ -1350,14 +1373,27 @@ async def write_job_script(app: AppCtx, job_id: str, text: str, *, session_id: s
            '|| { echo "HPCB_JOB_EXISTS $(pwd)/job.sh"; exit 0; }; '
            'h=$( (sha256sum job.sh 2>/dev/null || shasum -a 256 job.sh) | cut -c1-64); '
            'echo "HPCB_JOB_SH $(pwd)/job.sh $h ${__dl:-}"')
-    out = await _login(app, cmd)
+    try:
+        out = await _login(app, cmd)
+    except Exception as exc:   # a channel that raised said nothing of the write: transient
+        raise LoginUnanswered(f"hpc-bridge's login channel did not answer ({type(exc).__name__}: {exc})"[:300]) \
+            from exc
     raw = _text(out)
     if (m := re.search(r"HPCB_JOB_EXISTS (\S+)", raw)) is not None:
-        raise JobRefusal(f"{m.group(1)} exists: a job's script is written once and never replaced")
+        raise JobRefusal(f"job.sh could not be written: {m.group(1)} exists (a job's script is written once and "
+                         "never replaced)")
     m = re.search(r"HPCB_JOB_SH (\S+) ([0-9a-f]{64})(?: (\S+))?", raw)
     if m is None:
         why = re.search(r"HPCB_WRITE_FAILED (.*)", raw)
-        raise JobRefusal(f"job.sh could not be written: {why.group(1) if why else raw.strip()[-200:] or 'no answer'}")
+        if why is None and getattr(out, "phase", "complete") != "complete":
+            # the command never came back: a cold or down login worker, a timeout, a task past its sync-wait — no
+            # answer, so no verdict (submit_job: busy, the same call later)
+            said = " ".join(str(getattr(out, "notice", None) or raw.strip() or "nothing said").split())
+            raise LoginUnanswered(f"hpc-bridge's login channel did not answer (it came back {out.phase}: "
+                                  f"{said})"[:300])
+        said = why.group(1) if why else " ".join(raw.split())[-200:] or (
+            f"the login shell answered nothing (exit {getattr(out, 'exit_code', None)})")
+        raise JobRefusal(f"job.sh could not be written: {said}")
     meant = text
     if marked:
         if not m.group(3) or not _LOCAL_TIME.match(m.group(3)):
@@ -2136,9 +2172,18 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
                                            done="submitted"))
     try:
         path, digest = await write_job_script(app, job_id, text, session_id=spec.session_id, deadline=deadline)
+    except LoginUnanswered as exc:   # no answer is no verdict: busy, as for a busy channel (the user's report, 0.1.35)
+        led.update_job(job_id, state="refused", reason=f"not submitted: {exc}"[:300])
+        return JobStatus(phase="busy", reason="login_channel_busy", terms=terms,
+                         envelope=envelope_info(app, led.envelope(e["id"]) or e),
+                         notice=wait_words(e, f"{exc}, so its script could not be written; its reservation was "
+                                              "released", call="submit_job", done="submitted"))
+    except JobRefusal as exc:   # the write answered why not: refused, in its own words (said once)
+        led.update_job(job_id, state="refused", reason=str(exc)[:300])
+        return _refused(str(exc)[:400])
     except Exception as exc:  # noqa: BLE001 - nothing reached the scheduler: the reservation goes
         led.update_job(job_id, state="refused", reason=str(exc)[:300])
-        return _refused(f"job.sh could not be written: {exc}"[:400])
+        return _refused(f"job.sh could not be written: {type(exc).__name__}: {exc}"[:400])
     # a stop or cancel that came while it was being admitted wins: one transaction decides (review B2)
     if not led.move_job(job_id, only_from=("reserved",), unless_cancel=True, while_admitting=True, script_path=path,
                         script_hash=digest):
@@ -2245,15 +2290,17 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
             note += (" sacct did not list it" + (" (it could not be read: " + t.error + ")" if t.error and not t.ok
                                                  else "") + ": it is counted at its full walltime until sacct does.")
         if not t.ok and info.meter_source not in ("missing", "squeue"):
-            note += f" (Not read just now: {t.error}; this is the ledger's last view.)"
+            # its row's metered_at: the last reading that listed it (one that failed would have made it `missing`)
+            note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
+                     f"{_last_read(row.get('metered_at'), _now())}.)")
         said = await _steward_words(app, row)
         return BatchStatus(kind="job", phase=_PHASE.get(str(row["state"]), "queued"), job=info,  # type: ignore[arg-type]
                            envelope=envelope_info(app, e) if e else None, notice=note + said + env_said + extra)
     e = led.envelope(ident)
     if e is None:
         return _status_refused(ident, f"no envelope {ident} in the ledger")
-    if e.get("facility") == facility_key(app):
-        await tick(app, envelope_ids=[ident])
+    t = (await tick(app, envelope_ids=[ident]) if e.get("facility") == facility_key(app)
+         else Tick(False, error="the envelope's facility is not the one bound here"))
     await stewards.close_ended(app, budget_s=stewards.STATUS_S)
     e = led.envelope(ident) or e
     einfo = envelope_info(app, e)
@@ -2263,6 +2310,10 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
             f"{_bills_note(einfo, inside=_holds_block(app, e))}."
             + ("" if einfo.owned else " Another session approved it: admitting more needs the user's yes again.")
             + _unledgered_note(einfo))
+    if not t.ok and (e.get("metered_at") or _has_login_shape(app)):   # (a facility endpoint's is never read)
+        # its metered_at: the last reading that worked (a failed one never writes it)
+        note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
+                 f"{_last_read(e.get('metered_at'), _now())}.)")
     phase = einfo.state if einfo.state != "proposed" else "open"
     return BatchStatus(kind="envelope", phase=phase, envelope=einfo, notice=note + extra)
 

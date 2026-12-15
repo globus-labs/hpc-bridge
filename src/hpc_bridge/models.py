@@ -629,8 +629,9 @@ class JobStatus(_OmitsNullReason):
     envelope_exhausted — it does not fit what is left; envelope_new_session — another session approved the envelope;
     and `terms` say what the yes approves) | needs_account | refused (`reason`; envelope_unit — a job the meter counts
     bills in another unit than the envelope, never added nor converted) | busy (`reason` login_channel_busy |
-    meter_unread: nothing submitted and nothing refused — hpc-bridge's login channel was still busy, or the accounting
-    could not be read before the envelope's first job; the same call again shortly, no new yes) | queued | running |
+    meter_unread: nothing submitted and nothing refused — hpc-bridge's login channel was still busy or did not
+    answer, or the accounting could not be read before the envelope's first job; the same call again shortly, no new
+    yes) | queued | running |
     done | failed | cancelled (the job, submitted)."""
 
     phase: JobPhase

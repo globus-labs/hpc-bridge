@@ -877,7 +877,7 @@ async def test_a_crux_job_carries_the_facility_filesystems_directive_before_its_
     script = jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
     head = [ln for ln in script.splitlines() if ln.startswith("#PBS ")]
     assert head[0] == "#PBS -l filesystems=home", head
-    assert {"#PBS -l select=1:ncpus=128", "#PBS -l place=excl", "#PBS -q debug", "#PBS -A MyProject",
+    assert {"#PBS -l select=1:ncpus=128", "#PBS -l place=scatter:excl", "#PBS -q debug", "#PBS -A MyProject",
             "#PBS -l walltime=02:00:00"} <= set(head[1:]), head
     # a Slurm facility's own lines too (a details= cluster's constraint), never a shell line among them
     fac.profile = SimpleNamespace(scheduler="slurm", scheduler_options="#SBATCH --constraint=cpu\n# a comment")
