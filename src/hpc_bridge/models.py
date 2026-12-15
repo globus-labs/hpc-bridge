@@ -601,17 +601,30 @@ JobPhase = Literal["needs_confirmation", "needs_account", "refused", "busy", "qu
 class ToolAnswer(BaseModel):
     """Every single-object tool answer: its FIRST field is `summary`, the one line a person reads first (display). A
     host may show a structured answer as a table of its first few fields, so the fields after it are ordered for that
-    too: the state, then the one or two facts that say what happened; ids, internal lists and the notice later (the
-    vault's `Modules/display.md`, "Which fields lead"). The server fills `summary` at the tool boundary
+    too: the state, then the one or two facts that say what happened, as scalars; ids, internal lists and the notice
+    later (the vault's `Modules/display.md`, "Which fields lead"). The server fills `summary` at the tool boundary
     (server._install_headlines), never an answer's builder: an answer built outside the server has it empty."""
 
     summary: str = Field(default="", description=(
         "One line a person reads first: what this answer says, in plain words. Safe to show: the server builds it only "
-        "from this answer's structured fields, never from a notice, a command, its output or an argument echoed back. "
-        "The same line the answer's text leads with."))
+        "from this answer's structured fields, never from a notice, a command, its output or an argument echoed back."))
 
 
-class JobStatus(ToolAnswer):
+class _OmitsNullReason(ToolAnswer):
+    """An answer whose `reason` is left out when it is None, so a client that never meets a refusal sees no new field
+    (swarm phase 2), and a host that shows an answer's first few fields shows a `reason` exactly when there is one, the
+    next field moving up (ToolAnswer). Pydantic's own serializer, so the structured result and its text both leave it
+    out; the JSON schema is unchanged (`reason` is optional in it). (Works on every pydantic 2.x: no new floor.)"""
+
+    @model_serializer(mode="wrap")
+    def _omit_null_reason(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        out = handler(self)
+        if isinstance(out, dict) and out.get("reason") is None:
+            out = {k: v for k, v in out.items() if k != "reason"}
+        return cast("dict[str, Any]", out)
+
+
+class JobStatus(_OmitsNullReason):
     """submit_job's answer. phase: needs_confirmation (nothing submitted: `reason` envelope_needed — no envelope yet;
     envelope_exhausted — it does not fit what is left; envelope_new_session — another session approved the envelope;
     and `terms` say what the yes approves) | needs_account | refused (`reason`; envelope_unit — a job the meter counts
@@ -621,7 +634,7 @@ class JobStatus(ToolAnswer):
     done | failed | cancelled (the job, submitted)."""
 
     phase: JobPhase
-    reason: str | None = None
+    reason: str | None = None   # omitted when None (_OmitsNullReason)
     job: JobInfo | None = None
     terms: JobTerms | None = None
     envelope: EnvelopeInfo | None = None
@@ -629,19 +642,6 @@ class JobStatus(ToolAnswer):
     # block environments: a pending env whose build failed since the last answer, on the answer that first reports it
     # (as ensure_endpoint_up's and run_shell's): the job runs in the session's unchanged env
     env_failed: EnvInfo | None = None
-
-
-class _OmitsNullReason(ToolAnswer):
-    """An answer whose `reason` is left out when it is None, so a client that never meets a refusal sees no new field
-    (swarm phase 2). Pydantic's own serializer, so the structured result and its text both leave it out; the JSON schema
-    is unchanged. (Works on every pydantic 2.x: no new floor.)"""
-
-    @model_serializer(mode="wrap")
-    def _omit_null_reason(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        out = handler(self)
-        if isinstance(out, dict) and out.get("reason") is None:
-            out = {k: v for k, v in out.items() if k != "reason"}
-        return cast("dict[str, Any]", out)
 
 
 class ShellOutcome(_OmitsNullReason):
@@ -965,12 +965,12 @@ class BatchStatus(ToolAnswer):
 
     phase: BatchPhase
     kind: Literal["batch", "job", "envelope", "list", "campaign", "swarm"] = "batch"
-    counts: BatchCounts = Field(default_factory=BatchCounts)
-    batch_id: str | None = None   # (after the fields a person reads first: ToolAnswer)
     tasks: int = 0
+    batch_id: str | None = None   # (after the fields a person reads first: ToolAnswer)
     chunk: int = 1
     capacity: int = 0
     admitted: int = 0
+    counts: BatchCounts = Field(default_factory=BatchCounts)
     results: list[BatchTaskResult] = Field(default_factory=list)
     offset: int = 0
     next_offset: int | None = None
@@ -1017,11 +1017,11 @@ class CancelResult(ToolAnswer):
     `blocks_left`); `draining` — tasks are still in flight (an abort ends them; a drain lets them finish); `refused`."""
 
     status: Literal["down", "draining", "refused"]
-    in_flight: int = 0
-    blocks_left: list[BlockLeft] = Field(default_factory=list)
-    id: str   # (after the fields a person reads first: ToolAnswer)
     mode: Literal["drain", "abort"] = "drain"
+    in_flight: int = 0
+    id: str   # (after the fields a person reads first: ToolAnswer)
     backlog_dropped: int = 0
+    blocks_left: list[BlockLeft] = Field(default_factory=list)
     notice: str | None = None
 
 
@@ -1119,7 +1119,7 @@ class CampaignInfo(BaseModel):
 CampaignPhase = Literal["needs_confirmation", "needs_account", "refused", "busy", "open"]
 
 
-class CampaignResult(ToolAnswer):
+class CampaignResult(_OmitsNullReason):
     """open_campaign's answer. phase: needs_confirmation (nothing opened or started: `terms`, the `envelope` it would
     open or use, and `user_endpoint_config` — the template keys the pool would send, its own token added on the yes;
     `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
@@ -1132,7 +1132,7 @@ class CampaignResult(ToolAnswer):
     block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase
-    reason: str | None = None
+    reason: str | None = None   # omitted when None (_OmitsNullReason)
     campaign: CampaignInfo | None = None
     terms: CampaignTerms | None = None
     envelope: EnvelopeInfo | None = None
@@ -1466,10 +1466,10 @@ class SwarmResult(_OmitsNullReason):
 
     phase: Literal["needs_confirmation", "open", "refused"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
+    confirm_command: str | None = None   # (a scalar a person acts on, among the fields read first: ToolAnswer)
     swarm: SwarmInfo | None = None
     terms: SwarmTerms | None = None
     digest: str | None = None
-    confirm_command: str | None = None
     job: JobInfo | None = None
     notice: str | None = None
 

@@ -1,9 +1,10 @@
-"""Hermetic: every successful hpc-bridge answer is two text blocks — a one-line human headline, then the answer's JSON
-(server `_install_headlines`) — and every reader of a result's TEXT still gets the JSON: the Claude SDK stream and
+"""Hermetic: an hpc-bridge answer's text is its JSON alone, opening with its `summary` (a single-object answer), or a
+one-line human headline then its JSON (a list answer; every answer of the servers between #361 and the summary field;
+server `_install_headlines`) — and every reader of a result's TEXT gets the JSON either way: the Claude SDK stream and
 transcript (trace_adapter, claude_transcript), the script operator (script_runner.tool_result), the CLI operators'
 journal rows (cli_runner._journal_call), hermes' state.db (hermes_trace) and the stop's notice (run._stop_notice).
-A host's own tool whose text happens to end in JSON stays text. The structured answer's first field, `summary` (the
-same line), is carried as given and read by no grader."""
+A host's own tool whose text happens to end in JSON stays text. The structured answer's first field, `summary`, is
+carried as given and read by no grader."""
 from __future__ import annotations
 
 import json
@@ -37,6 +38,25 @@ def test_result_json_reads_past_the_headline_and_still_reads_plain_json():
         result_json("just words")
     with pytest.raises(ValueError):
         result_json("a headline\nand no JSON after it")
+
+
+def test_every_reader_reads_a_one_block_answer_that_opens_with_its_summary():
+    """A single-object answer today: one text block, its JSON, `summary` first."""
+    answer = {"summary": HEADLINE, **ANSWER}
+    one = [{"type": "text", "text": json.dumps(answer, indent=2)}]
+    assert result_json(one[0]["text"]) == answer
+    assert trace_adapter._result_to_dict(one, mcp=True) == answer
+    lines = [{"type": "assistant", "message": {"content": [
+                 {"type": "tool_use", "id": "t1", "name": "mcp__plugin_hpc-bridge_endpoint__stop_endpoint",
+                  "input": {}}]}},
+             {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": one}]}}]
+    assert claude_transcript.trace_from_transcript(lines).calls[0].result == answer
+    res = types.SimpleNamespace(content=[types.SimpleNamespace(text=one[0]["text"])], isError=False,
+                                structuredContent=None)
+    assert script_runner.tool_result(res) == answer
+    assert cli_runner._journal_call({"tool": "stop_endpoint", "args": {}, "result": one[0]["text"]}).result == answer
+    wrapped = f'<untrusted_tool_result source="hpc-bridge">{one[0]["text"]}</untrusted_tool_result>'
+    assert hermes_trace.result_to_dict(wrapped) == answer
 
 
 def test_an_mcp_name_is_told_from_a_hosts_own():
