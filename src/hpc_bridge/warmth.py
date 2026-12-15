@@ -35,7 +35,7 @@ from typing import Any, Literal, TypeGuard
 
 from globus_compute_sdk.errors import SerdeError, TaskExecutionFailed
 
-from . import dispatch, earlier, envs, resources, session_shell
+from . import dispatch, display, earlier, envs, resources, session_shell
 from .config import (
     CANARY_TTL_S,
     SYNC_WAIT_S,
@@ -91,6 +91,7 @@ from .runner import (
     CANARY_READS_S,
     CanaryResult,
     GlobusRunner,
+    Look,
     SubmitAnswer,
     _no_account_failure,
     _scheduler_refused,
@@ -100,6 +101,8 @@ from .runner import (
     may_have_queued,
     never_sent,
     queued_cause,
+    service_failure,
+    stream_broke,
 )
 from .shapes import SHAPES, shape_config
 from .state import SentCheckStore
@@ -492,6 +495,62 @@ def watch_of(app: AppCtx, shape: str) -> Watch | None:
     if rt is None or eid is None or check is None:
         return None
     return Watch(eid, rt, rt.runner, check)
+
+
+# A gap this long between the host's clocks since the last tool call means the host slept (or its wall clock was set
+# forward, where no sleep-counting clock exists): far above any stall of this process, which both clocks see alike.
+SLEEP_GAP_S = 60.0
+
+
+def sleep_counter() -> float:
+    """Seconds this machine has spent asleep since boot, as far as its clocks say — only its CHANGE between two reads
+    means anything. `time.monotonic()` stops while the host sleeps (macOS: mach_absolute_time; Linux: CLOCK_MONOTONIC,
+    which stops in suspend); a clock that runs through sleep minus it grows by the sleep alone: Linux's CLOCK_BOOTTIME,
+    macOS's CLOCK_MONOTONIC (which counts sleep there). Elsewhere the wall clock stands in: a wall clock stepped forward
+    then reads as a sleep, which costs one harmless renewal (`note_wake`)."""
+    mono = time.monotonic()
+    boottime = getattr(time, "CLOCK_BOOTTIME", None)
+    try:
+        if boottime is not None:
+            return time.clock_gettime(boottime) - mono
+        if sys.platform == "darwin" and hasattr(time, "CLOCK_MONOTONIC"):
+            return time.clock_gettime(time.CLOCK_MONOTONIC) - mono
+    except OSError:  # a clock the kernel refuses: the wall clock stands in
+        pass
+    return time.time() - mono
+
+
+def note_wake(app: AppCtx) -> float | None:
+    """At each tool call's start (server._fills_spend): if this machine slept since the last call (`sleep_counter` grew
+    by `SLEEP_GAP_S` or more), the Executors' result streams may be dead without a word — their AMQP connections do not
+    survive a sleep reliably, while a submit (a fresh HTTPS request) still works, so checks and commands ran and their
+    results never came back (Polaris, 2026-12-15). Every shape's runner, and the env-build runner, renews its Executor
+    before its next send (`GlobusRunner.renew`: nothing re-sent, nothing cancelled that was sent); anything still out
+    on the old streams is looked up by task id when it is next waited on. The next tool answer says so once
+    (`take_wake_note`). Returns the seconds slept, or None. Synchronous: no other call interleaves. The work in flight
+    across the sleep itself is the known limit (the spend clock, decisions of 2026-12-06); this is recovery after it."""
+    now = sleep_counter()
+    last, app.sleep_mark = app.sleep_mark, now
+    if last is None or now - last < SLEEP_GAP_S:
+        return None
+    slept = now - last
+    renewed = 0
+    for runner in [getattr(rt, "runner", None) for rt in app.shapes.values()] + [app.env_runner]:
+        renew = getattr(runner, "renew", None)
+        if callable(renew):
+            renew("this machine slept")
+            renewed += 1
+    if renewed:
+        app.wake_note = (f"This machine was asleep for about {display.ago(slept)} since the last call: hpc-bridge "
+                         "renewed its result connections to Globus Compute (a sleep can end them without a word), and "
+                         "looks up by task id any result they missed.")
+    return slept
+
+
+def take_wake_note(app: AppCtx) -> str | None:
+    """What `note_wake` found, once: the next tool answer carries it, then it is said."""
+    note, app.wake_note = app.wake_note, None
+    return note
 
 
 def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
@@ -2953,10 +3012,15 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
     app.tasks[task_id] = handle
     return task_id
 
-def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
+def _resolve_task(app: AppCtx, task_id: str, *, looked: Look | None = None) -> ShellOutcome | None:
     """Under the caller's app.lock: shape a terminal outcome if the task is gone/cancelled/finished
     (popping it — the atomic claim, so a concurrent poll gets a benign miss), else None if it's still
-    running. Refreshes worker liveness / spend on a finished task."""
+    running. Refreshes worker liveness / spend on a finished task.
+
+    `looked`: what the web service holds for it, looked up by its task id because the result stream had not brought it
+    (server._look_up_task, runner `look_up`): a failure there, or a success for a future the SDK failed on the client's
+    side alone (`stream_broke`), is the task's outcome — the service's verdict, so nothing is kept as a lost command.
+    (A success for a future still pending was completed by the look itself, and reads as any finished task.)"""
     handle = app.tasks.get(task_id)
     if handle is None:
         return ShellOutcome(
@@ -2970,14 +3034,25 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
             phase="failed", block_state="warm", exit_code=None,
             notice=f"task {task_id!r} was cancelled when its block was torn down.",
         )
-    if not fut.done():
+    verdict = looked if looked is not None and (
+        looked.state == "failed" or (looked.state == "success" and stream_broke(fut))) else None
+    if not fut.done() and verdict is None:
         return None  # still running
     app.tasks.pop(task_id, None)  # atomic claim under the lock
-    out = _finished_outcome(handle)
-    # its future failed on the client's side alone (not the service's verdict): the task may live on — evidence
-    runner = getattr(handle.runtime, "runner", None)
-    _keep_lost_command(app, handle.shape, handle.runtime, fut, getattr(runner, "task_client", lambda: None)(),
-                       ceiling_s=handle.ceiling_s, sent_at=time.time() - (time.monotonic() - handle.submitted_at))
+    if verdict is not None and verdict.state == "failed":
+        out = dispatch.failure_outcome(service_failure(verdict), "warm")
+    elif verdict is not None:
+        out = dispatch.complete_outcome(verdict.result, "warm")
+    else:
+        out = _finished_outcome(handle)
+        # its future failed on the client's side alone (not the service's verdict): the task may live on — evidence
+        runner = getattr(handle.runtime, "runner", None)
+        if stream_broke(fut) and callable(renew := getattr(runner, "renew", None)):
+            renew("the result stream failed on this machine's side")   # the next send gets a new one
+        _keep_lost_command(app, handle.shape, handle.runtime, fut, getattr(runner, "task_client", lambda: None)(),
+                           ceiling_s=handle.ceiling_s, sent_at=time.time() - (time.monotonic() - handle.submitted_at))
+    if verdict is not None and handle.done_at is None:
+        handle.done_at = time.monotonic()   # (no done callback stamped it: the stream never brought it)
     _note_command_done(app, fut)
     if handle.guard is not None and (refused := _guard_refusal(out, handle.guard)) is not None:
         # refused on a replacement block, however late it is polled (a client-cancelled call's command included)

@@ -819,6 +819,11 @@ class AppCtx:
     id_watchers: dict[str, asyncio.Task] = field(default_factory=dict)
     # serializes provision / runner-swap / teardown so concurrent tool calls can't race AppCtx state
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The host-sleep counter as the last tool call read it (warmth.sleep_counter: seconds this machine has slept since
+    # boot, as far as its clocks say), and what the next tool answer says of a sleep found since (warmth.note_wake):
+    # the result connections renewed. Said once.
+    sleep_mark: float | None = None
+    wake_note: str | None = None
     # Batch phase 1 (hpc_bridge.batch): this process's live part of each batch it holds the lease of (by id), the
     # durable ledger (opened on first use), this process's lease identity, and whether each batch gets a background
     # admission/collection loop (tests drive `batch.tick` themselves).

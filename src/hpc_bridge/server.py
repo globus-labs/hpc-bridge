@@ -143,6 +143,7 @@ from .notices.block import (
     _block_left_s,
     _dispatch_error_suffix,
     _logged_refusal_notice,
+    _login_check_notice,
     _login_expired_notice,
     _no_account_notice,
     _rejected_notice,
@@ -193,7 +194,14 @@ from .notices.stop import (
 )
 from .profile import Profile
 from .reach import with_open_work
-from .runner import GlobusRunner, _no_account_failure, _submit_rejected, broken_endpoint_env, wait_result
+from .runner import (
+    GlobusRunner,
+    _no_account_failure,
+    _submit_rejected,
+    broken_endpoint_env,
+    stream_broke,
+    wait_result,
+)
 from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH scheduler_ops.<name>
     _augment_provisioning_notice,
     _pilot_status_cmd,
@@ -524,6 +532,8 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
     (review round 5, F1) — says why the block is counted and what would end it (warmth._behind_note)."""
     @functools.wraps(tool, assigned=(*functools.WRAPPER_ASSIGNMENTS, "__annotations__"))
     async def answered(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        if (before := _app_of(args, kwargs)) is not None:
+            warmth.note_wake(before)   # a sleep since the last call: the result streams are renewed before any send
         out = await tool(*args, **kwargs)
         if isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus)) and (app := _app_of(args, kwargs)) is not None:
             warmth._settle_left_behind(app)
@@ -532,6 +542,8 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
             if (outer and (note := warmth._behind_note(app, stop_refused=lambda: _stop_would_refuse(app))) is not None
                     and note not in (out.notice or "")):
                 out.notice = f"{out.notice} {note}" if out.notice else note
+            if outer and (woke := warmth.take_wake_note(app)) is not None:   # said once, at the head of the answer
+                out.notice = f"{woke} {out.notice}" if out.notice else woke
         return out
     return answered
 
@@ -1190,6 +1202,8 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         notice = _allocating_notice(applied.partition, elapsed, facility_mep=not _has_login_shape(app),
                                     stale=stale, job=job, job_verified=verified,
                                     scheduler=getattr(app.facility, "scheduler", None), user=app.worker_user)
+        if shape == "login":   # no allocation on a login node: what the service says of its check, once looked up
+            notice = _login_check_notice(rt.last_canary) or notice
         if (verdict := _cold_verdict(app, rt, state, applied, repaired, eid=eid,
                                      receipt_terms=receipt_terms)) is not None:
             return verdict
@@ -1760,15 +1774,21 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
     watch = warmth.watch_of(app, shape) if first._waits else None
     if watch is None or until <= time.monotonic():
         return first
-    while not watch.check.done() and watch.holds(app, shape) and watch.runner.pending_check() is watch.check:
+    # a check whose answer the result stream lost is looked up at the service by its task id (the runner's
+    # `look_check`, at most every runner.LOOK_EVERY_S: a read, never a send) — its answer there lands it
+    landed = getattr(watch.runner, "check_landed", None) or (lambda c: c.done())
+    look = getattr(watch.runner, "look_check", None)
+    while not landed(watch.check) and watch.holds(app, shape) and watch.runner.pending_check() is watch.check:
         if (left := until - time.monotonic()) <= 0:
             break
         await _wait_sleep(min(_WAIT_POLL_S, left))
+        if callable(look) and not landed(watch.check) and watch.holds(app, shape):
+            await look(watch.check)
     if not watch.holds(app, shape):
         rt = app.shapes.get(shape)
         holds_check = getattr(watch.runner, "holds_check", None)
         if (app.state.endpoint_id == watch.eid and rt is watch.rt and rt.runner is watch.runner
-                and watch.check.done() and callable(holds_check) and not holds_check(watch.check)):
+                and landed(watch.check) and callable(holds_check) and not holds_check(watch.check)):
             # the same runtime and runner, the watched check landed and read by another call, which marked the runner
             # for a rebuild: it had failed — its failure is said (what that call recorded), nothing read or rebuilt
             # here. Anything else that marks a runner (a new login, a batch row's failed submit, a repair, an adopted
@@ -1776,7 +1796,7 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
             return _stopped_waiting(first, time.monotonic() - started, shape, "failed",
                                     _dispatch_error_suffix(rt.last_canary))
         return _stopped_waiting(first, time.monotonic() - started, shape, "moved")
-    if not watch.check.done():
+    if not landed(watch.check):
         return _still_coming_up(first, time.monotonic() - started, shape,
                                 out=watch.runner.pending_check() is watch.check)
     token = warmth.WATCH.set(watch)
@@ -2021,7 +2041,10 @@ async def _connect_facility(
     this module at call time, so a test that patches server._run_shell reaches the allocation listing). At bind, the
     swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility), and
     the mailboxes of ended records an earlier process's stewards left are closed (stewards.close_ended), and the
-    stewards' rotation starts (stewards.ensure_rotation: it ends at once with no open record to rotate for)."""
+    stewards' rotation starts (stewards.ensure_rotation: it ends at once with no open record to rotate for). A sleep
+    since the last call renews the result streams first (warmth.note_wake; the next answer that carries session_spend
+    says it)."""
+    warmth.note_wake(app)
     res = await connect._connect_facility(app, facility, ssh_host, details, route=route, run_login=_login_runner(app))
     swarm_nodes.ensure_loop(app)
     await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
@@ -4719,6 +4742,8 @@ async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockSt
     then: the probe took up to `_COLD_PROBE_WAIT_S`), and stays owed for the next poll. The grace clock starts here too,
     as on ensure_endpoint_up's first cold poll."""
     out = _cold_outcome(block, rt.last_canary, app=app, rt=rt)
+    if out.phase == "cold_start" and shape == "login" and (words := _login_check_notice(rt.last_canary)):
+        out.notice = words   # no allocation on a login node: what the service says of its check, once looked up
     eid = app.state.endpoint_id
     if out.phase != "cold_start" or not eid or not _billable(rt) or not rt.spend_confirmed or not _has_login_shape(app):
         return out
@@ -4851,6 +4876,8 @@ async def _dispatch_counted(
                         _note_dispatch(rt, out)  # the worker took our task -> it's alive
                     return out
         except Exception as exc:  # noqa: BLE001 - the submit or the task failed: a structured outcome, never a raise
+            if stream_broke(fut) and callable(renew := getattr(runner, "renew", None)):
+                renew("the result stream failed on this machine's side")   # the next send gets a new one
             out = dispatch.failure_outcome(exc, "warm")
         else:
             out = dispatch.complete_outcome(res, "warm")
@@ -5076,6 +5103,10 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
             still = app.tasks.get(task_id)  # re-read: a rebuild may have re-registered the task
             if still is not None:
                 ceiling_s = still.ceiling_s
+    # Its result may be at the service though the result stream never brought it (a laptop asleep, a dropped
+    # connection): one look by its task id (at most every runner.LOOK_EVERY_S), off the lock
+    if (looked := await _look_up_task(app, task_id)) is not None:
+        return looked
     # Still pending: can anything resolve it? (web call — off the lock; then claim under the lock)
     if await _endpoint_gone(app):
         async with app.lock:
@@ -5104,6 +5135,32 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
                             block_left_s=_block_left_s(current) if block == "warm" else None,
                             from_start=current is not None and current.block.scheduler_start is not None,
                             kills=handle.shape != "login")
+
+
+async def _look_up_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
+    """A poll handle's task looked up at the web service by its task id (the runner's `look_up`: a read, never a
+    send) — for a result the Executor's result stream did not bring. Its outcome when the service holds one: a success
+    (the look completed the future) or a failure, said as read from the service; None while the service has it pending,
+    when it was looked up within runner.LOOK_EVERY_S, or when it cannot be read. A future the SDK failed on the
+    client's side alone is not looked up here: it resolves as a lost command, as before (warmth._keep_lost_command)."""
+    handle = app.tasks.get(task_id)
+    rt = getattr(handle, "runtime", None) if handle is not None else None
+    runner = getattr(rt, "runner", None) or getattr(app.shapes.get(handle.shape) if handle else None, "runner", None)
+    look_up = getattr(runner, "look_up", None)
+    if handle is None or not callable(look_up) or handle.future.done():
+        return None
+    look = await look_up(handle.future)
+    if look is None or look.state not in ("success", "failed"):
+        return None
+    async with app.lock:
+        if app.tasks.get(task_id) is not handle:
+            return None   # another poll claimed it meanwhile: this one reads as it would have
+        out = warmth._resolve_task(app, task_id, looked=look)
+    if out is not None:
+        note = ("its result was read from Globus Compute by its task id: the result stream to this server had not "
+                "delivered it (hpc-bridge opened a new one for what comes next)")
+        out.notice = f"{out.notice} ({note})" if out.notice else f"{note[:1].upper()}{note[1:]}."
+    return out
 
 
 @_fills_spend

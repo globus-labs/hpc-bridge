@@ -107,6 +107,85 @@ class CanaryResult:
     # The block as the worker measured it from inside (batch row sizing: sizing.MEASURE_SH → sizing.parse_measure) —
     # its CPUs, memory limit and idle use, GPUs, workers; None when nothing was read.
     block_measure: BlockMeasure | None = None
+    # The check's verdict was read from the web service by its task id (`GlobusRunner.look_up`), not brought by the
+    # Executor's result stream: the stream had lost it (a laptop asleep, a dropped AMQP connection).
+    via_rest: bool = False
+    # What the web service said of the check still out when it was last looked up by task id: "pending" (no worker has
+    # answered it), "success" or "failed"; None: not looked up (no task id yet, or the service could not be read).
+    service: str | None = None
+    # How long the check had been out (seconds since it was sent) when this answer was made; None: not known.
+    out_s: float | None = None
+    # The check's task id at the service, once it has one (what a look by id and the answer name).
+    task_id: str | None = None
+
+
+# How often one task of a runner is looked up at the web service by its task id (`GlobusRunner.look_up`) while its
+# result has not come back on the Executor's result stream, and how long one look may take. A check that is still out
+# when its call's wait ends is looked up at once (a check answers in seconds once a worker takes it), then at most this
+# often: one small REST read per call that waits on it.
+LOOK_EVERY_S = 10.0
+_LOOK_TIMEOUT_S = 10.0
+# A result the service had held this long before a look found it was LOST by the result stream, not merely about to
+# arrive on it (it brings a result within about a second): the runner renews its Executor (`renew`).
+STREAM_GRACE_S = 5.0
+
+
+@dataclass(frozen=True)
+class Look:
+    """One task looked up at the web service by its task id: "success" (its `result`), "failed" (the service's
+    exception text, `error`) or "pending"; `completed_at` (wall clock) when the service says it finished."""
+
+    state: str
+    result: Any = None
+    error: str = ""
+    completed_at: float | None = None
+
+
+def stream_broke(fut: Any) -> bool:
+    """A future the SDK failed on the client's side alone, with the task registered at the service (a task id): its
+    result watcher gave up ("SDK thread quit unexpectedly.", a channel it could not keep) and failed every open future
+    while the tasks run on — the stream's failure, not the task's verdict (a TaskExecutionFailed, a ManagerLost)."""
+    if fut is None or not fut.done() or fut.cancelled() or not getattr(fut, "task_id", None):
+        return False
+    exc = fut.exception()
+    return exc is not None and type(exc).__name__ != "TaskExecutionFailed" and not isinstance(exc, TimeoutError)
+
+
+def _look_one(client: Any, tid: str) -> Look | None:
+    """`tid` at the web service (blocking: run it off the loop), or None when it cannot be read."""
+    from .row_engine import collect_rest
+
+    got = collect_rest(client, [tid]).get(tid)
+    if got is None:
+        return None
+    return Look(got.state, result=got.result, error=got.error, completed_at=got.completed_at)
+
+
+def service_failure(look: Look) -> Exception:
+    """A failure the web service holds for a task (a look by task id), as the SDK would have raised it on the future."""
+    try:
+        from globus_compute_sdk.errors import TaskExecutionFailed
+    except ImportError:  # pragma: no cover - the SDK is a dependency
+        return RuntimeError(look.error)
+    return TaskExecutionFailed(look.error, str(look.completed_at or 0))
+
+
+def _nothing_unsent(ex: Any) -> bool:
+    """The SDK Executor `ex` holds no task it has not sent yet (its submit queue is empty): letting it go cancels
+    nothing. An Executor without that queue (a test's stand-in) holds none."""
+    q = getattr(ex, "_tasks_to_send", None)
+    try:
+        return q is None or bool(q.empty())
+    except Exception:  # noqa: BLE001 - a queue that cannot say: assume something waits
+        return False
+
+
+def _answered_at(look: Look, now_mono: float) -> float:
+    """When a looked-up task finished, on this process's monotonic clock: its service completion time counted back from
+    now (never later than now; now when the service gave none)."""
+    if look.completed_at is None or not math.isfinite(look.completed_at):
+        return now_mono
+    return now_mono - max(0.0, time.time() - look.completed_at)
 
 
 # A worker that runs this proves the compute block is live (manager_online cannot). A result
@@ -624,6 +703,22 @@ class GlobusRunner:
         self._source_ids: dict[str, str] = {}
         # The ONE shell function per walltime (`_shell`): the commands' and the canary's.
         self._shell_fns: dict[float, Any] = {}
+        # When each of this runner's tasks was last looked up at the web service by task id (`look_up`, by future id).
+        self._looked: dict[int, float] = {}
+        # The Executor is to be replaced at the next send (`renew`): its result stream lost a result, broke, or the host
+        # slept. Done when nothing of the old one is still waiting to be sent.
+        self._renew_due = False
+        # How many times this runner's Executor was renewed, and what the last renewal was for (the answers say it).
+        self.renewals = 0
+        self.renewed_for: str | None = None
+        # What looks by task id found for the current check (`_took_look`), by future id, until it is read: a success
+        # the look completed (`_via_rest`), a failure (`_rest_failed`: the SDK future is left alone), and the result of
+        # a future the SDK failed on the client's side (`_broke_results`: it cannot be completed any more).
+        self._via_rest: set[int] = set()
+        self._rest_failed: dict[int, Look] = {}
+        self._broke_results: dict[int, Any] = {}
+        # What the service last said of the current check when it was looked up ("pending"…), until the next check.
+        self._canary_service: str | None = None
 
     def _default_factory(self):
         from globus_compute_sdk import Executor
@@ -649,9 +744,78 @@ class GlobusRunner:
         return getattr(self._ex, "task_group_id", None) if self._ex is not None else None
 
     def executor(self):
+        if self._renew_due and self._ex is not None and _nothing_unsent(self._ex):
+            self._swap_executor()
         if self._ex is None:
             self._ex = self._factory()
         return self._ex
+
+    def renew(self, why: str) -> None:
+        """Give this runner a NEW Executor — a new task group and a new result stream (its own AMQP connection) — for
+        everything sent from now on, keeping the runner itself: its checks still out, its SDK Client (`task_client`, the
+        lookups), the functions it registered. Called when the result stream lost a result the service had
+        (`look_up`), broke on the client's side (`stream_broke`), or the host slept (warmth.note_wake). The old
+        Executor is shut down without waiting and cancels only what it never sent; its tasks already sent stay with its
+        result watcher, and anything they return that the old stream does not bring is looked up by task id. A task
+        the old Executor has not sent yet is never cancelled for this: the swap then waits for the next send after it
+        went (`executor`). Never re-sends anything. A false alarm costs one new Executor and nothing else."""
+        self.renewed_for = why
+        self._looked.clear()   # everything still out is looked up at once: the old stream may have lost its answer
+        if self._ex is None:
+            self._renew_due = False
+            return
+        self._renew_due = True
+        if _nothing_unsent(self._ex):
+            self._swap_executor()
+
+    def _swap_executor(self) -> None:
+        old: Any = self._ex
+        self._ex, self._renew_due = None, False
+        self._client = _task_client(old) or self._client   # its lookups keep working after the swap
+        self.renewals += 1
+        try:
+            old.shutdown(wait=False, cancel_futures=True)   # only unsent tasks are cancelled: there are none
+        except Exception:  # noqa: BLE001 - a broken Executor that cannot even shut down is still let go
+            pass
+
+    async def look_up(self, fut: Any, *, force: bool = False) -> Look | None:
+        """One of this runner's tasks at the web service, by its task id — what the service has for it when the
+        Executor's result stream has not brought it: "success" (and then the SDK future is completed with that result
+        here, as the SDK's own `Executor._load_tasks_status` does, so every reader of the future sees it), "failed"
+        (the service's exception text — left to the caller: the SDK's watcher does not tolerate a second
+        `set_exception`), or "pending". None when not looked up: no task id yet, a future already answered, a look of it
+        within `LOOK_EVERY_S` (unless `force`), no Client, or a service that could not be read (within
+        `_LOOK_TIMEOUT_S`). A result the service had for longer than `STREAM_GRACE_S` was lost by the stream: the runner
+        renews its Executor (`renew`). Only reads; never sends or cancels anything."""
+        tid = getattr(fut, "task_id", None)
+        if fut is None or not isinstance(tid, str) or not tid or (fut.done() and not stream_broke(fut)):
+            return None
+        now = time.monotonic()
+        last = self._looked.get(id(fut))
+        if not force and last is not None and now - last < LOOK_EVERY_S:
+            return None
+        client = self.task_client()
+        if client is None:
+            return None
+        self._looked = {k: v for k, v in self._looked.items() if now - v < 3600.0}
+        self._looked[id(fut)] = now
+        try:
+            look = await asyncio.wait_for(asyncio.to_thread(_look_one, client, tid), _LOOK_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - the service unreachable (or slow): nothing learnt, try again later
+            return None
+        if look is None or look.state == "pending":
+            return look
+        missed = None if look.completed_at is None else time.time() - look.completed_at
+        if look.state == "success" and not fut.done():
+            from concurrent.futures import InvalidStateError
+
+            try:
+                fut.set_result(look.result)
+            except InvalidStateError:   # the stream brought it meanwhile: the same answer
+                pass
+        if missed is None or missed >= STREAM_GRACE_S or stream_broke(fut):
+            self.renew("a result the service had was not delivered by the result stream")
+        return look
 
     def submit(self, command: str):
         """Submit a shell command as a task and return its future WITHOUT waiting. The task runs on
@@ -718,7 +882,8 @@ class GlobusRunner:
         """The check still out (the canary's future: sent, not answered, and not yet past `_CANARY_MAX_WAIT_S`, after
         which the next `canary` sends it again), or None. What a wait watches (server._wait_for_block): read only."""
         fut, sent = self._canary_fut, self._canary_submitted_at
-        if fut is None or fut.done() or sent is None or time.monotonic() - sent > _CANARY_MAX_WAIT_S:
+        if (fut is None or fut.done() or id(fut) in self._rest_failed or sent is None
+                or time.monotonic() - sent > _CANARY_MAX_WAIT_S):
             return None
         return fut
 
@@ -727,21 +892,88 @@ class GlobusRunner:
         current: Any = self._canary_fut
         return check is not None and current is check
 
+    def check_landed(self, check: Any) -> bool:
+        """`check` has an answer to read (`read_check`): its future resolved, or a look by task id found the service
+        failed it (`look_check`)."""
+        return check is not None and (check.done() or id(check) in self._rest_failed)
+
+    async def look_check(self, check: Any) -> Look | None:
+        """A look by task id (`look_up`) at `check`, this runner's current check, for a wait that watches it
+        (server._wait_for_block): what the service has for it when the result stream has not brought it — at most every
+        `LOOK_EVERY_S`. A success completes the check (`read_check` then reads it, dated by the service's completion
+        time); a failure is kept for `read_check`. Never sends anything."""
+        if check is None or check is not self._canary_fut or self.check_landed(check):
+            return None
+        look = await self.look_up(check)
+        self._took_look(check, look, time.monotonic())
+        return look
+
+    def _took_look(self, fut: Any, look: Look | None, now: float) -> None:
+        """What a look by task id found for the current check, kept for whichever read comes next: a success dates the
+        answer by the service's completion time, a failure waits in `_rest_failed`."""
+        if look is None or fut is not self._canary_fut:
+            return
+        self._canary_service = look.state
+        if look.state == "success":
+            self._canary_done_at = _answered_at(look, now)
+            self._via_rest.add(id(fut))
+        elif look.state == "failed":
+            self._rest_failed[id(fut)] = look
+
+    def _rest_answer(self, fut: Any, answered_at: float) -> CanaryResult:
+        """The current check's answer as a look by task id found it (`_took_look`), handed back once: its failure, or
+        its result (the future, completed by the look, or the look's own result for a future the stream broke)."""
+        failed = self._rest_failed.pop(id(fut), None)
+        self._via_rest.discard(id(fut))
+        if self._canary_fut is fut:
+            self._canary_fut = None
+        if failed is not None:
+            return replace(_failed_canary(service_failure(failed)), via_rest=True, service="failed",
+                           task_id=getattr(fut, "task_id", None))
+        res = fut.result() if fut.done() and not stream_broke(fut) else self._broke_results.pop(id(fut), None)
+        return replace(_canary_result(res, answered_at), via_rest=True, service="success",
+                       task_id=getattr(fut, "task_id", None))
+
     def read_check(self, check: Any) -> CanaryResult | None:
         """A wait's one look (warmth.WATCH): the answer of `check`, the check the wait watched, once it has landed —
         read once and whatever its age (it answers that very check, dated by its own landing), as `canary` would hand
         it back. None when it has not landed, or is no longer this runner's current check: another call read it first
         (under the session's lock), and its answer is that call's, already recorded. Never waits, never sends."""
         current: Any = self._canary_fut
-        if check is None or current is not check or not check.done():
+        if check is None or current is not check or not self.check_landed(check):
             return None
         answered_at = self._canary_done_at or time.monotonic()
+        if id(check) in self._rest_failed or id(check) in self._via_rest:
+            return self._rest_answer(check, answered_at)
         self._canary_fut = None
         if check.cancelled():
             return CanaryResult(ok=False, error="canary task was cancelled")
         if (exc := check.exception()) is not None:
             return _failed_canary(exc)   # (a task that failed with a TimeoutError too: a result, as `canary` reads it)
         return _canary_result(check.result(), answered_at)
+
+    async def _look_broken(self, fut: Any, now: float) -> CanaryResult | None:
+        """The current check, whose future the SDK failed on the client's side (`stream_broke`): the stream's failure,
+        not the check's — so the Executor is renewed and the check looked up by task id. Its answer when the service has
+        one (`via_rest`); None while it is still pending there (or cannot be read): the check is still out, and is
+        waited on — by look — like any other, until `_CANARY_MAX_WAIT_S`."""
+        self.renew("the result stream failed on this machine's side")
+        look = await self.look_up(fut, force=id(fut) not in self._looked)
+        if look is not None and look.state == "success":
+            self._broke_results[id(fut)] = look.result
+        self._took_look(fut, look, now)
+        if look is not None and look.state in ("success", "failed"):
+            return self._rest_answer(fut, self._canary_done_at or now)
+        return None
+
+    def _still_out(self, fut: Any, look: Look | None, now: float) -> CanaryResult:
+        """The answer for a check still out after this call's wait: a timeout, with what the service said of it when it
+        was looked up by task id (`service`) and how long it has been out (`out_s`)."""
+        sent = self._canary_submitted_at
+        said = look.state if look is not None else self._canary_service if fut is self._canary_fut else None
+        return CanaryResult(ok=False, error="timeout", service=said,
+                            out_s=None if sent is None else max(0.0, now - sent),
+                            task_id=getattr(fut, "task_id", None))
 
     async def canary(self, timeout: float = 8.0) -> CanaryResult:
         """Confirm a WORKER answers a trivial task within `timeout`.
@@ -752,7 +984,14 @@ class GlobusRunner:
         long-lived Executor, so the same AMQP path real dispatches use is what gets proven (and
         the submit kicks a cold block). At most ONE canary is in flight: a still-pending one is waited on
         again rather than resubmitted (see `_canary_fut`); one that answered long ago proves nothing about now
-        and is replaced."""
+        and is replaced.
+
+        The Executor's result stream can lose an answer the service has (a laptop asleep, an AMQP connection dropped
+        without a word: Polaris, 2026-12-15 — every check ran in 7 s on the login node and the server kept saying
+        "allocating nodes…"). So a check still out when this call's wait ends, or one still out from an earlier call, is
+        looked up at the service by its task id (`look_up`, at most every `LOOK_EVERY_S`): its answer there is the
+        check's (`via_rest`), and a result the stream lost renews the Executor. A check whose future the SDK failed on
+        the client's side alone (`stream_broke`) is looked up the same way, never handed back as the check's failure."""
         # Not re-entrant: the only caller (warmth._confirm_worker) runs under app.lock, so one coroutine at a time
         # owns this runner's canary state.
         from concurrent.futures import CancelledError
@@ -760,6 +999,19 @@ class GlobusRunner:
         now = time.monotonic()
         fut = self._canary_fut
         early: CanaryResult | None = None   # a stale success, set aside for the check this call sends next
+        if fut is not None and stream_broke(fut):
+            if (answer := await self._look_broken(fut, now)) is not None:
+                return answer
+            if self._canary_submitted_at is not None and now - self._canary_submitted_at > _CANARY_MAX_WAIT_S:
+                fut = self._canary_fut = None   # out too long: the endpoint may have lost it; ask once more
+            else:
+                return self._still_out(fut, None, now)
+        if fut is not None and not fut.done() and id(fut) not in self._rest_failed and not (
+                self._canary_submitted_at is not None and now - self._canary_submitted_at > _CANARY_MAX_WAIT_S):
+            # a check an earlier call left out: the service may have its answer though the stream never brought it
+            self._took_look(fut, await self.look_up(fut), now)
+        if fut is not None and id(fut) in self._rest_failed:
+            return self._rest_answer(fut, now)
         if fut is not None:
             if fut.done():
                 fresh = self._canary_done_at is not None and now - self._canary_done_at <= _CANARY_FRESH_S
@@ -770,6 +1022,7 @@ class GlobusRunner:
                 if fut.cancelled() or (not fresh and fut.exception() is None):
                     if not fut.cancelled() and self._canary_done_at is not None:
                         early = _canary_result(fut.result(), self._canary_done_at)
+                    self._via_rest.discard(id(fut))
                     fut = self._canary_fut = None
             elif self._canary_submitted_at is not None and now - self._canary_submitted_at > _CANARY_MAX_WAIT_S:
                 fut = self._canary_fut = None  # waited long enough: the endpoint may have lost it; ask once more
@@ -781,6 +1034,7 @@ class GlobusRunner:
             except Exception as exc:  # noqa: BLE001 - shutdown Executor / broken dispatch path, not a crash
                 return _failed_canary(exc)
             self._canary_fut, self._canary_done_at, self._canary_submitted_at = fut, None, now
+            self._canary_service = None
             self._sent = [(f, at) for f, at in self._sent if _may_be_queued(f)] + [(fut, time.time())]
             self._sent_blocks = {id(f): self._sent_blocks.get(id(f)) for f, _ in self._sent[:-1]}
             self._taken = {id(f): self._taken[id(f)] for f, _ in self._sent[:-1] if id(f) in self._taken}
@@ -793,7 +1047,7 @@ class GlobusRunner:
                     pass
 
             def _stamp(f, runner=self):  # runs on the SDK's thread; only for the canary still current
-                if runner._canary_fut is f:
+                if runner._canary_fut is f and id(f) not in runner._via_rest:
                     runner._canary_done_at = time.monotonic()
 
             fut.add_done_callback(_stamp)
@@ -807,20 +1061,36 @@ class GlobusRunner:
                 if self._canary_fut is fut:
                     self._canary_fut = None
                 return _failed_canary(task_exc)
-            return CanaryResult(ok=False, error="timeout")  # still queued: the NEXT probe waits on the same task
+            # still out after the wait: the service may have its answer though the stream never brought it
+            look = await self.look_up(fut)
+            later = time.monotonic()
+            self._took_look(fut, look, later)
+            if id(fut) in self._rest_failed or (fut.done() and id(fut) in self._via_rest):
+                return self._with_early(self._rest_answer(fut, self._canary_done_at or later), early)
+            return self._still_out(fut, look, later)  # still queued: the NEXT probe waits on the same task
         except CancelledError:  # the TASK was cancelled (a close); this coroutine's own cancel is asyncio's: it goes on
             if self._canary_fut is fut:
                 self._canary_fut = None
             return CanaryResult(ok=False, error="canary task was cancelled")
         except Exception as exc:  # noqa: BLE001 - the task failed or the dispatch path broke
+            if stream_broke(fut):   # the SDK's result stream failed, not the check: look it up by task id instead
+                if (answer := await self._look_broken(fut, time.monotonic())) is not None:
+                    return self._with_early(answer, early)
+                return self._still_out(fut, None, time.monotonic())
             if self._canary_fut is fut:
                 self._canary_fut = None
             return _failed_canary(exc)
         answered_at = self._canary_done_at or time.monotonic()
+        if id(fut) in self._via_rest:
+            return self._with_early(self._rest_answer(fut, answered_at), early)
         if self._canary_fut is fut:
             self._canary_fut = None
-        result = _canary_result(res, answered_at)
-        if early is not None and early.worker_job and early.worker_job == result.worker_job:
+        return self._with_early(_canary_result(res, answered_at), early)
+
+    @staticmethod
+    def _with_early(result: CanaryResult, early: CanaryResult | None) -> CanaryResult:
+        """`result`, dated back to a stale success of the same scheduler job set aside by this call (`up_since`)."""
+        if early is not None and result.ok and early.worker_job and early.worker_job == result.worker_job:
             return replace(result, up_since=early.answered_at)   # the same block answered then too
         return result
 
@@ -888,3 +1158,7 @@ class GlobusRunner:
             self._ex.shutdown(wait=False, cancel_futures=True)
             self._ex = None
         self._canary_fut, self._canary_done_at, self._canary_submitted_at = None, None, None
+        self._via_rest.clear()
+        self._rest_failed.clear()
+        self._broke_results.clear()
+        self._renew_due = False

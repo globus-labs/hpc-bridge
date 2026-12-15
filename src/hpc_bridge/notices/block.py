@@ -6,6 +6,7 @@ from __future__ import annotations
 import time
 from collections.abc import Collection
 
+from .. import display
 from ..config import SYNC_WAIT_S, _parse_hhmmss, _task_ceiling_s
 from ..context import AppCtx, SentCheck, ShapeRuntime, _has_login_shape
 from ..facility.base import _REMOTE_FS_REFUSED
@@ -51,7 +52,41 @@ def _worker_notice(canary: CanaryResult | None) -> str | None:
     local = _local_dill()
     if canary.worker_dill and local and canary.worker_dill != local:
         note += f"; ⚠ dill skew: worker {canary.worker_dill} vs local {local} (serialization may fail)"
+    if getattr(canary, "via_rest", False):
+        note += f". {STREAM_LOST_NOTE}"
     return note
+
+
+# What an answer says when a check's result came by a look at the web service, not by the result stream (runner
+# `look_up`): the stream had lost it, and the runner opened a new one for what comes next.
+STREAM_LOST_NOTE = ("The worker had answered, but its answer never reached this server over Globus Compute's result "
+                    "stream (the connection had stopped delivering — after a laptop sleep, for one): hpc-bridge read "
+                    "it from the service by its task id and opened a new result connection for what comes next")
+
+# How long the login node's worker may take to answer a check before its answer says that is not a normal start: a new
+# login user endpoint starts, scales out on its first pass (5 s) and its worker connects in well under a minute (UEP
+# start to first result measured ~31 s on the fake cluster and on globus1, [[facility-remote]] strategy_period).
+LOGIN_SLOW_S = 120.0
+
+
+def _login_check_notice(canary: CanaryResult | None) -> str | None:
+    """The login shape's provisioning words once its check has been looked up at the web service by task id (runner
+    `look_up`), in place of "allocating nodes…" — there is no allocation on a login node: how long the check has been
+    out, what the service says of it, and, past `LOGIN_SLOW_S`, that this is no normal start and what ends it. None when
+    nothing was looked up (the plain words stand)."""
+    if canary is None or canary.ok or getattr(canary, "service", None) != "pending":
+        return None
+    out = canary.out_s
+    took = f" sent {display.ago(out)} ago" if out is not None else ""
+    task = f" (task {canary.task_id})" if canary.task_id else ""
+    notice = (f"bringing up the login node: the check{took} has not been answered — Globus Compute lists it as "
+              f"pending{task}, looked up by its task id, so no login worker has taken it yet.")
+    if out is not None and out >= LOGIN_SLOW_S:
+        notice += (" That is longer than a login node takes to start (well under a minute): the endpoint's manager is "
+                   "online, but its login user endpoint is not taking work — a worker killed or stuck on the login "
+                   "node, or a user endpoint that cannot start. Waiting may not end it; teardown_endpoint (one SSH "
+                   "login) and then connect_facility stand the endpoint up afresh.")
+    return notice
 
 def _billed_bounds_note(app: AppCtx, rt: ShapeRuntime) -> str:
     """The bounds of a billed compute block ([#21]), surfaced so a caller runs long work AS A TASK

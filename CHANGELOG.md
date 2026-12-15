@@ -6,6 +6,46 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
+  renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,
+  2026-12-15; vault `Modules/runner.md`, `warmth.md`, `server.md`, `notices.md`, `Concepts/Warmth, the canary &
+  cold-start.md`; `runner.GlobusRunner.look_up` / `renew` / `look_check` / `check_landed`, `runner.stream_broke`,
+  `row_engine.RestResult.completed_at`, `warmth.note_wake` / `sleep_counter` / `take_wake_note`,
+  `warmth._resolve_task(looked=)`, `server._look_up_task`, `server._fills_spend`, `notices.block._login_check_notice`;
+  proof `tests/test_result_stream_recovery.py`). After the laptop running the server slept, the login shape read
+  "allocating nodes…" for 16+ minutes and the user's command was never sent; only a teardown (an MFA passcode) got the
+  session going. The endpoint's own logs show its login worker ran every one of the eight checks in ~7 s and published
+  every result, which the service acknowledged: submits are fresh HTTPS requests and kept working, while results come
+  back over the Executor's long-lived AMQP connection, which the sleep had ended without a word. Old → new:
+  - a check still out when its call's wait ended was waited on again, for up to 300 s, then sent again → it is looked
+    up at the service by its task id at once, then at most every 10 s (a read, never a send); the service's answer is
+    the check's (`CanaryResult.via_rest`), dated by the service's completion time, and a result the service had held
+    for more than 5 s renews the runner's Executor (`renew`: a new task group and result connection for everything
+    sent from then on; the runner, its checks still out, its Client and its functions are kept; nothing is re-sent,
+    nothing already sent is cancelled, and a swap that would cancel a task not yet sent waits for the next send). A
+    success completes the SDK future, as the SDK's own `_load_tasks_status` does; a failure is never set on it (the
+    SDK's watcher does not tolerate a second `set_exception`);
+  - a check whose future the SDK failed on the client's side alone ("SDK thread quit unexpectedly.") was handed back as
+    the check's failure — "last dispatch failed: … fix the config/partition and retry" — and the runner rebuilt → the
+    stream is renewed and the check looked up the same way; while the service has it pending it is still out, never
+    sent again before its 300 s;
+  - `ensure_endpoint_up(wait_s=…)` watched only the check's future → it also looks the check up (the same 10 s rule),
+    so a check the stream lost lands the wait;
+  - `poll_task` on a command whose future stays pending waited on the stream → it looks the command up by task id (at
+    most every 10 s): a result there is the command's, said as read from the service, never sent again; a failure
+    there is the service's verdict (no lost command is kept). A command whose future the SDK failed on the client's
+    side still resolves as a lost command, as before, and renews the stream;
+  - the login shape said "allocating nodes…" however long its check was out → once the check was looked up, it says
+    how long the check has been out and that Globus Compute lists it as pending (with its task id), and past two
+    minutes that this is no normal login-node start and that teardown_endpoint and connect_facility stand the endpoint
+    up afresh; a warm answer whose check was read from the service says so;
+  - nothing noticed a host sleep → every tool call first compares the clocks (`warmth.sleep_counter`: Linux's
+    CLOCK_BOOTTIME, or macOS's CLOCK_MONOTONIC, less `time.monotonic()`, which stops in sleep on both; elsewhere the
+    wall clock); a gap of 60 s or more renews every shape's runner and the env-build runner before the next send, and
+    the next answer says once that the machine slept and what was renewed. A false alarm (a wall clock set forward,
+    where no sleep-counting clock exists) costs one new Executor. Batch, campaign and swarm runners are not renewed on
+    a sleep: they pull their results by REST already. The work in flight across the sleep is still the known limit
+    (the spend clock pauses: the decisions of 2026-12-06); this is the recovery after it.
 - **A block submit that exited 0, printed a job receipt or timed out no longer voids the spend confirmation: its job
   may exist**
   (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;
