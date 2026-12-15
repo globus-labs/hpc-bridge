@@ -95,7 +95,7 @@ EVENT_KINDS = ("started", "heartbeat", "exit", "ending")
 REASONS = ("end", "walltime", "signal", "script_exited")
 # Why a record has no steward (steward_box.why_none). `not_rendered`: a facility endpoint whose template cannot carry
 # the steward's worker_init as an added line (`facility_renders`).
-WHY_NONE = ("unreachable", "array", "small", "consent", "token_short", "installing", "install_failed", "mailbox",
+WHY_NONE = ("unreachable", "small", "consent", "token_short", "installing", "install_failed", "mailbox",
             "not_rendered")
 EVIDENCE = ("running", "exited", "ending", "reported", "silent", "unread", "none")
 
@@ -135,10 +135,14 @@ class Local:
     ready: set[str] = field(default_factory=set)
     token: tuple[str, float | None] | None = field(default=None, repr=False)
     laid: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
-    sent: dict[str, Any] = field(default_factory=dict)       # each lay-down's Compute task future, once sent
+    sent: dict[str, Any] = field(default_factory=dict)       # each block's newest task of ours (lay-down, rotation)
     landed: dict[str, tuple[float | None, str]] = field(default_factory=dict)
     ended: set[str] = field(default_factory=set)
     ending: dict[str, float] = field(default_factory=dict)   # block records a stop is ending → until (monotonic)
+    # rotation (step 6): by endpoint, this process's last write of its facility home's credential (when, its expiry)
+    written: dict[str, tuple[float, float | None]] = field(default_factory=dict)
+    rotation: Any = None                                      # the SSH rotation loop's task
+    rotating: set[str] = field(default_factory=set)          # facility endpoints with a rotation on its way
 
 
 def local(app: AppCtx) -> Local:
@@ -158,18 +162,52 @@ def _short(tok: tuple[str, float | None], until: float) -> bool:
     return tok[1] is not None and float(tok[1]) < until
 
 
+TOKEN_LIFE_S = 172800.0   # the exchange's access token lives 48 h (no refresh token on the node)
+
+
+def _scale() -> float:
+    """1, or — the TEST-ONLY knob (config.steward_test_token_s: a fake-cluster cell's stand-in token) — that token's
+    life over the real one's: every steward clock of the token (its margin, the rotation's period and look) shrinks
+    with it, so a cell sees rotations in minutes."""
+    from .config import steward_test_token_s
+
+    life = steward_test_token_s()
+    return life / TOKEN_LIFE_S if life else 1.0
+
+
+def _margin() -> float:
+    """The hour a token must outlive what it covers (exchange.TOKEN_MARGIN_S; scaled by the test knob)."""
+    return exchange.TOKEN_MARGIN_S * _scale()
+
+
+def _stand_in() -> tuple[str, float] | None:
+    """TEST ONLY (config.steward_test_token_s): a stand-in exchange token minted here — `hpcb-test.<expiry>.<hex>`,
+    which the fake cluster's expiring exchange (agentic/fakecluster/exchange_expiry.py) refuses once its expiry
+    passed — living the knob's seconds. None without the knob: never in production."""
+    from .config import steward_test_token_s
+
+    life = steward_test_token_s()
+    if not life:
+        return None
+    exp = _now() + life
+    return f"hpcb-test.{int(exp)}.{uuid.uuid4().hex}", exp
+
+
 async def _token(app: AppCtx, cover_s: float, *, wait_s: float) -> tuple[str | None, str | None]:
     """(the exchange token, None) good for `cover_s` more seconds, or (None, why): `consent` — none at all (the stored
     login holds no exchange scope); `token_short` — the one held expires sooner. No exchange scope applies (an exchange
     of the user's own with no auth): (None, None), and none is needed. Refreshed from the login (`login.exchange_token`,
-    off the event loop, at most `wait_s`) only when the one held does not cover."""
+    off the event loop, at most `wait_s`) only when the one held does not cover. (The test-only knob's stand-in, minted
+    here, in place of the login's: `_stand_in`.)"""
     loc = local(app)
-    if exchange.exchange_scope() is None:
+    stand_in = _stand_in() is not None
+    if exchange.exchange_scope() is None and not stand_in:
         return None, None
     until = _now() + cover_s
     if loc.token is None or _short(loc.token, until):
         try:
-            got = await asyncio.wait_for(asyncio.to_thread(login.exchange_token), max(0.1, wait_s))
+            got = _stand_in() if stand_in else await asyncio.wait_for(asyncio.to_thread(login.exchange_token),
+                                                                       max(0.1, wait_s))
         except Exception:  # noqa: BLE001 - no fresh token in time: the one held, if any, decides
             got = None
         if got is not None and (loc.token is None or not _short(got, float(loc.token[1] or 0.0))):
@@ -186,15 +224,26 @@ async def _token(app: AppCtx, cover_s: float, *, wait_s: float) -> tuple[str | N
 @dataclass(frozen=True)
 class Placement:
     """A placement's answer: the record's mailbox (a steward starts beside the job), or why there is none. Both None:
-    stewards are off, and nothing was written."""
+    stewards are off, and nothing was written. `may_host` (a job's, step 6): the job may carry its node's ONE shared
+    steward process (the footprint rule); False, its steward is an agent of a process another job of the user's carries
+    on that node, and waits for one."""
 
     mailbox: str | None = None
     why_none: str | None = None
+    may_host: bool = True
 
 
 def footprint_ok(*, whole_node: bool | None, memory_gb: float | None, cores: int | None, shape: Any) -> bool:
-    """Step 3's footprint rule: a job holds whole nodes, or at least STEWARD_MIN_MEM_GB a node — `memory_gb` when
-    stated, else the partition's per-core share times its cores (resources._slice_memory). Unknown counts as small."""
+    """The footprint rule: a job holds whole nodes, or at least STEWARD_MIN_MEM_GB a node — `memory_gb` when stated,
+    else the partition's per-core share times its cores (resources._slice_memory). Unknown counts as small.
+
+    What it decides (step 6, design §15): a steward process costs its node ~80 MB once, plus ~0.09 MB for each agent it
+    serves (A5), and the scheduler charges that process to the job whose allocation it runs in. So a JOB under the rule
+    still gets its steward — an agent of its node's shared process, ~0.09 MB — but never carries that process itself
+    (`Placement.may_host`): at 4 GB a node, the process's 80 MB is 2 % of the job that carries it, as before. A BLOCK
+    (its own steward process: a block's worker_init) under the rule still gets none (`small`)."""
+    from .config import steward_test_host_gb
+
     if whole_node is True:
         return True
     mem = memory_gb
@@ -202,7 +251,8 @@ def footprint_ok(*, whole_node: bool | None, memory_gb: float | None, cores: int
         from .resources import _slice_memory
 
         mem = _slice_memory(int(cores or 1), shape)[0]
-    return mem is not None and float(mem) >= STEWARD_MIN_MEM_GB
+    floor = steward_test_host_gb()   # (a test-only knob; None in every real use)
+    return mem is not None and float(mem) >= (STEWARD_MIN_MEM_GB if floor is None else floor)
 
 
 def _node_exchange(app: AppCtx) -> str | None:
@@ -213,17 +263,18 @@ def _node_exchange(app: AppCtx) -> str | None:
     return v if v in ("direct", "proxy", "none") else None
 
 
-async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprint_ok: bool, array: bool = False,
+async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprint_ok: bool,
                 token: tuple[str, float | None] | None = None) -> Placement:
     """Whether record (`kind`, `ref`) gets a steward, asked in order and stopping at the first "none": stewards on;
     the facility's compute nodes can reach the exchange (`node_exchange` none: `unreachable`; unknown: try); the mode's
-    rule (an array: `array`; under the footprint rule: `small`); an exchange token good for `walltime_s` plus an hour
-    (`consent`, `token_short`); the node program installed on the facility home, in the stewards' own login session
-    (`installing`, `install_failed`); the token in its 0600 file (`install_failed`), written by every placement; the
-    record's mailbox (`mailbox`). Every answer but "stewards off" writes the record's
-    steward_box row. Bounded at PLACE_BUDGET_S in all; never call it under app.lock. `token`: one handed in
-    (`hand_token`)."""
-    got = await prepare(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, array=array, token=token)
+    rule (a block or campaign under the footprint rule: `small`; a job under it still gets one, an agent of its node's
+    shared process it may not carry: `Placement.may_host`); an exchange token good until the next rotation can replace
+    it, plus an hour (`consent`, `token_short`: `_cover`); the node program installed on the facility home, in the
+    stewards' own login session (`installing`, `install_failed`); the token in its 0600 file (`install_failed`), written
+    by every placement; the record's mailbox (`mailbox`). Every answer but "stewards off" writes the record's
+    steward_box row, and a mailbox starts this process's rotation (`ensure_rotation`). Bounded at PLACE_BUDGET_S in
+    all; never call it under app.lock. `token`: one handed in (`hand_token`)."""
+    got = await prepare(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, token=token)
     if not app.stewards:
         return got
     try:
@@ -231,10 +282,12 @@ async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprin
                                              exchange=exchange.exchange_of(app).url if got.mailbox else None)
     except Exception:  # noqa: BLE001 - a row that could not be written: no steward, as the record says nothing of one
         return Placement(None, "mailbox") if got.mailbox else got
+    if got.mailbox:
+        ensure_rotation(app)
     return got
 
 
-async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool, array: bool = False,
+async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool,
                   token: tuple[str, float | None] | None = None, facility: bool = False, rendered: bool = True,
                   needs_landed: bool = False) -> Placement:
     """`place`'s answer, with no row written: for a record whose ref is not known yet — a block's request, drawn
@@ -252,16 +305,24 @@ async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
         hand_token(app, *token)
     step = ["unreachable"]
     try:
-        return await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, array=array,
-                                             step=step, facility=facility, rendered=rendered,
-                                             needs_landed=needs_landed), PLACE_BUDGET_S)
+        return await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, step=step,
+                                             facility=facility, rendered=rendered, needs_landed=needs_landed),
+                                      PLACE_BUDGET_S)
     except Exception:  # noqa: BLE001 - out of time, or a step that raised: no steward, and why is the step it was on
         return Placement(None, step[0])
 
 
-async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool, array: bool,
-                 step: list[str], facility: bool = False, rendered: bool = True,
-                 needs_landed: bool = False) -> Placement:
+def _cover(walltime_s: float, *, rotates: bool) -> float:
+    """How long the token a placement writes must last (step 6). Where hpc-bridge rotates the facility home's
+    credential — every SSH record (over the free login shape), and a facility endpoint's session block (by a task
+    riding behind the block's own answers) — only until the next rotation can replace it: the walltime, at most the
+    rotation's period (ROTATE_LEFT_S), plus an hour. A facility pool sends no task of its own, so nothing rotates for
+    it: the walltime plus an hour, as before step 6 — its `token_short`."""
+    return (min(walltime_s, ROTATE_LEFT_S * _scale()) if rotates else walltime_s) + _margin()
+
+
+async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool, step: list[str],
+                 facility: bool = False, rendered: bool = True, needs_landed: bool = False) -> Placement:
     deadline = time.monotonic() + PLACE_BUDGET_S
 
     def left() -> float:
@@ -271,17 +332,15 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
         return Placement(None, "unreachable")
     if facility and not rendered:
         return Placement(None, "not_rendered")
-    if array:
-        return Placement(None, "array")
-    if not footprint_ok:
+    if not footprint_ok and kind != "job":   # a job's steward is an agent of its node's shared process (step 6)
         return Placement(None, "small")
+    may_host = footprint_ok if kind == "job" else True
     step[0] = "consent"
-    cover = walltime_s + exchange.TOKEN_MARGIN_S
-    tok, why = await _token(app, cover, wait_s=left())
+    tok, why = await _token(app, _cover(walltime_s, rotates=not (facility and needs_landed)), wait_s=left())
     if why is not None:
         return Placement(None, why)
     if facility:
-        if needs_landed and not _landed_covers(app, cover):
+        if needs_landed and not _landed_covers(app, walltime_s + _margin()):
             return Placement(None, "installing")
         step[0] = "mailbox"
         box = await asyncio.wait_for(_maybe(exchange.exchange_of(app).new_mailbox(kind)), min(CALL_TIMEOUT_S, left()))
@@ -295,7 +354,7 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
     step[0] = "mailbox"
     ex = exchange.exchange_of(app)
     box = await asyncio.wait_for(_maybe(ex.new_mailbox(kind)), min(CALL_TIMEOUT_S, left()))
-    return Placement(str(uuid.UUID(str(box))), None)   # a mailbox id is a UUID, or no steward: it goes into job.sh
+    return Placement(str(uuid.UUID(str(box))), None, may_host)   # a mailbox id is a UUID: it goes into job.sh
 
 
 async def _install(app: AppCtx, deadline: float) -> str | None:
@@ -332,10 +391,174 @@ async def _credential(app: AppCtx, tok: str, *, wait_s: float) -> None:
     swarm's submit — of this process or of another server on the same facility — writes its own, shorter-lived token
     into it (swarm_sched.lay_down), which no memory here can see. It costs one function task on the free login shape,
     and running stewards read a rewritten file again, so each placement refreshes them too. Its expiry goes beside it
-    (credential.exp: a steward never uses one past it). Raises when it was not written."""
-    held = local(app).token
+    (credential.exp: a steward never uses one past it). Raises when it was not written. Kept as this process's last
+    write on that home (`Local.written`): what the rotation's clock counts from."""
+    loc = local(app)
+    held = loc.token
     exp = held[1] if held is not None and held[0] == tok else None
     await asyncio.wait_for(node_install.write_credential(app, tok, exp), wait_s)
+    if app.state.endpoint_id:
+        loc.written[app.state.endpoint_id] = (_now(), exp)
+
+
+# ---- rotation: the facility home's credential rewritten within every 24 h (step 6) ---------------------------------
+#
+# A steward's credential is ONE access token for the exchange, 48 h, with no refresh token on the node. While a record
+# that carries a steward is open (a job, a block, a campaign: its mailbox open), hpc-bridge rewrites the facility home's
+# 0600 credential and its `credential.exp` once the one it last wrote there has less than ROTATE_LEFT_S left — with a
+# fresh 48 h token, every ~20 h — and the running stewards read the rewritten file (counterpart.CredentialWatch); one
+# whose token lapsed meanwhile (a laptop asleep past its life) is refused by the exchange, waits, and goes on as the
+# same agent once the new one is in place (counterpart.serve_steward): silent in between, never `down`. Never a block
+# started, held or extended to rotate:
+# - an SSH route: a function task on the free login shape (node_install.write_credential), by this process's loop
+#   (`ensure_rotation`: every ROTATE_TICK_S while a record is open), only while the login shape is up (it never brings
+#   it up);
+# - a facility endpoint (no login shape): a function task to the session's block, riding at most ROTATE_RIDE_S behind
+#   the block's own answer to a command of ours (`rotate_soon`, from server._dispatch_counted): the block is up then
+#   (it starts none), the task returns at once (it holds none), and the block's idle release moves by those seconds at
+#   most, once a day. A facility POOL sends no task of its own: nothing rotates for it (its `token_short`, `_cover`).
+
+ROTATE_LEFT_S = 28 * 3600.0    # the home's credential is rewritten once the last one written has less than this left
+ROTATE_EVERY_S = 20 * 3600.0   # …or, its expiry unknown, once it is this old: within every 24 h either way
+ROTATE_TICK_S = 900.0          # the SSH rotation loop looks this often
+ROTATE_RIDE_S = 10.0           # a facility rotation goes at most this long after the block answered a command of ours
+ROTATE_SEND_S = 120.0          # the rotation's write, at most
+
+
+def rotation_due(app: AppCtx, eid: str, now: float | None = None) -> bool:
+    """Is endpoint `eid`'s facility home due a new credential: this process wrote none there yet (a restarted server
+    writes at once), or the one it wrote has less than ROTATE_LEFT_S left (its expiry unknown: it is ROTATE_EVERY_S
+    old). The test knob scales both."""
+    got = local(app).written.get(eid)
+    if got is None:
+        return True
+    t = _now() if now is None else now
+    at, exp = got
+    return (t - at >= ROTATE_EVERY_S * _scale()) if exp is None else (float(exp) - t < ROTATE_LEFT_S * _scale())
+
+
+def _needs_token() -> bool:
+    """An exchange token applies (an exchange with no auth needs none: nothing to rotate)."""
+    return exchange.exchange_scope() is not None or _stand_in() is not None
+
+
+def _login_up(app: AppCtx, eid: str) -> bool:
+    """The free login shape is up on endpoint `eid` (as server._not_up_for_read reads it): a rotation never brings it
+    up."""
+    rt = app.shapes.get("login")
+    return (app.state.endpoint_id == eid and rt is not None and rt.runner is not None and not rt.runner_stale
+            and rt.block.warm_confirmed_at is not None)
+
+
+async def rotate(app: AppCtx) -> str:
+    """One look of the SSH rotation (`ensure_rotation`): `none` — nothing to rotate for (stewards off, no endpoint
+    bound, a facility endpoint, no token applies, no record of the bound endpoint with an open mailbox: the loop ends);
+    `fresh` — the credential last written is not due (`rotation_due`); `rotated` — a fresh token written; or why not
+    now (`down`: the login shape is not up; `consent`, `token_short`: no token to write; `failed`): tried again at the
+    next look. Never under app.lock; never raises."""
+    eid = app.state.endpoint_id
+    if not app.stewards or not eid or not _has_login_shape(app) or not _needs_token():
+        return "none"
+    try:
+        led = batch.ledger_if_any(app)
+        if led is None or not led.open_steward_records(eid):
+            return "none"
+    except Exception:  # noqa: BLE001 - a ledger that cannot be read here: nothing known to rotate for
+        return "none"
+    if not rotation_due(app, eid):
+        return "fresh"
+    if not _login_up(app, eid):
+        return "down"
+    tok, why = await _token(app, (ROTATE_LEFT_S + 3600.0) * _scale(), wait_s=PLACE_BUDGET_S)
+    if why is not None or tok is None:
+        return why or "failed"
+    try:
+        await _credential(app, tok, wait_s=ROTATE_SEND_S)
+    except Exception:  # noqa: BLE001 - not written now: tried again at the next look
+        return "failed"
+    return "rotated"
+
+
+def ensure_rotation(app: AppCtx) -> None:
+    """This process's SSH rotation loop — started by a placement that made a mailbox, and at bind (server
+    connect_facility): `rotate` every ROTATE_TICK_S (scaled by the test knob) until it answers `none` (nothing open to
+    rotate for; the next placement starts it again). Stewards off, or `batch_autoloop` off (tests drive `rotate`
+    themselves): never started."""
+    if not app.stewards or not app.batch_autoloop:
+        return
+    loc = local(app)
+    if loc.rotation is not None and not loc.rotation.done():
+        return
+
+    async def run() -> None:
+        while True:
+            try:
+                how = await rotate(app)
+            except Exception:  # noqa: BLE001 - a failed look is the next one's
+                how = "failed"
+            if how == "none":
+                return
+            await asyncio.sleep(max(1.0, ROTATE_TICK_S * _scale()))
+
+    try:
+        loc.rotation = asyncio.get_running_loop().create_task(run())
+    except RuntimeError:   # no running loop (a synchronous caller): the next placement or bind starts it
+        loc.rotation = None
+
+
+def rotate_soon(app: AppCtx, shape: str, rt: Any) -> None:
+    """A facility endpoint's block just answered a command of ours (server._dispatch_counted, under app.lock): with
+    stewards on, a steward key in its config, its lay-down answered (`lay_down_done`: nothing of ours queued there) and
+    the home's credential due (`rotation_due`), a fresh token goes to the block as ONE function task
+    (counterpart.write_secret: the credential and its expiry), sent only if the block is idle within ROTATE_RIDE_S of
+    that answer (`_send_when_idle`) — else at its next answer. Scheduled, never awaited here. One at a time per
+    endpoint."""
+    if not app.stewards or shape == "login" or _has_login_shape(app) or not _needs_token():
+        return
+    uec = getattr(rt, "user_endpoint_config", None) or {}
+    eid, job = app.state.endpoint_id, getattr(getattr(rt, "block", None), "job", None)
+    if not isinstance(uec.get(KEY), Mapping) or not eid or not job or eid in local(app).rotating:
+        return
+    if f"{eid}/{job}" not in local(app).laid or not lay_down_done(app, eid, str(job)) or not rotation_due(app, eid):
+        return
+    if not callable(getattr(rt.runner, "submit_function", None)):
+        return
+    loc = local(app)
+    loc.rotating.add(eid)
+    fut = asyncio.ensure_future(_rotate_facility(app, shape, rt, eid, str(job)))
+    fut.add_done_callback(lambda _f: loc.rotating.discard(eid))
+
+
+async def _rotate_facility(app: AppCtx, shape: str, rt: Any, eid: str, job: str) -> str:
+    """`rotate_soon`'s task: the token (refreshed when short), the write sent at an idle moment within ROTATE_RIDE_S
+    (`_send_when_idle`, its future kept as the block's newest task of ours: a stop's drain waits for it), its answer
+    awaited at most ROTATE_SEND_S. Returns `rotated`, or why not (`consent`, `token_short`, `not_sent`, `failed`,
+    `pending`). Never raises; the token is never shown."""
+    from . import counterpart
+
+    try:
+        tok, why = await _token(app, (ROTATE_LEFT_S + 3600.0) * _scale(), wait_s=PLACE_BUDGET_S)
+        if why is not None or tok is None:
+            return why or "failed"
+        held = local(app).token
+        exp = held[1] if held is not None and held[0] == tok else None
+        fut = await _send_when_idle(app, shape, rt, job, counterpart.write_secret,
+                                    (f"{node_install.COUNTERPART_DIR}/credential", tok, exp),
+                                    time.monotonic() + ROTATE_RIDE_S, keep=f"{eid}/{job}")
+    except Exception:  # noqa: BLE001 - never sent: nothing of it is out
+        return "failed"
+    if fut is None:
+        return "not_sent"
+    try:
+        await asyncio.wait_for(asyncio.to_thread(fut.result, ROTATE_SEND_S), ROTATE_SEND_S + 5.0)
+    except (TimeoutError, concurrent.futures.TimeoutError):
+        return "pending"
+    except Exception:  # noqa: BLE001 - the task failed: it is done, nothing of it is out
+        return "failed"
+    local(app).written[eid] = (_now(), exp)
+    if eid in local(app).landed:
+        local(app).landed[eid] = (exp, local(app).landed[eid][1])
+    return "rotated"
 
 
 # ---- a compute block's steward: its worker_init snippet -----------------------------------------------------------
@@ -963,8 +1186,8 @@ async def _send_when_idle(app: AppCtx, shape: str, rt: Any, job: str, fn: Any, a
                 await asyncio.sleep(LAY_DOWN_RETRY_S)
                 continue
         async with app.lock:
-            if not _still(app, shape, rt, job) or rt.runner is None:
-                return None
+            if not _still(app, shape, rt, job) or rt.runner is None or time.monotonic() >= until:
+                return None   # (its time is up: a rotation's ride never goes later than it was meant to)
             ready = rt.runner is runner and (not callable(getattr(runner, "prepared", None)) or runner.prepared(fn))
             if ready and not rt.runner_stale and _idle(app, shape, rt):
                 fut = runner.submit_function(fn, *args)    # registered: the SDK's enqueue, no web call
@@ -1008,6 +1231,7 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
         return "install_failed"
     if isinstance(got, dict) and got.get("install") in ("ready", "started"):
         loc.landed[eid] = (exp, str(got["install"]))
+        loc.written[eid] = (_now(), exp)   # the rotation counts from it (`rotation_due`)
         return str(got["install"])
     return "install_failed"
 
@@ -1301,7 +1525,8 @@ class Evidence:
     `reported` and `silent`, its newest event); `heard_at` our clock at the read that took its newest event;
     `read_at` our clock at the read quoted (the `exit`/`ending` read; for `silent`, our last good read) or, from a live
     answer, when it came. `earlier`: an earlier run's steward (a newer one started since: a requeue), never the job's
-    current state. `answered`: from its live `status()` answer, not an event read."""
+    current state. `answered`: from its live `status()` answer, not an event read. `task`: an array job's task it
+    witnesses (its native's index), so an array's evidence is per task."""
 
     value: str
     agent: str | None = None
@@ -1315,13 +1540,23 @@ class Evidence:
     reason: str | None = None
     earlier: bool = False
     answered: bool = False
+    task: str | None = None
 
 
 def _int(v: Any) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
-def evidence(led: Ledger, kind: str, ref: str, now: float, answers: Answers | None = None) -> list[Evidence]:
+_TASK = re.compile(r"(?:_|\[)([0-9]+)\]?(?:\.|$)")   # an array task's index in its native: 4242_7, 12[7].server
+
+
+def _task_of(native: Any) -> str | None:
+    m = _TASK.search(str(native or ""))
+    return m.group(1) if m else None
+
+
+def evidence(led: Ledger, kind: str, ref: str, now: float, answers: Answers | None = None, *,
+             array: bool = False) -> list[Evidence]:
     """The record's steward evidence, describing its CURRENT run (`none` alone when there is no steward to speak of: no
     row, no mailbox, no `started` read). The current run's steward is the newest (`_newest`); an earlier run's (a
     requeue) gives only its `exit` or `ending`, marked `earlier`. For the current one: `exited` / `ending` — that event
@@ -1329,16 +1564,23 @@ def evidence(led: Ledger, kind: str, ref: str, now: float, answers: Answers | No
     else `unread` — our last read failed, or is older than SILENT_S; `reported` — its events were heard within SILENT_S
     before our last successful read (a read after a gap hands over old events at read time, so this is never
     "running"); `silent` — nothing for SILENT_S before it. Silence counts only after a read of ours that succeeded: a
-    sleeping laptop or an exchange outage is our silence, not the steward's."""
+    sleeping laptop or an exchange outage is our silence, not the steward's.
+
+    `array` (an array job, step 6): each task has its own steward, side by side — the evidence is per task (its native,
+    `<id>_<task>` or a PBS subjob's id), each task's newest steward its current run's."""
     box = led.steward_box(kind, ref)
     if box is None or not box.get("mailbox"):
         return [Evidence("none")]
     read_at, answers, out = box.get("read_at"), answers or {}, []
     rows = led.stewards_of(kind, ref)
-    newest = _newest(rows)
+    newest_of: dict[Any, str | None] = {}
+    for key in dict.fromkeys(str(r.get("native")) if array else "" for r in rows):
+        newest_of[key] = _newest([r for r in rows if (str(r.get("native")) if array else "") == key])
     for s in rows:
+        newest = newest_of[str(s.get("native")) if array else ""]
         base: dict[str, Any] = {"agent": s["agent"], "host": s.get("host"), "native": s.get("native"),
-                                "since": s.get("t_started"), "rc": s.get("rc"), "reason": s.get("reason")}
+                                "since": s.get("t_started"), "rc": s.get("rc"), "reason": s.get("reason"),
+                                "task": _task_of(s.get("native")) if array else None}
         if s["agent"] != newest:
             if s["state"] in ("exited", "ending"):
                 out.append(Evidence(s["state"], **base, at=s.get("t_ended"), read_at=s.get("ended_at"), earlier=True))
@@ -1404,6 +1646,28 @@ def _tied(e: Evidence, ended_as: str | None, exit_code: int | None, ended_at: fl
     return word in _ENDED_AS.get(e.reason or "", ())
 
 
+ARRAY_SAID = 5   # an array job's answer names at most this many tasks' stewards: failures and endings first
+
+
+def _array_pick(evs: list[Evidence]) -> tuple[list[Evidence], int]:
+    """An array's evidence cut to what an answer names (step 6): at most ARRAY_SAID tasks — a nonzero exit or an
+    ending first, then the newest heard — and how many more tasks' stewards were heard. Evidence of no array (no task
+    set) is kept whole."""
+    if not any(e.task is not None for e in evs):
+        return evs, 0
+    heard = [e for e in evs if e.value not in ("none", "unread")]
+
+    def rank(e: Evidence) -> tuple[int, float]:
+        bad = e.value == "ending" or (e.value == "exited" and e.rc not in (0, None))
+        return (0 if bad else 1, -float(e.at or e.heard_at or e.read_at or 0.0))
+
+    picked: list[Evidence] = []
+    for e in sorted(heard, key=rank):
+        if len({p.task for p in picked} | {e.task}) <= ARRAY_SAID:
+            picked.append(e)
+    return picked, len({e.task for e in heard} - {p.task for p in picked})
+
+
 def words(evs: list[Evidence], *, sched: str = "running", ended_as: str | None = None,
           exit_code: int | None = None, ended_at: float | None = None) -> str:
     """The evidence in an answer's words, first-hand and quoting what was read or answered; "" when it allows nothing
@@ -1420,7 +1684,9 @@ def words(evs: list[Evidence], *, sched: str = "running", ended_as: str | None =
       record" — never "an earlier run" (a reading that lags is no requeue) and never "cancelled"."""
     out: list[str] = []
     live = sched != "ended"
+    evs, more = _array_pick(evs)
     for e in evs:
+        who = f"Its steward of task {e.task}" if e.task is not None else "Its steward"
         where = f"on {e.host}" if e.host else "on its node"
         what = SIGNAL_WORDS.get(e.reason or "", "a SIGTERM")
         rc = "with an exit code it could not read" if e.rc is None else str(e.rc)
@@ -1428,55 +1694,60 @@ def words(evs: list[Evidence], *, sched: str = "running", ended_as: str | None =
         quote = f"first-hand: its `{kind}`, read {_when(e.read_at)}"
         if e.value in ("exited", "ending") and e.earlier:
             told = f"its command exited {rc}" if e.value == "exited" else what
-            out.append(f"Its steward of an earlier run of this job (a newer run's steward has started since) reported "
+            run = ", of an earlier run of it," if e.task is not None else " of an earlier run of this job"
+            out.append(f"{who}{run} (a newer run's steward has started since) reported "
                        f"{told} at {_when(e.at)} by its own clock {where} ({quote}); the scheduler's state above is "
                        "the record.")
         elif e.value == "running" and live:
-            out.append(f"Its steward answered just now: running {where} (first-hand: its `status` answer at "
+            out.append(f"{who} answered just now: running {where} (first-hand: its `status` answer at "
                        f"{_when(e.read_at)}; it started at {_when(e.since)} by its own clock).")
         elif e.value == "exited" and e.answered:
             also = f"; ending: {what}" if e.reason else ""
-            out.append(f"Its steward answered just now: its command exited {e.rc} {where} (first-hand: its `status` "
+            out.append(f"{who} answered just now: its command exited {e.rc} {where} (first-hand: its `status` "
                        f"answer at {_when(e.read_at)}{also}); the scheduler's accounting follows.")
         elif e.value == "ending" and e.answered:
-            out.append(f"Its steward answered just now: ending {where}: {what} (first-hand: its `status` answer at "
+            out.append(f"{who} answered just now: ending {where}: {what} (first-hand: its `status` answer at "
                        f"{_when(e.read_at)}); the scheduler's state above is the record.")
         elif e.value in ("exited", "ending") and sched == "ended" and _tied(e, ended_as, exit_code, ended_at):
             why = REASON_WORDS.get(e.reason or "", "a SIGTERM")
             if e.value == "exited":
                 also = f"; then ending: {why}" if e.reason in REASON_WORDS else ""
-                out.append(f"Its steward reported its command exited {rc} at {_when(e.at)} {where} ({quote}{also}); "
+                out.append(f"{who} reported its command exited {rc} at {_when(e.at)} {where} ({quote}{also}); "
                            "the scheduler's accounting follows.")
             else:
                 had = f"; its command had exited {e.rc}" if e.rc is not None else ""
-                out.append(f"Its steward reported it ending at {_when(e.at)} {where}: {why} ({quote}{had}); the "
+                out.append(f"{who} reported it ending at {_when(e.at)} {where}: {why} ({quote}{had}); the "
                            "scheduler's accounting follows.")
         elif e.value == "exited":
             also = f"; then {what}" if e.reason in SIGNAL_WORDS else ""
-            out.append(f"Its steward reported its command exited {rc} at {_when(e.at)} by its own clock {where} "
+            out.append(f"{who} reported its command exited {rc} at {_when(e.at)} by its own clock {where} "
                        f"({quote}{also}); the scheduler's state above is the record.")
         elif e.value == "ending":
             had = f"; its command had exited {e.rc}" if e.rc is not None else ""
-            out.append(f"Its steward reported it ending at {_when(e.at)} by its own clock {where}: {what} "
+            out.append(f"{who} reported it ending at {_when(e.at)} by its own clock {where}: {what} "
                        f"({quote}{had}); the scheduler's state above is the record.")
         elif e.value == "reported" and live:
-            out.append(f"Its steward last reported at {_when(e.at)} by its own clock {where} (read "
+            out.append(f"{who} last reported at {_when(e.at)} by its own clock {where} (read "
                        f"{_when(e.heard_at)}); the scheduler's state above is the record.")
         elif e.value == "silent" and live:
-            out.append(f"Its steward last reported at {_when(e.at)} by its own clock {where} (read "
+            out.append(f"{who} last reported at {_when(e.at)} by its own clock {where} (read "
                        f"{_when(e.heard_at)}), and nothing since by our read at {_when(e.read_at)}: the scheduler's "
                        "state above is the record.")
+    if more:   # an array's other tasks heard: counted, never said for them
+        out.append(f"Stewards of {more} more task{'s' if more != 1 else ''} of this array were heard; at most "
+                   f"{ARRAY_SAID} are named here.")
     return " ".join(out)
 
 
 def said(led: Ledger, kind: str, ref: str, *, sched: str = "running", answers: Answers | None = None,
-         ended_as: str | None = None, exit_code: int | None = None, ended_at: float | None = None) -> str:
+         ended_as: str | None = None, exit_code: int | None = None, ended_at: float | None = None,
+         array: bool = False) -> str:
     """The record's steward evidence now, in words (`evidence`, then `words`): "" when it allows nothing. `answers`:
     the live `status()` answers this call had (`ask`); without them no steward reads as running. `ended_as`,
     `exit_code` and `ended_at`: the scheduler's end state, its exit code and when its end was first read (the job
     row's `sched_state`, `exit_code`, `ended_at`), which tie an `exit` or `ending` to the run that ended."""
-    return words(evidence(led, kind, ref, _now(), answers), sched=sched, ended_as=ended_as, exit_code=exit_code,
-                 ended_at=ended_at)
+    return words(evidence(led, kind, ref, _now(), answers, array=array), sched=sched, ended_as=ended_as,
+                 exit_code=exit_code, ended_at=ended_at)
 
 
 async def look(app: AppCtx, kind: str, ref: str, *, live: bool, running: bool, budget_s: float = STATUS_S) -> Answers:

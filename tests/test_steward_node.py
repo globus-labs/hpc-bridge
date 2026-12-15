@@ -652,7 +652,8 @@ def _agent(tmp_path: Path, monkeypatch, answers: list[bool]):
         return answers.pop(0) if answers else True
 
     monkeypatch.setattr(counterpart, "push_event", push)
-    agent = counterpart.steward_agent(st, counterpart.CredentialWatch(str(tmp_path / "none"), {}))()
+    agent = counterpart.steward_agent(st, counterpart.CredentialWatch(str(tmp_path / "none"), {}),
+                                     counterpart.Slot())()
     return agent, st, pushes
 
 
@@ -821,7 +822,8 @@ def test_steward_is_a_role_with_its_own_arguments():
     assert role == "steward" and counterpart.ROLES[role] is counterpart.run_steward
     assert counterpart.parse_steward_args(rest) == {
         "mailbox": MAILBOX, "record": "job-0123456789ab", "dir": "/x/jobs/job-0123456789ab", "walltime_s": 300.0,
-        "payload": True, "t0": 1800000000.123456789, "hb_s": 30.0, "cred_wait_s": 0.0}
+        "payload": True, "t0": 1800000000.123456789, "hb_s": 30.0, "cred_wait_s": 0.0, "attach": False,
+        "batch": None, "host_ok": False}
     block = counterpart.parse_steward_args(["--mailbox", MAILBOX, "--record", "blk-0123", "--walltime-s", "7200",
                                             "--dir", "/h/.hpc-bridge/counterpart/jobs/4242", "--hb-s", "10"])
     assert block["payload"] is False and block["t0"] is None and block["hb_s"] == 10.0

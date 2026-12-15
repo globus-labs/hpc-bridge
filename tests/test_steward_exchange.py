@@ -277,9 +277,11 @@ async def test_the_steward_still_answers_after_its_listen_stream_is_cut(tmp_path
 # ---- (2) a loose credential --------------------------------------------------------------------------------------------
 
 async def test_a_credential_others_can_read_is_refused_never_sent(tmp_path):
+    """Refused: never sent, so no registration — and (step 6) the steward does not end on the exchange's 403: it waits,
+    silent, for a credential it may use, and registers once one is in place."""
     from hpc_bridge.exchange import AcademyExchange
 
-    ex = TapExchange(allowed={"reader", "tok-loose"})
+    ex = TapExchange(allowed={"reader", "tok-loose", "tok-private"})
     url = await ex.start()
     maker = AcademyExchange(url, "reader")
     home, job = _home(tmp_path, url)
@@ -288,12 +290,17 @@ async def test_a_credential_others_can_read_is_refused_never_sent(tmp_path):
         box = await maker.new_mailbox()
         _credential(home, "tok-loose", 0o644)
         proc = _start(tmp_path, home, job, box, SLURM_JOB)
-        await _until(lambda: proc.poll() is not None, s=60, what="the steward did not stop")
-        assert proc.returncode == 0 and not (job / "steward.up").exists()        # no registration: silence
+        await _until(lambda: "the exchange refused its credential" in _log(tmp_path), s=60,
+                     what="the steward did not wait")
+        assert proc.poll() is None and not (job / "steward.up").exists()        # no registration: silence
         assert _hash("tok-loose") not in {h for _, _, h, _ in ex.seen}          # never sent
         assert any(refused for _, _, h, refused in ex.seen if h is None)         # it tried, with none
-        log = _log(tmp_path)
-        assert "readable by others" in log and "the steward stops" in log, log[-3000:]
+        assert "readable by others" in _log(tmp_path), _log(tmp_path)[-3000:]
+        (home / ".hpc-bridge" / "counterpart" / "credential").unlink()
+        _credential(home, "tok-private")                                         # a credential it may use
+        await _up(tmp_path, proc, job)                                           # …and it registers
+        assert _hash("tok-private") in {h for _, _, h, refused in ex.seen if not refused}
+        assert _hash("tok-loose") not in {h for _, _, h, _ in ex.seen}
     finally:
         await _close(proc, (maker,), ex)
 
@@ -328,6 +335,52 @@ async def test_a_rewritten_credential_is_used_after_a_403_with_no_restart(tmp_pa
         assert (_hash("tok-A"), True) in {(h, r) for _, h, r in late}            # the 403...
         assert any(h == _hash("tok-B-rotated") and not r for _, h, r in late)    # ...then the new token
         assert "read again" in _log(tmp_path)
+    finally:
+        await _close(proc, (maker, reader), ex)
+
+
+# ---- (3b) a 403 with no newer credential: it waits, then goes on as the same agent (step 6) ---------------------------
+
+async def test_a_refused_credential_waits_for_a_newer_one_then_goes_on_as_the_same_agent(tmp_path):
+    """A7 ended the steward when its token was revoked with no new one in the file. Step 6: its Runtime ends on the
+    403, it stays — silent, the job unharmed — until a newer credential is in place (present, 0600, not the refused
+    one), then runs again as the SAME agent (its id and its mailbox kept, its seq going on): hpc-bridge reads one
+    steward that was silent a while, never a new run's."""
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange(allowed={"reader", "tok-A"})
+    url = await ex.start()
+    maker, reader = AcademyExchange(url, "reader"), AcademyExchange(url, "reader")
+    home, job = _home(tmp_path, url)
+    proc = None
+    try:
+        box = await maker.new_mailbox()
+        cred = _credential(home, "tok-A")
+        proc = _start(tmp_path, home, job, box, SLURM_JOB)
+        agent = await _up(tmp_path, proc, job)
+        before: list[dict] = []
+        await _gather(ex, reader, box, before, lambda g: any(e["kind"] == "heartbeat" for e in g))
+        ex.allowed = {"reader"}                                                  # tok-A expired: no newer one
+        ex.cut(agent)                                                            # its listen stream reopens: 403
+        await _until(lambda: "the exchange refused its credential" in _log(tmp_path), s=60,
+                     what="the steward never saw its credential refused")
+        await asyncio.sleep(2.5)
+        assert proc.poll() is None                                               # it waits: never ends on a 403
+        before += await _events(ex, reader, box)
+        _credential(home, "tok-B")                                               # the next rotation's
+        os.utime(cred, (time.time() + 1, time.time() + 1))
+        ex.allowed = {"reader", "tok-B"}
+        await _until(lambda: f"agent {agent} goes on" in _log(tmp_path), s=30,
+                     what="it never went on with the newer credential")
+        after: list[dict] = []
+        await _gather(ex, reader, box, after, lambda g: sum(e["kind"] == "heartbeat" for e in g) >= 2, s=30,
+                      what="no heartbeat after the newer credential")
+        assert {e["agent"] for e in after} == {agent}                            # the same agent
+        assert min(e["seq"] for e in after) > max(e["seq"] for e in before)      # its seq goes on, never reused
+        assert not any(e["kind"] == "started" for e in after)                    # no new run's `started`
+        assert (await reader.call(agent, "status", {}, timeout=20))["agent"] == agent
+        assert json.loads((job / "steward.up").read_text())["agent"] == agent
+        assert any(h == _hash("tok-B") and not r for _, _, h, r in ex.seen)
     finally:
         await _close(proc, (maker, reader), ex)
 
@@ -475,6 +528,131 @@ async def test_a_5xx_never_puts_the_credential_in_a_swarm_counterparts_log(tmp_p
         if proc is not None and proc.poll() is None:
             proc.kill()
         await runner.cleanup()
+
+
+# ---- (8) one shared steward process per node, through job.sh's own lines (step 6) -------------------------------------
+
+def _mini_job(tmp_path: Path, home: Path, name: str, box: str, payload: str, env: dict[str, str], *,
+              host_ok: bool, bin_: Path) -> tuple[subprocess.Popen[bytes], Path]:
+    """A job script made of job.sh's own steward lines (jobs.steward_lines) around `payload`, run as the scheduler
+    runs a job: a process group of its own (its "allocation": killing the group is the scheduler ending the job)."""
+    from hpc_bridge import jobs
+
+    d = tmp_path / name
+    d.mkdir()
+    first, start, wait = jobs.steward_lines("job-0123456789ab", box, 600, host_ok=host_ok)
+    text = "\n".join(["#!/bin/bash", first, f'__hpcb_dir="{d}"', '__hpcb_task="${SLURM_ARRAY_TASK_ID:-}"', *start,
+                      f"( {payload} )", "__hpcb_rc=$?",
+                      'echo "$__hpcb_rc" > "$__hpcb_dir/exit_code${__hpcb_task:+.$__hpcb_task}"', *wait,
+                      'exit "$__hpcb_rc"']) + "\n"
+    (d / "job.sh").write_text(text)
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+    proc = subprocess.Popen(["bash", str(d / "job.sh")], env={"HOME": str(home), "PATH": f"{bin_}{os.pathsep}{path}",
+                                                              **env},
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    return proc, d
+
+
+def _attaches() -> list[int]:
+    """The live processes running the node program's attach (a node process, or an attach still handing its request)."""
+    out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "command="], capture_output=True, text=True).stdout
+    return [int(ln.split()[0]) for ln in out.splitlines() if "--role steward --attach" in ln and "counterpart.py" in ln]
+
+
+async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and_end_and_hands_over(tmp_path):
+    """Two array tasks and a small job on one node: ONE steward process (the first task's, which may carry it) serves
+    all three, each its own agent — the array's tasks into their job's one mailbox, `task` set — and each `end()`
+    cancels only its own job or task. A task's exit is reported (`exit` rc 4) and its job.sh goes on at once (the
+    `steward.done` marker). Then the carrying task's job ends (its process group killed, as the scheduler kills what a
+    job left): the other task's keeper starts the node's next process, which takes the agents over as the SAME agents,
+    their seq going on."""
+    from hpc_bridge import counterpart
+    from hpc_bridge.exchange import AcademyExchange
+
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "scancel").write_text(f'#!/bin/sh\necho "$*" >> "{tmp_path}/scancel.args"\n')   # notes, cancels nothing
+    (bin_ / "scancel").chmod(0o755)
+    ex = TapExchange()
+    url = await ex.start()
+    maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, _ = _home(tmp_path, url, {"\nHB_S = 30.0 ": "\nHB_S = 0.5 "})
+    venv = home / ".hpc-bridge" / "counterpart" / "venv" / "bin"
+    venv.mkdir(parents=True)
+    (venv / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "$@"\n')
+    (venv / "python").chmod(0o755)
+    spool = home / ".hpc-bridge" / "counterpart" / "nodes" / socket.gethostname()
+    procs: list[subprocess.Popen[bytes]] = []
+    try:
+        arr, own = await maker.new_mailbox(), await maker.new_mailbox()   # the array's record, the small job's
+        a, da = _mini_job(tmp_path, home, "a", arr, "sleep 120", {"SLURM_JOB_ID": "6001", "SLURM_ARRAY_JOB_ID": "6000",
+                                                                  "SLURM_ARRAY_TASK_ID": "1"}, host_ok=True, bin_=bin_)
+        procs.append(a)
+        await _until(lambda: (spool / "host.pid").exists(), s=60, what="the first task never started the node process")
+        b, db = _mini_job(tmp_path, home, "b", arr, "sleep 120", {"SLURM_JOB_ID": "6002", "SLURM_ARRAY_JOB_ID": "6000",
+                                                                  "SLURM_ARRAY_TASK_ID": "2"}, host_ok=True, bin_=bin_)
+        c, dc = _mini_job(tmp_path, home, "c", own, "sleep 4; exit 4", {"SLURM_JOB_ID": "5003"}, host_ok=False,
+                          bin_=bin_)
+        procs += [b, c]
+        await _until(lambda: all(p.exists() for p in (da / "steward.up.1", db / "steward.up.2", dc / "steward.up")),
+                     s=60, what="not every job's steward registered")
+        host = int((spool / "host.pid").read_text().split()[0])
+        # ONE steward process on the node (the other jobs' attaches handed their requests in and left; under a loaded
+        # test run one may take a moment to exit)
+        await _until(lambda: _attaches() == [host], s=20, what=f"not one steward process: {_attaches()} (host {host})")
+        agents = {t: json.loads((d / f"steward.up{t}").read_text())["agent"]
+                  for t, d in ((".1", da), (".2", db), ("", dc))}
+        assert len(set(agents.values())) == 3                                    # each job its own agent
+        got: list[dict] = []
+        await _gather(ex, reader, arr, got, lambda g: {e["task"] for e in g if e["kind"] == "started"} == {"1", "2"},
+                      what="the array's two tasks never both started")
+        assert {(e["agent"], e["task"], e["job"]) for e in got if e["kind"] == "started"} == {
+            (agents[".1"], "1", "6000"), (agents[".2"], "2", "6000")}
+        # the small job's payload exits 4: its `exit`, and its job.sh goes on at once
+        mine: list[dict] = []
+        await _gather(ex, reader, own, mine, lambda g: any(e["kind"] == "exit" for e in g), s=30,
+                      what="the small job's exit was never reported")
+        assert next(e["rc"] for e in mine if e["kind"] == "exit") == 4
+        c.wait(timeout=30)
+        assert c.returncode == 4
+        # end() of one task cancels that task only
+        answer = await reader.call(agents[".2"], "end", {}, timeout=20)
+        assert answer["cancelling"] == "6000_2", answer
+        await _until(lambda: (tmp_path / "scancel.args").exists(), s=10, what="end() never ran its cancel")
+        await asyncio.sleep(0.5)
+        assert (tmp_path / "scancel.args").read_text() == "6000_2\n"             # its own task, nothing else
+        # the carrying task's job ends: the scheduler kills what it left (its process group: keeper, node process)
+        os.killpg(a.pid, 9)
+        a.wait(timeout=10)
+        await _until(lambda: (spool / "host.pid").exists() and int((spool / "host.pid").read_text().split()[0]) != host
+                     and counterpart.pid_alive(int((spool / "host.pid").read_text().split()[0])), s=60,
+                     what="no other job's keeper started the node's next process")
+        before = max(e["seq"] for e in got if e["agent"] == agents[".2"])
+        after: list[dict] = []
+        await _gather(ex, reader, arr, after,
+                      lambda g: any(e["agent"] == agents[".2"] and e["seq"] > before for e in g), s=60,
+                      what="task 2's steward never went on under the next process")
+        assert not any(e["kind"] == "started" and e["agent"] == agents[".2"] for e in after)   # the same agent
+        # it answers calls again — once the exchange has let go of the killed process's listen stream, which takes
+        # (and loses) what reaches the mailbox until its listen timeout (guard_listen's caveat): a call is tried again
+        answered = None
+        for _ in range(12):
+            with contextlib.suppress(Exception):
+                answered = await reader.call(agents[".2"], "status", {}, timeout=10)
+                break
+        assert answered is not None and answered["cancel_id"] == "6000_2", answered
+        await _until(lambda: len(_attaches()) == 1, s=20, what=f"not one steward process after the handover: "
+                     f"{_attaches()}")
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(p.pid, 9)
+        for pid in _attaches():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, 9)
+        await _close(None, (maker, reader), ex)
 
 
 # ---- (6) PR_SET_PDEATHSIG (Linux) --------------------------------------------------------------------------------------
