@@ -179,6 +179,22 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **A tool's structured answer leads with the same line, then the fields a person needs** (vault `Modules/display.md`
+  "Which fields lead", `server.md`, `models.md`, `Reference/The MCP tools.md`; `models.ToolAnswer`,
+  `server._install_headlines`; proof `tests/test_display.py`, `agentic/harness/test_headline_results.py`). A host that
+  renders `structuredContent` instead of the text — Claude Code's VS Code extension: a table of its first four fields,
+  then "N more fields" — never showed the headline, and gave one of its four rows to a UUID. Old → new:
+  - every single-object answer's first field is `summary`, the headline, declared on the model (`ToolAnswer`; its
+    schema description says it is a one-line human summary, safe to show, built only from the answer's structured
+    fields) and filled in one place, the hook, on a copy of the answer; `list_facilities`' list is unchanged. The text
+    is still the headline then the JSON, which now carries `summary` too (it is the structured answer); the journal
+    records it;
+  - the fields are declared so the first four are what a person needs (only the order moved: nothing renamed or
+    removed) — `ensure_endpoint_up`/`stop_endpoint`/`teardown_endpoint`: `status · block_state · endpoint_id ·
+    session_spend` → `summary · status · block_state · session_spend` (`reason`, left out when None, after `status`);
+    `status`/`run_batch`: `kind · batch_id · phase · tasks` → `summary · phase · kind · counts`; `cancel`: `id · status
+    · mode · backlog_dropped` → `summary · status · in_flight · blocks_left`; `assign_node`: `phase · swarm_id · handle
+    · node` → `summary · phase · handle · node`; every other answer gains `summary` first and keeps its order.
 - **Every tool answer leads with one line a human reads first** (vault `Modules/display.md`, `server.md`, `Reference/
   The MCP tools.md`; `src/hpc_bridge/display.py`, `server._install_headlines`; proof `tests/test_display.py`,
   `agentic/harness/test_headline_results.py`). An MCP host shows a tool call's content to the person watching, and
@@ -187,8 +203,9 @@ installed plugin only when that version changes); git tags mark releases.
   - a successful answer's content was one text block, the answer's JSON → two: a headline (one plain line, at most 140
     characters, e.g. `polaris · compute block provisioning — allocating on debug · at most 0.25 NH`,
     `anvil · run_shell exit 0 in 2.1 s`, `job-0123456789ab · queued as Slurm 22746797`), then the same JSON;
-    `list_facilities` keeps its block per facility after the headline. `structuredContent` and error results are
-    unchanged, and so is the journal (it records the structured answer). Standard MCP only, the same for every host;
+    `list_facilities` keeps its block per facility after the headline. Error results are unchanged, and
+    `structuredContent` too but for its `summary` (the entry above), as is the journal (it records the structured
+    answer). Standard MCP only, the same for every host;
   - the headline is built from the answer's structured fields alone — never a notice or other free text — and what
     the server knows of the call (the bound facility, the shape, how long it took), one function per answer model and
     a generic one for anything else. It never carries a command, its output, an argument echoed back, an SSH host, a

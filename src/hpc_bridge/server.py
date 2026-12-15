@@ -134,6 +134,7 @@ from .models import (
     ShellOutcome,
     Submission,
     SwarmResult,
+    ToolAnswer,
 )
 from .notices.block import (
     MEP_UNSEEN_S,
@@ -430,15 +431,17 @@ def _install_journal(server: FastMCP) -> None:
 
 
 def _install_headlines(server: FastMCP) -> None:
-    """Every successful tool answer leads with ONE human-readable line (display.headline): its content becomes
-    [the headline, the answer's JSON exactly as before], and its `structuredContent` is exactly as before — the complete
-    answer, for any host or reader that renders from it. A tool call that raises (an error result, `isError`) is left
-    alone, and so is a call that asks for the raw answer (`convert_result` false: tests, and nothing else).
+    """Every successful tool answer leads with ONE human-readable line (display.headline), twice over: its content
+    becomes [the headline, the answer's JSON], and the answer's own first field, `summary` (models.ToolAnswer), is that
+    line — so a host that renders `structuredContent` (a table of its first fields) shows it first too. Nothing else in
+    the answer changes. A tool call that raises (an error result, `isError`) is left alone, and so is a call that asks
+    for the raw answer (`convert_result` false: tests, and nothing else).
 
     Done here, in one place, as the journal is: the tool runs unconverted, its headline is built from the model it
-    returned, and FastMCP's own conversion (`fn_metadata.convert_result`, what Tool.run applies) makes the content and
-    the structured payload, so neither changes. The journal, installed after this, still records the structured payload
-    (`_journal_result`)."""
+    returned, a copy of that model gets it as its `summary` (never the tool's own object, which a session may hold),
+    and FastMCP's own conversion (`fn_metadata.convert_result`, what Tool.run applies) makes the content and the
+    structured payload. The journal, installed after this, records the structured payload, `summary` included
+    (`_journal_result`). A list answer (`list_facilities`) has no `summary`: its headline is the content's alone."""
     tm = server._tool_manager
     inner = tm.call_tool
 
@@ -451,14 +454,16 @@ def _install_headlines(server: FastMCP) -> None:
         if tool is None:   # (inner found it: it ran)
             raise ToolError(f"Unknown tool: {name}")
         try:
-            out = tool.fn_metadata.convert_result(raw)
-        except Exception as exc:   # as Tool.run words a failed conversion
-            raise ToolError(f"Error executing tool {name}: {exc}") from exc
-        try:
             call = _call_of(name, tool, arguments, context, time.monotonic() - t0)
         except Exception:  # noqa: BLE001 - a headline is a courtesy: it never fails the call
             call = display.Call(tool=name)
         line = display.headline(raw, call)
+        if isinstance(raw, ToolAnswer):
+            raw = raw.model_copy(update={"summary": line})
+        try:
+            out = tool.fn_metadata.convert_result(raw)
+        except Exception as exc:   # as Tool.run words a failed conversion
+            raise ToolError(f"Error executing tool {name}: {exc}") from exc
         if isinstance(out, tuple) and len(out) == 2:   # (content, structured): every hpc-bridge tool's answer
             return [TextContent(type="text", text=line), *out[0]], out[1]
         return out   # a CallToolResult a tool built itself: as it is

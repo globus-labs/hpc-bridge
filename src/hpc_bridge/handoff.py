@@ -49,7 +49,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import envs, resources, runner, template_render
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound, facility_key, scheduler_of
-from .models import NAME, NATIVE_ID, UUID, WALLTIME, EndpointStatus, HandoffRef
+from .models import NAME, NATIVE_ID, UUID, WALLTIME, EndpointStatus, HandoffRef, ToolAnswer
 from .state import write_private
 
 SCHEMA = "hpc-bridge.handoff"
@@ -270,7 +270,7 @@ def load_record(text: str) -> HandoffRecord:
         raise HandoffFormatError(str(exc)[:400]) from None
 
 
-class HandoffResult(BaseModel):
+class HandoffResult(ToolAnswer):
     """export_handoff's answer. phase: needs_confirmation (nothing sent: `terms`, and the config the canary would
     send) | validating (the one canary is out: call again with the same config to collect it) | exported (`record`,
     written to `path`) | needs_account | refused (`reason`: mep_min_blocks — D6 — invalid, schema, not_rendered,
