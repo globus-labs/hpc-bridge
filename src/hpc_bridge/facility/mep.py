@@ -265,15 +265,6 @@ class MEPFacility:
             return self.renders(key)
         return wire in props or key in self._user_opts
 
-    @property
-    def scheduler_options(self) -> str | None:
-        """The entry's own directive lines for the facility template (`defaults.extra`), as every block is sent them —
-        and as a job's or a swarm's script carries them (`jobs.facility_directives`), since the template never sees
-        those scripts: ALCF's `#PBS -l filesystems=home`, without which Polaris's and Crux's qsub refuse a job
-        (2026-12-14). A template's own default reaches only the blocks it renders, so an entry states the line."""
-        got = self._user_opts.get("scheduler_options")
-        return got if isinstance(got, str) else None
-
     @classmethod
     def from_entry(cls, entry, *, account: str | None = None, client_factory=None) -> MEPFacility:
         """Build from a catalog entry that carries `compute_mep_uuid`.
