@@ -6,6 +6,17 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
+  (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
+  `notices.md`, `Concepts/Warmth, the canary & cold-start.md`; proof `tests/test_loaded_login_node.py`). Old → new:
+  - the login shape's check took 7–8 s (its canary is cut by its own walltime at 7 s, the answer still travels back)
+    and hpc-bridge waited a fixed 8 s; each answer landed just after its call's wait, the next call came more than 30 s
+    later, set it aside as stale and sent another check that landed late again → the free login shape learns its wait
+    from its own answers (`runner.GlobusRunner.check_wait`): 1.5 × the last answer's time, never below the base wait
+    nor above `CANARY_TIMEOUT_MAX_S` (120 s), easing back down as answers come fast again; the canary's own walltime is
+    unchanged. A billed shape's wait is unchanged (a longer one there would only delay finding a block gone). An answer
+    the result stream brings while the waiting call looks it up is that call's answer; the login shape's cold words say
+    when the node answers slowly and how long each check is now waited for.
 - **A rebuild on a passcode facility asks for one sign-in, not two** (the same field report, Polaris, 2026-12-15; vault `Modules/connect.md`; `server._login_gate` / `_keep_pinned_master`, `connect._ride_pinned_master`, `AppCtx.pinned_masters`; proof `tests/test_one_signin_rebuild.py`). The teardown went over the shared connection the user opened to the endpoint's pinned login node (its address as the HostName); the bring-up after it built its target from the alias alone, whose ControlMaster socket is another (`%C` hashes the HostName), and asked for a second passcode → the teardown's gate keeps the pinned connection it rode, and the bring-up rides it while it is still open (same alias, user and socket directory; never a new login), landing on that login node and pinning it.
 - **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
   renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,

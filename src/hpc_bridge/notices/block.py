@@ -7,7 +7,7 @@ import time
 from collections.abc import Collection
 
 from .. import display
-from ..config import SYNC_WAIT_S, _parse_hhmmss, _task_ceiling_s
+from ..config import SYNC_WAIT_S, _parse_hhmmss, _task_ceiling_s, canary_timeout_s
 from ..context import AppCtx, SentCheck, ShapeRuntime, _has_login_shape
 from ..facility.base import _REMOTE_FS_REFUSED
 from ..login import LOGIN_EXPIRED
@@ -102,6 +102,10 @@ def _login_check_notice(canary: CanaryResult | None) -> str | None:
                    "online, but its login user endpoint is not taking work — a worker killed or stuck on the login "
                    "node, or a user endpoint that cannot start. Waiting may not end it; teardown_endpoint (one SSH "
                    "login) and then connect_facility stand the endpoint up afresh.")
+    elif (waited := getattr(canary, "wait_s", None)) is not None and waited > canary_timeout_s() + 0.5:
+        # the wait was learnt from this login node's own slow answers (runner.GlobusRunner.check_wait): a loaded node
+        notice += (f" This login node has answered its checks slowly (a loaded node), so hpc-bridge now waits up to "
+                   f"{waited:.0f} s for each: call again — its answer may come in that wait.")
     return notice
 
 def _billed_bounds_note(app: AppCtx, rt: ShapeRuntime) -> str:

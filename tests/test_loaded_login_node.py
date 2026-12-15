@@ -1,0 +1,202 @@
+"""A heavily loaded login node (Polaris personal route, hpc-bridge 0.1.34, issues #367 and #368).
+
+ALCF Polaris's login node ran at a load of ~280 on 256 threads all day. The login shape's check took 7–8 s there — its
+canary is cut by its own walltime at 7 s (CANARY_TIMEOUT_S less one) and the answer still has to travel back — and
+hpc-bridge waited 8 s for it (`config.CANARY_TIMEOUT_S`). Each answer landed just after its call stopped waiting; the next
+call came more than 30 s later (`runner._CANARY_FRESH_S`), set that answer aside as too old and sent another check, which
+landed late again: the login shape answered `cold_start` ("allocating nodes…") all day.
+
+What these tests pin (commit 1, the root cause):
+- the login shape learns its wait from its own answers (`GlobusRunner.check_wait`): after an answer that took A s, the
+  next check waits max(CANARY_TIMEOUT_S, 1.5 × A), capped at CANARY_TIMEOUT_MAX_S, and eases back down as answers come
+  fast again; a billed shape's wait is unchanged;
+- the canary's own walltime stays the base wait's (one shell function, never one per learnt wait);
+- an answer that lands after a call's wait — while that call still looks it up, or before the next call within the
+  freshness window — counts as warm for the call that sees it.
+"""
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import threading
+
+import pytest
+
+from hpc_bridge import runner as runner_mod
+from hpc_bridge import warmth
+from hpc_bridge.config import CANARY_TIMEOUT_MAX_S
+from hpc_bridge.profile import Profile
+from hpc_bridge.runner import GlobusRunner
+from hpc_bridge.server import AppCtx, _ensure_endpoint_up
+from tests.fakes import FakeFacility
+
+pytest.importorskip("globus_compute_sdk")
+
+_CANARY_OUT = "HPCB_CANARY\n3.13.18 0.4.0 polaris-login-02\nHPCB_JOB \n"
+_LOGIN_UEC = {"provider_type": "LocalProvider", "max_workers_per_node": 1, "compute": False}
+_BILLED_UEC = {"compute": True, "walltime": "00:30:00"}
+BASE = 0.3      # the check's base wait in these tests (8 s in production)
+SLOW = 0.5      # how long the loaded login node takes to answer a check
+
+
+class _Res:
+    def __init__(self, stdout="", rc=0, stderr=""):
+        self.stdout, self.returncode, self.stderr = stdout, rc, stderr
+
+
+class _SlowNode:
+    """An SDK Executor whose login worker answers each task `delay` seconds after it is sent (a loaded login node),
+    over a result stream that works. `delays`: the delay of each task in turn (the last one repeats)."""
+
+    def __init__(self, delays):
+        self.delays = list(delays)
+        self.sent: list[concurrent.futures.Future] = []
+        self.timers: list[threading.Timer] = []
+
+    def submit(self, fn, **kw):
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        fut.task_id = f"tid-{len(self.sent) + 1}"
+        delay = self.delays.pop(0) if len(self.delays) > 1 else self.delays[0]
+        self.sent.append(fut)
+        t = threading.Timer(delay, lambda: fut.done() or fut.set_result(_Res(_CANARY_OUT)))
+        t.daemon = True
+        t.start()
+        self.timers.append(t)
+        return fut
+
+    def shutdown(self, wait=True, cancel_futures=False):
+        for t in self.timers:
+            t.cancel()
+
+
+def _runner(delays, uec, made=None):
+    def factory():
+        ex = _SlowNode(delays)
+        if made is not None:
+            made.append(ex)
+        return ex
+    return GlobusRunner("eid", executor_factory=factory, timeout=BASE, walltime=60.0, user_endpoint_config=uec)
+
+
+def _age(r: GlobusRunner, seconds: float) -> None:
+    """The current check's answer as if it had landed `seconds` earlier (an agent's next call, that much later)."""
+    assert r._canary_done_at is not None
+    r._canary_done_at -= seconds
+
+
+# ---- the runner: the login shape learns its wait -----------------------------------------------------------------------
+
+async def test_a_login_check_answered_after_its_wait_makes_the_next_one_wait_longer():
+    made: list = []
+    r = _runner([SLOW], _LOGIN_UEC, made)
+    first = await r.canary(timeout=BASE)
+    assert first.error == "timeout"                       # the loaded node answered after the wait
+    await asyncio.sleep(SLOW)                             # ...and its answer landed
+    assert r.check_wait(BASE) >= 1.4 * SLOW               # learnt: ~1.5 × the answer's time
+    _age(r, 31.0)                                         # the agent's next call, 31 s later: a new check goes
+    second = await r.canary(timeout=BASE)
+    assert second.ok and len(made[0].sent) == 2           # sent, and it landed inside the longer wait
+    # the canary's own walltime is the base wait's: one shell function, never one per learnt wait
+    assert list(r._shell_fns) == [2.0]
+
+
+async def test_a_billed_shape_keeps_its_fixed_wait():
+    made: list = []
+    r = _runner([SLOW], _BILLED_UEC, made)
+    assert (await r.canary(timeout=BASE)).error == "timeout"
+    await asyncio.sleep(SLOW)
+    assert r.check_wait(BASE) == BASE                     # a billed shape never learns
+    _age(r, 31.0)
+    second = await r.canary(timeout=BASE)
+    assert second.error == "timeout" and len(made[0].sent) == 2
+
+
+def test_the_learnt_wait_is_capped_and_eases_back_down_when_answers_are_fast_again():
+    r = GlobusRunner("eid", executor_factory=lambda: None, timeout=8.0, user_endpoint_config=_LOGIN_UEC)
+    assert r.check_wait(8.0) == 8.0                       # nothing learnt yet: the base
+    r._canary_sent_mono = 100.0
+    r._learn_from(109.0)                                  # an answer after 9 s (a loaded node)
+    assert r.check_wait(8.0) == pytest.approx(13.5)
+    r._learn_from(100.0 + 500.0)                          # a 500 s answer: capped
+    assert r.check_wait(8.0) == CANARY_TIMEOUT_MAX_S
+    waits = []
+    for _ in range(12):                                   # fast answers again (1 s): it eases back, never below the base
+        r._learn_from(101.0)
+        waits.append(r.check_wait(8.0))
+    assert waits == sorted(waits, reverse=True) and waits[0] < CANARY_TIMEOUT_MAX_S and waits[-1] == 8.0
+    r._learn_from(99.0)                                   # an answer "before" its send: nothing learnt from it
+    assert r.check_wait(8.0) == 8.0
+
+
+async def test_a_late_answer_within_the_freshness_window_is_warm_for_the_next_call():
+    made: list = []
+    r = _runner([SLOW], _LOGIN_UEC, made)
+    assert (await r.canary(timeout=BASE)).error == "timeout"
+    await asyncio.sleep(SLOW)
+    _age(r, 20.0)                                         # the next call 20 s after it landed: still fresh
+    got = await r.canary(timeout=BASE)
+    assert got.ok and len(made[0].sent) == 1              # that answer, read: no second check
+
+
+async def test_an_answer_that_lands_while_the_call_looks_it_up_is_that_calls_answer():
+    """The wait ended; the call looks its check up at the service; meanwhile the result stream brings the answer. It is
+    this call's answer (warm), not a timeout."""
+    made: list = []
+    r = _runner([30.0], _LOGIN_UEC, made)                 # (the node itself would answer far later)
+
+    async def look_up(fut, *, force=False):
+        fut.set_result(_Res(_CANARY_OUT))                  # the stream brings it during the look
+        return                                            # (and the service could not be read)
+
+    r.look_up = look_up                                   # type: ignore[method-assign]
+    got = await r.canary(timeout=BASE)
+    assert got.ok and got.worker_host == "polaris-login-02"
+
+
+# ---- the incident, end to end: a slow login node is warm from the second call --------------------------------------
+
+async def test_a_slow_login_node_is_warm_from_the_second_call(monkeypatch):
+    monkeypatch.setattr(warmth, "canary_timeout_s", lambda: BASE)
+    made: list = []
+    f = FakeFacility()
+    f.workers = 1
+    app = AppCtx(facility=f, profile=Profile())
+
+    def factory(eid, user_endpoint_config=None, walltime=None, timeout=120.0, **_kw):
+        def ex():
+            e = _SlowNode([SLOW])
+            made.append(e)
+            return e
+        return GlobusRunner(eid, executor_factory=ex, timeout=BASE, walltime=walltime,
+                            user_endpoint_config=user_endpoint_config)
+
+    app.runner_factory = factory
+    first = await _ensure_endpoint_up(app, shape="login")
+    assert first.status == "provisioning"                 # the first check is late: the wait has not learnt yet
+    await asyncio.sleep(SLOW)
+    _age(app.shapes["login"].runner, 120.0)               # the agent comes back two minutes later
+    up = await _ensure_endpoint_up(app, shape="login")
+    assert up.status == "up"                              # the second check waited long enough
+    assert sum(len(e.sent) for e in made) == 2
+
+
+def test_the_factor_is_documented_on_the_runner():
+    assert runner_mod.CHECK_WAIT_FACTOR == 1.5
+
+
+async def test_a_check_still_out_says_how_long_the_call_waited():
+    r = _runner([30.0], _LOGIN_UEC)
+    r._wait_learnt = 0.45                                  # learnt from an earlier slow answer
+    got = await r.canary(timeout=BASE)
+    assert got.error == "timeout" and got.wait_s == pytest.approx(0.45)
+
+
+def test_the_login_check_notice_says_the_node_answers_slowly_when_the_wait_grew():
+    from hpc_bridge.notices.block import _login_check_notice
+    from hpc_bridge.runner import CanaryResult
+
+    slow = CanaryResult(ok=False, error="timeout", service="pending", out_s=14.0, task_id="t-1", wait_s=13.5)
+    words = _login_check_notice(slow) or ""
+    assert "answered its checks slowly" in words and "up to 14 s" in words and "allocating" not in words
+    usual = CanaryResult(ok=False, error="timeout", service="pending", out_s=9.0, task_id="t-1", wait_s=8.0)
+    assert "slowly" not in (_login_check_notice(usual) or "")

@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 from . import shapes
+from .config import CANARY_TIMEOUT_MAX_S
 from .login import LoginNeededError, login_expired
 from .session_shell import JOB_ID_EXPR, REMAINING_SH
 from .sizing import MEASURE_SH, BlockMeasure, parse_measure
@@ -118,6 +119,9 @@ class CanaryResult:
     out_s: float | None = None
     # The check's task id at the service, once it has one (what a look by id and the answer name).
     task_id: str | None = None
+    # How long this call waited for a check still out (seconds): on a free login-node shape whose answers have come
+    # slowly, longer than the base wait (`GlobusRunner.check_wait`); None when not known.
+    wait_s: float | None = None
 
 
 # How often one task of a runner is looked up at the web service by its task id (`GlobusRunner.look_up`) while its
@@ -267,6 +271,12 @@ _CANARY_FRESH_S = 30.0
 # a task it had accepted, and a canary that will never resolve must not wedge the shape. Long enough that a slow
 # queue costs a handful of canaries, not one per probe.
 _CANARY_MAX_WAIT_S = 300.0
+# A free login-node shape's check waits this many times as long as its own last answer took (`GlobusRunner.check_wait`),
+# never less than the base wait (config.CANARY_TIMEOUT_S) and never more than CANARY_TIMEOUT_MAX_S. Polaris, 2026-12-15
+# (#367, #368): at a load of ~280 on 256 threads the login node's check took 7–8 s — its canary is cut at the base
+# wait less one, and the answer still travels back — so it landed just after each call's 8 s wait, and the login shape
+# read cold all day.
+CHECK_WAIT_FACTOR = 1.5
 _CANARY_PARSL = "HPCB_PARSL"
 _CANARY_GCE = "HPCB_GCE"
 _CANARY_JOB = "HPCB_JOB"
@@ -752,6 +762,13 @@ class GlobusRunner:
         self._canary_fut = None
         self._canary_done_at: float | None = None
         self._canary_submitted_at: float | None = None
+        # When the current check was handed to the Executor (monotonic): what its answer's time is counted from.
+        self._canary_sent_mono: float | None = None
+        # A free login-node shape learns how long to wait for its check from its own answers (`check_wait`); a billed
+        # shape keeps the fixed wait — a longer one there would only delay finding a block gone, so it is left alone.
+        # `_wait_learnt`: CHECK_WAIT_FACTOR × the answers' time, eased (`_learn_from`); None until one answered.
+        self.learns_wait = not shapes.billable(user_endpoint_config or {})
+        self._wait_learnt: float | None = None
         # Every canary this runner SENT that may still be queued, with when (wall clock), and the SDK Client that
         # looks a task up (`sent_checks`): a stop answers `down` only once each has resolved, since a check still
         # queued can make the endpoint start a block for it.
@@ -1088,6 +1105,7 @@ class GlobusRunner:
         if look.state == "success":
             self._canary_done_at = answered_at(look, now, self._canary_sent_wall)
             self._rest_ok[id(fut)] = look.result
+            self._learn_from(self._canary_done_at)
         elif look.state == "failed":
             self._rest_failed[id(fut)] = look
 
@@ -1142,6 +1160,26 @@ class GlobusRunner:
             return CanaryResult(ok=False, error=STREAM_UNKNOWN, out_s=out_s, task_id=tid)
         return CanaryResult(ok=False, error="timeout", service=seen.state if seen is not None else None,
                             out_s=out_s, task_id=tid)
+
+    def _learn_from(self, answered: float | None) -> None:
+        """Learn the check's wait from the current check's answer, which arrived (or, read by task id, was made) at
+        `answered` (monotonic): CHECK_WAIT_FACTOR × how long it took from its send. A slower answer than the wait learnt
+        so far raises it at once; a faster one halves the gap, so a login node that is fast again is waited on the base
+        time again after a few checks. Every runner learns; only a free shape's waits use it (`check_wait`)."""
+        sent = self._canary_sent_mono
+        if answered is None or sent is None or answered < sent:
+            return
+        target = min(CANARY_TIMEOUT_MAX_S, CHECK_WAIT_FACTOR * (answered - sent))   # (eased from the cap, never above)
+        cur = self._wait_learnt
+        self._wait_learnt = target if cur is None or target >= cur else (cur + target) / 2
+
+    def check_wait(self, base: float) -> float:
+        """How long this runner's next check is waited for: `base` (config.canary_timeout_s), or — on a free login-node
+        shape (`learns_wait`) whose checks have answered slowly — what its own answers took (`_learn_from`), capped at
+        CANARY_TIMEOUT_MAX_S (a check holds the session's lock while it waits). A billed shape's is always `base`."""
+        if not self.learns_wait or self._wait_learnt is None:
+            return base
+        return max(base, min(CANARY_TIMEOUT_MAX_S, self._wait_learnt))
 
     def _stale(self, now: float) -> bool:
         """The current check's answer arrived (or, read by task id, was made) more than `_CANARY_FRESH_S` ago: it says
@@ -1220,7 +1258,7 @@ class GlobusRunner:
             except Exception as exc:  # noqa: BLE001 - shutdown Executor / broken dispatch path, not a crash
                 return _failed_canary(exc)
             self._canary_fut, self._canary_done_at, self._canary_submitted_at = fut, None, now
-            self._canary_sent_wall = time.time()
+            self._canary_sent_wall, self._canary_sent_mono = time.time(), time.monotonic()
             self._sent = [(f, at) for f, at in self._sent if _may_be_queued(f) and not self._read(f)] + [
                 (fut, self._canary_sent_wall)]
             self._sent_blocks = {id(f): self._sent_blocks.get(id(f)) for f, _ in self._sent[:-1]}
@@ -1236,10 +1274,16 @@ class GlobusRunner:
             def _stamp(f, runner=self):  # runs on the SDK's thread; only for the canary still current
                 if runner._canary_fut is f and id(f) not in runner._rest_ok:
                     runner._canary_done_at = time.monotonic()
+                    if not f.cancelled() and f.exception() is None:   # a worker's answer: what it took is learnt
+                        runner._learn_from(runner._canary_done_at)
 
             fut.add_done_callback(_stamp)
+        # The canary's own walltime is the base wait's (above: one shell function); a free login-node shape whose
+        # answers have come slowly waits longer for it (`check_wait`) — learnt from its own answers, so a loaded login
+        # node is not read as cold on every call (Polaris, 2026-12-15: #367, #368)
+        wait = self.check_wait(timeout)
         try:
-            res = await wait_result(fut, timeout)
+            res = await wait_result(fut, wait)
         except TimeoutError:
             task_exc = fut.exception() if fut.done() and not fut.cancelled() else None
             if isinstance(task_exc, TimeoutError):
@@ -1249,7 +1293,7 @@ class GlobusRunner:
                     self._canary_fut = None
                 return _failed_canary(task_exc)
             # still out after the wait: the service may have its answer though the stream never brought it
-            return await self._after_wait(fut, seen, early, sent_now)
+            return await self._after_wait(fut, seen, early, sent_now, wait)
         except CancelledError:  # the TASK was cancelled (a close); this coroutine's own cancel is asyncio's: it goes on
             if self._canary_fut is fut:
                 self._canary_fut = None
@@ -1257,7 +1301,7 @@ class GlobusRunner:
         except Exception as exc:  # noqa: BLE001 - the task failed or the dispatch path broke
             if stream_broke(fut):   # the SDK's result stream failed, not the check: look it up by task id instead
                 self.renew("the result stream failed on this machine's side", fut)
-                return await self._after_wait(fut, seen, early, sent_now)
+                return await self._after_wait(fut, seen, early, sent_now, wait)
             if self._canary_fut is fut:
                 self._canary_fut = None
             return _failed_canary(exc)
@@ -1269,12 +1313,13 @@ class GlobusRunner:
         return self._with_early(_canary_result(res, answered), early)
 
     async def _after_wait(self, fut: Any, seen: Look | None, early: CanaryResult | None,
-                          sent_now: bool) -> CanaryResult:
-        """A check still unanswered when this call's wait ended (its future pending, or failed by the SDK on the
-        client's side): looked up at the service by task id (`look_up`; a check sent by this call at once, an earlier
-        one within its `LOOK_EVERY_S`). Its answer there is the check's — a success only while fresh (`_stale`: one
-        made long before this look is no proof the block is up now, so it is set aside and the next call asks again);
-        else it is still out (`_still_out`)."""
+                          sent_now: bool, wait_s: float | None = None) -> CanaryResult:
+        """A check still unanswered when this call's wait (`wait_s`) ended (its future pending, or failed by the SDK on
+        the client's side): looked up at the service by task id (`look_up`; a check sent by this call at once, an
+        earlier one within its `LOOK_EVERY_S`). Its answer there is the check's — a success only while fresh (`_stale`:
+        one made long before this look is no proof the block is up now, so it is set aside and the next call asks
+        again). An answer the result stream brought meanwhile is this call's too. Else it is still out (`_still_out`,
+        saying how long this call waited)."""
         look = await self.look_up(fut, force=sent_now and id(fut) not in self._looked)
         later = time.monotonic()
         self._took_look(fut, look, later)
@@ -1286,7 +1331,15 @@ class GlobusRunner:
                 self._rest_answer(fut, self._canary_done_at or later)
                 return CanaryResult(ok=False, error=STREAM_UNKNOWN, task_id=getattr(fut, "task_id", None))
             return self._with_early(self._rest_answer(fut, self._canary_done_at or later), early)
-        return self._still_out(fut, look or seen, later)
+        current: Any = self._canary_fut
+        if fut.done() and not fut.cancelled() and not stream_broke(fut) and current is fut:
+            # the result stream brought it after the wait, while this call looked it up: a late answer this call saw,
+            # so it is this call's — a worker's answer is warm now, a failure is the check's (as `canary` reads them)
+            self._canary_fut = None
+            if (exc := fut.exception()) is not None:
+                return _failed_canary(exc)
+            return self._with_early(_canary_result(fut.result(), self._canary_done_at or later), early)
+        return replace(self._still_out(fut, look or seen, later), wait_s=wait_s)
 
     @staticmethod
     def _with_early(result: CanaryResult, early: CanaryResult | None) -> CanaryResult:
