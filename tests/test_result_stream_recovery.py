@@ -66,7 +66,14 @@ class _Service:
 
     def get_task_batch(self, ids):
         self.reads.append(list(ids))
-        return {"results": {t: self.tasks.get(t, {"task_id": t, "status": "waiting-for-ep"}) for t in ids}}
+        return {"results": {t: self.tasks.get(t) or self._unknown(t) for t in ids}}
+
+    answer_all = None   # a result every task not set otherwise has finished with (a worker that answers everything)
+
+    def _unknown(self, t):
+        if self.answer_all is None:
+            return {"task_id": t, "status": "waiting-for-ep"}
+        return {"task_id": t, "status": "success", "result": self.answer_all, "completion_t": str(time.time() - 1.0)}
 
 
 def _client(service):
@@ -103,6 +110,15 @@ class _DeadStream:
                 f.set_exception(RuntimeError("SDK thread quit unexpectedly."))
 
 
+def _sent_earlier(r, seconds):
+    """The runner's current check as if sent `seconds` earlier on this machine's wall clock — what time passing since
+    its send, or a sleep (the wall clock runs through it, the monotonic one does not), looks like to the runner. An
+    answer is never dated before its own check's send (review round 2, S1)."""
+    fut = r._canary_fut
+    r._canary_sent_wall -= seconds
+    r._sent = [(f, at - seconds if f is fut else at) for f, at in r._sent]
+
+
 def _runner(service, made: list):
     def factory():
         ex = _DeadStream(service)
@@ -119,6 +135,7 @@ async def test_a_check_the_stream_lost_is_read_from_the_service_and_the_stream_r
     first = await r.canary(timeout=0.05)          # still out after the wait: looked up at once — pending there
     assert first.error == "timeout" and first.service == "pending" and first.task_id == "tid-1-1"
     assert svc.reads == [["tid-1-1"]] and r.renewals == 0
+    _sent_earlier(r, 30.0)                            # (the next call comes 30 s later)
     svc.done("tid-1-1", _Res(_CANARY_OUT), ago=8.0)   # the worker answered; the stream never brought it
     r._looked.clear()                               # (past LOOK_EVERY_S since the first look)
     res = await r.canary(timeout=0.05)
@@ -149,8 +166,9 @@ async def test_a_check_the_service_failed_is_that_verdict_and_the_sdk_future_is_
     r._looked.clear()
     res = await r.canary(timeout=0.05)
     assert not res.ok and res.via_rest and res.service == "failed" and "TooManyJobFailuresError" in (res.error or "")
-    # the SDK's watcher does not tolerate a second set_exception: the look never sets one
-    assert not made[0].sent[0].done()
+    # no result watcher holds it (round 2: a look takes a settled future off its watcher first), so the service's
+    # failure is set on it as the SDK would have set it
+    assert made[0].sent[0].done() and "TooManyJobFailuresError" in str(made[0].sent[0].exception())
 
 
 async def test_a_check_out_is_looked_up_once_a_call_and_a_wait_looks_at_most_every_look_every_s():
@@ -361,7 +379,7 @@ async def test_poll_task_takes_a_failure_the_service_holds_and_keeps_no_lost_com
     svc.failed(fut.task_id, "ManagerLost: the worker died")
     polled = await _poll_task(app, out.task_id)
     assert polled.phase == "failed" and "ManagerLost" in ((polled.stderr_snippet or "") + (polled.notice or ""))
-    assert not fut.done()                                        # the SDK future left alone
+    assert fut.done() and "ManagerLost" in str(fut.exception())   # no watcher held it: the service's failure set
     assert warmth._commands_out(app, app.state.endpoint_id) == []   # the service's verdict: nothing lost
 
 
@@ -441,6 +459,7 @@ async def test_after_a_sleep_the_next_check_goes_out_on_a_new_stream_and_nothing
     monkeypatch.setattr(warmth, "sleep_counter", lambda: asleep["s"])
     first = await _ensure_endpoint_up(app, shape="login")
     assert first.status == "provisioning" and len(made) == 1 and len(made[0].sent) == 1
+    _sent_earlier(app.shapes["login"].runner, 3600.0)               # sent an hour ago, before the sleep
     svc.done(made[0].sent[0].task_id, _Res(_CANARY_OUT), ago=600.0)   # it ran before the sleep; never delivered
     asleep["s"] = 3600.0                                              # an hour asleep since the last call
     again = await _ensure_endpoint_up(app, shape="login")

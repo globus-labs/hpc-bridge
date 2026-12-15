@@ -126,6 +126,9 @@ class CanaryResult:
 # often: one small REST read per call that waits on it.
 LOOK_EVERY_S = 10.0
 _LOOK_TIMEOUT_S = 10.0
+# How long an Executor a renewal let go before its first send was taken is watched for a task group (the send under way
+# when it was let go mints one, and its result watcher follows): past this, nothing of it is still being sent.
+_RETIRED_UNSENT_S = 300.0
 # A result the service had held this long before a look found it was LOST by the result stream, not merely about to
 # arrive on it (it brings a result within about a second): the runner renews its Executor (`renew`).
 STREAM_GRACE_S = 5.0
@@ -181,13 +184,17 @@ def _nothing_unsent(ex: Any) -> bool:
         return False
 
 
-def answered_at(look: Look, now_mono: float) -> float:
+def answered_at(look: Look, now_mono: float, sent_wall: float | None = None) -> float:
     """When a looked-up task finished, on this process's monotonic clock: its service completion time counted back from
     now (never later than now; now when the service gave none). A result read late is dated by when it was made, never
-    by the look (review round 1, P1: a command that ended two hours ago refreshed the block's proof to now)."""
+    by the look (review round 1, P1: a command that ended two hours ago refreshed the block's proof to now).
+    `sent_wall`: when this machine sent the task (its wall clock): the answer is never dated before it — the service's
+    clock and this one's differ, and a laptop clock 25 s ahead read a check answered 5 s after its send as 30 s old
+    (review round 2, S1). A check sent before a long sleep is still dated hours back (the wall clock ran through it)."""
     if look.completed_at is None or not math.isfinite(look.completed_at):
         return now_mono
-    return now_mono - max(0.0, time.time() - look.completed_at)
+    done = look.completed_at if sent_wall is None else max(look.completed_at, sent_wall)
+    return now_mono - max(0.0, time.time() - done)
 
 
 # The answer of a check whose future the SDK failed on the client's side (`stream_broke`) when the web service could not
@@ -212,29 +219,36 @@ def _sdk_watchers() -> list[Any]:
         return []
 
 
-def _unwatch(fut: Any) -> bool:
+# What `_unwatch` did: the future taken off the watcher that held it, held by none, or its watcher busy (lock held).
+UNWATCHED, UNHELD, BUSY = "unwatched", "unheld", "busy"
+
+
+def _unwatch(fut: Any) -> str:
     """Take `fut` off the SDK result watcher that holds it, so that watcher never completes it again: a future a look by
     task id settled. A watcher that later receives its result keeps it unmatched (and acks it) — never a second
     `set_result`/`set_exception` on a done future, which the high-assurance path does not tolerate (review round 1,
-    #6). Guarded on the SDK 4.18 watcher's own fields and lock (waited on 0.2 s at most); False where it could not."""
+    #6). Guarded on the SDK 4.18 watcher's own fields and lock, which is only TRIED: the watcher holds it across a web
+    call on each reconnect (right after a wake), and the event loop never waits on it (review round 2, #5) — `BUSY`,
+    and the caller leaves the future as it is and looks again later. `UNWATCHED` or `UNHELD`: no watcher can complete
+    it, so the caller may."""
     tid = getattr(fut, "task_id", None)
     if not tid:
-        return False
+        return UNHELD
     for rw in _sdk_watchers():
         opened, lock = getattr(rw, "_open_futures", None), getattr(rw, "_new_futures_lock", None)
         if not isinstance(opened, dict) or lock is None or opened.get(tid) is not fut:
             continue
-        if not lock.acquire(timeout=0.2):
-            return False
+        if not lock.acquire(blocking=False):
+            return BUSY
         try:
             if opened.get(tid) is fut:
                 del opened[tid]
                 if not opened and (empty := getattr(rw, "_open_futures_empty", None)) is not None:
                     empty.set()
-            return True
+            return UNWATCHED
         finally:
             lock.release()
-    return False
+    return UNHELD
 
 
 # A worker that runs this proves the compute block is live (manager_online cannot). A result
@@ -773,7 +787,8 @@ class GlobusRunner:
         # takes them with no web call, review round 1, P4). `_ex_lock`: creating or swapping the Executor, which a
         # thread may do too (`prepare_function`, off the loop).
         self._generation = 0
-        self._retired: list[Any] = []
+        self._retired: list[tuple[Any, float]] = []   # (Executor, when it was let go: monotonic)
+        self._canary_sent_wall: float | None = None   # the current check's send, on this machine's wall clock
         self._carried: dict[Any, str] = {}
         self._ex_lock = threading.Lock()
 
@@ -807,10 +822,23 @@ class GlobusRunner:
         with self._ex_lock:
             if swap and self._renew_due and self._ex is not None and _nothing_unsent(self._ex):
                 self._swap_executor()
+            if self._ex is not None:
+                return self._ex
+        # built OUTSIDE the lock: an Executor builds a Client, whose version check is a web call, and the loop takes
+        # this lock in `renew` and after each look — a thread building one (`prepare_function`) held the loop for the
+        # whole call (review round 2, S4). Installed under it; a duplicate another caller built first is let go.
+        built = self._factory()
+        with self._ex_lock:
             if self._ex is None:
-                self._ex = self._factory()
-                self._take_registrations(self._ex)
-            return self._ex
+                self._ex = built
+                self._take_registrations(built)
+                return built
+            winner = self._ex
+        try:
+            built.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001 - an Executor never used: let go
+            pass
+        return winner
 
     def _mine(self, fut: Any) -> bool:
         """`fut` went out on this runner's CURRENT Executor (its generation): a result its stream lost is news about the
@@ -863,7 +891,7 @@ class GlobusRunner:
             old.shutdown(wait=False, cancel_futures=True)   # only unsent tasks are cancelled: there are none
         except Exception:  # noqa: BLE001 - a broken Executor that cannot even shut down is still let go
             pass
-        self._retired.append(old)
+        self._retired.append((old, time.monotonic()))
         self._stop_retired()
 
     def _take_registrations(self, ex: Any) -> None:
@@ -890,14 +918,21 @@ class GlobusRunner:
         command still running, its result still to come) is kept, and stopped at a later look."""
         keep = []
         watchers = {str(getattr(rw, "task_group_id", "")): rw for rw in _sdk_watchers()}
-        for ex in self._retired:
+        now = time.monotonic()
+        for ex, let_go in self._retired:
             tg = getattr(ex, "task_group_id", None)
-            rw = watchers.get(str(tg)) if tg else None
+            if not tg:
+                # no task group yet: its first send may still be under way (the service mints the group then, and
+                # the watcher comes after) — kept for a while, so that watcher is stopped too (review round 2)
+                if now - let_go < _RETIRED_UNSENT_S:
+                    keep.append((ex, let_go))
+                continue
+            rw = watchers.get(str(tg))
             if rw is None or not getattr(rw, "is_alive", lambda: False)():
-                continue   # never sent anything, or its watcher has ended
+                continue   # its watcher has ended (or never started: nothing came back to it)
             opened = getattr(rw, "_open_futures", None)
             if not isinstance(opened, dict) or opened:
-                keep.append(ex)
+                keep.append((ex, let_go))
                 continue
             try:
                 rw.shutdown(wait=False)
@@ -934,13 +969,21 @@ class GlobusRunner:
         if look is None or look.state == "pending":
             return look
         missed = None if look.completed_at is None else time.time() - look.completed_at
-        _unwatch(fut)   # settled here: its watcher never completes it again
-        if look.state == "success" and not fut.done():
+        # settled here, so no watcher completes it again; with its watcher busy the future is left as it is (a
+        # success is not taken from this look: the next one takes it — review round 2, #5)
+        held = _unwatch(fut)
+        if held == BUSY:
+            self._looked[id(fut)] = now
+            return look if look.state == "failed" else Look("pending")
+        if not fut.done():
             from concurrent.futures import InvalidStateError
 
             try:
-                fut.set_result(look.result)
-            except InvalidStateError:   # the stream brought it meanwhile: the same answer
+                if look.state == "success":
+                    fut.set_result(look.result)
+                else:   # no watcher holds it any more: the service's failure is set as the SDK would have set it
+                    fut.set_exception(service_failure(look))
+            except InvalidStateError:   # the stream brought it meanwhile: its own answer stands
                 pass
         if missed is None or missed >= STREAM_GRACE_S or stream_broke(fut):
             self.renew("a result the service had was not delivered by the result stream", fut)
@@ -1057,7 +1100,7 @@ class GlobusRunner:
         if look is None or fut is not self._canary_fut:
             return
         if look.state == "success":
-            self._canary_done_at = answered_at(look, now)
+            self._canary_done_at = answered_at(look, now, self._canary_sent_wall)
             self._via_rest.add(id(fut))
             if stream_broke(fut):
                 self._broke_results[id(fut)] = look.result
@@ -1196,7 +1239,8 @@ class GlobusRunner:
             except Exception as exc:  # noqa: BLE001 - shutdown Executor / broken dispatch path, not a crash
                 return _failed_canary(exc)
             self._canary_fut, self._canary_done_at, self._canary_submitted_at = fut, None, now
-            self._sent = [(f, at) for f, at in self._sent if _may_be_queued(f)] + [(fut, time.time())]
+            self._canary_sent_wall = time.time()
+            self._sent = [(f, at) for f, at in self._sent if _may_be_queued(f)] + [(fut, self._canary_sent_wall)]
             self._sent_blocks = {id(f): self._sent_blocks.get(id(f)) for f, _ in self._sent[:-1]}
             self._taken = {id(f): self._taken[id(f)] for f, _ in self._sent[:-1] if id(f) in self._taken}
             self._sent_blocks[id(fut)] = (self.user_endpoint_config or {}).get("hpcb_block")

@@ -31,7 +31,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import STREAM_UNKNOWN, CanaryResult, GlobusRunner
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _poll_task, _run_shell
 from tests.fakes import FakeFacility
-from tests.test_result_stream_recovery import _CANARY_OUT, _DeadStream, _Res, _runner, _Service
+from tests.test_result_stream_recovery import _CANARY_OUT, _DeadStream, _Res, _runner, _sent_earlier, _Service
 
 sdk = pytest.importorskip("globus_compute_sdk")
 
@@ -65,6 +65,7 @@ async def test_a_broken_checks_two_hour_old_answer_sends_a_new_check_and_is_not_
     r = _runner(svc, made)
     await r.canary(timeout=0.02)
     made[0].quit()
+    _sent_earlier(r, 7300.0)                               # sent before a two-hour sleep
     svc.done("tid-1-1", _Res(_CANARY_OUT), ago=7200.0)
     res = await r.canary(timeout=0.02)
     assert not res.ok                                      # not "warm" on the strength of a two-hour-old answer
@@ -77,6 +78,7 @@ async def test_a_broken_checks_fresh_answer_is_the_check():
     r = _runner(svc, made)
     await r.canary(timeout=0.02)
     made[0].quit()
+    _sent_earlier(r, 20.0)                                 # (the next call comes 20 s after the send)
     svc.done("tid-1-1", _Res(_CANARY_OUT), ago=6.0)
     res = await r.canary(timeout=0.02)
     assert res.ok and res.via_rest and time.monotonic() - res.answered_at >= 5.0
@@ -88,6 +90,7 @@ async def test_ensure_endpoint_up_is_not_up_from_a_two_hour_old_answer():
     app = _app(svc, made)
     assert (await _ensure_endpoint_up(app, shape="login")).status == "provisioning"
     made[0].quit()
+    _sent_earlier(app.shapes["login"].runner, 7300.0)      # sent before a two-hour sleep
     svc.done(made[0].sent[0].task_id, _Res(_CANARY_OUT), ago=7200.0)
     again = await _ensure_endpoint_up(app, shape="login")
     assert again.status == "provisioning" and app.shapes["login"].block.warm_confirmed_at is None
@@ -316,7 +319,7 @@ def test_prepare_function_off_the_loop_never_swaps_the_executor():
 
 # ---- 8. a sleep voids the warm confirmations ---------------------------------------------------------------------------
 
-def test_a_detected_sleep_voids_every_warm_confirmation_but_not_the_spend(monkeypatch):
+def test_a_detected_sleep_voids_every_billed_warm_confirmation_but_not_the_spend(monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     login, compute = server._shape_runtime(app, "login"), server._shape_runtime(app, "compute")
     login.block.warm_confirmed_at = compute.block.warm_confirmed_at = time.monotonic() - 10
@@ -325,25 +328,30 @@ def test_a_detected_sleep_voids_every_warm_confirmation_but_not_the_spend(monkey
     monkeypatch.setattr(warmth, "sleep_counter", lambda: next(clock))
     warmth.note_wake(app)
     assert warmth.note_wake(app) == pytest.approx(7200.0)
-    assert login.block.warm_confirmed_at is None and compute.block.warm_confirmed_at is None
+    assert compute.block.warm_confirmed_at is None
     assert compute.spend_confirmed                         # the yes stands; only the proof of now is gone
+    # the free login shape keeps its confirmation (round 2, S2): the internal reads and the rotation ride it
+    assert login.block.warm_confirmed_at is not None
     note = warmth.take_wake_note(app) or ""
-    assert "checks each block again before its next command" in note
+    assert "checks each billed block again before its next command" in note
 
 
-async def test_after_a_sleep_the_next_command_is_preceded_by_a_check(monkeypatch):
+async def test_after_a_sleep_the_next_command_on_a_billed_block_is_preceded_by_a_check(monkeypatch):
     svc, made = _Service(), []
+    svc.answer_all = _Res(_CANARY_OUT)                     # the block is up: its worker answers what it gets
     app = _app(svc, made)
     app.state = EndpointState(endpoint_id="fake-eid")
-    warmth._runner_for(app, "login")
-    app.shapes["login"].block.warm_confirmed_at = time.monotonic()   # confirmed 0 s ago, inside the 45 s window
+    warmth._runner_for(app, "compute")
+    rt = app.shapes["compute"]
+    rt.spend_confirmed = True
+    rt.block.warm_confirmed_at = time.monotonic()          # confirmed 0 s ago, inside the 45 s window
     asleep = {"s": 0.0}
     monkeypatch.setattr(warmth, "sleep_counter", lambda: asleep["s"])
     warmth.note_wake(app)
     asleep["s"] = 7200.0
-    out = await _run_shell(app, "hostname", shape="login")
-    assert out.phase == "cold_start"                       # a check went first (unanswered here): no command sent
-    assert sum(len(m.sent) for m in made) == 1 and "HPCB_CANARY" in made[-1].scripts[0]   # the check, not hostname
+    await _run_shell(app, "hostname")
+    scripts = [sc for m in made for sc in m.scripts]
+    assert len(scripts) == 2 and "HPCB_CANARY" in scripts[0] and "HPCB_CANARY" not in scripts[1]   # check, then it
 
 
 def test_sanity_the_reviewers_scenario_names_a_known_executor_attr():

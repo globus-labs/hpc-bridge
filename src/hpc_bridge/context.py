@@ -211,6 +211,10 @@ class ShapeRuntime:
     # them when the session's spend is read (cost._total_session_spend).
     spend_accrued: float = 0.0
     last_canary: CanaryResult | None = None
+    # A host sleep was found since this shape's open poll handles last proved anything (warmth.note_wake): until each
+    # is looked up by task id (warmth._prove_handles), an open handle is no proof the block is up — its future may be
+    # pending on a result stream the sleep ended, for a block that ended during it (review round 2, S3).
+    handles_unproven: bool = False
     # Set when user_endpoint_config changed under a live runner (e.g. a new partition): the
     # cached Executor captured the old config at build time, so _runner_for must rebuild it.
     runner_stale: bool = False

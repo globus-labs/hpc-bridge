@@ -542,17 +542,39 @@ def note_wake(app: AppCtx) -> float | None:
         if callable(renew):
             renew("this machine slept")
             renewed += 1
-    # a block confirmed seconds before the sleep must not pass the warm window after it (review round 1, #8): the next
-    # command on each shape is preceded by a check. Its spend confirmation, identity and clock are untouched.
-    warm = [rt for rt in app.shapes.values() if rt.block.warm_confirmed_at is not None]
+    # a billed block confirmed seconds before the sleep must not pass the warm window after it (review round 1, #8): the
+    # next command there is preceded by a check. Its spend confirmation, identity and clock are untouched. The FREE
+    # login shape keeps its confirmation (review round 2, S2): the internal reads, the estimates and the stewards'
+    # rotation ride it, and its next use proves it again anyway — nothing bills on it.
+    warm = [rt for rt in app.shapes.values() if rt.block.warm_confirmed_at is not None and _billable(rt)]
     for rt in warm:
         _void_warm(rt)
+    # an open poll handle is liveness only once its task has been looked up by task id (review round 2, S3)
+    for name, rt in app.shapes.items():
+        if _live_task_handles(app, name):
+            rt.handles_unproven = True
     if renewed or warm:
         app.wake_note = (f"This machine was asleep for about {display.ago(slept)} since the last call: hpc-bridge "
                          "renewed its result connections to Globus Compute (a sleep can end them without a word), "
-                         "looks up by task id any result they missed, and checks each block again before its next "
-                         "command.")
+                         "looks up by task id any result they missed, and checks each billed block again before its "
+                         "next command.")
     return slept
+
+
+async def _prove_handles(app: AppCtx, shape: str, runner: Any) -> bool:
+    """After a host sleep (`ShapeRuntime.handles_unproven`): each open poll handle of the shape looked up by task id
+    (its runner's `look_up`, forced), so that one whose task ended while the result stream was dead resolves (the look
+    completes its future) and stops vouching for the block. True when every one was read — those still pending at the
+    service are running and vouch as before; False when one could not be (the service unreadable, a runner without
+    looks): then no handle vouches this time, and the check runs."""
+    for _tid, h in _live_task_handles(app, shape):
+        look_up = getattr(getattr(h.runtime, "runner", None) or runner, "look_up", None)
+        if not callable(look_up):
+            return False
+        look = await look_up(h.future, force=True)
+        if look is None or (look.state == "failed" and not h.future.done()):
+            return False
+    return True
 
 
 def take_wake_note(app: AppCtx) -> str | None:
@@ -650,7 +672,11 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     # dispatch still inside its sync-wait holds no handle but counts the same (`Block.waiting`), as does a batch row
     # (`Block.rows`). Work sent on an EARLIER block (one a release dropped, a reap, a rejection or a switch ended) is no
     # news about this one, whichever kind it is: the check runs (M5 P4; review round 1 of it, P1/P2).
-    on_block = any(_same_block(rt, h.block) for _, h in _live_task_handles(app, shape))
+    proven = True
+    if rt.handles_unproven:   # a sleep since: an open handle vouches only once its task was looked up (S3)
+        proven = await _prove_handles(app, shape, runner)
+        rt.handles_unproven = not proven
+    on_block = proven and any(_same_block(rt, h.block) for _, h in _live_task_handles(app, shape))
     if on_block or rt.block.waiting or rt.block.rows:
         rt.block.warm_confirmed_at = now
         rt.block.cold_since = None

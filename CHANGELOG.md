@@ -62,6 +62,17 @@ installed plugin only when that version changes); git tags mark releases.
     confirmation): the next command is preceded by a check, and the wake note says so. A check an earlier call left
     out is looked up once per call (before anything else, so its answer's age decides whether a new check goes);
     within a wait, at most every 10 s.
+  - (review round 2, `tests/test_result_stream_recovery_r2.py`, each red first) an answer is never dated before its
+    own check's send on this machine's clock: a laptop clock 25 s ahead of the service's had read a check answered 5 s
+    after its send as stale ("the service could not be read"); one sent before a long sleep is still dated hours back.
+    A detected sleep voids the BILLED shapes' warm confirmations only: the free login shape stays up for the internal
+    reads, the scheduler estimates and the stewards' rotation. After a sleep an open poll handle vouches for its block
+    only once its task has been looked up by task id (`warmth._prove_handles`): one the service failed meanwhile
+    resolves and the check runs; with the service unreadable the check runs. The runner builds its Executor outside its
+    lock (a thread building one had held the event loop for a web call), and a look only tries a result watcher's lock
+    (it waited 0.2 s on a watcher reconnecting); with the lock busy the future is left for a later look. A failure the
+    service holds is set on a future no watcher holds any more, as the SDK would have set it. An Executor let go before
+    its first send was taken stays on the list whose watchers are stopped (for 5 minutes).
 - **A block submit that exited 0, printed a job receipt or timed out no longer voids the spend confirmation: its job
   may exist**
   (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;
