@@ -568,11 +568,23 @@ def _matched(app: AppCtx, b: EarlierBlock, uec: dict) -> tuple[bool, dict[str, s
     """(whether `uec` would ask for b's user endpoint, the steward key that comparison put in): the config it would
     send, with b's block request — and b's steward key as its record says, or none, WHATEVER this process's flag (a
     block's config is byte for byte the same for its life: hpc_bridge.stewards) — is b's. A record whose steward key
-    cannot be read is never the same config: asked about, never reused under another one."""
+    cannot be read is never the same config: asked about, never reused under another one.
+
+    A facility endpoint's record (`b.mep`): its key is one per session and terms, so the same terms are not the same
+    user endpoint. The config it would send carries the key the block request will actually be sent with
+    (`stewards.facility_send_key`, the one answer warmth._fresh_block also sets it by: the key a block still up keeps,
+    else the record of this session taken over — its own first —, else a fresh one), and only the record that key
+    makes it is b's (`stewards.facility_reaches`); any other block on the same terms is a second block, which must_ask
+    names."""
     from . import stewards
 
     if not b.uec_hash:
         return False, None
+    if b.mep:
+        try:
+            return stewards.facility_reaches(app, uec, b.uec_hash)
+        except Exception:  # noqa: BLE001 - the key it would be sent with unread: never the same config
+            return False, None
     try:
         key = stewards.recorded_key(_ledger(app), b.endpoint_id, b.request)
     except Exception:  # noqa: BLE001 - its key unread: never matched, so never adopted without it

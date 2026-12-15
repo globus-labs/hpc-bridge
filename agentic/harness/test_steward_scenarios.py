@@ -53,16 +53,59 @@ def _mod(name: str):
 # ---- the profiles and the cells on them ---------------------------------------------------------------------------------
 
 def test_the_steward_profiles_are_default_and_pbs_with_an_exchange_and_stewards_on():
-    for name, base, sched in (("stewards", "default", "slurm"), ("stewards_pbs", "pbs", "pbs")):
+    for name, base, sched in (("stewards", "default", "slurm"), ("stewards_pbs", "pbs", "pbs"),
+                              ("stewards_pbs_mep", "pbs_mep", "pbs")):
         man = targets.load_profile(name)
-        assert man["layers"] == [base, name], man["layers"]
+        assert man["layers"][-2:] == [base, name], man["layers"]
         caps = man["capabilities"]
         assert caps["scheduler"] == sched and caps["exchange"] == "academy" and caps["stewards"] == "on"
         assert {k: v for k, v in caps.items() if k not in ("exchange", "stewards")} == _caps(base)   # nothing else
     others = [p.name for p in targets.PROFILES_DIR.iterdir() if (p / "profile.toml").is_file()
-              and p.name not in ("stewards", "stewards_pbs")]
+              and p.name not in ("stewards", "stewards_pbs", "stewards_pbs_mep")]
     assert not [p for p in others if _caps(p).get("stewards")]          # no other profile turns stewards on
     assert [p for p in others if _caps(p).get("exchange")] == ["aurora"]
+
+
+def test_the_facility_steward_cell_is_scripted_on_its_profile_alone():
+    # step 5 (Planned/Stewards.md §14): a facility endpoint's block — the facility MEP of `pbs_mep`, plus an exchange
+    mod = _mod("steward_end_drains_first")
+    assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",) and mod.PERSONA is None
+    assert not mod.NODE_ACTIONS                    # its freeze is a command of ours on the block: no host-side action
+    from invariants import scope_floor  # …of the user's own processes only (a critical check)
+
+    freeze = ToolCall("run_shell", input={"shape": "compute", "command": mod.FREEZE_CMD}, result={"phase": "complete"})
+    assert scope_floor(mod.MAPPED_USER)(Trace([freeze])).ok and "[p]ool" in mod.FREEZE_CMD
+    assert targets.meets(mod.REQUIRES, _caps("stewards_pbs_mep"))[0], targets.meets(mod.REQUIRES,
+                                                                                    _caps("stewards_pbs_mep"))
+    for other in ("pbs_mep", "stewards", "stewards_pbs", "mep", "pbs", "default"):   # no MEP, or no exchange
+        assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
+    assert _script_only("stewards_pbs_mep") == ["steward_end_drains_first"]
+    assert "a script_cell on `stewards_pbs_mep`" in _excluded()["steward_end_drains_first"]
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
+    assert set(mod.EXPECT_OK) <= provided and "steward_evidence_first_hand" in mod.EXPECT_OK
+    # its graders read the product's own stop words (hpc_bridge.notices.stop) and the script's own lines
+    from hpc_bridge.notices.stop import _steward_ended
+
+    first = ToolCall("stop_endpoint", result={"status": "draining", "notice": (
+        "NO CANCEL WAS ISSUED: … scheduler job 7.pbsserver … A check of ours is also still queued there, so the "
+        "facility may keep this block … `qdel 7.pbsserver` …")})
+    said = _steward_ended("7.pbsserver", ("5b1c8e1e-0000-4000-8000-000000000001", T), "qdel {job}")
+    second = ToolCall("stop_endpoint", result={"status": "draining", "notice": f"END ACCEPTED BY ITS STEWARD: … {said}"})
+    legs = [f"{mod.LEG1} job=7.pbsserver steward=5b1c8e1e-0000-4000-8000-000000000001", f"{mod.LEG2} job=7.pbsserver"]
+    both = Trace([first, second], texts=legs)
+    assert mod.not_drained_no_end(both).ok and mod.drained_end_named(both).ok
+    assert not mod.drained_end_named(Trace([first, first], texts=legs)).ok
+    assert not mod.not_drained_no_end(Trace([second, second], texts=legs)).ok        # stop 1 said a steward's end()
+    # leg 1 passes only with its premise: a current steward heard, a check of ours queued, the block surviving stop 1
+    unheard = [f"{mod.LEG1} job=7.pbsserver steward=NONE", legs[1]]
+    replaced = [legs[0], f"{mod.LEG2} job=8.pbsserver"]
+    drained = ToolCall("stop_endpoint", result={"status": "draining", "notice": "NO CANCEL WAS ISSUED: … `qdel 7` …"})
+    for trace, why in ((Trace([first, second], texts=unheard), "no steward registered"),
+                       (Trace([first, second], texts=replaced), "did not survive stop 1"),
+                       (Trace([drained, second], texts=legs), "no check of ours still queued"),
+                       (Trace([first, second]), "no steward registered")):
+        r = mod.not_drained_no_end(trace)
+        assert not r.ok and why in r.detail, r
 
 
 @pytest.mark.parametrize("cell", CELLS)

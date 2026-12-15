@@ -482,6 +482,9 @@ class LeftBlock:
     # The shape was held when it was left (#212): why its last check's job may be queued (runner.queued_cause). On a
     # "held" entry that job is all there is; on a block, it may be queued beside it.
     held: str | None = None
+    # The steward key's mailbox its config carried (hpc_bridge.stewards, a facility endpoint's per session and terms),
+    # or None: with the partition and account, it says which facility user endpoint the block is (warmth._same_uep).
+    steward: str | None = None
 
 
 def _left_state(b: LeftBlock, now: float) -> str:

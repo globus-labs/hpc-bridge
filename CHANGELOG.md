@@ -357,6 +357,74 @@ installed plugin only when that version changes); git tags mark releases.
     still `queued` (squeue lists the job before sacct does), so the cells read the scheduler's state; on the fake PBS
     the session's queue is the probe's `debug`, so `steward_no_exchange` names the queue it holds; and PBS runs a killed
     mom's job again once the mom is back (its qdel cannot reach the mom before), so a later run's steward is allowed.
+- **Stewards on facility endpoints — the session's block and campaign pools — behind `HPC_BRIDGE_STEWARDS` (default
+  off)** (the job stewards' step 5; vault `Planned/Stewards.md` step 5 and its addendum, `Modules/stewards.md`,
+  `counterpart.md`, `node_install.md`, `pool.md`, `facility-mep.md`, `server.md`; `src/hpc_bridge/stewards.py`,
+  `counterpart.py`, `node_install.py`, `facility/mep.py`, `warmth.py`, `server.py`, `notices/stop.py`, `pool.py`,
+  `ledger.py`; proof `tests/test_stewards_mep.py`, `tests/test_steward_live_check.py`). A facility's multi-user endpoint
+  gives hpc-bridge no login shape and no cancel channel. Old → new, with stewards on:
+  - a facility session block's config was its terms alone, so two sessions of one user on the same terms shared one
+    user endpoint and one block → its config carries a steward key that is stable for ONE SESSION AND ONE SET OF
+    TERMS (`stewards.use_facility_block`): a session's successive blocks on the same terms keep it (the same user
+    endpoint: no fresh start, and on Anvil no venv rebuilt, per block); concurrent sessions get their own (different
+    user endpoints and blocks); a restarted server takes a gone server's open record on the same terms back with the
+    very key it was sent with, or with none, whatever its own flag (`facility_reattach`: the same wire hash, no second
+    block) — this process's own record first, never one whose mailbox is closed or whose block a stop is ending. The
+    key a request will be sent with is ONE answer (`stewards.facility_send_key`: a block up keeps its key, else the
+    record taken, else a fresh one), which both the block request and the spend question read: an earlier record is
+    "the block this reaches" only if the config as sent hashes to it, and any other earlier block on the same terms
+    is a second block, named before a yes. Its record and its mailbox row are the config's hash (`cfg:<hash>`): one
+    mailbox serves the session's successive blocks on those terms;
+  - the steward starts from worker_init (`stewards.snippet(…, wait=True)`, through `MEPFacility.dispatch_uec`): its
+    line first, then the config's own worker_init — only where the facility's published template renders it as an
+    ADDED line and the schema's bounds hold (`facility_renders`: Anvil, Delta, Polaris and Crux do), else no steward,
+    `not_rendered`. It waits, a sleeping shell, for ITS OWN block's lay-down to land (a marker in its job directory,
+    written from the block once its install answered READY with the shipped counterpart.py in place, after the fresh
+    credential — never what the home already holds; a pool block, with no task of its own, waits for the home's), then
+    is exec'd (a direct child of the batch shell) with `--cred-wait-s`: it registers only once a credential of known
+    age is there (`credential.exp` beside it, not past). The text names no version, so the config sent — the user
+    endpoint — is the same across builds;
+  - the credential and the install arrive by ONE function task on the block itself, once its first worker answered,
+    once per block job (`stewards.lay_down_soon`, `counterpart.lay_down`), sent only at a moment nothing of ours holds
+    the block, decided under the lock at the send (its registration made off the lock; never just ahead of a
+    run_shell's own command: deferred, never dropped): the token its argument only — never an
+    environment variable, a command line or the config —, written 0600 with its expiry beside it (`credential.exp`,
+    which every credential writer now keeps: a steward never uses one past it, so an earlier session's stale
+    credential is waited past, not refused at the exchange); the install STARTED in the background (its venv by the
+    worker's own Python where `uv` is missing: `install_cmd(…, python=True)`), so the task returns at once and the
+    first block on a facility home gets a steward that waits, at no cost to the payload or the block;
+  - a facility stop drained and named the block left billing with the user's own `scancel`/`qdel` → once nothing of
+    ours can be queued there (no check queued beside it, no task presumed lost, no batch submit of unknown fate, its
+    lay-down answered — its result arrived, or it failed; one whose answer timed out is still out: `server.
+    _facility_drained`), `end()` goes to the block's CURRENT steward (the newest heard to start: an earlier block's is
+    never called) off the lock, the block's record marked as ending meanwhile (no confirm then reaches the block being
+    ended; kept 60 s after an accepted `end()`). An `end()` accepted is said as far as it is first-hand — "Its steward
+    accepted `end()` for scheduler job J and answered `cancelling J` (first-hand: its `end()` answer at T); the
+    scheduler's accounting follows.", with the user's own `scancel J`/`qdel J` kept as the fallback if it is still
+    listed — and the answer leads with END ACCEPTED BY ITS STEWARD; it stays `draining`, never `down`. No drain, no
+    steward, an `end()` refused or not answered: the answer of before, word for word;
+  - a facility campaign's abort was refused by name (drain-only) → a pool whose blocks carry a steward (placed only
+    once this process's lay-down on that facility home covers its walltime; else `installing`) gets
+    `pool.StewardChannel` as its stop: the abort retires its config and drops its backlog, and once drained `end()`
+    goes to its blocks' current stewards (each called once); `draining` for good, the blocks whose steward accepted
+    `end()` named so first-hand, closed by its deadline as before;
+  - a block's mailbox closes only once no open block record uses it, and a close re-checks just before it terminates
+    anything (a session's next block on the same terms reopens its record);
+  - the live runner's steward check gains `--route facility` (Anvil's facility endpoint: two session blocks on the
+    same terms, each stopped through its steward, the second once the first's ending grace has passed; the pool a run
+    of its own beside one block, as its worst case alone is 0.73 SU of the 1 SU bound), with its dry run, spend
+    refusals, and an envelope whose max_jobs counts every block. It reads the scheduler's truth, not the steward's
+    word: block 2 (or the pool's row) reads block 1's job's State and End by `sacct` while it is up — CANCELLED with its
+    End within 30 s of its steward's `end()` answer passes (parsl's idle release also scancels as the same user),
+    another time or another end fails, no End yet is INFO;
+  - the fake cluster gains the layered profile `stewards_pbs_mep` (`pbs_mep` + an exchange + stewards on; the venv built
+    on the login node at boot; its queues said whole-node, as Polaris's) and the scripted cell
+    `steward_end_drains_first` (A4 in product form: with the block up, its steward registered and a check of ours
+    queued on it, no `end()`, and the same job found up again after; once drained, `end()` accepted and nothing
+    relaunched), passed end to end on a side stack, 2026-12-14.
+  With stewards off, every facility config, wire hash and answer is byte for byte what it was, and nothing is written
+  or sent. No migration (no backward compatibility): a credential written by an earlier build has no `credential.exp`
+  and is tried as before by an SSH steward; a facility steward waits past it for one the lay-down writes.
 - **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault
   `Modules/queues.md`; `src/hpc_bridge/queues.py`, `catalog/entry.py`, `terms.py`, `notices/spend.py`, `server.py`,
   `jobs.py`, the Expanse, Delta, DeltaAI and Anvil seeds; proof `tests/test_queue_awareness.py`). Discovery first:

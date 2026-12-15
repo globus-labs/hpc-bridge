@@ -8,9 +8,11 @@ submits or reads a real sign-in store: the script runs as a subprocess (its isol
 with a placeholder Academy store and a short state dir under /tmp (its SSH sockets' path must stay short)."""
 from __future__ import annotations
 
+import base64
 import importlib.util
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -465,3 +467,185 @@ def test_a_block_with_no_steward_placed_says_why_and_stops_the_endpoint(tmp_path
     names = {e["name"]: e for e in check.expectations([], False)}
     assert not names["block.steward_placed"]["ok"] and names["block.stop_down"]["ok"]
     assert "block.warm" not in names
+
+
+# ---- the facility route (step 5): Anvil's facility endpoint, zero SSH -------------------------------------------------
+
+def test_the_facility_dry_run_prints_its_plan_bound_and_envelope_count(short):
+    rc, out = _run(short, "--route", "facility", "--dry-run")
+    assert rc == 0 and "REFUSED" not in out, out
+    assert "facility route (its multi-user endpoint, zero SSH; Slurm)" in out and "5aafb4c1-" in out
+    assert "block 2      the same terms in the same session, once block 1's ending grace has passed" in out
+    assert "expect the SAME steward key and config" in out and "block 1's job CANCELLED in the scheduler's" in out
+    assert "with its End within 30 s of its steward's end() answer" in out
+    assert ("0.25 SU a block × 2; 0.50 SU in all (the check's cap: 1.0 SU); at most 2 session blocks; the envelope's "
+            "max_jobs counts every block (2)") in out, out
+    assert "  pool " not in out and ACCOUNT not in out and not (short / "state").exists()
+    # the pool: a run of its own, beside one session block (its worst case alone is 0.73 SU at 3 cores)
+    rc, out = _run(short, "--route", "facility", "--dry-run", "--no-second-block", "--pool-test")
+    assert rc == 0 and "block 2 " not in out and "pool         1 block of 3 cores, 00:04:45, deadline 5 min" in out, out
+    assert ("0.25 SU a block × 1 + the pool's worst case 0.73 SU (one block back to back to its deadline, plus two "
+            "walltimes past it); 0.98 SU in all") in out and "max_jobs counts every block (2)" in out, out
+
+
+@pytest.mark.parametrize(("args", "why"), [
+    (["--pool-test"], "spend: at most 1.23 SU, over the check's 1.0 SU — the pool fits beside one session block only: "
+                      "--no-second-block, or leave the pool out"),
+    (["--no-second-block", "--pool-test", "--cores", "4"], "spend: at most 1.30 SU, over the check's 1.0 SU — shorten"),
+    (["--no-second-block", "--pool-test", "--pool-walltime", "00:06:00"],
+     "--pool-walltime '00:06:00': HH:MM:SS, at most 00:05:00"),
+    (["--no-second-block", "--pool-test", "--pool-deadline-min", "0"],
+     "--pool-deadline-min 0: more than 0 and at most 60"),
+    (["--ssh-host", "anvil"], "--ssh-host anvil: the facility route reaches Anvil with zero SSH"),
+    (["--partition", "gpu"], "--partition gpu: a GPU partition — CPU partitions only"),
+    (["--partition", "wholenode"], "--partition wholenode: it hands out whole nodes"),
+    (["--cores", "2"], "--cores 2: 3.7 GB a node is under the footprint rule's 4 GB"),
+    (["--walltime", "00:06:00"], "--walltime 00:06:00: at most 00:05:00 a job"),
+])
+def test_each_facility_refusal_comes_before_anything(short, args, why):
+    rc, out = _run(short, "--route", "facility", "--dry-run", *args)
+    assert rc == 2 and f"REFUSED: {why}" in out and "Nothing was submitted." in out, out
+    assert not (short / "state").exists()
+
+
+def test_the_earlier_jobs_sacct_passes_only_cancelled_at_its_stewards_end_is_info_with_no_end_and_fails_otherwise():
+    """Review round 2, fix F: the scheduler's truth, held against the steward's own word — CANCELLED with its End within
+    END_WINDOW_S of the `end()` answer passes; CANCELLED at another time fails (parsl's idle release also scancels as
+    the same user); no End yet is INFO; another end fails."""
+    mod = _module()
+    assert mod.END_WINDOW_S == 30.0
+    assert mod.sacct_cmd("41") == "SLURM_TIME_FORMAT=%s sacct -j 41 -n -X -P -o State,End"
+    assert mod.sacct_read("CANCELLED by 7012|1797278432\n", "41") == ("CANCELLED", 1797278432.0)
+    assert mod.sacct_read("a070.anvil\nsacct 41: CANCELLED by 7012|1797278432\n", "41") == ("CANCELLED", 1797278432.0)
+    assert mod.sacct_read("a070\nsacct 41: none\n", "41") == (None, None) and mod.sacct_read("", "41") == (None, None)
+    assert mod.sacct_read("RUNNING|Unknown\n", "41") == ("RUNNING", None)
+    assert mod.sacct_read("OUT_OF_MEMORY|1797278432\n", "41") == ("OUT_OF_MEMORY", 1797278432.0)
+    at = 1797278430.0
+    got: list[dict] = []
+
+    def ex(name, ok, detail, *, info=False):
+        got.append({"name": name, "ok": bool(ok), "info": info, "detail": detail})
+
+    for state, end in (("CANCELLED", at + 2), ("CANCELLED", at - 25), ("CANCELLED", at + 31), ("CANCELLED", at - 90),
+                       ("CANCELLED", None), ("RUNNING", None), (None, None), ("COMPLETED", at + 1)):
+        mod._sacct_expectation(ex, "e", {"job": "41", "state": state, "end": end, "end_at": at, "via": "run_shell"})
+    assert [(g["ok"], g["info"]) for g in got] == [(True, False), (True, False), (False, False), (False, False),
+                                                   (False, True), (False, True), (False, True), (False, False)]
+    assert "another cancel" in got[2]["detail"] and "parsl's idle release" in got[3]["detail"]
+    # review round 3: still live long after the answer is no lagging accounting — the cancel did not happen
+    assert mod.SACCT_LAG_S == 300.0
+    got.clear()
+    for state, read_at in (("RUNNING", at + 301), ("RUNNING", at + 120), (None, at + 400), ("CANCELLED", at + 400)):
+        mod._sacct_expectation(ex, "e", {"job": "41", "state": state, "end": at + 2 if state == "CANCELLED" else None,
+                                         "end_at": at, "via": "the pool's row", "read_at": read_at})
+    assert [(g["ok"], g["info"]) for g in got] == [(False, False), (False, True), (False, True), (True, False)]
+    assert "did not happen" in got[0]["detail"] and "301 s after" in got[0]["detail"]
+
+
+def test_the_pool_rows_command_reads_the_earlier_job_within_its_task_walltime():
+    mod = _module()
+    cmd = mod.pool_cmd("41")
+    assert "env SLURM_TIME_FORMAT=%s sacct -j 41 -n -X -P -o State,End" in cmd and cmd.count("timeout 4 ") == 1
+    assert 'echo "sacct 41: ' in cmd
+    # at its worst: 3 reads of at most 4 s, 4 s apart: 24 s, within POOL_TASK_S with a margin; else 20 s, as before
+    assert mod.POOL_TASK_S - 5 >= 3 * (4 + 4) and "r=$((t0 + 20 - $(date +%s)))" in cmd
+    assert mod.pool_cmd(None) == mod.pool_cmd("41; rm -rf ~") == "hostname; sleep 20"   # never an unchecked id
+    bash = shutil.which("bash")
+    if bash is not None:
+        assert subprocess.run([bash, "-n", "-c", cmd], capture_output=True).returncode == 0
+
+
+async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_tiers_world(monkeypatch):
+    """Both session blocks and the pool through the check's own steps, against the unit tier's facility world (the
+    REAL MEPFacility with Anvil's published template, a FakeExchange, a runner whose check answers from Slurm job 41
+    then 42): each block placed with its steward, its lay-down landed, its steward heard and answering from its host,
+    stopped through its end(); the second with the first's key and config; the pool's envelope counting EVERY block
+    of the run, its abort through its stewards, never down."""
+    import dataclasses
+    import json
+
+    from hpc_bridge import pool, stewards
+    from tests.swarm_world import FakeClock, FakeExchange
+    from tests.test_facility_cores import ANVIL_SCHEMA, ANVIL_TEMPLATE
+    from tests.test_server import _DoneFuture, _Res
+    from tests.test_stewards_blocks import _Steward
+    from tests.test_stewards_mep import _mep
+
+    mod = _module()
+    a = mod.parse(["--route", "facility", "--pool-test", "--state-dir", "/tmp/x", "--academy-home", "/tmp/y",
+                   "--account", ACCOUNT])
+    plan, no = mod.plan_of(a, None)   # (both at once is over the bound: the live runs split them; the steps are the same)
+    assert plan is not None and plan.blocks == 2 and plan.pool and [r for r in no if "academy" not in r] == [
+        "spend: at most 1.23 SU, over the check's 1.0 SU — the pool fits beside one session block only: "
+        "--no-second-block, or leave the pool out"], no
+    hub = FakeExchange(FakeClock())
+    monkeypatch.setattr("hpc_bridge.login.exchange_token", lambda app_factory=None: None)
+    app = await _mep(monkeypatch, hub, on=True, footprint=False, template=ANVIL_TEMPLATE, schema=ANVIL_SCHEMA,
+                     eid="anvil")
+    check = mod.FacilityCheck(plan, a, mod.Secrets())
+    check.app = app
+    check.say = lambda line: None
+    monkeypatch.setattr(mod, "POLL_S", 0)
+    monkeypatch.setattr(mod, "ABORT_AGAIN_S", 0)
+    monkeypatch.setattr(stewards, "ENDING_GRACE_S", 0.0)                     # block 2 need not wait out block 1's
+    monkeypatch.setattr(mod, "SACCT_WAIT_S", 10)
+    sacct_reads: list[str] = []
+    real_submit = app.lay.submit
+
+    def sent(command) -> str:                                                 # the session shell sends it encoded
+        return " ".join(base64.b64decode(m).decode(errors="replace")
+                        for m in re.findall(r"printf %s '?([A-Za-z0-9+/=]{8,})'? \| base64 -d", str(command)))
+
+    def submit(command):                                                      # block 1's job, read from block 2
+        if "SLURM_TIME_FORMAT=%s sacct -j 41 -n -X -P -o State,End" in sent(command):
+            sacct_reads.append(command)
+            if len(sacct_reads) > 1:                                          # the accounting catches up on read 2
+                end = int(check.blocks[0]["end_at"]) + 2                      # 2 s after its steward's end() answer
+                return _DoneFuture(_Res(0, f"CANCELLED by 7012|{end}\n", ""))
+            return _DoneFuture(_Res(0, "RUNNING|Unknown\n", ""))
+        return real_submit(command)
+
+    app.lay.submit = submit
+    real_read = stewards.read
+    started: dict[tuple, object] = {}
+
+    async def read(a_, kind, ref, *, budget_s=stewards.READ_S):   # a steward starts on the node once its block runs
+        box = app.ledger.steward_box(kind, ref) or {}
+        job = "501" if kind == "campaign" else app.lay._canary.worker_job
+        if box.get("mailbox") and (kind, job) not in started:
+            s = _Steward(hub, box["mailbox"], job=job, host="ok")
+            s.started()
+            started[(kind, job)] = s
+        return await real_read(a_, kind, ref, budget_s=budget_s)
+
+    monkeypatch.setattr(stewards, "read", read)
+    envelopes: list[dict] = []
+    real_open = pool.open_campaign
+
+    async def open_campaign(app_, **kw):
+        envelopes.append(dict(kw.get("envelope") or {}))
+        return await real_open(app_, **kw)
+
+    monkeypatch.setattr(pool, "open_campaign", open_campaign)
+    b1 = await check.run_facility_block(1)
+    app.lay._canary = dataclasses.replace(app.lay._canary, worker_job="42")   # the next block: another job
+    b2 = await check.run_facility_block(2)
+    monkeypatch.setattr(pool, "SEND_GRACE_S", 0.0)                           # drained at once once its row is back
+    await check.run_pool()
+    names = {e["name"]: e for e in check.expectations([], False)}
+    failed = {n: e["detail"] for n, e in names.items() if not e["ok"] and not e.get("info")}
+    assert not failed, failed
+    assert {"block1.end_accepted", "block2.same_key_and_user_endpoint", "block2.a_new_job",
+            "pool.end_accepted_once_drained", "pool.never_down"} <= set(names)
+    assert b1["job"] == "41" and b2["job"] == "42" and b1["key"] == b2["key"] and b1["lay_down"] == "ready"
+    assert b1["stop"]["notice"].startswith("END ACCEPTED BY ITS STEWARD") and b2["stop"]["status"] == "draining"
+    assert "`scancel 41`" in b1["stop"]["notice"]                             # the user's own, if it is still listed
+    read_at = b2["earlier_sacct"].pop("read_at")                              # the last read's, sent after the answer
+    assert isinstance(read_at, float) and read_at >= b1["end_at"]
+    assert b2["earlier_sacct"] == {"job": "41", "state": "CANCELLED", "end": float(int(b1["end_at"]) + 2),
+                                   "end_at": b1["end_at"], "reads": ["RUNNING", "CANCELLED"],
+                                   "via": "run_shell"}                        # the scheduler's truth, read again
+    assert names["block2.earlier_job_cancelled_at_its_steward_end"]["ok"]
+    assert "41" in check.pool["command"] and "sacct -j 41 -n -X -P -o State,End" in check.pool["command"]
+    assert [e["max_jobs"] for e in envelopes] == [3, 3]                       # every block of the run counted
+    assert TOKEN not in json.dumps(check.report([]), default=str)

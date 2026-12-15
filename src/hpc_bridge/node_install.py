@@ -46,7 +46,8 @@ def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
     """counterpart.json: the exchange the node program reaches, and the facility's `node_proxy` (its details or
     catalog entry: the one way in), which is the node program's alone."""
     cfg: dict[str, Any] = {"exchange": exchange_url}
-    if (proxy := getattr(getattr(app.facility, "profile", None), "node_proxy", None)):
+    if (proxy := getattr(getattr(app.facility, "profile", None), "node_proxy", None)
+            or getattr(app.facility, "node_proxy", None)):   # (a facility endpoint's: its catalog entry's own)
         cfg["proxy"] = str(proxy)
     return cfg
 
@@ -59,7 +60,7 @@ _SHA_OF_CP = ('h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 
               '| cut -c1-64)')
 
 
-def install_cmd(cfg: dict[str, Any]) -> str:
+def install_cmd(cfg: dict[str, Any], *, python: bool = False) -> str:
     """One POSIX command for the free login shape: the counterpart's directory (0700), counterpart.py (the shipped
     file, written again only when its sha256 differs), its venv with academy-py (built once, ON THE LOGIN NODE, with
     the user's `uv`, a Python >= 3.10; marked `.ready` when whole), counterpart.json (`cfg`). The venv build reaches
@@ -72,13 +73,20 @@ def install_cmd(cfg: dict[str, Any]) -> str:
     session_shell's base64 and ShellFunction's single `bash -c` argument, which Linux caps at 128 KiB (MAX_ARG_STRLEN);
     uncompressed, the node program with its steward role (~78 KB) made that argument ~141 KB, and the install never
     ran (live on Anvil, 2026-12-14). `MAX_CMD_BYTES` bounds what this returns. Last, it prunes what the block stewards
-    leave under jobs/ that is older than 7 days (`PRUNE_JOBS`)."""
+    leave under jobs/ that is older than 7 days (`PRUNE_JOBS`).
+
+    `python`: it runs on a facility endpoint's compute node (counterpart.lay_down, which sets HPCB_PY to the worker's
+    own interpreter), where `uv` may be missing: with no `uv`, the venv is built by `$HPCB_PY -m venv` and its pip. The
+    login shape's command (python False) is the same text as before."""
     src = shipped()
     sha = hashlib.sha256(src).hexdigest()
     b64 = base64.b64encode(gzip.compress(src, mtime=0)).decode()
     cfg64 = base64.b64encode(json.dumps(cfg, sort_keys=True).encode()).decode()
     build = (f'rm -rf "$d/venv" && "$u" venv "$d/venv" --python ">=3.10" && "$u" pip install --python '
              f'"$d/venv/bin/python" "{ACADEMY}" && touch "$d/venv/.ready"')
+    if python:
+        build = (f'if [ -x "$u" ]; then {build}; else rm -rf "$d/venv" && "$HPCB_PY" -m venv "$d/venv" && '
+                 f'"$d/venv/bin/python" -m pip install -q "{ACADEMY}" && touch "$d/venv/.ready"; fi')
     if cfg.get("proxy"):
         p = shlex.quote(str(cfg["proxy"]))
         build = (f"{{ {build}; }} || ( export https_proxy={p} http_proxy={p} HTTPS_PROXY={p} HTTP_PROXY={p}; "
@@ -107,13 +115,15 @@ def install_cmd(cfg: dict[str, Any]) -> str:
 PRUNE_JOBS = 'find "$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null; '
 
 
-async def write_credential(app: AppCtx, tok: str) -> None:
+async def write_credential(app: AppCtx, tok: str, expires_at: float | None = None) -> None:
     """The exchange token into the node program's 0600 file (`credential`, in a 0700 directory), by a FUNCTION task
     on the login shape: never in a shell's text (another user's `ps` on the login node would show it). The function
     (counterpart.write_secret) goes as its source (`runner.submit_function`), the secret as its argument: the endpoint
-    has no hpc_bridge, and Python 3.14's dill cannot pickle code."""
+    has no hpc_bridge, and Python 3.14's dill cannot pickle code. Its expiry, when known, goes beside it
+    (`credential.exp`); unknown, an older one is removed — a steward then tries the token
+    (counterpart.usable_credential)."""
     from . import counterpart, warmth
 
     runner = warmth._runner_for(app, "login")
-    fut = runner.submit_function(counterpart.write_secret, f"{COUNTERPART_DIR}/credential", tok)
+    fut = runner.submit_function(counterpart.write_secret, f"{COUNTERPART_DIR}/credential", tok, expires_at)
     await asyncio.to_thread(fut.result, 120)

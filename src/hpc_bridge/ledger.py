@@ -2425,17 +2425,22 @@ class Ledger:
         return [dict(r) for r in self._con.execute("select * from steward where kind = ? and ref = ? order by "
                                                    "coalesce(started_at, last_heard), rowid", (kind, ref))]
 
-    def boxes_to_close(self) -> list[dict[str, Any]]:
+    def boxes_to_close(self, kind: str | None = None, ref: str | None = None) -> list[dict[str, Any]]:
         """The open mailboxes whose record the scheduler says ended: a job in JOB_ENDED (the meter's reading), a block
-        record with `ended_at` set, a campaign closed. Oldest first."""
+        record with `ended_at` set — and no OPEN block record whose row has the same mailbox (a facility block's
+        mailbox serves its session's successive blocks on the same terms: hpc_bridge.stewards) —, a campaign closed.
+        Oldest first. `kind` and `ref`: that one row only (asked again just before a close terminates anything)."""
         ended = ", ".join(repr(s) for s in JOB_ENDED)
+        one, args = ("and b.kind = ? and b.ref = ? ", (kind, ref)) if kind is not None else ("", ())
         return [dict(r) for r in self._con.execute(
-            "select b.* from steward_box b where b.closed_at is null and b.mailbox is not null and ("
+            f"select b.* from steward_box b where b.closed_at is null and b.mailbox is not null {one}and ("
             f"(b.kind = 'job' and exists (select 1 from job j where j.id = b.ref and j.state in ({ended}))) or "
             "(b.kind = 'block' and exists (select 1 from block k where k.endpoint_id || '/' || k.request = b.ref "
-            "and k.ended_at is not null)) or "
+            "and k.ended_at is not null) and not exists (select 1 from steward_box b2 join block k2 on "
+            "k2.endpoint_id || '/' || k2.request = b2.ref where b2.kind = 'block' and b2.mailbox = b.mailbox "
+            "and k2.ended_at is null)) or "
             "(b.kind = 'campaign' and exists (select 1 from campaign m where m.id = b.ref and m.state = 'closed'))"
-            ") order by b.created_at")]
+            ") order by b.created_at", args)]
 
     def close_box(self, kind: str, ref: str, now: float | None = None) -> None:
         """The record's mailbox and its stewards' were terminated on the exchange."""

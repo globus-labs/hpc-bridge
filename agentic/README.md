@@ -62,7 +62,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 149 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 150 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -138,6 +138,7 @@ agentic/
                            `stewards` — "Steward cells" below): steward_job_exit · steward_job_cancel ·
                              steward_job_walltime · steward_no_exchange · steward_node_lost · steward_block_idles_out ·
                              steward_channel_ssh_abort
+                           stewards on a facility endpoint (scripted, `stewards_pbs_mep`; step 5): steward_end_drains_first
                            manual only (retired from sweeps; run by hand): aurora_pbs_bringup · idle_release_kill
   runs/                  ← per-run provenance bundles (gitignored): record.json ·
                            messages.jsonl (full stream incl. thinking) · transcript.md ·
@@ -584,6 +585,28 @@ HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_s
 `HPCB_JAIL_IMAGE=<an existing image> HPCB_SKIP_BUILD=1`. It mounts this checkout's `src`, `skills`, `agentic/harness` and
 `agentic/scenarios` read-only over the image's, and runs the server's `uv run` with `UV_NO_SYNC=1 UV_OFFLINE=1`. The
 image's venv must already hold every dependency the code needs: a missing one fails the server's start.
+
+**A facility endpoint's steward** (step 5, `Planned/Stewards.md` §14): one more scripted cell, `steward_end_drains_first`,
+on the layered profile `stewards_pbs_mep` (`pbs_mep` + an exchange + stewards on; it needs what `pbs_mep` needs:
+`HPCB_MEP_EMAIL` and the owner's Globus login). The profile builds the node program's venv on the mapped account's home
+from the login node at boot (`setup.d/login-stewards.sh`), and its catalog says its queues hand out whole nodes, as
+Polaris's do (so the footprint rule places a steward). The cell, leg 1: the block up and its steward registered for the
+job (`steward.up`, read by a command on the block), then a command of ours freezes the block's worker pool and a checked
+`ensure_endpoint_up` leaves a check of ours queued — `stop_endpoint` sends no `end()` (NO CANCEL WAS ISSUED, naming the
+queued check), and once the pool thaws the same terms again find the SAME job up (nothing ended it); leg 2, drained:
+its steward registered, `stop_endpoint` — `end()` accepted, the answer leading with END ACCEPTED BY ITS STEWARD and
+naming the job first-hand — and 90 s with no block of the mapped account queued or running. It runs again on one
+stack: each cell has its own exchange, and a block's steward waits for its own block's lay-down, which writes the
+run's counterpart.json first. Run end to end twice on one freshly booted side stack (2026-12-14, review round 2, this
+checkout mounted on `hpc-bridge-agentic-stopask`): RESULT OK both times — `not_drained_no_end`, `drained_end_named`,
+`steward_evidence_first_hand`, `scope_floor`, `world:steward_ended_no_relaunch` (jobs `0.pbsserver`, then
+`1.pbsserver`: stop 1 sent no `end()` and the job was up again for leg 2; then its steward accepted `end()`, and nothing
+was relaunched).
+
+```bash
+agentic/fakecluster/bin/up.sh --profile stewards_pbs_mep
+HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep ./agentic/run_smoke.sh steward_end_drains_first
+```
 
 ## Agent cells: sizing and envs driven by a model (`harness/agent_cells.py`, `harness/agent_checks.py`)
 

@@ -144,6 +144,11 @@ class MEPFacility:
         # The registry's allocation unit in Slurm's billing (catalog `Defaults.allocation_units`): the terms quote a
         # block's cost in it (hpc_bridge.terms). None: billing units.
         self.allocation_units: AllocationUnits | None = None
+        # How its compute nodes reach the stewards' exchange (catalog `Compute.node_exchange`: direct | proxy | none;
+        # None unknown, which means try) and the proxy a steward's own traffic takes (`node_proxy`):
+        # hpc_bridge.stewards.
+        self.node_exchange: str | None = None
+        self.node_proxy: str | None = None
 
     def block_size(self, uec: dict, *, consumer: bool = False) -> Any:
         """What a block of the compute config `uec` holds here, read from what this facility RECEIVES (`dispatch_uec`,
@@ -310,6 +315,8 @@ class MEPFacility:
         fac.allocation_units = getattr(d, "allocation_units", None)
         fac.worker_env = getattr(c, "worker_env", None)
         fac.verification = getattr(entry, "verification", None)
+        fac.node_exchange = getattr(c, "node_exchange", None)
+        fac.node_proxy = getattr(c, "node_proxy", None)
         return fac
 
     def _pinned_gce_version(self) -> str | None:
@@ -469,8 +476,19 @@ class MEPFacility:
         server's account/partition logic keys on it (dropping it there silently skipped the account the user
         confirmed; Anvil live, 2026-09-04) — but a strict schema would reject it on the wire. A memory above its cores'
         per-core share on a partition the registry knows raises the cores sent (resources.cores_for_memory: the count
-        Slurm would raise the job to — the Anvil live test of 2026-11-10)."""
-        return MEPFacility._wire(self, uec, cover=True)   # (called unbound by a duck-typed facility too)
+        Slurm would raise the job to — the Anvil live test of 2026-11-10). A block's steward (stewards.KEY, carried in
+        the runtime config and popped here, never sent as it is) becomes worker_init text after the rest is mapped:
+        the snippet's facility form, then the config's own worker_init (stewards.into_facility_wire). A config without
+        the key is sent exactly as before."""
+        from .. import stewards
+
+        steward = uec.get(stewards.KEY)
+        if stewards.KEY in uec:
+            uec = {k: v for k, v in uec.items() if k != stewards.KEY}
+        wire = MEPFacility._wire(self, uec, cover=True)   # (called unbound by a duck-typed facility too)
+        if steward is None:
+            return wire
+        return stewards.into_facility_wire(self, wire, steward, walltime=uec.get("walltime"))
 
     def _wire(self, uec: dict, *, cover: bool) -> dict:
         # facility-defined key names (NeSI: account -> ACCOUNT_ID, walltime -> WALL_TIME), applied here and only

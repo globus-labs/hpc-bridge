@@ -1231,6 +1231,11 @@ async def _provision(
             rt.pilots = rt.pilots.without({rt.pilots.subject, job})
     if block == "warm":
         _forget_presumed(rt)
+        from . import stewards
+
+        # a facility endpoint's block with a steward: its credential and the node program's install, by one task to
+        # it once its first worker answered (scheduled, never awaited here; stewards off or no key: nothing)
+        stewards.lay_down_soon(app, shape, rt)
     if checked and block != "warm" and _job_may_exist(rt):  # its job may be queued: held, never voided (#212)
         if rt.block.may_be_queued is None and rt.last_canary is not None:
             # marked on the durable record: a later server names it and never reuses it (earlier._reusable)
@@ -2290,12 +2295,26 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     confirmation over a block already answering, or with our work on it, must not move to a new user endpoint and
     abandon that block. The runner is rebuilt for the new config. Its steward (hpc_bridge.stewards): the placement the
     call prepared before its lock (`stewards.PREPARED`) is taken here, in the same config — its key set, or none; with
-    stewards off nothing changes. Callers hold app.lock."""
-    if not (getattr(app.facility, "fresh_ueps", False) is True and _has_login_shape(app) and _billable(rt)):
+    stewards off nothing changes. Callers hold app.lock.
+
+    A facility endpoint keeps its template, so no block request is drawn there: the config is the user endpoint. Its
+    steward key (stewards.use_facility_block) is one per session and terms — a record of this session on the same terms
+    taken over with its own key (whatever the flag), else the call's prepared placement — set only where no block of
+    ours is up on the config as it is (the same guard, stewards.key_may_change: a key changed under a block would
+    abandon it). `stewards.facility_send_key` is the one answer to which key that is; must_ask reads it too."""
+    from . import stewards
+
+    if not _has_login_shape(app):
+        if _billable(rt) and rt.user_endpoint_config.get("compute"):
+            before = rt.user_endpoint_config.get(stewards.KEY)
+            stewards.use_facility_block(app, shape, rt)
+            if rt.user_endpoint_config.get(stewards.KEY) != before:
+                rt.runner_stale = True
+        return
+    if not (getattr(app.facility, "fresh_ueps", False) is True and _billable(rt)):
         return
     if rt.block.since is not None or rt.inflight or _live_task_handles(app, shape):
         return
-    from . import stewards
 
     # a whole number (digits only once the template renders it `| int`, whatever a config carries): the user endpoint's
     # own log names it from its start (the template's endpoint_setup line), which is how a stop finds that endpoint
@@ -2578,7 +2597,7 @@ def _resolve_left(app: AppCtx, shape: str, rt: ShapeRuntime, now: float,
     held = queued_cause(rt.block.may_be_queued) if rt.block.may_be_queued is not None else None
     base = LeftBlock(endpoint_id=app.state.endpoint_id, job=None, until=None, left_at=now, how=how,
                      check_queued=queued, partition=uec.get("partition"), account=uec.get("account"),
-                     multi=not _single_block(rt), held=held)
+                     multi=not _single_block(rt), held=held, steward=_key_box(uec))
 
     def answered(seen: float, job: str | None, check_queued: bool) -> LeftBlock:  # a block seen only by a check
         until = seen + idle + _RELEASE_BOUND_S if idle else None
@@ -2726,8 +2745,23 @@ def _take_left(app: AppCtx, rt: ShapeRuntime, job: str | None) -> None:
     app.left_blocks = [
         b for b in app.left_blocks
         if b.kind == "held" or not (b.endpoint_id == eid and ((job is not None and b.job == job) or (
-            _single_block(rt) and (b.partition, b.account) == (uec.get("partition"), uec.get("account")))))
+            _single_block(rt) and _same_uep(b, uec))))
     ]
+
+
+def _key_box(uec: dict) -> str | None:
+    """The steward key's mailbox a config carries (hpc_bridge.stewards.KEY), or None."""
+    from . import stewards
+
+    key = uec.get(stewards.KEY)
+    return str(key.get("mailbox")) if isinstance(key, dict) and key.get("mailbox") else None
+
+
+def _same_uep(b: LeftBlock, uec: dict) -> bool:
+    """A left block is of the facility user endpoint config `uec` asks for: the same partition and account — and the
+    same steward key, which on a facility endpoint is one per session and terms (hpc_bridge.stewards), so a block of
+    another key is another user endpoint even on the same partition and account."""
+    return (b.partition, b.account, b.steward) == (uec.get("partition"), uec.get("account"), _key_box(uec))
 
 def _known_block_job(app: AppCtx, rt: ShapeRuntime | None) -> tuple[str | None, bool]:
     """The scheduler job of a CONFIRMED block of this shape's partition and account, not presumed gone, for the
@@ -2742,7 +2776,7 @@ def _known_block_job(app: AppCtx, rt: ShapeRuntime | None) -> tuple[str | None, 
     now, uec = time.monotonic(), rt.user_endpoint_config
     for b in reversed(_prune_left(app, now)):
         if (b.endpoint_id == app.state.endpoint_id and b.job and b.verified
-                and (b.partition, b.account) == (uec.get("partition"), uec.get("account"))
+                and _same_uep(b, uec)
                 and (b.until is None or b.until > now)):
             return b.job, False
     return None, False
