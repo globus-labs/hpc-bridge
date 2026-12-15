@@ -1115,10 +1115,19 @@ def facility_directives(app: AppCtx, sched: str) -> list[str]:
     filesystems is required to be set": a Crux submit_job, 2026-12-10). A job's and a swarm's script carry them first,
     so the script's own directives, after them, win any option both set (sbatch and qsub take the last). They never set
     the terms anyway: an SSH entry's lines that would are dropped at read (`CatalogEntry._no_terms_in_extra`), and
-    details= that would are refused (`binding._directive_details`)."""
+    details= that would are refused (`binding._directive_details`).
+
+    An SSH facility's lines are its profile's; a facility endpoint's, its entry's own for the facility template
+    (`MEPFacility.scheduler_options`: Polaris's facility route, 2026-12-14). A facility endpoint's lines may size its
+    blocks (its template sizes them), so a line that sets any of a job's terms is left out: a job's size is its own."""
+    from .catalog.entry import scheduler_terms_directive
+
     prefix = "#PBS" if sched == "pbs" else "#SBATCH"
-    opts = getattr(getattr(app.facility, "profile", None), "scheduler_options", None) or ""
-    return [ln.strip() for ln in str(opts).splitlines() if ln.strip().startswith(prefix + " ")]
+    prof = getattr(app.facility, "profile", None)
+    opts = (getattr(prof, "scheduler_options", None) if prof is not None
+            else getattr(app.facility, "scheduler_options", None)) or ""
+    return [ln.strip() for ln in str(opts).splitlines() if ln.strip().startswith(prefix + " ")
+            and (prof is not None or scheduler_terms_directive(ln) is None)]
 
 
 def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadline: float,

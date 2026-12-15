@@ -41,6 +41,10 @@
     nodes_per_block: 1
     init_blocks: 1
     max_blocks: 1
+    extra:                          # the facility template's own keys, sent as given
+      # the template's own default, stated: a template default reaches only the blocks it renders, and a
+      # job's or a swarm's script needs it too (jobs.facility_directives; qsub refuses a job without it)
+      scheduler_options: "#PBS -l filesystems=home"
     # Polaris's compute nodes, all alike (ALCF's system docs): 1 AMD EPYC Milan (32 cores), 512 GB, 4 NVIDIA A100;
     # jobs get whole nodes. A campaign's gpus= pins one worker per GPU, at most these 4 (batch phase 3b).
     partitions:

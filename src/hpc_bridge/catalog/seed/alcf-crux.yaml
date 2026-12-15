@@ -41,6 +41,10 @@
     nodes_per_block: 1
     init_blocks: 1
     max_blocks: 1
+    extra:                          # the facility template's own keys, sent as given
+      # the template's own default, stated: a template default reaches only the blocks it renders, and a
+      # job's or a swarm's script needs it too (jobs.facility_directives; qsub refuses a job without it)
+      scheduler_options: "#PBS -l filesystems=home"
     # Crux's queues, read live 2026-12-10 (free, read-only: qstat -Q, qstat -Qf, pbsnodes -a). 256 nodes alike: 256
     # CPUs as PBS counts them (ncpus: 2× AMD EPYC 7742, 128 cores, 2 threads each, lscpu on a block) and 251 GiB. The 244 general nodes are `force_exclhost`
     # (a job gets whole nodes, whatever it asks for); the other 12 are single users' own nodes behind their own queues,

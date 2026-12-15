@@ -6,6 +6,17 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **submit_job and swarms on Polaris's and Crux's facility routes name their filesystems: qsub no longer refuses
+  every job there** (vault `Modules/jobs.md`; `jobs.facility_directives`, `MEPFacility.scheduler_options`, seeds
+  `alcf-polaris.yaml`, `alcf-crux.yaml`; proof `tests/test_facility_routes.py`). 0.1.35 (#318) put the facility's own
+  directive lines at the top of a job's and a swarm's script, but read them from an SSH route's profile only. A facility
+  endpoint has no profile, and its entry left `#PBS -l filesystems=home` to the facility template's default, which
+  reaches only the blocks the template renders. So every submit_job on those two routes was refused ("Resource:
+  filesystems is required to be set"). Now a job's or a swarm's script on a facility route carries its entry's own
+  `defaults.extra` scheduler_options, minus any line that sets one of the job's terms or its size. Both entries state
+  the line, so their blocks are sent it too. It is the template's default value, but the sent config changes, so the
+  next block on either route starts a fresh user endpoint. Every ALCF PBS route, either kind, is now checked to name its
+  filesystems in a job's script. Aurora and Sophia (SSH only) already did in 0.1.35.
 - **A block submit that exited 0, printed a job receipt or timed out no longer voids the spend confirmation: its job
   may exist**
   (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;
