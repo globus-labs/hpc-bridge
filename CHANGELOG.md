@@ -179,6 +179,26 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **In Claude Code, each hpc-bridge call reads as its one-line summary** (Layer 2; vault `Modules/display-mod.md`,
+  `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`, `hooks/answer.ts`, `hooks/hooks.json`;
+  proof `hooks/display.test.tsx` under `claude plugin test .`, on answers `scripts/display_mod_fixtures.py` records
+  from the server, and `tests/test_display_mod.py`). The plugin ships a Claude Code mod, a hooks module named in
+  hooks.json beside the credential guard. Old → new, for hpc-bridge's tools only:
+  - a call's result (VS Code's table of the answer's first four fields; the terminal's JSON) → the answer's `summary`,
+    and under it, dim, at most three short facts the summary does not say (`complete · block warm`); the full view
+    (ctrl+o, `--verbose`) and an errored call are drawn as before;
+  - a run of calls folded in the terminal, "Called plugin:hpc-bridge:endpoint 3 times" → `hpc-bridge · polaris ·
+    compute block up on debug · job 1.pbsserver · session 0.42 NH  (3 calls)` (the latest finished call's summary;
+    `· 1 running` while one runs); a run with any other tool is left alone;
+  - on a phone, a finished call's summary as one quiet line under its row;
+  - the status line: `hpc-bridge · polaris · compute block warm · session 0.42 NH` after each answer (the facility a
+    connect bound, the compute block while it is up or coming up, the session's spend above 0), cleared while nothing
+    is known, never set in a run that draws nothing.
+
+  Display only: no call is changed, refused or answered, and nothing is written or fetched. It reads only `summary`
+  and listed fields in the shapes the server gives them, never a command's output, a link, a typed facility or the
+  notice. The MCP server is unchanged; an older Claude Code registers the guard and passes over the module, and every
+  other host is unaffected. No `engines` range is declared: a copy outside one is turned off whole.
 - **A tool's structured answer leads with the same line, then the fields a person needs** (vault `Modules/display.md`
   "Which fields lead", `server.md`, `models.md`, `Reference/The MCP tools.md`; `models.ToolAnswer`,
   `server._install_headlines`; proof `tests/test_display.py`, `agentic/harness/test_headline_results.py`). A host that
