@@ -191,11 +191,11 @@ export function groupLine(calls: readonly GroupCall[]): { summary: string; count
   return { summary: latest.summary, count }
 }
 
-// ---- the status line -----------------------------------------------------------------------------------------------
+// ---- the line above the prompt --------------------------------------------------------------------------------------
 
 /**
- * What the status line says, kept between answers: the bound facility (from a connect that bound one), the compute
- * block while it is warm or coming up, and the session's spend above 0 (the session's, across facilities).
+ * What the line above the prompt says, kept between answers: the bound facility (from a connect that bound one), the
+ * compute block while it is warm or coming up, and the session's spend above 0 (the session's, across facilities).
  */
 export type Bound = { facility?: string; block?: string; spend?: string }
 
@@ -235,8 +235,8 @@ function onLogin(input: unknown): boolean {
   return input.shape === 'login' || (typeof input.task_id === 'string' && input.task_id.startsWith('login-'))
 }
 
-/** The status line's text, or undefined (clear it) while nothing is bound, up or spent. */
-export function statusText(bound: Bound): string | undefined {
+/** The line above the prompt, or undefined (no line) while nothing is bound, up or spent. */
+export function bandText(bound: Bound): string | undefined {
   const parts = [bound.facility, bound.block, bound.spend].filter((part): part is string => part !== undefined)
   return parts.length > 0 ? ['hpc-bridge', ...parts].join(' · ') : undefined
 }

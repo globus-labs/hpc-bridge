@@ -258,31 +258,19 @@ test('a spend figure is written exactly as the server writes it (display._num: a
     .toEqual([undefined, undefined, 'session 0.5 SU', 'session 0.5'])
 })
 
-describe('the status line: the bound facility, the compute block while it is up, the session\'s spend', () => {
-  /** Lets the plugin's status update, made after the call returned, land. */
-  async function settle() {
-    for (let i = 0; i < 5; i += 1) {
-      await new Promise<void>(resolve => setTimeout(resolve, 5))
-    }
+describe('the band above the prompt: the bound facility, the compute block while it is up, the session\'s spend', () => {
+  const BAND = {
+    hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 100,
+    scroll: { offset: 0, bodyRows: 10 }, view: {},
   }
 
   /**
-   * The engine beneath: each call answers what it is told to (a recorded answer, or one changed), a status the plugin
-   * sets is kept, and `session.surfaces` answers once `gate` resolves.
+   * The engine beneath: each call answers what it is told to (a recorded answer, or one changed); the band is
+   * mounted on each surface named (`engineDraws` stands for what the engine draws there: no row of the plugin's).
    */
-  function session(on: On, surfaces: readonly ('terminal' | 'vscode')[], gate: Promise<void> = Promise.resolve()) {
-    const shown: (string | undefined)[] = []
+  async function session($: Engine, on: On, surfaces: readonly Surface[] = ['terminal']) {
     let answering: { name: Name; output?: string } = { name: 'ensureUp' }
-    on('session.surfaces', async () => {
-      await gate
-
-      return { value: surfaces }
-    })
-    on('ui.status', (_, e) => {
-      shown.push(e.text)
-
-      return { value: undefined }
-    })
+    engineDraws(on)
     on('tool.call', () => {
       const result = ANSWERS[answering.name].result
 
@@ -290,50 +278,72 @@ describe('the status line: the bound facility, the compute block while it is up,
         ? { result: result.content[0].text, isError: true }
         : { result: answering.output ?? stored(answering.name) }
     })
+    const bands = []
+    for (const surface of surfaces) {
+      bands.push(await $.ui.mount({ plugin: PLUGIN, surface, component: 'AbovePrompt', props: BAND }))
+    }
+    const band = bands[0]!
 
-    async function answer($: Engine, name: Name, output?: string, input: Record<string, unknown> = ANSWERS[name].input) {
+    /** The band's row after this call: its text, or undefined where the plugin draws none (the engine's `engine`). */
+    async function answer(name: Name, output?: string, input: Record<string, unknown> = ANSWERS[name].input) {
       answering = { name, output }
       const ran = await $.tool.call({ tool: ANSWERS[name].tool, ...input })
-      await settle()
-      return ran
+      return { ran, row: await row() }
     }
 
-    return { shown, answer }
+    async function row(): Promise<string | undefined> {
+      const [text] = await texts(band)
+      return text === 'engine' ? undefined : text
+    }
+
+    return { band, bands, answer, row }
   }
 
   test('follows each answer; an error leaves it; another facility\'s connect drops the block', async ($, on) => {
-    const { shown, answer } = session(on, ['terminal'])
-    await answer($, 'connectNeedsAccount')
-    await answer($, 'ensureProvisioning')
-    await answer($, 'ensureUp')
-    await answer($, 'submitRefused')
-    await answer($, 'connectNeedsAccount') // the same facility again: its block stands
-    await answer($, 'connectAnvil')
-    await answer($, 'ensureUp', changed('ensureUp', { summary: 'anvil · compute block up' }))
-    await answer($, 'stopDown')
-    expect(shown).toEqual([
+    const { answer, row } = await session($, on)
+    const rows = [await row()]
+    for (const [name, output] of [['connectNeedsAccount'], ['ensureProvisioning'], ['ensureUp'], ['submitRefused'],
+      ['connectNeedsAccount'], ['connectAnvil'], ['ensureUp', changed('ensureUp', { summary: 'anvil · compute block up' })],
+      ['stopDown']] as [Name, string?][]) {
+      rows.push((await answer(name, output)).row)
+    }
+    expect(rows).toEqual([
+      undefined, // nothing to say yet: no row
       'hpc-bridge · polaris',
       'hpc-bridge · polaris · compute block provisioning',
       'hpc-bridge · polaris · compute block warm · session 0.42 NH',
-      'hpc-bridge · polaris · compute block warm · session 0.42 NH',
+      'hpc-bridge · polaris · compute block warm · session 0.42 NH', // an error leaves it
+      'hpc-bridge · polaris · compute block warm · session 0.42 NH', // the same facility again: its block stands
       'hpc-bridge · anvil · session 0.42 NH', // the session's spend is the session's, across facilities
       'hpc-bridge · anvil · compute block warm · session 0.42 NH',
       'hpc-bridge · anvil · session 0.42 NH',
     ])
   })
 
+  test('a dim row of its own, on any surface that draws the band; no warning, no second name', async ($, on) => {
+    const { bands, answer } = await session($, on, ALL)
+    await answer('ensureUp')
+    for (const band of bands) {
+      const text = await band.find({ type: 'Text' })
+      expect(text?.text).toBe('hpc-bridge · compute block warm · session 0.42 NH')
+      expect(text?.props.dimColor).toBe(true)
+    }
+  })
+
   test('every answer that says the compute block\'s state, and no login-shape one', async ($, on) => {
-    const { shown, answer } = session(on, ['terminal'])
+    const { answer } = await session($, on)
     const cold = changed('runShellExit0', { block_state: 'cold' })
-    await answer($, 'ensureUp')
-    await answer($, 'runShellExit0', cold, { command: 'hostname', shape: 'login' }) // the login node's state
-    // a login task's poll, its spend not known (null): the block and the last figure stand
-    await answer($, 'pollRunning', changed('pollRunning', { block_state: 'cold', session_spend: null }),
-      { task_id: 'login-2' })
-    await answer($, 'pollRunning', changed('pollRunning', { block_state: 'cold' })) // compute-3: the block went cold
-    await answer($, 'ensureUp')
-    await answer($, 'resetSessionCold')
-    expect(shown).toEqual([
+    const rows = [
+      (await answer('ensureUp')).row,
+      (await answer('runShellExit0', cold, { command: 'hostname', shape: 'login' })).row, // the login node's state
+      // a login task's poll, its spend not known (null): the block and the last figure stand
+      (await answer('pollRunning', changed('pollRunning', { block_state: 'cold', session_spend: null }),
+        { task_id: 'login-2' })).row,
+      (await answer('pollRunning', changed('pollRunning', { block_state: 'cold' }))).row, // compute-3: gone cold
+      (await answer('ensureUp')).row,
+      (await answer('resetSessionCold')).row,
+    ]
+    expect(rows).toEqual([
       'hpc-bridge · compute block warm · session 0.42 NH',
       'hpc-bridge · compute block warm · session 0.42 NH',
       'hpc-bridge · compute block warm · session 0.42 NH',
@@ -343,28 +353,63 @@ describe('the status line: the bound facility, the compute block while it is up,
     ])
   })
 
-  test('cleared while nothing is bound, up or spent', async ($, on) => {
-    const { shown, answer } = session(on, ['vscode'])
-    await answer($, 'listFacilities')
-    expect(shown).toEqual([undefined])
+  test('no row while nothing is bound, up or spent, or while a survey holds the band', async ($, on) => {
+    const { answer, band, row } = await session($, on)
+    expect((await answer('listFacilities')).row).toBeUndefined()
+    await answer('ensureUp')
+    expect(await row()).toBeDefined()
+    await band.redraw({ ...BAND, hasSurvey: true })
+    expect(await row()).toBeUndefined()
   })
 
-  test('nothing set where nothing draws (a plain -p run)', async ($, on) => {
-    const { shown, answer } = session(on, [])
-    await answer($, 'ensureUp')
-    expect(shown).toEqual([])
+  test('the call is answered exactly as the engine answered it', async ($, on) => {
+    const { answer } = await session($, on)
+    expect((await answer('ensureUp')).ran).toEqual({ result: stored('ensureUp') })
   })
+})
 
-  test('the call is answered at once, exactly as the engine answered it; the line follows', async ($, on) => {
-    let open = () => {}
-    const gate = new Promise<void>(resolve => {
-      open = resolve
+describe('the diagnostic (HPC_BRIDGE_DISPLAY_DEBUG=1): what the tool sites hand the mod, to the debug log alone', () => {
+  /** A session started with the flag set or not; every line the plugin logs, and where it sent it. */
+  async function start($: Engine, on: On, flag: string | undefined) {
+    const logged: { text: string; to: string }[] = []
+    on('env.get', (_, e) => ({ value: e.name === 'HPC_BRIDGE_DISPLAY_DEBUG' ? flag : undefined }))
+    on('ui.log', (_, e) => {
+      logged.push({ text: e.text, to: e.to })
+
+      return { value: undefined }
     })
-    const { shown, answer } = session(on, ['terminal'], gate) // session.surfaces held until the gate opens
-    expect(await answer($, 'ensureUp')).toEqual({ result: stored('ensureUp') })
-    expect(shown).toEqual([])
-    open()
-    await settle()
-    expect(shown).toEqual(['hpc-bridge · compute block warm · session 0.42 NH'])
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    engineDraws(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    return logged
+  }
+
+  const SKILL = { tool: 'Skill', input: { skill: 'hpc-bridge:driving-hpc' }, isRunning: false, isErrored: false,
+    isInterrupted: false, output: 'secret skill text' }
+  const OURS = { tool: ANSWERS.connectNeedsAccount.tool, input: { facility: 'secret-input' }, isRunning: false,
+    isErrored: false, isInterrupted: false, output: stored('connectNeedsAccount') }
+
+  test('with the flag: every ToolGroup\'s tool names and flags, whatever its tools; never an input or output', async ($, on) => {
+    const logged = await start($, on, '1')
+    const group = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'ToolGroup',
+      props: { calls: [SKILL, OURS, OURS], isActive: false, isExpanded: false, isCallsOnly: true } })
+    expect(await texts(group)).toEqual(['engine']) // the diagnostic draws nothing of its own
+    await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'ToolResult',
+      props: { tool_use_id: 't', tool: ANSWERS.ensureUp.tool, output: stored('ensureUp'), isErrored: false,
+        isExpanded: true } })
+    const lines = logged.map(l => l.text)
+    expect(logged.every(l => l.to === 'debug')).toBe(true)
+    expect(lines).toContain(`hpc-bridge display: ToolGroup surface=terminal active=false expanded=false callsOnly=true `
+      + `calls=[Skill, ${OURS.tool} readable, ${OURS.tool} readable]`)
+    expect(lines).toContain(`hpc-bridge display: ToolResult surface=terminal tool=${ANSWERS.ensureUp.tool} `
+      + `expanded=true errored=false output=string readable=true`)
+    expect(lines.join('\n')).not.toMatch(/secret|polaris|hostname/)
+  })
+
+  test('without the flag: nothing logged', async ($, on) => {
+    const logged = await start($, on, undefined)
+    await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'ToolGroup',
+      props: { calls: [SKILL, OURS], isActive: false, isExpanded: false, isCallsOnly: true } })
+    expect(logged).toEqual([])
   })
 })
