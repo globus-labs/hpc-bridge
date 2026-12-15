@@ -156,6 +156,10 @@ class _FakeRunner:
         """The check still out (as GlobusRunner.pending_check): the last one sent, not resolved."""
         return self.checks[-1] if self.checks and not self.checks[-1].done() else None
 
+    def holds_check(self, check):
+        """`check` is the last one sent and its answer unread (as GlobusRunner.holds_check)."""
+        return bool(self.checks) and self.checks[-1] is check and id(check) not in self.__dict__.get("read", set())
+
     def read_check(self, check):
         """A wait's look (as GlobusRunner.read_check): the landed `check`'s answer, read once — None when it has not
         landed, is not the last one sent, or another call read it already (`canary` hands a landed check back once)."""

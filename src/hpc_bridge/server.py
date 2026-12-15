@@ -1757,9 +1757,13 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
         await asyncio.sleep(min(_WAIT_POLL_S, left))
     if not watch.holds(app, shape):
         rt = app.shapes.get(shape)
-        if app.state.endpoint_id == watch.eid and rt is watch.rt and rt.runner is watch.runner:
-            # the same runtime and runner, only marked for a rebuild: another call read the landed check and it had
-            # failed — its failure is said (what that call recorded), nothing read or rebuilt here
+        holds_check = getattr(watch.runner, "holds_check", None)
+        if (app.state.endpoint_id == watch.eid and rt is watch.rt and rt.runner is watch.runner
+                and watch.check.done() and callable(holds_check) and not holds_check(watch.check)):
+            # the same runtime and runner, the watched check landed and read by another call, which marked the runner
+            # for a rebuild: it had failed — its failure is said (what that call recorded), nothing read or rebuilt
+            # here. Anything else that marks a runner (a new login, a batch row's failed submit, a repair, an adopted
+            # earlier block) is said as what it is: what the wait watched changed (review round 3)
             return _stopped_waiting(first, time.monotonic() - started, shape, "failed",
                                     _dispatch_error_suffix(rt.last_canary))
         return _stopped_waiting(first, time.monotonic() - started, shape, "moved")
@@ -1772,7 +1776,7 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
                                       timeout=max(until - time.monotonic(), 0.0) + _WAIT_MARGIN_S)
     except warmth.WatchMoved as moved:
         return _stopped_waiting(first, time.monotonic() - started, shape, moved.args[0] if moved.args else "moved")
-    except TimeoutError:   # the look could not be made in time (the session's lock held long): said, not waited out
+    except TimeoutError:   # the look could not be made in time (a busy session, a slow service): said, not waited out
         return _stopped_waiting(first, time.monotonic() - started, shape, "late")
     finally:
         warmth.WATCH.reset(token)
@@ -1820,8 +1824,9 @@ _STOPPED_WHY = {
              "see where it stands.",
     "login": "the stored Globus login went away meanwhile, so the check's answer was not read and nothing was sent — "
              "call ensure_endpoint_up, which asks for the login first.",
-    "late": "the check this call waited for has been answered, but the session was busy with another call and this "
-            "one could not read the answer in time — call ensure_endpoint_up to see where the block stands.",
+    "late": "the check this call waited for has been answered, but this call could not read the answer in time (the "
+            "session busy with another call, or a slow service) — call ensure_endpoint_up to see where the block "
+            "stands.",
     "failed": "another call read the check this call waited for, and it had failed{detail}. That call's answer is the "
               "block's; call ensure_endpoint_up to see where it stands.",
 }

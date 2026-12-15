@@ -722,6 +722,11 @@ class GlobusRunner:
             return None
         return fut
 
+    def holds_check(self, check: Any) -> bool:
+        """`check` is still this runner's current check, its answer unread (read only: what `read_check` would read)."""
+        current: Any = self._canary_fut
+        return check is not None and current is check
+
     def read_check(self, check: Any) -> CanaryResult | None:
         """A wait's one look (warmth.WATCH): the answer of `check`, the check the wait watched, once it has landed —
         read once and whatever its age (it answers that very check, dated by its own landing), as `canary` would hand

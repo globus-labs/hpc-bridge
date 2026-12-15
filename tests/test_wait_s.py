@@ -226,10 +226,11 @@ async def test_a_look_that_cannot_be_made_in_time_answers_within_the_margin(monk
     t0 = time.monotonic()
     st = await server._wait_for_block(app, "compute", first, started=t0, wait_s=0.5)
     assert time.monotonic() - t0 < 5 and st.notice.startswith("Stopped waiting after ")
-    # review round 2 (3): its true reason — the check WAS answered; the session was busy — never "not answered yet"
+    # review rounds 2 and 3 (3; 2): its true reason — the check WAS answered, this call could not read it in time —
+    # never "not answered yet", and no blame laid on another call (a slow service can overrun the margin as well)
     head = st.notice.split("As this call began")[0]
     assert "has been answered" in head and "could not read the answer in time" in head
-    assert "not been answered" not in head and "wait_s=60" not in head
+    assert "not been answered" not in head and "wait_s=60" not in head and "was busy" not in head
 
 
 async def test_a_login_gone_during_the_wait_is_said_as_such(monkeypatch):
@@ -445,6 +446,26 @@ async def test_two_waits_on_one_check_do_not_reap_the_block(monkeypatch, _short_
     rt = app.shapes["compute"]
     assert a.status == "up" and b.status == "up" and rt.reap.why is None and rt.spend_confirmed
     assert True not in seen and len(exs) == 1 and len(exs[-1].futs) == 1
+
+
+@pytest.mark.parametrize("what", ["new_login", "partition_switch"])
+async def test_a_runner_marked_stale_for_another_reason_is_not_said_as_a_failed_check(what, _short_checks):
+    """Review round 3 (1), the reviewer's probe: "another call read the check … and it had failed" only when the watched
+    check landed and another call read it. A runner marked for a rebuild for another reason (a Globus login landing in
+    another call; another call switching the queue) while the check is still out is what the wait watched changing."""
+    app, exs = _real_app()
+    first = await server._ensure_endpoint_up(app, confirm_spend=True)
+    assert first._waits
+    task = asyncio.create_task(server._wait_for_block(app, "compute", first, started=time.monotonic(), wait_s=5))
+    await asyncio.sleep(0.05)
+    if what == "new_login":
+        warmth._forget_identity_verdicts(app)            # a Globus login landed in another call (authenticate)
+    else:
+        await server._ensure_endpoint_up(app, partition="other")   # another call names another queue: a switch
+    st = await task
+    head = st.notice.split("As this call began")[0]
+    assert not exs[0].futs[0].done()                     # the watched check is still out
+    assert "had failed" not in head and "changed meanwhile" in head, head
 
 
 async def test_a_failure_another_call_read_first_is_answered_from_its_record(_short_checks):
