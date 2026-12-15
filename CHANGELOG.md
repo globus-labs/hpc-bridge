@@ -29,18 +29,25 @@ installed plugin only when that version changes); git tags mark releases.
     writes its own select and place, and hpc-bridge adds none there: its blocks are one node (nodes= is refused
     there), its campaign pools one-node blocks, and Jobs and swarms are SSH-only.
 - **A write of job.sh the login channel did not answer is `busy`, not a refusal said twice** (the same report; vault
-  `Modules/jobs.md`; `jobs.LoginUnanswered`, `LoginRefusal`, `_no_answer`, `_outcome_words`, `write_job_script`,
-  `_write_and_submit`). The login worker still warming, the write still running past its sync-wait, a timeout or
-  hpc-bridge's own login session held by an earlier command answered `refused` / `invalid`, "job.sh could not be
-  written: job.sh could not be written: no answer" → `busy` / `login_channel_busy`, "hpc-bridge's login channel
-  did not answer (it came back …), so its script could not be written; its reservation was released" — the same
-  call later, with no new yes. Every other answer is a refusal said once, in its own words (how it came back, its
-  notice, the end of its output, quoted): no Globus login, or one Globus will not renew → reason `login`, saying how
-  to sign in; a Globus API error, a task that failed to execute → `invalid`. Review round 1 had found these read as
-  `busy` too, so an open envelope's next job met them on every call. The write keeps the shell's own error: a
-  permission, quota or full-disk failure had read as "job.sh … exists" (`2>/dev/null`; pre-existing) → what the
-  shell said, and "exists" only when job.sh is there. A swarm's submit still closes the swarm on a write that
-  failed or gave no answer (a follow-up: vault `Modules/swarm_sched.md`).
+  `Modules/jobs.md`; `jobs.LoginUnanswered`, `LoginRefusal`, `_no_answer`, `_outcome_words`, `_said_line`,
+  `_login_words`, `login_refusal_words`, `write_job_script`, `first_reading`, `propose`). The login worker still
+  warming or lost (a WorkerLost), the write still running past its sync-wait, a timeout or hpc-bridge's own login
+  session held by an earlier command answered `refused` / `invalid`, "job.sh could not be written: job.sh could not
+  be written: no answer" → `busy` / `login_channel_busy`, "hpc-bridge's login channel did not answer (it came back
+  …), so its script could not be written; its reservation was released" — the same call later, with no new yes.
+  Every other answer is a refusal said once, in its own words (how it came back, its notice, and what it printed
+  that says what failed, quoted: a traceback's exception line, never the SDK's help appended after it): a Globus
+  API error, a task that failed to execute → `invalid`. Review rounds 1–2 on the branch:
+  - those failures had read as `busy` too, so an open envelope's next job met them on every call;
+  - no Globus login (none stored, or one Globus will not renew) → `refused`, reason `no_login` (open_swarm's name),
+    saying how to sign in — at the ask, at the yes and inside an open envelope alike, submit_job and open_campaign
+    alike (a first job's yes had answered `busy` / `meter_unread`, "the accounting is down", while a later job was
+    refused);
+  - the write keeps the shell's own error: a permission, quota or full-disk failure had read as "job.sh … exists"
+    (`2>/dev/null`; pre-existing), and a write a full disk cut short left a partial job.sh, read as "exists" too →
+    what the shell said, "exists" only on bash's noclobber refusal, and the partial file removed.
+  A swarm's submit still closes the swarm on a write that failed or gave no answer (a follow-up: vault
+  `Modules/swarm_sched.md`).
 - **A stale job or envelope reading says how old the ledger's last view is** (the same report; vault
   `Modules/jobs.md`; `jobs._last_read`, `status`). "(Not read just now: …; this is the ledger's last view.)" →
   "…; this is the ledger's last view, last read 1 h 24 m ago." on a job (its `metered_at`), and on an envelope, which
