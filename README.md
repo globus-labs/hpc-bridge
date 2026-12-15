@@ -118,8 +118,8 @@ details.
 
 In Claude Code's terminal, each hpc-bridge call shows one line saying what happened, such as
 `polaris · compute block up on debug · session 0.42 NH`, in place of its raw JSON (ctrl+o shows it all), and a run of
-calls shows the latest line and a count; on every surface the status line keeps the facility, the block and the
-session's spend in view. The plugin draws this itself, and only in Claude Code: other MCP hosts are unaffected, and
+calls shows the latest line and a count; a dim line above the prompt keeps the facility, the block and the session's
+spend in view. The plugin draws this itself, and only in Claude Code: other MCP hosts are unaffected, and
 get the same line as the first field of every answer.
 
 ### Picking up where you left off
