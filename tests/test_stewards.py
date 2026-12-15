@@ -277,13 +277,22 @@ async def test_a_swarms_credential_write_is_written_over_by_the_next_placement(o
     assert got.mailbox is not None and cred.read_text().strip() == TOKEN
 
 
-@pytest.mark.parametrize(("why", "kw"), [("array", {"array": True}), ("small", {"footprint_ok": False})])
-async def test_the_modes_rule_answers_none_with_why(on, why, kw):
-    args = {"walltime_s": HOUR, "footprint_ok": True, **kw}
-    got = await stewards.place(on.app, "job", "job-0123456789ab", **args)
-    assert got == stewards.Placement(None, why)
-    assert _box(on, "job-0123456789ab")["why_none"] == why and _box(on, "job-0123456789ab")["mailbox"] is None
+@pytest.mark.parametrize("kind", ["block", "campaign"])
+async def test_a_block_or_campaign_under_the_footprint_rule_is_small(on, kind):
+    """A block's steward is a process of its own (its worker_init): under the rule, none (`small`)."""
+    got = await stewards.place(on.app, kind, "ref-0123456789ab", walltime_s=HOUR, footprint_ok=False)
+    assert got == stewards.Placement(None, "small")
     assert on.login.commands == [] and on.exchange.boxes == {}
+
+
+async def test_a_job_under_the_footprint_rule_gets_a_steward_it_may_not_carry_the_nodes_process_for(on):
+    """Step 6: a job's steward is an agent of its node's ONE shared process (~0.09 MB), so a job under the rule still
+    gets one — its mailbox — but may not carry that process (~80 MB, charged to the job it runs in): `may_host`."""
+    small = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=False)
+    big = await stewards.place(on.app, "job", "job-0123456789ac", walltime_s=HOUR, footprint_ok=True)
+    assert small.mailbox is not None and small.why_none is None and small.may_host is False, small
+    assert big.mailbox is not None and big.may_host is True, big
+    assert _box(on, "job-0123456789ab")["mailbox"] == small.mailbox
 
 
 async def test_nodes_that_cannot_reach_the_exchange_get_no_steward(tmp_path, monkeypatch, no_login):
@@ -413,7 +422,22 @@ async def test_the_whole_placement_is_bounded(on, monkeypatch):
     ({"whole_node": False, "memory_gb": None, "cores": 2, "shape": SLICED}, False),    # 2 GB
     ({"whole_node": False, "memory_gb": None, "cores": 2, "shape": None}, False),      # unknown: small
 ])
-def test_the_footprint_rule(kw, ok):
+def test_the_footprint_rule_of_a_blocks_own_process(kw, ok):
+    """A block's own steward process: 4 GB a node (BLOCK_MIN_MEM_GB: 80 MB is 2 %)."""
+    assert stewards.footprint_ok(**kw, floor=stewards.BLOCK_MIN_MEM_GB) is ok
+
+
+@pytest.mark.parametrize(("kw", "ok"), [
+    ({"whole_node": True, "memory_gb": None, "cores": None, "shape": None}, True),
+    ({"whole_node": False, "memory_gb": 1.0, "cores": 1, "shape": SLICED}, True),      # 1 GB stated
+    ({"whole_node": False, "memory_gb": 0.9, "cores": 1, "shape": SLICED}, False),
+    ({"whole_node": False, "memory_gb": None, "cores": 1, "shape": SLICED}, True),     # one core × 1 GB a core
+    ({"whole_node": False, "memory_gb": None, "cores": 1, "shape": None}, False),      # unknown: small
+])
+def test_the_footprint_rule_for_carrying_a_nodes_shared_process(kw, ok):
+    """A job may carry its node's shared steward process at 1 GB a node (STEWARD_MIN_MEM_GB: the user's call,
+    2026-12-14)."""
+    assert stewards.STEWARD_MIN_MEM_GB == 1.0 and stewards.BLOCK_MIN_MEM_GB == 4.0
     assert stewards.footprint_ok(**kw) is ok
 
 
@@ -442,15 +466,18 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
     first, start, wait = jobs.steward_lines("job-0123456789ab", box, spec.walltime_s)
     added = [first, *start, *wait]
     assert [ln for ln in with_sw.split("\n") if ln not in added] == off.split("\n")
-    assert len(with_sw.split("\n")) == len(off.split("\n")) + 5
+    assert len(with_sw.split("\n")) == len(off.split("\n")) + len(added) == len(off.split("\n")) + 7
     lines = with_sw.split("\n")
     directives = [i for i, ln in enumerate(lines) if ln.startswith("#SBATCH")]
     assert lines.index(first) == directives[-1] + 1                          # first after the directives
-    assert lines.index(start[1]) > lines.index('__hpcb_task="${SLURM_ARRAY_TASK_ID:-${PBS_ARRAY_INDEX:-}}"')
-    assert lines.index(start[1]) < next(i for i, ln in enumerate(lines) if "ENDPOINT_VENV_SCRUB" in ln)
+    task_line = lines.index('__hpcb_task="${SLURM_ARRAY_TASK_ID:-${PBS_ARRAY_INDEX:-}}"')
+    scrub = next(i for i, ln in enumerate(lines) if "ENDPOINT_VENV_SCRUB" in ln)
+    assert all(task_line < lines.index(ln) < scrub for ln in start)          # after the task, before the scrub
     assert lines.index(wait[1]) == next(i for i, ln in enumerate(lines) if ln.startswith('echo "$__hpcb_rc"')) + 2
     assert lines[lines.index(wait[1]) + 1] == 'exit "$__hpcb_rc"'
-    assert f"--mailbox {box} --record job-0123456789ab --payload --walltime-s 300" in start[1]
+    keeper = next(ln for ln in start if ln.startswith("__hpcb_keep()"))
+    assert (f"--attach --mailbox {box} --record job-0123456789ab --payload --walltime-s 300" in keeper
+            and '--batch "$1" --host-ok' in keeper)
 
 
 async def test_a_submitted_job_sh_with_a_steward_parses_and_holds_no_token(on):
@@ -466,21 +493,38 @@ async def test_a_submitted_job_sh_with_a_steward_parses_and_holds_no_token(on):
 
 
 async def test_a_job_with_no_steward_placed_has_the_flag_off_script(tmp_path, monkeypatch, no_login):
-    """A none (here `small`) writes its row, and the job's script is exactly as with stewards off."""
-    w = _world(tmp_path, on=True)
+    """A none (here `unreachable`) writes its row, and the job's script is exactly as with stewards off."""
+    w = _world(tmp_path, on=True, node_exchange="none")
     stewards.hand_token(w.app, TOKEN, time.time() + 48 * HOUR)
     out = await _submit(w.app, partition="shared", cores=1)
-    assert _box(w, out.job.job_id)["why_none"] == "small"
+    assert _box(w, out.job.job_id)["why_none"] == "unreachable"
     assert not any(m in _script(w, out.job.job_id) for m in STEWARD_MARKS)
+
+
+async def test_a_small_jobs_script_attaches_its_steward_and_never_carries_the_nodes_process(tmp_path, monkeypatch,
+                                                                                           no_login):
+    """Step 6: a slice under the footprint rule (0.5 GB) gets its steward as an agent of its node's shared process:
+    its keeper attaches ONCE (no `--host-ok`, no loop); a whole-node job's keeper may carry the process and stays."""
+    w, v = _world(tmp_path / "a", on=True), _world(tmp_path / "b", on=True)
+    for x in (w, v):
+        stewards.hand_token(x.app, TOKEN, time.time() + 48 * HOUR)
+    small = await _submit(w.app, partition="shared", cores=1, memory_gb=0.5)   # under the 1 GB carrier floor
+    big = await _submit(v.app)
+    assert _box(w, small.job.job_id)["mailbox"] and _box(v, big.job.job_id)["mailbox"]
+    s_text, b_text = _script(w, small.job.job_id), _script(v, big.job.job_id)
+    assert "--attach" in s_text and "--host-ok" not in s_text and 'sleep "$s"' not in s_text, s_text
+    assert "--attach" in b_text and "--host-ok" in b_text and 'sleep "$s"' in b_text, b_text   # (its sliced wait)
 
 
 # ---- job.sh under bash ------------------------------------------------------------------------------------------------
 
 _STUB = r"""#!/bin/sh
-# a stand-in steward ($STEWARD_MODE): records its argv; `up` registers (steward.up) and ends 1 s after the payload's
-# exit code appears; `hang` registers and never ends; `fail` exits at once, never registered; `noreg` never registers
-# and never ends (an exchange down this run: it keeps trying); `hang` and `noreg` give up after 60 s, so a test that
-# dies early leaves no process behind
+# a stand-in for the attach that becomes its node's steward process ($STEWARD_MODE): records its argv; `up` registers
+# (steward.up) and reports 1 s after the payload's exit code appears (steward.reported, then steward.done, which job.sh
+# waits for); `hang` registers and never reports; `fail` exits at once, never registered; `noreg` never registers and
+# never ends (an exchange down this run: it keeps trying); `hang` and `noreg` give up after 60 s, so a test that dies
+# early leaves no process behind. It runs under the keeper, whose TERM is ignored (it may serve other jobs): a SIGTERM
+# to the job reaches it as job.sh's marker, steward.term, as it reaches the real node process
 dir=""; prev=""
 for a in "$@"; do [ "$prev" = "--dir" ] && dir="$a"; prev="$a"; done
 printf '%s\n' "$*" >> "$HOME/steward.argv"
@@ -489,19 +533,17 @@ case "${STEWARD_MODE:-up}" in
   noreg) echo $$ > "$dir/steward.pid"; for _ in $(seq 60); do sleep 1; done;;
   hang) echo "agent t" > "$dir/steward.up"; echo $$ > "$dir/steward.pid"; for _ in $(seq 60); do sleep 1; done;;
   up) echo "agent t" > "$dir/steward.up"
-      while [ ! -e "$dir/exit_code" ]; do sleep 0.05; done; sleep 1; echo reported >> "$dir/steward.reported";;
-  term) trap 'echo term >> "$dir/steward.term"; sleep 1; echo reported >> "$dir/steward.reported"; exit 0' TERM
-        echo "agent t" > "$dir/steward.up"
-        for _ in $(seq 600); do [ -e "$dir/exit_code" ] && break; sleep 0.1; done
-        sleep 1; echo reported >> "$dir/steward.reported";;
-  termhang) trap 'echo term >> "$dir/steward.term"' TERM; echo $$ > "$dir/steward.pid"
-            echo "agent t" > "$dir/steward.up"; for _ in $(seq 60); do sleep 1; done;;
+      while [ ! -e "$dir/exit_code" ]; do sleep 0.05; done; sleep 1; echo reported >> "$dir/steward.reported"
+      : > "$dir/steward.done";;
+  term) echo "agent t" > "$dir/steward.up"
+        for _ in $(seq 600); do [ -e "$dir/steward.term" ] || [ -e "$dir/exit_code" ] && break; sleep 0.1; done
+        sleep 1; echo reported >> "$dir/steward.reported"; : > "$dir/steward.done";;
+  termhang) echo $$ > "$dir/steward.pid"; echo "agent t" > "$dir/steward.up"; for _ in $(seq 60); do sleep 1; done;;
 esac
 """
-# `term`: on SIGTERM it reports (1 s) and ends, as a steward pushes its `ending`, else it reports the exit code once it
-# appears; `termhang`: it notes the SIGTERM and runs on (a steward whose push never completes). A background child of
-# a non-interactive shell starts with SIGINT ignored (POSIX), and an ignored signal cannot be trapped: on an INT both
-# go by the exit code, as the real steward does (Python installs no SIGINT handler when SIGINT starts ignored).
+# `term`: it reports (1 s) once job.sh's trap noted the SIGTERM (steward.term) or the exit code appears, as the node's
+# process pushes its `ending` or `exit`; `termhang`: it never reports (a push that never completes). On an INT job.sh
+# notes no marker: it goes by the exit code, as the real steward does.
 
 
 async def _frozen(on, command: str) -> tuple[Path, str]:
@@ -705,8 +747,8 @@ async def test_a_failed_read_says_why_and_keeps_the_last_success(on):
 
 
 async def test_a_record_with_no_mailbox_is_never_read(on):
-    await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=False)
-    assert await stewards.read(on.app, "job", "job-0123456789ab") is None
+    await stewards.place(on.app, "block", "job-0123456789ab", walltime_s=HOUR, footprint_ok=False)   # small
+    assert await stewards.read(on.app, "block", "job-0123456789ab") is None
     assert await stewards.read(on.app, "job", "job-0000000000ff") is None
     assert on.exchange.reads == []
 

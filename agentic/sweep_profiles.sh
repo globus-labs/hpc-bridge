@@ -145,6 +145,8 @@ steward_node_lost             scripted only: a script_cell on `stewards` and on 
 steward_block_idles_out       scripted only: a script_cell on `stewards` (stewards, Planned/Stewards.md §11: SSH blocks)
 steward_channel_ssh_abort     scripted only: a script_cell on `stewards` (stewards, Planned/Stewards.md §11: SSH blocks)
 steward_end_drains_first      scripted only: a script_cell on `stewards_pbs_mep` (stewards, Planned/Stewards.md §14: facility endpoints)
+steward_rotation              scripted only: a script_cell on `stewards` (stewards, Planned/Stewards.md §15: rotation, a 403)
+steward_shared_node           scripted only: a script_cell on `stewards` (stewards, Planned/Stewards.md §15: the shared process)
 EXCLUDED
 }
 
@@ -259,7 +261,7 @@ script_only() {  # script_only <profile>: the scripted cells of a profile no age
     returning) echo "returning_user" ;;   # once per returning-user cell (returning_cells), on the nersc cluster
     topology) echo "topology_roundtrip" ;;   # once per network topology (topology_cells), a cluster boot each
     aurora) echo "swarm_open_out_of_band swarm_shared_assign_release swarm_guard_rails swarm_abort_scoped swarm_stop_asks swarm_bound_facility swarm_one_meter swarm_started_after_restart swarm_stop_scoped swarm_reach_off" ;;   # swarm phase 4
-    stewards) echo "steward_job_exit steward_job_cancel steward_job_walltime steward_no_exchange steward_node_lost steward_block_idles_out steward_channel_ssh_abort" ;;   # stewards (Planned/Stewards.md §11)
+    stewards) echo "steward_job_exit steward_job_cancel steward_job_walltime steward_no_exchange steward_node_lost steward_block_idles_out steward_channel_ssh_abort steward_rotation steward_shared_node" ;;   # stewards (Planned/Stewards.md §11, §15)
     stewards_pbs) echo "steward_job_exit steward_job_cancel steward_job_walltime steward_no_exchange steward_node_lost" ;;   # the job cells on PBS
     stewards_pbs_mep) echo "steward_end_drains_first" ;;   # a facility endpoint's block (Planned/Stewards.md §14)
   esac

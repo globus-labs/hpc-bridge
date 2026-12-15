@@ -2020,10 +2020,12 @@ async def _connect_facility(
     """The connect flow lives in connect.py; this wrapper injects the login-shape runner (resolved from
     this module at call time, so a test that patches server._run_shell reaches the allocation listing). At bind, the
     swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility), and
-    the mailboxes of ended records an earlier process's stewards left are closed (stewards.close_ended)."""
+    the mailboxes of ended records an earlier process's stewards left are closed (stewards.close_ended), and the
+    stewards' rotation starts (stewards.ensure_rotation: it ends at once with no open record to rotate for)."""
     res = await connect._connect_facility(app, facility, ssh_host, details, route=route, run_login=_login_runner(app))
     swarm_nodes.ensure_loop(app)
     await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
+    stewards.ensure_rotation(app)   # an earlier process's records still open here: their credential kept fresh
     return res
 
 
@@ -4868,6 +4870,9 @@ async def _dispatch_counted(
                 return _released_under_outcome(app, out, runner.walltime) if sent else out
             if warmth._same_block(rt, sent_block):
                 _note_dispatch(rt, out)
+                # a facility block with a steward, its credential due: a rotation rides right behind this answer
+                # (stewards.rotate_soon: scheduled, sent only if the block is idle within seconds; else nothing)
+                stewards.rotate_soon(app, shape, rt)
             else:
                 out.block_state = "cold"  # its block ended while it waited: its answer, but no news about the next
             return out

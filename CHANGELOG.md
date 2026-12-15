@@ -233,6 +233,56 @@ installed plugin only when that version changes); git tags mark releases.
     `open_swarm`: `phase · swarm · terms · digest` → `summary · phase · confirm_command · swarm`; `assign_node`:
     `phase · swarm_id · handle · node` → `summary · phase · handle · node` (each with no `reason`; with one, it comes
     third); every other answer gains `summary` first and keeps its order.
+- **Stewards, step 6: rotation, one shared steward process per node, and an agent run again after a 403 (behind
+  `HPC_BRIDGE_STEWARDS`, default off)** (vault `Planned/Stewards.md` §15, `Modules/stewards.md`,
+  `Modules/counterpart.md`; `src/hpc_bridge/stewards.py`, `counterpart.py`, `jobs.py`, `ledger.py`, `server.py`,
+  `config.py`; proof `tests/test_stewards_step6.py`, `tests/test_steward_exchange.py`, `tests/test_stewards.py`; fake
+  cells `steward_rotation`, `steward_shared_node`). With the flag off every config, wire hash, script and answer is
+  byte for byte what it was. Old → new:
+  - a record whose walltime plus an hour outlived the 48 h exchange token got no steward (`token_short`) → while any
+    record that carries a steward is open, the facility home's 0600 credential and its `credential.exp` are rewritten
+    once the one this process wrote has under 28 h left (every ~20 h): on SSH by a function task on the free login
+    shape (a loop, every 15 min, only while the login shape is up — never brought up to rotate); on a facility
+    endpoint by ONE task to the session's block, sent only at an idle moment within 10 s of the block's own answer to
+    a command of ours — the deadline taken at that answer, the token's refresh waited for only inside it (a refresh it
+    cuts short runs on and is kept for the next ride) — so it starts no block, holds none, and moves the block's idle
+    release by those seconds at most, about once a day (accepted by the user, 2026-12-14); a stop's drain waits for it
+    as for the lay-down. A placement's token — and a facility session block's lay-down — must now last only until the
+    next rotation (`_cover`): `token_short` is lifted on SSH and for a facility session block; a facility POOL (no task
+    of its own) keeps it, as does a token handed in that cannot reach the next rotation;
+  - the exchange refusing a steward's token (a 403/401: it lapsed while no hpc-bridge ran) ended the steward → it waits,
+    silent, for a NEWER usable credential (present, 0600, not past `credential.exp`, not the refused one) and runs
+    again as the SAME agent — its registration and mailbox kept (`terminate_on_error` off), its `seq` going on — so
+    hpc-bridge reads one steward that was silent a while, never a new run's; a credential refused at registration (a
+    loose file, an expired one) waits the same way. The refused one is the credential the run started with; the wait
+    lasts while the job script lives, so an exit or ending claimed meanwhile is still reported (job.sh's own 15 s wait
+    bounds it). A block's steward whose job script exits while its agent is not up (still connecting, or refused)
+    still ends at once (PDEATHSIG), as before;
+  - a job's steward was a process of its own (~80 MB), so an array got none (`array`) and a slice under 4 GB a node got
+    none (`small`) → it is an AGENT of its node's ONE shared steward process: job.sh's keeper (a background subshell)
+    runs `counterpart.py --role steward --attach`, which hands the node's spool (`~/.hpc-bridge/counterpart/nodes/
+    <node>/agents/<job>.json`, the node named by `uname -n` — never an inherited `$HOSTNAME`) the job's request and
+    either leaves (a node process runs) or becomes it (`host.lock`: one at a time; a home that takes no lock at all —
+    ENOSYS, EOPNOTSUPP, ENOLCK — gets no node process, said once; a try that fails this time, a full home or an I/O
+    error, is logged with its errno and tried again at the next look). The attach imports no Academy until it carries
+    the process; a keeper backs off (its wait doubling, never past 300 s) while its attaches show no node process,
+    and sleeps in 5 s slices that each look whether its job script lives, so it outlives that script by 5 s at most.
+    A request is the run whose job script's pid AND start time it names: a requeued run given the old pid is served
+    as a new run. Each agent keeps its own identity, mailbox, events and `end()`
+    (its own job or array task only); the node process runs in the allocation of the job that started it, so it ends
+    with that job and the other jobs' keepers start the next one, which takes their agents over as the same agents
+    (`steward.state` beside job.sh). `array` is gone; the footprint rule now says whether a job may CARRY its node's
+    process (`Placement.may_host`) at 1 GB a node (`STEWARD_MIN_MEM_GB = 1.0`, the user's call of 2026-12-14; a
+    block's own process keeps 4 GB, `BLOCK_MIN_MEM_GB`) — a job under it still gets its steward, served once a job
+    that may carry the process runs on that node. job.sh's TERM trap notes the signal beside the script (`steward.term`), and its last wait is for
+    `steward.done`. An array's status speaks of its tasks' stewards one by one (`Its steward of task N …`, at most 5
+    named, never asked, never tied to the job's end);
+  - the ledger's `steward.native` of a PBS array task is its own subjob id (`<id>[<task>].<server>`), as Slurm's is
+    `<id>_<task>` (no schema change).
+  - TEST ONLY (the fake cluster's cells): `HPC_BRIDGE_STEWARD_TEST_TOKEN_S` mints a stand-in exchange token of that life
+    and scales every token clock to it; `HPC_BRIDGE_STEWARD_TEST_HOST_GB` lowers the floor a job needs to carry its
+    node's process. The fake exchange refuses an expired stand-in (`agentic/fakecluster/exchange_expiry.py`, a
+    scenario's `EXCHANGE_EXPIRY`); node action `steward_ps` counts a compute node's steward processes.
 - **Every tool answer leads with one line a human reads first** (vault `Modules/display.md`, `server.md`, `Reference/
   The MCP tools.md`; `src/hpc_bridge/display.py`, `server._install_headlines`; proof `tests/test_display.py`,
   `agentic/harness/test_headline_results.py`). An MCP host shows a tool call's content to the person watching, and

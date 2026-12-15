@@ -108,6 +108,35 @@ def stewards() -> bool:
 _SAID_INVALID: set[str] = set()
 
 
+def _test_number(name: str) -> float | None:
+    """A TEST-ONLY knob's positive number, or None (unset, empty, or not a positive number)."""
+    v = env(name)
+    try:
+        n = float(v) if v else None
+    except ValueError:
+        return None
+    return n if n is not None and n > 0 else None
+
+
+def steward_test_token_s() -> float | None:
+    """HPC_BRIDGE_STEWARD_TEST_TOKEN_S — TEST ONLY (the fake cluster's rotation cell; vault `Planned/Stewards.md` §15):
+    the stewards' exchange token is a stand-in minted by this process (hpc_bridge.stewards._stand_in), living this many
+    seconds, and the token's margin and the rotation's period scale with it. Unset in every real use: None."""
+    return _test_number("HPC_BRIDGE_STEWARD_TEST_TOKEN_S")
+
+
+def steward_test_host_gb() -> float | None:
+    """HPC_BRIDGE_STEWARD_TEST_HOST_GB — TEST ONLY (the fake cluster's shared-process cell, whose nodes hold 4000 MB):
+    the memory a job needs to carry its node's shared steward process, in place of stewards.STEWARD_MIN_MEM_GB. Unset
+    in every real use: None."""
+    v = env("HPC_BRIDGE_STEWARD_TEST_HOST_GB")
+    try:
+        n = float(v) if v else None
+    except ValueError:
+        return None
+    return n if n is not None and n >= 0 else None
+
+
 def catalog_file() -> str | None:
     """A LOCAL catalog (seed-format YAML file or directory) that replaces the registry entirely — a dev/test seam:
     the agentic fake cluster's facility MEPs get fresh UUIDs per cluster and cannot live in the public registry, and a

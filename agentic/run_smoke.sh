@@ -313,10 +313,17 @@ if [ "$EXCHANGE_KIND" = academy ]; then
   fi
   EXCHANGE="hpcb-exchange-$RUNID"
   trap 'stop_netns; stop_exchange' EXIT   # replaced below by the full trap, which removes it too
+  # a scenario with EXCHANGE_EXPIRY (the steward rotation cell): the same app through fakecluster/exchange_expiry.py,
+  # which refuses hpc-bridge's TEST-ONLY stand-in tokens once past their expiry (every other request passes untouched)
+  EXCHANGE_RUN=( -m academy.exchange.cloud --config /run/hpcb/exchange.toml ); EXCHANGE_MOUNT=()
+  if [ -n "${HPCB_KNOB_EXCHANGE_EXPIRY:-}" ]; then
+    EXCHANGE_RUN=( /run/hpcb/exchange_expiry.py --config /run/hpcb/exchange.toml )
+    EXCHANGE_MOUNT=( -v "$REPO_ROOT/agentic/fakecluster/exchange_expiry.py:/run/hpcb/exchange_expiry.py:ro" )
+  fi
   docker run -d --rm --name "$EXCHANGE" --network "$HPCB_T_NETWORK" --label "hpcb.exchange-for=$RUNID" \
     -v "$REPO_ROOT/agentic/fakecluster/academy-exchange.toml:/run/hpcb/exchange.toml:ro" \
-    --entrypoint /work/hpc-bridge/.venv/bin/python "$JAIL_IMAGE" \
-    -m academy.exchange.cloud --config /run/hpcb/exchange.toml >/dev/null \
+    ${EXCHANGE_MOUNT[@]+"${EXCHANGE_MOUNT[@]}"} \
+    --entrypoint /work/hpc-bridge/.venv/bin/python "$JAIL_IMAGE" "${EXCHANGE_RUN[@]}" >/dev/null \
     || { echo "ERROR: could not start the exchange ($EXCHANGE)"; EXCHANGE=""; exit 1; }
   EXCHANGE_UP=(docker exec "$EXCHANGE" /work/hpc-bridge/.venv/bin/python -c
                'import socket; socket.create_connection(("127.0.0.1", 8700), 2).close()')
@@ -324,7 +331,7 @@ if [ "$EXCHANGE_KIND" = academy ]; then
   "${EXCHANGE_UP[@]}" 2>/dev/null \
     || { echo "ERROR: the exchange did not answer on port 8700: $(docker logs "$EXCHANGE" 2>&1 | tail -3)"; exit 1; }
   ARGS+=( -e HPC_BRIDGE_EXCHANGE_URL="http://$EXCHANGE:8700" )
-  echo "exchange: Academy's own exchange server, $EXCHANGE on $HPCB_T_NETWORK (no auth)"
+  echo "exchange: Academy's own exchange server, $EXCHANGE on $HPCB_T_NETWORK (no auth${HPCB_KNOB_EXCHANGE_EXPIRY:+; stand-in tokens refused once expired})"
 fi
 if [ -n "${HPCB_T_TOTP_SECRET:-}" ]; then
   ARGS+=( -e HPCB_SIM_TOTP_SECRET="$HPCB_T_TOTP_SECRET" )   # the human-sim's authenticator (HPCB_* — scrubbed from the agent's env)
