@@ -786,8 +786,12 @@ async def test_a_terminal_event_claimed_while_refused_waits_for_a_credential_unt
 
 def _running(pid: int) -> bool:
     """A process that still runs (a zombie, its exit not yet reaped, does not)."""
-    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    return bool(out) and not out.startswith("Z")
+    import psutil
+
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return False
 
 
 @pytest.mark.parametrize("code", ["EIO", "ENOSPC", "EDQUOT", "ESTALE"])
@@ -975,3 +979,59 @@ async def test_the_node_process_serves_a_requeued_run_under_the_old_pid_as_a_new
         loop = asyncio.get_running_loop()
         loop.remove_signal_handler(signal.SIGTERM)
         loop.remove_signal_handler(signal.SIGUSR2)
+
+
+# ---- Linux CI: a steward still connecting dies with its job script -------------------------------------------------
+
+def test_a_steward_whose_agent_is_not_up_ends_at_once_when_its_job_script_is_gone(tmp_path, monkeypatch):
+    """Linux CI (test_steward_exchange's PDEATHSIG test, macOS-skipped): step 6 put the job's signals on the event loop
+    from its start, so a SIGUSR2 (PR_SET_PDEATHSIG: the job script gone) to a steward still registering only claimed
+    the ending and armed SCRIPT_EXITED_S — it outlived its job by 20 s. Its own process with no agent up ends at once,
+    as before step 6 (`die_with_parent`); a SIGTERM is only claimed (sent once the agent is up); a shared process's
+    agent never ends its process; an agent that is up gets the signal (it reports the ending)."""
+    class Exited(Exception):
+        pass
+
+    def exit_(code: int) -> None:
+        raise Exited(code)
+
+    monkeypatch.setattr(os, "_exit", exit_)
+    gone = subprocess.Popen(["true"])
+    gone.wait()                                                               # a parent that is no more
+    own = counterpart.Steward(mailbox=MAILBOX, record="job-0123456789ab", dir=str(tmp_path), walltime_s=600.0,
+                              payload=True, parent=gone.pid)
+    with pytest.raises(Exited):
+        counterpart._on_signal(own, counterpart.Slot(), "USR2")
+    assert own.reason == "script_exited"
+    termed = counterpart.Steward(mailbox=MAILBOX, record="job-0123456789ab", dir=str(tmp_path), walltime_s=600.0,
+                                 payload=True, parent=gone.pid)
+    counterpart._on_signal(termed, counterpart.Slot(), "TERM")                # claimed, and it goes on
+    assert termed.reason == "signal"
+    shared = _shared(tmp_path, gone.pid)
+    counterpart._on_signal(shared, counterpart.Slot(), "USR2")                # the node's process goes on
+    assert shared.reason == "script_exited"
+    up = counterpart.Slot()
+    got: list[str] = []
+    up.agent = type("Up", (), {"signalled": lambda self, sig, t: got.append(sig)})()
+    counterpart._on_signal(counterpart.Steward(mailbox=MAILBOX, record="job-0123456789ab", dir=str(tmp_path),
+                                               walltime_s=600.0, parent=gone.pid), up, "USR2")
+    assert got == ["USR2"]
+
+
+async def test_an_agent_is_in_its_slot_only_once_its_report_loop_runs(tmp_path, monkeypatch):
+    """Up = its `report` loop started (where the signal handlers went before step 6): built, or registered and its
+    Runtime still starting, it is not in the slot, so a job script gone meanwhile ends the steward at once."""
+    async def push(_agent, _mailbox, _ev, timeout=10.0):
+        return True
+
+    monkeypatch.setattr(counterpart, "push_event", push)
+    st = counterpart.Steward(mailbox=MAILBOX, record="job-0123456789ab", dir=str(tmp_path), walltime_s=600.0,
+                             parent=os.getpid())
+    st.registered("agent-uuid-1")
+    slot = counterpart.Slot()
+    agent = counterpart.steward_agent(st, counterpart.CredentialWatch(str(tmp_path / "none"), {}), slot)()
+    assert slot.agent is None
+    shutdown = asyncio.Event()
+    shutdown.set()
+    await agent.report(shutdown)
+    assert slot.agent is agent

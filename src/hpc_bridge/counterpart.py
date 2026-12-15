@@ -1698,8 +1698,9 @@ def run_swarm(argv: list[str]) -> None:   # pragma: no cover
 # ---- on the node: the steward role's agent --------------------------------------------------------------------------
 
 class Slot:
-    """The agent a steward runs as NOW: None between two runs (its credential refused, a newer one awaited). A signal
-    reaches its Steward through it (`_on_signal`)."""
+    """The agent a steward runs as NOW — set once it is up (its `report` loop started), as the signal handlers were
+    before step 6 — and None until then: still connecting or registering, or between two runs (its credential refused,
+    a newer one awaited). A signal reaches its Steward through it (`_on_signal`)."""
 
     def __init__(self) -> None:
         self.agent: Any = None
@@ -1798,6 +1799,7 @@ def steward_agent(st: Steward, watch: CredentialWatch, slot: Slot) -> Any:   # p
 
         @loop
         async def report(self, shutdown: asyncio.Event) -> None:
+            slot.agent = self   # up: a signal from here is its own to report (`_on_signal`)
             if not st.started_sent:
                 if await self._send(st.started, RESEND_S, twice=True):
                     st.started_sent = True
@@ -1953,7 +1955,7 @@ async def run_once(factory: Any, st: Steward, cls: Any, slot: Slot, name: str) -
         log.warning("the steward stops (no steward for this job from here): %s", why(exc))
         return "stopped"
     _REFUSED.discard(st.id)
-    slot.agent = agent = cls()
+    agent = cls()   # (in `slot` once it is up: its `report` loop puts it there)
     try:
         # an error end never closes its own mailbox: the same agent runs again in it once a newer credential is in
         cfg = RuntimeConfig(allowed_deserializers={json_only}, default_serializer=json_only, terminate_on_error=False)
@@ -1994,16 +1996,19 @@ async def serve_steward(factory: Any, st: Steward, cls: Any, slot: Slot, name: s
 
 
 def _on_signal(st: Steward, slot: Slot, sig: str) -> None:
-    """A signal for this steward's job (`TERM`, or `USR2`: PR_SET_PDEATHSIG's, its job script gone): its agent claims
-    the ending and sends it; with no agent running (its credential refused) the ending is only claimed — sent if the
-    agent runs again in time."""
+    """A signal for this steward's job (`TERM`, or `USR2`: PR_SET_PDEATHSIG's, its job script gone): an agent that is
+    up claims the ending and sends it; with none up (still connecting or registering, or its credential refused) the
+    ending is only claimed — sent if the agent comes up in time. But a steward in its own process whose job script is
+    gone and whose agent is not up ends AT ONCE, as `die_with_parent` says: nothing waits for what it would say, and
+    a steward still connecting must not outlive its job (A2: reparented to init, the scheduler's tracking lost it)."""
     now = time.time()
     if slot.agent is not None:
         slot.agent.signalled(sig, now)
         return
     reason = st.claim_ending(sig, now)
     if reason == "script_exited" and not st.shared:
-        exit_within(SCRIPT_EXITED_S)
+        log.info("its job script ended before its agent was up: the steward ends")
+        os._exit(0)
 
 
 async def _steward_main(cfg: dict[str, Any], headers: dict[str, str], watch: CredentialWatch, st: Steward, *,

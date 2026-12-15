@@ -202,7 +202,8 @@ installed plugin only when that version changes); git tags mark releases.
     hpc-bridge reads one steward that was silent a while, never a new run's; a credential refused at registration (a
     loose file, an expired one) waits the same way. The refused one is the credential the run started with; the wait
     lasts while the job script lives, so an exit or ending claimed meanwhile is still reported (job.sh's own 15 s wait
-    bounds it);
+    bounds it). A block's steward whose job script exits while its agent is not up (still connecting, or refused)
+    still ends at once (PDEATHSIG), as before;
   - a job's steward was a process of its own (~80 MB), so an array got none (`array`) and a slice under 4 GB a node got
     none (`small`) → it is an AGENT of its node's ONE shared steward process: job.sh's keeper (a background subshell)
     runs `counterpart.py --role steward --attach`, which hands the node's spool (`~/.hpc-bridge/counterpart/nodes/
