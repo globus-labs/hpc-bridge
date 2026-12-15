@@ -8,9 +8,9 @@ installed plugin only when that version changes); git tags mark releases.
 ### Fixed
 - **Whole nodes on PBS hold one host each: every whole-node PBS request asks `place=scatter:excl`** (a user's agent
   on 0.1.35, Polaris personal route, 2026-12-14; vault `Modules/jobs.md`, `resources.md`, `facility-remote.md`,
-  `handoff.md`, `swarm.md`; `resources.WHOLE_NODE_PLACE`, `pbs_place`, `place_of`, `pbs_wire`, `jobs.job_script`,
-  `handoff._placed`; proof `tests/test_pbs_place_scatter.py`). PBS counts a node's CPUs as it sees them — Polaris 64
-  (32 cores × 2 threads), Crux 256 for 128 cores — so a chunk of the catalog's cores is part of a node to it. Old → new:
+  `handoff.md`, `swarm.md`; `resources.WHOLE_NODE_PLACE`, `pbs_wire`, `jobs.job_script`, `handoff._placed`; proof
+  `tests/test_pbs_place_scatter.py`). PBS counts a node's CPUs as it sees them — Polaris 64 (32 cores × 2 threads),
+  Crux 256 for 128 cores — so a chunk of the catalog's cores is part of a node to it. Old → new:
   - `submit_job(nodes=10, partition="debug-scaling")` wrote `#PBS -l select=10:ncpus=32` with `#PBS -l place=excl`
     alone: PBS packed two chunks a host, the job ran on 5 hosts (each listed twice) and the meter charged 10 ×
     walltime → `place=scatter:excl` (each chunk a host of its own, no other job there), arrays too: nodes asked are
@@ -20,10 +20,11 @@ installed plugin only when that version changes); git tags mark releases.
     parsl has no placement setting) asked no place where the node's cores were known ("the node's ncpus fills it",
     which it never did on an SMT node) → the same `#PBS -l place=scatter:excl` line after scheduler_options, one node
     or many (a single-node block's config changes with it, so a block confirmed before the upgrade is another user
-    endpoint's after it); N slices or N nodes of a size the queue decides are scattered too, and a job's slice asks
-    to share where the queue's default place is exclusive, as a block's did;
+    endpoint's after it). A slice asks what it asked before: its placement is a follow-up that needs a live check
+    (vault `Planned/Resource requests.md`), as is a submit_job script's missing `-r n` / `--no-requeue`
+    (`Modules/jobs.md`);
   - an SSH PBS handoff's config (rendered by the consumer's pool from the record as it is) carried no placement → the
-    same line; its terms are unchanged;
+    same line for whole nodes; its terms are unchanged;
   - a swarm already asked `-l select=N -l place=scatter:excl` (now the same constant). A facility endpoint's template
     writes its own select and place, and hpc-bridge adds none there: its blocks are one node (nodes= is refused
     there), its campaign pools one-node blocks, and Jobs and swarms are SSH-only.
@@ -32,7 +33,8 @@ installed plugin only when that version changes); git tags mark releases.
   a timeout, a task past its sync-wait or a channel that raised answered `refused` / `invalid`, "job.sh could not be
   written: job.sh could not be written: no answer" → `busy` / `login_channel_busy`, "hpc-bridge's login channel did
   not answer (…), so its script could not be written; its reservation was released" — the same call later, with no
-  new yes. A write that answered why not stays a refusal, in its own words, said once.
+  new yes. A write that answered why not stays a refusal, in its own words, said once. A swarm's submit still closes
+  the swarm on either (a follow-up: vault `Modules/swarm_sched.md`).
 - **A stale job or envelope reading says how old the ledger's last view is** (the same report; vault
   `Modules/jobs.md`; `jobs._last_read`, `status`). "(Not read just now: …; this is the ledger's last view.)" →
   "…; this is the ledger's last view, last read 1 h 24 m ago." on a job (its `metered_at`), and on an envelope, which

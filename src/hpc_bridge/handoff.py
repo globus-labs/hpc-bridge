@@ -706,21 +706,16 @@ def normalize(app: AppCtx, given: Any, access: str) -> dict[str, Any]:
 
 
 def _placed(app: AppCtx, wire: dict[str, Any]) -> dict[str, Any]:
-    """An SSH PBS handoff's config with the placement hpc-bridge's own blocks ask (resources.place_of): the consumer's
-    pool renders hpc-bridge's template from this config as it is, and parsl writes `select=<nodes_per_block>:ncpus=…`
-    with no placement, so its chunks could share a host while the terms count every node (the user's report of
-    2026-12-14, on a job). Whole nodes ask scatter:excl, several nodes scatter; the line comes after the config's own
-    scheduler_options, as on a block. It changes no term: a whole node's placement is the whole node the terms count."""
+    """An SSH PBS handoff's config with the placement hpc-bridge's whole-node blocks ask (resources.WHOLE_NODE_PLACE):
+    the consumer's pool renders hpc-bridge's template from this config as it is, and parsl writes
+    `select=<nodes_per_block>:ncpus=…` with no placement, so its chunks could share a host while the terms count every
+    node (the user's report of 2026-12-14, on a job). Only whole nodes (anything else: as before); the line comes after
+    the config's own scheduler_options, as on a block. It changes no term: it is the whole node the terms count."""
     size_of = getattr(app.facility, "block_size", None)
-    if not callable(size_of):
-        return wire
-    size = size_of({**wire, "compute": True}, propose=False)
-    place = resources.place_of(size, resources.shape_of(getattr(app.facility, "partitions", None),
-                                                        wire.get("partition")))
-    if place is None:
+    if not callable(size_of) or size_of({**wire, "compute": True}, propose=False).whole_node is not True:
         return wire
     return {**wire, "scheduler_options": resources._with_line(wire.get("scheduler_options"),
-                                                              f"#PBS -l place={place}")}
+                                                              f"#PBS -l place={resources.WHOLE_NODE_PLACE}")}
 
 
 def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) -> Plan:

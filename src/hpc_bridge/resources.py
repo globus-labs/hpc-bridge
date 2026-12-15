@@ -25,7 +25,7 @@ both; globus-compute-endpoint 4.18 passes every provider key through to the clas
   default); its `gpus_per_node` exists only from parsl 2026.04, so the GPU request is hpc-bridge's own
   `#SBATCH --gpus-per-node=G` in scheduler_options (any parsl).
 - PBSProProvider writes `#PBS -l select=<nodes>:ncpus=<cpus_per_node><:select_options>`; it has no placement
-  setting, so `place` goes only through scheduler_options (its template writes them after the select): `pbs_place`.
+  setting, so `place` goes only through scheduler_options (its template writes them after the select): `pbs_wire`.
 - Launchers: SrunLauncher runs `srun --ntasks <nodes>` — a worker pool on EVERY node of the block, as a job step that
   holds the CPUs it was given (a user's own `srun` from inside it waits for them); SingleNodeLauncher starts
   <nodes> × tasks_per_node pools, all on the FIRST node; SimpleLauncher runs the command as is, once, in the batch
@@ -750,39 +750,31 @@ def slurm_wire(uec: Mapping[str, Any], size: Size) -> dict[str, Any]:
 WHOLE_NODE_PLACE = "scatter:excl"
 
 
-def pbs_place(*, whole: bool | None, nodes: int, share: str | None = None) -> str | None:
-    """The `-l place=` a PBS request writes (submit_job's script, a block of hpc-bridge's own template), or None for the
-    queue's default placement. N chunks are N hosts (`scatter`; a free placement may pack them on one):
-    - whole nodes (`whole` True): WHOLE_NODE_PLACE, however many;
-    - a slice (`whole` False): scatter — `:shared` where the queue's default place is exclusive — for several; one
-      asks to share where it must (`share`: the partition's `place`, free:shared), else nothing. Never excl;
-    - a size the queue decides (`whole` None): scatter for several; one takes the queue's own placement."""
-    if whole is True:
-        return WHOLE_NODE_PLACE
-    if nodes > 1:
-        return "scatter:shared" if whole is False and share else "scatter"
-    return share if whole is False else None
-
-
-def place_of(size: Size, shape: PartitionShape | None) -> str | None:
-    """`pbs_place` for a block's `size` on its partition (`shape`); a slice the wire asks for (`wire_slice`) is one."""
-    sliced = size.whole_node is False or size.wire_slice
-    return pbs_place(whole=True if size.whole_node is True else False if sliced else None, nodes=size.nodes,
-                     share=shape.place if shape is not None and shape.place else None)
-
-
 def pbs_wire(uec: Mapping[str, Any], size: Size, shape: PartitionShape | None) -> dict[str, Any]:
     """The PBS config hpc-bridge's template renders for `size`: ncpus (`cpus_per_node`), the chunk's memory and GPUs in
-    `select_options`, and the placement (`pbs_place`) as a `#PBS -l place=` line after scheduler_options' own — parsl's
-    PBSProProvider has no placement setting. Whole nodes are scattered and exclusive whatever their ncpus (a node's
-    cores as the catalog says them are fewer than PBS counts on an SMT node: they never fill it), a slice where the
-    default place is exclusive asks to share (`shape.place`), several nodes are scattered over distinct hosts."""
+    `select_options`, and a `place` as a `#PBS -l place=` line after scheduler_options' own (parsl's PBSProProvider has
+    no placement setting) — whole nodes WHOLE_NODE_PLACE however many, whatever their ncpus (a node's cores as the
+    catalog says them are fewer than PBS counts on an SMT node: they never fill it); a slice where the default place
+    is exclusive asks to share (`shape.place`), several slices are scattered over distinct nodes (parsl's select is N
+    chunks, which a free placement may pack onto one node). Never place=excl for a slice. (What a slice asks is a
+    follow-up of its own: vault `Planned/Resource requests.md`.)"""
     out = {k: v for k, v in uec.items() if k not in (CORES, MEM, GPUS, WHOLE)}
-    sliced = size.whole_node is False or size.wire_slice
-    if size.cores and ((size.whole_node is True and size.why_whole is None) or sliced):
-        out["cpus_per_node"] = size.cores
-    place = place_of(size, shape)
-    select = _merge_select(uec.get("select_options"), size.send_mem if sliced else None, _int(uec.get(GPUS)))
+    place = None
+    if size.whole_node is True:
+        if size.cores and size.why_whole is None:
+            out["cpus_per_node"] = size.cores
+        place = WHOLE_NODE_PLACE
+    elif size.whole_node is False or size.wire_slice:
+        if size.cores:
+            out["cpus_per_node"] = size.cores
+        share = shape.place if shape is not None and shape.place else None
+        if size.nodes > 1:
+            place = "scatter:shared" if share else "scatter"
+        elif share:
+            place = share
+    select = _merge_select(uec.get("select_options"), size.send_mem if size.whole_node is False or size.wire_slice
+                           else None,
+                           _int(uec.get(GPUS)))
     if select is not None:
         out["select_options"] = select
     if place is not None:

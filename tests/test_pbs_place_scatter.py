@@ -5,8 +5,9 @@
    partition="debug-scaling")` wrote `select=10:ncpus=32` with `place=excl` alone and ran on 5 hosts, each listed twice,
    while the meter charged 10 × walltime. A whole-node PBS request now asks `place=scatter:excl` — each chunk on its
    own host, no other job there — on every path that writes one: a job (arrays too), a swarm, a block of hpc-bridge's
-   own template on an SSH route. Nodes asked are then nodes held, and the node-hour terms stay right. The catalog's
-   cores stay the physical count.
+   own template on an SSH route, an SSH handoff's config. Nodes asked are then nodes held, and the node-hour terms
+   stay right. The catalog's cores stay the physical count. A slice asks what it asked before (a follow-up of its
+   own).
 2. A transient "no answer" from the login channel while job.sh is written is `busy` (the same call later, no new yes,
    the reservation released) — never `refused` / `invalid` with "job.sh could not be written" said twice. A write that
    answers why it failed stays a refusal, said once.
@@ -90,19 +91,28 @@ async def test_a_single_whole_node_pbs_job_asks_the_same_placement():
     assert {"#PBS -l select=1:ncpus=128", "#PBS -l place=scatter:excl"} <= set(heads), heads
 
 
-async def test_a_multi_node_pbs_slice_job_spreads_its_chunks_over_distinct_hosts(polaris):
-    """N slices are N hosts too (the rule a block of hpc-bridge's own template already followed): `scatter`, `:shared`
-    where the queue's default place is exclusive — and one slice on such a queue asks to share, as a block's does."""
-    two = await _confirmed(polaris.app, command="hostname", partition="workq", nodes=2, cores=4,
-                           envelope={"cap": 1000})
-    heads = _pbs_heads(polaris.sched.job(two.job.native_id)["script"])
-    assert "#PBS -l select=2:ncpus=4" in heads and "#PBS -l place=scatter:shared" in heads, heads
-    one = await _confirmed(polaris.app, command="hostname", partition="workq", cores=4)
-    assert "#PBS -l place=free:shared" in _pbs_heads(polaris.sched.job(one.job.native_id)["script"])
-    openq = await _confirmed(polaris.app, command="hostname", partition="openq", nodes=2, cores=4)
-    assert "#PBS -l place=scatter" in _pbs_heads(polaris.sched.job(openq.job.native_id)["script"])
-    single = await _confirmed(polaris.app, command="hostname", partition="openq", cores=4)
-    assert not [h for h in _pbs_heads(polaris.sched.job(single.job.native_id)["script"]) if "place=" in h]
+async def test_a_pbs_slice_job_and_block_ask_what_they_asked_before(polaris):
+    """Out of this fix (the coordinator's ruling, 2026-12-15): a slice's placement changes how shared nodes are used
+    and billed, and needs a live check of its own (vault `Planned/Resource requests.md`). A job's slice asks no place,
+    one or several, on a queue whose default place is exclusive or not; a block's slice keeps its own rule (scatter for
+    several, `free:shared` where the default place is exclusive); a block whose size the queue decides asks none."""
+    from hpc_bridge import resources
+
+    for part, nodes in (("workq", 2), ("workq", 1), ("openq", 2), ("openq", 1)):
+        out = await _confirmed(polaris.app, command="hostname", partition=part, nodes=nodes, cores=4,
+                               envelope={"cap": 1000})
+        heads = _pbs_heads(polaris.sched.job(out.job.native_id)["script"])
+        assert f"#PBS -l select={nodes}:ncpus=4" in heads and not [h for h in heads if "place=" in h], heads
+    base = {"compute": True, "partition": "workq", "nodes_per_block": 2, "scheduler_options": "#PBS -l x=y"}
+    two = {**base, "cores_per_node": 4}
+    out = resources.pbs_wire(two, resources.effective(two, WORKQ, channel="ssh", scheduler="pbs"), WORKQ)
+    assert out["scheduler_options"] == "#PBS -l x=y\n#PBS -l place=scatter:shared", out          # as on main
+    one = {**two, "nodes_per_block": 1}
+    out = resources.pbs_wire(one, resources.effective(one, WORKQ, channel="ssh", scheduler="pbs"), WORKQ)
+    assert out["scheduler_options"] == "#PBS -l x=y\n#PBS -l place=free:shared", out             # as on main
+    plain = {**base, "partition": "anyq"}
+    out = resources.pbs_wire(plain, resources.effective(plain, None, channel="ssh", scheduler="pbs"), None)
+    assert out["scheduler_options"] == "#PBS -l x=y", out                                        # as on main
 
 
 def test_a_swarms_pbs_job_asks_one_whole_host_per_chunk(tmp_path):

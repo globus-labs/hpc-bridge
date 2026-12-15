@@ -1159,13 +1159,10 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         if spec.gpus:
             sel += f":ngpus={spec.gpus}"
         lines += [f"#PBS -N hpcb-{job_id}", f"#PBS -l select={sel}", f"#PBS -l walltime={_hms(spec.walltime_s)}"]
-        # one chunk per host: whole nodes scatter:excl (PBS counts more CPUs on a node than the catalog's cores, so
-        # place=excl alone packed two chunks a host), N slices scattered, a slice shared where the queue's default
-        # place is exclusive (resources.pbs_place, the rule a block of hpc-bridge's own template follows)
-        place = resources.pbs_place(whole=spec.whole_node, nodes=spec.nodes,
-                                    share=spec.shape.place if spec.shape is not None else None)
-        if place:
-            lines.append(f"#PBS -l place={place}")
+        if spec.whole_node:   # one chunk per host, no other job there (resources.WHOLE_NODE_PLACE): PBS counts more
+            # CPUs on a node than the catalog's cores, so place=excl alone packed two chunks a host (a slice asks no
+            # place: a follow-up of its own, vault `Planned/Resource requests.md`)
+            lines.append(f"#PBS -l place={resources.WHOLE_NODE_PLACE}")
         if spec.partition:
             lines.append(f"#PBS -q {spec.partition}")
         if spec.account:
