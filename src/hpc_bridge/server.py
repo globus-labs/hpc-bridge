@@ -1514,10 +1514,13 @@ _T = TypeVar("_T")
 _HEARTBEAT_S = 15.0
 
 
-async def _heartbeat(ctx: Context, work: Awaitable[_T], label: str) -> _T:
-    """Await `work`, sending an MCP progress notification every `_HEARTBEAT_S` while it runs. A cancelled call cancels
-    the work coroutine (the semantics of awaiting it directly) — which does not cancel a command it already sent to the
-    endpoint: an agent's run_shell / reset_session keeps tracking that command (`_dispatch_counted`)."""
+async def _heartbeat(ctx: Context, work: Awaitable[_T], label: str,
+                     state: Callable[[float], str | None] | None = None) -> _T:
+    """Await `work`, sending an MCP progress notification every `_HEARTBEAT_S` while it runs. Its message says what the
+    call is doing where it knows (`state`, given the call's seconds so far: "allocating nodes on 'debug' — 3 min", from
+    `_block_words` and its kin), else "still working (N s)". A cancelled call cancels the work coroutine (the semantics
+    of awaiting it directly) — which does not cancel a command it already sent to the endpoint: an agent's run_shell /
+    reset_session keeps tracking that command (`_dispatch_counted`)."""
     task = asyncio.ensure_future(work)
     t0 = time.monotonic()
     beats = 0
@@ -1528,12 +1531,62 @@ async def _heartbeat(ctx: Context, work: Awaitable[_T], label: str) -> _T:
                 return task.result()
             beats += 1
             try:
-                await ctx.report_progress(beats, None, f"{label}: still working ({int(time.monotonic() - t0)} s)")
+                await ctx.report_progress(beats, None, f"{label}: {_beat_words(state, time.monotonic() - t0)}")
             except Exception:  # noqa: BLE001 - progress is a courtesy; it must never fail the call
                 pass
     except asyncio.CancelledError:
         task.cancel()
         raise
+
+
+def _beat_words(state: Callable[[float], str | None] | None, elapsed_s: float) -> str:
+    """A heartbeat's words: what `state` says the call is doing, else "still working (N s)". `state` reads what this
+    process holds (never a network call); a failure in it is the plain words, never a failed heartbeat."""
+    try:
+        words = state(elapsed_s) if state is not None else None
+    except Exception:  # noqa: BLE001 - a heartbeat's words are a courtesy
+        words = None
+    return words if isinstance(words, str) and words else f"still working ({int(elapsed_s)} s)"
+
+
+def _block_words(app: AppCtx, shape: str, elapsed_s: float) -> str | None:
+    """What a long call waiting on `shape` is waiting for, as this process knows it, for its heartbeat: a Globus sign-in
+    in the browser, the endpoint being set up over SSH, the login node coming up, the compute block's nodes being
+    allocated (since its first cold poll, `Block.cold_since`) or its start. None once the block is up, or when nothing
+    better than "still working" is known."""
+    took = display.ago(elapsed_s)
+    if app.login_flow is not None and app.login_flow.status() == "waiting":
+        return f"waiting for the Globus sign-in in the browser — {took}"
+    if not _has_login_shape(app):
+        if shape == "login":
+            return None
+    elif app.state.endpoint_id is None:
+        return f"setting up the endpoint — {took}"
+    rt = app.shapes.get(shape)
+    up = rt is not None and rt.block.warm_confirmed_at is not None
+    if shape == "login":
+        return None if up else f"bringing up the login node — {took}"
+    if rt is None or up:
+        return None
+    if rt.block.cold_since is not None:
+        queue = rt.user_endpoint_config.get("partition")
+        where = f" on {queue!r}" if isinstance(queue, str) and queue else ""
+        return f"allocating nodes{where} — {display.ago(time.monotonic() - rt.block.cold_since)}"
+    return f"starting the compute block — {took}" if rt.spend_confirmed else None
+
+
+def _command_words(app: AppCtx, shape: str, elapsed_s: float) -> str | None:
+    """A run_shell's or reset_session's heartbeat words: the block it waits on (`_block_words`), else, with the block up
+    and a command of the shape's out, that the command is running — for the call's seconds so far."""
+    if (words := _block_words(app, shape, elapsed_s)) is not None:
+        return words
+    rt = app.shapes.get(shape)
+    return f"command running — {display.ago(elapsed_s)}" if rt is not None and rt.inflight else None
+
+
+def _doing(words: str) -> Callable[[float], str]:
+    """A heartbeat's words for a call that does one thing the whole time: `words — <its seconds so far>`."""
+    return lambda elapsed_s: f"{words} — {display.ago(elapsed_s)}"
 
 
 @_fills_spend
@@ -1608,7 +1661,7 @@ async def ensure_endpoint_up(
     return await _heartbeat(ctx, _ensure_endpoint_up(
         app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes, whole_node, env=env, agent=agent,
         walltime=walltime,
-    ), "ensure_endpoint_up")
+    ), "ensure_endpoint_up", state=lambda t: _block_words(app, shape, t))
 
 
 class RegistryUnavailable(RuntimeError):
@@ -1819,7 +1872,7 @@ async def connect_facility(
     terminal; never handle the secret. neither ssh_host nor details ⇒ needs_facility_details."""
     app = ctx.request_context.lifespan_context
     return await _heartbeat(ctx, _connect_facility(app, facility, ssh_host=ssh_host, details=details, route=route),
-                            "connect_facility")
+                            "connect_facility", state=lambda t: _block_words(app, "login", t))
 
 
 def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:
@@ -3461,7 +3514,8 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
     app = ctx.request_context.lifespan_context
     # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
     return with_open_work(app, await _heartbeat(ctx, _stop_endpoint(app, jobs, handoffs, campaigns, swarms,
-                                                                    agent=resolve_agent(ctx)), "stop_endpoint"))
+                                                                    agent=resolve_agent(ctx)), "stop_endpoint",
+                                                state=_doing("releasing the block")))
 
 
 @_fills_spend
@@ -4290,7 +4344,7 @@ async def teardown_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None
     # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
     return with_open_work(app, await _heartbeat(ctx, _teardown_endpoint(app, jobs, handoffs, campaigns, swarms,
                                                                         agent=resolve_agent(ctx)),
-                                                "teardown_endpoint"))
+                                                "teardown_endpoint", state=_doing("tearing down the endpoint")))
 
 
 async def _login_shell(app: AppCtx, command: str, agent: Agent = IMPLICIT) -> LoginShellResult:
@@ -4342,7 +4396,7 @@ async def login_shell(command: str, ctx: Context) -> LoginShellResult:
     channel. Only available for an SSH facility (a catalog machine via HPC_BRIDGE_MACHINE or
     connect_facility), not local dev."""
     res = await _heartbeat(ctx, _login_shell(ctx.request_context.lifespan_context, command, resolve_agent(ctx)),
-                           "login_shell")
+                           "login_shell", state=_doing("command running on the login node"))
     return dispatch.for_agent(res)  # the agent gets each stream's marked end
 
 
@@ -4894,9 +4948,10 @@ async def run_shell_reach(
             return _refused_shell(app, shape, got[1], got[0])   # a billed path in a swarm: refused at once
         if agent.foreign(session_id):
             return _foreign_session_outcome(app, shape)
+        # cut only here: _run_shell's own callers read it whole
         return dispatch.for_agent(await _heartbeat(ctx, _run_shell(
             app, command, _agent_session(agent, session_id), shape, agent_call=True, confirm_spend=confirm_spend,
-            agent=agent), "run_shell"))  # cut only here: _run_shell's own callers read it whole
+            agent=agent), "run_shell", state=lambda t: _command_words(app, shape, t)))
     except Exception as exc:  # noqa: BLE001
         return _error_outcome(exc)
 
@@ -4916,7 +4971,8 @@ async def poll_task(task_id: str, ctx: Context, wait: float = 0.0) -> ShellOutco
         if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
             return await swarm_nodes.poll(ctx.request_context.lifespan_context, resolve_agent(ctx), task_id, wait)
         return dispatch.for_agent(
-            await _heartbeat(ctx, _poll_task(ctx.request_context.lifespan_context, task_id, wait), "poll_task")
+            await _heartbeat(ctx, _poll_task(ctx.request_context.lifespan_context, task_id, wait), "poll_task",
+                             state=_doing("waiting for the task's result"))
         )
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured failure
         return _error_outcome(exc)
@@ -4935,7 +4991,8 @@ async def reset_session(
         if agent.foreign(session_id):
             return _foreign_session_outcome(app, shape)
         return dispatch.for_agent(await _heartbeat(ctx, _reset_session(
-            app, _agent_session(agent, session_id), shape, agent_call=True, agent=agent), "reset_session"))
+            app, _agent_session(agent, session_id), shape, agent_call=True, agent=agent), "reset_session",
+            state=lambda t: _command_words(app, shape, t)))
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured failure
         return _error_outcome(exc)
 

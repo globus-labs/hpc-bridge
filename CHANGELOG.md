@@ -469,6 +469,12 @@ installed plugin only when that version changes); git tags mark releases.
   carry them.
 
 ### Changed
+- **A long call's progress says what it is doing** (vault `Modules/server.md`; `server._heartbeat`, `_block_words`,
+  `_command_words`, `_doing`; proof `tests/test_heartbeat.py`). Every 15 s a long call sent "<tool>: still working
+  (N s)" → it says what this process knows: `ensure_endpoint_up: allocating nodes on 'debug' — 3 min`,
+  `connect_facility: setting up the endpoint — 45 s` / `bringing up the login node — 1 min`, a Globus sign-in waiting
+  in the browser, `run_shell: command running — 2 min`, `stop_endpoint: releasing the block — 1 min`. The cadence and
+  the rule that progress never fails a call are unchanged; a call with nothing better to say keeps the old words.
 - **A block's terms quote its cost in the allocation's own unit where the registry states it: Delta and DeltaAI in
   GPU-hours (Delta's `cpu` in core-hours), billing ÷ 1000; the live runner reads its bill by the same factor** (vault
   `Concepts/Facility catalog.md`, `Modules/terms.md`, `resources.md`, `models.md`, `Planned/Live facility testing.md`

@@ -112,15 +112,18 @@ def _unit(unit: Any) -> str:
     return unit if isinstance(unit, str) and _UNIT.fullmatch(unit) else ""
 
 
-def _elapsed(s: float | None) -> str | None:
-    """`2.1 s`, `45 s`, `3 min`."""
-    if s is None or s < 0:
-        return None
+def ago(s: float) -> str:
+    """A duration, short: `2.1 s`, `45 s`, `3 min` (a headline's `in …`, a heartbeat's `— …`)."""
+    s = max(0.0, s)
     if s < 10:
         return f"{s:.1f} s"
     if s < 60:
         return f"{int(s)} s"
     return f"{int(s // 60)} min"
+
+
+def _elapsed(s: float | None) -> str | None:
+    return ago(s) if s is not None and s >= 0 else None
 
 
 def _spend(answer: Any) -> str | None:
