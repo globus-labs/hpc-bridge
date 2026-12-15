@@ -202,22 +202,28 @@ installed plugin only when that version changes); git tags mark releases.
   (`connect_facility`) → it shows its title ("Connect to a facility", "Run a shell command", "Bring up the endpoint"),
   set as MCP's `title` and `annotations.title`. The read-only hints of `list_facilities` and `poll_task` and the
   destructive hint of `teardown_endpoint` are kept, and no other tool gains a hint.
-- **One wait instead of repeated polls: `wait_s` on `ensure_endpoint_up` and `connect_facility`** (vault
-  `Modules/server.md`, `Reference/The MCP tools.md`; `server._wait_for_block`, `_connect_and_wait`, `_after_wait`,
-  `EndpointStatus._waits`; proof `tests/test_wait_s.py`). An agent called `connect_facility` again and again while the
-  login node came up, and `ensure_endpoint_up` while a block provisioned. Old → new:
+- **One wait instead of repeated polls: `ensure_endpoint_up(wait_s=…)`, which only watches** (vault
+  `Modules/server.md`, `warmth.md`, `Reference/The MCP tools.md`; `server._wait_for_block`, `warmth.Watch`,
+  `warmth.WATCH`, `GlobusRunner.pending_check`, `canary(send=False)`, `EndpointStatus._waits`; proof
+  `tests/test_wait_s.py`). An agent called `ensure_endpoint_up` again and again while a block provisioned (and
+  `connect_facility` while the login node came up). Old → new:
   - each poll was a call (and a row a person had to read) → `wait_s` (default 0: one answer at once, as before; at most
-    90 s, under the 2 minutes after which a host may move a long call to the background; the 15 s heartbeat keeps a
-    client's per-request timer alive) waits server-side, looking again every 10 s as a call made again would, and
-    answers once: the block up, or anything that ends the waiting (down, a spend question, a held, likely rejected or
-    finished pilot, a login the user must open, a facility endpoint offline or allocating past 5 minutes);
-  - a wait never starts, holds, extends or confirms a block: the call's own terms and `confirm_spend` apply once, and
-    each look carries none (a block whose yes is gone meanwhile answers the spend question); a connect's look never
-    resends `details` (the session polls the config the first pass gave);
-  - the answer after a wait opens with "After waiting N s:", after what the first answer said once (a Globus login that
-    landed, a switch's or a reused block's receipt), and keeps the receipt of the call's own yes (`block`);
-  - a provisioning answer that a wait would help names it: "ensure_endpoint_up(wait_s=60) waits for it in one call",
-    and connect_facility's "… — with wait_s=60 one call waits for it."
+    90 s from the call's start, under the 2 minutes after which a host may move a long call to the background; the 15
+    s heartbeat keeps a client's per-request timer alive) watches the check the call's own pass left out on the block,
+    read in memory every second, and answers once: up, or the check's failure, as soon as it lands; still coming up at
+    the limit; after a stop, a teardown or a connect meanwhile, the first answer saying it may be out of date;
+  - a wait only watches: it never sends a check, rebuilds a runner, bootstraps, probes or submits, so it never starts,
+    holds, extends or confirms a block — the one look that reads a landed check carries no terms and no
+    `confirm_spend`, reads it with `canary(send=False)`, never rebuilds, repairs or bootstraps, adds no probe, and is
+    bounded by the limit plus 10 s, so the call answers within about 100 s (review round 1: the first cut looked again
+    with a full pass every 10 s, each rebuilding a runner a failed check had marked stale and sending a fresh check);
+  - the answer after a wait opens with how long it waited and ends "As this call began: …" with the call's first answer
+    whole (what it said once, its notes on the call's own arguments), less its offer of the wait, and keeps the
+    receipt of the call's own yes (`block`);
+  - a provisioning answer with a check out offers it: "ensure_endpoint_up(wait_s=60) waits for it in one call"; never
+    beside a failed check, a verdict or a facility endpoint past its five-minute notice. `connect_facility` has no wait
+    of its own: while its login node comes up with its check out, it offers `ensure_endpoint_up(shape='login',
+    wait_s=60)` and then the connect again.
 - **The node program's second role, `steward`: a job's witness** (the job stewards' step 3a, the node side; vault
   `Modules/counterpart.md`, design `Planned/Stewards.md` §2, §3; `src/hpc_bridge/counterpart.py`; proof
   `tests/test_steward_node.py`, `tests/test_steward_exchange.py`). A `submit_job` job starts it when stewards are on

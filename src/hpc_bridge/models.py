@@ -837,10 +837,11 @@ class EndpointStatus(_OmitsNullReason):
     # `campaigns`, `swarms`; several, from the one ask's merge, earlier.questions), so the whole call can be named
     # (server._whole_call) — never read from the notice's words
     _asks: tuple[str, ...] = PrivateAttr(default=())
-    # (not on the wire) a `provisioning` answer that only time can change — a block still coming up, with no verdict
-    # that ends the polling (server._cold_verdict), no login the user must open (`preauth_command`), no facility
-    # endpoint reading offline, and no pilot the probe read as held, likely rejected or finished: what
-    # ensure_endpoint_up's `wait_s` waits on (server._wait_for_block). Never read from the notice's words
+    # (not on the wire) a `provisioning` answer a wait can help — a check sent to the block still out
+    # (warmth.check_out), no verdict that ends the polling (server._cold_verdict), no login the user must open
+    # (`preauth_command`), no facility endpoint reading offline or past its five-minute notice, and no pilot the probe
+    # read as held, likely rejected or finished: what ensure_endpoint_up's `wait_s` watches (server._wait_for_block).
+    # Never read from the notice's words
     _waits: bool = PrivateAttr(default=False)
     # (not on the wire) a stop's release the scheduler confirmed: its own `released …` line — nothing of the
     # endpoint's blocks is listed but what its keep scope spared (server._stop_endpoint_blocks). What a kept pool's and

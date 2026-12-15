@@ -152,10 +152,17 @@ class _FakeRunner:
         self.commands.append(command)
         return self._res
 
-    async def canary(self, timeout=8.0):
+    def pending_check(self):
+        """The check still out (as GlobusRunner.pending_check): the last one sent, not resolved."""
+        return self.checks[-1] if self.checks and not self.checks[-1].done() else None
+
+    async def canary(self, timeout=8.0, *, send=True):
         self.canaries += 1
         c = self._canary
         live = self.checks[-1] if self.checks and not self.checks[-1].done() else None
+        if not send and live is None:   # a wait's look: what landed is handed back, and nothing is sent
+            self.reads = getattr(self, "reads", 0) + 1
+            return c
         if not c.ok and live is None:  # a check that does not answer is a task sent: queued (timeout), or failed
             live = _PendingFuture()
             live.task_id = f"{self.check_prefix}-{len(self.checks) + 1}"

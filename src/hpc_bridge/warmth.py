@@ -18,6 +18,7 @@ re-exports every name for imports.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
 import inspect
 import math
@@ -445,6 +446,53 @@ def _drain_shape_tasks(app: AppCtx, shape: str) -> None:
     for tid in [tid for tid, h in app.tasks.items() if h.shape == shape and not h.future.done()]:
         app.tasks.pop(tid, None)
 
+# ---- a wait's look (ensure_endpoint_up's `wait_s`: server._wait_for_block) -------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Watch:
+    """What a wait watches: the check `check` still out on `runner`, the runner of the shape's runtime `rt`, on endpoint
+    `eid`. While it is set (`WATCH`), the one look that reads that check once it has landed sends no check, rebuilds no
+    runner, bootstraps, repairs and submits nothing (`_confirm_worker`, `_provision`, server._ensure_up_steps)."""
+
+    eid: str
+    rt: ShapeRuntime
+    runner: Any
+    check: Any
+
+    def holds(self, app: AppCtx, shape: str) -> bool:
+        """The same endpoint, runtime and runner as when the wait began, the runner not marked for a rebuild."""
+        rt = app.shapes.get(shape)
+        return (app.state.endpoint_id == self.eid and rt is self.rt and rt.runner is self.runner
+                and not rt.runner_stale)
+
+
+WATCH: contextvars.ContextVar[Watch | None] = contextvars.ContextVar("hpcb_watch", default=None)
+
+
+class WatchMoved(Exception):   # a wait's own signal, not an error
+    """The endpoint, runtime or runner a wait watched changed under it (a stop, a teardown, a connect, a rebuild):
+    nothing is looked at, and the wait says so (server._wait_for_block)."""
+
+
+def check_out(app: AppCtx, shape: str) -> Any | None:
+    """The check still out on the shape's current runner (`GlobusRunner.pending_check`), or None: what a wait watches,
+    read without building or rebuilding anything."""
+    rt = app.shapes.get(shape)
+    runner = rt.runner if rt is not None and not rt.runner_stale else None
+    pending = getattr(runner, "pending_check", None)
+    return pending() if callable(pending) else None
+
+
+def watch_of(app: AppCtx, shape: str) -> Watch | None:
+    """A wait's watch of the shape as it stands now, or None when no check is out to watch (`check_out`)."""
+    rt = app.shapes.get(shape)
+    eid = app.state.endpoint_id
+    check = check_out(app, shape)
+    if rt is None or eid is None or check is None:
+        return None
+    return Watch(eid, rt, rt.runner, check)
+
+
 def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
     """Reuse the shape's runner if it's bound to the current endpoint, else (re)create it. A
     new endpoint voids the prior worker confirmation and banks the old endpoint's spend."""
@@ -523,7 +571,10 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     # a runner rebuild and a check that failed with an error, which void warm_confirmed_at, so the next answer is
     # compared against it. Only a reap, or a partition or account switch (a different block), clears it.
     was_warm = rt.block.since is not None
-    runner = _runner_for(app, shape)
+    watch = WATCH.get()
+    if watch is not None and not watch.holds(app, shape):
+        raise WatchMoved   # (server._ensure_up_steps checked it under this lock: defensive)
+    runner = _runner_for(app, shape)   # (under a watch, the runner it watched: never a rebuild)
     now = time.monotonic()
     # A task still running on this block IS liveness — the worker is demonstrably executing our work.
     # Trust it and skip the canary, which would otherwise queue behind the sole worker and (on timeout)
@@ -544,7 +595,8 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     # shutdown): a server that restarts must still see a check still queued.
     runner.on_sent = lambda: _note_checks_sent(app, shape, rt)
     try:
-        result = await runner.canary(timeout=timeout)
+        # a wait's look reads the check it watched, which has landed: it never sends one (warmth.WATCH)
+        result = await (runner.canary(timeout=timeout) if watch is None else runner.canary(timeout=1.0, send=False))
     finally:
         runner.on_sent = None
         _note_checks_sent(app, shape, rt)
@@ -1087,6 +1139,8 @@ async def _provision(
     # what the block holds as the user saw it (the spend question's terms, or this call's own), else as it reads now:
     # read again once the endpoint's template is known (below)
     asked_size = rt.question_size or size_key(app, rt.user_endpoint_config) if new_request else None
+    if app.state.endpoint_id is None and WATCH.get() is not None:
+        raise WatchMoved   # a wait's look never bootstraps (server._ensure_up_steps checked it under this lock)
     if app.state.endpoint_id is None:
         bootstrap = getattr(app.facility, "bootstrap", None)
         if bootstrap is not None:
@@ -1146,7 +1200,8 @@ async def _provision(
         checked = block == "warm"
         if checked:  # manager online -> confirm a worker is actually live
             block = await _confirm_worker(app, shape, force=force_canary)
-            if block != "warm" or app.state.endpoint_id in app.env_repair_tasks:
+            if WATCH.get() is None and (block != "warm" or app.state.endpoint_id in app.env_repair_tasks):
+                # (never from a wait's look: it repairs nothing — the next call does)
                 # (a repair a cancelled call left running is read here even when the check now passes: its outcome is
                 # said, and the done-mark set, only once it is read)
                 block = await _repair_broken_env(app, shape, rt, block)

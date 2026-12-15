@@ -941,6 +941,17 @@ async def _bring_up_login(
     return block
 
 
+def _coming_up_words(app: AppCtx, entry: CatalogEntry) -> str:
+    """What a connect whose login node is still coming up tells the agent to do: call it again shortly — or, where the
+    check sent to the login node is still out, wait for it in one call with ensure_endpoint_up(shape='login',
+    wait_s=60), which only watches that check (server._wait_for_block), then connect again."""
+    then = " to read your allocations" if entry.allocation is not None else ""
+    if warmth.check_out(app, "login") is None:
+        return f"bringing up the login node; call connect_facility again shortly{then}."
+    return (f"bringing up the login node: ensure_endpoint_up(shape='login', wait_s=60) waits for it in one call; then "
+            f"call connect_facility again{then}.")
+
+
 async def _finish(
     app: AppCtx, facility: str, entry: CatalogEntry, fac, block: ProvisionResult, old: _Rebound,
     *, lead: str, run_login: LoginRunner,
@@ -971,9 +982,7 @@ async def _finish(
             facility=facility,
             reused=reused,
             block=terms,
-            notice=reuse_note + "bringing up the login node; call connect_facility again shortly"
-            + (" to read your allocations" if entry.allocation is not None else "")
-            + " — with wait_s=60 one call waits for it.",
+            notice=reuse_note + _coming_up_words(app, entry),
         )
     # Blocks an EARLIER server process left on this endpoint (hpc_bridge.earlier): checked against the scheduler through
     # the login endpoint just proven (one command, only while such a record is open), and named first — so this answer

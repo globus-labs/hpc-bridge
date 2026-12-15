@@ -622,7 +622,7 @@ async def _ensure_endpoint_up(
                 chosen = await envs.choose(app, spec)
             except envs.EnvRefusal as exc:   # a facility the call bound only now (a startup pin's first call)
                 not_looked = f" The env was not applied: {exc}."
-    if not st._nothing_set:
+    if not st._nothing_set and warmth.WATCH.get() is None:   # (never from a wait's look: it sends nothing)
         envs.resume_pending(app)   # a pending env whose build was lost: sent again, as its answer promised (R2-S3)
     rt1 = app.shapes.get(shape)
     if (confirm_spend and shape == DEFAULT_SHAPE and rt1 is not None and rt1.spend_confirmed
@@ -722,6 +722,8 @@ async def _ensure_up_once(
     st = await one_pass()
     if not isinstance(st, _NeedsLogin):
         return st
+    if warmth.WATCH.get() is not None:
+        raise warmth.WatchMoved   # a wait's look never arms a login: the login left since the call began
     if (needs := await login_gate._login_for(app)) is None:   # stored now, or landed while this call waited
         st = await one_pass()
         if not isinstance(st, _NeedsLogin):
@@ -825,12 +827,16 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
     """`_ensure_up_pass` once its arguments are checked: the earlier blocks read, the terms applied, the block
     provisioned under the lock (`prep`, the call's prepared steward placement, rides that locked step:
     stewards.PREPARED), and the answer shaped."""
-    if shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False):
+    if (shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False)
+            and warmth.WATCH.get() is None):
         # a spend question or a new block may follow: what an EARLIER server left billing on this endpoint, read from
         # the scheduler again when the last read is stale (off the lock: the read rides the login shape); no endpoint id
         # yet, its facility's records are only named — warmth._provision reads them once the bring-up knows the id
         await earlier.refresh(app, earlier.bound_eid(app), _login_runner(app) if _has_login_shape(app) else None)
     async with app.lock:  # serialize provisioning/state mutation across concurrent tool calls
+        if (watch := warmth.WATCH.get()) is not None and not watch.holds(app, shape):
+            # a wait's look, after a stop, a teardown, a connect or a rebuild: nothing is created, bootstrapped or sent
+            raise warmth.WatchMoved
         rt = _shape_runtime(app, shape)
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
@@ -855,6 +861,8 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
                                                               "was asked for")
                 rt.block.reservation = prior
             return _NeedsLogin(rt, applied)
+        except warmth.WatchMoved:
+            raise   # a wait's look found what it watched gone: the wait says so (`_wait_for_block`)
         except Exception as exc:  # noqa: BLE001 - provisioning unavailable (e.g. non-Linux host)
             # _provision stopped the clock: a down leaves none running
             return _down_status(app.state.endpoint_id, applied,
@@ -1270,11 +1278,13 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     facility has none, so it is skipped there; the #37 failure-signal path for a MEP is the dispatch-error suffix
     already on the notice.) While the block provisions, its scheduler job is the newest pilot the probe lists for this
     endpoint (the one its verdict names). Where its verdict quotes a refusal its user endpoint logged, the answer may
-    instead be a final `down`: the void of `_void_logged_refusal` (#212)."""
+    instead be a final `down`: the void of `_void_logged_refusal` (#212). A wait's look (warmth.WATCH) adds none of it:
+    the probe and the estimate are the call's own first answer's, said once (`_wait_for_block`)."""
     st = pending.status
     notice, eid = st.notice, st.endpoint_id
     probe: scheduler_ops.PilotProbe | None = None
-    if st.status == "provisioning" and pending.billable and eid and _has_login_shape(app):
+    if (st.status == "provisioning" and pending.billable and eid and _has_login_shape(app)
+            and warmth.WATCH.get() is None):
         block = rt.block   # the block the probe reads (read before it, as the probe reads it)
         found, probe = await _probe_cold_block(app, shape, rt, eid, pending.elapsed)
         if probe is not None and probe.refused:   # its own probe: it looks whatever a concurrent call does
@@ -1293,16 +1303,23 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
                 and (estimate := await queues.while_queued(app, job, _login_reader(app, eid), what=f"pilot {job}"))):
             notice = f"{notice} {estimate}".strip()
     st.preauth_command = _env_repair_preauth(app) if st.status == "provisioning" else None
-    # only time can change it: the block still coming up, nothing the user must do, no verdict the probe read, and not
-    # a facility endpoint's block allocating so long that its notice asks the user to look instead
+    # what a wait can watch: a check sent to the block still out (never one that failed: its failure is the answer),
+    # nothing the user must do, no verdict the probe read, and not a facility endpoint's block allocating so long that
+    # its notice asks the user to look instead
     unseen = not _has_login_shape(app) and pending.elapsed >= MEP_UNSEEN_S
     st._waits = (st.status == "provisioning" and st.preauth_command is None and not pending.offline and not unseen
-                 and (probe is None or probe.category in ("unknown", "starting", "queued")))
+                 and (probe is None or probe.category in ("unknown", "starting", "queued"))
+                 and warmth.check_out(app, shape) is not None)
     if st._waits:
-        shape_arg = "" if shape == DEFAULT_SHAPE else f"shape={shape!r}, "
-        notice = f"{notice} ensure_endpoint_up({shape_arg}wait_s=60) waits for it in one call.".strip()
+        notice = f"{notice}{_wait_advice(shape)}".strip()
     st.notice = _answer_notice(app, rt, applied, notice)
     return st
+
+
+def _wait_advice(shape: str) -> str:
+    """The words that offer a wait where one would watch a check still out (`EndpointStatus._waits`)."""
+    shape_arg = "" if shape == DEFAULT_SHAPE else f"shape={shape!r}, "
+    return f" ensure_endpoint_up({shape_arg}wait_s=60) waits for it in one call."
 
 
 async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block: Block) -> str | None:
@@ -1621,10 +1638,11 @@ async def ensure_endpoint_up(
 ) -> EndpointStatus:
     """Ensure the personal HPC endpoint is up; report whether its pilot block is warm.
 
-    `wait_s` (at most 90; default 0 answers at once): while the block is still coming up (`provisioning`), wait up to
-    that many seconds for it to come up — or for any answer that ends the waiting (down, a spend question, a scheduler
-    verdict) — and answer once, instead of calling again and again. Waiting never starts, holds or confirms a block:
-    this call's own arguments (terms, confirm_spend) apply once, as without it.
+    `wait_s` (at most 90; default 0 answers at once): where the answer would be `provisioning` with a check sent to the
+    block still out (its notice then offers the wait), wait up to that many seconds for that check, and answer once —
+    up, the check's failure, or still coming up — instead of calling again and again. Waiting only watches: it never
+    sends a check, starts, holds or confirms a block; this call's own arguments (terms, confirm_spend) apply once, as
+    without it.
 
     Pass `partition` (from the discovery selection gate) to provision the scheduler block onto that
     partition; the choice persists for the session until changed (stop_endpoint keeps it; a new
@@ -1688,13 +1706,14 @@ async def ensure_endpoint_up(
     return await _heartbeat(ctx, asked_then_waited(), "ensure_endpoint_up", state=lambda t: _block_words(app, shape, t))
 
 
-# ---- one wait instead of repeated polls (ensure_endpoint_up and connect_facility's `wait_s`) ------------------------
+# ---- one wait instead of repeated polls (ensure_endpoint_up's `wait_s`) ----------------------------------------------
 
-# The most a call waits: under the 2 minutes after which a host may move a long tool call to the background, with room
-# for the last look; the 15 s heartbeat keeps a client's per-request timer alive meanwhile (`_HEARTBEAT_S`).
+# The most a call waits, counted from its start: under the 2 minutes after which a host may move a long tool call to
+# the background; the 15 s heartbeat keeps a client's per-request timer alive meanwhile (`_HEARTBEAT_S`). The one look
+# that reads a landed check gets at most `_WAIT_MARGIN_S` more, so a call answers within about 100 s.
 _WAIT_MAX_S = 90.0
-_WAIT_POLL_S = 10.0   # between looks while waiting (each look is what a call made again would do)
-_Waited = TypeVar("_Waited", EndpointStatus, ConnectFacilityResult)   # an answer a call may wait to give
+_WAIT_MARGIN_S = 10.0
+_WAIT_POLL_S = 1.0   # how often the wait reads whether the check it watches has landed (a read in memory: free)
 
 
 def _wait_limit(wait_s: Any) -> float:
@@ -1708,34 +1727,89 @@ def _wait_limit(wait_s: Any) -> float:
 
 async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, started: float, wait_s: Any,
                           agent: Agent = IMPLICIT) -> EndpointStatus:
-    """ensure_endpoint_up's wait: while its answer is one only time can change (`EndpointStatus._waits`: a block still
-    coming up) and `wait_s` (`_wait_limit`) since the call `started` (time.monotonic()) has not passed, look again every
-    `_WAIT_POLL_S` — each look is the call made again with no terms and no confirm_spend, so waiting never starts,
-    holds, extends or confirms a block — and answer with the last look (`_after_wait`). An answer that is not one to
-    wait on (up, down, a spend question, a verdict) ends the wait at once; `first` itself when it was never one."""
+    """ensure_endpoint_up's wait. It only WATCHES: the check the call's own pass left out on the block
+    (`warmth.watch_of`: the runner's `pending_check`), read in memory every `_WAIT_POLL_S` — never a check sent, a
+    runner rebuilt, a bootstrap, a probe or a submit. It waits only while its first answer is one a wait can help
+    (`EndpointStatus._waits`) and that check is still out, until `wait_s` (`_wait_limit`) since the call `started`
+    (time.monotonic()), and answers:
+
+    - the check landed — answered or failed: ONE look reads it (`_ensure_endpoint_up` under `warmth.WATCH`: no terms, no
+      confirm_spend, nothing sent, rebuilt, repaired or probed; at most `_WAIT_MARGIN_S` past the limit) and its answer
+      is the call's — up, or the failure's own answer;
+    - the endpoint, runtime or runner changed under it (a stop, a teardown, a connect, a rebuild): nothing is looked at
+      (`_stopped_waiting`);
+    - the limit, or the check past the time after which the next call sends it again: the first answer, still coming up
+      (`_still_coming_up`).
+
+    Every answer after a wait says how long it waited and keeps what the call's first answer said, its notes on the
+    call's own arguments included ("As this call began: …"). `first` itself when there was nothing to watch."""
     until = started + _wait_limit(wait_s)
-    st = first
-    while st._waits and (left := until - time.monotonic()) > 0:
-        await asyncio.sleep(min(_WAIT_POLL_S, left))
-        # quiet about a pending env's news: said once, by the answer this call gives (`_said_after_wait`)
-        st = await _ensure_endpoint_up(app, shape, agent=agent, say_env=False)
-    if st is first:
+    watch = warmth.watch_of(app, shape) if first._waits else None
+    if watch is None or until <= time.monotonic():
         return first
-    if st.status in ("up", "provisioning") and st.block is None:
-        st.block = first.block   # the receipt of this call's own yes (a one-call start still shows what it started)
-    return _said_after_wait(app, _after_wait(first, st, time.monotonic() - started, "allocating nodes"))
+    while not watch.check.done() and watch.holds(app, shape) and watch.runner.pending_check() is watch.check:
+        if (left := until - time.monotonic()) <= 0:
+            break
+        await asyncio.sleep(min(_WAIT_POLL_S, left))
+    if not watch.holds(app, shape):
+        return _stopped_waiting(first, time.monotonic() - started, shape)
+    if not watch.check.done():
+        return _still_coming_up(first, time.monotonic() - started, shape,
+                                out=watch.runner.pending_check() is watch.check)
+    token = warmth.WATCH.set(watch)
+    try:
+        last = await asyncio.wait_for(_ensure_endpoint_up(app, shape, agent=agent, say_env=False),
+                                      timeout=max(until - time.monotonic(), 0.0) + _WAIT_MARGIN_S)
+    except warmth.WatchMoved:
+        return _stopped_waiting(first, time.monotonic() - started, shape)
+    except TimeoutError:   # the look could not be made in time (the session's lock held long): said, not waited out
+        return _still_coming_up(first, time.monotonic() - started, shape, out=False)
+    finally:
+        warmth.WATCH.reset(token)
+    if last.status in ("up", "provisioning") and last.block is None:
+        last.block = first.block   # the receipt of this call's own yes (a one-call start still shows what it started)
+    return _said_after_wait(app, _after_wait(first, last, time.monotonic() - started, shape))
 
 
-def _after_wait(first: _Waited, last: _Waited, waited_s: float, words: str) -> _Waited:
-    """The answer of a call that waited: its last look, opening with how long it waited, after what only the call's
-    first answer said — the words before its waiting words (`words`: "allocating nodes", "bringing up the login node"),
-    each said once (a Globus login that landed, a switch's or a reused block's receipt, an earlier block still
-    billing)."""
-    notice = first.notice or ""
-    at = notice.find(words)
-    said_once = notice[:at].strip() if at > 0 else ""
-    last.notice = " ".join(x for x in (said_once, f"After waiting {display.ago(waited_s)}:", last.notice or "") if x)
+def _began(first: EndpointStatus, shape: str) -> str:
+    """The call's first answer as an answer after a wait carries it — everything it said once and its notes on the
+    call's own arguments — less the offer of a wait (`_wait_advice`), which the wait has taken."""
+    said = (first.notice or "").replace(_wait_advice(shape).strip(), "").strip()
+    return f" As this call began: {said}" if said else ""
+
+
+def _after_wait(first: EndpointStatus, last: EndpointStatus, waited_s: float, shape: str) -> EndpointStatus:
+    """The answer of a wait whose look read the landed check: that look's, opening with how long it waited, then what
+    the call's first answer said (`_began`)."""
+    said = f"After waiting {display.ago(waited_s)}: {last.notice or ''}".strip()
+    last.notice = (said if said.endswith((".", "!", "?", ")")) else f"{said}.") + _began(first, shape)
     return last
+
+
+def _restated(first: EndpointStatus) -> EndpointStatus:
+    """The call's first answer, given again after a wait: the same answer, its session spend read again at the tool
+    boundary (`_fills_spend`), not as it stood when the wait began."""
+    return EndpointStatus.model_validate(first.model_dump(exclude={"session_spend", "session_spend_unit"}))
+
+
+def _still_coming_up(first: EndpointStatus, waited_s: float, shape: str, *, out: bool) -> EndpointStatus:
+    """A wait that ended with the block still coming up: the call's first answer, saying so — and offering the wait
+    again only while the check it watched is still out (`out`; past its time the next call sends it again)."""
+    st = _restated(first)
+    again = _wait_advice(shape) if out else " The next ensure_endpoint_up looks again."
+    st.notice = (f"Still coming up after waiting {display.ago(waited_s)}: the check sent to the block has not been "
+                 f"answered yet.{again}" + _began(first, shape))
+    return st
+
+
+def _stopped_waiting(first: EndpointStatus, waited_s: float, shape: str) -> EndpointStatus:
+    """A wait whose endpoint, runtime or runner changed under it: nothing was looked at, so the answer is the call's
+    first, saying it may be out of date — never a bring-up, a check or a submit made to find out."""
+    st = _restated(first)
+    st.notice = (f"Stopped waiting after {display.ago(waited_s)}: this session's endpoint or block changed meanwhile "
+                 "(a stop, a teardown, a connect, or its runner rebuilt), so nothing more was looked at and this "
+                 "answer may be out of date — call ensure_endpoint_up to see where it stands." + _began(first, shape))
+    return st
 
 
 def _said_after_wait(app: AppCtx, st: EndpointStatus) -> EndpointStatus:
@@ -1915,7 +1989,7 @@ async def _connect_facility(
 
 async def connect_facility(
     facility: str, ctx: Context, ssh_host: str | None = None, details: FacilityDetails | None = None,
-    route: Literal["facility", "personal"] | None = None, wait_s: float = 0.0,
+    route: Literal["facility", "personal"] | None = None,
 ) -> ConnectFacilityResult:
     """Select an HPC facility and bring up its (free) login node, and state the terms its first billed block would
     start on (`block`: the default queue and its source, whether an account is needed and where to find it, size and
@@ -1945,9 +2019,8 @@ async def connect_facility(
     account is the user's to name), and returns phase="needs_account". Before the first block ask the
     user, in one question, for what they have not said (the account, whether the queue is OK): their yes
     is the spend confirmation, sent with their answer in one ensure_endpoint_up call.
-    phase="provisioning" ⇒ login node still warming — call again shortly, or pass `wait_s` (at most 90; default 0
-    answers at once) to wait up to that many seconds for it in this one call, which answers once it is up or anything
-    else ends the waiting.
+    phase="provisioning" ⇒ login node still warming — call again shortly (where its check is out, the notice offers
+    ensure_endpoint_up(shape='login', wait_s=60), which waits for it in one call).
 
     NOT in the catalog and not cached → discover, don't interrogate. Pass `ssh_host` (login
     host/alias; SSH user+key come from the environment) and the tool PROBES the login node →
@@ -1958,27 +2031,8 @@ async def connect_facility(
     interactive login (password/MFA) — relay its `preauth_command` for the user to run in THEIR OWN
     terminal; never handle the secret. neither ssh_host nor details ⇒ needs_facility_details."""
     app = ctx.request_context.lifespan_context
-    return await _heartbeat(ctx, _connect_and_wait(app, facility, ssh_host, details, route, wait_s),
+    return await _heartbeat(ctx, _connect_facility(app, facility, ssh_host=ssh_host, details=details, route=route),
                             "connect_facility", state=lambda t: _block_words(app, "login", t))
-
-
-async def _connect_and_wait(app: AppCtx, facility: str, ssh_host: str | None, details: FacilityDetails | None,
-                            route: str | None, wait_s: Any) -> ConnectFacilityResult:
-    """connect_facility, then its wait: while the answer is `provisioning` (the login node still coming up) and
-    `wait_s` (`_wait_limit`) has not passed, look again every `_WAIT_POLL_S` — each look is the connect made again, as
-    its notice tells an agent to make it, never with `details` (the session keeps the config this call gave, and polls
-    it: `connect._details_entry`) — and answer with the last look, after what the first answer said once
-    (`_after_wait`). A connect starts no billed block, so neither does its wait."""
-    started = time.monotonic()
-    first = await _connect_facility(app, facility, ssh_host=ssh_host, details=details, route=route)
-    until = started + _wait_limit(wait_s)
-    res = first
-    while res.phase == "provisioning" and (left := until - time.monotonic()) > 0:
-        await asyncio.sleep(min(_WAIT_POLL_S, left))
-        res = await _connect_facility(app, facility, ssh_host=ssh_host, route=route)
-    if res is first:
-        return first
-    return _after_wait(first, res, time.monotonic() - started, "bringing up the login node")
 
 
 def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:
