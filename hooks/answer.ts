@@ -26,6 +26,8 @@ const LITERAL = /^[a-z][a-z0-9_]{0,40}$/ // a status, phase, reason or kind the 
 const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/ // a registry id
 const OUR_ID = /^(?:(?:batch|job|env|camp|swm|hnd|hoff)-[0-9a-f]{12}|(?:login|compute)-\d{1,9})$/ // hpc-bridge's ids
 const UNIT = /^[A-Za-z][A-Za-z -]{0,23}$/
+const SPEND_SAID = /(^|· )session (<0\.01|\d)/ // a summary that names the session's spend (display._spend)
+const ASKS = ['login_url', 'preauth_command', 'confirm_command'] // what an answer gives the person to open or run
 
 /**
  * The answer in a tool's stored output, or undefined when there is none to show (anything else: the caller draws
@@ -111,8 +113,9 @@ function facilitiesLine(fields: Record<string, unknown>): string | undefined {
  */
 function factsOf(fields: Record<string, unknown>, summary: string): string[] {
   const facts: string[] = []
+  const saysSpend = SPEND_SAID.test(summary) // the server's own figure stands, never a second one beside it
   for (const [key, value] of Object.entries(fields)) {
-    const fact = factOf(key, value, fields)
+    const fact = key === 'session_spend' && saysSpend ? undefined : factOf(key, value, fields)
     if (fact !== undefined && !says(summary, fact) && !facts.includes(fact)) {
       facts.push(fact)
     }
@@ -157,6 +160,14 @@ function factOf(key: string, value: unknown, fields: Record<string, unknown>): s
   }
 }
 
+/**
+ * Whether the answer gives the person something to open or run themselves (a login link, an SSH command for their
+ * own terminal, a swarm's confirm command): such a result is never drawn in brief, so nothing they need is behind a key.
+ */
+export function asksThePerson(answer: Answer): boolean {
+  return ASKS.some(key => typeof answer.fields[key] === 'string' && answer.fields[key] !== '')
+}
+
 // ---- the CLI's folded group line -----------------------------------------------------------------------------------
 
 /** One call of a folded group, as the engine hands it over (ToolGroupCall). */
@@ -184,7 +195,7 @@ export function groupLine(calls: readonly GroupCall[]): { summary: string; count
 
 /**
  * What the status line says, kept between answers: the bound facility (from a connect that bound one), the compute
- * block while it is warm or coming up, and the session's spend above 0.
+ * block while it is warm or coming up, and the session's spend above 0 (the session's, across facilities).
  */
 export type Bound = { facility?: string; block?: string; spend?: string }
 
@@ -193,23 +204,35 @@ export function nextBound(bound: Bound, tool: string, input: unknown, answer: An
   const next = { ...bound }
   const f = answer.fields
   // connect_facility names the facility first in its summary only once it bound it (needs_account, provisioning);
-  // its `facility` field echoes what the call typed and is never read.
+  // its `facility` field echoes what the call typed and is never read. Another facility's block is not this one's.
   if (tool === 'connect_facility' && (f.phase === 'needs_account' || f.phase === 'provisioning')) {
     const lead = answer.summary.split(' · ')[0]
-    if (lead !== undefined && lead !== 'connected' && SLUG.test(lead) && lead.length <= 32) {
-      next.facility = lead
+    const facility = lead !== undefined && lead !== 'connected' && SLUG.test(lead) && lead.length <= 32
+      ? lead
+      : undefined
+    if (facility !== next.facility) {
+      next.facility = facility
+      next.block = undefined
     }
   }
-  const shape = isObject(input) ? input.shape : undefined
-  const onCompute = ((tool === 'ensure_endpoint_up' || tool === 'run_shell') && shape !== 'login')
-    || tool === 'stop_endpoint' || tool === 'teardown_endpoint'
-  if (onCompute && (f.block_state === 'warm' || f.block_state === 'provisioning' || f.block_state === 'cold')) {
-    next.block = f.block_state === 'cold' ? undefined : `compute block ${f.block_state}`
+  // Every answer that says the block's state (ensure_endpoint_up, stop_endpoint, teardown_endpoint, run_shell,
+  // poll_task, reset_session), on the compute shape: the default, and a stop's or teardown's.
+  const state = f.block_state
+  if (!onLogin(input) && (state === 'warm' || state === 'provisioning' || state === 'cold')) {
+    next.block = state === 'cold' ? undefined : `compute block ${state}`
   }
-  if ('session_spend' in f) {
-    next.spend = spend(f.session_spend, f.session_spend_unit)
+  if (typeof f.session_spend === 'number') {
+    next.spend = spend(f.session_spend, f.session_spend_unit) // (null: not known, and the last figure stands)
   }
   return next
+}
+
+/** Whether the call ran on the login shape: its `shape`, or a poll of a `login-N` task (compared, never shown). */
+function onLogin(input: unknown): boolean {
+  if (!isObject(input)) {
+    return false
+  }
+  return input.shape === 'login' || (typeof input.task_id === 'string' && input.task_id.startsWith('login-'))
 }
 
 /** The status line's text, or undefined (clear it) while nothing is bound, up or spent. */
@@ -241,12 +264,26 @@ export function spend(value: unknown, unit: unknown): string | undefined {
   return `session ${figure(value)} ${unitOf(unit)}`.trimEnd()
 }
 
-/** A spend figure: two decimals, `<0.01` for a little (display._num). */
+/** A spend figure exactly as the server writes one (display._num): two decimals, `<0.01` for a little. */
 function figure(x: number): string {
   if (x < 0.01) {
     return '<0.01'
   }
-  return x < 100 ? String(Number(x.toFixed(2))) : x.toFixed(0)
+  return x < 100 ? fixed(x, 2).replace(/0+$/, '').replace(/\.$/, '') : fixed(x, 0)
+}
+
+/**
+ * `x` to `places` decimals as Python's `format(x, '.2f')` writes it: from the double's exact value, a tie to even
+ * (0.125 → 0.12, 102.5 → 102), where JavaScript's toFixed rounds a tie up. For 0 ≤ x < 1e21.
+ */
+function fixed(x: number, places: number): string {
+  const [whole = '0', frac = ''] = x.toFixed(100).split('.') // every digit of the double
+  const digits = whole + frac.slice(0, places)
+  const rest = frac.slice(places)
+  const isOdd = Number(digits[digits.length - 1]) % 2 === 1
+  const isUp = rest[0] !== undefined && (rest[0] > '5' || (rest[0] === '5' && (/[1-9]/.test(rest.slice(1)) || isOdd)))
+  const n = (BigInt(digits) + (isUp ? 1n : 0n)).toString().padStart(places + 1, '0')
+  return places === 0 ? n : `${n.slice(0, -places)}.${n.slice(-places)}`
 }
 
 /** A spend unit, short: node-hours → NH (display._unit). */

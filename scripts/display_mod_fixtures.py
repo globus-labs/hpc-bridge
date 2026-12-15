@@ -23,7 +23,7 @@ from hpc_bridge import server
 from hpc_bridge.catalog.entry import CatalogSummary, RouteSummary
 from hpc_bridge.context import AppCtx
 from hpc_bridge.facility.local import LocalFacility
-from hpc_bridge.models import BlockTerms, ConnectFacilityResult, EndpointStatus, ShellOutcome
+from hpc_bridge.models import BlockTerms, ConnectFacilityResult, EndpointStatus, LoginStatus, ShellOutcome
 from hpc_bridge.profile import Profile
 
 OUT = Path(__file__).resolve().parents[1] / "hooks" / "display.fixtures.ts"
@@ -38,7 +38,7 @@ def _terms(**kw) -> BlockTerms:
 
 _ROUTE = RouteSummary(route="facility", can="compute", needs="an account", proven="2026-12-01")
 
-# name: (tool, its arguments, what its body returns, how long it takes)
+# name: (tool, its arguments, what its body returns, how long it takes[, the facility bound when it answers])
 CALLS = {
     "connectNeedsAccount": ("connect_facility", {"facility": "polaris"},
                             ConnectFacilityResult(phase="needs_account", facility="polaris", reused=True,
@@ -55,11 +55,20 @@ CALLS = {
                       ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="x3006c0s13b0n0\n",
                                    session_spend=0.42, session_spend_unit="node-hours"), 2.14),
     "pollRunning": ("poll_task", {"task_id": "compute-3"},
-                    ShellOutcome(phase="running", block_state="warm", task_id="compute-3",
-                                 notice="still running past the sync wait."), 0.3),
+                    ShellOutcome(phase="running", block_state="warm", task_id="compute-3", session_spend=0.42,
+                                 session_spend_unit="node-hours", notice="still running past the sync wait."), 0.3),
     "stopDown": ("stop_endpoint", {},
                  EndpointStatus(status="down", block_state="cold", spend_stopped=True, session_spend=0.42,
                                 session_spend_unit="node-hours", notice="Stopped; spend stopped."), 5.0),
+    "resetSessionCold": ("reset_session", {},
+                         ShellOutcome(phase="complete", block_state="cold", session_spend=0.42,
+                                      session_spend_unit="node-hours"), 0.5),
+    "connectAnvil": ("connect_facility", {"facility": "anvil"},
+                     ConnectFacilityResult(phase="provisioning", facility="anvil",
+                                           notice="Bringing up the login node on anvil."), 2.0, "anvil"),
+    "authenticateNeedsLogin": ("authenticate", {},
+                               LoginStatus(phase="needs_login", login_url="https://auth.globus.org/v2/oauth2/authorize",
+                                           login_mode="browser", notice="Open the link to log in."), 0.2),
     "listFacilities": ("list_facilities", {},
                        [CatalogSummary(subject=f"x:{i}", id=i, facility="F", description="d", display_name="D",
                                        provenance="curated", routes=[_ROUTE], scheduler="pbs")
@@ -72,10 +81,10 @@ def _app() -> AppCtx:
     return AppCtx(facility=LocalFacility(cli=None), profile=Profile(), machine="polaris")
 
 
-def _server(reach: bool) -> FastMCP:
+def _server(reach: bool, app: AppCtx | None = None) -> FastMCP:
     @asynccontextmanager
     async def life(_s):
-        yield _app()
+        yield app if app is not None else _app()
 
     srv = FastMCP("endpoint", lifespan=life)
     server._register_tools(srv, reach=reach)
@@ -104,10 +113,12 @@ async def record() -> dict[str, dict]:
     server.time = SimpleNamespace(**{**{k: getattr(time, k) for k in dir(time) if not k.startswith("_")},
                                      "monotonic": clock.monotonic})
     try:
-        srv = _server(reach=True)
+        app = _app()
+        srv = _server(reach=True, app=app)
         out: dict[str, dict] = {}
         async with create_connected_server_and_client_session(srv._mcp_server) as client:
-            for name, (tool, args, answer, took) in CALLS.items():
+            for name, (tool, args, answer, took, *bound) in CALLS.items():
+                app.machine = bound[0] if bound else "polaris"
                 srv._tool_manager.get_tool(tool).fn = _returning(answer)
                 clock.ticks = [100.0, 100.0 + took]
                 got = await client.call_tool(tool, args)

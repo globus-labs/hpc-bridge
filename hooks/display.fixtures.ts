@@ -206,18 +206,18 @@ export const ANSWERS = {
       "content": [
         {
           "type": "text",
-          "text": "{\n  \"summary\": \"polaris · command still running · poll_task compute-3\",\n  \"phase\": \"running\",\n  \"exit_code\": null,\n  \"stdout\": \"\",\n  \"stderr_snippet\": \"\",\n  \"block_state\": \"warm\",\n  \"session_spend\": null,\n  \"session_spend_unit\": null,\n  \"est_wait_s\": null,\n  \"task_id\": \"compute-3\",\n  \"globus_task_id\": null,\n  \"block\": null,\n  \"notice\": \"still running past the sync wait.\",\n  \"envelope\": null,\n  \"jobs\": [],\n  \"env_failed\": null\n}"
+          "text": "{\n  \"summary\": \"polaris · command still running · poll_task compute-3 · session 0.42 NH\",\n  \"phase\": \"running\",\n  \"exit_code\": null,\n  \"stdout\": \"\",\n  \"stderr_snippet\": \"\",\n  \"block_state\": \"warm\",\n  \"session_spend\": 0.42,\n  \"session_spend_unit\": \"node-hours\",\n  \"est_wait_s\": null,\n  \"task_id\": \"compute-3\",\n  \"globus_task_id\": null,\n  \"block\": null,\n  \"notice\": \"still running past the sync wait.\",\n  \"envelope\": null,\n  \"jobs\": [],\n  \"env_failed\": null\n}"
         }
       ],
       "structuredContent": {
-        "summary": "polaris · command still running · poll_task compute-3",
+        "summary": "polaris · command still running · poll_task compute-3 · session 0.42 NH",
         "phase": "running",
         "exit_code": null,
         "stdout": "",
         "stderr_snippet": "",
         "block_state": "warm",
-        "session_spend": null,
-        "session_spend_unit": null,
+        "session_spend": 0.42,
+        "session_spend_unit": "node-hours",
         "est_wait_s": null,
         "task_id": "compute-3",
         "globus_task_id": null,
@@ -260,6 +260,87 @@ export const ANSWERS = {
         "measured": null,
         "env": null,
         "env_failed": null
+      },
+      "isError": false
+    }
+  },
+  "resetSessionCold": {
+    "tool": "mcp__plugin_hpc-bridge_endpoint__reset_session",
+    "input": {},
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\n  \"summary\": \"polaris · session reset · session 0.42 NH\",\n  \"phase\": \"complete\",\n  \"exit_code\": null,\n  \"stdout\": \"\",\n  \"stderr_snippet\": \"\",\n  \"block_state\": \"cold\",\n  \"session_spend\": 0.42,\n  \"session_spend_unit\": \"node-hours\",\n  \"est_wait_s\": null,\n  \"task_id\": null,\n  \"globus_task_id\": null,\n  \"block\": null,\n  \"notice\": null,\n  \"envelope\": null,\n  \"jobs\": [],\n  \"env_failed\": null\n}"
+        }
+      ],
+      "structuredContent": {
+        "summary": "polaris · session reset · session 0.42 NH",
+        "phase": "complete",
+        "exit_code": null,
+        "stdout": "",
+        "stderr_snippet": "",
+        "block_state": "cold",
+        "session_spend": 0.42,
+        "session_spend_unit": "node-hours",
+        "est_wait_s": null,
+        "task_id": null,
+        "globus_task_id": null,
+        "block": null,
+        "notice": null,
+        "envelope": null,
+        "jobs": [],
+        "env_failed": null
+      },
+      "isError": false
+    }
+  },
+  "connectAnvil": {
+    "tool": "mcp__plugin_hpc-bridge_endpoint__connect_facility",
+    "input": {
+      "facility": "anvil"
+    },
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\n  \"summary\": \"anvil · bringing up the login node\",\n  \"phase\": \"provisioning\",\n  \"facility\": \"anvil\",\n  \"reused\": false,\n  \"allocations\": [],\n  \"preauth_command\": null,\n  \"preauth_code_ok\": false,\n  \"login_url\": null,\n  \"login_mode\": null,\n  \"proposed_details\": null,\n  \"block\": null,\n  \"routes\": [],\n  \"notice\": \"Bringing up the login node on anvil.\"\n}"
+        }
+      ],
+      "structuredContent": {
+        "summary": "anvil · bringing up the login node",
+        "phase": "provisioning",
+        "facility": "anvil",
+        "reused": false,
+        "allocations": [],
+        "preauth_command": null,
+        "preauth_code_ok": false,
+        "login_url": null,
+        "login_mode": null,
+        "proposed_details": null,
+        "block": null,
+        "routes": [],
+        "notice": "Bringing up the login node on anvil."
+      },
+      "isError": false
+    }
+  },
+  "authenticateNeedsLogin": {
+    "tool": "mcp__plugin_hpc-bridge_endpoint__authenticate",
+    "input": {},
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\n  \"summary\": \"Globus login needed — open the link it gives\",\n  \"phase\": \"needs_login\",\n  \"login_url\": \"https://auth.globus.org/v2/oauth2/authorize\",\n  \"login_mode\": \"browser\",\n  \"notice\": \"Open the link to log in.\"\n}"
+        }
+      ],
+      "structuredContent": {
+        "summary": "Globus login needed — open the link it gives",
+        "phase": "needs_login",
+        "login_url": "https://auth.globus.org/v2/oauth2/authorize",
+        "login_mode": "browser",
+        "notice": "Open the link to log in."
       },
       "isError": false
     }
