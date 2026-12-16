@@ -64,6 +64,7 @@ TABLES: list[tuple[str, str, list[tuple[str, str, str]]]] = [
     ("F2", "fewer SSH logins", [
         ("SSH logins (incl. sign-in)", "ssh.logins", "num"),
         ("failed SSH auths", "ssh.failed_auth", "num"),
+        ("aborted logins (key ok, left at the code)", "ssh.aborted_logins", "num"),
         ("SSH sessions started", "ssh.sessions", "num")]),
     ("F3", "the scheduler is queried more politely", [
         ("scheduler queries", "scheduler.queries", "num"),
@@ -80,9 +81,14 @@ def get(d: Any, path: str) -> Any:
     return d
 
 
-def load(root: Path, since: float = 0.0) -> tuple[list[dict], list[str]]:
+def load(root: Path, since: float = 0.0, exclude: set[str] | frozenset[str] = frozenset()) -> tuple[list[dict], list[str]]:
+    """The runs with metrics, and a line for each left out: no metrics (the cell never reached its world check), the
+    model never ran (no tool call and no token: a refused model), or named in `exclude` (a bundle name)."""
     rows, skipped = [], []
     for rec in sorted(root.glob("*-value_t*_*/record.json")):
+        if rec.parent.name in exclude:
+            skipped.append(f"{rec.parent.name}: excluded by name")
+            continue
         try:
             r = json.loads(rec.read_text())
         except (OSError, json.JSONDecodeError):
@@ -97,6 +103,9 @@ def load(root: Path, since: float = 0.0) -> tuple[list[dict], list[str]]:
         v = (r.get("metrics") or {}).get("value")
         if not v:
             skipped.append(f"{rec.parent.name}: {r.get('result')} (no metrics)")
+            continue
+        if not (v.get("tools") or {}).get("tool_calls") and not (v.get("usage") or {}).get("total_tokens"):
+            skipped.append(f"{rec.parent.name}: the model never ran (no tool call, no token)")
             continue
         rows.append({**v, "_bundle": rec.parent.name, "_result": r.get("result"), "_model": cfg.get("model")})
     return rows, skipped
@@ -135,6 +144,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("root", type=Path, nargs="?", default=Path(__file__).resolve().parent / "runs")
     ap.add_argument("--since", type=float, default=0.0, help="only bundles whose run id starts at/after this epoch")
     ap.add_argument("--json", action="store_true", help="print the rows as JSON instead of the tables")
+    ap.add_argument("--exclude", nargs="*", default=[], help="bundle names to leave out (say why in the write-up)")
     ap.add_argument("--refresh", type=Path, nargs="*", default=[],
                     help="bundles whose scheduler metrics to recompute from their own admin-tap.jsonl first")
     args = ap.parse_args(argv)
@@ -145,7 +155,7 @@ def main(argv: list[str]) -> int:
             got = refresh_scheduler_metrics(b)
             print(f"refreshed {b.name}: " + (f"spend {got['spend_node_hours']} nh, {len(got['jobs'])} job(s)"
                                              if got else "nothing to recompute from"), file=sys.stderr)
-    rows, skipped = load(args.root, args.since)
+    rows, skipped = load(args.root, args.since, set(args.exclude))
     if args.json:
         print(json.dumps(rows, indent=1, default=str))
         return 0

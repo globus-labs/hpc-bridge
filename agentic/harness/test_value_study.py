@@ -196,9 +196,13 @@ def test_ssh_logins_reads_sshd_syslog_lines_logins_failures_and_sessions():
         f"{t} login01 sshd[90]: Starting session: command for u from 172.20.0.9 port 50000 id 0",
         f"{t} login01 sshd[91]: Failed keyboard-interactive/pam for u from 172.20.0.9 port 50001 ssh2",
         f"{t} login01 sshd[92]: Accepted keyboard-interactive/pam for v from 172.20.0.9 port 50002 ssh2",
+        # the key accepted, then a BatchMode client leaves at the code prompt (not a login, not a failure)
+        f"{t} login01 sshd[93]: Accepted key ED25519 SHA256:x found at /home/u/.ssh/authorized_keys:1",
+        f"{t} login01 sshd[93]: Connection closed by authenticating user u 172.20.0.9 port 50003 [preauth]",
         "Dec 16 18:00:00 login01 sshd[1]: Accepted keyboard-interactive/pam for u from 1.2.3.4 port 1 ssh2"]}
     got = vs.ssh_logins(lines, "u", T0, T0 + 600, now=T0 + 700)
-    assert got == {"logins": 1, "failed_auth": 1, "sessions": 1, "methods": {"keyboard-interactive/pam": 1}}
+    assert got == {"logins": 1, "failed_auth": 1, "aborted_logins": 1, "sessions": 1,
+                   "methods": {"keyboard-interactive/pam": 1}}
 
 
 def test_login_load_counts_cpu_used_in_the_window_long_lived_processes_and_what_was_left():

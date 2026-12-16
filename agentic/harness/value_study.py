@@ -532,10 +532,12 @@ def _auth_time(mon: str, day: str, hh: str, mm: str, ss: str, now: float) -> flo
 
 def ssh_logins(lines_by_host: dict[str, list[str]], user: str, start: float, end: float, *,
                now: float | None = None) -> dict:
-    """F2 from sshd's own log (syslog-style lines, UTC): completed logins (`Accepted …`), failed authentications and
-    sessions started, by the pool user, in [start, end]. A session on a shared connection starts no login."""
+    """F2 from sshd's own log (syslog-style lines, UTC): completed logins (`Accepted …`), failed authentications,
+    aborted logins (the key accepted, then the client left before the one-time code: a BatchMode probe meeting the
+    MFA — `Connection closed by authenticating user`), and sessions started, by the pool user, in [start, end]. A
+    session on a shared connection starts no login."""
     now = now or time.time()
-    accepted = failed = sessions = 0
+    accepted = failed = aborted = sessions = 0
     methods: Counter = Counter()
     for lines in lines_by_host.values():
         for line in lines:
@@ -554,9 +556,12 @@ def ssh_logins(lines_by_host: dict[str, list[str]], user: str, start: float, end
                 methods[msg.split()[1]] += 1
             elif msg.startswith("Failed ") or "authentication failure" in msg.lower():
                 failed += 1
+            elif msg.startswith("Connection closed by authenticating user"):
+                aborted += 1
             elif msg.startswith("Starting session:"):
                 sessions += 1
-    return {"logins": accepted, "failed_auth": failed, "sessions": sessions, "methods": dict(methods)}
+    return {"logins": accepted, "failed_auth": failed, "aborted_logins": aborted, "sessions": sessions,
+            "methods": dict(methods)}
 
 
 def _category(comm: str, args: str) -> str:
