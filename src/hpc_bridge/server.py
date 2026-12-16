@@ -1109,14 +1109,17 @@ def _down_status(eid: str | None, applied: _Applied, notice: str | None) -> Endp
 class _Pending(NamedTuple):
     """An ensure_endpoint_up answer that `_finish_answer` completes off the lock: the answer as it stands (its notice
     not yet said), how long the block has been provisioning, whether it is billed, and what a repair of the endpoint's
-    environment did (`_env_repair_note`, which opens every answer: a `down` built off the lock opens with it too), and
-    whether a facility endpoint reads offline (`offline`: no queue wait, so nothing for `wait_s` to wait on)."""
+    environment did (`_env_repair_note`, which opens every answer: a `down` built off the lock opens with it too),
+    whether a facility endpoint reads offline (`offline`: no queue wait, so nothing for `wait_s` to wait on), and the
+    check a `provisioning` answer left out on the block, taken under the lock (`watch`, warmth.watch_of: what `wait_s`
+    watches — another call may read it before `_finish_answer` runs)."""
 
     status: EndpointStatus
     elapsed: float
     billable: bool
     repaired: str = ""
     offline: bool = False
+    watch: warmth.Watch | None = None
 
 
 def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionResult, applied: _Applied, *,
@@ -1221,7 +1224,8 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
                         partition=applied.partition, account=applied.account,
                         block_job_id=rt.block.job if status == "up" and billable else None, block=receipt_terms,
                         notice=notice)
-    return _Pending(st, elapsed, billable, repaired, offline)
+    return _Pending(st, elapsed, billable, repaired, offline,
+                    warmth.watch_of(app, shape) if status == "provisioning" else None)
 
 
 def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Applied, repaired: str, *,
@@ -1313,13 +1317,17 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
                 and (estimate := await queues.while_queued(app, job, _login_reader(app, eid), what=f"pilot {job}"))):
             notice = f"{notice} {estimate}".strip()
     st.preauth_command = _env_repair_preauth(app) if st.status == "provisioning" else None
-    # what a wait can watch: a check sent to the block still out (never one that failed: its failure is the answer),
-    # nothing the user must do, no verdict the probe read, and not a facility endpoint's block allocating so long that
-    # its notice asks the user to look instead
+    # what a wait can watch: a check sent to the block still out when this answer was decided under the lock (never one
+    # that failed: its failure is the answer), nothing the user must do, no verdict the probe read, and not a facility
+    # endpoint's block allocating so long that its notice asks the user to look instead. The check is the one taken
+    # under the lock (`pending.watch`), never looked up again here: another call may have read it while the probe above
+    # ran off the lock, and the wait's look then answers from the state that call left (up), where looking again found
+    # nothing out and this answer said "allocating nodes…" of a block already up, with no wait (test_wait_s, 2026-12-16)
     unseen = not _has_login_shape(app) and pending.elapsed >= MEP_UNSEEN_S
     st._waits = (st.status == "provisioning" and st.preauth_command is None and not pending.offline and not unseen
                  and (probe is None or probe.category in ("unknown", "starting", "queued"))
-                 and warmth.check_out(app, shape) is not None)
+                 and pending.watch is not None)
+    st._watch = pending.watch if st._waits else None
     if st._waits:
         notice = f"{notice}{_wait_advice(shape)}".strip()
     st.notice = _answer_notice(app, rt, applied, notice)
@@ -1738,9 +1746,10 @@ def _wait_limit(wait_s: Any) -> float:
 
 async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, started: float, wait_s: Any,
                           agent: Agent = IMPLICIT) -> EndpointStatus:
-    """ensure_endpoint_up's wait. It only WATCHES: the check the call's own pass left out on the block
-    (`warmth.watch_of`: the runner's `pending_check`), read in memory every `_WAIT_POLL_S` — never a check sent, a
-    runner rebuilt, a bootstrap, a probe or a submit. It waits only while its first answer is one a wait can help
+    """ensure_endpoint_up's wait. It only WATCHES: the check the call's own pass left out on the block (taken under the
+    lock that decided its answer: `EndpointStatus._watch`, the runner's `pending_check`), read in memory every
+    `_WAIT_POLL_S` — never a check sent, a runner rebuilt, a bootstrap, a probe or a submit. It waits only while its
+    first answer is one a wait can help
     (`EndpointStatus._waits`) and that check is still out, until `wait_s` (`_wait_limit`) since the call `started`
     (time.monotonic()), and answers:
 
@@ -1757,7 +1766,9 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
     Every answer after a wait says how long it waited and keeps what the call's first answer said, its notes on the
     call's own arguments included ("As this call began: …"). `first` itself when there was nothing to watch."""
     until = started + _wait_limit(wait_s)
-    watch = warmth.watch_of(app, shape) if first._waits else None
+    # the check the call's own pass left out, as its locked step saw it (`EndpointStatus._watch`): never looked up again
+    # now — another call may have read it since (the look then answers from what that call recorded) or sent another
+    watch: warmth.Watch | None = first._watch if first._waits else None
     if watch is None or until <= time.monotonic():
         return first
     while not watch.check.done() and watch.holds(app, shape) and watch.runner.pending_check() is watch.check:
