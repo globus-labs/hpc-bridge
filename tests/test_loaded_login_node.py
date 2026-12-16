@@ -917,7 +917,7 @@ async def test_r1_c_a_rebind_during_the_login_wait_sends_nothing_anywhere_and_sa
     monkeypatch.setattr(jobs, "_login", rebound)
     res = await jobs.cancel(pbs.app, job, "abort")
     assert other_sched.calls("qdel") == [] and other.over_open_master.scripts == [] and mine.scripts == []
-    assert "bound to another facility meanwhile" in (res.notice or ""), res.notice
+    assert "endpoint changed meanwhile" in (res.notice or ""), res.notice
     assert jobs._ledger(pbs.app).job(job)["state"] in ("queued", "held"), jobs._ledger(pbs.app).job(job)["state"]
 
 
@@ -1072,7 +1072,7 @@ async def test_r2_s3_held_now_reads_its_facility_before_its_busy_wait(pbs, monke
     jobs.SSH_RIDES.set([])                                    # (inside a tool call)
     read, _rows, why = await jobs._held_now(pbs.app, ["acct"], [], 3600.0, wait_s=30.0)
     assert not read and mine.scripts == [] and other.over_open_master.scripts == [], why
-    assert "bound to another facility meanwhile" in why, why
+    assert "endpoint changed meanwhile" in why, why
 
 
 async def test_r2_s4_a_background_task_rides_nothing(pbs, monkeypatch):

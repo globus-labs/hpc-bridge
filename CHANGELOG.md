@@ -98,7 +98,11 @@ installed plugin only when that version changes); git tags mark releases.
     call which of its jobs the scheduler still lists (`StopCancel.listed`); once the reading after it has not said how
     one it lists no more ended, that job is `ended`, its hold kept (`jobs.unlisted_ended` → `_end_unlisted`, the cancel
     tool's rule and order), the answer names it ("Jobs-mode job(s) ended — the scheduler lists it no more, …"), and the
-    stop is `down` once nothing else bills. The stop's cancel still never goes over an SSH connection.
+    stop is `down` once nothing else bills. The stop's cancel still never goes over an SSH connection. (Review round
+    1: the teardown's wait loop reads the listing again on each pass (`jobs.relist`) — a job still exiting at the
+    cancel had been listed once, then read `missing` for ever, and the teardown, which is one call, went with it never
+    ended; and the listing prints each base id once — a Slurm array of thousands of tasks still listed had pushed the
+    cancel's own answer past the SDK's line cut, so the cancel read as cut short.)
   - an adoption's read of the jobs' requests (`jobs._read_requests`, and a hand submit's adoption, `reconcile_hand`: up
     to READ_BATCH pretty-printed `qstat -f -F json`, ~76 lines a job) and the swarm sweeper's lookup of live jobs by
     name (`swarm_sched._named_cmd`) lost their head to the SDK's 2,001-line cut past a few dozen jobs — a hand submit's
@@ -107,20 +111,33 @@ installed plugin only when that version changes); git tags mark releases.
     reduction, now shared with `pbs_cmd`, which is unchanged), Slurm's `scontrol show job -o` records and squeue rows
     joined by RS. A read whose start marker is gone says it came back cut (`meter.Cut`, `CUT_WORDS`): `adopt=` answers
     `busy` (`meter_unread`), a hand submit's read says so and stays open, the sweeper records `swarm.sweep_unread` on
-    each swarm — never "not described" or "no job of that name".
+    each swarm — never "not described" or "no job of that name". (Review round 1, older than the PR: an adoption read
+    the login channel never ran — cold, busy, timed out — had read as "the scheduler did not describe it (gone, or not
+    the user's)" too → `busy` (`login_channel_busy`); with no Globus login, refused `no_login`.)
   - a meter tick re-read the live session after its read: a `connect_facility` meanwhile (it holds app.lock; a tick
     does not) sent an at_deadline abort's `scancel <A's ids>` on B's login channel — on Slurm, where ids are numbers,
     possibly ending an unrelated job of B's — and wrote B's session-block marks and rates into A's envelopes → the tick
     carries the facility and endpoint it began with: what it sends after its read (the jobs' requests, the abort's
     cancel) goes on the login channel bound to that endpoint (`jobs._login_on` → `server._login_reader(…,
-    idle_only=False)`, checked under app.lock where it is dispatched), and once the session is bound elsewhere it reads,
-    sends and writes nothing more for A and says so ("the session was bound to another facility meanwhile: nothing more
-    was read, sent or written for <facility>", `jobs._rebound`); the next tick on A acts.
+    idle_only=False)`, checked under app.lock where it is dispatched), and once the session's endpoint changed — any
+    change: a re-bind, a teardown, an env repair's or a re-provision's new endpoint id — it reads, sends and writes
+    nothing more for A and says so ("the session's endpoint changed meanwhile (re-bound, torn down or rebuilt): nothing
+    more was read, sent or written for <facility>", `jobs._rebound`, `Tick.rebound`); the next tick on A acts. The SSH
+    ride's refusal says the same words. (Review round 1, older than the PR: the tick's callers ignored it —
+    `first_reading` took the re-bound tick for a stale view, and the admission went on to sbatch on B's login channel,
+    its reservation in A's envelope and B's job id in A's ledger → `first_reading` answers `busy`, reason
+    `endpoint_changed` (submit_job, open_campaign), whether the envelope was read before or not — never `meter_unread`,
+    "the accounting is down"; a block's admission answers `needs_confirmation`, reason `endpoint_changed`, nothing
+    started, the yes asked again on the endpoint bound now; `adopt=` and a hand submit's adoption write nothing, `busy`
+    / the hand left open.)
   - a job.sh write a cold login worker never answered said "hpc-bridge's login channel did not answer (it came back
-    cold_start: allocating nodes…)", which read as a block being allocated → "(hpc-bridge's login channel is still
-    starting: its login worker has not answered a check yet)" (`jobs._no_answer_words`: the meter's plain words, then
-    what the channel printed, quoted). `first_reading`'s docstring named a `_unread_refusal` that does not exist: it
-    names `_admit`'s busy refusal now.
+    cold_start: allocating nodes…)", which read as a block being allocated → "hpc-bridge's login channel is still
+    starting: its login worker has not answered a check yet" (`jobs._no_answer_words`: the meter's plain words, the
+    channel named once, then what the channel printed, quoted). Only the plain "allocating nodes…" is dropped: the rest
+    of the login shape's notice stays, in the meter's words too — a last dispatch's failure, or, past `LOGIN_SLOW_S`,
+    the login check's look-up saying waiting may not end it and that teardown_endpoint then connect_facility does
+    (review round 1: it had been dropped, and submit_job said only "call again" on a stuck endpoint).
+    `first_reading`'s docstring named a `_unread_refusal` that does not exist: it names `_admit`'s busy refusal now.
 - **A rebuild on a passcode facility asks for one sign-in, not two** (the same field report, Polaris, 2026-12-15; vault `Modules/connect.md`; `server._login_gate` / `_keep_pinned_master`, `connect._ride_pinned_master`, `AppCtx.pinned_masters`; proof `tests/test_one_signin_rebuild.py`). The teardown went over the shared connection the user opened to the endpoint's pinned login node (its address as the HostName); the bring-up after it built its target from the alias alone, whose ControlMaster socket is another (`%C` hashes the HostName), and asked for a second passcode → the teardown's gate keeps the pinned connection it rode, and the bring-up rides it while it is still open (same alias, user and socket directory; never a new login), landing on that login node and pinning it.
 - **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
   renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,
@@ -229,9 +246,9 @@ installed plugin only when that version changes); git tags mark releases.
   `_login_words`, `login_refusal_words`, `write_job_script`, `first_reading`, `propose`). The login worker still
   warming or lost (a WorkerLost), the write still running past its sync-wait, a timeout or hpc-bridge's own login
   session held by an earlier command answered `refused` / `invalid`, "job.sh could not be written: job.sh could not
-  be written: no answer" → `busy` / `login_channel_busy`, "hpc-bridge's login channel did not answer (hpc-bridge's
-  login channel is still starting …), so its script could not be written; its reservation was released" — the same
-  call later, with no new yes (plain words since the follow-ups above: `_no_answer_words`).
+  be written: no answer" → `busy` / `login_channel_busy`, "hpc-bridge's login channel is still starting …, so its
+  script could not be written; its reservation was released" — the same call later, with no new yes (plain words,
+  the channel named once, since the follow-ups above: `_no_answer_words`).
   Every other answer is a refusal said once, in its own words (how it came back, its notice, and what it printed
   that says what failed, quoted: a traceback's exception line, never the SDK's help appended after it): a Globus
   API error, a task that failed to execute → `invalid`. Review rounds 1–2 on the branch:

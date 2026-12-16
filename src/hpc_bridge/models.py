@@ -634,8 +634,9 @@ class JobStatus(_OmitsNullReason):
     notice says how to sign in) | busy (`reason` login_channel_busy |
     meter_unread: nothing submitted and nothing refused — hpc-bridge's login channel was still busy or gave no
     answer (still warming, timed out), or the accounting could not be read before the envelope's first job, or the job
-    would fit once the jobs it could not read just now are read as ended — their worst case is all that refuses it; the
-    same call again shortly, no new yes) | queued | running |
+    would fit once the jobs it could not read just now are read as ended — their worst case is all that refuses it;
+    endpoint_changed: the session's endpoint changed while the envelope was read (re-bound, torn down or rebuilt), so
+    nothing was reserved or sent; the same call again shortly, no new yes) | queued | running |
     done | failed | cancelled (the job, submitted)."""
 
     phase: JobPhase
@@ -771,7 +772,9 @@ class SizingProposal(BaseModel):
 
 class EndpointStatus(_OmitsNullReason):
     # needs_confirmation: a scheduler compute block was requested without an explicit spend
-    # acknowledgement — nothing was provisioned; re-call with confirm_spend=True to proceed.
+    # acknowledgement — nothing was provisioned; re-call with confirm_spend=True to proceed. (reason
+    # endpoint_changed: the session's endpoint changed while the block's envelope was read — nothing started, the yes
+    # asked again on the endpoint bound now.)
     # draining: stop_endpoint did NOT confirm that spend stopped. Two cases, which the notice and
     # `spend_stopped` tell apart:
     #   - an endpoint hpc-bridge stood up over SSH: the block cancel was sent but not confirmed (the
@@ -1136,9 +1139,10 @@ class CampaignResult(_OmitsNullReason):
     pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
     envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, no_login — no
     Globus login works, and the notice says how to sign in —, closed) | busy
-    (`reason` login_channel_busy | meter_unread | deadline_unread: nothing opened and nothing refused — the
-    envelope's first admission waits for one reading of what else the user runs, and the deadline said in the
-    cluster's local time; the same call again shortly, no new yes) | open (`campaign`: opened — or resumed — with NO
+    (`reason` login_channel_busy | meter_unread | deadline_unread | endpoint_changed: nothing opened and nothing
+    refused — the envelope's first admission waits for one reading of what else the user runs, and the deadline said
+    in the cluster's local time; the session's endpoint changed while it was read; the same call again shortly, no new
+    yes) | open (`campaign`: opened — or resumed — with NO
     block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase

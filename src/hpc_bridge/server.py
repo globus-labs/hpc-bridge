@@ -4121,11 +4121,17 @@ async def _teardown_cancel_jobs(app: AppCtx, act: _Act) -> jobmode.StopCancel:
         mine = jobmode.cancellable(app, live) or live
         return jobmode.StopCancel(rows=live, failed={j["id"]: why for j in mine}, error=why)
     end = min(time.monotonic() + JOBS_GONE_S, act.deadline)
+    first = True
     try:
         while out.sent and not out.failed and time.monotonic() < end and not act.moved(app):   # refused: no teardown
+            if not first:   # the listing read again each pass: a job still exiting at the cancel ends once unlisted
+                await asyncio.wait_for(jobmode.relist(app, out), max(0.5, min(20.0, end - time.monotonic())))
+                if act.moved(app):   # re-bound during it: what it listed is not this endpoint's
+                    break
+            first = False
             still = await asyncio.wait_for(jobmode.billing_jobs(app, reconcile=False),
                                            max(0.5, min(40.0, end - time.monotonic())))
-            still = jobmode.unlisted_ended(app, out, still)   # one the cancel's own read listed no more has ended
+            still = jobmode.unlisted_ended(app, out, still)   # one the cancel's (or a pass's) listing lists no more
             if not {j["id"] for j in still} & set(out.sent):
                 break
             await asyncio.sleep(max(0.0, min(JOBS_GONE_POLL_S, end - time.monotonic())))

@@ -122,7 +122,13 @@ def _unlimited(monkeypatch):
 
     real = jobs._req_cmd
     sed = " | sed 's/TimeLimit=[^ ]*/TimeLimit=UNLIMITED/'"
-    monkeypatch.setattr(jobs, "_req_cmd", lambda s: real(s).replace(" | tr ", f"{sed} | tr ", 1))
+
+    def cmd(sched: str) -> str:
+        out = real(sched)
+        assert sched == "pbs" or " | tr " in out, out   # never a silent no-op if the read's shape changes
+        return out.replace(" | tr ", f"{sed} | tr ", 1)
+
+    monkeypatch.setattr(jobs, "_req_cmd", cmd)
 
 
 async def test_2_adopting_a_job_with_no_time_limit_never_frees_envelope_room(world, monkeypatch):

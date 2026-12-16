@@ -32,5 +32,7 @@
 
 **The sweeper's lookup by name survives the SDK's line cut** (the follow-up PR, 2026-12-16). `_named_cmd` printed `qstat -f -F json` of every live job of the user, pretty-printed: past the SDK's 2,001-line snippet (a few dozen live jobs) `HPCB_NAMES_BEGIN` was lost and `_parse_named` read it as not read — nothing was found by name. Now it comes back on ONE line: on PBS reduced on the login node to each job's `Job_Name` and `job_state` ([[meter]] `pbs_one_line`, the meter's own reduction), on Slurm squeue's rows joined by RS. A listing whose start marker is gone raises `meter.Cut` in `_parse_named`; `sweep` records `swarm.sweep_unread` (with `CUT_WORDS`) on each swarm of that endpoint and looks again next time — never "no job of that name". Proof `tests/test_followups_1216.py` (40 live jobs, ~3,200 lines pretty-printed, through bash and the SDK's cut).
 
+> [!todo] Logged, not changed (review round 1 of the follow-up PR, PLAUSIBLE, B5): `_named_cmd` reads no exit code — a qselect/qstat or squeue that failed reads as an empty listing (`{}`), so `sweep` can close a `closing` swarm past its deadline as "no job of its name ever appeared". The meter's pattern (each command's rc printed beside its output, `PIPESTATUS` where it is piped) would make a failed listing not read.
+
 ## See also
 [[swarm_nodes]] · [[swarm]] · [[counterpart]] · [[node_install]] · [[exchange]] · [[jobs]] · [[meter]] · [[confirm]] · [[Agent swarms]]

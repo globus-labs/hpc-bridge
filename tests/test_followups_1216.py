@@ -26,7 +26,7 @@ from hpc_bridge import jobs, meter, swarm_sched
 from hpc_bridge.ledger import job_hold
 from hpc_bridge.models import ShellOutcome
 from tests.fake_sched import FakeSched
-from tests.test_batch_phase2a import _confirmed, _ShellRunner
+from tests.test_batch_phase2a import _confirmed, _ShellRunner, _submit
 from tests.test_loaded_login_node import (  # noqa: F401 - fixtures
     _fake_cmd,
     _polaris_job,
@@ -266,7 +266,7 @@ async def test_c_a_rebind_during_the_ticks_read_sends_and_writes_nothing_for_the
     monkeypatch.setattr(jobs, "_login", login)
     t = await jobs.tick(slurm.app, envelope_ids=[eid])
     _untouched(slurm, sched_b, theirs, eid, before)
-    assert not t.ok and "bound to another facility meanwhile" in t.error, t
+    assert not t.ok and "endpoint changed meanwhile" in t.error, t
     assert slurm.sched.calls("scancel") == []                                   # nor on A's: the next tick on A acts
 
 
@@ -301,7 +301,7 @@ async def test_c_a_rebind_while_the_aborts_scancel_waits_for_the_lock_sends_it_n
     t = await jobs.tick(app, envelope_ids=[eid])
     await other
     _untouched(slurm, sched_b, theirs, eid, before)
-    assert not t.ok and "bound to another facility meanwhile" in t.error, t
+    assert not t.ok and "endpoint changed meanwhile" in t.error, t
 
 
 @_NEEDS_BASH
@@ -325,7 +325,7 @@ async def test_c_a_rebind_while_it_waits_its_turn_reads_nothing(slurm, monkeypat
     t = await jobs.tick(slurm.app, envelope_ids=[eid], wait_s=30.0)
     assert sched_b.calls("sacct") == [] and sched_b.calls("squeue") == []        # B's scheduler is never read for A
     _untouched(slurm, sched_b, theirs, eid, before)
-    assert not t.ok and "bound to another facility meanwhile" in t.error, t
+    assert not t.ok and "endpoint changed meanwhile" in t.error, t
 
 
 async def test_b_a_cut_read_of_a_hand_submits_jobs_says_it_was_cut_and_keeps_the_hand_open(pbs, monkeypatch):  # noqa: F811
@@ -347,3 +347,238 @@ async def test_b_a_cut_read_of_a_hand_submits_jobs_says_it_was_cut_and_keeps_the
     words = " ".join(res.notes)
     assert "came back cut" in words and "@needs_after" not in res.notes and res.running, res
     assert [x["token"] for x in led.hands(facility=e["facility"])] == [h["token"]]          # still open
+
+
+# ==== review round 1 of the follow-up PR (two independent reviewers; their probes in the scratchpad) =====================
+
+_KEYS = ("state", "metered_at", "unledgered", "spent", "committed", "unledgered_hold")
+
+
+def _rebind_after_read(monkeypatch, rebind, *, once=True):
+    """connect_facility(B) lands while a meter read of A is out (the first such read only, with `once`)."""
+    real = jobs._login
+    fired: list[int] = []
+
+    async def login(app, cmd):
+        out = await real(app, cmd)
+        if meter.END_MARK in cmd and not (once and fired):
+            fired.append(1)
+            rebind()
+        return out
+
+    monkeypatch.setattr(jobs, "_login", login)
+
+
+async def _plain_envelope(world, **kw):
+    """A RUNNING job in an envelope far from its deadline (drain): no abort to mask a check; `metered_at` marked."""
+    out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 20}, **kw)
+    world.sched.set(out.job.native_id.split(".")[0], state="RUNNING", elapsed=60, start_time=time.time() - 60)
+    eid = out.envelope.envelope_id
+    led = jobs._ledger(world.app)
+    led.update_envelope(eid, metered_at=1.0)   # a marker: any write of a reading moves it
+    return eid, led.envelope(eid)
+
+
+@_NEEDS_BASH
+async def test_r1_c1_a_rebind_during_a_pbs_read_writes_nothing(pbs, monkeypatch):  # noqa: F811
+    """C1: the check after the read, on its own (PBS: no squeue-only read, no abort after it to mask it)."""
+    eid, before = await _plain_envelope(pbs, partition="workq")
+    _sched_b, _theirs, rebind = _facility_b(pbs)
+    _rebind_after_read(monkeypatch, rebind)
+    t = await jobs.tick(pbs.app, envelope_ids=[eid])
+    after = jobs._ledger(pbs.app).envelope(eid)
+    assert {k: after[k] for k in _KEYS} == {k: before[k] for k in _KEYS}, (before, after)
+    assert not t.ok and t.rebound and "endpoint changed meanwhile" in t.error, t
+
+
+@_NEEDS_BASH
+async def test_r1_c1_a_rebind_while_the_squeue_only_read_waits_writes_nothing(slurm, monkeypatch):  # noqa: F811
+    """C1: the check after `_fill_squeue_only`, on its own: its read waits for the lock a connect_facility holds."""
+    eid, before = await _plain_envelope(slurm)
+    other = slurm.sched.add_job(name="users-own", state="PENDING", timelimit_min=60)   # the user's other job…
+    slurm.sched.knob(hide_sacct=[other])                  # …that squeue lists and sacct does not: read by its request
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    app = slurm.app
+    read, held = asyncio.Event(), asyncio.Event()
+
+    async def connect_b():
+        await read.wait()
+        async with app.lock:
+            held.set()
+            await asyncio.sleep(0.2)
+            rebind()
+
+    real, real_rr, seen = jobs._login, jobs._read_requests, []
+
+    async def login(a, cmd):
+        out = await real(a, cmd)
+        if meter.END_MARK in cmd:
+            read.set()
+            await held.wait()
+        return out
+
+    async def rr(*a, **k):
+        seen.append("read_requests")
+        return await real_rr(*a, **k)
+
+    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(jobs, "_read_requests", rr)
+    task = asyncio.create_task(connect_b())
+    t = await jobs.tick(app, envelope_ids=[eid])
+    await task
+    assert seen == ["read_requests"], seen                # the squeue-only read was the await the rebind landed in
+    after = jobs._ledger(app).envelope(eid)
+    assert {k: after[k] for k in _KEYS} == {k: before[k] for k in _KEYS}, (before, after)
+    assert not t.ok and t.rebound and "endpoint changed meanwhile" in t.error, t
+
+
+@_NEEDS_BASH
+async def test_r1_c2_a_submit_whose_first_reading_met_a_rebind_submits_nothing_anywhere(slurm, monkeypatch):  # noqa: F811
+    """C2 (older than the PR): the admission's first reading met a re-bind and read as a stale view; the reservation
+    went into A's envelope and the sbatch to B's scheduler, and A's ledger held B's job id."""
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    eid = first.envelope.envelope_id
+    sched_b, _theirs, rebind = _facility_b(slurm)
+    _rebind_after_read(monkeypatch, rebind)
+    out = await _submit(slurm.app, command="echo second")
+    words = out.notice or ""
+    assert sched_b.calls("sbatch") == [] and len(slurm.sched.calls("sbatch")) == 1, (sched_b.calls("sbatch"),)
+    assert out.phase == "busy" and out.reason == "endpoint_changed", out
+    assert "endpoint changed meanwhile" in words and "accounting is down" not in words, words
+    assert [j["id"] for j in jobs._ledger(slurm.app).jobs(envelope_id=eid)] == [first.job.job_id]   # nothing reserved
+
+
+@_NEEDS_BASH
+async def test_r1_c4_an_envelope_never_read_whose_reading_met_a_rebind_is_busy_never_the_accounting_down(
+        slurm, monkeypatch):  # noqa: F811
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    eid = first.envelope.envelope_id
+    jobs._ledger(slurm.app).update_envelope(eid, metered_at=None)      # as if never read yet
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    _rebind_after_read(monkeypatch, rebind)
+    out = await _submit(slurm.app, command="echo second")
+    words = out.notice or ""
+    assert out.phase == "busy" and out.reason == "endpoint_changed", out
+    assert "accounting is down" not in words and "tell the user" not in words, words
+
+
+@_NEEDS_BASH
+async def test_r1_c2_an_adoption_whose_tick_met_a_rebind_adopts_nothing(slurm, monkeypatch):  # noqa: F811
+    await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
+    nid = slurm.sched.add_job(name="mine", state="RUNNING", elapsed=60, timelimit_min=60, partition="main")
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    _rebind_after_read(monkeypatch, rebind)
+    out = await jobs.submit_job(slurm.app, adopt=nid, confirm_spend=True)
+    assert out.phase == "busy" and out.reason == "endpoint_changed", out
+    assert not [j for j in jobs._ledger(slurm.app).jobs() if j.get("native_id") == nid]   # nothing adopted
+
+
+@_NEEDS_BASH
+async def test_r1_c2_a_blocks_admission_whose_tick_met_a_rebind_reserves_nothing(slurm, monkeypatch):  # noqa: F811
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
+    eid = first.envelope.envelope_id
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    _rebind_after_read(monkeypatch, rebind)
+    out = await jobs.block_admission(slurm.app, "compute", partition="main",
+                                     sizing={"walltime": "01:00:00", "whole_node": True})
+    assert out is not None and out.status == "needs_confirmation" and out.reason == "endpoint_changed", out
+    assert "Nothing was started" in (out.notice or "") and "endpoint changed meanwhile" in (out.notice or "")
+    assert not [j for j in jobs._ledger(slurm.app).jobs(envelope_id=eid) if j.get("source") == "pool_block"]
+
+
+@_NEEDS_BASH
+async def test_r1_a1_the_teardowns_wait_reads_the_listing_again_and_ends_a_job_it_lists_no_more(pbs, monkeypatch):  # noqa: F811
+    """A1: a PBS job still exiting (E) at the cancel is listed by the cancel's own read; on a server without history it
+    then reads `missing` for ever. The teardown is one call: it had gone with the job never ended."""
+    from hpc_bridge import server
+
+    job, native = await _queued_pbs(pbs)
+    base = native.split(".")[0]
+    pbs.sched.set(base, state="RUNNING", elapsed=60, start_time=time.time() - 60)
+    pbs.sched.knob(cancel_lag=2, no_history=True)          # exiting for two reads after the qdel, then gone
+    monkeypatch.setattr(server, "JOBS_GONE_S", 5.0)
+    monkeypatch.setattr(server, "JOBS_GONE_POLL_S", 0.2)
+    act = server._Act(eid=pbs.app.state.endpoint_id, facility=pbs.app.facility, deadline=time.monotonic() + 60)
+    out = await server._teardown_cancel_jobs(pbs.app, act)
+    row = jobs._ledger(pbs.app).job(job)
+    assert out.sent == [job] and not out.failed and out.unconfirmed is None, out
+    assert row["state"] == "ended" and row["meter_source"] == "unlisted", row
+
+
+@_NEEDS_BASH
+async def test_r1_a2_a_big_array_still_listed_after_the_cancel_keeps_the_cancels_answer_whole(slurm, tmp_path,  # noqa: F811
+                                                                                             monkeypatch):
+    """A2: 3,000 tasks still listed after the scancel had filled the cancel's own listing past the SDK's cut: its exit
+    code line was lost and the cancel read as cut short. Each base id is listed once now."""
+    node = tmp_path / "node"
+    node.mkdir()
+    _write_in(node, "squeue.out", "".join(f"7000_{t}\n" for t in range(3000)))
+    _fake_cmd(node, "squeue", f'cat "{node}/squeue.out"\n')
+    _fake_cmd(node, "scancel", "exit 0\n")
+
+    async def login(app, cmd):
+        return ShellOutcome(phase="complete", block_state="warm", stdout=_sdk_cut(_run_node(cmd, node)))
+
+    monkeypatch.setattr(jobs, "_login", login)
+    said = await jobs._scancel(slurm.app, ["7000"], listing=True)
+    assert said.failed == {} and said.unrun is None and said.listed == {"7000"}, said
+
+
+async def test_r1_b4_an_adoption_read_the_login_channel_never_ran_is_busy_never_not_described(pbs, monkeypatch):  # noqa: F811
+    await _queued_pbs(pbs)                                  # an open envelope of this session
+    nid = pbs.sched.add_job(name="mine", state="PENDING", reason="Priority", timelimit_min=60)
+    real = jobs._login
+
+    async def login(app, cmd):
+        return _COLD if jobs.REQ_BEGIN in cmd else await real(app, cmd)
+
+    monkeypatch.setattr(jobs, "_login", login)
+    out = await jobs.submit_job(pbs.app, adopt=f"{nid}.pbsserver", confirm_spend=True)
+    words = out.notice or ""
+    assert out.phase == "busy" and out.reason == "login_channel_busy", out
+    assert "did not describe" not in words and "allocating" not in words, words
+
+
+def _stuck_login_check():
+    """A cold login shape's answer once its check was looked up past LOGIN_SLOW_S: what ends a stuck endpoint."""
+    from hpc_bridge.notices.block import LOGIN_SLOW_S, _login_check_notice
+    from hpc_bridge.runner import CanaryResult
+
+    words = _login_check_notice(CanaryResult(ok=False, error="timeout", service="pending", out_s=LOGIN_SLOW_S + 60,
+                                             task_id="t-1"))
+    assert words and "teardown_endpoint" in words
+    return ShellOutcome(phase="cold_start", block_state="cold", est_wait_s=60, notice=words)
+
+
+async def test_r1_d1_d2_a_write_a_stuck_login_worker_never_answered_keeps_what_ends_it_and_says_the_channel_once(
+        pbs, monkeypatch):  # noqa: F811
+    """D1: the busy words dropped the login check's own words — past LOGIN_SLOW_S, "Waiting may not end it;
+    teardown_endpoint … then connect_facility" — and said only "call again", for ever on a stuck endpoint. D2: "hpc-bridge's
+    login channel did not answer (hpc-bridge's login channel is still starting …)" said the subject twice."""
+    from hpc_bridge import server
+
+    first = await server._submit_job(pbs.app, command="hostname", partition="workq", walltime="01:00:00",
+                                     envelope={"cap": 20})
+    assert first.phase == "needs_confirmation", first
+    stuck, real = _stuck_login_check(), jobs._login
+
+    async def login(app, cmd):
+        return stuck if "HPCB_JOB_SH" in cmd else await real(app, cmd)
+
+    monkeypatch.setattr(jobs, "_login", login)
+    yes = await server._submit_job(pbs.app, command="hostname", partition="workq", walltime="01:00:00",
+                                   envelope={"cap": 20}, confirm_spend=True)
+    words = yes.notice or ""
+    assert yes.phase == "busy", yes
+    assert "teardown_endpoint" in words and "connect_facility" in words, words
+    assert words.count("hpc-bridge's login channel") == 1 and "allocating" not in words, words
+
+
+def test_r1_d1_the_meters_words_keep_the_login_checks_and_a_dispatch_failure_and_drop_only_allocating():
+    assert "teardown_endpoint" in jobs._unanswered_words(_stuck_login_check())
+    plain = jobs._unanswered_words(_COLD)
+    assert "allocating" not in plain and "(" not in plain, plain
+    failed = ShellOutcome(phase="cold_start", block_state="cold", est_wait_s=60,
+                          notice="allocating nodes… — last dispatch failed: AuthAPIError (403)")
+    words = jobs._unanswered_words(failed)
+    assert "last dispatch failed: AuthAPIError (403)" in words and "allocating" not in words, words

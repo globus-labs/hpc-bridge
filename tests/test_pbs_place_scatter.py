@@ -295,7 +295,9 @@ async def test_a_write_the_login_channel_did_not_answer_is_busy_and_the_same_cal
     yes = await _submit(polaris.app, command="hostname", partition="debug-scaling", confirm_spend=True)
     assert yes.phase == "busy" and yes.reason == "login_channel_busy", yes
     notice = yes.notice or ""
-    assert "did not answer" in notice and "no new yes is needed" in notice, notice
+    # it says the channel gave no answer, naming hpc-bridge's login channel once (the follow-up PR's review round 1, D2)
+    assert any(w in notice for w in ("did not answer", "has not answered", "timed out")), notice
+    assert notice.count("hpc-bridge's login channel") == 1 and "no new yes is needed" in notice, notice
     assert "could not be written: job.sh could not be written" not in notice, notice
     if silence == "running":
         assert "partial out" in notice, notice                                  # what it did say
