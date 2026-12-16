@@ -30,6 +30,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -63,8 +64,49 @@ def _stat(busy: float, idle: float, cpus: int = 4) -> str:
             + "intr 0\n")
 
 
+class FakeSmi:
+    """nvidia-smi as `subprocess.Popen` gives it (a callable handed in: nothing on any PATH). It answers `out` with
+    `rc`; or fails to start (`raises`); or its output never comes (`stuck`: each `communicate` raises TimeoutExpired at
+    its bound, as for a process in uninterruptible sleep, which a kill does not end); or (`forever`) `communicate`
+    never returns at all, whatever its timeout — worse than any real Popen — until `release` is set."""
+
+    calls: list[list[str]]
+
+    def __init__(self, out: str = "", rc: int = 0, raises: BaseException | None = None, stuck: bool = False,
+                 forever: bool = False) -> None:
+        self.out, self.rc, self.raises, self.stuck, self.forever = out, rc, raises, stuck, forever
+        self.calls, self.waits, self.killed = [], [], 0
+        self.release = threading.Event()
+
+    def __call__(self, argv, **kw):
+        self.calls.append(list(argv))
+        assert kw.get("stdin") == subprocess.DEVNULL and kw.get("stdout") == subprocess.PIPE
+        if self.raises is not None:
+            raise self.raises
+        smi = self
+
+        class Proc:
+            returncode = None
+
+            def communicate(self, timeout=None):
+                smi.waits.append(timeout)
+                assert timeout is not None and timeout <= cp.SAMPLE_CMD_S     # never a wait without a bound
+                if smi.forever:
+                    smi.release.wait()
+                    raise OSError("released")
+                if smi.stuck:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                self.returncode = smi.rc
+                return smi.out, ""
+
+            def kill(self):
+                smi.killed += 1
+
+        return Proc()
+
+
 def _world(tmp: Path, *, me_line: str | None = None, job_line: str = V2_LINE, gpus: str | None = None,
-           gpu_rc: int = 0, gpu_raises: BaseException | None = None):
+           gpu_rc: int = 0, gpu_raises: BaseException | None = None, smi: FakeSmi | None = None):
     proc, cg = tmp / "proc", tmp / "cg"
     _w(proc / "stat", _stat(100, 900))
     _w(proc / "loadavg", "1.50 1.20 1.00 2/300 4242\n")
@@ -77,20 +119,13 @@ def _world(tmp: Path, *, me_line: str | None = None, job_line: str = V2_LINE, gp
     _w(job / "memory.max", str(8 * 1024 ** 3))
     _w(job / "memory.events", "low 0\nhigh 0\nmax 3\noom 1\noom_kill 1\n")
     _w(job / "cpuset.cpus.effective", "0-3,8\n")
-    calls: list[list[str]] = []
-
-    def run(argv, **kw):
-        calls.append(list(argv))
-        assert kw.get("timeout") == cp.SAMPLE_CMD_S and kw.get("stdin") == subprocess.DEVNULL
-        if gpu_raises is not None:
-            raise gpu_raises
-        return subprocess.CompletedProcess(argv, gpu_rc, stdout=gpus or "", stderr="")
-
+    fake = smi or FakeSmi(gpus or "", gpu_rc, gpu_raises)
     clock = Clock()
-    s = cp.NodeSampler(proc=str(proc), cgroup=str(cg), run=run,
+    s = cp.NodeSampler(proc=str(proc), cgroup=str(cg), popen=fake,
                        which=lambda name: "/opt/fake/bin/nvidia-smi" if gpus is not None or gpu_rc or gpu_raises
-                       else None, clock=clock, me=ME)
-    return s, proc, job, clock, calls
+                       or smi is not None else None, clock=clock, me=ME)
+    s.smi = fake
+    return s, proc, job, clock, fake.calls
 
 
 # ---- (a) the period ------------------------------------------------------------------------------------------------
@@ -172,11 +207,35 @@ def test_cgroup_v1_is_read_too(tmp_path):
                             "job_oom_kills": 2}
 
 
-@pytest.mark.parametrize("line", ["0::/system.slice/../../etc\n", "0::relative/path\n", "garbage\n", ""])
-def test_a_cgroup_path_that_climbs_or_cannot_be_read_is_unknown(tmp_path, line):
+@pytest.mark.parametrize("line", ["0::/system.slice/../../etc\n", "0::relative/path\n", "garbage\n", "",
+                                  "0::/\n", "0::/system.slice/slurmd.service\n",
+                                  "0::/user.slice/user-1000.slice/session-3.scope\n",
+                                  "4:cpu,cpuacct:/\n12:memory:/user.slice\n"])
+def test_a_cgroup_with_no_job_of_its_own_or_that_climbs_is_unknown(tmp_path, line):
+    """Review round 1: a path with no job level (`/`, slurmd's service, a login session) is shared with other work:
+    never read as the job's, its numbers and its GPUs unknown."""
     s, *_ = _world(tmp_path, job_line=line)
     assert s.job_cgroup(JOB_PID) is None
     assert "cgroup" in s.sample(JOB_PID, 60)["unknown"]
+
+
+def test_on_v1_a_controller_with_no_job_level_is_left_out_and_pbs_s_job_level_is_read(tmp_path):
+    lines = "12:memory:/slurm/uid_1000/job_77/step_batch\n4:cpu,cpuacct:/\n"
+    s, *_ = _world(tmp_path, job_line=lines)
+    kind, dirs = s.job_cgroup(JOB_PID)
+    assert kind == "v1" and set(dirs) == {"memory"}                # cpuacct at `/`: shared, left out
+    for line, want in (("0::/pbs_jobs.service/jobid/1234.pbs01/step\n", "/pbs_jobs.service/jobid/1234.pbs01"),
+                       ("0::/pbspro/88[3].server-1\n", "/pbspro/88[3].server-1"),
+                       ("0::/system.slice/1234.notpbs\n", None)):
+        assert cp._job_level(line[3:].strip()) == want, line
+
+
+def test_gpus_from_a_process_cgroup_with_no_job_of_its_own_are_unknown(tmp_path):
+    """Both the steward and the job in `/` (no job-level cgroup): the same cgroup, but not one the job alone holds —
+    the GPUs nvidia-smi lists are not shown as the job's."""
+    s, _, _, _, calls = _world(tmp_path, me_line="0::/\n", job_line="0::/\n", gpus="90, 1, 2\n")
+    got = s.sample(JOB_PID, 60)
+    assert got["gpus"] is None and "gpu" in got["unknown"] and calls == []
 
 
 @pytest.mark.parametrize(("spec", "want"), [("0-3,8,10-11", 7), ("5", 1), ("", None), ("a-b", None), (None, None)])
@@ -210,17 +269,50 @@ def test_no_nvidia_smi_is_no_gpu_and_nothing_unknown(tmp_path):
     assert got["gpus"] is None and got["unknown"] == []
 
 
-@pytest.mark.parametrize("how", ["exit", "timeout", "oserror"])
+@pytest.mark.parametrize("how", ["exit", "stuck", "oserror"])
 def test_an_nvidia_smi_that_fails_is_unknown_and_not_run_again_for_a_while(tmp_path, how):
-    kw = {"exit": {"gpu_rc": 9}, "timeout": {"gpu_raises": subprocess.TimeoutExpired("nvidia-smi", 5)},
-          "oserror": {"gpu_raises": OSError("no such device")}}[how]
-    s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE, **kw)
+    smi = {"exit": FakeSmi(rc=9), "stuck": FakeSmi(stuck=True), "oserror": FakeSmi(raises=OSError("no device"))}[how]
+    s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE, smi=smi)
     assert "gpu" in s.sample(JOB_PID, 60)["unknown"]
     clock.t += cp.GPU_BACKOFF_S - 1
     assert "gpu" in s.sample(JOB_PID, 60)["unknown"] and len(calls) == 1     # backed off: not run again
     clock.t += 31                                            # past the back-off, and past the half period's reading
     s.sample(JOB_PID, 60)
     assert len(calls) == 2
+    if how == "stuck":   # its output never came: killed, given one bounded wait more, then abandoned
+        assert smi.killed == 2 and smi.waits == [cp.SAMPLE_CMD_S, 1.0] * 2
+
+
+async def test_an_nvidia_smi_that_never_returns_holds_up_nothing_else(tmp_path, monkeypatch):
+    """A wedged GPU: nvidia-smi never returns, past every bound (the stub's `forever`: worse than a real Popen). The
+    one thread running it is lost; every later sample says `gpu` unknown at once instead of queueing behind it; no
+    more sample threads than SAMPLE_THREADS are ever running; and the event loop's default executor — the steward's
+    calls (`serve`: status, end) and its exchange client's name lookups — stays free, even a small one."""
+    smi = FakeSmi(forever=True)
+    s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE, smi=smi)
+    monkeypatch.setattr(cp, "SAMPLE_S", 0.3)
+    loop = asyncio.get_running_loop()
+    import concurrent.futures
+
+    loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=2))
+    st = _steward(tmp_path)
+    try:
+        got = [await cp.sampled(s, st, 60.0)]
+        for i in range(8):
+            clock.t += 60.0 * (i + 1)                        # a period later each time: past the half-period reading
+            got.append(await cp.sampled(s, st, 60.0))
+        assert got[0] == {"period_s": 60.0, "unknown": ["sample"]}      # the stuck one: past its bound
+        assert all("gpu" in g["unknown"] and "sample" not in g["unknown"] for g in got[1:]), got[1:]
+        assert len(calls) == 1                                          # never a second nvidia-smi behind it
+        assert sum(t.name == "hpcb-sample" and t.is_alive() for t in threading.enumerate()) <= cp.SAMPLE_THREADS
+        t0 = time.monotonic()
+        assert (await asyncio.wait_for(cp.serve(st, "status", {}), 2.0))["job"] == "4242"   # status() answers
+        st.later = lambda _s, _f: None
+        assert (await asyncio.wait_for(cp.serve(st, "end", {}), 2.0))["cancelling"] == "4242"   # end() answers
+        assert await asyncio.wait_for(loop.getaddrinfo("localhost", 80), 2.0)   # a push's name lookup still runs
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        smi.release.set()
 
 
 def test_at_most_gpus_max_gpus(tmp_path):

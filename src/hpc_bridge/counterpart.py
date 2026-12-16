@@ -1282,6 +1282,10 @@ def steward_of(req: Mapping[str, Any], *, host: str, clock: Callable[[], float] 
 SAMPLE_FIELDS = ("period_s", "node_cpu_pct", "load1", "ncpu", "mem_total_mb", "mem_used_mb", "job_cpu_used",
                  "job_cpus", "job_mem_mb", "job_mem_limit_mb", "job_oom_kills", "gpus", "unknown")
 _JOB_CGROUP = re.compile(r"^job_[0-9]+$")   # Slurm's job-level cgroup: every step of the job is under it
+# PBS's cgroup hook (and Torque's): a directory named by the job's id under its own parent (`pbs_jobs.service/jobid/`,
+# `pbspro/`, `torque/`)
+_PBS_CGROUP = re.compile(r"^[0-9]+(\[[0-9]*\])?\.[A-Za-z0-9][A-Za-z0-9.-]*$")
+_PBS_PARENTS = ("jobid", "pbspro", "torque")
 _UNLIMITED = 1 << 60                         # a cgroup v1 memory limit at or past this is no limit
 
 
@@ -1337,13 +1341,16 @@ def cpus_in(spec: str | None) -> int | None:
 
 
 def _job_level(path: str) -> str | None:
-    """A cgroup path cut at Slurm's job level (`…/job_<id>`, every step of the job under it) when it has one, else the
-    path itself; None for one that climbs (`..`) or is not absolute."""
+    """A cgroup path cut at its JOB's level — Slurm's `…/job_<id>` (every step of the job under it), or PBS's (and
+    Torque's) directory named by the job's id under `jobid/`, `pbspro/` or `torque/` — or None: a path with no job of
+    its own (`/`, `/system.slice/slurmd.service`, a `user.slice` session: shared with other work, so never read as the
+    job's), one that climbs (`..`), or one that is not absolute."""
     parts = [p for p in path.strip().split("/") if p]
     if not path.startswith("/") or ".." in parts:
         return None
-    idx = [i for i, p in enumerate(parts) if _JOB_CGROUP.match(p)]
-    return "/" + "/".join(parts[: idx[-1] + 1] if idx else parts)
+    idx = [i for i, p in enumerate(parts) if _JOB_CGROUP.match(p)
+           or (_PBS_CGROUP.match(p) and i > 0 and (parts[i - 1] in _PBS_PARENTS or parts[i - 1].startswith("pbs")))]
+    return "/" + "/".join(parts[: idx[-1] + 1]) if idx else None
 
 
 def _r(v: float | None, nd: int = 1) -> float | None:
@@ -1357,9 +1364,9 @@ class NodeSampler:
     CPU time since its last sample. Paths and commands are the tests' seams."""
 
     def __init__(self, *, proc: str = "/proc", cgroup: str = "/sys/fs/cgroup",
-                 run: Callable[..., Any] = subprocess.run, which: Callable[[str], str | None] = shutil.which,
+                 popen: Callable[..., Any] = subprocess.Popen, which: Callable[[str], str | None] = shutil.which,
                  clock: Callable[[], float] = time.monotonic, me: int | None = None) -> None:
-        self.proc, self.cgroup, self.run, self.which, self.clock = proc, cgroup, run, which, clock
+        self.proc, self.cgroup, self.popen, self.which, self.clock = proc, cgroup, popen, which, clock
         self.me = os.getpid() if me is None else me
         self._lock = threading.Lock()
         self._gpu_lock = threading.Lock()
@@ -1413,7 +1420,9 @@ class NodeSampler:
     # ---- the job's cgroup ----------------------------------------------------------------------------------------
     def job_cgroup(self, pid: int | None) -> tuple[str, dict[str, str]] | None:
         """The cgroup of the job whose process is `pid`, from /proc/<pid>/cgroup: ("v2", {"": dir}) or ("v1",
-        {"memory", "cpuacct", "cpuset": dir}) — at Slurm's job level when the path has one. None when unread."""
+        {"memory", "cpuacct", "cpuset": dir}) — each at its job's level (`_job_level`); a controller whose path has no
+        job of its own is left out (on v1, cpuacct at `/`: shared, never the job's). None when nothing of the job's
+        own can be read: its numbers are then unknown, as are its GPUs."""
         if not pid:
             return None
         v2: str | None = None
@@ -1486,8 +1495,13 @@ class NodeSampler:
     def gpus(self, max_age: float) -> tuple[list[dict[str, Any]] | None, bool]:
         """(the GPUs nvidia-smi lists — utilisation %, memory used and total MB, each None when it says N/A — or None
         where there is no nvidia-smi, and whether that read is unknown: nvidia-smi failed, ran past SAMPLE_CMD_S, or
-        is in its GPU_BACKOFF_S after that)."""
-        with self._gpu_lock:
+        is in its GPU_BACKOFF_S after that, or another sample's nvidia-smi is still running).
+
+        The lock is never waited on: a probe still running (an nvidia-smi on a wedged GPU, in uninterruptible sleep,
+        can outlive every bound) makes every later read `unknown` at once, so no sample piles up behind it."""
+        if not self._gpu_lock.acquire(blocking=False):
+            return None, True
+        try:
             now = self.clock()
             if self._gpus is not None and now - self._gpus[0] < max_age:
                 return self._gpus[1], self._gpus[2]
@@ -1499,19 +1513,34 @@ class NodeSampler:
                 got = (None, True)
             else:
                 got = self._nvidia_smi(exe)
-                if got[1]:
-                    self._gpu_off_until = now + GPU_BACKOFF_S
+                if got[1]:   # failed or ran past its bound: not run again for a while
+                    self._gpu_off_until = self.clock() + GPU_BACKOFF_S
             self._gpus = (now, *got)
             return got
+        finally:
+            self._gpu_lock.release()
 
     def _nvidia_smi(self, exe: str) -> tuple[list[dict[str, Any]] | None, bool]:
+        """nvidia-smi, run with every wait bounded: its output within SAMPLE_CMD_S, else it is killed and given 1 s
+        more — and then abandoned, never waited on (a process in uninterruptible sleep does not die of a kill)."""
         try:
-            r = self.run([exe, "--query-gpu=utilization.gpu,memory.used,memory.total",
-                          "--format=csv,noheader,nounits"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                         timeout=SAMPLE_CMD_S)
-        except (OSError, subprocess.SubprocessError):
+            p = self.popen([exe, "--query-gpu=utilization.gpu,memory.used,memory.total",
+                            "--format=csv,noheader,nounits"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
             return None, True
-        if r.returncode != 0:
+        try:
+            out, _err = p.communicate(timeout=SAMPLE_CMD_S)
+        except subprocess.TimeoutExpired:
+            try:
+                p.kill()
+                p.communicate(timeout=1.0)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass   # still there: abandoned, never waited on
+            return None, True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None, True
+        if p.returncode != 0:
             return None, True
 
         def val(s: str) -> float | None:
@@ -1521,7 +1550,7 @@ class NodeSampler:
                 return None
 
         rows = []
-        for line in str(r.stdout).splitlines()[:GPUS_MAX]:
+        for line in str(out or "").splitlines()[:GPUS_MAX]:
             cells = line.split(",")
             if len(cells) == 3:
                 rows.append({"util": val(cells[0]), "mem": val(cells[1]), "total": val(cells[2])})
@@ -1563,6 +1592,8 @@ class NodeSampler:
 
 _SAMPLER: list[NodeSampler] = []
 _SAMPLER_LOCK = threading.Lock()
+SAMPLE_THREADS = 2   # sample threads of a process at once, at most: one stuck (a wedged reader) never makes more
+_SAMPLE_SLOTS = threading.BoundedSemaphore(SAMPLE_THREADS)
 
 
 def node_sampler() -> NodeSampler:
@@ -1574,12 +1605,42 @@ def node_sampler() -> NodeSampler:
 
 
 async def sampled(sampler: NodeSampler, st: Steward, period: float) -> dict[str, Any]:
-    """One sample for steward `st`'s job, off the event loop, bounded by SAMPLE_S: one that failed or ran past it says
-    `unknown` (`sample`), never the steward's end."""
+    """One sample for steward `st`'s job, bounded by SAMPLE_S: one that failed or ran past it says `unknown`
+    (`sample`), never the steward's end. It runs on a DAEMON thread of its own, never the event loop's default
+    executor — which the steward's calls (`serve`: status, end) and its exchange client's name lookups need — and at
+    most SAMPLE_THREADS run at once (none free: unknown at once), so a reader stuck for good (a wedged GPU) costs one
+    thread and holds nothing else up, and never keeps the process from exiting."""
+    unknown = {"period_s": period, "unknown": ["sample"]}
+    if not _SAMPLE_SLOTS.acquire(blocking=False):
+        return unknown
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+
+    def done(r: dict[str, Any]) -> None:
+        if not fut.done():
+            fut.set_result(r)
+
+    def work() -> None:
+        try:
+            r = sampler.sample(st.parent, period)
+        except BaseException:  # noqa: BLE001 - telemetry never ends a steward
+            r = unknown
+        finally:
+            _SAMPLE_SLOTS.release()
+        try:
+            loop.call_soon_threadsafe(done, r)
+        except RuntimeError:   # the loop has closed: nobody waits for it
+            pass
+
     try:
-        return await asyncio.wait_for(asyncio.to_thread(sampler.sample, st.parent, period), SAMPLE_S)
-    except Exception:  # noqa: BLE001 - telemetry never ends a steward
-        return {"period_s": period, "unknown": ["sample"]}
+        threading.Thread(target=work, name="hpcb-sample", daemon=True).start()
+    except RuntimeError:
+        _SAMPLE_SLOTS.release()
+        return unknown
+    try:
+        return await asyncio.wait_for(asyncio.shield(fut), SAMPLE_S)
+    except Exception:  # noqa: BLE001 - past its bound: unknown; the thread finishes (or not) on its own
+        return unknown
 
 
 # ================================================================================================================
