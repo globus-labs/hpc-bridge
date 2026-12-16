@@ -282,7 +282,7 @@ def abort_cmd(scheduler: str, eid: str, token: Any) -> str:
             'case "$a" in *"uep.$e.$i"*) if kill -TERM "$p" 2>/dev/null; then echo "HPCB_POOL_UEP $i $p term"; '
             'else echo "HPCB_POOL_UEP $i $p refused"; fi;; *) echo "HPCB_POOL_UEP $i $p stale";; esac; '
             'else echo "HPCB_POOL_UEP $i $p gone"; fi; done; ')
-    return term + _release_cmd(scheduler, eid, only=((), (n,)))
+    return term + _release_cmd(scheduler, eid, only=((), (n,))) + "\necho HPCB_POOL_ABORT_END"   # its end marker
 
 
 def listing_cmd(scheduler: str, eid: str, token: Any) -> str:
@@ -2312,7 +2312,8 @@ class Ended:
     stale: bool = False
     cancelled: dict[str, tuple[str, float]] = field(default_factory=dict)
     changed: jobs.EndpointChanged | None = None
-    sent: bool = False   # POSITIVE evidence the end went: its command reached a login shell, or a steward accepted it
+    went: str = "none"   # the three states (review round 6): "sent" — its end marker came back, or a steward accepted
+    # it; "maybe" — no answer came back, so it may have run; "none" — positive evidence it was never sent
 
 
 class StopChannel(Protocol):
@@ -2342,19 +2343,18 @@ class LoginShapeChannel:
     name = "login_shape"
 
     async def end(self, app: AppCtx, camp: dict[str, Any]) -> Ended:
-        sent = False
         try:
             out = await jobs._login(app, abort_cmd(scheduler_of(app), str(camp["endpoint_id"]), int(camp["token"])))
             said = jobs._text(out)
-            # it reached a login shell: the command ran (never a refusal or a cold answer, which sent nothing)
-            sent = getattr(out, "phase", None) in ("complete", "failed") and not getattr(out, "_sent_nothing", False)
+            # sent on its end marker; certainly not sent on positive evidence (`_sent_nothing`); else it may have run
+            went = "sent" if "HPCB_POOL_ABORT_END" in said else "none" if jobs._sent_nothing(out) else "maybe"
         except jobs.EndpointChanged as exc:   # not sent anywhere: the answer says so, never "SIGTERM sent" (round 3)
             return Ended(str(exc), changed=exc)
-        except Exception as exc:  # noqa: BLE001 - not sent: the listing says what is left
-            said = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:  # noqa: BLE001 - the listing says what is left; whether it went is not known
+            said, went = f"{type(exc).__name__}: {exc}", "maybe"
         m = re.search(r"^HPCB_POOL_UEP ([0-9a-fA-F-]{36}) ", said, re.M)
         return Ended(said, m.group(1) if m else None, bool(re.search(r"^HPCB_POOL_UEP \S+ \S+ stale$", said, re.M)),
-                     sent=sent)
+                     went=went)
 
     async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
         try:
@@ -2393,8 +2393,9 @@ class StewardChannel:
                          "was sent")
         done = await stewards._end_calls(app, "campaign", [str(camp["id"])], once=True,
                                          budget_s=stewards.STOP_READ_S + stewards.STOP_END_S)
-        return Ended(f"end() was accepted by {len(done)} steward(s) of its blocks",
-                     cancelled={str(a["cancelling"]): (agent, at) for agent, a, at in done}, sent=bool(done))
+        return Ended(f"end() was accepted by {len(done)} steward(s) of its blocks",   # none answered: it may have
+                     cancelled={str(a["cancelling"]): (agent, at) for agent, a, at in done},   # run (no answer came)
+                     went="sent" if done else "maybe")
 
     async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
         cid = str(camp["id"])
@@ -2629,13 +2630,18 @@ def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None = No
                        envelope=_envelope_of(app, camp))
 
 
-def _unsent_cancel(exc: jobs.EndpointChanged, cid: str, mode: str) -> CancelResult:
-    """A campaign's cancel no send of which went (`jobs.EndpointChanged` its entry answers): nothing cancelled."""
-    return CancelResult(id=str(cid), status="draining", mode="abort" if mode == "abort" else "drain",
-                        notice=f"{cid}: nothing was cancelled — {exc}.")
+def _moved_campaign(app: AppCtx, cid: str, mode: str, went: str, dropped: int, holding: int) -> CancelResult:
+    """A campaign cancel the session moved during: THE answer (jobs.moved_words), its end in its three states — never
+    a "call again" of its own beside it (review round 6: one could send a second abort)."""
+    words = jobs.moved_words(app, [(f"{cid}'s {mode}", went)], again=f"Call cancel('{cid}', '{mode}') again",
+                             look=f"check status('{cid}')")
+    out = CancelResult(id=str(cid), status="draining", mode="abort" if mode == "abort" else "drain",
+                       backlog_dropped=dropped, in_flight=holding, notice=f"{cid}: {words}")
+    out._went = went
+    return out
 
 
-@jobs.binds_call_endpoint(lambda exc, app, cid, mode="drain", **_kw: _unsent_cancel(exc, cid, mode))
+@jobs.binds_call_endpoint(lambda exc, app, cid, mode="drain", **_kw: _moved_campaign(app, cid, mode, "none", 0, 0))
 async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelResult:
     """cancel("camp-…"): drain — admit nothing more, let what is out finish (`down` once nothing is out and nothing of
     the pool is listed); abort — retire the config, drop the backlog, end the pool's user endpoint and its jobs, ITS
@@ -2662,6 +2668,8 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
         here = camp.get("facility") == jobs.facility_key(app)
         lifted = (" " + personal_route_pointer(app)
                   if _facility_pool(camp) and not _has_login_shape(app) and here else "")
+        if jobs.call_changed(app) is not None:   # no channel because the session moved: THE answer (round 6)
+            return _moved_campaign(app, cid, mode, "none", 0, 0)
         return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=(f"Refused, nothing was changed: {cid} is drain-only here — {_NO_CHANNEL}. "
                                     f"cancel('{cid}', 'drain') admits nothing more.{stays}{lifted}"))
@@ -2694,7 +2702,7 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
         return _drained_facility(app, camp, holding, mode)
     if _facility_pool(camp):   # an abort through the pool's stewards: never `down` on what they say (§13 Q4)
         out = _aborted_facility(app, camp, holding, dropped, ended)
-        out._sent = ended.sent
+        out._went = ended.went
         return out
     down = camp["state"] == "closed" or (lst.ok and not lst.jobs and holding == 0 and mode == "drain")
     over = False
@@ -2703,14 +2711,8 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
         if e is None or e["state"] not in ENVELOPE_ADMITTING:   # nothing can resume it: closed, so its envelope can
             camp = _set_state(app, camp, "drained", reason="drained")
             over = True
-    moved = ended.changed or (jobs.call_changed(app) if mode == "abort" and not ended.sent else None)
-    if moved is not None:   # the abort's end was not sent (refused, or no channel once the session moved): not ended
-        again = f" Call cancel('{cid}', '{mode}') again." if moved.same_facility else ""
-        return CancelResult(id=cid, status="draining", mode=mode,  # type: ignore[arg-type]
-                            backlog_dropped=dropped, in_flight=holding,
-                            notice=(f"{cid}: its user endpoint and its jobs were NOT ended — {moved}. It "
-                                    f"admits nothing more (its config retired, {dropped} backlog row(s) cancelled "
-                                    f"here), and what it runs can still bill.{again}"))
+    if jobs.call_changed(app) is not None:   # the session moved during it: THE answer, its end in its three states
+        return _moved_campaign(app, cid, mode, "none" if ended.changed is not None else ended.went, dropped, holding)
     if mode == "abort":
         word = (f"aborted: its config retired, {dropped} backlog row(s) cancelled, its user endpoint sent SIGTERM and "
                 "its jobs cancelled (the session's block, other campaigns and Jobs-mode jobs untouched)")
@@ -2742,7 +2744,7 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
     out = CancelResult(id=cid, status="down" if down else "draining", mode=mode,  # type: ignore[arg-type]
                        backlog_dropped=dropped, in_flight=holding, blocks_left=_left(app, lst.jobs),
                        notice=f"{cid} {word}.{tail}")
-    out._sent = ended.sent   # its end went (a login shell ran it, a steward took it): never inferred from silence
+    out._went = ended.went   # sent only on its end marker or a steward's acceptance: never inferred from silence
     return out
 
 

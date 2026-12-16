@@ -919,7 +919,7 @@ async def test_r1_c_a_rebind_during_the_login_wait_sends_nothing_anywhere_and_sa
     monkeypatch.setattr(jobs, "_login", rebound)
     res = await jobs.cancel(pbs.app, job, "abort")
     assert other_sched.calls("qdel") == [] and other.over_open_master.scripts == [] and mine.scripts == []
-    assert "endpoint changed meanwhile" in (res.notice or ""), res.notice
+    assert "the session moved to otherhpc" in (res.notice or ""), res.notice   # (the follow-up PR's one answer)
     assert jobs._ledger(pbs.app).job(job)["state"] in ("queued", "held"), jobs._ledger(pbs.app).job(job)["state"]
 
 

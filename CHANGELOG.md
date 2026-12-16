@@ -155,7 +155,15 @@ installed plugin only when that version changes); git tags mark releases.
     a login shell or a steward took it, so a refused or channel-less cancel is never "sent their abort"; after a move
     each campaign's own words stay in the envelope's answer, A's admitted block is said to bill on until it idles out
     or a stop on A ends it, never "Nothing of it can bill now"; and only an env repair on the same binding and route is
-    "the same call again" — a reconnect or the other route is not.)
+    "the same call again" — a reconnect or the other route is not. Review round 6: every part of a cancel — the jobs'
+    scancel and each campaign abort — is in one of three states: sent (its end marker came back, or a steward
+    accepted it), may have run (no answer came back), certainly not sent (positive evidence: refused before it went,
+    `_sent_nothing`, or a runner closed before the SDK sent it, `_never_sent_outcome`, now marked so); and a cancel the
+    session moved during has ONE answer — "this call was for A; the session moved to B during it", each part in its
+    state, "nothing more was read or sent after the move", then one instruction: "call it again" on the same facility
+    and route (the same endpoint, or an env repair's new id), else "connect_facility to A first, then check
+    status(…) before repeating anything; the user's yes was for A". A reconnect to the same facility, route and
+    endpoint id is no move at all — the endpoint id is compared, never the facility object.)
   - a job.sh write a cold login worker never answered said "hpc-bridge's login channel did not answer (it came back
     cold_start: allocating nodes…)", which read as a block being allocated → "hpc-bridge's login channel is still
     starting: its login worker has not answered a check yet" (`jobs._no_answer_words`: the meter's plain words, the

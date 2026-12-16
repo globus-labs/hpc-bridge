@@ -202,13 +202,16 @@ def _released_under_outcome(app: AppCtx, out: ShellOutcome | None, ceiling_s: fl
     return out
 
 def _never_sent_outcome(app: AppCtx) -> ShellOutcome:
-    """The SDK cancelled the task before sending it: its runner was closed under the call. Nothing ran."""
-    return ShellOutcome(
+    """The SDK cancelled the task before sending it: its runner was closed under the call. Nothing ran — marked so
+    (`_sent_nothing`: positive evidence nothing was sent, jobs._sent_nothing; the follow-up PR's review round 6)."""
+    out = ShellOutcome(
         phase="failed", block_state="cold", exit_code=None,
         notice=("this command never reached the endpoint: its runner was closed while the call waited (a teardown or "
                 "re-connect ran meanwhile, or the runner was rebuilt for a new endpoint) — nothing ran. Run it again "
                 "if it is still wanted."),
     )
+    out._sent_nothing = True
+    return out
 
 def _scheduler_submit_notice(sub: Submission, *, inside_block: bool, phase: str, exit_code: int | None,
                              stdout: str = "") -> str:
