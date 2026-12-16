@@ -872,6 +872,13 @@ class AppCtx:
     # by an entry's own key) — connect_facility and teardown_endpoint answer busy while one runs, and a bound call that
     # starts during a re-bind does too. Shared by every agent of this server: they share the session's binding.
     calls_in_flight: dict[object, Any] = field(default_factory=dict)
+    # A re-bind refused for a call in flight (jobs.InFlight, `waiting`): new counted calls are held off for
+    # jobs.REBIND_WAIT_S after its last try, so overlapping calls cannot keep it out for ever. None: no re-bind waits.
+    rebind_waiting: Any = None
+    # agent id -> the facility (its key) a block yes of theirs was for, held off (busy, call_in_flight) while a re-bind
+    # was under way: their next billed ensure_endpoint_up on another facility states its terms first, as
+    # `ask_again_on` does (server._ensure_endpoint_up). Kept across the re-bind, which clears `ask_again_on`.
+    yes_for: dict[str, str] = field(default_factory=dict)
     # the envelopes this session proposed and the user has not yet said yes to (jobs._proposal_key -> the cap shown,
     # what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
     jobs_proposals: dict[tuple, dict] = field(default_factory=dict)

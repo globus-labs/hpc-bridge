@@ -26,7 +26,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-from . import binding, config, earlier, login_gate, reach, warmth
+from . import binding, config, earlier, jobs, login_gate, reach, warmth
 from .catalog.entry import CatalogEntry, facility_id_problem, route_limits, shown
 from .catalog.parsers import PARSERS
 from .context import (
@@ -557,7 +557,9 @@ async def _connect(
             facility=facility,
             notice=f"hpc-bridge error: {type(exc).__name__}: {exc}"[:500],
         )
-    async with app.lock:  # switch facilities: drop the old shapes/endpoint, bind the new one
+    # switch facilities: drop the old shapes/endpoint, bind the new one — the re-bind guard's entry is never presumed
+    # stuck while this holds the lock (a first SSH bootstrap's steps run up to 900 s each here)
+    async with app.lock, jobs.rebind_holds_lock(app):
         if resolved.session_scoped and app.session_facilities.get(facility) is not entry:
             # another connect changed this session's config for the facility while this one waited for the lock (it
             # dropped a failed one, or a details= replaced it): nothing is touched, and the connect resolves again

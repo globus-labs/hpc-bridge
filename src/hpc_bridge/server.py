@@ -607,6 +607,8 @@ async def _ensure_endpoint_up(
     answered with those terms instead (`AppCtx.ask_again_on`, keyed by the agent; the follow-up PR's review rounds 2–3,
     item 5). Once stated, the user's yes starts the block."""
     start_key = facility_key(app)
+    if shape != "login" and (was := app.yes_for.pop(agent.id, None)) is not None and was != start_key:
+        app.ask_again_on[agent.id] = start_key   # its yes was for `was`, held off while a re-bind moved the session
     afresh = ""
     if confirm_spend and shape != "login" and app.ask_again_on.get(agent.id) == start_key:
         confirm_spend = False
@@ -706,6 +708,8 @@ async def _ensure_endpoint_up(
         _said_landed(app, st)
     envs.mark_said(app, st.notice)
     now_key = facility_key(app)
+    if st.reason == jobmode.CALL_IN_FLIGHT and confirm_spend:
+        app.yes_for[agent.id] = start_key   # a re-bind held this yes off: one on another facility is asked again first
     if st.reason == "endpoint_changed" and now_key != start_key and app.state.endpoint_id is not None:
         app.ask_again_on[agent.id] = now_key   # the yes was for start_key: now_key's terms are stated before one counts
     elif app.ask_again_on.get(agent.id) == now_key and st.status == "needs_confirmation" and st.block is not None:
@@ -1002,6 +1006,8 @@ async def _checked_args(
         refused = await jobmode.block_admission(app, shape, partition=partition, account=account,
                                                 sizing=sizing if not login_only else None, walltime=walltime)
         if refused is not None:
+            if refused.reason == jobmode.CALL_IN_FLIGHT:   # held off by a re-bind: the block as this process knows it
+                refused.block_state = _standing_block(app, shape)
             return _set_nothing(refused)
     named = [a for a, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus), ("nodes", nodes),
                             ("whole_node", whole_node)) if v is not None]
@@ -2100,8 +2106,8 @@ async def _connect_facility(
     stewards' rotation starts (stewards.ensure_rotation: it ends at once with no open record to rotate for). A sleep
     since the last call renews the result streams first (warmth.note_wake; the next answer that carries session_spend
     says it). While another tool call on the session is in flight it answers busy and changes nothing; from its check
-    to its end, a bound call that starts is refused (jobs.rebind_guard)."""
-    with jobmode.rebind_guard(app, "connect_facility") as other:
+    to its end, a counted call that starts is refused (jobs.rebind_guard)."""
+    with jobmode.rebind_guard(app, "connect_facility", facility) as other:
         if other is not None:
             return ConnectFacilityResult(phase="busy", reason=jobmode.CALL_IN_FLIGHT, facility=facility,
                                          notice=f"Nothing was changed: {jobmode.in_flight_words(other)}.")
@@ -2795,11 +2801,14 @@ async def _jobs_question(app: AppCtx, op: Literal["stop", "teardown"], *,
 
 
 @_fills_spend
+@jobmode.counts_call("stop_endpoint", lambda exc, app, *_a, **_kw: _in_flight_status(app, exc, "Nothing was stopped"))
 async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
                          campaigns: str | None = None, swarms: str | None = None,
                          agent: Agent = IMPLICIT) -> EndpointStatus:
     """stop_endpoint (`_stop_once`); a question it comes back with names the whole call (`_whole_call`). A step that
-    reached Globus with no login stored (one that left during the stop) is answered as the stop's own check is."""
+    reached Globus with no login stored (one that left during the stop) is answered as the stop's own check is. The
+    whole call is counted in flight for the re-bind guard (jobs.counts_call): busy, nothing done, while a
+    connect_facility or a teardown is under way or waiting."""
     try:
         st = await _stop_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
     except LoginNeededError:
@@ -2917,29 +2926,26 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
             if (cold.status != "needs_confirmation" and not _has_login_shape(app) and warmth._prune_left(app)):
                 cold = earlier.combined([cold, await _stop_mep(app, None)])
             return cold   # its session_spend is the session's: the boundary fills it (`_fills_spend`), not a scratch's
-    try:
-        with jobmode.bound_call(app, facility=facility, endpoint=eid, name=name, given=True, tool="stop_endpoint"):
-            if (moved := _stop_moved(app)) is not None:   # bound elsewhere while its login was checked
-                return moved
-            if (ask := await _stop_question(app, "stop", given, agent, deadline=t0 + STOP_PRE_S)) is not None:
-                return ask   # nothing was changed: the one call that carries every answer acts
-            if (moved := _stop_moved(app)) is not None:   # bound elsewhere after its question: none of its answers acts
-                return moved
-            q, kept, cancelled, short = await _swarms_for_stop(app, swarms, "stop", agent,
-                                                               deadline=_stop_by(t0, "ends"))
-            if q is not None:
-                return q
-            if (moved := _stop_moved(app)) is not None:
-                return moved
-            st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
-            return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
-    except jobmode.CallInFlight as exc:   # a connect_facility or a teardown is under way: nothing of the stop ran
-        return _in_flight_status(app, exc, "Nothing was stopped")
+    with jobmode.bound_call(app, facility=facility, endpoint=eid, name=name, given=True):
+        if (moved := _stop_moved(app)) is not None:   # bound elsewhere while its login was checked
+            return moved
+        if (ask := await _stop_question(app, "stop", given, agent, deadline=t0 + STOP_PRE_S)) is not None:
+            return ask   # nothing was changed: the one call that carries every answer acts
+        if (moved := _stop_moved(app)) is not None:   # bound elsewhere after its question: none of its answers acts
+            return moved
+        q, kept, cancelled, short = await _swarms_for_stop(app, swarms, "stop", agent, deadline=_stop_by(t0, "ends"))
+        if q is not None:
+            return q
+        if (moved := _stop_moved(app)) is not None:
+            return moved
+        st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
+        return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
 
 
 def _in_flight_status(app: AppCtx, exc: jobmode.CallInFlight | jobmode.InFlight, done: str) -> EndpointStatus:
-    """`busy`, reason call_in_flight (jobs.rebind_guard): another tool call is in flight — a re-bind for a stop that
-    starts, any bound call for a teardown — so nothing was done; the notice names that call's tool and age."""
+    """`busy`, reason call_in_flight (jobs.rebind_guard): another tool call is in the way — a re-bind under way or
+    waiting for a stop that starts, a counted call for a teardown — so nothing was done; the notice names that call's
+    tool, its age and the most it can still block."""
     words = str(exc) if isinstance(exc, jobmode.CallInFlight) else jobmode.in_flight_words(exc)
     return EndpointStatus(status="busy", reason=jobmode.CALL_IN_FLIGHT, block_state=_standing_block(app, DEFAULT_SHAPE),
                           endpoint_id=app.state.endpoint_id, spend_stopped=False, notice=f"{done}: {words}.")
@@ -3861,15 +3867,26 @@ async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str
                              campaigns: str | None = None, swarms: str | None = None,
                              agent: Agent = IMPLICIT) -> EndpointStatus:
     """teardown_endpoint (`_teardown_once`); a question it comes back with names the whole call (`_whole_call`).
-    While another tool call on the session is in flight it answers busy and changes nothing; from its check to its
-    end, a bound call that starts is refused (jobs.rebind_guard). Its own ops in the background are not counted."""
-    with jobmode.rebind_guard(app, "teardown_endpoint") as other:
-        if other is not None:
-            return _in_flight_status(app, other, "Nothing was torn down")
+    While another counted tool call is in flight it answers busy and changes nothing; from its check to its end, a
+    counted call that starts is refused (jobs.rebind_guard) — except a call that only confirms a teardown already under
+    way (`_awaits_teardown`: it awaits that task and starts nothing). Its own ops in the background are not counted:
+    one that outlives its call's wait (`tearing_down`) clears the endpoint later, after the guard is released."""
+    if _awaits_teardown(app):
         st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
-        await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the teardown ended: its stewards' mailboxes
-        return _whole_call(st, "teardown", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns,
-                                            "swarms": swarms})
+    else:
+        with jobmode.rebind_guard(app, "teardown_endpoint", "") as other:
+            if other is not None:
+                return _in_flight_status(app, other, "Nothing was torn down")
+            st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+    await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the teardown ended: its stewards' mailboxes
+    return _whole_call(st, "teardown", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
+
+
+def _awaits_teardown(app: AppCtx) -> bool:
+    """A teardown call now only awaits the teardown under way (or takes its unseen result: `_replayable_teardown`) and
+    starts nothing — `_teardown_once`'s first branch, read the same way."""
+    task = app.teardown_task
+    return task is not None and (not task.done() or _replayable_teardown(app, task))
 
 
 async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
@@ -5532,6 +5549,8 @@ async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - 
     return await batch.cancel(app, id, mode=mode)
 
 
+@jobmode.counts_call("submit_job", lambda exc, app, *_a, **_kw: JobStatus(
+    phase="busy", reason=jobmode.CALL_IN_FLIGHT, notice=f"Not submitted, and not refused: {exc}."))
 async def _submit_job(
     app: AppCtx, command: str | None = None, session_id: str = "default", account: str | None = None,
     partition: str | None = None, nodes: int | None = None, cores: int | None = None, memory_gb: float | None = None,
@@ -5797,6 +5816,8 @@ async def export_handoff(ctx: Context, user_endpoint_config: dict[str, Any], exp
 
 # ---- batch phase 3a: open_campaign, campaign pools on an endpoint hpc-bridge stood up (hpc_bridge.pool; §7, §10) ---
 
+@jobmode.counts_call("open_campaign", lambda exc, app, *_a, **_kw: CampaignResult(
+    phase="busy", reason=jobmode.CALL_IN_FLIGHT, notice=f"Not opened, and not refused: {exc}."))
 async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
                          campaign_id: str | None = None, exclude_jobs: Any = None, *,
                          agent: Agent = IMPLICIT) -> CampaignResult:

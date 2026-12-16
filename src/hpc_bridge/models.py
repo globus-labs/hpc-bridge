@@ -637,7 +637,9 @@ class JobStatus(_OmitsNullReason):
     would fit once the jobs it could not read just now are read as ended — their worst case is all that refuses it;
     endpoint_changed: the session's endpoint changed while the envelope was read (re-bound, torn down or rebuilt), so
     nothing was reserved or sent; the same call again shortly, no new yes; call_in_flight: a connect_facility or a
-    teardown_endpoint is under way, so nothing was read or sent — call again when it ends) | queued | running |
+    teardown_endpoint is under way or waiting, so nothing was sent — the notice says where it takes the session: once it
+    has run, check where the session is bound before repeating, the yes was for the facility the call was for) |
+    queued | running |
     done | failed | cancelled (the job, submitted)."""
 
     phase: JobPhase
@@ -801,9 +803,11 @@ class EndpointStatus(_OmitsNullReason):
     # refused (swarm phase 2): nothing was set or started — `reason` says why (swarm_worker: a swarm is open and a
     # billed block is a spend only its coordinator may start; envelope_unit: a job the meter counts in this session's
     # open envelope bills in another unit than it).
-    # busy: nothing was done — `reason` call_in_flight: teardown_endpoint while another tool call on the session is
-    # still running (or a stop, or a block's admission, while a connect_facility or a teardown is under way); the
-    # notice names that call's tool and age — call again when it ends (jobs.rebind_guard).
+    # busy: nothing was done — `reason` call_in_flight: teardown_endpoint while another counted tool call is still
+    # running (its tool, age and the most it can still block named: call again when it ends); or a stop, or a block's
+    # admission, while a connect_facility or a teardown is under way or waiting (where it takes the session named: once
+    # it has run, check where the session is bound before repeating — a block's yes then states the terms of a facility
+    # it moved to first) (jobs.rebind_guard).
     status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                     "refused", "busy"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
@@ -1157,9 +1161,10 @@ class CampaignResult(_OmitsNullReason):
     Globus login works, and the notice says how to sign in —, closed) | busy
     (`reason` login_channel_busy | meter_unread | deadline_unread | endpoint_changed | call_in_flight: nothing opened
     and nothing refused — the envelope's first admission waits for one reading of what else the user runs, and the
-    deadline said in the cluster's local time; the session's endpoint changed while it was read; a connect_facility or
-    a teardown_endpoint is under way; the same call again shortly, no new yes) | open (`campaign`: opened — or
-    resumed — with NO block started: its pool's first block starts with the first row admitted)."""
+    deadline said in the cluster's local time; the session's endpoint changed while it was read; the same call again
+    shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint is under way or waiting, and
+    the notice says where it takes the session: check where it is bound before repeating) | open (`campaign`: opened
+    — or resumed — with NO block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase
     reason: str | None = None   # omitted when None (_OmitsNullReason)
