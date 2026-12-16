@@ -32,6 +32,7 @@ from . import (
     earlier,
     envs,
     handoff,
+    issue_report,
     login_gate,
     queues,
     resources,
@@ -126,6 +127,7 @@ from .models import (
     EnvelopeRequest,
     EnvRequest,
     FacilityDetails,
+    IssueDraft,
     JobStatus,
     LoginShellResult,
     LoginStatus,
@@ -470,6 +472,26 @@ def _install_headlines(server: FastMCP) -> None:
         if summarized or not (isinstance(out, tuple) and len(out) == 2):
             return out   # the line is the answer's first field; or a CallToolResult a tool built itself, as it is
         return [TextContent(type="text", text=line), *out[0]], out[1]   # a list answer: the line before its blocks
+
+    tm.call_tool = call_tool  # type: ignore[method-assign]
+
+
+def _install_recent(server: FastMCP) -> None:
+    """Every call's outcome is kept on its session for a bug report (issue_report.remember, `AppCtx.recent_calls`): the
+    tool, the answer's summary and its notice, or that it raised and the error's words. A record only: the answer, or
+    the error, goes on unchanged."""
+    tm = server._tool_manager
+    inner = tm.call_tool
+
+    async def call_tool(name: str, arguments: dict, *args: Any, **kwargs: Any) -> Any:
+        context = kwargs.get("context", args[0] if args else None)
+        try:
+            out = await inner(name, arguments, *args, **kwargs)
+        except Exception as exc:
+            issue_report.remember(_app_of((context,), {}), name, error=exc)
+            raise
+        issue_report.remember(_app_of((context,), {}), name, out)
+        return out
 
     tm.call_tool = call_tool  # type: ignore[method-assign]
 
@@ -1958,11 +1980,14 @@ async def _complete_preauth(app: AppCtx, code: str) -> PreauthStatus:
 
 
 # MCP tool annotations. Codex lets a tool skip its approval prompt only when it is read-only (or non-destructive AND
-# closed-world, which no hpc-bridge tool is: they all reach a remote facility). Only the two that just read say so;
-# the spend gate is enforced by the server regardless of a host's approvals.
+# closed-world). Only the two that just read say so, and report_issue, the one closed-world tool: it writes a draft to a
+# file of its own and reaches nothing else (posting is the agent's `gh`, on the user's yes). Every other tool reaches a
+# remote facility. The spend gate is enforced by the server regardless of a host's approvals.
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 _DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
-_HINTS = {"list_facilities": _READ_ONLY, "poll_task": _READ_ONLY, "teardown_endpoint": _DESTRUCTIVE}
+_LOCAL_DRAFT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+_HINTS = {"list_facilities": _READ_ONLY, "poll_task": _READ_ONLY, "teardown_endpoint": _DESTRUCTIVE,
+          "report_issue": _LOCAL_DRAFT}
 
 # Each tool's title: what a host shows a person in place of its name ("Run a shell command", not run_shell). MCP's
 # display order is `title`, then `annotations.title`, then the name; `_register_tools` sets both, with the hints above.
@@ -1987,6 +2012,7 @@ _TOOL_TITLES = {
     "open_campaign": "Open a campaign",
     "open_swarm": "Open an agent swarm",
     "assign_node": "Assign a swarm node",
+    "report_issue": "Draft a bug report for hpc-bridge",
 }
 
 
@@ -5690,6 +5716,54 @@ async def assign_node(ctx: Context, swarm_id: str, worker: str) -> NodeResult:
                           notice=f"assign_node failed: {type(exc).__name__}: {exc}"[:400])
 
 
+# ---- a bug report for hpc-bridge itself: report_issue (hpc_bridge.issue_report) -----------------------------------
+
+async def report_issue(ctx: Context, doing: str, expected: str, happened: str, facility: str | None = None,
+                       title: str | None = None, include_log_excerpt: bool = False) -> IssueDraft:
+    """Draft a GitHub issue for what looks like a bug in hpc-bridge ITSELF: a wrong answer, two answers that
+    contradict, a crash, a refusal whose reason does not hold. Not for the user's own mistake, a facility outage, a
+    queue wait or a scheduler rejection with a clear reason. It only drafts: it NEVER posts, and runs no command.
+
+    The rule: never post without the user's explicit yes, and search for duplicates first. Run `search_command`; if an
+    issue already covers it, offer to add to that issue instead. Show the user the whole draft (`title`, `body`). The
+    log excerpt (hpc-bridge's last notices, scrubbed) goes in only when the user agrees: then call again with
+    include_log_excerpt=true and show that draft. On their yes, run `create_command` (gh). If gh is missing or not
+    signed in, give the user the title and body to post themselves.
+
+    `doing`: the tool you called and its arguments, in summary. `expected`: what you expected. `happened`: what came
+    back (its summary or notice). `facility`: the facility and route, if any. `title`: a short title (default: the
+    start of `happened`). Use your own words, and never type a password, token, key, username or account code into
+    them. Every field, and what hpc-bridge adds (its version, Python and OS, the facility, the blocks, the last calls'
+    one-line summaries), goes through one scrubber: usernames, home paths, account codes, scheduler job ids, emails,
+    node hostnames, IPs, UUIDs and anything shaped like a credential become placeholders (`<user>`, `<account>`,
+    `<job-id>`, …), and the body says what it replaced. The body is also written to `body_file`, in hpc-bridge's data
+    directory, never in a git work tree."""
+    try:
+        app = ctx.request_context.lifespan_context
+        return issue_report.draft(app, doing=doing, expected=expected, happened=happened, facility=facility,
+                                  title=title, include_log_excerpt=include_log_excerpt,
+                                  setting=_report_setting(app), tools=tuple(_TOOL_TITLES))
+    except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
+        return IssueDraft(phase="refused", notice=f"report_issue failed: {type(exc).__name__}: {exc}"[:400])
+
+
+def _report_setting(app: AppCtx) -> issue_report.Setting:
+    """What a report says of the session beside its records: the bound facility (its key, never as a call typed it),
+    the route in words, its scheduler, each block as this process last knew it (`_standing_block`: nothing is asked),
+    and the reach and steward flags."""
+    if _no_facility_bound(app):
+        return issue_report.Setting(reach=app.reach, stewards=app.stewards)
+    if not _has_login_shape(app):
+        route = "the facility's own endpoint, compute only"
+    elif getattr(getattr(app.facility, "cli", None), "target", None) is not None:
+        route = "an endpoint hpc-bridge stood up over SSH"
+    else:
+        route = "a local endpoint"
+    return issue_report.Setting(facility=facility_key(app), route=route, scheduler=jobmode.scheduler_of(app),
+                                blocks=tuple((s, _standing_block(app, s)) for s in sorted(app.shapes)),
+                                reach=app.reach, stewards=app.stewards)
+
+
 # ---- the tool surface ---------------------------------------------------------------------------------------------
 
 
@@ -5748,6 +5822,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     tool(reset_session)
     tool(status_tool, name="status")
     tool(cancel_tool, name="cancel")
+    tool(report_issue)
     if reach:
         tool(run_batch)
         tool(submit_job)
@@ -5758,6 +5833,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     else:
         _refuse_reach_starts(server)
     _install_headlines(server)   # after the refusals: a refused call raises, and an error result gets no headline
+    _install_recent(server)      # after the headlines: it keeps each answer's summary
 
 
 _register_tools(mcp, reach=REACH)

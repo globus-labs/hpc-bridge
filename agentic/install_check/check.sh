@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # The install-experience check, run inside the clean container (see Dockerfile). It follows docs/user/other-hosts.md
-# for each harness, step for step, and reports whether each harness ends up with hpc-bridge's 14 tools (the default:
+# for each harness, step for step, and reports whether each harness ends up with hpc-bridge's 15 tools (the default:
 # the six tools that start reach work are off unless the server starts with HPC_BRIDGE_REACH=1).
 #   REF   the hpc-bridge git ref to install (default main)
 set -uo pipefail
 REF="${REF:-main}"
 SRC="git+https://github.com/globus-labs/hpc-bridge@${REF}"
 CMD=(uvx --python 3.13 --from "$SRC" hpc-bridge)
-EXPECT=14
+EXPECT=15
 fails=0
 say()  { printf '%s\n' "$*"; }
 pass() { say "PASS  $*"; }
@@ -59,7 +59,7 @@ ht=$(hermes mcp test hpc-bridge 2>&1)
 say "$(head -8 <<<"$ht" | sed 's/^/    /')"
 found=0
 for t in ensure_endpoint_up authenticate complete_login complete_preauth list_facilities connect_facility stop_endpoint \
-         teardown_endpoint login_shell run_shell poll_task reset_session; do
+         teardown_endpoint login_shell run_shell poll_task reset_session status cancel report_issue; do
   grep -qE "\b$t\b" <<<"$ht" && found=$((found + 1))
 done
 [[ "$found" == "$EXPECT" ]] && pass "hermes: mcp test lists all $EXPECT tools" || fail "hermes: mcp test lists $found of $EXPECT tools"

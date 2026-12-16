@@ -164,3 +164,11 @@ Once the block is up, run work through `run_shell(shape="compute")`. **Long work
 - a **fallback** if the `login` shape can't come up.
 
 On an MFA facility **every `login_shell` may trigger a re-auth**, so for the provisioning flow above prefer the endpoint path (`run_shell(shape="login")`), which authenticates once at bootstrap and then runs over the network.
+
+## When hpc-bridge itself gets it wrong: `report_issue`
+
+- **What to report:** a bug in hpc-bridge — an answer that is wrong, two answers that contradict each other (or the facility's own output), a crash or an exception in a notice, a refusal whose reason does not hold, a stop whose words promise a state it never reaches. **Not a bug:** the user's own mistake (a typo, a wrong account), a facility outage or maintenance, a queue wait, a scheduler rejection with a clear reason, `NO ACCOUNT` on a facility endpoint. Handle those as the sections above say.
+- **It drafts; it never posts.** `report_issue(doing, expected, happened, facility)` returns a draft (`title`, `body`, also written to `body_file`) and two `gh` commands. Write the fields in your own words. Never type a password, token, key, username or account code into them: the scrubber is a backstop. It replaces usernames, home paths, account codes, job ids, emails, node hostnames, IPs, UUIDs and credentials with placeholders (`<user>`, `<account>`, `<job-id>`, …), and the body says what it replaced.
+- **Look for a duplicate first:** run its `search_command` (`gh issue list --repo globus-labs/hpc-bridge … --state all`). If an issue already covers it, offer to add the new details to that issue (`gh issue comment <number> --repo globus-labs/hpc-bridge --body-file <body_file>`) instead of opening another.
+- **The user sees all of it and decides.** Show the whole draft, title and body. The log excerpt (hpc-bridge's last notices, scrubbed) is opt-in: ask whether to include it, and on a yes call `report_issue` again with `include_log_excerpt=true` and show that draft. Post (`create_command`, or the comment) only on the user's explicit yes to the draft they saw.
+- **No `gh`, or not signed in** (`gh auth status` fails): give the user the title and body to post themselves at https://github.com/globus-labs/hpc-bridge/issues/new. Don't install `gh` or sign in for them.

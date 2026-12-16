@@ -179,6 +179,30 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **`report_issue`: an agent that meets an hpc-bridge bug drafts a GitHub issue, scrubbed, and posts it only on the
+  user's yes** (the user's decisions of 2026-12-15; vault `Modules/issue_report.md`, `Reference/The MCP tools.md`,
+  `Modules/server.md`, `display.md`, `models.md`, `context.md`; `issue_report.py`, `server.report_issue`,
+  `server._install_recent`, `models.IssueDraft`, `display._issue`; the skill's new section "When hpc-bridge itself gets
+  it wrong"; `.github/ISSUE_TEMPLATE/agent-report.md`; proof `tests/test_report_issue.py`). One new tool, always
+  registered: 15 tools by default, 21 with `HPC_BRIDGE_REACH=1`. Old → new:
+  - an agent that hit a wrong answer, a contradiction, a crash or a refusal that made no sense had no way to report it
+    but its own words → `report_issue(doing, expected, happened, facility)` drafts an issue for
+    `globus-labs/hpc-bridge`. It adds hpc-bridge's version, Python and OS, the bound facility and route, each block's
+    state and the one-line summaries of the last calls (the server now keeps the last 20 calls' outcomes in memory,
+    `AppCtx.recent_calls`). With `include_log_excerpt=true`, which the user must agree to, it also quotes hpc-bridge's
+    last notices: at most 8, 600 characters each and 4,000 in all;
+  - everything in the draft goes through one deterministic scrubber. Usernames (local and remote), home paths,
+    account codes, scheduler job ids, emails, login and compute node hostnames, IPs, Globus/endpoint UUIDs and
+    anything shaped like a credential become `<user>`, `<home>`, `<account>`, `<job-id>`, `<email>`, `<host>`,
+    `<ip>`, `<uuid>`, `<secret>`. The facility's public name is kept, and the body says what was replaced;
+  - it never posts and runs no command. The answer carries the duplicate search (`gh issue list --repo
+    globus-labs/hpc-bridge --search "…" --state all`) and the post (`gh issue create … --title … --body-file …`, no
+    `--label` until the user decides on one). The body file is written 0600 in the plugin's data directory or
+    hpc-bridge's state directory, never inside a git work tree. Its description carries the rule for a harness that
+    never loads the skill: never post without the user's explicit yes; search for duplicates first. Without `gh`,
+    or not signed in, the agent hands the user the text;
+  - `agentic/install_check/check.sh` expects 15 tools, and its Hermes check now names `status`, `cancel` and
+    `report_issue` (it named 12 of the 14 before, so it could not pass).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers

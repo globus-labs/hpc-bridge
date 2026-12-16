@@ -2,7 +2,10 @@
 
 Most problems announce themselves in the agent's own words. This page says what each one means and
 what to do. The phrases in bold are the ones hpc-bridge itself uses, so you can match them. Anything
-not covered here: [open an issue](https://github.com/globus-labs/hpc-bridge/issues).
+not covered here: [open an issue](https://github.com/globus-labs/hpc-bridge/issues). The agent can draft one
+for you: it shows you the whole draft, with usernames, accounts, job ids, hostnames and anything like a
+credential replaced by placeholders, asks before it adds hpc-bridge's recent notices, and posts nothing
+without your yes.
 
 ## First contact
 
