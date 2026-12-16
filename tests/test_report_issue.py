@@ -31,9 +31,22 @@ from hpc_bridge import server
 from hpc_bridge.context import AppCtx
 from hpc_bridge.issue_report import EXCERPT_MAX, EXCERPT_NOTICE_MAX, Known, RecentCall, Scrubber
 from hpc_bridge.profile import Profile
-from tests.fakes import FakeFacility
+from tests.fakes import FakeFacility, fake_entry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def no_ssh_g(monkeypatch):
+    """`ssh -G` reads the developer's real ssh config: never in a test. The aliases it would have been asked about."""
+    asked: list[str] = []
+
+    def fake(alias: str) -> tuple[str, str]:
+        asked.append(alias)
+        return "", ""
+
+    monkeypatch.setattr(report, "_ssh_names", fake)
+    return asked
 
 # ---- the fake world -------------------------------------------------------------------------------------------------
 
@@ -88,7 +101,7 @@ CORPUS: list[tuple[str, str, tuple[str, ...]]] = [
     ("job-id", "qdel 4567890.fakepbs01.hsn.cm.example.gov", ("4567890", "fakepbs01")),
     ("job-id", "JobId=9100004 JobName=hpcb UserId=x", ("9100004",)),
     ("job-id", '{"native_id": "9100005", "state": "PENDING"}', ("9100005",)),
-    ("job-id", "  JOBID PARTITION NAME ST TIME NODES USER\n  9100006 debug hpcb R 0:42 1 someone", ("9100006",)),
+    ("job-id", "srun: job 9100006 queued and waiting for resources", ("9100006",)),
     ("job-id", "job-0123456789ab · queued as Slurm 9100007", ("9100007",)),
     ("job-id", "compute block up on debug · job 1.fakepbsserver", ("1.fakepbsserver",)),
     ("job-id", "qstat -f 9100008", ("9100008",)),
@@ -194,6 +207,7 @@ def _app(**over) -> AppCtx:
                                                      host_key_alias=None))
     app = AppCtx(facility=fac, profile=Profile())
     app.machine = "anvil"
+    app.bound_entry = fake_entry(id="anvil", facility_key="purdue")   # a registry entry: its id is public
     app.compute_choice["account"] = ACCOUNT
     rt = server._shape_runtime(app, "compute")
     rt.user_endpoint_config["account"] = ACCOUNT
@@ -205,15 +219,16 @@ def _app(**over) -> AppCtx:
 
 
 def test_the_session_s_own_values_are_known(fake_machine):
-    known = report.known_values(_app(), keep={"anvil"})
+    known = report.known_values(_app(), report.Setting(facility="anvil", public=True))
     assert {LOCAL_USER, REMOTE_USER, CANARY_USER} <= known.users
     assert {SSH_HOST, "fakehpc", LOCAL_HOST, CANARY_HOST} <= known.hosts
     assert known.accounts >= {ACCOUNT} and known.job_ids >= {JOB}
     assert str(fake_machine) in known.homes and known.keep == {"anvil"}
+    assert {"login07", "login07-fakehpc-example-edu"} <= known.hosts   # the host's first label; its endpoint name
 
 
 def test_a_known_value_is_replaced_wherever_it_appears_but_never_the_facility_s_name(fake_machine):
-    scrub = Scrubber(report.known_values(_app(), keep={"anvil"}))
+    scrub = Scrubber(report.known_values(_app(), report.Setting(facility="anvil", public=True)))
     out = scrub(f"anvil: {CANARY_USER} on {CANARY_HOST} ran job {JOB} for {ACCOUNT}; {fake_machine}/x; "
                 f"{LOCAL_HOST}; via fakehpc as {REMOTE_USER}")
     for bit in (CANARY_USER, CANARY_HOST, JOB, ACCOUNT, LOCAL_USER, "fake-laptop", "fakehpc", REMOTE_USER):
@@ -379,9 +394,11 @@ def _audit(event: str, _args: tuple) -> None:
 sys.addaudithook(_audit)
 
 
-async def test_the_tool_spawns_no_process_and_opens_no_connection(fake_machine):
+async def test_the_tool_spawns_no_process_and_opens_no_connection(fake_machine, no_ssh_g):
+    """A session whose target names its user and an FQDN host needs no `ssh -G` either: nothing at all runs."""
     global _WATCHING
     app = _noisy_app(5, 200)
+    app.facility.cli.target.ssh_alias = None   # the host is an FQDN, the user is named: nothing to resolve
     srv = _mcp(app)
     async with create_connected_server_and_client_session(srv._mcp_server) as client:
         _WATCHING = []
@@ -391,7 +408,7 @@ async def test_the_tool_spawns_no_process_and_opens_no_connection(fake_machine):
         finally:
             _WATCHING = None
     assert not got.isError and got.structuredContent["phase"] == "drafted"
-    assert seen == [], seen
+    assert seen == [] and no_ssh_g == [], (seen, no_ssh_g)
 
 
 async def test_the_watch_itself_sees_a_spawn():

@@ -4,16 +4,22 @@ What it is, in one paragraph: when an agent meets what looks like a bug in hpc-b
 (server) drafts an issue from what the agent says it was doing, what it expected and what happened. hpc-bridge adds
 what it knows of the session: its version, Python and OS, the facility and route, the blocks, and the one-line summaries
 of the last calls. Only when the user agrees does it add the last notices it gave (the log excerpt). The issue is
-PUBLIC, so everything goes through one deterministic scrubber, twice (`scrubbed_by`): the first pass learns the
-usernames, accounts, hosts and job ids its patterns find, and the second replaces those everywhere they appear, with a
-typed placeholder (`<user>`, `<account>`, `<job-id>`, …). The body is written to a file in hpc-bridge's data
-directory, never inside a git work tree, and the answer carries the `gh` commands that look for a duplicate and post
-it. This module runs no command and reaches no network: the agent posts, with `gh`, on the user's yes.
+PUBLIC. Three things keep private data out of it, in this order of trust:
+1. the values the session KNOWS to be private (`known_values`: usernames, hosts, accounts, job ids, endpoint ids, the
+   facility names the user registered), replaced wherever they appear;
+2. a small set of high-confidence, linear-time patterns (`Scrubber`): emails, IPs, UUIDs, credentials, absolute paths,
+   hostnames under a real domain;
+3. the user, who sees the whole draft before anything is searched or posted (the skill and the tool's description).
+Nothing is guessed from a label any more (review round 2): that over-reached, and missed as much as it caught. The
+body is written to a file in hpc-bridge's data directory, never inside a git work tree, and the answer carries the
+`gh` commands that look for a duplicate and post it. This module runs no `gh` and reaches no network: the agent posts,
+on the user's yes. (It may run `ssh -G`, which reads the local ssh config and connects to nothing.)
 """
 from __future__ import annotations
 
 import functools
 import getpass
+import json
 import os
 import platform
 import re
@@ -21,9 +27,10 @@ import shlex
 import socket
 import tempfile
 import time
+import unicodedata
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
 
@@ -37,30 +44,32 @@ REPO = "globus-labs/hpc-bridge"
 NEW_ISSUE_URL = f"https://github.com/{REPO}/issues/new"
 RECENT_KEPT = 20           # the calls a session keeps for a report (AppCtx.recent_calls)
 SUMMARIES_SHOWN = 10       # the newest calls the body names, each by its one-line summary
-NOTICE_KEPT = 20_000       # characters of a call's notice kept in memory: a memory bound far past what is ever quoted
+NOTICE_KEPT = 20_000       # characters of a call's notice kept in memory (a memory bound; the excerpt reads far less)
+INPUT_MAX = 4000           # characters of one field or notice READ at all: trimmed at whitespace BEFORE the scrub, the
+#                            rest dropped and never published (and every pattern's time stays small)
 EXCERPT_CALLS = 8          # the newest calls whose notice the opt-in excerpt quotes
 EXCERPT_NOTICE_MAX = 600   # characters of one notice in the excerpt, after the scrub
 EXCERPT_MAX = 4000         # characters of the whole excerpt, after the scrub
-FIELD_MAX = 2000           # characters of one of the agent's fields, after the scrub
+FIELD_MAX = 2000           # characters of one of the agent's fields shown, after the scrub
 FACILITY_SAID_MAX = 80     # characters of the facility as the agent named it, after the scrub
 TITLE_MAX = 100
 UNKNOWN_TOOL = "<unknown tool>"
+SESSION_KEY = "session"    # a facility the user registered themselves (binding.SESSION_KEY: its entries' facility_key)
 
 # The kinds the scrubber replaces, each with its placeholder `<kind>`, in the words the body names them by.
 KINDS = {
     "user": "usernames",
     "home": "your home directory",
-    "path": "directories under a storage root",
+    "path": "directories in a path",
     "account": "account codes",
     "job-id": "scheduler job ids",
     "email": "emails",
-    "host": "node hostnames",
+    "host": "hostnames",
     "ip": "IPs",
     "uuid": "UUIDs",
     "secret": "anything shaped like a credential",
     "facility": "a facility name you gave it yourself",
 }
-_LEARNED = ("user", "account", "host", "job-id")   # the kinds the first pass learns, to replace them everywhere
 
 
 # ---- what a session keeps for a report ------------------------------------------------------------------------------
@@ -111,8 +120,8 @@ def _said(out: Any) -> tuple[str, str]:
 
 
 def _cut(text: str, n: int) -> str:
-    """`text` cut to at most about `n` characters at a word, marked. Only ever applied AFTER the scrub (and as the
-    memory bound NOTICE_KEPT, at a word, far past what an excerpt quotes)."""
+    """`text` cut to at most about `n` characters at a word, marked. Applied only AFTER the scrub (and as the memory
+    bound NOTICE_KEPT)."""
     text = text or ""
     if len(text) <= n:
         return text
@@ -120,18 +129,42 @@ def _cut(text: str, n: int) -> str:
     return (words[0] if len(words) == 2 else "").rstrip() + " …"
 
 
+def _bound(text: str, n: int = INPUT_MAX) -> str:
+    """At most `n` characters of `text`, read BEFORE the scrub: trimmed at the last whitespace, the rest dropped (a
+    single word longer than `n` is dropped whole), so no fragment of what is cut can survive."""
+    if len(text) <= n:
+        return text
+    head = text[:n]
+    i = max(head.rfind(" "), head.rfind("\n"), head.rfind("\t"))
+    return (head[:i] if i > 0 else "") + " …"
+
+
 # ---- text that must not reach a public issue as it is ---------------------------------------------------------------
 
-_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?")
-_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
-# An @mention as GitHub reads one: after a start, a space or punctuation, never inside a word or an address.
-_MENTION = re.compile(r"(?<![\w`<>@./+-])@(?=[A-Za-z0-9][A-Za-z0-9-]{0,38}(?![A-Za-z0-9-]))")
+_ANSI = re.compile(r"\x1b\[[0-?]{0,32}[ -/]{0,8}[@-~]|\x1b\][^\x07\x1b]{0,512}(?:\x07|\x1b\\)?")
+# Invisible characters that would split a value so no rule sees it, beside every format, line- and paragraph-separator
+# and control character (Unicode Cf, Zl, Zp, Cc; tabs and newlines kept).
+_INVISIBLE = frozenset("\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180e\u2060\u2061\u2062\u2063\u2064\u3164\uffa0")
+# What an encoded path, address or tilde reads as: decoded so the rules below see it (a report shows it decoded).
+_ENCODED = re.compile(r"%2[fF]|%40|%7[eE]|%3[aA]|\\/")
+_DECODED = {"%2f": "/", "%40": "@", "%7e": "~", "%3a": ":", "\\/": "/"}
+# An @mention as GitHub reads one: `(?:^|\W)@name`.
+_MENTION = re.compile(r"(?<!\w)@(?=[A-Za-z0-9][A-Za-z0-9-]{0,38}(?![A-Za-z0-9-]))")
+
+
+def _visible(c: str) -> bool:
+    if c in "\n\t":
+        return True
+    return c not in _INVISIBLE and unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp", "Co", "Cs") and not (
+        0xE0000 <= ord(c) <= 0xE007F)
 
 
 def clean(text: str | None, *, one_line: bool = False) -> str:
-    """`text` with terminal escapes and control characters out (tabs and newlines kept unless `one_line`)."""
+    """`text` with terminal escapes and invisible characters out (tabs and newlines kept unless `one_line`), and
+    `%2F`, `%40`, `%7E`, `%3A` and `\\/` decoded."""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    text = _CONTROLS.sub("", _ANSI.sub("", text))
+    text = "".join(c for c in _ANSI.sub("", text) if _visible(c))
+    text = _ENCODED.sub(lambda m: _DECODED[m.group(0).lower()], text)
     return " ".join(text.split()) if one_line else text
 
 
@@ -140,202 +173,318 @@ def defuse(text: str) -> str:
     return _MENTION.sub("@<!-- -->", text)
 
 
-# ---- the scrubber ---------------------------------------------------------------------------------------------------
+# ---- words that are never private -----------------------------------------------------------------------------------
 
-_HEX = "[0-9a-fA-F]"
-# Top-level domains a hostname is read under with one dot (`fakelab.org`); any two-letter country code needs two dots
-# (`login.site.be`), so a file (`README.md`, `MANIFEST.in`) and a Python attribute (`self.id`) never read as a host.
 def _words(text: str) -> frozenset[str]:
     return frozenset(text.split())
 
 
-_GTLDS = _words("com net org edu gov mil int info biz name pro io ai dev app cloud site online tech science xyz "
-                "example test invalid local localdomain internal lan cluster corp")
+# Common words and hpc-bridge's own vocabulary: never replaced as a known value, and never taken as a value by a rule.
+_COMMON = _words(
+    "the and for are but not you all any can had her was one our out day get has him his how man new now old see two "
+    "way who did its let put say she too use run job end set top log ssh env bin lib tmp dev src app api key gpu cpu "
+    "is it if in on at to of or by as an a be do no up so we he me my us "
+    "login compute default hpc-bridge personal facility local none null true false root admin user users test home "
+    "data work scratch debug guest nobody shared public project projects staff node nodes main batch queue partition "
+    "account allocation expected someone separate written configured daemon file disk with this that from then when "
+    "there their which while what where were will would should could have been being into over under after before "
+    "again also only just more most some such than them they these those very each every both other same own "
+    "unknown error failed refused down cold warm draining running pending queued done ok yes")
+
+
+@functools.lru_cache(maxsize=1)
+def _tool_names() -> frozenset[str]:
+    """hpc-bridge's tool names (server._TOOL_TITLES), read when first needed; none when the server is not loaded."""
+    try:
+        from . import server
+
+        return frozenset(server._TOOL_TITLES)
+    except Exception:  # noqa: BLE001 - the scrubber still works without them
+        return frozenset()
+
+
+@functools.lru_cache(maxsize=1)
+def never() -> frozenset[str]:
+    """Words never replaced as a known value nor taken as a value: common words, hpc-bridge's tool names and every
+    literal its answers' fields take (`vocabulary`)."""
+    return frozenset(w.lower() for w in _COMMON | _tool_names() | vocabulary())
+
+
+# ---- the scrubber ---------------------------------------------------------------------------------------------------
+
+_HEX = "[0-9a-fA-F]"
+_NAME = r"[A-Za-z_][A-Za-z0-9._-]{0,31}"                          # a username's shape
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"        # one label of a hostname
+_SEG = r"[^/\s'\"`:;,()<>\[\]{}|*?\\]{0,254}[^/\s'\"`:;,()<>\[\]{}|*?\\.]"   # a path segment, never ending in a dot
+# A hostname's last label: under these it is a host with one dot (`fakelab.org`).
+_GTLD = _words("com net org edu gov mil biz example invalid internal lan cluster localdomain corp")
+# Also words in code (`logger.info`, `self.name`, `np.int`, `ctx.app`, `config.local`): a host only with two dots.
+_GTLD_2 = _words("info name int app local pro dev test site online tech cloud io ai")
+# Two-letter country codes that are also file extensions (`setup.py`, `README.en.md`, `model.best.pt`): never a host.
+_EXT_CC = _words("py md rs pl sh so in pt ps tf mo cl nc ml ac am cc rb gz sc st js ts")
+# Two-letter country codes that are also words in code (`self.id`, `x.to`): a host only with two dots.
+_WORD_CC = _words("id to is it me at by do no my on as up us or if go")
 # Public services a report names as they are: the tracker, Globus, the package index, documentation sites.
 _PUBLIC_DOMAINS = ("globus.org", "github.com", "githubusercontent.com", "pypi.org", "python.org", "pydantic.dev",
                    "readthedocs.io", "readthedocs.org", "astral.sh")
-# Words never replaced as a known value, whatever the session holds: hpc-bridge's own vocabulary and common words.
-_NEVER = _words("login compute default hpc-bridge personal facility local none null true false root admin user "
-                "users test home data work scratch debug guest nobody shared public project projects staff cpu "
-                "gpu node main batch")
-# What follows "runs as" that is no username.
-_AS_WORDS = _words("expected intended designed before usual normal planned documented well follows such part "
-                   "needed shown described a an the it is if one soon long much many far root")
+# Absolute paths kept as they are: the system's own (a traceback's `/usr/lib/python3.11/…`), never a user's.
+_SYSTEM_ROOTS = _words("usr opt lib lib64 bin sbin etc System Library Applications proc sys nix snap")
+_SYSTEM_PATHS = _words("/dev/null /dev/zero /dev/stdin /dev/stdout /dev/stderr /dev/random /dev/urandom /dev/tty")
+_SECRET_KEY = re.compile(r"pass(?:word|wd|phrase|code)?$|^pass|secret|token|api[_-]?key|apikey|access[_-]?key"
+                         r"|private[_-]?key|credential|auth[_-]?code|cookie|^otp$|^totp$|^pwd?$|^pw$")
+_ENV_SECRET = re.compile(r"PASS|SECRET|TOKEN|KEY|CREDENTIAL")
+_JOBV = re.compile(r"\d+(?:\[\d*\])?(?:[_.][\w.\[\]-]{1,128})?")
+_FILE_NAME = re.compile(r"[A-Za-z0-9_.+-]{1,64}\.[A-Za-z][A-Za-z0-9]{0,4}")
 
-# Values' shapes, never ending in a dot (a sentence's full stop is not part of a value).
-_NAME = r"[A-Za-z_](?:[\w.-]{0,30}[\w-])?"                       # a username
-_CODE = r"[A-Za-z0-9](?:[\w.-]*[\w-])?"                           # an account code
-_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"        # one label of a hostname
-_HOSTV = rf"{_LABEL}(?:\.{_LABEL})*"                              # a hostname, short or dotted
-_NODE = r"[A-Za-z][A-Za-z0-9-]*\d[A-Za-z0-9-]*(?![\w.-])"         # a short node name: it has a digit
-_SEG = r"[^/\s'\"`:;,()<>\[\]{}|*?]*[^/\s'\"`:;,()<>\[\]{}|*?.]"  # a path segment, never ending in a dot
-# Where facilities keep users' and projects' files: a path under one is the user's or the project's.
-_ROOTS = (r"(?:home\d*|homes|Users|u|scratch\d*|work\d*|projects?|lus|lustre|gpfs|eagle|grand|flare|pscratch|global"
-          r"|expanse|anvil|ccs|p|storage|mnt|nfs|fs\d*|cfs|ocean|glade|(?:private/)?var/folders)")
-_SECRET_WORD = (r"(?:token|secret|pass(?:word|wd|phrase|code)?|api[_-]?key|access[_-]?key|private[_-]?key"
-                r"|client[_-]?secret|credentials?|auth[_-]?code)")
+
+def _key_kind(key: str) -> str | None:
+    """What a `key=value` (or `key: value`) holds, by its key: secret, user, account, job-id, host or none."""
+    if key.isupper() and _ENV_SECRET.search(key):
+        return "secret"
+    k = key.lower().strip("._-")
+    if _SECRET_KEY.search(k):
+        return "secret"
+    if k in ("user", "username", "user_name", "logname", "login", "owner", "euser", "job_owner", "userid",
+             "user_id") or k.endswith(("_user", "_logname", "_owner")):
+        return "user"
+    if k in ("account", "allocation", "account_name", "acct", "project") or k.endswith("_account"):
+        return "account"
+    if k in ("jobid", "job_id", "native_id", "block_job_id") or k.endswith(("_jobid", "_job_id")):
+        return "job-id"
+    if k in ("host", "hostname", "nodename", "nodelist", "batchhost", "exec_host", "exec_vnode", "alloc_node",
+             "submit_host") or k.endswith(("_host", "_hostname", "_nodelist", "_nodename")):
+        return "host"
+    return None
+
+
+def _plain_word(v: str) -> bool:
+    """A value that is a word of ours or of English: never taken as private by a rule."""
+    return v.lower().strip("'\".,;:") in never()
+
+
+def _secretish(v: str) -> bool:
+    """A value in prose ("password is X") that looks like a secret: it has a digit, both cases, or punctuation."""
+    if _plain_word(v):
+        return False
+    return (any(c.isdigit() for c in v) or (any(c.isupper() for c in v) and any(c.islower() for c in v))
+            or any(not c.isalnum() for c in v))
 
 
 @dataclass(frozen=True)
 class _Rule:
-    """One pattern. `kind`: its placeholder. The groups `pre` and `post`, when present, are kept (a label such as
-    `--account=` or `scancel `, a path's root and file name); the group `v`, else the rest, is the value. `learn`: the
-    first pass learns the value, so the second replaces it everywhere. `check`: may decline a match. `repeat`: run until
-    nothing changes (a list: `a1, b2 and c3`)."""
+    """One linear-time pattern. `kind`: its placeholder. The group `pre`, when present, is kept (a label such as
+    `--account=` or `scancel `). `repl`: replaces a match itself (and may keep it as it is)."""
 
     kind: str
     rx: re.Pattern[str]
-    learn: bool = False
-    check: Callable[[re.Match[str]], bool] | None = None
-    repeat: bool = False
-    path: bool = False
+    repl: Callable[[re.Match[str]], str] | None = None
 
 
-def _r(kind: str, pattern: str, flags: int = 0, **kw: Any) -> _Rule:
-    return _Rule(kind, re.compile(pattern, flags), learn=kw.pop("learn", kind in _LEARNED), **kw)
+def _r(kind: str, pattern: str, flags: int = 0, repl: Callable[[re.Match[str]], str] | None = None) -> _Rule:
+    return _Rule(kind, re.compile(pattern, flags), repl)
 
 
-def _token_like(m: re.Match[str]) -> bool:
-    """A run of 24+ letters and digits is a token when it is no digest (`sha256:…`) and one stretch of it, between
-    `-` and `_`, is long (`hpc-bridge-login07-site` is a name, not a token)."""
+def _kv(m: re.Match[str]) -> str:
+    kind = _key_kind(m.group("key"))
+    val = m.group("val")
+    if kind is None or val.startswith("<"):
+        return m.group(0)
+    if kind == "secret" and ":" in m.group("sep") and len(val) < 4:
+        return m.group(0)
+    if kind == "job-id" and not _JOBV.fullmatch(val):
+        return m.group(0)
+    if kind in ("user", "account", "host") and (_plain_word(val) or (kind == "host" and _public(val))):
+        return m.group(0)
+    return f"{m.group('key')}{m.group('sep')}<{kind}>"
+
+
+def _prose_secret(m: re.Match[str]) -> str:
+    return f"{m.group('pre')}<secret>" if _secretish(m.group("val")) else m.group(0)
+
+
+def _userpass(m: re.Match[str]) -> str:
+    return f"{m.group('pre')}<user>:<secret>"
+
+
+def _userinfo(m: re.Match[str]) -> str:
+    return f"{m.group('pre')}<{'secret' if ':' in m.group('info') else 'user'}>@"
+
+
+def _names(kind: str) -> Callable[[re.Match[str]], str]:
+    """A label's value, or a comma list of them (`squeue -u a,b`): each replaced unless it is a plain word."""
+    def repl(m: re.Match[str]) -> str:
+        vals = m.group("v").split(",")
+        return m.group("pre") + ",".join(v if (_plain_word(v) or v.startswith("<")) else f"<{kind}>" for v in vals)
+    return repl
+
+
+def _one(kind: str) -> Callable[[re.Match[str]], str]:
+    def repl(m: re.Match[str]) -> str:
+        v = m.group("v")
+        if _plain_word(v) or (kind == "host" and _public(v)):
+            return m.group(0)
+        return f"{m.group('pre') or ''}<{kind}>" if "pre" in m.re.groupindex else f"<{kind}>"
+    return repl
+
+
+def _getent(m: re.Match[str]) -> str:
+    return f"<user>:x:{m.group('ids')}:{'<user>' if m.group('gecos') else ''}:"
+
+
+def _an_address(m: re.Match[str]) -> str:
+    """An IPv4 address, not a version after a package's name (`globus-compute-endpoint 2.31.0.1`): 64 characters of
+    look-back at most, so a long run stays linear."""
+    before = re.search(r"(\S+)\s+$", m.string[max(0, m.start() - 64):m.start()])
+    if before is not None and ("-" in before.group(1) or before.group(1).lower() in ("version", "v")):
+        return m.group(0)
+    return "<ip>"
+
+
+def _a_hostname(m: re.Match[str]) -> str:
+    name, tld = m.group(0), m.group("tld").lower()
+    dots = name.count(".")
+    host = (tld in _GTLD or ((tld in _GTLD_2 or tld in _WORD_CC) and dots >= 2)
+            or (len(tld) == 2 and tld not in _EXT_CC and tld not in _WORD_CC))
+    if not host or _public(name) or m.string[m.end():m.end() + 1] == "(":
+        return m.group(0)
+    return "<host>"
+
+
+def _token_like(m: re.Match[str]) -> str:
+    """A long run of letters and digits: a token, unless it is a digest (`sha256:…`) or a word of one case."""
     v, before = m.group(0), m.string[max(0, m.start() - 7):m.start()].lower()
-    if before.endswith(("sha256:", "sha1:", "md5:", "sha512:")):
-        return False
-    return (any(c.isdigit() for c in v) and any(c.isalpha() for c in v)
-            and max(len(s) for s in re.split(r"[-_]", v)) >= 16)
+    if before.endswith(("sha256:", "sha1:", "md5:", "sha512:")) or v.startswith("/"):
+        return v   # a digest; or a path, which the path rule reads
+    if not (any(c.isdigit() for c in v) and any(c.isalpha() for c in v)):
+        return v
+    if "/" in v.rstrip("=") or "+" in v:
+        return "<secret>" if (any(c.isupper() for c in v) and any(c.islower() for c in v)) else v
+    return "<secret>" if max(len(s) for s in re.split(r"[-_]", v)) >= 16 else v
 
 
-def _base64_like(m: re.Match[str]) -> bool:
-    """Base64 with `/` or `+`: never a path (none starts with `/`, and a path's parts are short words)."""
-    v = m.group(0).rstrip("=")
-    if v.startswith("/") or not (any(c.isupper() for c in v) and any(c.islower() for c in v)
-                                 and any(c.isdigit() for c in v)):
-        return False
-    return "+" in v or ("/" in v and max(len(s) for s in v.split("/")) >= 12)
-
-
-def _an_address(m: re.Match[str]) -> bool:
-    """An IPv4 address, not a version: not after a package's name (`globus-compute-endpoint 2.31.0.1`)."""
-    before = re.search(r"(\S+)\s+$", m.string[:m.start()])
-    return before is None or ("-" not in before.group(1) and before.group(1).lower() not in ("version", "v"))
-
-
-def _a_hostname(m: re.Match[str]) -> bool:
-    tld, dots = m.group("tld").lower(), m.group(0).count(".")
-    return tld in _GTLDS or (len(tld) == 2 and dots >= 2)
-
-
-def _a_username(m: re.Match[str]) -> bool:
-    return m.group("v").lower() not in _AS_WORDS
+def _public(host: str) -> bool:
+    h = host.lower().rstrip(".")
+    return h in _seed_hosts() or any(h == d or h.endswith("." + d) for d in _PUBLIC_DOMAINS)
 
 
 _OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-_RULES: tuple[_Rule, ...] = (
-    # -- credentials first: a token may look like anything else
-    _r("secret", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-                 r"|.*\Z)", re.S),
-    _r("secret", r"PuTTY-User-Key-File-\d+:.*?(?:Private-MAC:\s*\S+|\Z)", re.S),
-    _r("secret", r"(?P<pre>\b[A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]+:[^\s/@]*(?=@)"),       # a URL's user:password
-    _r("user", r"(?P<pre>\b[A-Za-z][A-Za-z0-9+.-]*://)(?!<)[^\s/@:]+(?=@)"),               # a URL's user
-    _r("secret", r"(?i)(?P<pre>\bauthorization[\"']?\s*[:=]\s*[\"']?(?:(?:bearer|basic|token)(?:\s+|%20))?)"
-                 r"(?!<|(?:bearer|basic|token)(?:\s|%20))[^\s\"',;&]+"),
-    _r("secret", r"(?i)(?P<pre>\bbearer(?:\s+|%20))(?!<)[^\s\"',;&]+"),
-    _r("secret", r"(?i)(?P<pre>\b(?:set-)?cookie\s*:\s*)(?!<)[^\n\"']+"),
-    _r("secret", r"(?i)(?P<pre>\bx-[\w-]*(?:key|token|auth|secret)[\w-]*\s*:\s*)(?!<)[^\s\"',;]+"),
-    _r("secret", r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}"
-                 r"|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"),
-    _r("secret", r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),                  # a JWT
-    _r("secret", r"\bssh-(?:rsa|ed25519|dss|ecdsa-sha2-nistp\d+)\s+AAAA[A-Za-z0-9+/=]+"),  # an SSH public key
-    _r("secret", r"\bMII[A-Za-z0-9+/]{8,}={0,2}"),                                          # a DER key, base64
+_SECRETS: tuple[_Rule, ...] = (
+    _r("secret", r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY"
+                 r"(?: BLOCK)?-----|\Z)", re.S),
+    _r("secret", r"PuTTY-User-Key-File-\d{1,2}:.*?(?:Private-MAC:[ \t]*\S{1,256}|\Z)", re.S),
+    _r("secret", r"\beyJ[A-Za-z0-9_-]{4,4096}\.[A-Za-z0-9_-]{4,4096}\.[A-Za-z0-9_-]{0,4096}"),          # a JWT
+    _r("secret", r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_\w{20,255}|glpat-[A-Za-z0-9_-]{16,255}"
+                 r"|sk-[A-Za-z0-9_-]{16,255}|xox[abprs]-[A-Za-z0-9-]{10,255}|AKIA[0-9A-Z]{16})\b"),
+    _r("secret", r"\bssh-(?:rsa|ed25519|dss|ecdsa-sha2-nistp\d{3})[ \t]+AAAA[A-Za-z0-9+/=]{1,4096}"),  # a public key
+    _r("secret", r"\bMII[A-Za-z0-9+/]{8,4096}={0,2}"),                                               # a DER key
+    # a URL's userinfo: user:password@ is a secret, user@ a username
+    _r("secret", r"(?P<pre>\b[A-Za-z][A-Za-z0-9+.-]{0,15}://)(?P<info>[^\s/@<>]{1,256})@", repl=_userinfo),
+    _r("secret", r"(?i)(?P<pre>\bauthorization[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?(?:(?:bearer|basic|token)"
+                 r"(?:[ \t]+|%20))?)(?!<|(?:bearer|basic|token)(?:\s|%20))[^\s\"',;&]{1,4096}"),
+    _r("secret", r"(?i)(?P<pre>\bbearer(?:[ \t]+|%20))(?!<)[^\s\"',;&]{1,4096}"),
+    # curl -u user:password, --user user:password
+    _r("secret", r"(?P<pre>(?<![\w-])(?:-u|--user)(?:=|[ \t]{1,4})[\"']?)[^\s:\"'@<]{1,128}:[^\s\"']{1,256}",
+       repl=_userpass),
     _r("secret", r"(?i)(?P<pre>--(?:password|passwd|pass|passphrase|passcode|token|secret|api[-_]?key|access[-_]?key"
-                 r"|client[-_]?secret)(?:=|\s+)[\"']?)(?!<)[^\s\"']+"),
-    _r("secret", r"(?P<pre>\b(?:sshpass|mysql|mysqldump|mysqladmin|mariadb)\b[^\n]*?\s-p\s*[\"']?)(?!<)[^\s\"']+"),
-    _r("secret", r"(?P<pre>\bmachine\s+\S+\s+(?:login\s+\S+\s+)?password\s+)(?!<)\S+"),    # a .netrc line
+                 r"|client[-_]?secret)(?:=|[ \t]{1,4})[\"']?)(?!<)[^\s\"']{1,512}"),
+    _r("secret", r"(?P<pre>\b(?:sshpass|mysql|mysqldump|mysqladmin|mariadb)\b[^\n]{0,200}?[ \t]-p[ \t]{0,4}[\"']?)"
+                 r"(?!<)[^\s\"']{1,512}"),
+    _r("secret", r"(?P<pre>\bmachine[ \t]+\S{1,256}[ \t]+(?:login[ \t]+\S{1,256}[ \t]+)?password[ \t]+)(?!<)\S{1,512}"),
     _r("secret", r"(?i)(?P<pre>[?&](?:code|key|sig|signature|sessionid|session|token|access_token|refresh_token"
-                 r"|id_token|secret|password|passwd|auth|apikey|api_key|client_secret)=)(?!<)[^&\s#\"']+"),
-    _r("secret", r"(?P<pre>\b[A-Z][A-Z0-9_]*(?:PASS|SECRET|TOKEN|KEY|CREDENTIALS?)[A-Z0-9_]*\s*=\s*[\"']?)"
-                 r"(?!<)[^\s\"';]+"),                                                       # FOO_TOKEN=…
-    _r("secret", rf"(?i)(?P<pre>\b[\w.-]*{_SECRET_WORD}[\"']?\s*=\s*[\"']?)(?!<)[^\s\"',;}}\]&]+"),
-    _r("secret", rf"(?i)(?P<pre>\b[\w.-]*{_SECRET_WORD}[\"']?\s*:\s*[\"']?)(?!<)[^\s\"',;}}\]]{{6,}}"),
-    _r("secret", r"(?i)(?P<pre>\b(?:token|secret|password|passwd|passphrase|passcode|api[ _-]?key|credential)s?\b"
-                 r"[^'\"\n]{0,24}?[\"'])(?!<)[^\"'\s]{4,}(?=[\"'])"),                        # the token was 'x'
-    _r("uuid", rf"\b{_HEX}{{8}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{12}}\b"),
-    _r("secret", r"(?<![\w/.+=-])[A-Za-z0-9_-]{24,}(?![\w/.+=-])", check=_token_like),
-    _r("secret", r"(?<![\w/+=.-])[A-Za-z0-9+/]{20,}={0,2}(?![\w/+=])", check=_base64_like),
-    _r("email", r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b"),
+                 r"|id_token|secret|password|passwd|auth|apikey|api_key|client_secret)=)(?!<)[^&\s#\"']{1,4096}"),
+    # key=value, key: value — one tokenised rule; what the value is depends on the key (`_key_kind`)
+    _r("secret", r"(?<![A-Za-z0-9_.-])(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,63})(?P<sep>[\"']?[ \t]{0,3}[:=][ \t]{0,3}"
+                 r"[\"']?)(?P<val>[^\s\"',;&(){}<>]{1,512})", repl=_kv),
+    # "password is X", "token X expired", "passcode 482913"
+    _r("secret", r"(?i)(?<![A-Za-z])(?P<pre>(?:password|passphrase|passcode|token|secret)s?(?:[ \t]+(?:is|was|of))?"
+                 r"[ \t]+[\"']?)(?P<val>[^\s\"',;]{3,128})", repl=_prose_secret),
+    _r("uuid", rf"(?<![0-9a-fA-F-]){_HEX}{{8}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{12}}(?![0-9a-fA-F-])"),
+    # a long run of letters and digits (hex, base64, base64url): a token or a key
+    _r("secret", r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{24,8192}={0,2}(?![A-Za-z0-9+/=_-])", repl=_token_like),
+    _r("email", r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}"
+                r"\.[A-Za-z]{2,24}(?![A-Za-z0-9-])"),
 )
-_PATH_RULES: tuple[_Rule, ...] = (
-    _r("home", r"(?i)\b[A-Z]:\\Users\\(?!<)[^\\\s\"']+"),
-    _r("user", r"(?P<pre>(?<![\w/])~)(?!<)" + _NAME),                                          # ~alice
-    # /eagle/<proj>/<user>/run/out.log → /eagle/<path>/out.log: the root and a file name stay
-    _r("path", rf"(?<![\w.:/~-])/{_ROOTS}(?:/{_SEG})+/?", path=True),
+_PATHS: tuple[_Rule, ...] = (
+    _r("home", r"(?i)\b[A-Z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)(?!<)[^\\/\s\"']{1,64}"),
+    _r("user", r"(?P<pre>(?<![\w~])~)(?=[A-Za-z_])(?P<v>" + _NAME + ")", repl=_one("user")),        # ~alice
+    # host:/path (scp, rsync, PBS's Output_Path): the host
+    _r("host", r"(?<![\w.:/-])(?P<v>[A-Za-z][A-Za-z0-9.-]{1,63})(?=:/(?!/))", repl=_one("host")),
 )
 _LABELED: tuple[_Rule, ...] = (
-    # -- usernames, by their labels
-    _r("user", r"(?i)(?P<pre>\b(?:user(?:name|id)?|logname|uid|owner)\s*=\s*[\"']?"
-               r"|\"(?:user(?:name)?|owner|worker_user)\"\s*:\s*\")(?!<)" + _NAME),
-    _r("user", r"(?P<pre>\b(?:squeue|qstat|sacct|showq|qselect|ps|top|pkill|killall)\b[^\n]*?\s-[uU]\s*)(?!<)" + _NAME),
-    _r("user", r"(?P<pre>--user[= ])(?!<)" + _NAME),
-    _r("user", r"(?P<pre>\bssh\b[^\n]*?\s-l\s*)(?!<)" + _NAME),
-    _r("user", r"(?m)(?P<pre>^[ \t]*User[ \t]+)(?!<)" + _NAME + r"(?=[ \t]*$)"),              # ~/.ssh/config
-    _r("user", r"(?P<pre>\bsacctmgr\b[^\n]*?\bUser\s+)(?!<)" + _NAME),
-    _r("user", r"(?i)(?P<pre>\bfor user\s+[\"']?)(?!<)" + _NAME),
-    _r("user", r"(?i)(?P<pre>\b(?:runs?|ran|running|logged in|logs in|log in|login complete|signed in|connected"
-               r"|authenticated|mapped|executes?|executed|executing|submitted)\s+as\s+[\"']?)(?!<)(?P<v>" + _NAME + ")",
-       check=_a_username),
-    _r("user", r"(?P<pre>\bwhoami\b[^\n]*\n[ \t]*)(?!<)" + _NAME),
-    _r("user", r"(?P<pre>\bmachine\s+\S+\s+login\s+)(?!<)" + _NAME),                          # a .netrc line
-    _r("user", r"(?P<pre>\bownership of\b[^\n]*?:\s+)(?!<)" + _NAME + r"(?=:)"),               # chown's words
-    _r("user", r"(?m)(?P<pre>^[-dlcbps][-rwxsStT]{9}[.+@]?\s+\d+\s+)(?!<)" + _NAME),         # an ls -l row
-    _r("user", r"(?<![\w.%+<>@-])" + _NAME + r"(?=@(?!git\+|https?:|<)[A-Za-z0-9])"),        # alice@login04
-    # -- account codes, by their labels and by the shapes ACCESS, NERSC and NCSA give them
-    _r("account", r"(?P<pre>--account[= ][\"']?)(?!<)[^\s\"',;]+"),
-    _r("account", r"(?P<pre>(?:#SBATCH|#PBS|\bsbatch|\bqsub|\bsrun|\bsalloc)\b[^\n]*?\s-A\s*[\"']?)(?!<)[^\s\"',;]+"),
-    _r("account", r"(?i)(?P<pre>(?<![A-Za-z0-9])(?:\w*_)?(?:account|allocation|project)\s*=\s*[\"']?)(?!<)" + _CODE),
-    _r("account", r"(?i)(?P<pre>[\"'](?:account|allocation|project)[\"']\s*:\s*[\"'])(?!<)" + _CODE),
-    _r("account", r"(?i)(?P<pre>\b(?:account|allocation)s?\b[ \t:'\"`]*)(?!<)(?=[\w.-]*[A-Za-z])"
-                  r"(?=[A-Za-z]*\d|[A-Za-z0-9]+[_-])" + _CODE),
-    _r("account", r"(?P<pre>\b[Pp]roject\s+[\"']?)(?!<)(?=[A-Z])" + _CODE),                  # member of project Foo
-    _r("account", r"(?P<pre>\bsacctmgr\b[^\n]*?\bAccount\s+)(?!<)" + _CODE),
+    # -- usernames, by labels that sit on one line
+    _r("user", r"(?P<pre>\b(?:squeue|qstat|sacct|sshare|showq|qselect|sudo|pkill|ps|crontab)\b[^\n]{0,120}?"
+               r"(?:[ \t]-u[ \t]{0,4}|[ \t]--user[= ]))(?P<v>" + _NAME + r"(?:," + _NAME + r"){0,16})",
+       repl=_names("user")),
+    _r("user", r"(?P<pre>\bssh\b[^\n]{0,120}?[ \t]-l[ \t]{0,4})(?P<v>" + _NAME + ")", repl=_names("user")),
+    _r("user", r"(?P<pre>(?<![\w-])--user(?:=|[ \t]{1,4}))(?P<v>" + _NAME + ")", repl=_names("user")),
+    _r("user", r"(?P<pre>\bmachine[ \t]+\S{1,256}[ \t]+login[ \t]+)(?P<v>" + _NAME + ")", repl=_names("user")),
+    _r("user", r"(?P<pre>\bsu[ \t]+-[ \t]+)(?P<v>" + _NAME + ")", repl=_names("user")),
+    _r("user", r"(?m)(?P<pre>^[ \t]{0,16}User[ \t]+)(?P<v>" + _NAME + r")(?=[ \t]*$)", repl=_names("user")),
+    _r("user", r"(?P<pre>\buid=\d{1,10}\()(?P<v>" + _NAME + r")(?=\))", repl=_names("user")),          # id(1)
+    _r("user", r"(?m)^(?P<v>" + _NAME + r"):x:(?P<ids>\d{1,10}:\d{1,10}):(?P<gecos>[^:\n]{0,256}):", repl=_getent),
+    _r("user", r"(?i)(?P<pre>\b(?:for|by)[ \t]+user[ \t]+[\"']?)(?P<v>" + _NAME + ")", repl=_names("user")),
+    _r("user", r"(?i)(?P<pre>\buser[ \t]+)(?P<v>" + _NAME + r")(?=[ \t]+(?:is|was|has|does|cannot|not)\b)",
+       repl=_names("user")),
+    _r("user", r"(?i)(?P<pre>[\"'](?:name|full_name|display_name|given_name|family_name)[\"'][ \t]{0,3}:[ \t]{0,3}"
+               r"[\"'])(?P<v>[^\"'\n<]{1,128})(?=[\"'])", repl=_one("user")),
+    _r("user", r"(?<![\w.%+<>-])(?P<v>" + _NAME + r")(?=@(?!git\+)(?:[A-Za-z0-9]|<host>))", repl=_one("user")),
+    # -- account codes, by flags that sit on one line, and by the shapes ACCESS, NERSC and NCSA give them
+    _r("account", r"(?P<pre>--account(?:=|[ \t]{1,4})[\"']?)(?!<)[^\s\"',;]{1,64}"),
+    _r("account", r"(?P<pre>(?:#SBATCH|#PBS|\bsbatch|\bqsub|\bsrun|\bsalloc)\b[^\n]{0,200}?[ \t]-[AP][ \t]{0,4}"
+                  r"[\"']?)(?!<)[^\s\"',;]{1,64}"),
     _r("account", r"\b(?:TG-|x-)?(?!(?:nid|gpu|cpu|uan)\d)[A-Za-z]{3}\d{6}\b|\bm\d{4}(?:_g)?\b"
-                  r"|\b[a-z]{4}-(?:delta-(?:cpu|gpu)|dtai-gh)\b"),                         # ACCESS, NERSC, NCSA
-    # -- scheduler job ids, by their labels and shapes
-    _r("job-id", r"(?i)(?P<pre>(?:\b\w*job[ _-]?ids?|\bnative_id|\bscancel|\bqdel|\bqhold|\bqrls|\bqalter|\bqsig"
-                 r"|\b(?:squeue|sacct|sstat)\b[^\n]*?\s-j|\bqstat(?:\s+-\w+)*|\bscontrol\s+\w+\s+job(?:id)?)"
-                 r"[\"']?\s*[:=#]?\s*[\"']?)(?!<)\d+(?:\[\d*\])?(?:\.[A-Za-z][\w-]*(?:\.[\w-]+)*)?"),
-    _r("job-id", r"(?i)(?P<pre>\b(?:(?:batch |array )?job(?: allocation)?|slurm|pbs)\s*[:#]?\s*)(?!<)"
-                 r"(?:\d+\.[A-Za-z][\w.-]*|\d{5,}(?:_\d+|_?\[[\d,%-]*\])?)"),
-    _r("job-id", r"(?<![\w.])\d{3,}(?:\[\d*\])?\.[A-Za-z][\w-]*(?:\.[\w-]+)*"),            # PBS: 4567890.pbs01.x.gov
-    _r("job-id", r"(?<![\w.])\d{5,}(?=\.(?:\d+|batch|extern|interactive)\b)"),              # a step: 9100001.0
-    _r("job-id", r"(?<![\w.])\d{5,}(?=_(?:\d+|\[[\d,%-]+\]))"),                            # an array task: 9100001_4
-    _r("job-id", r"(?P<pre>\bslurm-)\d{3,}"),                                                # slurm-9100001.out
-    _r("user", r"(?m)(?P<pre>^\s*<job-id>\s+\S+\s+)(?!<)" + _NAME + r"(?=\s+\d+:\d\d:\d\d\s+[A-Z]\b)"),  # a qstat row
+                  r"|\b[a-z]{4}-(?:delta-(?:cpu|gpu)|dtai-gh)\b"),
+    # -- scheduler job ids, by the scheduler's own words and shapes
+    _r("job-id", r"(?i)(?P<pre>\b(?:submitted batch job|job allocation|scancel|qdel|qhold|qrls|qalter|qsig"
+                 r"|\*\*\* job|(?:squeue|sacct|sstat)[ \t]+-j|qstat(?:[ \t]+-[A-Za-z]{1,4}){0,3}"
+                 r"|scontrol[ \t]+\w{1,16}[ \t]+job(?:id)?)[ \t]{1,4})(?!<)\d{1,12}(?:\[\d{0,12}\])?"
+                 r"(?:\.[A-Za-z][\w-]{0,63}(?:\.[\w-]{1,63}){0,8})?"),
+    _r("job-id", r"(?i)(?P<pre>\b(?:(?:batch |array )?job|slurm|pbs)[ \t]{1,4})(?!<)"
+                 r"(?:\d{1,12}\.[A-Za-z][\w-]{0,63}(?:\.[\w-]{1,63}){0,8}|\d{5,12}(?:_\d{1,8}|_?\[[\d,%-]{0,64}\])?)"),
+    _r("job-id", r"(?<![\w.])\d{3,12}(?:\[\d{0,12}\])?\.[A-Za-z][\w-]{0,63}(?:\.[\w-]{1,63}){0,8}"),   # 4567890.pbs01
+    _r("job-id", r"(?<![\w.])\d{5,12}(?=\.(?:\d{1,6}|batch|extern|interactive)\b)"),                # a step
+    _r("job-id", r"(?<![\w.])\d{5,12}(?=_(?:\d{1,8}|\[))"),                                         # an array task
+    _r("job-id", r"(?P<pre>\bslurm-)\d{3,12}"),                                                      # slurm-N.out
     # -- IPs
-    _r("ip", rf"(?<![\w.])(?:{_OCT}\.){{3}}{_OCT}(?![\w-]|\.\d)", check=_an_address),
-    _r("ip", rf"(?<![\w:])(?=[0-9a-fA-F:]*[a-fA-F])(?:{_HEX}{{1,4}}:){{2,7}}{_HEX}{{1,4}}(?![\w:])"),
+    _r("ip", rf"(?<![\w.])(?:{_OCT}\.){{3}}{_OCT}(?![\w-]|\.\d)", repl=_an_address),
+    _r("ip", rf"(?i)(?<![\w:])(?=[0-9a-f:]{{0,39}}[a-f])(?:{_HEX}{{1,4}}:){{2,7}}{_HEX}{{1,4}}(?![\w:])"),
     _r("ip", r"(?<![\w:])(?:\d{1,4}:){4,7}\d{1,4}(?![\w:])"),
-    _r("ip", rf"(?<![\w:])(?=[0-9a-fA-F:]*{_HEX})(?:{_HEX}{{1,4}}(?::{_HEX}{{1,4}})*)?::"
-             rf"(?:{_HEX}{{1,4}}(?::{_HEX}{{1,4}})*)?(?![\w:])"),
-    # -- hostnames: nodelists, dotted names under a real domain, node names, and names by their labels
-    _r("host", r"(?<![\w.-])[a-z][a-z0-9-]*\[\d[\d,-]*\]"),                                  # nid[0010-0012]
-    _r("host", rf"(?<![\w.-])(?!<)(?:{_LABEL}\.)+(?P<tld>[A-Za-z]{{2,24}})(?![\w-])(?!\.[A-Za-z0-9])", re.I,
-       check=_a_hostname),
-    _r("host", r"(?<![\w.-])(?:nid\d{3,}|login\d+|uan\d+|x\d{4}c\d+s\d+b\d+n\d+|[a-z][a-z0-9]*-login-?\d+[a-z0-9]*"
-               r"|exp-\d+-\d+)(?![\w.-])", re.I),
-    _r("host", r"(?i)(?P<pre>(?:<user>|\b(?:ran|runs|running|run|landed|pinned|started|starts|executing|executed"
-               r"|scheduled|is|was|job|task|block|worker|step|process))\s+on\s+(?:node\s+|host\s+)?)(?!<)" + _NODE),
-    _r("host", r"(?P<pre><host>(?:\s*,\s*|\s+and\s+|\s*\+\s*))(?!<)" + _NODE, repeat=True),
-    _r("host", r"(?i)(?P<pre>\b(?:connect to host|resolve hostname|on node)\s+)(?!<)" + _HOSTV),
-    _r("host", r"(?i)(?P<pre>\b(?:hostname|nodename|batchhost|nodelist|exec_host|exec_vnode|alloc_node)\s*[:=]\s*"
-               r"\(?)(?!<)" + _HOSTV),
+    _r("ip", rf"(?i)(?<![\w:])(?=[0-9a-f:]{{0,39}}[0-9a-f])(?:{_HEX}{{1,4}}(?::{_HEX}{{1,4}}){{0,6}})?::"
+             rf"(?:{_HEX}{{1,4}}(?::{_HEX}{{1,4}}){{0,6}})?(?![\w:])"),
+    # -- hostnames: nodelists, node shapes, ssh's own words, and dotted names under a real domain
+    _r("host", r"(?<![\w.-])[a-z][a-z0-9-]{0,30}\[\d[\d,-]{0,60}\]"),                          # nid[0010-0012]
+    _r("host", r"(?i)(?<![\w.-])(?:nid\d{3,8}|login\d{1,4}|uan\d{1,4}|x\d{4}c\d{1,2}s\d{1,2}b\d{1,2}n\d{1,2}"
+               r"|[a-z][a-z0-9]{0,30}-login-?\d{1,4}[a-z0-9]{0,8}|exp-\d{1,3}-\d{1,3})(?![\w.-])"),
+    _r("host", r"(?i)(?P<pre>\b(?:connect to host |resolve hostname |connection to |permanently added '"
+               r"|authenticated to |connecting to ))(?P<v>[A-Za-z0-9][A-Za-z0-9.-]{0,253})", repl=_one("host")),
+    _r("host", rf"(?<![\w.-])(?:{_LABEL}\.){{1,8}}(?P<tld>[A-Za-z]{{2,24}})(?![\w-])(?!\.[A-Za-z0-9])",
+       repl=_a_hostname),
 )
+
+
+def _path(m: re.Match[str]) -> str:
+    """An absolute path of two segments or more: its first segment, `<path>` for what follows, and its last when it
+    is a file name (an extension, no job id in it, nothing of a segment before it). A system path stays as it is."""
+    whole = m.group(0).rstrip("/")
+    parts = whole.split("/")[1:]
+    if parts[0] in _SYSTEM_ROOTS or whole in _SYSTEM_PATHS:
+        return m.group(0)
+    first, rest, last = parts[0], parts[1:], parts[-1]
+    keep_last = (len(rest) >= 2 and _FILE_NAME.fullmatch(last) is not None and not re.search(r"\d{5,}", last)
+                 and not any(len(s) >= 3 and s.lower() in last.lower() for s in parts[:-1]))
+    return f"/{first}/<path>" + (f"/{last}" if keep_last else "")
+
+
+_PATH = re.compile(r"(?:(?<![\w.~%/-])|(?<=file://))/" + _SEG + r"(?:/" + _SEG + r"){1,63}/?")
 
 
 @dataclass
 class Known:
-    """What the session knows to be private, by kind: replaced wherever it appears as a whole word. A value shorter
-    than 4 characters, or a common word (`root`), is replaced only where a label puts it (`squeue -u ed`). `keep`:
-    names never replaced (the bound registry facility's public id). `public_hosts`: hostnames the registry publishes."""
+    """What the session knows to be private, by kind: AUTHORITATIVE, replaced wherever it appears as a whole word,
+    whatever its case, until nothing changes. A value shorter than 3 characters, or a common word (`root`), is never
+    replaced (`_global`). `keep`: names never replaced (the bound registry facility's public id). `public_hosts`:
+    hostnames the registry publishes. `ssh_aliases`: ssh names whose user and HostName `ssh -G` resolves when the draft
+    is built (off the event loop)."""
 
     users: set[str] = field(default_factory=set)
     homes: set[str] = field(default_factory=set)
@@ -343,47 +492,40 @@ class Known:
     hosts: set[str] = field(default_factory=set)
     job_ids: set[str] = field(default_factory=set)
     facilities: set[str] = field(default_factory=set)
+    ids: set[str] = field(default_factory=set)
     keep: set[str] = field(default_factory=set)
     public_hosts: set[str] = field(default_factory=set)
-
-    def with_learned(self, learned: dict[str, set[str]]) -> Known:
-        return replace(self, users=self.users | learned.get("user", set()),
-                       accounts=self.accounts | learned.get("account", set()),
-                       hosts=self.hosts | learned.get("host", set()),
-                       job_ids=self.job_ids | learned.get("job-id", set()))
+    ssh_aliases: set[str] = field(default_factory=set)
 
 
 def _global(kind: str, v: str) -> bool:
-    """Whether a known value is replaced everywhere: 4+ characters and no common word; a job id with 5+ digits (or the
-    PBS form), so a year is never one; a facility name the user gave it with 3+."""
-    if kind == "facility":
-        return len(v) >= 3
+    """Whether a known value is replaced everywhere: 3+ characters and no common word; a job id of 5+ digits (or the
+    PBS form), so a year is never one."""
     if kind == "job-id":
         return len(v) >= 5 or not v.isdigit()
-    return len(v) >= 4
+    return len(v) >= 3 and v.lower() not in never()
 
 
 class Scrubber:
-    """One deterministic pass over text: each private thing becomes its kind's placeholder (`<user>`, `<account>`, …),
-    counted by kind in `counts`; the values the label rules found are in `learned` (for `scrubbed_by`'s second pass).
-    One Scrubber for every part of one report, so `counts` is the report's."""
+    """One deterministic pass over text: the known values, and the patterns. Each private thing becomes its kind's
+    placeholder (`<user>`, `<account>`, …), counted by kind in `counts`. Every pattern is linear in the text's length
+    (bounded quantifiers, look-behinds at a token's start), so a crafted input cannot stall it."""
 
     def __init__(self, known: Known | None = None) -> None:
         known = known or Known()
-        keep = {k.lower() for k in known.keep if k} | _NEVER
-        self.public = {h.lower() for h in known.public_hosts if h} | _seed_hosts()
+        keep = {k.lower() for k in known.keep if k}
+        public = {h.lower() for h in known.public_hosts if h}
         self.counts: Counter[str] = Counter()
-        self.learned: dict[str, set[str]] = {k: set() for k in _LEARNED}
         self._homes = sorted({h.rstrip("/\\") for h in known.homes if h and len(h.rstrip("/\\")) > 1}, key=len,
                              reverse=True)
         values: dict[str, str] = {}
-        for kind, items in (("facility", known.facilities), ("job-id", known.job_ids), ("host", known.hosts),
-                            ("account", known.accounts), ("user", known.users)):
+        for kind, items in (("facility", known.facilities), ("uuid", known.ids), ("job-id", known.job_ids),
+                            ("host", known.hosts), ("account", known.accounts), ("user", known.users)):
             for v in items:
                 v = (v or "").strip()
                 low = v.lower()
-                if (v and _global(kind, v) and low not in keep and low not in self.public and not v.startswith("<")
-                        and re.search(r"[A-Za-z0-9]", v)):
+                if (v and _global(kind, v) and low not in keep and low not in public and not _public(low)
+                        and not v.startswith("<") and re.search(r"[A-Za-z0-9]", v)):
                     values.setdefault(low, kind)
         self._kind_of = values
         alternatives = "|".join(re.escape(v) for v in sorted(values, key=len, reverse=True))
@@ -391,87 +533,46 @@ class Scrubber:
 
     def __call__(self, text: str | None) -> str:
         text = text or ""
-        for rule in _RULES:
-            text = self._apply(rule, text)
         for home in self._homes:   # the local home, literally (it may stand anywhere)
             text = self._literal("home", home, text)
-        for rule in _PATH_RULES:
+        for rule in _SECRETS:
             text = self._apply(rule, text)
-        if self._known is not None:
-            text = self._known.sub(self._replace_known, text)
-        text = self._tables(text)
+        for rule in _PATHS:
+            text = self._apply(rule, text)
+        text = self._sub("path", _PATH, text, _path)
+        text = self._known_values(text)
         for rule in _LABELED:
             text = self._apply(rule, text)
         return text
 
-    def _apply(self, rule: _Rule, text: str) -> str:
-        def repl(m: re.Match[str]) -> str:
-            if rule.check is not None and not rule.check(m):
-                return m.group(0)
-            if rule.kind == "host" and self._is_public(m.group(0)):
-                return m.group(0)
-            if rule.path:
-                return self._path(m)
-            groups = rule.rx.groupindex
-            pre = (m.group("pre") or "") if "pre" in groups else ""
-            value = m.group("v") if "v" in groups and m.group("v") is not None else m.group(0)[len(pre):]
-            self.counts[rule.kind] += 1
-            if rule.learn:
-                self.learned.setdefault(rule.kind, set()).add(value)
-            return f"{pre}<{rule.kind}>"
-        for _ in range(10 if rule.repeat else 1):
-            new = rule.rx.sub(repl, text)
+    def _known_values(self, text: str) -> str:
+        """Every known value, case-insensitively, until nothing changes (a value may stand inside another's)."""
+        if self._known is None:
+            return text
+        for _ in range(4):
+            new = self._known.sub(self._replace_known, text)
             if new == text:
                 break
             text = new
         return text
 
-    def _path(self, m: re.Match[str]) -> str:
-        """A path under a storage root: the root, `<path>` for what is between, and a file name (it has a dot) when one
-        ends it. `/eagle/Proj/user/run/out.log` → `/eagle/<path>/out.log`; `/home/group/user` → `/home/<path>`."""
-        parts = m.group(0).rstrip("/").split("/")[1:]
-        root, rest = parts[0], parts[1:]
-        if root == "private" or (root == "var" and rest[:1] == ["folders"]):   # (private/)var/folders: a 2-part root
-            root, rest = "/".join(parts[: 3 if root == "private" else 2]), parts[3 if root == "private" else 2:]
-        if not rest:
-            return m.group(0)
-        self.counts["path"] += 1
-        keep_last = len(rest) >= 2 and re.search(r"\.[A-Za-z0-9]{1,10}$", rest[-1]) is not None
-        return f"/{root}/<path>" + (f"/{rest[-1]}" if keep_last else "")
+    def _apply(self, rule: _Rule, text: str) -> str:
+        if rule.repl is not None:
+            return self._sub(rule.kind, rule.rx, text, rule.repl)
 
-    def _tables(self, text: str) -> str:
-        """The USER and JOBID columns of a squeue or qstat table, read by its header line."""
-        if "JOBID" not in text and not re.search(r"Job [Ii][Dd]\s+Name\s+User", text):
-            return text
-        out: list[str] = []
-        cols: dict[int, str] = {}
-        for line in text.split("\n"):
-            toks = line.split()
-            if "JOBID" in toks and "USER" in toks:
-                cols = {toks.index("JOBID"): "job-id", toks.index("USER"): "user"}
-            elif re.match(r"\s*Job [Ii][Dd]\s+Name\s+User\b", line):
-                cols = {0: "job-id", 2: "user"}
-            elif not line.strip():
-                cols = {}
-            elif cols and not set(line.strip()) <= set("- "):
-                spans = list(re.finditer(r"\S+", line))
-                job = next(i for i, k in cols.items() if k == "job-id")
-                if job >= len(spans) or not re.fullmatch(r"\d+(?:[_.\[][\w.\[\]-]*)?|<job-id>", spans[job].group(0)):
-                    cols = {}   # not a row of the table: the table has ended
-                    out.append(line)
-                    continue
-                for i in sorted(cols, reverse=True):
-                    if i < len(spans) and not spans[i].group(0).startswith("<"):
-                        kind, s = cols[i], spans[i]
-                        self.counts[kind] += 1
-                        self.learned[kind].add(s.group(0))
-                        line = line[:s.start()] + f"<{kind}>" + line[s.end():]
-            out.append(line)
-        return "\n".join(out)
+        def plain(m: re.Match[str]) -> str:
+            pre = (m.group("pre") or "") if "pre" in rule.rx.groupindex else ""
+            return f"{pre}<{rule.kind}>"
+        return self._sub(rule.kind, rule.rx, text, plain)
 
-    def _is_public(self, host: str) -> bool:
-        h = host.lower().rstrip(".")
-        return h in self.public or any(h == d or h.endswith("." + d) for d in _PUBLIC_DOMAINS)
+    def _sub(self, kind: str, rx: re.Pattern[str], text: str, repl: Callable[[re.Match[str]], str]) -> str:
+        def counted(m: re.Match[str]) -> str:
+            out = repl(m)
+            if out != m.group(0):
+                for k in re.findall(r"<([a-z-]+)>", out):
+                    self.counts[k] += 1
+            return out
+        return rx.sub(counted, text)
 
     def _literal(self, kind: str, value: str, text: str) -> str:
         n = text.count(value)
@@ -486,18 +587,13 @@ class Scrubber:
         return f"<{kind}>"
 
     def said(self) -> str:
-        """What was replaced, in words: `2 × <job-id>, 1 × <home>` (by kind, the most first); "" for nothing."""
-        return ", ".join(f"{n} × `<{k}>`" for k, n in sorted(self.counts.items(), key=lambda kv: (-kv[1], kv[0])))
+        """What was replaced, in words: `2 × <job-id>, 1 × <home>`; "" for nothing."""
+        return said(self.counts)
 
 
-def scrubbed_by(known: Known, parts: Iterable[str]) -> Scrubber:
-    """The Scrubber for one report, in two passes: a first over every part learns the usernames, accounts, hosts and
-    job ids its label rules find (`qstat -u alice`), and the one returned also replaces those wherever they appear
-    (`ran as alice`, a title). Only the returned Scrubber's `counts` are the report's: count once."""
-    learner = Scrubber(known)
-    for part in parts:
-        learner(part)
-    return Scrubber(known.with_learned(learner.learned))
+def said(counts: Counter[str] | dict[str, int]) -> str:
+    """Counts in words, by kind, the most first: `2 × <job-id>, 1 × <home>`."""
+    return ", ".join(f"{n} × `<{k}>`" for k, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if n)
 
 
 @functools.lru_cache(maxsize=1)
@@ -513,14 +609,25 @@ def _seed_hosts() -> frozenset[str]:
     return frozenset(h.lower() for h in hosts)
 
 
-def known_values(app: AppCtx | None, keep: Iterable[str] = (), *, facilities: Iterable[str] = (),
-                 public_hosts: Iterable[str] = ()) -> Known:
-    """What this machine and the session know to be private: the local username, home and hostname; the remote
-    username, the SSH host and its alias, the login node a check ran on; the account the session's blocks charge; the
-    job ids of its blocks; the facility names the user gave it (`facilities`, and the session's own). Best effort: a
+# ---- what the session knows to be private ---------------------------------------------------------------------------
+
+def known_values(app: AppCtx | None, setting: Setting | None = None) -> Known:
+    """Every value the session KNOWS to be private (read on the event loop: the ledger's connection is its thread's):
+    - this machine: the login name (`$USER`, `$LOGNAME`, the home's name), the home and the hostname;
+    - the remote side: the SSH user and host, the alias (whose user and HostName `ssh -G` resolves later, off the loop:
+      `resolve_ssh`), the user, node and job a check reported, each host's first label too;
+    - every account of the profile, the session's blocks and the ledger's envelopes, jobs and blocks;
+    - the ledger's scheduler job ids; the endpoint and task ids;
+    - the facility names the user registered, and their hosts.
+    `setting`: the bound facility's provenance (a registry id is kept; a name the user gave is a value). Best effort: a
     value that cannot be read is left out (the patterns still run)."""
-    known = Known(keep={k for k in keep if k}, facilities={f for f in facilities if f},
-                  public_hosts={h for h in public_hosts if h})
+    setting = setting or Setting()
+    key = setting.facility or ""
+    known = Known(public_hosts={h for h in setting.public_hosts if h})
+    if setting.public:
+        known.keep |= {key, key.removesuffix("-personal")}
+    elif key:
+        known.facilities.add(key)
     for name in ("USER", "LOGNAME", "USERNAME"):
         known.users.add(os.environ.get(name, ""))
     try:
@@ -539,38 +646,116 @@ def known_values(app: AppCtx | None, keep: Iterable[str] = (), *, facilities: It
     known.accounts.add(config.account() or "")
     if app is not None:
         _session_values(app, known)
-    for kind in (known.users, known.homes, known.accounts, known.hosts, known.job_ids, known.facilities):
-        kind.discard("")
-    known.hosts |= {h.replace(".", "-") for h in known.hosts if "." in h}   # as an endpoint's name spells it
+    _settle(known)
     return known
 
 
-def _session_values(app: AppCtx, known: Known) -> None:
-    def text(v: object) -> str:
-        return str(v) if isinstance(v, str | int) and not isinstance(v, bool) else ""
+def _text(v: object) -> str:
+    return str(v) if isinstance(v, str | int) and not isinstance(v, bool) else ""
 
-    known.users.add(text(app.worker_user))
-    known.facilities |= {text(k) for k in app.session_facilities}   # names the agent gave, never the registry's
+
+def _session_values(app: AppCtx, known: Known) -> None:
+    known.users.add(_text(app.worker_user))
+    known.ids.add(_text(app.state.endpoint_id))
+    for task in list(app.tasks.values()):
+        known.ids.add(_text(getattr(task, "globus_task_id", None)))
+    # the facility names the user gave, and their hosts (held, proven, cached, failed or pending)
+    for fid, held in list(app.session_facilities.items()):
+        known.facilities.add(_text(fid))
+        known.hosts.add(_text(getattr(held, "ssh_host", None)))
+    for fid, failed in list(app.failed_details.items()):
+        known.facilities.add(_text(fid))
+        known.hosts.add(_text(getattr(failed, "ssh_host", None)))
+    for fid, (pending_host, _details) in list(app.pending_facility_cache.items()):
+        known.facilities.add(_text(fid))
+        known.hosts.add(_text(pending_host))
+    for fid, cached_host in list(app.from_cache.items()):
+        known.facilities.add(_text(fid))
+        known.hosts.add(_text(cached_host))
+    entry = app.bound_entry
+    if entry is not None and getattr(entry, "facility_key", SESSION_KEY) == SESSION_KEY:
+        known.hosts.add(_text(getattr(entry, "ssh_host", None)))
     fac = app.facility
     target = getattr(getattr(fac, "cli", None), "target", None)
     if target is not None:
-        known.users.add(text(getattr(target, "user", None)))
+        known.users.add(_text(getattr(target, "user", None)))
         for attr in ("host", "ssh_alias", "host_key_alias"):
-            known.hosts.add(text(getattr(target, attr, None)))
-    known.hosts.add(text(getattr(fac, "alias", None)))
-    known.accounts.add(text(getattr(getattr(fac, "profile", None), "account", None)))
+            known.hosts.add(_text(getattr(target, attr, None)))
+        alias = _text(getattr(target, "ssh_alias", None)) or _text(getattr(target, "host", None))
+        if alias and (getattr(target, "user", None) is None or "." not in alias):
+            known.ssh_aliases.add(alias)   # its user, its HostName: `ssh -G`, when the draft is built
+    known.hosts.add(_text(getattr(fac, "alias", None)))
+    known.accounts.add(_text(getattr(getattr(fac, "profile", None), "account", None)))
     opts = getattr(fac, "_user_opts", None)   # a facility endpoint's template defaults (facility.mep)
     if isinstance(opts, dict):
-        known.accounts.add(text(opts.get("account")))
-    known.accounts.add(text(app.compute_choice.get("account")))
-    for rt in app.shapes.values():
-        known.accounts.add(text(rt.user_endpoint_config.get("account")))
-        known.job_ids.add(text(rt.block.job))
+        known.accounts.add(_text(opts.get("account")))
+    known.accounts.add(_text(app.compute_choice.get("account")))
+    for rt in list(app.shapes.values()):
+        known.accounts.add(_text(rt.user_endpoint_config.get("account")))
+        known.job_ids.add(_text(rt.block.job))
         canary = rt.last_canary
         if canary is not None:
-            known.hosts.add(text(canary.worker_host))
-            known.job_ids.add(text(canary.worker_job))
-            known.users.add(text(canary.worker_user))
+            known.hosts.add(_text(canary.worker_host))
+            known.job_ids.add(_text(canary.worker_job))
+            known.users.add(_text(canary.worker_user))
+    _ledger_values(app, known)
+
+
+def _ledger_values(app: AppCtx, known: Known) -> None:
+    """The ledger's accounts and scheduler job ids: its envelopes', jobs' and open blocks'."""
+    ledger = app.ledger
+    if ledger is None:
+        return
+    try:
+        for e in ledger.envelopes():
+            known.accounts.add(_text(e.get("account")))
+            try:
+                known.accounts |= {_text(a) for a in json.loads(e.get("accounts") or "[]")}
+            except (TypeError, ValueError):
+                pass
+        for j in ledger.jobs():
+            known.job_ids.add(_text(j.get("native_id")))
+            known.accounts.add(_text(j.get("account")))
+        for b in ledger.open_blocks():
+            known.job_ids.add(_text(b.get("job")))
+            known.accounts.add(_text(b.get("account")))
+    except Exception:  # noqa: BLE001 - a ledger that cannot be read adds nothing
+        pass
+
+
+def _settle(known: Known) -> None:
+    """Empty values out; each dotted host also as its first label (`spark-a7` of `spark-a7.fakelab.org`) and as an
+    endpoint's name spells it (`spark-a7-fakelab-org`) — a public login host and a common word never."""
+    for kind in (known.users, known.homes, known.accounts, known.hosts, known.job_ids, known.facilities, known.ids):
+        kind.discard("")
+    extra: set[str] = set()
+    for h in known.hosts:
+        if "." in h and not _public(h) and h.lower() not in {p.lower() for p in known.public_hosts}:
+            extra.add(h.split(".", 1)[0])
+            extra.add(h.replace(".", "-"))
+    known.hosts |= {e for e in extra if e and e.lower() not in never()}
+
+
+@functools.lru_cache(maxsize=64)
+def _ssh_names(alias: str) -> tuple[str, str]:
+    """(user, HostName) of an ssh alias, as the client's ssh config resolves them (`ssh -G`, read locally, no
+    connection), cached for the process; ("", "") when ssh cannot say."""
+    from .facility.remote import _ssh_config
+
+    conf = _ssh_config(alias)
+    return conf.get("user", ""), conf.get("hostname", "")
+
+
+def resolve_ssh(known: Known) -> Known:
+    """`known` with each ssh alias's user and HostName added (and that host's first label): run off the event loop,
+    since `ssh -G` is a process."""
+    for alias in sorted(known.ssh_aliases):
+        user, host = _ssh_names(alias)
+        known.users.add(user)
+        known.hosts.add(host)
+    known.ssh_aliases = set()
+    _settle(known)
+    return known
 
 
 def _local_host() -> str:
@@ -585,9 +770,9 @@ def _local_host() -> str:
 @dataclass(frozen=True)
 class Setting:
     """What the server knows of the session beside its records (server._report_setting): the bound facility's key
-    (None: none bound) and whether it is a registry id (`public`: shown as it is; else `<facility>`), the hostnames the
-    registry publishes for it, the route in words, its scheduler, each block's state as last known, and the two start
-    flags."""
+    (None: none bound) and whether the registry published it (`public`: shown as it is; else `<facility>`), the login
+    hostnames the registry publishes for it, the route in words, its scheduler, each block's state as last known, and
+    the two start flags."""
 
     facility: str | None = None
     public: bool = False
@@ -599,61 +784,86 @@ class Setting:
     stewards: bool = False
 
 
-def draft(app: AppCtx | None, *, doing: str, expected: str, happened: str, facility: str | None = None,
+_MARKER = re.compile(r"^(?:>[ \t]?|#{1,6}[ \t]|[-*+][ \t]|\d{1,3}\.[ \t])+")
+
+
+def _title_line(text: str) -> str:
+    """The first meaningful line: no fence, quote, heading or list marker, nothing empty."""
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("```", "~~~")):
+            continue
+        s = _MARKER.sub("", s).strip()
+        if s and re.search(r"[A-Za-z0-9]", s):
+            return s
+    return ""
+
+
+def _heredoc_word(body: str) -> str:
+    word = "HPCB_BODY"
+    while word in body:
+        word += "_"
+    return word
+
+
+def draft(app: AppCtx | None = None, *, doing: str, expected: str, happened: str, facility: str | None = None,
           title: str | None = None, include_log_excerpt: bool = False, setting: Setting | None = None,
-          tools: Collection[str] = ()) -> IssueDraft:
-    """The issue: every part cleaned, scrubbed (two passes, `scrubbed_by`) and only then cut; the body written to a
-    file outside any git work tree (or none, said); and the `gh` commands that look for a duplicate and post it. Never
-    posts and runs nothing."""
-    happened_c = clean(happened)
+          tools: Collection[str] = (), known: Known | None = None,
+          recent: Sequence[RecentCall] | None = None) -> IssueDraft:
+    """The issue. Every part is bounded (INPUT_MAX, before the scrub), cleaned, scrubbed with the known values and the
+    patterns, and only then cut. The body is written to a file outside any git work tree (or none, said), and the
+    answer carries the `gh` commands that look for a duplicate and post it. Never posts. `known` and `recent`: what the
+    server read on the event loop (else read from `app` here); the draft itself may run in a thread."""
+    happened_c = clean(_bound(happened or ""))
     if not happened_c.strip():
         return IssueDraft(phase="refused", notice=(
             "Nothing drafted: `happened` is empty. Say what came back (its summary or notice), with what you were "
             "doing and what you expected."))
     setting = setting or Setting()
-    doing_c, expected_c = clean(doing), clean(expected)
-    title_c, said_c = clean(title, one_line=True), clean(facility, one_line=True)
-    recent: list[RecentCall] = list(getattr(app, "recent_calls", ()) or ())
+    doing_c, expected_c = clean(_bound(doing or "")), clean(_bound(expected or ""))
+    title_c, said_c = clean(_bound(title or ""), one_line=True), clean(_bound(facility or ""), one_line=True)
+    calls = list(recent if recent is not None else (getattr(app, "recent_calls", ()) or ()))
     summaries = [clean(f"- `{c.tool}`: {c.summary or '(no summary)'}", one_line=True)
-                 for c in recent[-SUMMARIES_SHOWN:]]
-    notices = [(c.tool, clean(c.notice)) for c in recent if c.notice][-EXCERPT_CALLS:] if include_log_excerpt else []
-    env = _environment(setting)
-    key = setting.facility or ""
-    known = known_values(app, keep={key, key.removesuffix("-personal")} if setting.public else (),
-                         facilities=() if setting.public else (key,), public_hosts=setting.public_hosts)
-    scrub = scrubbed_by(known, [happened_c, doing_c, expected_c, title_c, said_c, *env, *summaries,
-                                *(n for _, n in notices)])
+                 for c in calls[-SUMMARIES_SHOWN:]]
+    notices = ([(c.tool, clean(_bound(c.notice))) for c in calls if c.notice][-EXCERPT_CALLS:]
+               if include_log_excerpt else [])
+    scrub = Scrubber(resolve_ssh(known if known is not None else known_values(app, setting)))
 
     happened_s = scrub(happened_c).strip()
-    title_s = scrub(title_c) if title_c else next((ln for ln in happened_s.splitlines() if ln.strip()), "")
-    name = _MENTION.sub("", _cut(" ".join(title_s.split()), TITLE_MAX)).strip()
+    name = _MENTION.sub("", _cut(" ".join((scrub(title_c) if title_c else _title_line(happened_s)).split()),
+                                 TITLE_MAX)).strip()
     name = name if name.strip(" …") else "hpc-bridge bug report"
 
     def field_text(scrubbed: str) -> str:
         return defuse(_cut(scrubbed.strip(), FIELD_MAX)) or "_(not said)_"
 
-    env_s = [scrub(line) for line in env]
-    if said_c and said_c != key:
-        env_s.insert(2, f"- Facility, as the agent named it: {defuse(_cut(scrub(said_c), FACILITY_SAID_MAX))}")
+    env = [scrub(line) for line in _environment(setting)]
+    if said_c and said_c != (setting.facility or ""):
+        env.insert(2, f"- Facility, as the agent named it: {defuse(_cut(scrub(said_c), FACILITY_SAID_MAX))}")
     sections = [
         ("What happened", field_text(happened_s)),
         ("What was expected", field_text(scrub(expected_c))),
         ("What the agent was doing", field_text(scrub(doing_c))),
-        ("Environment", "\n".join(env_s)),
+        ("Environment", "\n".join(env)),
         ("Recent tool calls", _recent_lines([scrub(s) for s in summaries])),
     ]
     if include_log_excerpt:
         sections.append(("Log excerpt", _excerpt(notices, scrub)))
-    body = "\n\n".join(f"## {head}\n{text}" for head, text in sections) + "\n\n---\n" + _footer(scrub)
-    body, name = clean(body), clean(name, one_line=True)   # nothing that could carry a control character slips by
+    text = clean("\n\n".join(f"## {head}\n{body}" for head, body in sections))
+    name = clean(name, one_line=True)
+    # count what is VISIBLE: the placeholders the title and body show, after every cut
+    shown = Counter(k for k in re.findall(r"<([a-z-]+)>", f"{name}\n{text}") if k in KINDS)
+    body = text + "\n\n---\n" + _footer(shown)
     path, why = write_body(body)
     q = shlex.quote
     terms = search_terms(f"{doing_c}\n{happened_c}", tools)
     search = f'gh issue list --repo {REPO} --search "{terms}" --state all'
-    create = f"gh issue create --repo {REPO} --title {q(name)} --body-file {q(str(path)) if path else '-'}"
+    word = _heredoc_word(body)
+    create = (f"gh issue create --repo {REPO} --title {q(name)} --body-file {q(str(path))}" if path else
+              f"gh issue create --repo {REPO} --title {q(name)} --body-file - <<'{word}'")
     return IssueDraft(phase="drafted", title=name, body_file=str(path) if path else None, search_command=search,
-                      create_command=create, log_excerpt=include_log_excerpt, scrubbed=dict(scrub.counts), body=body,
-                      notice=_rule(path, why, include_log_excerpt, any(c.notice for c in recent)))
+                      create_command=create, log_excerpt=include_log_excerpt, scrubbed=dict(shown), body=body,
+                      notice=_rule(path, why, word, include_log_excerpt, any(c.notice for c in calls)))
 
 
 def _environment(s: Setting) -> list[str]:
@@ -694,8 +904,8 @@ def _excerpt(notices: Sequence[tuple[str, str]], scrub: Scrubber) -> str:
             "agreed.\n\n```text\n" + "\n".join(reversed(kept)) + "\n```")
 
 
-def _footer(scrub: Scrubber) -> str:
-    found = scrub.said()
+def _footer(shown: Counter[str]) -> str:
+    found = said(shown)
     what = (f"it replaced {found}" if found else "it found nothing to replace")
     return (f"_Drafted with hpc-bridge's `report_issue` tool. hpc-bridge scrubbed this report before anyone saw it: "
             f"{what}. It replaces {_listed(list(KINDS.values()))} with placeholders such as `<user>`._")
@@ -705,7 +915,7 @@ def _listed(words: list[str]) -> str:
     return ", ".join(words[:-1]) + f" and {words[-1]}" if len(words) > 1 else "".join(words)
 
 
-def _rule(path: Path | None, why: str, excerpt: bool, notices: bool) -> str:
+def _rule(path: Path | None, why: str, word: str, excerpt: bool, notices: bool) -> str:
     """The answer's notice: what the agent does with the draft. The user sees it before anything leaves the machine."""
     if excerpt:
         ask = ""
@@ -714,16 +924,18 @@ def _rule(path: Path | None, why: str, excerpt: bool, notices: bool) -> str:
                "report_issue again with include_log_excerpt=true and show that draft.")
     else:
         ask = " No notices are recorded, so there is no log excerpt to offer."
-    body = shlex.quote(str(path)) if path else "-"
-    stdin = ("" if path else f" No body file was written: {why}. Give create_command (or the comment) the body on "
-                             "its standard input, or give the user the title and body.")
+    body = shlex.quote(str(path)) if path else f"- <<'{word}'"
+    stdin = ("" if path else
+             f" No body file was written: {why}. Pass the body on standard input through a QUOTED here-document, so "
+             f"the shell expands nothing in it: create_command, then the body's lines, then a line `{word}`.")
     return (
         "Nothing was posted. Never post without the user's explicit yes. Show the user the whole draft first, title "
-        "and body." + ask + " Then, before posting, search for duplicates: run search_command (its terms are only "
-        "hpc-bridge's own words, tool names and states, nothing of the draft); if an issue already covers this, offer "
-        f"to add to it instead (`gh issue comment <number> --repo {REPO} --body-file {body}`). Post with "
-        "create_command (or the comment) only on the user's explicit yes to the draft they saw. If gh is missing or "
-        f"not signed in (`gh auth status`), give the user the title and body to post at {NEW_ISSUE_URL}." + stdin)
+        "and body; the user reviews all of it before anything is searched or posted." + ask + " Then, before "
+        "posting, search for duplicates: run search_command (its terms are only hpc-bridge's own words, tool names and "
+        "states, nothing of the draft); if an issue already covers this, offer to add to it instead (`gh issue "
+        f"comment <number> --repo {REPO} --body-file {body}`). Post with create_command (or the comment) only on the "
+        "user's explicit yes to the draft they saw. If gh is missing or not signed in (`gh auth status`), give the "
+        f"user the title and body to post at {NEW_ISSUE_URL}." + stdin)
 
 
 @functools.lru_cache(maxsize=1)
@@ -751,7 +963,7 @@ def search_terms(text: str, tools: Collection[str]) -> str:
     """The duplicate search's words, ONLY hpc-bridge's own: the tools `text` names (two at most, `stop_endpoint`
     before a plain word like `status`), then the states it names from `vocabulary` (two at most, the rarer first).
     Nothing of the draft leaves the machine before the user has seen it."""
-    words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text))
+    words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{0,63}", text))
     named = [t for t in sorted(tools, key=lambda t: ("_" not in t, t)) if t in words][:2]
     states = sorted((w for w in vocabulary() & words if w not in named), key=lambda w: ("_" not in w, -len(w), w))
     return " ".join(named + states[:2]) or "hpc-bridge"

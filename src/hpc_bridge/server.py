@@ -49,6 +49,7 @@ from . import pool as poolmode
 from .agents import IMPLICIT, Agent
 from .agents import resolve as resolve_agent
 from .binding import (  # noqa: F401 - re-exported for imports; PATCH binding.<name>, not server.<name>
+    SESSION_KEY,
     _catalog_facility,
     _entry_from_details,
     _facility_from_entry,
@@ -5734,18 +5735,26 @@ async def report_issue(ctx: Context, doing: str, expected: str, happened: str, f
 
     `doing`: the tool you called and its arguments, in summary. `expected`: what you expected. `happened`: what came
     back (its summary or notice). `facility`: the facility and route, if any. `title`: a short title (default: the
-    start of `happened`). Use your own words, and never type a password, token, key, username or account code into
-    them. The issue is public: every field, and what hpc-bridge adds (its version, Python and OS, the facility, the
-    blocks, the last calls' one-line summaries), goes through one scrubber, which learns what it finds and replaces it
-    everywhere: usernames, home and project paths, account codes, scheduler job ids, emails, node hostnames, IPs,
-    UUIDs, anything shaped like a credential and a facility name you gave it yourself become placeholders (`<user>`,
-    `<path>`, `<account>`, `<job-id>`, …), and the body says what it replaced. The body is also written to
-    `body_file`, in hpc-bridge's data directory, never in a git work tree."""
+    first line of `happened`). The issue is public: describe the problem in your own words and hpc-bridge's terms
+    (its tools, states and phases). Never paste raw command or scheduler output, other people's names, a password,
+    token, key, username or account code into the fields. Every field, and what hpc-bridge adds (its version, Python
+    and OS, the facility, the blocks, the last calls' one-line summaries), goes through one scrubber: the values the
+    session knows to be private (usernames, hosts, accounts, job ids, endpoint ids, a facility name the user
+    registered) and emails, IPs, UUIDs, credentials, paths and hostnames become placeholders (`<user>`, `<path>`,
+    `<account>`, `<job-id>`, …), and the body says what it replaced. The scrub is a backstop, not a guarantee: the
+    user reviews the whole draft before anything is searched or posted. The body is also written to `body_file`, in
+    hpc-bridge's data directory, never in a git work tree; without one, `create_command` reads it from a quoted
+    here-document (`--body-file - <<'HPCB_BODY'`), so the shell expands nothing in it."""
     try:
         app = ctx.request_context.lifespan_context
-        return issue_report.draft(app, doing=doing, expected=expected, happened=happened, facility=facility,
-                                  title=title, include_log_excerpt=include_log_excerpt,
-                                  setting=_report_setting(app), tools=tuple(_TOOL_TITLES))
+        setting = _report_setting(app)
+        # what the session knows is read here, on the loop (the ledger's connection is its thread's); the draft — its
+        # `ssh -G`, its patterns, its file — runs in a thread, so no input can hold up the server
+        known, recent = issue_report.known_values(app, setting), list(app.recent_calls)
+        return await asyncio.to_thread(
+            functools.partial(issue_report.draft, doing=doing, expected=expected, happened=happened, facility=facility,
+                              title=title, include_log_excerpt=include_log_excerpt, setting=setting,
+                              tools=tuple(_TOOL_TITLES), known=known, recent=recent))
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
         return IssueDraft(phase="refused", notice=f"report_issue failed: {type(exc).__name__}: {exc}"[:400])
 
@@ -5757,10 +5766,14 @@ def _report_setting(app: AppCtx) -> issue_report.Setting:
     knew it (`_standing_block`: nothing is asked), and the reach and steward flags."""
     if _no_facility_bound(app):
         return issue_report.Setting(reach=app.reach, stewards=app.stewards)
-    key = facility_key(app)
-    public = (key not in app.session_facilities and key.removesuffix("-personal") not in app.session_facilities
-              and (app.bound_entry is not None or bool(app.machine) or bool(app.pinned_machine)))
-    entry = app.bound_entry
+    key, entry = facility_key(app), app.bound_entry
+    # public by provenance: the bound entry came from the registry (a session entry's facility_key is SESSION_KEY,
+    # whether its bring-up held, was proven, cached or failed), or the startup pin resolved in the registry
+    byo = {*app.session_facilities, *app.failed_details, *app.pending_facility_cache, *app.from_cache}
+    if entry is not None:
+        public = getattr(entry, "facility_key", SESSION_KEY) != SESSION_KEY and entry.id not in byo
+    else:
+        public = app.pinned_machine is not None and key not in byo
     hosts = (str(entry.ssh_host),) if public and entry is not None and entry.ssh_host else ()
     if not _has_login_shape(app):
         route = "the facility's own endpoint, compute only"

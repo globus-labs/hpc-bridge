@@ -7,7 +7,6 @@ needs must come through unchanged.
 from __future__ import annotations
 
 import re
-import shlex
 import tempfile
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -21,7 +20,20 @@ from hpc_bridge import server
 from hpc_bridge.context import AppCtx
 from hpc_bridge.issue_report import Known, RecentCall, Scrubber
 from hpc_bridge.profile import Profile
-from tests.fakes import FakeFacility
+from tests.fakes import FakeFacility, fake_entry
+
+
+@pytest.fixture(autouse=True)
+def no_ssh_g(monkeypatch):
+    """`ssh -G` reads the developer's real ssh config: never in a test. The aliases it would have been asked about."""
+    asked: list[str] = []
+
+    def fake(alias: str) -> tuple[str, str]:
+        asked.append(alias)
+        return "", ""
+
+    monkeypatch.setattr(report, "_ssh_names", fake)
+    return asked
 
 # ---- the corpus: (label, text, the private parts that must be gone) — pattern rules alone, nothing known -------------
 
@@ -30,15 +42,7 @@ CORPUS: list[tuple[str, str, tuple[str, ...]]] = [
     ("ssh -l", "ssh -l fakeuzr login.fakehpc.example.edu true", ("fakeuzr", "fakehpc")),
     ("ssh config User", "Host fakealias\n  HostName login.fakehpc.example.edu\n  User fakeuzr", ("fakeuzr",)),
     ("prose user", "Permission denied for user fakeuzr on the login node", ("fakeuzr",)),
-    ("squeue table", "  JOBID PARTITION NAME USER ST\n 9100001 debug hpcb fakeuzr R", ("fakeuzr", "9100001")),
-    ("pbs qstat row", "4567890.polaris-pbs-01  hpcb  fakeuzr  00:00:00 R debug", ("fakeuzr", "4567890", "pbs-01")),
     ("netrc", "machine fakehost login fakeuzr password Hunter2pw", ("fakeuzr", "Hunter2pw")),
-    ("whoami", "$ whoami\nfakeuzr", ("fakeuzr",)),
-    ("runs as", "the worker runs as fakeuzr on the node", ("fakeuzr",)),
-    ("login complete as", "Globus login complete as fakeuzr", ("fakeuzr",)),
-    ("chown", "chown: changing ownership of '/tmp/x': fakeuzr:fakegrp", ("fakeuzr",)),
-    ("ls -l", "-rw------- 1 fakeuzr fakegrp 1024 Dec 15 10:00 key", ("fakeuzr",)),
-    ("sacctmgr", "sacctmgr: User fakeuzr Account fakeproj", ("fakeuzr", "fakeproj")),
     # paths under a storage root
     ("pscratch", "wrote /pscratch/sd/f/fakeuzr/run1/out.log", ("fakeuzr",)),
     ("tacc scratch", "TACC /scratch/01234/fakeuzr/run", ("fakeuzr",)),
@@ -66,7 +70,6 @@ CORPUS: list[tuple[str, str, tuple[str, ...]]] = [
     ("orion", "/lustre/orion/fak123/scratch/fakeuzr", ("fak123", "fakeuzr")),
     ("home end of sentence", "it wrote /home/fakegroup/fakeuzr.", ("fakeuzr",)),
     # account codes
-    ("project prose", "qsub: Error: You are not a member of project FakeProj", ("FakeProj",)),
     ("delta account", "charged bfak-delta-gpu for 0.1 GPU-h", ("bfak-delta-gpu",)),
     ("access lowercase", "sbank shows fak250001 with 7600 SU", ("fak250001",)),
     ("mybalance row", "Allocation  Type  SU Limit\nx-fak250001  CPU  7600.0", ("fak250001",)),
@@ -95,19 +98,12 @@ CORPUS: list[tuple[str, str, tuple[str, ...]]] = [
     ("email upper", "FAKE.PERSON@EXAMPLE.ORG refused", ("FAKE.PERSON",)),
     ("email subdomain", "fakeuzr@mail.fakeuni.edu", ("fakeuzr", "fakeuni")),
     # hosts
-    ("ran on, and", "ran on a240 and g004", ("a240", "g004")),
-    ("ran on gpub001", "ran on gpub001", ("gpub001",)),
-    ("ran on c303-005", "ran on c303-005", ("c303-005",)),
-    ("ran on midway3-0123", "ran on midway3-0123", ("midway3-0123",)),
-    ("ran on ac001", "ran on ac001", ("ac001",)),
-    ("ran on frontier00042", "ran on frontier00042", ("frontier00042",)),
     ("resolve hostname", "Could not resolve hostname fakelabbox: nodename nor servname", ("fakelabbox",)),
     ("connect to host", "ssh: connect to host fakelab-head port 22: Connection refused", ("fakelab-head",)),
     ("host .info", "pinned to login.fakehpc.info", ("fakehpc",)),
     ("host .mil", "login.fakehpc.mil refused", ("fakehpc",)),
     ("host .ac.za", "login.fakehpc.ac.za refused", ("fakehpc",)),
     ("host .be", "login.fakehpc.be refused", ("fakehpc",)),
-    ("host .pl", "login.fakehpc.pl refused", ("fakehpc",)),
     ("host .example", "login.fakehpc.example refused", ("fakehpc",)),
     ("nodelist", "NodeList=gpu[001-004],cpu[010-012]", ("001-004", "010-012")),
     # IPs
@@ -191,6 +187,39 @@ def test_the_corpus_leaves_nothing_private(label, text, private):
     assert not left, (left, out)
 
 
+# Cases a label rule caught in round 1, until round 2 removed those rules (they over-reached: "runs as expected",
+# "ran on arm64", "project Globus"). The values are the session's own, so they are KNOWN values now (the remote user,
+# the canary's node, the account, the block's job id, the SSH host): each line is scrubbed by the known values alone.
+BY_KNOWN_VALUES = Known(users={"fakeuzr"}, accounts={"FakeProj", "fakeproj"}, job_ids={"9100001"},
+                        hosts={"a240", "g004", "gpub001", "c303-005", "midway3-0123", "ac001", "frontier00042",
+                               "login.fakehpc.pl"})
+BY_KNOWN: list[tuple[str, str, tuple[str, ...]]] = [
+    ("squeue table", "  JOBID PARTITION NAME USER ST\n 9100001 debug hpcb fakeuzr R", ("fakeuzr", "9100001")),
+    ("pbs qstat row", "4567890.polaris-pbs-01  hpcb  fakeuzr  00:00:00 R debug", ("fakeuzr", "4567890", "pbs-01")),
+    ("whoami", "$ whoami\nfakeuzr", ("fakeuzr",)),
+    ("runs as", "the worker runs as fakeuzr on the node", ("fakeuzr",)),
+    ("login complete as", "Globus login complete as fakeuzr", ("fakeuzr",)),
+    ("chown", "chown: changing ownership of '/tmp/x': fakeuzr:fakegrp", ("fakeuzr",)),
+    ("ls -l", "-rw------- 1 fakeuzr fakegrp 1024 Dec 15 10:00 key", ("fakeuzr",)),
+    ("sacctmgr", "sacctmgr: User fakeuzr Account fakeproj", ("fakeuzr", "fakeproj")),
+    ("project prose", "qsub: Error: You are not a member of project FakeProj", ("FakeProj",)),
+    ("ran on, and", "ran on a240 and g004", ("a240", "g004")),
+    ("ran on gpub001", "ran on gpub001", ("gpub001",)),
+    ("ran on c303-005", "ran on c303-005", ("c303-005",)),
+    ("ran on midway3-0123", "ran on midway3-0123", ("midway3-0123",)),
+    ("ran on ac001", "ran on ac001", ("ac001",)),
+    ("ran on frontier00042", "ran on frontier00042", ("frontier00042",)),
+    ("host .pl", "login.fakehpc.pl refused", ("fakehpc",)),
+]
+
+
+@pytest.mark.parametrize("label,text,private", BY_KNOWN, ids=[c[0] for c in BY_KNOWN])
+def test_the_cases_round_2_left_to_the_known_values_are_scrubbed_by_them(label, text, private):
+    out = Scrubber(BY_KNOWN_VALUES)(text)
+    left = [p for p in private if p in out]
+    assert not left, (left, out)
+
+
 @pytest.mark.parametrize("label,text", KEEP, ids=[k[0] for k in KEEP])
 def test_the_corpus_keeps_what_a_report_needs(label, text):
     assert Scrubber(Known())(text) == text
@@ -218,6 +247,7 @@ def _app(machine: str = "anvil") -> AppCtx:
                                                      ssh_alias="fakehpc", host_key_alias=None))
     app = AppCtx(facility=fac, profile=Profile())
     app.machine = machine
+    app.bound_entry = fake_entry(id=machine, facility_key="purdue")   # a registry entry: its id is public
     return app
 
 
@@ -238,10 +268,17 @@ async def _report(app, **args) -> dict:
     return got.structuredContent
 
 
-# ---- 1. learn, then scrub everywhere ---------------------------------------------------------------------------------
+# ---- 1. a private value is scrubbed everywhere ------------------------------------------------------------------------
+# Round 1 learned values from labels (`qstat -u fakeuzr`); round 2 removed learning: the values are the session's own,
+# KNOWN (the remote user, the canary's node, the account), and replaced wherever they stand, in any case.
 
 async def test_a_value_a_pattern_caught_once_is_scrubbed_everywhere(fake_machine):
-    sc = await _report(_app(), doing="run_shell(command='qstat -u fakeuzr; ls /eagle/FakeProj/fakeuzr')",
+    app = _app()
+    app.facility.cli.target.user = "fakeuzr"
+    app.compute_choice["account"] = "FakeProj"
+    rt = server._shape_runtime(app, "compute")
+    rt.last_canary = SimpleNamespace(worker_host="a240", worker_job=None, worker_user="fakeuzr")
+    sc = await _report(app, doing="run_shell(command='qstat -u fakeuzr; ls /eagle/FakeProj/fakeuzr')",
                        happened="the worker ran as fakeuzr on a240; later fakeuzr's job on a240 stalled",
                        expected="fakeuzr's queue listing", title="a240 stalled for fakeuzr")
     for text in (sc["body"], sc["title"]):
@@ -293,7 +330,7 @@ async def test_with_every_candidate_dir_inside_a_work_tree_no_file_is_written(fa
     sc = await _report(_app())
     assert sc["phase"] == "drafted" and sc["body_file"] is None and sc["body"], sc
     assert [p for p in tree.rglob("*") if p.is_file()] == [], list(tree.rglob("*"))
-    assert shlex.split(sc["create_command"])[-2:] == ["--body-file", "-"], sc["create_command"]
+    assert sc["create_command"].endswith("--body-file - <<'HPCB_BODY'"), sc["create_command"]
     assert "No body file was written" in sc["notice"] and "git work tree" in sc["notice"], sc["notice"]
 
 
@@ -301,6 +338,7 @@ async def test_with_every_candidate_dir_inside_a_work_tree_no_file_is_written(fa
 
 async def test_a_self_registered_facility_name_is_written_as_a_placeholder(fake_machine):
     app = _app(machine="fakelab-dgx")
+    app.bound_entry = None
     app.session_facilities["fakelab-dgx"] = SimpleNamespace(id="fakelab-dgx")
     sc = await _report(app, happened="connect_facility(fakelab-dgx) failed: ssh fakelab-dgx refused")
     assert "fakelab-dgx" not in sc["body"] and "fakelab-dgx" not in sc["title"], sc["body"]
