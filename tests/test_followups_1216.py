@@ -901,3 +901,151 @@ def test_r2_7_the_cancels_cold_and_timeout_words_name_the_channel_once():
             said = jobs.Cancelled(unrun=unrun, maybe_sent=maybe)
             words = jobs._cancel_words(said, [{"native_id": "1001", "state": "queued"}], again="call cancel again")
             assert words.count("login channel") == 1, words
+
+
+# ==== review round 3 of the follow-up PR ====================================================================================
+
+@_NEEDS_BASH
+async def test_r3_3_the_fresh_proposal_after_a_rebind_is_asked_once_then_the_users_yes_starts_the_block(slurm,  # noqa: F811
+                                                                                                         monkeypatch):
+    """The real flow: the refusal; the agent asks without a yes and gets B's terms; the user's yes to them starts the
+    block. Round 2 had refused that yes once more ("the last yes came under a block admission that was for another
+    facility"): the user asked twice."""
+    from hpc_bridge import server
+
+    await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    fired = _rebind_on(monkeypatch, meter.END_MARK, rebind)
+    refused = await server._ensure_endpoint_up(slurm.app, "compute", confirm_spend=True, partition="main",
+                                               walltime="01:00:00")
+    assert fired and refused.reason == "endpoint_changed" and slurm.app.ask_again_on == {"": "otherhpc"}, refused
+    terms = await server._ensure_endpoint_up(slurm.app, "compute", partition="main", walltime="01:00:00")
+    assert terms.status == "needs_confirmation" and terms.block is not None, terms      # B's terms, stated
+    assert slurm.app.ask_again_on == {}
+    yes = await server._ensure_endpoint_up(slurm.app, "compute", confirm_spend=True, partition="main",
+                                           walltime="01:00:00")
+    assert "for another facility" not in (yes.notice or ""), yes
+    assert yes.status in ("up", "provisioning") and slurm.app.shapes["compute"].spend_confirmed, yes
+
+
+def test_r3_3_a_rebind_or_a_teardown_drops_an_owed_proposal(tmp_path):
+    from hpc_bridge import warmth
+    from tests.test_batch_phase2a import _app
+
+    app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
+    app.ask_again_on["agent-x"] = "otherhpc"
+    warmth._drop_all_shapes(app, bank=True)   # connect_facility's re-bind and a teardown both pass here
+    assert app.ask_again_on == {}
+
+
+@_NEEDS_BASH
+async def test_r3_4_a_campaign_abort_not_sent_says_nothing_was_ended(tmp_path, monkeypatch):
+    """Round 2's channel swallowed EndpointChanged: the answer said "its user endpoint sent SIGTERM and its jobs
+    cancelled" beside "do not repeat it on B"."""
+    from hpc_bridge import server
+    from tests.test_campaign_phase3a import _opened, _world
+
+    w = _world(tmp_path)
+    first = await _opened(w.app)
+    cid = first.campaign.campaign_id
+
+    def rebind():
+        w.app.facility, w.app.machine = copy.copy(w.app.facility), "otherhpc"
+        w.app.state.endpoint_id = "other-eid"
+        w.app.shapes.clear()
+
+    before = len(w.login.commands)
+    fired = _rebind_on(monkeypatch, "HPCB_POOL_UEP", rebind)
+    res = await server._cancel(w.app, cid, "abort")
+    words = res.notice or ""
+    assert fired and not [c for c in w.login.commands[before:] if "HPCB_POOL_UEP" in c]   # nothing sent
+    assert "sent SIGTERM" not in words and "NOT ended" in words and res.status == "draining", words
+    assert "the session is now bound to otherhpc" in words and "again" not in words.split("—")[-1], words
+
+
+@_NEEDS_BASH
+async def test_r3_4_an_envelopes_cancel_whose_campaign_abort_was_not_sent_says_so(tmp_path, monkeypatch):
+    from hpc_bridge import server
+    from tests.test_campaign_phase3a import _opened, _world
+
+    w = _world(tmp_path)
+    first = await _opened(w.app)
+
+    def rebind():
+        w.app.facility, w.app.machine = copy.copy(w.app.facility), "otherhpc"
+        w.app.state.endpoint_id = "other-eid"
+        w.app.shapes.clear()
+
+    _rebind_on(monkeypatch, "HPCB_POOL_UEP", rebind)
+    res = await server._cancel(w.app, first.envelope.envelope_id, "abort")
+    words = res.notice or ""
+    assert res.status == "draining" and "nothing was cancelled" in words and "sent SIGTERM" not in words, words
+    assert "NOT ended" in words, words
+
+
+@_NEEDS_BASH
+async def test_r3_1_a_stop_binds_where_it_starts_and_a_rebind_after_its_question_cancels_nothing_on_b(slurm,  # noqa: F811
+                                                                                                    monkeypatch):
+    """The reviewer's probe: the stop had bound only at its Jobs-mode step; a re-bind after its question sent its
+    cancel to B's job 1002 and left A's 1001 running."""
+    from hpc_bridge import server
+
+    app = slurm.app
+    a_fac, a_runner = app.facility, app.test_runner
+    a = await _confirmed(app, command="sleep 3600", envelope={"cap": 20})
+    sched_b, _theirs, rebind = _facility_b(slurm)
+    rebind()
+    b = await _confirmed(app, command="sleep 3600", envelope={"cap": 20})
+
+    def rebind_a():
+        app.facility, app.machine = a_fac, "fakehpc"
+        app.state.endpoint_id = "fake-eid"
+        app.shapes.clear()
+        app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: a_runner
+
+    rebind_a()
+    real, fired = server._stop_question, []
+
+    async def question(*args, **kw):
+        out = await real(*args, **kw)
+        if out is None and not fired:
+            fired.append(1)
+            rebind()                     # connect_facility(B) lands after the stop's question
+        return out
+
+    monkeypatch.setattr(server, "_stop_question", question)
+    st = await server._stop_endpoint(app, jobs="cancel")
+    words = st.notice or ""
+    assert fired and sched_b.calls("scancel") == [] and slurm.sched.calls("scancel") == [], words
+    assert jobs._ledger(app).job(b.job.job_id)["state"] in jobs.JOB_LIVE
+    assert st.status == "draining" and st.reason == "endpoint_changed", st
+    assert "this call was for fakehpc, and the session is now bound to otherhpc" in words, words
+    assert jobs._ledger(app).envelope(b.envelope.envelope_id)["state"] == "open"   # B's admission never closed
+    assert a.job.job_id
+
+
+def test_r3_a_background_tasks_context_carries_no_calls_endpoint(tmp_path):
+    """`detached_context` clears the call's binding: a loop a call starts (a batch's, a campaign's, a swarm's) sends as
+    before, never refused for the call's endpoint (the mutant that left it bound passed every test)."""
+    from tests.test_batch_phase2a import _app
+
+    app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
+    with jobs.bound_call(app) as call:
+        assert jobs.CALL_ENDPOINT.get() is call
+        ctx = jobs.detached_context()
+        app.state.endpoint_id = "other-eid"                         # the session moves on; the loop runs on
+        assert jobs.call_changed(app) is not None                   # the call itself: refused
+        assert ctx.run(jobs.CALL_ENDPOINT.get) is None and ctx.run(jobs.call_changed, app) is None   # the loop: not
+
+
+def test_r3_a_nested_entry_keeps_the_outer_calls_endpoint(tmp_path):
+    """A nested entry (cancel → cancel_campaign, the stop → its Jobs-mode step) never re-binds to what is bound now."""
+    from tests.test_batch_phase2a import _app
+
+    app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
+    with jobs.bound_call(app) as outer:
+        app.state.endpoint_id = "other-eid"
+        with jobs.bound_call(app) as inner:
+            assert inner is outer and inner.endpoint == "fake-eid"
+            assert jobs.call_changed(app) is not None
+    assert jobs.CALL_ENDPOINT.get() is None

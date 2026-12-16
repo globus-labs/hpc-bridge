@@ -135,8 +135,18 @@ installed plugin only when that version changes); git tags mark releases.
     the user: their yes was for A" (an `adopt=X` re-called on B would have adopted B's job X); after a teardown,
     connect_facility first, and no envelope said to stay open once its admission closed. A block's yes given while
     the call was for A never starts B's block: the next `ensure_endpoint_up(confirm_spend=True)` on B answers B's own
-    question, with its terms, first (`AppCtx.ask_again_on`). An adoption asks whether the endpoint changed before it
-    reads a failure as a verdict. A background task gets no binding: its sends go as before.
+    question, with its terms, first — once: when those terms have been stated to the agent (a call without a yes),
+    the user's yes to them starts the block (`AppCtx.ask_again_on`, keyed by the agent, dropped by a re-bind or a
+    teardown; review round 3: the yes had been refused once more). An adoption asks whether the endpoint changed before
+    it reads a failure as a verdict. A background task gets no binding: its sends go as before. (Review round 3: the
+    stop binds where it starts — its question, swarms, campaigns, jobs, admission closing and release act on its own
+    facility or not at all, a move answered `draining`, `endpoint_changed` — where it had bound only at its Jobs-mode
+    step, so a re-bind after its question cancelled B's job and left A's running; a campaign's abort that was not sent
+    says its user endpoint and jobs were NOT ended, never "SIGTERM sent". Known, not fixed here (older than this PR,
+    vault `Modules/jobs.md`): a re-bind after a block's admission returned, during ensure_endpoint_up's steward and
+    earlier-blocks reads; status('camp-…')'s abort, the campaign loop's at-deadline abort and the teardown's campaign
+    stop, still unbound; the design that would close the class — connect_facility and teardown answering busy while a
+    bound call is in flight — written up for the user.)
   - a job.sh write a cold login worker never answered said "hpc-bridge's login channel did not answer (it came back
     cold_start: allocating nodes…)", which read as a block being allocated → "hpc-bridge's login channel is still
     starting: its login worker has not answered a check yet" (`jobs._no_answer_words`: the meter's plain words, the

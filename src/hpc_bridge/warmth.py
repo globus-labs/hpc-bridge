@@ -859,6 +859,7 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     app.shapes.clear()
     app.compute_choice.clear()  # chosen for this binding: a stop keeps them, a new binding or a teardown does not
     app.batch_quoted.clear()  # so are the derived blocks its answers quoted (review round 3: a yes after a re-bind)
+    app.ask_again_on.clear()  # and a fresh proposal owed after a re-bind (server._ensure_endpoint_up): this binding's
     # the session's env and what is known of its builds are the binding's too (block environments); a build still out
     # runs on to its end on the facility, and is found there by the next binding's own check (envs.ensure_built)
     app.env_spec = app.env_pending = app.env_note = None

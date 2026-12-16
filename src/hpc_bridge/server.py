@@ -601,16 +601,17 @@ async def _ensure_endpoint_up(
     (R2-S10). `agent` (swarm phase 2): the caller — a block another agent's yes covers is a spend question for it
     (nothing set or started) unless this call carries its own yes, which is then recorded as its.
 
-    A yes for a billed block on the facility a block's admission last met a re-bind to (`AppCtx.ask_again_on`) is not
-    taken: the yes that call carried was for the facility it started on, so this call asks the question of the
-    facility bound now, with its terms, first (jobs._changed_block; the follow-up PR's review round 2, item 5)."""
+    When this agent's block admission met a re-bind to another facility (jobs._changed_block: the yes it carried was
+    for the facility it started on), the facility bound now gets a fresh proposal: until its terms have been stated to
+    that agent — by a call without a yes, or by this one in its place — a yes of theirs for a billed block there is
+    answered with those terms instead (`AppCtx.ask_again_on`, keyed by the agent; the follow-up PR's review rounds 2–3,
+    item 5). Once stated, the user's yes starts the block."""
+    start_key = facility_key(app)
     afresh = ""
-    if confirm_spend and shape != "login" and app.ask_again_on is not None and app.ask_again_on == facility_key(app):
-        app.ask_again_on = None
+    if confirm_spend and shape != "login" and app.ask_again_on.get(agent.id) == start_key:
         confirm_spend = False
         afresh = (f"Not started: the last yes came under a block admission that was for another facility, and this is "
-                  f"{facility_key(app)}'s block — ask the user about these terms, then call again with "
-                  "confirm_spend=True. ")
+                  f"{start_key}'s block — ask the user about these terms, then call again with confirm_spend=True. ")
     if shape == DEFAULT_SHAPE and not confirm_spend and (other := _agent_not_covered(app, shape, agent)) is not None:
         return _another_agents_yes_status(app, other)
     since = time.monotonic()
@@ -699,6 +700,11 @@ async def _ensure_endpoint_up(
     if say_env:
         _said_landed(app, st)
     envs.mark_said(app, st.notice)
+    now_key = facility_key(app)
+    if st.reason == "endpoint_changed" and now_key != start_key and app.state.endpoint_id is not None:
+        app.ask_again_on[agent.id] = now_key   # the yes was for start_key: now_key's terms are stated before one counts
+    elif app.ask_again_on.get(agent.id) == now_key and st.status == "needs_confirmation" and st.block is not None:
+        del app.ask_again_on[agent.id]         # its terms stated to this agent: the user's yes to them now starts it
     if afresh:
         st.notice = f"{afresh}{st.notice or ''}"
     return st
@@ -2857,6 +2863,9 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
     alone, so never `down` while one of them bills); then the rest (`_stop_endpoint_rest`), which never asks: a kind
     that turned up after the ask, or whose read in it failed, is kept and named (the branch's review round 1: a race
     guard that asked after the stop had acted said "Nothing was changed", D7 again)."""
+    # the facility and endpoint this stop is for, snapshotted as it starts (as a teardown's `_Act` does): its question,
+    # its swarms, campaigns and jobs, `close_admission` and the release all act on them, or not at all (round 3, 1)
+    facility, eid, name = app.facility, app.state.endpoint_id, facility_key(app)
     given = {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms}
     if (bad := _bad_answer(app, "stop", given)) is not None:
         return bad
@@ -2897,13 +2906,32 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
             if (cold.status != "needs_confirmation" and not _has_login_shape(app) and warmth._prune_left(app)):
                 cold = earlier.combined([cold, await _stop_mep(app, None)])
             return cold   # its session_spend is the session's: the boundary fills it (`_fills_spend`), not a scratch's
-    if (ask := await _stop_question(app, "stop", given, agent, deadline=t0 + STOP_PRE_S)) is not None:
-        return ask   # nothing was changed: the one call that carries every answer acts
-    q, kept, cancelled, short = await _swarms_for_stop(app, swarms, "stop", agent, deadline=_stop_by(t0, "ends"))
-    if q is not None:
-        return q
-    st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
-    return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
+    with jobmode.bound_call(app, facility=facility, endpoint=eid, name=name, given=True):
+        if (moved := _stop_moved(app)) is not None:   # bound elsewhere while its login was checked
+            return moved
+        if (ask := await _stop_question(app, "stop", given, agent, deadline=t0 + STOP_PRE_S)) is not None:
+            return ask   # nothing was changed: the one call that carries every answer acts
+        if (moved := _stop_moved(app)) is not None:   # bound elsewhere after its question: none of its answers acts
+            return moved
+        q, kept, cancelled, short = await _swarms_for_stop(app, swarms, "stop", agent, deadline=_stop_by(t0, "ends"))
+        if q is not None:
+            return q
+        if (moved := _stop_moved(app)) is not None:
+            return moved
+        st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
+        return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
+
+
+def _stop_moved(app: AppCtx) -> EndpointStatus | None:
+    """A stop whose session moved off the facility and endpoint it started on (jobs.CALL_ENDPOINT): nothing more of it
+    is done — `draining`, spend not confirmed stopped, in the words of what changed (jobs.endpoint_changed_words: on
+    another facility, never to be repeated there without asking the user) — else None."""
+    if jobmode.call_changed(app) is None:
+        return None
+    words = jobmode.endpoint_changed_words(app, jobmode.CALL_ENDPOINT.get(), done="this stop did nothing more")
+    return EndpointStatus(status="draining", reason="endpoint_changed", block_state="cold",
+                          endpoint_id=app.state.endpoint_id, spend_stopped=None,
+                          notice=f"The stop is not done: {words}. What it was for can still bill.")
 
 
 async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
@@ -3081,6 +3109,8 @@ async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None =
         return max(0.5, min(cap, until - time.monotonic()))
 
     async def release() -> EndpointStatus:   # the release: what is left before the last read's share
+        if (moved := _stop_moved(app)) is not None:   # never the release of the endpoint bound now (round 3, 7)
+            return moved
         return await _stop_endpoint_blocks(app, deadline=_stop_by(t0, "release"))
 
     # 1. read only: a stop that ASKS changes nothing — no adoption, no admission closed (review r3)
@@ -3095,6 +3125,8 @@ async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None =
               file=sys.stderr)
         return jobmode.ledger_unreadable(await release(), exc)
     choice = jobs or "late"   # not in the stop's question: kept, and said so
+    if (moved := _stop_moved(app)) is not None:   # nothing closed, cancelled or kept for the facility bound now
+        return moved
     if live and app.state.endpoint_id is None:
         return jobmode.stop_without_channel(app, live, choice)
     # 2. it proceeds: admission closes FIRST — a submit_job while the blocks are released is proposed afresh (r2, P5)
@@ -3111,6 +3143,8 @@ async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None =
     except TimeoutError:
         return jobmode.unconfirmed(await release(), "what of ours can still bill was not read again after the "
                                                     "approved commands' jobs were adopted")
+    if (moved := _stop_moved(app)) is not None:
+        return moved
     if live and choice == "cancel":
         try:
             cancel = await asyncio.wait_for(jobmode.cancel_for_stop(app, live), left(25.0))

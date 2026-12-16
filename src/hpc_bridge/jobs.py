@@ -575,16 +575,17 @@ NOT_SENT = "not sent: the session's endpoint is not the one this call started on
 
 
 @contextlib.contextmanager
-def bound_call(app: AppCtx, *, facility: Any = None, endpoint: str | None = None,
+def bound_call(app: AppCtx, *, facility: Any = None, endpoint: str | None = None, name: str | None = None,
                given: bool = False) -> Iterator[CallEndpoint]:
-    """`CALL_ENDPOINT` for what runs inside: the facility and endpoint bound now — or the ones `given` (a teardown's,
-    snapshotted before its ask) — unless an outer entry of this call set it already (that one stands)."""
+    """`CALL_ENDPOINT` for what runs inside: the facility and endpoint bound now — or the ones `given` (a stop's or a
+    teardown's, snapshotted when it started, with its facility's `name`) — unless an outer entry of this call set it
+    already (that one stands: a nested entry never re-binds to what is bound now)."""
     held = CALL_ENDPOINT.get()
     if held is not None:
         yield held
         return
     call = CallEndpoint(facility if given else app.facility, endpoint if given else app.state.endpoint_id,
-                        facility_key(app))
+                        name if given and name is not None else facility_key(app))
     mark = CALL_ENDPOINT.set(call)
     try:
         yield call
@@ -3415,6 +3416,10 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
             r = await pool.cancel_campaign(app, cp["id"], mode)
             if r.status != "down":
                 camp_left.append(r)
+    if (changed := call_changed(app)) is not None:   # its campaigns' ends not sent: said as such, nothing read after
+        out = _changed_cancel(ident, mode, live, changed)
+        out.notice = " ".join([out.notice or "", *(r.notice or r.id for r in camp_left + fac_left)])
+        return out
     await tick(app, envelope_ids=[eid])
     rows = [led.job(j["id"]) or j for j in rows]
     if acting:   # a job the cancel's own read lists no more has ended, whatever the accounting says yet (#367)
@@ -4165,15 +4170,13 @@ async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, con
 def _changed_block(app: AppCtx, exc: EndpointChanged) -> EndpointStatus:
     """A block's admission whose reading met a changed endpoint: nothing reserved or started. On the same facility (a
     rebuild or repair) the same call again is the same request; on another — the yes this call carried was for the
-    facility it started on — the next ensure_endpoint_up(confirm_spend=True) for the facility bound now answers that
-    facility's own question first, with its terms (`AppCtx.ask_again_on`: a fresh proposal, review round 2, item 5)."""
+    facility it started on — the facility bound now gets a fresh proposal first: its terms, stated to the agent before
+    a yes of theirs counts there (server._ensure_endpoint_up, `AppCtx.ask_again_on`; review rounds 2–3, item 5)."""
     if exc.same_facility:
         again = " Call ensure_endpoint_up again with the same arguments."
     else:
-        if app.state.endpoint_id is not None:
-            app.ask_again_on = facility_key(app)
-        again = (" Ask the user about the block of the facility bound now before any yes: the next ensure_endpoint_up "
-                 "for it states its terms and asks first.")
+        again = (" Ask the user about the block of the facility bound now before any yes: ensure_endpoint_up without "
+                 "confirm_spend states its terms.")
     return EndpointStatus(status="needs_confirmation", reason="endpoint_changed", block_state="cold",
                           endpoint_id=app.state.endpoint_id, notice=f"Nothing was started: {exc}.{again}")
 
@@ -4655,7 +4658,10 @@ def keep_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> None:
 
 def close_admission(app: AppCtx) -> None:
     """After any stop nothing more is admitted: this facility's admitting envelopes close (draining while a job of
-    theirs can still bill); a confirmed block's reservation ends with the block."""
+    theirs can still bill); a confirmed block's reservation ends with the block. Inside a bound call whose endpoint is
+    no longer the session's, nothing: the facility bound now is not the one the stop was for (review round 3)."""
+    if call_changed(app) is not None:
+        return
     led = _ledger(app)
     try:
         for e in led.envelopes(facility=facility_key(app)):

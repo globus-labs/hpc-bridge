@@ -2304,12 +2304,14 @@ async def _login(app: AppCtx, cmd: str) -> str:
 class Ended:
     """What a channel's `end` said: its own words, the pool's user endpoint when it found one, and whether a pid file
     named a process that was not it (nothing was signalled there). `cancelled` (StewardChannel): each job a steward's
-    `end()` was accepted for → (the agent, our clock when it answered)."""
+    `end()` was accepted for → (the agent, our clock when it answered). `changed`: not sent at all — the session's
+    endpoint is not the one the call started on (jobs.EndpointChanged): the refusal, which says what changed."""
 
     said: str
     uep_id: str | None = None
     stale: bool = False
     cancelled: dict[str, tuple[str, float]] = field(default_factory=dict)
+    changed: jobs.EndpointChanged | None = None
 
 
 class StopChannel(Protocol):
@@ -2341,6 +2343,8 @@ class LoginShapeChannel:
     async def end(self, app: AppCtx, camp: dict[str, Any]) -> Ended:
         try:
             said = await _login(app, abort_cmd(scheduler_of(app), str(camp["endpoint_id"]), int(camp["token"])))
+        except jobs.EndpointChanged as exc:   # not sent anywhere: the answer says so, never "SIGTERM sent" (round 3)
+            return Ended(str(exc), changed=exc)
         except Exception as exc:  # noqa: BLE001 - not sent: the listing says what is left
             said = f"{type(exc).__name__}: {exc}"
         m = re.search(r"^HPCB_POOL_UEP ([0-9a-fA-F-]{36}) ", said, re.M)
@@ -2350,6 +2354,8 @@ class LoginShapeChannel:
         try:
             return parse_listing(await _login(app, listing_cmd(scheduler_of(app), str(camp["endpoint_id"]),
                                                                int(camp["token"]))))
+        except jobs.EndpointChanged as exc:   # not read: never `down`, and said as not sent
+            return Listing(False, said=str(exc))
         except Exception as exc:  # noqa: BLE001 - not read: never `down`
             return Listing(False, said=f"{type(exc).__name__}: {exc}")
 
@@ -2685,6 +2691,13 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
         if e is None or e["state"] not in ENVELOPE_ADMITTING:   # nothing can resume it: closed, so its envelope can
             camp = _set_state(app, camp, "drained", reason="drained")
             over = True
+    if ended.changed is not None:   # the abort's end and listing were not sent: nothing on the facility was ended
+        again = f" Call cancel('{cid}', '{mode}') again." if ended.changed.same_facility else ""
+        return CancelResult(id=cid, status="draining", mode=mode,  # type: ignore[arg-type]
+                            backlog_dropped=dropped, in_flight=holding,
+                            notice=(f"{cid}: its user endpoint and its jobs were NOT ended — {ended.changed}. It "
+                                    f"admits nothing more (its config retired, {dropped} backlog row(s) cancelled "
+                                    f"here), and what it runs can still bill.{again}"))
     if mode == "abort":
         word = (f"aborted: its config retired, {dropped} backlog row(s) cancelled, its user endpoint sent SIGTERM and "
                 "its jobs cancelled (the session's block, other campaigns and Jobs-mode jobs untouched)")

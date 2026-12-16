@@ -863,9 +863,11 @@ class AppCtx:
     # job ids this process is admitting right now (reserved, not yet submitted): a stop or cancel meanwhile asks the
     # admission to give up (`cancel_requested`) and counts the job as one that can still bill (review B2)
     jobs_admitting: set[str] = field(default_factory=set)
-    # the facility (its key) whose next ensure_endpoint_up(confirm_spend=True) on a billed shape asks the user first: a
-    # block's admission met a re-bind to it, so the yes that call carried was for another facility (jobs._changed_block)
-    ask_again_on: str | None = None
+    # agent id -> the facility (its key) whose next ensure_endpoint_up(confirm_spend=True) from that agent on a billed
+    # shape states that facility's terms first: the agent's block admission met a re-bind to it, so the yes it carried
+    # was for another facility (server._ensure_endpoint_up). Cleared once those terms are stated to that agent, and by a
+    # re-bind or a teardown (warmth._drop_all_shapes)
+    ask_again_on: dict[str, str] = field(default_factory=dict)
     # the envelopes this session proposed and the user has not yet said yes to (jobs._proposal_key -> the cap shown,
     # what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
     jobs_proposals: dict[tuple, dict] = field(default_factory=dict)
