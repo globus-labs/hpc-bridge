@@ -8,21 +8,34 @@
 //   ctrl+o, and VS Code's table already leads with `summary` (Layer 1).
 // - ToolUse on a phone: the row as the engine draws it, and the summary as one quiet line under it (nothing hidden).
 // - ToolGroup on the terminal (the folded "Called plugin:hpc-bridge:endpoint 3 times"): the latest call's summary
-//   and the count, for a run of hpc-bridge calls alone; ctrl+o unfolds it as before.
-// - The status line: the bound facility, the compute block while it is up or coming up, the session's spend.
+//   and the count of hpc-bridge's calls, for a run of them alone or with Claude Code's own loaders (ToolSearch,
+//   WaitForMcpServers) in it; ctrl+o unfolds it as before.
+// - The band above the prompt: one dim row of the mod's own, the bound facility, the compute block while it is up or
+//   coming up, the session's spend; no row while there is nothing to say.
+//
+// HPC_BRIDGE_DISPLAY_DEBUG=1 adds a diagnostic: each folded run the ToolGroup hook hears, and whether it drew the run
+// or left it to the engine, written to the debug log alone (`claude --debug-file <path>`): tool names and flags,
+// never a call's input or output.
 //
 // Where mods are off (an older Claude Code, a `-p` run that draws nothing) the plugin works as before: this module
 // is one more entry in hooks.json, beside the credential guard. The vault's Modules/display-mod.md says more.
 
 import type { Register } from 'claude-code'
 
-import { HPC_TOOL, asksThePerson, groupLine, nextBound, readAnswer, statusText, toolName } from './answer'
+import { HPC_TOOL, asksThePerson, bandText, groupLine, nextBound, ourCalls, readAnswer, toolName } from './answer'
 import type { Bound } from './answer'
 
 export const register: Register = on => {
-  // What the status line says. It starts over on a reload: the block and the spend return with the next answer that
+  // What the band row says. It starts over on a reload: the block and the spend return with the next answer that
   // carries them, the facility with the next connect.
   let bound: Bound = {}
+  let isDiagnosing = false // HPC_BRIDGE_DISPLAY_DEBUG=1, read as the session starts
+
+  on('session.start', async ($, e, next) => {
+    isDiagnosing = (await $.env.get('HPC_BRIDGE_DISPLAY_DEBUG')) === '1'
+
+    return next(e)
+  })
 
   on('ui.render', { component: 'ToolResult', props: { tool: HPC_TOOL } }, ($, e, next) => {
     const isBrief = e.surface === 'terminal' && e.props.isExpanded !== true && !e.props.isErrored
@@ -59,8 +72,15 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'ToolGroup', props: { calls: { tool: HPC_TOOL } } }, ($, e, next) => {
     const p = e.props
-    const isOurs = p.isCallsOnly === true && p.calls.every(call => HPC_TOOL.test(call.tool))
-    const line = e.surface === 'terminal' && isOurs && !p.isExpanded ? groupLine(p.calls) : undefined
+    const ours = p.isCallsOnly === true ? ourCalls(p.calls) : undefined
+    const line = e.surface === 'terminal' && ours !== undefined && !p.isExpanded ? groupLine(ours) : undefined
+    if (isDiagnosing) {
+      const flags = (call: (typeof p.calls)[number]) => `${call.tool}${call.isRunning ? ' running' : ''}`
+        + `${call.isErrored ? ' errored' : ''}${readAnswer(call.output) === undefined ? '' : ' readable'}`
+      $.ui.log(`hpc-bridge display: ToolGroup surface=${e.surface} active=${p.isActive} expanded=${p.isExpanded} `
+        + `callsOnly=${p.isCallsOnly ?? '-'} calls=[${p.calls.map(flags).join(', ')}] `
+        + `drawn=${line === undefined ? 'engine' : `hpc-bridge (${line.count})`}`, { to: 'debug' })
+    }
     if (line === undefined) {
       return next(e)
     }
@@ -74,21 +94,33 @@ export const register: Register = on => {
     )
   })
 
-  // The status line follows each successful answer. This hook only reads what the call answered: it hands the call
-  // on unchanged and returns its result at once, as it came; the line is set after, without holding the call, and if
-  // anything here fails, the call's own result stands (.catch).
+  // The band above the prompt: this plugin's own row, dim, while there is something to say; no row (next) otherwise.
+  on('ui.render', { component: 'AbovePrompt' }, ($, e, next) => {
+    const text = bandText(bound)
+    if (text === undefined || e.props.hasSurvey) {
+      return next(e)
+    }
+    const { Text } = $.ui.resolve(e)
+
+    return (
+      <Text dimColor wrap="truncate-end">
+        {text}
+      </Text>
+    )
+  })
+
+  // The band row follows each successful answer. This hook only reads what the call answered: it hands the call on
+  // unchanged and returns its result at once, as it came; a changed row is redrawn, and if anything here fails, the
+  // call's own result stands (.catch).
   on('tool.call', { tool: HPC_TOOL }, async ($, e, next) => {
     const ran = await next(e)
     const answer = ran.deny === undefined && ran.isError !== true ? readAnswer(ran.result) : undefined
     if (answer !== undefined) {
+      const before = bandText(bound)
       bound = nextBound(bound, toolName(e.tool), e, answer)
-      void $.session.surfaces()
-        .then(surfaces => {
-          if (surfaces.length > 0) {
-            $.ui.status(statusText(bound)) // the latest line, whichever call settles last; nothing in a plain -p run
-          }
-        })
-        .catch(() => undefined)
+      if (bandText(bound) !== before) {
+        $.ui.invalidate('ui.render')
+      }
     }
 
     return ran

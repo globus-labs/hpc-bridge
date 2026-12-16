@@ -124,6 +124,13 @@ def test_the_facility_snippet_names_no_version_so_a_build_changes_no_config(monk
     assert stewards.shipped_sha() == hashlib.sha256(b"# another build of counterpart.py\n").hexdigest()
 
 
+# The steward's stand-in (the venv's python): it notes its parent and arguments in `ran`, written WHOLE (a new file, then
+# a rename): a test that waits for `ran` to exist then reads all of it — `echo … > ran` made the file before it
+# wrote the line, and a loaded test run read it empty (2026-12-15: "expected at least 2, got 0").
+_RAN_STUB = ('#!/bin/sh\nd="$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID"\n'
+             'echo "$PPID $*" > "$d/ran.new" && mv "$d/ran.new" "$d/ran"\nsleep 60\n')
+
+
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 def test_the_facility_snippet_waits_for_its_own_blocks_lay_down_then_starts_the_steward_as_a_direct_child(tmp_path):
     """The first block on a facility home starts before its lay-down lands — and the home may already hold an OLDER
@@ -135,7 +142,7 @@ def test_the_facility_snippet_waits_for_its_own_blocks_lay_down_then_starts_the_
     nh = home / ".hpc-bridge" / "counterpart"
     (nh / "venv" / "bin").mkdir(parents=True)
     py = nh / "venv" / "bin" / "python"
-    py.write_text('#!/bin/sh\necho "$PPID $*" > "$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID/ran"\nsleep 60\n')
+    py.write_text(_RAN_STUB)
     py.chmod(0o755)
     for older in ("venv/.ready", "counterpart.json", "counterpart.py", "laid"):   # an older install, the home's mark
         (nh / older).write_text("{}")
@@ -176,7 +183,7 @@ def test_a_requeued_session_block_starts_its_steward_on_its_earlier_runs_lay_dow
     nh = tmp_path / "home" / ".hpc-bridge" / "counterpart"
     (nh / "venv" / "bin").mkdir(parents=True)
     py = nh / "venv" / "bin" / "python"
-    py.write_text('#!/bin/sh\necho "$PPID $*" > "$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID/ran"\nsleep 60\n')
+    py.write_text(_RAN_STUB)
     py.chmod(0o755)
     (nh / "jobs" / "4242").mkdir(parents=True)
     (nh / "jobs" / "4242" / "laid").touch()             # the earlier run's lay-down marked this job
@@ -836,19 +843,24 @@ def test_install_cmd_for_a_compute_node_falls_back_to_the_workers_python_and_the
 def test_lay_down_writes_the_credential_0600_with_its_expiry_and_starts_the_install_without_waiting(tmp_path,
                                                                                                   monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    started = time.monotonic()
-    got = counterpart.lay_down(node_install.COUNTERPART_DIR, TOKEN, 2_000_000_000.0,
-                               'sleep 2; echo ran > "$HOME/.hpc-bridge/counterpart/ran"')
-    assert time.monotonic() - started < 1.5                                   # it returns at once
-    assert got["install"] == "started" and got["credential"] == "0600" and TOKEN not in json.dumps(got)
+    # the install ends only once the test says (`go`, at most 30 s), and writes `ran` whole (a rename): lay_down
+    # returning while it still waits is "it returns at once" — never a wall-clock bound, which a loaded run outlasted
     d = tmp_path / ".hpc-bridge" / "counterpart"
+    install = ('i=0; while [ ! -e "$HOME/.hpc-bridge/counterpart/go" ] && [ "$i" -lt 600 ]; do sleep 0.05; '
+               'i=$((i + 1)); done; [ -e "$HOME/.hpc-bridge/counterpart/go" ] && '
+               'echo ran > "$HOME/.hpc-bridge/counterpart/ran.new" && '
+               'mv "$HOME/.hpc-bridge/counterpart/ran.new" "$HOME/.hpc-bridge/counterpart/ran"')
+    got = counterpart.lay_down(node_install.COUNTERPART_DIR, TOKEN, 2_000_000_000.0, install)
+    assert not (d / "ran").exists()                                          # back while its install still waits
+    assert got["install"] == "started" and got["credential"] == "0600" and TOKEN not in json.dumps(got)
     assert stat.S_IMODE(d.stat().st_mode) == 0o700
     cred = d / "credential"
     assert stat.S_IMODE(cred.stat().st_mode) == 0o600 and cred.read_text().strip() == TOKEN
     assert float((d / "credential.exp").read_text()) == 2_000_000_000.0
     assert counterpart.usable_credential(str(cred), now=1_999_999_000.0) == TOKEN
     assert counterpart.usable_credential(str(cred), now=2_000_000_000.0) is None   # past its stated expiry
-    deadline = time.monotonic() + 10
+    (d / "go").touch()                                                        # its install may end now
+    deadline = time.monotonic() + 30
     while not (d / "ran").exists() and time.monotonic() < deadline:
         time.sleep(0.1)
     assert (d / "ran").read_text().strip() == "ran"                           # the install ran, in the background

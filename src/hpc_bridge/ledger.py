@@ -770,7 +770,7 @@ SAMPLES_KEPT = 1440   # a steward's newest samples kept: a day at one a minute
 # still bill is LIVE (a reserved row has not reached the scheduler yet but may at any moment; a held hand submit is ours
 # until released or cancelled).
 JOB_LIVE = ("reserved", "submit_unknown", "held", "queued", "running")
-JOB_ENDED = ("done", "failed", "cancelled", "refused")
+JOB_ENDED = ("done", "failed", "cancelled", "refused", "ended")   # ended: how not known (jobs._end_unlisted)
 ENVELOPE_ADMITTING = ("open", "exhausted")
 
 _TASK_FIELDS = ("rc", "tail", "stderr_tail", "stdout_path", "stdout_bytes", "truncated", "job_id", "host", "workers",

@@ -166,9 +166,11 @@ def _no_client_view_in_unit_tests(monkeypatch, request):
     developer's ~/.ssh/config nor the network: no host has an ssh-config block (a name is its own HostName, port 22) and
     every host answers, so the pin's other rules are what is under test. A test that models the client itself (a fake
     `ssh` on PATH, a fake `socket.create_connection`) is marked `client_view`."""
+    from hpc_bridge.facility import remote
+
+    monkeypatch.setattr(remote, "_SSH_SEEN", {})   # what `ssh -G` answered: each test starts with none
     if request.node.get_closest_marker("client_view"):
         return
-    from hpc_bridge.facility import remote
 
     monkeypatch.setattr(remote, "_ssh_config", lambda host: {})
     monkeypatch.setattr(remote, "_tcp_answers", lambda host, port, timeout_s=3.0: True)

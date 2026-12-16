@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+from collections import deque
 from collections.abc import Callable, Collection
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from typing import Any, Literal
 from .catalog.entry import CatalogEntry
 from .config import STEWARDS_DEFAULT, TELEMETRY_DEFAULT
 from .facility.base import Facility
+from .issue_report import RECENT_KEPT, RecentCall
 from .lifecycle import EndpointState
 from .login import LoginFlow
 from .models import FacilityDetails, Submission, TermsOrigin
@@ -211,6 +213,10 @@ class ShapeRuntime:
     # them when the session's spend is read (cost._total_session_spend).
     spend_accrued: float = 0.0
     last_canary: CanaryResult | None = None
+    # A host sleep was found since this shape's open poll handles last proved anything (warmth.note_wake): until each
+    # is looked up by task id (warmth._prove_handles), an open handle is no proof the block is up — its future may be
+    # pending on a result stream the sleep ended, for a block that ended during it (review round 2, S3).
+    handles_unproven: bool = False
     # Set when user_endpoint_config changed under a live runner (e.g. a new partition): the
     # cached Executor captured the old config at build time, so _runner_for must rebuild it.
     runner_stale: bool = False
@@ -699,6 +705,10 @@ class AppCtx:
     # The call that asked for the code, for complete_preauth's "now call X again" — connect_facility by default;
     # teardown_endpoint when the teardown gate asked (it is the one post-bootstrap op that must SSH).
     preauth_resume: str | None = None
+    # A shared connection (ControlMaster) this session went over to a PINNED login node, by the ssh alias it belongs to
+    # (server._login_gate records the teardown's): a bring-up on that alias rides it while it is open, instead of
+    # asking the user to sign in again for the alias itself — whose socket is another (`%C` hashes the HostName).
+    pinned_masters: dict[str, Any] = field(default_factory=dict)
     # A teardown whose login-node ops (gce stop + delete over SSH) outlived one tool call's wait: the ops run on in
     # this task; the next teardown_endpoint call reports its result (or waits again). See server._teardown_endpoint.
     teardown_task: asyncio.Task[Any] | None = None
@@ -819,6 +829,11 @@ class AppCtx:
     id_watchers: dict[str, asyncio.Task] = field(default_factory=dict)
     # serializes provision / runner-swap / teardown so concurrent tool calls can't race AppCtx state
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The host-sleep counter as the last tool call read it (warmth.sleep_counter: seconds this machine has slept since
+    # boot, as far as its clocks say), and what the next tool answer says of a sleep found since (warmth.note_wake):
+    # the result connections renewed. Said once.
+    sleep_mark: float | None = None
+    wake_note: str | None = None
     # Batch phase 1 (hpc_bridge.batch): this process's live part of each batch it holds the lease of (by id), the
     # durable ledger (opened on first use), this process's lease identity, and whether each batch gets a background
     # admission/collection loop (tests drive `batch.tick` themselves).
@@ -846,6 +861,11 @@ class AppCtx:
     # Whether the stewards also sample their node and job once a minute (config.telemetry, read once as
     # server.TELEMETRY; hpc_bridge.telemetry): it rides the stewards, so with stewards off it does nothing.
     telemetry: bool = TELEMETRY_DEFAULT
+    # The last tool calls' outcomes (issue_report.RecentCall: the tool, its one-line summary, its notice), newest last,
+    # kept for a bug report (report_issue: the summaries always, the notices only in the user's opt-in excerpt). Filled
+    # at the tool boundary (server._install_recent); in memory only, never written.
+    recent_calls: deque[RecentCall] = field(default_factory=lambda: deque(maxlen=RECENT_KEPT), repr=False,
+                                            compare=False)
     # Batch phase 2a (hpc_bridge.jobs): this server's session — minted once per server lifespan, it is what an envelope
     # belongs to (a later session, a restarted server included, asks again); and the Jobs-mode meter's last reading.
     session_token: str = field(default_factory=lambda: secrets.token_hex(8))
@@ -853,6 +873,11 @@ class AppCtx:
     # job ids this process is admitting right now (reserved, not yet submitted): a stop or cancel meanwhile asks the
     # admission to give up (`cancel_requested`) and counts the job as one that can still bill (review B2)
     jobs_admitting: set[str] = field(default_factory=set)
+    # agent id -> the facility (its key) whose next ensure_endpoint_up(confirm_spend=True) from that agent on a billed
+    # shape states that facility's terms first: the agent's block admission met a re-bind to it, so the yes it carried
+    # was for another facility (server._ensure_endpoint_up). Cleared once those terms are stated to that agent, and by a
+    # re-bind or a teardown (warmth._drop_all_shapes)
+    ask_again_on: dict[str, str] = field(default_factory=dict)
     # the envelopes this session proposed and the user has not yet said yes to (jobs._proposal_key -> the cap shown,
     # what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
     jobs_proposals: dict[tuple, dict] = field(default_factory=dict)

@@ -9,6 +9,11 @@ import time
 from ..context import AppCtx, DroppedConfigError, LeftBlock, _has_login_shape, _idle_release_s
 from ..login import LOGIN_EXPIRED, LoginExpiredError, LoginNeededError, login_expired
 
+# How the busy-session refusal (notices.outcomes._busy_session_outcome) starts: nothing ran, because another command
+# holds the session — no answer, so never a verdict (jobs._no_answer reads a login-shape outcome by them).
+BUSY_INTERNAL_HEAD = "the login channel is busy, not cold"
+BUSY_IN_CALL_HEAD = "Nothing was run: session "
+
 
 def _idle_window_text(app: AppCtx) -> str:
     """The idle-release window as the agent should relay it: a number only when it is KNOWN. A facility endpoint's

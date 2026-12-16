@@ -761,6 +761,7 @@ class RestResult:
     state: str              # success | failed | pending
     result: Any = None
     error: str = ""
+    completed_at: float | None = None   # the service's completion time (unix seconds), when it gives one
 
 
 def collect_rest(client: Any, task_ids: list[str]) -> dict[str, RestResult]:
@@ -778,15 +779,17 @@ def collect_rest(client: Any, task_ids: list[str]) -> dict[str, RestResult]:
             out[tid] = RestResult("pending")
             continue
         status = str(d.get("status") or "").lower()
+        done_at = _num(d.get("completion_t"))
         if "exception" in d or status == "failed":
-            out[tid] = RestResult("failed", error=str(d.get("exception") or d.get("reason") or "failed"))
+            out[tid] = RestResult("failed", error=str(d.get("exception") or d.get("reason") or "failed"),
+                                  completed_at=done_at)
         elif status == "success" and "result" in d:
             try:
                 res = ser.deserialize(d["result"]) if ser is not None else d["result"]
             except Exception as exc:  # noqa: BLE001 - an unreadable result is a failed collection, not a crash
-                out[tid] = RestResult("failed", error=f"the result could not be read: {exc}")
+                out[tid] = RestResult("failed", error=f"the result could not be read: {exc}", completed_at=done_at)
                 continue
-            out[tid] = RestResult("success", result=res)
+            out[tid] = RestResult("success", result=res, completed_at=done_at)
         else:
             out[tid] = RestResult("pending")
     return out

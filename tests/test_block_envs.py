@@ -568,6 +568,43 @@ def test_two_login_builds_at_once_leave_one_env_and_nothing_else(tmp_path):
         assert _venvs(tmp_path) == 1
 
 
+def test_a_build_never_moves_aside_the_env_another_build_claimed_after_its_check(tmp_path):
+    """The race behind the flake above (2026-12-16; the code review 2026-12's logged one), made to happen every time:
+    with no lock held (no `flock`, or its wait ran out: a `flock` that fails), build B re-checks the path (gone), then
+    build A claims it, then B goes on. B must leave A's claim in place — its rename finds it, and it discards its own —
+    never move it aside as a partly purged env (which answered A FAILED, or left a `.broken.` copy beside it). Each
+    build is the shipped script with one wait put in (its copy, as tests lower a shipped file's constants)."""
+    from hpc_bridge import envs
+
+    spec = envs.parse({"requirements": REQS})
+    key = envs.env_key(spec)
+    env = _box(tmp_path)
+    _tool(tmp_path / "uvbin", "flock", "exit 1")   # the lock's wait ran out: both builds go on unlocked
+    checked = tmp_path / "b.checked"
+
+    def wait_for(path: str) -> str:   # at most 30 s, then the build stops (exit 97, no answer line): never passes silently
+        return (f'__w=0; while [ ! -e "{path}" ] && [ "$__w" -lt 600 ]; do sleep 0.05; __w=$((__w + 1)); done; '
+                f'[ -e "{path}" ] || exit 97\n')
+
+    def script(token: str, before: str, wait: str) -> str:
+        text = envs.build_script(spec, key=key, root=str(tmp_path / "envs"), python=PY, token=token)
+        assert text.count(before) == 1, before
+        return text.replace(before, wait + before)
+
+    # A: its own last check and claim only once B has made its last check
+    a = script("t1", "# another build of this env (no flock", wait_for(str(checked)))
+    # B: once its last check is made (the path gone), it goes on only when A's claim is there
+    b = script("t2", "# a partly purged env is moved aside", f': > "{checked}"\n' + wait_for('$__hb_d'))
+    procs = [subprocess.Popen([_BASH, "-c", s], env=env, cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) for s in (a, b)]
+    outs = [p.communicate(timeout=120)[0] for p in procs]
+    assert [p.returncode for p in procs] == [0, 0], outs   # 97: an interleaving that never happened
+    built = [envs.parse_build(o) for o in outs]
+    assert all(bt is not None and bt.ok and bt.path == str(tmp_path / "envs" / f"{key}-{ARCH}") for bt in built), outs
+    assert _beside(tmp_path / "envs") == [f"{key}-{ARCH}"]   # no `.broken.` copy, no `.failed` mark
+    assert built[1].cached is False and _venvs(tmp_path) == 2   # both built; B's own was the one discarded
+
+
 def test_a_build_cut_off_midway_leaves_no_half_claimed_env(tmp_path):
     """A build killed in the middle (a teardown stopping the endpoint, the login node's own reaper) leaves only its own
     hidden build directory beside the root — never a `<key>-<arch>` an activation would take for the env — and the

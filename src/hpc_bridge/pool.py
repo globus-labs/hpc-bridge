@@ -282,7 +282,7 @@ def abort_cmd(scheduler: str, eid: str, token: Any) -> str:
             'case "$a" in *"uep.$e.$i"*) if kill -TERM "$p" 2>/dev/null; then echo "HPCB_POOL_UEP $i $p term"; '
             'else echo "HPCB_POOL_UEP $i $p refused"; fi;; *) echo "HPCB_POOL_UEP $i $p stale";; esac; '
             'else echo "HPCB_POOL_UEP $i $p gone"; fi; done; ')
-    return term + _release_cmd(scheduler, eid, only=((), (n,)))
+    return term + _release_cmd(scheduler, eid, only=((), (n,))) + "\necho HPCB_POOL_ABORT_END"   # its end marker
 
 
 def listing_cmd(scheduler: str, eid: str, token: Any) -> str:
@@ -759,6 +759,8 @@ async def _deadline_local(app: AppCtx, deadline: float) -> tuple[str | None, tup
     cmd = f'{jobs.local_time_sh(deadline)}; echo "HPCB_DEADLINE ${{__dl:-}}"'
     try:
         out = await jobs._login(app, cmd)
+    except jobs.EndpointChanged:   # not sent: the open's entry answers busy / endpoint_changed (round 2)
+        raise
     except Exception as exc:  # noqa: BLE001 - not said: the caller answers busy
         return None, ("deadline_unread", f"the login node did not say the deadline in its own local time "
                                          f"({type(exc).__name__}: {exc})")
@@ -1259,14 +1261,23 @@ def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spe
     mnb = _narrowed((e or {}).get("max_nodes_per_block"), req.max_nodes_per_block) if e else req.max_nodes_per_block
     if mnb and spec.nodes > int(mnb):
         return f"{spec.nodes} nodes is over the envelope's max_nodes_per_block {int(mnb)}"
-    theirs = json.loads((e or {}).get("partitions") or "[]") if e else []
-    parts = ([x for x in theirs if not req.partitions or x in req.partitions] if theirs else
+    allowed = json.loads((e or {}).get("partitions") or "[]") if e else []
+    parts = ([x for x in allowed if not req.partitions or x in req.partitions] if allowed else
              list(req.partitions or []))
     if parts and spec.partition and spec.partition not in parts:
         return f"partition {spec.partition!r} is not one the envelope allows ({', '.join(parts)})"
     return None
 
 
+def _changed_open(exc: jobs.EndpointChanged) -> CampaignResult:
+    """An open_campaign one of whose sends was refused because the session's endpoint changed under it: nothing
+    opened, recorded or reserved — `busy`, `endpoint_changed`, the same call again only on the same facility."""
+    again = " Call open_campaign again with the same arguments." if exc.same_facility else ""
+    return CampaignResult(phase="busy", reason="endpoint_changed", notice=f"Not opened, and not refused: {exc}.{again}")
+
+
+@jobs.says_ssh_rides   # its envelope's first reading may go over an SSH connection already open: said (review r1, E)
+@jobs.binds_call_endpoint(lambda exc, app, **_kw: _changed_open(exc))   # its sends: the endpoint it started on
 async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
                         campaign_id: str | None = None, agent_id: str = "", exclude_jobs: Any = None
                         ) -> CampaignResult:
@@ -1431,7 +1442,12 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
     campaign keeps whole."""
     led = _led(app)
     if not plan.facility:   # a facility endpoint's scheduler is never read (no channel): its envelope said so
-        e, wait = await jobs.first_reading(app, e, call="open_campaign", done="opened")
+        try:
+            e, wait, _read = await jobs.first_reading(app, e, call="open_campaign", done="opened")
+        except jobs.LoginRefusal as exc:   # no Globus login works: refused as submit_job's, the yes kept
+            return _refused("no_login", jobs.login_refusal_words(e, str(exc)[:1000], call="open_campaign",
+                                                                 nothing="Refused, nothing was opened:"),
+                            terms=plan.terms, envelope=jobs.envelope_info(app, e))
         if wait is not None:
             return _busy(app, e, plan, wait)
     if (why := jobs.unit_refusal(e, plan.unit, call="open_campaign")) is not None:   # a yes cannot fix it: refused
@@ -1476,6 +1492,8 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
             stewards.set_key(runtime, stewards.key_of(prep.placement.mailbox, cid))
         wire = getattr(app.facility, "dispatch_uec", lambda d: d)(runtime)
     try:
+        if (changed := jobs.call_changed(app)) is not None:   # nothing reserved or recorded for an endpoint that went
+            return _changed_open(changed)
         return await _record_open(app, e, plan, cid, token, wire, prep, limit_blocks=limit_blocks)
     finally:
         await stewards.discard(app, prep)   # a campaign not recorded: its steward's mailbox goes
@@ -2042,7 +2060,7 @@ def _start_loop(app: AppCtx, cid: str) -> None:
     if live is None or not app.batch_autoloop or (live.loop is not None and not live.loop.done()):
         return
     try:
-        live.loop = asyncio.get_running_loop().create_task(_loop(app, cid))
+        live.loop = asyncio.get_running_loop().create_task(_loop(app, cid), context=jobs.detached_context())
     except RuntimeError:
         live.loop = None
 
@@ -2286,12 +2304,16 @@ async def _login(app: AppCtx, cmd: str) -> str:
 class Ended:
     """What a channel's `end` said: its own words, the pool's user endpoint when it found one, and whether a pid file
     named a process that was not it (nothing was signalled there). `cancelled` (StewardChannel): each job a steward's
-    `end()` was accepted for → (the agent, our clock when it answered)."""
+    `end()` was accepted for → (the agent, our clock when it answered). `changed`: not sent at all — the session's
+    endpoint is not the one the call started on (jobs.EndpointChanged): the refusal, which says what changed."""
 
     said: str
     uep_id: str | None = None
     stale: bool = False
     cancelled: dict[str, tuple[str, float]] = field(default_factory=dict)
+    changed: jobs.EndpointChanged | None = None
+    went: str = "none"   # the three states (review round 6): "sent" — its end marker came back, or a steward accepted
+    # it; "maybe" — no answer came back, so it may have run; "none" — positive evidence it was never sent
 
 
 class StopChannel(Protocol):
@@ -2322,16 +2344,24 @@ class LoginShapeChannel:
 
     async def end(self, app: AppCtx, camp: dict[str, Any]) -> Ended:
         try:
-            said = await _login(app, abort_cmd(scheduler_of(app), str(camp["endpoint_id"]), int(camp["token"])))
-        except Exception as exc:  # noqa: BLE001 - not sent: the listing says what is left
-            said = f"{type(exc).__name__}: {exc}"
+            out = await jobs._login(app, abort_cmd(scheduler_of(app), str(camp["endpoint_id"]), int(camp["token"])))
+            said = jobs._text(out)
+            # sent on its end marker; certainly not sent on positive evidence (`_sent_nothing`); else it may have run
+            went = "sent" if "HPCB_POOL_ABORT_END" in said else "none" if jobs._sent_nothing(out) else "maybe"
+        except jobs.EndpointChanged as exc:   # not sent anywhere: the answer says so, never "SIGTERM sent" (round 3)
+            return Ended(str(exc), changed=exc)
+        except Exception as exc:  # noqa: BLE001 - the listing says what is left; whether it went is not known
+            said, went = f"{type(exc).__name__}: {exc}", "maybe"
         m = re.search(r"^HPCB_POOL_UEP ([0-9a-fA-F-]{36}) ", said, re.M)
-        return Ended(said, m.group(1) if m else None, bool(re.search(r"^HPCB_POOL_UEP \S+ \S+ stale$", said, re.M)))
+        return Ended(said, m.group(1) if m else None, bool(re.search(r"^HPCB_POOL_UEP \S+ \S+ stale$", said, re.M)),
+                     went=went)
 
     async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
         try:
             return parse_listing(await _login(app, listing_cmd(scheduler_of(app), str(camp["endpoint_id"]),
                                                                int(camp["token"]))))
+        except jobs.EndpointChanged as exc:   # not read: never `down`, and said as not sent
+            return Listing(False, said=str(exc))
         except Exception as exc:  # noqa: BLE001 - not read: never `down`
             return Listing(False, said=f"{type(exc).__name__}: {exc}")
 
@@ -2363,8 +2393,9 @@ class StewardChannel:
                          "was sent")
         done = await stewards._end_calls(app, "campaign", [str(camp["id"])], once=True,
                                          budget_s=stewards.STOP_READ_S + stewards.STOP_END_S)
-        return Ended(f"end() was accepted by {len(done)} steward(s) of its blocks",
-                     cancelled={str(a["cancelling"]): (agent, at) for agent, a, at in done})
+        return Ended(f"end() was accepted by {len(done)} steward(s) of its blocks",   # none answered: it may have
+                     cancelled={str(a["cancelling"]): (agent, at) for agent, a, at in done},   # run (no answer came)
+                     went="sent" if done else "maybe")
 
     async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
         cid = str(camp["id"])
@@ -2599,6 +2630,18 @@ def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None = No
                        envelope=_envelope_of(app, camp))
 
 
+def _moved_campaign(app: AppCtx, cid: str, mode: str, went: str, dropped: int, holding: int) -> CancelResult:
+    """A campaign cancel the session moved during: THE answer (jobs.moved_words), its end in its three states — never
+    a "call again" of its own beside it (review round 6: one could send a second abort)."""
+    words = jobs.moved_words(app, [(f"{cid}'s {mode}", went)], again=f"Call cancel('{cid}', '{mode}') again",
+                             look=f"check status('{cid}')")
+    out = CancelResult(id=str(cid), status="draining", mode="abort" if mode == "abort" else "drain",
+                       backlog_dropped=dropped, in_flight=holding, notice=f"{cid}: {words}")
+    out._went = went
+    return out
+
+
+@jobs.binds_call_endpoint(lambda exc, app, cid, mode="drain", **_kw: _moved_campaign(app, cid, mode, "none", 0, 0))
 async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelResult:
     """cancel("camp-…"): drain — admit nothing more, let what is out finish (`down` once nothing is out and nothing of
     the pool is listed); abort — retire the config, drop the backlog, end the pool's user endpoint and its jobs, ITS
@@ -2625,6 +2668,8 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
         here = camp.get("facility") == jobs.facility_key(app)
         lifted = (" " + personal_route_pointer(app)
                   if _facility_pool(camp) and not _has_login_shape(app) and here else "")
+        if jobs.call_changed(app) is not None:   # no channel because the session moved: THE answer (round 6)
+            return _moved_campaign(app, cid, mode, "none", 0, 0)
         return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=(f"Refused, nothing was changed: {cid} is drain-only here — {_NO_CHANNEL}. "
                                     f"cancel('{cid}', 'drain') admits nothing more.{stays}{lifted}"))
@@ -2656,7 +2701,9 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
     if _facility_pool(camp) and (ch is None or not isinstance(ch, StewardChannel) or mode == "drain"):
         return _drained_facility(app, camp, holding, mode)
     if _facility_pool(camp):   # an abort through the pool's stewards: never `down` on what they say (§13 Q4)
-        return _aborted_facility(app, camp, holding, dropped, ended)
+        out = _aborted_facility(app, camp, holding, dropped, ended)
+        out._went = ended.went
+        return out
     down = camp["state"] == "closed" or (lst.ok and not lst.jobs and holding == 0 and mode == "drain")
     over = False
     if down and mode == "drain" and camp["state"] == "paused":
@@ -2664,6 +2711,8 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
         if e is None or e["state"] not in ENVELOPE_ADMITTING:   # nothing can resume it: closed, so its envelope can
             camp = _set_state(app, camp, "drained", reason="drained")
             over = True
+    if jobs.call_changed(app) is not None:   # the session moved during it: THE answer, its end in its three states
+        return _moved_campaign(app, cid, mode, "none" if ended.changed is not None else ended.went, dropped, holding)
     if mode == "abort":
         word = (f"aborted: its config retired, {dropped} backlog row(s) cancelled, its user endpoint sent SIGTERM and "
                 "its jobs cancelled (the session's block, other campaigns and Jobs-mode jobs untouched)")
@@ -2692,9 +2741,11 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
         elif lst.said:
             bits.append(lst.said)
         tail = f" Not down yet: {'; '.join(bits) or 'its end is not confirmed'} — call cancel('{cid}', '{mode}') again."
-    return CancelResult(id=cid, status="down" if down else "draining", mode=mode,  # type: ignore[arg-type]
-                        backlog_dropped=dropped, in_flight=holding, blocks_left=_left(app, lst.jobs),
-                        notice=f"{cid} {word}.{tail}")
+    out = CancelResult(id=cid, status="down" if down else "draining", mode=mode,  # type: ignore[arg-type]
+                       backlog_dropped=dropped, in_flight=holding, blocks_left=_left(app, lst.jobs),
+                       notice=f"{cid} {word}.{tail}")
+    out._went = ended.went   # sent only on its end marker or a steward's acceptance: never inferred from silence
+    return out
 
 
 def _facility_ends(app: AppCtx, camp: dict[str, Any], *, stewards: bool = False) -> str:

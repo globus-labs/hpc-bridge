@@ -32,6 +32,7 @@ from . import (
     earlier,
     envs,
     handoff,
+    issue_report,
     login_gate,
     queues,
     resources,
@@ -48,6 +49,7 @@ from . import pool as poolmode
 from .agents import IMPLICIT, Agent
 from .agents import resolve as resolve_agent
 from .binding import (  # noqa: F401 - re-exported for imports; PATCH binding.<name>, not server.<name>
+    SESSION_KEY,
     _catalog_facility,
     _entry_from_details,
     _facility_from_entry,
@@ -126,6 +128,7 @@ from .models import (
     EnvelopeRequest,
     EnvRequest,
     FacilityDetails,
+    IssueDraft,
     JobStatus,
     LoginShellResult,
     LoginStatus,
@@ -142,7 +145,9 @@ from .notices.block import (
     _billed_bounds_note,
     _block_left_s,
     _dispatch_error_suffix,
+    _held_off_notice,
     _logged_refusal_notice,
+    _login_check_notice,
     _login_expired_notice,
     _no_account_notice,
     _rejected_notice,
@@ -193,7 +198,15 @@ from .notices.stop import (
 )
 from .profile import Profile
 from .reach import with_open_work
-from .runner import GlobusRunner, _no_account_failure, _submit_rejected, broken_endpoint_env, wait_result
+from .runner import (
+    HANDLES_UNREAD,
+    GlobusRunner,
+    _no_account_failure,
+    _submit_rejected,
+    broken_endpoint_env,
+    stream_broke,
+    wait_result,
+)
 from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH scheduler_ops.<name>
     _augment_provisioning_notice,
     _pilot_status_cmd,
@@ -478,6 +491,27 @@ def _install_headlines(server: FastMCP) -> None:
     tm.call_tool = call_tool  # type: ignore[method-assign]
 
 
+def _install_recent(server: FastMCP) -> None:
+    """Every call's outcome is kept on its session for a bug report (issue_report.remember, `AppCtx.recent_calls`): the
+    tool (one of ours, else `<unknown tool>`), the answer's summary and its notice; for a call that raised, its error's
+    type only (its words can quote the call's arguments). A record only: the answer, or the error, goes on
+    unchanged."""
+    tm = server._tool_manager
+    inner = tm.call_tool
+
+    async def call_tool(name: str, arguments: dict, *args: Any, **kwargs: Any) -> Any:
+        context = kwargs.get("context", args[0] if args else None)
+        try:
+            out = await inner(name, arguments, *args, **kwargs)
+        except Exception as exc:
+            issue_report.remember(_app_of((context,), {}), name, error=exc, ours=_TOOL_TITLES)
+            raise
+        issue_report.remember(_app_of((context,), {}), name, out, ours=_TOOL_TITLES)
+        return out
+
+    tm.call_tool = call_tool  # type: ignore[method-assign]
+
+
 def _call_of(name: str, tool: Any, arguments: dict, context: Any, elapsed_s: float) -> display.Call:
     """What a headline may say of the call beside its answer, none of it agent text: the bound facility's key (none
     with nothing bound), the shape it ran on (only one of the server's own), how long it took."""
@@ -528,7 +562,11 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
     (review round 5, F1) — says why the block is counted and what would end it (warmth._behind_note)."""
     @functools.wraps(tool, assigned=(*functools.WRAPPER_ASSIGNMENTS, "__annotations__"))
     async def answered(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-        out = await tool(*args, **kwargs)
+        if (before := _app_of(args, kwargs)) is not None:
+            warmth.note_wake(before)   # a sleep since the last call: the result streams are renewed before any send
+        # every scheduler read or cancel that went over an SSH connection already open meanwhile — a stop's question,
+        # a block's admission, an adoption — is said in this answer (jobmode.says_ssh_rides; review round 1, E)
+        out = await jobmode.says_ssh_rides(tool)(*args, **kwargs)
         if isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus)) and (app := _app_of(args, kwargs)) is not None:
             warmth._settle_left_behind(app)
             with_session_spend(app, out)
@@ -536,6 +574,8 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
             if (outer and (note := warmth._behind_note(app, stop_refused=lambda: _stop_would_refuse(app))) is not None
                     and note not in (out.notice or "")):
                 out.notice = f"{out.notice} {note}" if out.notice else note
+            if outer and (woke := warmth.take_wake_note(app)) is not None:   # said once, at the head of the answer
+                out.notice = f"{woke} {out.notice}" if out.notice else woke
         return out
     return answered
 
@@ -587,9 +627,26 @@ async def _ensure_endpoint_up(
     before the endpoint stood up waits for the next call, which says so). A pending env whose build was lost is sent
     again on this ask, env omitted included (R2-S3); the install warning is marked said only with this answer
     (R2-S10). `agent` (swarm phase 2): the caller — a block another agent's yes covers is a spend question for it
-    (nothing set or started) unless this call carries its own yes, which is then recorded as its."""
+    (nothing set or started) unless this call carries its own yes, which is then recorded as its.
+
+    When this agent's block admission met a re-bind to another facility (jobs._changed_block: the yes it carried was
+    for the facility it started on), the facility bound now gets a fresh proposal: until its terms have been stated to
+    that agent — by a call without a yes, or by this one in its place — a yes of theirs for a billed block there is
+    answered with those terms instead (`AppCtx.ask_again_on`, keyed by the agent; the follow-up PR's review rounds 2–3,
+    item 5). Once stated, the user's yes starts the block."""
+    start_key = facility_key(app)
+    afresh = ""
+    if confirm_spend and shape != "login" and app.ask_again_on.get(agent.id) == start_key:
+        confirm_spend = False
+        afresh = (f"Not started: the last yes came under a block admission that was for another facility, and this is "
+                  f"{start_key}'s block — ask the user about these terms, then call again with confirm_spend=True. ")
     if shape == DEFAULT_SHAPE and not confirm_spend and (other := _agent_not_covered(app, shape, agent)) is not None:
-        return _another_agents_yes_status(app, other)
+        if app.ask_again_on.get(agent.id) == start_key:   # this answer states the block's terms: the proposal owed is
+            del app.ask_again_on[agent.id]                # made — the user's next yes counts (review round 4, 1)
+        out = _another_agents_yes_status(app, other)
+        if afresh:
+            out.notice = f"{afresh}{out.notice or ''}"
+        return out
     since = time.monotonic()
     spec: envs.EnvSpec | None = None
     not_looked = ""
@@ -676,6 +733,13 @@ async def _ensure_endpoint_up(
     if say_env:
         _said_landed(app, st)
     envs.mark_said(app, st.notice)
+    now_key = facility_key(app)
+    if st.reason == "endpoint_changed" and now_key != start_key and app.state.endpoint_id is not None:
+        app.ask_again_on[agent.id] = now_key   # the yes was for start_key: now_key's terms are stated before one counts
+    elif app.ask_again_on.get(agent.id) == now_key and st.status == "needs_confirmation" and st.block is not None:
+        del app.ask_again_on[agent.id]         # its terms stated to this agent: the user's yes to them now starts it
+    if afresh:
+        st.notice = f"{afresh}{st.notice or ''}"
     return st
 
 
@@ -1113,14 +1177,17 @@ def _down_status(eid: str | None, applied: _Applied, notice: str | None) -> Endp
 class _Pending(NamedTuple):
     """An ensure_endpoint_up answer that `_finish_answer` completes off the lock: the answer as it stands (its notice
     not yet said), how long the block has been provisioning, whether it is billed, and what a repair of the endpoint's
-    environment did (`_env_repair_note`, which opens every answer: a `down` built off the lock opens with it too), and
-    whether a facility endpoint reads offline (`offline`: no queue wait, so nothing for `wait_s` to wait on)."""
+    environment did (`_env_repair_note`, which opens every answer: a `down` built off the lock opens with it too),
+    whether a facility endpoint reads offline (`offline`: no queue wait, so nothing for `wait_s` to wait on), and the
+    check a `provisioning` answer left out on the block, taken under the lock (`watch`, warmth.watch_of: what `wait_s`
+    watches — another call may read it before `_finish_answer` runs)."""
 
     status: EndpointStatus
     elapsed: float
     billable: bool
     repaired: str = ""
     offline: bool = False
+    watch: warmth.Watch | None = None
 
 
 def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionResult, applied: _Applied, *,
@@ -1194,6 +1261,11 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         notice = _allocating_notice(applied.partition, elapsed, facility_mep=not _has_login_shape(app),
                                     stale=stale, job=job, job_verified=verified,
                                     scheduler=getattr(app.facility, "scheduler", None), user=app.worker_user)
+        if shape == "login":   # no allocation on a login node: what the service says of its check, once looked up
+            notice = _login_check_notice(rt.last_canary) or notice
+        held_off = rt.last_canary is not None and rt.last_canary.error == HANDLES_UNREAD
+        if held_off:   # after a sleep its open commands could not be read: held off, nothing is allocating (U1)
+            notice = _held_off_notice()
         if (verdict := _cold_verdict(app, rt, state, applied, repaired, eid=eid,
                                      receipt_terms=receipt_terms)) is not None:
             return verdict
@@ -1209,7 +1281,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
                 "by the facility (not hpc-bridge), so nothing here restarts it: contact the facility / "
                 "check its status page, then try again."
             )
-        notice = repaired + notice + _dispatch_error_suffix(rt.last_canary)
+        notice = repaired + notice + ("" if held_off else _dispatch_error_suffix(rt.last_canary))
     if receipt_terms is not None:   # the earlier server's block it reused, or those still billing beside it
         notice = earlier.receipt(app, rt) + (notice or "")
     if applied.ignored_partition is not None:
@@ -1225,7 +1297,8 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
                         partition=applied.partition, account=applied.account,
                         block_job_id=rt.block.job if status == "up" and billable else None, block=receipt_terms,
                         notice=notice)
-    return _Pending(st, elapsed, billable, repaired, offline)
+    return _Pending(st, elapsed, billable, repaired, offline,
+                    warmth.watch_of(app, shape) if status == "provisioning" else None)
 
 
 def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Applied, repaired: str, *,
@@ -1317,17 +1390,35 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
                 and (estimate := await queues.while_queued(app, job, _login_reader(app, eid), what=f"pilot {job}"))):
             notice = f"{notice} {estimate}".strip()
     st.preauth_command = _env_repair_preauth(app) if st.status == "provisioning" else None
-    # what a wait can watch: a check sent to the block still out (never one that failed: its failure is the answer),
-    # nothing the user must do, no verdict the probe read, and not a facility endpoint's block allocating so long that
-    # its notice asks the user to look instead
+    # what a wait can watch: a check sent to the block still out — or landed, its answer unread — when this answer was
+    # decided under the lock (never one that failed and was read: its failure is the answer), nothing the user must do,
+    # no verdict the probe read, and not a facility endpoint's block allocating so long that its notice asks the user
+    # to look instead. The check is the one taken
+    # under the lock (`pending.watch`), never looked up again here: another call may have read it while the probe above
+    # ran off the lock, and the wait's look then answers from the state that call left (up), where looking again found
+    # nothing out and this answer said "allocating nodes…" of a block already up, with no wait (test_wait_s, 2026-12-16)
     unseen = not _has_login_shape(app) and pending.elapsed >= MEP_UNSEEN_S
     st._waits = (st.status == "provisioning" and st.preauth_command is None and not pending.offline and not unseen
                  and (probe is None or probe.category in ("unknown", "starting", "queued"))
-                 and warmth.check_out(app, shape) is not None)
-    if st._waits:
+                 and pending.watch is not None)
+    st._watch = pending.watch if st._waits else None
+    # the WORDS offer a wait only while that check is still this runner's, unread, and nothing under it changed: one
+    # another call read meanwhile — up, or failed and its runner marked for a rebuild — is no check left to wait on (the
+    # next call reads where the block stands). A wait_s call still watches it: its look answers from what that call
+    # recorded, or says the failure (`_wait_for_block`; review round 1 of #377)
+    if st._waits and _still_watchable(app, shape, pending.watch):
         notice = f"{notice}{_wait_advice(shape)}".strip()
     st.notice = _answer_notice(app, rt, applied, notice)
     return st
+
+
+def _still_watchable(app: AppCtx, shape: str, watch: warmth.Watch | None) -> bool:
+    """`watch` still holds (the same endpoint, runtime and runner, not marked for a rebuild) and its check is still the
+    runner's own, unread (`holds_check`; a runner without it: held)."""
+    if watch is None or not watch.holds(app, shape):
+        return False
+    holds_check = getattr(watch.runner, "holds_check", None)
+    return not callable(holds_check) or bool(holds_check(watch.check))
 
 
 def _wait_advice(shape: str) -> str:
@@ -1742,9 +1833,10 @@ def _wait_limit(wait_s: Any) -> float:
 
 async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, started: float, wait_s: Any,
                           agent: Agent = IMPLICIT) -> EndpointStatus:
-    """ensure_endpoint_up's wait. It only WATCHES: the check the call's own pass left out on the block
-    (`warmth.watch_of`: the runner's `pending_check`), read in memory every `_WAIT_POLL_S` — never a check sent, a
-    runner rebuilt, a bootstrap, a probe or a submit. It waits only while its first answer is one a wait can help
+    """ensure_endpoint_up's wait. It only WATCHES: the check the call's own pass left out on the block (taken under the
+    lock that decided its answer: `EndpointStatus._watch`, the runner's `pending_check`), read in memory every
+    `_WAIT_POLL_S` — never a check sent, a runner rebuilt, a bootstrap, a probe or a submit. It waits only while its
+    first answer is one a wait can help
     (`EndpointStatus._waits`) and that check is still out, until `wait_s` (`_wait_limit`) since the call `started`
     (time.monotonic()), and answers:
 
@@ -1761,18 +1853,26 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
     Every answer after a wait says how long it waited and keeps what the call's first answer said, its notes on the
     call's own arguments included ("As this call began: …"). `first` itself when there was nothing to watch."""
     until = started + _wait_limit(wait_s)
-    watch = warmth.watch_of(app, shape) if first._waits else None
+    # the check the call's own pass left out, as its locked step saw it (`EndpointStatus._watch`): never looked up again
+    # now — another call may have read it since (the look then answers from what that call recorded) or sent another
+    watch: warmth.Watch | None = first._watch if first._waits else None
     if watch is None or until <= time.monotonic():
         return first
-    while not watch.check.done() and watch.holds(app, shape) and watch.runner.pending_check() is watch.check:
+    # a check whose answer the result stream lost is looked up at the service by its task id (the runner's
+    # `look_check`, at most every runner.LOOK_EVERY_S: a read, never a send) — its answer there lands it
+    landed = getattr(watch.runner, "check_landed", None) or (lambda c: c.done())
+    look = getattr(watch.runner, "look_check", None)
+    while not landed(watch.check) and watch.holds(app, shape) and watch.runner.pending_check() is watch.check:
         if (left := until - time.monotonic()) <= 0:
             break
         await _wait_sleep(min(_WAIT_POLL_S, left))
+        if callable(look) and not landed(watch.check) and watch.holds(app, shape):
+            await look(watch.check)
     if not watch.holds(app, shape):
         rt = app.shapes.get(shape)
         holds_check = getattr(watch.runner, "holds_check", None)
         if (app.state.endpoint_id == watch.eid and rt is watch.rt and rt.runner is watch.runner
-                and watch.check.done() and callable(holds_check) and not holds_check(watch.check)):
+                and landed(watch.check) and callable(holds_check) and not holds_check(watch.check)):
             # the same runtime and runner, the watched check landed and read by another call, which marked the runner
             # for a rebuild: it had failed — its failure is said (what that call recorded), nothing read or rebuilt
             # here. Anything else that marks a runner (a new login, a batch row's failed submit, a repair, an adopted
@@ -1780,7 +1880,7 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
             return _stopped_waiting(first, time.monotonic() - started, shape, "failed",
                                     _dispatch_error_suffix(rt.last_canary))
         return _stopped_waiting(first, time.monotonic() - started, shape, "moved")
-    if not watch.check.done():
+    if not landed(watch.check):
         return _still_coming_up(first, time.monotonic() - started, shape,
                                 out=watch.runner.pending_check() is watch.check)
     token = warmth.WATCH.set(watch)
@@ -1962,11 +2062,14 @@ async def _complete_preauth(app: AppCtx, code: str) -> PreauthStatus:
 
 
 # MCP tool annotations. Codex lets a tool skip its approval prompt only when it is read-only (or non-destructive AND
-# closed-world, which no hpc-bridge tool is: they all reach a remote facility). Only the two that just read say so;
-# the spend gate is enforced by the server regardless of a host's approvals.
+# closed-world). Only the two that just read say so, and report_issue, the one closed-world tool: it writes a draft to a
+# file of its own and reaches nothing else (posting is the agent's `gh`, on the user's yes). Every other tool reaches a
+# remote facility. The spend gate is enforced by the server regardless of a host's approvals.
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 _DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
-_HINTS = {"list_facilities": _READ_ONLY, "poll_task": _READ_ONLY, "teardown_endpoint": _DESTRUCTIVE}
+_LOCAL_DRAFT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+_HINTS = {"list_facilities": _READ_ONLY, "poll_task": _READ_ONLY, "teardown_endpoint": _DESTRUCTIVE,
+          "report_issue": _LOCAL_DRAFT}
 
 # Each tool's title: what a host shows a person in place of its name ("Run a shell command", not run_shell). MCP's
 # display order is `title`, then `annotations.title`, then the name; `_register_tools` sets both, with the hints above.
@@ -1991,6 +2094,7 @@ _TOOL_TITLES = {
     "open_campaign": "Open a campaign",
     "open_swarm": "Open an agent swarm",
     "assign_node": "Assign a swarm node",
+    "report_issue": "Draft a bug report for hpc-bridge",
 }
 
 
@@ -2025,7 +2129,10 @@ async def _connect_facility(
     this module at call time, so a test that patches server._run_shell reaches the allocation listing). At bind, the
     swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility), and
     the mailboxes of ended records an earlier process's stewards left are closed (stewards.close_ended), and the
-    stewards' rotation starts (stewards.ensure_rotation: it ends at once with no open record to rotate for)."""
+    stewards' rotation starts (stewards.ensure_rotation: it ends at once with no open record to rotate for). A sleep
+    since the last call renews the result streams first (warmth.note_wake; the next answer that carries session_spend
+    says it)."""
+    warmth.note_wake(app)
     res = await connect._connect_facility(app, facility, ssh_host, details, route=route, run_login=_login_runner(app))
     swarm_nodes.ensure_loop(app)
     await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
@@ -2793,6 +2900,9 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
     alone, so never `down` while one of them bills); then the rest (`_stop_endpoint_rest`), which never asks: a kind
     that turned up after the ask, or whose read in it failed, is kept and named (the branch's review round 1: a race
     guard that asked after the stop had acted said "Nothing was changed", D7 again)."""
+    # the facility and endpoint this stop is for, snapshotted as it starts (as a teardown's `_Act` does): its question,
+    # its swarms, campaigns and jobs, `close_admission` and the release all act on them, or not at all (round 3, 1)
+    facility, eid, name = app.facility, app.state.endpoint_id, facility_key(app)
     given = {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms}
     if (bad := _bad_answer(app, "stop", given)) is not None:
         return bad
@@ -2833,13 +2943,36 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
             if (cold.status != "needs_confirmation" and not _has_login_shape(app) and warmth._prune_left(app)):
                 cold = earlier.combined([cold, await _stop_mep(app, None)])
             return cold   # its session_spend is the session's: the boundary fills it (`_fills_spend`), not a scratch's
-    if (ask := await _stop_question(app, "stop", given, agent, deadline=t0 + STOP_PRE_S)) is not None:
-        return ask   # nothing was changed: the one call that carries every answer acts
-    q, kept, cancelled, short = await _swarms_for_stop(app, swarms, "stop", agent, deadline=_stop_by(t0, "ends"))
-    if q is not None:
-        return q
-    st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
-    return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
+    with jobmode.bound_call(app, facility=facility, endpoint=eid, name=name, given=True):
+        if (moved := _stop_moved(app)) is not None:   # bound elsewhere while its login was checked
+            return moved
+        if (ask := await _stop_question(app, "stop", given, agent, deadline=t0 + STOP_PRE_S)) is not None:
+            return ask   # nothing was changed: the one call that carries every answer acts
+        if (moved := _stop_moved(app)) is not None:   # bound elsewhere after its question: none of its answers acts
+            return moved
+        q, kept, cancelled, short = await _swarms_for_stop(app, swarms, "stop", agent, deadline=_stop_by(t0, "ends"))
+        if q is not None:
+            return q
+        if (moved := _stop_moved(app)) is not None:
+            return moved
+        st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
+        return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
+
+
+def _stop_moved(app: AppCtx) -> EndpointStatus | None:
+    """A stop whose session moved off the facility and endpoint it started on (jobs.CALL_ENDPOINT): nothing more of it
+    is done — `draining`, spend not confirmed stopped, in the words of what changed (jobs.endpoint_changed_words: on
+    another facility, never to be repeated there without asking the user) — else None."""
+    if (exc := jobmode.call_changed(app)) is None:
+        return None
+    words = jobmode.endpoint_changed_words(app, jobmode.CALL_ENDPOINT.get(), done="this stop did nothing more")
+    # on the same facility (a rebuild or repair) the shapes stay, and its block may still be up and billing: its real
+    # state, and the same stop again (review round 4)
+    block = _block_word(app, DEFAULT_SHAPE) if exc.same_facility else "cold"
+    again = " Call stop_endpoint again." if exc.same_facility else ""
+    return EndpointStatus(status="draining", reason="endpoint_changed", block_state=block,
+                          endpoint_id=app.state.endpoint_id, spend_stopped=None,
+                          notice=f"The stop is not done: {words}. What it was for can still bill.{again}")
 
 
 async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
@@ -2986,6 +3119,13 @@ async def _handoff_after_stop(app: AppCtx, st: EndpointStatus, items: list, choi
 
 
 async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None = None) -> EndpointStatus:
+    """The stop's Jobs-mode step (`_stop_jobs`), every send of it — the reads, the cancel and its listing, the release
+    — bound to the endpoint the stop started on (jobs.CALL_ENDPOINT, review round 2 of the follow-up PR)."""
+    with jobmode.bound_call(app):
+        return await _stop_jobs(app, jobs, t0=t0)
+
+
+async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None = None) -> EndpointStatus:
     """stop_endpoint, Jobs mode first (batch phase 2a). With no Jobs-mode job of ours that can still bill — any
     session's, a dead server's and a held hand submit included — it is the stop it always was
     (`_stop_endpoint_blocks`). With one, `jobs="cancel"` cancels them and closes their envelope — `down` only once the
@@ -3010,6 +3150,8 @@ async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float
         return max(0.5, min(cap, until - time.monotonic()))
 
     async def release() -> EndpointStatus:   # the release: what is left before the last read's share
+        if (moved := _stop_moved(app)) is not None:   # never the release of the endpoint bound now (round 3, 7)
+            return moved
         return await _stop_endpoint_blocks(app, deadline=_stop_by(t0, "release"))
 
     # 1. read only: a stop that ASKS changes nothing — no adoption, no admission closed (review r3)
@@ -3024,6 +3166,8 @@ async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float
               file=sys.stderr)
         return jobmode.ledger_unreadable(await release(), exc)
     choice = jobs or "late"   # not in the stop's question: kept, and said so
+    if (moved := _stop_moved(app)) is not None:   # nothing closed, cancelled or kept for the facility bound now
+        return moved
     if live and app.state.endpoint_id is None:
         return jobmode.stop_without_channel(app, live, choice)
     # 2. it proceeds: admission closes FIRST — a submit_job while the blocks are released is proposed afresh (r2, P5)
@@ -3040,6 +3184,8 @@ async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float
     except TimeoutError:
         return jobmode.unconfirmed(await release(), "what of ours can still bill was not read again after the "
                                                     "approved commands' jobs were adopted")
+    if (moved := _stop_moved(app)) is not None:
+        return moved
     if live and choice == "cancel":
         try:
             cancel = await asyncio.wait_for(jobmode.cancel_for_stop(app, live), left(25.0))
@@ -4065,6 +4211,13 @@ JOBS_GONE_POLL_S = 2.0  # …this often: once its endpoint is deleted nothing he
 
 
 async def _teardown_cancel_jobs(app: AppCtx, act: _Act) -> jobmode.StopCancel:
+    """`_teardown_cancel`, every send of it — the reads, the cancel and its listing, each pass's `relist` — bound to the
+    endpoint the teardown asked about (`act`; jobs.CALL_ENDPOINT, review round 2 of the follow-up PR)."""
+    with jobmode.bound_call(app, facility=act.facility, endpoint=act.eid, given=True):
+        return await _teardown_cancel(app, act)
+
+
+async def _teardown_cancel(app: AppCtx, act: _Act) -> jobmode.StopCancel:
     """teardown_endpoint(jobs="cancel"), before the teardown claims its endpoint: the cancel rides that endpoint's login
     channel, which the teardown removes. Nothing more is admitted; what an approved hand submit left is adopted; ONE
     cancel goes to this facility's jobs of ours (`jobs.cancel_for_stop`: what went to each, and what did not and why;
@@ -4095,10 +4248,17 @@ async def _teardown_cancel_jobs(app: AppCtx, act: _Act) -> jobmode.StopCancel:
         mine = jobmode.cancellable(app, live) or live
         return jobmode.StopCancel(rows=live, failed={j["id"]: why for j in mine}, error=why)
     end = min(time.monotonic() + JOBS_GONE_S, act.deadline)
+    first = True
     try:
         while out.sent and not out.failed and time.monotonic() < end and not act.moved(app):   # refused: no teardown
+            if not first:   # the listing read again each pass: a job still exiting at the cancel ends once unlisted
+                await asyncio.wait_for(jobmode.relist(app, out), max(0.5, min(20.0, end - time.monotonic())))
+                if act.moved(app):   # re-bound during it: what it listed is not this endpoint's
+                    break
+            first = False
             still = await asyncio.wait_for(jobmode.billing_jobs(app, reconcile=False),
                                            max(0.5, min(40.0, end - time.monotonic())))
+            still = jobmode.unlisted_ended(app, out, still)   # one the cancel's (or a pass's) listing lists no more
             if not {j["id"] for j in still} & set(out.sent):
                 break
             await asyncio.sleep(max(0.0, min(JOBS_GONE_POLL_S, end - time.monotonic())))
@@ -4202,7 +4362,8 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             # a repair a cancelled call left running is cancelled here (no await: the claim stays one step) and the
             # teardown task waits for it to unwind before the login-node ops (review round 2, 2026-10-31)
             warmth._abandon_env_repairs(app)
-            task = app.teardown_task = asyncio.create_task(_run_teardown(app, app.facility, app.machine, eid))
+            task = app.teardown_task = asyncio.create_task(_run_teardown(app, app.facility, app.machine, eid),
+                                                           context=jobmode.detached_context())   # (no rides: r2 S4)
     return await _await_teardown(app, task)
 
 
@@ -4484,6 +4645,16 @@ async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac=None, machine: st
     )
 
 
+def _keep_pinned_master(app: AppCtx, target: Any) -> None:
+    """Remember an open shared connection to a PINNED login node (a HostName override on the user's alias) by that
+    alias: the teardown that went over it removes the endpoint's record, pin included, and the bring-up that follows
+    builds its target from the alias alone — another ControlMaster socket (`%C` hashes the HostName), so the user was
+    asked to sign in twice for one rebuild (Polaris, 2026-12-15). [[connect]] `_ride_pinned_master` rides it."""
+    alias = getattr(target, "ssh_alias", None)
+    if alias and alias != getattr(target, "host", None):
+        app.pinned_masters[alias] = target
+
+
 async def _login_gate(app: AppCtx, fac: Any, machine: str | None) -> tuple[str, str] | None:
     """Whether a teardown's SSH may go to the login node now — the bound teardown's (`_teardown_preauth_gate`) and the
     store a failed bring-up left (`_teardown_seeded_store`, review round 1 of #219: it had sent a BatchMode login to a
@@ -4502,6 +4673,7 @@ async def _login_gate(app: AppCtx, fac: Any, machine: str | None) -> tuple[str, 
     if target is None or not getattr(target, "control_dir", None):
         return None
     if await asyncio.to_thread(_master_alive, target):
+        _keep_pinned_master(app, target)   # a bring-up after this teardown rides it too, while it stays open
         return None  # the shared connection is open: every op rides it
     if getattr(fac, "auth_method", None) != "mfa-otp":
         # Not flagged as a one-time-code facility — but the flag exists only on curated entries. Ask the login
@@ -4657,6 +4829,12 @@ async def _ready_locked(
     busy_cancelled = False
     guard: session_shell.Guard | None = None
     async with app.lock:  # provision + bind the runner atomically (no race with a concurrent stop)
+        # a jobs or pool tool call's command goes to the endpoint the call started on, or nowhere: checked here, in the
+        # step a connect_facility (which holds this lock) cannot slip past (jobs.CALL_ENDPOINT, review round 2)
+        if (was := jobmode.CALL_ENDPOINT.get()) is not None and app.state.endpoint_id != was.endpoint:
+            refused = ShellOutcome(phase="failed", block_state=_standing_block(app, shape), notice=jobmode.NOT_SENT)
+            refused._endpoint_changed = True
+            return refused
         if (other := _agent_not_covered(app, shape, agent)) is not None:   # another agent's yes (swarm phase 2)
             return _another_agents_yes_outcome(app, shape, other, agent)
         if read is not None:   # an internal read (`_login_reader`): it never provisions
@@ -4723,6 +4901,8 @@ async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockSt
     then: the probe took up to `_COLD_PROBE_WAIT_S`), and stays owed for the next poll. The grace clock starts here too,
     as on ensure_endpoint_up's first cold poll."""
     out = _cold_outcome(block, rt.last_canary, app=app, rt=rt)
+    if out.phase == "cold_start" and shape == "login" and (words := _login_check_notice(rt.last_canary)):
+        out.notice = words   # no allocation on a login node: what the service says of its check, once looked up
     eid = app.state.endpoint_id
     if out.phase != "cold_start" or not eid or not _billable(rt) or not rt.spend_confirmed or not _has_login_shape(app):
         return out
@@ -4855,6 +5035,8 @@ async def _dispatch_counted(
                         _note_dispatch(rt, out)  # the worker took our task -> it's alive
                     return out
         except Exception as exc:  # noqa: BLE001 - the submit or the task failed: a structured outcome, never a raise
+            if stream_broke(fut) and callable(renew := getattr(runner, "renew", None)):
+                renew("the result stream failed on this machine's side", fut)   # its Executor's next send: a new one
             out = dispatch.failure_outcome(exc, "warm")
         else:
             out = dispatch.complete_outcome(res, "warm")
@@ -4942,6 +5124,7 @@ async def _run_shell(
         return _env_outcome(app, shape, use)
     ready = await _ready_session(app, shape, session_id, agent, agent_call=agent_call, read=read)
     if isinstance(ready, ShellOutcome):
+        ready._sent_nothing = True   # its session was never readied: nothing handed to a worker (jobs._sent_nothing)
         return _said_landed(app, ready) if agent_call else ready
     runner, session, rt, guard = ready
     try:
@@ -5065,14 +5248,21 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
         if resolved is not None:
             return resolved
         handle = app.tasks[task_id]  # resolved is None => the still-running handle is present
-        fut, ceiling_s, cancelled, reset = handle.future, handle.ceiling_s, handle.client_cancelled, handle.reset
+        ceiling_s, cancelled, reset = handle.ceiling_s, handle.client_cancelled, handle.reset
     # A poll_task call cancelled anywhere below drops nothing: the handle is only ever popped once the task resolved
     # (or its endpoint is gone), and a cancellation propagates past every await here.
     if wait > 0:
-        try:
-            await wait_result(fut, wait)
-        except Exception:  # noqa: BLE001 - the re-resolve reads the true state (done / failed / cancelled / timeout)
-            pass
+        # in slices, each on the handle's CURRENT future: another call may settle it from a look meanwhile, into a
+        # future of our own (warmth._settle_handle) — the SDK's it captured would never resolve (review round 4)
+        until = time.monotonic() + wait
+        while (left := until - time.monotonic()) > 0:
+            cur = app.tasks.get(task_id)
+            if cur is None or cur.future.done():
+                break
+            try:
+                await wait_result(cur.future, min(left, 1.0))
+            except Exception:  # noqa: BLE001 - the re-resolve reads the true state (done / failed / cancelled)
+                pass
         async with app.lock:
             resolved = _resolve_task(app, task_id)
             if resolved is not None:
@@ -5080,6 +5270,10 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
             still = app.tasks.get(task_id)  # re-read: a rebuild may have re-registered the task
             if still is not None:
                 ceiling_s = still.ceiling_s
+    # Its result may be at the service though the result stream never brought it (a laptop asleep, a dropped
+    # connection): one look by its task id (at most every runner.LOOK_EVERY_S), off the lock
+    if (looked := await _look_up_task(app, task_id)) is not None:
+        return looked
     # Still pending: can anything resolve it? (web call — off the lock; then claim under the lock)
     if await _endpoint_gone(app):
         async with app.lock:
@@ -5108,6 +5302,37 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
                             block_left_s=_block_left_s(current) if block == "warm" else None,
                             from_start=current is not None and current.block.scheduler_start is not None,
                             kills=handle.shape != "login")
+
+
+async def _look_up_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
+    """A poll handle's task looked up at the web service by its task id (the runner's `look_up`: a read, never a
+    send) — for a result the Executor's result stream did not bring. Its outcome when the service holds one (a success
+    or a failure), settled into the handle as a future of our own, dated by when it ended (warmth._settle_handle) and
+    said as read from the service; None while the service has it pending, when it was looked up within
+    runner.LOOK_EVERY_S, or when it cannot be read. A future the SDK failed on the client's side alone is not looked up
+    here: it resolves as a lost command, as before (warmth._keep_lost_command)."""
+    handle = app.tasks.get(task_id)
+    rt = getattr(handle, "runtime", None) if handle is not None else None
+    runner = getattr(rt, "runner", None) or getattr(app.shapes.get(handle.shape) if handle else None, "runner", None)
+    look_up = getattr(runner, "look_up", None)
+    if handle is None or not callable(look_up) or handle.future.done():
+        return None
+    sdk_future = handle.future
+    look = await look_up(sdk_future)
+    if look is None or look.state not in ("success", "failed"):
+        return None
+    async with app.lock:
+        if app.tasks.get(task_id) is not handle:
+            return None   # another poll claimed it meanwhile: this one reads as it would have
+        if handle.future is sdk_future:
+            warmth._settle_handle(app, handle, look)
+        # (else another call settled it meanwhile: its own future carries the verdict — review round 4)
+        out = warmth._resolve_task(app, task_id)
+    if out is not None:
+        note = ("its result was read from Globus Compute by its task id: the result stream to this server had not "
+                "delivered it (hpc-bridge opened a new one for what comes next)")
+        out.notice = f"{out.notice} ({note})" if out.notice else f"{note[:1].upper()}{note[1:]}."
+    return out
 
 
 @_fills_spend
@@ -5694,6 +5919,75 @@ async def assign_node(ctx: Context, swarm_id: str, worker: str) -> NodeResult:
                           notice=f"assign_node failed: {type(exc).__name__}: {exc}"[:400])
 
 
+# ---- a bug report for hpc-bridge itself: report_issue (hpc_bridge.issue_report) -----------------------------------
+
+async def report_issue(ctx: Context, doing: str, expected: str, happened: str, facility: str | None = None,
+                       title: str | None = None, include_log_excerpt: bool = False) -> IssueDraft:
+    """Draft a GitHub issue for what looks like a bug in hpc-bridge ITSELF: a wrong answer, two answers that
+    contradict, a crash, a refusal whose reason does not hold. Not for the user's own mistake, a facility outage, a
+    queue wait or a scheduler rejection with a clear reason. It only drafts: it NEVER posts, and runs no command.
+
+    The rule: never post without the user's explicit yes, and search for duplicates first, before posting. Show the
+    user the whole draft (`title`, `body`) before anything else. The log excerpt (hpc-bridge's last notices, scrubbed)
+    goes in only when the user agrees: then call again with include_log_excerpt=true and show that draft. Then run
+    `search_command` (its terms are only tool names and states, nothing of the draft); if an issue already covers it,
+    offer to add to that issue instead. On the user's yes, run `create_command` (gh). If gh is missing or not signed
+    in, give the user the title and body to post themselves.
+
+    `doing`: the tool you called and its arguments, in summary. `expected`: what you expected. `happened`: what came
+    back (its summary or notice). `facility`: the facility and route, if any. `title`: a short title (default: the
+    first line of `happened`). The issue is public: describe the problem in your own words and hpc-bridge's terms
+    (its tools, states and phases). Never paste raw command or scheduler output, other people's names, a password,
+    token, key, username or account code into the fields. Every field, and what hpc-bridge adds (its version, Python
+    and OS, the facility, the blocks, the last calls' one-line summaries), goes through one scrubber: the values the
+    session knows to be private (usernames, hosts, accounts, job ids, endpoint ids, a facility name the user
+    registered) and emails, IPs, UUIDs, credentials, paths and hostnames become placeholders (`<user>`, `<path>`,
+    `<account>`, `<job-id>`, …), and the body says what it replaced. The scrub is a backstop, not a guarantee: the
+    user reviews the whole draft before anything is searched or posted. The body is also written to `body_file`, in
+    hpc-bridge's data directory, never in a git work tree; without one, `create_command` reads it from a quoted
+    here-document (`--body-file - <<'HPCB_BODY'`), so the shell expands nothing in it."""
+    try:
+        app = ctx.request_context.lifespan_context
+        setting = _report_setting(app)
+        # what the session knows is read here, on the loop (the ledger's connection is its thread's); the draft — its
+        # patterns, its file — runs in a thread, so no input can hold up the server. Nothing runs a command.
+        known, recent = issue_report.known_values(app, setting), list(app.recent_calls)
+        return await asyncio.to_thread(
+            functools.partial(issue_report.draft, doing=doing, expected=expected, happened=happened, facility=facility,
+                              title=title, include_log_excerpt=include_log_excerpt, setting=setting,
+                              tools=tuple(_TOOL_TITLES), known=known, recent=recent))
+    except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
+        return IssueDraft(phase="refused", notice=f"report_issue failed: {type(exc).__name__}: {exc}"[:400])
+
+
+def _report_setting(app: AppCtx) -> issue_report.Setting:
+    """What a report says of the session beside its records: the bound facility (its key, never as a call typed it)
+    and whether it is a registry id (`public`: a facility the user registered themselves is `<facility>` in the body),
+    the login host the registry publishes for it, the route in words, its scheduler, each block as this process last
+    knew it (`_standing_block`: nothing is asked), and the reach and steward flags."""
+    if _no_facility_bound(app):
+        return issue_report.Setting(reach=app.reach, stewards=app.stewards)
+    key, entry = facility_key(app), app.bound_entry
+    # public by provenance: the bound entry came from the registry (a session entry's facility_key is SESSION_KEY,
+    # whether its bring-up held, was proven, cached or failed), or the startup pin resolved in the registry
+    byo = {*app.session_facilities, *app.failed_details, *app.pending_facility_cache, *app.from_cache}
+    if entry is not None:
+        public = getattr(entry, "facility_key", SESSION_KEY) != SESSION_KEY and entry.id not in byo
+    else:
+        public = app.pinned_machine is not None and key not in byo
+    hosts = (str(entry.ssh_host),) if public and entry is not None and entry.ssh_host else ()
+    if not _has_login_shape(app):
+        route = "the facility's own endpoint, compute only"
+    elif getattr(getattr(app.facility, "cli", None), "target", None) is not None:
+        route = "an endpoint hpc-bridge stood up over SSH"
+    else:
+        route = "a local endpoint"
+    return issue_report.Setting(facility=key, public=public, public_hosts=hosts, route=route,
+                                scheduler=jobmode.scheduler_of(app),
+                                blocks=tuple((s, _standing_block(app, s)) for s in sorted(app.shapes)),
+                                reach=app.reach, stewards=app.stewards)
+
+
 # ---- the tool surface ---------------------------------------------------------------------------------------------
 
 
@@ -5752,6 +6046,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     tool(reset_session)
     tool(status_tool, name="status")
     tool(cancel_tool, name="cancel")
+    tool(report_issue)
     if reach:
         tool(run_batch)
         tool(submit_job)
@@ -5762,6 +6057,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     else:
         _refuse_reach_starts(server)
     _install_headlines(server)   # after the refusals: a refused call raises, and an error result gets no headline
+    _install_recent(server)      # after the headlines: it keeps each answer's summary
 
 
 _register_tools(mcp, reach=REACH)

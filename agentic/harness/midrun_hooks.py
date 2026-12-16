@@ -268,6 +268,7 @@ _SHELL_PHASES = ("complete", "cold_start", "failed", "needs_confirmation", "need
 _LOGIN_PHASES = ("logged_in", "needs_login", "failed")
 _BATCH_PHASES = ("admitting", "waiting", "needs_confirmation", "needs_account", "done", "cancelled", "refused",
                  "queued", "running", "failed", "open", "exhausted", "draining", "closed",   # + job- / env- ids (2a)
+                 "ended",                                       # a job its cancel found gone, how not known (#367)
                  "listed",                                                                 # status() with no id
                  "needs_sizing")                                                           # batch row sizing
 ANSWER_PHASES: dict[str, tuple[str, ...]] = {

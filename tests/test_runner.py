@@ -435,7 +435,8 @@ async def test_the_checks_a_runner_sent_stay_listed_until_a_worker_answers_them(
     lost.resolve(_ShellRes("HPCB_CANARY\n"))                       # a worker answered it: it ran, not queued
     later.resolve(exc=RuntimeError("SDK thread quit unexpectedly."))  # a client-side failure: the task may live on
     assert [f for f, _, _ in r.sent_checks()] == [later]
-    await r.canary(timeout=0.1)                                    # hands back that failure, once
+    await r.canary(timeout=0.1)                                    # the stream's failure, not the check's: looked
+    #                                                                up (unreadable here), past its wait: sent again
     await r.canary(timeout=0.1)                                    # a submit that failed with no id: acceptance unclear
     unsent.resolve(exc=TimeoutError("read timed out"))
     r.close()
