@@ -48,11 +48,11 @@ Each sample is a v1 event (`v`, `kind: sample`, `agent`, `seq`, `t`, `record`, `
 
 **Whose GPUs.** nvidia-smi lists the GPUs the CALLING process's cgroup may see. So a sample carries GPUs only when the job's cgroup — at its job's level, never a shared one — is the steward process's own: a block's steward (its own process, in the block's job), and the job that carries a node's shared steward process. Another job served by that shared process gets `gpu` unknown (it would be the carrier's GPUs). Where a site does not constrain devices, nvidia-smi lists every GPU of the node: the GPU-idle flag needs EVERY GPU idle, so a job's busy GPU keeps it off — a miss on a shared node, never a false alarm from another job's idle GPUs.
 
-**Bounds** (every call bounded, rate-limited):
+**Bounds** (every wait bounded but two, below; rate-limited):
 - the period: counterpart.json's, held within `TELEMETRY_MIN_S` (30 s, the rate limit) and `TELEMETRY_MAX_S` (1 h); absent, zero or not a number: no samples;
 - the node's numbers: taken once per half period for every agent of the process (one monitor per node: the shared process serves every job there);
 - each file read at most `READ_MAX` (64 KiB); no nvidia-smi: no GPUs, nothing unknown;
-- nvidia-smi by `Popen`, every wait bounded (review round 1): its output within `SAMPLE_CMD_S` (5 s), else it is killed, given 1 s more, and then ABANDONED — never waited on, as a process in uninterruptible sleep (a wedged GPU) does not die of a kill; then not run again for `GPU_BACKOFF_S` (5 min). The GPU lock is never waited on: a probe still running makes every later read `gpu` unknown at once, so nothing queues behind it;
+- nvidia-smi by `Popen`, every wait ON it bounded (review round 1): its output within `SAMPLE_CMD_S` (5 s), else it is killed and given 1 s more — and, still there (a process in uninterruptible sleep, a wedged GPU, does not die of a kill), KEPT but never waited on: while it lives (`poll`) no other nvidia-smi starts and the GPUs read `unknown` (review round 2: one was started every back-off, each with an open pipe, for good); then not run again for `GPU_BACKOFF_S` (5 min). Its spawn and the PATH lookup (`which`) are NOT bounded: a sample thread lost in either is one of the `SAMPLE_THREADS` (2), after which every sample reads `unknown` at once. The GPU lock is never waited on: a probe still running makes every later read `gpu` unknown at once, so nothing queues behind it;
 - one whole sample at most `SAMPLE_S` (10 s), on a DAEMON thread of its own (`sampled`), at most `SAMPLE_THREADS` (2) at once — never the event loop's default executor, which the steward's calls (`serve`: `status`, `end`, a facility endpoint's only cancel) and its exchange client's name lookups (every push) need. A reader stuck for good costs one thread, holds nothing else up and never keeps the process from exiting; past the bound, or with no thread free, `unknown: [sample]`;
 - its push at most `CALL_S` (10 s), once, never resent (the next one supersedes it).
 
@@ -93,7 +93,7 @@ Both idle rules speak of now, so they hold only while the newest sample is recen
 
 ## 4. The page
 
-- **`hpc-bridge dashboard [--state-dir DIR] [--out FILE] [--hours H]`** writes one HTML file (default `<state dir>/dashboard.html`); **`--serve [--port N]`** serves it on 127.0.0.1 only (`ThreadingHTTPServer`), rebuilt from the ledger at each load, the page reloading itself every 60 s; any other path is 404, and any Host header but `127.0.0.1:<port>` or `localhost:<port>` is 403 (DNS rebinding). It never creates a ledger just to look (no ledger: exit 1). The page writes the home directory as `~`.
+- **`hpc-bridge dashboard [--state-dir DIR] [--out FILE] [--hours H]`** writes one HTML file (default `<state dir>/dashboard.html`); **`--serve [--port N]`** serves it on 127.0.0.1 only (`ThreadingHTTPServer`), rebuilt from the ledger at each load, the page reloading itself every 60 s; any other path is 404, and a Host header naming anything but `localhost` or `127.0.0.1` (any case, any port: a forwarded port, `ssh -L` or an editor's, arrives under another; review round 2) is 403 (DNS rebinding). It never creates a ledger just to look (no ledger: exit 1). The page writes the home directory as `~`.
 - **What it shows:** headline tiles (live records, nodes reporting, flags, unknown), the flag key, then one card per steward (worst flag first): its holder, node, scheduler job, partition, session, state and billing, its steward's last word, its flags (icon + label + one sentence), three small charts — CPU (% of its job's CPUs, else the node's, said so), memory (% of its job's limit, else the node's), GPU (mean utilisation; "none seen") — and a table view of its samples.
 - **The dataviz method, applied:** one series hue (the reference palette's slot 1, `#257de0` light / `#338ced` dark, validated in both modes by the skill's script), each chart one 0–100 % axis over the same window, 2 px lines broken at a gap (silence is a gap, never a line drawn across it), a 10 % wash, the newest value labelled at its end with an 8 px dot ringed in the surface colour, hairline grid and baseline; status colours only on flags, each with its own shape (circle, triangle, diamond; unknown a hollow circle in the secondary ink) and its label; dark mode its own steps (`prefers-color-scheme` and a `data-theme` scope); a crosshair tooltip on hover and keyboard focus (value first, then its time; text by `textContent`); every text from the ledger or a node escaped.
 
@@ -119,6 +119,11 @@ Both idle rules speak of now, so they hold only while the newest sample is recen
   - Stale live rows (a record the ledger never closes) keep the read loop running for good.
   - Pruning (`KEEP_S`) runs only in a read pass, so only while a live box exists.
   - The flag lives in the facility home: the last install's writer wins, and a long-lived node process keeps the `telemetry_s` it started with.
+- **Todos from review round 2 (logged, not fixed):**
+  - F5: "CPU idle while billed" is silenced wherever `gpu` is unknown — including a CPU node whose image ships nvidia-smi, and every job a node's shared steward process serves but does not carry.
+  - A block is never GPU-billed (its requested GPUs are not in the ledger), so "GPU idle while billed" never fires on a REPL compute block — Delta's GPU-hour blocks included.
+  - `shutil.which` and the `Popen` spawn are not bounded; each is capped at the two sample threads a process may lose.
+  - A campaign's card: its envelope's figure includes its reservation's figure (wording only).
 - **Next:** the hosted academy-dashboard, with its author: the same samples, forwarded or pushed (the open push-path question of the idea); the default flipped once proven on two facilities.
 
 ## See also
