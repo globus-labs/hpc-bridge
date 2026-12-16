@@ -596,7 +596,8 @@ class Tick:
     readings: dict[str, meter.Reading] = field(default_factory=dict)   # job id -> reading
     error: str = ""
     busy: bool = False   # not read because a scheduler command of ours still holds the login channel: transient
-    login: str | None = None   # not read because no Globus login works: the words, which say how to sign in
+    login: str | None = None   # no Globus login works — the words, which say how to sign in (also when an SSH
+    # ride read the scheduler: `first_reading` refuses `no_login` on it either way)
 
 
 # ---- an SSH connection already open: the cancel's qdel/scancel and the meter's read, nothing else --------------------
@@ -892,26 +893,31 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     except Exception as exc:  # noqa: BLE001 - a cold or failed channel reads nothing; the ledger's view stands
         return Tick(False, error=f"{type(exc).__name__}: {exc}", login=_login_words(exc=exc))
     raw = _text(out)
+    signin: str | None = None
     if meter.END_MARK not in raw:
         # in words about hpc-bridge's login channel, never the cold login shape's "allocating nodes…" (#368)
         why = (_unanswered_words(out) if _no_answer(out) else (
             getattr(out, "notice", None) or raw.strip()[-200:] or "the login shape did not answer"))
+        # its own read still running past the sync-wait, or the channel taken again meanwhile: the next call reads it
+        busy = getattr(out, "phase", None) == "running" or (batch.login_busy is not None
+                                                             and batch.login_busy(app) is not None)
+        # no Globus login works: `login` (how to sign in) — set even when an SSH ride below reads, so its one reader,
+        # `first_reading`, refuses `no_login` before anything is reserved, as `_held_now` does; status and cancel keep
+        # the ride's reading (train review F1: a ride that read had dropped it, and a job that did not fit was asked a
+        # cap raise its write would then refuse)
+        signin = None if busy else _login_words(out)
         # an SSH connection already open reads it — only when the login channel certainly sent nothing (r1, B)
         ssh = (await _over_users_ssh(app, cmd, kind="read", start=_read_start(sched), marker=meter.END_MARK,
                                      facility=facility, endpoint=endpoint) if _sent_nothing(out) else None)
         if ssh is None or ssh.outcome != "done":
-            # its own read still running past the sync-wait, or the channel taken again meanwhile: the next call reads
-            busy = getattr(out, "phase", None) == "running" or (batch.login_busy is not None
-                                                                 and batch.login_busy(app) is not None)
-            # (no Globus login works and no SSH connection read it either: `login`, which says how to sign in)
-            return Tick(False, error=why + _refused_ride(ssh), busy=busy, login=None if busy else _login_words(out))
+            return Tick(False, error=why + _refused_ride(ssh), busy=busy, login=signin)
         raw = ssh.text
     if _rebound(app, facility, endpoint):   # bound elsewhere while it read: what came back is written nowhere
-        return Tick(False, error=_rebound_words(fac))
+        return Tick(False, error=_rebound_words(fac), login=signin)
     run = _login_on(app, endpoint)   # what it sends from here on goes to the endpoint it read, or nowhere
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     now = _now()
-    t = Tick(True)
+    t = Tick(True, login=signin)
     _link_block(app, led, jobs)
     if view.ok:
         # a job whose submit's fate is unknown (or a reservation whose admission did not finish): the accounting finds
@@ -938,7 +944,7 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
         excluded_all = {x for e in envs for x in json.loads(e.get("excluded") or "[]")}
         await _fill_squeue_only(app, view, known | _not_own(app, excluded_all), run=run)
         if _rebound(app, facility, endpoint):   # bound elsewhere meanwhile: nothing more is written
-            return Tick(False, error=_rebound_words(fac))
+            return Tick(False, error=_rebound_words(fac), login=signin)
     by_env: dict[str, list[dict[str, Any]]] = {}
     for j in jobs:
         by_env.setdefault(j["envelope_id"], []).append(j)
@@ -979,7 +985,7 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
                 await _scancel(app, [str(j["native_id"]) for j in live if j.get("native_id") and not j.get("unheld")],
                                run=run)
                 if _rebound(app, facility, endpoint):   # bound elsewhere meanwhile: nothing more is written
-                    return Tick(False, error=_rebound_words(fac))
+                    return Tick(False, error=_rebound_words(fac), login=signin)
         elif e["state"] == "draining" and not live:
             upd2["state"] = "closed"
             upd2["closed_at"] = now
@@ -2196,7 +2202,10 @@ async def first_reading(app: AppCtx, e: dict[str, Any], *, call: str, done: str
     t = await tick(app, envelope_ids=[e["id"]], wait_s=LOGIN_BUSY_WAIT_S)
     e = _ledger(app).envelope(e["id"]) or e
     if t.login is not None:   # no Globus login works: nothing reads, writes or submits until the user signs in
-        raise LoginRefusal(f"the scheduler could not be read: {t.login}")
+        # (even when an SSH ride read the scheduler — the answer says that ride, so never "could not be read" beside it)
+        what = ("hpc-bridge's login channel runs nothing until the user signs in" if t.ok else
+                "the scheduler could not be read")
+        raise LoginRefusal(f"{what}: {t.login}")
     if t.ok or e.get("metered_at"):
         return e, None, t
     reason, why = (("login_channel_busy", f"hpc-bridge's login channel is busy ({t.error or 'no answer'})") if t.busy
