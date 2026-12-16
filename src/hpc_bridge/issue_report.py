@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import functools
 import getpass
+import html
 import json
 import os
 import platform
@@ -28,6 +29,7 @@ import socket
 import tempfile
 import time
 import unicodedata
+import urllib.parse
 from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
@@ -146,8 +148,9 @@ _ANSI = re.compile(r"\x1b\[[0-?]{0,32}[ -/]{0,8}[@-~]|\x1b\][^\x07\x1b]{0,512}(?
 # and control character (Unicode Cf, Zl, Zp, Cc; tabs and newlines kept).
 _INVISIBLE = frozenset("\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180e\u2060\u2061\u2062\u2063\u2064\u3164\uffa0")
 # What an encoded path, address or tilde reads as: decoded so the rules below see it (a report shows it decoded).
-_ENCODED = re.compile(r"%2[fF]|%40|%7[eE]|%3[aA]|\\/")
-_DECODED = {"%2f": "/", "%40": "@", "%7e": "~", "%3a": ":", "\\/": "/"}
+_HTML_COMMENT = re.compile(r"<!--.{0,256}?-->", re.S)
+# A line continued: PBS's `qstat -f` wraps a long value with a newline and a tab; a name wrapped at a hyphen.
+_CONTINUED = re.compile(r"\n\t|(?<=[A-Za-z0-9]-)\n(?=[A-Za-z0-9])")
 # An @mention as GitHub reads one: `(?:^|\W)@name`.
 _MENTION = re.compile(r"(?<!\w)@(?=[A-Za-z0-9][A-Za-z0-9-]{0,38}(?![A-Za-z0-9-]))")
 
@@ -161,12 +164,21 @@ def _visible(c: str) -> bool:
 
 
 def clean(text: str | None, *, one_line: bool = False) -> str:
-    """`text` with terminal escapes and invisible characters out (tabs and newlines kept unless `one_line`), and
-    `%2F`, `%40`, `%7E`, `%3A` and `\\/` decoded."""
+    """`text` as the rules read it: terminal escapes and HTML comments out; HTML entities (`&shy;`, `&#8203;`) and
+    every `%XX` decoded, and `\\/` read as `/`; then invisible characters out (tabs and newlines kept unless
+    `one_line`); and a continued line joined (PBS's newline-and-tab, a name wrapped at a hyphen). So nothing split or
+    encoded hides a value from them."""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    text = "".join(c for c in _ANSI.sub("", text) if _visible(c))
-    text = _ENCODED.sub(lambda m: _DECODED[m.group(0).lower()], text)
+    text = _HTML_COMMENT.sub("", _ANSI.sub("", text))
+    text = urllib.parse.unquote(html.unescape(text)).replace("\\/", "/")
+    text = _CONTINUED.sub("", "".join(c for c in text if _visible(c)))
     return " ".join(text.split()) if one_line else text
+
+
+def _visible_only(text: str) -> str:
+    """`text` with terminal escapes and invisible characters out, and nothing else changed (the finished body: its
+    defused mentions' `<!-- -->` stay)."""
+    return "".join(c for c in _ANSI.sub("", text) if _visible(c))
 
 
 def defuse(text: str) -> str:
@@ -190,7 +202,11 @@ _COMMON = _words(
     "account allocation expected someone separate written configured daemon file disk with this that from then when "
     "there their which while what where were will would should could have been being into over under after before "
     "again also only just more most some such than them they these those very each every both other same own "
-    "unknown error failed refused down cold warm draining running pending queued done ok yes")
+    "unknown error failed refused down cold warm draining running pending queued done ok yes "
+    "submit submitted master head control controlmaster service cluster globus config global status remote access "
+    "gateway server portal bastion endpoint python runner worker manager session block shapes notice summary parsl "
+    "provider launcher executor channel interchange engine agent client request response network storage memory "
+    "system kernel socket process thread module package")
 
 
 @functools.lru_cache(maxsize=1)
@@ -264,8 +280,12 @@ def _plain_word(v: str) -> bool:
 
 
 def _secretish(v: str) -> bool:
-    """A value in prose ("password is X") that looks like a secret: it has a digit, both cases, or punctuation."""
-    if _plain_word(v):
+    """A value in prose ("password is X") that looks like a secret: one token with a digit, both cases, or punctuation
+    inside it — never a word of ours or of English (`yourself:`: a word and its sentence's colon), nor words joined by
+    punctuation (`and/or`)."""
+    v = v.strip("'\".,;:()[]{}!?")
+    parts = [p for p in re.split(r"[^A-Za-z0-9]+", v) if p]
+    if _plain_word(v) or not parts or all(p.lower() in never() for p in parts):
         return False
     return (any(c.isdigit() for c in v) or (any(c.isupper() for c in v) and any(c.islower() for c in v))
             or any(not c.isalnum() for c in v))
@@ -415,7 +435,7 @@ _SECRETS: tuple[_Rule, ...] = (
 _AFTER_PATHS: tuple[_Rule, ...] = (
     _r("job-id", r"(?<![\w.])\d{3,12}(?:\[\d{0,12}\])?\.[A-Za-z][\w-]{0,63}(?:\.[\w-]{1,63}){0,8}"),   # 4567890.pbs01
     # a long run of letters and digits (hex, base64, base64url): a token or a key
-    _r("secret", r"(?<![A-Za-z0-9+/_.-])[A-Za-z0-9+/_-]{24,8192}={0,2}(?![A-Za-z0-9+/=_-])", repl=_token_like),
+    _r("secret", r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,8192}={0,2}(?![A-Za-z0-9+/=_-])", repl=_token_like),
 )
 _PATHS: tuple[_Rule, ...] = (
     _r("home", r"(?i)\b[A-Z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)(?!<)[^\\/\s\"']{1,64}"),
@@ -513,10 +533,14 @@ class Known:
     public_hosts: set[str] = field(default_factory=set)
 
 
-# A login that is a role, not a person: never replaced as a known user (a person's login — `iris`, `will` — always is).
-_SYSTEM_USERS = _words("root admin administrator guest nobody user users test daemon")
+# A login that is a role or a container's default, not a person: never a known value (a person's login — `iris` —
+# always is).
+_ROLE_USERS = _words("root admin administrator guest nobody user users test daemon node agent ubuntu ec2-user vscode "
+                     "codespace runner jovyan")
 # The machine itself: never a known value (every report has them).
 _NOT_PRIVATE = _words("localhost localhost.localdomain ip6-localhost 127.0.0.1 ::1 0.0.0.0")
+# Product words a known value is never matched inside (a facility the user called `hpc` must leave `hpc-bridge`).
+_PRODUCT = _words("hpc-bridge hpc_bridge controlmaster submitted globus-compute globus_compute")
 
 
 def _host_of(value: str) -> str:
@@ -525,11 +549,21 @@ def _host_of(value: str) -> str:
     return (m.group(1) or m.group(2)) if m else value
 
 
+@functools.lru_cache(maxsize=2)
+def _wordlike(user: bool = False) -> frozenset[str]:
+    """Words a known value may be: common and technical words, hpc-bridge's tool names, product words, role logins,
+    the kinds — and, but for a user, every literal hpc-bridge's answers take (a person's login may be `iris`, which is
+    also the name of NERSC's portal in hpc-bridge's words)."""
+    words = never() if not user else frozenset(w.lower() for w in _COMMON | _tool_names() | frozenset(KINDS))
+    return words | _ROLE_USERS | _PRODUCT
+
+
 def _expanded(known: Known) -> dict[str, set[str]]:
     """Each kind's values, with the forms the same value takes elsewhere: a dotted host's first label (`spark-a7` of
-    `spark-a7.fakelab.org`) and its endpoint-name spelling (`spark-a7-fakelab-org`); a PBS job id's number (5+ digits)
-    and its server's first label (a host); a UUID without its dashes; a hyphenated name with underscores
-    (`spark_a7`). Never the machine itself (`localhost`)."""
+    `spark-a7.fakelab.org`) and its domain (`fakelab.org`, when not public); a PBS job id's number (5+ digits) and
+    its server's first label (a host, unless it is a word: `head`, `master`); a UUID without its dashes. (A value's
+    `-`, `_` and `.` are one separator when matched, so `spark_a7_fakelab_org` is the host too.) Never the machine
+    itself (`localhost`)."""
     public = {h.lower() for h in known.public_hosts if h} | _seed_hosts()
     hosts = {_host_of(h.strip()) for h in known.hosts if h and h.strip()}
     hosts = {h for h in hosts if h.lower() not in _NOT_PRIVATE}
@@ -537,80 +571,129 @@ def _expanded(known: Known) -> dict[str, set[str]]:
     for h in list(hosts):
         an_address = re.fullmatch(r"[\d.]+|[0-9A-Fa-f:]+", h) is not None
         if "." in h and not an_address and h.lower() not in public and not _public(h):
-            hosts |= {h.split(".", 1)[0], h.replace(".", "-")}
-    hosts |= {h.replace("-", "_") for h in hosts if "-" in h}
+            label, domain = h.split(".", 1)
+            hosts.add(label)
+            if "." in domain and domain.lower() not in public and not _public(domain):
+                hosts.add(domain)   # the site's own domain: its other nodes, `*.fakelab.org`
     for j in list(jobs):
         head, dot, server = re.sub(r"\[\d{0,12}\]", "", j).partition(".")
         if dot and head.isdigit() and len(head) >= 5:
             jobs.add(head)
-            hosts.add(server.split(".", 1)[0])
+            label = server.split(".", 1)[0]
+            if label.lower() not in _wordlike():
+                hosts.add(label)
     ids = {i.strip() for i in known.ids if i and i.strip()}
-    uuids = {i for i in ids if re.fullmatch(rf"{_HEX}{{8}}(?:-{_HEX}{{4}}){{3}}-{_HEX}{{12}}", i)}
-    ids |= {i.replace("-", "") for i in uuids} | {i.replace("-", "_") for i in uuids}
-    facilities = {f.strip() for f in known.facilities if f}
-    facilities |= {f.replace("-", "_") for f in facilities if "-" in f}
-    return {"facility": facilities, "uuid": ids, "job-id": jobs,
+    ids |= {i.replace("-", "") for i in ids if re.fullmatch(rf"{_HEX}{{8}}(?:-{_HEX}{{4}}){{3}}-{_HEX}{{12}}", i)}
+    return {"facility": {f.strip() for f in known.facilities if f}, "uuid": ids, "job-id": jobs,
             "host": {h for h in hosts if h.lower() not in public and h.lower() not in _NOT_PRIVATE},
             "account": {a.strip() for a in known.accounts if a}, "user": {u.strip() for u in known.users if u}}
 
 
-def _global(kind: str, v: str) -> bool:
-    """Whether a known value is replaced everywhere. A user: 3+ characters and no role login (`root`). A job id: 5+
-    digits (a year never is one) or another form. Anything else: 3+ characters and no word of ours or of English
-    (`never`: a host called `login`, an account called `gpu`)."""
+def _how(kind: str, v: str) -> str:
+    """How a known value is matched:
+    - "" never: the machine itself, a role or container login (`root`, `node`, `agent`), a placeholder's word, under
+      3 characters, a job id of under 5 digits (a year);
+    - "label" only where a label puts it (`ssh -l`, `-u`, `as`, `user=`, `@host`, `host=`, `--account`): a value that
+      is a common word or a word of hpc-bridge's (`will`, `config`, `server`, `head`);
+    - "token" also inside a longer token: 6+ characters, or 4+ with a digit, and no word of those contains it
+      (`qzmira123`, `QzmiraLab`, `fakealloc2025`, `qzac1_gpu`);
+    - "word" as a whole word, `_` part of a word (`iris`, `gw7`: never `assign_node`'s `node`);
+    - "digits": a job id of digits, wherever no digit touches it (`job9200417`), by a set look-up."""
     low = v.lower()
-    if low in _NOT_PRIVATE or low.startswith("<") or not re.search(r"[A-Za-z0-9]", v):
-        return False
-    if kind == "job-id":
-        return len(v) >= 5 or not v.isdigit()
-    if kind == "user":
-        return len(v) >= 3 and low not in _SYSTEM_USERS and low not in _KIND_WORDS
-    return len(v) >= 3 and low not in never()
+    if (low in _NOT_PRIVATE or low in _KIND_WORDS or low.startswith("<") or not re.search(r"[A-Za-z0-9]", v)
+            or (kind == "user" and low in _ROLE_USERS)):
+        return ""
+    if kind == "job-id" and v.isdigit():
+        return "digits" if len(v) >= 5 else ""
+    if len(v) < 3:
+        return ""
+    words = _wordlike(kind == "user")
+    if low in words:
+        return "label"
+    long_enough = len(v) >= 6 or (len(v) >= 4 and any(c.isdigit() for c in v))
+    if long_enough and not any(low in w for w in words):
+        return "token"
+    return "word"
+
+
+def _relabel(kind: str) -> Callable[[re.Match[str]], str]:
+    def repl(m: re.Match[str]) -> str:
+        return f"{m.group('pre')}<{kind}>"
+    return repl
+
+
+def _norm(v: str) -> str:
+    return re.sub(r"[-_.]", "-", v.lower())
+
+
+def _alternation(values: list[str]) -> str:
+    """The values, longest first, each with `-`, `_` and `.` matching one another."""
+    return "|".join("".join("[-_.]" if c in "-_." else re.escape(c) for c in v)
+                    for v in sorted(values, key=len, reverse=True))
 
 
 _KIND_WORDS = frozenset(KINDS)   # a placeholder's word: never a known value (`host` would grow `<<host>>`)
-_PLACEHOLDER = re.compile(r"(<[a-z-]{2,12}>)")
+# What is never matched inside: a placeholder (of these kinds only: `<qzmira>` is text), and a product word.
+_PROTECTED = re.compile(r"(<(?:" + "|".join(re.escape(k) for k in KINDS) + r")>|hpc[-_]bridge)", re.I)
 # A known host or user followed by more labels is a hostname (`fakec101.fakelab.org`): the labels go with it — but
-# never a file's extension (`<user>.log`).
+# never a file's extension (`<user>.log`, `<user>.sbatch`).
 _DOMAIN_AFTER = re.compile(r"<(?:host|user|facility)>((?:\.[A-Za-z0-9-]{1,63}){1,8})(?![\w-])")
+# Labels before a known host (its domain) are a hostname too: `login03.<host>` is one `<host>`.
+_LABELS_BEFORE = re.compile(r"(?<![\w.-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.){1,8}<host>")
 _FILE_EXTS = _words("log out err txt json yaml yml toml cfg conf ini sh py md csv sock pid lock tmp bak gz tar zip "
-                    "o e py3 ipynb sif h5 nc dat bin")
+                    "o e py3 ipynb sif h5 nc dat bin sbatch pbs slurm qsub job sub")
+# Where a label puts a user, a host or an account: a known value that is a word is replaced only there.
+_LABEL_AT = {
+    "user": r"(?:(?<![\w-])-u[ \t]{0,3}|(?<![\w-])--user[= ]|(?<![\w-])-l[ \t]{0,3}|\bas[ \t]+|\bUser[ \t]+"
+            r"|\b(?:user|username|login|logname|owner|euser)[ \t]{0,3}[=:][ \t]{0,3}[\"']?|_USER=|\bfor user[ \t]+"
+            r"|/(?:home|Users|u)/)",
+    "host": r"(?:@|\b(?:host|hostname|nodename|nodelist|batchhost|exec_host|submit_host)[ \t]{0,3}[=:][ \t]{0,3}"
+            r"[\"']?|_HOST=|connect to host |connection to |authenticated to |connecting to |permanently added ')",
+    "account": r"(?:--account[= ]|(?<![\w-])-A[ \t]{0,3}|\b(?:account|allocation|account_name)[ \t]{0,3}[=:][ \t]{0,3}"
+               r"[\"']?|_ACCOUNT=)",
+}
 
 
 class Scrubber:
     """One deterministic pass over text: the known values, and the patterns. Each private thing becomes its kind's
     placeholder (`<user>`, `<account>`, …), counted by kind in `counts`. Every pattern is linear in the text's length
-    (bounded quantifiers, look-behinds at a token's start), so a crafted input cannot stall it.
-
-    A known value is matched without regard to case, and inside a longer token when it has 6+ characters
-    (`qzmira123`, `QzmiraLab`, `fakealloc2025`); a shorter one only as a whole word. A job id of digits is matched
-    wherever no digit touches it (`job9200417`, `hpcb.o9200417`), by a look-up in a set, so a ledger of thousands
-    costs nothing extra. Nothing inside a placeholder is ever matched."""
+    (bounded quantifiers, look-behinds at a token's start), so a crafted input cannot stall it. How each known value
+    is matched is `_how`'s: never, only at a label, as a whole word, inside a token, or (a job id of digits) by a
+    set look-up, so a ledger of thousands of ids costs nothing extra. Nothing inside a placeholder or a product word is
+    ever matched."""
 
     def __init__(self, known: Known | None = None) -> None:
         known = known or Known()
-        keep = {k.lower() for k in known.keep if k}
+        keep = {_norm(k) for k in known.keep if k}
         self.counts: Counter[str] = Counter()
         self._homes = [re.compile(re.escape(h) + r"(?![A-Za-z0-9_-])", re.I)
                        for h in sorted({h.rstrip("/\\") for h in known.homes if h and len(h.rstrip("/\\")) > 1},
                                        key=len, reverse=True)]
         self._digit_jobs: set[str] = set()
-        values: dict[str, str] = {}
+        self._kind_of: dict[str, str] = {}
+        by_how: dict[str, list[str]] = {"token": [], "word": []}
+        labels: dict[str, list[str]] = {"user": [], "host": [], "account": []}
         for kind, items in _expanded(known).items():
             for v in items:
-                low = v.lower()
-                if not _global(kind, v) or low in keep:
+                how = _how(kind, v)
+                if not how or _norm(v) in keep:
                     continue
-                if kind == "job-id" and v.isdigit():
+                if how == "digits":
                     self._digit_jobs.add(v)
-                else:
-                    values.setdefault(low, kind)
-        self._kind_of = values
-        long_ = sorted((v for v in values if len(v) >= 6), key=len, reverse=True)
-        short = sorted((v for v in values if len(v) < 6), key=len, reverse=True)
-        self._long = re.compile("|".join(re.escape(v) for v in long_), re.I) if long_ else None
-        self._short = (re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in short) + r")(?![A-Za-z0-9])",
-                                  re.I) if short else None)
+                elif how == "label":
+                    if kind in labels:
+                        labels[kind].append(v)
+                elif _norm(v) not in self._kind_of:
+                    self._kind_of[_norm(v)] = kind
+                    by_how[how].append(v)
+        self._token = re.compile(_alternation(by_how["token"]), re.I) if by_how["token"] else None
+        self._word = (re.compile(r"(?<![A-Za-z0-9_])(?:" + _alternation(by_how["word"]) + r")(?![A-Za-z0-9_])", re.I)
+                      if by_how["word"] else None)
+        self._labels = [(kind, re.compile(rf"(?P<pre>{_LABEL_AT[kind]})(?P<v>{_alternation(vals)})"
+                                          r"(?![A-Za-z0-9_-])", re.I))
+                        for kind, vals in labels.items() if vals]
+        self._labels += [("user", re.compile(rf"(?<![\w.-])(?P<pre>)(?P<v>{_alternation(labels['user'])})(?=@)", re.I))
+                         ] if labels["user"] else []
 
     def __call__(self, text: str | None) -> str:
         text = text or ""
@@ -629,21 +712,24 @@ class Scrubber:
         return text
 
     def _known_values(self, text: str) -> str:
-        """Every known value, until nothing changes; then a known host's (or user's) trailing domain labels."""
-        if self._long is None and self._short is None and not self._digit_jobs:
+        """Every known value, until nothing changes; then the words that are known values, at their labels; then a
+        known host's (or user's) trailing domain labels."""
+        if self._token is None and self._word is None and not self._digit_jobs and not self._labels:
             return text
         for _ in range(4):
-            new = "".join(part if _PLACEHOLDER.fullmatch(part) else self._known_in(part)
-                          for part in _PLACEHOLDER.split(text))
+            new = "".join(part if _PROTECTED.fullmatch(part) else self._known_in(part)
+                          for part in _PROTECTED.split(text))
             if new == text:
                 break
             text = new
-        return _DOMAIN_AFTER.sub(self._domain, text)
+        for kind, rx in self._labels:
+            text = self._sub(kind, rx, text, _relabel(kind))
+        return _LABELS_BEFORE.sub("<host>", _DOMAIN_AFTER.sub(self._domain, text))
 
     def _known_in(self, part: str) -> str:
         if self._digit_jobs:
             part = re.sub(r"(?<!\d)\d{5,12}(?!\d)", self._digits, part)
-        for rx in (self._long, self._short):
+        for rx in (self._token, self._word):
             if rx is not None:
                 part = rx.sub(self._replace_known, part)
         return part
@@ -679,7 +765,7 @@ class Scrubber:
         return rx.sub(counted, text)
 
     def _replace_known(self, m: re.Match[str]) -> str:
-        kind = self._kind_of.get(m.group(0).lower(), "user")
+        kind = self._kind_of.get(_norm(m.group(0)), "user")
         self.counts[kind] += 1
         return f"<{kind}>"
 
@@ -775,12 +861,29 @@ def _session_values(app: AppCtx, known: Known) -> None:
     entry = app.bound_entry
     if entry is not None and getattr(entry, "facility_key", SESSION_KEY) == SESSION_KEY:
         known.hosts.add(_text(getattr(entry, "ssh_host", None)))
+    # a connect waiting for a one-time code: its facility and host (a registry facility's host is public, so its id is
+    # too), and the call that resumes it (`connect_facility('lab', ssh_host='box')`)
+    pending = getattr(app, "pending_preauth", None)
+    if pending is not None:
+        fid, ptarget = pending
+        phost = _text(getattr(ptarget, "host", None))
+        known.users.add(_text(getattr(ptarget, "user", None)))
+        known.hosts |= {phost, _text(getattr(ptarget, "ssh_alias", None))}
+        if not _public(phost):
+            known.facilities.add(_text(fid))
+    resume = re.match(r"connect_facility\('([^']{1,128})'(?:, ssh_host='([^']{1,253})')?",
+                      getattr(app, "preauth_resume", None) or "")
+    if resume is not None:
+        known.hosts.add(resume.group(2) or "")
+        if not _public(resume.group(2) or ""):
+            known.facilities.add(resume.group(1))
     fac = app.facility
     target = getattr(getattr(fac, "cli", None), "target", None)
     if target is not None:
         known.users.add(_text(getattr(target, "user", None)))
         for attr in ("host", "ssh_alias", "host_key_alias", "ssh_hostname"):
             known.hosts.add(_text(getattr(target, attr, None)))
+    known.hosts.add(_text(getattr(getattr(fac, "cli", None), "login_node", None)))   # the node its manager runs on
     known.hosts.add(_text(getattr(fac, "alias", None)))
     known.accounts.add(_text(getattr(getattr(fac, "profile", None), "account", None)))
     opts = getattr(fac, "_user_opts", None)   # a facility endpoint's template defaults (facility.mep)
@@ -912,8 +1015,8 @@ def draft(app: AppCtx | None = None, *, doing: str, expected: str, happened: str
     ]
     if include_log_excerpt:
         sections.append(("Log excerpt", _excerpt(notices, scrub)))
-    text = clean("\n\n".join(f"## {head}\n{body}" for head, body in sections))
-    name = clean(name, one_line=True)
+    text = _visible_only("\n\n".join(f"## {head}\n{body}" for head, body in sections))
+    name = " ".join(_visible_only(name).split())
     # count what is VISIBLE: the placeholders the title and body show, after every cut
     shown = Counter(k for k in re.findall(r"<([a-z-]+)>", f"{name}\n{text}") if k in KINDS)
     body = text + "\n\n---\n" + _footer(shown)

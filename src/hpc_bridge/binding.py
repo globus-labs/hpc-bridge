@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime
 import os
 import re
+from dataclasses import replace
 
 from . import config
 from .catalog.entry import (
@@ -137,6 +138,7 @@ def _slurm_facility(profile, *, alias: str, user: str, auth_method: str = "ssh-k
         SshTarget,
         _alias_answers,
         _routable_pin,
+        _ssh_config,
         _ssh_route,
         ssh_config_seen,
     )
@@ -150,8 +152,6 @@ def _slurm_facility(profile, *, alias: str, user: str, auth_method: str = "ssh-k
         key_path=os.path.expanduser(key) if key else None,
         control_dir=control_dir,
         control_persist=persist,
-        # the HostName `ssh -G` resolved for the alias when its user was read (_ssh_config_user): kept, never re-run
-        ssh_hostname=ssh_config_seen(alias).get("hostname") or None,
     )
     cli = RemoteEndpointCLI(target, profile.env_setup)
     store = LoginNodeStore()
@@ -181,6 +181,12 @@ def _slurm_facility(profile, *, alias: str, user: str, auth_method: str = "ssh-k
                 store.drop_pin(alias=alias, name=profile.endpoint_name)
             except OSError:
                 pass
+    # The HostName the client's ssh config resolves the alias to, kept on the target (after any pin, which replaces
+    # it) so no one runs ssh again to know it: the `ssh -G` this bind already ran (_ssh_config_user, _ssh_route), or —
+    # a user from the environment and no pin — one run now, at bind time.
+    seen = ssh_config_seen(alias) or _ssh_config(alias)
+    if seen.get("hostname"):
+        cli.target = replace(cli.target, ssh_hostname=seen["hostname"])
     return SlurmFacility(profile, cli, store=store, alias=alias, auth_method=auth_method)
 
 def _unsupported_entry_reason(entry) -> str | None:

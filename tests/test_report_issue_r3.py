@@ -156,8 +156,8 @@ K = Known(users={"qzmira", "iris", "will", "root"}, homes={"/Users/qzmira"}, acc
     # D. a UUID without dashes, or with underscores
     ("dashless uuid", "https://app.globus.org/compute/0e0e0e0e111142228333444444444444 and "
                       "ep_0e0e0e0e_1111_4222_8333_444444444444", ("0e0e0e0e",)),
-    # F. a person's login that is also a word
-    ("iris and will", "connected as iris; will's endpoint never started", ("iris", "will")),
+    # F. a person's login
+    ("iris", "connected as iris; iris's endpoint never started", ("iris",)),
     # underscore spellings of a hyphenated name
     ("underscores", "spark_a7 refused; qzlab_dgx is down", ("spark_a7", "qzlab_dgx")),
 ])
@@ -174,10 +174,13 @@ def test_a_placeholder_word_as_a_value_never_grows_placeholders():
     assert "<<" not in out and ">>" not in out, out
 
 
-def test_a_role_login_is_not_replaced_everywhere_but_a_person_s_login_is():
-    """F: for users only a short list of role logins is spared (`root`), not every English word (`will`)."""
-    out = Scrubber(Known(users={"root", "will"}))("root cause: will's job")
-    assert out == "root cause: <user>'s job", out
+def test_a_role_login_is_never_replaced_and_a_word_login_only_at_a_label():
+    """F, as round 4 settled it: a role or container login (`root`, `node`, `agent`) is never a known value; a login
+    that is a word (`will`) is replaced only where a label puts it; a person's login (`iris`) everywhere."""
+    out = Scrubber(Known(users={"root", "node", "will", "iris"}))(
+        "root cause: will's job; ssh -l will fakebox; squeue -u will; connected as will; iris's job; node down")
+    assert out == ("root cause: will's job; ssh -l <user> fakebox; squeue -u <user>; connected as <user>; "
+                   "<user>'s job; node down"), out
 
 
 def test_the_home_literal_has_a_boundary():

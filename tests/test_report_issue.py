@@ -213,8 +213,9 @@ def test_the_session_s_own_values_are_known(fake_machine):
     assert {SSH_HOST, "fakehpc", LOCAL_HOST, CANARY_HOST} <= known.hosts
     assert known.accounts >= {ACCOUNT} and known.job_ids >= {JOB}
     assert str(fake_machine) in known.homes and known.keep == {"anvil"}
-    hosts = report._expanded(known)["host"]   # the forms a value takes elsewhere: the Scrubber adds them
-    assert {"login07", "login07-fakehpc-example-edu"} <= hosts   # the host's first label; its endpoint name
+    assert "login07" in report._expanded(known)["host"]   # the host's first label: the Scrubber adds it
+    out = Scrubber(known)("endpoint hpc-bridge-login07-fakehpc-example-edu; login07_fakehpc_example_edu")
+    assert "login07" not in out and "fakehpc" not in out, out   # `-`, `_`, `.`: one separator
 
 
 def test_a_known_value_is_replaced_wherever_it_appears_but_never_the_facility_s_name(fake_machine):
