@@ -594,8 +594,12 @@ async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and
         await _until(lambda: (spool / "host.pid").exists(), s=60, what="the first task never started the node process")
         b, db = _mini_job(tmp_path, home, "b", arr, "sleep 120", {"SLURM_JOB_ID": "6002", "SLURM_ARRAY_JOB_ID": "6000",
                                                                   "SLURM_ARRAY_TASK_ID": "2"}, host_ok=True, bin_=bin_)
-        c, dc = _mini_job(tmp_path, home, "c", own, "sleep 4; exit 4", {"SLURM_JOB_ID": "5003"}, host_ok=False,
-                          bin_=bin_)
+        # the small job's payload exits once its steward is up (at most 60 s): a steward made after the payload's exit
+        # code was written takes that file for a requeued run's (`Steward._exit_before`) — a run job.sh never waits for
+        # (no `steward.up` when its payload ended) and the scheduler reaps, its request dropped; here only the unreaped
+        # job.sh would keep it "alive" (a fixed `sleep 4` lost that race under a loaded test run)
+        c, dc = _mini_job(tmp_path, home, "c", own, 'for _ in $(seq 600); do [ -e "$__hpcb_dir/steward.up" ] && break; '
+                          'sleep 0.1; done; exit 4', {"SLURM_JOB_ID": "5003"}, host_ok=False, bin_=bin_)
         procs += [b, c]
         await _until(lambda: all(p.exists() for p in (da / "steward.up.1", db / "steward.up.2", dc / "steward.up")),
                      s=60, what="not every job's steward registered")
@@ -631,12 +635,22 @@ async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and
         await _until(lambda: (spool / "host.pid").exists() and int((spool / "host.pid").read_text().split()[0]) != host
                      and counterpart.pid_alive(int((spool / "host.pid").read_text().split()[0])), s=60,
                      what="no other job's keeper started the node's next process")
-        before = max(e["seq"] for e in got if e["agent"] == agents[".2"])
+        # The mailbox still holds what the killed process sent after the reads above (the first read stopped once both
+        # tasks had started): the second copy of each `started` (TWICE_GAP_S later, its seq) and its heartbeats. Only
+        # a seq past the last one it kept (`steward.state.2`, written before each send; read once the next process
+        # holds the node's lock, which the killed one let go only by exiting) is the next process's.
+        kept = json.loads((db / "steward.state.2").read_text())
+        assert kept["agent"] == agents[".2"] and kept["started"] is True, kept
         after: list[dict] = []
         await _gather(ex, reader, arr, after,
-                      lambda g: any(e["agent"] == agents[".2"] and e["seq"] > before for e in g), s=60,
+                      lambda g: any(e["agent"] == agents[".2"] and e["seq"] > kept["seq"] for e in g), s=60,
                       what="task 2's steward never went on under the next process")
-        assert not any(e["kind"] == "started" and e["agent"] == agents[".2"] for e in after)   # the same agent
+        # the same agent, never started again: a `started` read now is the copy of the one read before (its seq, which
+        # hpc-bridge drops), never a new one
+        first_start = {e["seq"] for e in got if e["agent"] == agents[".2"] and e["kind"] == "started"}
+        again = [e["seq"] for e in after if e["agent"] == agents[".2"] and e["kind"] == "started"]
+        assert set(again) <= first_start, (first_start, [(e["kind"], e["seq"]) for e in after
+                                                         if e["agent"] == agents[".2"]])
         # it answers calls again — once the exchange has let go of the killed process's listen stream, which takes
         # (and loses) what reaches the mailbox until its listen timeout (guard_listen's caveat): a call is tried again
         answered = None
