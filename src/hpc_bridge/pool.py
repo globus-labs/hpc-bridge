@@ -1261,8 +1261,8 @@ def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spe
     mnb = _narrowed((e or {}).get("max_nodes_per_block"), req.max_nodes_per_block) if e else req.max_nodes_per_block
     if mnb and spec.nodes > int(mnb):
         return f"{spec.nodes} nodes is over the envelope's max_nodes_per_block {int(mnb)}"
-    theirs = json.loads((e or {}).get("partitions") or "[]") if e else []
-    parts = ([x for x in theirs if not req.partitions or x in req.partitions] if theirs else
+    allowed = json.loads((e or {}).get("partitions") or "[]") if e else []
+    parts = ([x for x in allowed if not req.partitions or x in req.partitions] if allowed else
              list(req.partitions or []))
     if parts and spec.partition and spec.partition not in parts:
         return f"partition {spec.partition!r} is not one the envelope allows ({', '.join(parts)})"
