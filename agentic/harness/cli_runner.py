@@ -117,10 +117,11 @@ def _server_cmd(repo: str, harness: str) -> list[str]:
 
 
 def _install_skill(repo: Path, *dirs: Path) -> None:
-    src = repo / "skills" / "driving-hpc" / "SKILL.md"
+    """The skill as other-hosts.md installs it: SKILL.md and the reach.md it points to."""
     for d in dirs:
         (d / "driving-hpc").mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, d / "driving-hpc" / "SKILL.md")
+        for name in ("SKILL.md", "reach.md"):
+            shutil.copyfile(repo / "skills" / "driving-hpc" / name, d / "driving-hpc" / name)
 
 
 def _model() -> tuple[str, str]:

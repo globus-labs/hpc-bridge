@@ -320,9 +320,12 @@ async def _shutdown(app: AppCtx) -> None:
 #   • a small always-on POINTER in `instructions=` (hosts that surface serverInfo.instructions inject it) telling the
 #     model to read the guidance RESOURCE before consequential actions — the lazy, Claude-Code-like path (a host loads
 #     the full text only when it's relevant), proven on hermes-on-ALCF and Claude Code (2026-09-05);
-#   • the full SKILL.md served VERBATIM as an @mcp.resource (one source, zero drift, paid for only when fetched).
+#   • the full SKILL.md served VERBATIM as an @mcp.resource (one source, zero drift, paid for only when fetched);
+#   • with the reach tools on, the skill's reach.md (their guidance, which SKILL.md points to) as a second resource,
+#     registered by `_register_tools` — a server without those tools offers none of it.
 # Claude Code sets HPC_BRIDGE_OMIT_INSTRUCTIONS=1 in .mcp.json → no pointer for it (it has the skill; no duplication).
 _GUIDANCE_URI = "hpcbridge://guidance/operations"
+_REACH_GUIDANCE_URI = "hpcbridge://guidance/reach"
 # SKILL.md is found in either of two layouts: bundled into the wheel at hpc_bridge/_guidance/ (an installed uvx/pip
 # server — see the pyproject force-include), or the source tree's skills/driving-hpc/ when running from the repo
 # (`uv run --directory <repo>`, which both Claude Code's .mcp.json and the hermes config use today).
@@ -355,6 +358,19 @@ def _guidance_text() -> str:
             pass
     return ("hpc-bridge operational guidance is unavailable in this installation — rely on each tool's own "
             "description. (The driving-hpc SKILL.md could not be located.)")
+
+
+def _reach_guidance_text() -> str:
+    """The reach tools' guidance (the skill's reach.md, beside SKILL.md in either layout) served verbatim as an MCP
+    resource while those tools are registered; a graceful note if it is missing."""
+    p = _skill_path()
+    if p is not None:
+        try:
+            return (p.parent / "reach.md").read_text()
+        except OSError:
+            pass
+    return ("hpc-bridge's reach guidance is unavailable in this installation — rely on each reach tool's own "
+            "description. (The driving-hpc reach.md could not be located.)")
 
 
 def _server_instructions() -> str | None:
@@ -527,6 +543,12 @@ def _operations_guidance() -> str:
     """The full hpc-bridge operating guidance (the driving-hpc skill) — how to select → discover → gate → provision →
     wait, compute-only facilities, stop semantics, and the long-job rule. Read it before consequential actions."""
     return _guidance_text()
+
+
+def _reach_guidance() -> str:
+    """The reach tools' guidance — sizing, spend and ending batches, scheduler jobs and their budget envelope,
+    campaigns and the endpoint handoff. Read it with the operations guidance before starting any of that work."""
+    return _reach_guidance_text()
 
 
 _P = ParamSpec("_P")
@@ -5392,9 +5414,10 @@ async def poll_task(task_id: str, ctx: Context, wait: float = 0.0) -> ShellOutco
 
     Returns phase="complete" (exit_code, stdout, stderr) once the task finishes, or phase="running"
     if it's still going — poll again. `wait` optionally blocks up to that many seconds for the result
-    before returning (default 0 = check once and return now). The task runs up to the block walltime
-    and the block stays warm while it runs, so a long job never needs detaching. An unknown or ended
-    task_id returns a failed outcome explaining why (already retrieved, or the block was
+    before returning (at most 600; default 0 = check once and return now): one call can wait out a long
+    task, where a `sleep N; squeue` loop in run_shell on the login shape would hold its only worker. The task runs
+    up to the block walltime and the block stays warm while it runs, so a long job never needs detaching. An unknown
+    or ended task_id returns a failed outcome explaining why (already retrieved, or the block was
     stopped/repointed). One with no result past its ceiling still reads phase="running" — it may only be queued
     behind a relaunching block — and its notice says how to abandon it instead."""
     try:
@@ -6019,10 +6042,13 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     that MANAGE reach work — status, cancel, and the stop's and teardown's answers about it — so any session can see and
     end what bills. The tools that START reach work (batches, jobs and their envelope, the endpoint handoff, campaigns
     and swarms) only with `reach` (HPC_BRIDGE_REACH=1, read once at start); without it they are not registered, and
-    run_shell takes neither a swarm's `node` nor an envelope's `confirm_spend` (`_refuse_reach_starts`). Each tool gets
-    its title and hints (`_shown`)."""
+    run_shell takes neither a swarm's `node` nor an envelope's `confirm_spend` (`_refuse_reach_starts`); with it, their
+    guidance (the skill's reach.md) is a resource too. Each tool gets its title and hints (`_shown`), and its docstring
+    as its description through `inspect.cleandoc`: before Python 3.13 a docstring keeps its indentation, which every
+    host would otherwise read on every line."""
     def tool(fn: Callable[..., Any], name: str | None = None, description: str | None = None) -> None:
-        server.add_tool(fn, name=name, description=description, **_shown(name or fn.__name__))
+        server.add_tool(fn, name=name, description=inspect.cleandoc(description or fn.__doc__ or ""),
+                        **_shown(name or fn.__name__))
 
     tool(ensure_endpoint_up)
     tool(authenticate)
@@ -6050,6 +6076,8 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
         tool(open_campaign)
         tool(open_swarm)
         tool(assign_node)
+        server.resource(_REACH_GUIDANCE_URI, name="driving-hpc reach guidance", mime_type="text/markdown")(
+            _reach_guidance)
     else:
         _refuse_reach_starts(server)
     _install_headlines(server)   # after the refusals: a refused call raises, and an error result gets no headline
