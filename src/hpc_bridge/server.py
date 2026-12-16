@@ -478,8 +478,9 @@ def _install_headlines(server: FastMCP) -> None:
 
 def _install_recent(server: FastMCP) -> None:
     """Every call's outcome is kept on its session for a bug report (issue_report.remember, `AppCtx.recent_calls`): the
-    tool, the answer's summary and its notice, or that it raised and the error's words. A record only: the answer, or
-    the error, goes on unchanged."""
+    tool (one of ours, else `<unknown tool>`), the answer's summary and its notice; for a call that raised, its error's
+    type only (its words can quote the call's arguments). A record only: the answer, or the error, goes on
+    unchanged."""
     tm = server._tool_manager
     inner = tm.call_tool
 
@@ -488,9 +489,9 @@ def _install_recent(server: FastMCP) -> None:
         try:
             out = await inner(name, arguments, *args, **kwargs)
         except Exception as exc:
-            issue_report.remember(_app_of((context,), {}), name, error=exc)
+            issue_report.remember(_app_of((context,), {}), name, error=exc, ours=_TOOL_TITLES)
             raise
-        issue_report.remember(_app_of((context,), {}), name, out)
+        issue_report.remember(_app_of((context,), {}), name, out, ours=_TOOL_TITLES)
         return out
 
     tm.call_tool = call_tool  # type: ignore[method-assign]
@@ -5724,20 +5725,22 @@ async def report_issue(ctx: Context, doing: str, expected: str, happened: str, f
     contradict, a crash, a refusal whose reason does not hold. Not for the user's own mistake, a facility outage, a
     queue wait or a scheduler rejection with a clear reason. It only drafts: it NEVER posts, and runs no command.
 
-    The rule: never post without the user's explicit yes, and search for duplicates first. Run `search_command`; if an
-    issue already covers it, offer to add to that issue instead. Show the user the whole draft (`title`, `body`). The
-    log excerpt (hpc-bridge's last notices, scrubbed) goes in only when the user agrees: then call again with
-    include_log_excerpt=true and show that draft. On their yes, run `create_command` (gh). If gh is missing or not
-    signed in, give the user the title and body to post themselves.
+    The rule: never post without the user's explicit yes, and search for duplicates first, before posting. Show the
+    user the whole draft (`title`, `body`) before anything else. The log excerpt (hpc-bridge's last notices, scrubbed)
+    goes in only when the user agrees: then call again with include_log_excerpt=true and show that draft. Then run
+    `search_command` (its terms are only tool names and states, nothing of the draft); if an issue already covers it,
+    offer to add to that issue instead. On the user's yes, run `create_command` (gh). If gh is missing or not signed
+    in, give the user the title and body to post themselves.
 
     `doing`: the tool you called and its arguments, in summary. `expected`: what you expected. `happened`: what came
     back (its summary or notice). `facility`: the facility and route, if any. `title`: a short title (default: the
     start of `happened`). Use your own words, and never type a password, token, key, username or account code into
-    them. Every field, and what hpc-bridge adds (its version, Python and OS, the facility, the blocks, the last calls'
-    one-line summaries), goes through one scrubber: usernames, home paths, account codes, scheduler job ids, emails,
-    node hostnames, IPs, UUIDs and anything shaped like a credential become placeholders (`<user>`, `<account>`,
-    `<job-id>`, …), and the body says what it replaced. The body is also written to `body_file`, in hpc-bridge's data
-    directory, never in a git work tree."""
+    them. The issue is public: every field, and what hpc-bridge adds (its version, Python and OS, the facility, the
+    blocks, the last calls' one-line summaries), goes through one scrubber, which learns what it finds and replaces it
+    everywhere: usernames, home and project paths, account codes, scheduler job ids, emails, node hostnames, IPs,
+    UUIDs, anything shaped like a credential and a facility name you gave it yourself become placeholders (`<user>`,
+    `<path>`, `<account>`, `<job-id>`, …), and the body says what it replaced. The body is also written to
+    `body_file`, in hpc-bridge's data directory, never in a git work tree."""
     try:
         app = ctx.request_context.lifespan_context
         return issue_report.draft(app, doing=doing, expected=expected, happened=happened, facility=facility,
@@ -5748,18 +5751,25 @@ async def report_issue(ctx: Context, doing: str, expected: str, happened: str, f
 
 
 def _report_setting(app: AppCtx) -> issue_report.Setting:
-    """What a report says of the session beside its records: the bound facility (its key, never as a call typed it),
-    the route in words, its scheduler, each block as this process last knew it (`_standing_block`: nothing is asked),
-    and the reach and steward flags."""
+    """What a report says of the session beside its records: the bound facility (its key, never as a call typed it)
+    and whether it is a registry id (`public`: a facility the user registered themselves is `<facility>` in the body),
+    the login host the registry publishes for it, the route in words, its scheduler, each block as this process last
+    knew it (`_standing_block`: nothing is asked), and the reach and steward flags."""
     if _no_facility_bound(app):
         return issue_report.Setting(reach=app.reach, stewards=app.stewards)
+    key = facility_key(app)
+    public = (key not in app.session_facilities and key.removesuffix("-personal") not in app.session_facilities
+              and (app.bound_entry is not None or bool(app.machine) or bool(app.pinned_machine)))
+    entry = app.bound_entry
+    hosts = (str(entry.ssh_host),) if public and entry is not None and entry.ssh_host else ()
     if not _has_login_shape(app):
         route = "the facility's own endpoint, compute only"
     elif getattr(getattr(app.facility, "cli", None), "target", None) is not None:
         route = "an endpoint hpc-bridge stood up over SSH"
     else:
         route = "a local endpoint"
-    return issue_report.Setting(facility=facility_key(app), route=route, scheduler=jobmode.scheduler_of(app),
+    return issue_report.Setting(facility=key, public=public, public_hosts=hosts, route=route,
+                                scheduler=jobmode.scheduler_of(app),
                                 blocks=tuple((s, _standing_block(app, s)) for s in sorted(app.shapes)),
                                 reach=app.reach, stewards=app.stewards)
 

@@ -65,11 +65,11 @@ CORPUS: list[tuple[str, str, tuple[str, ...]]] = [
     ("user", "sacct --user=flagfake10 -X", ("flagfake10",)),
     ("user", "git clone ssh://urlfake11@git.example.org/x.git", ("urlfake11",)),
     # home paths
-    ("home", "wrote /home/homefake1/.hpc-bridge/out.log", ("homefake1",)),
-    ("home", "read /Users/macfake2/Projects/x", ("macfake2",)),
-    ("home", "Delta home /u/deltafake3/venv", ("deltafake3",)),
-    ("home", "NERSC home /global/homes/n/nerscfake4/x", ("nerscfake4",)),
-    ("home", "TACC home /home1/01234/taccfake5/x", ("taccfake5",)),
+    ("path", "wrote /home/homefake1/.hpc-bridge/out.log", ("homefake1",)),
+    ("path", "read /Users/macfake2/Projects/x", ("macfake2",)),
+    ("path", "Delta home /u/deltafake3/venv", ("deltafake3",)),
+    ("path", "NERSC home /global/homes/n/nerscfake4/x", ("nerscfake4",)),
+    ("path", "TACC home /home1/01234/taccfake5/x", ("taccfake5",)),
     ("home", r"C:\Users\winfake6\AppData\Local", ("winfake6",)),
     ("home", f"the session root is /home/{LOCAL_USER}/.hpc-bridge/sessions", (LOCAL_USER,)),
     # account codes
@@ -78,7 +78,7 @@ CORPUS: list[tuple[str, str, tuple[str, ...]]] = [
     ("account", '{"account": "proj-fake42", "partition": "debug"}', ("proj-fake42",)),
     ("account", "charged to account TG-FAK654321 today", ("FAK654321",)),
     ("account", "NERSC project m9999_g has 10 NH left", ("m9999_g",)),
-    ("account", "data under /lus/eagle/projects/FakeProject/run1", ("FakeProject",)),
+    ("path", "data under /lus/eagle/projects/FakeProject/run1", ("FakeProject",)),
     ("account", "qsub -A fakeproj2 -q debug job.pbs", ("fakeproj2",)),
     ("account", f"the block charges {ACCOUNT} on debug", (ACCOUNT,)),
     ("account", "allocation=fakealloc", ("fakealloc",)),
@@ -88,7 +88,7 @@ CORPUS: list[tuple[str, str, tuple[str, ...]]] = [
     ("job-id", "qdel 4567890.fakepbs01.hsn.cm.example.gov", ("4567890", "fakepbs01")),
     ("job-id", "JobId=9100004 JobName=hpcb UserId=x", ("9100004",)),
     ("job-id", '{"native_id": "9100005", "state": "PENDING"}', ("9100005",)),
-    ("job-id", "         9100006     debug   hpcb  R  0:42  1 node", ("9100006",)),
+    ("job-id", "  JOBID PARTITION NAME ST TIME NODES USER\n  9100006 debug hpcb R 0:42 1 someone", ("9100006",)),
     ("job-id", "job-0123456789ab · queued as Slurm 9100007", ("9100007",)),
     ("job-id", "compute block up on debug · job 1.fakepbsserver", ("1.fakepbsserver",)),
     ("job-id", "qstat -f 9100008", ("9100008",)),
@@ -148,9 +148,9 @@ def test_the_whole_corpus_at_once_leaves_nothing_private_and_names_every_kind():
     for _, _, private in CORPUS:
         for bit in private:
             assert bit not in out, (bit, out)
-    assert set(scrub.counts) == set(report.KINDS), scrub.counts
+    assert set(report.KINDS) - {"facility"} <= set(scrub.counts), scrub.counts   # (a facility name: when known)
     said = scrub.said()
-    assert all(f"`<{k}>`" in said for k in report.KINDS), said
+    assert all(f"`<{k}>`" in said for k in set(report.KINDS) - {"facility"}), said
 
 
 def test_the_scrubber_keeps_what_a_report_needs():
@@ -313,13 +313,13 @@ async def test_the_recent_calls_are_named_by_their_summaries_and_a_raised_call_t
         await client.call_tool("list_facilities", {})
         refused = await client.call_tool("run_batch", {"command": f"echo {REMOTE_USER}"})   # reach off: refused
         assert refused.isError
-        sc = (await client.call_tool("report_issue", FIELDS)).structuredContent
+        sc = (await client.call_tool("report_issue", {**FIELDS, "include_log_excerpt": True})).structuredContent
         again = (await client.call_tool("report_issue", FIELDS)).structuredContent
     assert [c.tool for c in app.recent_calls] == ["list_facilities", "run_batch"]   # report_issue keeps none
     assert "- `list_facilities`: no facility matches" in sc["body"], sc["body"]
     assert "- `run_batch`: run_batch raised ToolError" in sc["body"], sc["body"]
-    assert "HPC_BRIDGE_REACH" not in sc["body"]   # the error's words are a notice: only in the opt-in excerpt
-    assert "include_log_excerpt=true" in again["notice"]   # notices recorded: the excerpt is offered
+    assert "HPC_BRIDGE_REACH" not in sc["body"]   # an error keeps its type only: its words can quote the arguments
+    assert "include_log_excerpt=true" not in again["notice"]   # no notice recorded: no excerpt to offer
 
 
 def _noisy_app(n: int = 20, size: int = 2000) -> AppCtx:
@@ -412,7 +412,8 @@ async def test_the_watch_itself_sees_a_spawn():
 
 def test_the_body_goes_to_the_plugin_data_dir_when_the_host_gives_one(fake_machine, tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(tmp_path / "plugin-data"))
-    path = report.write_body("body")
+    path, why = report.write_body("body")
+    assert path is not None and not why
     assert path.parent == (tmp_path / "plugin-data" / "reports").resolve() and path.read_text() == "body"
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 
@@ -425,8 +426,8 @@ def test_a_data_dir_inside_a_git_work_tree_is_never_written(fake_machine, tmp_pa
     (tree / ".git").mkdir(parents=True)
     monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
     monkeypatch.setenv(var, str(tree / "data"))
-    path = report.write_body("body")
-    assert not path.resolve().is_relative_to(tree.resolve()), path
+    path, _ = report.write_body("body")
+    assert path is not None and not path.resolve().is_relative_to(tree.resolve()), path
     assert not (tree / "data").exists()
     assert path.read_text() == "body" and stat.S_IMODE(path.stat().st_mode) == 0o600
     path.unlink()
