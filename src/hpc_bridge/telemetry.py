@@ -25,6 +25,7 @@ evidence reads fresher (or, after failed reads, `unread`). Nothing here starts, 
 from __future__ import annotations
 
 import asyncio
+import base64
 import itertools
 import math
 import re
@@ -234,6 +235,11 @@ class Holding:
     read_at: float | None = None
     points: list[Point] = field(default_factory=list)
     flags: list[Flag] = field(default_factory=list)
+    unit: str = "units"            # what the record bills in (its envelope's unit; a block: node-hours)
+    per_node: float | None = None  # what one of its nodes bills an hour, in `unit` (None: not known)
+    rate: float | None = None      # what the whole record bills an hour now, in `unit` (None: not known)
+    began: float | None = None     # its steward's start (its own clock in `started`, else our read of it)
+    ended: float | None = None     # when its steward or its record ended (None: not ended)
 
     @property
     def worst(self) -> int:
@@ -350,7 +356,11 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
         e = led.envelope(str(j.get("envelope_id"))) if j.get("envelope_id") else None
         unit = str(j.get("unit") or (e or {}).get("unit") or "units")
         metered = (j.get("meter_source") or "none") != "none"
-        return {"holder": f"job {ref}" + (f" · envelope {j['envelope_id']}" if j.get("envelope_id") else ""),
+        rate = j.get("rate") if isinstance(j.get("rate"), int | float) and j["rate"] > 0 else None
+        nodes = max(1, int(j.get("nodes") or 1)) * max(1, int(j.get("tasks") or 1))   # an array: each task's nodes
+        return {"unit": unit, "rate": rate, "per_node": None if rate is None else float(rate) / nodes,
+                "ended_at": j.get("ended_at"),
+                "holder": f"job {ref}" + (f" · envelope {j['envelope_id']}" if j.get("envelope_id") else ""),
                 "session": j.get("session_id") or j.get("approved_by"), "facility": (e or {}).get("facility"),
                 "partition": j.get("partition"), "live": j.get("state") == "running",
                 "ended": j.get("state") in JOB_ENDED,
@@ -364,7 +374,8 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
                  else f"up since {_when(up)}" if up is not None else "requested, not yet up")
         held = ("" if up is None else f"held {_ago(now - float(up))} so far: the scheduler bills its nodes while it is "
                 "held" if ended is None else f"held {_ago(float(ended) - float(up))}")
-        return {"holder": f"block {k.get('request') or ref.split('/', 1)[-1]}", "session": k.get("session"),
+        return {"unit": "node-hours", "per_node": 1.0, "rate": None, "ended_at": ended,   # it bills its nodes held
+                "holder": f"block {k.get('request') or ref.split('/', 1)[-1]}", "session": k.get("session"),
                 "facility": k.get("facility"), "partition": k.get("partition"),
                 "live": up is not None and ended is None, "ended": ended is not None, "state": state,
                 "billing": held, "bills_gpu": False}
@@ -377,7 +388,8 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
         billing = (f"its reservation (job {m['job_id']}) holds {_num(job_hold(res))} {unit}; " if res else "") + (
             f"its envelope holds {_num(led.envelope_held(str(e['id'])))} {unit} (its jobs: charged and committed, or "
             "the worst case until the meter reads them)")
-    return {"holder": f"campaign {ref}" + (f" · envelope {m['envelope_id']}" if m.get("envelope_id") else ""),
+    return {"unit": unit, "per_node": None, "rate": None, "ended_at": m.get("closed_at"),
+            "holder": f"campaign {ref}" + (f" · envelope {m['envelope_id']}" if m.get("envelope_id") else ""),
             "session": m.get("session"), "facility": m.get("facility"), "partition": None,
             "live": m.get("state") not in (None, "closed"), "ended": m.get("state") == "closed",
             "state": str(m.get("state") or ""), "billing": billing, "bills_gpu": "gpu" in unit.lower()}
@@ -418,7 +430,11 @@ def view(led: Ledger, now: float, *, hours: float = 6.0) -> list[Holding]:
                         native=st.get("native"), live=bool(rec["live"]) and up,
                         current=agent is None or agent == current, state=str(rec["state"]),
                         billing=str(rec["billing"]), bills_gpu=bool(rec["bills_gpu"]),
-                        steward=_steward_words(st, agent, current), read_at=box.get("read_at"), points=pts)
+                        steward=_steward_words(st, agent, current), read_at=box.get("read_at"), points=pts,
+                        unit=str(rec["unit"]), per_node=rec["per_node"], rate=rec["rate"],
+                        began=st.get("t_started") or st.get("started_at"),
+                        ended=min([float(x) for x in (st.get("t_ended") or st.get("ended_at"), rec["ended_at"])
+                                   if isinstance(x, int | float)], default=None))
             if pts and isinstance(pts[-1].raw.get("period_s"), int | float) and pts[-1].raw["period_s"] > 0:
                 h.period_s = float(pts[-1].raw["period_s"])
             # its steward sampling now is a job that runs, and bills, until the scheduler says it ended (never shown
@@ -454,3 +470,142 @@ def summary(holdings: Iterable[Holding]) -> dict[str, int]:
     for lv in LEVELS:
         out[lv] = sum(1 for h in hs for f in h.flags if f.level == lv)
     return out
+
+
+# ---- the timeline: per-minute series per node, grouped by holder (the page's data) -------------------------------
+
+NA = 255   # a minute with no reading (no sample, or that part of it unknown): a gap, never interpolated
+
+
+def _u8(v: Any, hi: float = 254.0) -> int:
+    if not isinstance(v, int | float) or isinstance(v, bool) or not math.isfinite(v):
+        return NA
+    return round(min(max(float(v), 0.0), hi))
+
+
+def _b64(vals: Iterable[int]) -> str:
+    return base64.b64encode(bytes(vals)).decode()
+
+
+def _minute(t: float | None, start: float, minutes: int) -> int | None:
+    """The minute index (0 … minutes-1, the last one now) time `t` falls in; past `now` counts as now; None before."""
+    if t is None:
+        return None
+    k = int((float(t) - start) // 60)
+    return None if k < 0 else min(k, minutes - 1)
+
+
+def _short(kind: str, ref: str) -> str:
+    return ref.split("/", 1)[-1] if kind == "block" else ref
+
+
+def _node_series(h: Holding, start: float, minutes: int) -> dict[str, Any] | None:
+    """One steward's samples as per-minute series over the window (`NA` where it sent nothing — a gap stays a gap):
+    the job's CPU and memory (as shares of its CPUs and its limit; the node's where its cgroup was never read, said
+    by `cpuSrc` / `memSrc`), the node's CPU, memory and load per CPU, each GPU's utilisation and memory, where the GPU
+    part was unknown, and the minutes its cgroup counted an OOM kill. None when its whole run lies outside the
+    window."""
+    T = minutes
+    t0 = _minute(h.began, start, T)
+    if h.ended is not None and float(h.ended) < start:
+        return None
+    t1 = T - 1 if h.ended is None else (_minute(h.ended, start, T) or 0)
+    pts = [p for p in h.points if _minute(p.t if p.t is not None else p.at, start, T) is not None]
+    if t0 is None:
+        t0 = 0 if h.began is not None and float(h.began) < start else None
+    first = t0 if t0 is not None else min((_minute(p.t if p.t is not None else p.at, start, T) or 0 for p in pts),
+                                          default=0)
+    job_cpu = any(p.cpu_pct is not None for p in pts)
+    job_mem = any(p.mem_pct is not None for p in pts)
+    g = max((p.gpus for p in pts), default=0)
+    cpu, mem, ncp, nmm, lp, gu, gx, gk = ([NA] * T for _ in range(8))
+    pg, pm = [NA] * (g * T), [NA] * (g * T)
+    oom: list[int] = []
+    prev_kills: float | None = None
+    last: dict[str, Any] = {}
+    for p in pts:
+        k = _minute(p.t if p.t is not None else p.at, start, T)
+        if k is None:
+            continue
+        r = p.raw
+        cpu[k] = _u8(p.cpu_pct if job_cpu else p.node_cpu_pct, 100)
+        mem[k] = _u8(p.mem_pct if job_mem else p.node_mem_pct, 100)
+        ncp[k], nmm[k] = _u8(p.node_cpu_pct, 100), _u8(p.node_mem_pct, 100)
+        if isinstance(r.get("load1"), int | float) and isinstance(r.get("ncpu"), int | float) and r["ncpu"] > 0:
+            lp[k] = _u8(100.0 * float(r["load1"]) / float(r["ncpu"]))
+        if "gpu" in (r.get("unknown") or []):
+            gk[k] = 1
+        gpus = [x for x in (r.get("gpus") or []) if isinstance(x, dict)]
+        if gpus:
+            gu[k], gx[k] = _u8(p.gpu_mean, 100), _u8(p.gpu_max, 100)
+            for i, x in enumerate(gpus[:g]):
+                pg[i * T + k] = _u8(x.get("util"), 100)
+                pm[i * T + k] = _u8(_pct(x.get("mem"), x.get("total")), 100)
+        kills = r.get("job_oom_kills")
+        if isinstance(kills, int | float):
+            if kills > (prev_kills or 0):
+                oom.append(k)
+            prev_kills = float(kills)
+        last = r
+    def num(key: str) -> float | None:
+        v = last.get(key)
+        return float(v) if isinstance(v, int | float) else None
+    mem_total = num("mem_total_mb")
+    gtot = max((float(x["total"]) for p in pts for x in (p.raw.get("gpus") or []) if isinstance(x, dict)
+                and isinstance(x.get("total"), int | float)), default=None)
+    return {"host": h.host or "?", "agent": h.agent or "", "native": h.native, "t0": int(first), "t1": int(t1),
+            "ncpu": num("job_cpus") or num("ncpu"), "memTotal": mem_total,
+            "memLimit": num("job_mem_limit_mb") or mem_total, "gpuTotal": gtot, "g": g,
+            "cpuSrc": "job" if job_cpu else "node", "memSrc": "job" if job_mem else "node",
+            "cpu": _b64(cpu), "mem": _b64(mem), "ncp": _b64(ncp), "nmm": _b64(nmm), "lp": _b64(lp), "gu": _b64(gu),
+            "gx": _b64(gx), "gk": _b64(gk), "pg": _b64(pg), "pm": _b64(pm), "oom": oom,
+            "kills": int(prev_kills or 0), "last": last, "current": h.current, "steward": h.steward}
+
+
+def timeline_rules() -> dict[str, float]:
+    """The flag rules' thresholds, as the page applies them minute by minute (`flags_of`'s)."""
+    return {"gpuIdle": GPU_IDLE_PCT, "cpuIdle": CPU_IDLE_PCT, "idleN": IDLE_N, "memNear": MEM_NEAR * 100,
+            "silentN": SILENT_PERIODS, "gap": GAP_PERIODS}
+
+
+def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
+    """The node telemetry page's data (hpc_bridge.dashboard): every holder — a job, block or campaign a steward
+    witnesses, as `view` joins it with the ledger (its billing words, unit and rate, its live state) — with one
+    per-minute series per node (`_node_series`) over the last `minutes`, the last minute now. Bounded: `minutes`
+    columns a node (the ledger keeps at most SAMPLES_KEPT samples a steward). Silence is a gap, never a value; the
+    page derives the flags minute by minute with telemetry's rules (`flags_of`'s thresholds, passed here). Reads the
+    ledger only."""
+    T = max(15, int(minutes))
+    # the last column holds the last whole minute and the one now running (a sample in it is clamped there): a minute
+    # not over yet is never shown as one with no sample
+    now_min = math.floor(now / 60.0) * 60.0 - 60.0
+    start = now_min - (T - 1) * 60.0
+    holders: dict[tuple[str, str], dict[str, Any]] = {}
+    unheard: list[str] = []
+    for h in view(led, now, hours=T / 60.0):
+        key = (h.kind, h.ref)
+        if h.agent is None:
+            unheard.append(h.holder)
+            continue
+        hd = holders.get(key)
+        if hd is None:
+            hd = holders[key] = {
+                "ref": h.ref, "kind": h.kind, "title": h.holder, "fac": h.facility or "–", "part": h.partition or "–",
+                "session": h.session or "", "unit": h.unit, "perNode": h.per_node, "rate": h.rate,
+                "billsGpu": h.bills_gpu, "live": False, "state": h.state, "billing": h.billing, "nodes": []}
+        node = _node_series(h, start, T)
+        if node is None:
+            continue
+        hd["nodes"].append(node)
+        hd["live"] = hd["live"] or h.live
+    out = [hd for hd in holders.values() if hd["nodes"]]
+    seen: dict[str, int] = {}
+    for hd in out:   # a short id for the page, unique
+        sid = _short(hd["kind"], hd["ref"])
+        seen[sid] = seen.get(sid, 0) + 1
+        hd["id"] = sid if seen[sid] == 1 else f"{sid}~{seen[sid]}"
+        if hd["kind"] == "block" and hd["rate"] is None:   # a block bills each of its nodes while held
+            hd["rate"] = float(sum(1 for n in hd["nodes"] if n["t1"] == T - 1)) if hd["live"] else 0.0
+    return {"v": 1, "now": now_min, "T": T, "rules": timeline_rules(),
+            "facilities": sorted({hd["fac"] for hd in out}), "kinds": sorted({hd["kind"] for hd in out}),
+            "holders": out, "unheard": unheard}

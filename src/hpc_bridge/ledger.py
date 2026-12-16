@@ -2525,6 +2525,23 @@ class Ledger:
         r = self._con.execute("select * from block where endpoint_id || '/' || request = ?", (ref,)).fetchone()
         return None if r is None else dict(r)
 
+    def add_samples(self, kind: str, ref: str, samples: Iterable[tuple[Mapping[str, Any], float]]) -> int:
+        """Many samples of record (`kind`, `ref`) at once — each (telemetry.clean_sample's sample, our clock at its
+        read) — in ONE transaction, as `add_sample` keeps them one by one (a copy dropped; each steward's oldest past
+        SAMPLES_KEPT dropped). How many were new."""
+        skip = ("v", "kind", "agent", "seq", "t", "host", "record", "scheduler", "job", "task")
+        rows = [(str(s["agent"]), int(s["seq"]), kind, ref, s.get("host"), s.get("t"), at,
+                 json.dumps({k: v for k, v in s.items() if k not in skip}, sort_keys=True)) for s, at in samples]
+        with self._tx(immediate=True) as c:
+            before = c.total_changes
+            c.executemany("insert into node_sample (agent, seq, kind, ref, host, t, at, body) values "
+                          "(?,?,?,?,?,?,?,?) on conflict (agent, seq) do nothing", rows)
+            new = c.total_changes - before
+            for agent in {r[0] for r in rows}:
+                c.execute("delete from node_sample where agent = ? and seq <= (select seq from node_sample where "
+                          "agent = ? order by seq desc limit 1 offset ?)", (agent, agent, SAMPLES_KEPT))
+            return int(new)
+
     def prune_samples(self, before: float) -> int:
         """Samples read before `before` (our clock) dropped. How many."""
         with self._tx(immediate=True) as c:
