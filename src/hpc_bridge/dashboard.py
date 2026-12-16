@@ -195,7 +195,7 @@ def chart(points: list[Point], value: Any, *, label: str, start: float, end: flo
              f'<line class="base" x1="0" x2="{plot_w}" y1="{y(0)}" y2="{y(0)}"/>']
     for run in (r for r in runs if r):
         line = " ".join(f"{x(_when_of(p))},{y(v)}" for p, v in run)
-        if len(run) == 1 and run[0][0] is not have[-1][0]:   # a lone sample between gaps: a dot (the newest gets its own)
+        if len(run) == 1 and run[0][0] is not have[-1][0]:   # a lone sample between gaps: a dot (the newest: its own)
             marks.append(f'<circle class="dot" cx="{x(_when_of(run[0][0]))}" cy="{y(run[0][1])}" r="4"/>')
         if len(run) > 1:
             x0, x1 = x(_when_of(run[0][0])), x(_when_of(run[-1][0]))
