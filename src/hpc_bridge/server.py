@@ -2139,7 +2139,7 @@ async def _connect_facility(
     to its end, a counted call that starts is refused (jobs.rebind_guard)."""
     with jobmode.rebind_guard(app, "connect_facility", facility) as other:
         if other is not None:
-            if await connect.would_rebind(app, facility, ssh_host, details, route):   # never for a typo, a question
+            if connect.would_rebind(app, facility, ssh_host, details, route):   # local, no await: never stale
                 jobmode.hold_new_calls(app, "connect_facility", facility)
             return ConnectFacilityResult(phase="busy", reason=jobmode.CALL_IN_FLIGHT, facility=facility,
                                          notice=f"Nothing was changed: {jobmode.in_flight_words(other)}.")

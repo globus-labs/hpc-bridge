@@ -564,11 +564,13 @@ def _ledger(app: AppCtx) -> Ledger:
 @dataclass(frozen=True)
 class CallEndpoint:
     """The facility and endpoint a tool call started on (`CALL_ENDPOINT`), the facility's key, and its route
-    (`route`: an endpoint of the user's own, with a login shape — else a facility endpoint), for the words."""
+    (`route`: an endpoint of the user's own, with a login shape — else a facility endpoint), for the words. `entry`:
+    taken at a server tool entry (`counts_call(binds=True)`), before the call's prologue."""
     facility: Any
     endpoint: str | None
     name: str
     route: bool = True
+    entry: bool = False
 
 
 CALL_ENDPOINT: contextvars.ContextVar[CallEndpoint | None] = contextvars.ContextVar("hpcb_call_endpoint",
@@ -579,18 +581,23 @@ NOT_SENT = "not sent: the session's endpoint is not the one this call started on
 
 @contextlib.contextmanager
 def bound_call(app: AppCtx, *, facility: Any = None, endpoint: str | None = None, name: str | None = None,
-               given: bool = False, tool: str | None = None) -> Iterator[CallEndpoint]:
+               given: bool = False, tool: str | None = None, entry: bool = False,
+               retake: bool = False) -> Iterator[CallEndpoint]:
     """`CALL_ENDPOINT` for what runs inside: the facility and endpoint bound now — or the ones `given` (a stop's or a
     teardown's, snapshotted when it started, with its facility's `name`) — unless an outer entry of this call set it
-    already (that one stands: a nested entry never re-binds to what is bound now). A tool's own entry names its `tool`:
-    it is then a call in flight for the re-bind guard (`counts_in_flight`), and raises CallInFlight before anything is
-    bound while a re-bind is under way or waiting."""
+    already (that one stands: a nested entry never re-binds to what is bound now). The one exception (`retake`, a jobs
+    or pool tool's entry): a binding taken at the server's tool entry (`entry`) that only an env repair has outdated
+    since — the same facility and route, a new endpoint id, during the call's prologue — is taken again here, as the
+    call's own entry would have taken it (round 3 of #380, D). A tool's own entry names its `tool`: it is then a call
+    in flight for the re-bind guard (`counts_in_flight`), and raises CallInFlight before anything is bound while a
+    re-bind is under way or waiting."""
     held = CALL_ENDPOINT.get()
-    if held is not None:
+    if held is not None and not (retake and held.entry and (moved := call_changed(app)) is not None
+                                 and moved.same_facility):
         yield held
         return
     call = CallEndpoint(facility if given else app.facility, endpoint if given else app.state.endpoint_id,
-                        name if given and name is not None else facility_key(app), _has_login_shape(app))
+                        name if given and name is not None else facility_key(app), _has_login_shape(app), entry)
     with counts_in_flight(app, tool, call.name, call.endpoint):
         mark = CALL_ENDPOINT.set(call)
         try:
@@ -614,7 +621,7 @@ def bound_call(app: AppCtx, *, facility: Any = None, endpoint: str | None = None
 # (`detached_context`: batch, campaign and swarm loops, the teardown's own ops — one past its call's wait clears the
 # endpoint after the guard is released) — unbound and long-lived, they would block a connect for good; their sends keep
 # the binding. The binding (`CALL_ENDPOINT`) stays as the backstop: an entry older than IN_FLIGHT_MAX_S is presumed
-# stuck and blocks nothing more (a re-bind holding app.lock excepted: nothing could send meanwhile anyway), and a call
+# stuck and blocks nothing more (a re-bind at app.lock: REBIND_AT_LOCK_MAX_S, `rebind_lock`), and a call
 # that outlives it is refused its later sends as before.
 
 
@@ -623,8 +630,9 @@ class InFlight:
     """A tool call in flight (`AppCtx.calls_in_flight`): its tool, the facility and endpoint it is on, when it started
     — the words of a busy answer, never the call's arguments. A re-bind's (`rebind`) also names where it is taking the
     session (`target`: the facility connect_facility was asked for; "" for a teardown), whether it is at app.lock
-    (`at_lock`: waiting for it or holding it — its bring-up: bounded by REBIND_AT_LOCK_MAX_S, not IN_FLIGHT_MAX_S), and
-    whether it is only waiting (`waiting`: refused for a call in flight, it holds new calls off for REBIND_WAIT_S)."""
+    (`at_lock`: waiting for it — kept, unbounded — or holding it since `lock_since`, its bring-up: bounded by
+    REBIND_AT_LOCK_MAX_S from then, not IN_FLIGHT_MAX_S), and whether it is only waiting (`waiting`: refused for a call
+    in flight, it holds new calls off for REBIND_WAIT_S)."""
     tool: str
     name: str
     endpoint: str | None
@@ -632,6 +640,7 @@ class InFlight:
     rebind: bool = False
     target: str | None = None
     at_lock: bool = False
+    lock_since: float | None = None
     waiting: bool = False
 
 
@@ -639,10 +648,12 @@ class InFlight:
 # window), plus one full sync-wait for a command sent at its very end. An entry older than this is presumed stuck (a
 # hung call no client cancel reached): it no longer blocks, so a stuck call can never wedge the session.
 IN_FLIGHT_MAX_S = 300.0 + SYNC_WAIT_S
-# A re-bind at app.lock (waiting for it, or holding it for its bring-up: `rebind_at_lock`) blocks at most this long: a
-# first SSH bootstrap's four steps of up to 900 s each (the endpoint venv's build, endpoint_venv._BUILD_S; the working
-# venv's check, the start and the endpoint id, facility/remote._BOOTSTRAP_SSH_S), plus the 300 s a tool call is built
-# to run. Waiting for the lock or holding it, nothing could send meanwhile anyway (review round 2 of #380, F2/F6).
+# A re-bind holding app.lock for its bring-up (`rebind_lock`) blocks at most this long, counted from when it took the
+# lock: a first SSH bootstrap's four steps of up to 900 s each (the endpoint venv's build, endpoint_venv._BUILD_S; the
+# working venv's check, the start and the endpoint id, facility/remote._BOOTSTRAP_SSH_S), plus the 300 s a tool call is
+# built to run. While it only WAITS for the lock it is kept, unbounded: whoever holds the lock bounds that wait, and no
+# call could send before the lock is free anyway — so it wedges nothing the lock does not (round 3 of #380, E: the
+# bound had counted from the re-bind's start, its login gate and that wait included).
 REBIND_AT_LOCK_MAX_S = 4 * 900.0 + 300.0
 # How long a re-bind refused for a call in flight holds NEW counted calls off (`AppCtx.rebind_waiting`), from its last
 # try: overlapping calls of several agents can no longer keep it out for ever, and the calls already running finish.
@@ -661,13 +672,16 @@ COUNTED: contextvars.ContextVar[object | None] = contextvars.ContextVar("hpcb_co
 CALL_IN_FLIGHT = "call_in_flight"
 
 
-def _bound_of(c: InFlight) -> float:
-    """How long `c` blocks from its start at most."""
-    return REBIND_AT_LOCK_MAX_S if c.at_lock else REBIND_WAIT_S if c.waiting else IN_FLIGHT_MAX_S
+def _until(c: InFlight) -> float | None:
+    """When `c` stops blocking at the latest (monotonic), or None while a re-bind waits for app.lock (unbounded)."""
+    if c.at_lock:
+        return None if c.lock_since is None else c.lock_since + REBIND_AT_LOCK_MAX_S
+    return c.started + (REBIND_WAIT_S if c.waiting else IN_FLIGHT_MAX_S)
 
 
 def _still_blocks(c: InFlight, now: float) -> bool:
-    return now - c.started < _bound_of(c)
+    until = _until(c)
+    return until is None or now < until
 
 
 def in_flight_words(c: InFlight, tool: str | None = None) -> str:
@@ -679,7 +693,9 @@ def in_flight_words(c: InFlight, tool: str | None = None) -> str:
 
     now = time.monotonic()
     on = f"{c.name} (endpoint {c.endpoint})" if c.endpoint else c.name
-    until = f"for at most {ago(c.started + _bound_of(c) - now)} more"
+    latest = _until(c)
+    until = (f"while it waits for the session's lock, then for at most {ago(REBIND_AT_LOCK_MAX_S)} of its bring-up"
+             if latest is None else f"for at most {ago(latest - now)} more")
     if not c.rebind:
         return (f"a call on {on} is still running ({c.tool}, started {ago(now - c.started)} ago; it blocks {until}): "
                 "call again when it ends")
@@ -759,7 +775,7 @@ def counts_call(tool: str, waiting: Callable[..., Any], *, binds: bool = False) 
             try:
                 with counts_in_flight(app, tool, facility_key(app), app.state.endpoint_id):
                     if binds and app.state.endpoint_id is not None:
-                        with bound_call(app):
+                        with bound_call(app, entry=True):
                             return await fn(app, *args, **kwargs)
                     return await fn(app, *args, **kwargs)
             except CallInFlight as exc:   # raised only at the entry: nothing of the call ran
@@ -803,20 +819,24 @@ def hold_new_calls(app: AppCtx, tool: str, target: str) -> None:
 
 
 @contextlib.asynccontextmanager
-async def rebind_at_lock(app: AppCtx) -> AsyncIterator[None]:
-    """Inside a re-bind, from before it waits for app.lock to its release (connect's re-bind and bring-up): its entry
-    is bounded by REBIND_AT_LOCK_MAX_S, not IN_FLIGHT_MAX_S — waiting behind a long uncounted holder (run_shell's
-    bootstrap) or holding the lock, no call could send meanwhile anyway (round 2, F2)."""
+async def rebind_lock(app: AppCtx) -> AsyncIterator[None]:
+    """app.lock, taken for a re-bind (connect's re-bind and bring-up). Its entry is marked before it waits for the lock
+    — kept while it waits, behind a long uncounted holder such as run_shell's bootstrap (round 2, F2) — and bounded by
+    REBIND_AT_LOCK_MAX_S from the moment it holds it (round 3, E), not IN_FLIGHT_MAX_S: no call could send meanwhile
+    anyway. Outside a re-bind's own call it is app.lock alone."""
     key = REBINDING.get()
-    if key is None or key not in app.calls_in_flight:
-        yield
-        return
-    app.calls_in_flight[key] = replace(app.calls_in_flight[key], at_lock=True)
+
+    def mark(**kw: Any) -> None:
+        if key is not None and key in app.calls_in_flight:
+            app.calls_in_flight[key] = replace(app.calls_in_flight[key], **kw)
+
+    mark(at_lock=True, lock_since=None)
     try:
-        yield
+        async with app.lock:
+            mark(lock_since=time.monotonic())
+            yield
     finally:
-        if key in app.calls_in_flight:
-            app.calls_in_flight[key] = replace(app.calls_in_flight[key], at_lock=False)
+        mark(at_lock=False, lock_since=None)
 
 
 def endpoint_changed_words(app: AppCtx, was: CallEndpoint | None, *, done: str = "nothing was sent") -> str:
@@ -867,7 +887,7 @@ def binds_call_endpoint(busy: Callable[..., Any], *, tool: str, waiting: Callabl
         @functools.wraps(fn)
         async def wrapped(app: AppCtx, *args: Any, **kwargs: Any) -> Any:
             try:
-                with bound_call(app, tool=tool):
+                with bound_call(app, tool=tool, retake=True):
                     try:
                         return await fn(app, *args, **kwargs)
                     except EndpointChanged as exc:

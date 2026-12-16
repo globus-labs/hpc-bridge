@@ -53,6 +53,10 @@ class BundledCatalog:
         return list(self._by_subject.values())
 
     async def get(self, machine_id: str) -> CatalogEntry | None:
+        return self.lookup(machine_id)
+
+    def lookup(self, machine_id: str) -> CatalogEntry | None:
+        """`get`, synchronously: the file is read once, at construction."""
         if machine_id in self._by_subject:
             return self._by_subject[machine_id]
         if machine_id in self._by_id:

@@ -669,7 +669,9 @@ installed plugin only when that version changes); git tags mark releases.
     Two re-binds keep the ordering they had under app.lock (a connect queued behind another resolves again; a
     teardown's ops refuse a connect), and a `teardown_endpoint` that only confirms a teardown under way awaits it and
     is never busy. A re-bind refused for a call in flight, that would move the session (`connect.would_rebind`:
-    read-only — a typo, a facility with two routes and none named, would not), holds NEW counted calls off for
+    local data only, decided before any await — the session's config, the registry's offline copy, the BYO cache;
+    never a registry read; a typo, a facility with two routes and none named, or one no local data knows, would
+    not), holds NEW counted calls off for
     `jobs.REBIND_WAIT_S` (60 s) after its last try ("… is waiting for the calls in flight to end"), so overlapping
     calls of several agents cannot keep it out — never a stop or a cancel, which only reduce spend; the calls already
     running finish. Not counted: a nested entry of a call already counted, the re-bind
@@ -677,11 +679,12 @@ installed plugin only when that version changes); git tags mark releases.
     long-lived and would block a connect for good — a teardown that answered `tearing_down` clears the endpoint in its
     task after the guard is released. An entry older than `jobs.IN_FLIGHT_MAX_S` (300 s plus one sync-wait, 420 s by
     default: past the longest a tool call is built to run) is presumed stuck and blocks nothing more, so a hung call
-    cannot wedge the session — a re-bind at app.lock, waiting for it or holding it, by `jobs.REBIND_AT_LOCK_MAX_S`
-    instead (65 min: a first SSH bootstrap's four 900 s steps plus a tool call's 300 s; no call could send meanwhile
-    anyway), and every busy answer says the most the other call can still block. submit_job and open_campaign are
-    bound to their endpoint from the server's entry when one is bound, so the call-scoped endpoint, which stays the
-    backstop, covers their prologue's sends too.
+    cannot wedge the session — a re-bind at app.lock is kept while it waits for the lock (whoever holds it bounds
+    that wait) and bounded by `jobs.REBIND_AT_LOCK_MAX_S` from when it holds it (65 min: a first SSH bootstrap's four
+    900 s steps plus a tool call's 300 s; no call could send meanwhile anyway), and every busy answer says the most the
+    other call can still block. submit_job and open_campaign are bound to their endpoint from the server's entry when
+    one is bound, so the call-scoped endpoint, which stays the backstop, covers their prologue's sends too; an env
+    repair in the prologue (the same facility and route, a new id) is taken again at the call's own entry, as before.
   - Not covered (unchanged): `ensure_endpoint_up`'s steward and earlier-blocks reads after a block's admission (vault
     `Modules/jobs.md`, item 2), and the unbound campaign paths (`status('camp-…')`, the campaign loop's abort).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
