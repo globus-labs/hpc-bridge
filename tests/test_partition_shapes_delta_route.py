@@ -173,8 +173,7 @@ async def test_delta_facility_default_block_is_a_one_gpu_slice_costed_by_max_tre
     b = r.block
     assert (b.queue, b.whole_node, b.cores_per_node, b.gpus_per_node) == ("gpuA40x4", False, 1, 1), b
     assert (b.max_charge, b.charge_unit) == (0.13, "GPU-hours"), b
-    # its 2 GB (the block memory a one-core block asks there: PR #383, the user's D1) bills nothing: the GPU outweighs it
-    assert (b.charge_basis or "").startswith("max(1 core × 31.25, 2 GB × 8, 1 GPU × 500) × 0.25 h"), b.charge_basis
+    assert (b.charge_basis or "").startswith("max(1 core × 31.25, 0.9 GB × 8, 1 GPU × 500) × 0.25 h"), b.charge_basis
     assert "may hold — and bill — the whole node" not in (r.notice or ""), r.notice
 
 

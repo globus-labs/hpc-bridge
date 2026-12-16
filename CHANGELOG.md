@@ -7,21 +7,23 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### Fixed
 - **Stewards are no longer quietly absent from common small jobs and blocks** (the live stewards sweep's dry run, PR
-  #382; vault `Planned/Stewards.md` §16, `Modules/stewards.md`, `resources.md`, `sizing.md`; proof
+  #382; vault `Planned/Stewards.md` §16, `Modules/stewards.md`, `resources.md`, `sizing.md`, `node_install.md`; proof
   `tests/test_steward_floors.py`, `tests/test_steward_floors_r1.py`). Old → new:
   - a block's own steward process needed 4 GB a node, so every one-core block was `small` (Anvil's facility route's
     default block of one core, 1896 MB, included) → a block needs a job's floor beside its own worker pool,
     `stewards.BLOCK_MIN_MEM_MB` = 1000 + `sizing.pool_mb(2)` = 1456 MB: one core of Anvil gets a steward; one core
     holding only 1000 MB would stay `small` (~544 MB beside the pool, where the ~80 MB steward would be ~15 %; a
     steward must not push the user's work into OOM);
-  - (the user's call, 2026-12-16) Delta's and Expanse's blocks that ask no memory now ask **2000 MB** where their
-    cores' default is less (one core), and only where the block's rate stays the same
-    (`PartitionShape.block_memory_mb`, `resources.with_block_memory`): a one-core block there holds its steward, and
-    the terms say the real request ("2000 MB" on the personal routes, sent as `--mem=2000M`; "2 GB" on Delta's facility
-    route, whose template takes whole GB). Free there: on Delta's GPU partitions the GPU outweighs it (MAX_TRES); on
-    `cpu` 2000 MB bills exactly one core's 1000 — 2 GB would bill 1024, so the facility route's `cpu` adds none; on
-    Expanse a core with up to 2 GB is one SU. No rate, partition or other facility changes. A memory asked, more
-    cores, whole nodes and an exported handoff (sent as written) are untouched. This applies with stewards off too;
+  - (the user's call, 2026-12-16) **with stewards on**, Delta's and Expanse `shared`'s blocks that ask no memory ask
+    **2000 MB** where their cores' default is less (one core), and only where the block's rate is SHOWN the same
+    (`PartitionShape.block_memory_mb`, `resources.with_block_memory`; a rate not known adds nothing — Expanse's
+    `debug`, its node not described — and an enforced per-core share adds nothing): a one-core block there holds its
+    steward, and the terms say the real request ("2000 MB" on the personal routes, sent as `--mem=2000M`; "2 GB" on
+    Delta's facility route, whose template takes whole GB). Free there: on Delta's GPU partitions the GPU outweighs it
+    (MAX_TRES); on `cpu` 2000 MB bills exactly one core's 1000 — 2 GB would bill 1024, so the facility route's `cpu`
+    adds none; on Expanse `shared` 2000 MB bills 3516 against a core's 3600. With stewards off every block, its terms
+    and its facility config are what they were (`stewards.bind_facility` sets each facility's `block_memory` from the
+    server's flag). A memory asked, more cores, whole nodes, an exported handoff and jobs are untouched;
   - the floors were GB compared with the one-decimal GB the terms say a default in, so Delta's 1000 MB a core read 0.9
     GB and a one-core Delta job could not carry its node's steward process → the floors are the scheduler's MB
     (`STEWARD_MIN_MEM_MB` = 1000: the user's "1 GB", which a site's 1000 or 1024 MB a core meets) and the rule reads
@@ -30,21 +32,28 @@ installed plugin only when that version changes); git tags mark releases.
     test-only `HPC_BRIDGE_STEWARD_TEST_HOST_GB` counts GB of 1000 MB;
   - Expanse's partitions stated no memory a core, so a job's memory there was unknown and counted as small → `shared`
     and `debug` say `mem_per_core_mb: 1000`, from SDSC's Expanse user guide ("Each standard node core will be allocated
-    1 GB of memory"); a slice's terms there now say its default memory too. They also say memory adds no cores
-    (`max_mem_per_core_known: true`): the same guide's example runs `--ntasks-per-node=8 --mem=40G` "using 8 cores and
-    40 GB of memory" and charges memory as memory — so the terms no longer say the share is not known, and the live
-    runner can bound an Expanse block that sends memory;
+    1 GB of memory"); a slice's terms there now say its default memory too. **`shared` now carries its billing
+    weights** (`cpu: 3600`, `mem_gb: 1800`, `max_tres`: read live 2026-12-12, and SDSC's "the number of cores or the
+    fraction of the memory requested, whichever is larger"), so its terms quote SU and count a memory: one core and
+    16 GB is 8 SU an hour, never 1 (review round 2) — and say memory adds no cores (`max_mem_per_core_known`: the
+    guide's example runs `--ntasks-per-node=8 --mem=40G` "using 8 cores and 40 GB of memory"). `debug`'s node is not
+    described, so it carries neither;
   - a block derived from a batch's rows held its defaulted memory to its cores' share in whole GB rounded DOWN: one row
     on Expanse (now that its memory a core is known) or Delta was 2 cores and 1 GB, under the 2000 MB its cores get by
     default, and a row using its ~1 GB was OOM-killed (review round 1) → a derived block never asks less than its
     cores' own default; where memory could add cores it is held to exactly their share, in MB (`--mem=<MB>M`), and
     where the partition adds none (Delta) it is not held at all. A facility's template takes whole GB, so there it is
-    still rounded down where memory could add cores (Anvil's facility route: up to 1023 MB under the default). A
-    memory past hundredths of a GB is said as its MB (`resources.memory_words`);
+    still rounded down where memory could add cores (Anvil's facility route: up to 1023 MB under the default). Where
+    memory bills by itself, summed (DeltaAI, whose per-GPU default memory is not modelled), it is held as before, so
+    no derived block's quote moves anywhere in the registry (review round 2; the reviewer's sweep is a test). A memory
+    past hundredths of a GB is said as its MB (`resources.memory_words`);
   - a facility block under 4 GB a node would now carry a steward, and its lay-down builds the node program's venv
     (academy-py, ~100–300 MB while it runs) in the block's own allocation where the facility home has none → under
-    `stewards.BUILD_MIN_MEM_MB` (4096) a facility block gets a steward only where the home's venv is known ready (this
-    process's last lay-down there answered `ready`); otherwise none, `why_none` `small_install`;
+    `stewards.BUILD_MIN_MEM_MB` (4096) a facility block gets a steward only where the home's venv is known ready —
+    this process's lay-down said so, or the ledger does for this build (new table `steward_home`) — otherwise none,
+    `why_none` `small_install`, and that block sends a CHECK-ONLY lay-down (`node_install.home_ready`: nothing written
+    or built). Once the home is built, its answer lands in the ledger and the next fresh placement on the endpoint —
+    this server's or a later one's — carries a steward (review round 2);
   - the ALCF routes named no proxy, so their stewards tried directly and were never heard (Polaris's compute nodes
     reach nothing directly, A8) → Polaris and Crux say `node_exchange: proxy` with Aurora's `node_proxy`, on the
     entry's compute, for BOTH routes (the user's calls, 2026-12-16): the two routes write one facility home's

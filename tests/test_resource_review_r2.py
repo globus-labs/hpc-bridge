@@ -100,10 +100,8 @@ async def test_n1_expanses_exclusive_false_is_no_slice_where_the_seed_does_not_d
         r = await _ensure_endpoint_up(app, shape="compute", partition=part)
         assert r.block.whole_node is None, part                          # it read "a slice of the scheduler's default"
         assert "a slice of the scheduler's default size" not in r.notice
-        # `debug` says its block memory (2000 MB, a block asking none there: PR #383, the user's D1), as it is sent
-        sent = ", 2000 MB asked" if part == "debug" else ""
-        assert (f"1 node{sent} (not known to share its nodes: the partition decides, and it may hold — and bill — the "
-                "whole node)") in r.notice, r.notice
+        assert ("1 node (not known to share its nodes: the partition decides, and it may hold — and bill — the whole "
+                "node)") in r.notice
     await _ensure_endpoint_up(app, shape="compute", partition="gpu", confirm_spend=True)
     assert app.built[-1]["exclusive"] is False      # the registry's default still reaches the template, as before
     shared = await _ensure_endpoint_up(app, shape="compute", partition="shared")

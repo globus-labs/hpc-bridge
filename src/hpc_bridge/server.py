@@ -283,6 +283,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         reach=REACH,
         stewards=STEWARDS,
     )
+    stewards.bind_facility(app.facility, STEWARDS)   # its blocks' block memory: stewards on only (D1, #383)
     try:
         yield app
     finally:

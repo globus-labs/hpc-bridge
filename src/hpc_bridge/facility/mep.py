@@ -149,6 +149,9 @@ class MEPFacility:
         # hpc_bridge.stewards.
         self.node_exchange: str | None = None
         self.node_proxy: str | None = None
+        # Whether its compute blocks ask their partition's block memory (`with_block_memory`, D1 of PR #383): only with
+        # stewards on — the binding sets it from the server's flag (stewards.bind_facility).
+        self.block_memory = False
 
     def block_size(self, uec: dict, *, consumer: bool = False) -> Any:
         """What a block of the compute config `uec` holds here, read from what this facility RECEIVES (`dispatch_uec`,
@@ -161,12 +164,13 @@ class MEPFacility:
 
     def with_block_memory(self, uec: dict) -> dict:
         """`uec` with the partition's block memory (resources.with_block_memory: Delta's 2000 MB, as this template's
-        whole GB) where a compute block asks no memory, its cores' default is less and its rate stays the same — the
-        terms (`block_size`) and the wire (`dispatch_uec`) read the same config. Unchanged otherwise (a new dict only
-        where it adds the memory)."""
+        whole GB) where, with stewards on (`block_memory`), a compute block asks no memory, its cores' default is less
+        and its rate is shown the same — the terms (`block_size`) and the wire (`dispatch_uec`) read the same config.
+        Unchanged otherwise (a new dict only where it adds the memory)."""
         from .. import resources
 
-        if not uec.get("compute") or uec.get(resources.MEM) is not None or not self.takes_size_key(resources.MEM):
+        if (not getattr(self, "block_memory", False) or not uec.get("compute") or uec.get(resources.MEM) is not None
+                or not self.takes_size_key(resources.MEM)):
             return uec
         shape = resources.shape_of(self.partitions, uec.get("partition"))
         if shape is None or not shape.block_memory_mb:

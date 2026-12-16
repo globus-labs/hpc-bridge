@@ -501,13 +501,19 @@ def derive_block(sizing: Sizing, *, shape: PartitionShape | None = None, workers
           facility's template takes whole GB (`whole_gb`): rounded down there, so never above the share — which may
           leave up to 1023 MB under the cores' default (Anvil's facility route), and never under the rows' own;
         - where the partition adds no cores for memory (Delta: `max_mem_per_core_known`, no value), no cap: the rows'
-          need and the pool, in whole GB, at least the cores' default."""
+          need and the pool, in whole GB, at least the cores' default;
+        - except where memory bills by itself, its weight SUMMED with the cores' (`billing` with `mem_gb`, no
+          `max_tres`: DeltaAI, whose per-GPU default memory hpc-bridge does not model yet): held as before — the
+          cores' share in whole GB rounded down, never under the rows' own — so a derived block's quote never rises
+          for memory no row asked for (PR #383's review round 2, F5: 1 row's had gone from 36.84 to 45.90 an hour)."""
         cores_ = rows * k + 1
         mb = max(1024, math.ceil((rows * m + pool_mb(workers_fixed or rows + 1)) / 1024) * 1024)
         if sizing.memory_mb is not None or shape is None:
             return mb // 1024
         default = cores_ * shape.mem_per_core_mb if shape.mem_per_core_mb else 0
         share = resources.enforced_share_mb(shape) or shape.mem_per_core_mb
+        if share and (shape.billing or {}).get("mem_gb") and not shape.max_tres:
+            return min(mb // 1024, max(cores_ * share // 1024, math.ceil(rows * m / 1024), 1))
         adds_cores = not (shape.max_mem_per_core_known and shape.max_mem_per_core_mb is None)
         if not (share and adds_cores):
             return max(mb, math.ceil(default / 1024) * 1024) // 1024

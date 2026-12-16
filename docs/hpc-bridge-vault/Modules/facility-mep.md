@@ -68,7 +68,8 @@
 > window reads (the same request), and [[warmth]] `warm_template_reads` makes it in a thread before a block starts.
 > A handoff's terms read it with no client runtime (`block_size(consumer=True)`, in a worker thread): the consumer
 > submits from its own.
-> **A partition's block memory** (`with_block_memory`, PR #383, the user's call of 2026-12-16): where the partition
+> **A partition's block memory** (`with_block_memory`, PR #383, the user's call of 2026-12-16; only with stewards on, the
+> facility's `block_memory`, set where a server binds it — [[stewards]] `bind_facility`): where the partition
 > states one (`PartitionShape.block_memory_mb`: Delta's 2000 MB), a compute block that asks no memory, whose cores'
 > default is less and whose rate stays the same, asks it in this template's whole GB (2 GB) — `block_size` (the
 > terms, the footprint) and `dispatch_uec` (the wire) both read the config with it, so they agree. On Delta's `cpu`

@@ -111,6 +111,16 @@ def install_cmd(cfg: dict[str, Any], *, python: bool = False) -> str:
             f'{PRUNE_JOBS}echo HPCB_CP_READY')
 
 
+def home_ready(rel: str) -> dict[str, bool]:
+    """On a facility endpoint's block (a function task, sent as its source: self-contained): whether the facility
+    home's node program venv is whole — ~/`rel`/venv/.ready, which install_cmd writes last. CHECKED ONLY: nothing is
+    written, nothing built, so a block too small to build it may ask (stewards' check-only lay-down: PR #383's review
+    round 2, F2)."""
+    import os
+
+    return {"ready": os.path.isfile(os.path.join(os.path.expanduser("~"), rel, "venv", ".ready"))}
+
+
 # a block's steward keeps its log and marker under jobs/<its job's id> (stewards.snippet): pruned after 7 days; and
 # a job's request in its node's spool (nodes/<host>/agents/, counterpart.run_attach) that no node process ever served
 # and dropped (step 6): pruned after 7 days too

@@ -306,8 +306,7 @@ def test_a_template_that_would_drop_its_own_init_or_a_strict_schema_without_work
 def test_flag_off_a_facility_config_is_sent_byte_for_byte_as_before(eid, template, schema, own):
     app, fac = _fac(eid, template, schema)
     uec = _compute(app)
-    # no key: as before (with the partition's block memory where it applies — Delta's 2 GB: PR #383, the user's D1)
-    assert fac.dispatch_uec(dict(uec)) == MEPFacility._wire(fac, fac.with_block_memory(dict(uec)), cover=True)
+    assert fac.dispatch_uec(dict(uec)) == MEPFacility._wire(fac, dict(uec), cover=True)   # no key: as before
 
 
 # ---- the server's world: a facility endpoint's session block ---------------------------------------------------------

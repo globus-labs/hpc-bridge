@@ -486,14 +486,20 @@ def default_memory_mb(cores: int, shape: PartitionShape | None) -> int | None:
 
 def with_block_memory(size: Size, shape: PartitionShape | None, scheduler: str, *, whole: bool = False) -> Size:
     """`size` asking its partition's block memory (`PartitionShape.block_memory_mb`: Delta's and Expanse's 2000 MB, the
-    user's call of 2026-12-16) where it is a slice — or one the wire asks for — that asks no memory, whose cores'
-    default (`default_memory_mb`; no cores stated: one) is less, and whose rate stays the same (`rate_of`: free by
-    construction — on Delta's `cpu` 2000 MB bills exactly one core's 1000, where 2 GB would bill 1024); else `size`,
-    the very object. The memory is MB-exact on hpc-bridge's own template (`--mem=2000M`); `whole`: a facility's
-    template takes whole GB (`whole_gb`, as it is sent). A memory asked, whole nodes, a size the facility decides,
-    and a partition stating none are never touched: the terms and the wire read the same Size."""
+    user's call of 2026-12-16, with stewards on: the facility's `block_memory`) where it is a slice — or one the wire
+    asks for — that asks no memory and whose cores' default (`default_memory_mb`; no cores stated: one) is less; else
+    `size`, the very object. Only where it is shown free: the block's rate is known with and without it and the same
+    (`rate_of`: on Delta's `cpu` 2000 MB bills exactly one core's 1000, where 2 GB would bill 1024; on Expanse's
+    `shared` a core with up to 2 GB is one SU) — a rate not known (None: Expanse's `debug`, its node not described)
+    cannot show that, so nothing is added (PR #383's review round 2, F3). Never where an ENFORCED per-core share is
+    known (`enforced_share_mb`): a memory over it raises the cores, which this never re-covers (F4). The memory is
+    MB-exact on hpc-bridge's own template (`--mem=2000M`); `whole`: a facility's template takes whole GB (`whole_gb`,
+    as it is sent). A memory asked, whole nodes, a size the facility decides, and a partition stating none are never
+    touched: the terms and the wire read the same Size."""
     floor = shape.block_memory_mb if shape is not None else None
     if not floor or size.send_mem is not None or not (size.whole_node is False or size.wire_slice):
+        return size
+    if enforced_share_mb(shape) is not None:
         return size
     default = default_memory_mb(size.cores or 1, shape)
     if default is not None and default >= floor:
@@ -501,9 +507,9 @@ def with_block_memory(size: Size, shape: PartitionShape | None, scheduler: str, 
     gb = float(whole_gb(floor / 1024)) if whole else floor / 1024
     out = dataclasses.replace(size, memory_gb=gb, memory_default=False, send_mem=gb)
     before, after = rate_of(size, shape, scheduler), rate_of(out, shape, scheduler)
-    same = (before is None and after is None) or (
-        before is not None and after is not None and before[1] == after[1] and math.isclose(before[0], after[0],
-                                                                                            abs_tol=1e-9))
+    if before is None or after is None:
+        return size
+    same = before[1] == after[1] and math.isclose(before[0], after[0], abs_tol=1e-9)
     return out if same else size
 
 
@@ -538,8 +544,6 @@ def effective(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: 
     (`Size.walltime_s`) for the terms to count the longer."""
     size = _sized(uec, shape, channel=channel, takes=takes, profile_cpus=profile_cpus, scheduler=scheduler,
                   propose=propose)
-    if channel == "ssh" and propose and takes is True:   # (a facility's template: its facility's `block_size`)
-        size = with_block_memory(size, shape, scheduler or "slurm")
     opts = options_size(uec.get("scheduler_options"))
     if channel == "other" or ((opts.nodes or 0) <= size.nodes and opts.walltime_s is None):
         return size

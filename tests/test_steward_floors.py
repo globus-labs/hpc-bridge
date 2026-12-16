@@ -133,7 +133,7 @@ def test_a_block_reads_the_memory_it_is_sent_or_its_default_exactly(monkeypatch)
 
 async def _expanse(monkeypatch, tmp_path, *, drop_memory: bool = False):
     """Expanse's personal route as hpc-bridge binds it (its real SlurmFacility from the seed), on an app; `drop_memory`:
-    its partitions without the memory a core (as before this fix)."""
+    its partitions as the seed had them before this PR (no memory a core, no weights, no flags)."""
     from hpc_bridge.binding import _facility_from_entry
     from hpc_bridge.profile import Profile
     from hpc_bridge.server import AppCtx
@@ -145,7 +145,8 @@ async def _expanse(monkeypatch, tmp_path, *, drop_memory: bool = False):
     fac.takes_resources = True
     if drop_memory:
         fac.profile = dataclasses.replace(fac.profile, partitions=tuple(
-            p.model_copy(update={"mem_per_core_mb": None, "block_memory_mb": None}) for p in fac.profile.partitions))
+            p.model_copy(update={"mem_per_core_mb": None, "block_memory_mb": None, "billing": None, "max_tres": False,
+                                 "max_mem_per_core_known": False}) for p in fac.profile.partitions))
     app = AppCtx(facility=fac, profile=Profile())
     app.scratch_root = str(tmp_path / "scratch")
     return app

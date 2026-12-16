@@ -164,6 +164,7 @@ class Local:
     ready: set[str] = field(default_factory=set)
     token: tuple[str, float | None] | None = field(default=None, repr=False)
     laid: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
+    checked: dict[str, asyncio.Future[Any]] = field(default_factory=dict)   # small blocks' check-only lay-downs
     sent: dict[str, Any] = field(default_factory=dict)       # each block's newest task of ours (lay-down, rotation)
     landed: dict[str, tuple[float | None, str]] = field(default_factory=dict)
     ended: set[str] = field(default_factory=set)
@@ -277,6 +278,17 @@ class Placement:
     mailbox: str | None = None
     why_none: str | None = None
     may_host: bool = True
+
+
+def bind_facility(fac: Any, on: bool) -> Any:
+    """A facility as a server binds it (its startup pin, connect_facility, a stop's scratch context): its compute blocks
+    ask their partition's block memory (`block_memory`: Delta's and Expanse's 2000 MB on a one-core block, D1 of PR
+    #383) only with stewards on — the memory exists so a steward fits beside the block's pool; off, every block, its
+    terms and its facility config are byte for byte what they were (review round 2, F6). The flag is read once, at
+    server start (server.STEWARDS). Returns `fac`."""
+    if hasattr(fac, "block_memory"):
+        fac.block_memory = bool(on)
+    return fac
 
 
 def node_memory_mb(*, whole_node: bool | None, memory_gb: float | None, cores: int | None,
@@ -817,15 +829,42 @@ def block_footprint(app: AppCtx, uec: Mapping[str, Any]) -> bool:
     return whole or (mb is not None and mb >= floor_mb(block=True))
 
 
+def _facility_eid(app: AppCtx) -> str | None:
+    eid = app.state.endpoint_id or getattr(app.facility, "endpoint_id", None)
+    return str(eid) if eid else None
+
+
+def home_ready(app: AppCtx) -> bool:
+    """The bound facility endpoint's facility home holds the node program's venv whole, as this build knows it: this
+    process's last lay-down there answered `ready`, or the ledger says so for this build's node program
+    (`steward_home`: a lay-down, or a small block's check-only lay-down, of this server or an earlier one)."""
+    eid = _facility_eid(app)
+    if eid is None:
+        return False
+    got = local(app).landed.get(eid)
+    if got is not None and got[1] == "ready":
+        return True
+    try:
+        return batch.ledger_of(app).steward_home_ready(eid, shipped_sha())
+    except Exception:  # noqa: BLE001 - not read: not known ready
+        return False
+
+
+def _mark_home_ready(app: AppCtx, eid: str) -> None:
+    try:
+        batch.ledger_of(app).mark_steward_home(eid, shipped_sha(), now=_now())
+    except Exception:  # noqa: BLE001 - not written: a later block checks again
+        pass
+
+
 def facility_builds_ok(app: AppCtx, uec: Mapping[str, Any]) -> bool:
     """Whether a facility endpoint's block of config `uec` may carry a steward as far as its venv goes: the facility
-    home's node program known ready — this process's last lay-down on the endpoint answered `ready` (the venv was
-    there: nothing built) — or the block at least BUILD_MIN_MEM_MB a node (or whole nodes), where its lay-down may
-    build it. Under it, with the home not known ready, its lay-down would build academy-py's venv (~100–300 MB while
-    it runs) inside the block's own allocation: no steward (`small_install`)."""
-    eid = app.state.endpoint_id or getattr(app.facility, "endpoint_id", None)
-    got = local(app).landed.get(str(eid))
-    if got is not None and got[1] == "ready":
+    home's node program known ready (`home_ready`: nothing would be built), or the block at least BUILD_MIN_MEM_MB a
+    node (or whole nodes), where its lay-down may build it. Under it, with the home not known ready, its lay-down
+    would build academy-py's venv (~100–300 MB while it runs) inside the block's own allocation: no steward
+    (`small_install`) — and that block sends a check-only lay-down instead (`lay_down_soon`), so once the home is
+    built the next fresh placement on the endpoint carries one."""
+    if home_ready(app):
         return True
     whole, mb = _block_memory(app, uec)
     return whole or (mb is not None and mb >= BUILD_MIN_MEM_MB)
@@ -1237,11 +1276,14 @@ def lay_down_soon(app: AppCtx, shape: str, rt: Any) -> None:
     ahead of the command a run_shell's own provisioning step is about to submit — that one is counted (`inflight`)
     before the lock is let go, and the lay-down waits for the next idle moment. It returns at once (the install runs on
     in the background, counterpart.lay_down). A stop sends no `end()` while it is out (`lay_down_done`,
-    server._facility_drained): a task still queued would make the user endpoint start another block (A4)."""
+    server._facility_drained): a task still queued would make the user endpoint start another block (A4). A block with
+    no key because it was too small to build the venv (`small_install`) gets a check-only task instead
+    (`_check_home_soon`)."""
     if not app.stewards or shape == "login" or _has_login_shape(app):
         return
     uec = getattr(rt, "user_endpoint_config", None) or {}
     if not isinstance(uec.get(KEY), Mapping):
+        _check_home_soon(app, shape, rt, uec)   # a block too small to build the venv: whether the home has it
         return
     eid, job = app.state.endpoint_id, rt.block.job
     if not eid or not job or not callable(getattr(rt.runner, "submit_function", None)):
@@ -1343,8 +1385,55 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
     if isinstance(got, dict) and got.get("install") in ("ready", "started"):
         loc.landed[eid] = (exp, str(got["install"]))
         loc.written[eid] = (_now(), exp)   # the rotation counts from it (`rotation_due`)
+        if got["install"] == "ready":
+            _mark_home_ready(app, eid)
         return str(got["install"])
     return "install_failed"
+
+
+def _check_home_soon(app: AppCtx, shape: str, rt: Any, uec: Mapping[str, Any]) -> None:
+    """A facility block with no steward because it was too small to build the node program's venv (its record's
+    `small_install`): ONE check-only task to it once it answered (node_install.home_ready: the home's venv whole or
+    not — nothing written, nothing built), sent at an idle moment as a lay-down is (`_send_when_idle`, the same drain
+    rule: `lay_down_done`). Where it answers ready, the ledger says so for this build (`steward_home`), so the next
+    fresh placement on the endpoint — this server's or a later one's — carries a steward. Once per block job; nothing
+    once the home is known ready."""
+    eid, job = app.state.endpoint_id, rt.block.job
+    if not eid or not job or not callable(getattr(rt.runner, "submit_function", None)) or home_ready(app):
+        return
+    loc = local(app)
+    if f"{eid}/{job}" in loc.checked:
+        return
+    try:
+        row = batch.ledger_of(app).steward_box("block", facility_ref(app, str(eid), uec))
+    except Exception:  # noqa: BLE001 - its record unread: nothing to check for
+        return
+    if row is None or row.get("why_none") != "small_install":
+        return
+    walltime_s = float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S)
+    loc.checked[f"{eid}/{job}"] = asyncio.ensure_future(_check_home(app, shape, rt, str(eid), str(job), walltime_s))
+
+
+async def _check_home(app: AppCtx, shape: str, rt: Any, eid: str, job: str, walltime_s: float) -> str:
+    """The check-only task (`_check_home_soon`): "ready" (marked in the ledger), "not_ready", or why not
+    (`not_sent`, `pending` — no answer in time, `failed`). Never raises."""
+    try:
+        fut = await _send_when_idle(app, shape, rt, job, node_install.home_ready, (node_install.COUNTERPART_DIR,),
+                                    time.monotonic() + walltime_s, keep=f"{eid}/{job}")
+    except Exception:  # noqa: BLE001 - never sent
+        return "not_sent"
+    if fut is None:
+        return "not_sent"
+    try:
+        got = await asyncio.wait_for(asyncio.to_thread(fut.result, LAY_DOWN_S), LAY_DOWN_S + 5.0)
+    except (TimeoutError, concurrent.futures.TimeoutError):
+        return "pending"
+    except Exception:  # noqa: BLE001 - the task failed: it is done
+        return "failed"
+    if isinstance(got, dict) and got.get("ready") is True:
+        _mark_home_ready(app, eid)
+        return "ready"
+    return "not_ready"
 
 
 def lay_down_done(app: AppCtx, eid: str | None, job: str | None) -> bool:

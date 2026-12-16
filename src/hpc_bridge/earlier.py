@@ -1177,7 +1177,9 @@ def _scratch(app: AppCtx, fac: Any, eid: str | None, facility: str | None, **kw:
     """A context bound to one recorded endpoint for this stop alone (the session stays as it was). Pass the recorded
     entry as `bound_entry`: the scratch is then keyed by its catalog id (`facility_key`), as the session's envelopes,
     hand submits and jobs are (review round 6, N3)."""
-    return AppCtx(facility=fac, profile=app.profile, machine=facility,
+    from . import stewards
+
+    return AppCtx(facility=stewards.bind_facility(fac, app.stewards), profile=app.profile, machine=facility,
                   state=EndpointState(endpoint_id=eid, reused=eid is not None),
                   scratch_root=binding._resolve_scratch_root(fac), charge_factor=app.charge_factor,
                   runner_factory=app.runner_factory, login_flow=app.login_flow, ledger=app.ledger,

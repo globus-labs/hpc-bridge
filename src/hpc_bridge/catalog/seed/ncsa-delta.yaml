@@ -93,9 +93,9 @@
     # 01:00:00, MaxNodes 4, TRESBillingWeights CPU=62.5, Mem=16G, GRES/gpu=1000 — twice gpuA40x4's, under the same
     # MAX_TRES. Its nodes are gpuA40x4's own, read live 2026-12-12: gpub[001-100] (100 nodes), CPUTot=64,
     # RealMemory=257637 MB (251.6 GB), Gres=gpu:nvidia_a40:4; DefMemPerCPU=1000 and no MaxMemPerCPU, as on gpuA40x4.
-    # `block_memory_mb`: a block that asks no memory asks 2000 MB where its cores' default is less (one core), and only
-    # where its rate stays the same (resources.with_block_memory) — the user's call of 2026-12-16, so a one-core block
-    # holds a steward beside its worker pool (stewards.BLOCK_MIN_MEM_MB). Free here: under MAX_TRES a GPU partition's
+    # `block_memory_mb`: with stewards on, a block that asks no memory asks 2000 MB where its cores' default is less (one
+    # core), and only where its rate is shown the same (resources.with_block_memory) — the user's call of 2026-12-16,
+    # so a one-core block holds a steward beside its worker pool (stewards.BLOCK_MIN_MEM_MB). Free here: under MAX_TRES a GPU partition's
     # GPU outweighs it, and on `cpu` 2000 MB bills 1000, one core's (the facility route's template takes whole GB, so
     # 2 GB, 1024 on `cpu`: not added there). Both routes inherit it.
     partitions:

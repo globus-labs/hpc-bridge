@@ -34,31 +34,33 @@
     max_blocks: 1
     # What a block can be on each (hpc_bridge.resources, 2026-10-24): on `shared` a slice — the first block's terms
     # propose a few cores, and a request over the QOS's 127 CPUs per job is refused before it can pend forever; on
-    # `compute` whole nodes only. From the facts above (the 2026-10-06 re-prove); memory and billing weights not curated
-    # (hpc-bridge counts Expanse's SU as cores × hours). `debug`, the queue for short tests, read live 2026-12-12
-    # (free, read-only): MaxTime 00:30:00, MaxNodes 2, and the same TRESBillingWeights as `shared` (CPU=3600,
-    # Mem=1800G) — not written here, as `shared`'s are not; whether it shares nodes was not read.
-    # The memory a core gets when a job asks none (`mem_per_core_mb`, on the standard nodes `shared` and `debug` run on):
-    # SDSC's Expanse user guide (www.sdsc.edu/systems/expanse/user_guide.html, Job Charge Considerations, read
-    # 2026-12-16): "Each standard node core will be allocated 1 GB of memory, users should explicitly include the --mem
-    # directive to request additional memory". Written as 1000 MB: the guide does not say whether its GB is 1000 or 1024
-    # MB, and 1000 is never more than a core holds either way (memory said for a default is never over it). TODO: a
-    # free read of DefMemPerCPU over the login shape (`scontrol show partition shared debug`) would settle the exact
-    # figure. `compute` hands out whole nodes, so no default a core is written there. `block_memory_mb`: a block that
-    # asks no memory asks 2000 MB where its cores' default is less (one core), at the same rate
-    # (resources.with_block_memory) — the user's call of 2026-12-16, so a one-core block holds a steward beside its
-    # worker pool (stewards.BLOCK_MIN_MEM_MB). Free here by SDSC's charging above (a core with up to 2 GB is one SU).
-    # `max_mem_per_core_known: true` (no enforced per-core share: memory adds no cores): the same guide's shared-partition
-    # example asks `--ntasks-per-node=8` and `--mem=40G` — "The above script will run using 8 cores and 40 GB of memory"
-    # — and charges "the number of cores or the fraction of the memory requested, whichever is larger": memory is billed,
-    # never turned into cores. Stated for `debug` too (the same standard nodes and billing weights, read live
-    # 2026-12-12). The same free read (MaxMemPerCPU beside DefMemPerCPU) would confirm both.
+    # `compute` whole nodes only. From the facts above (the 2026-10-06 re-prove). `debug`, the queue for short tests,
+    # read live 2026-12-12 (free, read-only): MaxTime 00:30:00, MaxNodes 2, and the same TRESBillingWeights as `shared`
+    # (CPU=3600, Mem=1800G); whether it shares nodes, and its nodes' size, were not read — so no weights are written
+    # for it (they could not price a block whose size the partition decides) and its memory share stays not known.
+    # `shared`'s charge (PR #383's review round 2, F1): its TRESBillingWeights, read live 2026-12-12, cpu=3600 and
+    # mem=1800 a GB, under MAX_TRES (the largest bills) — SDSC's Expanse user guide (Job Charging): the shared
+    # partitions charge "the number of cores or the fraction of the memory requested, whichever is larger", one SU a
+    # core with up to 2 GB. Written as the weights, so the terms count a slice's memory: 1 core and 16 GB bills 8 SU an
+    # hour, never 1. The memory a core gets when a job asks none (`mem_per_core_mb`, on the standard nodes `shared` and
+    # `debug` run on): the same guide (Job Charge Considerations, read 2026-12-16): "Each standard node core will be
+    # allocated 1 GB of memory, users should explicitly include the --mem directive to request additional memory".
+    # Written as 1000 MB: the guide does not say whether its GB is 1000 or 1024 MB, and 1000 is never more than a core
+    # holds either way. `max_mem_per_core_known: true` on `shared` (no enforced per-core share: memory adds no cores,
+    # it bills as memory — the weights above): the guide's shared-partition example asks `--ntasks-per-node=8` and
+    # `--mem=40G`, "The above script will run using 8 cores and 40 GB of memory". TODO: a free read over the login
+    # shape (`scontrol show partition shared debug`: DefMemPerCPU, MaxMemPerCPU, OverSubscribe) would confirm these and
+    # let `debug` be described. `compute` hands out whole nodes, so no default a core is written there.
+    # `block_memory_mb` (`shared`): with stewards on, a block that asks no memory asks 2000 MB where its cores' default
+    # is less (one core), only where its rate is shown the same (resources.with_block_memory) — the user's call of
+    # 2026-12-16, so a one-core block holds a steward beside its worker pool (stewards.BLOCK_MIN_MEM_MB). Free here:
+    # 2000 MB bills 2000/1024 × 1800 = 3516, under one core's 3600.
     partitions:
       - {name: shared, kind: per_core, why: "per-core charging; QOS max 127 CPUs per job", cores: 128,
-         max_cores_per_job: 127, mem_per_core_mb: 1000, max_mem_per_core_known: true, block_memory_mb: 2000}
+         max_cores_per_job: 127, mem_per_core_mb: 1000, max_mem_per_core_known: true, block_memory_mb: 2000,
+         billing: {cpu: 3600, mem_gb: 1800}, max_tres: true}
       - {name: compute, kind: whole_node, why: "whole-node charging", cores: 128}
-      - {name: debug, max_walltime: "00:30:00", max_nodes_per_job: 2, mem_per_core_mb: 1000, max_mem_per_core_known: true,
-         block_memory_mb: 2000,
+      - {name: debug, max_walltime: "00:30:00", max_nodes_per_job: 2, mem_per_core_mb: 1000,
          why: "SDSC Expanse: for short tests; MaxTime 00:30:00, MaxNodes 2; billed as shared (read live 2026-12-12)"}
     # For a short test, the queue that usually starts sooner (hpc_bridge.queues): the terms say it, never switch to it.
     quick_partition: {shared: debug, compute: debug}
@@ -66,8 +68,8 @@
     # (www.sdsc.edu/systems/expanse/user_guide.html, job charging): one SU is a core with up to 2 GB for an hour, and the
     # shared partitions charge the larger of the cores and the memory's share; the partitions' TRESBillingWeights,
     # read live 2026-12-12, are cpu=3600,mem=1800.00G (MAX_TRES): a core-hour, or 2 GB for an hour, is 3600 billing
-    # units. The terms state no charge here (no weights above), so this only reads a bill (the live runner's SU); with
-    # the weights written in, the terms would quote SU. The GPU partitions' weights were never read: no GPU unit named.
+    # units. The terms quote `shared`'s charge in SU from its weights above; elsewhere this only reads a bill (the live
+    # runner's SU). The GPU partitions' weights were never read: no GPU unit named.
     allocation_units: {billing_per_unit: 3600, cpu: SU}
   provenance: curated
   last_validated: 2026-10-06
