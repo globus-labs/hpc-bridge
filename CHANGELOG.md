@@ -280,8 +280,9 @@ installed plugin only when that version changes); git tags mark releases.
     - safeguards:
       - no match inside a placeholder, and the kinds' words are never values (a known `host` no longer grows
         `<<host>>`);
-      - for users only role logins are spared (`root`, `admin`, `guest`, `nobody`, `user`, `test`), so a person's
-        login that is a word (`iris`, `will`) is scrubbed;
+      - a person's login is scrubbed (`iris`); role logins are spared (round 4's final list: root, admin,
+        administrator, guest, nobody, user, users, test, daemon, node, agent, ubuntu, ec2-user, vscode,
+        codespace, runner, jovyan), and a login that is a word (`will`) only at a label;
       - the home literal stops at a name's end;
       - an address after a flag (`ping -c1 …`, `--ip …`) or in a private range is scrubbed;
       - variation selectors are stripped;
@@ -290,6 +291,29 @@ installed plugin only when that version changes); git tags mark releases.
     - fewer over-scrubs: a path's mixed-case segment (a uv cache directory) is a `<path>`, never a `<secret>`, and
       `localhost`, `127.0.0.1` and `::1` are never known values;
     - the skill names the here-document's word as the one `create_command` gives (`_heredoc_word` may change it).
+  - review round 4 (proof `tests/test_report_issue_r4.py`, each rule pinned on both sides, scrubbed and kept):
+    - how a known value is matched is one rule (`issue_report._how`):
+      - a role or container login is never a value (`node`, `agent`, `ubuntu`, `runner`, …: `assign_node` and "the
+        login node" stay);
+      - a value that is a common, technical or product word (`will`, `config`, `server`, `head`) is matched only at a
+        label (`ssh -l`, `-u`, `as`, `user=`, `@`, `host=`, `--account`);
+      - a value is matched inside a longer token only when no such word holds it, so `ControlMaster`, `Submitted`,
+        `submit_job`, `globally` and `ServiceUnavailable` stay;
+      - any other is a whole word, with `_` part of the word;
+      - a PBS server label that is a word is no known host;
+    - only the kinds' placeholders are protected (`<qzmira>` is scrubbed), and so is `hpc-bridge` (a facility
+      called `hpc` leaves it whole);
+    - binding keeps the HostName on every path: after a pin, and with a user from `HPC_BRIDGE_SSH_USER` (it runs
+      `ssh -G` then, at bind time; the tool still runs none);
+    - decoded before matching: every `%XX`, HTML entities and comments, PBS's newline-and-tab continuations, and a name
+      wrapped at a hyphen;
+    - more known values: a pending one-time-code login's facility and host, its resume call, the manager's login node,
+      a known host's own domain, and the labels before it;
+    - a value's `-`, `_` and `.` match one another;
+    - hpc-bridge's own preauth notice is no longer read as a password ("a password and/or MFA/Duo"; "their password
+      yourself:");
+    - the long-token rule may follow a dot again;
+    - `.sbatch`, `.pbs`, `.slurm`, `.qsub`, `.job` and `.sub` are file extensions, never a domain.
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers
