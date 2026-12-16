@@ -66,6 +66,7 @@ way a facility or a route leaves, and the files on the branch are always exactly
 | `connects.py` | the `connects` level over hpc-bridge's functions |
 | `runs.py` | the `runs` level: the budget check, the block, the accounting read, the reconciliation, the month's ledger |
 | `steward_checks.py` | `--stewards`: each route's block and job watched through its steward, the verdicts, kept local |
+| `rotation.py` | the stewards' rotation check, one rotation: one ~20 h job on Anvil, its credential rewritten once |
 | `verification.py` | a registry entry's `verification` block, written into the seed (also `agentic/registry_reprove.py`'s) |
 | `signin.py` | the sign-in round, on your shared SSH sign-ins |
 | `public.py` | the allow-list the public files are built from and checked against |
@@ -193,6 +194,21 @@ the default. It runs the runs level with them on, and watches each route through
 python -m live.run --level runs --stewards --dry-run [--only anvil,delta]   # blocks, jobs, the spend, the consent
 python -m live.run --stewards --level runs --globus-login                   # once, in your own terminal
 python -m live.run --level runs --stewards [--only anvil,delta]             # the sweep: results in <root>/stewards/
+```
+
+**The rotation check, one rotation** (`rotation.py`, approved 2026-12-16, at most 25 SU):
+- One 1-core job on Anvil personal's `shared` partition, walltime 23 h, with its steward. It is held while hpc-bridge
+  rewrites the stewards' credential, about 20 h in.
+- `status` runs every 10 minutes to keep the login shape up, and `credential.exp` is read hourly (every 10 minutes
+  once the rewrite is due).
+- It ends once the rewrite and a first-hand answer after it are both seen. Otherwise the job is cancelled by its id at
+  22.5 h. Either way sacct confirms the end.
+- It uses an endpoint and a session of its own, runs under caffeinate, and logs to `<root>/stewards/rotation-*.log`.
+  Its 23 SU booking takes Anvil's month past the runner's 20, so run a sweep's Anvil routes first.
+
+```sh
+python -m live.rotation --dry-run     # the job, the cap, the month, the consent; nothing remote
+python -m live.rotation --yes         # about 20.5 h, about 20.5 SU (at most 23)
 ```
 
 The live-agent tier, which drives a model and costs money, is `agentic/`; it stays separate.

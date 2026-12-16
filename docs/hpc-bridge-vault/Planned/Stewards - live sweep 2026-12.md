@@ -1,7 +1,7 @@
 # Stewards: the live sweep (2026-12)
 
 > [!abstract] In one line
-> A billed live sweep with stewards ON across facilities, to show whether [[Stewards]] can become the default (`config.STEWARDS_DEFAULT`). The runner's `--stewards` option (`live/steward_checks.py`) watches each route's block, and on an SSH route one tiny job, through its steward. It reads the block's `started` and heartbeats, the stop's `end()`, the scheduler's End and the job's `exit`. Where there is no steward it judges whether the reason given is honest. Built and dry-run on 2026-12-16 (the user's OK for "item one"). **Not run yet:** hpc-bridge's Globus login has to consent once to the exchange's scope (§8), and three facilities need their MFA sign-ins.
+> A billed live sweep with stewards ON across facilities, to show whether [[Stewards]] can become the default (`config.STEWARDS_DEFAULT`). Beside it, the one-rotation check (`live/rotation.py`, approved 2026-12-16, at most 25 SU). The runner's `--stewards` option (`live/steward_checks.py`) watches each route's block, and on an SSH route one tiny job, through its steward. It reads the block's `started` and heartbeats, the stop's `end()`, the scheduler's End and the job's `exit`. Where there is no steward it judges whether the reason given is honest. Built and dry-run on 2026-12-16 (the user's OK for "item one"). **Not run yet:** hpc-bridge's Globus login has to consent once to the exchange's scope (§8), and three facilities need their MFA sign-ins.
 
 ## What the sweep does
 
@@ -57,27 +57,32 @@ Total, at most (the caps): **1.21 SU, 0.24 GPU-hours, 0.15 node-hours**. About (
 - Anvil needs only the consent (key-based SSH), and so does Delta's facility route. Delta facility's End and bill are read over Delta's personal route, so they stay unknown without Delta's sign-in.
 - The results go here once the sweep has run.
 
-## Not run: rotation's live check (needs its own OK)
+## The rotation check: one rotation (approved 2026-12-16, built, not run yet)
 
-This is step 6's Anvil check ([[Stewards]] §15): a job running past the exchange token's 48 h life, with hpc-bridge rotating the credential.
+This is step 6's Anvil check ([[Stewards]] §15), in its smaller form. **The user approved the one-rotation version, at most 25 SU.** It proves the credential is rewritten once and the steward keeps answering first-hand afterwards. Going past the first token's 48 h was the 50 SU option, and was not taken.
 
-**What it would run** (Anvil personal, the ACCESS allocation, `shared`):
-1. Stewards on, with the consent done. Connect Anvil's personal route.
-2. One `submit_job`: 1 core, walltime `50:00:00`, `sleep 178200` (49.5 h). Its placement must pass the cover, `min(walltime, 28 h) + 1 h = 29 h` against the token's 48 h, so the placement is not `token_short`.
-3. A driver process (caffeinated, on mains power, online) calls `status(job)` every 10 minutes. That keeps the login shape up, because the rotation writes only while the login shape is up (`_login_up`). It also gives the steward's first-hand words each time. Every hour the driver reads `~/.hpc-bridge/counterpart/credential.exp` over the login shape.
-4. **What passes:**
-   - About 20 h after the first write, `credential.exp` moves on by about 20 h: the first rotation (`ROTATE_LEFT_S` 28 h, `ROTATE_EVERY_S` 20 h).
-   - Past the first token's 48 h, the steward still answers `status()` first-hand ("running").
-   - The ledger shows one agent throughout: the steward picked up the rewritten file, with no re-registration.
-5. At about 49 h, `cancel(job, "abort")`. Then sacct should say CANCELLED, and the job's mailbox should be closed.
+**The driver:** `python -m live.rotation (--dry-run | --yes) [--root ~/.local/state/hpcb-live]` (`live/rotation.py`; proof `tests/test_live_rotation.py`). It runs only with `--yes`, only once the Globus consent is stored, and one at a time (`<root>/rotation.lock`). It uses an endpoint and a session of its own (`hpc-bridge-live-anvil-rotation`, `<root>/state/rotation-anvil`), so a sweep may run beside it.
 
-**How long:** about 50 h of wall time, plus the queue (Anvil's `shared` started within 20–36 min on 2026-12-14). The driver needs the Mac awake for all of it. A sleep pauses the rotation; the steward then goes silent and resumes once a rotation lands, which is part 3's path, also worth seeing.
+1. Stewards on, set before hpc-bridge's server is imported. The check refuses if the server read them off. Connect Anvil's personal route and wait for the node program's install.
+2. One `submit_job` on `shared`: 1 core, walltime `23:00:00`, `sleep 86400`.
+   - Its terms must be exactly that job, and its worst case (23 SU) at most the **25 SU hard cap**.
+   - It is booked in the month's ledger at its worst before its one yes, which sits behind its own budget check.
+   - Its placement covers `min(walltime, 28 h) + 1 h = 24 h` against the token's 48 h, so it is not `token_short`.
+   - With no steward placed, the job is cancelled at once.
+3. Every 10 minutes, `status(job)`. This keeps the login shape up, because the rotation writes only while it is up. It also gives the steward's first-hand words.
+   - `credential.exp` (epoch seconds) is read hourly over the login shape, and every 10 minutes from 19.5 h on, when the rewrite is due.
+   - The value moving on by an hour or more is the rewrite, but only where it matches this process's own later write (`stewards.Local.written`). The file is one per facility home, so a sweep's placement or another process's swarm moves it too; such a move is noted and not counted.
+   - The steward table's agents are counted each time.
+4. **Done** once the rewrite and a first-hand answer after it have both been seen, which should be around 20.3 h. **Otherwise** the job is cancelled at 22.5 h running, or after 90 min still queued. Either way the cancel goes through hpc-bridge by the job's own id. Then sacct confirms it by that id (state and End), its bill is read, and the bill is settled in the ledger.
+5. The endpoint is torn down. A Ctrl-C or `kill <pid>` cancels the job by its id first, shielded.
+- **Passes:** a steward placed; a first-hand answer before and after the rewrite; one agent throughout; sacct CANCELLED (or TIMEOUT); a bill at most 25 SU.
+- It runs under `caffeinate -i -w <pid>`. Its lines go to `<root>/stewards/rotation-<UTC>.log` (0600, scrubbed) and its result to the `.json` beside it.
 
-**What it costs:** 1 core × 49.5 h at Anvil's CPU weight 1.0 is about **49.5 SU**, at most **50 SU** (the walltime). That is about 0.7 % of the 7.6K SU on the Anvil allocation, and far over the standing 2 SU a run, so it needs its own yes.
+**How long and what it costs:** about 20.5 h running, plus the queue, so about 20.5 SU expected. The walltime bounds it at 23 SU, under the 25 SU cap. The Mac must stay awake and online throughout. A sleep pauses `status` and the rotation, and the driver measures its hours by the wall clock.
 
-**Smaller choices:**
-- One rotation only: a `22:00:00` job, about 22 SU. It proves the write and the pick-up, not running past the first token's expiry.
-- An array of 2 one-core tasks, about 100 SU. It adds the shared per-node process under rotation.
+**One interaction to know about.** Booked at its 23 SU worst, this job takes Anvil's December in `<root>/spend.json` past the runner's 20 SU a month. Anvil was at 0.05 SU on 2026-12-16. After it is booked, a runs sweep's Anvil blocks this month are refused ("over the monthly cap"), so the stewards sweep's Anvil routes must run first. The dry run says so. Running them first also keeps their placements from rewriting the home's credential while the check watches it.
+
+**The ALCF proxy (the user's call, 2026-12-16).** Polaris and Crux personal get ALCF's proxy (`node_exchange: proxy` with `node_proxy`). A separate builder is making that change on `fix/stewards-default-ready`. Until it is merged and ingested, Polaris personal's stewards stay unheard in the sweep. That counts as an honest "no steward" only where the sweep's egress probe confirms the node cannot reach the exchange by the steward's path.
 
 ## See also
 [[Stewards]] (the design; §8 the token, §10 `node_exchange`, §15 rotation) · [[Live facility testing]] (the runner) · [[Job stewards]] (A8: Polaris's egress) · `live/README.md` ("A stewards sweep")

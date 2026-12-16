@@ -491,6 +491,12 @@ installed plugin only when that version changes); git tags mark releases.
   caps, and while hpc-bridge's Globus login lacks the exchange's scope; `--globus-login` is the maintainer's one
   consent, in their own terminal. A runs block's `job: {…}` sizes the job. The billed-names guard admits `_submit_job`
   in `live/runs.py` only, behind the job's own check.
+  The stewards' rotation check, one rotation (`python -m live.rotation`; proof `tests/test_live_rotation.py`; the
+  user's OK of 2026-12-16, at most 25 SU):
+  - one 1-core job on Anvil personal, walltime 23 h; `status` every 10 minutes keeps the login shape up for the rotation;
+  - `credential.exp` is read hourly; the check ends once the rewrite and a first-hand answer after it are seen;
+  - otherwise the job is cancelled by its id at 22.5 h; sacct confirms; the job is booked and settled in the month;
+  - it runs under caffeinate, with its own endpoint and session, and logs locally.
 - **`report_issue`: an agent that meets an hpc-bridge bug drafts a GitHub issue, scrubbed, and posts it only on the
   user's yes** (the user's decisions of 2026-12-15; vault `Modules/issue_report.md`, `Reference/The MCP tools.md`,
   `Modules/server.md`, `display.md`, `models.md`, `context.md`; `issue_report.py`, `server.report_issue`,

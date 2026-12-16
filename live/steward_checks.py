@@ -407,6 +407,15 @@ class StewardApi(runs.Billed):
 
         return str(getattr(exchange.exchange_of(app), "url", None) or exchange.DEFAULT_URL)
 
+    def written(self, app: Any) -> tuple[float, float | None] | None:
+        """This process's last write of the bound facility home's credential (stewards.Local.written: when, its
+        expiry) — a placement's, or a rotation's: the rotation check counts a rewrite only where it was this
+        process's."""
+        from hpc_bridge import stewards
+
+        eid = getattr(getattr(app, "state", None), "endpoint_id", None)
+        return stewards.local(app).written.get(eid) if eid else None
+
     def node_proxy(self, app: Any) -> str | None:
         fac = getattr(app, "facility", None)
         return getattr(getattr(fac, "profile", None), "node_proxy", None) or getattr(fac, "node_proxy", None)
