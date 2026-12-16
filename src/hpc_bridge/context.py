@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+from collections import deque
 from collections.abc import Callable, Collection
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from typing import Any, Literal
 from .catalog.entry import CatalogEntry
 from .config import STEWARDS_DEFAULT
 from .facility.base import Facility
+from .issue_report import RECENT_KEPT, RecentCall
 from .lifecycle import EndpointState
 from .login import LoginFlow
 from .models import FacilityDetails, Submission, TermsOrigin
@@ -856,6 +858,11 @@ class AppCtx:
     # shown.
     stewards: bool = STEWARDS_DEFAULT
     steward_local: Any = field(default=None, repr=False, compare=False)
+    # The last tool calls' outcomes (issue_report.RecentCall: the tool, its one-line summary, its notice), newest last,
+    # kept for a bug report (report_issue: the summaries always, the notices only in the user's opt-in excerpt). Filled
+    # at the tool boundary (server._install_recent); in memory only, never written.
+    recent_calls: deque[RecentCall] = field(default_factory=lambda: deque(maxlen=RECENT_KEPT), repr=False,
+                                            compare=False)
     # Batch phase 2a (hpc_bridge.jobs): this server's session — minted once per server lifespan, it is what an envelope
     # belongs to (a later session, a restarted server included, asks again); and the Jobs-mode meter's last reading.
     session_token: str = field(default_factory=lambda: secrets.token_hex(8))
