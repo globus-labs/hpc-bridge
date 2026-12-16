@@ -875,6 +875,19 @@ class AppCtx:
     # was for another facility (server._ensure_endpoint_up). Cleared once those terms are stated to that agent, and by a
     # re-bind or a teardown (warmth._drop_all_shapes)
     ask_again_on: dict[str, str] = field(default_factory=dict)
+    # The re-bind guard (jobs.rebind_guard): every bound tool call in flight and the re-bind under way (jobs.InFlight,
+    # by an entry's own key) — connect_facility and teardown_endpoint answer busy while one runs, and a bound call that
+    # starts during a re-bind does too. Shared by every agent of this server: they share the session's binding.
+    calls_in_flight: dict[object, Any] = field(default_factory=dict)
+    # A re-bind refused for a call in flight (jobs.InFlight, `waiting`): new counted calls are held off for
+    # jobs.REBIND_WAIT_S after its last try, so overlapping calls cannot keep it out for ever. None: no re-bind waits.
+    rebind_waiting: Any = None
+    # agent id -> the facility (its key, and its route: an endpoint of the user's own or not) a block yes of theirs was
+    # for, held off (busy, call_in_flight) while a re-bind was under way: their next billed ensure_endpoint_up on
+    # another facility or route states its terms first, as `ask_again_on` does (server._ensure_endpoint_up). Kept
+    # across the re-bind, which clears `ask_again_on`; dropped once a connect states the terms to that agent, and by
+    # a teardown.
+    yes_for: dict[str, tuple[str, bool]] = field(default_factory=dict)
     # the envelopes this session proposed and the user has not yet said yes to (jobs._proposal_key -> the cap shown,
     # what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
     jobs_proposals: dict[tuple, dict] = field(default_factory=dict)

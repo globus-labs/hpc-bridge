@@ -636,7 +636,10 @@ class JobStatus(_OmitsNullReason):
     answer (still warming, timed out), or the accounting could not be read before the envelope's first job, or the job
     would fit once the jobs it could not read just now are read as ended — their worst case is all that refuses it;
     endpoint_changed: the session's endpoint changed while the envelope was read (re-bound, torn down or rebuilt), so
-    nothing was reserved or sent; the same call again shortly, no new yes) | queued | running |
+    nothing was reserved or sent; the same call again shortly, no new yes; call_in_flight: a connect_facility or a
+    teardown_endpoint is under way or waiting, so nothing was sent — the notice says where it takes the session: once it
+    has run, check where the session is bound before repeating, the yes was for the facility the call was for) |
+    queued | running |
     done | failed | cancelled (the job, submitted)."""
 
     phase: JobPhase
@@ -800,8 +803,13 @@ class EndpointStatus(_OmitsNullReason):
     # refused (swarm phase 2): nothing was set or started — `reason` says why (swarm_worker: a swarm is open and a
     # billed block is a spend only its coordinator may start; envelope_unit: a job the meter counts in this session's
     # open envelope bills in another unit than it).
+    # busy: nothing was done — `reason` call_in_flight: teardown_endpoint while another counted tool call is still
+    # running (its tool, age and the most it can still block named: call again when it ends); or a block's admission
+    # while a connect_facility or a teardown is under way or waiting, a stop while one is under way (where it takes the
+    # session named: once it has run, check where the session is bound before repeating — a block's yes then states the
+    # terms of a facility it moved to first; a stop after a teardown answers down) (jobs.rebind_guard).
     status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
-                    "refused"]
+                    "refused", "busy"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
     block_state: Literal["warm", "cold", "provisioning"]
     session_spend: SessionSpend = None
@@ -1151,11 +1159,12 @@ class CampaignResult(_OmitsNullReason):
     pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
     envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, no_login — no
     Globus login works, and the notice says how to sign in —, closed) | busy
-    (`reason` login_channel_busy | meter_unread | deadline_unread | endpoint_changed: nothing opened and nothing
-    refused — the envelope's first admission waits for one reading of what else the user runs, and the deadline said
-    in the cluster's local time; the session's endpoint changed while it was read; the same call again shortly, no new
-    yes) | open (`campaign`: opened — or resumed — with NO
-    block started: its pool's first block starts with the first row admitted)."""
+    (`reason` login_channel_busy | meter_unread | deadline_unread | endpoint_changed | call_in_flight: nothing opened
+    and nothing refused — the envelope's first admission waits for one reading of what else the user runs, and the
+    deadline said in the cluster's local time; the session's endpoint changed while it was read; the same call again
+    shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint is under way or waiting, and
+    the notice says where it takes the session: check where it is bound before repeating) | open (`campaign`: opened
+    — or resumed — with NO block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase
     reason: str | None = None   # omitted when None (_OmitsNullReason)
@@ -1359,7 +1368,7 @@ class RouteSummary(BaseModel):
     quick_start: str | None = None
 
 
-class ConnectFacilityResult(ToolAnswer):
+class ConnectFacilityResult(_OmitsNullReason):
     # needs_account: the facility is bound (an SSH facility's login node is up); `block` holds the first block's terms
     # and `allocations` the choices where the facility lists them -> ask the user, then ensure_endpoint_up(account=…).
     # provisioning: login node still warming (call again). needs_facility_details: not in the catalog
@@ -1369,7 +1378,9 @@ class ConnectFacilityResult(ToolAnswer):
     # interactive login (password/MFA) -> relay `preauth_command` for the USER to run in their own
     # terminal, then call again. choose_route: the facility offers two routes and the call named none -> `routes`
     # says what each can do and needs; propose one from what the user wants, ask once, then call again with route=.
-    # unsupported/failed: see notice.
+    # busy: nothing was done, the session's binding unchanged — `reason` call_in_flight: another tool call on the
+    # session is still running (the notice names its tool and age, never its arguments); call again when it ends
+    # (jobs.rebind_guard). unsupported/failed: see notice.
     phase: Literal[
         "needs_account",
         "provisioning",
@@ -1378,9 +1389,11 @@ class ConnectFacilityResult(ToolAnswer):
         "needs_preauth",
         "needs_login",
         "choose_route",
+        "busy",
         "unsupported",
         "failed",
     ]
+    reason: str | None = None   # busy: call_in_flight; omitted when None (_OmitsNullReason)
     facility: str  # the id/subject that was connected (echoes connect_facility's arg)
     # True only when this connect reached an endpoint from BEFORE this session with zero SSH — reattached to it
     # (find_online_endpoint / status=running found it online, #20) or, for a proposal, probed through it — and always

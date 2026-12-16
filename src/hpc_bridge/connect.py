@@ -26,7 +26,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-from . import binding, config, earlier, login_gate, reach, warmth
+from . import binding, config, earlier, jobs, login_gate, reach, warmth
 from .catalog.entry import CatalogEntry, facility_id_problem, route_limits, shown
 from .catalog.parsers import PARSERS
 from .context import (
@@ -458,6 +458,39 @@ def _settle_route(app: AppCtx, facility: str, entry: CatalogEntry, route: str | 
     return chosen
 
 
+def would_rebind(app: AppCtx, facility: str, ssh_host: str | None, details: FacilityDetails | None,
+                 route: str | None) -> bool:
+    """Whether this connect, once it runs, would re-bind the session — not only answer a question or a refusal (a route
+    to choose or refused, a facility it cannot resolve: a proposal, a request for details): the re-bind guard holds new
+    calls off only for a connect that will move the session (review round 2 of #380, F1: a typo held stops off for a
+    minute). Local data only, synchronous, no write (round 3, A): the session's config, the registry's offline copy
+    (`binding.local_catalog_entry`) and the BYO cache — never a registry read, which can take 11–22 s in an outage. A
+    miss is no marker: at worst some starvation, never a safety matter. It can say yes for a connect that then refuses
+    before it re-binds (a bad details=, a host it rejects, a login it waits for) — that holds the other calls off for at
+    most REBIND_WAIT_S (logged, vault jobs.md)."""
+    if route is not None and route not in ROUTES:
+        return False
+    if details is not None:   # a configuration of the user's own: one route, personal
+        return route != "facility"
+    entry = app.session_facilities.get(facility)
+    if entry is not None and ssh_host and ssh_host != entry.ssh_host:
+        entry = None
+    if entry is None:
+        entry = binding.local_catalog_entry(facility)
+    if entry is None:   # the BYO cache rung (`_ladder_entry`), read only
+        host = ssh_host or app.from_cache.get(facility) or config.ssh_host()
+        try:
+            cached = binding._facility_store().get(host or facility)
+        except Exception:  # noqa: BLE001 - an unreadable cache: the connect would probe, re-binding nothing yet
+            cached = None
+        return (route != "facility" and cached is not None
+                and (not host or cached.get("ssh_host") == host))
+    routes = entry.routes()
+    kept = app.route_chosen.get(entry.id)
+    chosen = route or (kept if kept in routes else None) or (routes[0] if len(routes) == 1 else None)
+    return chosen is not None and entry.route_problem(chosen) is None
+
+
 async def _route_step(
     app: AppCtx, facility: str, route: str | None, details: FacilityDetails | None,
 ) -> _Route | ConnectFacilityResult:
@@ -557,7 +590,9 @@ async def _connect(
             facility=facility,
             notice=f"hpc-bridge error: {type(exc).__name__}: {exc}"[:500],
         )
-    async with app.lock:  # switch facilities: drop the old shapes/endpoint, bind the new one
+    # switch facilities: drop the old shapes/endpoint, bind the new one — under app.lock, taken for the re-bind
+    # (jobs.rebind_lock: its guard entry kept while it waits, bounded by its bring-up from when it holds the lock)
+    async with jobs.rebind_lock(app):
         if resolved.session_scoped and app.session_facilities.get(facility) is not entry:
             # another connect changed this session's config for the facility while this one waited for the lock (it
             # dropped a failed one, or a details= replaced it): nothing is touched, and the connect resolves again
