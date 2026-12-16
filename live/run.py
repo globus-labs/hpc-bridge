@@ -997,7 +997,7 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
               f"leave a route out (--only). {'Nothing would run.' if a.dry_run else 'Nothing was run.'}")
         if not a.dry_run:
             return EXIT_REFUSED
-    if a.stewards:
+    if a.stewards and (a.dry_run or not globus_login_required()):   # a sweep without it says so once, below
         print(consent_line(root))
     if a.dry_run:
         if hosts:

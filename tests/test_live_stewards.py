@@ -739,7 +739,7 @@ def test_a_stewards_sweep_without_the_consent_runs_nothing(cli, capsys, monkeypa
     monkeypatch.setattr(run, "globus_login_required", lambda: True)
     assert run.main([*cli["args"], "--stewards"], ask=lambda p: "") == run.EXIT_REFUSED
     out = capsys.readouterr().out
-    assert "--globus-login" in out and "Nothing was run." in out
+    assert "--globus-login" in out and "Nothing was run." in out and out.count("Consent once") == 1
     assert not cli["fakes"]
 
 
