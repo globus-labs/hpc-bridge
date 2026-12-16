@@ -377,8 +377,10 @@ def view(led: Ledger, now: float, *, hours: float = 6.0) -> list[Holding]:
         rec = _record(led, kind, ref, now)
         agents = [str(r["agent"]) for r in rows]
         agents += sorted({a for (k, r, a) in by_agent if (k, r) == (kind, ref) and a not in agents})
-        shown: list[str | None] = [a for a in agents if a == current or (kind, ref, a) in by_agent]
-        if not shown and not (rec["live"] and box.get("closed_at") is None):
+        open_live = bool(rec["live"]) and box.get("closed_at") is None
+        # a steward with samples in the window; and the current one of a live record even with none (unknown)
+        shown: list[str | None] = [a for a in agents if (kind, ref, a) in by_agent or (a == current and open_live)]
+        if not shown and not open_live:
             continue
         for agent in (shown or [None]):   # (none heard yet: one row saying so)
             st = next((r for r in rows if r["agent"] == agent), {})

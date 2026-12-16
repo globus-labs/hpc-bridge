@@ -377,6 +377,25 @@ def test_no_flag_ever_says_a_node_is_down():
         assert f.level in telemetry.LEVELS and not _DOWN.search(f.label + " " + f.detail), f
 
 
+def test_an_ended_record_s_steward_with_no_sample_is_not_shown(tmp_path):
+    """Telemetry off on its node (or a steward that never sampled): an ended record's steward has nothing to show;
+    a live one's is shown, said unknown."""
+    from hpc_bridge.ledger import Owner
+
+    led = Ledger.open(tmp_path)
+    now = time.time()
+    led.add_envelope("env-0123456789ab", facility="f", account=None, unit="node-hours", cap=10.0,
+                     deadline=now + HOUR, approved_by="s1", owner=Owner.here(), now=now - 600)
+    for jid, state in (("job-aaaaaaaaaaaa", "running"), ("job-bbbbbbbbbbbb", "done")):
+        led.reserve_job("env-0123456789ab", jid, session="s1", worst_case=1.0, state=state, now=now - 600)
+        led.add_steward_box("job", jid, mailbox=str(uuid.uuid4()), why_none=None, exchange="x", now=now - 500)
+        led.hear("job", jid, {"v": 1, "kind": "started", "agent": str(uuid.uuid4()), "seq": 1, "t": now - 400,
+                              "host": "c001", "job": "1001", "scheduler": "slurm"}, now - 399)
+        led.read_result("job", jid, ok=True, now=now - 10)
+    hs = telemetry.view(led, now)
+    assert [(h.ref, [f.key for f in h.flags]) for h in hs] == [("job-aaaaaaaaaaaa", ["no_sample"])]
+
+
 def test_the_view_reads_the_ledger_only(tmp_path):
     demo = _demo()
     now = time.time()
