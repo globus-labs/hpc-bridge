@@ -327,6 +327,17 @@ installed plugin only when that version changes); git tags mark releases.
     - HTML entities and comments stay as written, but for an invisible entity or an empty comment (they go) and a
       letter's entity (read as the letter), so `&lt;!--` never hides the rest of an issue;
     - an empty `ssh -G` answer is kept as an answer (`remote.ssh_config_seen` is None only when none ran).
+  - review round 6 (proof `tests/test_report_issue_r6.py`):
+    - the finished body escapes the `&` of every entity left and the `<` of every HTML comment (outside code), so
+      GitHub shows them as written: no mention, markup or comment an entity spells or builds goes live, and no
+      comment hides text; an entity for `@`, `-`, `_` or `.` is read like a letter, so `&#64;name` is defused and
+      `spark&#45;a7` scrubbed; the recent tool calls are defused too;
+    - an escaped `-`, `_` or `.` matches inside a known value; a word never starts inside an escape (`%ABby`);
+    - a placeholder no longer ends a URL, and a home directory in a URL's path is scrubbed;
+    - a tab line is joined only after a `qstat -f` attribute line (four spaces, `Name = value`), never when it is
+      an attribute itself (Java traces with `count = 3` keep their tabs);
+    - a secret in a URL fragment (`#access_token=`, `#code=`) is scrubbed; `%40` makes an email only after a name
+      (`%-20s%40s.txt` stays), and a PBS id never starts right after an escape (`report%202026.pdf`).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers

@@ -133,7 +133,8 @@ def test_4_a_bidi_entity_goes_and_mentions_are_still_defused():
     d = report.draft(None, doing="x", expected="y", happened="cc @fakemaint; &lt;!-- not a comment; qz<!-- -->mira",
                      known=K, recent=[], setting=report.Setting())
     head = d.body.split("\n---\n")[0]
-    assert "@<!-- -->fakemaint" in head and "&lt;!-- not a comment" in head and "qzmira" not in head, head
+    # (round 6: the body escapes an entity's `&`, so GitHub shows `&lt;!--` as written)
+    assert "@<!-- -->fakemaint" in head and "&amp;lt;!-- not a comment" in head and "qzmira" not in head, head
 
 
 # ---- 5. an empty `ssh -G` answer is an answer ---------------------------------------------------------------------

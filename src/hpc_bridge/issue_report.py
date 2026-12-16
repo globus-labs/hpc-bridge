@@ -149,13 +149,16 @@ _INVISIBLE = frozenset("\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180e\u2060\u2061\u
 # Nothing is shown decoded: an entity, a comment or an escape stays as it was written, but for what only splits a value.
 # An empty HTML comment splits a word (`qz<!-- -->mira`); a real one is text, kept.
 _EMPTY_COMMENT = re.compile(r"<!--[ \t]{0,16}-->")
-# An HTML entity: one that is invisible (`&shy;`, `&#8203;`) only splits a word and goes; one that is a letter or a
-# digit (`&#97;`) is what GitHub shows anyway, and is read as it; every other (`&lt;`, `&amp;`) stays as written.
+# An HTML entity: one that is invisible (`&shy;`, `&#8203;`) only splits a word and goes; one of a letter, a digit,
+# `@`, `-`, `_` or `.` (`&#97;`, `&#64;`, `&#45;`, `&lowbar;`) is read as it, so a value or a mention split by it is
+# found (a dash, `&hyphen;`, reads as `-`); every other (`&lt;`, `&amp;`) stays — and the finished body escapes the `&`
+# of each entity left, so GitHub shows it as written (`_literal_entities`).
 _ENTITY = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+_READ_AS_IS = frozenset("@-_.")
 # A name wrapped at a hyphen (`spark-\na7`).
 _HYPHEN_WRAP = re.compile(r"(?<=[A-Za-z0-9]-)\n(?=[A-Za-z0-9])")
 # A URL or a query string, the one place an escape is decoded — and only one of a character with no meaning there.
-_URLISH = re.compile(r"[^\s\"'<>`]{1,4096}")
+_URLISH = re.compile(r"[^\s\"'`]{1,4096}")   # `<` and `>` in: a placeholder (`<uuid>`) never ends a URL
 _ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 _URL_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/@:\\")
 # An @mention as GitHub reads one: `(?:^|\W)@name`.
@@ -174,17 +177,26 @@ def _entity(m: re.Match[str]) -> str:
     s = html.unescape(m.group(0))
     if s and not any(_visible(c) for c in s):
         return ""
-    return s if len(s) == 1 and s.isascii() and s.isalnum() else m.group(0)
+    if len(s) != 1:
+        return m.group(0)
+    if unicodedata.category(s) == "Pd":
+        return "-"
+    return s if s.isascii() and (s.isalnum() or s in _READ_AS_IS) else m.group(0)
+
+
+_QSTAT_ATTRIBUTE = re.compile(r"[ ]{4}[A-Za-z_][\w.]{0,63} = |\s{0,8}Job Id: ")
 
 
 def _join_continued(text: str) -> str:
     """PBS's `qstat -f` wraps a long value onto lines that start with a tab: joined, but only after an attribute line
-    (`Name = value`, `Job Id: …`) — a Java trace's `\\tat …`, a Makefile's recipe or a Go panic stay as written."""
+    (four spaces, `Name = value`; `Job Id: …`) — a Java trace's `\\tat …` (even after `count = 3`), a Makefile's
+    recipe or a Go panic stay as written."""
     if "\n\t" not in text:
         return text
     out: list[str] = []
     for line in text.split("\n"):
-        if line.startswith("\t") and out and (" = " in out[-1] or out[-1].lstrip().startswith("Job Id:")):
+        if (line.startswith("\t") and out and _QSTAT_ATTRIBUTE.match(out[-1])
+                and not re.match(r"\t[A-Za-z_][\w.]{0,63} = ", line)):
             out[-1] += line[1:]
         else:
             out.append(line)
@@ -220,6 +232,32 @@ def _visible_only(text: str) -> str:
     """`text` with terminal escapes and invisible characters out, and nothing else changed (the finished body: its
     defused mentions' `<!-- -->` stay)."""
     return "".join(c for c in _ANSI.sub("", text) if _visible(c))
+
+
+_FENCE = re.compile(r"(?m)^[ ]{0,3}(?:```|~~~)")
+_CODE_SPAN = re.compile(r"(`[^`\n]{1,4096}`)")
+_OPEN_COMMENT = re.compile(r"(?<!@)<!--(?! -->)")   # any comment but a defused mention's `@<!-- -->`
+
+
+def _amp(m: re.Match[str]) -> str:
+    return "&amp;" + m.group(0)[1:]
+
+
+def _literal_entities(text: str) -> str:
+    """The finished body with the `&` of every entity left escaped (`&lt;` -> `&amp;lt;`), and every HTML comment's
+    `<` (`&lt;!--`), so GitHub shows each as it was written: no markup, comment or mention an entity spells goes live,
+    none built of two (`&#6&#52;;`, `<!-&#45;`), and no comment hides text. Not inside code, where GitHub shows them as
+    written already."""
+    out: list[str] = []
+    in_fence = False
+    for line in text.split("\n"):
+        if _FENCE.match(line):
+            in_fence = not in_fence
+        elif not in_fence and ("&" in line or "<!--" in line):
+            line = "".join(part if i % 2 else _OPEN_COMMENT.sub("&lt;!--", _ENTITY.sub(_amp, part))
+                           for i, part in enumerate(_CODE_SPAN.split(line)))
+        out.append(line)
+    return "\n".join(out)
 
 
 def defuse(text: str) -> str:
@@ -459,7 +497,7 @@ _SECRETS: tuple[_Rule, ...] = (
     _r("secret", r"(?P<pre>\b(?:sshpass|mysql|mysqldump|mysqladmin|mariadb)\b[^\n]{0,200}?[ \t]-p[ \t]{0,4}[\"']?)"
                  r"(?!<)[^\s\"']{1,512}"),
     _r("secret", r"(?P<pre>\bmachine[ \t]+\S{1,256}[ \t]+(?:login[ \t]+\S{1,256}[ \t]+)?password[ \t]+)(?!<)\S{1,512}"),
-    _r("secret", r"(?i)(?P<pre>[?&](?:code|key|sig|signature|sessionid|session|token|access_token|refresh_token"
+    _r("secret", r"(?i)(?P<pre>[?&#](?:code|key|sig|signature|sessionid|session|token|access_token|refresh_token"
                  r"|id_token|secret|password|passwd|auth|apikey|api_key|client_secret)=)(?!<)[^&\s#\"']{1,4096}"),
     # key=value, key: value — one tokenised rule; what the value is depends on the key (`_key_kind`)
     _r("secret", r"(?<![A-Za-z0-9_.-])(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,63})(?P<sep>[\"']?[ \t]{0,3}[:=][ \t]{0,3}"
@@ -468,13 +506,17 @@ _SECRETS: tuple[_Rule, ...] = (
     _r("secret", r"(?i)(?<![A-Za-z])(?P<pre>(?:password|passphrase|passcode|token|secret)s?(?:[ \t]+(?:is|was|of))?"
                  r"[ \t]+[\"']?)(?P<val>[^\s\"',;]{3,128})", repl=_prose_secret),
     _r("uuid", rf"(?<![0-9a-fA-F-]){_HEX}{{8}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{12}}(?![0-9a-fA-F-])"),
-    _r("email", r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}(?:@|%40)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}"
-                r"\.[A-Za-z]{2,24}(?![A-Za-z0-9-])"),
+    # an email; written with `%40`, only after a name (never a format's `%-20s%40s.txt`)
+    _r("email", r"(?<![A-Za-z0-9._%+-])(?:[A-Za-z0-9._%+-]{1,64}@|[A-Za-z0-9._+-]{1,64}%40)[A-Za-z0-9-]{1,63}"
+                r"(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}(?![A-Za-z0-9-])"),
 )
 # After the paths: a path's mixed-case segment is never taken for a token (the path rule has read it already). Before
 # the known values: a PBS job id whole, before its server's known label breaks it apart.
 _AFTER_PATHS: tuple[_Rule, ...] = (
-    _r("job-id", r"(?<![\w.])\d{3,12}(?:\[\d{0,12}\])?\.[A-Za-z][\w-]{0,63}(?:\.[\w-]{1,63}){0,8}"),   # 4567890.pbs01
+    # a home directory inside a URL's path, after the path rule (`https://host/dav/home/alice/x`, a decoded
+    # `%2Fhome%2Falice`): the rest
+    _r("path", r"(?P<pre>(?<=[\w.>/-])/(?:home|Users)/)(?!<)[^/\s?#&\"'<>]{1,64}(?:/[^/\s?#&\"'<>]{1,255}){0,63}"),
+    _r("job-id", r"(?<![\w.%])\d{3,12}(?:\[\d{0,12}\])?\.[A-Za-z][\w-]{0,63}(?:\.[\w-]{1,63}){0,8}"),  # 4567890.pbs01
     # a long run of letters and digits (hex, base64, base64url): a token or a key
     _r("secret", r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,8192}={0,2}(?![A-Za-z0-9+/=_-])", repl=_token_like),
 )
@@ -674,20 +716,23 @@ def _relabel(kind: str) -> Callable[[re.Match[str]], str]:
     return repl
 
 
+_SEP = r"(?:[-_.]|%2[DdEe]|%5[Ff])"   # `-`, `_`, `.` — written, or escaped (`spark%2Da7`)
+
+
 def _norm(v: str) -> str:
-    return re.sub(r"[-_.]", "-", v.lower())
+    return re.sub(_SEP, "-", v.lower())
 
 
 def _alternation(values: list[str]) -> str:
-    """The values, longest first, each with `-`, `_` and `.` matching one another."""
-    return "|".join("".join("[-_.]" if c in "-_." else re.escape(c) for c in v)
+    """The values, longest first, each with `-`, `_` and `.` matching one another (and their escapes)."""
+    return "|".join("".join(_SEP if c in "-_." else re.escape(c) for c in v)
                     for v in sorted(values, key=len, reverse=True))
 
 
 _KIND_WORDS = frozenset(KINDS)   # a placeholder's word: never a known value (`host` would grow `<<host>>`)
 # Where a whole-word value may start: no letter, digit or `_` before it — or an escape (`owner%20iris`), which is
 # never decoded outside a URL but still ends the word before.
-_START = r"(?:(?<![A-Za-z0-9_])|(?<=%[0-9A-Fa-f]{2}))"
+_START = r"(?:(?<![A-Za-z0-9_%])(?<!%[0-9A-Fa-f])|(?<=%[0-9A-Fa-f]{2}))"
 # A known host or user followed by more labels is a hostname (`fakec101.fakelab.org`): the labels go with it — but
 # never a file's extension (`<user>.log`, `<user>.sbatch`).
 _DOMAIN_AFTER = re.compile(r"<(?:host|user|facility)>((?:\.[A-Za-z0-9-]{1,63}){1,8})(?![\w-])")
@@ -793,7 +838,7 @@ class Scrubber:
 
     def _known_in(self, part: str) -> str:
         if self._digit_jobs:
-            part = re.sub(r"(?:(?<=%[0-9A-Fa-f]{2})|(?<![\d%]))\d{5,12}(?!\d)", self._digits, part)
+            part = re.sub(r"(?:(?<=%[0-9A-Fa-f]{2})|(?<![\d%])(?<!%[0-9A-Fa-f]))\d{5,12}(?!\d)", self._digits, part)
         for rx in (self._token, self._word):
             if rx is not None:
                 part = rx.sub(self._replace_known, part)
@@ -1076,11 +1121,11 @@ def draft(app: AppCtx | None = None, *, doing: str, expected: str, happened: str
         ("What was expected", field_text(scrub(expected_c))),
         ("What the agent was doing", field_text(scrub(doing_c))),
         ("Environment", "\n".join(env)),
-        ("Recent tool calls", _recent_lines([scrub(s) for s in summaries])),
+        ("Recent tool calls", _recent_lines([defuse(scrub(s)) for s in summaries])),
     ]
     if include_log_excerpt:
         sections.append(("Log excerpt", _excerpt(notices, scrub)))
-    text = _visible_only("\n\n".join(f"## {head}\n{body}" for head, body in sections))
+    text = _literal_entities(_visible_only("\n\n".join(f"## {head}\n{body}" for head, body in sections)))
     name = " ".join(_visible_only(name).split())
     # count what is VISIBLE: the placeholders the title and body show, after every cut
     shown = Counter(k for k in re.findall(r"<([a-z-]+)>", f"{name}\n{text}") if k in KINDS)
