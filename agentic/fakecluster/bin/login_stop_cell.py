@@ -138,6 +138,30 @@ def main() -> int:
     check("another session's command is untouched", out.split() == ["W2", "K2"], out.strip())
     _rc, out, _err = ssh(USER_B, f"ps -o pid= -p {pb} >/dev/null && echo PB")
     check("another user's process is untouched", out.strip() == "PB", out.strip())
+    # review round 1 of #386, K1: a stop that lands while the wrapper persists a big env never wipes it — the wrapper
+    # writes its status first (the stop finds it ENDED) and persists through files renamed into place
+    persist = session_shell.Session("persist", ROOT_A)
+    k4 = secrets.token_hex(8)
+    env_lines = "".join(f"export HBV{i:06d}=x\n" for i in range(20000))
+    rc, _out, err = ssh(USER_A, f"mkdir -p {ROOT_A}/sessions/persist && cat > {ROOT_A}/sessions/persist/.env <<'HPCB_EOF'\n"
+                                f"{env_lines}HPCB_EOF\nwc -l < {ROOT_A}/sessions/persist/.env", timeout=120)
+    ssh(USER_A, worker("w4", session_shell.wrap(f": > {CELL}/w4.done", persist, result_key=k4, stoppable=True)))
+    for _ in range(100):
+        _rc, out, _err = ssh(USER_A, f"test -e {CELL}/w4.done && echo Y")
+        if out.strip() == "Y":
+            break
+        time.sleep(0.1)
+    _rc, out, _err = ssh(USER_A, session_shell.stop_command(persist, k4))
+    verdict = session_shell.stop_verdict(out)
+    for _ in range(120):
+        _rc, done, _err = ssh(USER_A, f"cat {CELL}/w4.rc 2>/dev/null")
+        if done.strip():
+            break
+        time.sleep(0.5)
+    _rc, out, _err = ssh(USER_A, f"wc -l < {ROOT_A}/sessions/persist/.env")
+    check("a stop while the wrapper persists 20000 variables leaves them all (ENDED)",
+          verdict == ("ended", "") and out.strip() == "20000" and done.strip() == "0",
+          f"verdict={verdict} lines={out.strip()} worker_rc={done.strip()}")
     # clean up what this cell started on the node
     ssh(USER_A, session_shell.stop_command(other, k2) + f"\nscancel {job} 2>/dev/null; rm -rf {CELL} {ROOT_A}")
     ssh(USER_B, f"kill {pb} 2>/dev/null; true")

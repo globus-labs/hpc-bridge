@@ -723,9 +723,11 @@ class AppCtx:
     # garbage-collected mid-flight, each removed when it ends.
     stop_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     # The last read of hpc-bridge's own footprint on the login node (server._login_footprint): (endpoint id,
-    # time.monotonic() of the read, the LoginFootprint) — reused for FOOTPRINT_REUSE_S, so a status polled often reads
-    # it once.
+    # time.monotonic() of the read, the LoginFootprint — None for a read that failed) — reused for FOOTPRINT_REUSE_S,
+    # so a status polled often sends one read a minute at most.
     footprint: tuple[str, float, Any] | None = None
+    # A footprint read started for the next answer (server._footprint_soon: status never waits for one); one at a time.
+    footprint_task: asyncio.Task[Any] | None = None
     # The endpoint `teardown_task` was started for, and how its block release went (None = still releasing,
     # True = confirmed, False = dispatched but NOT confirmed) — a finished result is replayed only for the endpoint
     # it belongs to, and the interim `tearing_down` notice says what is true of the release (review 2026-10-05).

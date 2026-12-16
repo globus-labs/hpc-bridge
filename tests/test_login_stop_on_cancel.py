@@ -145,12 +145,17 @@ async def test_esc_on_a_watch_loop_stops_it_and_the_scancel_then_lands(tmp_path)
     # next — from a session of its own, as the pilot's third run did — waited behind it past its sync-wait.
     app, made = _login_app(tmp_path)
     marker = tmp_path / "loop-started"
-    loop = f"touch {marker}; while true; do echo watching; sleep 1; done"   # the loop runs in the wrapper's own shell
+    # the session as an earlier command left it: a directory of its own, a variable of its own
+    first = await _run_shell(app, "mkdir -p watched && cd watched && export HBX=before", session_id="watch",
+                             shape="login", agent_call=True)
+    assert first.phase == "complete", first
+    # the loop runs in the wrapper's own shell, after changing both (a stopped command persists nothing)
+    loop = f"cd /; export HBX=after; touch {marker}; while true; do echo watching; sleep 1; done"
     try:
         await _cancel_running(app, _run_shell(app, loop, session_id="watch", shape="login", agent_call=True), marker)
         (tid, handle), = app.tasks.items()
         assert handle.client_cancelled and handle.shape == "login"
-        wrapper = f"/results/{_key_of(made[0].commands[0])}/"
+        wrapper = f"/results/{_key_of(made[0].commands[1])}/"
         assert _pids_with(wrapper)
         # the cancel the user asked for: it runs at once, never behind the cancelled loop
         t0 = time.monotonic()
@@ -165,11 +170,13 @@ async def test_esc_on_a_watch_loop_stops_it_and_the_scancel_then_lands(tmp_path)
         done = await _poll_task(app, tid, wait=10.0)
         assert done.phase == "complete" and done.exit_code != 0
         assert "client cancelled" in done.notice and "hpc-bridge stopped it" in done.notice
-        rc = Path(app.scratch_root, "sessions", "watch", "results")
-        assert [p.read_text().strip() for p in rc.glob("*/rc")] == ["143"]
-        # the session is free again, its cwd and env as they were before the stopped command
-        again = await _run_shell(app, "echo free", session_id="watch", shape="login", agent_call=True)
-        assert again.phase == "complete" and again.stdout.strip() == "free"
+        rc = Path(app.scratch_root, "sessions", "watch", "results", _key_of(made[0].commands[1]), "rc")
+        assert rc.read_text().strip() == "143"
+        # the session is free again, its cwd and env as they were before the stopped command (review round 1, T1)
+        again = await _run_shell(app, 'pwd; echo "HBX=$HBX"', session_id="watch", shape="login", agent_call=True)
+        assert again.phase == "complete", again
+        cwd, hbx = again.stdout.split()
+        assert cwd.endswith("/watched") and hbx == "HBX=before"
     finally:
         for r in made:
             r.shutdown()
@@ -274,10 +281,15 @@ def test_a_planted_or_recycled_pid_is_never_killed(tmp_path):
     d.mkdir(parents=True)
     victim = subprocess.Popen(["/bin/sleep", "402"])
     try:
-        for planted in (victim.pid, 1):
+        # this user's own unrelated process: still ours under that pid, another command line (as after an exec)
+        # — never killed; another user's (root's pid 1 on a host; in a container, whichever is not ours): never killed
+        table = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "uid="], capture_output=True, text=True).stdout
+        theirs = next((int(p) for p, u in (ln.split() for ln in table.splitlines()) if int(u) != os.getuid()), None)
+        cases = [(victim.pid, ("gone", "replaced"))] + ([(theirs, ("gone", ""))] if theirs is not None else [])
+        for planted, said in cases:
             (d / "pid").write_text(f"{planted}\n")
             (d / "stop").unlink(missing_ok=True)
-            assert _stop(root, "watch", k) == ("gone", "")
+            assert _stop(root, "watch", k) == said
             assert victim.poll() is None
     finally:
         victim.kill()
@@ -331,6 +343,158 @@ def test_the_stop_survives_a_term_ignoring_child(tmp_path):
         assert not _pids_with(f"hpcb-t-stubborn-{k}")
     finally:
         _reap(target)
+
+
+def _big_env(root: Path, session_id: str, n: int) -> Path:
+    """`session_id`'s persisted env as an earlier command left it: n exported variables."""
+    sd = Path(session_shell.Session(session_id, str(root)).state_dir)
+    sd.mkdir(parents=True, exist_ok=True)
+    (sd / ".env").write_text("".join(f"export HBV{i:06d}=x\n" for i in range(n)))
+    return sd / ".env"
+
+
+def test_a_stop_while_the_wrapper_persists_never_wipes_the_session_env(tmp_path):
+    # review round 1 of #386, K1 (the reviewer's persist_race.py): the command had ended and the wrapper was rewriting
+    # a 20000-line .env through `>|` — truncated first — when the stop KILLed it: the .env read 0 lines. Now the
+    # wrapper writes its status before it persists (the stop then finds it ENDED and leaves it to finish), and it
+    # persists through files of its own renamed into place
+    root = tmp_path / "s"
+    env = _big_env(root, "watch", 20000)
+    k, = _keys(1)
+    marker = tmp_path / "cmd-done"
+    p = _start(root, "watch", k, f": > {marker}")
+    try:
+        _wait_file(marker)
+        time.sleep(0.05)
+        assert _stop(root, "watch", k) == ("ended", "")
+        assert p.wait(timeout=120) == 0
+        assert env.read_text().count("\n") == 20000
+    finally:
+        _reap(p)
+
+
+def test_a_wrapper_killed_mid_persist_leaves_the_env_whole(tmp_path):
+    # whatever kills a wrapper while it persists (a ceiling, a node going down), the session's .env is the old one or
+    # the new one, never cut: the new one is written beside it and renamed into place
+    root = tmp_path / "s"
+    old = _big_env(root, "watch", 20000).read_text()
+    for delay in (0.0, 0.05, 0.2, 0.5):
+        k, = _keys(1)
+        marker = tmp_path / f"done-{k}"
+        payload = session_shell.wrap(f": > {marker}; export HBNEW=1", session_shell.Session("watch", str(root)),
+                                     result_key=k)
+        p = subprocess.Popen(payload, shell=True, executable="/bin/bash",  # noqa: S602 - as ShellFunction runs it
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            _wait_file(marker)
+            time.sleep(delay)
+            p.kill()
+            p.wait()
+        finally:
+            _reap(p)
+        now = (root / "sessions" / "watch" / ".env").read_text()
+        assert now == old or (now.count("\n") == 20001 and "HBNEW" in now), (delay, now.count("\n"))
+        old = now
+
+
+def _fake_ps(tmp_path: Path, body: str) -> Path:
+    """A `ps` of our own in tmp (a wrapper file, never a link to the real one) that runs `body` before the real ps."""
+    real = subprocess.run(["/bin/sh", "-c", "command -v ps"], capture_output=True, text=True).stdout.strip()
+    assert real and not real.startswith(str(tmp_path))
+    d = tmp_path / "fakebin"
+    d.mkdir(exist_ok=True)
+    f = d / "ps"
+    assert not f.is_symlink()
+    f.write_text(f"#!/bin/sh\n{body}\nexec {real} \"$@\"\n")
+    f.chmod(f.stat().st_mode | stat.S_IXUSR)
+    return d
+
+
+def test_a_command_that_ends_as_the_stop_freezes_it_is_left_to_persist(tmp_path):
+    # the race K1 left: the stop proved the wrapper's identity, and the command ended before the freeze — the stop reads
+    # the status again with the wrapper frozen, finds it, lets it go on: ENDED, and its cwd and env persisted. (A `ps`
+    # of our own writes the status right after the identity read, as the wrapper would.)
+    root = tmp_path / "s"
+    k, = _keys(1)
+    p = _start(root, "watch", k, "sleep 2; export HBX=after")
+    rc = root / "sessions" / "watch" / "results" / k / "rc"
+    fake = _fake_ps(tmp_path, f'case "$*" in *"-o uid= -o args= -p"*) [ -e {rc} ] || echo 0 > {rc};; esac')
+    try:
+        _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
+        env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ.get('PATH', '')}"}
+        assert _stop(root, "watch", k, env=env) == ("ended", "")
+        assert p.wait(timeout=30) == 0
+        assert "HBX=after" in (root / "sessions" / "watch" / ".env").read_text()
+    finally:
+        _reap(p)
+
+
+def test_a_command_that_execs_itself_is_said_as_maybe_still_running(tmp_path):
+    # review round 1, K2 (exec_gone.py): `exec` replaces the wrapper — same pid, another command line. The stop never
+    # kills what it cannot prove is the command's, and says it may still be running
+    root = tmp_path / "s"
+    k, = _keys(1)
+    p = _start(root, "watch", k, "exec sleep 405")
+    try:
+        _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
+        time.sleep(0.5)
+        assert _stop(root, "watch", k) == ("gone", "replaced")
+        assert p.poll() is None
+    finally:
+        _reap(p)
+    from hpc_bridge.notices.outcomes import cancelled_words
+    words = cancelled_words("gone: replaced")
+    assert "marked process is gone" in words and "may still be running" in words
+
+
+def test_a_hung_process_table_never_holds_the_stop(tmp_path, monkeypatch):
+    # review round 1, K3: a `ps` stuck in the kernel had no cap — the stop held the spare worker. Every read is capped
+    # (`__hb_capped`, all of a stop's within STOP_READS_S); one that hangs kills nothing
+    monkeypatch.setattr(session_shell, "STOP_READS_S", 3)
+    root = tmp_path / "s"
+    k, = _keys(1)
+    p = _start(root, "watch", k, "sleep 406")
+    fake = _fake_ps(tmp_path, "sleep 60")
+    try:
+        _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
+        env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ.get('PATH', '')}"}
+        t0 = time.monotonic()
+        verdict = _stop(root, "watch", k, env=env)
+        assert time.monotonic() - t0 < 12
+        assert verdict is not None and verdict[0] in ("gone", "failed")
+        assert p.poll() is None
+    finally:
+        _reap(p)
+
+
+def _fake_scheduler_client(tmp_path: Path, *, ignores_term: bool) -> Path:
+    d = tmp_path / "sched"
+    d.mkdir(exist_ok=True)
+    f = d / "salloc"
+    f.write_text("#!/bin/sh\n" + ("trap '' TERM\n" if ignores_term else "") + "sleep 300 & wait\nsleep 300\n")
+    f.chmod(f.stat().st_mode | stat.S_IXUSR)
+    return f
+
+
+@pytest.mark.parametrize("ignores_term, said", [(True, "sched-killed"), (False, "sched-termed")])
+def test_a_scheduler_client_gets_longer_and_a_kill_of_it_is_said(tmp_path, monkeypatch, ignores_term, said):
+    # review round 1, K4: an `salloc` / `srun` on the login node gives its allocation back on TERM — it gets a longer
+    # grace, and one KILLed after it is said (its allocation may bill until the scheduler notices)
+    monkeypatch.setattr(session_shell, "STOP_SCHED_GRACE_S", 2)
+    root = tmp_path / "s"
+    k, = _keys(1)
+    client = _fake_scheduler_client(tmp_path, ignores_term=ignores_term)
+    p = _start(root, "watch", k, f"{client} --pty bash")
+    try:
+        _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
+        time.sleep(0.5)
+        verdict = _stop(root, "watch", k)
+        assert verdict is not None and verdict[0] == "done" and verdict[1].endswith(said), verdict
+        assert p.wait(timeout=15) != 0
+        time.sleep(0.3)
+        assert not _pids_with(str(client))
+    finally:
+        _reap(p)
 
 
 def test_stoppable_needs_a_key_and_the_key_is_checked():
@@ -400,6 +564,8 @@ async def test_a_cancelled_login_call_sends_the_stop_of_that_command_only():
 
 @pytest.mark.parametrize("said, state", [("HPCB_STOP QUEUED\n", "queued"), ("HPCB_STOP ENDED\n", "ended"),
                                          ("HPCB_STOP GONE\n", "gone"),
+                                         ("HPCB_STOP GONE replaced\n", "gone: replaced"),
+                                         ("HPCB_STOP DONE 2 sched-killed\n", "stopped: sched-killed"),
                                          ("HPCB_STOP FAILED cannot write its stop marker\n",
                                           "failed: cannot write its stop marker"),
                                          ("", "unknown")])

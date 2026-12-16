@@ -90,13 +90,19 @@ def cancelled_words(stop: str | None) -> str:
         return f"{_CANCELLED_HEAD} — a login-node command stops with its call: hpc-bridge is stopping it"
     if stop == "stopped":
         return f"{_CANCELLED_HEAD} — hpc-bridge stopped it (TERM, then KILL for what ignored it)"
+    if stop == "stopped: sched-killed":
+        return (f"{_CANCELLED_HEAD} — hpc-bridge stopped it, but a scheduler client it ran (salloc or srun) ignored "
+                "TERM and was KILLed: an allocation it held may bill until the scheduler notices — check the queue "
+                "(squeue -u $USER) and cancel what is left")
     if stop == "queued":
         return (f"{_CANCELLED_HEAD} — it had not started yet: hpc-bridge marked it to end at once, running nothing, "
                 "when it does")
     if stop == "ended":
         return f"{_CANCELLED_HEAD} — it had already ended when hpc-bridge's stop reached it"
-    if stop == "gone":
-        return f"{_CANCELLED_HEAD} — hpc-bridge's stop found it no longer running"
+    if stop in ("gone", "gone: replaced"):
+        return (f"{_CANCELLED_HEAD} — the command's marked process is gone; if it replaced itself (exec) it may still "
+                "be running" + (" (that pid now runs another command line, which hpc-bridge never kills: it cannot "
+                                "prove it is the command's)" if stop == "gone: replaced" else ""))
     why = stop.split(":", 1)[1].strip() if ":" in stop else stop
     return f"{_CANCELLED_HEAD} — hpc-bridge could not stop it ({why}), so it may still be running"
 

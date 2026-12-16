@@ -1,5 +1,5 @@
-"""After a one-time code opens the shared SSH connection, every later ssh rides it (the value-study pilot, 2026-12-16,
-product finding 2; vault `Planned/Value hypotheses - pilot 2026-12.md`).
+"""After a one-time code opens the shared SSH connection, login_shell rides it — only where it reaches the endpoint's
+node (the value-study pilot, 2026-12-16, product finding 2; review round 1 of #386, S1).
 
 What happened, in both T4 runs of arm B: `complete_preauth` opened the ControlMaster for the alias the user named
 (`login`); the bring-up rode it and pinned the login node the manager started on (`login02.hpcb.test`: a HostName
@@ -7,13 +7,17 @@ override on the alias). OpenSSH keys a master's socket by `%C`, a hash that incl
 had ANOTHER socket: `login_shell` opened a new connection and met the second factor again ("Permission denied
 (keyboard-interactive)") — the escape hatch was shut.
 
-Now a pinned target carries the alias's own socket (`SshTarget.control_path`, worked out by `ssh -G` when the pin is
-made: `remote.alias_socket`): one master per sign-in, which `login_shell`, the bootstrap and the SSH ride all use. The
-pin still decides where a NEW connection lands (its HostName override), and every step that must run on the endpoint's
-node checks the node first.
+Round 0 gave the pin the alias's socket outright; review round 1 (S1) showed why not: the control dir is every
+hpc-bridge process's, and another session's master for the alias may sit on another login node — a pinned target then
+ran its steps there. Now a pinned target rides the alias's master only while that master is open AND reaches the
+endpoint's own node, asked each time (`RemoteEndpointCLI.alias_master_on_node`, mux only); otherwise the pin keeps its
+own socket, as before. A bring-up on a pin checks the node in each of its steps (`steps_on_node`); the teardown's
+footprint read rides only a master on the node and checks it again.
 
 The ssh here is a fake on PATH that keys masters exactly as OpenSSH does — by the expanded ControlPath, `%C` hashing the
 HostName — and answers a new connection on its MFA "login node" only with a one-time code (askpass), never in BatchMode.
+A new connection to the bare alias lands on FAKE_SSH_ALIAS_NODE; one with a HostName on that host, or on
+FAKE_SSH_HOSTNAME_NODE where set (a load-balanced pin).
 """
 from __future__ import annotations
 
@@ -28,7 +32,7 @@ import pytest
 from hpc_bridge import preauth
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.remote import MachineProfile, RemoteEndpointCLI, SlurmFacility, SshTarget
-from hpc_bridge.state import EndpointRecord, LoginNodeStore
+from hpc_bridge.profile import Profile
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the fake ssh is a POSIX script")
 
@@ -122,7 +126,8 @@ if node is None:
         log(op="denied")   # BatchMode on an MFA node: the second factor is needed, nothing ran
         print(f"{user}@{hostname}: Permission denied (keyboard-interactive).", file=sys.stderr)
         sys.exit(255)
-    node = hostname if hostname != host else os.environ["FAKE_SSH_ALIAS_NODE"]
+    node = (os.environ.get("FAKE_SSH_HOSTNAME_NODE") or hostname) if hostname != host \
+        else os.environ["FAKE_SSH_ALIAS_NODE"]
     log(op="login", code=bool(code), node=node)
     if cp:
         os.makedirs(os.path.dirname(cp), exist_ok=True)
@@ -175,118 +180,122 @@ def fake_ssh(tmp_path, monkeypatch):
 
 
 def _cli(tmp_path) -> RemoteEndpointCLI:
-    return RemoteEndpointCLI(SshTarget(host=ALIAS, user="u", control_dir=str(tmp_path / "cm"), connect_timeout=5),
-                             "true")
+    cli = RemoteEndpointCLI(SshTarget(host=ALIAS, user="u", control_dir=str(tmp_path / "cm"), connect_timeout=5),
+                            "true", remote_dir=str(tmp_path / "gc"))
+    (tmp_path / "gc").mkdir(exist_ok=True)
+    return cli
 
 
-@pytest.mark.real_alias_socket
-async def test_after_the_alias_code_login_shell_to_the_pinned_node_rides_the_same_master(tmp_path, fake_ssh):
-    # RED before the fix: the pinned target's `%C` hashed its HostName override — another socket, a new connection,
-    # the second factor again (exit 255, "Permission denied (keyboard-interactive)")
-    cli = _cli(tmp_path)
-    ok, why = await asyncio.to_thread(preauth.open_master_with_code, cli.target, "262521", state_dir=tmp_path)
+def _pin(cli: RemoteEndpointCLI) -> None:
+    """The pin the bring-up makes (or binding reads back from the record): the alias with NODE's HostName, NODE known."""
+    cli.rebind(NODE, remote.SshRoute(hostname=ALIAS))
+    cli.login_node = NODE
+
+
+async def _code(cli: RemoteEndpointCLI, tmp_path) -> None:
+    """complete_preauth: the alias's master, opened with a one-time code."""
+    ok, why = await asyncio.to_thread(preauth.open_master_with_code, cli._unpinned() if remote._is_pinned(cli.target)
+                                      else cli.target, "262521", state_dir=tmp_path)
     assert ok, why
-    assert [e["op"] for e in fake_ssh() if e["op"] != "check"] == ["login"]   # (it checks the master it opened)
-    await asyncio.to_thread(cli.rebind, NODE)              # the bring-up pins the node it started the manager on
-    assert cli.target.host == NODE and cli.target.ssh_alias == ALIAS
+
+
+def _facility(cli: RemoteEndpointCLI) -> SlurmFacility:
+    return SlurmFacility(MachineProfile(name="fake", endpoint_name="hpc-bridge-fake", env_setup="true",
+                                        interface="eth0", partition="debug", account="a", worker_init="true"), cli,
+                         alias=ALIAS)
+
+
+async def test_after_the_alias_code_login_shell_to_the_pinned_node_rides_it(tmp_path, fake_ssh):
+    # RED before the fix: the pinned target's own `%C` socket had no master — a new connection, the second factor
+    # again (exit 255, "Permission denied (keyboard-interactive)")
+    cli = _cli(tmp_path)
+    await _code(cli, tmp_path)                       # the alias's master lands on NODE (the round robin's pick)
+    _pin(cli)                                        # …where the bring-up started the manager
     rc, out, err = await cli.login_exec("echo hi; uname -n")
     assert rc == 0, err
     assert out.split() == ["hi", NODE]
     assert fake_ssh("denied") == [] and len(fake_ssh("login")) == 1   # one sign-in, ever
-    # the pinned target's every ssh names that one socket: its check, its close, a later sign-in command
-    sock = cli.target.control_path
-    assert sock and "%C" not in sock and sock == fake_ssh("login")[0]["path"]
-    assert await asyncio.to_thread(cli.target.master_alive)
-    assert f"ControlPath={sock}" in cli.target.preauth_command()
-    assert f"ControlPath={sock}" in " ".join(cli.target.control_argv("exit"))
-    assert f"HostName={NODE}" in " ".join(cli.target.argv("true"))   # a NEW connection still lands on the pin
+    assert all(r["op"] != "login" or r["code"] for r in fake_ssh())   # and that one the user's
 
 
-@pytest.mark.real_alias_socket
-async def test_the_ssh_ride_finds_the_one_master_and_checks_it_once(tmp_path, fake_ssh):
+async def test_another_sessions_master_on_another_node_is_never_ridden(tmp_path, fake_ssh, monkeypatch):
+    # review round 1 of #386, S1 (the reviewer's shared_socket.py), on a one-time-code host: the alias's master in the
+    # shared control dir reaches OTHER, the endpoint runs on NODE — the pinned target never rides it; it asks for its
+    # own sign-in as before (nothing ran anywhere)
+    monkeypatch.setenv("FAKE_SSH_ALIAS_NODE", OTHER)
     cli = _cli(tmp_path)
-    assert (await asyncio.to_thread(preauth.open_master_with_code, cli.target, "262521", state_dir=tmp_path))[0]
-    await asyncio.to_thread(cli.rebind, NODE)
-    fac = SlurmFacility(MachineProfile(name="fake", endpoint_name="hpc-bridge-fake", env_setup="true",
-                                       interface="eth0", partition="debug", account="a", worker_init="true"), cli, alias=ALIAS)
-    before = len(fake_ssh("check"))
-    got = await fac.over_open_master("echo ride; uname -n", timeout=30.0)
-    assert got is not None
-    _host, rc, out, _err = got
-    assert rc == 0 and out.split() == ["ride", NODE]
-    assert len(fake_ssh("check")) == before + 1 and fake_ssh("denied") == []   # the pin and the alias: one socket
+    await _code(cli, tmp_path)
+    _pin(cli)
+    rc, _out, err = await cli.login_exec("echo should-not-run")
+    assert rc == 255 and "Permission denied" in err
+    # the one thing run on OTHER is the check of which node that master reaches (`uname -n`), never the command
+    assert len([r for r in fake_ssh("run") if r["node"] == OTHER]) == 1
 
 
-@pytest.mark.real_alias_socket
-async def test_a_key_host_bring_up_leaves_one_master_not_two(tmp_path, fake_ssh, monkeypatch):
-    # no second factor: hpc-bridge's own first ssh (ControlMaster=auto) opened the alias's master; after the pin, the
-    # pinned target rides it instead of opening a second connection to the node
+async def test_on_a_key_host_a_pin_lands_on_its_node_beside_another_sessions_master(tmp_path, fake_ssh, monkeypatch):
+    # S1 for real on a key host: another hpc-bridge session's bare-alias master sits on OTHER; this session's endpoint
+    # runs on NODE. Its login_shell and its teardown's node-checked stop both run on NODE (round 0: both on OTHER, the
+    # stop a WrongLoginNode)
     monkeypatch.setenv("FAKE_SSH_MFA", "0")
+    monkeypatch.setenv("FAKE_SSH_ALIAS_NODE", OTHER)
+    other = _cli(tmp_path)
+    assert (await other.login_exec("uname -n"))[1].strip() == OTHER
     cli = _cli(tmp_path)
-    assert (await cli.login_exec("true"))[0] == 0
-    await asyncio.to_thread(cli.rebind, NODE)
+    _pin(cli)
+    (tmp_path / "gc" / "hpc-bridge-fake").mkdir(parents=True)
+    (tmp_path / "gc" / "hpc-bridge-fake" / "daemon.pid").write_text("4242\n")   # the manager runs, on NODE
     assert (await cli.login_exec("uname -n"))[1].strip() == NODE
-    assert len(fake_ssh("login")) == 1
-    assert len(list((tmp_path / "cm").iterdir())) == 1
+    await cli._gce("stop", "hpc-bridge-fake", on_node="hpc-bridge-fake", timeout=20)   # no WrongLoginNode
+    assert {r["node"] for r in fake_ssh("run")} == {OTHER, NODE}
 
 
-@pytest.mark.real_alias_socket
-async def test_a_pin_read_back_from_its_record_shares_the_alias_socket_too(tmp_path, fake_ssh):
-    # a server restart binds the pin from endpoints.json (binding.py): the user's own master for the alias — their
-    # terminal's, or the sign-in hpc-bridge asked for — serves it
+async def test_a_bring_up_on_a_pin_that_lands_elsewhere_changes_nothing_there(tmp_path, fake_ssh, monkeypatch):
+    # S1: a bring-up on a pinned target checks the node in each step — a load-balanced pin landing on OTHER while the
+    # manager's pid file says it runs (on NODE) raises WrongLoginNode before any config is written or start runs
+    monkeypatch.setenv("FAKE_SSH_MFA", "0")
+    monkeypatch.setenv("FAKE_SSH_HOSTNAME_NODE", OTHER)
     cli = _cli(tmp_path)
-    assert (await asyncio.to_thread(preauth.open_master_with_code, cli.target, "262521", state_dir=tmp_path))[0]
-    again = _cli(tmp_path)
-    await asyncio.to_thread(again.rebind, NODE, remote.SshRoute(hostname=ALIAS))
-    assert (await again.login_exec("uname -n"))[1].strip() == NODE
+    _pin(cli)
+    cli.venv_ready = "checked"   # (the endpoint venv: not under test)
+    gc = tmp_path / "gc" / "hpc-bridge-fake"
+    gc.mkdir(parents=True)
+    (gc / "daemon.pid").write_text("4242\n")
+    fac = _facility(cli)
+
+    async def no_venv():
+        return None
+
+    fac._ensure_venv = no_venv   # type: ignore[method-assign]
+    with pytest.raises(remote.WrongLoginNode):
+        await fac.provision(Profile())
+    assert not (gc / "config.yaml").exists() and not (gc / "user_config_template.yaml.j2").exists()
+    assert cli.steps_on_node is None
+    assert (gc / "daemon.pid").read_text() == "4242\n"
+
+
+async def test_the_ssh_ride_still_finds_the_alias_master_for_a_scheduler_command(tmp_path, fake_ssh):
+    # a cancel's qdel/scancel is right from any login node: the ride (#372) tries the pin's master, then the alias's
+    cli = _cli(tmp_path)
+    await _code(cli, tmp_path)
+    _pin(cli)
+    got = await _facility(cli).over_open_master("echo ride", timeout=30.0)
+    assert got is not None and got[1] == 0 and got[2].strip() == "ride"
     assert fake_ssh("denied") == []
 
 
-def test_without_an_answer_from_ssh_the_pin_keeps_its_own_socket(monkeypatch):
-    # `ssh -G` could not say (no ssh, a refused config): the pin's own `%C`, as before — nothing shared on a guess
-    monkeypatch.setattr(remote, "alias_socket", lambda target: None)
-    cli = RemoteEndpointCLI(SshTarget(host=ALIAS, user="u", control_dir="/tmp/cm"), "true")
-    cli.rebind(NODE, remote.SshRoute(hostname=ALIAS))
-    assert cli.target.control_path is None and "ControlPath=/tmp/cm/%C" in " ".join(cli.target.argv("true"))
-
-
-def test_dropping_the_pin_drops_its_shared_socket(monkeypatch):
-    monkeypatch.setattr(remote, "alias_socket", lambda target: "/tmp/cm/the-alias-socket")
-    cli = RemoteEndpointCLI(SshTarget(host=ALIAS, user="u", control_dir="/tmp/cm"), "true")
-    cli.rebind(NODE, remote.SshRoute(hostname=ALIAS))
-    assert cli.target.control_path == "/tmp/cm/the-alias-socket"
-    fac = SlurmFacility(MachineProfile(name="fake", endpoint_name="hpc-bridge-fake", env_setup="true",
-                                       interface="eth0", partition="debug", account="a", worker_init="true"), cli, alias=ALIAS)
-    alias = fac._alias_target()
-    assert alias.control_path is None and alias.host == ALIAS and alias.ssh_alias is None
-
-
-async def test_a_shared_master_on_another_node_keeps_the_pin(tmp_path, monkeypatch):
-    # the one master reached another login node: it may be the alias's (the user's sign-in landed there), which says
-    # nothing about the pin — the pin is kept (its HostName still lands a new connection on the node), and the
-    # teardown's own node checks refuse that master as before
-    monkeypatch.setattr(remote, "alias_socket", lambda target: str(tmp_path / "cm" / "alias"))
-    cli = RemoteEndpointCLI(SshTarget(host=ALIAS, user="u", control_dir=str(tmp_path / "cm")), "true")
-    cli.rebind(NODE, remote.SshRoute(hostname=ALIAS))
-    cli.login_node = NODE
-    asked: list[SshTarget] = []
-
-    async def node_over_master(target):
-        asked.append(target)
-        return OTHER
-
-    cli.node_over_master = node_over_master   # type: ignore[method-assign]
-    store = LoginNodeStore(tmp_path / "endpoints.json")
-    store.put(EndpointRecord(endpoint_id="eid", login_host=NODE, alias=ALIAS, user="u", key_path=None,
-                             name="hpc-bridge-fake", provisioned_at="2026-12-16T00:00:00+00:00"))
-    fac = SlurmFacility(MachineProfile(name="fake", endpoint_name="hpc-bridge-fake", env_setup="true",
-                                       interface="eth0", partition="debug", account="a", worker_init="true"), cli, store=store,
-                        alias=ALIAS)
-    pinned = cli.target
-    await fac.ride_master_on_node()
-    assert len(asked) == 1                                  # one socket: asked once
-    assert cli.target == pinned                             # nothing ridden elsewhere…
-    assert store.get(alias=ALIAS, name="hpc-bridge-fake").login_host == NODE   # …and the pin kept
-    words = fac._on_another_node(remote.WrongLoginNode(OTHER, NODE), [])
-    assert cli.target == pinned and store.get(alias=ALIAS, name="hpc-bridge-fake").login_host == NODE
-    assert f"ControlPath={tmp_path / 'cm' / 'alias'}" in words["error"]   # close the one master, sign in again
+async def test_the_footprint_after_a_teardown_rides_only_a_master_on_the_node(tmp_path, fake_ssh, monkeypatch):
+    # review round 1, F3: the teardown's read never signs in (a one-time-code host counts a failed one; fail2ban too)
+    # and never reads another node's processes as this one's
+    eid = "f6b71914-31d4-49e0-acea-c9264084249f"
+    cli = _cli(tmp_path)
+    _pin(cli)
+    assert await cli.footprint(eid) is None                       # no master open: nothing read, nothing tried
+    assert fake_ssh("login") == [] and fake_ssh("denied") == []
+    await _code(cli, tmp_path)                                    # the alias's master, on NODE
+    fp = await cli.footprint(eid)
+    assert fp is not None and fp.node == NODE and fp.processes == 0
+    monkeypatch.setenv("FAKE_SSH_ALIAS_NODE", OTHER)              # …and one on OTHER instead
+    for f in (tmp_path / "cm").iterdir():
+        f.unlink()
+    await _code(cli, tmp_path)
+    assert await cli.footprint(eid) is None

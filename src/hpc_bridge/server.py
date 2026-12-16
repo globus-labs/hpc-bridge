@@ -218,7 +218,7 @@ from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH sche
     _summarize_pilot,
 )
 from .session_shell import Session
-from .shapes import SHAPES
+from .shapes import LOGIN_WORKERS, SHAPES
 from .terms import (
     block_terms,
     queue_word,
@@ -2507,11 +2507,13 @@ def _login_runner(app: AppCtx):
 
 
 class _Read(NamedTuple):
-    """An internal read (`_login_reader`): the endpoint it was made for, and whether it waits for none of the login
-    worker's work."""
+    """An internal read (`_login_reader`): the endpoint it was made for, whether it waits for none of the login
+    worker's work (`idle_only`: no work out there at all), and whether it goes out only while a login worker is free
+    (`spare`: fewer of the login shape's commands out than its workers, shapes.LOGIN_WORKERS)."""
 
     on: str | None
     idle_only: bool
+    spare: bool = False
 
 
 def _login_reader(app: AppCtx, on: str | None = None, *, idle_only: bool = True):
@@ -2539,6 +2541,8 @@ def _not_up_for_read(app: AppCtx, shape: str, read: _Read) -> str | None:
         return "not read: the login shape is not up, and a read never brings it up"
     if read.idle_only and (rt.inflight > 0 or _live_task_handles(app, shape)):
         return "not read: the login worker is busy"
+    if read.spare and rt.inflight + len(_live_task_handles(app, shape)) >= LOGIN_WORKERS:
+        return "not read: every login worker is busy"
     return None
 
 
@@ -3869,10 +3873,17 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
     app = ctx.request_context.lifespan_context
 
     async def stopped() -> EndpointStatus:
+        t0 = time.monotonic()
         st = await _stop_endpoint(app, jobs, handoffs, campaigns, swarms, agent=resolve_agent(ctx))
+        if st.status not in ("down", "draining"):
+            return st
         # what the stop LEAVES on the login node (the endpoint stays there for reuse), from one fresh read there: the
-        # agent says it as measured, never "a small process" (the value-study pilot, 2026-12-16)
-        return await _with_footprint(app, st, left=True) if st.status in ("down", "draining") else st
+        # agent says it as measured, never "a small process" (the value-study pilot, 2026-12-16) — within what is left
+        # of the stop's own budget, else what is held (review round 1 of #386, F2)
+        left_s = STOP_BUDGET_S - (time.monotonic() - t0) - 5.0
+        if left_s < 1.0:
+            return await _with_footprint(app, st, left=True, wait=False)
+        return await _with_footprint(app, st, left=True, fresh=True, bound=min(FOOTPRINT_WAIT_S, left_s))
 
     # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
     return with_open_work(app, await _heartbeat(ctx, stopped(), "stop_endpoint", state=_doing("releasing the block")))
@@ -5174,42 +5185,83 @@ async def _stop_cancelled(app: AppCtx, handle: TaskHandle, session_id: str, key:
         handle.stop = f"{'unsent' if jobmode._sent_nothing(out) else 'unknown'}: {why}"
         return
     state, rest = verdict
-    handle.stop = _STOP_STATES.get(state) or f"failed: {rest or 'it said nothing more'}"
+    if state == "gone" and rest.startswith("replaced"):   # its pid is another command line now: an exec, maybe
+        handle.stop = "gone: replaced"
+    elif state == "done" and "sched-killed" in rest:      # a salloc/srun ignored TERM: its allocation may bill on
+        handle.stop = "stopped: sched-killed"
+    else:
+        handle.stop = _STOP_STATES.get(state) or f"failed: {rest or 'it said nothing more'}"
 
 
 # ---- hpc-bridge's own footprint on the login node (the pilot of 2026-12-16, its H9 and product finding 4) ------------
-# A read is reused this long (`AppCtx.footprint`): a status polled often reads it once a minute at most.
+# A read is reused this long (`AppCtx.footprint`) — a read that failed too (a negative entry): a status polled often
+# sends one `ps` a minute at most, never one a poll (review round 1 of #386, F1).
 FOOTPRINT_REUSE_S = 60.0
-# …and bounded by this: the read is one `ps` there, its wait the login shape's free worker (shapes.LOGIN_WORKERS).
-FOOTPRINT_WAIT_S = 20.0
+# …and bounded by this: one `ps` on the node, sent only while a login worker is free (`_Read.spare`), so it never waits
+# behind the agent's commands; past it the answer says "not read just now".
+FOOTPRINT_WAIT_S = 4.0
+_NOT_READ = ("hpc-bridge's own processes on the login node: not read just now (a read goes out only while a login "
+             "worker is free; the next answer may carry it).")
 
 
-async def _login_footprint(app: AppCtx, *, fresh: bool = False) -> LoginFootprint | None:
-    """hpc-bridge's own processes on the login node (hpc_bridge.footprint), from ONE read there — only on an endpoint
-    hpc-bridge stood up over SSH whose login shape is up now: the read rides the login shape as an internal read
-    (`_Read`: it never brings a cold login shape up, never provisions, never signs in, never goes to another endpoint)
-    in hpc-bridge's control session. Reused for FOOTPRINT_REUSE_S unless `fresh` (a stop's answer reads it again).
-    None when there is no such read: no login shape, not up, or a read that failed or ran past FOOTPRINT_WAIT_S —
-    nothing is then said, never a guess."""
+def _footprint_eligible(app: AppCtx) -> str | None:
+    """The endpoint a footprint read is for — one hpc-bridge stood up over SSH whose login shape is up now — else
+    None (no read, and nothing said)."""
     eid = app.state.endpoint_id
     rt = app.shapes.get("login")
     if (eid is None or getattr(app.facility, "login_exec", None) is None or not _has_login_shape(app) or rt is None
             or rt.runner is None or rt.runner_stale or rt.block.warm_confirmed_at is None):
         return None
+    return eid
+
+
+def _footprint_held(app: AppCtx, eid: str) -> tuple[bool, LoginFootprint | None]:
+    """(a read of `eid` within FOOTPRINT_REUSE_S is held, what it read — None for a read that failed)."""
     held = app.footprint
-    if not fresh and held is not None and held[0] == eid and time.monotonic() - held[1] < FOOTPRINT_REUSE_S:
-        return cast("LoginFootprint", held[2])
-    try:
-        out = await asyncio.wait_for(_run_shell(app, footprint.script(eid), session_id=_CONTROL_SESSION, shape="login",
-                                                read=_Read(eid, False)), FOOTPRINT_WAIT_S)
-    except TimeoutError:
+    if held is not None and held[0] == eid and time.monotonic() - held[1] < FOOTPRINT_REUSE_S:
+        return True, cast("LoginFootprint | None", held[2])
+    return False, None
+
+
+async def _login_footprint(app: AppCtx, *, fresh: bool = False, bound: float | None = None
+                           ) -> LoginFootprint | None:
+    """hpc-bridge's own processes on the login node (hpc_bridge.footprint), from ONE read there — only on an endpoint
+    hpc-bridge stood up over SSH whose login shape is up now: the read rides the login shape as an internal read
+    (`_Read`: it never brings a cold login shape up, never provisions, never signs in, never goes to another endpoint)
+    in hpc-bridge's control session, and only while a login worker is free (`spare`): with both busy it is not sent at
+    all. Bounded by `bound`; reused for FOOTPRINT_REUSE_S — a failed read as well, as a negative entry — unless `fresh`
+    (a stop's answer reads it again). None when there is no such read: nothing is then said of it, never a guess."""
+    eid = _footprint_eligible(app)
+    if eid is None:
         return None
-    except Exception:  # noqa: BLE001 - a footprint is said only as read: a failed read says nothing
-        return None
-    got = footprint.parse(getattr(out, "stdout", None))
-    if got is not None and app.state.endpoint_id == eid:
-        app.footprint = (eid, time.monotonic(), got)
+    held, fp = _footprint_held(app, eid)
+    if held and not fresh:
+        return fp
+    bound = FOOTPRINT_WAIT_S if bound is None else bound
+    got: LoginFootprint | None = None
+    if bound >= 0.5:
+        try:
+            out = await asyncio.wait_for(_run_shell(app, footprint.script(eid), session_id=_CONTROL_SESSION,
+                                                    shape="login", read=_Read(eid, False, True)), bound)
+            got = footprint.parse(getattr(out, "stdout", None))
+        except Exception:  # noqa: BLE001 - a footprint is said only as read: a failed or slow read says nothing
+            got = None
+    if got is None and held and fresh:
+        return fp   # a fresh read that did not come back: what was read within the minute stands, as read then
+    if app.state.endpoint_id == eid:
+        app.footprint = (eid, time.monotonic(), got)   # a failed read held too: no read a poll
     return got
+
+
+def _footprint_soon(app: AppCtx) -> None:
+    """A footprint read for the NEXT answer (status never waits for one): started in the background when nothing is
+    held for the bound endpoint and none is on its way; its result (or its failure) is held as any read's."""
+    eid = _footprint_eligible(app)
+    busy = app.footprint_task is not None and not app.footprint_task.done()
+    if eid is None or _footprint_held(app, eid)[0] or busy:
+        return
+    app.footprint_task = asyncio.get_running_loop().create_task(_login_footprint(app),
+                                                                context=jobmode.detached_context())
 
 
 _AnswerT = TypeVar("_AnswerT", EndpointStatus, ConnectFacilityResult, BatchStatus)
@@ -5218,12 +5270,25 @@ _NO_FOOTPRINT_PHASES = frozenset({"needs_login", "needs_preauth", "needs_facilit
                                   "choose_route", "unsupported", "failed", "provisioning"})
 
 
-async def _with_footprint(app: AppCtx, out: _AnswerT, *, left: bool = False, fresh: bool = False) -> _AnswerT:
+async def _with_footprint(app: AppCtx, out: _AnswerT, *, left: bool = False, fresh: bool = False,
+                          wait: bool = True, bound: float | None = None) -> _AnswerT:
     """`out` with hpc-bridge's login-node footprint (`_login_footprint`) in its `login_footprint` and one sentence of
     its notice: its own `words`, after "Left on the login node:" on a stop's answer (`left`: what the stop leaves
-    there — the endpoint stays for reuse). Nothing added when there is no read."""
-    fp = await _login_footprint(app, fresh=fresh or left)
+    there — the endpoint stays for reuse). `wait` False (status): never waits — what is held, else "not read just now"
+    and a read started for the next answer (`_footprint_soon`). Where a read was possible but none came back, the
+    notice says it was not read (the skill: never a guess). Nothing at all where no read is possible."""
+    eid = _footprint_eligible(app)
+    if eid is None:
+        return out
+    if wait:
+        fp = await _login_footprint(app, fresh=fresh, bound=bound)
+    else:
+        fp = _footprint_held(app, eid)[1]
+        if fp is None:
+            _footprint_soon(app)
     if fp is None:
+        out.notice = f"{out.notice} {_NOT_READ[:1].upper()}{_NOT_READ[1:]}" if out.notice else \
+            f"{_NOT_READ[:1].upper()}{_NOT_READ[1:]}"
         return out
     out.login_footprint = fp
     words = f"{'Left on the login node: ' if left else ''}{fp.words}."
@@ -5661,7 +5726,7 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
         # …and, the login node up on an endpoint hpc-bridge stood up over SSH, what of hpc-bridge's runs there (one
         # read on the free login shape, reused for a minute; never brought up for it)
         return await _with_footprint(app, batch.listing(app, offset=offset, limit=limit, facility=facility,
-                                                        active_only=active_only))
+                                                        active_only=active_only), wait=False)
     if isinstance(id, str) and id.startswith("swm-"):   # swarm phase 3: its job and its nodes
         return await swarm_nodes.status(app, agent, id)
     if isinstance(id, str) and id.startswith(("job-", "env-")):   # batch phase 2a: Jobs mode and the envelope

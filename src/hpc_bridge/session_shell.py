@@ -289,7 +289,7 @@ __hb_snap __hb_B_ __hb_BN
 [ -f @@SD@@/.env ] && . @@SD@@/.env 2>/dev/null
 @@SCRUB@@@@ENV@@eval "$(printf %s @@B64@@ | base64 -d)"@@TEE@@
 __hb_rc=$?
-@@RESULT@@pwd >| @@SD@@/.cwd
+@@RESULT@@pwd >| @@SD@@/.cwd.hb$$ 2>/dev/null
 # The persist loops run in a known shell state whatever the command left (review NS8: its `set -x` would trace every
 # value, `set -a` export the wrapper's own variables, an `IFS=:` join every name into one word, a nocasematch match
 # names loosely), restored after; the wrapper's own `__hb_*` variables are never the session's.
@@ -299,7 +299,9 @@ set +x +a +e +u; IFS=$' \t\n'; shopt -u nocasematch 2>/dev/null
 # Persist only vars the command added/changed vs the ambient baseline (__hb_B_*), dropping scheduler runtime vars
 # (@@VOLATILE@@). `printf %q` keeps each record single-line and re-sourceable even for multi-line values, so the
 # persisted .env can never corrupt the next source. The wrapper's own writes are `>|`: a noclobber the command set
-# never stops them.
+# never stops them. Both go to files of this shell's own first (`.cwd.hb$$`, `.env.hb$$`) and are then renamed into
+# place, the two renames last and together: a wrapper killed while it writes (a stop, a ceiling) leaves the session's
+# cwd and env as they were, never a truncated .env (review round 1 of #386, K1: a 20000-line .env read 0 lines).
 {
   for __hb_n in $(compgen -A export); do
     case "$__hb_n" in @@VOLATILE@@|__hb_*) continue;; esac
@@ -307,7 +309,9 @@ set +x +a +e +u; IFS=$' \t\n'; shopt -u nocasematch 2>/dev/null
 @@ENVKEEP@@    case "$__hb_BN" in *" $__hb_n "*) [[ "${!__hb_n}" == "${!__hb_x}" ]] && continue;; esac
     printf 'export %s=%q\n' "$__hb_n" "${!__hb_n}"
   done
-@@ENVGONE@@} >| @@SD@@/.env 2>/dev/null || true
+@@ENVGONE@@} >| @@SD@@/.env.hb$$ 2>/dev/null
+mv -f @@SD@@/.cwd.hb$$ @@SD@@/.cwd 2>/dev/null || rm -f @@SD@@/.cwd.hb$$ 2>/dev/null
+mv -f @@SD@@/.env.hb$$ @@SD@@/.env 2>/dev/null || rm -f @@SD@@/.env.hb$$ 2>/dev/null
 if [ "$__hb_sifz" = 1 ]; then IFS=$__hb_sifs; else unset IFS; fi
 [ "$__hb_sncm" = 0 ] || shopt -s nocasematch
 case "$__hb_so" in *a*) set -a;; esac; case "$__hb_so" in *e*) set -e;; esac; case "$__hb_so" in *u*) set -u;; esac
@@ -373,11 +377,18 @@ KILL_MARGIN_S = 10
 # command: the process its pid file names, and only while that process is this user's AND its command line names this
 # command's own results dir (its random key: no other command's wrapper carries it, so a recycled pid is never
 # taken), and then only that process's descendants — frozen first (STOP), so none can fork or exit in between; TERM,
-# then, after STOP_GRACE_S, KILL for the ones still there as they were (the same pid with the same command line). The
-# wrapper itself is KILLed last (it would run the rest of the command), and the command's rc reads 143. A process it
-# started that left the tree before the stop (a daemon that detached itself) is no longer the command's and is left.
+# then, after STOP_GRACE_S (STOP_SCHED_GRACE_S for a scheduler client), KILL for the ones still there as they were (the
+# same pid with the same command line). The wrapper itself is KILLed last (it would run the rest of the command), and
+# the command's rc reads 143. A process it started that left the tree before the stop (a daemon that detached itself)
+# is no longer the command's and is left. A wrapper that had ended its command writes its status before it persists,
+# and the stop reads it again with the wrapper frozen: one persisting is let go (ENDED), so a stopped command persists
+# nothing and an ended one all of it (review round 1 of #386, K1). Every `ps` is capped (K3).
 STOP_MARK = "HPCB_STOP"
 STOP_GRACE_S = 3
+# …and a scheduler client's (salloc, srun on the login node): it hands its allocation back to the scheduler on TERM
+STOP_SCHED_GRACE_S = 10
+# every process-table read of a stop together (`__hb_capped`): a read stuck in the kernel never holds the worker
+STOP_READS_S = 20
 _STOP_HEAD = ("printf '%s\\n' \"$$\" >| @@SD@@/results/@@KEY@@/pid 2>/dev/null\n"
               "if [ -e @@SD@@/results/@@KEY@@/stop ]; then\n"
               f"  printf '{STOP_MARK} stopped before it started: its call was cancelled\\n' >&2; exit 143\n"
@@ -389,19 +400,37 @@ if [ -e "$__hb_d/rc" ]; then echo "@@MARK@@ ENDED"; exit 0; fi
 __hb_p=$(cat "$__hb_d/pid" 2>/dev/null)
 case "$__hb_p" in ""|*[!0-9]*) echo "@@MARK@@ QUEUED"; exit 0;; esac
 __hb_me=$(id -u)
+# every process-table read is capped (`__hb_capped`): all of them together finish within @@READS@@ s, so a read stuck
+# in the kernel never holds the worker this stop rides; a read that fails or is cut prints nothing
+__hb_reads_until=$(( $(date +%s) + @@READS@@ ))
+@@CAPPED@@
 # the one process the pid file names, only while it is ours and its command line names this command's results dir
 __hb_is() {
-  __hb_w=$(ps -ww -o uid= -o args= -p "$1" 2>/dev/null)
+  __hb_w=$(__hb_capped ps -ww -o uid= -o args= -p "$1")
   case "$__hb_w" in *"/results/@@KEY@@/"*) ;; *) return 1;; esac
   [ "$(printf '%s\n' "$__hb_w" | awk '{ print $1; exit }')" = "$__hb_me" ]
 }
 if ! __hb_is "$__hb_p"; then
-  if [ -e "$__hb_d/rc" ]; then echo "@@MARK@@ ENDED"; else echo "@@MARK@@ GONE"; fi
+  if [ -e "$__hb_d/rc" ]; then echo "@@MARK@@ ENDED"
+  # still this user's, under that pid, but no longer the wrapper: the command replaced itself (exec) — never proven
+  # the command's, so never killed
+  elif [ "$(__hb_capped ps -o uid= -p "$__hb_p" | tr -d ' ')" = "$__hb_me" ]; then echo "@@MARK@@ GONE replaced"
+  else echo "@@MARK@@ GONE"; fi
   exit 0
 fi
+__hb_held=""
+__hb_undo() {   # a read failed midway: everything frozen goes on as it was, nothing killed
+  kill -CONT $__hb_held "$__hb_p" 2>/dev/null
+  echo "@@MARK@@ FAILED could not read the process table ($1): nothing was killed"
+  exit 0
+}
+kill -STOP "$__hb_p" 2>/dev/null
+# frozen: it may have ended its command and begun persisting the session's cwd and env (it writes its status first)
+# — it then goes on and persists; a stopped command persists nothing
+if [ -e "$__hb_d/rc" ]; then kill -CONT "$__hb_p" 2>/dev/null; echo "@@MARK@@ ENDED"; exit 0; fi
 # every process's pid, parent and command line, read once a round (ps prints each on one line: a newline in a command
 # line reads as a space on Linux, as \012 on BSD)
-__hb_table() { ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null; }
+__hb_table() { __hb_capped ps -A -ww -o pid= -o ppid= -o args=; }
 # the descendants of $1 in the table on stdin, each as "pid<TAB>command line"
 __hb_tree() {
   awk -v r="$1" '{ p = $1; a = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]?/, "", a); kid[$2] = kid[$2] " " p; args[p] = a }
@@ -409,55 +438,74 @@ __hb_tree() {
           while (i <= n) { x = s[i++]; printf "%s\t%s\n", x, args[x]; m = split(kid[x], c, " ")
                            for (j = 1; j <= m; j++) s[++n] = c[j] } }'
 }
-# frozen first, the wrapper and then its tree, until a round finds no one new: nothing forks or exits meanwhile
-kill -STOP "$__hb_p" 2>/dev/null
+# frozen, its tree too, until a round finds no one new: nothing forks or exits meanwhile
 __hb_t=""; __hb_i=0
 while [ "$__hb_i" -lt 8 ]; do
   __hb_i=$((__hb_i + 1))
-  __hb_n=$(__hb_table | __hb_tree "$__hb_p")
-  [ -n "$__hb_n" ] && kill -STOP $(printf '%s\n' "$__hb_n" | cut -f1) 2>/dev/null
+  __hb_tab=$(__hb_table) || __hb_undo "freeze"
+  __hb_n=$(printf '%s\n' "$__hb_tab" | __hb_tree "$__hb_p")
+  if [ -n "$__hb_n" ]; then
+    __hb_np=$(printf '%s\n' "$__hb_n" | cut -f1)
+    kill -STOP $__hb_np 2>/dev/null
+    __hb_held="$__hb_held $__hb_np"
+  fi
   [ "$__hb_n" = "$__hb_t" ] && break
   __hb_t=$__hb_n
 done
-__hb_k=0
+__hb_k=0; __hb_sched=""; __hb_grace=@@GRACE@@
 if [ -n "$__hb_t" ]; then
   __hb_tp=$(printf '%s\n' "$__hb_t" | cut -f1)
   __hb_k=$(printf '%s\n' "$__hb_tp" | wc -l | tr -d ' ')
+  # a scheduler client (salloc, srun) gets longer to end on TERM: it gives its allocation back to the scheduler
+  if printf '%s\n' "$__hb_t" | cut -f2- | grep -E -q '(^|/)(salloc|srun)( |$)'; then
+    __hb_sched=termed; __hb_grace=@@SCHED_GRACE@@
+  fi
   __hb_tf=$(mktemp "${TMPDIR:-/tmp}/hpcb-stop.XXXXXX" 2>/dev/null) && printf '%s\n' "$__hb_t" >| "$__hb_tf" \
     || __hb_tf=""
   kill -TERM $__hb_tp 2>/dev/null; kill -CONT $__hb_tp 2>/dev/null
-  __hb_e=$(( $(date +%s) + @@GRACE@@ ))
+  __hb_e=$(( $(date +%s) + __hb_grace ))
+  __hb_reads_until=$(( __hb_e + @@READS@@ ))
   while :; do
     # the ones still there as they were frozen: the same pid with the same command line (else: still under the wrapper)
+    __hb_tab=$(__hb_table) || { __hb_l=""; break; }
     if [ -n "$__hb_tf" ]; then
-      __hb_l=$(__hb_table | awk 'NR == FNR { want[$0] = 1; next }
+      __hb_l=$(printf '%s\n' "$__hb_tab" | awk 'NR == FNR { want[$0] = 1; next }
         { p = $1; a = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]?/, "", a); if ((p "\t" a) in want) print p }' \
         "$__hb_tf" -)
     else
-      __hb_l=$(__hb_table | __hb_tree "$__hb_p" | cut -f1)
+      __hb_l=$(printf '%s\n' "$__hb_tab" | __hb_tree "$__hb_p" | cut -f1)
     fi
     [ -z "$__hb_l" ] && break
-    if [ "$(date +%s)" -ge "$__hb_e" ]; then kill -KILL $__hb_l 2>/dev/null; break; fi
+    if [ "$(date +%s)" -ge "$__hb_e" ]; then
+      kill -KILL $__hb_l 2>/dev/null
+      [ -n "$__hb_sched" ] && __hb_sched=killed
+      break
+    fi
     sleep 0.2 2>/dev/null || sleep 1
   done
   [ -n "$__hb_tf" ] && rm -f "$__hb_tf"
 fi
 [ -e "$__hb_d/rc" ] || printf '143\n' >| "$__hb_d/rc" 2>/dev/null
 __hb_is "$__hb_p" && kill -KILL "$__hb_p" 2>/dev/null
-echo "@@MARK@@ DONE $__hb_k"
+echo "@@MARK@@ DONE $__hb_k${__hb_sched:+ sched-$__hb_sched}"
 """
 
 
 def stop_command(session: Session, result_key: str) -> str:
-    """The script that stops ONE stoppable command (`wrap(stoppable=True)`): `session`'s command with `result_key`
-    — never another's (the block comment above). Its last line is `HPCB_STOP <verdict>`: DONE <n> (stopped; n
-    processes under its wrapper were sent TERM), QUEUED (it had not started: the marker ends it when it does), ENDED (it
-    had already ended), GONE (its wrapper is not there, and it left no exit status: nothing was killed), or FAILED
-    (the marker could not be written: nothing was done)."""
+    """The script that stops ONE stoppable command (`wrap(stoppable=True)`): `session`'s command with `result_key` —
+    never another's (the block comment above). Its last line is `HPCB_STOP <verdict>`: DONE <n> (stopped; n processes
+    under its wrapper were sent TERM; `sched-killed` after it when a scheduler client among them ignored TERM and was
+    KILLed, `sched-termed` when one was there and ended on TERM), QUEUED (it had not started: the marker ends it when it
+    does), ENDED (it had already ended — or had ended its command and was persisting: it is left to finish), GONE (its
+    wrapper is not there and left no exit status; `GONE replaced` when that pid is still this user's under another
+    command line — the command may have `exec`ed itself: never proven the command's, never killed), or FAILED <why> (the
+    marker could not be written, or a process-table read failed midway: nothing was killed, what was frozen goes on)."""
     if not _RESULT_KEY.match(result_key):
         raise ValueError(f"invalid result key {result_key!r}")
-    return (_STOP_SH.replace("@@SD@@", session.quoted_state_dir()).replace("@@KEY@@", result_key)
-            .replace("@@MARK@@", STOP_MARK).replace("@@GRACE@@", str(STOP_GRACE_S)))
+    return (_STOP_SH.replace("@@CAPPED@@", CAPPED_SH.rstrip("\n"))
+            .replace("@@SD@@", session.quoted_state_dir()).replace("@@KEY@@", result_key)
+            .replace("@@MARK@@", STOP_MARK).replace("@@GRACE@@", str(STOP_GRACE_S))
+            .replace("@@SCHED_GRACE@@", str(STOP_SCHED_GRACE_S)).replace("@@READS@@", str(STOP_READS_S)))
 
 
 _STOP_VERDICT = re.compile(rf"^{STOP_MARK} (DONE|QUEUED|ENDED|GONE|FAILED)\b(.*)$", re.M)
@@ -486,8 +534,10 @@ def wrap(command: str, session: Session, *, guard: Guard | None = None, result_k
     the user's line failed) it exits envs.ENV_RC before the command, and the session's cwd and env stay as they were.
 
     ``stoppable`` (needs ``result_key``): the wrapper leaves its pid in the command's results dir and ends at once,
-    rc 143, when a stop marker is already there — so `stop_command` can stop this command, and only this one. A stopped
-    command persists nothing: the session's cwd and env stay as they were before it.
+    rc 143, when a stop marker is already there — so `stop_command` can stop this command, and only this one; once the
+    command ends it writes its status before persisting, so a stop then leaves it to finish. A stopped command persists
+    nothing: the session's cwd and env stay as they were before it (every wrapper persists through files renamed into
+    place, never truncating the old ones).
 
     The command is base64-encoded and decoded+`eval`'d in the *current* shell, so
     arbitrary shell (brace groups, quotes, ``${VAR}``) cannot textually break out of
@@ -510,10 +560,14 @@ def wrap(command: str, session: Session, *, guard: Guard | None = None, result_k
         tee = _RESULT_TEE.replace("@@KEY@@", result_key)
         rc = _RESULT_RC.replace("@@KEY@@", result_key)
     head = f"mkdir -p {sd}/results/{result_key}\n{rc}" if result_key is not None else ""
+    done = ""
     if stoppable:
         if result_key is None:
             raise ValueError("a stoppable command needs a result key")
         head += _STOP_HEAD.replace("@@KEY@@", result_key)
+        # the command has ended: its status first, before the persist — a stop that finds it ENDED leaves the wrapper
+        # to persist (`stop_command` reads it again with the wrapper frozen, so it never kills one persisting)
+        done = f"printf '%s\\n' \"$__hb_rc\" >| {sd}/results/{result_key}/rc 2>/dev/null\n"
     if result_key is not None and kill_after_s is not None:
         # a billed shape's ceiling kills the command, and its shell with it, before the EXIT trap can write rc: the
         # epoch past which it cannot be running any more, so a read after the service's window can end (batch). Only
@@ -529,7 +583,7 @@ def wrap(command: str, session: Session, *, guard: Guard | None = None, result_k
         keep, gone = _ENV_KEEP, _ENV_GONE
     return _guard(guard) + head.replace("@@SD@@", sd) + (
         _WRAP_TEMPLATE.replace("@@SCRUB@@", ENDPOINT_VENV_SCRUB)
-        .replace("@@TEE@@", tee).replace("@@RESULT@@", "")
+        .replace("@@TEE@@", tee).replace("@@RESULT@@", done)
         .replace("@@ENV@@", env).replace("@@ENVKEEP@@", keep).replace("@@ENVGONE@@", gone)
         .replace("@@SD@@", sd)
         .replace("@@B64@@", b64)
@@ -541,5 +595,6 @@ def reset_command(session: Session, *, guard: Guard | None = None) -> str:
     """A command that clears the session's persisted cwd/env (fresh slate). ``guard``: as for `wrap` — a reset is
     work on the block too, so on a replacement it is refused and the state left as it was."""
     sd = session.quoted_state_dir()
-    # also sweep any .env.base.* snapshot a command leaked by exiting mid-wrapper
-    return _guard(guard) + f"rm -f {sd}/.cwd {sd}/.env {sd}/.env.base.*"
+    # also sweep any .env.base.* snapshot a command leaked by exiting mid-wrapper, and the persist's own files a wrapper
+    # killed mid-write left (.cwd.hb<pid>, .env.hb<pid>)
+    return _guard(guard) + f"rm -f {sd}/.cwd {sd}/.env {sd}/.env.base.* {sd}/.cwd.hb* {sd}/.env.hb*"

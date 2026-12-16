@@ -160,7 +160,8 @@ class _Login(_FakeRunner):
     def submit(self, command):
         self.commands.append(command)
         from tests.test_server import _DoneFuture
-        out = _LINE if footprint.FOOTPRINT_MARK in _decoded(command) else "ok\n"
+        read = footprint.FOOTPRINT_MARK in _decoded(command)
+        out = ("garbage\n" if getattr(self, "fail_reads", False) else _LINE) if read else "ok\n"
         fut = _DoneFuture(_Res(0, out, ""))
         self.futures.append(fut)
         return fut
@@ -212,11 +213,17 @@ async def test_no_read_without_an_ssh_login_node():
     assert await server._login_footprint(app) is None
 
 
-async def test_status_carries_it(monkeypatch):
+async def test_status_never_waits_and_carries_it_once_read(monkeypatch):
+    # review round 1 of #386, F1: status never waits for a read — the first says "not read just now" and starts one
+    # for the next answer, which carries it
     app, _runner = _app()
     await _warm(app)
     st = await server._status(app)
-    assert isinstance(st, BatchStatus) and st.login_footprint is not None and st.login_footprint.processes == 11
+    assert isinstance(st, BatchStatus) and st.login_footprint is None and "not read just now" in (st.notice or "")
+    assert app.footprint_task is not None
+    await app.footprint_task
+    st = await server._status(app)
+    assert st.login_footprint is not None and st.login_footprint.processes == 11
     assert "11 processes" in (st.notice or "")
 
 
@@ -252,8 +259,72 @@ async def test_a_dropped_or_slow_read_says_nothing(monkeypatch):
         await asyncio.sleep(5)
 
     monkeypatch.setattr(server, "_run_shell", slow)
-    monkeypatch.setattr(server, "FOOTPRINT_WAIT_S", 0.1)
+    monkeypatch.setattr(server, "FOOTPRINT_WAIT_S", 0.5)
+    t0 = time.monotonic()
     assert await server._login_footprint(app, fresh=True) is None
+    assert time.monotonic() - t0 < 2.0
+
+
+def _reads(runner) -> int:
+    return sum(footprint.FOOTPRINT_MARK in _decoded(c) for c in runner.commands)
+
+
+async def test_with_every_login_worker_busy_nothing_is_sent_and_nothing_waits():
+    # review round 1, F1: with both workers busy a read was sent anyway and each answer waited its 20 s for it; a
+    # failed read was not held, so every poll queued another `ps`. Now nothing is sent while no worker is free, and
+    # the miss is held for the minute: status, connect, ensure_endpoint_up and stop answer at once
+    app, runner = _app()
+    await _warm(app)
+    login = app.shapes["login"]
+    login.inflight = server.LOGIN_WORKERS          # both workers are running commands
+    try:
+        t0 = time.monotonic()
+        assert await server._login_footprint(app) is None
+        for _ in range(3):
+            st = await server._status(app)
+            assert "not read just now" in st.notice
+            if app.footprint_task is not None:
+                await app.footprint_task
+        out = await server._with_footprint(app, EndpointStatus(status="up", block_state="warm"))
+        assert out.login_footprint is None and "not read just now" in out.notice
+        assert time.monotonic() - t0 < 2.0
+        assert _reads(runner) == 0
+        held = app.footprint
+        assert held is not None and held[2] is None          # the miss, held
+    finally:
+        login.inflight = 0
+
+
+async def test_a_read_that_fails_is_held_for_the_minute():
+    app, runner = _app()
+    await _warm(app)
+    runner.fail_reads = True
+    assert await server._login_footprint(app) is None
+    assert await server._login_footprint(app) is None
+    assert _reads(runner) == 1
+
+
+async def test_the_stop_tool_says_what_it_leaves_and_keeps_to_its_budget(monkeypatch):
+    # review round 1, T3/F2 — through the real stop_endpoint tool: a down stop carries a fresh read ("Left on the
+    # login node: …"); with its 280 s budget spent, no read goes out (what is held, or "not read just now")
+    from hpc_bridge import scheduler_ops
+    from tests.test_server import _Ctx
+
+    async def release(a, eid, *rest, **kw):
+        return True, "released 1 block"
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+    app, runner = _app()
+    await _warm(app)
+    st = await server.stop_endpoint(_Ctx(app))
+    assert st.status in ("down", "draining"), st
+    assert st.login_footprint is not None and "Left on the login node: hpc-bridge's endpoint runs 11" in st.notice
+    reads = _reads(runner)
+    app.footprint = None
+    monkeypatch.setattr(server, "STOP_BUDGET_S", 3.0)
+    st = await server.stop_endpoint(_Ctx(app))
+    assert _reads(runner) == reads and st.login_footprint is None and "not read just now" in st.notice
 
 
 # ---- the teardown: what is left, read after it ----------------------------------------------------------------------
