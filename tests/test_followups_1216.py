@@ -1,0 +1,349 @@
+"""Follow-ups to the loaded-login fix (#372) and the PBS placement fix (#369), logged by their reviewers (2026-12-15).
+
+(a) A stop's cancel reads the listing the cancel tool reads: on a PBS server without job history a qdel'd job vanishes
+    from every listing, read `missing` for ever — `stop_endpoint(jobs="cancel")` answered `draining`, "call again until
+    down", for ever, while SKILL.md promises `down` once the scheduler lists none of them.
+(b) Two more reads the SDK's 2,001-line cut could lose: an adoption's read of the jobs' requests (up to READ_BATCH
+    pretty-printed `qstat -f -F json`) and the swarm sweeper's lookup of live jobs by name. Each comes back on one line
+    per job (PBS: reduced on the login node, as the meter's read is) and a cut answer says it was cut, never "none".
+(c) A tick carries the facility and endpoint it began with: a `connect_facility` during it sends nothing for the first
+    facility to the second's login channel (an at_deadline abort's scancel — Slurm's numeric ids could end an unrelated
+    job there) and writes none of the second's rates or marks into the first's envelopes; it says so.
+(d) A job.sh write a cold login worker never answered says so in plain words, never the cold login shape's
+    "allocating nodes…".
+"""
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import shutil
+import time
+
+import pytest
+
+from hpc_bridge import jobs, meter, swarm_sched
+from hpc_bridge.ledger import job_hold
+from hpc_bridge.models import ShellOutcome
+from tests.fake_sched import FakeSched
+from tests.test_batch_phase2a import _confirmed, _ShellRunner
+from tests.test_loaded_login_node import (  # noqa: F401 - fixtures
+    _fake_cmd,
+    _polaris_job,
+    _queued_pbs,
+    _run_node,
+    _sdk_cut,
+    _write_in,
+    pbs,
+    slurm,
+)
+
+_COLD = ShellOutcome(phase="cold_start", block_state="cold", est_wait_s=60, notice="allocating nodes…")
+_NEEDS_BASH = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+
+
+# ---- (a) the stop's cancel reaches `down` once the scheduler lists none of its jobs -----------------------------------
+
+async def test_a_stops_cancel_of_a_job_pbs_lists_no_more_is_down_and_the_job_keeps_its_hold(pbs):  # noqa: F811
+    """BEFORE: the qdel went, the job vanished (no history), every reading found it `missing` and kept it queued — the
+    stop answered `draining`, "call stop_endpoint(jobs="cancel") again until it says down", on every call."""
+    from hpc_bridge import server
+
+    job, native = await _queued_pbs(pbs)
+    led = jobs._ledger(pbs.app)
+    before = job_hold(led.job(job))
+    pbs.sched.knob(no_history=True)
+    st = await server._stop_endpoint(pbs.app, jobs="cancel")
+    words = st.notice or ""
+    assert any(native in c for c in pbs.sched.calls("qdel")), pbs.sched.calls("qdel")
+    assert st.status == "down", st
+    assert native in words and "lists it no more" in words and "call stop_endpoint" not in words, words
+    row = led.job(job)
+    assert row["state"] == "ended" and row["meter_source"] == "unlisted", row
+    assert before > 0 and job_hold(row) == pytest.approx(before), (before, job_hold(row))   # its hold is kept
+
+
+async def test_a_stops_cancel_of_a_job_still_listed_stays_draining(pbs):  # noqa: F811
+    """The listing ends only what it no longer lists: a job still exiting after the qdel is not ended."""
+    from hpc_bridge import server
+
+    job, native = await _queued_pbs(pbs)
+    pbs.sched.set(native.split(".")[0], state="RUNNING", elapsed=60, start_time=time.time() - 60)
+    pbs.sched.knob(cancel_lag=60, no_history=True)
+    st = await server._stop_endpoint(pbs.app, jobs="cancel")
+    assert st.status == "draining" and native in (st.notice or ""), st
+    assert jobs._ledger(pbs.app).job(job)["state"] in ("running", "queued"), jobs._ledger(pbs.app).job(job)
+
+
+async def test_a_stops_cancel_whose_listing_failed_ends_nothing(pbs):  # noqa: F811
+    from hpc_bridge import server
+
+    job, _native = await _queued_pbs(pbs)
+    pbs.sched.knob(no_history=True, qselect_fail=True)        # the scheduler cannot be read after the qdel
+    st = await server._stop_endpoint(pbs.app, jobs="cancel")
+    assert st.status == "draining", st
+    assert jobs._ledger(pbs.app).job(job)["state"] != "ended"
+
+
+# ---- (d) a job.sh write a cold login worker never answered: plain words ------------------------------------------------
+
+async def test_d_a_write_the_cold_login_worker_never_answered_never_says_allocating_nodes(pbs, monkeypatch):  # noqa: F811
+    """BEFORE: "hpc-bridge's login channel did not answer (it came back cold_start: allocating nodes…)" — it read as a
+    compute block being allocated."""
+    from hpc_bridge import server
+
+    first = await server._submit_job(pbs.app, command="hostname", partition="workq", walltime="01:00:00",
+                                     envelope={"cap": 20})
+    assert first.phase == "needs_confirmation", first
+    real = jobs._login
+
+    async def login(app, cmd):
+        return _COLD if "HPCB_JOB_SH" in cmd else await real(app, cmd)
+
+    monkeypatch.setattr(jobs, "_login", login)
+    yes = await server._submit_job(pbs.app, command="hostname", partition="workq", walltime="01:00:00",
+                                   envelope={"cap": 20}, confirm_spend=True)
+    words = yes.notice or ""
+    assert yes.phase == "busy" and yes.reason == "login_channel_busy", yes
+    assert "allocating" not in words and "cold_start" not in words, words
+    assert "its login worker has not answered a check yet" in words, words
+    assert pbs.sched.calls("qsub") == []
+
+
+# ---- (b) reads the SDK's 2,001-line cut could lose -----------------------------------------------------------------------
+
+_SERVER = "polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov"
+_N = 40   # live jobs: ~80 pretty-printed lines each, ~3,200 in all — past the SDK's 2,001-line cut
+
+
+def _pbs_node_of(tmp_path, state: str = "Q"):
+    """A login node's PATH: a PBS whose user has _N live jobs (qstat prints each pretty, ~80 lines; several at once as
+    one document), `python3` this test's own interpreter (a wrapper script, never a link)."""
+    tmp_path.mkdir(exist_ok=True)
+    jobs_ = {f"{9000000 + i}.{_SERVER}": _polaris_job(i, state) for i in range(_N)}
+    for key, j in jobs_.items():   # (qstat ends its document with a newline)
+        _write_in(tmp_path, f"{key.split('.')[0]}.json", json.dumps({"timestamp": 1797000000, "Jobs": {key: j}},
+                                                                  indent=4) + "\n")
+    _write_in(tmp_path, "all.json", json.dumps({"timestamp": 1797000000, "Jobs": jobs_}, indent=4) + "\n")
+    _fake_cmd(tmp_path, "qselect", "".join(f"echo {k}\n" for k in jobs_))
+    # one id: that job's document; several: all of them (the flags before the ids are skipped)
+    _fake_cmd(tmp_path, "qstat", f'n=0; for a; do case "$a" in -*|json) ;; *) n=$((n+1)); last=$a;; esac; done\n'
+                                 f'if [ "$n" -eq 1 ]; then cat "{tmp_path}/${{last%%.*}}.json"; '
+                                 f'else cat "{tmp_path}/all.json"; fi\n')
+    _fake_cmd(tmp_path, "python3", f'exec "{__import__("sys").executable}" "$@"\n')
+    return tmp_path, list(jobs_)
+
+
+def test_b_the_fixture_is_past_the_cut(tmp_path):
+    from hpc_bridge.runner import SNIPPET_LINES
+
+    node, _ids = _pbs_node_of(tmp_path)
+    assert len((node / "all.json").read_text().splitlines()) > SNIPPET_LINES
+    assert not any(p.is_symlink() for p in node.iterdir())
+
+
+@_NEEDS_BASH
+async def test_b_an_adoptions_read_of_many_pbs_jobs_comes_back_whole_through_the_cut(pbs, tmp_path, monkeypatch):  # noqa: F811
+    """BEFORE: READ_BATCH pretty-printed `qstat -f -F json`, ~80 lines a job — past ~26 jobs the SDK's cut took the
+    read's head, and the first jobs read as "not described". AFTER: one line a job (reduced on the login node)."""
+    node, ids = _pbs_node_of(tmp_path / "node")
+
+    async def login(app, cmd):
+        return ShellOutcome(phase="complete", block_state="warm", stdout=_sdk_cut(_run_node(cmd, node)))
+
+    monkeypatch.setattr(jobs, "_login", login)
+    got = await jobs._read_requests(pbs.app, ids)
+    assert len(got) == _N and set(got) == set(ids), sorted(set(ids) - set(got))[:3]
+    first = got[ids[0]]
+    assert first.rate == 640.0 and first.nodes == 10 and first.walltime_s == 75 * 60 and first.account == "Diaspora"
+    assert first.name == "hpcb-job-000000000000" and first.partition == "preemptable"
+
+
+@_NEEDS_BASH
+async def test_b_on_slurm_an_arrays_many_records_come_back_on_one_line(slurm, tmp_path, monkeypatch):  # noqa: F811
+    node = tmp_path / "node"
+    node.mkdir()
+    recs = "".join(f"JobId={7000 + t} ArrayJobId=7000 ArrayTaskId={t} JobName=big JobState=RUNNING Reason=None "
+                   "TimeLimit=01:00:00 NumNodes=1 NumCPUs=4 Partition=main Account=acct RunTime=00:01:00 "
+                   "ReqTRES=cpu=4,mem=8G,node=1,billing=4\n" for t in range(3000))
+    _write_in(node, "scontrol.out", recs)
+    _fake_cmd(node, "scontrol", f'cat "{node}/scontrol.out"\n')
+
+    async def login(app, cmd):
+        return ShellOutcome(phase="complete", block_state="warm", stdout=_sdk_cut(_run_node(cmd, node)))
+
+    monkeypatch.setattr(jobs, "_login", login)
+    got = await jobs._read_requests(slurm.app, ["7000"])
+    assert got["7000"].tasks == 3000 and got["7000"].rate == 4.0, got
+
+
+async def test_b_a_cut_read_of_requests_says_it_was_cut_never_none(pbs, monkeypatch):  # noqa: F811
+    async def login(app, cmd):   # what the cut leaves: the tail, its start marker gone
+        return ShellOutcome(phase="complete", block_state="warm", stdout='{"Jobs":{}}\nHPCB_REQ_END\n')
+
+    monkeypatch.setattr(jobs, "_login", login)
+    with pytest.raises(meter.Cut, match="came back cut"):
+        await jobs._read_requests(pbs.app, ["9000001.pbs"])
+
+
+@_NEEDS_BASH
+def test_b_the_swarms_lookup_by_name_of_many_pbs_jobs_comes_back_whole_through_the_cut(tmp_path):
+    """BEFORE: the listing's head was cut away and `_parse_named` read it as not read (None): nothing was found by name.
+    AFTER: one line, each job's name and state."""
+    node, ids = _pbs_node_of(tmp_path, state="R")
+    got = swarm_sched._parse_named("pbs", _sdk_cut(_run_node(swarm_sched._named_cmd("pbs"), node)))
+    assert got is not None and len(got) == _N, got
+    assert got[ids[3]] == ("hpcb-job-000000000003", "R")
+
+
+@_NEEDS_BASH
+def test_b_on_slurm_the_lookup_of_thousands_of_rows_comes_back_whole(tmp_path):
+    _write_in(tmp_path, "squeue.out", "".join(f"{5000 + i}|hpcb-swm-{i:012x}|RUNNING\n" for i in range(3000)))
+    _fake_cmd(tmp_path, "squeue", f'cat "{tmp_path}/squeue.out"\n')
+    got = swarm_sched._parse_named("slurm", _sdk_cut(_run_node(swarm_sched._named_cmd("slurm"), tmp_path)))
+    assert got is not None and len(got) == 3000 and got["5000"] == ("hpcb-swm-000000000000", "RUNNING")
+
+
+def test_b_a_cut_lookup_by_name_says_it_was_cut_never_none_found():
+    with pytest.raises(meter.Cut, match="came back cut"):
+        swarm_sched._parse_named("pbs", '"job_state": "R"\n    }\n}\nHPCB_NAMES_END\n')
+    assert swarm_sched._parse_named("pbs", "HPCB_NAMES_BEGIN\nHPCB_NAMES_END\n") == {}   # truly none: empty
+
+
+# ---- (c) a tick carries the facility and endpoint it began with ---------------------------------------------------------
+
+async def _past_deadline_abort(world):
+    """A RUNNING job in an envelope whose deadline has passed with at_deadline abort: the next tick cancels it."""
+    out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 20, "at_deadline": "abort"})
+    world.sched.set(out.job.native_id, state="RUNNING", elapsed=60, start_time=time.time() - 60)
+    eid = out.envelope.envelope_id
+    led = jobs._ledger(world.app)
+    led.update_envelope(eid, deadline=time.time() - 1)
+    return eid, out.job.native_id, led.envelope(eid)
+
+
+def _facility_b(world):
+    """Facility B: another Slurm whose own job carries the SAME numeric id as A's (Slurm numbers each cluster's jobs
+    from its own counter), and a rebind to it as connect_facility makes one (its login shape afresh)."""
+    sched_b = FakeSched(world.tmp / "sched_b", user="u")
+    theirs = sched_b.add_job(name="unrelated", state="RUNNING", timelimit_min=60, elapsed=60)
+    fac_b = copy.copy(world.app.facility)
+    runner_b = _ShellRunner(sched_b, world.tmp / "home", "other-eid")
+
+    def rebind():
+        app = world.app
+        app.facility, app.machine = fac_b, "otherhpc"
+        app.state.endpoint_id = "other-eid"
+        app.shapes.clear()
+        app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner_b
+
+    return sched_b, theirs, rebind
+
+
+def _untouched(world, sched_b, theirs, eid, before):
+    assert sched_b.calls("scancel") == [], sched_b.calls("scancel")             # nothing of A's on B's login node
+    assert sched_b.job(theirs)["state"] == "RUNNING"
+    after = jobs._ledger(world.app).envelope(eid)
+    assert {k: after[k] for k in ("state", "metered_at", "unledgered", "spent")} == \
+        {k: before[k] for k in ("state", "metered_at", "unledgered", "spent")}, (before, after)   # nothing written
+
+
+@_NEEDS_BASH
+async def test_c_a_rebind_during_the_ticks_read_sends_and_writes_nothing_for_the_facility_read(slurm, monkeypatch):  # noqa: F811
+    """BEFORE: the read came back, the session was on B, and the tick went on: B's marks and rates into A's envelope,
+    and the deadline's abort `scancel <A's id>` on B's login node — where that number is an unrelated job of B's."""
+    eid, native, before = await _past_deadline_abort(slurm)
+    sched_b, theirs, rebind = _facility_b(slurm)
+    assert theirs == native.split(".")[0]                                       # the same number on both
+    real = jobs._login
+
+    async def login(app, cmd):
+        out = await real(app, cmd)
+        if meter.END_MARK in cmd:   # connect_facility(B) lands while A's read is out
+            rebind()
+        return out
+
+    monkeypatch.setattr(jobs, "_login", login)
+    t = await jobs.tick(slurm.app, envelope_ids=[eid])
+    _untouched(slurm, sched_b, theirs, eid, before)
+    assert not t.ok and "bound to another facility meanwhile" in t.error, t
+    assert slurm.sched.calls("scancel") == []                                   # nor on A's: the next tick on A acts
+
+
+@_NEEDS_BASH
+async def test_c_a_rebind_while_the_aborts_scancel_waits_for_the_lock_sends_it_nowhere(slurm, monkeypatch):  # noqa: F811
+    """connect_facility holds app.lock; a tick does not. BEFORE: the abort's scancel waited for the lock, and went out
+    on whatever was bound once it was free — B. AFTER: it goes on the login channel bound to A's endpoint, checked
+    under the lock where it is dispatched: nothing is sent, and nothing more is written."""
+    eid, _native, before = await _past_deadline_abort(slurm)
+    sched_b, theirs, rebind = _facility_b(slurm)
+    app = slurm.app
+    read, held = asyncio.Event(), asyncio.Event()
+
+    async def connect_b():   # a connect_facility(B): it takes the lock as A's read comes back, and re-binds under it
+        await read.wait()
+        async with app.lock:
+            held.set()
+            await asyncio.sleep(0.2)
+            rebind()
+
+    real = jobs._login
+
+    async def login(a, cmd):
+        out = await real(a, cmd)
+        if meter.END_MARK in cmd:
+            read.set()
+            await held.wait()
+        return out
+
+    monkeypatch.setattr(jobs, "_login", login)
+    other = asyncio.create_task(connect_b())
+    t = await jobs.tick(app, envelope_ids=[eid])
+    await other
+    _untouched(slurm, sched_b, theirs, eid, before)
+    assert not t.ok and "bound to another facility meanwhile" in t.error, t
+
+
+@_NEEDS_BASH
+async def test_c_without_a_rebind_the_aborts_scancel_goes_on_the_endpoint_read(slurm):  # noqa: F811
+    eid, native, _before = await _past_deadline_abort(slurm)
+    t = await jobs.tick(slurm.app, envelope_ids=[eid])
+    assert t.ok, t
+    assert any(native.split(".")[0] in c for c in slurm.sched.calls("scancel")), slurm.sched.calls("scancel")
+    assert jobs._ledger(slurm.app).envelope(eid)["state"] == "draining"
+
+
+@_NEEDS_BASH
+async def test_c_a_rebind_while_it_waits_its_turn_reads_nothing(slurm, monkeypatch):  # noqa: F811
+    eid, _native, before = await _past_deadline_abort(slurm)
+    sched_b, theirs, rebind = _facility_b(slurm)
+
+    async def busy_then_rebound(app, wait_s):
+        rebind()
+
+    monkeypatch.setattr(jobs, "_login_free", busy_then_rebound)
+    t = await jobs.tick(slurm.app, envelope_ids=[eid], wait_s=30.0)
+    assert sched_b.calls("sacct") == [] and sched_b.calls("squeue") == []        # B's scheduler is never read for A
+    _untouched(slurm, sched_b, theirs, eid, before)
+    assert not t.ok and "bound to another facility meanwhile" in t.error, t
+
+
+async def test_b_a_cut_read_of_a_hand_submits_jobs_says_it_was_cut_and_keeps_the_hand_open(pbs, monkeypatch):  # noqa: F811
+    """The same reads (`_req_cmd`) ride a hand submit's adoption (`reconcile_hand`). BEFORE: a cut took the head — the
+    snapshots' markers with it — and the read came back as "its after-snapshot is missing" (`@needs_after`)."""
+    from hpc_bridge import session_shell
+
+    job, _native = await _queued_pbs(pbs)
+    led = jobs._ledger(pbs.app)
+    e = led.envelope(led.job(job)["envelope_id"])
+    h = jobs.open_hand(pbs.app, e, session_shell.Session("default", pbs.app.scratch_root))
+
+    async def login(app, cmd):   # the tail the cut leaves: a job's request, the end marker
+        return ShellOutcome(phase="complete", block_state="warm",
+                            stdout='HPCB_REQ 9000039.pbs\n{"Jobs":{}}\nHPCB_REQ_END\n')
+
+    monkeypatch.setattr(jobs, "_login", login)
+    res = await jobs.reconcile_hand(pbs.app, h, final=True)
+    words = " ".join(res.notes)
+    assert "came back cut" in words and "@needs_after" not in res.notes and res.running, res
+    assert [x["token"] for x in led.hands(facility=e["facility"])] == [h["token"]]          # still open

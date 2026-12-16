@@ -116,11 +116,13 @@ def world(tmp_path):
 
 
 def _unlimited(monkeypatch):
-    """The fake prints TimeLimit as HH:MM:SS: rewritten to Slurm's UNLIMITED on the way back to jobs' own reader."""
+    """The fake prints TimeLimit as HH:MM:SS: rewritten to Slurm's UNLIMITED on the way back to jobs' own reader — on
+    scontrol's own output, before `_req_cmd` joins its records onto one line (`| tr`)."""
     from hpc_bridge import jobs
 
     real = jobs._req_cmd
-    monkeypatch.setattr(jobs, "_req_cmd", lambda s: real(s) + " | sed 's/TimeLimit=[^ ]*/TimeLimit=UNLIMITED/'")
+    sed = " | sed 's/TimeLimit=[^ ]*/TimeLimit=UNLIMITED/'"
+    monkeypatch.setattr(jobs, "_req_cmd", lambda s: real(s).replace(" | tr ", f"{sed} | tr ", 1))
 
 
 async def test_2_adopting_a_job_with_no_time_limit_never_frees_envelope_room(world, monkeypatch):

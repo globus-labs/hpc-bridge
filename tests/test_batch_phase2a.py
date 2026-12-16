@@ -570,7 +570,7 @@ async def test_stop_jobs_cancel_ends_them_closes_the_envelope_and_is_down_only_o
     from hpc_bridge import server
 
     job, ids = await _two_billing_jobs(world)
-    world.sched.knob(cancel_lag=2)
+    world.sched.knob(cancel_lag=3)   # squeue reads: the cancel's own listing, the release's, the reading after it
     first = await server._stop_endpoint(world.app, jobs="cancel")
     assert all(any(j in c for c in world.sched.calls("scancel")) for j in ids), world.sched.calls("scancel")
     assert first.status == "draining" and all(j in (first.notice or "") for j in ids), first

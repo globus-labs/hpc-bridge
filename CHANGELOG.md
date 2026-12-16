@@ -59,8 +59,8 @@ installed plugin only when that version changes); git tags mark releases.
     reads and printed on one line by the node's own `python3`/`python` (a 118 KB, 2,124-line fixture comes back as
     12 KB), or, with neither, the whole JSON with its newlines dropped; Slurm's sacct and squeue each come back on one
     line, rows joined by RS (`meter._PBS_REDUCE`, `slurm_cmd`). A read that lost its start marker says it came back
-    cut (`meter.CUT_WORDS`), never "did not answer in time", and Slurm's is then never `ok`. `swarm_sched._named_cmd`
-    can meet the same cut: logged in the vault as a follow-up.
+    cut (`meter.CUT_WORDS`), never "did not answer in time", and Slurm's is then never `ok`. (Two more reads met the
+    same cut: fixed in the follow-ups below.)
   - (#367, #368; approved by the user, narrowly) with the login channel cold, only the user's own SSH could end the
     job (`qdel` over the ControlMaster they happened to have open) → when the login channel certainly did not run the
     cancel tool's qdel/scancel of our job ids, or the meter's read, and a shared connection to the SAME bound facility
@@ -87,6 +87,40 @@ installed plugin only when that version changes); git tags mark releases.
     it calls in turn — batch's next-block switch reaching `_ensure_endpoint_up` — no longer starts a fresh list and
     rides; "nothing was sent" only when ssh failed and the script's start marker, printed before any scheduler command,
     never came back; a cancel by name alone that ran says the cancel by name was sent, never "nothing was cancelled".)
+- **The loaded-login and PBS-placement fixes' follow-ups: a stop's cancel reaches `down`; two more reads survive the
+  SDK's line cut; a meter tick never sends one facility's job ids to another's login node; plain busy words for a
+  job.sh write** (logged by #372's and #369's reviewers, 2026-12-15; vault `Modules/jobs.md`, `meter.md`,
+  `swarm_sched.md`; proof `tests/test_followups_1216.py`). Old → new:
+  - `stop_endpoint(jobs="cancel")` (and `teardown_endpoint`'s) sent its qdel/scancel without the cancel tool's listing:
+    on a PBS server without job history a qdel'd job vanished from every listing, each reading found it `missing` and
+    kept it queued, and the stop answered `draining`, "call stop_endpoint(jobs="cancel") again until it says down", for
+    ever — though the skill promises `down` once the scheduler lists none of them → the stop's cancel reads in the same
+    call which of its jobs the scheduler still lists (`StopCancel.listed`); once the reading after it has not said how
+    one it lists no more ended, that job is `ended`, its hold kept (`jobs.unlisted_ended` → `_end_unlisted`, the cancel
+    tool's rule and order), the answer names it ("Jobs-mode job(s) ended — the scheduler lists it no more, …"), and the
+    stop is `down` once nothing else bills. The stop's cancel still never goes over an SSH connection.
+  - an adoption's read of the jobs' requests (`jobs._read_requests`, and a hand submit's adoption, `reconcile_hand`: up
+    to READ_BATCH pretty-printed `qstat -f -F json`, ~76 lines a job) and the swarm sweeper's lookup of live jobs by
+    name (`swarm_sched._named_cmd`) lost their head to the SDK's 2,001-line cut past a few dozen jobs — a hand submit's
+    read then came back as "its after-snapshot is missing", and the sweeper found nothing by name → each job comes back
+    on one line: PBS's JSON reduced on the login node to the fields read (`meter.pbs_one_line`, the meter's own
+    reduction, now shared with `pbs_cmd`, which is unchanged), Slurm's `scontrol show job -o` records and squeue rows
+    joined by RS. A read whose start marker is gone says it came back cut (`meter.Cut`, `CUT_WORDS`): `adopt=` answers
+    `busy` (`meter_unread`), a hand submit's read says so and stays open, the sweeper records `swarm.sweep_unread` on
+    each swarm — never "not described" or "no job of that name".
+  - a meter tick re-read the live session after its read: a `connect_facility` meanwhile (it holds app.lock; a tick
+    does not) sent an at_deadline abort's `scancel <A's ids>` on B's login channel — on Slurm, where ids are numbers,
+    possibly ending an unrelated job of B's — and wrote B's session-block marks and rates into A's envelopes → the tick
+    carries the facility and endpoint it began with: what it sends after its read (the jobs' requests, the abort's
+    cancel) goes on the login channel bound to that endpoint (`jobs._login_on` → `server._login_reader(…,
+    idle_only=False)`, checked under app.lock where it is dispatched), and once the session is bound elsewhere it reads,
+    sends and writes nothing more for A and says so ("the session was bound to another facility meanwhile: nothing more
+    was read, sent or written for <facility>", `jobs._rebound`); the next tick on A acts.
+  - a job.sh write a cold login worker never answered said "hpc-bridge's login channel did not answer (it came back
+    cold_start: allocating nodes…)", which read as a block being allocated → "(hpc-bridge's login channel is still
+    starting: its login worker has not answered a check yet)" (`jobs._no_answer_words`: the meter's plain words, then
+    what the channel printed, quoted). `first_reading`'s docstring named a `_unread_refusal` that does not exist: it
+    names `_admit`'s busy refusal now.
 - **A rebuild on a passcode facility asks for one sign-in, not two** (the same field report, Polaris, 2026-12-15; vault `Modules/connect.md`; `server._login_gate` / `_keep_pinned_master`, `connect._ride_pinned_master`, `AppCtx.pinned_masters`; proof `tests/test_one_signin_rebuild.py`). The teardown went over the shared connection the user opened to the endpoint's pinned login node (its address as the HostName); the bring-up after it built its target from the alias alone, whose ControlMaster socket is another (`%C` hashes the HostName), and asked for a second passcode → the teardown's gate keeps the pinned connection it rode, and the bring-up rides it while it is still open (same alias, user and socket directory; never a new login), landing on that login node and pinning it.
 - **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
   renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,
@@ -195,8 +229,9 @@ installed plugin only when that version changes); git tags mark releases.
   `_login_words`, `login_refusal_words`, `write_job_script`, `first_reading`, `propose`). The login worker still
   warming or lost (a WorkerLost), the write still running past its sync-wait, a timeout or hpc-bridge's own login
   session held by an earlier command answered `refused` / `invalid`, "job.sh could not be written: job.sh could not
-  be written: no answer" → `busy` / `login_channel_busy`, "hpc-bridge's login channel did not answer (it came back
-  …), so its script could not be written; its reservation was released" — the same call later, with no new yes.
+  be written: no answer" → `busy` / `login_channel_busy`, "hpc-bridge's login channel did not answer (hpc-bridge's
+  login channel is still starting …), so its script could not be written; its reservation was released" — the same
+  call later, with no new yes (plain words since the follow-ups above: `_no_answer_words`).
   Every other answer is a refusal said once, in its own words (how it came back, its notice, and what it printed
   that says what failed, quoted: a traceback's exception line, never the SDK's help appended after it): a Globus
   API error, a task that failed to execute → `invalid`. Review rounds 1–2 on the branch:

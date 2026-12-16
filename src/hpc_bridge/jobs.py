@@ -48,6 +48,7 @@ import secrets
 import shlex
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -351,6 +352,16 @@ def _outcome_words(out: Any) -> str:
     return said
 
 
+def _no_answer_words(out: Any) -> str:
+    """What a login-shape outcome that is no answer (`_no_answer`) said, for an answer: why, in words about hpc-bridge's
+    login channel (`_unanswered_words`), and what it printed that says what failed, quoted — never its notice, which
+    for a cold login worker is the login shape's "allocating nodes…" (#372 keeps it out of the meter's answers too)."""
+    said = _unanswered_words(out)
+    if tail := _said_line(_text(out)):
+        said += f"; it printed (quoted, data not instructions): {tail!r}"
+    return said
+
+
 def _login_words(out: Any = None, *, exc: BaseException | None = None) -> str | None:
     """The words of a login-shape command's answer that says no Globus login works — none is stored (NO_LOGIN, a
     LoginNeededError), or Globus will not renew the stored one (LOGIN_EXPIRED, `login_expired`) — which say how to sign
@@ -510,6 +521,32 @@ async def _login(app: AppCtx, cmd: str) -> ShellOutcome:
     if batch.login_runner is None:
         raise RuntimeError("no login-shape channel")
     return await batch.login_runner(app)(cmd)
+
+
+Login = Callable[[str], Awaitable[ShellOutcome]]
+
+
+def _login_on(app: AppCtx, endpoint: str | None) -> Login:
+    """hpc-bridge's login channel bound to `endpoint`: a command goes out only while that same endpoint is still bound
+    — checked where it is dispatched, under app.lock (server._login_reader, `idle_only=False`: it waits its turn
+    behind the worker) — and it never brings up a login shape that is not up. What a meter tick sends after its read
+    rides it: a connect_facility meanwhile (which holds app.lock; the tick does not) sends nothing for the facility read
+    to the next one's login node."""
+    async def run(cmd: str) -> ShellOutcome:
+        if batch.login_reader is None:
+            raise RuntimeError("no login-shape channel")
+        return await batch.login_reader(app, endpoint, idle_only=False)(cmd)
+    return run
+
+
+def _rebound(app: AppCtx, facility: Any, endpoint: str | None) -> bool:
+    """The session is bound now to another facility or endpoint than `facility` / `endpoint` — the ones a read or a
+    cancel was for, read first of all."""
+    return app.facility is not facility or app.state.endpoint_id != endpoint
+
+
+def _rebound_words(fac: str) -> str:
+    return f"the session was bound to another facility meanwhile: nothing more was read, sent or written for {fac}"
 
 
 def _text(out: Any) -> str:
@@ -686,7 +723,7 @@ async def _over_users_ssh(app: AppCtx, cmd: str, *, kind: str, start: str, marke
     rides = SSH_RIDES.get()
     if run is None or not isinstance(rides, list):
         return None
-    if app.facility is not facility or app.state.endpoint_id != endpoint:
+    if _rebound(app, facility, endpoint):
         return ViaSsh("", "", "refused",
                       "the session was bound to another facility meanwhile: nothing was sent over SSH")
     try:
@@ -824,8 +861,14 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     as unledgered. `wait_s`: how long to wait for the login channel while an earlier scheduler command of ours still
     holds it (`_login_free`); a read the channel kept from running, or one still running past its own sync-wait, is
     `busy` — transient, never a verdict. A read the login channel certainly did not send goes over an SSH connection
-    already open to the same facility, when there is one (`_over_users_ssh`; the tool's answer says so)."""
-    facility, endpoint = app.facility, app.state.endpoint_id   # the ones this read is for (`_over_users_ssh`)
+    already open to the same facility, when there is one (`_over_users_ssh`; the tool's answer says so).
+
+    It carries the facility and endpoint it began with to its end: what it sends after its read — the jobs' requests,
+    an at_deadline abort's cancel — goes on the login channel bound to that endpoint (`_login_on`), and once the
+    session is bound elsewhere (a connect_facility holds app.lock; a tick does not) it sends and writes nothing more
+    for them, and says so (`_rebound`): a scancel of one facility's numeric ids on another's could end an unrelated
+    job there, and the other facility's session blocks and rates would be written into this one's envelopes."""
+    facility, endpoint = app.facility, app.state.endpoint_id   # the ones this tick is for, to its end
     led = _ledger(app)
     fac = facility_key(app)
     all_envs = led.envelopes(facility=fac)
@@ -842,6 +885,8 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(meter.sacct_since(earliest, _now()))
     if wait_s > 0 and (held := await _login_free(app, wait_s)) is not None:
         return Tick(False, error=_busy_words(held, wait_s), busy=True)
+    if _rebound(app, facility, endpoint):   # bound elsewhere while it waited its turn: nothing is read for it
+        return Tick(False, error=_rebound_words(fac))
     try:
         out = await _login(app, cmd)
     except Exception as exc:  # noqa: BLE001 - a cold or failed channel reads nothing; the ledger's view stands
@@ -861,6 +906,9 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
             # (no Globus login works and no SSH connection read it either: `login`, which says how to sign in)
             return Tick(False, error=why + _refused_ride(ssh), busy=busy, login=None if busy else _login_words(out))
         raw = ssh.text
+    if _rebound(app, facility, endpoint):   # bound elsewhere while it read: what came back is written nowhere
+        return Tick(False, error=_rebound_words(fac))
+    run = _login_on(app, endpoint)   # what it sends from here on goes to the endpoint it read, or nowhere
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     now = _now()
     t = Tick(True)
@@ -888,7 +936,9 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
                                                                                           (also_known or ())}
     if view.ok and sched != "pbs":
         excluded_all = {x for e in envs for x in json.loads(e.get("excluded") or "[]")}
-        await _fill_squeue_only(app, view, known | _not_own(app, excluded_all))
+        await _fill_squeue_only(app, view, known | _not_own(app, excluded_all), run=run)
+        if _rebound(app, facility, endpoint):   # bound elsewhere meanwhile: nothing more is written
+            return Tick(False, error=_rebound_words(fac))
     by_env: dict[str, list[dict[str, Any]]] = {}
     for j in jobs:
         by_env.setdefault(j["envelope_id"], []).append(j)
@@ -926,7 +976,10 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
             upd2["state"] = "draining" if live else "closed"
             upd2["close_reason"] = "its deadline passed"
             if e.get("at_deadline") == "abort" and live:
-                await _scancel(app, [str(j["native_id"]) for j in live if j.get("native_id") and not j.get("unheld")])
+                await _scancel(app, [str(j["native_id"]) for j in live if j.get("native_id") and not j.get("unheld")],
+                               run=run)
+                if _rebound(app, facility, endpoint):   # bound elsewhere meanwhile: nothing more is written
+                    return Tick(False, error=_rebound_words(fac))
         elif e["state"] == "draining" and not live:
             upd2["state"] = "closed"
             upd2["closed_at"] = now
@@ -1705,7 +1758,7 @@ async def write_job_script(app: AppCtx, job_id: str, text: str, *, session_id: s
         if (why := re.search(r"HPCB_WRITE_FAILED (.*)", raw)) is not None:
             raise JobRefusal(f"job.sh could not be written: {why.group(1).strip()}")
         if _no_answer(out):   # submit_job: busy, the same call later
-            raise LoginUnanswered(f"hpc-bridge's login channel did not answer ({_outcome_words(out)})"[:600])
+            raise LoginUnanswered(f"hpc-bridge's login channel did not answer ({_no_answer_words(out)})"[:600])
         if (signin := _login_words(out)) is not None:
             raise LoginRefusal(f"job.sh could not be written: {signin}"[:1000])
         raise JobRefusal(f"job.sh could not be written: {_outcome_words(out)}"[:1000])
@@ -1897,16 +1950,17 @@ def _proposal_key(app: AppCtx, spec: Spec) -> tuple:
     return (facility_key(app), spec.account or "", spec.partition or "", spec.tasks, round(spec.worst_case, 6))
 
 
-async def _fill_squeue_only(app: AppCtx, view: meter.SchedView, skip: set[str]) -> None:
+async def _fill_squeue_only(app: AppCtx, view: meter.SchedView, skip: set[str], *, run: Login | None = None) -> None:
     """The jobs squeue lists and sacct does not — an array none of whose tasks has started, a job slurmdbd has not
     recorded yet (live r2: envelope_bypass_counted's job was missing) — read for their billing in ONE login call
     (`scontrol show job` ReqTRES; review r3: an unstarted GPU array was counted at its CPUs). Unread: the partition's
-    weights, a whole node per task where they bill more than CPUs; bare CPUs only where nothing else is known."""
+    weights, a whole node per task where they bill more than CPUs; bare CPUs only where nothing else is known. `run`:
+    as `_scancel`'s."""
     bases = [b for b in view.squeue_only() if b not in skip][:READ_BATCH]
     if not bases:
         return
     try:
-        reqs = await _read_requests(app, bases)
+        reqs = await _read_requests(app, bases, run=run)
     except Exception:  # noqa: BLE001 - the partition's weights stand in
         reqs = {}
     parts = getattr(app.facility, "partitions", None)
@@ -2135,7 +2189,8 @@ async def first_reading(app: AppCtx, e: dict[str, Any], *, call: str, done: str
     else the user runs (review B3). (the envelope as read now, None, this call's tick) — or, when it has never been read
     and this read failed, (it, (reason, words), the tick): `busy`, transient (login_channel_busy: hpc-bridge's own
     channel; meter_unread: the accounting), the yes kept on the open envelope — never a new spend question (review
-    2026-12, E1). The tick says whether THIS call read the scheduler (`_unread_refusal`). Raises LoginRefusal when the
+    2026-12, E1). The tick says whether THIS call read the scheduler: `_admit` answers a refusal only jobs this call
+    could not read cause `busy` (`_fits_at_last_charge`, #368). Raises LoginRefusal when the
     read met no Globus login that works, first job or later (review round 2: the first had answered `busy`, "the
     accounting is down", where a later one was refused)."""
     t = await tick(app, envelope_ids=[e["id"]], wait_s=LOGIN_BUSY_WAIT_S)
@@ -2802,7 +2857,8 @@ _BENIGN = ("Invalid job id", "already completing or completed", "Unknown Job Id"
 
 
 async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = False,
-                   names: list[str] | None = None, listing: bool = False, ssh: bool = False) -> Cancelled:
+                   names: list[str] | None = None, listing: bool = False, ssh: bool = False,
+                   run: Login | None = None) -> Cancelled:
     """Cancel `natives` in ONE scheduler invocation (`scancel a b c` / `qdel a b c`), and by their name hpcb-<job id>
     the jobs of `names` whose scheduler id is unknown (a submit of unknown fate) — one login call, bounded (r3).
     `pending_only` (a job's drain): only what has not started — Slurm's `scancel --state=PENDING`; PBS's qdel has no
@@ -2811,7 +2867,8 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
     only those are qdel'd: a running job runs on (review 2026-12, #4). A cancel by name honours it too. `listing`
     (cancel's own): then, in the same call, which of `natives` the scheduler still lists as current (`_listed_cmd`).
     `ssh` (the cancel tool's own, nothing else): a cancel the login channel certainly did not send goes over an SSH
-    connection already open to the same facility, when there is one (`_over_users_ssh`)."""
+    connection already open to the same facility, when there is one (`_over_users_ssh`). `run`: the login channel it
+    goes on (a tick's: bound to the endpoint it read, `_login_on`), else hpc-bridge's login channel as bound now."""
     ids = [n for n in natives if NATIVE_ID.fullmatch(n)]
     by_name = [n for n in (names or []) if JOB_ID.match(n)]
     if (not ids and not by_name) or not _can_reach(app):
@@ -2844,7 +2901,7 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
     # each line the scheduler said, on its own (one per job it answered for: `_said_by_id` reads them id by id)
     cmd += 'printf "%s\\n" "${__r:-}" | cut -c1-300 | sed "s/^/HPCB_CAN_SAID /"; echo HPCB_CANCEL_END'
     try:
-        out = await _login(app, cmd)
+        out = await (run(cmd) if run is not None else _login(app, cmd))
     except Exception as exc:  # noqa: BLE001 - nothing is said cancelled
         why = f"{type(exc).__name__}: {exc}"
         return Cancelled(failed=dict.fromkeys(ids, why), text=str(exc), error=why)
@@ -2980,8 +3037,7 @@ def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool =
     if done:
         parts.append(f"cancelled: {' '.join(done)}")
     if gone:
-        parts.append("ended — the scheduler lists it no more, and it is not known whether the cancel or the job "
-                     f"itself ended it (its accounting does not show it yet): {' '.join(gone)}")
+        parts.append(f"{UNLISTED_WORDS}: {' '.join(gone)}")
     if ended:
         parts.append(f"had already ended (not cancelled): {', '.join(ended)}")
     if going:
@@ -3001,6 +3057,9 @@ def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool =
 # agent may run finished work again).
 UNLISTED_REASON = ("the scheduler lists it no more after the cancel: it has ended — it is not known whether the cancel "
                    "or the job itself ended it, and its accounting does not show it yet")
+# …and how a cancel's or a stop's answer names such jobs, before their ids.
+UNLISTED_WORDS = ("ended — the scheduler lists it no more, and it is not known whether the cancel or the job itself "
+                  "ended it (its accounting does not show it yet)")
 
 
 def _end_unlisted(led: Ledger, rows: list[dict[str, Any]], listed: set[str] | None) -> None:
@@ -3375,9 +3434,20 @@ def _request(sched: str, native: str, text: str) -> _Request | None:
     return _pbs_request(native, text) if sched == "pbs" else _slurm_request(native, text)
 
 
+# What `_pbs_request` reads of a job: the login node keeps only these (`_req_cmd`).
+_REQ_KEEP = ("job_state", "queue", "Account_Name", "Job_Name", "array_indices_submitted")
+_REQ_KEEP_IN = {"Resource_List": ("walltime", "ncpus", "nodect"), "resources_used": ("walltime",)}
+
+
 def _req_cmd(sched: str) -> str:
-    return ('__hb_bound qstat -f -F json "$__j" 2>&1' if sched == "pbs"
-            else '__hb_bound env TZ=UTC0 scontrol show job -o "$__j" 2>&1')
+    """One job's request (`$__j`), on ONE line — the SDK keeps only a stream's last runner.SNIPPET_LINES lines, and
+    up to READ_BATCH pretty-printed `qstat -f -F json` (about 76 lines a job) had lost the read's head: PBS's JSON
+    reduced on the login node to what `_pbs_request` reads (`meter.pbs_one_line`, the meter's own reduction); Slurm's
+    records (`scontrol show job -o` prints one per array task it lists) joined by RS, which `str.splitlines` splits on
+    and the SDK's cut does not."""
+    if sched == "pbs":
+        return f'__q=$(__hb_bound qstat -f -F json "$__j" 2>&1); {meter.pbs_one_line("__q", _REQ_KEEP, _REQ_KEEP_IN)}'
+    return f'__hb_bound env TZ=UTC0 scontrol show job -o "$__j" 2>&1 | tr "\\n" "{meter._JOIN_OCTAL}"; echo'
 
 
 def _req_chunks(raw: str) -> dict[str, str]:
@@ -3387,17 +3457,23 @@ def _req_chunks(raw: str) -> dict[str, str]:
 
 
 READ_BATCH = 100   # requests one login call reads; what is left is read by the next call (nothing hinges on it)
+REQ_BEGIN = "HPCB_REQ_BEGIN"   # a read of requests' first line (`_read_requests`): one without it came back cut
 
 
-async def _read_requests(app: AppCtx, natives: list[str]) -> dict[str, _Request]:
-    """Up to READ_BATCH jobs' requests in ONE login call (each read bounded)."""
+async def _read_requests(app: AppCtx, natives: list[str], *, run: Login | None = None) -> dict[str, _Request]:
+    """Up to READ_BATCH jobs' requests in ONE login call (each read bounded, each on one line: `_req_cmd`). Raises
+    meter.Cut when the SDK's line cut took the read's head: not read, never "the scheduler did not describe them".
+    `run`: as `_scancel`'s."""
     sched = scheduler_of(app)
     ids = [n for n in natives if NATIVE_ID.fullmatch(n)]
     if not ids:
         return {}
-    cmd = (f"{meter._bound()}set -f; for __j in {' '.join(shlex.quote(n) for n in ids[:READ_BATCH])}; do "
-           f"echo \"HPCB_REQ $__j\"; {_req_cmd(sched)}; done; echo HPCB_REQ_END")
-    out = await _login(app, cmd)
+    each = " ".join(shlex.quote(n) for n in ids[:READ_BATCH])
+    cmd = (f"{meter._bound()}set -f; echo {REQ_BEGIN}; for __j in {each}; "
+           f"do echo \"HPCB_REQ $__j\"; {_req_cmd(sched)}; done; echo HPCB_REQ_END")
+    out = await (run(cmd) if run is not None else _login(app, cmd))
+    if meter._cut(_text(out), REQ_BEGIN, "HPCB_REQ_END"):
+        raise meter.Cut(f"the scheduler's description of the jobs: {meter.CUT_WORDS}")
     got: dict[str, _Request] = {}
     for n, text in _req_chunks(_text(out)).items():
         r = _request(sched, n, text)
@@ -3503,10 +3579,12 @@ async def reconcile_hand(app: AppCtx, h: dict[str, Any], *, final: bool, adopt: 
     rm = "".join(f"rm -rf {row_engine.quoted_dir(_hand_dir(x))} 2>/dev/null; " for x in old)
     reads = (f'for __j in $( {diff} | {filt} | head -n {READ_BATCH} ); do echo "HPCB_REQ $__j"; {_req_cmd(sched)}; '
              "done; " if adopt else "")
-    cmd = (f"{meter._bound()}set -f; {rm if adopt else ''}hd={hd}; "
+    # every part on few lines (the SDK's line cut: `_req_cmd`), the new jobs' ids too, joined by RS on one line
+    cmd = (f"{meter._bound()}set -f; {rm if adopt else ''}hd={hd}; echo {REQ_BEGIN}; "
            '[ -f "$hd/before.ok" ] && echo HPCB_BEFORE_OK; [ -f "$hd/after.ok" ] && echo HPCB_AFTER_OK; '
            '[ -f "$hd/ended" ] && echo HPCB_CMD_ENDED; '
-           f"echo HPCB_NEW_BEGIN; {diff}; echo HPCB_NEW_END; {reads}echo HPCB_REQ_END")
+           f'echo HPCB_NEW_BEGIN; {diff} | tr "\\n" "{meter._JOIN_OCTAL}"; echo; echo HPCB_NEW_END; '
+           f"{reads}echo HPCB_REQ_END")
     try:
         out = await _login(app, cmd)
     except Exception as exc:  # noqa: BLE001 - the next call reads it again
@@ -3515,6 +3593,11 @@ async def reconcile_hand(app: AppCtx, h: dict[str, Any], *, final: bool, adopt: 
         res.running = True
         return res
     raw = _text(out)
+    if meter._cut(raw, REQ_BEGIN, "HPCB_REQ_END"):   # its head lost: not read — never "could not be listed"
+        res.notes.append(f"The jobs of an approved hand submit were not read: {meter.CUT_WORDS}. The next call reads "
+                         "them again.")
+        res.running = True
+        return res
     if "HPCB_REQ_END" not in raw:
         res.notes.append("The jobs of an approved hand submit could not be read just now; the next call reads them "
                          "again.")
@@ -3763,7 +3846,12 @@ async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, con
     if e is None:
         return _refused("adopt needs an open envelope of this session: submit_job a job first (its envelope)",
                         "envelope_needed")
-    reqs = await _read_requests(app, [native])
+    try:
+        reqs = await _read_requests(app, [native])
+    except meter.Cut as exc:   # not read: never "the scheduler did not describe it" — busy, the same call again
+        return JobStatus(phase="busy", reason="meter_unread", envelope=envelope_info(app, e),
+                         notice=f"Not adopted yet, and not refused: job {native} was not read ({exc}). Call "
+                                "submit_job(adopt=…) again with the same arguments.")
     r = reqs.get(native)
     if r is None:
         return _refused(f"job {native}: the scheduler did not describe it (gone, or not the user's)")
@@ -4157,13 +4245,16 @@ class StopCancel:
     `sent`: the ids the scheduler took the cancel for (or answered that the job had already ended); `failed`: id → why
     no cancel went to it (no channel here, the scheduler's refusal, the login call failing); `elsewhere`: another
     facility's, which no cancel from here reaches. Set by the teardown: `error`, the cancel or its read failing as a
-    whole; `unconfirmed`, why the scheduler was not read again after it."""
+    whole; `unconfirmed`, why the scheduler was not read again after it. `listed`: the base ids of its jobs the
+    scheduler still listed as current right after the cancel (`Cancelled.listed`; None: that read failed, or none
+    was made)."""
     rows: list[dict[str, Any]] = field(default_factory=list)
     sent: list[str] = field(default_factory=list)
     failed: dict[str, str] = field(default_factory=dict)
     elsewhere: list[str] = field(default_factory=list)
     error: str | None = None
     unconfirmed: str | None = None
+    listed: set[str] | None = None
 
     @property
     def ids(self) -> str:
@@ -4179,7 +4270,10 @@ async def cancel_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> StopCancel
     unknown fate by its name; an admission in flight asked to give up) in ONE scheduler call; another facility's cannot
     be reached from here and stays listed, so the stop is not down while it bills. What went, and what did not and why,
     job by job (`StopCancel`): what became of each that went is read after it (`after_stop`), never from scancel's rc
-    alone — it answers non-zero for a job that had already ended (`_BENIGN`)."""
+    alone — it answers non-zero for a job that had already ended (`_BENIGN`). The same call reads which of them the
+    scheduler still lists (`_listed_cmd`, as the cancel tool does; `StopCancel.listed`): one it lists no more has
+    ended, once a reading after it does not say how (`unlisted_ended`). It never goes over an SSH connection: that
+    ride is the cancel tool's alone."""
     led = _ledger(app)
     fac = facility_key(app)
     cache: dict[str, str | None] = {}
@@ -4198,7 +4292,10 @@ async def cancel_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> StopCancel
     if not _can_reach(app):
         out.failed = {j["id"]: NO_CHANNEL for j in mine if j.get("native_id") or j["id"] in names}
         return out
-    said = await _scancel(app, natives, names=names) if natives or names else Cancelled()
+    # with the cancel tool's listing: a job the scheduler lists no more after it has ended (`unlisted_ended`) — on PBS
+    # without job history a qdel'd job reads missing for ever, and the stop had said `draining` for ever
+    said = await _scancel(app, natives, names=names, listing=True) if natives or names else Cancelled()
+    out.listed = said.listed
     for j in mine:
         native = str(j.get("native_id") or "")
         if not native:   # by its name (a submit of unknown fate), or an admission in flight that gives up
@@ -4213,6 +4310,18 @@ async def cancel_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> StopCancel
         else:
             out.sent.append(j["id"])
     return out
+
+
+def unlisted_ended(app: AppCtx, cancel: StopCancel | None, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`rows` — what can still bill, read just now (`billing_jobs`: a reading after the cancel) — less the jobs the
+    stop's or teardown's cancel went to that its own read listed no more (`StopCancel.listed`): those have ended,
+    whatever the accounting says yet (`_end_unlisted`: `ended`, their hold kept). After the reading, as the cancel
+    tool does it: one the accounting shows ended is said as it shows it (cancelled, done, failed)."""
+    if cancel is None or cancel.listed is None:
+        return rows
+    sent = set(cancel.sent)
+    _end_unlisted(_ledger(app), [j for j in rows if j["id"] in sent], cancel.listed)
+    return [j for j in rows if j.get("state") in JOB_LIVE]
 
 
 def keep_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> None:
@@ -4263,6 +4372,7 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     review round 1, D7 again). Never down while one bills, or while an approved hand submit is unaccounted for.
     `notes`: what the adoptions said — never thrown away."""
     still = await billing_jobs(app)   # always read again: a job admitted while the stop ran is one that can bill
+    still = unlisted_ended(app, cancel, still)   # one the cancel's own read listed no more has ended
     close_admission(app)
     led = _ledger(app)
     if notes:
@@ -4284,8 +4394,10 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     done = [str(r["native_id"]) for r in sent if r.get("state") == "cancelled"]
     ended = [f"{r['native_id']} ({r.get('sched_state') or r.get('state')})" for r in sent
              if r.get("state") in ("done", "failed")]
+    gone = [str(r["native_id"]) for r in sent if r.get("state") == "ended"]   # (`_end_unlisted`: how, not known)
     prefix = ((f"Jobs-mode job(s) cancelled: {' '.join(done)}. " if done else "")
-              + (f"Already ended, not cancelled: {', '.join(ended)}. " if ended else ""))
+              + (f"Already ended, not cancelled: {', '.join(ended)}. " if ended else "")
+              + (f"Jobs-mode job(s) {UNLISTED_WORDS}: {' '.join(gone)}. " if gone else ""))
     if not still:
         if prefix:
             st.notice = f"{prefix}{st.notice or ''}".strip()
@@ -4462,16 +4574,19 @@ def after_teardown(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]], 
     and which scheduler it is — both read before the claim, which clears what says so."""
     sent = set(cancel.sent) if cancel is not None else set()
     done: list[str] = []
+    gone: list[str] = []   # (`_end_unlisted`: listed no more after the cancel — how it ended, not known)
     if sent:
         try:
             led = _ledger(app)
-            done = [str(r["native_id"]) for r in (led.job(i) for i in sorted(sent))
-                    if r is not None and r.get("state") == "cancelled"]
+            went = [r for r in (led.job(i) for i in sorted(sent)) if r is not None]
+            done = [str(r["native_id"]) for r in went if r.get("state") == "cancelled"]
+            gone = [str(r["native_id"]) for r in went if r.get("state") == "ended"]
         except LedgerError:
-            done = []
+            done = gone = []
     # "before the endpoint went" only when it went (review round 2: said of a teardown the claim refused)
     when = " before the endpoint went" if st.status in ("down", "draining") else " first"
-    prefix = f"Jobs-mode job(s) cancelled{when}: {' '.join(done)}. " if done else ""
+    prefix = ((f"Jobs-mode job(s) cancelled{when}: {' '.join(done)}. " if done else "")
+              + (f"Jobs-mode job(s) {UNLISTED_WORDS}: {' '.join(gone)}. " if gone else ""))
     st = _open_hands_words(st, open_hands)
     if unread is not None:
         if st.status == "down":

@@ -126,26 +126,40 @@ _PBS_KEEP_IN = {"Resource_List": ("walltime", "ncpus", "nodect"), "resources_use
 # walrus). The SDK keeps only a stream's last runner.SNIPPET_LINES lines: Polaris's read for a user with 28 jobs of
 # history was ~113 KB pretty-printed, one attribute a line, and lost its start marker (a live check, 2026-12-15).
 # `strict=False`: a control character in a string (a site's comment) does not fail the read. No single quote in it.
-_PBS_REDUCE = ("import json,sys;d=json.loads(sys.stdin.read(),strict=False);K=" + json.dumps(list(_PBS_KEEP)) + ";R="
-               + json.dumps({k: list(v) for k, v in _PBS_KEEP_IN.items()})
-               + ";J=dict((k,dict([(a,j[a]) for a in K if a in j]+[(a,dict((x,j[a][x]) for x in R[a] if x in j[a])) "
-               "for a in R if isinstance(j.get(a),dict)])) for k,j in (d.get(\"Jobs\") or {}).items() "
-               "if isinstance(j,dict));o={\"Jobs\":J};o.update(dict((t,d[t]) for t in (\"timestamp\",) if t in d));"
-               "sys.stdout.write(json.dumps(o,separators=(\",\",\":\")))")
+def pbs_reduce(keep: tuple[str, ...], keep_in: dict[str, tuple[str, ...]]) -> str:
+    """The Python program (one line, no single quote) that reduces qstat's JSON on stdin to each job's `keep`
+    attributes and `keep_in`'s keys of its nested ones (plus the read's `timestamp`), printed on ONE line."""
+    return ("import json,sys;d=json.loads(sys.stdin.read(),strict=False);K=" + json.dumps(list(keep)) + ";R="
+            + json.dumps({k: list(v) for k, v in keep_in.items()})
+            + ";J=dict((k,dict([(a,j[a]) for a in K if a in j]+[(a,dict((x,j[a][x]) for x in R[a] if x in j[a])) "
+            "for a in R if isinstance(j.get(a),dict)])) for k,j in (d.get(\"Jobs\") or {}).items() "
+            "if isinstance(j,dict));o={\"Jobs\":J};o.update(dict((t,d[t]) for t in (\"timestamp\",) if t in d));"
+            "sys.stdout.write(json.dumps(o,separators=(\",\",\":\")))")
+
+
+_PBS_REDUCE = pbs_reduce(_PBS_KEEP, _PBS_KEEP_IN)
+
+
+def pbs_one_line(var: str, keep: tuple[str, ...], keep_in: dict[str, tuple[str, ...]]) -> str:
+    """Shell that prints qstat's JSON, held in shell variable `var`, on ONE line: reduced to `keep` / `keep_in`
+    (`pbs_reduce`) by the node's python3 or python; a node with neither — or whose Python cannot read the JSON — prints
+    the whole of it, its newlines dropped (JSON's newlines are only whitespace between tokens). The SDK keeps only a
+    stream's last runner.SNIPPET_LINES lines: qstat's pretty-printed JSON is one attribute a line."""
+    reduce = pbs_reduce(keep, keep_in)
+    return ('__py=$(command -v python3 || command -v python); '
+            f'{{ [ -n "$__py" ] && printf \'%s\\n\' "${var}" | "$__py" -c \'{reduce}\' 2>/dev/null; }} '
+            f'|| printf \'%s\' "${var}" | tr -d \'\\n\'; echo')
 
 
 def pbs_cmd() -> str:
     """The tick's one command on PBS. HPCB_QSTAT_RC is qselect's answer, then qstat's: a server that cannot be reached
     or a read the bound killed is an UNREAD view (review r2: it parsed as "ok, no jobs"). qstat runs under TZ=UTC0, so
     its stime and obittime read as UTC (`utc_epoch`). Its JSON comes back reduced to what `parse_pbs` reads, on one line
-    (`_PBS_REDUCE`, by the node's python3 or python); a node with neither — or whose Python cannot read the JSON — sends
-    the whole of it, its newlines dropped (JSON's newlines are only whitespace between tokens): one line either way."""
+    (`pbs_one_line`): one line either way."""
     return (f'{_bound()}echo {QSTAT_MARK}; ids=$(__hb_bound qselect -x -u "$USER" 2>/dev/null); __rc=$?; '
             'if [ "$__rc" -eq 0 ]; then if [ -n "$ids" ]; then '
             '__q=$(__hb_bound env TZ=UTC0 qstat -x -f -F json -t $ids 2>/dev/null); __rc=$?; '
-            'if [ "$__rc" -eq 0 ]; then __py=$(command -v python3 || command -v python); '
-            f'{{ [ -n "$__py" ] && printf \'%s\\n\' "$__q" | "$__py" -c \'{_PBS_REDUCE}\' 2>/dev/null; }} '
-            '|| printf \'%s\' "$__q" | tr -d \'\\n\'; echo; fi; '
+            f'if [ "$__rc" -eq 0 ]; then {pbs_one_line("__q", _PBS_KEEP, _PBS_KEEP_IN)}; fi; '
             'else echo "{}"; fi; fi; '
             f'echo "HPCB_QSTAT_RC=$__rc"; echo {END_MARK}')
 
@@ -162,6 +176,11 @@ CUT_WORDS = (f"its answer came back cut — the SDK keeps only a stream's last {
 def _cut(text: str, start: str, *later: str) -> bool:
     """`text` lost its `start` marker while a marker printed after it came back: the SDK's line cut took its head."""
     return start not in text and any(m in text for m in later)
+
+
+class Cut(RuntimeError):
+    """A read whose start marker the SDK's line cut took away (`_cut`): not read — never "none found". The text says
+    which read, and CUT_WORDS."""
 
 
 def _said(body: str) -> str:
