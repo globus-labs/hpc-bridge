@@ -1,0 +1,389 @@
+"""Node telemetry, hpc-bridge's side (vault `Planned/Node telemetry.md`; hpc_bridge.telemetry): a prototype's tests.
+
+What is pinned:
+- one flag, read only by `config.telemetry()`, default `config.TELEMETRY_DEFAULT` (off), carried as AppCtx.telemetry;
+  it rides the stewards; no product wording says "opt-in" or "experimental", and none names the flag;
+- both settings: counterpart.json gains `telemetry_s` only with telemetry AND stewards on; off, the file and the
+  install's command are byte for byte what they were;
+- the reads: a record's mailbox read (stewards.read, whoever calls it) keeps its samples apart, deduplicated, only with
+  telemetry on — and the steward evidence, job, block and envelope rows are the same either way; `read_once` reads
+  every live record (never an ended one) and nothing with telemetry off; the loop is never started off;
+- `clean_sample`: every value typed and bounded, junk dropped;
+- the ledger: samples kept per steward up to SAMPLES_KEPT, pruned by age;
+- `view` and `flags_of`: joined with the ledger (the demo's six scenarios: GPU idle while billed, memory near its
+  limit, an OOM kill, CPU idle while billed on a session block, a quiet steward — unknown —, and a healthy job); each
+  rule's edges; silence is unknown only after a read that succeeded, and nothing ever says a node is down.
+
+The world is tests/test_stewards.py's (a FakeExchange; a token handed in); nothing reaches a network.
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+from hpc_bridge import config, node_install, server, stewards, telemetry
+from hpc_bridge.ledger import Ledger
+from hpc_bridge.profile import Profile
+from hpc_bridge.server import AppCtx
+from hpc_bridge.telemetry import Flag, Holding, Point
+from tests.fakes import FakeFacility
+from tests.test_stewards import HOUR, TOKEN, _world, no_login  # noqa: F401 - no_login: a fixture
+
+ROOT = Path(__file__).resolve().parents[1]
+_DOWN = re.compile(r"\b(down|dead|lost|crashed)\b", re.I)
+
+
+def _demo():
+    spec = importlib.util.spec_from_file_location("dashboard_demo", ROOT / "scripts" / "dashboard_demo.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(params=[False, True], ids=["telemetry-off", "telemetry-on"])
+def tflag(request):
+    """Both settings."""
+    return request.param
+
+
+# ---- the flag ------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
+def test_a_truthy_flag_turns_telemetry_on(monkeypatch, value):
+    monkeypatch.setenv("HPC_BRIDGE_TELEMETRY", value)
+    assert config.telemetry() is True
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "false", "No", "off"])
+def test_unset_or_falsy_is_off(monkeypatch, capsys, value):
+    if value is None:
+        monkeypatch.delenv("HPC_BRIDGE_TELEMETRY", raising=False)
+        assert config.telemetry() is config.TELEMETRY_DEFAULT is False
+    else:
+        monkeypatch.setenv("HPC_BRIDGE_TELEMETRY", value)
+        assert config.telemetry() is False
+    assert capsys.readouterr().err == ""
+
+
+def test_an_invalid_flag_is_the_default_said_once(monkeypatch, capsys):
+    monkeypatch.setattr(config, "_SAID_INVALID_TELEMETRY", set())
+    monkeypatch.setenv("HPC_BRIDGE_TELEMETRY", "maybe")
+    assert config.telemetry() is config.TELEMETRY_DEFAULT
+    assert "'maybe'" in capsys.readouterr().err
+    assert config.telemetry() is config.TELEMETRY_DEFAULT and capsys.readouterr().err == ""
+
+
+def test_an_app_carries_the_default_and_telemetry_rides_the_stewards():
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    assert app.telemetry is config.TELEMETRY_DEFAULT is False
+    assert not telemetry.on(AppCtx(facility=FakeFacility(), profile=Profile(), telemetry=True, stewards=False))
+    assert telemetry.on(AppCtx(facility=FakeFacility(), profile=Profile(), telemetry=True, stewards=True))
+
+
+def test_the_server_reads_the_flag_once_when_it_starts():
+    env = {k: v for k, v in os.environ.items() if k not in ("HPC_BRIDGE_TELEMETRY",)}
+    env.update(HPC_BRIDGE_TELEMETRY="1", PYTHONPATH=str(Path(server.__file__).resolve().parents[1]))
+    code = ("import asyncio; from hpc_bridge import server\n"
+            "async def main():\n"
+            "    async with server.lifespan(server.mcp) as app:\n"
+            "        print(server.TELEMETRY, app.telemetry)\n"
+            "asyncio.run(main())")
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+    assert p.returncode == 0, p.stderr[-2000:]
+    assert p.stdout.strip().splitlines()[-1] == "True True", p.stdout
+
+
+def test_only_config_reads_the_variable():
+    src = Path(server.__file__).resolve().parent
+    named = sorted(str(p.relative_to(src)) for p in src.rglob("*") if p.is_file()
+                   and p.suffix in (".py", ".sh", ".md", ".yaml", ".json")
+                   and "HPC_BRIDGE_TELEMETRY" in p.read_text(errors="replace"))
+    assert named == ["config.py"], named
+
+
+def test_no_telemetry_wording_says_opt_in_or_experimental_or_names_a_flag():
+    from hpc_bridge import counterpart, dashboard
+
+    banned = re.compile(r"opt-in|opt in|experimental|HPC_BRIDGE_TELEMETRY|HPC_BRIDGE_STEWARDS", re.I)
+    for mod in (telemetry, dashboard):
+        assert not banned.search(Path(mod.__file__).read_text()), mod.__name__
+    section = Path(counterpart.__file__).read_text().split("# ---- the telemetry role: what", 1)[1]
+    assert not banned.search(section.split("# =====", 1)[0])
+
+
+# ---- both settings: counterpart.json -------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("stewards_on", [False, True], ids=["stewards-off", "stewards-on"])
+def test_counterpart_json_names_the_period_only_with_telemetry_and_stewards_on(tflag, stewards_on):
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), stewards=stewards_on, telemetry=tflag)
+    cfg = node_install.node_config(app, "https://exchange.example.invalid/v1")
+    if tflag and stewards_on:
+        assert cfg == {"exchange": "https://exchange.example.invalid/v1", "telemetry_s": node_install.TELEMETRY_S}
+    else:
+        assert cfg == {"exchange": "https://exchange.example.invalid/v1"}   # what it was
+        assert node_install.install_cmd(cfg) == node_install.install_cmd({"exchange": cfg["exchange"]})
+
+
+def test_the_node_program_takes_the_period_the_install_writes():
+    from hpc_bridge import counterpart
+
+    assert counterpart.telemetry_period({"telemetry_s": node_install.TELEMETRY_S}) == 60.0
+
+
+# ---- the reads -----------------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def w(tmp_path, tflag, monkeypatch, no_login):  # noqa: F811 - the imported fixture
+    w = _world(tmp_path, on=True)
+    w.app.telemetry = tflag
+    monkeypatch.setattr(stewards, "_now", w.clock)
+    monkeypatch.setattr(telemetry, "_now", w.clock)
+    stewards.hand_token(w.app, TOKEN, w.clock.t + 48 * HOUR)
+    w.led = Ledger.open(tmp_path / "state")
+    w.app.ledger = w.led
+    return w
+
+
+def _box(w, kind: str = "job", ref: str = "job-0123456789ab") -> str:
+    box = w.exchange.new_mailbox(kind)
+    w.led.add_steward_box(kind, ref, mailbox=box, why_none=None, exchange=w.exchange.url, now=w.clock.t)
+    return box
+
+
+def _sample(st, **numbers):
+    st.seq += 1
+    ev = {"v": 1, "kind": "sample", "agent": st.agent, "seq": st.seq, "t": st.hub.clock.t, **st.identity,
+          "period_s": 60.0, "node_cpu_pct": 12.0, "ncpu": 64, "mem_total_mb": 1000.0, "mem_used_mb": 100.0,
+          "job_cpu_used": 1.0, "job_cpus": 4, "job_mem_mb": 50.0, "job_mem_limit_mb": 100.0, "job_oom_kills": 0,
+          "gpus": None, "unknown": [], **numbers}
+    st.hub.post(st.mailbox, ev)
+    st.sent.append(ev)
+    return ev
+
+
+async def test_a_mailbox_read_keeps_samples_apart_and_only_with_telemetry_on(w, tflag):
+    box = _box(w)
+    st = w.exchange.steward(box, host="c001", job="1001")
+    st.started()
+    s1 = _sample(st)
+    st.again(s1)                                    # a copy read twice: kept once
+    _sample(st, node_cpu_pct=50.0)
+    hb = st.heartbeat()
+    w.exchange.post(box, {"v": 1, "kind": "sample", "agent": "not-a-uuid", "seq": 9})   # junk: dropped
+    assert await stewards.read(w.app, "job", "job-0123456789ab") is True
+    rows = w.led.stewards_of("job", "job-0123456789ab")
+    assert len(rows) == 1 and rows[0]["state"] == "up" and rows[0]["last_seq"] == hb["seq"]   # evidence: as without
+    kept = w.led.samples_since(0)
+    if tflag:
+        assert [(s["seq"], s["body"]["node_cpu_pct"]) for s in kept] == [(2, 12.0), (3, 50.0)]
+        assert {s["host"] for s in kept} == {"c001"} and all(s["kind"] == "job" for s in kept)
+    else:
+        assert kept == []                           # dropped, as any message that is not an event was
+    assert w.exchange.boxes[box] == []              # read once, either way
+
+
+async def test_samples_never_move_a_steward_job_or_envelope_row(w, tflag):
+    box = _box(w)
+    st = w.exchange.steward(box, host="c001")
+    st.started()
+    await stewards.read(w.app, "job", "job-0123456789ab")
+    before = [dict(r) for r in w.led._con.execute("select * from steward")]
+    for _ in range(3):
+        _sample(st, job_oom_kills=4)
+    await stewards.read(w.app, "job", "job-0123456789ab")
+    after = [dict(r) for r in w.led._con.execute("select * from steward")]
+    assert before == after
+    assert stewards.evidence(w.led, "job", "job-0123456789ab", w.clock.t)[0].value in ("reported", "running",
+                                                                                       "silent")
+
+
+async def test_read_once_reads_every_live_record_and_no_ended_one(w, tflag, monkeypatch):
+    read: list[tuple[str, str]] = []
+
+    async def fake_read(app, kind, ref, *, budget_s):
+        read.append((kind, ref))
+        assert budget_s <= stewards.READ_S
+        return True
+
+    monkeypatch.setattr(stewards, "read", fake_read)
+    from hpc_bridge.ledger import Owner
+
+    w.led.add_envelope("env-0123456789ab", facility="f", account=None, unit="node-hours", cap=10.0,
+                       deadline=w.clock.t + HOUR, approved_by="s1", owner=Owner.here(), now=w.clock.t)
+    for jid, state in (("job-aaaaaaaaaaaa", "running"), ("job-bbbbbbbbbbbb", "done")):
+        w.led.reserve_job("env-0123456789ab", jid, session="s1", worst_case=1.0, state=state, now=w.clock.t)
+        _box(w, "job", jid)
+    got = await telemetry.read_once(w.app)
+    if tflag:
+        assert read == [("job", "job-aaaaaaaaaaaa")] and got == 1
+    else:
+        assert read == [] and got == 0
+
+
+async def test_the_read_loop_is_never_started_off_and_ends_with_nothing_live(w, tflag):
+    w.app.batch_autoloop = True
+    telemetry.ensure_reads(w.app)
+    task = stewards.local(w.app).telemetry
+    if not tflag:
+        assert task is None
+        return
+    await asyncio.wait_for(task, 5)   # no live record: the loop ends at once
+    assert task.done() and task.exception() is None
+
+
+# ---- clean_sample ------------------------------------------------------------------------------------------------
+
+AGENT = str(uuid.uuid4())
+
+
+@pytest.mark.parametrize("ev", [None, [], {"v": 2, "kind": "sample", "agent": AGENT, "seq": 1},
+                                {"v": 1, "kind": "heartbeat", "agent": AGENT, "seq": 1},
+                                {"v": 1, "kind": "sample", "agent": "x", "seq": 1},
+                                {"v": 1, "kind": "sample", "agent": AGENT, "seq": 0},
+                                {"v": 1, "kind": "sample", "agent": AGENT, "seq": True}])
+def test_what_is_not_a_sample_is_none(ev):
+    assert telemetry.clean_sample(ev) is None
+
+
+def test_every_value_is_typed_and_bounded():
+    got = telemetry.clean_sample({
+        "v": 1, "kind": "sample", "agent": AGENT, "seq": 3, "t": 5.0, "host": "<script>alert(1)</script>",
+        "node_cpu_pct": 140.0, "load1": -1, "ncpu": True, "mem_total_mb": float("inf"), "mem_used_mb": float("nan"),
+        "job_cpu_used": "7", "job_oom_kills": 2, "gpus": [{"util": 50, "mem": -3, "total": "x"}, "junk"] * 20,
+        "unknown": ["gpu", "rm -rf", "node", "gpu"], "extra": "dropped"})
+    assert got is not None and got["host"] is None and got["node_cpu_pct"] == 100.0
+    assert (got["load1"], got["ncpu"], got["mem_total_mb"], got["mem_used_mb"], got["job_cpu_used"]) == (
+        None, None, None, None, None)
+    assert got["job_oom_kills"] == 2.0 and got["unknown"] == ["gpu", "node"] and "extra" not in got
+    # at most 16 entries are looked at, and what is not a GPU among them dropped
+    assert len(got["gpus"]) == 8 and got["gpus"][0] == {"util": 50.0, "mem": None, "total": None}
+
+
+# ---- the ledger ----------------------------------------------------------------------------------------------------
+
+def test_samples_are_kept_per_steward_up_to_their_bound_and_pruned_by_age(tmp_path, monkeypatch):
+    from hpc_bridge import ledger
+
+    monkeypatch.setattr(ledger, "SAMPLES_KEPT", 3)
+    led = Ledger.open(tmp_path)
+    for seq in range(1, 7):
+        s = telemetry.clean_sample({"v": 1, "kind": "sample", "agent": AGENT, "seq": seq, "t": float(seq)})
+        assert led.add_sample("job", "job-0123456789ab", s, at=100.0 + seq)
+        assert not led.add_sample("job", "job-0123456789ab", s, at=100.0 + seq)   # its copy
+    assert [s["seq"] for s in led.samples_since(0)] == [4, 5, 6]
+    assert led.prune_samples(105.5) == 2 and [s["seq"] for s in led.samples_since(0)] == [6]
+
+
+# ---- the view and the flags --------------------------------------------------------------------------------------
+
+def test_the_demo_s_six_scenarios_are_flagged_as_their_rules_say(tmp_path):
+    demo = _demo()
+    now = time.time()
+    refs = demo.build(tmp_path, now)
+    led = Ledger.open(tmp_path)
+    hs = telemetry.view(led, now, hours=6.0)
+    by_ref = {h.ref: h for h in hs}
+    keys = {name: sorted(f.key for f in by_ref[ref].flags) for name, ref in refs.items()}
+    assert keys == {"gpu_idle": ["gpu_idle_billed"], "mem_near": ["mem_near_limit"],
+                    "oom": ["mem_near_limit", "oom_kill"], "block": ["cpu_idle_billed"], "quiet": ["silent"],
+                    "healthy": []}, keys
+    assert hs[0].ref == refs["oom"]                     # the worst first
+    gpu = by_ref[refs["gpu_idle"]]
+    assert gpu.live and gpu.bills_gpu and gpu.host == "g001" and "GPU-hours" in gpu.billing
+    assert "the scheduler's accounting" in gpu.billing
+    block = by_ref[refs["block"]]
+    assert block.holder.startswith("block blk-") and "held" in block.billing and not block.bills_gpu
+    assert not by_ref[refs["oom"]].live                              # failed: it bills nothing now
+    quiet = next(f for f in by_ref[refs["quiet"]].flags)
+    assert quiet.level == "unknown" and "unknown" in quiet.detail
+    assert telemetry.summary(hs) == {"shown": 6, "live": 5, "hosts": 5, "critical": 1, "serious": 1, "warning": 3,
+                                     "unknown": 1}
+
+
+def _h(pts: list[Point], *, live: bool = True, bills_gpu: bool = True, read_at: float | None = 0.0,
+       now: float = 0.0) -> Holding:
+    h = Holding(kind="job", ref="job-0123456789ab", agent=AGENT, holder="job job-0123456789ab", live=live,
+                bills_gpu=bills_gpu, read_at=read_at if read_at is None else now - 5, points=pts)
+    h.flags = telemetry.flags_of(h, now)
+    return h
+
+
+def _pt(t: float, *, gpu: float | None = None, cpu: float | None = 50.0, mem: float | None = None,
+        oom: int = 0) -> Point:
+    raw = {"job_oom_kills": oom, "job_mem_limit_mb": 1000.0, "period_s": 60.0}
+    return Point(at=t, t=t, cpu_pct=cpu, mem_pct=mem, node_cpu_pct=None, node_mem_pct=None, gpu_mean=gpu,
+                 gpu_max=gpu, gpus=0 if gpu is None else 4, raw=raw)
+
+
+def _keys(h: Holding) -> list[str]:
+    return sorted(f.key for f in h.flags)
+
+
+def test_gpu_idle_needs_its_whole_run_of_samples_every_gpu_and_a_live_billed_record():
+    now = 1000.0 * 60
+    idle = [_pt(now - 60 * (5 - i), gpu=2.0) for i in range(5)]
+    assert _keys(_h(idle, now=now)) == ["gpu_idle_billed"]
+    assert _keys(_h(idle[1:], now=now)) == []                                   # four samples: not yet
+    assert _keys(_h(idle[:4] + [_pt(now, gpu=60.0)], now=now)) == []            # a GPU busy: no
+    assert _keys(_h(idle, live=False, now=now)) == []                           # not billing now: no
+    assert _keys(_h(idle, bills_gpu=False, now=now)) == []                      # bills no GPU: no
+    assert _keys(_h([_pt(now - 3000, gpu=1.0)] + idle[1:], now=now)) == []      # a gap in the five: no stretch
+
+
+def test_cpu_idle_oom_and_memory_near_the_limit():
+    now = 1000.0 * 60
+    assert _keys(_h([_pt(now - 60 * (5 - i), cpu=1.0) for i in range(5)], bills_gpu=False, now=now)) == [
+        "cpu_idle_billed"]
+    assert _keys(_h([_pt(now, mem=95.0)], now=now)) == ["mem_near_limit"]
+    assert _keys(_h([_pt(now, mem=80.0)], now=now)) == []
+    h = _h([_pt(now, oom=2)], live=False, now=now)                               # an OOM kill: whatever its state
+    assert _keys(h) == ["oom_kill"] and h.flags[0].level == "critical"
+
+
+def test_silence_is_unknown_and_only_after_a_read_that_succeeded():
+    now = 1000.0 * 60
+    fresh = [_pt(now - 30)]
+    assert _keys(_h(fresh, now=now)) == []
+    assert _keys(_h([_pt(now - 600)], now=now)) == ["silent"]                   # nothing for 10 min, read 5 s ago
+    h = Holding(kind="job", ref="r", agent=AGENT, holder="job r", live=True, read_at=now - 900, points=[_pt(now - 900)])
+    assert _keys(Holding(**{**h.__dict__, "flags": telemetry.flags_of(h, now)})) == ["unread"]   # OUR reads are stale
+    none = Holding(kind="job", ref="r", agent=AGENT, holder="job r", live=True, read_at=now - 5)
+    assert [f.key for f in telemetry.flags_of(none, now)] == ["no_sample"]
+    for f in telemetry.flags_of(h, now) + telemetry.flags_of(none, now) + _h([_pt(now - 600)], now=now).flags:
+        assert f.level == "unknown" and not _DOWN.search(f.label + " " + f.detail), f
+
+
+def test_no_flag_ever_says_a_node_is_down():
+    flags: list[Flag] = []
+    now = 1000.0 * 60
+    for pts in ([_pt(now - 60 * (5 - i), gpu=1.0, cpu=1.0, mem=99.0, oom=1) for i in range(5)], []):
+        for read_at in (None, now - 5):
+            h = Holding(kind="job", ref="r", agent=AGENT, holder="h", live=True, bills_gpu=True, read_at=read_at,
+                        points=pts)
+            flags += telemetry.flags_of(h, now)
+    assert {f.key for f in flags} >= {"oom_kill", "gpu_idle_billed", "cpu_idle_billed", "mem_near_limit", "unread",
+                                      "no_sample"}
+    for f in flags:
+        assert f.level in telemetry.LEVELS and not _DOWN.search(f.label + " " + f.detail), f
+
+
+def test_the_view_reads_the_ledger_only(tmp_path):
+    demo = _demo()
+    now = time.time()
+    demo.build(tmp_path, now)
+    led = Ledger.open(tmp_path)
+    tables = ("job", "envelope", "block", "steward", "steward_box", "node_sample")
+    before = {t: [tuple(r) for r in led._con.execute(f"select * from {t} order by rowid")] for t in tables}
+    telemetry.view(led, now)
+    assert before == {t: [tuple(r) for r in led._con.execute(f"select * from {t} order by rowid")] for t in tables}
+    assert json.dumps([h.holder for h in telemetry.view(led, now)])

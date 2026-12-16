@@ -77,7 +77,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import batch, exchange, login, node_install
+from . import batch, exchange, login, node_install, telemetry
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape
 from .ledger import Ledger
@@ -155,6 +155,7 @@ class Local:
     rotation: Any = None                                      # the SSH rotation loop's task
     rotating: set[str] = field(default_factory=set)          # facility endpoints with a rotation on its way
     refreshing: Any = field(default=None, repr=False)         # the login refresh in flight (`_token`): one at a time
+    telemetry: Any = None                                     # the telemetry's read loop (hpc_bridge.telemetry)
 
 
 def local(app: AppCtx) -> Local:
@@ -517,7 +518,9 @@ def ensure_rotation(app: AppCtx) -> None:
     """This process's SSH rotation loop — started by a placement that made a mailbox, and at bind (server
     connect_facility): `rotate` every ROTATE_TICK_S (scaled by the test knob) until it answers `none` (nothing open to
     rotate for; the next placement starts it again). Stewards off, or `batch_autoloop` off (tests drive `rotate`
-    themselves): never started."""
+    themselves): never started. Its callers start the telemetry's reads too (`telemetry.ensure_reads`: with telemetry
+    on, every live record's mailbox read once a minute), on the same occasions."""
+    telemetry.ensure_reads(app)
     if not app.stewards or not app.batch_autoloop:
         return
     loc = local(app)
@@ -1503,6 +1506,8 @@ async def _read(app: AppCtx, kind: str, ref: str, *, budget_s: float) -> str:
     def keep(ev: Any) -> None:
         if (got := clean(ev)) is not None:
             led.hear(kind, ref, got, _now())
+        else:   # a steward's `sample` (telemetry on): kept apart, never a steward's evidence
+            telemetry.keep(app, led, kind, ref, ev, _now())
 
     spend = max(0.1, deadline - time.monotonic())   # what is left of the budget: the read's hard bound
     try:   # its own budget a second short of that, so a read that ends on time is never cut

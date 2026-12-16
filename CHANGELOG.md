@@ -179,6 +179,32 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **Node telemetry, a prototype: the stewards sample their node, and `hpc-bridge dashboard` shows it** (step 7 of
+  the stewards; vault `Planned/Node telemetry.md`, `Modules/telemetry.md`, `dashboard.md`, `counterpart.md`,
+  `ledger.md`, `node_install.md`, `stewards.md`, `config.md`, `Reference/Configuration.md`; `counterpart.NodeSampler`,
+  `JobSteward.take_samples`, `telemetry.py`, `dashboard.py`; proof `tests/test_telemetry_node.py` — also run in the
+  fake node image on Linux —, `tests/test_telemetry.py`, `tests/test_dashboard.py`, and
+  `tests/test_steward_exchange.py`'s telemetry test against Academy's own exchange). Off by default behind ONE flag,
+  `HPC_BRIDGE_TELEMETRY` (read once by `config.telemetry()`, `AppCtx.telemetry`), which rides
+  `HPC_BRIDGE_STEWARDS`. Old → new, with it on:
+  - a steward sampled no resource use (liveness and process state only) → once a minute it pushes a `sample` into its
+    record's existing mailbox: the node's CPU, memory and load (/proc), its job's cgroup (CPU cores in use, its CPUs,
+    memory and its limit, OOM kills; v2 and v1, at Slurm's job level) and the GPUs nvidia-smi lists (only where the
+    job's cgroup is the steward process's own). Standard library only; every read bounded (nvidia-smi 5 s and backed off
+    after a failure, a whole sample 10 s), rate-limited (30 s at most often), never resent, never a reason to stay up; a
+    reader that fails says `unknown`;
+  - the facility home's counterpart.json gains `telemetry_s` (60) when the install runs with telemetry on; off, it is
+    byte for byte as before. No job script and no block config changes either way (so no wire hash, and no second
+    block);
+  - a mailbox read dropped any message that was not a steward event → it keeps a `sample` in a new ledger table,
+    `node_sample` (created on open; no existing table changes; at most 1440 a steward, 7 days), never as evidence; and
+    the server reads every live record's mailbox once a minute (bounded, the exchange only);
+  - `hpc-bridge dashboard [--state-dir] [--out] [--hours]` writes one self-contained HTML page (nothing fetched),
+    `--serve` serves it on 127.0.0.1 only: each node or slice a steward witnesses, who holds it (job, block or
+    campaign; session, envelope), what it bills (the meter's charged and committed; a block's time held), CPU, memory
+    and GPU charts, and fixed-rule flags — GPU idle while billed, an OOM kill, memory near its limit, CPU idle while
+    billed, and silence as unknown (never "down"). It reads the ledger only;
+  - `scripts/dashboard_demo.py` shows the page with six made-up scenarios and simulated samples (no facility).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers

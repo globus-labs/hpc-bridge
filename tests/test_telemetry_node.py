@@ -1,0 +1,324 @@
+"""The telemetry role of the node program (vault `Planned/Node telemetry.md`; `Modules/counterpart.md`): the hermetic
+tier. A prototype's tests.
+
+The role rides the steward's own process: where counterpart.json names a period (`telemetry_s`), each steward pushes a
+`sample` of its node and its job into its record's mailbox once a period. `counterpart.NodeSampler` is the whole of what
+it reads; these drive it against a /proc and a cgroup tree written under tmp (v2, Slurm's job level, and v1), and an
+nvidia-smi that is a callable handed in — no command is put on any PATH. What they pin:
+(a) the period: absent, zero, negative, a bool or text → none; held within TELEMETRY_MIN_S (the rate limit) and
+    TELEMETRY_MAX_S;
+(b) the node: CPU use since the last look (primed at start), load, CPUs, memory used; shared for half a period (one
+    monitor per node: a node's shared process reads the node once for every job it serves);
+(c) the job's cgroup at Slurm's job level (every step under it), v2 and v1: CPU cores in use since its last look, its
+    CPUs (cpuset, else its CPU quota), memory and its limit ("max" and v1's huge number are no limit), OOM kills; a path
+    that climbs is refused;
+(d) the GPUs: nvidia-smi's rows (N/A → none), at most GPUS_MAX; no nvidia-smi → none and NOT unknown; one that fails or
+    runs past its bound → unknown, and not run again for GPU_BACKOFF_S; the GPUs are the job's only when its cgroup is
+    this process's own (else `gpu` unknown);
+(e) a sampler that fails says `unknown`, never raises; `sampled` is bounded by SAMPLE_S;
+(f) the event: `Steward.sample_event` takes the next seq, carries the steward's identity and only the sample's fields,
+    stays small, and is None once its terminal event is claimed;
+(g) Linux only: the real /proc and cgroup are read.
+
+Only the standard library and the node program are imported, so the file also runs in the fake node container
+(`--noconftest`), as the gate's Linux run does.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+from hpc_bridge import counterpart as cp
+
+MAILBOX = str(uuid.uuid4())
+SLURM = {"SLURM_JOB_ID": "4242"}
+JOB_PID, ME = 4242, 777
+V2_LINE = "0::/system.slice/slurmstepd.scope/job_4242/step_batch/user/task_0\n"
+
+
+class Clock:
+    def __init__(self, t: float = 1000.0) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _w(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def _stat(busy: float, idle: float, cpus: int = 4) -> str:
+    # user nice system idle iowait irq softirq steal
+    return (f"cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n" + "".join(f"cpu{i} 1 0 0 1 0 0 0 0 0 0\n" for i in range(cpus))
+            + "intr 0\n")
+
+
+def _world(tmp: Path, *, me_line: str | None = None, job_line: str = V2_LINE, gpus: str | None = None,
+           gpu_rc: int = 0, gpu_raises: BaseException | None = None):
+    proc, cg = tmp / "proc", tmp / "cg"
+    _w(proc / "stat", _stat(100, 900))
+    _w(proc / "loadavg", "1.50 1.20 1.00 2/300 4242\n")
+    _w(proc / "meminfo", "MemTotal:       16384000 kB\nMemFree:  100 kB\nMemAvailable:    8192000 kB\n")
+    _w(proc / str(JOB_PID) / "cgroup", job_line)
+    _w(proc / str(ME) / "cgroup", me_line if me_line is not None else "0::/user.slice/other\n")
+    job = cg / "system.slice/slurmstepd.scope/job_4242"
+    _w(job / "cpu.stat", "usage_usec 10000000\nuser_usec 9000000\n")
+    _w(job / "memory.current", str(2 * 1024 ** 3))
+    _w(job / "memory.max", str(8 * 1024 ** 3))
+    _w(job / "memory.events", "low 0\nhigh 0\nmax 3\noom 1\noom_kill 1\n")
+    _w(job / "cpuset.cpus.effective", "0-3,8\n")
+    calls: list[list[str]] = []
+
+    def run(argv, **kw):
+        calls.append(list(argv))
+        assert kw.get("timeout") == cp.SAMPLE_CMD_S and kw.get("stdin") == subprocess.DEVNULL
+        if gpu_raises is not None:
+            raise gpu_raises
+        return subprocess.CompletedProcess(argv, gpu_rc, stdout=gpus or "", stderr="")
+
+    clock = Clock()
+    s = cp.NodeSampler(proc=str(proc), cgroup=str(cg), run=run,
+                       which=lambda name: "/opt/fake/bin/nvidia-smi" if gpus is not None or gpu_rc or gpu_raises
+                       else None, clock=clock, me=ME)
+    return s, proc, job, clock, calls
+
+
+# ---- (a) the period ------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("value", "want"), [(None, None), (0, None), (-5, None), (True, None), ("60", None),
+                                             (1, cp.TELEMETRY_MIN_S), (60, 60.0), (60.5, 60.5),
+                                             (1e9, cp.TELEMETRY_MAX_S)])
+def test_the_period_is_counterpart_json_s_held_within_the_rate_limit(value, want):
+    cfg = {"exchange": "x"} if value is None else {"exchange": "x", cp.TELEMETRY_KEY: value}
+    assert cp.telemetry_period(cfg) == want
+
+
+# ---- (b) the node --------------------------------------------------------------------------------------------------
+
+def test_the_node_s_cpu_use_is_since_the_last_look_and_its_memory_is_total_less_available(tmp_path):
+    s, proc, *_ = _world(tmp_path)
+    _w(proc / "stat", _stat(400, 1600))      # +300 busy of +1000: 30 %
+    got = s.node(0)
+    assert got == {"node_cpu_pct": 30.0, "load1": 1.5, "ncpu": 4, "mem_total_mb": 16000.0, "mem_used_mb": 8000.0}
+
+
+def test_the_node_is_read_once_per_half_period_for_every_agent(tmp_path):
+    s, proc, _, clock, _ = _world(tmp_path)
+    _w(proc / "stat", _stat(400, 1600))
+    first = s.node(30)
+    _w(proc / "stat", _stat(900, 1700))       # read again, it would be 83 %
+    clock.t += 10
+    assert s.node(30) == first                 # within the half period: the same reading
+    clock.t += 30
+    assert s.node(30)["node_cpu_pct"] == pytest.approx(83.3, abs=0.1)
+
+
+def test_a_node_with_no_proc_is_unknown_not_an_error(tmp_path):
+    s = cp.NodeSampler(proc=str(tmp_path / "none"), cgroup=str(tmp_path / "none"), which=lambda _n: None, me=ME)
+    got = s.sample(JOB_PID, 60)
+    assert got["unknown"] == ["node", "cgroup"] and got["node_cpu_pct"] is None and got["gpus"] is None
+
+
+# ---- (c) the job's cgroup ----------------------------------------------------------------------------------------
+
+def test_the_job_s_cgroup_is_read_at_slurm_s_job_level(tmp_path):
+    s, _, job, clock, _ = _world(tmp_path)
+    assert s.job_cgroup(JOB_PID) == ("v2", {"": str(job)})
+    first, read = s.job(JOB_PID)
+    assert read and first["job_cpu_used"] is None          # its first look: no change to measure yet
+    _w(job / "cpu.stat", "usage_usec 40000000\n")          # +30 s of CPU…
+    clock.t += 10.0                                        # …in 10 s: 3 cores busy
+    got, _ = s.job(JOB_PID)
+    assert got == {"job_cpu_used": 3.0, "job_cpus": 5, "job_mem_mb": 2048.0, "job_mem_limit_mb": 8192.0,
+                   "job_oom_kills": 1}
+
+
+def test_no_memory_limit_and_a_cpu_quota_in_place_of_a_cpuset(tmp_path):
+    s, _, job, _, _ = _world(tmp_path)
+    (job / "cpuset.cpus.effective").unlink()
+    _w(job / "memory.max", "max\n")
+    _w(job / "cpu.max", "400000 100000\n")
+    got, _ = s.job(JOB_PID)
+    assert got["job_mem_limit_mb"] is None and got["job_cpus"] == 4
+
+
+def test_cgroup_v1_is_read_too(tmp_path):
+    lines = ("12:memory:/slurm/uid_1000/job_77/step_batch/task_0\n4:cpu,cpuacct:/slurm/uid_1000/job_77/step_batch\n"
+             "7:cpuset:/slurm/uid_1000/job_77/step_batch\n1:name=systemd:/user.slice\n")
+    s, _, _, clock, _ = _world(tmp_path, job_line=lines)
+    cg = tmp_path / "cg"
+    _w(cg / "memory/slurm/uid_1000/job_77/memory.usage_in_bytes", str(3 * 1024 ** 3))
+    _w(cg / "memory/slurm/uid_1000/job_77/memory.limit_in_bytes", "9223372036854771712\n")   # no limit
+    _w(cg / "memory/slurm/uid_1000/job_77/memory.oom_control", "oom_kill_disable 0\nunder_oom 0\noom_kill 2\n")
+    _w(cg / "cpu,cpuacct/slurm/uid_1000/job_77/cpuacct.usage", str(5 * 10 ** 9))
+    _w(cg / "cpuset/slurm/uid_1000/job_77/cpuset.cpus", "0-7\n")
+    kind, dirs = s.job_cgroup(JOB_PID)
+    assert kind == "v1" and dirs["memory"].endswith("memory/slurm/uid_1000/job_77")
+    s.job(JOB_PID)
+    _w(cg / "cpu,cpuacct/slurm/uid_1000/job_77/cpuacct.usage", str(25 * 10 ** 9))
+    clock.t += 10.0
+    got, read = s.job(JOB_PID)
+    assert read and got == {"job_cpu_used": 2.0, "job_cpus": 8, "job_mem_mb": 3072.0, "job_mem_limit_mb": None,
+                            "job_oom_kills": 2}
+
+
+@pytest.mark.parametrize("line", ["0::/system.slice/../../etc\n", "0::relative/path\n", "garbage\n", ""])
+def test_a_cgroup_path_that_climbs_or_cannot_be_read_is_unknown(tmp_path, line):
+    s, *_ = _world(tmp_path, job_line=line)
+    assert s.job_cgroup(JOB_PID) is None
+    assert "cgroup" in s.sample(JOB_PID, 60)["unknown"]
+
+
+@pytest.mark.parametrize(("spec", "want"), [("0-3,8,10-11", 7), ("5", 1), ("", None), ("a-b", None), (None, None)])
+def test_cpus_in_a_cpuset_list(spec, want):
+    assert cp.cpus_in(spec) == want
+
+
+# ---- (d) the GPUs ------------------------------------------------------------------------------------------------
+
+def test_nvidia_smi_s_rows_are_the_job_s_gpus_where_its_cgroup_is_this_process_s(tmp_path):
+    s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE, gpus="37, 1024, 40960\n[N/A], 10, 40960\n")
+    got = s.sample(JOB_PID, 60)
+    assert got["gpus"] == [{"util": 37.0, "mem": 1024.0, "total": 40960.0},
+                           {"util": None, "mem": 10.0, "total": 40960.0}]
+    assert "gpu" not in got["unknown"]
+    assert calls[0][1:] == ["--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"]
+    clock.t += 10
+    s.sample(JOB_PID, 60)
+    assert len(calls) == 1                                  # within the half period: run once
+
+
+def test_another_job_s_view_of_the_gpus_is_not_this_job_s(tmp_path):
+    s, _, _, _, calls = _world(tmp_path, gpus="90, 1, 2\n")   # this process: another cgroup (a node's shared process)
+    got = s.sample(JOB_PID, 60)
+    assert got["gpus"] is None and "gpu" in got["unknown"] and calls == []
+
+
+def test_no_nvidia_smi_is_no_gpu_and_nothing_unknown(tmp_path):
+    s, *_ = _world(tmp_path, me_line=V2_LINE)
+    got = s.sample(JOB_PID, 60)
+    assert got["gpus"] is None and got["unknown"] == []
+
+
+@pytest.mark.parametrize("how", ["exit", "timeout", "oserror"])
+def test_an_nvidia_smi_that_fails_is_unknown_and_not_run_again_for_a_while(tmp_path, how):
+    kw = {"exit": {"gpu_rc": 9}, "timeout": {"gpu_raises": subprocess.TimeoutExpired("nvidia-smi", 5)},
+          "oserror": {"gpu_raises": OSError("no such device")}}[how]
+    s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE, **kw)
+    assert "gpu" in s.sample(JOB_PID, 60)["unknown"]
+    clock.t += cp.GPU_BACKOFF_S - 1
+    assert "gpu" in s.sample(JOB_PID, 60)["unknown"] and len(calls) == 1     # backed off: not run again
+    clock.t += 31                                            # past the back-off, and past the half period's reading
+    s.sample(JOB_PID, 60)
+    assert len(calls) == 2
+
+
+def test_at_most_gpus_max_gpus(tmp_path):
+    s, *_ = _world(tmp_path, me_line=V2_LINE, gpus="".join(f"{i}, 1, 2\n" for i in range(40)))
+    assert len(s.sample(JOB_PID, 60)["gpus"]) == cp.GPUS_MAX
+
+
+# ---- (e) never raises, always bounded --------------------------------------------------------------------------------
+
+def test_a_reader_that_raises_is_unknown_never_the_steward_s_end(tmp_path, monkeypatch):
+    s, *_ = _world(tmp_path, me_line=V2_LINE, gpus="1, 1, 1\n")
+
+    def boom(*_a, **_k):
+        raise RuntimeError("a reader broke")
+
+    for name in ("node", "job", "job_cgroup"):
+        monkeypatch.setattr(s, name, boom)
+    got = s.sample(JOB_PID, 60)
+    assert set(got["unknown"]) == {"node", "cgroup", "gpu"}
+
+
+async def test_a_sample_past_its_bound_says_unknown(tmp_path, monkeypatch):
+    s, *_ = _world(tmp_path)
+    monkeypatch.setattr(cp, "SAMPLE_S", 0.2)
+    monkeypatch.setattr(s, "sample", lambda *_a: time.sleep(2) or {})
+    st = _steward(tmp_path)
+    t0 = time.monotonic()
+    got = await cp.sampled(s, st, 60.0)
+    assert got == {"period_s": 60.0, "unknown": ["sample"]} and time.monotonic() - t0 < 1.5
+
+
+# ---- (f) the event -------------------------------------------------------------------------------------------------
+
+def _steward(tmp_path: Path) -> cp.Steward:
+    d = tmp_path / "job"
+    d.mkdir(exist_ok=True)
+    return cp.Steward(mailbox=MAILBOX, record="job-0123456789ab", dir=str(d), walltime_s=600.0, payload=True,
+                      env=SLURM, host="node7", parent=JOB_PID, clock=Clock(), later=lambda _s, _f: None)
+
+
+def test_a_sample_takes_the_next_seq_and_carries_only_its_fields(tmp_path):
+    st = _steward(tmp_path)
+    st.id = str(uuid.uuid4())
+    st.started()
+    body = {"period_s": 60.0, "node_cpu_pct": 12.5, "kind": "exit", "agent": "someone", "seq": 99, "rc": 3,
+            "gpus": [{"util": 1.0, "mem": 2.0, "total": 3.0}] * cp.GPUS_MAX, "unknown": ["gpu"]}
+    ev = st.sample_event(body)
+    assert ev is not None and ev["kind"] == "sample" and ev["seq"] == 2 and ev["agent"] == st.id
+    assert (ev["record"], ev["scheduler"], ev["job"], ev["host"]) == ("job-0123456789ab", "slurm", "4242", "node7")
+    assert "rc" not in ev and ev["node_cpu_pct"] == 12.5
+    assert len(json.dumps(ev)) < 2048                       # small: a heartbeat's size plus its numbers
+    assert st.heartbeat()["seq"] == 3                        # one seq for every event, never reused
+
+
+def test_no_sample_once_its_terminal_event_is_claimed(tmp_path):
+    st = _steward(tmp_path)
+    assert st.claim_exit(0)
+    assert st.sample_event({"period_s": 60.0}) is None
+
+
+def test_a_full_sample_of_a_gpu_node_is_small(tmp_path):
+    s, *_ = _world(tmp_path, me_line=V2_LINE,
+                   gpus="".join(f"{i}, 40000, 81920\n" for i in range(cp.GPUS_MAX)))
+    st = _steward(tmp_path)
+    st.id = str(uuid.uuid4())
+    ev = st.sample_event(s.sample(JOB_PID, 60))
+    assert ev is not None and len(json.dumps(ev)) < 2048, len(json.dumps(ev))
+    assert set(ev) - {"v", "kind", "agent", "seq", "t", "record", "scheduler", "job", "task", "host"} == set(
+        cp.SAMPLE_FIELDS)
+
+
+def test_the_shipped_file_still_imports_only_the_standard_library_at_import(tmp_path):
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import counterpart; "
+            "print(sorted(m for m in sys.modules if m.split('.')[0] in ('academy', 'aiohttp', 'pydantic')))")
+    p = subprocess.run([sys.executable, "-I", "-c", code, str(Path(cp.__file__).parent)], capture_output=True,
+                       text=True, timeout=60)
+    assert p.returncode == 0 and p.stdout.strip() == "[]", p.stderr[-2000:]
+
+
+# ---- (g) Linux: the real thing ---------------------------------------------------------------------------------------
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc and cgroups are Linux's")
+def test_on_linux_the_real_proc_and_cgroup_are_read():
+    s = cp.NodeSampler(which=lambda _n: None)
+    x = 0
+    for i in range(200_000):
+        x += i
+    got = s.sample(os.getpid(), 60)
+    assert "node" not in got["unknown"], got
+    assert got["ncpu"] and got["mem_total_mb"] and got["mem_used_mb"] is not None and got["load1"] is not None
+    assert 0.0 <= got["node_cpu_pct"] <= 100.0
+    if "cgroup" not in got["unknown"]:
+        assert got["job_mem_mb"] is not None or got["job_cpus"] is not None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc and cgroups are Linux's")
+def test_on_linux_sampled_runs_off_the_event_loop_and_returns_numbers(tmp_path):
+    st = _steward(tmp_path)
+    st.parent = os.getpid()
+    got = asyncio.run(cp.sampled(cp.NodeSampler(which=lambda _n: None), st, 60.0))
+    assert got["period_s"] == 60.0 and "sample" not in got["unknown"] and got["ncpu"]

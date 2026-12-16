@@ -42,13 +42,21 @@ def _lock_s() -> int:
     return int(_task_ceiling_s(shape_config("login")))
 
 
+TELEMETRY_S = 60.0   # counterpart.json's `telemetry_s` with telemetry on: each steward samples its node once a minute
+
+
 def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
     """counterpart.json: the exchange the node program reaches, and the facility's `node_proxy` (its details or
-    catalog entry: the one way in), which is the node program's alone."""
+    catalog entry: the one way in), which is the node program's alone. With telemetry on (and stewards: it rides them),
+    `telemetry_s`: the period of the stewards' samples of their node (counterpart.telemetry_period; vault
+    `Planned/Node telemetry.md`). A setting of the facility home, as the node it samples is shared: never a job's or a
+    block's, so no job script and no block's config changes with it. Off, the file is what it was."""
     cfg: dict[str, Any] = {"exchange": exchange_url}
     if (proxy := getattr(getattr(app.facility, "profile", None), "node_proxy", None)
             or getattr(app.facility, "node_proxy", None)):   # (a facility endpoint's: its catalog entry's own)
         cfg["proxy"] = str(proxy)
+    if getattr(app, "stewards", False) and getattr(app, "telemetry", False):
+        cfg["telemetry_s"] = TELEMETRY_S
     return cfg
 
 

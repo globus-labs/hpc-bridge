@@ -727,6 +727,19 @@ create table if not exists steward (
   t_last real
 );
 create index if not exists steward_by_ref on steward (kind, ref);
+create table if not exists node_sample (
+  agent text not null,
+  seq integer not null,
+  kind text not null,
+  ref text not null,
+  host text,
+  t real,
+  at real not null,
+  body text not null,
+  primary key (agent, seq)
+);
+create index if not exists node_sample_by_ref on node_sample (kind, ref, at);
+create index if not exists node_sample_by_at on node_sample (at);
 """
 # The stewards' two tables (hpc_bridge.stewards; vault `Planned/Stewards.md` §5). Written only with stewards on; steward
 # evidence never writes a job, block, campaign or envelope row.
@@ -745,6 +758,13 @@ create index if not exists steward_by_ref on steward (kind, ref);
 #   that took it; `state`
 #   up | exited | ending (its newest `exit` or `ending`); `rc` from `exit`, `reason` from `ending`.
 STEWARD_STATE = {"started": "up", "heartbeat": "up", "exit": "exited", "ending": "ending"}
+# node_sample (hpc_bridge.telemetry; vault `Planned/Node telemetry.md`): one row per `sample` a steward sent, kept as it
+# was read (written only with telemetry on). `agent`, `seq`: the steward and its event's seq (a copy read twice is
+# dropped); `kind`, `ref`: its record (steward_box); `host`: its node as it said it; `t`: its own clock; `at`: our clock
+# at the read that took it; `body`: its numbers, JSON (telemetry.clean_sample). Bounded: SAMPLES_KEPT a steward, and
+# none older than telemetry.KEEP_S. A sample never moves a steward row, its evidence, or any job, block, campaign or
+# envelope row.
+SAMPLES_KEPT = 1440   # a steward's newest samples kept: a day at one a minute
 
 # A Jobs-mode job's states (batch phase 2a). Admission holds a reservation from `reserved` on; a job the scheduler can
 # still bill is LIVE (a reserved row has not reached the scheduler yet but may at any moment; a held hand submit is ours
@@ -2459,6 +2479,64 @@ class Ledger:
             "and k.endpoint_id = ? and k.ended_at is null)) or "
             "(b.kind = 'campaign' and exists (select 1 from campaign m where m.id = b.ref and m.endpoint_id = ? "
             "and m.state != 'closed'))) order by b.created_at", (endpoint_id, endpoint_id, endpoint_id))]
+
+    def live_steward_boxes(self) -> list[dict[str, Any]]:
+        """Every open mailbox whose record is still live — a job not in JOB_ENDED, a block record with no `ended_at`, a
+        campaign not closed — on any endpoint: what the telemetry reads (hpc_bridge.telemetry). Newest first."""
+        ended = ", ".join(repr(s) for s in JOB_ENDED)
+        return [dict(r) for r in self._con.execute(
+            "select b.* from steward_box b where b.closed_at is null and b.mailbox is not null and ("
+            f"(b.kind = 'job' and exists (select 1 from job j where j.id = b.ref and j.state not in ({ended}))) or "
+            "(b.kind = 'block' and exists (select 1 from block k where k.endpoint_id || '/' || k.request = b.ref "
+            "and k.ended_at is null)) or "
+            "(b.kind = 'campaign' and exists (select 1 from campaign m where m.id = b.ref and m.state != 'closed'))"
+            ") order by b.created_at desc")]
+
+    def add_sample(self, kind: str, ref: str, sample: Mapping[str, Any], at: float) -> bool:
+        """One steward's `sample` (telemetry.clean_sample's), read at `at` (our clock): kept unless a copy of it is
+        (the same agent and seq); the steward's older samples past SAMPLES_KEPT dropped. True when it was new."""
+        body = {k: v for k, v in sample.items() if k not in ("v", "kind", "agent", "seq", "t", "host", "record",
+                                                                 "scheduler", "job", "task")}
+        with self._tx(immediate=True) as c:
+            new = c.execute("insert into node_sample (agent, seq, kind, ref, host, t, at, body) values "
+                            "(?,?,?,?,?,?,?,?) on conflict (agent, seq) do nothing",
+                            (str(sample["agent"]), int(sample["seq"]), kind, ref, sample.get("host"), sample.get("t"),
+                             at, json.dumps(body, sort_keys=True))).rowcount == 1
+            if new:
+                c.execute("delete from node_sample where agent = ? and seq <= (select seq from node_sample where "
+                          "agent = ? order by seq desc limit 1 offset ?)", (str(sample["agent"]),
+                                                                            str(sample["agent"]), SAMPLES_KEPT))
+            return new
+
+    def steward_boxes_since(self, since: float) -> list[dict[str, Any]]:
+        """The records a steward was placed for whose mailbox is open, or closed at or after `since`: what the node
+        telemetry page shows (hpc_bridge.telemetry.view). Newest first."""
+        return [dict(r) for r in self._con.execute(
+            "select * from steward_box where mailbox is not null and (closed_at is null or closed_at >= ?) "
+            "order by created_at desc", (since,))]
+
+    def block_record(self, ref: str) -> dict[str, Any] | None:
+        """The block record whose steward ref is `ref` ('<endpoint>/<request>')."""
+        r = self._con.execute("select * from block where endpoint_id || '/' || request = ?", (ref,)).fetchone()
+        return None if r is None else dict(r)
+
+    def prune_samples(self, before: float) -> int:
+        """Samples read before `before` (our clock) dropped. How many."""
+        with self._tx(immediate=True) as c:
+            return int(c.execute("delete from node_sample where at < ?", (before,)).rowcount)
+
+    def samples_since(self, since: float) -> list[dict[str, Any]]:
+        """Every sample read at or after `since` (our clock), its body parsed: oldest first, by record, then steward."""
+        out = []
+        for r in self._con.execute("select * from node_sample where at >= ? order by kind, ref, agent, seq",
+                                   (since,)):
+            d = dict(r)
+            try:
+                d["body"] = json.loads(d["body"])
+            except (TypeError, ValueError):
+                d["body"] = {}
+            out.append(d)
+        return out
 
     def close_box(self, kind: str, ref: str, now: float | None = None) -> None:
         """The record's mailbox and its stewards' were terminated on the exchange."""

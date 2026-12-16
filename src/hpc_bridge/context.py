@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .catalog.entry import CatalogEntry
-from .config import STEWARDS_DEFAULT
+from .config import STEWARDS_DEFAULT, TELEMETRY_DEFAULT
 from .facility.base import Facility
 from .lifecycle import EndpointState
 from .login import LoginFlow
@@ -843,6 +843,9 @@ class AppCtx:
     # shown.
     stewards: bool = STEWARDS_DEFAULT
     steward_local: Any = field(default=None, repr=False, compare=False)
+    # Whether the stewards also sample their node and job once a minute (config.telemetry, read once as
+    # server.TELEMETRY; hpc_bridge.telemetry): it rides the stewards, so with stewards off it does nothing.
+    telemetry: bool = TELEMETRY_DEFAULT
     # Batch phase 2a (hpc_bridge.jobs): this server's session — minted once per server lifespan, it is what an envelope
     # belongs to (a later session, a restarted server included, asks again); and the Jobs-mode meter's last reading.
     session_token: str = field(default_factory=lambda: secrets.token_hex(8))

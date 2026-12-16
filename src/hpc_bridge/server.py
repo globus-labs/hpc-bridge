@@ -269,6 +269,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         route_chosen=binding.pinned_choice(),    # the pinned route is the session's choice: a connect is not asked
         reach=REACH,
         stewards=STEWARDS,
+        telemetry=TELEMETRY,
     )
     try:
         yield app
@@ -361,6 +362,9 @@ REACH = config.reach()
 # Whether the jobs hpc-bridge writes start a steward (hpc_bridge.stewards), read ONCE here as the server starts
 # (config.stewards, its one reader): a change needs a restart. Carried as AppCtx.stewards.
 STEWARDS = config.stewards()
+# Whether the stewards also sample their node and job (hpc_bridge.telemetry), read ONCE here (config.telemetry, its one
+# reader). Carried as AppCtx.telemetry.
+TELEMETRY = config.telemetry()
 STEWARD_CLOSE_S = 5.0   # what a connect, a stop or a teardown spends closing ended records' mailboxes, at most
 
 
@@ -5766,7 +5770,12 @@ _install_journal(mcp)   # after the refusals: a refused call is journalled too
 
 def main() -> None:
     """The console script `hpc-bridge`: the MCP server; `hpc-bridge confirm <swarm_id>` (the user's own yes to a swarm)
-    and `hpc-bridge close <swarm_id>` (the user ends one) run in the user's terminal (hpc_bridge.confirm)."""
+    and `hpc-bridge close <swarm_id>` (the user ends one) run in the user's terminal (hpc_bridge.confirm);
+    `hpc-bridge dashboard` writes (or serves on 127.0.0.1) the node telemetry page (hpc_bridge.dashboard)."""
+    if sys.argv[1:2] == ["dashboard"]:
+        from . import dashboard
+
+        sys.exit(dashboard.main(sys.argv[2:]))
     if sys.argv[1:2] in (["confirm"], ["close"]):
         from . import confirm
 

@@ -117,5 +117,10 @@ The design's §15 ([[Stewards]]); with stewards off nothing here runs or is writ
 
 **On the fake cluster** (agentic/README.md, "Steward cells"): `steward_rotation` (the stand-in token at 240 s through an exchange that refuses it expired, `agentic/fakecluster/exchange_expiry.py`: running first-hand past the first token's life, the expiry beside the credential moved on; then the server away 360 s, and back — the same agent running again, its log saying the exchange refused its credential and that it went on) and `steward_shared_node` (an array of four one-core tasks and two one-core jobs: one steward process per node, counted by node action `steward_ps`; one task's `end()`, sent through the exchange, cancels that task alone). Run end to end on freshly booted side stacks, 2026-12-14: both RESULT OK, and every earlier steward cell (seven on `stewards`, five on `stewards_pbs`, `steward_end_drains_first` on `stewards_pbs_mep`) RESULT OK on the step-6 code ([[Stewards]] §15).
 
+## Telemetry ([[Node telemetry]], a prototype)
+
+- `_read`'s `keep` hands every message that is not a steward event (`clean` says None) to [[telemetry]] `keep`: a `sample` is kept in the ledger's `node_sample` with telemetry on, else dropped as before. Samples never reach `Ledger.hear`, a steward row or its evidence.
+- `ensure_rotation` starts [[telemetry]] `ensure_reads` first, so the telemetry's once-a-minute reads start on the same occasions as the rotation (a placement that made a mailbox, the bind); they run with telemetry on whatever the endpoint kind.
+
 ## See also
 [[Stewards]] (the design; this note's `reported` value and the live `status()` refine its §6) · [[Job stewards]] (the spike evidence) · [[counterpart]] · [[node_install]] · [[exchange]] · [[jobs]] · [[ledger]] · [[login]] · [[Configuration]]

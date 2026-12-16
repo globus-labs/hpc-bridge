@@ -25,6 +25,10 @@ the exchange costs the job nothing: the payload runs regardless. Step 6 (Steward
 of its node's ONE shared steward process (`run_attach`, `_host_main`; a block's keeps a process of its own), and a
 steward whose credential the exchange refuses waits for a newer one and runs again as the same agent (`serve_steward`).
 
+The telemetry role (vault `Planned/Node telemetry.md`) rides the steward's own process: where counterpart.json names a
+period (`telemetry_s`), each steward also pushes a bounded `sample` of its node and its job's cgroup (and the GPUs
+nvidia-smi lists) once a period (`NodeSampler`, `JobSteward.take_samples`). Absent, nothing is sampled.
+
 This file is shipped as it is to the facility (hpc_bridge.node_install) and run with its own venv's Python: the
 standard library only at import, Academy (the exchange client) only in the functions that run on the node. `Node` is
 the whole of the swarm role's behaviour, `Steward` the steward role's, and they are what the tests drive; `main()`
@@ -105,6 +109,15 @@ _NODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")   # a host name the sp
 # the job's identity in the environment: what an attach hands the node's process (which runs in another job's)
 IDENTITY_VARS = ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID", "SLURM_JOB_END_TIME", "PBS_JOBID",
                  "PBS_ARRAY_ID", "PBS_ARRAY_INDEX")
+# ---- the telemetry role's: a steward's samples of its node and its job (vault `Planned/Node telemetry.md`) ----
+TELEMETRY_KEY = "telemetry_s"   # counterpart.json: the period of the samples; absent (the default), none are taken
+TELEMETRY_MIN_S = 30.0     # the rate limit: a sample at most this often, whatever counterpart.json asks
+TELEMETRY_MAX_S = 3600.0
+SAMPLE_S = 10.0            # one whole sample, at most (it runs in a thread): past it, the sample says `unknown`
+SAMPLE_CMD_S = 5.0         # nvidia-smi, at most
+GPU_BACKOFF_S = 300.0      # an nvidia-smi that failed or ran past its bound is not run again for this long
+GPUS_MAX = 16              # a sample names at most this many GPUs
+READ_MAX = 65536           # a /proc or cgroup file is read this far, at most
 log = logging.getLogger("hpc_bridge.steward")
 
 
@@ -654,6 +667,7 @@ class Steward:
         self.cancel: str | None = None   # what end() did: pending | sent | failed | skipped (its payload exited first)
         self.started_sent = False     # its `started` reached the exchange (an agent run again after a 403 sends none)
         self.finished = False         # its terminal event went (or could not): nothing more to say
+        self.telemetry_s: float | None = None   # its samples' period (counterpart.json's: `telemetry_period`), or none
         suffix = f".{self.task}" if self.task else ""
         self._exit_path = os.path.join(dir, "exit_code" + suffix)
         self._exit_before = self._signature(self._exit_path)   # a requeued run's file is not its payload's
@@ -778,6 +792,14 @@ class Steward:
             if self.exited or self.reason is not None:
                 return None
             return self._event("heartbeat")
+
+    def sample_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
+        """A `sample` (the telemetry role: `NodeSampler.sample`'s numbers, with the next `seq`). None once its exit or
+        ending is claimed, as a heartbeat: nothing is sampled past its terminal event."""
+        with self._lock:
+            if self.exited or self.reason is not None:
+                return None
+            return self._event("sample", **{k: v for k, v in body.items() if k in SAMPLE_FIELDS})
 
     def exit_event(self) -> dict[str, Any]:
         return self._event("exit", rc=self.rc)
@@ -1248,6 +1270,318 @@ def steward_of(req: Mapping[str, Any], *, host: str, clock: Callable[[], float] 
                    exclude=int(req["keeper"]) if isinstance(req.get("keeper"), int) else None)
 
 
+# ---- the telemetry role: what a steward samples of its node and its job (vault `Planned/Node telemetry.md`) --------
+# A part of the steward's own process, never a process of its own (another ~80 MB and another registration): where
+# counterpart.json names a period (`telemetry_s`, written by the install only when hpc-bridge's telemetry is on), each
+# steward pushes a `sample` into its record's mailbox once a period — the node's CPU, memory and load (/proc), its job's
+# cgroup (CPU and memory use, its limit, its OOM kills) and the GPUs nvidia-smi lists — as a heartbeat goes: once,
+# bounded, never resent. One sampler per process (`node_sampler`): a node's shared steward process reads the node once a
+# period for every job it serves. A reader that fails says `unknown`; nothing here ever raises into the steward, and
+# nothing here is a reason to stay up (the loop ends with the agent).
+
+SAMPLE_FIELDS = ("period_s", "node_cpu_pct", "load1", "ncpu", "mem_total_mb", "mem_used_mb", "job_cpu_used",
+                 "job_cpus", "job_mem_mb", "job_mem_limit_mb", "job_oom_kills", "gpus", "unknown")
+_JOB_CGROUP = re.compile(r"^job_[0-9]+$")   # Slurm's job-level cgroup: every step of the job is under it
+_UNLIMITED = 1 << 60                         # a cgroup v1 memory limit at or past this is no limit
+
+
+def telemetry_period(cfg: Mapping[str, Any]) -> float | None:
+    """The period counterpart.json asks the stewards to sample at (`telemetry_s`), held within TELEMETRY_MIN_S and
+    TELEMETRY_MAX_S; None (no samples) when it names none, or not a positive number."""
+    v = cfg.get(TELEMETRY_KEY)
+    if isinstance(v, bool) or not isinstance(v, int | float) or not v > 0:
+        return None
+    return min(max(float(v), TELEMETRY_MIN_S), TELEMETRY_MAX_S)
+
+
+def _text(path: str) -> str | None:
+    try:
+        with open(path) as fh:
+            return fh.read(READ_MAX)
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _num(path: str) -> float | None:
+    text = _text(path)
+    try:
+        return float(text.split()[0]) if text else None
+    except (ValueError, IndexError):
+        return None
+
+
+def _keyed(path: str, key: str) -> float | None:
+    """`key N` in a cgroup's flat-keyed file (cpu.stat, memory.events, memory.oom_control)."""
+    for line in (_text(path) or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == key:
+            try:
+                return float(parts[1])
+            except ValueError:
+                return None
+    return None
+
+
+def cpus_in(spec: str | None) -> int | None:
+    """How many CPUs a cpuset list names (`0-3,8,10-11` → 7); None when it cannot be read."""
+    n = 0
+    for part in (spec or "").strip().split(","):
+        if not part:
+            continue
+        lo, _, hi = part.partition("-")
+        try:
+            n += (int(hi) - int(lo) + 1) if hi else 1
+        except ValueError:
+            return None
+    return n or None
+
+
+def _job_level(path: str) -> str | None:
+    """A cgroup path cut at Slurm's job level (`…/job_<id>`, every step of the job under it) when it has one, else the
+    path itself; None for one that climbs (`..`) or is not absolute."""
+    parts = [p for p in path.strip().split("/") if p]
+    if not path.startswith("/") or ".." in parts:
+        return None
+    idx = [i for i, p in enumerate(parts) if _JOB_CGROUP.match(p)]
+    return "/" + "/".join(parts[: idx[-1] + 1] if idx else parts)
+
+
+def _r(v: float | None, nd: int = 1) -> float | None:
+    return None if v is None else round(v, nd)
+
+
+class NodeSampler:
+    """The telemetry role's sampler: standard library only, every read bounded (files at most READ_MAX; nvidia-smi
+    under SAMPLE_CMD_S, and not run again for GPU_BACKOFF_S after it failed). The node's own numbers are taken once per
+    half period for every agent of this process (one monitor per node); a job's CPU use is the change in its cgroup's
+    CPU time since its last sample. Paths and commands are the tests' seams."""
+
+    def __init__(self, *, proc: str = "/proc", cgroup: str = "/sys/fs/cgroup",
+                 run: Callable[..., Any] = subprocess.run, which: Callable[[str], str | None] = shutil.which,
+                 clock: Callable[[], float] = time.monotonic, me: int | None = None) -> None:
+        self.proc, self.cgroup, self.run, self.which, self.clock = proc, cgroup, run, which, clock
+        self.me = os.getpid() if me is None else me
+        self._lock = threading.Lock()
+        self._gpu_lock = threading.Lock()
+        self._node: tuple[float, dict[str, Any]] | None = None
+        self._gpus: tuple[float, list[dict[str, Any]] | None, bool] | None = None
+        self._gpu_off_until = 0.0
+        self._used: dict[str, tuple[float, float]] = {}   # a cgroup → (our clock, its CPU seconds) at its last look
+        self._stat = self._cpu_times()                     # primed: the first node sample has its CPU use
+
+    # ---- the node ----------------------------------------------------------------------------------------------
+    def _cpu_times(self) -> tuple[float, float, int] | None:
+        """(busy, total) jiffies over every CPU, and how many CPUs /proc/stat lists."""
+        lines = (_text(f"{self.proc}/stat") or "").splitlines()
+        first = lines[0].split() if lines else []
+        if len(first) < 5 or first[0] != "cpu":
+            return None
+        try:
+            vals = [float(x) for x in first[1:9]]
+        except ValueError:
+            return None
+        total = sum(vals)
+        n = sum(1 for ln in lines[1:] if re.match(r"cpu[0-9]+\s", ln))
+        return total - vals[3] - (vals[4] if len(vals) > 4 else 0.0), total, n
+
+    def node(self, max_age: float) -> dict[str, Any]:
+        """The node's CPU use since the last look (% of all its CPUs), its 1-minute load, its CPUs, and its memory
+        (total and used: total less available, MB). Unread values are None."""
+        with self._lock:
+            now = self.clock()
+            if self._node is not None and now - self._node[0] < max_age:
+                return dict(self._node[1])
+            cur, prev = self._cpu_times(), self._stat
+            self._stat = cur
+            pct = (100.0 * (cur[0] - prev[0]) / (cur[1] - prev[1])
+                   if cur is not None and prev is not None and cur[1] > prev[1] else None)
+            mem: dict[str, float] = {}
+            for line in (_text(f"{self.proc}/meminfo") or "").splitlines():
+                key, _, rest = line.partition(":")
+                if key in ("MemTotal", "MemAvailable") and rest.split():
+                    try:
+                        mem[key] = float(rest.split()[0]) / 1024.0   # kB → MB
+                    except ValueError:
+                        pass
+            total, avail = mem.get("MemTotal"), mem.get("MemAvailable")
+            out = {"node_cpu_pct": _r(pct), "load1": _r(_num(f"{self.proc}/loadavg"), 2),
+                   "ncpu": cur[2] if cur is not None and cur[2] else None, "mem_total_mb": _r(total, 0),
+                   "mem_used_mb": _r(total - avail, 0) if total is not None and avail is not None else None}
+            self._node = (now, out)
+            return dict(out)
+
+    # ---- the job's cgroup ----------------------------------------------------------------------------------------
+    def job_cgroup(self, pid: int | None) -> tuple[str, dict[str, str]] | None:
+        """The cgroup of the job whose process is `pid`, from /proc/<pid>/cgroup: ("v2", {"": dir}) or ("v1",
+        {"memory", "cpuacct", "cpuset": dir}) — at Slurm's job level when the path has one. None when unread."""
+        if not pid:
+            return None
+        v2: str | None = None
+        v1: dict[str, str] = {}
+        for line in (_text(f"{self.proc}/{int(pid)}/cgroup") or "").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) != 3 or (path := _job_level(parts[2])) is None:
+                continue
+            if parts[1] == "":
+                v2 = path
+            for ctl in parts[1].split(","):
+                if ctl in ("memory", "cpuacct", "cpuset"):
+                    v1[ctl] = os.path.join(self.cgroup, parts[1], path.lstrip("/"))
+        if v1:
+            return "v1", v1
+        if v2 is not None:
+            return "v2", {"": os.path.join(self.cgroup, v2.lstrip("/"))}
+        return None
+
+    def job(self, pid: int | None) -> tuple[dict[str, Any], bool]:
+        """The job's cgroup: CPUs in use (cores busy since its last look), its CPUs (its cpuset, else its CPU quota),
+        memory in use and its limit (MB; no limit: None), and its OOM kills. And whether any of it was read."""
+        out: dict[str, Any] = {"job_cpu_used": None, "job_cpus": None, "job_mem_mb": None, "job_mem_limit_mb": None,
+                               "job_oom_kills": None}
+        cg = self.job_cgroup(pid)
+        if cg is None:
+            return out, False
+        kind, d = cg
+        if kind == "v2":
+            base = d[""]
+            usec = _keyed(f"{base}/cpu.stat", "usage_usec")
+            used = None if usec is None else usec / 1e6
+            mem = _num(f"{base}/memory.current")
+            lim_text = (_text(f"{base}/memory.max") or "").strip()
+            lim = None if lim_text in ("", "max") else _num(f"{base}/memory.max")
+            oom = _keyed(f"{base}/memory.events", "oom_kill")
+            cpus = cpus_in(_text(f"{base}/cpuset.cpus.effective"))
+            if cpus is None:
+                quota = (_text(f"{base}/cpu.max") or "").split()
+                if len(quota) == 2 and quota[0] != "max":
+                    try:
+                        cpus = max(1, round(float(quota[0]) / float(quota[1])))
+                    except (ValueError, ZeroDivisionError):
+                        cpus = None
+            key = base
+        else:
+            ns = _num(f"{d.get('cpuacct', '')}/cpuacct.usage") if "cpuacct" in d else None
+            used = None if ns is None else ns / 1e9
+            mem = _num(f"{d['memory']}/memory.usage_in_bytes") if "memory" in d else None
+            lim = _num(f"{d['memory']}/memory.limit_in_bytes") if "memory" in d else None
+            lim = None if lim is None or lim >= _UNLIMITED else lim
+            oom = _keyed(f"{d['memory']}/memory.oom_control", "oom_kill") if "memory" in d else None
+            cpus = cpus_in(_text(f"{d['cpuset']}/cpuset.cpus")) if "cpuset" in d else None
+            key = d.get("cpuacct") or d.get("memory") or ""
+        if used is not None:
+            with self._lock:
+                now = self.clock()
+                prev = self._used.get(key)
+                self._used[key] = (now, used)
+                for k in [k for k, (t, _u) in self._used.items() if now - t > TELEMETRY_MAX_S * 2]:
+                    del self._used[k]   # a job no longer sampled
+            if prev is not None and now > prev[0] and used >= prev[1]:
+                out["job_cpu_used"] = round((used - prev[1]) / (now - prev[0]), 2)
+        out.update(job_cpus=cpus, job_mem_mb=_r(None if mem is None else mem / 1048576.0, 0),
+                   job_mem_limit_mb=_r(None if lim is None else lim / 1048576.0, 0),
+                   job_oom_kills=None if oom is None else int(oom))
+        return out, any(v is not None for v in (used, mem, oom, cpus))
+
+    # ---- the GPUs ----------------------------------------------------------------------------------------------
+    def gpus(self, max_age: float) -> tuple[list[dict[str, Any]] | None, bool]:
+        """(the GPUs nvidia-smi lists — utilisation %, memory used and total MB, each None when it says N/A — or None
+        where there is no nvidia-smi, and whether that read is unknown: nvidia-smi failed, ran past SAMPLE_CMD_S, or
+        is in its GPU_BACKOFF_S after that)."""
+        with self._gpu_lock:
+            now = self.clock()
+            if self._gpus is not None and now - self._gpus[0] < max_age:
+                return self._gpus[1], self._gpus[2]
+            exe = self.which("nvidia-smi")
+            got: tuple[list[dict[str, Any]] | None, bool]
+            if exe is None:
+                got = (None, False)
+            elif now < self._gpu_off_until:
+                got = (None, True)
+            else:
+                got = self._nvidia_smi(exe)
+                if got[1]:
+                    self._gpu_off_until = now + GPU_BACKOFF_S
+            self._gpus = (now, *got)
+            return got
+
+    def _nvidia_smi(self, exe: str) -> tuple[list[dict[str, Any]] | None, bool]:
+        try:
+            r = self.run([exe, "--query-gpu=utilization.gpu,memory.used,memory.total",
+                          "--format=csv,noheader,nounits"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                         timeout=SAMPLE_CMD_S)
+        except (OSError, subprocess.SubprocessError):
+            return None, True
+        if r.returncode != 0:
+            return None, True
+
+        def val(s: str) -> float | None:
+            try:
+                return float(s.strip())
+            except ValueError:   # "[N/A]", "[Not Supported]"
+                return None
+
+        rows = []
+        for line in str(r.stdout).splitlines()[:GPUS_MAX]:
+            cells = line.split(",")
+            if len(cells) == 3:
+                rows.append({"util": val(cells[0]), "mem": val(cells[1]), "total": val(cells[2])})
+        return rows, False
+
+    # ---- one sample --------------------------------------------------------------------------------------------
+    def sample(self, pid: int | None, period: float) -> dict[str, Any]:
+        """One sample's numbers for the job whose script is `pid`: the node's (shared for half a period across this
+        process's agents), the job's cgroup, and its GPUs — the GPUs nvidia-smi lists are those THIS process's
+        cgroup may see, so they are the job's only when the job's cgroup is this process's own (a node's shared
+        process serving another job's steward sees the job's that carries it: `gpu` is then unknown). `unknown`
+        names what could not be read (`node`, `cgroup`, `gpu`). Never raises."""
+        unknown: list[str] = []
+        try:
+            node = self.node(period / 2)
+        except Exception:  # noqa: BLE001 - a reader that failed is unknown, never the steward's end
+            node = {}
+        if node.get("node_cpu_pct") is None and node.get("mem_total_mb") is None:
+            unknown.append("node")
+        try:
+            job, read = self.job(pid)
+        except Exception:  # noqa: BLE001
+            job, read = {}, False
+        if not read:
+            unknown.append("cgroup")
+        gpus: list[dict[str, Any]] | None = None
+        try:
+            mine, theirs = self.job_cgroup(self.me), self.job_cgroup(pid)
+            if mine is not None and mine == theirs:
+                gpus, gpu_unknown = self.gpus(period / 2)
+            else:
+                gpu_unknown = self.which("nvidia-smi") is not None
+        except Exception:  # noqa: BLE001
+            gpu_unknown = True
+        if gpu_unknown:
+            unknown.append("gpu")
+        return {"period_s": period, **node, **job, "gpus": gpus, "unknown": unknown}
+
+
+_SAMPLER: list[NodeSampler] = []
+_SAMPLER_LOCK = threading.Lock()
+
+
+def node_sampler() -> NodeSampler:
+    """This process's one sampler (one monitor per node: a node's shared steward process serves every job there)."""
+    with _SAMPLER_LOCK:
+        if not _SAMPLER:
+            _SAMPLER.append(NodeSampler())
+        return _SAMPLER[0]
+
+
+async def sampled(sampler: NodeSampler, st: Steward, period: float) -> dict[str, Any]:
+    """One sample for steward `st`'s job, off the event loop, bounded by SAMPLE_S: one that failed or ran past it says
+    `unknown` (`sample`), never the steward's end."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(sampler.sample, st.parent, period), SAMPLE_S)
+    except Exception:  # noqa: BLE001 - telemetry never ends a steward
+        return {"period_s": period, "unknown": ["sample"]}
+
+
 # ================================================================================================================
 # The shared core: every role's
 # ================================================================================================================
@@ -1710,8 +2044,9 @@ def steward_agent(st: Steward, watch: CredentialWatch, slot: Slot) -> Any:   # p
     """The steward role's Academy agent class (one instance per run: an agent run again after a 403 is a new instance
     of the same agent). Every call goes to `st` (`serve`). Its loops: `report` (`started` — or, run again, a heartbeat
     at once —, then a heartbeat every hb_s), `watch_exit` (the payload's exit code: its `exit`; in the node's shared
-    process also job.sh's SIGTERM marker and the job script's end: its `ending`) and `keep_up` (the credential read
-    again when rewritten; Academy's own heartbeat task restarted when it has died, #343). Its events go one at a time,
+    process also job.sh's SIGTERM marker and the job script's end: its `ending`), `take_samples` (the telemetry role,
+    where counterpart.json names a period: a `sample` once a period) and `keep_up` (the credential read again when
+    rewritten; Academy's own heartbeat task restarted when it has died, #343). Its events go one at a time,
     in order (`_send`). The signals reach it from its runner (`_on_signal`), never from a handler of its own: the node's
     shared process runs many."""
     from academy.agent import Agent, action, loop
@@ -1839,6 +2174,36 @@ def steward_agent(st: Steward, watch: CredentialWatch, slot: Slot) -> Any:   # p
                     await asyncio.wait_for(shutdown.wait(), EXIT_POLL_S)
                 except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
                     pass
+
+        @loop
+        async def take_samples(self, shutdown: asyncio.Event) -> None:
+            """The telemetry role (counterpart.json's `telemetry_s`; none: this loop only waits for the end): once a
+            period, one bounded sample of its node and its job (`sampled`), pushed as a heartbeat is — its `seq` taken
+            under the send lock, the push outside it, once, bounded, never resent. Nothing is sampled past its
+            terminal event, and nothing here holds the steward up: the loop ends with the agent, and a sample that
+            fails is said `unknown`, never raised."""
+            period = st.telemetry_s
+            if period is None:
+                await shutdown.wait()
+                return
+            sampler = node_sampler()
+            await sampled(sampler, st, period)   # primes the job's CPU time: the first sample sent has its use
+            while not shutdown.is_set():
+                try:
+                    await asyncio.wait_for(shutdown.wait(), period)
+                    return
+                except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
+                    pass
+                try:
+                    body = await sampled(sampler, st, period)
+                    async with self._sending:
+                        ev = st.sample_event(body)
+                    if ev is None:
+                        return   # its terminal event is claimed
+                    if not await push_event(self, st.mailbox, ev, timeout=CALL_S):
+                        log.info("its sample (seq %s) did not reach the exchange", ev["seq"])
+                except Exception as exc:  # noqa: BLE001 - telemetry is never the steward's end
+                    log.warning("a sample: %s", why(exc))
 
         @loop
         async def keep_up(self, shutdown: asyncio.Event) -> None:
@@ -2072,6 +2437,7 @@ async def _host_main(cfg: dict[str, Any], headers: dict[str, str], watch: Creden
             if key == own:
                 st.early, mine_batch = early, (batch, start)
                 st.timings["t_imported"] = time.time()
+            st.telemetry_s = telemetry_period(cfg)
             if hosted and usable_credential(watch.path) is None:
                 log.warning("no usable credential yet: %s waits for one", key)
             slot = Slot()
@@ -2187,6 +2553,7 @@ def run_steward(argv: list[str]) -> int:   # pragma: no cover
         watch = CredentialWatch(credential_path(), headers)
         st = Steward(**kw, host=socket.gethostname(), early=early)
         st.timings["t_imported"] = t_imported
+        st.telemetry_s = telemetry_period(cfg)
         guard_listen()
         asyncio.run(_steward_main(cfg, headers, watch, st, hosted=hosted, need_exp=need_exp))
     except Exception as exc:  # noqa: BLE001 - a steward that cannot run costs the job nothing: one line, then gone

@@ -108,6 +108,34 @@ def stewards() -> bool:
 _SAID_INVALID: set[str] = set()
 
 
+# Whether the stewards also sample their node — its CPU, memory and load, their job's cgroup, its GPUs — into their
+# records' mailboxes once a minute, for the node telemetry page (vault `Planned/Node telemetry.md`). It rides the
+# stewards: with stewards off it does nothing. This constant is the default; changing it is the whole change.
+TELEMETRY_DEFAULT = False
+
+
+def telemetry() -> bool:
+    """HPC_BRIDGE_TELEMETRY: whether the stewards sample their node and job once a minute (hpc_bridge.telemetry). Read
+    once, when the server starts (server.TELEMETRY, carried as AppCtx.telemetry): a change needs a restart. The one
+    reader of the variable. 1/true/yes/on turns it on and 0/false/no/off turns it off; unset or empty is
+    TELEMETRY_DEFAULT; anything else is TELEMETRY_DEFAULT, said on stderr once."""
+    v = env("HPC_BRIDGE_TELEMETRY")
+    if v is None:
+        return TELEMETRY_DEFAULT
+    if v.lower() in _ON:
+        return True
+    if v.lower() in _OFF:
+        return False
+    if v not in _SAID_INVALID_TELEMETRY:
+        _SAID_INVALID_TELEMETRY.add(v)
+        print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_TELEMETRY={v!r}; using the default ({int(TELEMETRY_DEFAULT)})",
+              file=sys.stderr)
+    return TELEMETRY_DEFAULT
+
+
+_SAID_INVALID_TELEMETRY: set[str] = set()
+
+
 def _test_number(name: str) -> float | None:
     """A TEST-ONLY knob's positive number, or None (unset, empty, or not a positive number)."""
     v = env(name)
