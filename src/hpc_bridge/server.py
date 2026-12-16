@@ -631,7 +631,8 @@ async def _ensure_endpoint_up(
     answered with those terms instead (`AppCtx.ask_again_on`, keyed by the agent; the follow-up PR's review rounds 2–3,
     item 5). Once stated, the user's yes starts the block."""
     start_key = facility_key(app)
-    if shape != "login" and (was := app.yes_for.pop(agent.id, None)) is not None and was != start_key:
+    if (shape != "login" and (was := app.yes_for.pop(agent.id, None)) is not None
+            and was != (start_key, _has_login_shape(app))):   # another facility, or its other route
         app.ask_again_on[agent.id] = start_key   # its yes was for `was`, held off while a re-bind moved the session
     afresh = ""
     if confirm_spend and shape != "login" and app.ask_again_on.get(agent.id) == start_key:
@@ -733,7 +734,8 @@ async def _ensure_endpoint_up(
     envs.mark_said(app, st.notice)
     now_key = facility_key(app)
     if st.reason == jobmode.CALL_IN_FLIGHT and confirm_spend:
-        app.yes_for[agent.id] = start_key   # a re-bind held this yes off: one on another facility is asked again first
+        app.yes_for[agent.id] = (start_key, _has_login_shape(app))   # a re-bind held this yes off: one on another
+        # facility or route is asked again first
     if st.reason == "endpoint_changed" and now_key != start_key and app.state.endpoint_id is not None:
         app.ask_again_on[agent.id] = now_key   # the yes was for start_key: now_key's terms are stated before one counts
     elif app.ask_again_on.get(agent.id) == now_key and st.status == "needs_confirmation" and st.block is not None:
@@ -2125,7 +2127,7 @@ async def list_facilities(query: str = "") -> list[CatalogSummary]:
 
 async def _connect_facility(
     app: AppCtx, facility: str, ssh_host: str | None = None, details: FacilityDetails | None = None,
-    route: str | None = None,
+    route: str | None = None, *, agent: Agent = IMPLICIT,
 ) -> ConnectFacilityResult:
     """The connect flow lives in connect.py; this wrapper injects the login-shape runner (resolved from
     this module at call time, so a test that patches server._run_shell reaches the allocation listing). At bind, the
@@ -2137,11 +2139,15 @@ async def _connect_facility(
     to its end, a counted call that starts is refused (jobs.rebind_guard)."""
     with jobmode.rebind_guard(app, "connect_facility", facility) as other:
         if other is not None:
+            if await connect.would_rebind(app, facility, ssh_host, details, route):   # never for a typo, a question
+                jobmode.hold_new_calls(app, "connect_facility", facility)
             return ConnectFacilityResult(phase="busy", reason=jobmode.CALL_IN_FLIGHT, facility=facility,
                                          notice=f"Nothing was changed: {jobmode.in_flight_words(other)}.")
         warmth.note_wake(app)
         res = await connect._connect_facility(app, facility, ssh_host, details, route=route,
                                               run_login=_login_runner(app))
+        if getattr(res, "block", None) is not None:   # it states the facility's block terms to this agent: a yes
+            app.yes_for.pop(agent.id, None)   # it held off for the last one is not asked again (round 2 of #380, F3)
         swarm_nodes.ensure_loop(app)
         await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
         stewards.ensure_rotation(app)   # an earlier process's records still open here: their credential kept fresh
@@ -2192,7 +2198,8 @@ async def connect_facility(
     interactive login (password/MFA) — relay its `preauth_command` for the user to run in THEIR OWN
     terminal; never handle the secret. neither ssh_host nor details ⇒ needs_facility_details."""
     app = ctx.request_context.lifespan_context
-    return await _heartbeat(ctx, _connect_facility(app, facility, ssh_host=ssh_host, details=details, route=route),
+    return await _heartbeat(ctx, _connect_facility(app, facility, ssh_host=ssh_host, details=details, route=route,
+                                                   agent=resolve_agent(ctx)),
                             "connect_facility", state=lambda t: _block_words(app, "login", t))
 
 
@@ -3904,10 +3911,20 @@ async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str
     else:
         with jobmode.rebind_guard(app, "teardown_endpoint", "") as other:
             if other is not None:
+                if app.state.endpoint_id is not None:   # it would tear one down: new calls are held off meanwhile
+                    jobmode.hold_new_calls(app, "teardown_endpoint", "")
                 return _in_flight_status(app, other, "Nothing was torn down")
             st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
     await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the teardown ended: its stewards' mailboxes
     return _whole_call(st, "teardown", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
+
+
+def _torn_down(app: AppCtx) -> None:
+    """A teardown's (or a facility endpoint's detach's) state clear: every shape dropped, its spend banked
+    (`_drop_all_shapes`), and the block yeses a re-bind held off (`AppCtx.yes_for`): nothing of the endpoint they were
+    for is left (review round 2 of #380, F3). Callers hold app.lock."""
+    _drop_all_shapes(app, bank=True)
+    app.yes_for.clear()
 
 
 def _awaits_teardown(app: AppCtx) -> bool:
@@ -4390,7 +4407,7 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             rt = app.shapes.get(DEFAULT_SHAPE)
             current = warmth._leave_block(app, DEFAULT_SHAPE, rt, how="detach") if rt is not None else None
             # banks the compute shape too (its hours stay in the session's spend: the boundary says it); tasks cleared
-            _drop_all_shapes(app, bank=True)
+            _torn_down(app)
             # `down`: OUR state is fully cleared; the facility's endpoint is untouched — and so is its block
             return _left_blocks_status(app, eid, current, lost, op="detach")
         if task is None:
@@ -4582,7 +4599,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
     async with app.lock:  # clear everything so a stray run_shell can't silently revive a stale endpoint
         # — unless a connect meanwhile bound a NEW endpoint: that state is its, not this teardown's to clear
         if app.state.endpoint_id in (eid, None):   # its blocks' hours stay in the session's spend (the boundary's)
-            _drop_all_shapes(app, bank=True)
+            _torn_down(app)
         warmth._forget_checks(app, eid)  # the endpoint is deleted, and its user endpoints with our checks with it
         app.ssh_left.pop(eid, None)
         if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
@@ -5578,7 +5595,7 @@ async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - 
 
 
 @jobmode.counts_call("submit_job", lambda exc, app, *_a, **_kw: JobStatus(
-    phase="busy", reason=jobmode.CALL_IN_FLIGHT, notice=f"Not submitted, and not refused: {exc}."))
+    phase="busy", reason=jobmode.CALL_IN_FLIGHT, notice=f"Not submitted, and not refused: {exc}."), binds=True)
 async def _submit_job(
     app: AppCtx, command: str | None = None, session_id: str = "default", account: str | None = None,
     partition: str | None = None, nodes: int | None = None, cores: int | None = None, memory_gb: float | None = None,
@@ -5845,7 +5862,7 @@ async def export_handoff(ctx: Context, user_endpoint_config: dict[str, Any], exp
 # ---- batch phase 3a: open_campaign, campaign pools on an endpoint hpc-bridge stood up (hpc_bridge.pool; §7, §10) ---
 
 @jobmode.counts_call("open_campaign", lambda exc, app, *_a, **_kw: CampaignResult(
-    phase="busy", reason=jobmode.CALL_IN_FLIGHT, notice=f"Not opened, and not refused: {exc}."))
+    phase="busy", reason=jobmode.CALL_IN_FLIGHT, notice=f"Not opened, and not refused: {exc}."), binds=True)
 async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
                          campaign_id: str | None = None, exclude_jobs: Any = None, *,
                          agent: Agent = IMPLICIT) -> CampaignResult:

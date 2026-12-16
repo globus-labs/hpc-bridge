@@ -458,6 +458,39 @@ def _settle_route(app: AppCtx, facility: str, entry: CatalogEntry, route: str | 
     return chosen
 
 
+async def would_rebind(app: AppCtx, facility: str, ssh_host: str | None, details: FacilityDetails | None,
+                       route: str | None) -> bool:
+    """Whether this connect, once it runs, would re-bind the session — not only answer a question or a refusal (a route
+    to choose or refused, a facility it cannot resolve: a proposal, a request for details). Read-only, on the same
+    resolution the connect makes (the session's config, the registry, the BYO cache): the re-bind guard holds new calls
+    off only for a connect that will move the session (review round 2 of #380, F1: a typo held stops off for a minute).
+    A registry it cannot read counts as no entry."""
+    if route is not None and route not in ROUTES:
+        return False
+    if details is not None:   # a configuration of the user's own: one route, personal
+        return route != "facility"
+    entry = app.session_facilities.get(facility)
+    if entry is not None and ssh_host and ssh_host != entry.ssh_host:
+        entry = None
+    if entry is None:
+        try:
+            entry = await binding.make_catalog().get(facility)
+        except Exception:  # noqa: BLE001 - an outage: the connect would answer it, re-binding nothing
+            entry = None
+    if entry is None:   # the BYO cache rung (`_ladder_entry`), read only
+        host = ssh_host or app.from_cache.get(facility) or config.ssh_host()
+        try:
+            cached = binding._facility_store().get(host or facility)
+        except Exception:  # noqa: BLE001 - an unreadable cache: the connect would probe, re-binding nothing yet
+            cached = None
+        return (route != "facility" and cached is not None
+                and (not host or cached.get("ssh_host") == host))
+    routes = entry.routes()
+    kept = app.route_chosen.get(entry.id)
+    chosen = route or (kept if kept in routes else None) or (routes[0] if len(routes) == 1 else None)
+    return chosen is not None and entry.route_problem(chosen) is None
+
+
 async def _route_step(
     app: AppCtx, facility: str, route: str | None, details: FacilityDetails | None,
 ) -> _Route | ConnectFacilityResult:
@@ -557,9 +590,9 @@ async def _connect(
             facility=facility,
             notice=f"hpc-bridge error: {type(exc).__name__}: {exc}"[:500],
         )
-    # switch facilities: drop the old shapes/endpoint, bind the new one — the re-bind guard's entry is never presumed
-    # stuck while this holds the lock (a first SSH bootstrap's steps run up to 900 s each here)
-    async with app.lock, jobs.rebind_holds_lock(app):
+    # switch facilities: drop the old shapes/endpoint, bind the new one — the re-bind guard's entry is bounded by its
+    # bring-up from before it waits for the lock (jobs.rebind_at_lock: a first SSH bootstrap's steps run up to 900 s)
+    async with jobs.rebind_at_lock(app), app.lock:
         if resolved.session_scoped and app.session_facilities.get(facility) is not entry:
             # another connect changed this session's config for the facility while this one waited for the lock (it
             # dropped a failed one, or a details= replaced it): nothing is touched, and the connect resolves again

@@ -12,13 +12,14 @@ prologue of a tool call counts, a refused re-bind holds new calls off, a teardow
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import config, connect, earlier, jobs, meter, pool, server, stewards, swarm_nodes, warmth
+from hpc_bridge import config, connect, earlier, jobs, meter, pool, server, stewards, swarm_nodes
 from hpc_bridge.agents import Agent
 from hpc_bridge.models import ConnectFacilityResult, EndpointStatus
 from tests.test_batch_phase2a import _confirmed, _submit
@@ -32,8 +33,10 @@ pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash
 def connects(monkeypatch):
     """connect_facility's flow (connect._connect_facility) replaced by a recorder: the guard in server._connect_facility
     runs for real, and a call that reached the flow is in `calls`. `hold`: the flow waits for `go` (connect deciding);
-    `then`: what it does once let go (a re-bind)."""
-    c = SimpleNamespace(calls=[], hold=False, entered=asyncio.Event(), go=asyncio.Event(), then=None)
+    `then`: what it does once let go (a re-bind); `block`: the block terms its answer states; `rebinds`: what
+    connect.would_rebind says of a connect the guard refused (the registry is off-limits here)."""
+    c = SimpleNamespace(calls=[], hold=False, entered=asyncio.Event(), go=asyncio.Event(), then=None, block=None,
+                        rebinds=True)
 
     async def flow(app, facility, *_a, **_kw):
         c.calls.append(facility)
@@ -42,12 +45,16 @@ def connects(monkeypatch):
             await c.go.wait()
         if c.then is not None:
             c.then()
-        return ConnectFacilityResult(phase="needs_account", facility=facility)
+        return ConnectFacilityResult(phase="needs_account", facility=facility, block=c.block)
 
     async def nothing(*_a, **_kw):
         return None
 
+    async def would(*_a, **_kw):
+        return c.rebinds
+
     monkeypatch.setattr(connect, "_connect_facility", flow)
+    monkeypatch.setattr(connect, "would_rebind", would)
     monkeypatch.setattr(swarm_nodes, "ensure_loop", lambda app: None)
     monkeypatch.setattr(stewards, "close_ended", nothing)
     monkeypatch.setattr(stewards, "ensure_rotation", lambda app: None)
@@ -313,7 +320,7 @@ async def test_a_block_yes_held_off_by_a_connect_to_another_facility_is_asked_ag
     words = held.notice or ""
     assert held.status == "busy" and held.reason == "call_in_flight", held
     assert "moving the session from fakehpc" in words and "the user gave for it" in words, words
-    assert slurm.app.yes_for == {"": "fakehpc"}
+    assert slurm.app.yes_for == {"": ("fakehpc", True)}
     connects.go.set()
     await pending                                                    # the session is on otherhpc now
     again = await server._ensure_endpoint_up(slurm.app, "compute", confirm_spend=True, partition="main",
@@ -361,7 +368,7 @@ async def test_a_teardowns_confirmation_awaits_it_and_is_never_busy(slurm, monke
         await go.wait()
         async with ap.lock:
             if ap.state.endpoint_id in (eid, None):
-                warmth._drop_all_shapes(ap, bank=True)
+                server._torn_down(ap)                   # the real task's state clear (server._finish_teardown)
         return EndpointStatus(status="down", block_state="cold", endpoint_id=eid, notice="torn down")
 
     async def no_question(*_a, **_kw):
@@ -372,6 +379,7 @@ async def test_a_teardowns_confirmation_awaits_it_and_is_never_busy(slurm, monke
     monkeypatch.setattr(config, "teardown_wait_s", lambda: 0.0)
     assert (await server._teardown_endpoint(app, jobs="keep")).status == "tearing_down"
     assert app.calls_in_flight == {}                     # its ops go on in the background, outside the guard
+    app.yes_for["ag-x"] = ("fakehpc", True)              # a block yes a re-bind held off (round 2, F3)
     sent, release = _hold(monkeypatch, "HPCB_")
     call = asyncio.ensure_future(server._status(app, first.job.job_id))
     await asyncio.wait_for(sent.wait(), 30)
@@ -380,7 +388,7 @@ async def test_a_teardowns_confirmation_awaits_it_and_is_never_busy(slurm, monke
     go.set()
     done = await server._teardown_endpoint(app, jobs="keep")
     assert done.status in ("down", "draining") and done.reason is None, done     # its result ("keep": draining)
-    assert app.state.endpoint_id is None
+    assert app.state.endpoint_id is None and app.yes_for == {}                   # nothing of it is left
     release.set()
     await call
 
@@ -484,23 +492,26 @@ async def test_a_waiting_rebind_stops_holding_calls_off_after_its_wait(slurm, mo
 
 # ---- 5. a re-bind holding app.lock is never presumed stuck -----------------------------------------------------------------
 
-async def test_a_rebind_holding_app_lock_is_never_presumed_stuck(slurm, monkeypatch):  # noqa: F811
+async def test_a_rebind_holding_app_lock_is_bounded_by_its_bring_up(slurm, monkeypatch):  # noqa: F811
     """BEFORE: a first SSH bootstrap (steps of up to 900 s under app.lock) outlived IN_FLIGHT_MAX_S, and calls started
-    under it. Held while it holds the lock (no call could send meanwhile); the bound again once it lets go."""
+    under it. Bounded by its bring-up while at the lock (no call could send meanwhile), the words with a figure (round
+    2, F6); IN_FLIGHT_MAX_S again once it lets go."""
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     app = slurm.app
     monkeypatch.setattr(jobs, "IN_FLIGHT_MAX_S", 0.0)
+    assert jobs.REBIND_AT_LOCK_MAX_S == 4 * 900.0 + 300.0
     with jobs.rebind_guard(app, "connect_facility", "otherhpc"):
-        async with jobs.rebind_holds_lock(app):
+        async with jobs.rebind_at_lock(app):
             entry = next(iter(app.calls_in_flight.values()))
-            assert entry.holds_lock
-            assert "until its bring-up ends" in jobs.in_flight_words(entry)
+            assert entry.at_lock
+            words = jobs.in_flight_words(entry)
+            assert re.search(r"it blocks for at most 6[45] min more", words), words
             ctx = __import__("contextvars").copy_context()
             ctx.run(jobs.REBINDING.set, None)                    # another tool call's context
             blocked = await asyncio.get_running_loop().create_task(server._status(app, first.job.job_id),
                                                                    context=ctx)
             assert blocked.reason == "call_in_flight", blocked
-        assert not next(iter(app.calls_in_flight.values())).holds_lock
+        assert not next(iter(app.calls_in_flight.values())).at_lock
     assert app.calls_in_flight == {}
 
 
@@ -515,7 +526,7 @@ async def test_real_connects_keep_their_order_and_the_lock_holder_still_blocks(m
 
     async def second():
         await inside.wait()   # the first holds app.lock, bringing its config up
-        seen["entries"] = [(c.tool, c.target, c.holds_lock) for c in app.calls_in_flight.values()]
+        seen["entries"] = [(c.tool, c.target, c.at_lock) for c in app.calls_in_flight.values()]
         monkeypatch.setattr(jobs, "IN_FLIGHT_MAX_S", 0.0)
         seen["blocks"] = jobs._blocking(app, rebind=True)
         return await server._connect_facility(app, "lmodfac", ssh_host=HOST)
@@ -523,7 +534,7 @@ async def test_real_connects_keep_their_order_and_the_lock_holder_still_blocks(m
     first, other = await asyncio.gather(server._connect_facility(app, "lmodfac", ssh_host=HOST, details=_details()),
                                         second())
     assert seen["entries"] == [("connect_facility", "lmodfac", True)]
-    assert seen["blocks"] is not None and seen["blocks"].holds_lock
+    assert seen["blocks"] is not None and seen["blocks"].at_lock
     assert first.phase == "failed" and other.phase == "proposed_facility_details"   # their order, as before
     assert app.calls_in_flight == {} and app.rebind_waiting is None
 
@@ -568,3 +579,150 @@ async def test_a_raising_call_or_connect_leaves_no_entry(slurm, monkeypatch, con
     with pytest.raises(RuntimeError):
         await server._connect_facility(slurm.app, "otherhpc")
     assert slurm.app.calls_in_flight == {} and jobs.REBINDING.get() is None
+
+
+# ==== review round 2 of #380 =================================================================================================
+
+@pytest.mark.parametrize("case", ["a typo", "two routes, none named"])
+async def test_a_connect_that_would_never_rebind_holds_nothing_off(slurm, monkeypatch, case):  # noqa: F811
+    """P1. BEFORE: connect_facility("no-such-facility") refused for a call in flight left the marker, and the stop was
+    refused for a minute after, its words "moving the session" — for a connect that would only have failed (or asked
+    which route)."""
+    from hpc_bridge import binding
+    from tests.fakes import FakeCatalog
+    from tests.test_facility_routes import _two
+
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([_two()]))
+    facility = "no-such-facility" if case == "a typo" else "anvil"
+    assert await connect.would_rebind(slurm.app, "anvil", None, None, "personal")   # a route named: it would
+    sent, go = _hold(monkeypatch, "HPCB_JOB_SH")
+    job = await _in_flight(_submit(slurm.app, command="echo second"), sent)
+    assert (await server._connect_facility(slurm.app, facility)).phase == "busy"
+    assert slurm.app.rebind_waiting is None
+    go.set()
+    await job
+    st = await server._stop_endpoint(slurm.app, jobs="keep")
+    assert st.reason != "call_in_flight" and "moving the session" not in (st.notice or ""), st
+    out = await server._status(slurm.app, first.job.job_id)
+    assert out.reason != "call_in_flight", out
+
+
+async def test_a_waiting_rebind_never_holds_a_stop_or_a_cancel_off(slurm, monkeypatch, connects):  # noqa: F811
+    """F1: the calls that only reduce spend never wait behind a connect that may not happen; they still respect one
+    under way."""
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    sent, go = _hold(monkeypatch, "HPCB_JOB_SH")
+    job = await _in_flight(_submit(slurm.app, command="echo second"), sent)
+    assert (await server._connect_facility(slurm.app, "otherhpc")).phase == "busy"
+    assert slurm.app.rebind_waiting is not None                                  # a connect that would re-bind
+    go.set()
+    await job
+    assert (await server._status(slurm.app, first.job.job_id)).reason == "call_in_flight"   # held off
+    cancel = await server._cancel(slurm.app, first.job.job_id, "drain")
+    assert "nothing was cancelled — a connect_facility" not in (cancel.notice or ""), cancel
+    stop = await server._stop_endpoint(slurm.app, jobs="keep")
+    assert stop.reason != "call_in_flight", stop
+    _rebind_entry(slurm.app)                                                     # one under way: respected
+    assert (await server._stop_endpoint(slurm.app, jobs="keep")).reason == "call_in_flight"
+
+
+async def test_a_rebind_waiting_for_app_lock_is_not_presumed_stuck(slurm, monkeypatch):  # noqa: F811
+    """P3. BEFORE: a re-bind waiting FOR app.lock (behind an uncounted holder: run_shell's bootstrap) was presumed stuck
+    after IN_FLIGHT_MAX_S, a counted call got in, and the re-bind landed under it."""
+    await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    app = slurm.app
+    monkeypatch.setattr(jobs, "IN_FLIGHT_MAX_S", 0.0)    # stands for > 300 s + SYNC_WAIT_S at the lock
+    await app.lock.acquire()                             # the uncounted holder
+    at_lock = asyncio.Event()
+
+    async def connect_like():
+        with jobs.rebind_guard(app, "connect_facility", "otherhpc") as other:
+            assert other is None
+            async with jobs.rebind_at_lock(app):          # as connect._connect: before it waits for the lock
+                at_lock.set()
+                async with app.lock:
+                    pass
+
+    c = asyncio.ensure_future(connect_like())
+    await asyncio.wait_for(at_lock.wait(), 30)
+    ctx = __import__("contextvars").copy_context()
+    ctx.run(jobs.REBINDING.set, None)                    # another tool call's context
+
+    async def counted():
+        with jobs.counts_in_flight(app, "submit_job", "fakehpc", app.state.endpoint_id):
+            return "admitted"
+
+    with pytest.raises(jobs.CallInFlight):
+        await asyncio.get_running_loop().create_task(counted(), context=ctx)
+    app.lock.release()
+    await c
+    assert app.calls_in_flight == {}
+
+
+async def test_a_submit_bound_at_its_entry_sends_nothing_after_a_move_in_its_prologue(slurm, monkeypatch):  # noqa: F811
+    """F2: the call is bound from the server's entry, so a move that lands during its prologue (a re-bind past its
+    bound) is caught by the backstop — it had snapshotted the endpoint only after the prologue, on B."""
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    sched_b, _theirs, rebind = _facility_b(slurm)
+    real = earlier.refresh
+
+    async def refresh(app, eid, run_login, **kw):        # the prologue's read: the session moves under it
+        rebind()
+        return await real(app, eid, run_login, **kw)
+
+    monkeypatch.setattr(earlier, "refresh", refresh)
+    out = await _submit(slurm.app, command="echo meant-for-A")
+    assert out.phase == "busy" and out.reason == "endpoint_changed", out
+    assert sched_b.calls("sbatch") == [] and len(slurm.sched.calls("sbatch")) == 1
+    rows = jobs._ledger(slurm.app).jobs(envelope_id=first.envelope.envelope_id)
+    assert [r["id"] for r in rows if r.get("state") != "refused"] == [first.job.job_id], rows
+
+
+async def test_a_yes_held_off_then_terms_stated_by_the_connect_counts_on_b(slurm, monkeypatch, connects):  # noqa: F811
+    """F3. BEFORE: the connect's own answer stated B's block terms to the agent, and its yes to them was asked again
+    ("the last yes came under a block admission that was for another facility")."""
+    from hpc_bridge.models import BlockTerms
+
+    await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    connects.hold, connects.then = True, rebind
+    connects.block = BlockTerms(queue="main", queue_source="registry", account_source="none_needed")
+    pending = asyncio.ensure_future(server._connect_facility(slurm.app, "otherhpc"))
+    await asyncio.wait_for(connects.entered.wait(), 30)
+    held = await server._ensure_endpoint_up(slurm.app, "compute", confirm_spend=True, partition="main",
+                                            walltime="01:00:00")
+    assert held.reason == "call_in_flight" and slurm.app.yes_for == {"": ("fakehpc", True)}, held
+    connects.go.set()
+    assert (await pending).block is not None              # the connect stated B's terms to this agent
+    assert slurm.app.yes_for == {}
+    yes = await server._ensure_endpoint_up(slurm.app, "compute", confirm_spend=True, partition="main",
+                                           walltime="01:00:00")
+    assert "for another facility" not in (yes.notice or ""), yes
+
+
+@pytest.mark.parametrize("same_route", [True, False])
+async def test_a_held_off_yes_is_asked_again_on_the_facilitys_other_route(slurm, monkeypatch, same_route):  # noqa: F811
+    """F3: the route is part of the comparison, as #376's same_facility: the yes counts on the facility and route it
+    was for, and is asked again on the other route."""
+    from hpc_bridge.context import _has_login_shape, facility_key
+
+    await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
+    app = slurm.app
+    route = _has_login_shape(app) if same_route else not _has_login_shape(app)
+    app.yes_for[""] = (facility_key(app), route)
+    out = await server._ensure_endpoint_up(app, "compute", confirm_spend=True, partition="main", walltime="01:00:00")
+    assert ("for another facility" in (out.notice or "")) is not same_route, out
+    assert app.yes_for == {}
+
+
+async def test_a_stop_held_off_by_a_teardown_is_told_to_call_again(slurm, monkeypatch):  # noqa: F811
+    """F4. BEFORE: "this call needs connect_facility to fakehpc first" — for a stop, with nothing left to stop."""
+    await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    _rebind_entry(slurm.app, tool="teardown_endpoint", target="")
+    st = await server._stop_endpoint(slurm.app, jobs="keep")
+    words = st.notice or ""
+    assert st.status == "busy" and st.reason == "call_in_flight", st
+    assert "a teardown_endpoint of fakehpc (endpoint fake-eid) is under way" in words, words
+    assert "call stop_endpoint again: with the endpoint torn down it answers down" in words, words
+    assert "connect_facility" not in words, words

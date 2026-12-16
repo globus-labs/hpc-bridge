@@ -659,23 +659,29 @@ installed plugin only when that version changes); git tags mark releases.
     moving the session from A (endpoint …), is under way (…) — nothing was sent. Once it has run, check which facility
     the session is bound to before repeating this call: it was for A, and so was any yes the user gave for it" (after
     a teardown: "this call needs connect_facility to A first"). A block's yes held off so, repeated on another
-    facility, states that facility's terms first (`AppCtx.yes_for` → `ask_again_on`, as the backstop's rule does). A
+    facility or route, states that facility's terms first (`AppCtx.yes_for` → `ask_again_on`, as the backstop's rule
+    does) — unless a connect's own answer has stated them to that agent since; a teardown drops it. A stop held off by
+    a teardown is told to call again (it answers down then), not to connect first. A
     warm block's poll is not held off: a block's admission answers its early cases, which send nothing, first, and a
     held-off one says the block as it stands (`block_state`), never "cold" for a warm one.
   - The guard is a try-lock: the check and the entry are one synchronous step on the event loop, so no call starts
     between a re-bind's check and its re-bind, and neither side ever waits, so nothing holds app.lock across a wait.
     Two re-binds keep the ordering they had under app.lock (a connect queued behind another resolves again; a
     teardown's ops refuse a connect), and a `teardown_endpoint` that only confirms a teardown under way awaits it and
-    is never busy. A re-bind refused for a call in flight holds NEW counted calls off for `jobs.REBIND_WAIT_S` (60 s)
-    after its last try ("… is waiting for the calls in flight to end"), so overlapping calls of several agents cannot
-    keep it out; the calls already running finish. Not counted: a nested entry of a call already counted, the re-bind
+    is never busy. A re-bind refused for a call in flight, that would move the session (`connect.would_rebind`:
+    read-only — a typo, a facility with two routes and none named, would not), holds NEW counted calls off for
+    `jobs.REBIND_WAIT_S` (60 s) after its last try ("… is waiting for the calls in flight to end"), so overlapping
+    calls of several agents cannot keep it out — never a stop or a cancel, which only reduce spend; the calls already
+    running finish. Not counted: a nested entry of a call already counted, the re-bind
     tool's own call, and background tasks (batch, campaign and swarm loops, the teardown's own ops), which are
     long-lived and would block a connect for good — a teardown that answered `tearing_down` clears the endpoint in its
     task after the guard is released. An entry older than `jobs.IN_FLIGHT_MAX_S` (300 s plus one sync-wait, 420 s by
     default: past the longest a tool call is built to run) is presumed stuck and blocks nothing more, so a hung call
-    cannot wedge the session — except a re-bind while it holds app.lock (a first SSH bootstrap's steps run up to 900 s
-    each there, and no call could send meanwhile anyway); the call-scoped endpoint stays as the backstop and refuses
-    such a call's later sends, as before.
+    cannot wedge the session — a re-bind at app.lock, waiting for it or holding it, by `jobs.REBIND_AT_LOCK_MAX_S`
+    instead (65 min: a first SSH bootstrap's four 900 s steps plus a tool call's 300 s; no call could send meanwhile
+    anyway), and every busy answer says the most the other call can still block. submit_job and open_campaign are
+    bound to their endpoint from the server's entry when one is bound, so the call-scoped endpoint, which stays the
+    backstop, covers their prologue's sends too.
   - Not covered (unchanged): `ensure_endpoint_up`'s steward and earlier-blocks reads after a block's admission (vault
     `Modules/jobs.md`, item 2), and the unbound campaign paths (`status('camp-…')`, the campaign loop's abort).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault

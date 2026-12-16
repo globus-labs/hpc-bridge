@@ -804,10 +804,10 @@ class EndpointStatus(_OmitsNullReason):
     # billed block is a spend only its coordinator may start; envelope_unit: a job the meter counts in this session's
     # open envelope bills in another unit than it).
     # busy: nothing was done — `reason` call_in_flight: teardown_endpoint while another counted tool call is still
-    # running (its tool, age and the most it can still block named: call again when it ends); or a stop, or a block's
-    # admission, while a connect_facility or a teardown is under way or waiting (where it takes the session named: once
-    # it has run, check where the session is bound before repeating — a block's yes then states the terms of a facility
-    # it moved to first) (jobs.rebind_guard).
+    # running (its tool, age and the most it can still block named: call again when it ends); or a block's admission
+    # while a connect_facility or a teardown is under way or waiting, a stop while one is under way (where it takes the
+    # session named: once it has run, check where the session is bound before repeating — a block's yes then states the
+    # terms of a facility it moved to first; a stop after a teardown answers down) (jobs.rebind_guard).
     status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                     "refused", "busy"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)

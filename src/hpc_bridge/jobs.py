@@ -622,28 +622,35 @@ def bound_call(app: AppCtx, *, facility: Any = None, endpoint: str | None = None
 class InFlight:
     """A tool call in flight (`AppCtx.calls_in_flight`): its tool, the facility and endpoint it is on, when it started
     — the words of a busy answer, never the call's arguments. A re-bind's (`rebind`) also names where it is taking the
-    session (`target`: the facility connect_facility was asked for; "" for a teardown), whether it holds app.lock now
-    (`holds_lock`: its bring-up, never presumed stuck meanwhile), and whether it is only waiting (`waiting`: refused for
-    a call in flight, it holds new calls off for REBIND_WAIT_S)."""
+    session (`target`: the facility connect_facility was asked for; "" for a teardown), whether it is at app.lock
+    (`at_lock`: waiting for it or holding it — its bring-up: bounded by REBIND_AT_LOCK_MAX_S, not IN_FLIGHT_MAX_S), and
+    whether it is only waiting (`waiting`: refused for a call in flight, it holds new calls off for REBIND_WAIT_S)."""
     tool: str
     name: str
     endpoint: str | None
     started: float   # time.monotonic()
     rebind: bool = False
     target: str | None = None
-    holds_lock: bool = False
+    at_lock: bool = False
     waiting: bool = False
 
 
 # The longest a tool call legitimately runs: the ~300 s every hpc-bridge call is built to end within (a client's tool
 # window), plus one full sync-wait for a command sent at its very end. An entry older than this is presumed stuck (a
-# hung call no client cancel reached): it no longer blocks, so a stuck call can never wedge the session. A re-bind is
-# kept while it holds app.lock (a first SSH bootstrap runs steps of up to 900 s there, under the lock every send waits
-# for: blocking calls meanwhile wedges nothing more than the lock already does).
+# hung call no client cancel reached): it no longer blocks, so a stuck call can never wedge the session.
 IN_FLIGHT_MAX_S = 300.0 + SYNC_WAIT_S
+# A re-bind at app.lock (waiting for it, or holding it for its bring-up: `rebind_at_lock`) blocks at most this long: a
+# first SSH bootstrap's four steps of up to 900 s each (the endpoint venv's build, endpoint_venv._BUILD_S; the working
+# venv's check, the start and the endpoint id, facility/remote._BOOTSTRAP_SSH_S), plus the 300 s a tool call is built
+# to run. Waiting for the lock or holding it, nothing could send meanwhile anyway (review round 2 of #380, F2/F6).
+REBIND_AT_LOCK_MAX_S = 4 * 900.0 + 300.0
 # How long a re-bind refused for a call in flight holds NEW counted calls off (`AppCtx.rebind_waiting`), from its last
 # try: overlapping calls of several agents can no longer keep it out for ever, and the calls already running finish.
 REBIND_WAIT_S = 60.0
+
+# The calls that only reduce spend: never held off by a re-bind that is only waiting (it may never happen), only by
+# one under way (review round 2 of #380, F1).
+SPEND_DOWN = frozenset({"stop_endpoint", "cancel"})
 
 # This context's re-bind (connect_facility, teardown_endpoint): its own calls neither count nor wait for it.
 REBINDING: contextvars.ContextVar[object | None] = contextvars.ContextVar("hpcb_rebinding", default=None)
@@ -654,29 +661,25 @@ COUNTED: contextvars.ContextVar[object | None] = contextvars.ContextVar("hpcb_co
 CALL_IN_FLIGHT = "call_in_flight"
 
 
-def _bound_of(c: InFlight) -> float | None:
-    """How long `c` blocks from its start at most, or None while it holds app.lock (its bring-up)."""
-    if c.holds_lock:
-        return None
-    return REBIND_WAIT_S if c.waiting else IN_FLIGHT_MAX_S
+def _bound_of(c: InFlight) -> float:
+    """How long `c` blocks from its start at most."""
+    return REBIND_AT_LOCK_MAX_S if c.at_lock else REBIND_WAIT_S if c.waiting else IN_FLIGHT_MAX_S
 
 
 def _still_blocks(c: InFlight, now: float) -> bool:
-    bound = _bound_of(c)
-    return bound is None or now - c.started < bound
+    return now - c.started < _bound_of(c)
 
 
-def in_flight_words(c: InFlight) -> str:
+def in_flight_words(c: InFlight, tool: str | None = None) -> str:
     """A busy answer's words: which call is in the way, on what, since when and until when at the latest; for a call
-    held off by a re-bind, where the re-bind is taking the session — and that a call for the facility it leaves is not
-    repeated where it lands without a look: the user's yes was for the first."""
+    (`tool`) held off by a re-bind, where the re-bind is taking the session — and that a call for the facility it leaves
+    is not repeated where it lands without a look: the user's yes was for the first. A stop held off by a teardown is
+    told to call again: there is nothing left to stop once it has run."""
     from .display import ago
 
     now = time.monotonic()
     on = f"{c.name} (endpoint {c.endpoint})" if c.endpoint else c.name
-    bound = _bound_of(c)
-    until = ("until its bring-up ends" if bound is None else
-             f"for at most {ago(c.started + bound - now)} more")
+    until = f"for at most {ago(c.started + _bound_of(c) - now)} more"
     if not c.rebind:
         return (f"a call on {on} is still running ({c.tool}, started {ago(now - c.started)} ago; it blocks {until}): "
                 "call again when it ends")
@@ -688,6 +691,9 @@ def in_flight_words(c: InFlight) -> str:
         move = f"a connect_facility to {c.target or c.name}, renewing the session's binding ({on}),"
     state = (f"is waiting for the calls in flight to end (asked {ago(now - c.started)} ago; it holds new calls {until})"
              if c.waiting else f"is under way (started {ago(now - c.started)} ago; it blocks {until})")
+    if c.target == "" and tool == "stop_endpoint":
+        return (f"{move} {state} — nothing was sent. Once it has run, call stop_endpoint again: with the endpoint torn "
+                "down it answers down")
     then = (f"this call needs connect_facility to {c.name} first" if c.target == "" else
             "check which facility the session is bound to before repeating this call")
     return (f"{move} {state} — nothing was sent. Once it has run, {then}: it was for {c.name}, and so was any yes the "
@@ -698,17 +704,18 @@ class CallInFlight(Exception):
     """A counted tool call refused at its entry: another call's re-bind is under way or waiting (`InFlight`, its
     words). Nothing was sent or written."""
 
-    def __init__(self, other: InFlight) -> None:
+    def __init__(self, other: InFlight, tool: str | None = None) -> None:
         self.other = other
-        super().__init__(in_flight_words(other))
+        super().__init__(in_flight_words(other, tool))
 
 
-def _blocking(app: AppCtx, *, rebind: bool) -> InFlight | None:
+def _blocking(app: AppCtx, *, rebind: bool, waiting: bool = True) -> InFlight | None:
     """What keeps a call of the other kind out: for a counted call (`rebind`), the oldest re-bind under way, else the
-    re-bind waiting; for a re-bind, the oldest counted call — each not yet past its bound."""
+    re-bind waiting (unless `waiting` is False: a call that only reduces spend); for a re-bind, the oldest counted call
+    — each not yet past its bound."""
     now = time.monotonic()
     live = [c for c in app.calls_in_flight.values() if c.rebind == rebind and _still_blocks(c, now)]
-    if not live and rebind and (w := app.rebind_waiting) is not None and _still_blocks(w, now):
+    if not live and rebind and waiting and (w := app.rebind_waiting) is not None and _still_blocks(w, now):
         return cast("InFlight", w)
     return min(live, key=lambda c: c.started, default=None)
 
@@ -727,8 +734,8 @@ def counts_in_flight(app: AppCtx, tool: str | None, name: str, endpoint: str | N
     if tool is None or _uncounted():
         yield
         return
-    if (other := _blocking(app, rebind=True)) is not None:
-        raise CallInFlight(other)
+    if (other := _blocking(app, rebind=True, waiting=tool not in SPEND_DOWN)) is not None:
+        raise CallInFlight(other, tool)
     key = object()
     app.calls_in_flight[key] = InFlight(tool, name, endpoint, time.monotonic())
     mark = COUNTED.set(key)
@@ -739,15 +746,21 @@ def counts_in_flight(app: AppCtx, tool: str | None, name: str, endpoint: str | N
         COUNTED.reset(mark)
 
 
-def counts_call(tool: str, waiting: Callable[..., Any]) -> Callable[[Any], Any]:
+def counts_call(tool: str, waiting: Callable[..., Any], *, binds: bool = False) -> Callable[[Any], Any]:
     """A server tool entry counted in flight for its WHOLE call (`counts_in_flight`), its prologue included — the
     bootstrap and the earlier-blocks read before submit_job's or open_campaign's bound entry, a stop's question.
-    Refused at its entry while a re-bind is under way or waiting, it answers `waiting(exc, app, *args, **kwargs)`."""
+    Refused at its entry while a re-bind is under way or waiting, it answers `waiting(exc, app, *args, **kwargs)`.
+    `binds`: with an endpoint bound at its entry, the call is bound to it from there (`bound_call`), so the backstop
+    covers the prologue's sends too (review round 2 of #380, F2); with none yet, its prologue brings one up and its
+    bound entry binds as before."""
     def deco(fn: Any) -> Any:
         @functools.wraps(fn)
         async def wrapped(app: AppCtx, *args: Any, **kwargs: Any) -> Any:
             try:
                 with counts_in_flight(app, tool, facility_key(app), app.state.endpoint_id):
+                    if binds and app.state.endpoint_id is not None:
+                        with bound_call(app):
+                            return await fn(app, *args, **kwargs)
                     return await fn(app, *args, **kwargs)
             except CallInFlight as exc:   # raised only at the entry: nothing of the call ran
                 return waiting(exc, app, *args, **kwargs)
@@ -758,17 +771,15 @@ def counts_call(tool: str, waiting: Callable[..., Any]) -> Callable[[Any], Any]:
 @contextlib.contextmanager
 def rebind_guard(app: AppCtx, tool: str, target: str) -> Iterator[InFlight | None]:
     """connect_facility's and teardown_endpoint's entry (`target`: where it takes the session — the facility asked for,
-    "" for a teardown): the counted call in flight that makes it busy (it then changes nothing, and waits — new counted
-    calls are held off REBIND_WAIT_S, `AppCtx.rebind_waiting`), or None — and from that same step to its end, the
-    re-bind is in flight: a counted call that starts meanwhile is refused (`counts_in_flight`). Another re-bind is not:
-    theirs is app.lock's ordering, as before."""
+    "" for a teardown): the counted call in flight that makes it busy (it then changes nothing; the caller holds new
+    calls off, `hold_new_calls`, only when it would re-bind), or None — and from that same step to its end, the re-bind
+    is in flight: a counted call that starts meanwhile is refused (`counts_in_flight`). Another re-bind is not: theirs
+    is app.lock's ordering, as before."""
     if REBINDING.get() is not None:   # inside a re-bind's own call already
         yield None
         return
     now = time.monotonic()
     if (other := _blocking(app, rebind=False)) is not None:
-        app.rebind_waiting = InFlight(tool, facility_key(app), app.state.endpoint_id, now, rebind=True, target=target,
-                                      waiting=True)
         yield other
         return
     app.rebind_waiting = None   # going ahead: under way now, it holds new calls off itself
@@ -783,20 +794,29 @@ def rebind_guard(app: AppCtx, tool: str, target: str) -> Iterator[InFlight | Non
         REBINDING.reset(mark)
 
 
+def hold_new_calls(app: AppCtx, tool: str, target: str) -> None:
+    """A re-bind refused for a call in flight, that would re-bind once it runs: NEW counted calls are held off for
+    REBIND_WAIT_S (`AppCtx.rebind_waiting`), so overlapping calls cannot keep it out — never a stop or a cancel
+    (`SPEND_DOWN`). A connect that would only answer a question or a refusal holds nothing off (round 2, F1)."""
+    app.rebind_waiting = InFlight(tool, facility_key(app), app.state.endpoint_id, time.monotonic(), rebind=True,
+                                  target=target, waiting=True)
+
+
 @contextlib.asynccontextmanager
-async def rebind_holds_lock(app: AppCtx) -> AsyncIterator[None]:
-    """Inside a re-bind, while it holds app.lock (connect's re-bind and bring-up): its entry is never presumed stuck
-    meanwhile (IN_FLIGHT_MAX_S) — no call could send while the lock is held anyway."""
+async def rebind_at_lock(app: AppCtx) -> AsyncIterator[None]:
+    """Inside a re-bind, from before it waits for app.lock to its release (connect's re-bind and bring-up): its entry
+    is bounded by REBIND_AT_LOCK_MAX_S, not IN_FLIGHT_MAX_S — waiting behind a long uncounted holder (run_shell's
+    bootstrap) or holding the lock, no call could send meanwhile anyway (round 2, F2)."""
     key = REBINDING.get()
     if key is None or key not in app.calls_in_flight:
         yield
         return
-    app.calls_in_flight[key] = replace(app.calls_in_flight[key], holds_lock=True)
+    app.calls_in_flight[key] = replace(app.calls_in_flight[key], at_lock=True)
     try:
         yield
     finally:
         if key in app.calls_in_flight:
-            app.calls_in_flight[key] = replace(app.calls_in_flight[key], holds_lock=False)
+            app.calls_in_flight[key] = replace(app.calls_in_flight[key], at_lock=False)
 
 
 def endpoint_changed_words(app: AppCtx, was: CallEndpoint | None, *, done: str = "nothing was sent") -> str:
