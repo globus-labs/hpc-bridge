@@ -231,6 +231,39 @@ installed plugin only when that version changes); git tags mark releases.
       @mention in the agent's words is broken (`@<!-- -->name`) so posting notifies nobody;
     - the duplicate search sends only hpc-bridge's own words (tool names and states, `issue_report.vocabulary`).
       The notice, the description and the skill now say: show the draft first, then search.
+  - review round 2 (simplified; proof `tests/test_report_issue_r2.py`, the reviewers' fresh corpus, fake values
+    only). Three layers, in order of trust:
+    - the values the session KNOWS to be private are authoritative, replaced case-insensitively to a fixed point:
+      - the local user, home and host, and the SSH user and HostName (`ssh -G` when the target names no user,
+        cached, off the event loop);
+      - the canary's user and node, each host's first label;
+      - every account of the profile, the blocks and the ledger, and the ledger's job ids;
+      - endpoint and task ids, and the facility names the user registered and their hosts;
+    - a few high-confidence, linear-time patterns:
+      - emails, IPs, UUIDs, URL userinfo;
+      - credentials (key=value tokenised, flags including `curl -u user:pw`, "password is X" prose, keys, long
+        hex/base64);
+      - ANY absolute path of two segments or more (system paths kept), after `:`, `=`, `file://`, `host:` or in a
+        PATH list, `C:/Users/…`, JSON-escaped and `%2F`-encoded paths, `~user`;
+      - one-line labels that never take a word of ours;
+      - hostnames under a domain, tightened so `logger.info(`, `self.name`, `np.int`, `README.en.md`,
+        `model.best.pt` and `settings.local.py` stay;
+    - the user's review of the whole draft, before anything is searched or posted (the description and the skill
+      also say: your own words and hpc-bridge's terms, never raw command or scheduler output or other people's
+      names).
+    - Learning from labels is gone. Round 1's "runs as X", "on X", "project X", "account X", table headers,
+      multi-line `-u` and `user=` in code over-reached and are removed. Round 1's corpus cases that leaned on them
+      are now scrubbed by known values.
+    - Linear time:
+      - every field and notice is read to 4,000 characters at whitespace BEFORE the scrub, the rest dropped;
+      - the draft runs in a thread (`asyncio.to_thread`);
+      - 100 KB of each adversarial shape now scrubs in about 0.1 s; round 1 took 97 s on 30 KB of `1.1.`.
+    - A failed self-registered facility is no longer published: `public` comes from provenance (the bound entry
+      came from the registry), and only then is its host spared.
+    - The footer counts only what stays visible after the cuts.
+    - The title is the first meaningful line, skipping fences, quotes and headings.
+    - Every `(?:^|\W)@name` is defused.
+    - Without a body file, the body goes through a quoted here-document (`--body-file - <<'HPCB_BODY'`).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers
