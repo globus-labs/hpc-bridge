@@ -2,7 +2,7 @@
 name: Bug report
 about: Something in hpc-bridge looks wrong (a wrong answer, two answers that contradict, a crash, a refusal that makes no sense). Same sections as an agent's report_issue draft.
 title: ''
-labels: ''
+labels: agent-report
 assignees: ''
 ---
 

@@ -498,8 +498,8 @@ installed plugin only when that version changes); git tags mark releases.
     anything shaped like a credential become `<user>`, `<home>`, `<account>`, `<job-id>`, `<email>`, `<host>`,
     `<ip>`, `<uuid>`, `<secret>`. The facility's public name is kept, and the body says what was replaced;
   - it never posts and runs no command. The answer carries the duplicate search (`gh issue list --repo
-    globus-labs/hpc-bridge --search "…" --state all`) and the post (`gh issue create … --title … --body-file …`, no
-    `--label` until the user decides on one). The body file is written 0600 in the plugin's data directory or
+    globus-labs/hpc-bridge --search "…" --state all`) and the post (`gh issue create … --label agent-report --title …
+    --body-file …`; the repo's `agent-report` label exists, and the issue template carries it). The body file is written 0600 in the plugin's data directory or
     hpc-bridge's state directory, never inside a git work tree. Its description carries the rule for a harness that
     never loads the skill: never post without the user's explicit yes; search for duplicates first. Without `gh`,
     or not signed in, the agent hands the user the text;

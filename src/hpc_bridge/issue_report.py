@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from .context import AppCtx
 
 REPO = "globus-labs/hpc-bridge"
+LABEL = "agent-report"   # the repo's label for these reports (created with the user's yes, 2026-12-16)
 NEW_ISSUE_URL = f"https://github.com/{REPO}/issues/new"
 RECENT_KEPT = 20           # the calls a session keeps for a report (AppCtx.recent_calls)
 SUMMARIES_SHOWN = 10       # the newest calls the body names, each by its one-line summary
@@ -1135,8 +1136,8 @@ def draft(app: AppCtx | None = None, *, doing: str, expected: str, happened: str
     terms = search_terms(f"{doing_c}\n{happened_c}", tools)
     search = f'gh issue list --repo {REPO} --search "{terms}" --state all'
     word = _heredoc_word(body)
-    create = (f"gh issue create --repo {REPO} --title {q(name)} --body-file {q(str(path))}" if path else
-              f"gh issue create --repo {REPO} --title {q(name)} --body-file - <<'{word}'")
+    create = (f"gh issue create --repo {REPO} --label {LABEL} --title {q(name)} --body-file {q(str(path))}" if path else
+              f"gh issue create --repo {REPO} --label {LABEL} --title {q(name)} --body-file - <<'{word}'")
     return IssueDraft(phase="drafted", title=name, body_file=str(path) if path else None, search_command=search,
                       create_command=create, log_excerpt=include_log_excerpt, scrubbed=dict(shown), body=body,
                       notice=_rule(path, why, word, include_log_excerpt, any(c.notice for c in calls)))

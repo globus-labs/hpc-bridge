@@ -10,7 +10,7 @@ What is proved here, on fake data only (no real username, account, job id, host 
 - the log excerpt is absent unless the call opts in, and bounded when it does;
 - the tool spawns no process (gh above all) and opens no network connection;
 - the body file is written outside any git work tree, 0600, and never inside the repo;
-- the answer carries the duplicate search and the `gh issue create` command (no --label), and the tool's own
+- the answer carries the duplicate search and the `gh issue create` command (labelled agent-report), and the tool's own
   description carries the rule for a harness that never loads the skill.
 """
 from __future__ import annotations
@@ -280,9 +280,8 @@ async def test_a_draft_is_scrubbed_written_outside_the_repo_and_carries_the_comm
     assert terms and all(c.isalnum() or c in " _-" for c in terms), terms
     assert "stop_endpoint" in terms.split(), terms
     argv = shlex.split(sc["create_command"])
-    assert argv == ["gh", "issue", "create", "--repo", "globus-labs/hpc-bridge", "--title", title,
-                    "--body-file", str(path)], argv
-    assert "--label" not in sc["create_command"]
+    assert argv == ["gh", "issue", "create", "--repo", "globus-labs/hpc-bridge", "--label", "agent-report",
+                    "--title", title, "--body-file", str(path)], argv
     notice = sc["notice"]
     assert "Nothing was posted" in notice and "explicit yes" in notice and "search_command" in notice
     assert "gh issue comment" in notice and "include_log_excerpt=true" not in notice   # no notices to offer yet
@@ -467,9 +466,9 @@ async def test_the_description_carries_the_rule_for_a_harness_that_never_loads_t
     assert set(tools["report_issue"].inputSchema["required"]) == {"doing", "expected", "happened"}
 
 
-def test_the_tool_never_names_a_label():
+def test_the_tool_labels_its_issue_agent_report():
     src = (REPO_ROOT / "src" / "hpc_bridge" / "issue_report.py").read_text()
-    assert "--label" not in src and "agent-report" not in src
+    assert 'LABEL = "agent-report"' in src
 
 
 def test_the_issue_template_has_the_draft_s_sections():
@@ -477,5 +476,5 @@ def test_the_issue_template_has_the_draft_s_sections():
     for head in ("## What happened", "## What was expected", "## What the agent was doing", "## Environment",
                  "## Recent tool calls", "## Log excerpt"):
         assert head in tpl, head
-    assert "labels:" in tpl and "agent-report" not in tpl.split("---", 2)[1]   # no label until the user decides
+    assert "labels: agent-report" in tpl.split("---", 2)[1]
 
