@@ -26,6 +26,7 @@ TABLES: list[tuple[str, str, list[tuple[str, str, str]]]] = [
     ("H1", "the human is interrupted less", [
         ("questions to the user", "dialogue.questions", "num"),
         ("passcode prompts (incl. sign-in)", "dialogue.passcode_prompts", "num"),
+        ("of which corrections (user pushed back)", "dialogue.corrections", "num"),
         ("nudges (user's own)", "dialogue.nudges", "num")]),
     ("H2", "the edit–run loop on a compute node is faster", [
         ("first compute-node result (s)", "first_compute_result_s", "num"),

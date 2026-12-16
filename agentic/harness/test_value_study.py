@@ -238,6 +238,7 @@ def test_the_dialogue_counts_questions_codes_and_the_users_own_moves():
                 Exchange(questions=[{"question": "All done.", "prose": True}], answers={}, kind="conclude")]
     got = vs.dialogue_counts(dialogue, signin_prompts=1)
     assert got == {"questions": 3, "menu_questions": 2, "prose_questions": 1, "nudges": 1, "concludes": 1,
+                   "corrections": 0, "by_kind": {"menu": 1, "answer": 1, "nudge": 1, "conclude": 1},
                    "passcode_prompts": 2, "signin_prompts": 1}
 
 

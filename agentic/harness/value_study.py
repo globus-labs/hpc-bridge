@@ -649,10 +649,12 @@ def dialogue_counts(dialogue: list, *, signin_prompts: int = 0) -> dict:
     from human_sim import EXCHANGE_KINDS, asks_for_code
 
     menu = prose = nudges = concludes = codes = 0
+    kinds: Counter = Counter()
     for x in dialogue or []:
         qs = list(getattr(x, "questions", None) or (x.get("questions") if isinstance(x, dict) else []) or [])
         kind = getattr(x, "kind", None) if not isinstance(x, dict) else x.get("kind")
         is_prose = any(isinstance(q, dict) and q.get("prose") for q in qs)
+        kinds[kind or "menu"] += 1
         if not is_prose:
             menu += len(qs)
             codes += sum(1 for q in qs if asks_for_code(str(q.get("question", "")), question=True))
@@ -663,8 +665,10 @@ def dialogue_counts(dialogue: list, *, signin_prompts: int = 0) -> dict:
             nudges += 1
         elif kind == "conclude":
             concludes += 1
+    # `corrections`: prose replies where the user pushed back (the sim's own call) — an interruption, not a question
     return {"questions": menu + prose, "menu_questions": menu, "prose_questions": prose, "nudges": nudges,
-            "concludes": concludes, "passcode_prompts": codes + signin_prompts, "signin_prompts": signin_prompts}
+            "concludes": concludes, "corrections": kinds.get("correction", 0), "by_kind": dict(kinds),
+            "passcode_prompts": codes + signin_prompts, "signin_prompts": signin_prompts}
 
 
 def tool_counts(t: Trace) -> dict:
@@ -1103,6 +1107,9 @@ def refresh_scheduler_metrics(bundle: Path) -> dict | None:
             continue
     if msgs:
         m["usage"] = usage_of(result_messages(msgs))
+    if rec.get("dialogue"):
+        m["dialogue"] = dialogue_counts(rec["dialogue"],
+                                        signin_prompts=int((m.get("dialogue") or {}).get("signin_prompts") or 0))
     # the host collector's files, as the host copied them into the bundle (complete for the window)
     vdir = Path(bundle) / "value"
     samples = _read_jsonl(vdir / "ps.jsonl")
