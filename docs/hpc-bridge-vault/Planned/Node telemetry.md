@@ -86,7 +86,7 @@ Each sample is a v1 event (`v`, `kind: sample`, `agent`, `seq`, `t`, `record`, `
 | CPU idle while billed | warning | live, and its job used under `CPU_IDLE_PCT` (5 %) of its CPUs in each of its last 5 samples, one stretch |
 | Not read lately / no sample yet / no sample lately | unknown | live, and our last successful read is older than `SILENT_PERIODS` (3) periods; or no sample read yet; or nothing for 3 periods before a read of ours that succeeded |
 
-Silence counts only after a read of ours that succeeded (a sleeping laptop is our silence). `unknown` is not a status: the page draws it in the secondary ink with a hollow "?" and says "unknown", nothing more. No flag's words say a node is down, dead or lost (a test pins it).
+Both idle rules speak of now, so they hold only while the newest sample is recent (read within 3 periods of now); stale samples say nothing of now, and silence is said instead. Silence counts only after a read of ours that succeeded (a sleeping laptop is our silence). `unknown` is not a status: the page draws it in the secondary ink with a hollow "?" and says "unknown", nothing more. No flag's words say a node is down, dead or lost (a test pins it).
 
 ## 4. The page
 
