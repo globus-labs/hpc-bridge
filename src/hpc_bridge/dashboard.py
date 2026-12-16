@@ -356,8 +356,10 @@ def serve(state_dir: Path, *, port: int, hours: float, note: str | None = None) 
     point at 127.0.0.1 (DNS rebinding) cannot read it. The caller runs it (`serve_forever`)."""
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:   # (http.server's name)
-            port = self.server.server_address[1]
-            if (self.headers.get("Host") or "").strip().lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            addr = self.server.server_address
+            port = addr[1] if isinstance(addr, tuple) and len(addr) > 1 else None
+            if port is None or (self.headers.get("Host") or "").strip().lower() not in (f"127.0.0.1:{port}",
+                                                                                       f"localhost:{port}"):
                 self.send_error(403)
                 return
             if self.path.split("?", 1)[0] not in ("/", "/index.html"):
