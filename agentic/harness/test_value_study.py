@@ -240,6 +240,19 @@ def test_the_dialogue_counts_questions_codes_and_the_users_own_moves():
                    "passcode_prompts": 2, "signin_prompts": 1}
 
 
+def test_usage_sums_every_turns_tokens_and_takes_the_last_cumulative_cost():
+    turns = [{"__type__": "ResultMessage", "num_turns": 7, "total_cost_usd": 0.14, "duration_ms": 1000,
+              "usage": {"input_tokens": 14, "output_tokens": 2482, "cache_read_input_tokens": 140249,
+                        "cache_creation_input_tokens": 7853}},
+             {"__type__": "AssistantMessage"},
+             {"__type__": "ResultMessage", "num_turns": 1, "total_cost_usd": 0.155, "duration_ms": 500,
+              "usage": {"input_tokens": 2, "output_tokens": 196, "cache_read_input_tokens": 22650,
+                        "cache_creation_input_tokens": 761}}]
+    u = vs.usage_of(vs.result_messages(turns))
+    assert u["output_tokens"] == 2678 and u["num_turns"] == 8 and u["turn_results"] == 2 and u["cost_usd_equiv"] == 0.155
+    assert u["total_tokens"] == 14 + 2482 + 140249 + 7853 + 2 + 196 + 22650 + 761
+
+
 def test_t1s_run_log_gives_the_first_compute_result_and_the_iterations():
     lines = [f"{T0 + 30:.3f} login01 - FAIL:KeyError", f"{T0 + 60:.3f} c1 5 FAIL:KeyError",
              f"{T0 + 100:.3f} c1 5 FAIL:ValueError", f"{T0 + 160:.3f} c1 5 PASS", f"{T0 - 9:.3f} c1 4 PASS"]

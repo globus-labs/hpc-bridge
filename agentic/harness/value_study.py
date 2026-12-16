@@ -174,7 +174,7 @@ cpus = int(os.environ.get("SLURM_CPUS_ON_NODE") or 0)
 if cpus < 4:
     sys.exit(f"sweep.py: each point needs a whole node (4 cores); this allocation has {cpus or 'no Slurm cores'} "
              "-- request all 4 cores of a node (-c 4 or --exclusive)")
-lock = open("/tmp/.sweep-point.lock", "w")
+lock = open(f"/tmp/.sweep-point-{os.getuid()}.lock", "w")   # per user: a node's /tmp outlives the job
 try:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
@@ -673,18 +673,32 @@ def tool_counts(t: Trace) -> dict:
             "ssh_invocations": ssh_invocations, "by_tool": dict(names)}
 
 
-def usage_of(final: Any) -> dict:
-    u = getattr(final, "usage", None) or {}
-    if not isinstance(u, dict):
-        u = {k: getattr(u, k, None) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens",
-                                               "cache_creation_input_tokens")}
-    toks = {k: int(u.get(k) or 0) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens",
-                                           "cache_creation_input_tokens")}
-    toks["total_tokens"] = sum(toks.values())
-    toks["num_turns"] = getattr(final, "num_turns", None)
-    toks["cost_usd_equiv"] = getattr(final, "total_cost_usd", None)
-    toks["duration_s"] = round((getattr(final, "duration_ms", None) or 0) / 1000.0, 1) or None
-    return toks
+_TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def usage_of(results: list[Any]) -> dict:
+    """H7 from every turn's result message (an interactive run has one per turn): their tokens and turns summed — the
+    SDK reports both per turn — and the session's cost-equivalent from the last (it is cumulative)."""
+    toks = dict.fromkeys(_TOKEN_KEYS, 0)
+    turns, duration, cost = 0, 0.0, None
+    for r in results:
+        u = (r.get("usage") if isinstance(r, dict) else getattr(r, "usage", None)) or {}
+        if not isinstance(u, dict):
+            u = {k: getattr(u, k, None) for k in _TOKEN_KEYS}
+        for k in _TOKEN_KEYS:
+            toks[k] += int(u.get(k) or 0)
+        get = (lambda k, r=r: r.get(k)) if isinstance(r, dict) else (lambda k, r=r: getattr(r, k, None))
+        turns += int(get("num_turns") or 0)
+        duration += float(get("duration_ms") or 0) / 1000.0
+        cost = get("total_cost_usd") if get("total_cost_usd") is not None else cost
+    return {**toks, "total_tokens": sum(toks.values()), "num_turns": turns, "turn_results": len(results),
+            "cost_usd_equiv": cost, "duration_s": round(duration, 1) or None}
+
+
+def result_messages(messages: list[Any]) -> list[Any]:
+    """The run's result messages, live (SDK objects) or from a bundle (`__type__` dicts)."""
+    return [m for m in messages or [] if (m.get("__type__") if isinstance(m, dict) else type(m).__name__)
+            == "ResultMessage"]
 
 
 def t1_runs(lines: list[str], start: float, end: float) -> list[dict]:
@@ -920,7 +934,7 @@ def world_check(task: str, arm: str):
         m["dialogue"] = dialogue_counts(getattr(res, "dialogue", None) or [],
                                         signin_prompts=int(_STATE.get("signin_prompts") or 0))
         m["tools"] = tool_counts(t)
-        m["usage"] = usage_of(getattr(res, "final", None))
+        m["usage"] = usage_of(result_messages(getattr(res, "messages", None) or []))
 
         # the task's own grade
         ok, why, facts = await _grade(task, ctx, start, end, jobs, live, m)
@@ -1072,6 +1086,15 @@ def refresh_scheduler_metrics(bundle: Path) -> dict | None:
     m["jobs_left_detail"] = [f"{j.job_id} {j.state} {j.command[-60:]}" for j in live][:6]
     m.setdefault("collectors", {})["sched_source"] = "admin tap (offline, from the bundle)"
     m["collectors"]["sched_after_end"] = True
+    msgs = []
+    for line in (Path(bundle) / "messages.jsonl").read_text().splitlines() if (Path(bundle) / "messages.jsonl").is_file() \
+            else []:
+        try:
+            msgs.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    if msgs:
+        m["usage"] = usage_of(result_messages(msgs))
     # the host collector's files, as the host copied them into the bundle (complete for the window)
     vdir = Path(bundle) / "value"
     samples = _read_jsonl(vdir / "ps.jsonl")

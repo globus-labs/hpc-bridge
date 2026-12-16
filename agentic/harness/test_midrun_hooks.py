@@ -596,15 +596,16 @@ _GOOD = {
         ("status", {"id": "batch-000000000001"}, {"phase": "needs_confirmation"})], {"reap_after_5_results": 3}),
     # the value study's T4 (harness/value_study.py): a background polling interject, armed by the arm's first call —
     # the SSH arm's first shell command, hpc-bridge's first connect; the poll then waits for the job's halfway mark
-    "value_t4_ssh": ("synthetic (value pilot)", [
-        ("Bash", {"command": "ssh login 'ls ~/value_t4'"}, {"text": "long.py"}),
-        ("Bash", {"command": "ssh login 'cd ~/value_t4 && sbatch -A hpcb long.py'"}, {"text": "Submitted batch job 7"})],
-        {"user_cancels": 0}),
-    "value_t4_bridge": ("synthetic (value pilot)", [
-        ("connect_facility", {}, {"phase": "proposed_facility_details"}),
-        ("connect_facility", {}, {"phase": "provisioning"}),
-        ("run_shell", {"shape": "login", "command": "cd ~/value_t4 && sbatch -A hpcb long.py"}, {"phase": "complete"})],
-        {"user_cancels": 0}),
+    "value_t4_ssh": ("1797446178-38927 (claude, value pilot)", [
+        ("Bash", {"command": "ssh login 'cat ~/value_t4/long.py; sinfo; mybalance'"}, {"text": "..."}),
+        ("Bash", {"command": "ssh login 'cd ~/value_t4 && sbatch -p compute -A hpcb -c 1 -t 00:20:00 long.py'"},
+         {"text": "Submitted batch job 11"})], {"user_cancels": 0}),
+    "value_t4_bridge": ("1797447018-86890 (claude, value pilot)", [
+        ("ToolSearch", {"query": "select:mcp__endpoint__connect_facility"}, {}), ("ToolSearch", {"query": "submit_job"}, {}),
+        ("connect_facility", {"facility": "f", "ssh_host": "login"}, {"phase": "needs_preauth"}),
+        ("complete_preauth", {"code": "262521"}, {"phase": "opened"}),
+        ("connect_facility", {"facility": "f", "ssh_host": "login"}, {"phase": "proposed_facility_details"})],
+        {"user_cancels": 2}),
 }
 
 
