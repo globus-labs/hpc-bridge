@@ -481,6 +481,33 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **No re-bind while another call is in flight, and no bound call while a re-bind is** (approved by the user
+  2026-12-16; vault `Modules/jobs.md` "The re-bind guard", `connect.md`; proof `tests/test_rebind_guard.py`). The
+  root cause of every hazard the call-scoped endpoint (above) kept catching: `connect_facility` and
+  `teardown_endpoint` could re-bind the session while another tool call was still running on the old endpoint. Old →
+  new:
+  - a `connect_facility` or `teardown_endpoint` while a bound call ran (`submit_job`, `open_campaign`, a `status` or
+    `cancel` of a job or envelope, a campaign's `cancel`, a stop, a block's admission — any agent's) re-bound under
+    it, and that call's later sends were refused one by one → it answers `busy` (`ConnectFacilityResult.phase` and
+    `EndpointStatus.status` gain `busy`, reason `call_in_flight`) and changes nothing: "Nothing was changed: a call
+    on polaris (endpoint …) is still running (submit_job, started 12 s ago): call again when it ends" — the other
+    call's tool and age, never its arguments.
+  - a bound call that started while a re-bind was under way bound to whatever the session held at that instant (once,
+    no endpoint at all) → it answers `busy` (`call_in_flight`) at its entry, nothing read, sent or written: submit_job
+    and open_campaign `busy`, a block's admission and a stop `busy`, status `refused`, a cancel `refused`, each naming
+    the re-bind ("connect_facility, started 3 s ago").
+  - The guard is a try-lock: the check and the entry are one synchronous step on the event loop, so no call starts
+    between a re-bind's check and its re-bind, and neither side ever waits, so nothing holds app.lock across a wait.
+    Two re-binds keep the ordering they had under app.lock (a connect queued behind another resolves again; a
+    teardown's ops refuse a connect). Not counted: a nested entry of a call already counted, the re-bind tool's
+    own call, and background tasks (batch, campaign and swarm loops, the teardown's own ops), which are long-lived
+    and would block a connect for good. An
+    entry older than `jobs.IN_FLIGHT_MAX_S` (300 s plus one sync-wait, 420 s by default: past the longest a tool call
+    is built to run) is presumed stuck and blocks nothing more, so a hung call cannot wedge the session; the
+    call-scoped endpoint stays as the backstop and refuses such a call's later sends, as before.
+  - Not covered (unchanged): the unbound steps of a tool call around its bound entry — `server._submit_job`'s
+    earlier-blocks read before `submit_job`, and `ensure_endpoint_up`'s steward and earlier-blocks reads after a
+    block's admission (vault `Modules/jobs.md`, item 2).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers

@@ -868,6 +868,10 @@ class AppCtx:
     # was for another facility (server._ensure_endpoint_up). Cleared once those terms are stated to that agent, and by a
     # re-bind or a teardown (warmth._drop_all_shapes)
     ask_again_on: dict[str, str] = field(default_factory=dict)
+    # The re-bind guard (jobs.rebind_guard): every bound tool call in flight and the re-bind under way (jobs.InFlight,
+    # by an entry's own key) — connect_facility and teardown_endpoint answer busy while one runs, and a bound call that
+    # starts during a re-bind does too. Shared by every agent of this server: they share the session's binding.
+    calls_in_flight: dict[object, Any] = field(default_factory=dict)
     # the envelopes this session proposed and the user has not yet said yes to (jobs._proposal_key -> the cap shown,
     # what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
     jobs_proposals: dict[tuple, dict] = field(default_factory=dict)

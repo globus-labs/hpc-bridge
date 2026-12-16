@@ -2099,13 +2099,19 @@ async def _connect_facility(
     the mailboxes of ended records an earlier process's stewards left are closed (stewards.close_ended), and the
     stewards' rotation starts (stewards.ensure_rotation: it ends at once with no open record to rotate for). A sleep
     since the last call renews the result streams first (warmth.note_wake; the next answer that carries session_spend
-    says it)."""
-    warmth.note_wake(app)
-    res = await connect._connect_facility(app, facility, ssh_host, details, route=route, run_login=_login_runner(app))
-    swarm_nodes.ensure_loop(app)
-    await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
-    stewards.ensure_rotation(app)   # an earlier process's records still open here: their credential kept fresh
-    return res
+    says it). While another tool call on the session is in flight it answers busy and changes nothing; from its check
+    to its end, a bound call that starts is refused (jobs.rebind_guard)."""
+    with jobmode.rebind_guard(app, "connect_facility") as other:
+        if other is not None:
+            return ConnectFacilityResult(phase="busy", reason=jobmode.CALL_IN_FLIGHT, facility=facility,
+                                         notice=f"Nothing was changed: {jobmode.in_flight_words(other)}.")
+        warmth.note_wake(app)
+        res = await connect._connect_facility(app, facility, ssh_host, details, route=route,
+                                              run_login=_login_runner(app))
+        swarm_nodes.ensure_loop(app)
+        await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
+        stewards.ensure_rotation(app)   # an earlier process's records still open here: their credential kept fresh
+        return res
 
 
 async def connect_facility(
@@ -2911,20 +2917,32 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
             if (cold.status != "needs_confirmation" and not _has_login_shape(app) and warmth._prune_left(app)):
                 cold = earlier.combined([cold, await _stop_mep(app, None)])
             return cold   # its session_spend is the session's: the boundary fills it (`_fills_spend`), not a scratch's
-    with jobmode.bound_call(app, facility=facility, endpoint=eid, name=name, given=True):
-        if (moved := _stop_moved(app)) is not None:   # bound elsewhere while its login was checked
-            return moved
-        if (ask := await _stop_question(app, "stop", given, agent, deadline=t0 + STOP_PRE_S)) is not None:
-            return ask   # nothing was changed: the one call that carries every answer acts
-        if (moved := _stop_moved(app)) is not None:   # bound elsewhere after its question: none of its answers acts
-            return moved
-        q, kept, cancelled, short = await _swarms_for_stop(app, swarms, "stop", agent, deadline=_stop_by(t0, "ends"))
-        if q is not None:
-            return q
-        if (moved := _stop_moved(app)) is not None:
-            return moved
-        st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
-        return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
+    try:
+        with jobmode.bound_call(app, facility=facility, endpoint=eid, name=name, given=True, tool="stop_endpoint"):
+            if (moved := _stop_moved(app)) is not None:   # bound elsewhere while its login was checked
+                return moved
+            if (ask := await _stop_question(app, "stop", given, agent, deadline=t0 + STOP_PRE_S)) is not None:
+                return ask   # nothing was changed: the one call that carries every answer acts
+            if (moved := _stop_moved(app)) is not None:   # bound elsewhere after its question: none of its answers acts
+                return moved
+            q, kept, cancelled, short = await _swarms_for_stop(app, swarms, "stop", agent,
+                                                               deadline=_stop_by(t0, "ends"))
+            if q is not None:
+                return q
+            if (moved := _stop_moved(app)) is not None:
+                return moved
+            st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
+            return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
+    except jobmode.CallInFlight as exc:   # a connect_facility or a teardown is under way: nothing of the stop ran
+        return _in_flight_status(app, exc, "Nothing was stopped")
+
+
+def _in_flight_status(app: AppCtx, exc: jobmode.CallInFlight | jobmode.InFlight, done: str) -> EndpointStatus:
+    """`busy`, reason call_in_flight (jobs.rebind_guard): another tool call is in flight — a re-bind for a stop that
+    starts, any bound call for a teardown — so nothing was done; the notice names that call's tool and age."""
+    words = str(exc) if isinstance(exc, jobmode.CallInFlight) else jobmode.in_flight_words(exc)
+    return EndpointStatus(status="busy", reason=jobmode.CALL_IN_FLIGHT, block_state=_standing_block(app, DEFAULT_SHAPE),
+                          endpoint_id=app.state.endpoint_id, spend_stopped=False, notice=f"{done}: {words}.")
 
 
 def _stop_moved(app: AppCtx) -> EndpointStatus | None:
@@ -3842,10 +3860,16 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
 async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
                              campaigns: str | None = None, swarms: str | None = None,
                              agent: Agent = IMPLICIT) -> EndpointStatus:
-    """teardown_endpoint (`_teardown_once`); a question it comes back with names the whole call (`_whole_call`)."""
-    st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
-    await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the teardown ended: its stewards' mailboxes
-    return _whole_call(st, "teardown", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
+    """teardown_endpoint (`_teardown_once`); a question it comes back with names the whole call (`_whole_call`).
+    While another tool call on the session is in flight it answers busy and changes nothing; from its check to its
+    end, a bound call that starts is refused (jobs.rebind_guard). Its own ops in the background are not counted."""
+    with jobmode.rebind_guard(app, "teardown_endpoint") as other:
+        if other is not None:
+            return _in_flight_status(app, other, "Nothing was torn down")
+        st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+        await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the teardown ended: its stewards' mailboxes
+        return _whole_call(st, "teardown", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns,
+                                            "swarms": swarms})
 
 
 async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
