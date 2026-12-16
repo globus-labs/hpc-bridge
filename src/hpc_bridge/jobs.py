@@ -37,6 +37,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import calendar
+import contextvars
+import functools
 import hashlib
 import json
 import math
@@ -86,7 +88,7 @@ from .models import (
     Submission,
     UnledgeredJob,
 )
-from .notices.phrases import personal_route_pointer
+from .notices.phrases import BUSY_IN_CALL_HEAD, BUSY_INTERNAL_HEAD, personal_route_pointer
 
 JOB_ID = re.compile(r"^job-[0-9a-f]{12}$")
 ENV_ID = re.compile(r"^env-[0-9a-f]{12}$")
@@ -237,6 +239,64 @@ BINDS = ("The envelope binds what hpc-bridge starts: submit_job's jobs, the comp
 
 class JobRefusal(ValueError):
     """submit_job's arguments cannot make a job (the reason is the text)."""
+
+
+# What a login-shape outcome is when it carries NO answer (`_no_answer`): the worker still warming, the command still
+# running past its sync-wait, the session's env still being built — nothing ran, or nothing came back yet.
+_NO_ANSWER_PHASES = ("cold_start", "running", "env_building")
+
+
+def _no_answer(out: Any) -> bool:
+    """Whether a login-shape outcome is no answer at all, so the same call later may get one: a phase of
+    `_NO_ANSWER_PHASES`, a dispatch that timed out (`failed`, exit 124: dispatch.failure_outcome), a task that lost its
+    worker or manager (`failed`, a WorkerLost / ManagerLost: batch's `_LOST`, the rule a batch row retries by — it
+    usually clears, review round 2), or hpc-bridge's own login session held by an earlier command (the busy-session
+    refusal: notices.phrases' BUSY_* heads). Anything else — no login stored, one Globus will not renew, a Globus API
+    error, a task that failed to execute — will not clear by waiting: a verdict, said in its own words (review round 1:
+    every such outcome had been `busy`, and an open envelope's next job met it again every time)."""
+    phase = getattr(out, "phase", "complete")
+    if phase in _NO_ANSWER_PHASES:
+        return True
+    notice = str(getattr(out, "notice", None) or "")
+    return phase == "failed" and (getattr(out, "exit_code", None) == 124 or batch._LOST.search(_text(out)) is not None
+                                  or notice.startswith((BUSY_INTERNAL_HEAD, BUSY_IN_CALL_HEAD)))
+
+
+def _sent_nothing(out: Any) -> bool:
+    """POSITIVE evidence that the login call never handed its command to a login worker: it gave up or refused before
+    any task was submitted — the cold check unanswered (`cold_start`), the session's env still building
+    (`env_building`), the busy-session refusal, or an outcome the server marked so (`ShellOutcome._sent_nothing`: its
+    session was never readied). Every other outcome without the command's own end marker may have run it — a command
+    still running, a timeout, a lost worker, a result stream that broke on this machine, a `complete` cut short, a
+    result over the size limit ("The command RAN") — and is never sent again (review round 2, S1: the old test of
+    "may have run" missed the broken stream, and a qdel ran twice)."""
+    if getattr(out, "_sent_nothing", False):
+        return True
+    phase = getattr(out, "phase", "complete")
+    if phase in ("cold_start", "env_building"):
+        return True
+    notice = str(getattr(out, "notice", None) or "")
+    return phase == "failed" and notice.startswith((BUSY_INTERNAL_HEAD, BUSY_IN_CALL_HEAD))
+
+
+def _unanswered_words(out: Any) -> str:
+    """Why a login-shape command came back without its own answer, in words about hpc-bridge's login channel — never
+    the cold login shape's "allocating nodes…", which reads as a compute block being allocated (#368)."""
+    phase = getattr(out, "phase", "complete")
+    notice = " ".join(str(getattr(out, "notice", None) or "").split())
+    if phase == "cold_start":
+        return "hpc-bridge's login channel is still starting: its login worker has not answered a check yet"
+    if phase == "env_building":
+        return "the login session's environment is still being built"
+    if phase == "running":
+        return "it is still running in hpc-bridge's login session, past its wait"
+    if notice.startswith((BUSY_INTERNAL_HEAD, BUSY_IN_CALL_HEAD)):
+        return "an earlier command of hpc-bridge's own still holds its login session"
+    if phase == "failed" and getattr(out, "exit_code", None) == 124:
+        return "the login channel timed out"
+    if phase == "failed" and batch._LOST.search(_text(out)) is not None:
+        return "the login worker was lost under it"
+    return notice[:300] or f"the login channel answered {phase}"
 
 
 def _now() -> float:
@@ -428,6 +488,171 @@ class Tick:
     busy: bool = False   # not read because a scheduler command of ours still holds the login channel: transient
 
 
+# ---- an SSH connection already open: the cancel's qdel/scancel and the meter's read, nothing else --------------------
+# Approved by the user (2026-12-15, #367/#368), narrowly: when hpc-bridge's login channel did not run one of these —
+# and there is positive evidence it never handed it on (`_sent_nothing`: never twice) — and a shared connection
+# (ControlMaster) to the SAME bound facility is ALREADY open (`ssh -O check` on its literal socket), it runs over that
+# — mux only: no config, BatchMode, ControlMaster=no, ProxyCommand=false, one bound for the checks and the run — and
+# every answer whose reading or cancel went there says so, with what came of it (`SSH_RIDES`). Never a new login, never
+# a prompt, never for anything else, never where no answer will say it (a background task: no ride list)
+# (facility.remote `SlurmFacility.over_open_master`). The master may be the user's or one hpc-bridge's own SSH left open
+# (ControlPersist): they share the path, so the words say "an SSH connection already open".
+SSH_FALLBACK_S = 60.0
+
+
+@dataclass(frozen=True)
+class Ride:
+    """One command sent over an SSH connection already open: the cancel's or the meter's read (`kind`: "cancel",
+    "read"), the host, and what came of it (`outcome`): "done" — its end marker came back; "none" — the connection
+    closed before anything ran (rc 255, no output): nothing was sent there; "may" — anything else, a bound that ran out
+    included: it may or may not have run (`cause`: why it did not come back)."""
+    kind: str
+    host: str
+    outcome: str
+    cause: str = ""
+
+
+# The rides of the current tool call that its answer must say (`says_ssh_rides`); None outside one — and in a background
+# task (`detached_context`), where no answer would say it, so nothing rides (review round 2, S4).
+class _Detached:
+    """The ride state of a background task (`DETACHED`): not None, so a tool entry it calls in turn never starts a
+    fresh ride list (`says_ssh_rides` passes it through), and not a list, so nothing rides (`_over_users_ssh`)."""
+
+    def __repr__(self) -> str:
+        return "DETACHED"
+
+
+DETACHED = _Detached()
+SSH_RIDES: contextvars.ContextVar[list[Ride] | _Detached | None] = contextvars.ContextVar("hpcb_ssh_rides",
+                                                                                          default=None)
+
+
+def detached_context() -> contextvars.Context:
+    """The context a background task is started in when a tool call starts it (a batch's, a campaign's, a swarm's loop,
+    a teardown's ops): the call's own, its ride list replaced by `DETACHED` — what the task reads later is said by no
+    answer, so it never rides an SSH connection, not even through a tool entry it calls in turn (review round 2, S4: a
+    batch loop's block admission had ridden into a list nobody read; round 3, T1: resetting to None let that entry,
+    `_ensure_endpoint_up`, start a fresh list)."""
+    ctx = contextvars.copy_context()
+    ctx.run(SSH_RIDES.set, DETACHED)
+    return ctx
+
+
+def says_ssh_rides(fn: Any) -> Any:
+    """A tool's entry (the outermost such call in a tool call): every scheduler read or cancel that went over an SSH
+    connection already open while it ran (`_over_users_ssh` → `SSH_RIDES`) is said in its answer's notice, once — the
+    stop's question, a proposal, an admission, a cancel by name and its read after it included (review round 1, E)."""
+    @functools.wraps(fn)
+    async def wrapped(*args: Any, **kwargs: Any) -> Any:
+        if SSH_RIDES.get() is not None:   # an outer entry's list, or a background task's DETACHED: passed through
+            return await fn(*args, **kwargs)
+        scope = SSH_RIDES.set([])
+        try:
+            out = await fn(*args, **kwargs)
+            got = SSH_RIDES.get()
+            rides = list(got) if isinstance(got, list) else []
+        finally:
+            SSH_RIDES.reset(scope)
+        return with_ssh_rides(out, rides)
+    return wrapped
+
+
+def ride_words(r: Ride) -> str:
+    """One ride, said with what came of it — never "was sent" beside "did not come back" (review round 2, S5)."""
+    where = f"an SSH connection already open to {r.host}"
+    if r.outcome == "done":
+        what = "The cancel was sent" if r.kind == "cancel" else "The scheduler was read"
+        return (f"{what} over {where}, as hpc-bridge's login channel did not run it; that connection's idle timer "
+                "restarts with it")
+    what = "The cancel" if r.kind == "cancel" else "The scheduler's read"
+    if r.outcome == "none":
+        return f"{what} could not go over {where} ({r.cause}): nothing was sent there"
+    tail = "it may or may not have reached the scheduler" if r.kind == "cancel" else "nothing was read"
+    return (f"{what} was tried over {where}, as hpc-bridge's login channel did not run it, and did not come back "
+            f"({r.cause}): {tail}")
+
+
+def with_ssh_rides(out: Any, rides: list[Ride]) -> Any:
+    """`out` with each ride of `rides` said in its notice (once each; an answer with no notice is returned as it is)."""
+    if not rides or not hasattr(out, "notice"):
+        return out
+    words = " ".join(f"({ride_words(r)}.)" for r in dict.fromkeys(rides))
+    out.notice = f"{out.notice} {words}" if out.notice else words
+    return out
+
+
+@dataclass
+class ViaSsh:
+    """What became of a command an SSH connection already open was asked to run: its output (`text`, stdout then
+    stderr), the host, and its `outcome` — a `Ride`'s ("done", "may", "none"), or "refused" (nothing tried: `cause`)."""
+    text: str
+    host: str
+    outcome: str
+    cause: str = ""
+
+
+def _ssh_host(facility: Any) -> str:
+    """The name a ride over `facility`'s connection is said with: its target's alias (or host), else "the facility"."""
+    t = getattr(getattr(facility, "cli", None), "target", None)
+    return str(getattr(t, "ssh_alias", None) or getattr(t, "host", None) or "the facility")
+
+
+async def _over_users_ssh(app: AppCtx, cmd: str, *, kind: str, start: str, marker: str, facility: Any,
+                          endpoint: str | None) -> ViaSsh | None:
+    """`cmd` — the cancel's qdel/scancel of our job ids, or the meter's read (`kind`), which hpc-bridge's login channel
+    never handed on (`_sent_nothing`) — over an SSH connection already open to the facility it was meant for
+    (`facility`, `endpoint`: read by the caller first of all); None when that facility has no SSH, none is open, or no
+    answer will say it (no ride list: outside a tool call, or a background task's `DETACHED` — review rounds 2–3, S4,
+    T1): nothing was sent. If the session was bound elsewhere meanwhile, nothing is sent and it says so (outcome
+    "refused": review round 1, C). Every attempt is recorded with what came of it (`Ride`, review round 2, S2/S5): done
+    only when `marker` came back; nothing sent only when ssh failed (rc 255) AND the script's `start` marker — printed
+    before any scheduler command — never came back (review round 3, T3: the master can die after the qdel ran); anything
+    else — a bound that ran out included — may have run."""
+    run = getattr(facility, "over_open_master", None)
+    rides = SSH_RIDES.get()
+    if run is None or not isinstance(rides, list):
+        return None
+    if app.facility is not facility or app.state.endpoint_id != endpoint:
+        return ViaSsh("", "", "refused",
+                      "the session was bound to another facility meanwhile: nothing was sent over SSH")
+    try:
+        got = await run(cmd, timeout=SSH_FALLBACK_S, kept=app.pinned_masters)
+    except Exception as exc:  # noqa: BLE001 - its bound ran out, ssh itself failed: said, never raised
+        cause = (f"it ran past its {SSH_FALLBACK_S:.0f} s bound" if isinstance(exc, TimeoutError) else
+                 " ".join(f"{type(exc).__name__}: {exc}".split())[:200])
+        rides.append(Ride(kind, _ssh_host(facility), "may", cause))
+        return ViaSsh("", _ssh_host(facility), "may", cause)
+    if got is None:
+        return None
+    host, rc, out, err = got
+    text = f"{out or ''}\n{err or ''}"
+    said = " ".join((err or "").split())[-200:]
+    if marker in text:
+        outcome, cause = "done", ""
+    elif rc == 255 and start not in text:   # ssh failed before the script's first line came back: nothing ran
+        outcome, cause = "none", said or "the connection closed before anything ran"
+    else:
+        outcome, cause = "may", f"exit {rc}" + (f": {said}" if said else "")
+    rides.append(Ride(kind, host, outcome, cause))
+    return ViaSsh(text, host, outcome, cause)
+
+
+# The cancel's script's first line, printed before any scheduler command (`_scancel`, `_over_users_ssh`'s `start`).
+CANCEL_BEGIN = "HPCB_CANCEL_BEGIN"
+
+
+def _read_start(sched: str) -> str:
+    """The meter's read's first line, printed before any scheduler command: QSTAT_MARK / SACCT_MARK (`_over_users_ssh`'s
+    `start`)."""
+    return meter.QSTAT_MARK if sched == "pbs" else meter.SACCT_MARK
+
+
+def _refused_ride(ssh: ViaSsh | None) -> str:
+    """A ride refused before anything was tried (a re-bind), said beside the login channel's own words; "" else (a
+    ride that was tried is said by the answer itself: `SSH_RIDES`)."""
+    return f"; {ssh.cause}" if ssh is not None and ssh.outcome == "refused" else ""
+
+
 def _state_of(r: meter.Reading, row: dict[str, Any]) -> str:
     if r.source in ("missing", "squeue"):   # not read: the ledger's state stands
         return str(row.get("state"))
@@ -454,9 +679,12 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float)
         return False
     state = _state_of(r, j)
     upd = {"charged": r.charged, "committed": r.committed, "meter_source": r.source, "sched_state": r.state,
-           "metered_at": now, "array_counts": json.dumps(r.counts), "state": state, "reason": r.reason}
+           "array_counts": json.dumps(r.counts), "state": state, "reason": r.reason}
     if r.source not in ("missing", "squeue"):   # read: its exit code only once it ended with one (None until)
         upd["exit_code"] = r.exit_code
+        # when the meter last READ it: a reading that did not list it (a failed one makes every job `missing`) never
+        # moves it, so a stale view says its true age (`_last_read`, #368)
+        upd["metered_at"] = now
     if state not in JOB_LIVE and not j.get("ended_at"):
         upd["ended_at"] = now
     led.update_job(j["id"], **upd)
@@ -521,7 +749,9 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     their last count (review B3). `also_known`: jobs being adopted right now — counted by their reservation, not again
     as unledgered. `wait_s`: how long to wait for the login channel while an earlier scheduler command of ours still
     holds it (`_login_free`); a read the channel kept from running, or one still running past its own sync-wait, is
-    `busy` — transient, never a verdict."""
+    `busy` — transient, never a verdict. A read the login channel certainly did not send goes over an SSH connection
+    already open to the same facility, when there is one (`_over_users_ssh`; the tool's answer says so)."""
+    facility, endpoint = app.facility, app.state.endpoint_id   # the ones this read is for (`_over_users_ssh`)
     led = _ledger(app)
     fac = facility_key(app)
     all_envs = led.envelopes(facility=fac)
@@ -544,11 +774,18 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
         return Tick(False, error=f"{type(exc).__name__}: {exc}")
     raw = _text(out)
     if meter.END_MARK not in raw:
-        # its own read still running past the sync-wait, or the channel taken again meanwhile: the next call reads it
-        busy = getattr(out, "phase", None) == "running" or (batch.login_busy is not None
-                                                             and batch.login_busy(app) is not None)
-        return Tick(False, error=(getattr(out, "notice", None) or raw.strip()[-200:]
-                                  or "the login shape did not answer"), busy=busy)
+        # in words about hpc-bridge's login channel, never the cold login shape's "allocating nodes…" (#368)
+        why = (_unanswered_words(out) if _no_answer(out) else (
+            getattr(out, "notice", None) or raw.strip()[-200:] or "the login shape did not answer"))
+        # an SSH connection already open reads it — only when the login channel certainly sent nothing (r1, B)
+        ssh = (await _over_users_ssh(app, cmd, kind="read", start=_read_start(sched), marker=meter.END_MARK,
+                                     facility=facility, endpoint=endpoint) if _sent_nothing(out) else None)
+        if ssh is None or ssh.outcome != "done":
+            # its own read still running past the sync-wait, or the channel taken again meanwhile: the next call reads
+            busy = getattr(out, "phase", None) == "running" or (batch.login_busy is not None
+                                                                 and batch.login_busy(app) is not None)
+            return Tick(False, error=why + _refused_ride(ssh), busy=busy)
+        raw = ssh.text
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     now = _now()
     t = Tick(True)
@@ -628,6 +865,17 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
 
 
 # ---- views -----------------------------------------------------------------------------------------------------------
+
+def _last_read(at: Any, now: float) -> str:
+    """How old a stale answer's view is, from the ledger's own timestamp of the last reading that worked (a job's or an
+    envelope's `metered_at`): "last read 1 h 24 m ago" — or that nothing has read it yet."""
+    if at is None:
+        return "nothing has read it yet"
+    s = max(0, int(now - float(at)))
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    age = (f"{d} d {h} h" if d else f"{h} h {m} m" if h else f"{m} m" if m else f"{s} s")
+    return f"last read {age} ago"
+
 
 def _hms(secs: float | None) -> str | None:
     if not secs:
@@ -757,8 +1005,12 @@ def _bills_note(info: EnvelopeInfo, *, inside: bool = False) -> str:
     """What still bills: every job that can — an ended one with nothing committed is counted in `spent`, not listed
     here (the demo of 2026-11-03 listed a CANCELLED job "+ 0"). `inside`: the envelope holds a block reservation
     (`_holds_block`), so a session block beside it was not confirmed before it opened."""
-    live = [j for j in info.jobs if j.committed > 0 or j.state in ("RUNNING", "PENDING", "HELD", "RESERVED")]
-    parts = [f"{j.job_id} ({j.native_id or 'not submitted'}, {j.state}"
+    live = [j for j in info.jobs if (j.committed > 0 or j.state in ("RUNNING", "PENDING", "HELD", "RESERVED"))
+            and j.state != "ENDED"]
+    # an ended job waiting for a reading bills nothing more: it is held, as last read, until the accounting lists it
+    parts = [f"{j.job_id} ({j.native_id}) has ended; up to {fig_up(j.charged + j.committed)} is held until the "
+             "accounting lists it" for j in info.jobs if j.state == "ENDED" and j.committed > 0]
+    parts += [f"{j.job_id} ({j.native_id or 'not submitted'}, {j.state}"
              + (", adopted, no envelope deadline" if j.unheld else
                 ", adopted, no time limit of its own: counted only to the deadline" if j.source == "adopt" else "")
              + (f", held by a site limit: {j.reason}" if j.state == "PENDING" and site_limit(j.reason) else "")
@@ -1576,6 +1828,9 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
     """What the jobs hpc-bridge did not start hold on this facility right now — the reading a NEW envelope's proposal
     stands on (live 2026-11-01: a proposal at exactly the job's worst case, a leftover job of the user's counted by the
     yes, and the yes refused itself). (read, those jobs as the meter counts them, why not read). `wait_s`: as tick's."""
+    # the facility and endpoint this read is for, read first of all — before the wait for a busy channel, which a
+    # connect_facility can land during (`_over_users_ssh`; review round 2, S3)
+    facility, endpoint = app.facility, app.state.endpoint_id
     if not _can_reach(app):
         return False, [], "no login channel"
     if wait_s > 0 and (held := await _login_free(app, wait_s)) is not None:
@@ -1594,7 +1849,12 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
         return False, [], f"{type(exc).__name__}: {exc}"
     raw = _text(out)
     if meter.END_MARK not in raw:
-        return False, [], raw.strip()[-200:] or "the login shape did not answer"
+        why = _unanswered_words(out) if _no_answer(out) else raw.strip()[-200:] or "the login shape did not answer"
+        ssh = (await _over_users_ssh(app, cmd, kind="read", start=_read_start(sched), marker=meter.END_MARK,
+                                     facility=facility, endpoint=endpoint) if _sent_nothing(out) else None)   # (r2 S1)
+        if ssh is None or ssh.outcome != "done":
+            return False, [], why + _refused_ride(ssh)
+        raw = ssh.text
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     read_at = _now()
     since = meter.window(view, read_at, read_at)   # the envelope opens now at the earliest: nothing ended before counts
@@ -1759,22 +2019,44 @@ def open_envelope(app: AppCtx, req: EnvelopeRequest, p: Proposal, *, account: st
 
 
 async def first_reading(app: AppCtx, e: dict[str, Any], *, call: str, done: str
-                        ) -> tuple[dict[str, Any], tuple[str, str] | None]:
+                        ) -> tuple[dict[str, Any], tuple[str, str] | None, Tick]:
     """The meter reads before anything is admitted: the first admission into an envelope waits for ONE reading of what
-    else the user runs (review B3). (the envelope as read now, None) — or, when it has never been read and this read
-    failed, (it, (reason, words)): `busy`, transient (login_channel_busy: hpc-bridge's own channel; meter_unread: the
-    accounting), the yes kept on the open envelope — never a new spend question (review 2026-12, E1)."""
+    else the user runs (review B3). (the envelope as read now, None, this call's tick) — or, when it has never been read
+    and this read failed, (it, (reason, words), the tick): `busy`, transient (login_channel_busy: hpc-bridge's own
+    channel; meter_unread: the accounting), the yes kept on the open envelope — never a new spend question (review
+    2026-12, E1). The tick says whether THIS call read the scheduler (`_unread_refusal`)."""
     t = await tick(app, envelope_ids=[e["id"]], wait_s=LOGIN_BUSY_WAIT_S)
     e = _ledger(app).envelope(e["id"]) or e
     if t.ok or e.get("metered_at"):
-        return e, None
+        return e, None, t
     reason, why = (("login_channel_busy", f"hpc-bridge's login channel is busy ({t.error or 'no answer'})") if t.busy
                    else ("meter_unread", f"the scheduler's accounting could not be read just now "
                                          f"({t.error or 'no answer'})"))
     return e, (reason, wait_words(e, f"{why}, and envelope {e['id']} admits nothing until what else the user runs has "
                                      "been read once", call=call, done=done,
                                   tail="" if t.busy else (" If it keeps answering this, the accounting is down: tell "
-                                                          "the user." + close_words(e))))
+                                                          "the user." + close_words(e)))), t
+
+
+def _fits_at_last_charge(led: Ledger, e: dict[str, Any], need: float) -> bool:
+    """Whether a job needing `need` would fit in envelope `e` were every hold that rests on the meter's last view only
+    what that view says it had charged — the least each can hold, which a reading that finds it ended would show. (A
+    live job's hold as last read IS its worst case: what it charged plus what it can still bill; so "it would fit at
+    their last read values" can only mean at what they had charged.) Those holds: its live jobs with a scheduler id
+    (not a reservation, a campaign's or a swarm's, which hold their worst case whatever is read: `NOT_TICKED`), and the
+    jobs hpc-bridge did not start that it counted. When even that does not fit, no reading can make room: the refusal
+    is the envelope's (envelope_exhausted, #368)."""
+    held = 0.0
+    for j in led.jobs(envelope_id=e["id"]):
+        # a live job, or one that ended and waits for a reading (`_end_unlisted`): a reading may free its hold (r2, R2)
+        if ((j.get("state") in JOB_LIVE or j.get("state") == "ended") and j.get("native_id")
+                and j.get("source") not in NOT_TICKED):
+            held += float(j.get("charged") or 0.0)
+        else:
+            held += job_hold(j)
+    un = json.loads(e.get("unledgered") or "[]")
+    held += sum(float(u.get("charged") or 0.0) for u in _counted(un, str(e.get("unit") or UNIT)))
+    return math.isfinite(held) and held + float(need) <= float(e["cap"]) + 1e-9
 
 
 def wait_words(e: dict[str, Any], why: str, *, call: str, done: str, tail: str = "") -> str:
@@ -1815,6 +2097,7 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}-{secrets.token_hex(6)}"
 
 
+@says_ssh_rides
 async def submit_job(app: AppCtx, *, command: Any = None, session_id: str = "default", account: Any = None,
                      partition: Any = None, nodes: Any = None, cores: Any = None, memory_gb: Any = None,
                      gpus: Any = None, whole_node: Any = None, walltime: Any = None, array: Any = None,
@@ -2073,7 +2356,7 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
     if spec.walltime_s > deadline - _now():
         return _refused(f"the job's walltime ({_hms(spec.walltime_s)}) does not fit before envelope {e['id']}'s "
                         f"deadline ({iso_utc(deadline)}): it could never finish")
-    e, wait = await first_reading(app, e, call="submit_job", done="submitted")
+    e, wait, read = await first_reading(app, e, call="submit_job", done="submitted")
     if wait is not None:
         return JobStatus(phase="busy", reason=wait[0], terms=terms, envelope=envelope_info(app, e), notice=wait[1])
     if (why := unit_refusal(e, spec.unit, call="submit_job")) is not None:   # a yes cannot fix it: refused
@@ -2089,19 +2372,39 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
                         min_charge_h=spec.min_charge_h, deadline=deadline,
                         env=json.dumps(spec.env_rec) if spec.env_rec else None)
     except EnvelopeExhausted as exc:
+        if not read.ok and math.isfinite(exc.held) and _fits_at_last_charge(led, e, spec.worst_case):
+            # refused ONLY because jobs this call could not read are held at their worst case (#368): busy, the yes
+            # kept — a reading that finds some of them ended may make room — never a new spend question
+            info = envelope_info(app, led.envelope(e["id"]) or e)
+            return JobStatus(phase="busy", reason="meter_unread", terms=terms, envelope=info, notice=wait_words(
+                e, f"the scheduler could not be read just now ({read.error or 'no answer'}), and until it is, "
+                   f"envelope {e['id']} holds its jobs at their worst case: {fig_up(exc.held)} of {fig(exc.cap)} "
+                   f"{info.unit}, where this job needs {fig_up(exc.need)}. It would fit if a reading finds some of "
+                   "them ended", call="submit_job", done="submitted",
+                tail=" If it keeps answering this, the accounting is down: tell the user (they may raise the cap "
+                     "instead)." + close_words(e)))
         led.update_envelope(e["id"], state="exhausted")
         info = envelope_info(app, led.envelope(e["id"]) or e)
         if not math.isfinite(exc.held):   # the ledger failed closed on a hold it cannot read: said, never a figure
             return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=info,
                              notice=f"{unreadable_hold(e)} Nothing was submitted.")
+        ended_hold = sum(job_hold(j) - float(j.get("charged") or 0.0) for j in led.jobs(envelope_id=e["id"])
+                         if j.get("state") == "ended")
+        ask = ("Ask the user: raise the cap (submit_job(…, envelope={cap: …}, confirm_spend=True)) or wait for jobs to "
+               "end — never split the work to fit.")
+        if ended_hold > 0 and exc.held - ended_hold + exc.need <= exc.cap + 1e-9:
+            # what blocks it is jobs that have ended but wait for a reading (their hold, as last read): a reading that
+            # lists them frees it — wait for one before asking the user (review round 2, R3)
+            ask = (f"Its ended jobs still hold up to {fig_up(ended_hold)} until the accounting lists them, and this "
+                   f"job would fit without that: wait for a reading (status('{e['id']}') shortly), then call "
+                   "submit_job again — ask the user to raise the cap only if it still does not fit. Never split the "
+                   "work to fit.")
         return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=info,
                          notice=(f"Envelope {e['id']} is exhausted for this job: {fig_up(exc.held)} of {fig(exc.cap)} "
                                  f"{info.unit} is held and this job needs {fig_up(exc.need)} ({spec.basis}); "
                                  f"{fig_down(info.remaining)} is left, so the cap would have to be at least "
                                  f"{fig_up(exc.held + exc.need)}. What still bills: "
-                                 f"{_bills_note(info, inside=_holds_block(app, e))}. Nothing was "
-                                 "submitted. Ask the user: raise the cap (submit_job(…, envelope={cap: …}, "
-                                 "confirm_spend=True)) or wait for jobs to end — never split the work to fit."
+                                 f"{_bills_note(info, inside=_holds_block(app, e))}. Nothing was submitted. {ask}"
                                  + _unledgered_note(info)))
     except EnvelopeNotOwned:
         return JobStatus(phase="needs_confirmation", reason="envelope_new_session", terms=terms,
@@ -2199,7 +2502,7 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
 # ---- status and cancel of job- and env- ids --------------------------------------------------------------------------
 
 _PHASE = {"reserved": "queued", "submit_unknown": "queued", "held": "queued", "queued": "queued", "running": "running",
-          "done": "done", "failed": "failed", "cancelled": "cancelled", "refused": "refused"}
+          "done": "done", "failed": "failed", "cancelled": "cancelled", "refused": "refused", "ended": "ended"}
 
 
 def _status_refused(ident: str, why: str) -> BatchStatus:
@@ -2207,6 +2510,7 @@ def _status_refused(ident: str, why: str) -> BatchStatus:
                        notice=f"status refused: {why}")
 
 
+@says_ssh_rides
 async def status(app: AppCtx, ident: str) -> BatchStatus:
     led = _ledger(app)
     if not (JOB_ID.match(ident) or ENV_ID.match(ident)):
@@ -2229,9 +2533,14 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
         row = led.job(ident) or row
         info = job_info(row, app)
         note = f"{ident} ({row.get('native_id') or 'not submitted'}): {info.state}"
-        if info.reason:
-            note += f" ({info.reason})"
-        note += f"; charged {fig(info.charged)} {info.unit}, up to {fig_up(info.committed)} more."
+        if info.state == "ENDED":   # ended, how not known (`_end_unlisted`): held as last read, never "more" (r2, R3)
+            note = (f"{ident} ({row.get('native_id')}) has ended — the scheduler lists it no more, and it is not known "
+                    "whether the cancel or the job itself ended it; up to "
+                    f"{fig_up(info.charged + info.committed)} {info.unit} is held until the accounting lists it.")
+        else:
+            if info.reason:
+                note += f" ({info.reason})"
+            note += f"; charged {fig(info.charged)} {info.unit}, up to {fig_up(info.committed)} more."
         if info.state == "PENDING" and info.reason and site_limit(info.reason):
             note += _limit_words(info.reason, ident)
         elif (info.state == "PENDING" and row.get("native_id") and t.ok and _can_reach(app)
@@ -2241,19 +2550,23 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
               and (estimate := await queues.while_queued(app, str(row["native_id"]), batch.login_reader(app, bound),
                                                          array=bool(row.get("array_spec"))))):
             note += " " + estimate.strip()
+        # the accounting the meter reads for THIS job: its own scheduler, whatever is bound now (#368; review r1, K)
+        tool = "qstat" if (row.get("scheduler") or scheduler_of(app)) == "pbs" else "sacct"
+        if not t.ok:
+            # its row's metered_at: the last reading that listed it (one that did not never writes it: record_reading)
+            note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
+                     f"{_last_read(row.get('metered_at'), _now())}.)")
         if info.meter_source in ("missing", "squeue"):
-            note += (" sacct did not list it" + (" (it could not be read: " + t.error + ")" if t.error and not t.ok
-                                                 else "") + ": it is counted at its full walltime until sacct does.")
-        if not t.ok and info.meter_source not in ("missing", "squeue"):
-            note += f" (Not read just now: {t.error}; this is the ledger's last view.)"
+            note += (f" {tool} did not list it: it is counted at its full walltime until {tool} does." if t.ok else
+                     f" Until {tool} lists it, it is counted at its full walltime.")
         said = await _steward_words(app, row)
         return BatchStatus(kind="job", phase=_PHASE.get(str(row["state"]), "queued"), job=info,  # type: ignore[arg-type]
                            envelope=envelope_info(app, e) if e else None, notice=note + said + env_said + extra)
     e = led.envelope(ident)
     if e is None:
         return _status_refused(ident, f"no envelope {ident} in the ledger")
-    if e.get("facility") == facility_key(app):
-        await tick(app, envelope_ids=[ident])
+    t = (await tick(app, envelope_ids=[ident]) if e.get("facility") == facility_key(app)
+         else Tick(False, error="the envelope's facility is not the one bound here"))
     await stewards.close_ended(app, budget_s=stewards.STATUS_S)
     e = led.envelope(ident) or e
     einfo = envelope_info(app, e)
@@ -2263,6 +2576,10 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
             f"{_bills_note(einfo, inside=_holds_block(app, e))}."
             + ("" if einfo.owned else " Another session approved it: admitting more needs the user's yes again.")
             + _unledgered_note(einfo))
+    if not t.ok and (e.get("metered_at") or _has_login_shape(app)):   # (a facility endpoint's is never read)
+        # its metered_at: the last reading that worked (a failed one never writes it)
+        note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
+                 f"{_last_read(e.get('metered_at'), _now())}.)")
     phase = einfo.state if einfo.state != "proposed" else "open"
     return BatchStatus(kind="envelope", phase=phase, envelope=einfo, notice=note + extra)
 
@@ -2327,10 +2644,18 @@ class Cancelled:
     """What the scheduler said to a cancel. What the cancel DID is read from each job's state after it (`_cancel_words`)
     — scancel answers rc 0 for a job that had already ended (probe r1). `failed`: what it said of each id it was sent
     and did not cancel, when it answered non-zero (`_said_by_id`: an id it said nothing of went, as did one it said had
-    already ended). `error`: the login call itself failed — nothing was sent, a cancel by name neither."""
+    already ended). `error`: the cancel failed as a whole (the login call raised, or did not run it). `unrun`: the login
+    channel did not run the cancel to its end (#367) — why, in words about the channel (`_unanswered_words`), with
+    `maybe_sent` unless there is positive evidence nothing was sent (`_sent_nothing`), or when a ride over an SSH
+    connection may have run it. `listed`: the base ids of the cancel's jobs the scheduler still lists as current right
+    after it (its own read, no history: `qselect -u` / `squeue -u`), None when that read failed or was not made — a job
+    it lists no more has ended, whatever the accounting says yet."""
     failed: dict[str, str] = field(default_factory=dict)
     text: str = ""
     error: str | None = None
+    unrun: str | None = None
+    maybe_sent: bool = False
+    listed: set[str] | None = None
 
     def why(self, native: str) -> str:
         return self.failed.get(native, "no answer")
@@ -2340,18 +2665,23 @@ _BENIGN = ("Invalid job id", "already completing or completed", "Unknown Job Id"
 
 
 async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = False,
-                   names: list[str] | None = None) -> Cancelled:
+                   names: list[str] | None = None, listing: bool = False, ssh: bool = False) -> Cancelled:
     """Cancel `natives` in ONE scheduler invocation (`scancel a b c` / `qdel a b c`), and by their name hpcb-<job id>
     the jobs of `names` whose scheduler id is unknown (a submit of unknown fate) — one login call, bounded (r3).
     `pending_only` (a job's drain): only what has not started — Slurm's `scancel --state=PENDING`; PBS's qdel has no
     such form, so the jobs and array subjobs of `natives` still queued, held or waiting are listed first (`qselect -T
     -s QHW`, which lists an array's subjobs and never its parent, whose qdel would end its running subjobs too) and
-    only those are qdel'd: a running job runs on (review 2026-12, #4). A cancel by name honours it too."""
+    only those are qdel'd: a running job runs on (review 2026-12, #4). A cancel by name honours it too. `listing`
+    (cancel's own): then, in the same call, which of `natives` the scheduler still lists as current (`_listed_cmd`).
+    `ssh` (the cancel tool's own, nothing else): a cancel the login channel certainly did not send goes over an SSH
+    connection already open to the same facility, when there is one (`_over_users_ssh`)."""
     ids = [n for n in natives if NATIVE_ID.fullmatch(n)]
     by_name = [n for n in (names or []) if JOB_ID.match(n)]
     if (not ids and not by_name) or not _can_reach(app):
         return Cancelled()
-    cmd = f"{meter._bound()}set -f; "
+    facility, endpoint = app.facility, app.state.endpoint_id   # the ones this cancel is for (`_over_users_ssh`)
+    # its first line, before any scheduler command: a ride that failed with it back may have run (review round 3, T3)
+    cmd = f"{meter._bound()}set -f; echo {CANCEL_BEGIN}; "
     if scheduler_of(app) == "pbs":
         if ids and pending_only:
             mine = "|".join(sorted({_base(i) for i in ids}))   # digits only (NATIVE_ID)
@@ -2372,6 +2702,8 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
             cmd += f"__r=$(__hb_bound {verb} {words} 2>&1); echo \"HPCB_CAN_RC=$?\"; "
         for n in by_name:
             cmd += f"__hb_bound {verb} --name=hpcb-{n} --user={_USER} >/dev/null 2>&1; "
+    if ids and listing:   # then which the scheduler still lists as current (no history): one it lists no more ended
+        cmd += _listed_cmd(scheduler_of(app), ids)
     # each line the scheduler said, on its own (one per job it answered for: `_said_by_id` reads them id by id)
     cmd += 'printf "%s\\n" "${__r:-}" | cut -c1-300 | sed "s/^/HPCB_CAN_SAID /"; echo HPCB_CANCEL_END'
     try:
@@ -2380,11 +2712,45 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
         why = f"{type(exc).__name__}: {exc}"
         return Cancelled(failed=dict.fromkeys(ids, why), text=str(exc), error=why)
     raw = _text(out)
-    said = Cancelled(text=raw)
+    if "HPCB_CANCEL_END" not in raw:
+        # the login channel did not run the cancel to its end — a cold login worker answers cold_start before anything
+        # is sent: said as such, never as the scheduler's answer ("cut short (rc ?)": #367) — unless an SSH connection
+        # already open runs it (`_over_users_ssh`), and only when the login channel certainly sent nothing: never twice
+        # (review round 1, B)
+        why = _unanswered_words(out)
+        nothing = _sent_nothing(out)   # positive evidence it was never handed on: else it may have run (r2, S1)
+        over = (await _over_users_ssh(app, cmd, kind="cancel", start=CANCEL_BEGIN, marker="HPCB_CANCEL_END",
+                                      facility=facility, endpoint=endpoint) if ssh and nothing else None)
+        if over is None or over.outcome != "done":
+            why += _refused_ride(over)   # (a ride that was tried is said by the answer, with what came of it)
+            return Cancelled(failed=dict.fromkeys(ids, why), text=raw, error=why, unrun=why,
+                             maybe_sent=not nothing or (over is not None and over.outcome == "may"))
+        raw = over.text
+    said = Cancelled(text=raw, listed=_listed(raw))
     rc = re.search(r"HPCB_CAN_RC=(\d+)", raw)
     if ids and (rc is None or rc.group(1) != "0"):
         said.failed = _said_by_id(ids, re.findall(r"HPCB_CAN_SAID (.*)", raw), rc.group(1) if rc else None)
     return said
+
+
+def _listed_cmd(sched: str, ids: list[str]) -> str:
+    """The cancel's own read of which of `ids` the scheduler still lists as CURRENT, right after it: `qselect -u` (no
+    `-x`: an ended PBS job is history, or nothing at all on a server that keeps none) or `squeue -u` — one
+    `HPCB_CAN_LISTED <id>` line for each of ours (matched by its base id, digits only: NATIVE_ID), then the read's exit
+    code (`HPCB_CAN_LIST_RC`). A job it lists no more has ended (#367: a qdel'd job read as still listed)."""
+    mine = "|".join(sorted({_base(i) for i in ids}))
+    lister = f"qselect -u {_USER}" if sched == "pbs" else f"squeue -h -u {_USER} -o %i"
+    return (f"__l=$(__hb_bound {lister} 2>/dev/null); __lrc=$?; "
+            f"printf '%s\\n' \"$__l\" | grep -E '^({mine})([._[]|$)' | sed 's/^/HPCB_CAN_LISTED /'; "
+            'echo "HPCB_CAN_LIST_RC=$__lrc"; ')
+
+
+def _listed(raw: str) -> set[str] | None:
+    """The base ids `_listed_cmd` found still current, or None when its read failed (or was not made)."""
+    m = re.search(r"HPCB_CAN_LIST_RC=(\d+)", raw)
+    if m is None or m.group(1) != "0":
+        return None
+    return {_base(x) for x in re.findall(r"^HPCB_CAN_LISTED (\S+)", raw, re.M)}
 
 
 _SAID_SPLIT = re.compile(r"\s+(?=(?:scancel|qdel|qselect):)")
@@ -2446,30 +2812,79 @@ def _left(rows: list[dict[str, Any]]) -> list[BlockLeft]:
     return out
 
 
-def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool = False) -> str:
+def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool = False, sched: str = "slurm",
+                  again: str = "call cancel again") -> str:
     """What a cancel did, by each job's state AFTER it, as the meter read it — never by scancel's exit code (probe r1:
-    scancel of a job that had already ended answers rc 0 and nothing)."""
+    scancel of a job that had already ended answers rc 0 and nothing). "Still listed by the scheduler" only where the
+    cancel's own read listed it (`Cancelled.listed`); where that read failed, that whether it ended is not known. A
+    cancel the login channel did not run says so, and how the user can end the job themselves (#367)."""
     def nid(j: dict[str, Any]) -> str:
         return str(j.get("native_id"))
 
+    if said.unrun is not None:
+        ids = " ".join(nid(j) for j in after if j.get("state") in JOB_LIVE) or " ".join(nid(j) for j in after)
+        verb = "qdel" if sched == "pbs" else "scancel"
+        manual = (f"to end it entirely the user can run `{verb} {ids}` on the facility" if drain else
+                  f"the user can also end it with `{verb} {ids}` on the facility")
+        if said.maybe_sent:
+            return (f"the login channel gave no answer to the cancel ({said.unrun}): it may or may not have reached "
+                    f"the scheduler — {again} shortly to send it again and read what happened; {manual}")
+        return f"the login channel did not run the cancel ({said.unrun}): nothing was sent — {again} shortly; {manual}"
     done = [nid(j) for j in after if j.get("state") == "cancelled"]
+    gone = [nid(j) for j in after if j.get("state") == "ended"]   # (`_end_unlisted`: ended, how not known)
     ended = [f"{nid(j)} ({j.get('sched_state') or j.get('state')})" for j in after if j.get("state") in ("done",
                                                                                                          "failed")]
     live = [j for j in after if j.get("state") in JOB_LIVE]
     refused = [j for j in live if nid(j) in said.failed]   # each message read on its own (`_said_by_id`)
-    going = [nid(j) for j in live if j not in refused]
+    rest = [j for j in live if j not in refused]
+    going = [nid(j) for j in rest if said.listed is not None]   # (one it lists no more was ended: `_end_unlisted`)
+    unread = [nid(j) for j in rest if said.listed is None]
     parts = []
     if done:
         parts.append(f"cancelled: {' '.join(done)}")
+    if gone:
+        parts.append("ended — the scheduler lists it no more, and it is not known whether the cancel or the job "
+                     f"itself ended it (its accounting does not show it yet): {' '.join(gone)}")
     if ended:
         parts.append(f"had already ended (not cancelled): {', '.join(ended)}")
     if going:
         parts.append(f"pending tasks cancelled, running ones go on: {' '.join(going)}" if drain else
                      f"cancel sent, still listed by the scheduler: {' '.join(going)}")
+    if unread:
+        parts.append(f"cancel sent; whether it has ended is not known yet — the scheduler could not be read after it: "
+                     f"{' '.join(unread)}")
     if refused:
         parts.append("the scheduler did NOT cancel " + ", ".join(f"{nid(j)} ({said.failed[nid(j)][:160]!r})"
                                                                   for j in refused))
     return "; ".join(parts)
+
+
+# What a job the cancel's own read lists no more is said to be (`_end_unlisted`): ended — never "cancelled", which the
+# scheduler has not said (review round 1, I: one that finished by itself just before would read as cut short, and an
+# agent may run finished work again).
+UNLISTED_REASON = ("the scheduler lists it no more after the cancel: it has ended — it is not known whether the cancel "
+                   "or the job itself ended it, and its accounting does not show it yet")
+
+
+def _end_unlisted(led: Ledger, rows: list[dict[str, Any]], listed: set[str] | None) -> None:
+    """The cancel's jobs its own read lists no more as current (`Cancelled.listed`) have ended (#367), whatever the
+    accounting says yet — PBS without job history keeps nothing of them, and slurmdbd may not have recorded the end:
+    `ended` (`sched_state` ENDED, no exit code: not known whether the cancel or the job itself ended it — review round
+    1, I), `meter_source` "unlisted". What they hold stays what the meter last read — and a job it never read holds its
+    worst case, as before (review round 1, H: it had dropped to 0, an understated spend); a later reading that lists
+    them is written over it (`record_reading`)."""
+    if listed is None:
+        return
+    now = _now()
+    for j in rows:
+        if j.get("state") in JOB_LIVE and j.get("native_id") and _base(j["native_id"]) not in listed:
+            upd: dict[str, Any] = {"state": "ended", "sched_state": "ENDED", "meter_source": "unlisted",
+                                   "ended_at": now, "exit_code": None, "reason": UNLISTED_REASON}
+            if (j.get("meter_source") or "none") == "none":   # never read: its hold was its worst case — kept
+                charged = float(j.get("charged") or 0.0)
+                upd["committed"] = max(0.0, float(j.get("worst_case") or 0.0) - charged)
+            led.update_job(j["id"], **upd)
+            j.update(upd)
 
 
 def _not_ours_here(app: AppCtx, ident: str, env: dict[str, Any], rows: list[dict[str, Any]],
@@ -2514,6 +2929,7 @@ def _admitted_block_words(app: AppCtx, rows: list[dict[str, Any]]) -> str | None
     return f"the session's compute block it admitted{job} {state} — {how}"
 
 
+@says_ssh_rides
 async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     if mode not in ("drain", "abort"):
         return CancelResult(id=str(ident), status="refused", notice=f"mode must be drain or abort, not {mode!r}")
@@ -2556,11 +2972,13 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     for j in unsent:   # an admission in flight gives up (a drain admits nothing more either)
         if acting or j.get("state") == "reserved":
             led.update_job(j["id"], cancel_requested=1)
+    names: list[str] = []
     if acting:   # a submit of unknown fate is cancelled by its name
         names = [j["id"] for j in unsent if j.get("state") == "submit_unknown"
                  or (j.get("state") == "reserved" and j["id"] not in app.jobs_admitting)]
         if natives or names:
-            said = await _scancel(app, natives, pending_only=mode == "drain" and ident.startswith("job-"), names=names)
+            said = await _scancel(app, natives, pending_only=mode == "drain" and ident.startswith("job-"), names=names,
+                                  listing=True, ssh=True)
     # batch phase 3a (review round 1): an envelope's campaigns are its too — its drain drains them, its abort aborts
     # them (each its own pool only), and nothing of it is said to be over while one can still bill
     camp_left: list[CancelResult] = []
@@ -2578,13 +2996,27 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
                 camp_left.append(r)
     await tick(app, envelope_ids=[eid])
     rows = [led.job(j["id"]) or j for j in rows]
+    if acting:   # a job the cancel's own read lists no more has ended, whatever the accounting says yet (#367)
+        _end_unlisted(led, [j for j in rows if j["id"] in {t["id"] for t in targets}], said.listed)
     still = [j for j in rows if j.get("state") in JOB_LIVE and j.get("source") not in RESERVATIONS]
     e = led.envelope(eid)
     if e is not None and e["state"] == "draining" and not still and not camp_left and ident.startswith("env-") \
             and not led.campaigns(envelope_id=ident, states=("open", "paused", "aborting")):
         led.update_envelope(eid, state="closed", closed_at=_now())
     what = _cancel_words(said, [j for j in rows if j["id"] in {t["id"] for t in targets} and j.get("native_id")],
-                         drain=mode == "drain") if acting and natives else ""
+                         drain=mode == "drain", sched=scheduler_of(app),
+                         again=f"call cancel('{ident}', '{mode}') again") if acting and natives else ""
+    if not what and acting and said.unrun is not None:   # a cancel by name alone the login channel did not run (r2, S2)
+        what = (f"the cancel by name may or may not have reached the scheduler ({said.unrun}) — call cancel('{ident}', "
+                f"'{mode}') again shortly" if said.maybe_sent else
+                f"the login channel did not run the cancel by name ({said.unrun}): nothing was sent — call "
+                f"cancel('{ident}', '{mode}') again shortly")
+    if not what and acting and names and said.unrun is None and said.error is None:
+        # a cancel by name that ran to its end, on the login channel or a ride: sent — its scheduler's answer is not
+        # read (it names no job id), so the reading shows what it found (review round 3, T2: "nothing was cancelled")
+        what = (f"the cancel by name was sent for {', '.join(f'hpcb-{n}' for n in names)} (a submit whose job id is "
+                f"not known); whether it found a job the scheduler does not say here — the next reading shows it "
+                f"(status('{ident}'))")
     if not what:
         what = "drained: it admits nothing more" if mode == "drain" else "nothing was cancelled"
     status_ = "draining" if still or camp_left or fac_left else "down"

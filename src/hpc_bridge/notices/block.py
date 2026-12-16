@@ -6,12 +6,15 @@ from __future__ import annotations
 import time
 from collections.abc import Collection
 
-from ..config import SYNC_WAIT_S, _parse_hhmmss, _task_ceiling_s
+from .. import display
+from ..config import SYNC_WAIT_S, _parse_hhmmss, _task_ceiling_s, canary_timeout_s
 from ..context import AppCtx, SentCheck, ShapeRuntime, _has_login_shape
 from ..facility.base import _REMOTE_FS_REFUSED
 from ..login import LOGIN_EXPIRED
 from ..runner import (
+    HANDLES_UNREAD,
     SCHEDULER_WORDS_MAX,
+    STREAM_UNKNOWN,
     CanaryResult,
     SubmitAnswer,
     _identity_from_error,
@@ -51,7 +54,59 @@ def _worker_notice(canary: CanaryResult | None) -> str | None:
     local = _local_dill()
     if canary.worker_dill and local and canary.worker_dill != local:
         note += f"; ⚠ dill skew: worker {canary.worker_dill} vs local {local} (serialization may fail)"
+    if getattr(canary, "via_rest", False):
+        note += f". {STREAM_LOST_NOTE}"
     return note
+
+
+# What an answer says when a check's result came by a look at the web service, not by the result stream (runner
+# `look_up`): the stream had lost it, and the runner opened a new one for what comes next.
+STREAM_LOST_NOTE = ("The worker had answered, but its answer never reached this server over Globus Compute's result "
+                    "stream (the connection had stopped delivering — after a laptop sleep, for one): hpc-bridge read "
+                    "it from the service by its task id and opened a new result connection for what comes next")
+
+# What an answer says while, after a host sleep, a block's open commands cannot be looked up (runner.HANDLES_UNREAD).
+HANDLES_UNREAD_WORDS = ("this block is running commands sent before this machine slept, and Globus Compute could not "
+                        "be read to say whether they are still running, so hpc-bridge holds off sending anything to "
+                        "the block until it can: nothing is being allocated and the block was not given up. The next "
+                        "call looks again, and a command's own result ends it too")
+
+
+def _held_off_notice() -> str:
+    """The provisioning words for `runner.HANDLES_UNREAD`, in place of "allocating nodes…" (no check is out and nothing
+    is allocating): the block is held, not lost."""
+    return f"{HANDLES_UNREAD_WORDS[:1].upper()}{HANDLES_UNREAD_WORDS[1:]}."
+
+
+# How long the login node's worker may take to answer a check before its answer says that is not a normal start: a new
+# login user endpoint starts, scales out on its first pass (5 s) and its worker connects in well under a minute (UEP
+# start to first result measured ~31 s on the fake cluster and on globus1, [[facility-remote]] strategy_period).
+LOGIN_SLOW_S = 120.0
+
+
+def _login_check_notice(canary: CanaryResult | None) -> str | None:
+    """The login shape's provisioning words once its check has been looked up at the web service by task id (runner
+    `look_up`), in place of "allocating nodes…" — there is no allocation on a login node: how long the check has been
+    out, what the service says of it, and, past `LOGIN_SLOW_S`, that this is no normal start and what ends it. None when
+    nothing was looked up (the plain words stand)."""
+    if canary is None or canary.ok or getattr(canary, "service", None) != "pending":
+        return None
+    out = canary.out_s
+    took = f" sent {display.ago(out)} ago" if out is not None else ""
+    task = f" (task {canary.task_id})" if canary.task_id else ""
+    notice = (f"bringing up the login node: the check{took} has not been answered — Globus Compute lists it as "
+              f"pending{task}, looked up by its task id: no answer has reached the service (no login worker has run "
+              "it yet, or the endpoint could not send its answer).")
+    if out is not None and out >= LOGIN_SLOW_S:
+        notice += (" That is longer than a login node takes to start (well under a minute): the endpoint's manager is "
+                   "online, but its login user endpoint is not taking work — a worker killed or stuck on the login "
+                   "node, or a user endpoint that cannot start. Waiting may not end it; teardown_endpoint (one SSH "
+                   "login) and then connect_facility stand the endpoint up afresh.")
+    elif (waited := getattr(canary, "wait_s", None)) is not None and waited > canary_timeout_s() + 0.5:
+        # the wait was learnt from this login node's own slow answers (runner.GlobusRunner.check_wait): a loaded node
+        notice += (f" This login node has answered its checks slowly (a loaded node), so hpc-bridge now waits up to "
+                   f"{waited:.0f} s for each: call again — its answer may come in that wait.")
+    return notice
 
 def _billed_bounds_note(app: AppCtx, rt: ShapeRuntime) -> str:
     """The bounds of a billed compute block ([#21]), surfaced so a caller runs long work AS A TASK
@@ -114,6 +169,12 @@ def _dispatch_error_suffix(canary: CanaryResult | None) -> str:
     path broke — the caller must see WHY rather than keep waiting on a block that will never come."""
     if canary is None or canary.ok or not canary.error or canary.error == "timeout":
         return ""
+    if canary.error == HANDLES_UNREAD:
+        return f" — {HANDLES_UNREAD_WORDS}"
+    if canary.error == STREAM_UNKNOWN:
+        return (" — the result stream to this server failed before the check's answer came, and Globus Compute could "
+                "not be read to say whether it was answered: hpc-bridge opened a new result connection and looks the "
+                "check up again on the next call (not a config problem)")
     if cause := broken_endpoint_env(canary.error):
         return (f" — the endpoint could not start a user endpoint ({cause}): the environment it runs from is broken "
                 "(its venv deleted or damaged), not the config, the partition or the queue, and no block was "

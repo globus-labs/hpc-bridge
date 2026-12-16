@@ -1267,6 +1267,7 @@ def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spe
     return None
 
 
+@jobs.says_ssh_rides   # its envelope's first reading may go over an SSH connection already open: said (review r1, E)
 async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
                         campaign_id: str | None = None, agent_id: str = "", exclude_jobs: Any = None
                         ) -> CampaignResult:
@@ -1431,7 +1432,7 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
     campaign keeps whole."""
     led = _led(app)
     if not plan.facility:   # a facility endpoint's scheduler is never read (no channel): its envelope said so
-        e, wait = await jobs.first_reading(app, e, call="open_campaign", done="opened")
+        e, wait, _read = await jobs.first_reading(app, e, call="open_campaign", done="opened")
         if wait is not None:
             return _busy(app, e, plan, wait)
     if (why := jobs.unit_refusal(e, plan.unit, call="open_campaign")) is not None:   # a yes cannot fix it: refused
@@ -2042,7 +2043,7 @@ def _start_loop(app: AppCtx, cid: str) -> None:
     if live is None or not app.batch_autoloop or (live.loop is not None and not live.loop.done()):
         return
     try:
-        live.loop = asyncio.get_running_loop().create_task(_loop(app, cid))
+        live.loop = asyncio.get_running_loop().create_task(_loop(app, cid), context=jobs.detached_context())
     except RuntimeError:
         live.loop = None
 

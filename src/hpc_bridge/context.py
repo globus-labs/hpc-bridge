@@ -211,6 +211,10 @@ class ShapeRuntime:
     # them when the session's spend is read (cost._total_session_spend).
     spend_accrued: float = 0.0
     last_canary: CanaryResult | None = None
+    # A host sleep was found since this shape's open poll handles last proved anything (warmth.note_wake): until each
+    # is looked up by task id (warmth._prove_handles), an open handle is no proof the block is up — its future may be
+    # pending on a result stream the sleep ended, for a block that ended during it (review round 2, S3).
+    handles_unproven: bool = False
     # Set when user_endpoint_config changed under a live runner (e.g. a new partition): the
     # cached Executor captured the old config at build time, so _runner_for must rebuild it.
     runner_stale: bool = False
@@ -699,6 +703,10 @@ class AppCtx:
     # The call that asked for the code, for complete_preauth's "now call X again" — connect_facility by default;
     # teardown_endpoint when the teardown gate asked (it is the one post-bootstrap op that must SSH).
     preauth_resume: str | None = None
+    # A shared connection (ControlMaster) this session went over to a PINNED login node, by the ssh alias it belongs to
+    # (server._login_gate records the teardown's): a bring-up on that alias rides it while it is open, instead of
+    # asking the user to sign in again for the alias itself — whose socket is another (`%C` hashes the HostName).
+    pinned_masters: dict[str, Any] = field(default_factory=dict)
     # A teardown whose login-node ops (gce stop + delete over SSH) outlived one tool call's wait: the ops run on in
     # this task; the next teardown_endpoint call reports its result (or waits again). See server._teardown_endpoint.
     teardown_task: asyncio.Task[Any] | None = None
@@ -819,6 +827,11 @@ class AppCtx:
     id_watchers: dict[str, asyncio.Task] = field(default_factory=dict)
     # serializes provision / runner-swap / teardown so concurrent tool calls can't race AppCtx state
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The host-sleep counter as the last tool call read it (warmth.sleep_counter: seconds this machine has slept since
+    # boot, as far as its clocks say), and what the next tool answer says of a sleep found since (warmth.note_wake):
+    # the result connections renewed. Said once.
+    sleep_mark: float | None = None
+    wake_note: str | None = None
     # Batch phase 1 (hpc_bridge.batch): this process's live part of each batch it holds the lease of (by id), the
     # durable ledger (opened on first use), this process's lease identity, and whether each batch gets a background
     # admission/collection loop (tests drive `batch.tick` themselves).

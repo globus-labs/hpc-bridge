@@ -115,6 +115,7 @@ Two ways to reach the login node:
 - **From the host** (an interactive Claude Code session, `uv run hpc-bridge`): append
   `ssh_config.example` to `~/.ssh/config` (alias `hpcb-fake` → `localhost:2222`, user
   `hpcbridge-test-00`, the test key, host-key pinning off), then `HPC_BRIDGE_SSH_HOST=hpcb-fake`. hpc-bridge's `SshTarget` has no port field — the alias is what carries the port.
+- **To check the SSH fallback by hand** (#367, #368; not part of the unit tier): with the `pbs` profile up, `PYTHONPATH=src:. python bin/ssh_fallback_cell.py` (from the repo root: `agentic/fakecluster/bin/…`) opens a ControlMaster to the login node as a user would, then drives the product's own cancel and meter read over it — the literal socket, mux only — against the real OpenPBS, and checks with sshd's own log that a master closing between the check and the run causes no login. Free; it removes its socket directory.
 - **To try the batch workflow by hand** (Claude Code driving this checkout as a plugin): `bin/try_batch.sh`
   brings the `default` profile up, adds the `hpcb-fake` alias to `~/.ssh/config` with your yes, and writes a set of
   prompts to `~/hpcb-batch-demo/PROMPTS.md`: connect, a block, `run_batch`, an abort, a `submit_job` array under an

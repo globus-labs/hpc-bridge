@@ -6,6 +6,168 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
+  (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
+  `notices.md`, `jobs.md`, `meter.md`, `facility-remote.md`, `connect.md`, `swarm_sched.md`, `Concepts/Warmth, the
+  canary & cold-start.md`; proof `tests/test_loaded_login_node.py`). Old → new:
+  - the login shape's check took 7–8 s (its canary is cut by its own walltime at 7 s, the answer still travels back)
+    and hpc-bridge waited a fixed 8 s; each answer landed just after its call's wait, the next call came more than 30 s
+    later, set it aside as stale and sent another check that landed late again → the free login shape learns its wait
+    from its own answers (`runner.GlobusRunner.check_wait`): 1.5 × the last answer's time, never below the base wait
+    nor above `CANARY_TIMEOUT_MAX_S` (120 s), easing back down as answers come fast again; the canary's own walltime is
+    unchanged. A billed shape's wait is unchanged (a longer one there would only delay finding a block gone). An answer
+    the result stream brings while the waiting call looks it up is that call's answer; the login shape's cold words say
+    when the node answers slowly and how long each check is now waited for. (Review round 1: never learnt from the
+    first answer after a start, a long idle — `LEARN_GAP_S`, 300 s — or a renewed stream, which measure a start or a
+    lag; a check left unanswered at a learnt wait puts it back to the base. A loaded node now reads cold twice, then
+    warm. Review round 2 rebuilt the rule, which had stopped a human-paced session from ever learning: a sample counts
+    when the login worker answered anything — a command or a check — within its idle window before the check went out;
+    the first answer over a renewed stream is skipped (no longer spent by a look's answer); a check unanswered at a
+    learnt wait halves it toward the base; one lock guards it.)
+  - (#367) a cancel the cold login channel never ran read "the scheduler did NOT cancel <id> ('the cancel was cut
+    short (rc ?) before the scheduler answered for it')" → "the login channel did not run the cancel (hpc-bridge's
+    login channel is still starting …): nothing was sent — call cancel(…) again shortly; the user can also end it with
+    `qdel <id>` on the facility" (`scancel` on Slurm); one still running past its wait, timed out or whose worker was
+    lost says it may or may not have reached the scheduler (`jobs.Cancelled.unrun`, `_maybe_sent`; `_no_answer` is
+    #369's rule, the same code). A PBS job qdel'd while queued ends `F` with no `Exit_status` and no `stime` (OpenPBS
+    23.06, probed on the fake cluster's own image) and read FAILED — "had already ended (not cancelled)" → CANCELLED
+    (`meter.pbs_ended_state`; the fake PBS now answers as the probe did). The cancel reads which of its jobs the
+    scheduler still lists as current, in the same call (`qselect -u` / `squeue -u`, no history): one it lists no more
+    has ended (`meter_source` "unlisted", its hold kept as last read), and "cancel sent, still listed by the scheduler"
+    is said only where that read listed it — where it failed, that whether it ended is not known. (Review round 1:
+    such a job is `ended` — `sched_state` ENDED, no exit code, "it is not known whether the cancel or the job itself
+    ended it" — never CANCELLED, which the scheduler has not said; and it keeps what it could bill, its worst case
+    when it was never read: it had dropped to 0. Review round 2: it is said as ended — "has ended; up to N is held
+    until the accounting lists it" —, never as still billing; a submit its hold blocks says to wait for a reading
+    before asking to raise the cap; and the busy-vs-exhausted test counts it at its last charge.)
+  - (#368) a job's status note named `sacct` on PBS → `qstat` there (`sacct` on Slurm), by the job's own scheduler; a job the meter could not read
+    said "sacct did not list it (it could not be read: allocating nodes…)" — the last view read as the scheduler's word,
+    and the cold login shape's words as a block being allocated → every failed reading says "(Not read just now: …;
+    this is the ledger's last view, last read 50 m ago.)" (`jobs._last_read`, #369's rule, the same code) on the job's
+    and the envelope's status alike, and the meter's error is said in words about hpc-bridge's login channel
+    (`_unanswered_words`). A job's `metered_at` is now written only by a reading that listed it (a failed reading had
+    moved it, so the age would have read "just now"). A job refused only because jobs this call could not read are
+    held at their worst case — it would fit were each held at what it had charged when last read, the least it can
+    hold — answers `busy`, `meter_unread` (the yes kept, the same call again shortly) rather than
+    `envelope_exhausted`; one that would not fit even then, or refused while the meter reads fine, is
+    `envelope_exhausted` as before (`jobs._fits_at_last_charge`). Campaigns and blocks keep their refusals.
+  - the meter's read of a large history (a live check: Polaris, 28 jobs of PBS history, ~113 KB pretty-printed) lost
+    its start marker to the SDK's line snippet (it keeps a stream's last 2,001 lines — `runner.SNIPPET_LINES`, not
+    `MAX_OUTPUT_CHARS`, which only cuts what the agent is handed): "qstat did not answer in time", and an envelope's
+    first job never admitted; on Slurm, a sacct past 2,001 lines read as an `ok` view with no rows, dropping every
+    job hpc-bridge did not start from the count → PBS's JSON is reduced on the login node to the fields the meter
+    reads and printed on one line by the node's own `python3`/`python` (a 118 KB, 2,124-line fixture comes back as
+    12 KB), or, with neither, the whole JSON with its newlines dropped; Slurm's sacct and squeue each come back on one
+    line, rows joined by RS (`meter._PBS_REDUCE`, `slurm_cmd`). A read that lost its start marker says it came back
+    cut (`meter.CUT_WORDS`), never "did not answer in time", and Slurm's is then never `ok`. `swarm_sched._named_cmd`
+    can meet the same cut: logged in the vault as a follow-up.
+  - (#367, #368; approved by the user, narrowly) with the login channel cold, only the user's own SSH could end the
+    job (`qdel` over the ControlMaster they happened to have open) → when the login channel certainly did not run the
+    cancel tool's qdel/scancel of our job ids, or the meter's read, and a shared connection to the SAME bound facility
+    is ALREADY open, it runs over that connection, ONLY through its socket (`SlurmFacility.over_open_master`): the
+    literal socket path worked out with `ssh -G` before any override, `ssh -O check` on it, then `ssh -F /dev/null -o
+    BatchMode=yes -o ControlMaster=no -o ControlPath=<literal> -o ProxyCommand=false` — a master gone or full ends the
+    run at once with no connection anywhere; one 60 s bound for the checks and the run. Candidates: the pinned login
+    node's, the alias's, or a kept pinned one of the same alias, user and socket directory
+    (`facility.remote.same_login`, shared with 5c7244f's `_ride_pinned_master`). Never sent twice (a login outcome
+    that may have run — still running, a timeout, a lost worker — is not followed by a ride), never to a facility the
+    session re-bound to meanwhile (said so), and every answer whose reading or cancel went there says so once ("The
+    cancel was sent over an SSH connection already open to <host>, as hpc-bridge's login channel did not run it; that
+    connection's idle timer restarts with it." — the proposal, an admission, the stop's question, a cancel by name and
+    its read after included: `jobs.SSH_RIDES`, `says_ssh_rides`). With none open nothing is sent, as before. Nothing
+    else rides it — not a stop's cancel, a deadline's abort, a job's write or qsub, run_shell. (Review round 1 made it
+    mux-only, the bound shared and the words "already open": it may be the user's master or hpc-bridge's own. Review
+    round 2: it rides only on POSITIVE evidence that the login channel never handed the command on — a broken result
+    stream, a `complete` cut short and an over-limit result had read as "nothing sent", and a qdel ran twice; every
+    attempt is said with what came of it — sent; could not go, nothing sent; or tried and did not come back, "may or
+    may not have reached the scheduler", with the host and the cause ("it ran past its 60 s bound") —, a cancel by name
+    alone included; a background task a call starts never rides (no answer would say it); `_held_now` reads its
+    facility before its busy wait; `agentic/fakecluster/bin/ssh_fallback_cell.py` checks it by hand against the fake
+    cluster's OpenPBS. Review round 3: a background task's ride state is a sentinel (`jobs.DETACHED`), so a tool entry
+    it calls in turn — batch's next-block switch reaching `_ensure_endpoint_up` — no longer starts a fresh list and
+    rides; "nothing was sent" only when ssh failed and the script's start marker, printed before any scheduler command,
+    never came back; a cancel by name alone that ran says the cancel by name was sent, never "nothing was cancelled".)
+- **A rebuild on a passcode facility asks for one sign-in, not two** (the same field report, Polaris, 2026-12-15; vault `Modules/connect.md`; `server._login_gate` / `_keep_pinned_master`, `connect._ride_pinned_master`, `AppCtx.pinned_masters`; proof `tests/test_one_signin_rebuild.py`). The teardown went over the shared connection the user opened to the endpoint's pinned login node (its address as the HostName); the bring-up after it built its target from the alias alone, whose ControlMaster socket is another (`%C` hashes the HostName), and asked for a second passcode → the teardown's gate keeps the pinned connection it rode, and the bring-up rides it while it is still open (same alias, user and socket directory; never a new login), landing on that login node and pinning it.
+- **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
+  renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,
+  2026-12-15; vault `Modules/runner.md`, `warmth.md`, `server.md`, `notices.md`, `Concepts/Warmth, the canary &
+  cold-start.md`; `runner.GlobusRunner.look_up` / `renew` / `look_check` / `check_landed`, `runner.stream_broke`,
+  `row_engine.RestResult.completed_at`, `warmth.note_wake` / `sleep_counter` / `take_wake_note`,
+  `warmth._settle_handle`, `server._look_up_task`, `server._fills_spend`, `notices.block._login_check_notice`;
+  proof `tests/test_result_stream_recovery.py`). After the laptop running the server slept, the login shape read
+  "allocating nodes…" for 16+ minutes and the user's command was never sent; only a teardown (an MFA passcode) got the
+  session going. The endpoint's own logs show its login worker ran every one of the eight checks in ~7 s and published
+  every result, which the service acknowledged: submits are fresh HTTPS requests and kept working, while results come
+  back over the Executor's long-lived AMQP connection, which the sleep had ended without a word. Old → new:
+  - a check still out when its call's wait ended was waited on again, for up to 300 s, then sent again → it is looked
+    up at the service by its task id at once, then at most every 10 s (a read, never a send); the service's answer is
+    the check's (`CanaryResult.via_rest`), dated by the service's completion time, and a result the service had held
+    for more than 5 s renews the runner's Executor (`renew`: a new task group and result connection for everything
+    sent from then on; the runner, its checks still out, its Client and its functions are kept; nothing is re-sent,
+    nothing already sent is cancelled, and a swap that would cancel a task not yet sent waits for the next send).
+    Nothing is ever written into the SDK's own future: a check's verdict stays in the runner, a poll handle's in a
+    future of hpc-bridge's own (review round 3);
+  - a check whose future the SDK failed on the client's side alone ("SDK thread quit unexpectedly.") was handed back as
+    the check's failure — "last dispatch failed: … fix the config/partition and retry" — and the runner rebuilt → the
+    stream is renewed and the check looked up the same way; while the service has it pending it is still out, never
+    sent again before its 300 s;
+  - `ensure_endpoint_up(wait_s=…)` watched only the check's future → it also looks the check up (the same 10 s rule),
+    so a check the stream lost lands the wait;
+  - `poll_task` on a command whose future stays pending waited on the stream → it looks the command up by task id (at
+    most every 10 s): a result there is the command's, said as read from the service, never sent again; a failure
+    there is the service's verdict (no lost command is kept). A command whose future the SDK failed on the client's
+    side still resolves as a lost command, as before, and renews the stream;
+  - the login shape said "allocating nodes…" however long its check was out → once the check was looked up, it says
+    how long the check has been out and that Globus Compute lists it as pending (with its task id), and past two
+    minutes that this is no normal login-node start and that teardown_endpoint and connect_facility stand the endpoint
+    up afresh; a warm answer whose check was read from the service says so;
+  - nothing noticed a host sleep → every tool call first compares the clocks (`warmth.sleep_counter`: Linux's
+    CLOCK_BOOTTIME, or macOS's CLOCK_MONOTONIC, less `time.monotonic()`, which stops in sleep on both; elsewhere the
+    wall clock); a gap of 60 s or more renews every shape's runner and the env-build runner before the next send, and
+    the next answer says once that the machine slept and what was renewed. A false alarm (a wall clock set forward,
+    where no sleep-counting clock exists) costs one new Executor. Batch, campaign and swarm runners are not renewed on
+    a sleep: they pull their results by REST already. The work in flight across the sleep is still the known limit
+    (the spend clock pauses: the decisions of 2026-12-06); this is the recovery after it.
+  - (review round 1, `tests/test_result_stream_recovery_r1.py`, each red first) an answer read by task id is dated by
+    when the service says it was made, and — like any answer — one older than 30 s only says the block was up then: a
+    check whose future the SDK failed client-side no longer read as `up` from a two-hour-old answer (a new check is
+    sent), and a command read late refreshes its block's proof to when it ended, not to the look. A check whose stream
+    broke and that the service could not be read for is `STREAM_UNKNOWN` — never a timeout, so a warm billed block is
+    never reaped or the runner rebuilt for it — and the login words claim a look by task id only when this call read
+    one. A wait meets such a check as still out and looks it up (it read the SDK's failure as the check's). Only a
+    result the CURRENT Executor lost renews it (a retired one's no longer replaced a healthy one); a renewed Executor
+    takes its predecessor's function ids with no POST /v3/functions; a future a look settled is taken off its result
+    watcher (the high-assurance path completed it a second time); a retired Executor's result watcher, which SDK 4.18
+    never stops by itself, is stopped once nothing of ours is pending on it; `prepare_function`, off the event loop,
+    never swaps the Executor. After a detected sleep every shape's warm confirmation is voided (not its spend
+    confirmation): the next command is preceded by a check, and the wake note says so. A check an earlier call left
+    out is looked up once per call (before anything else, so its answer's age decides whether a new check goes);
+    within a wait, at most every 10 s.
+  - (review round 2, `tests/test_result_stream_recovery_r2.py`, each red first) an answer is never dated before its
+    own check's send on this machine's clock: a laptop clock 25 s ahead of the service's had read a check answered 5 s
+    after its send as stale ("the service could not be read"); one sent before a long sleep is still dated hours back.
+    A detected sleep voids the BILLED shapes' warm confirmations only: the free login shape stays up for the internal
+    reads, the scheduler estimates and the stewards' rotation. After a sleep an open poll handle vouches for its block
+    only once its task has been looked up by task id (`warmth._prove_handles`): one the service ended meanwhile
+    resolves. The runner builds its Executor outside its lock (a thread building one had held the event loop for a web
+    call), and a retired result watcher's lock is only tried (a watcher reconnecting holds it across a web call). An
+    Executor let go before its first send was taken stays on the list whose watchers are stopped (for 5 minutes).
+  - (review round 3, `tests/test_result_stream_recovery_r3.py`, each red first; its rule: when in doubt, send no check
+    and never reap, and never write into the SDK's own future) open poll handles the service cannot be read for after a
+    sleep send NO check — it would queue behind our own command on the block's worker and read as the block gone,
+    reaping a live billed block — but answer `STREAM_UNKNOWN` (never a reap) and are looked up again next call. A
+    success read by task id is a success, whatever the result watcher is doing (a busy watcher had turned it into
+    "pending", then a timeout and a reap). A poll handle a look settles takes a future of hpc-bridge's own carrying the
+    service's verdict, dated by when its task ended (it was dated by the look), and leaves the record of commands sent;
+    a check's verdict stays in the runner. No result or failure is ever written into the SDK's future, which its own
+    watcher may complete at the same moment.
+  - (review round 4, `tests/test_result_stream_recovery_r4.py`, each red first) a check whose verdict a look read
+    leaves `sent_checks`, so it is no longer handed on as possibly queued (a retire, the record on disk, a stop's
+    evidence, a bind elsewhere). While a block's open commands from before a sleep cannot be looked up, the answer
+    says hpc-bridge holds off sending anything to that block (`runner.HANDLES_UNREAD`) — not "allocating nodes… the
+    result stream failed": no check is out and nothing is allocating. A poll whose look meets a handle another call
+    settled meanwhile resolves from the handle's own future, and `poll_task(wait=…)` waits on the handle's current
+    future (it waited the whole time on the SDK future it first read).
 - **A block submit that exited 0, printed a job receipt or timed out no longer voids the spend confirmation: its job
   may exist**
   (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;

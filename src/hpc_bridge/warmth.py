@@ -18,6 +18,7 @@ re-exports every name for imports.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import dataclasses
 import inspect
@@ -35,7 +36,7 @@ from typing import Any, Literal, TypeGuard
 
 from globus_compute_sdk.errors import SerdeError, TaskExecutionFailed
 
-from . import dispatch, earlier, envs, resources, session_shell
+from . import dispatch, display, earlier, envs, resources, session_shell
 from .config import (
     CANARY_TTL_S,
     SYNC_WAIT_S,
@@ -89,17 +90,23 @@ from .notices.phrases import personal_route_pointer
 from .notices.spend import _spend_floor_guidance, _terms_line
 from .runner import (
     CANARY_READS_S,
+    HANDLES_UNREAD,
     CanaryResult,
     GlobusRunner,
+    Look,
     SubmitAnswer,
     _no_account_failure,
     _scheduler_refused,
     _submit_rejected,
     _transient_dispatch_failure,
+    answered_at,
     broken_endpoint_env,
+    check_out_still,
     may_have_queued,
     never_sent,
     queued_cause,
+    service_failure,
+    stream_broke,
 )
 from .shapes import SHAPES, shape_config
 from .state import SentCheckStore
@@ -494,6 +501,113 @@ def watch_of(app: AppCtx, shape: str) -> Watch | None:
     return Watch(eid, rt, rt.runner, check)
 
 
+# A gap this long between the host's clocks since the last tool call means the host slept (or its wall clock was set
+# forward, where no sleep-counting clock exists): far above any stall of this process, which both clocks see alike.
+SLEEP_GAP_S = 60.0
+
+
+def sleep_counter() -> float:
+    """Seconds this machine has spent asleep since boot, as far as its clocks say — only its CHANGE between two reads
+    means anything. `time.monotonic()` stops while the host sleeps (macOS: mach_absolute_time; Linux: CLOCK_MONOTONIC,
+    which stops in suspend); a clock that runs through sleep minus it grows by the sleep alone: Linux's CLOCK_BOOTTIME,
+    macOS's CLOCK_MONOTONIC (which counts sleep there). Elsewhere the wall clock stands in: a wall clock stepped forward
+    then reads as a sleep, which costs one harmless renewal (`note_wake`)."""
+    mono = time.monotonic()
+    boottime = getattr(time, "CLOCK_BOOTTIME", None)
+    try:
+        if boottime is not None:
+            return time.clock_gettime(boottime) - mono
+        if sys.platform == "darwin" and hasattr(time, "CLOCK_MONOTONIC"):
+            return time.clock_gettime(time.CLOCK_MONOTONIC) - mono
+    except OSError:  # a clock the kernel refuses: the wall clock stands in
+        pass
+    return time.time() - mono
+
+
+def note_wake(app: AppCtx) -> float | None:
+    """At each tool call's start (server._fills_spend): if this machine slept since the last call (`sleep_counter` grew
+    by `SLEEP_GAP_S` or more), the Executors' result streams may be dead without a word — their AMQP connections do not
+    survive a sleep reliably, while a submit (a fresh HTTPS request) still works, so checks and commands ran and their
+    results never came back (Polaris, 2026-12-15). Every shape's runner, and the env-build runner, renews its Executor
+    before its next send (`GlobusRunner.renew`: nothing re-sent, nothing cancelled that was sent); anything still out
+    on the old streams is looked up by task id when it is next waited on. The next tool answer says so once
+    (`take_wake_note`). Returns the seconds slept, or None. Synchronous: no other call interleaves. The work in flight
+    across the sleep itself is the known limit (the spend clock, decisions of 2026-12-06); this is recovery after it."""
+    now = sleep_counter()
+    last, app.sleep_mark = app.sleep_mark, now
+    if last is None or now - last < SLEEP_GAP_S:
+        return None
+    slept = now - last
+    renewed = 0
+    for runner in [getattr(rt, "runner", None) for rt in app.shapes.values()] + [app.env_runner]:
+        renew = getattr(runner, "renew", None)
+        if callable(renew):
+            renew("this machine slept")
+            renewed += 1
+    # a billed block confirmed seconds before the sleep must not pass the warm window after it (review round 1, #8): the
+    # next command there is preceded by a check. Its spend confirmation, identity and clock are untouched. The FREE
+    # login shape keeps its confirmation (review round 2, S2): the internal reads, the estimates and the stewards'
+    # rotation ride it, and its next use proves it again anyway — nothing bills on it.
+    warm = [rt for rt in app.shapes.values() if rt.block.warm_confirmed_at is not None and _billable(rt)]
+    for rt in warm:
+        _void_warm(rt)
+    # an open poll handle is liveness only once its task has been looked up by task id (review round 2, S3)
+    for name, rt in app.shapes.items():
+        if _live_task_handles(app, name):
+            rt.handles_unproven = True
+    if renewed or warm:
+        app.wake_note = (f"This machine was asleep for about {display.ago(slept)} since the last call: hpc-bridge "
+                         "renewed its result connections to Globus Compute (a sleep can end them without a word), "
+                         "looks up by task id any result they missed, and checks each billed block again before its "
+                         "next command.")
+    return slept
+
+
+async def _prove_handles(app: AppCtx, shape: str, runner: Any) -> bool:
+    """After a host sleep (`ShapeRuntime.handles_unproven`): each open poll handle of the shape looked up by task id
+    (its runner's `look_up`, forced). One whose task ended while the result stream was dead is settled from the look
+    (`_settle_handle`) and stops vouching for the block; one still pending at the service is running and vouches as
+    before. True when every one was read; False when one could not be (the service unreadable, a runner without looks):
+    then the caller sends NO check — it would queue behind our command and read as the block gone — and says the state
+    is not known (review round 3, T1)."""
+    for _tid, h in _live_task_handles(app, shape):
+        look_up = getattr(getattr(h.runtime, "runner", None) or runner, "look_up", None)
+        if not callable(look_up):
+            return False
+        look = await look_up(h.future, force=True)
+        if look is None:
+            return False
+        if look.state in ("success", "failed"):
+            _settle_handle(app, h, look)
+    return True
+
+
+def _settle_handle(app: AppCtx, h: TaskHandle, look: Look) -> None:
+    """A poll handle whose task's verdict a look by task id read at the service: the handle takes a future of OUR OWN
+    carrying that verdict — the SDK's future is never written from here, as its own watcher may complete it at the same
+    moment (review round 3, T4) — and is dated by when the task ended there, never by the look (T3: a command that ended
+    two hours ago had refreshed its block's proof to now). Its record of commands sent drops it: it is over."""
+    old = h.future
+    own: Future[Any] = Future()
+    try:
+        own.task_id = getattr(old, "task_id", None)   # type: ignore[attr-defined]
+    except AttributeError:
+        pass
+    if look.state == "success":
+        own.set_result(look.result)
+    else:
+        own.set_exception(service_failure(look))
+    h.future = own
+    h.done_at = answered_at(look, time.monotonic())
+    _note_command_done(app, old)
+
+
+def take_wake_note(app: AppCtx) -> str | None:
+    """What `note_wake` found, once: the next tool answer carries it, then it is said."""
+    note, app.wake_note = app.wake_note, None
+    return note
+
+
 def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
     """Reuse the shape's runner if it's bound to the current endpoint, else (re)create it. A
     new endpoint voids the prior worker confirmation and banks the old endpoint's spend."""
@@ -519,6 +633,12 @@ def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
             eid, user_endpoint_config=getattr(app.facility, "dispatch_uec", lambda d: d)(rt.user_endpoint_config),
             walltime=ceiling_s, timeout=sync_wait_s
         )
+        # the block's idle window: a check sent within it of the worker's last answer measures the node, not a start
+        # (runner.GlobusRunner._learn_from; review round 2, R1)
+        idle = _idle_release_s(app) or getattr(app.profile, "max_idletime_s", None)
+        if idle:
+            with contextlib.suppress(Exception):   # (a test's stand-in runner may refuse the attribute)
+                rt.runner.idle_window_s = float(idle)
         rt.runner_stale = False
         _void_warm(rt)
     return rt.runner
@@ -583,6 +703,14 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     # dispatch still inside its sync-wait holds no handle but counts the same (`Block.waiting`), as does a batch row
     # (`Block.rows`). Work sent on an EARLIER block (one a release dropped, a reap, a rejection or a switch ended) is no
     # news about this one, whichever kind it is: the check runs (M5 P4; review round 1 of it, P1/P2).
+    if rt.handles_unproven:   # a sleep since: an open handle vouches only once its task was looked up (S3)
+        if not await _prove_handles(app, shape, runner):
+            # not readable: send NO check (it would queue behind our own command on the block's worker and read as the
+            # block gone) — not known, which never reaps; the handles are looked up again next call (review round 3, T1)
+            rt.last_canary = CanaryResult(ok=False, error=HANDLES_UNREAD)
+            _void_warm(rt)
+            return "provisioning"
+        rt.handles_unproven = False
     on_block = any(_same_block(rt, h.block) for _, h in _live_task_handles(app, shape))
     if on_block or rt.block.waiting or rt.block.rows:
         rt.block.warm_confirmed_at = now
@@ -669,9 +797,12 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     # proof of life. Clearing it here took the replacement under the old confirmation (live 2026-10-13: job 112
     # scancel'd, a check failed with TaskExecutionFailed, job 113 then used without asking).
     _void_warm(rt)
-    if result.error == "timeout":
-        rt.transient_conflicts = 0  # the submit was ACCEPTED (a normal cold-start wait) — not a conflict streak
-    if result.error and result.error != "timeout":
+    if check_out_still(result):
+        # the submit was ACCEPTED (a normal cold-start wait) — not a conflict streak. STREAM_UNKNOWN (the result stream
+        # broke and the service could not be read) is no timeout — never a reap (above) — and no broken dispatch path:
+        # the runner renewed its stream already, so nothing is rebuilt (review round 1, P2)
+        rt.transient_conflicts = 0
+    if result.error and not check_out_still(result):
         # A NON-timeout failure means the dispatch path itself broke — e.g. the web service rejected
         # the submit (a user_endpoint_config the endpoint's schema refuses, a bad partition), after
         # which the SDK Executor shuts ITSELF down and every later submit raises `Executor is
@@ -2629,7 +2760,7 @@ def _check_queued(rt: ShapeRuntime) -> bool:
     if getattr(rt.runner, "canary_pending", False) is True:
         return True
     c = rt.last_canary
-    return c is not None and c.error == "timeout" and rt.block.warm_confirmed_at is None
+    return check_out_still(c) and rt.block.warm_confirmed_at is None
 
 def _work_on_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """Work of ours may still be on the block: a task whose end is not stamped yet (running, or presumed lost but never
@@ -2956,7 +3087,8 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
 def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     """Under the caller's app.lock: shape a terminal outcome if the task is gone/cancelled/finished
     (popping it — the atomic claim, so a concurrent poll gets a benign miss), else None if it's still
-    running. Refreshes worker liveness / spend on a finished task."""
+    running. Refreshes worker liveness / spend on a finished task. (A handle whose verdict a look by task id read
+    carries it in a future of our own, dated by when it ended: `_settle_handle`.)"""
     handle = app.tasks.get(task_id)
     if handle is None:
         return ShellOutcome(
@@ -2976,6 +3108,8 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     out = _finished_outcome(handle)
     # its future failed on the client's side alone (not the service's verdict): the task may live on — evidence
     runner = getattr(handle.runtime, "runner", None)
+    if stream_broke(fut) and callable(renew := getattr(runner, "renew", None)):
+        renew("the result stream failed on this machine's side", fut)   # its Executor's next send: a new one
     _keep_lost_command(app, handle.shape, handle.runtime, fut, getattr(runner, "task_client", lambda: None)(),
                        ceiling_s=handle.ceiling_s, sent_at=time.time() - (time.monotonic() - handle.submitted_at))
     _note_command_done(app, fut)

@@ -479,7 +479,9 @@ class JobInfo(BaseModel):
     can still bill (a running job's remaining walltime, a queued one's full walltime), both in `unit`. `meter_source`:
     sacct | qstat (read), squeue (sacct did not list it: held at its full walltime), missing (neither did: the same),
     times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
-    its walltime), none (not read yet)."""
+    its walltime), unlisted (a job its cancel found the scheduler lists no more, with nothing in the accounting yet:
+    state ENDED — whether the cancel or the job itself ended it is not known —, held as last read, or at its worst case
+    when never read), none (not read yet)."""
 
     job_id: str
     native_id: str | None = None
@@ -630,7 +632,9 @@ class JobStatus(_OmitsNullReason):
     and `terms` say what the yes approves) | needs_account | refused (`reason`; envelope_unit — a job the meter counts
     bills in another unit than the envelope, never added nor converted) | busy (`reason` login_channel_busy |
     meter_unread: nothing submitted and nothing refused — hpc-bridge's login channel was still busy, or the accounting
-    could not be read before the envelope's first job; the same call again shortly, no new yes) | queued | running |
+    could not be read before the envelope's first job, or the job would fit once the jobs it could not read just now
+    are read as ended — their worst case is all that refuses it; the same call again shortly, no new yes) | queued |
+    running |
     done | failed | cancelled (the job, submitted)."""
 
     phase: JobPhase
@@ -684,6 +688,9 @@ class ShellOutcome(_OmitsNullReason):
     # Internal, never serialized: a `failed` outcome the worker itself answered (a result over Compute's size limit:
     # it ran the command) — a liveness proof, so warmth must not void the block's confirmation for it.
     _worker_answered: bool = PrivateAttr(default=False)
+    # The command was never handed to a worker: the call gave up or refused before readying its session (a cold check,
+    # a refusal) — positive evidence that nothing ran (jobs._sent_nothing: only then may a cancel be sent another way)
+    _sent_nothing: bool = PrivateAttr(default=False)
 
 
 class HandoffRef(BaseModel):
@@ -867,8 +874,9 @@ class EndpointStatus(_OmitsNullReason):
 
 BatchPhase = Literal["admitting", "waiting", "needs_confirmation", "needs_sizing", "needs_account", "done", "cancelled",
                      "refused",
-                     # a job- or env- id's (batch phase 2a; status answers them in this one model)
-                     "queued", "running", "failed", "open", "exhausted", "draining", "closed",
+                     # a job- or env- id's (batch phase 2a; status answers them in this one model); `ended`: a job the
+                     # scheduler lists no more after a cancel, with no accounting yet — how it ended is not known
+                     "queued", "running", "failed", "ended", "open", "exhausted", "draining", "closed",
                      # status() with no id: the ledger's listing
                      "listed"]
 TaskState = Literal["backlog", "in_flight", "submit_unknown", "presumed_lost", "done", "failed", "lost", "cancelled"]
@@ -959,7 +967,7 @@ class BatchStatus(ToolAnswer):
     `refused` — this call was refused (`reason`), nothing was recorded or admitted.
 
     status() answers every kind of id in this one model (`kind`): a batch (`batch-…`, the fields above), a job
-    (`job-…`: `job`, `envelope`; phase queued | running | done | failed | cancelled) or an envelope (`env-…`:
+    (`job-…`: `job`, `envelope`; phase queued | running | done | failed | cancelled | ended) or an envelope (`env-…`:
     `envelope`; phase open | exhausted | draining | closed). With no id it lists the ledger (`kind` list, phase listed:
     `entries`, `total`, `next_offset`)."""
 

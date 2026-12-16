@@ -28,6 +28,19 @@ internal hostile pbs_mep slices nersc aurora stewards stewards_pbs stewards_pbs_
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
+## Lost results after a host sleep; one sign-in for a rebuild (2026-12-15, branch `feat/login-worker-recovery`) — built, hermetic gate green; no live check yet
+
+A field report (Polaris personal route, 0.1.35): after the server's laptop slept, the login shape read "allocating
+nodes…" for 16+ minutes. The endpoint's logs (saved by the reporting agent) show the login worker ran all eight checks
+in ~7 s and the service acknowledged every result: the Executor's AMQP result stream was dead, submits (HTTPS) were not.
+Now a check, a wait and a poll look a task up at the service by its task id (`runner.GlobusRunner.look_up`, at most
+every 10 s, a read); a result the stream lost renews the runner's Executor (`renew`); every tool call first compares the
+host clocks (`warmth.note_wake`) and renews every shape's stream after a sleep; the login shape says what the service
+says of its check. A second commit rides the pinned login node's open ControlMaster for the bring-up after a teardown,
+so a rebuild asks for one passcode, not two. Proofs `tests/test_result_stream_recovery.py`,
+`tests/test_one_signin_rebuild.py`. **Pending:** a live check (a warm session, the laptop slept, then a call); no
+fake-cluster cell (it would need a real Globus registration, a PyPI install and a way to cut only the AMQP stream).
+
 ## Facility routes (2026-12-08, branch `feat/facility-routes`) — built, hermetic gate green; live checks pending
 
 A registry entry offers up to two routes into one facility: `facility` (its multi-user endpoint, the top level) and
