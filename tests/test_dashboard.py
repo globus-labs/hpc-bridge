@@ -1,82 +1,227 @@
-"""The node telemetry page (hpc_bridge.dashboard; vault `Planned/Node telemetry.md`): a prototype's tests.
+"""The node telemetry page (hpc_bridge.dashboard; vault `Planned/Node telemetry.md`, `Modules/dashboard.md`): the
+timeline wall (the design survey's direction C). A prototype's tests.
 
-What is pinned: the page is one self-contained document (nothing fetched: no URL, no link, no external script), every
-text from the ledger or a node escaped, dark mode its own steps, every flag an icon and a label (never colour alone), a
-chart's line broken at a gap and "no reading" where there is none, a table view; `hpc-bridge dashboard` reads the
-ledger only (it never creates one just to look), writes the file, and `--serve` binds 127.0.0.1 only.
+What is pinned:
+- the page is ONE self-contained document: nothing fetched (no `src=`, `<link>`, `@import`, external `url(`, `fetch`),
+  its data inside one JSON script element that no text can end (`script_json`), every text the page shows put in by
+  textContent (its script's rule; no `innerHTML`);
+- `hpc-bridge dashboard` reads the ledger only (it never creates one just to look), writes the file, and `--serve`
+  answers only a Host header naming localhost or 127.0.0.1 (any port), on 127.0.0.1;
+- the data (`telemetry.timeline`): one per-minute series per node, grouped by holder; a gap stays a gap (255, never
+  interpolated); a silent node is unknown, never failed;
+- the page's own script, run under node where node is installed (CI's runners have it): the rows ordered by waste so
+  far; a silent node reads "no report" (the grey hatch, "?"), never the red OOM flag; a gap is a gap;
+- the 600-node demo (scripts/dashboard_demo.py `build_fleet`) builds in reasonable time and size.
 """
 from __future__ import annotations
 
 import http.client
 import importlib.util
+import itertools
+import json
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 import pytest
 
 from hpc_bridge import dashboard, server, telemetry
-from hpc_bridge.telemetry import Flag, Holding, Point
+from hpc_bridge.ledger import Ledger, Owner
 
 ROOT = Path(__file__).resolve().parents[1]
-NOW = 1_800_000_000.0
+NODE = shutil.which("node")
+EVIL = '</script><script>alert("x")</script>'
 
 
-def _demo(tmp: Path) -> dict[str, str]:
+def _demo_module():
     spec = importlib.util.spec_from_file_location("dashboard_demo", ROOT / "scripts" / "dashboard_demo.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.build(tmp, time.time())
+    return mod
 
 
-def _pt(t: float, v: float | None) -> Point:
-    return Point(at=t, t=t, cpu_pct=v, mem_pct=v, node_cpu_pct=v, node_mem_pct=v, gpu_mean=None, gpu_max=None, gpus=0,
-                 raw={"period_s": 60.0})
+def _small(tmp: Path) -> dict[str, str]:
+    return _demo_module().build(tmp, time.time())
 
 
-def test_the_page_is_self_contained_and_escapes_what_it_shows():
-    evil = '<script>alert("x")</script>'
-    h = Holding(kind="job", ref="job-x", agent="a", holder=f"job {evil}", host=evil, session=evil, state=evil,
-                billing=evil, live=True, points=[_pt(NOW - 120, 10.0), _pt(NOW - 60, 20.0)],
-                flags=[Flag("oom_kill", "critical", evil, evil), Flag("silent", "unknown", "No sample lately", "x")])
-    page = dashboard.render([h], NOW, note=evil)
-    assert evil not in page and "&lt;script&gt;" in page
-    assert page.count("<script>") == 1                       # its own hover script, inline
-    for banned in ("http://", "https://", "<link", "@import", "url(", " src="):
+def _payload(tmp: Path, now: float | None = None) -> dict:
+    led = Ledger.open(tmp)
+    try:
+        return telemetry.timeline(led, time.time() if now is None else now, minutes=180)
+    finally:
+        led.close()
+
+
+# ---- self-contained, escaped -------------------------------------------------------------------------------------
+
+def test_the_page_is_self_contained_and_no_text_can_break_out_of_it(tmp_path):
+    _small(tmp_path)
+    p = _payload(tmp_path)
+    h = p["holders"][0]
+    h["title"] = h["fac"] = h["billing"] = h["state"] = EVIL
+    h["nodes"][0]["host"] = EVIL
+    h["nodes"][0]["last"] = {EVIL: EVIL}
+    page = dashboard.render(p, note=EVIL, source=EVIL)
+    assert EVIL not in page and "alert(" not in page.replace('alert(\\"x\\")', "")   # never raw, anywhere
+    assert page.count("<script") == 2 and page.count("</script>") == 2               # its data, its code
+    data = re.search(r'<script type="application/json" id="hpcb-data">(.*?)</script>', page, re.S).group(1)
+    got = json.loads(data)                                                            # the escaped text reads back
+    assert got["note"] == EVIL and got["holders"][0]["nodes"][0]["host"] == EVIL
+    for banned in (" src=", "<link", "@import", "fetch(", "XMLHttpRequest", "import(", "innerHTML", "https://"):
         assert banned not in page, banned
-    assert "prefers-color-scheme: dark" in page and ':root[data-theme="dark"]' in page   # dark mode: its own steps
-    assert page.count('class="flag lv-') == 2 and page.count('<svg class="ico"') >= 2   # each flag: icon and label
+    assert re.findall(r"http://[^\"' )]+", page) == ["http://www.w3.org/2000/svg"]     # a namespace, never fetched
+    assert re.findall(r"url\(([^)]*)\)", page) == ["#hatchpat"]                       # an in-page pattern only
+    assert "prefers-color-scheme: dark" in page and ':root[data-theme="dark"]' in page
 
 
-def test_a_chart_breaks_its_line_at_a_gap_and_says_no_reading_where_there_is_none():
-    pts = [_pt(NOW - 3600 + 60 * i, 40.0) for i in range(5)] + [_pt(NOW - 600 + 60 * i, 60.0) for i in range(5)]
-    svg = dashboard.chart(pts, lambda p: p.cpu_pct, label="CPU", start=NOW - 7200, end=NOW, period=60.0)
-    assert svg.count('<polyline class="line"') == 2          # two stretches, never a line across the silence
-    assert '>60 %</text>' in svg and 'r="4"' in svg          # the newest value, labelled, its 8 px dot
-    empty = dashboard.chart([_pt(NOW - 60, None)], lambda p: p.cpu_pct, label="GPU", start=NOW - 7200, end=NOW,
-                            period=60.0)
-    assert "no reading" in empty and "polyline" not in empty
-    over = dashboard.chart([_pt(NOW - 120, 250.0), _pt(NOW - 60, -5.0)], lambda p: p.cpu_pct, label="x",
-                           start=NOW - 7200, end=NOW, period=60.0)
-    ys = [float(y) for y in re.findall(r",(-?[0-9.]+)", re.search(r'class="line" points="([^"]+)"', over).group(1))]
-    assert all(dashboard.PAD_T <= y <= dashboard.H - dashboard.PAD_B for y in ys)   # held to 0–100 %
+def test_script_json_escapes_what_could_end_its_element():
+    text = dashboard.script_json({"a": "</script>&<!--  "})
+    assert "<" not in text and ">" not in text and "&" not in text and " " not in text
+    assert json.loads(text) == {"a": "</script>&<!--  "}
 
 
-def test_the_demo_page_shows_every_record_its_flags_and_a_table_view(tmp_path):
-    refs = _demo(tmp_path)
-    page = dashboard.page(tmp_path, hours=6.0, note="demo")
-    for ref in refs.values():
-        assert ref.split("/")[-1] in page
-    for label in ("GPU idle while billed", "OOM kill", "Memory near its limit", "CPU idle while billed",
-                  "No sample lately"):
-        assert f'<span class="lbl">{label}' in page, label
-    assert page.count("<details>") == len(refs) and "Samples as a table" in page
-    assert not re.search(r"\bdown\b", page.replace("pull-down", ""))
+# ---- the data: per-minute series; a gap stays a gap; silence is unknown ----------------------------------------------
 
+def _bytes(b64: str) -> bytes:
+    import base64
+
+    return base64.b64decode(b64)
+
+
+def _sampled_job(tmp: Path, now: float, minutes: list[int], *, kills_at: int | None = None) -> str:
+    """A running job with one steward that sent a sample at each minute index of `minutes` (0 … 179, 179 now)."""
+    led = Ledger.open(tmp)
+    led.add_envelope("env-0123456789ab", facility="fakehpc", account=None, unit="node-hours", cap=50.0,
+                     deadline=now + 3600, approved_by="s1", owner=Owner.here(), now=now - 4 * 3600)
+    led.reserve_job("env-0123456789ab", "job-aaaaaaaaaaaa", session="s1", worst_case=8.0, state="running", rate=2.0,
+                    nodes=1, now=now - 4 * 3600)
+    led.add_steward_box("job", "job-aaaaaaaaaaaa", mailbox=str(uuid.uuid4()), why_none=None, exchange="x",
+                        now=now - 4 * 3600)
+    agent = str(uuid.uuid4())
+    start = (now // 60) * 60 - 60 - 179 * 60
+    led.hear("job", "job-aaaaaaaaaaaa", {"v": 1, "kind": "started", "agent": agent, "seq": 1, "t": now - 4 * 3600,
+                                         "host": "c0001", "job": "1001", "scheduler": "slurm"}, now - 4 * 3600)
+    rows = []
+    for n, k in enumerate(minutes):
+        at = start + k * 60 + 20
+        rows.append((telemetry.clean_sample({
+            "v": 1, "kind": "sample", "agent": agent, "seq": 2 + n, "t": at - 2, "host": "c0001", "period_s": 60.0,
+            "node_cpu_pct": 50.0, "ncpu": 8, "load1": 4.0, "mem_total_mb": 1000.0, "mem_used_mb": 500.0,
+            "job_cpu_used": 4.0, "job_cpus": 8, "job_mem_mb": 200.0, "job_mem_limit_mb": 1000.0,
+            "job_oom_kills": 1 if kills_at is not None and k >= kills_at else 0, "gpus": None, "unknown": []}), at))
+    led.add_samples("job", "job-aaaaaaaaaaaa", rows)
+    led.read_result("job", "job-aaaaaaaaaaaa", ok=True, now=now - 5)
+    led.close()
+    return agent
+
+
+def test_a_gap_stays_a_gap_and_the_last_column_holds_the_minute_now_running(tmp_path):
+    now = time.time()
+    _sampled_job(tmp_path, now, [k for k in range(180) if not 100 <= k < 110])   # ten minutes sent nothing
+    [h] = _payload(tmp_path, now)["holders"]
+    cpu = _bytes(h["nodes"][0]["cpu"])
+    assert len(cpu) == 180 and all(cpu[k] == telemetry.NA for k in range(100, 110))   # never interpolated
+    assert cpu[99] == 50 and cpu[110] == 50 and cpu[179] == 50                          # now: not a gap
+    assert h["nodes"][0]["oom"] == [] and h["rate"] == 2.0 and h["perNode"] == 2.0
+
+
+def test_a_silent_node_is_a_gap_to_now_and_never_an_oom(tmp_path):
+    now = time.time()
+    _sampled_job(tmp_path, now, list(range(160)))                                  # nothing for 20 minutes
+    [h] = _payload(tmp_path, now)["holders"]
+    node = h["nodes"][0]
+    assert set(_bytes(node["cpu"])[160:]) == {telemetry.NA} and node["oom"] == [] and node["t1"] == 179
+
+
+def test_an_oom_kill_is_the_minute_the_cgroup_s_count_rose(tmp_path):
+    now = time.time()
+    _sampled_job(tmp_path, now, list(range(180)), kills_at=150)
+    [h] = _payload(tmp_path, now)["holders"]
+    assert h["nodes"][0]["oom"] == [150] and h["nodes"][0]["kills"] == 1
+
+
+# ---- the page's own script, under node ------------------------------------------------------------------------------
+
+def _run_page_js(payload: dict, probe: str) -> dict:
+    """The page's data.js, ui.js and wall.js run under node with a stub document holding `payload`; `probe` is
+    JavaScript whose last expression is printed as JSON."""
+    stub = ("globalThis.document = {getElementById: () => ({textContent: " + json.dumps(json.dumps(payload)) + "})};"
+            "globalThis.matchMedia = () => ({matches: false, addEventListener() {}});")
+    code = stub + "\n" + "\n".join(dashboard._asset(n) for n in ("data.js", "ui.js", "wall.js")) + \
+        "\nprocess.stdout.write(JSON.stringify((() => { " + probe + " })()));"
+    p = subprocess.run([NODE, "-"], input=code, capture_output=True, text=True, timeout=120)   # the script on stdin
+    assert p.returncode == 0, p.stderr[-3000:]
+    return json.loads(p.stdout)
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+def test_the_rows_are_ordered_by_waste_so_far(tmp_path):
+    demo = _demo_module()
+    now = time.time()
+    refs = demo.build_fleet(tmp_path, now)
+    got = _run_page_js(_payload(tmp_path, now), """
+        const win = windowOf("1h");
+        const ranked = rankHolders(DATA.holders.map((h) => holderSummary(h, win)));
+        return ranked.map((s) => ({ref: s.h.ref, worst: s.worst, waste: s.wasteAcc, unit: s.h.wunit}));""")
+    order = [r["ref"] for r in got]
+    # idle while billed now, GPU before CPU, each by what it accrued: the stalled array, the 2-node GPU job, the OOM
+    # job's idle GPUs, then the idle CPU job — then the other flags
+    assert order[:4] == [refs["s17"], refs["310"], refs["201"], refs["244"]], got[:6]
+    wasting = [r for r in got if r["worst"] <= 1]
+    assert all(a["waste"] >= b["waste"] for a, b in itertools.pairwise(wasting) if a["worst"] == b["worst"]), wasting
+    assert {r["ref"] for r in got[4:8]} >= {refs["260"], refs["190"], refs["a3"]}   # OOM, memory, silent next
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+def test_a_silent_node_reads_no_report_never_failed_and_a_gap_is_a_gap(tmp_path):
+    demo = _demo_module()
+    now = time.time()
+    refs = demo.build_fleet(tmp_path, now)
+    got = _run_page_js(_payload(tmp_path, now), f"""
+        const win = windowOf("1h");
+        const blk = DATA.holders.find((h) => h.ref === {json.dumps(refs["a3"])});
+        const s = holderSummary(blk, win);
+        const nd = blk.nodes[0];
+        const last = nodeBucket(nd, "cpu", win.buckets[win.nb - 1]);
+        const cl = DATA.holders.find((h) => h.ref === {json.dumps(refs["cl12"])});
+        const gapT = 104;                                      // inside the 9-minute gap (minutes 100-108)
+        const gapped = cl.nodes.filter((x) => [100, 101, 102, 103, 104, 105, 106, 107, 108].every((t) => x.cpu[t] === NA));
+        const gapNode = gapped[0];
+        return {{flag: nodeFlagNow(nd), silent: s.silent.length, ooms: s.ooms.length, keys: s.flagKeys,
+                 lastIsNA: last.v === NA, oomBit: !!(last.fl & B_OOM), heardAgo: nd.now.heardAgo,
+                 gapped: gapped.length, gap: valueAt(gapNode, "cpu", gapT) === NA,
+                 gapMiss: !!(gapNode.fl[gapT] & B_MISS), gapBucket: nodeBucket(gapNode, "cpu", {{a: gapT, b: gapT + 1}}).v === NA,
+                 failureColour: FLAGDEF.oom && FLAGDEF.silent ? [FLAGDEF.oom.icon, FLAGDEF.silent.icon] : null}};""")
+    assert got["flag"] == "silent" and got["silent"] == 16 and got["ooms"] == 0 and got["keys"] == ["silent"]
+    assert got["lastIsNA"] and not got["oomBit"] and got["heardAgo"] >= 14           # unknown, with its age
+    assert got["failureColour"] == ["failure", "unknown"]                            # ✕ for an OOM, ? for silence
+    assert got["gapped"] >= 6 and got["gap"] and got["gapMiss"] and got["gapBucket"]   # the 6 nodes' 9 minutes
+
+
+# ---- scale ----------------------------------------------------------------------------------------------------------
+
+def test_the_600_node_demo_page_builds_in_reasonable_time_and_size(tmp_path):
+    demo = _demo_module()
+    t0 = time.monotonic()
+    now = time.time()
+    demo.build_fleet(tmp_path, now)
+    out = tmp_path / "page.html"
+    size = demo.write_page(tmp_path, out, now)
+    took = time.monotonic() - t0
+    p = _payload(tmp_path, now)
+    assert len(p["holders"]) == 30 and sum(len(h["nodes"]) for h in p["holders"]) >= 590
+    assert took < 90 and size < 4 * 1024 * 1024, (took, size)
+    assert out.read_text().startswith("<!DOCTYPE html>")
+
+
+# ---- the command ----------------------------------------------------------------------------------------------------
 
 def test_the_command_never_creates_a_ledger_just_to_look(tmp_path, capsys):
     empty = tmp_path / "state"
@@ -86,9 +231,9 @@ def test_the_command_never_creates_a_ledger_just_to_look(tmp_path, capsys):
 
 
 def test_the_command_writes_the_page(tmp_path, capsys):
-    _demo(tmp_path)
+    _small(tmp_path)
     out = tmp_path / "page.html"
-    assert dashboard.main(["--state-dir", str(tmp_path), "--out", str(out), "--hours", "6"]) == 0
+    assert dashboard.main(["--state-dir", str(tmp_path), "--out", str(out), "--hours", "3"]) == 0
     assert out.read_text().startswith("<!DOCTYPE html>") and str(out) in capsys.readouterr().out
 
 
@@ -101,9 +246,16 @@ def test_hpc_bridge_dashboard_is_the_console_script_s_subcommand(monkeypatch):
     assert e.value.code == 0 and got == [["--hours", "2"]]
 
 
-def test_serve_binds_loopback_only_and_rebuilds_the_page_at_each_load(tmp_path):
-    _demo(tmp_path)
-    httpd = dashboard.serve(tmp_path, port=0, hours=6.0)
+def test_the_page_writes_the_home_directory_as_a_tilde(tmp_path, monkeypatch):
+    _small(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path.parent))
+    page = dashboard.page(tmp_path, hours=3.0)
+    assert str(tmp_path) not in page and f"ledger ~/{tmp_path.name}/ledger.sqlite3" in page
+
+
+def test_serve_binds_loopback_only_checks_the_host_name_and_rebuilds_the_page(tmp_path):
+    _small(tmp_path)
+    httpd = dashboard.serve(tmp_path, port=0, hours=3.0)
     try:
         assert httpd.server_address[0] == "127.0.0.1"
         t = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -112,13 +264,13 @@ def test_serve_binds_loopback_only_and_rebuilds_the_page_at_each_load(tmp_path):
         with urllib.request.urlopen(url + "/", timeout=10) as r:
             body = r.read().decode()
             assert r.status == 200 and r.headers["Content-Type"].startswith("text/html")
-        assert f'http-equiv="refresh" content="{dashboard.REFRESH_S}"' in body and "Node telemetry" in body
+        assert f'http-equiv="refresh" content="{dashboard.REFRESH_S}"' in body and 'id="hpcb-data"' in body
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(url + "/ledger.sqlite3", timeout=10)
         assert e.value.code == 404
         port = httpd.server_address[1]
         for host, want in ((f"localhost:{port}", 200), ("LOCALHOST:9999", 200), ("127.0.0.1", 200),
-                           ("127.0.0.1:18765", 200),   # review round 2: any port (ssh -L, an editor's forwarding)
+                           ("127.0.0.1:18765", 200),   # any port (ssh -L, an editor's forwarding)
                            ("attacker.example:8765", 403), (f"evil.example:{port}", 403), ("localhost.evil:1", 403),
                            ("127.0.0.1.nip.io:80", 403), ("", 403)):   # DNS rebinding: refused
             c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -135,13 +287,8 @@ def test_serve_binds_loopback_only_and_rebuilds_the_page_at_each_load(tmp_path):
         httpd.server_close()
 
 
-def test_the_page_writes_the_home_directory_as_a_tilde(tmp_path, monkeypatch):
-    _demo(tmp_path)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path.parent))
-    page = dashboard.page(tmp_path, hours=6.0)
-    assert str(tmp_path) not in page and f"ledger ~/{tmp_path.name}/ledger.sqlite3" in page
-
-
-def test_an_empty_window_says_so():
-    page = dashboard.render([], NOW)
-    assert "nothing to show" in page and telemetry.summary([])["shown"] == 0
+def test_an_empty_ledger_draws_an_empty_wall(tmp_path):
+    Ledger.open(tmp_path).close()
+    page = dashboard.page(tmp_path, hours=3.0)
+    data = json.loads(re.search(r'id="hpcb-data">(.*?)</script>', page, re.S).group(1))
+    assert data["holders"] == [] and data["T"] == 180
