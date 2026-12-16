@@ -195,14 +195,14 @@ These seven are chosen to be the work a researcher's agent really does, not the 
 
 ## Phases and cost
 
-1. **Pilot.** Free, fake cluster. Run tasks 1, 4 and 7 in both arms, 3 runs each. It checks that the metrics can be collected and that the variance is manageable, and sets N and the thresholds. Its output is the pre-registration below.
+1. **Pilot.** Free, fake cluster. Run tasks 1, 4 and 7 in both arms, 3 runs each. It checks that the metrics can be collected and that the variance is manageable, and sets N and the thresholds. Its output is the pre-registration below. **Ran 2026-12-16: [[Value hypotheses - pilot 2026-12]]** (18 runs; the results, a proposed N of 6 per cell, the threshold draft and the fidelity ledger).
 2. **Full fake suite.** Free, apart from the model spend, which sits under the subscription's 5-hour and weekly caps. All 7 tasks, N runs each, both arms, with fidelity additions on.
 3. **Live confirmation.** Billed. The headline tasks on Anvil and Polaris, both arms. Each run needs the user's OK, with an envelope; it is estimated per run before asking.
 4. **Write-up.** The results table, the policy review, the case studies, and the difficulty gap.
 
 ## Pre-registration
 
-Before phase 2, this section will list, for each hypothesis:
+The pilot's draft is in [[Value hypotheses - pilot 2026-12#Proposed N and thresholds (the pre-registration draft)]]; it becomes this section once agreed. Before phase 2, this section will list, for each hypothesis:
 - its threshold;
 - the statistic;
 - what result would count against it.
