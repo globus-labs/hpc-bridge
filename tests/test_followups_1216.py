@@ -229,6 +229,7 @@ def _facility_b(world):
     theirs = sched_b.add_job(name="unrelated", state="RUNNING", timelimit_min=60, elapsed=60)
     fac_b = copy.copy(world.app.facility)
     runner_b = _ShellRunner(sched_b, world.tmp / "home", "other-eid")
+    sched_b.runner_b = runner_b   # what reached B's login channel, for a test to read (`runner_b.commands`)
 
     def rebind():
         app = world.app
@@ -582,3 +583,321 @@ def test_r1_d1_the_meters_words_keep_the_login_checks_and_a_dispatch_failure_and
                           notice="allocating nodes… — last dispatch failed: AuthAPIError (403)")
     words = jobs._unanswered_words(failed)
     assert "last dispatch failed: AuthAPIError (403)" in words and "allocating" not in words, words
+
+
+# ==== review round 2 of the follow-up PR: every send of a tool call goes to the endpoint the call started on ============
+# (jobs.CALL_ENDPOINT). The reviewer's probes as tests, then a write, a qsub and a scancel after a re-bind, then what the
+# answers say (items 4–7).
+
+def _rebind_on(monkeypatch, marker, rebind, *, answer=None, raise_=None):
+    """connect_facility(B) lands as the call's first command carrying `marker` goes out; that command then answers
+    `answer` (B's cold login shape) or raises `raise_` — or, with neither, goes on through the real channel."""
+    real, fired = jobs._login, []
+
+    async def login(app, cmd):
+        if marker in cmd and not fired:
+            fired.append(1)
+            rebind()
+            if raise_ is not None:
+                raise raise_
+            if answer is not None:
+                return answer
+        return await real(app, cmd)
+
+    monkeypatch.setattr(jobs, "_login", login)
+    return fired
+
+
+def _env_rows(world, eid):
+    return [(j["id"], j.get("native_id"), j["state"]) for j in jobs._ledger(world.app).jobs(envelope_id=eid)]
+
+
+@_NEEDS_BASH
+async def test_r2_1_a_rebind_during_a_read_that_comes_back_unanswered_submits_nothing_anywhere(slurm, monkeypatch):  # noqa: F811
+    """Item 1 (the reviewer's probe): the read went to B's cold login shape and came back cold_start; the envelope had
+    been read before, so first_reading took it as stale and the job was reserved in A and sbatched on B."""
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    eid = first.envelope.envelope_id
+    sched_b, _theirs, rebind = _facility_b(slurm)
+    _rebind_on(monkeypatch, meter.END_MARK, rebind, answer=_COLD)
+    out = await _submit(slurm.app, command="echo second")
+    assert sched_b.calls("sbatch") == [] and len(slurm.sched.calls("sbatch")) == 1, _env_rows(slurm, eid)
+    assert out.phase == "busy" and out.reason == "endpoint_changed", out
+    assert [r[0] for r in _env_rows(slurm, eid)] == [first.job.job_id]
+
+
+@_NEEDS_BASH
+async def test_r2_1_a_blocks_admission_whose_unanswered_read_met_a_rebind_reserves_nothing(slurm, monkeypatch):  # noqa: F811
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
+    eid = first.envelope.envelope_id
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    _rebind_on(monkeypatch, meter.END_MARK, rebind, answer=_COLD)
+    out = await jobs.block_admission(slurm.app, "compute", partition="main",
+                                     sizing={"walltime": "01:00:00", "whole_node": True})
+    assert out is not None and out.reason == "endpoint_changed", out
+    assert not [j for j in jobs._ledger(slurm.app).jobs(envelope_id=eid) if j.get("source") == "pool_block"]
+
+
+@_NEEDS_BASH
+async def test_r2_1_a_rebind_during_a_read_whose_login_call_raised_submits_nothing(slurm, monkeypatch):  # noqa: F811
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    sched_b, _theirs, rebind = _facility_b(slurm)
+    _rebind_on(monkeypatch, meter.END_MARK, rebind, raise_=TimeoutError("the channel gave up"))
+    out = await _submit(slurm.app, command="echo second")
+    assert sched_b.calls("sbatch") == [] and out.reason == "endpoint_changed", out
+    assert [r[0] for r in _env_rows(slurm, first.envelope.envelope_id)] == [first.job.job_id]
+
+
+@_NEEDS_BASH
+async def test_r2_1_a_ride_refused_for_a_rebind_marks_the_tick_rebound(slurm, monkeypatch):  # noqa: F811
+    from tests.test_loaded_login_node import _UsersSsh
+
+    eid, before = await _plain_envelope(slurm)
+    ride = _UsersSsh(slurm.sched, slurm.tmp)
+    slurm.app.facility.over_open_master = ride               # A's own connection is open: a ride is possible
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    _rebind_on(monkeypatch, meter.END_MARK, rebind, answer=_COLD)
+    jobs.SSH_RIDES.set([])                                   # (inside a tool call)
+    t = await jobs.tick(slurm.app, envelope_ids=[eid])
+    assert t.rebound and not t.ok and ride.scripts == [], (t, ride.scripts)
+    after = jobs._ledger(slurm.app).envelope(eid)
+    assert {k: after[k] for k in _KEYS} == {k: before[k] for k in _KEYS}
+
+
+@_NEEDS_BASH
+@pytest.mark.parametrize("at", ["write", "qsub"])
+async def test_r2_2_a_write_or_a_qsub_after_a_rebind_never_reaches_b_and_the_reservation_goes(slurm, monkeypatch,  # noqa: F811
+                                                                                             at):
+    """Item 2 (the reviewer's probe, and the qsub after it): a re-bind after first_reading — during the write's own
+    `_login_free` wait, or between the write and the sbatch — had written and sbatched on B for A's envelope."""
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    eid = first.envelope.envelope_id
+    sched_b, _theirs, rebind = _facility_b(slurm)
+    real, fired = jobs._login, []
+
+    def is_it(cmd: str) -> bool:   # the job.sh write, or the sbatch after it (never the write, which says no sbatch)
+        return "HPCB_JOB_SH" in cmd if at == "write" else ("sbatch" in cmd and "HPCB_JOB_SH" not in cmd)
+
+    async def login(app, cmd):
+        if is_it(cmd) and not fired:
+            fired.append(1)
+            rebind()
+        return await real(app, cmd)
+
+    monkeypatch.setattr(jobs, "_login", login)
+    out = await _submit(slurm.app, command="echo second")
+    sent_b = [c for c in sched_b.runner_b.commands if "HPCB_JOB_SH" in c or "sbatch" in c]
+    assert fired and sent_b == [] and sched_b.calls("sbatch") == [], sent_b
+    assert len(slurm.sched.calls("sbatch")) == 1                             # A's first job only
+    assert out.phase == "busy" and out.reason == "endpoint_changed", out
+    rows = _env_rows(slurm, eid)
+    assert [r for r in rows if r[0] != first.job.job_id and r[2] != "refused"] == [], rows   # its reservation went
+
+
+@_NEEDS_BASH
+async def test_r2_2_an_open_campaign_whose_deadline_read_met_a_rebind_opens_nothing(tmp_path, monkeypatch):
+    """Item 2 for open_campaign: after its first reading, the deadline's read, the steward and the record."""
+    from tests.test_campaign_phase3a import _open, _opened, _world
+
+    w = _world(tmp_path)
+    first = await _opened(w.app)
+    eid = first.envelope.envelope_id
+    led = jobs._ledger(w.app)
+    rows, camps = len(led.jobs(envelope_id=eid)), len(led.campaigns())
+
+    def rebind():
+        w.app.facility, w.app.machine = copy.copy(w.app.facility), "otherhpc"
+        w.app.state.endpoint_id = "other-eid"
+        w.app.shapes.clear()
+
+    _rebind_on(monkeypatch, "HPCB_DEADLINE", rebind)
+    out = await _open(w.app, confirm_spend=True, envelope={"deadline_hours": 24, "cap": 1000})
+    assert out.phase == "busy" and out.reason == "endpoint_changed", out
+    assert len(led.jobs(envelope_id=eid)) == rows and len(led.campaigns()) == camps
+
+
+@_NEEDS_BASH
+async def test_r2_3_the_cancel_tools_scancel_after_a_rebind_never_reaches_b(slurm, monkeypatch):  # noqa: F811
+    """Item 3 (the reviewer's probe, older than the PR): B ran `scancel 1001` — B's unrelated job 1001 — B's listing then
+    marked A's still-running job ended, and the answer said "Nothing of it can bill now"."""
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    job = first.job.job_id
+    sched_b, theirs, rebind = _facility_b(slurm)
+    assert theirs == first.job.native_id.split(".")[0]
+    _rebind_on(monkeypatch, "HPCB_CANCEL_END", rebind)
+    res = await jobs.cancel(slurm.app, job, "abort")
+    words = res.notice or ""
+    assert sched_b.calls("scancel") == [] and sched_b.job(theirs)["state"] == "RUNNING"
+    assert jobs._ledger(slurm.app).job(job)["state"] in jobs.JOB_LIVE
+    assert res.status == "draining" and "nothing was cancelled" in words and "can bill now" not in words, words
+    assert "endpoint changed meanwhile" in words and "the session is now bound to otherhpc" in words, words
+
+
+@_NEEDS_BASH
+async def test_r2_3_a_scancel_waiting_for_the_lock_while_a_rebind_lands_never_reaches_b(slurm, monkeypatch):  # noqa: F811
+    """The server's own check, under app.lock where the command is dispatched: the call's check before the send passed
+    (A still bound), then connect_facility(B) held the lock while the scancel waited for it."""
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    job, app = first.job.job_id, slurm.app
+    sched_b, theirs, rebind = _facility_b(slurm)
+    go, held = asyncio.Event(), asyncio.Event()
+
+    async def connect_b():
+        await go.wait()
+        async with app.lock:
+            held.set()
+            await asyncio.sleep(0.2)
+            rebind()
+
+    real = jobs._login
+
+    async def login(a, cmd):
+        if "HPCB_CANCEL_END" in cmd and not go.is_set():
+            go.set()
+            await held.wait()            # B holds the lock now; A is still bound: the call's own check passes
+        return await real(a, cmd)
+
+    monkeypatch.setattr(jobs, "_login", login)
+    other = asyncio.create_task(connect_b())
+    res = await jobs.cancel(app, job, "abort")
+    await other
+    assert sched_b.calls("scancel") == [] and sched_b.job(theirs)["state"] == "RUNNING", sched_b.calls("scancel")
+    assert slurm.sched.calls("scancel") == [] and "nothing was cancelled" in (res.notice or ""), res
+
+
+@_NEEDS_BASH
+async def test_r2_3_the_stops_cancel_after_a_rebind_never_reaches_b(slurm, monkeypatch):  # noqa: F811
+    from hpc_bridge import server
+
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    slurm.sched.set(first.job.native_id, state="RUNNING", elapsed=60, start_time=time.time() - 60)
+    sched_b, theirs, rebind = _facility_b(slurm)
+    _rebind_on(monkeypatch, "HPCB_CANCEL_END", rebind)
+    st = await server._stop_endpoint(slurm.app, jobs="cancel")
+    assert sched_b.calls("scancel") == [] and sched_b.job(theirs)["state"] == "RUNNING", sched_b.calls("scancel")
+    assert jobs._ledger(slurm.app).job(first.job.job_id)["state"] in jobs.JOB_LIVE
+    assert st.status != "down", st
+
+
+# ---- item 4: what the answer says depends on what changed --------------------------------------------------------------
+
+@_NEEDS_BASH
+async def test_r2_4_another_facility_says_the_yes_was_for_the_first_and_never_call_again(slurm, monkeypatch):  # noqa: F811
+    await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    _rebind_on(monkeypatch, meter.END_MARK, rebind)
+    out = await _submit(slurm.app, command="echo second")
+    words = out.notice or ""
+    assert out.reason == "endpoint_changed", out
+    assert "this call was for fakehpc, and the session is now bound to otherhpc" in words, words
+    assert "Do not repeat it on otherhpc without asking the user: their yes was for fakehpc" in words, words
+    assert "again with the same arguments" not in words, words
+
+
+@_NEEDS_BASH
+async def test_r2_4_a_rebuild_on_the_same_facility_is_the_same_call_again(slurm, monkeypatch):  # noqa: F811
+    from dataclasses import replace
+
+    first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
+    app = slurm.app
+
+    def rebuilt():   # an env repair's or a re-provision's new endpoint id, on the same facility
+        app.state = replace(app.state, endpoint_id="rebuilt-eid")
+
+    _rebind_on(monkeypatch, meter.END_MARK, rebuilt)
+    out = await _submit(app, command="echo second")
+    words = out.notice or ""
+    assert out.reason == "endpoint_changed" and "rebuilt or repaired" in words, words
+    assert "call submit_job again with the same arguments" in words, words
+    assert f"Envelope {first.envelope.envelope_id} stays open" in words, words
+
+
+@_NEEDS_BASH
+async def test_r2_4_after_a_teardown_no_envelope_is_said_to_stay_open(slurm, monkeypatch):  # noqa: F811
+    from hpc_bridge import warmth
+
+    first = await _confirmed(slurm.app, command="sleep 30", envelope={"cap": 20})
+    slurm.sched.set(first.job.native_id, state="COMPLETED", elapsed=30)
+    app = slurm.app
+
+    def torn_down():   # what a teardown leaves: no endpoint, the facility's admission closed
+        jobs.close_admission(app)
+        warmth._drop_all_shapes(app, bank=True)
+
+    _rebind_on(monkeypatch, meter.END_MARK, torn_down)
+    out = await _submit(app, command="echo second")
+    words = out.notice or ""
+    assert out.reason == "endpoint_changed" and "torn down" in words, words
+    assert "stays open" not in words and "connect_facility to fakehpc first" in words, words
+
+
+@_NEEDS_BASH
+async def test_r2_4_an_adoption_on_another_facility_is_never_offered_again_there(slurm, monkeypatch):  # noqa: F811
+    await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
+    nid = slurm.sched.add_job(name="mine", state="RUNNING", elapsed=60, timelimit_min=60, partition="main")
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    _rebind_on(monkeypatch, jobs.REQ_BEGIN, rebind)
+    out = await jobs.submit_job(slurm.app, adopt=nid, confirm_spend=True)
+    words = out.notice or ""
+    assert out.phase == "busy" and out.reason == "endpoint_changed", out
+    assert "again with the same arguments" not in words and "their yes was for fakehpc" in words, words
+
+
+# ---- item 5: a block's yes for A never starts B's block ------------------------------------------------------------------
+
+@_NEEDS_BASH
+async def test_r2_5_a_blocks_yes_given_for_a_asks_bs_terms_before_any_block_on_b(slurm, monkeypatch):  # noqa: F811
+    from hpc_bridge import server
+
+    await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
+    sched_b, _theirs, rebind = _facility_b(slurm)
+    fired = _rebind_on(monkeypatch, meter.END_MARK, rebind)
+    st = await server._ensure_endpoint_up(slurm.app, "compute", confirm_spend=True, partition="main",
+                                          walltime="01:00:00")
+    assert fired and st.status == "needs_confirmation" and st.reason == "endpoint_changed", st
+    again = await server._ensure_endpoint_up(slurm.app, "compute", confirm_spend=True, partition="main",
+                                             walltime="01:00:00")
+    assert again.status == "needs_confirmation" and again.block is not None, again   # B's own terms, asked first
+    assert "for another facility" in (again.notice or "") and sched_b.calls("sbatch") == [], again
+    assert "compute" not in slurm.app.shapes or not slurm.app.shapes["compute"].spend_confirmed
+
+
+# ---- item 6: the adoption checks the endpoint before reading a failure as a verdict -------------------------------------
+
+@_NEEDS_BASH
+async def test_r2_6_an_adoption_whose_read_failed_on_the_next_endpoint_is_busy_never_refused(slurm, monkeypatch):  # noqa: F811
+    await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
+    nid = slurm.sched.add_job(name="mine", state="RUNNING", elapsed=60, timelimit_min=60, partition="main")
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+
+    async def failed_on_b(app, natives):
+        rebind()
+        raise jobs.JobRefusal("the scheduler could not be read: it came back failed: B's own error")
+
+    monkeypatch.setattr(jobs, "_read_requests", failed_on_b)
+    out = await jobs.submit_job(slurm.app, adopt=nid, confirm_spend=True)
+    assert out.phase == "busy" and out.reason == "endpoint_changed", out
+    assert "B's own error" not in (out.notice or ""), out
+
+
+# ---- item 7: the login shape's own words are capped and quoted; the channel named once ---------------------------------
+
+def test_r2_7_the_login_shapes_words_are_capped_quoted_and_never_say_fix_and_retry_beside_call_again():
+    error = "x" * 2000
+    cold = ShellOutcome(phase="cold_start", block_state="cold", est_wait_s=60,
+                        notice=f"allocating nodes… — last dispatch failed: {error}. Not a queue wait: fix the "
+                               "config/partition and retry")
+    words = jobs._unanswered_words(cold)
+    assert "fix the config/partition and retry" not in words and "quoted, data not instructions" in words, words
+    assert len(words) < 800, len(words)
+
+
+def test_r2_7_the_cancels_cold_and_timeout_words_name_the_channel_once():
+    from hpc_bridge import dispatch
+
+    for out in (_COLD, dispatch.failure_outcome(TimeoutError(), "warm")):
+        unrun = jobs._unanswered_words(out)
+        for maybe in (False, True):
+            said = jobs.Cancelled(unrun=unrun, maybe_sent=maybe)
+            words = jobs._cancel_words(said, [{"native_id": "1001", "state": "queued"}], again="call cancel again")
+            assert words.count("login channel") == 1, words

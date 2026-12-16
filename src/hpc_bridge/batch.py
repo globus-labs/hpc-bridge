@@ -106,9 +106,8 @@ _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 # CANCELLED marker and the block's job state on an SSH endpoint.
 login_runner: Callable[[AppCtx], Callable[[str], Awaitable[ShellOutcome]]] | None = None
 # ...and a read on that channel that never provisions (`server._login_reader`: bound to the endpoint given, else the
-# one bound when it is made; only on a login shape already up — and idle, unless `idle_only=False`), which a queued
-# Job's estimated start rides, and what a meter tick sends after its read (`jobs._login_on`).
-login_reader: Callable[..., Callable[[str], Awaitable[ShellOutcome]]] | None = None
+# one bound when it is made; only on a login shape already up and idle), which a queued Job's estimated start rides.
+login_reader: Callable[[AppCtx, str | None], Callable[[str], Awaitable[ShellOutcome]]] | None = None
 # ...and the task id of a scheduler command of hpc-bridge's own still running on that channel (its internal login
 # session: the next one would fail at once as busy), else None — what Jobs mode's admission reads wait for.
 login_busy: Callable[[AppCtx], str | None] | None = None

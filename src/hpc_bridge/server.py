@@ -599,7 +599,18 @@ async def _ensure_endpoint_up(
     before the endpoint stood up waits for the next call, which says so). A pending env whose build was lost is sent
     again on this ask, env omitted included (R2-S3); the install warning is marked said only with this answer
     (R2-S10). `agent` (swarm phase 2): the caller — a block another agent's yes covers is a spend question for it
-    (nothing set or started) unless this call carries its own yes, which is then recorded as its."""
+    (nothing set or started) unless this call carries its own yes, which is then recorded as its.
+
+    A yes for a billed block on the facility a block's admission last met a re-bind to (`AppCtx.ask_again_on`) is not
+    taken: the yes that call carried was for the facility it started on, so this call asks the question of the
+    facility bound now, with its terms, first (jobs._changed_block; the follow-up PR's review round 2, item 5)."""
+    afresh = ""
+    if confirm_spend and shape != "login" and app.ask_again_on is not None and app.ask_again_on == facility_key(app):
+        app.ask_again_on = None
+        confirm_spend = False
+        afresh = (f"Not started: the last yes came under a block admission that was for another facility, and this is "
+                  f"{facility_key(app)}'s block — ask the user about these terms, then call again with "
+                  "confirm_spend=True. ")
     if shape == DEFAULT_SHAPE and not confirm_spend and (other := _agent_not_covered(app, shape, agent)) is not None:
         return _another_agents_yes_status(app, other)
     since = time.monotonic()
@@ -688,6 +699,8 @@ async def _ensure_endpoint_up(
     if say_env:
         _said_landed(app, st)
     envs.mark_said(app, st.notice)
+    if afresh:
+        st.notice = f"{afresh}{st.notice or ''}"
     return st
 
 
@@ -3012,6 +3025,13 @@ async def _handoff_after_stop(app: AppCtx, st: EndpointStatus, items: list, choi
 
 
 async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None = None) -> EndpointStatus:
+    """The stop's Jobs-mode step (`_stop_jobs`), every send of it — the reads, the cancel and its listing, the release
+    — bound to the endpoint the stop started on (jobs.CALL_ENDPOINT, review round 2 of the follow-up PR)."""
+    with jobmode.bound_call(app):
+        return await _stop_jobs(app, jobs, t0=t0)
+
+
+async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None = None) -> EndpointStatus:
     """stop_endpoint, Jobs mode first (batch phase 2a). With no Jobs-mode job of ours that can still bill — any
     session's, a dead server's and a held hand submit included — it is the stop it always was
     (`_stop_endpoint_blocks`). With one, `jobs="cancel"` cancels them and closes their envelope — `down` only once the
@@ -4091,6 +4111,13 @@ JOBS_GONE_POLL_S = 2.0  # …this often: once its endpoint is deleted nothing he
 
 
 async def _teardown_cancel_jobs(app: AppCtx, act: _Act) -> jobmode.StopCancel:
+    """`_teardown_cancel`, every send of it — the reads, the cancel and its listing, each pass's `relist` — bound to the
+    endpoint the teardown asked about (`act`; jobs.CALL_ENDPOINT, review round 2 of the follow-up PR)."""
+    with jobmode.bound_call(app, facility=act.facility, endpoint=act.eid, given=True):
+        return await _teardown_cancel(app, act)
+
+
+async def _teardown_cancel(app: AppCtx, act: _Act) -> jobmode.StopCancel:
     """teardown_endpoint(jobs="cancel"), before the teardown claims its endpoint: the cancel rides that endpoint's login
     channel, which the teardown removes. Nothing more is admitted; what an approved hand submit left is adopted; ONE
     cancel goes to this facility's jobs of ours (`jobs.cancel_for_stop`: what went to each, and what did not and why;
@@ -4702,6 +4729,12 @@ async def _ready_locked(
     busy_cancelled = False
     guard: session_shell.Guard | None = None
     async with app.lock:  # provision + bind the runner atomically (no race with a concurrent stop)
+        # a jobs or pool tool call's command goes to the endpoint the call started on, or nowhere: checked here, in the
+        # step a connect_facility (which holds this lock) cannot slip past (jobs.CALL_ENDPOINT, review round 2)
+        if (was := jobmode.CALL_ENDPOINT.get()) is not None and app.state.endpoint_id != was.endpoint:
+            refused = ShellOutcome(phase="failed", block_state=_standing_block(app, shape), notice=jobmode.NOT_SENT)
+            refused._endpoint_changed = True
+            return refused
         if (other := _agent_not_covered(app, shape, agent)) is not None:   # another agent's yes (swarm phase 2)
             return _another_agents_yes_outcome(app, shape, other, agent)
         if read is not None:   # an internal read (`_login_reader`): it never provisions

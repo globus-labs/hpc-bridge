@@ -693,6 +693,9 @@ class ShellOutcome(_OmitsNullReason):
     # The command was never handed to a worker: the call gave up or refused before readying its session (a cold check,
     # a refusal) — positive evidence that nothing ran (jobs._sent_nothing: only then may a cancel be sent another way)
     _sent_nothing: bool = PrivateAttr(default=False)
+    # The command was refused where it was dispatched (under app.lock): the session's endpoint is not the one its tool
+    # call started on (jobs.CALL_ENDPOINT) — nothing was sent anywhere (jobs._login raises EndpointChanged on it)
+    _endpoint_changed: bool = PrivateAttr(default=False)
 
 
 class HandoffRef(BaseModel):

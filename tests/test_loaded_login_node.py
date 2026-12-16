@@ -262,7 +262,9 @@ async def test_a_cancel_the_cold_login_channel_never_ran_says_nothing_was_sent_a
     res = await jobs.cancel(pbs.app, job, "abort")
     words = res.notice or ""
     assert res.status == "draining", res
-    assert "the login channel did not run the cancel" in words and "nothing was sent" in words, words
+    # (the channel named once: the follow-up PR's review round 2, item 7)
+    assert "the cancel was not run (hpc-bridge's login channel is still starting" in words, words
+    assert "nothing was sent" in words and words.count("login channel") == 1, words
     assert f"`qdel {native}`" in words and "call cancel" in words, words
     assert "cut short" not in words and "rc ?" not in words and "allocating" not in words, words
     assert pbs.sched.calls("qdel") == []                       # nothing reached the scheduler
@@ -1070,9 +1072,10 @@ async def test_r2_s3_held_now_reads_its_facility_before_its_busy_wait(pbs, monke
     monkeypatch.setattr(jobs, "_login_free", busy_then_rebound)
     _login_answers(monkeypatch, _COLD)
     jobs.SSH_RIDES.set([])                                    # (inside a tool call)
-    read, _rows, why = await jobs._held_now(pbs.app, ["acct"], [], 3600.0, wait_s=30.0)
-    assert not read and mine.scripts == [] and other.over_open_master.scripts == [], why
-    assert "endpoint changed meanwhile" in why, why
+    # never a question for an endpoint that went: raised, for the tool's entry to answer busy (follow-up PR, round 2)
+    with pytest.raises(jobs.EndpointChanged, match="endpoint changed meanwhile"):
+        await jobs._held_now(pbs.app, ["acct"], [], 3600.0, wait_s=30.0)
+    assert mine.scripts == [] and other.over_open_master.scripts == []
 
 
 async def test_r2_s4_a_background_task_rides_nothing(pbs, monkeypatch):
@@ -1250,7 +1253,7 @@ async def test_r3_t3_nothing_was_sent_only_when_no_start_marker_came_back(pbs, m
     _login_answers(monkeypatch, _COLD)
     res = await jobs.cancel(pbs.app, job, "abort")
     words = res.notice or ""
-    assert "the login channel gave no answer to the cancel" in words, words      # the main sentence: "may"
+    assert "no answer came to the cancel (hpc-bridge's login channel" in words, words      # the main sentence: "may"
     assert "The cancel was tried over an SSH connection already open" in words, words
     assert "The cancel could not go" not in words and "did not run the cancel" not in words, words
     sent = pbs.app.facility.over_open_master.scripts[0]

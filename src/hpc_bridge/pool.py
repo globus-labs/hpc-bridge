@@ -759,6 +759,8 @@ async def _deadline_local(app: AppCtx, deadline: float) -> tuple[str | None, tup
     cmd = f'{jobs.local_time_sh(deadline)}; echo "HPCB_DEADLINE ${{__dl:-}}"'
     try:
         out = await jobs._login(app, cmd)
+    except jobs.EndpointChanged:   # not sent: the open's entry answers busy / endpoint_changed (round 2)
+        raise
     except Exception as exc:  # noqa: BLE001 - not said: the caller answers busy
         return None, ("deadline_unread", f"the login node did not say the deadline in its own local time "
                                          f"({type(exc).__name__}: {exc})")
@@ -1267,7 +1269,15 @@ def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spe
     return None
 
 
+def _changed_open(exc: jobs.EndpointChanged) -> CampaignResult:
+    """An open_campaign one of whose sends was refused because the session's endpoint changed under it: nothing
+    opened, recorded or reserved — `busy`, `endpoint_changed`, the same call again only on the same facility."""
+    again = " Call open_campaign again with the same arguments." if exc.same_facility else ""
+    return CampaignResult(phase="busy", reason="endpoint_changed", notice=f"Not opened, and not refused: {exc}.{again}")
+
+
 @jobs.says_ssh_rides   # its envelope's first reading may go over an SSH connection already open: said (review r1, E)
+@jobs.binds_call_endpoint(lambda exc, app, **_kw: _changed_open(exc))   # its sends: the endpoint it started on
 async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
                         campaign_id: str | None = None, agent_id: str = "", exclude_jobs: Any = None
                         ) -> CampaignResult:
@@ -1482,6 +1492,8 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
             stewards.set_key(runtime, stewards.key_of(prep.placement.mailbox, cid))
         wire = getattr(app.facility, "dispatch_uec", lambda d: d)(runtime)
     try:
+        if (changed := jobs.call_changed(app)) is not None:   # nothing reserved or recorded for an endpoint that went
+            return _changed_open(changed)
         return await _record_open(app, e, plan, cid, token, wire, prep, limit_blocks=limit_blocks)
     finally:
         await stewards.discard(app, prep)   # a campaign not recorded: its steward's mailbox goes
@@ -2605,6 +2617,9 @@ def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None = No
                        envelope=_envelope_of(app, camp))
 
 
+@jobs.binds_call_endpoint(lambda exc, app, cid, mode="drain", **_kw: CancelResult(
+    id=str(cid), status="draining", mode="abort" if mode == "abort" else "drain",
+    notice=f"{cid}: nothing was cancelled — {exc}."))   # its sends: the endpoint it started on (round 2)
 async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelResult:
     """cancel("camp-…"): drain — admit nothing more, let what is out finish (`down` once nothing is out and nothing of
     the pool is listed); abort — retire the config, drop the backlog, end the pool's user endpoint and its jobs, ITS
