@@ -7,9 +7,10 @@ installed plugin only when that version changes); git tags mark releases.
 
 **Upgrading: stewards and node telemetry are now on by default.** Your first Globus login after upgrading shows ONE
 extra consent page, for the Academy exchange. Each job and block hpc-bridge starts then runs a small steward process
-(about 80 MB) that reports its start, a heartbeat, its exit and, about once a minute, the node's numbers to the hosted
-exchange — never file contents, command output or credentials. `HPC_BRIDGE_STEWARDS=0` turns both off;
-`HPC_BRIDGE_TELEMETRY=0` turns telemetry off alone. Every field is listed under Changed below and in
+(about 80 MB) that reports to the hosted exchange its start, a heartbeat, its exit and, about once a minute, the job's
+CPU, memory and GPU use: a per-minute record of each job, linked on the exchange to your Globus identity. It never sends
+file contents, command output or credentials. `HPC_BRIDGE_STEWARDS=0` turns both off; `HPC_BRIDGE_TELEMETRY=0` turns
+telemetry off alone (for work started after the restart). Every field is listed under Changed below and in
 [docs/user/stewards.md](docs/user/stewards.md).
 
 ### Fixed
@@ -1128,7 +1129,8 @@ exchange — never file contents, command output or credentials. `HPC_BRIDGE_STE
   server start). Old → new:
   - unset, `HPC_BRIDGE_STEWARDS` and `HPC_BRIDGE_TELEMETRY` were off → both are on. `HPC_BRIDGE_STEWARDS=0` (or
     `false`, `no`, `off`) turns both off; `HPC_BRIDGE_TELEMETRY=0` turns telemetry off alone. Both are read when the
-    server starts: a change needs a restart. Work already running keeps the steward it started with.
+    server starts: a change needs a restart, and applies to work started after it (work already running, and a
+    node's steward process already running, carry on as they started).
   - **One extra consent.** On first use after upgrading, the Globus login shows ONE extra consent page, for the
     Academy exchange: an existing login lacks the exchange's scope, so the first call that checks the login answers
     `needs_login` once. A new user sees the page in the first login. With `HPC_BRIDGE_STEWARDS=0` it is not asked.
@@ -1139,12 +1141,15 @@ exchange — never file contents, command output or credentials. `HPC_BRIDGE_STE
   - **What it sends**, to the hosted Academy exchange (`exchange.academy-agents.org`), into mailboxes there that belong
     to the user's Globus identity: `started` (the job's end time and the steward's start-up times), a `heartbeat` every
     30 s, `exit` (the exit code), `ending` (`end`, `walltime`, `signal` or `script_exited`, with the signal and its
-    time); each carries the steward's id, a sequence number, its clock, hpc-bridge's label for the job or block, the
-    scheduler, the job id and array task, and the node's hostname. With telemetry, about once a minute, a `sample`
-    (`counterpart.NodeSampler`, as `telemetry.clean_sample` keeps it): `node_cpu_pct`, `load1`, `ncpu`,
-    `mem_total_mb`, `mem_used_mb` (the node), `job_cpu_used`, `job_cpus`, `job_mem_mb`, `job_mem_limit_mb`,
-    `job_oom_kills` (the job's cgroup), `gpus` (per GPU, at most 16: `util`, `mem`, `total`), `unknown` (`node`,
-    `cgroup`, `gpu`, `sample`) and `period_s`.
+    time); each, samples too, carries the envelope `v`, `kind`, `agent` (the steward's id), `seq`, `t` (its clock),
+    `record` (hpc-bridge's label for the job or block), `scheduler`, `job` (the scheduler's job id), `task` (its array
+    task) and `host` (the node's hostname). With telemetry, about once a minute, a `sample` of about 480 bytes
+    (`counterpart.NodeSampler`, as `telemetry.clean_sample` keeps it), numbers only: `job_cpu_used`, `job_cpus`,
+    `job_mem_mb`, `job_mem_limit_mb`, `job_oom_kills` (the job's cgroup), `gpus` (per GPU, at most 16: `util`, `mem`,
+    `total`), `ncpu`, `mem_total_mb` (the node's size), `node_cpu_pct`, `load1`, `mem_used_mb` (the whole node's use:
+    only where the job's own cgroup cannot be read, marked as the node's — on a shared node they include other users'
+    work), `unknown` (`node`, `cgroup`, `gpu`, `sample`) and `period_s`. Said plainly to users: a per-minute
+    utilisation record of each job, linked on the exchange to their Globus identity.
   - **What is never sent:** no file contents, no command output, no credentials — nor a path, a user name, a command
     line or an environment variable. What reaches the facility is one exchange-only access token in a 0600 file; the
     exchange's refresh token never leaves this machine.
