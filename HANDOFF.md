@@ -28,6 +28,18 @@ internal hostile pbs_mep slices nersc aurora stewards stewards_pbs stewards_pbs_
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
+## The value study's pilot (2026-12-16, branch `feat/value-pilot`, stacked on #381's plan) — 18 runs done; results in the vault
+
+`docs/hpc-bridge-vault/Planned/Value hypotheses - pilot 2026-12.md` has the tables, the fidelity ledger and the proposed
+N (6 per cell) and thresholds; `agentic/README.md` ("The value study") says how to run it. Two arms on `totp_f2b` —
+arm A strong SSH (no hpc-bridge, a pre-opened ControlMaster, `harness/value_facility_doc.md`), arm B hpc-bridge — three
+tasks (`value_t1|t4|t7_ssh|bridge`), graded from the scheduler's record; a host collector (`harness/value_collect.py`)
+for F1–F3. Needs an image with Agent SDK 0.2.190 (`HPCB_CLAUDE_AGENT_SDK`; 0.2.152's Claude Code refuses
+`claude-opus-5-5`). Fake-cluster mechanism evidence only. Open: two product findings (an interrupted login-shape
+`run_shell` blocks the `scancel` after it — T4-B failed twice; `login_shell` meets the MFA again on the pinned login
+node), the runner's handling of Claude Code's own background-event turns, and the stale view of the admin tap's file in
+the jail (`queued_check_relaunch` reads it too). Bundles: the main checkout's `agentic/runs/*-value_t*`.
+
 ## Lost results after a host sleep; one sign-in for a rebuild (2026-12-15, branch `feat/login-worker-recovery`) — built, hermetic gate green; no live check yet
 
 A field report (Polaris personal route, 0.1.35): after the server's laptop slept, the login shape read "allocating
