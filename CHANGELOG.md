@@ -203,6 +203,34 @@ installed plugin only when that version changes); git tags mark releases.
     or not signed in, the agent hands the user the text;
   - `agentic/install_check/check.sh` expects 15 tools, and its Hermes check now names `status`, `cancel` and
     `report_issue` (it named 12 of the 14 before, so it could not pass).
+  - review round 1 (the draft is PUBLIC; proof `tests/test_report_issue_r1.py`, the reviewers' corpus, fake values
+    only):
+    - the scrub runs twice (`issue_report.scrubbed_by`). What one rule finds (`qstat -u alice`) is learned and
+      replaced everywhere ("ran as alice", `/eagle/proj/alice`, the title), and it is counted once (the footer, the
+      answer and the headline had disagreed);
+    - a call that raised is recorded by its error's type only: FastMCP's validation error quoted the arguments (a
+      passcode sent as a number, an `sshpass -p` argv). A tool name that is not one of ours is `<unknown tool>`;
+    - every part is scrubbed before it is cut (the agent's facility had been cut to 80 characters first);
+    - wider rules:
+      - paths under a storage root become `/<root>/<path>/<file>` (new kind `<path>`);
+      - credentials: flags, `-p` after sshpass/mysql, `.netrc`, URL query secrets, `Cookie:`, `X-…-Key:`, any
+        `*PASS*`/`*SECRET*`/`*TOKEN*`/`*KEY*` assignment, quoted secrets, base64 with `/` or `+`, PGP and PuTTY
+        keys, `glpat-`;
+      - accounts: `…ACCOUNT=`, "project Foo", sacctmgr, the ACCESS lowercase and NCSA shapes;
+      - job ids: `job allocation N`, steps, array tasks, `slurm-N.out`;
+      - users: `ssh -l`, ssh config `User`, "runs as X", `whoami`, `ls -l`, a squeue/qstat table's USER column;
+      - hosts: any dotted name under a gTLD or a two-letter country code with two dots, "ran on a240",
+        "connect to host X", and IPv6 with digit-only groups;
+    - fewer over-scrubs: the registry's public login hosts and documentation sites stay; a known value under 4
+      characters, a common word (`root`) or a 4-digit job id is no longer replaced everywhere (a year stays); a
+      version (`globus-compute-endpoint 2.31.0.1`), `README.md` / `MANIFEST.in`, `gpu0`, `node-1` and digests stay;
+    - a facility the user registered themselves is written `<facility>`; only a registry id is shown by name;
+    - when the data directory, the state directory and the temporary directory are all inside a git work tree, no
+      body file is written (`body_file` null, the commands read standard input, the notice says why);
+    - terminal escapes, control, bidi and zero-width characters are taken out of the title and body, and an
+      @mention in the agent's words is broken (`@<!-- -->name`) so posting notifies nobody;
+    - the duplicate search sends only hpc-bridge's own words (tool names and states, `issue_report.vocabulary`).
+      The notice, the description and the skill now say: show the draft first, then search.
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers
