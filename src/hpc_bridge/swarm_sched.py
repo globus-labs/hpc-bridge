@@ -1057,16 +1057,25 @@ _LIVE_STATES = {"Q", "R", "H", "W", "T", "S", "B", "PENDING", "RUNNING", "SUSPEN
 
 
 def _named_cmd(sched: str) -> str:
-    """The user's live jobs, with their names: a read only (qselect for the ids, qstat for the names: never qdel)."""
+    """The user's live jobs, with their names: a read only (qselect for the ids, qstat for the names: never qdel). On
+    ONE line — the SDK keeps only a stream's last runner.SNIPPET_LINES lines, and a few dozen live jobs' pretty-printed
+    `qstat -f -F json` had lost the listing's head: PBS's JSON reduced on the login node to each job's name and state
+    (`meter.pbs_one_line`, the meter's own reduction); squeue's rows joined by RS, which `str.splitlines` splits on and
+    the SDK's cut does not."""
     u = '"${USER:-$(id -un)}"'
     if sched == "pbs":
+        one_line = meter.pbs_one_line("__q", ("Job_Name", "job_state"), {})
         return (f'echo HPCB_NAMES_BEGIN; ids=$(qselect -u {u} 2>/dev/null); if [ -n "$ids" ]; then '
-                'qstat -f -F json $ids 2>/dev/null; fi; echo "HPCB_NAMES_END"')
-    return f'echo HPCB_NAMES_BEGIN; squeue -h -u {u} -o "%i|%j|%T" 2>/dev/null; echo "HPCB_NAMES_END"'
+                f'__q=$(qstat -f -F json $ids 2>/dev/null); {one_line}; fi; echo "HPCB_NAMES_END"')
+    return (f'echo HPCB_NAMES_BEGIN; squeue -h -u {u} -o "%i|%j|%T" 2>/dev/null | tr "\\n" "{meter._JOIN_OCTAL}"; '
+            'echo; echo "HPCB_NAMES_END"')
 
 
 def _parse_named(sched: str, out: str) -> dict[str, tuple[str, str]] | None:
-    """{job id: (name, state)} of the listing; None when it did not come back."""
+    """{job id: (name, state)} of the listing; None when it did not come back. Raises meter.Cut when the SDK's line
+    cut took its head: not read — never "no job of that name"."""
+    if meter._cut(out, "HPCB_NAMES_BEGIN", "HPCB_NAMES_END"):
+        raise meter.Cut(f"the user's live jobs by name: {meter.CUT_WORDS}")
     m = re.search(r"HPCB_NAMES_BEGIN\n(.*?)HPCB_NAMES_END", out, re.S)
     if m is None:
         return None
@@ -1139,6 +1148,10 @@ async def sweep(app: AppCtx) -> None:
         sched = _terms(group[0]).scheduler
         try:
             listed = _parse_named(sched, await _login_run(app, _named_cmd(sched), group[0]))
+        except meter.Cut as exc:   # not read this look, and said so on each swarm's record (no answer to say it in)
+            for r in group:
+                led.event(r["id"], "swarm.sweep_unread", {"why": str(exc)})
+            continue
         except Exception:  # noqa: BLE001 - not read this look
             continue
         if listed is None:

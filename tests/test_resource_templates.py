@@ -75,7 +75,8 @@ def test_a_pbs_slice_renders_ncpus_its_chunk_resources_and_a_shared_place():
     assert p["cpus_per_node"] == 4 and p["select_options"] == "mem=16gb:ngpus=1"
     assert p["scheduler_options"] == "#PBS -l filesystems=home:eagle\n#PBS -l place=free:shared"
     whole = _provider(_pbs(), exclusive=True)
-    assert whole["cpus_per_node"] == 64 and "place" not in whole["scheduler_options"]
+    # scattered and exclusive whatever its ncpus (the user's report of 2026-12-14: they never decide the hosts held)
+    assert whole["cpus_per_node"] == 64 and whole["scheduler_options"].endswith("\n#PBS -l place=scatter:excl")
 
 
 def test_nothing_asked_and_nothing_known_renders_as_before():

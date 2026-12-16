@@ -380,7 +380,11 @@ async def test_B3_a_sacct_outage_keeps_counting_unledgered_jobs(world):
     assert env.envelope.remaining == pytest.approx(2.0), env.envelope
     world.sched.knob(sacct_down=True)
     again = await _submit(world.app, command="sleep 61", confirm_spend=True)
-    assert again.phase == "needs_confirmation" and again.reason == "envelope_exhausted", again
+    # never admitted while what it holds cannot be read: the unledgered job still counts. It would fit only were the
+    # unread jobs found ended, so since #368 the answer is busy (meter_unread: the yes kept, the same call again) — never
+    # a new spend question for a cap the outage alone makes look full
+    assert again.phase == "busy" and again.reason == "meter_unread", again
+    assert "the accounting is down" in (again.notice or ""), again.notice
     assert len(world.sched.calls("sbatch")) == 1
 
 

@@ -8,18 +8,19 @@ from ..config import SYNC_WAIT_S
 from ..context import AppCtx, ShapeRuntime
 from ..lifecycle import BlockState
 from ..models import ShellOutcome, Submission
-from ..runner import CanaryResult, _no_account_failure, _submit_rejected
+from ..runner import HANDLES_UNREAD, CanaryResult, _no_account_failure, _submit_rejected
 from ..scheduler_ops import _submission_refused
 from ..terms import block_terms
 from .block import (
     _dispatch_error_suffix,
+    _held_off_notice,
     _login_expired_notice,
     _no_account_notice,
     _rejected_notice,
     _submit_rejected_notice,
 )
 from .connect import _no_facility_notice
-from .phrases import _hpc_bridge_error, _scheduler_cmds
+from .phrases import BUSY_IN_CALL_HEAD, BUSY_INTERNAL_HEAD, _hpc_bridge_error, _scheduler_cmds
 from .spend import _needs_account_notice, _needs_confirmation_notice
 
 
@@ -39,6 +40,8 @@ def _cold_outcome(block: BlockState, canary: CanaryResult | None = None, *, app:
         notice = (_rejected_notice(app, rt, canary) if app is not None and rt is not None else
                   _submit_rejected_notice(canary.error, submit=canary.submit, whole=canary.block_error))
         return ShellOutcome(phase="failed", block_state=block, notice="scheduler compute shape: " + notice)
+    if canary is not None and canary.error == HANDLES_UNREAD:   # held off after a sleep: nothing is allocating
+        return ShellOutcome(phase="cold_start", block_state=block, est_wait_s=60, notice=_held_off_notice())
     return ShellOutcome(
         phase="cold_start",
         block_state=block,
@@ -83,7 +86,7 @@ def _busy_session_outcome(task_id: str | None, shape: str, session_id: str, *, c
     if task_id is None:
         return ShellOutcome(
             phase="failed", block_state="warm", exit_code=None,
-            notice=(f"Nothing was run: session {session_id!r} on shape {shape!r} is running a command from another "
+            notice=(f"{BUSY_IN_CALL_HEAD}{session_id!r} on shape {shape!r} is running a command from another "
                     "call that is still waiting for its result. Let that call return (it hands back its result, or a "
                     "task_id to poll_task), or run in a different session_id. Two commands can't share one session's "
                     "cwd/env at once."),
@@ -91,7 +94,7 @@ def _busy_session_outcome(task_id: str | None, shape: str, session_id: str, *, c
     if internal:  # hpc-bridge's own login session: nothing the agent chose or can poll its way around
         return ShellOutcome(
             phase="failed", block_state="warm", exit_code=None,
-            notice=(f"the login channel is busy, not cold: an earlier scheduler command of hpc-bridge's own "
+            notice=(f"{BUSY_INTERNAL_HEAD}: an earlier scheduler command of hpc-bridge's own "
                     f"(task_id={task_id!r}) is still running in its login session. Try again in a little while."),
         )
     origin = f": {_CLIENT_CANCELLED}" if client_cancelled else ""
@@ -199,13 +202,16 @@ def _released_under_outcome(app: AppCtx, out: ShellOutcome | None, ceiling_s: fl
     return out
 
 def _never_sent_outcome(app: AppCtx) -> ShellOutcome:
-    """The SDK cancelled the task before sending it: its runner was closed under the call. Nothing ran."""
-    return ShellOutcome(
+    """The SDK cancelled the task before sending it: its runner was closed under the call. Nothing ran — marked so
+    (`_sent_nothing`: positive evidence nothing was sent, jobs._sent_nothing; the follow-up PR's review round 6)."""
+    out = ShellOutcome(
         phase="failed", block_state="cold", exit_code=None,
         notice=("this command never reached the endpoint: its runner was closed while the call waited (a teardown or "
                 "re-connect ran meanwhile, or the runner was rebuilt for a new endpoint) — nothing ran. Run it again "
                 "if it is still wanted."),
     )
+    out._sent_nothing = True
+    return out
 
 def _scheduler_submit_notice(sub: Submission, *, inside_block: bool, phase: str, exit_code: int | None,
                              stdout: str = "") -> str:

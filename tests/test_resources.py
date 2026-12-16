@@ -342,12 +342,18 @@ def test_pbs_wire_select_ncpus_and_place():
     assert out["scheduler_options"].endswith("place=scatter:shared")            # N chunks on N distinct nodes
     whole = {**base, WHOLE: True}
     out = resources.pbs_wire(whole, resources.effective(whole, q, channel="ssh", profile_cpus=64), q)
-    assert out["cpus_per_node"] == 64 and "place" not in out["scheduler_options"]   # the node's ncpus fills it
+    # a whole node is scattered and exclusive whatever its ncpus: the catalog's cores never fill a node PBS counts more
+    # CPUs on (Polaris's 64 for 32 cores; the user's report of 2026-12-14) — it had relied on "the node's ncpus fills it"
+    assert out["cpus_per_node"] == 64 and out["scheduler_options"].endswith("\n#PBS -l place=scatter:excl")
     unknown = {**base, WHOLE: True}
     out = resources.pbs_wire(unknown, resources.effective(unknown, None, channel="ssh", profile_cpus=64), None)
-    assert out["scheduler_options"].endswith("#PBS -l place=excl")              # a whole node of unknown size
-    # nothing asked and nothing known: the config as it was
-    plain = resources.effective(base, None, channel="ssh", profile_cpus=64)
+    assert out["scheduler_options"].endswith("#PBS -l place=scatter:excl")      # a whole node of unknown size too
+    assert resources.pbs_wire({**two, CORES: None, WHOLE: True}, resources.effective(
+        {**two, CORES: None, WHOLE: True}, q, channel="ssh", profile_cpus=64), q)["scheduler_options"].endswith(
+        "\n#PBS -l place=scatter:excl")                                         # N whole nodes: N hosts
+    # nothing asked and nothing known: the config as it was (read as PBS reads it, as SlurmFacility.block_size does: a
+    # Slurm read is parsl's default whole node, which hpc-bridge's PBS template never gets)
+    plain = resources.effective(base, None, channel="ssh", profile_cpus=64, scheduler="pbs")
     assert resources.pbs_wire(base, plain, None) == base
 
 

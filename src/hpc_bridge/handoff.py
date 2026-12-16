@@ -705,6 +705,19 @@ def normalize(app: AppCtx, given: Any, access: str) -> dict[str, Any]:
     return caller
 
 
+def _placed(app: AppCtx, wire: dict[str, Any]) -> dict[str, Any]:
+    """An SSH PBS handoff's config with the placement hpc-bridge's whole-node blocks ask (resources.WHOLE_NODE_PLACE):
+    the consumer's pool renders hpc-bridge's template from this config as it is, and parsl writes
+    `select=<nodes_per_block>:ncpus=…` with no placement, so its chunks could share a host while the terms count every
+    node (the user's report of 2026-12-14, on a job). Only whole nodes (anything else: as before); the line comes after
+    the config's own scheduler_options, as on a block. It changes no term: it is the whole node the terms count."""
+    size_of = getattr(app.facility, "block_size", None)
+    if not callable(size_of) or size_of({**wire, "compute": True}, propose=False).whole_node is not True:
+        return wire
+    return {**wire, "scheduler_options": resources._with_line(wire.get("scheduler_options"),
+                                                              f"#PBS -l place={resources.WHOLE_NODE_PLACE}")}
+
+
 def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) -> Plan:
     """The wire-ready config for the caller's own (`normalize`): the facility's own compute defaults under it, every
     value checked, fitted to the facility's schema, every key rendered; the server's own `init_blocks: 0` /
@@ -757,6 +770,8 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
             wire[k] = 0
     if access == "ssh" and renders("hpcb_block"):
         wire["hpcb_block"] = secrets.randbelow(2 ** 48 - 1) + 1   # its own user endpoint, never the session's
+    if access == "ssh" and sched == "pbs" and renders("scheduler_options"):
+        wire = _placed(app, wire)
     for k, v in wire.items():
         if isinstance(props.get(k), dict) and (why := _schema_problem(k, v, props[k])) is not None:
             raise HandoffRefusal("schema", f"Refused, nothing was sent: `{k}`={v!r}: {why}.")

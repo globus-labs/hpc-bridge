@@ -1592,10 +1592,11 @@ _NEVER_OF_A_STEWARD = re.compile(r"\b(lost|dead|gone|down|vanished|disappeared|u
 # what an `end()` answer cannot carry: it comes BEFORE the steward's cancel runs, so it says the end was accepted, never
 # that the job ended (the scheduler's accounting is the confirmation)
 _AFTER_THE_END = re.compile(r"\b(cancelled|ended|exited|finished|completed)\b", re.I)
-_PHASES_ENDED = ("done", "failed", "cancelled")
+_PHASES_ENDED = ("done", "failed", "cancelled", "ended")   # ended: gone after a cancel, how not known (#367)
 # the scheduler's own words for a job that ended (hpc_bridge.meter._ENDED; DONE/REFUSED: a ledger state said upper case)
 _SCHED_ENDED = frozenset({"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "DEADLINE", "NODE_FAIL", "OUT_OF_MEMORY",
-                          "PREEMPTED", "BOOT_FAIL", "REVOKED", "SPECIAL_EXIT", "REQUEUED", "DONE", "REFUSED"})
+                          "PREEMPTED", "BOOT_FAIL", "REVOKED", "SPECIAL_EXIT", "REQUEUED", "DONE", "REFUSED",
+                          "ENDED"})   # (ENDED: hpc-bridge's own word, a job its cancel found gone: jobs._end_unlisted)
 
 
 def steward_sentences(text: str) -> list[str]:

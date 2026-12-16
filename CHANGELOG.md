@@ -6,6 +6,308 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
+  (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
+  `notices.md`, `jobs.md`, `meter.md`, `facility-remote.md`, `connect.md`, `swarm_sched.md`, `Concepts/Warmth, the
+  canary & cold-start.md`; proof `tests/test_loaded_login_node.py`). Old → new:
+  - the login shape's check took 7–8 s (its canary is cut by its own walltime at 7 s, the answer still travels back)
+    and hpc-bridge waited a fixed 8 s; each answer landed just after its call's wait, the next call came more than 30 s
+    later, set it aside as stale and sent another check that landed late again → the free login shape learns its wait
+    from its own answers (`runner.GlobusRunner.check_wait`): 1.5 × the last answer's time, never below the base wait
+    nor above `CANARY_TIMEOUT_MAX_S` (120 s), easing back down as answers come fast again; the canary's own walltime is
+    unchanged. A billed shape's wait is unchanged (a longer one there would only delay finding a block gone). An answer
+    the result stream brings while the waiting call looks it up is that call's answer; the login shape's cold words say
+    when the node answers slowly and how long each check is now waited for. (Review round 1: never learnt from the
+    first answer after a start, a long idle — `LEARN_GAP_S`, 300 s — or a renewed stream, which measure a start or a
+    lag; a check left unanswered at a learnt wait puts it back to the base. A loaded node now reads cold twice, then
+    warm. Review round 2 rebuilt the rule, which had stopped a human-paced session from ever learning: a sample counts
+    when the login worker answered anything — a command or a check — within its idle window before the check went out;
+    the first answer over a renewed stream is skipped (no longer spent by a look's answer); a check unanswered at a
+    learnt wait halves it toward the base; one lock guards it.)
+  - (#367) a cancel the cold login channel never ran read "the scheduler did NOT cancel <id> ('the cancel was cut
+    short (rc ?) before the scheduler answered for it')" → "the login channel did not run the cancel (hpc-bridge's
+    login channel is still starting …): nothing was sent — call cancel(…) again shortly; the user can also end it with
+    `qdel <id>` on the facility" (`scancel` on Slurm); one still running past its wait, timed out or whose worker was
+    lost says it may or may not have reached the scheduler (`jobs.Cancelled.unrun`, `_maybe_sent`; `_no_answer` is
+    #369's rule, the same code). A PBS job qdel'd while queued ends `F` with no `Exit_status` and no `stime` (OpenPBS
+    23.06, probed on the fake cluster's own image) and read FAILED — "had already ended (not cancelled)" → CANCELLED
+    (`meter.pbs_ended_state`; the fake PBS now answers as the probe did). The cancel reads which of its jobs the
+    scheduler still lists as current, in the same call (`qselect -u` / `squeue -u`, no history): one it lists no more
+    has ended (`meter_source` "unlisted", its hold kept as last read), and "cancel sent, still listed by the scheduler"
+    is said only where that read listed it — where it failed, that whether it ended is not known. (Review round 1:
+    such a job is `ended` — `sched_state` ENDED, no exit code, "it is not known whether the cancel or the job itself
+    ended it" — never CANCELLED, which the scheduler has not said; and it keeps what it could bill, its worst case
+    when it was never read: it had dropped to 0. Review round 2: it is said as ended — "has ended; up to N is held
+    until the accounting lists it" —, never as still billing; a submit its hold blocks says to wait for a reading
+    before asking to raise the cap; and the busy-vs-exhausted test counts it at its last charge.)
+  - (#368) a job's status note named `sacct` on PBS → `qstat` there (`sacct` on Slurm), by the job's own scheduler; a job the meter could not read
+    said "sacct did not list it (it could not be read: allocating nodes…)" — the last view read as the scheduler's word,
+    and the cold login shape's words as a block being allocated → every failed reading says "(Not read just now: …;
+    this is the ledger's last view, last read 50 m ago.)" (`jobs._last_read`, #369's rule, the same code) on the job's
+    and the envelope's status alike, and the meter's error is said in words about hpc-bridge's login channel
+    (`_unanswered_words`). A job's `metered_at` is now written only by a reading that listed it (a failed reading had
+    moved it, so the age would have read "just now"). A job refused only because jobs this call could not read are
+    held at their worst case — it would fit were each held at what it had charged when last read, the least it can
+    hold — answers `busy`, `meter_unread` (the yes kept, the same call again shortly) rather than
+    `envelope_exhausted`; one that would not fit even then, or refused while the meter reads fine, is
+    `envelope_exhausted` as before (`jobs._fits_at_last_charge`). Campaigns and blocks keep their refusals.
+  - the meter's read of a large history (a live check: Polaris, 28 jobs of PBS history, ~113 KB pretty-printed) lost
+    its start marker to the SDK's line snippet (it keeps a stream's last 2,001 lines — `runner.SNIPPET_LINES`, not
+    `MAX_OUTPUT_CHARS`, which only cuts what the agent is handed): "qstat did not answer in time", and an envelope's
+    first job never admitted; on Slurm, a sacct past 2,001 lines read as an `ok` view with no rows, dropping every
+    job hpc-bridge did not start from the count → PBS's JSON is reduced on the login node to the fields the meter
+    reads and printed on one line by the node's own `python3`/`python` (a 118 KB, 2,124-line fixture comes back as
+    12 KB), or, with neither, the whole JSON with its newlines dropped; Slurm's sacct and squeue each come back on one
+    line, rows joined by RS (`meter._PBS_REDUCE`, `slurm_cmd`). A read that lost its start marker says it came back
+    cut (`meter.CUT_WORDS`), never "did not answer in time", and Slurm's is then never `ok`. (Two more reads met the
+    same cut: fixed in the follow-ups below.)
+  - (#367, #368; approved by the user, narrowly) with the login channel cold, only the user's own SSH could end the
+    job (`qdel` over the ControlMaster they happened to have open) → when the login channel certainly did not run the
+    cancel tool's qdel/scancel of our job ids, or the meter's read, and a shared connection to the SAME bound facility
+    is ALREADY open, it runs over that connection, ONLY through its socket (`SlurmFacility.over_open_master`): the
+    literal socket path worked out with `ssh -G` before any override, `ssh -O check` on it, then `ssh -F /dev/null -o
+    BatchMode=yes -o ControlMaster=no -o ControlPath=<literal> -o ProxyCommand=false` — a master gone or full ends the
+    run at once with no connection anywhere; one 60 s bound for the checks and the run. Candidates: the pinned login
+    node's, the alias's, or a kept pinned one of the same alias, user and socket directory
+    (`facility.remote.same_login`, shared with 5c7244f's `_ride_pinned_master`). Never sent twice (a login outcome
+    that may have run — still running, a timeout, a lost worker — is not followed by a ride), never to a facility the
+    session re-bound to meanwhile (said so), and every answer whose reading or cancel went there says so once ("The
+    cancel was sent over an SSH connection already open to <host>, as hpc-bridge's login channel did not run it; that
+    connection's idle timer restarts with it." — the proposal, an admission, the stop's question, a cancel by name and
+    its read after included: `jobs.SSH_RIDES`, `says_ssh_rides`). With none open nothing is sent, as before. Nothing
+    else rides it — not a stop's cancel, a deadline's abort, a job's write or qsub, run_shell. (Review round 1 made it
+    mux-only, the bound shared and the words "already open": it may be the user's master or hpc-bridge's own. Review
+    round 2: it rides only on POSITIVE evidence that the login channel never handed the command on — a broken result
+    stream, a `complete` cut short and an over-limit result had read as "nothing sent", and a qdel ran twice; every
+    attempt is said with what came of it — sent; could not go, nothing sent; or tried and did not come back, "may or
+    may not have reached the scheduler", with the host and the cause ("it ran past its 60 s bound") —, a cancel by name
+    alone included; a background task a call starts never rides (no answer would say it); `_held_now` reads its
+    facility before its busy wait; `agentic/fakecluster/bin/ssh_fallback_cell.py` checks it by hand against the fake
+    cluster's OpenPBS. Review round 3: a background task's ride state is a sentinel (`jobs.DETACHED`), so a tool entry
+    it calls in turn — batch's next-block switch reaching `_ensure_endpoint_up` — no longer starts a fresh list and
+    rides; "nothing was sent" only when ssh failed and the script's start marker, printed before any scheduler command,
+    never came back; a cancel by name alone that ran says the cancel by name was sent, never "nothing was cancelled".)
+- **The loaded-login and PBS-placement fixes' follow-ups: a stop's cancel reaches `down`; two more reads survive the
+  SDK's line cut; a meter tick never sends one facility's job ids to another's login node; plain busy words for a
+  job.sh write** (logged by #372's and #369's reviewers, 2026-12-15; vault `Modules/jobs.md`, `meter.md`,
+  `swarm_sched.md`; proof `tests/test_followups_1216.py`). Old → new:
+  - `stop_endpoint(jobs="cancel")` (and `teardown_endpoint`'s) sent its qdel/scancel without the cancel tool's listing:
+    on a PBS server without job history a qdel'd job vanished from every listing, each reading found it `missing` and
+    kept it queued, and the stop answered `draining`, "call stop_endpoint(jobs="cancel") again until it says down", for
+    ever — though the skill promises `down` once the scheduler lists none of them → the stop's cancel reads in the same
+    call which of its jobs the scheduler still lists (`StopCancel.listed`); once the reading after it has not said how
+    one it lists no more ended, that job is `ended`, its hold kept (`jobs.unlisted_ended` → `_end_unlisted`, the cancel
+    tool's rule and order), the answer names it ("Jobs-mode job(s) ended — the scheduler lists it no more, …"), and the
+    stop is `down` once nothing else bills. The stop's cancel still never goes over an SSH connection. (Review round
+    1: the teardown's wait loop reads the listing again on each pass (`jobs.relist`) — a job still exiting at the
+    cancel had been listed once, then read `missing` for ever, and the teardown, which is one call, went with it never
+    ended; and the listing prints each base id once — a Slurm array of thousands of tasks still listed had pushed the
+    cancel's own answer past the SDK's line cut, so the cancel read as cut short.)
+  - an adoption's read of the jobs' requests (`jobs._read_requests`, and a hand submit's adoption, `reconcile_hand`: up
+    to READ_BATCH pretty-printed `qstat -f -F json`, ~76 lines a job) and the swarm sweeper's lookup of live jobs by
+    name (`swarm_sched._named_cmd`) lost their head to the SDK's 2,001-line cut past a few dozen jobs — a hand submit's
+    read then came back as "its after-snapshot is missing", and the sweeper found nothing by name → each job comes back
+    on one line: PBS's JSON reduced on the login node to the fields read (`meter.pbs_one_line`, the meter's own
+    reduction, now shared with `pbs_cmd`, which is unchanged), Slurm's `scontrol show job -o` records and squeue rows
+    joined by RS. A read whose start marker is gone says it came back cut (`meter.Cut`, `CUT_WORDS`): `adopt=` answers
+    `busy` (`meter_unread`), a hand submit's read says so and stays open, the sweeper records `swarm.sweep_unread` on
+    each swarm — never "not described" or "no job of that name". (Review round 1, older than the PR: an adoption read
+    the login channel never ran — cold, busy, timed out — had read as "the scheduler did not describe it (gone, or not
+    the user's)" too → `busy` (`login_channel_busy`); with no Globus login, refused `no_login`.)
+  - a meter tick re-read the live session after its read: a `connect_facility` meanwhile (it holds app.lock; a tick
+    does not) sent an at_deadline abort's `scancel <A's ids>` on B's login channel — on Slurm, where ids are numbers,
+    possibly ending an unrelated job of B's — and wrote B's session-block marks and rates into A's envelopes; the same
+    hazard ran deeper than the tick (review rounds 1–2, older than the PR: a submit_job reserved in A's envelope,
+    wrote and sbatched on B, and kept B's job id in A's ledger; the cancel tool's `scancel 1001` reached B's unrelated
+    job 1001, and B's listing then marked A's running job ended) → ONE rule: every login-channel send of a jobs or pool
+    tool call goes to the endpoint the call started on, or nowhere (`jobs.CALL_ENDPOINT`, set once at the entry —
+    submit_job, status, cancel, open_campaign, cancel_campaign, the stop's Jobs-mode step, the teardown's cancel,
+    a block's admission; a tick outside any call binds itself). `jobs._login` refuses before it sends when the
+    session's facility or endpoint changed (any change: a re-bind, a teardown, an env repair's or a re-provision's new
+    endpoint id), and the server refuses again under app.lock where the command is dispatched (`_ready_locked`): the
+    tick's read, the jobs' requests, the job.sh write, the qsub/sbatch, the cancel's scancel and listing, the
+    teardown's re-listing, open_campaign's deadline read and the stewards' placement — all of them. Refused, nothing
+    is sent (`jobs.EndpointChanged`): nothing is written for the endpoint that went, a job's reservation is released,
+    and the answer is `busy`, reason `endpoint_changed` (a block's admission: `needs_confirmation`); the tick says so on
+    every answer after the change (`Tick.rebound`, an unanswered read and a refused SSH ride included). What it says
+    depends on what changed: on the same facility (a rebuild or repair), the same call again; on another facility,
+    "this call was for A, and the session is now bound to B — nothing was sent. Do not repeat it on B without asking
+    the user: their yes was for A" (an `adopt=X` re-called on B would have adopted B's job X); after a teardown,
+    connect_facility first, and no envelope said to stay open once its admission closed. A block's yes given while
+    the call was for A never starts B's block: the next `ensure_endpoint_up(confirm_spend=True)` on B answers B's own
+    question, with its terms, first — once: when those terms have been stated to the agent (a call without a yes),
+    the user's yes to them starts the block (`AppCtx.ask_again_on`, keyed by the agent, dropped by a re-bind or a
+    teardown; review round 3: the yes had been refused once more). An adoption asks whether the endpoint changed before
+    it reads a failure as a verdict. A background task gets no binding: its sends go as before. (Review round 3: the
+    stop binds where it starts — its question, swarms, campaigns, jobs, admission closing and release act on its own
+    facility or not at all, a move answered `draining`, `endpoint_changed` — where it had bound only at its Jobs-mode
+    step, so a re-bind after its question cancelled B's job and left A's running; a campaign's abort that was not sent
+    says its user endpoint and jobs were NOT ended, never "SIGTERM sent". Known, not fixed here (older than this PR,
+    vault `Modules/jobs.md`): a re-bind after a block's admission returned, during ensure_endpoint_up's steward and
+    earlier-blocks reads; status('camp-…')'s abort, the campaign loop's at-deadline abort and the teardown's campaign
+    stop, still unbound; the design that would close the class — connect_facility and teardown answering busy while a
+    bound call is in flight — written up for the user.)
+    (Review round 4: an owed proposal is made too when another agent's yes covers the block — that answer states its
+    terms — so the agent's own yes then joins it; an envelope's cancel says "nothing was cancelled" only when nothing of
+    it was sent — a scancel or a campaign abort that went on A is said as it went, its ended jobs recorded, with "again"
+    only once A is bound again; a stop met by a same-facility rebuild states its block's real state and asks for the
+    stop again. Review round 5: "sent" is POSITIVE evidence — a campaign abort counts as sent only when its end reached
+    a login shell or a steward took it, so a refused or channel-less cancel is never "sent their abort"; after a move
+    each campaign's own words stay in the envelope's answer, A's admitted block is said to bill on until it idles out
+    or a stop on A ends it, never "Nothing of it can bill now"; and only an env repair on the same binding and route is
+    "the same call again" — a reconnect or the other route is not. Review round 6: every part of a cancel — the jobs'
+    scancel and each campaign abort — is in one of three states: sent (its end marker came back, or a steward
+    accepted it), may have run (no answer came back), certainly not sent (positive evidence: refused before it went,
+    `_sent_nothing`, or a runner closed before the SDK sent it, `_never_sent_outcome`, now marked so); and a cancel the
+    session moved during has ONE answer — "this call was for A; the session moved to B during it", each part in its
+    state, "nothing more was read or sent after the move", then one instruction: "call it again" on the same facility
+    and route (the same endpoint, or an env repair's new id), else "connect_facility to A first, then check
+    status(…) before repeating anything; the user's yes was for A". A reconnect to the same facility, route and
+    endpoint id is no move at all — the endpoint id is compared, never the facility object.)
+  - a job.sh write a cold login worker never answered said "hpc-bridge's login channel did not answer (it came back
+    cold_start: allocating nodes…)", which read as a block being allocated → "hpc-bridge's login channel is still
+    starting: its login worker has not answered a check yet" (`jobs._no_answer_words`: the meter's plain words, the
+    channel named once, then what the channel printed, quoted). Only the plain "allocating nodes…" is dropped: the rest
+    of the login shape's notice stays, in the meter's words too — a last dispatch's failure, or, past `LOGIN_SLOW_S`,
+    the login check's look-up saying waiting may not end it and that teardown_endpoint then connect_facility does
+    (review round 1: it had been dropped, and submit_job said only "call again" on a stuck endpoint). That notice can
+    carry the endpoint's own error text: it is capped at 600 characters and said quoted, as data, and its "fix the
+    config/partition and retry" is dropped beside a busy's "call again" (review round 2); the cancel's cold and timeout
+    words name the channel once too. `first_reading`'s docstring named a `_unread_refusal` that does not exist: it names `_admit`'s busy refusal now.
+- **A rebuild on a passcode facility asks for one sign-in, not two** (the same field report, Polaris, 2026-12-15; vault `Modules/connect.md`; `server._login_gate` / `_keep_pinned_master`, `connect._ride_pinned_master`, `AppCtx.pinned_masters`; proof `tests/test_one_signin_rebuild.py`). The teardown went over the shared connection the user opened to the endpoint's pinned login node (its address as the HostName); the bring-up after it built its target from the alias alone, whose ControlMaster socket is another (`%C` hashes the HostName), and asked for a second passcode → the teardown's gate keeps the pinned connection it rode, and the bring-up rides it while it is still open (same alias, user and socket directory; never a new login), landing on that login node and pinning it.
+- **A result the Executor's result stream never brought is read from Globus Compute by its task id, and the stream is
+  renewed; a host sleep renews every stream before the next send** (a field report, Polaris personal route, 0.1.35,
+  2026-12-15; vault `Modules/runner.md`, `warmth.md`, `server.md`, `notices.md`, `Concepts/Warmth, the canary &
+  cold-start.md`; `runner.GlobusRunner.look_up` / `renew` / `look_check` / `check_landed`, `runner.stream_broke`,
+  `row_engine.RestResult.completed_at`, `warmth.note_wake` / `sleep_counter` / `take_wake_note`,
+  `warmth._settle_handle`, `server._look_up_task`, `server._fills_spend`, `notices.block._login_check_notice`;
+  proof `tests/test_result_stream_recovery.py`). After the laptop running the server slept, the login shape read
+  "allocating nodes…" for 16+ minutes and the user's command was never sent; only a teardown (an MFA passcode) got the
+  session going. The endpoint's own logs show its login worker ran every one of the eight checks in ~7 s and published
+  every result, which the service acknowledged: submits are fresh HTTPS requests and kept working, while results come
+  back over the Executor's long-lived AMQP connection, which the sleep had ended without a word. Old → new:
+  - a check still out when its call's wait ended was waited on again, for up to 300 s, then sent again → it is looked
+    up at the service by its task id at once, then at most every 10 s (a read, never a send); the service's answer is
+    the check's (`CanaryResult.via_rest`), dated by the service's completion time, and a result the service had held
+    for more than 5 s renews the runner's Executor (`renew`: a new task group and result connection for everything
+    sent from then on; the runner, its checks still out, its Client and its functions are kept; nothing is re-sent,
+    nothing already sent is cancelled, and a swap that would cancel a task not yet sent waits for the next send).
+    Nothing is ever written into the SDK's own future: a check's verdict stays in the runner, a poll handle's in a
+    future of hpc-bridge's own (review round 3);
+  - a check whose future the SDK failed on the client's side alone ("SDK thread quit unexpectedly.") was handed back as
+    the check's failure — "last dispatch failed: … fix the config/partition and retry" — and the runner rebuilt → the
+    stream is renewed and the check looked up the same way; while the service has it pending it is still out, never
+    sent again before its 300 s;
+  - `ensure_endpoint_up(wait_s=…)` watched only the check's future → it also looks the check up (the same 10 s rule),
+    so a check the stream lost lands the wait;
+  - `poll_task` on a command whose future stays pending waited on the stream → it looks the command up by task id (at
+    most every 10 s): a result there is the command's, said as read from the service, never sent again; a failure
+    there is the service's verdict (no lost command is kept). A command whose future the SDK failed on the client's
+    side still resolves as a lost command, as before, and renews the stream;
+  - the login shape said "allocating nodes…" however long its check was out → once the check was looked up, it says
+    how long the check has been out and that Globus Compute lists it as pending (with its task id), and past two
+    minutes that this is no normal login-node start and that teardown_endpoint and connect_facility stand the endpoint
+    up afresh; a warm answer whose check was read from the service says so;
+  - nothing noticed a host sleep → every tool call first compares the clocks (`warmth.sleep_counter`: Linux's
+    CLOCK_BOOTTIME, or macOS's CLOCK_MONOTONIC, less `time.monotonic()`, which stops in sleep on both; elsewhere the
+    wall clock); a gap of 60 s or more renews every shape's runner and the env-build runner before the next send, and
+    the next answer says once that the machine slept and what was renewed. A false alarm (a wall clock set forward,
+    where no sleep-counting clock exists) costs one new Executor. Batch, campaign and swarm runners are not renewed on
+    a sleep: they pull their results by REST already. The work in flight across the sleep is still the known limit
+    (the spend clock pauses: the decisions of 2026-12-06); this is the recovery after it.
+  - (review round 1, `tests/test_result_stream_recovery_r1.py`, each red first) an answer read by task id is dated by
+    when the service says it was made, and — like any answer — one older than 30 s only says the block was up then: a
+    check whose future the SDK failed client-side no longer read as `up` from a two-hour-old answer (a new check is
+    sent), and a command read late refreshes its block's proof to when it ended, not to the look. A check whose stream
+    broke and that the service could not be read for is `STREAM_UNKNOWN` — never a timeout, so a warm billed block is
+    never reaped or the runner rebuilt for it — and the login words claim a look by task id only when this call read
+    one. A wait meets such a check as still out and looks it up (it read the SDK's failure as the check's). Only a
+    result the CURRENT Executor lost renews it (a retired one's no longer replaced a healthy one); a renewed Executor
+    takes its predecessor's function ids with no POST /v3/functions; a future a look settled is taken off its result
+    watcher (the high-assurance path completed it a second time); a retired Executor's result watcher, which SDK 4.18
+    never stops by itself, is stopped once nothing of ours is pending on it; `prepare_function`, off the event loop,
+    never swaps the Executor. After a detected sleep every shape's warm confirmation is voided (not its spend
+    confirmation): the next command is preceded by a check, and the wake note says so. A check an earlier call left
+    out is looked up once per call (before anything else, so its answer's age decides whether a new check goes);
+    within a wait, at most every 10 s.
+  - (review round 2, `tests/test_result_stream_recovery_r2.py`, each red first) an answer is never dated before its
+    own check's send on this machine's clock: a laptop clock 25 s ahead of the service's had read a check answered 5 s
+    after its send as stale ("the service could not be read"); one sent before a long sleep is still dated hours back.
+    A detected sleep voids the BILLED shapes' warm confirmations only: the free login shape stays up for the internal
+    reads, the scheduler estimates and the stewards' rotation. After a sleep an open poll handle vouches for its block
+    only once its task has been looked up by task id (`warmth._prove_handles`): one the service ended meanwhile
+    resolves. The runner builds its Executor outside its lock (a thread building one had held the event loop for a web
+    call), and a retired result watcher's lock is only tried (a watcher reconnecting holds it across a web call). An
+    Executor let go before its first send was taken stays on the list whose watchers are stopped (for 5 minutes).
+  - (review round 3, `tests/test_result_stream_recovery_r3.py`, each red first; its rule: when in doubt, send no check
+    and never reap, and never write into the SDK's own future) open poll handles the service cannot be read for after a
+    sleep send NO check — it would queue behind our own command on the block's worker and read as the block gone,
+    reaping a live billed block — but answer `STREAM_UNKNOWN` (never a reap) and are looked up again next call. A
+    success read by task id is a success, whatever the result watcher is doing (a busy watcher had turned it into
+    "pending", then a timeout and a reap). A poll handle a look settles takes a future of hpc-bridge's own carrying the
+    service's verdict, dated by when its task ended (it was dated by the look), and leaves the record of commands sent;
+    a check's verdict stays in the runner. No result or failure is ever written into the SDK's future, which its own
+    watcher may complete at the same moment.
+  - (review round 4, `tests/test_result_stream_recovery_r4.py`, each red first) a check whose verdict a look read
+    leaves `sent_checks`, so it is no longer handed on as possibly queued (a retire, the record on disk, a stop's
+    evidence, a bind elsewhere). While a block's open commands from before a sleep cannot be looked up, the answer
+    says hpc-bridge holds off sending anything to that block (`runner.HANDLES_UNREAD`) — not "allocating nodes… the
+    result stream failed": no check is out and nothing is allocating. A poll whose look meets a handle another call
+    settled meanwhile resolves from the handle's own future, and `poll_task(wait=…)` waits on the handle's current
+    future (it waited the whole time on the SDK future it first read).
+- **Whole nodes on PBS hold one host each: every whole-node PBS request asks `place=scatter:excl`** (a user's agent
+  on 0.1.35, Polaris personal route, 2026-12-14; vault `Modules/jobs.md`, `resources.md`, `facility-remote.md`,
+  `handoff.md`, `swarm.md`; `resources.WHOLE_NODE_PLACE`, `pbs_wire`, `jobs.job_script`, `handoff._placed`; proof
+  `tests/test_pbs_place_scatter.py`). PBS counts a node's CPUs as it sees them — Polaris 64 (32 cores × 2 threads),
+  Crux 256 for 128 cores — so a chunk of the catalog's cores is part of a node to it. Old → new:
+  - `submit_job(nodes=10, partition="debug-scaling")` wrote `#PBS -l select=10:ncpus=32` with `#PBS -l place=excl`
+    alone: PBS packed two chunks a host, the job ran on 5 hosts (each listed twice) and the meter charged 10 ×
+    walltime → `place=scatter:excl` (each chunk a host of its own, no other job there), arrays too: nodes asked are
+    hosts held, so the node-hour terms are right. `cores=64` stays refused on a whole-node queue: the catalog's cores
+    stay the physical count, and the placement makes PBS's own count irrelevant;
+  - a block of hpc-bridge's own PBS template on an SSH route (parsl's `select=<nodes>:ncpus=<cpus_per_node>`, and
+    parsl has no placement setting) asked no place where the node's cores were known ("the node's ncpus fills it",
+    which it never did on an SMT node) → the same `#PBS -l place=scatter:excl` line after scheduler_options, one node
+    or many (a single-node block's config changes with it, so a block confirmed before the upgrade is another user
+    endpoint's after it). A slice asks what it asked before: its placement is a follow-up that needs a live check
+    (vault `Planned/Resource requests.md`), as is a submit_job script's missing `-r n` / `--no-requeue`
+    (`Modules/jobs.md`);
+  - an SSH PBS handoff's config (rendered by the consumer's pool from the record as it is) carried no placement → the
+    same line for whole nodes; its terms are unchanged;
+  - a swarm already asked `-l select=N -l place=scatter:excl` (now the same constant). A facility endpoint's template
+    writes its own select and place, and hpc-bridge adds none there: its blocks are one node (nodes= is refused
+    there), its campaign pools one-node blocks, and Jobs and swarms are SSH-only.
+- **A write of job.sh the login channel did not answer is `busy`, not a refusal said twice** (the same report; vault
+  `Modules/jobs.md`; `jobs.LoginUnanswered`, `LoginRefusal`, `_no_answer`, `_outcome_words`, `_said_line`,
+  `_login_words`, `login_refusal_words`, `write_job_script`, `first_reading`, `propose`). The login worker still
+  warming or lost (a WorkerLost), the write still running past its sync-wait, a timeout or hpc-bridge's own login
+  session held by an earlier command answered `refused` / `invalid`, "job.sh could not be written: job.sh could not
+  be written: no answer" → `busy` / `login_channel_busy`, "hpc-bridge's login channel is still starting …, so its
+  script could not be written; its reservation was released" — the same call later, with no new yes (plain words,
+  the channel named once, since the follow-ups above: `_no_answer_words`).
+  Every other answer is a refusal said once, in its own words (how it came back, its notice, and what it printed
+  that says what failed, quoted: a traceback's exception line, never the SDK's help appended after it): a Globus
+  API error, a task that failed to execute → `invalid`. Review rounds 1–2 on the branch:
+  - those failures had read as `busy` too, so an open envelope's next job met them on every call;
+  - no Globus login (none stored, or one Globus will not renew) → `refused`, reason `no_login` (open_swarm's name),
+    saying how to sign in — at the ask, at the yes and inside an open envelope alike, submit_job and open_campaign
+    alike (a first job's yes had answered `busy` / `meter_unread`, "the accounting is down", while a later job was
+    refused), and whether or not an SSH connection is already open: when the meter's read goes over one (the
+    loaded-login fix's ride) the reading stands for status and cancel, and the job or campaign is still refused
+    `no_login` at that read, before anything is reserved (the train's review, F1: it had been asked a cap raise, or
+    a Slurm campaign answered `busy` / `deadline_unread` again and again);
+  - the write keeps the shell's own error: a permission, quota or full-disk failure had read as "job.sh … exists"
+    (`2>/dev/null`; pre-existing), and a write a full disk cut short left a partial job.sh, read as "exists" too →
+    what the shell said, "exists" only on bash's noclobber refusal, and the partial file removed.
+  A swarm's submit still closes the swarm on a write that failed or gave no answer (a follow-up: vault
+  `Modules/swarm_sched.md`).
+- **A stale job or envelope reading says how old the ledger's last view is** (the same report; vault
+  `Modules/jobs.md`; `jobs._last_read`, `status`). "(Not read just now: …; this is the ledger's last view.)" →
+  "…; this is the ledger's last view, last read 1 h 24 m ago." on a job (its `metered_at`), and on an envelope, which
+  had said nothing (its `metered_at`, written only by a reading that worked). Checked with it: a stale view never
+  counts one of the envelope's own jobs below what it can bill — queued at its worst case, running at what it
+  charged plus the rest of its walltime, ended-but-unread still holding that rest — so it never admits past the cap
+  (pinned; nothing to fix).
 - **A block submit that exited 0, printed a job receipt or timed out no longer voids the spend confirmation: its job
   may exist**
   (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;
@@ -179,11 +481,171 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **`report_issue`: an agent that meets an hpc-bridge bug drafts a GitHub issue, scrubbed, and posts it only on the
+  user's yes** (the user's decisions of 2026-12-15; vault `Modules/issue_report.md`, `Reference/The MCP tools.md`,
+  `Modules/server.md`, `display.md`, `models.md`, `context.md`; `issue_report.py`, `server.report_issue`,
+  `server._install_recent`, `models.IssueDraft`, `display._issue`; the skill's new section "When hpc-bridge itself gets
+  it wrong"; `.github/ISSUE_TEMPLATE/agent-report.md`; proof `tests/test_report_issue.py`). One new tool, always
+  registered: 15 tools by default, 21 with `HPC_BRIDGE_REACH=1`. Old → new:
+  - an agent that hit a wrong answer, a contradiction, a crash or a refusal that made no sense had no way to report it
+    but its own words → `report_issue(doing, expected, happened, facility)` drafts an issue for
+    `globus-labs/hpc-bridge`. It adds hpc-bridge's version, Python and OS, the bound facility and route, each block's
+    state and the one-line summaries of the last calls (the server now keeps the last 20 calls' outcomes in memory,
+    `AppCtx.recent_calls`). With `include_log_excerpt=true`, which the user must agree to, it also quotes hpc-bridge's
+    last notices: at most 8, 600 characters each and 4,000 in all;
+  - everything in the draft goes through one deterministic scrubber. Usernames (local and remote), home paths,
+    account codes, scheduler job ids, emails, login and compute node hostnames, IPs, Globus/endpoint UUIDs and
+    anything shaped like a credential become `<user>`, `<home>`, `<account>`, `<job-id>`, `<email>`, `<host>`,
+    `<ip>`, `<uuid>`, `<secret>`. The facility's public name is kept, and the body says what was replaced;
+  - it never posts and runs no command. The answer carries the duplicate search (`gh issue list --repo
+    globus-labs/hpc-bridge --search "…" --state all`) and the post (`gh issue create … --label agent-report --title …
+    --body-file …`; the repo's `agent-report` label exists, and the issue template carries it). The body file is written 0600 in the plugin's data directory or
+    hpc-bridge's state directory, never inside a git work tree. Its description carries the rule for a harness that
+    never loads the skill: never post without the user's explicit yes; search for duplicates first. Without `gh`,
+    or not signed in, the agent hands the user the text;
+  - `agentic/install_check/check.sh` expects 15 tools, and its Hermes check now names `status`, `cancel` and
+    `report_issue` (it named 12 of the 14 before, so it could not pass).
+  - review round 1 (the draft is PUBLIC; proof `tests/test_report_issue_r1.py`, the reviewers' corpus, fake values
+    only):
+    - the scrub runs twice (`issue_report.scrubbed_by`). What one rule finds (`qstat -u alice`) is learned and
+      replaced everywhere ("ran as alice", `/eagle/proj/alice`, the title), and it is counted once (the footer, the
+      answer and the headline had disagreed);
+    - a call that raised is recorded by its error's type only: FastMCP's validation error quoted the arguments (a
+      passcode sent as a number, an `sshpass -p` argv). A tool name that is not one of ours is `<unknown tool>`;
+    - every part is scrubbed before it is cut (the agent's facility had been cut to 80 characters first);
+    - wider rules:
+      - paths under a storage root become `/<root>/<path>/<file>` (new kind `<path>`);
+      - credentials: flags, `-p` after sshpass/mysql, `.netrc`, URL query secrets, `Cookie:`, `X-…-Key:`, any
+        `*PASS*`/`*SECRET*`/`*TOKEN*`/`*KEY*` assignment, quoted secrets, base64 with `/` or `+`, PGP and PuTTY
+        keys, `glpat-`;
+      - accounts: `…ACCOUNT=`, "project Foo", sacctmgr, the ACCESS lowercase and NCSA shapes;
+      - job ids: `job allocation N`, steps, array tasks, `slurm-N.out`;
+      - users: `ssh -l`, ssh config `User`, "runs as X", `whoami`, `ls -l`, a squeue/qstat table's USER column;
+      - hosts: any dotted name under a gTLD or a two-letter country code with two dots, "ran on a240",
+        "connect to host X", and IPv6 with digit-only groups;
+    - fewer over-scrubs: the registry's public login hosts and documentation sites stay; a known value under 4
+      characters, a common word (`root`) or a 4-digit job id is no longer replaced everywhere (a year stays); a
+      version (`globus-compute-endpoint 2.31.0.1`), `README.md` / `MANIFEST.in`, `gpu0`, `node-1` and digests stay;
+    - a facility the user registered themselves is written `<facility>`; only a registry id is shown by name;
+    - when the data directory, the state directory and the temporary directory are all inside a git work tree, no
+      body file is written (`body_file` null, the commands read standard input, the notice says why);
+    - terminal escapes, control, bidi and zero-width characters are taken out of the title and body, and an
+      @mention in the agent's words is broken (`@<!-- -->name`) so posting notifies nobody;
+    - the duplicate search sends only hpc-bridge's own words (tool names and states, `issue_report.vocabulary`).
+      The notice, the description and the skill now say: show the draft first, then search.
+  - review round 2 (simplified; proof `tests/test_report_issue_r2.py`, the reviewers' fresh corpus, fake values
+    only). Three layers, in order of trust:
+    - the values the session KNOWS to be private are authoritative, replaced case-insensitively to a fixed point:
+      - the local user, home and host, and the SSH user and HostName (the HostName from the `ssh -G` binding
+        already ran, round 3; the tool runs no command);
+      - the canary's user and node, each host's first label;
+      - every account of the profile, the blocks and the ledger, and the ledger's job ids;
+      - endpoint and task ids, and the facility names the user registered and their hosts;
+    - a few high-confidence, linear-time patterns:
+      - emails, IPs, UUIDs, URL userinfo;
+      - credentials (key=value tokenised, flags including `curl -u user:pw`, "password is X" prose, keys, long
+        hex/base64);
+      - ANY absolute path of two segments or more (system paths kept), after `:`, `=`, `file://`, `host:` or in a
+        PATH list, `C:/Users/…`, JSON-escaped and `%2F`-encoded paths, `~user`;
+      - one-line labels that never take a word of ours;
+      - hostnames under a domain, tightened so `logger.info(`, `self.name`, `np.int`, `README.en.md`,
+        `model.best.pt` and `settings.local.py` stay;
+    - the user's review of the whole draft, before anything is searched or posted (the description and the skill
+      also say: your own words and hpc-bridge's terms, never raw command or scheduler output or other people's
+      names).
+    - Learning from labels is gone. Round 1's "runs as X", "on X", "project X", "account X", table headers,
+      multi-line `-u` and `user=` in code over-reached and are removed. Round 1's corpus cases that leaned on them
+      are now scrubbed by known values.
+    - Linear time:
+      - every field and notice is read to 4,000 characters at whitespace BEFORE the scrub, the rest dropped;
+      - the draft runs in a thread (`asyncio.to_thread`);
+      - 100 KB of each adversarial shape now scrubs in about 0.1 s; round 1 took 97 s on 30 KB of `1.1.`.
+    - A failed self-registered facility is no longer published: `public` comes from provenance (the bound entry
+      came from the registry), and only then is its host spared.
+    - The footer counts only what stays visible after the cuts.
+    - The title is the first meaningful line, skipping fences, quotes and headings.
+    - Every `(?:^|\W)@name` is defused.
+    - Without a body file, the body goes through a quoted here-document (`--body-file - <<'HPCB_BODY'`).
+  - review round 3 (proof `tests/test_report_issue_r3.py`, fake values; the fake `ssh` is a wrapper script):
+    - **the tool runs no command.** Round 2's draft ran `ssh -G -- <alias>` for any dotless alias, and `ssh -G`
+      evaluates `Match exec`. Binding already runs `ssh -G` to read the user (`binding._ssh_config_user`). Now
+      `remote._ssh_config` keeps each answer (`ssh_config_seen`), and `binding._slurm_facility` puts its HostName on
+      the target (new `SshTarget.ssh_hostname`), where the scrubber's known values read it. A `[host]:port` is read
+      as its host;
+    - more forms of a known value are scrubbed:
+      - a known host's (or user's) trailing domain (`fakec101.fakelab.org` → `<host>`);
+      - values glued to letters or digits: 6+ characters match inside a token (`qzmira123`, `QzmiraLab`,
+        `fakealloc2025`), and a digit job id matches wherever no digit touches it (`job9200417`, `hpcb.o9200417`), by
+        a set look-up, so a 20,000-id ledger costs nothing extra;
+      - a PBS id's number and its server's first label;
+      - a UUID without dashes or with underscores, and underscore spellings of hyphenated names;
+    - safeguards:
+      - no match inside a placeholder, and the kinds' words are never values (a known `host` no longer grows
+        `<<host>>`);
+      - a person's login is scrubbed (`iris`); role logins are spared (round 4's final list: root, admin,
+        administrator, guest, nobody, user, users, test, daemon, node, agent, ubuntu, ec2-user, vscode,
+        codespace, runner, jovyan), and a login that is a word (`will`) only at a label;
+      - the home literal stops at a name's end;
+      - an address after a flag (`ping -c1 …`, `--ip …`) or in a private range is scrubbed;
+      - variation selectors are stripped;
+    - more user labels on one line: password and login prompts, `quotas for usr`, `-oUser=`, `<user>:password`;
+      Windows paths on any drive and UNC paths; "Job Id:";
+    - fewer over-scrubs: a path's mixed-case segment (a uv cache directory) is a `<path>`, never a `<secret>`, and
+      `localhost`, `127.0.0.1` and `::1` are never known values;
+    - the skill names the here-document's word as the one `create_command` gives (`_heredoc_word` may change it).
+  - review round 4 (proof `tests/test_report_issue_r4.py`, each rule pinned on both sides, scrubbed and kept):
+    - how a known value is matched is one rule (`issue_report._how`):
+      - a role or container login is never a value (`node`, `agent`, `ubuntu`, `runner`, …: `assign_node` and "the
+        login node" stay);
+      - a value that is a common, technical or product word (`will`, `config`, `server`, `head`) is matched only at a
+        label (`ssh -l`, `-u`, `as`, `user=`, `@`, `host=`, `--account`);
+      - a value is matched inside a longer token only when no such word holds it, so `ControlMaster`, `Submitted`,
+        `submit_job`, `globally` and `ServiceUnavailable` stay;
+      - any other is a whole word, with `_` part of the word;
+      - a PBS server label that is a word is no known host;
+    - only the kinds' placeholders are protected (`<qzmira>` is scrubbed), and so is `hpc-bridge` (a facility
+      called `hpc` leaves it whole);
+    - binding keeps the HostName on every path: after a pin, and with a user from `HPC_BRIDGE_SSH_USER` (it runs
+      `ssh -G` then, at bind time; the tool still runs none);
+    - decoded before matching: every `%XX`, HTML entities and comments, PBS's newline-and-tab continuations, and a name
+      wrapped at a hyphen;
+    - more known values: a pending one-time-code login's facility and host, its resume call, the manager's login node,
+      a known host's own domain, and the labels before it;
+    - a value's `-`, `_` and `.` match one another;
+    - hpc-bridge's own preauth notice is no longer read as a password ("a password and/or MFA/Duo"; "their password
+      yourself:");
+    - the long-token rule may follow a dot again;
+    - `.sbatch`, `.pbs`, `.slurm`, `.qsub`, `.job` and `.sub` are file extensions, never a domain.
+  - review round 5 (proof `tests/test_report_issue_r5.py`): nothing is shown decoded; decoding only helps find a
+    value, and the body keeps the characters as written (round 4 decoded everything, and showed it):
+    - no global `%XX` decoding: the secret rules read the text as written (`hunter%202` whole); an escape is
+      decoded only inside a URL or query, and only of a letter, digit or `-._~/@:\`; elsewhere it ends a word for a
+      known value; format strings (`%20P`, `%4a`, `%02d`) stay;
+    - a known host's domain is never one a public or registry host sits under (a pinned Delta or Expanse node left
+      `login.delta.ncsa.illinois.edu` scrubbed), nor `ac.uk`-like; public and registry hosts are never matched
+      inside;
+    - a tab-continued line is joined only after a `qstat -f` attribute line (Java traces, Makefiles and Go panics
+      keep their tabs);
+    - HTML entities and comments stay as written, but for an invisible entity or an empty comment (they go) and a
+      letter's entity (read as the letter), so `&lt;!--` never hides the rest of an issue;
+    - an empty `ssh -G` answer is kept as an answer (`remote.ssh_config_seen` is None only when none ran).
+  - review round 6 (proof `tests/test_report_issue_r6.py`):
+    - the finished body escapes the `&` of every entity left and the `<` of every HTML comment (outside code), so
+      GitHub shows them as written: no mention, markup or comment an entity spells or builds goes live, and no
+      comment hides text; an entity for `@`, `-`, `_` or `.` is read like a letter, so `&#64;name` is defused and
+      `spark&#45;a7` scrubbed; the recent tool calls are defused too;
+    - an escaped `-`, `_` or `.` matches inside a known value; a word never starts inside an escape (`%ABby`);
+    - a placeholder no longer ends a URL, and a home directory in a URL's path is scrubbed;
+    - a tab line is joined only after a `qstat -f` attribute line (four spaces, `Name = value`), never when it is
+      an attribute itself (Java traces with `count = 3` keep their tabs);
+    - a secret in a URL fragment (`#access_token=`, `#code=`) is scrubbed; `%40` makes an email only after a name
+      (`%-20s%40s.txt` stays), and a PBS id never starts right after an escape (`report%202026.pdf`).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers
-  `scripts/display_mod_fixtures.py` records from the server, and `tests/test_display_mod.py`). The plugin ships a Claude Code mod, a hooks module named in
-  hooks.json beside the credential guard. Old → new, for hpc-bridge's tools only:
+  `scripts/display_mod_fixtures.py` records from the server, and `tests/test_display_mod.py`). The plugin ships a
+  Claude Code mod, a hooks module named in hooks.json beside the credential guard. Old → new, for hpc-bridge's tools
+  only:
   - a call's result in the terminal (its JSON) → the answer's `summary`, and under it, dim, at most three short facts
     the summary does not say (`complete · block warm`), the whole answer one ctrl+o away; the full view (ctrl+o,
     `--verbose`), an errored call and an answer that hands the person a link or a command (`login_url`,
@@ -191,13 +653,18 @@ installed plugin only when that version changes); git tags mark releases.
     would bring a hidden field back, draw every result as before (VS Code's table already leads with `summary`);
   - a run of calls folded in the terminal, "Called plugin:hpc-bridge:endpoint 3 times" → `hpc-bridge · polaris ·
     compute block up on debug · job 1.pbsserver · session 0.42 NH  (3 calls)` (the latest finished call's summary;
-    `· 1 running` while one runs); a run with any other tool is left alone;
+    `· 1 running` while one runs). Claude Code's own loaders in the run (`ToolSearch`, which loads a deferred tool's
+    schema before its first call, and `WaitForMcpServers`) are passed over and not counted: live, every run that
+    began a session's use of a tool held `ToolSearch`, and the first build drew none of them. A run with any other
+    tool is left alone; `HPC_BRIDGE_DISPLAY_DEBUG=1` writes each run and who drew it to the debug log (tool names and
+    flags only);
   - on a phone, the engine's row whole, and a finished call's summary as one quiet line under it;
-  - the status line, on every surface: `hpc-bridge · polaris · compute block warm · session 0.42 NH` after each
-    answer (the facility a connect bound, which a connect to another facility replaces, dropping the old block; the
-    compute block while it is up or coming up, from every answer that says it on the compute shape; the session's
-    spend above 0, written as the server writes it), cleared while nothing is known, never set in a run that draws
-    nothing, and set after the call has returned, so it never holds the model's answer.
+  - a dim row of the plugin's own in the band above the prompt, on every surface that draws one (never `$.ui.status`,
+    which pins an amber notice with a warning glyph): `hpc-bridge · polaris · compute block warm · session 0.42 NH`
+    after each answer (the facility a connect bound, which a connect to another facility replaces, dropping the old
+    block; the compute block while it is up or coming up, from every answer that says it on the compute shape; the
+    session's spend above 0, written as the server writes it), no row while nothing is known, redrawn after the call
+    has returned, so it never holds the model's answer.
 
   The mod's tests (`claude plugin test .`) and its type-check run locally only: CI has no Claude Code. CI's
   `tests/test_display_mod.py` guards hooks.json, the tool pattern and the recorded answers' shapes, not the mod's
@@ -905,6 +1372,54 @@ installed plugin only when that version changes); git tags mark releases.
   an hour for one the sign-in command opened, the user's config's for theirs), and the `down` notice says it was
   left open, with the command that closes it now — the user's to run, never the agent's. The teardown report's
   `ssh_closed` / `ssh_closed_to` became `ssh_kept`.
+
+### Fixed
+- **A wait on a block another call has just found up answers up, never "allocating nodes…" with no wait**
+  (`server._block_answer`, `_finish_answer`, `_wait_for_block`, `EndpointStatus._watch`; vault `Modules/server.md`,
+  `warmth.md`; proof `tests/test_wait_s.py::test_a_check_another_call_reads_while_this_answer_is_finished_is_still_waited_on`,
+  red on 018d4ec, `test_a_check_that_lands_inside_the_locked_step_is_still_waited_on` and
+  `test_a_check_another_call_read_as_failed_meanwhile_is_offered_no_wait`). Old → new: ensure_endpoint_up decided whether its `provisioning` answer offers a wait (`_waits`)
+  off the session's lock, after the pilot probe, by looking the block's check up again; another call that took the
+  lock meanwhile and read the landed check left none out, so the answer said "allocating nodes…" of a block already
+  up, offered no wait, and a `wait_s` call returned it at once — and the wait looked its watch up again too, so it
+  could watch another call's check → the check is taken under the lock that decides the answer (`_Pending.watch`):
+  one still out, or one that landed there with its answer unread (`warmth.landed_unread`: the SDK's thread answered
+  it after the canary's wait gave up — review round 1 of #377); it is kept on the answer, and the wait watches that
+  check: read by another call, the wait's look answers from the state that call left (up). The answer's words offer
+  the wait only while that check is still out and the runner's own (`_still_watchable`): never on one another call
+  has read since — failed, its runner marked for a rebuild — though a `wait_s` call still says that failure. Found
+  as the flaky `test_two_waits_on_one_check_do_not_reap_the_block` (CI py3.14 on #374).
+- **Two builds of one env at once without `flock` no longer move the other's fresh claim aside** (`envs.build_script`;
+  vault `Modules/envs.md`, `Planned/Block environments.md`; proof
+  `tests/test_block_envs.py::test_two_login_builds_at_once_leave_one_env_and_nothing_else`, which failed about 1 run
+  in 100 under load on macOS). Old → new: a build whose last re-check found the env's path gone still moved aside
+  whatever was there a moment later — the other build's claim, made in between — as "partly purged", then claimed
+  its own; the other build's final check could fall in between and answer FAILED, leaving a `<key>-<arch>.failed`
+  mark beside a ready env (the code review 2026-12's logged race), or a `.broken.` copy was left beside it → only an
+  env the re-check saw there and not whole is moved aside; one that appeared since stands, and this build's rename
+  finds it in place and discards its own. Left (logged in the vault): a partly purged env rebuilt by two builds at
+  once.
+
+### Testing
+- **Flaky tests fixed at their causes, not retried** (2026-12-16; each reproduced under CPU load, `-n 18`):
+  - `test_steward_exchange.py`, the step-6 handover test (failed on #374's CI in both stewards legs; 9 of 18 loaded
+    runs locally): its "never started again" check read the steward's designed second copy of `started` (same seq,
+    TWICE_GAP_S later) left in the mailbox — not a product race, hpc-bridge drops a seq it has read. It now counts
+    only seqs past the last one the killed process kept (`steward.state`) as the next process's, and a `started`
+    then must carry a seq already read. Its small job's payload exits once its steward is up, not after a fixed
+    `sleep 4` that the node process's pickup outlasted under load. 30 of 30 loaded runs pass.
+  - `test_wait_s.py`: the two-waits test lands the check once both calls wait (never after a 0.2 s sleep); the
+    capped-wait test sets its cap as the wait begins (it counts from the call's start). Under heavy load they failed
+    27 and 109 of 300 on main, 50 and 162 of 300 on train/2026-12-16 (its first pass does more), 0 of 300 now.
+  - `test_block_envs.py`: a deterministic test of the env-build race (above), beside the timing one it explains.
+  - `test_stewards_mep.py`: the steward's stand-in writes its note (`ran`) whole, by a rename — `echo … > ran` made
+    the file before writing the line, and a test waiting for it to exist read it empty in a loaded full run; the
+    lay-down test's install waits for the test's word (`go`), so "it returns at once" is shown by its return while
+    the install still waits, not by a 1.5 s clock.
+  - `test_cancel_stop_honesty.py`: `test_a_rebind_under_a_waiting_call` (logged 2026-12-14) and five siblings that
+    act inside a call's 0.3 s sync-wait (a stop, a release, a re-bind) hold that wait until they are done
+    (`_held_sync_wait`), never on the clock (the file runs in a third of the time). No failure reproduced (3,030 loaded runs on main, none in the last 20 failed CI runs): the
+    window was wall-clock all the same.
 
 ## 0.1.35 — 2026-12-10 — a block as long as the work needs; a job carries the facility's own directives
 
