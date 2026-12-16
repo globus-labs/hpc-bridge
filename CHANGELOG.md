@@ -481,6 +481,16 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **The live runner's stewards sweep: `--level runs --stewards`** (vault `Planned/Stewards - live sweep 2026-12.md`;
+  `live/steward_checks.py`; proof `tests/test_live_stewards.py`). The runs level with hpc-bridge's stewards on
+  (`HPC_BRIDGE_STEWARDS=1`, set before any worker starts and read once at server start; 0 without the option, whatever
+  the shell had). Each route's block steward is watched: its placement or why none, `started`, a heartbeat, a live
+  `status()`, an egress probe from the block, the stop's `end()` and the scheduler's End. On an SSH route one tiny job
+  (`sleep 60; hostname`, at most 3 min, its own cap and budget check) has its steward's `started` and `exit` read. The
+  results stay local (`<root>/stewards/`): nothing is published and no seed changes. The sweep refuses past 2 a unit in
+  caps, and while hpc-bridge's Globus login lacks the exchange's scope; `--globus-login` is the maintainer's one
+  consent, in their own terminal. A runs block's `job: {…}` sizes the job. The billed-names guard admits `_submit_job`
+  in `live/runs.py` only, behind the job's own check.
 - **`report_issue`: an agent that meets an hpc-bridge bug drafts a GitHub issue, scrubbed, and posts it only on the
   user's yes** (the user's decisions of 2026-12-15; vault `Modules/issue_report.md`, `Reference/The MCP tools.md`,
   `Modules/server.md`, `display.md`, `models.md`, `context.md`; `issue_report.py`, `server.report_issue`,

@@ -96,18 +96,22 @@ class Outcome:
     notes: list[str] = field(default_factory=list)           # local only (the terminal): worth saying, not a warning
     later: Any = None           # local only (live.runs.Block): a block whose accounting is read later
     verify: dict[str, Any] | None = None   # local only (live.runs): a facility route's verification block
+    stewards: dict[str, Any] | None = None   # local only (live.steward_checks): a stewards sweep's evidence
 
 
 class HpcBridge:
     """hpc-bridge's functions, looked up when called (a test patches them on `hpc_bridge.server`)."""
 
     def new_app(self) -> Any:
+        """A fresh session, its stewards as the server reads them: once, at start (`server.STEWARDS`, from
+        HPC_BRIDGE_STEWARDS, which run.isolate sets from `--stewards` before any worker starts)."""
+        from hpc_bridge import server
         from hpc_bridge.endpoint import EndpointCLI
         from hpc_bridge.facility.local import LocalFacility
         from hpc_bridge.profile import Profile
         from hpc_bridge.server import AppCtx
 
-        return AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile())
+        return AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile(), stewards=server.STEWARDS)
 
     async def connect(self, app: Any, facility: str, *, ssh_host: str | None = None, details: Any = None) -> Any:
         from hpc_bridge import server

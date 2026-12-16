@@ -100,31 +100,46 @@ class Approval:
 
 
 _APPROVED: dict[int, tuple[Any, Approval]] = {}   # id(app) -> (the app, its approval): held until the route ends
+# the stewards sweep's one job (live/steward_checks.py): its own budget check, held only while its yes may go out
+_JOB_APPROVED: dict[int, tuple[Any, Approval]] = {}
 
 
 def approve(app: Any, approval: Approval) -> None:
     _APPROVED[id(app)] = (app, approval)
 
 
-def approved(app: Any) -> Approval | None:
-    """The passed budget check for this app's block, or None: no billed call may go out for it."""
-    entry = _APPROVED.get(id(app))
+def approve_job(app: Any, approval: Approval) -> None:
+    _JOB_APPROVED[id(app)] = (app, approval)
+
+
+def approved(app: Any, *, job: bool = False) -> Approval | None:
+    """The passed budget check for this app's block (`job`: for its stewards-sweep job), or None: no billed call may
+    go out for it."""
+    entry = (_JOB_APPROVED if job else _APPROVED).get(id(app))
     return entry[1] if entry is not None and entry[0] is app else None
 
 
 def revoke(app: Any) -> None:
-    entry = _APPROVED.get(id(app))
+    for held in (_APPROVED, _JOB_APPROVED):
+        entry = held.get(id(app))
+        if entry is not None and entry[0] is app:
+            del held[id(app)]
+
+
+def revoke_job(app: Any) -> None:
+    entry = _JOB_APPROVED.get(id(app))
     if entry is not None and entry[0] is app:
-        del _APPROVED[id(app)]
+        del _JOB_APPROVED[id(app)]
 
 
 class BudgetNotPassed(RuntimeError):
     """A billed call for an app whose block no budget check passed: refused before it reaches hpc-bridge."""
 
 
-def _require_approval(app: Any) -> None:
-    if approved(app) is None:
-        raise BudgetNotPassed("a billed call with no budget check passed for this block: refused")
+def _require_approval(app: Any, *, job: bool = False) -> None:
+    if approved(app, job=job) is None:
+        raise BudgetNotPassed("a billed call with no budget check passed for this " + ("job" if job else "block")
+                              + ": refused")
 
 
 class Billed(HpcBridge):
@@ -154,6 +169,19 @@ class Billed(HpcBridge):
         from hpc_bridge import server
 
         return await server._stop_endpoint(app)
+
+    async def job_terms(self, app: Any, **kw: Any) -> Any:
+        """The stewards sweep's job (live/steward_checks.py): submit_job without a spend confirmation — the spend
+        question with its terms (the runner's app has no envelope of its own open before it: nothing is submitted)."""
+        from hpc_bridge import server
+
+        return await server._submit_job(app, confirm_spend=False, **kw)
+
+    async def submit_job_yes(self, app: Any, **kw: Any) -> Any:
+        _require_approval(app, job=True)
+        from hpc_bridge import server
+
+        return await server._submit_job(app, confirm_spend=True, **kw)
 
     def session_spend(self, app: Any, st: Any) -> tuple[float | None, str | None]:
         """The session's spend as hpc-bridge states it on an answer (`with_session_spend`: THE place it is set), and
@@ -698,6 +726,7 @@ class Block:
     bill_error: BaseException | None = None
     partition: str | None = None
     meter_from: str | None = None
+    witness: Any = None    # a stewards sweep's (live.steward_checks.Witness): a facility route's End read later
 
 
 def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
@@ -938,10 +967,13 @@ def _may_bill(t: Target, blk: Block, *, released: bool) -> str:
 
 
 async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
-                   clock: Callable[[], float] = time.monotonic, out: Callable[[str], None] = print) -> Outcome:
+                   clock: Callable[[], float] = time.monotonic, out: Callable[[str], None] = print,
+                   witness: Any = None) -> Outcome:
     """The runs level on one route (the module doc): bound, the budget checked, one small block, released, its
     accounting read (a personal route's; a facility route's later, `reconcile_later`, when `ask.later`), torn down —
-    whatever happened, an interruption included."""
+    whatever happened, an interruption included. `witness` (a stewards sweep: live.steward_checks.Witness) watches the
+    block's steward, the stop's `end()`, the scheduler's End and, on an SSH route, its one job; it never changes the
+    runs level's own result (`Outcome.stewards` holds what it found)."""
     app = api.new_app()
     facility = t.kind == "facility"
     ev: dict[str, Any] = {}
@@ -971,6 +1003,9 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                 if classified is not None:
                     outcome = classified
                 else:
+                    if witness is not None:   # the node program installed before the block is asked (SSH; free)
+                        step = "install"
+                        await witness.prepare(api, app, sleep, clock, out)
                     step = "terms"
                     st = await _within(api.terms(app, **ask.kwargs()), time.monotonic() + RUNS_CALL_S)
                     terms = getattr(st, "block", None)
@@ -1000,7 +1035,7 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                         outcome = refused or Outcome("skipped", public.COST_UNKNOWN, "budget")
                     else:
                         blk = Block(t.facility, t.route, _scheduler(app, t), None, price, entry=entry,
-                                    partition=getattr(terms, "queue", None) or ask.partition)
+                                    partition=getattr(terms, "queue", None) or ask.partition, witness=witness)
                         approve(app, Approval(t.facility, t.route, price.unit, price.worst, ask.cfg.cap.amount))
                         step, started = "block", True
                         st = await _until_block(api, app, ask, blk, ev, raw, sleep, clock, out)
@@ -1024,6 +1059,9 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                                 if (cpus := _nproc(sh.stdout)) is not None:
                                     ev["cpus"] = cpus
                                 outcome = Outcome("pass", public.runs_unknown("no accounting"), "accounting")
+                                if witness is not None:   # its steward, while the block is up (never fails the route)
+                                    step = "stewards"
+                                    await witness.watch_block(api, app, blk, sleep, clock, out)
             except (asyncio.CancelledError, KeyboardInterrupt) as exc:
                 # Ctrl-C: the sweep's task is cancelled (or a KeyboardInterrupt lands here): the block is stopped
                 # below, then the route torn down, and the sweep stops after it
@@ -1042,10 +1080,13 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
 
             try:
                 if started and blk is not None:   # the release: every block a billed call may have started
-                    rel, why_rel, held = await connects.shielded(
-                        lambda: _stop(api, app, facility, sleep),
-                        f"the release of the block on {t.facility} ({t.route})", out)
+                    with witness.recording(api, app) if witness is not None else contextlib.nullcontext():
+                        rel, why_rel, held = await connects.shielded(
+                            lambda: _stop(api, app, facility, sleep),
+                            f"the release of the block on {t.facility} ({t.route})", out)
                     interrupted = interrupted or held
+                    if witness is not None:
+                        witness.after_stop(api, app)
                     released = _release_said(rel, facility, blk, ev, raw, out)
                     if not released:
                         tail.append(public.teardown_error("release", rel) if isinstance(rel, BaseException) else
@@ -1073,6 +1114,10 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                         if not facility and released and not interrupted:
                             step = "accounting"
                             acct, why_acct = await read_accounting(api, app, blk, raw, sleep, clock)
+                            if witness is not None and ran:   # the block's end as the scheduler records it, then
+                                step = "stewards"             # the job (SSH): each over the login node, after the
+                                await witness.read_end(api, app, blk, sleep, clock)   # block's bill is read
+                                await witness.run_job(api, app, ctx, sleep, clock, out)
                     except (asyncio.CancelledError, KeyboardInterrupt) as exc:
                         interrupted = True
                         task = asyncio.current_task()
@@ -1101,6 +1146,8 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
     outcome.raw = {**raw, **outcome.raw}
     outcome.notes += notes
     outcome.warnings += warnings
+    if witness is not None:
+        outcome.stewards = witness.result()
     if blk is None:
         if tail:
             outcome.reason = public.THEN.join([outcome.reason, *tail])
@@ -1185,6 +1232,9 @@ async def reconcile_later(api: Any, t: Target, pending: list[Outcome], ctx: Ctx,
                     blk = o.later
                     left = max(0.0, RECONCILE_WAIT_S - (clock() - t0))
                     results.append(await read_accounting(api, app, blk, raw, sleep, clock, wait_s=left))
+                    if blk.witness is not None and blk.ran:   # a stewards sweep: the block's End, over the same
+                        await blk.witness.read_end(api, app, blk, sleep, clock)   # login node
+                        o.stewards = blk.witness.result()
         except (asyncio.CancelledError, KeyboardInterrupt) as exc:
             interrupted = True
             task = asyncio.current_task()

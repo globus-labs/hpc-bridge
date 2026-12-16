@@ -65,6 +65,7 @@ way a facility or a route leaves, and the files on the branch are always exactly
 | `workers.py` | one worker process per facility, at most `--jobs` at once: started, watched, Ctrl-C passed on, gathered |
 | `connects.py` | the `connects` level over hpc-bridge's functions |
 | `runs.py` | the `runs` level: the budget check, the block, the accounting read, the reconciliation, the month's ledger |
+| `steward_checks.py` | `--stewards`: each route's block and job watched through its steward, the verdicts, kept local |
 | `verification.py` | a registry entry's `verification` block, written into the seed (also `agentic/registry_reprove.py`'s) |
 | `signin.py` | the sign-in round, on your shared SSH sign-ins |
 | `public.py` | the allow-list the public files are built from and checked against |
@@ -160,5 +161,38 @@ second one says so and runs nothing (exit 2).
    runs row says which.
 5. A facility route's pass writes its registry entry's `verification` block into this checkout's seed
    (`src/hpc_bridge/catalog/seed/<file>.yaml`), as `agentic/registry_reprove.py` does: review and commit it, then ingest.
+
+## A stewards sweep
+
+`--level runs --stewards` asks whether hpc-bridge's [stewards](../docs/hpc-bridge-vault/Planned/Stewards.md) can be
+the default. It runs the runs level with them on, and watches each route through them (`steward_checks.py`; vault
+`Planned/Stewards - live sweep 2026-12.md`).
+
+- **The flag, as the product reads it.** `HPC_BRIDGE_STEWARDS` is set before any worker starts: 1 with the option,
+  0 without, whatever your shell has. hpc-bridge reads it once, at server start. Its Globus login then also asks for
+  the Academy exchange's scope.
+- **The consent.** The sweep runs nothing while your stored login lacks that scope. The dry run says whether it does,
+  and gives the one command to run in your own terminal: `python -m live.run --stewards --level runs --globus-login`.
+  That is hpc-bridge's own login, and a browser opens Globus's consent page.
+- **Per route that passes runs:**
+  - the node program's install is waited for first (SSH);
+  - the block's steward: its placement (a mailbox, or why none), then its `started`, a heartbeat and a live `status()`;
+  - an egress probe from the block to the exchange's address (directly, as the job's environment has it, and through
+    the registry's `node_proxy`);
+  - the stop's `end()` calls, recorded, and the scheduler's End for the block's job, by its id;
+  - on an SSH route, one tiny job: the runs block's `job: {cores, gpus, memory_gb, walltime ≤ 00:03:00, cap}`,
+    default one core with the block's cap, running `sleep 60; hostname`. Its steward's `started` and `exit` are read,
+    and it is booked and settled in the month as a block is. Its yes sits behind its own budget check.
+- **No steward** passes when it is honest: a `why_none` the facts bear out, or a steward never heard on a node that
+  cannot reach the exchange.
+- **Kept local.** Nothing is published, and no seed is changed. `--push`, `--apply`, `--retire` and `--results` are
+  refused. The results go to `<root>/stewards/<sweep>.json`. The sweep stops before anything if the caps, summed
+  per unit, pass 2.
+
+```sh
+python -m live.run --level runs --stewards --dry-run [--only anvil,delta]   # blocks, jobs, the spend, the consent
+python -m live.run --stewards --level runs --globus-login                   # once, in your own terminal
+python -m live.run --level runs --stewards [--only anvil,delta]             # the sweep: results in <root>/stewards/
+```
 
 The live-agent tier, which drives a model and costs money, is `agentic/`; it stays separate.

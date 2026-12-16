@@ -56,7 +56,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from live import branch, connects, manifest, public, runs, scrub, signin, status, verification, workers
+from live import branch, connects, manifest, public, runs, scrub, signin, status, steward_checks, verification, workers
 from live.connects import Outcome, Target
 from live.manifest import Facility, Local, LocalFacility, ManifestError, Route
 
@@ -70,7 +70,11 @@ BUILT_LEVELS = ("connects", "runs")
 OVERRIDES = ("HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_ENDPOINT_NAME", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_ACCOUNT",
              "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_ROUTE", "HPC_BRIDGE_PARTITION", "HPC_BRIDGE_SSH_CONTROL_PERSIST",
              "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY", "HPC_BRIDGE_SCRATCH", "HPC_BRIDGE_REMOTE_VENV",
-             "HPC_BRIDGE_CATALOG_FILE", "HPC_BRIDGE_CHARGE_FACTOR")
+             "HPC_BRIDGE_CATALOG_FILE", "HPC_BRIDGE_CHARGE_FACTOR",
+             # a sweep's stewards are its `--stewards` alone (set again by `isolate`), on the hosted exchange, with
+             # no test-only token clock or carrier floor
+             "HPC_BRIDGE_STEWARDS", "HPC_BRIDGE_EXCHANGE_URL", "HPC_BRIDGE_EXCHANGE_SCOPE",
+             "HPC_BRIDGE_STEWARD_TEST_TOKEN_S", "HPC_BRIDGE_STEWARD_TEST_HOST_GB")
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_PUBLIC, EXIT_GIT, EXIT_INTERRUPTED = 0, 1, 2, 3, 4, 130
 
 
@@ -82,12 +86,13 @@ def default_root() -> Path:
     return base / "hpcb-live"
 
 
-def isolate(root: Path, shared: str) -> None:
+def isolate(root: Path, shared: str, *, stewards: bool = False) -> None:
     """The runner's own hpc-bridge state and plugin data, always, under `root`: HPC_BRIDGE_STATE_DIR (with
     HPC_BRIDGE_TEST_GUARD=1 hpc-bridge refuses its default, ~/.hpc-bridge, outright should anything unset it) and
     CLAUDE_PLUGIN_DATA (the registry's cache: a brought cluster's probe reads the registry first) — but the
     maintainer's SSH sign-ins shared: HPC_BRIDGE_SSH_CONTROL_DIR=`shared` (PR #322; older code ignores it). The
-    overrides go."""
+    overrides go. HPC_BRIDGE_STEWARDS is `--stewards`'s, 1 or 0, before anything reads it: the workers inherit it,
+    and hpc-bridge reads it once, as its server starts (`server.STEWARDS`), and in its login's scopes."""
     state = root / "state"
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["HPC_BRIDGE_STATE_DIR"] = str(state)
@@ -96,6 +101,7 @@ def isolate(root: Path, shared: str) -> None:
     os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
     for k in OVERRIDES:
         os.environ.pop(k, None)
+    os.environ["HPC_BRIDGE_STEWARDS"] = "1" if stewards else "0"
 
 
 LOCK_FILE = "sweep.lock"
@@ -260,7 +266,7 @@ _SKIP_WORDS = {public.NO_HOST: "no ssh_host for it in live/facilities.local.yaml
                public.NOT_CONFIGURED: "no runs block for this route in live/facilities.local.yaml"}
 
 
-def describe(p: Planned) -> str:
+def describe(p: Planned, *, stewards: bool = False) -> str:
     head = f"  {p.facility.id:<11} {p.route.name:<9} {p.level:<9}"
     if p.skip == public.PAUSED:
         return f"{head} skipped: paused: {p.facility.paused}"
@@ -269,8 +275,20 @@ def describe(p: Planned) -> str:
     if p.level == "runs" and p.ask is not None:
         a = p.ask
         part = a.partition or "the probe's default partition"
-        return (f"{head} {part}, {runs.size_words(a.cfg)}, {a.cfg.walltime}, account {runs.mask(a.account)}, cap "
+        line = (f"{head} {part}, {runs.size_words(a.cfg)}, {a.cfg.walltime}, account {runs.mask(a.account)}, cap "
                 f"{a.cfg.cap}: one small billed block, `{runs.COMMAND}`, released, its cost reconciled")
+        if not stewards:
+            return line
+        ssh = p.target.kind != "facility"
+        pad = " " * 34
+        if ssh:
+            j = a.cfg.the_job()
+            line += (f"\n{pad}+ one job: {j.partition or part}, {j.cores} core{'s' if j.cores != 1 else ''}"
+                     + (f", {j.gpus} GPU" if j.gpus else "") + (f", {j.memory_gb:g} GB" if j.memory_gb else "")
+                     + f", {j.walltime}, cap {j.cap}: `{steward_checks.JOB_COMMAND}`, its steward's start and exit")
+        e = steward_checks.expect(p.target.entry, a.cfg, a.partition, ssh=ssh)
+        return line + f"\n{pad}expected: {steward_checks.expect_words(e, ssh=ssh)}"
+
     if p.target.kind == "facility":
         return f"{head} attach to the facility's endpoint, then detach (zero SSH)"
     how = "probe, confirm, " if p.target.kind == "brought" else ""
@@ -345,9 +363,11 @@ def _say(p: Planned, o: Outcome, scrubber: scrub.Scrubber, out: Callable[[str], 
 
 
 async def sweep(plan: Sequence[Planned], api: Any, *, closed: set[str], progress: Progress,
-                scrubber: scrub.Scrubber, out: Callable[[str], None] = print, ctx: runs.Ctx | None = None) -> None:
+                scrubber: scrub.Scrubber, out: Callable[[str], None] = print, ctx: runs.Ctx | None = None,
+                stewards: bool = False) -> None:
     """Each planned step in order: a route's runs level only after its connects passed in this sweep; once a
-    facility's last step is done, its facility route's block (if one ran) is read over its personal route."""
+    facility's last step is done, its facility route's block (if one ran) is read over its personal route.
+    `stewards`: each runs level is watched (live.steward_checks.Witness)."""
     passed: set[tuple[str, str]] = set()
     for i, p in enumerate(plan):
         progress.current = p
@@ -358,8 +378,15 @@ async def sweep(plan: Sequence[Planned], api: Any, *, closed: set[str], progress
         elif p.level == "runs" and (p.facility.id, p.route.name) not in passed:
             o = Outcome("skipped", public.CONNECTS_FIRST, "plan")
         elif p.level == "runs" and p.ask is not None and ctx is not None:
-            out(f"{p.label} runs: running (billed: at most {p.ask.cfg.cap})")
-            o = await runs.run_runs(api, p.target, p.ask, ctx, out=out)
+            witness = None
+            if stewards:
+                ssh = p.target.kind != "facility"
+                witness = steward_checks.Witness(p.target, p.ask, expect=steward_checks.expect(
+                    p.target.entry, p.ask.cfg, p.ask.partition, ssh=ssh))
+            extra = f", and its job at most {p.ask.cfg.the_job().cap}" if stewards and p.target.kind != "facility" \
+                else ""
+            out(f"{p.label} runs: running (billed: at most {p.ask.cfg.cap}{extra})")
+            o = await runs.run_runs(api, p.target, p.ask, ctx, out=out, witness=witness)
         else:
             out(f"{p.label} {p.level}: running")
             o = await connects.run_connects(api, p.target, out=out)
@@ -460,6 +487,132 @@ def save_records(root: Path, sweep_id: str, records: list[dict[str, Any]]) -> Pa
     return path
 
 
+# ------------------------------------------------------------------------------------------- a stewards sweep
+
+STEWARDS_DIR = "stewards"   # <root>/stewards/<sweep>.json: a stewards sweep's results, LOCAL (never --apply's folder)
+
+
+def steward_rows(plan: Sequence[Planned]) -> list[steward_checks.Planned]:
+    """Each runs step that will run (not skipped in the plan): its block and, on an SSH route, its job, with caps and
+    estimates (the dry run's table, and the sweep's guard: `steward_checks.over_total`)."""
+    rows = []
+    for p in plan:
+        if p.level != "runs" or p.skip or p.ask is None:
+            continue
+        a, ssh = p.ask, p.target.kind != "facility"
+        cfg, job, unit = a.cfg, a.cfg.the_job(), a.cfg.cap.unit
+        entry = p.target.entry
+        rows.append(steward_checks.Planned(
+            p.label, unit, cfg.cap.amount,
+            steward_checks.estimate(entry, unit, partition=a.partition, nodes=cfg.nodes, cores=cfg.cores,
+                                    gpus=cfg.gpus, whole=cfg.whole_node, walltime=cfg.walltime),
+            job.cap.amount if ssh and job.cap is not None else None,
+            steward_checks.estimate(entry, unit, partition=job.partition or a.partition, nodes=1, cores=job.cores,
+                                    gpus=job.gpus, whole=None, walltime=job.walltime) if ssh else None,
+            steward_checks.expect(entry, cfg, a.partition, ssh=ssh), ssh))
+    return rows
+
+
+def print_steward_budget(rows: Sequence[steward_checks.Planned], out: Callable[[str], None] = print) -> None:
+    """The stewards sweep's spend, before anything: each route's block and job, its cap and an estimate (from the
+    registry's partitions; the budget check reads hpc-bridge's own terms when it runs), then per unit — never across
+    units — the caps summed (the most the sweep can bill) and the estimates summed."""
+    if not rows:
+        out("Stewards sweep: no route has a runs block to run.")
+        return
+    out("Stewards sweep, the spend (each block and job refused over its cap before anything bills):")
+
+    def fig(v: float | None) -> str:
+        return "?" if v is None else f"{v:.3g}"
+
+    for r in rows:
+        job = f"; job ≤ {r.job_cap:g} (est. {fig(r.job_estimate)})" if r.ssh and r.job_cap is not None else ""
+        out(f"  {r.label:<22} block ≤ {r.block_cap:g} {r.unit} (est. {fig(r.block_estimate)}){job}")
+    for unit, (caps, est) in steward_checks.totals(rows).items():
+        out(f"  total {unit}: at most {caps:g} (the caps), about {est:.3g} (the estimates)")
+
+
+def consent_line(root: Path) -> str:
+    """Whether hpc-bridge's stored Globus login holds what a stewards sweep needs (the exchange's scope joins it with
+    stewards on: vault Planned/Stewards.md §8) — a local read of the token store — and, when not, the one command the
+    maintainer runs in their own terminal (a browser opens Globus's consent page). The runner never runs it."""
+    if not globus_login_required():
+        return "Globus login: holds every scope a stewards sweep needs (the Academy exchange's included)."
+    py = shlex.quote(sys.executable)
+    cmd = (f"cd {shlex.quote(str(CHECKOUT))} && PYTHONPATH=src:. {py} -m live.run --stewards --level runs "
+           f"--globus-login --root {shlex.quote(str(root))}")
+    return ("Globus login: it lacks a scope a stewards sweep needs (with stewards on, hpc-bridge's login also asks "
+            "for the Academy exchange's: a consent page names it). Consent once, in your own terminal: " + cmd)
+
+
+def globus_sign_in(*, stewards: bool, ask: Callable[[str], str] = input, out: Callable[[str], None] = print,
+                   wait_s: float = 600.0, flow: Any = None) -> int:
+    """`--globus-login`: hpc-bridge's own Globus login (login.LoginFlow), with the scopes this sweep needs (stewards
+    on: the exchange's too), run in the maintainer's own terminal — a browser opens Globus's consent page (or, with no
+    browser, a link and a code to paste). Nothing else runs. The runner never calls it on its own."""
+    from hpc_bridge.login import LoginFlow, required_scopes
+
+    flow = flow or LoginFlow()
+    if not flow.login_required():
+        out("Your Globus login already holds every scope this sweep needs: nothing to do.")
+        return EXIT_OK
+    servers = ", ".join(sorted(required_scopes()))
+    out(f"Globus sign-in through hpc-bridge's own login, for: {servers}"
+        + (" (the Academy exchange's scope: stewards on)" if stewards else "") + ".")
+    start = flow.start()
+    if start.mode == "browser":
+        out(f"A browser opens Globus's consent page; if it does not, open: {start.login_url}")
+        state = flow.wait(wait_s)
+    else:
+        out(f"Open this link, sign in, and paste the code Globus shows: {start.login_url}")
+        try:
+            flow.complete_with_code(ask("code: ").strip())
+        except Exception as exc:  # noqa: BLE001 - said by its class: the code was not taken
+            out(f"The code was not taken ({type(exc).__name__}). Nothing changed.")
+            return EXIT_REFUSED
+        state = flow.status()
+    if state == "done" and not flow.login_required():
+        out("Signed in: your Globus login holds every scope this sweep needs.")
+        return EXIT_OK
+    out(f"The sign-in did not complete ({state}{': ' + flow.error if getattr(flow, 'error', None) else ''}). "
+        "Nothing changed.")
+    return EXIT_REFUSED
+
+
+def save_stewards(root: Path, sweep_id: str, records: list[dict[str, Any]], done: Sequence[tuple[Planned, Outcome]],
+                  scrubber: scrub.Scrubber, *, ver: str, sha: str) -> Path:
+    """A stewards sweep's results, LOCAL (0600, scrubbed: no login, account or alias): each route's runs record and
+    its steward evidence with its verdicts (live.steward_checks), under `<root>/stewards/` — never `<root>/results/`,
+    which `--apply` publishes from."""
+    path = root / STEWARDS_DIR / f"{_safe(sweep_id)}.json"
+    stewards = [scrubber.obj({k: v for k, v in o.stewards.items() if k != "raw"}) for _p, o in done
+                if o.stewards is not None]
+    _write_private(path, json.dumps({"sweep": sweep_id, "stewards": True, "version": ver, "commit": sha,
+                                     "records": records, "routes": stewards}, indent=2, sort_keys=True,
+                                    default=str) + "\n")
+    return path
+
+
+def steward_failed(done: Sequence[tuple[Planned, Outcome]]) -> bool:
+    """Whether any route's steward verdict is a failure (the sweep's exit is then 1)."""
+    return any((o.stewards or {}).get("verdict", {}).get(part) == "fail" for _p, o in done for part in ("block", "job"))
+
+
+def print_stewards(done: Sequence[tuple[Planned, Outcome]], out: Callable[[str], None] = print) -> None:
+    """The stewards sweep's verdicts, one line per route and part."""
+    watched = [(p, o) for p, o in done if o.stewards is not None]
+    if not watched:
+        out("Stewards: no route was watched (no runs level ran).")
+        return
+    out("Stewards, per route:")
+    for p, o in watched:
+        v = o.stewards.get("verdict", {}) if o.stewards else {}
+        out(f"  {p.label}: block {str(v.get('block', '?')).upper()} — {v.get('block_why', '')}; the node: "
+            f"{v.get('egress', '?')}")
+        if "job" in v:
+            out(f"  {p.label}: job {str(v['job']).upper()} — {v.get('job_why', '')}")
+
+
 def write_log(root: Path, sweep_id: str, done: Sequence[tuple[Planned, Outcome]], scrubber: scrub.Scrubber,
               lines: dict[str, list[str]] | None = None) -> Path:
     """The sweep's raw transcript, scrubbed, in the runner's own dir (0600): the maintainer's, never published. Each
@@ -468,7 +621,8 @@ def write_log(root: Path, sweep_id: str, done: Sequence[tuple[Planned, Outcome]]
     for p, o in done:
         _write_private(d / f"{p.facility.id}-{p.route.name}-{p.level}.json", json.dumps(scrubber.obj(
             {"result": o.result, "reason": o.reason, "step": o.step, "evidence": o.evidence, "detail": o.detail,
-             "spend": o.spend, "raw": o.raw, "notes": o.notes, "warnings": o.warnings}), indent=2, default=str))
+             "spend": o.spend, "raw": o.raw, "notes": o.notes, "warnings": o.warnings, "stewards": o.stewards}),
+            indent=2, default=str))
     if lines:
         text = "\n\n".join(f"== {fid} ==\n" + "\n".join(said) for fid, said in lines.items())
         _write_private(d / "transcript.txt", scrubber.text(text) + "\n")
@@ -743,6 +897,13 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--sign-in-min-hours", type=float, default=signin.MIN_PERSIST_H, metavar="H",
                     help="offer your own `ssh <alias> true` only where your ssh config keeps its master at least this "
                          f"long (default {signin.MIN_PERSIST_H:g}); else hpc-bridge's 24 h line")
+    ap.add_argument("--stewards", action="store_true",
+                    help="with --level runs: hpc-bridge's stewards on (HPC_BRIDGE_STEWARDS=1) — each route's block, "
+                         "and on an SSH route one tiny job, watched through its steward; the results stay LOCAL "
+                         "(<root>/stewards/: nothing is published)")
+    ap.add_argument("--globus-login", action="store_true",
+                    help="sign in to Globus through hpc-bridge's own login, in your own terminal, with the scopes "
+                         "this sweep needs (with --stewards: the Academy exchange's too); nothing else runs")
     ap.add_argument("--manifest", type=Path, default=manifest.MANIFEST, help=argparse.SUPPRESS)
     ap.add_argument("--local", type=Path, default=manifest.LOCAL, help=argparse.SUPPRESS)
     return ap
@@ -761,6 +922,13 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     if a.jobs < 1:
         print(f"--jobs {a.jobs}: at least 1 (the facilities run at once, each in a worker of its own).")
         return EXIT_REFUSED
+    if a.stewards and a.level != "runs":
+        print("--stewards watches the runs level's blocks and jobs: give --level runs too.")
+        return EXIT_REFUSED
+    if a.stewards and (a.push or a.apply is not None or a.retire or a.results is not None):
+        print("--stewards keeps its results LOCAL (the public branch's allow-list knows no steward vocabulary): no "
+              "--push, --apply, --retire or --results with it. They go to <root>/stewards/.")
+        return EXIT_REFUSED
     root = (a.root or default_root()).expanduser().resolve()
     if inside_own_state(root):
         print(f"--root {root} is inside ~/.hpc-bridge, your own hpc-bridge state: the runner's state is never yours. "
@@ -772,7 +940,9 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     except signin.ControlDirError as exc:
         print(exc)
         return EXIT_REFUSED
-    isolate(root, shared)
+    isolate(root, shared, stewards=a.stewards)
+    if a.globus_login:
+        return globus_sign_in(stewards=a.stewards, ask=ask)
     try:
         entries = manifest.seed_entries()
         facilities = manifest.load_manifest(a.manifest, registry={k: tuple(e.routes()) for k, e in entries.items()})
@@ -801,9 +971,12 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
         except runs.LedgerError as exc:
             print(exc)
             return EXIT_REFUSED
-    print(f"hpc-bridge live sweep: level {a.level}; the runner's dir {root}")
+    print(f"hpc-bridge live sweep: level {a.level}{' with stewards ON' if a.stewards else ''}; the runner's dir {root}")
     for p in plan:
-        print(describe(p))
+        print(describe(p, stewards=a.stewards))
+    rows = steward_rows(plan) if a.stewards else []
+    if a.stewards:
+        print_steward_budget(rows)
     if ledger is not None:
         print(f"Each block's worst case comes from hpc-bridge's own terms when it runs: a route over its cap, or over "
               f"{runs.MONTHLY_CAP:g} in its facility's month (the ledger {root / 'spend.json'}), is skipped before "
@@ -818,6 +991,14 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
               f"not in {shared}, so it cannot share your open sign-ins. The sign-in lines below open masters where it "
               "looks.")
     hosts = mfa_hosts(plan)
+    over = steward_checks.over_total(rows) if a.stewards else []
+    if over:
+        print(f"STOP: the caps sum past {steward_checks.TOTAL_MAX:g} in a unit ({'; '.join(over)}): lower a cap or "
+              f"leave a route out (--only). {'Nothing would run.' if a.dry_run else 'Nothing was run.'}")
+        if not a.dry_run:
+            return EXIT_REFUSED
+    if a.stewards:
+        print(consent_line(root))
     if a.dry_run:
         if hosts:
             print(f"Sign-in round (MFA), on the SSH sign-ins in {cd}:")
@@ -846,12 +1027,16 @@ def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facili
     branch's worktree, the sign-in round, the one clock reading, the facilities' workers (live/workers.py), then the
     results, written once."""
     if globus_login_required():
-        print("No Globus login is stored (or it lacks a scope hpc-bridge needs): every route needs it. Log in once "
-              "through hpc-bridge (the authenticate tool in a session), then run the sweep again. Nothing was run.")
+        if a.stewards:
+            print(consent_line(root) + " Nothing was run.")
+        else:
+            print("No Globus login is stored (or it lacks a scope hpc-bridge needs): every route needs it. Log in "
+                  "once through hpc-bridge (the authenticate tool in a session), then run the sweep again. Nothing "
+                  "was run.")
         return EXIT_REFUSED
     keep_awake()
     wt = None
-    if a.results is None:   # before any connect: a git problem stops the sweep here
+    if a.results is None and not a.stewards:   # before any connect: a git problem stops the sweep here
         try:
             wt = branch.prepare(REPO, root / "facility-status")
         except branch.BranchError as exc:
@@ -869,13 +1054,13 @@ def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facili
     print(f"sweep {sweep_id} (UTC)")
     scrubber = build_scrubber(facilities, local, plan, entries)
     jobs = workers.jobs_for(plan, closed=closed, sweep=sweep_id, root=root, scrubber=scrubber,
-                            runs_level=ledger is not None)
+                            runs_level=ledger is not None, stewards=a.stewards)
     if len(jobs) > 1:
         print(f"{min(a.jobs, len(jobs))} of {len(jobs)} facilities at a time, each in a worker of its own (its lines "
               "prefixed with its id); a facility's routes one after another.")
     work_dir = root / "work" / _safe(sweep_id)
     gathered = workers.run_all(jobs, at_once=a.jobs, work_dir=work_dir, lock=lock, clock=clock)
-    if ledger is not None:
+    if ledger is not None and not a.stewards:   # a stewards sweep changes no seed: its results stay local
         write_verifications(gathered.done, now.date())
     # the runner's own SIGINT held while the results are written; the terminal left as the maintainer has it, since
     # git runs here and may need it (a passphrase, a host key, pinentry: review round 4)
@@ -885,12 +1070,17 @@ def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facili
         log = write_log(root, sweep_id, gathered.done, scrubber, gathered.lines)
         ver, sha = version(), commit_sha()
         records = [record(p, o, now=now, sweep_id=sweep_id, ver=ver, sha=sha) for p, o in gathered.done]
-        saved = save_records(root, sweep_id, records)
         counts = {k: sum(o.result == k for _p, o in gathered.done) for k in ("pass", "failed", "skipped")}
         summary = ", ".join(f"{n} {k}" for k, n in counts.items() if n) or "nothing run"
-        code = publish(a.results or wt or root, worktree=a.results is None, facilities=facilities, records=records,
-                       today=now.date(), message=f"sweep {sweep_id}: {a.level}: {summary}",
-                       push=a.push, saved=saved, results_dir=root / "results")
+        if a.stewards:   # LOCAL: never the results folder `--apply` publishes from, never the branch
+            saved = save_stewards(root, sweep_id, records, gathered.done, scrubber, ver=ver, sha=sha)
+            print_stewards(gathered.done)
+            code = EXIT_OK
+        else:
+            saved = save_records(root, sweep_id, records)
+            code = publish(a.results or wt or root, worktree=a.results is None, facilities=facilities,
+                           records=records, today=now.date(), message=f"sweep {sweep_id}: {a.level}: {summary}",
+                           push=a.push, saved=saved, results_dir=root / "results")
     shutil.rmtree(work_dir, ignore_errors=True)   # the hand-over files: what they held is in the results and the log
     troubles = [f"{len(gathered.lost)} worker(s) handed back no results" if gathered.lost else "",
                 f"{len(gathered.unstarted)} could not start" if gathered.unstarted else "",
@@ -909,7 +1099,7 @@ def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facili
         return _then_pending(EXIT_FAILED, a, root)
     if gathered.interrupted:
         return _then_pending(EXIT_INTERRUPTED, a, root)
-    failed = counts["failed"] or gathered.lost or gathered.unstarted
+    failed = counts["failed"] or gathered.lost or gathered.unstarted or (a.stewards and steward_failed(gathered.done))
     return _then_pending(EXIT_FAILED if failed else EXIT_OK, a, root)
 
 

@@ -626,6 +626,10 @@ and publishes once; the hand-over files are removed.
   other tests run each worker in the test's own process (`workers.InThisProcess`, through the same JSON hand-back),
   where their fakes are.
 
+## With stewards on (2026-12-16)
+
+`--level runs --stewards` runs the runs level with hpc-bridge's stewards on (`HPC_BRIDGE_STEWARDS=1`, read as the product reads it). On each route it watches the block's steward, the stop's `end()` and the scheduler's End, and on an SSH route one tiny job's steward (`live/steward_checks.py`). Its results stay local (`<root>/stewards/`): nothing is published. It needs hpc-bridge's Globus login to have consented to the exchange's scope (`--globus-login`, run by the maintainer). The plan, the dry run and the rotation check awaiting its OK are in [[Stewards - live sweep 2026-12]].
+
 ## Open (to settle in the build)
 - ~~Where the runner lives~~: a top-level `live/` (L9, 2026-12-11).
 - What `full` asks of a swarm on facilities whose small jobs queue for hours. The swarm step may move to its own level.
@@ -633,4 +637,4 @@ and publishes once; the hand-over files are removed.
 - Bridges-2 was down for a migration from 2026-11-09 (4–6 weeks): `paused:` in the manifest skips it, if it still is.
 
 ## See also
-[[Facility routes]] · [[Registry health]] · [[MFA and interactive SSH auth]] · [[Cost control]] · [[Batch and swarm execution]] · [[Agent swarms]] · [[Facility catalog]]
+[[Facility routes]] · [[Registry health]] · [[MFA and interactive SSH auth]] · [[Cost control]] · [[Batch and swarm execution]] · [[Agent swarms]] · [[Facility catalog]] · [[Stewards - live sweep 2026-12]]

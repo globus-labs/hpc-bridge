@@ -1,0 +1,816 @@
+"""The live runner's `--stewards` sweep (`live/steward_checks.py`; vault `Planned/Stewards - live sweep 2026-12.md`):
+hermetic. hpc-bridge, the exchange and the facility are fakes; nothing here reaches a facility, Globus or GitHub.
+
+What each mode does, pinned here: the flag reaches hpc-bridge the way the product reads it (HPC_BRIDGE_STEWARDS, once,
+at server start), the dry run says each route's block, its job and the spend per unit, the sweep refuses past the
+standing budget and without the exchange's consent, its results stay local, and on one route the block's steward
+(placed or honestly not), the stop's `end()`, the scheduler's End and the job's steward are each read and judged —
+while every billed call still sits behind its own budget check.
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import json
+import os
+import sys
+import time
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+LIVE = REPO / "live"
+if str(REPO) not in sys.path:   # `live` is a top-level folder of the checkout, beside src/
+    sys.path.insert(0, str(REPO))
+
+from live import connects, manifest, run, runs, steward_checks, workers  # noqa: E402
+
+JOB = "77654321"          # the block's job
+TINY = "77654400"         # the stewards sweep's job
+AGENT = "0b1f3a2e-0000-4000-8000-00000000a6e7"
+SACCT = "{job}|COMPLETED|108|1|billing=1,cpu=1,mem=1896M,node=1\nHPCB_SACCT_RC=0\n"
+PARTITION_ANVIL = ("PartitionName=shared AllowGroups=ALL Default=YES MaxTime=4-00:00:00 State=UP DefMemPerCPU=1896 "
+                   "MaxMemPerCPU=1896 TRESBillingWeights=CPU=1.0\nHPCB_SCONTROL_RC=0\n")
+REACHED = ("HPCB_EGRESS_ENV=unset\nHPCB_EGRESS_DIRECT_HTTP=404\nHPCB_EGRESS_DIRECT_RC=0\n")
+NOT_REACHED = ("HPCB_EGRESS_ENV=unset\nHPCB_EGRESS_DIRECT_HTTP=000\nHPCB_EGRESS_DIRECT_RC=7\n")
+
+
+def _cfg(cap: str = "0.5 SU", **over: Any) -> manifest.RunsConfig:
+    amount, unit = cap.split(" ", 1)
+    return manifest.RunsConfig(cap=manifest.Cap(float(amount), unit), partition="shared", cores=3,
+                               walltime="00:05:00", **over)
+
+
+def _terms(**over: Any) -> Any:
+    from hpc_bridge.models import BlockTerms
+
+    base = {"queue": "shared", "queue_source": "this_call", "account": "cis999111", "account_source": "this_call",
+            "nodes": 1, "walltime": "00:05:00", "max_node_hours": 0.0833, "whole_node": False, "cores_per_node": 3,
+            "memory_default": True, "max_charge": 0.25, "charge_unit": "SU", "charge_basis": "3 cores × 0.0833 h",
+            "memory_gb": 5.5}
+    base.update(over)
+    return BlockTerms(**base)
+
+
+def _job_terms(**over: Any) -> Any:
+    from hpc_bridge.models import JobTerms
+
+    base = {"facility": "anvil-personal", "account": "cis999111", "partition": "shared", "nodes": 1,
+            "cores_per_node": 1, "walltime": "00:03:00", "rate": 1.0, "unit": "billing units", "worst_case": 0.05,
+            "basis": "1/h × 0.05 h", "deadline": "2026-12-11T10:30:00Z", "binds": "the cap"}
+    base.update(over)
+    return JobTerms(**base)
+
+
+class _App:
+    def __init__(self) -> None:
+        self.session_facilities: dict = {}
+        self.shapes: dict = {}
+        self.left_blocks: list = []
+        self.facility = types.SimpleNamespace(partitions=None, allocation_units=None)
+
+
+class _FakeSteward:
+    """runs.Billed's and steward_checks.StewardApi's methods, answered as a facility with an exchange would: every
+    call recorded, every billed one checked against its approval at call time."""
+
+    def __init__(self, *, kind: str = "personal", placed: str | None = "mailbox", heard: bool = True,
+                 heartbeat: bool = True, end_accepted: bool = True, egress: str = REACHED, job_heard: bool = True,
+                 job_terms: Any = None, job_hang: bool = False, end_delta: float = 1.0, block_ref_error: bool = False):
+        self.kind, self.placed, self.heard, self.heartbeat = kind, placed, heard, heartbeat
+        self.end_accepted, self.egress, self.job_heard, self.job_hang = end_accepted, egress, job_heard, job_hang
+        self.end_delta, self.block_ref_error = end_delta, block_ref_error
+        self.job_terms_answer = job_terms or _job_terms()
+        self.calls: list[tuple] = []
+        self.unapproved: list[str] = []
+        self.log: list[dict] | None = None
+        self.ended: list[dict] = []
+        self.recorded_stop = False
+        self.reads = 0
+        self.job_polls = 0
+        self.block_rows: list[dict] = []
+        self.job_rows: list[dict] = []
+        self.job_submitted = False
+
+    # -- runs.Billed
+
+    def new_app(self) -> _App:
+        return _App()
+
+    def forget_config(self, host: Any) -> None:
+        pass
+
+    def canary(self, app: Any) -> None:
+        return None
+
+    def compute_canary(self, app: Any) -> None:
+        return None
+
+    async def connect(self, app: Any, facility: str, **kw: Any) -> Any:
+        self.calls.append(("connect", facility))
+        return types.SimpleNamespace(phase="needs_account", notice="up")
+
+    async def terms(self, app: Any, **kw: Any) -> Any:
+        self.calls.append(("terms", kw))
+        return types.SimpleNamespace(status="needs_confirmation", block=_terms(), notice="confirm?",
+                                     block_job_id=None)
+
+    async def start_block(self, app: Any, **kw: Any) -> Any:
+        if runs.approved(app) is None:
+            self.unapproved.append("start_block")
+        self.calls.append(("start_block", kw))
+        return types.SimpleNamespace(status="up", block_job_id=JOB, notice="up")
+
+    async def run_compute(self, app: Any, command: str) -> Any:
+        if runs.approved(app) is None:
+            self.unapproved.append("run_compute")
+        if "HPCB_EGRESS" in command:
+            self.calls.append(("egress", command))
+            return types.SimpleNamespace(phase="complete", exit_code=0, stdout=self.egress, stderr_snippet="",
+                                         notice=None)
+        if "steward.log" in command:
+            self.calls.append(("on_block_log", command))
+            return types.SimpleNamespace(phase="complete", exit_code=0, stdout="no such file\n", stderr_snippet="",
+                                         notice=None)
+        self.calls.append(("command", command))
+        return types.SimpleNamespace(phase="complete", exit_code=0, stdout="a123.anvil.example\n3\n",
+                                     stderr_snippet="", notice=None)
+
+    async def run_shell(self, app: Any, command: str) -> Any:
+        if "HPCB_END_RC" in command:
+            self.calls.append(("end_read", command))
+            job = TINY if TINY in command else JOB
+            if job == TINY:
+                out = f"{TINY}|COMPLETED|0:0|1765445600\nHPCB_END_RC=0\n"
+            else:
+                at = self.ended[0]["at"] if self.ended else 1765445500.0
+                out = f"{JOB}|CANCELLED by 1|0:15|{int(at + self.end_delta)}\nHPCB_END_RC=0\n"
+        elif "scontrol show partition" in command:
+            self.calls.append(("partition", command))
+            out = PARTITION_ANVIL
+        elif "steward.log" in command:
+            self.calls.append(("log_tail", command))
+            out = "connect: timed out\n"
+        elif "sacct" in command:
+            self.calls.append(("accounting", command))
+            out = SACCT.format(job=TINY if TINY in command else JOB)
+        else:
+            raise AssertionError(command)
+        return types.SimpleNamespace(phase="complete", exit_code=0, stdout=out, stderr_snippet="", notice=None)
+
+    async def stop(self, app: Any) -> Any:
+        self.calls.append(("stop",))
+        self.recorded_stop = self.log is not None
+        if self.log is not None and self.heard and self.end_accepted:
+            self.log.append({"agent": AGENT, "answer": {"cancelling": JOB}, "at": time.time()})
+            self.ended = list(self.log)
+        return types.SimpleNamespace(status="draining" if self.kind == "facility" else "down", block_job_id=JOB,
+                                     notice="released", spend_stopped=self.kind != "facility")
+
+    def session_spend(self, app: Any, st: Any) -> tuple[float, str]:
+        return 0.01, "node-hours"
+
+    def left_end_named(self, app: Any, job: Any) -> bool:
+        return True
+
+    def meter_from(self, app: Any) -> str:
+        return "the job's start"
+
+    def per_unit(self, app: Any, terms: Any, unit: str) -> None:
+        return None
+
+    def gpu_weight(self, app: Any, queue: Any) -> None:
+        return None
+
+    async def fingerprint(self, uuid: str) -> dict:
+        return {"endpoint_version": "4.21.0"}
+
+    async def teardown(self, app: Any) -> Any:
+        self.calls.append(("teardown",))
+        return types.SimpleNamespace(status="down", notice="")
+
+    async def job_terms(self, app: Any, **kw: Any) -> Any:
+        self.calls.append(("job_terms", kw))
+        return types.SimpleNamespace(phase="needs_confirmation", terms=self.job_terms_answer, job=None,
+                                     reason="envelope", notice="yes?")
+
+    async def submit_job_yes(self, app: Any, **kw: Any) -> Any:
+        if runs.approved(app, job=True) is None:
+            self.unapproved.append("submit_job_yes")
+        self.calls.append(("submit_job_yes", kw))
+        self.job_submitted = True
+        return types.SimpleNamespace(phase="queued", terms=self.job_terms_answer, reason=None, notice="queued",
+                                     job=types.SimpleNamespace(job_id="job-1a2b", native_id=TINY))
+
+    # -- steward_checks.StewardApi
+
+    async def install(self, app: Any, deadline: float) -> None:
+        self.calls.append(("install",))
+        return
+
+    def block_ref(self, app: Any, facility: bool) -> tuple[str, bool]:
+        if self.block_ref_error:
+            raise RuntimeError("the ledger is locked")
+        return ("eid/cfg:abc" if facility else "eid/1"), self.placed == "mailbox"
+
+    def box(self, app: Any, kind: str, ref: str) -> dict:
+        if kind == "job":
+            return {"mailbox": "b0b0b0b0-0000-4000-8000-000000000001", "closed_at": 1.0 if self.job_polls > 2
+                    else None}
+        if self.placed == "mailbox":
+            return {"mailbox": "b0b0b0b0-0000-4000-8000-000000000000", "closed_at": 1.0 if self.recorded_stop
+                    else None}
+        return {"mailbox": None, "why_none": self.placed}
+
+    def rows(self, app: Any, kind: str, ref: str) -> list[dict]:
+        return list(self.job_rows if kind == "job" else self.block_rows)
+
+    async def read(self, app: Any, kind: str, ref: str) -> bool:
+        self.calls.append(("read", kind))
+        self.reads += 1
+        if kind == "block" and self.heard:
+            if not self.block_rows:
+                self.block_rows = [{"agent": AGENT, "host": "a123", "started_at": 100.0, "last_seq": 1,
+                                    "state": "up"}]
+            elif self.heartbeat:
+                self.block_rows[0]["last_seq"] += 1
+        return True
+
+    async def ask(self, app: Any, kind: str, ref: str) -> dict:
+        self.calls.append(("ask", kind))
+        return {AGENT: {"answer": {"host": "a123"}, "at": 101.0}} if self.heard else {}
+
+    @contextlib.contextmanager
+    def recording(self, app: Any, log: list) -> Any:
+        self.log = log
+        try:
+            yield
+        finally:
+            self.log = None
+
+    async def job_status(self, app: Any, job_id: str) -> Any:
+        self.calls.append(("job_status", job_id))
+        self.job_polls += 1
+        if self.job_hang:
+            await asyncio.Event().wait()
+        if self.job_polls == 1:
+            phase, state, words = "queued", "PENDING", ""
+        elif self.job_polls == 2:
+            phase, state = "running", "RUNNING"
+            words = "Its steward answered just now: running on a124 (first-hand)."
+            if self.job_heard:
+                self.job_rows = [{"agent": AGENT, "host": "a124", "started_at": 200.0, "last_seq": 2, "state": "up"}]
+        else:
+            phase, state, words = "done", "COMPLETED", "Its steward reported its command exited 0."
+            if self.job_heard:
+                self.job_rows = [{"agent": AGENT, "host": "a124", "started_at": 200.0, "last_seq": 4,
+                                  "state": "exited", "rc": 0}]
+        return types.SimpleNamespace(phase=phase, notice=f"Job {state}. {words}",
+                                     job=types.SimpleNamespace(state=state, exit_code=0 if phase == "done" else None))
+
+    async def cancel_job(self, app: Any, job_id: str) -> Any:
+        self.calls.append(("cancel_job", job_id))
+        return types.SimpleNamespace(status="cancelled", notice="cancelled")
+
+    async def close_ended(self, app: Any) -> None:
+        pass
+
+    def exchange_url(self, app: Any) -> str:
+        return "https://exchange.academy-agents.org/v1"
+
+    def node_proxy(self, app: Any) -> None:
+        return None
+
+
+def _target(kind: str = "personal") -> connects.Target:
+    if kind == "facility":
+        return connects.Target("anvil", "facility", "facility", connect_as="anvil", entry=None, scheduler="slurm")
+    return connects.Target("anvil", "personal", "personal", connect_as="anvil-personal", entry=None, host="h",
+                           endpoint_name="hpc-bridge-live-anvil-personal", scheduler="slurm")
+
+
+def _ask(kind: str = "personal", cfg: manifest.RunsConfig | None = None) -> runs.Ask:
+    return runs.Ask(account="cis999111", cfg=cfg or _cfg(job=manifest.JobConfig(cap=manifest.Cap(0.06, "SU"))),
+                    partition="shared", send_walltime=False, gpu_ok=False, later=kind == "facility")
+
+
+def _expect(**over: Any) -> steward_checks.Expect:
+    base = {"block_footprint": True, "block_memory_gb": 5.5, "job_carries": True, "job_memory_gb": 1.8,
+            "node_exchange": "direct", "node_proxy": False}
+    base.update(over)
+    return steward_checks.Expect(**base)
+
+
+def _go(api: _FakeSteward, kind: str = "personal", *, tmp: Path, cfg: manifest.RunsConfig | None = None,
+        expect: steward_checks.Expect | None = None, cancel_after: float | None = None
+        ) -> tuple[connects.Outcome, runs.Ctx, steward_checks.Witness, list[str]]:
+    import tempfile
+
+    ledger = runs.Ledger(Path(tempfile.mkdtemp(dir=tmp)) / "spend.json")
+    ctx = runs.Ctx(ledger=ledger, sweep="2026-12-16T09:30:00Z")
+    ask = _ask(kind, cfg)
+    w = steward_checks.Witness(_target(kind), ask, expect=expect or _expect())
+    said: list[str] = []
+    now = [0.0]
+
+    async def sleep(s: float) -> None:   # a clock of its own: a wait is instant and advances it
+        now[0] += s
+        await asyncio.sleep(0)
+
+    async def go() -> connects.Outcome:
+        task = asyncio.create_task(runs.run_runs(api, _target(kind), ask, ctx, sleep=sleep, clock=lambda: now[0],
+                                                 out=said.append, witness=w))
+        if cancel_after is not None:
+            await asyncio.sleep(cancel_after)
+            task.cancel()
+        return await task
+
+    o = asyncio.run(asyncio.wait_for(go(), 10))
+    return o, ctx, w, said
+
+
+# --------------------------------------------------------------------------------------------- one route, watched
+
+
+def test_a_personal_route_reads_the_block_steward_its_end_and_the_jobs_steward(tmp_path):
+    api = _FakeSteward()
+    o, ctx, _w, said = _go(api, tmp=tmp_path)
+    names = [c[0] for c in api.calls]
+    # the install before the block; reads only until the steward is heard, then its heartbeat and status(), then
+    # the egress probe; the stop recorded; the block's bill and End; then the job, its steward, its End and its bill
+    assert names[:4] == ["connect", "install", "terms", "start_block"]
+    assert names.index("command") < names.index("read") < names.index("ask") < names.index("egress") < \
+        names.index("stop") < names.index("accounting") < names.index("end_read") < names.index("job_terms") < \
+        names.index("submit_job_yes") < names.index("job_status") < names.index("teardown")
+    assert api.recorded_stop and not api.unapproved
+    assert (o.result, o.evidence["reconciled"]) == ("pass", True)   # the runs level's own result, as ever
+    s = o.stewards
+    assert s is not None
+    b = s["block"]
+    assert (b["mailbox"], b["heard"], b["host"], b["status_host"], b["end_accepted"]) == (True, True, "a123", "a123",
+                                                                                         True)
+    assert b["heartbeats"] >= 1 and b["closed"] is True
+    assert b["scheduler"]["state"] == "CANCELLED" and abs(b["scheduler"]["delta_s"]) <= 2
+    j = s["job"]
+    assert (j["job_id"], j["native"], j["heard"], j["state_after"], j["rc"]) == ("job-1a2b", TINY, True, "exited", 0)
+    assert j["scheduler"]["state"] == "COMPLETED" and j["bill"]["scheduler"] == pytest.approx(0.03)
+    assert any("Its steward answered just now: running" in w for w in j["said"])
+    assert s["verdict"] == {"block": "pass", "block_why": s["verdict"]["block_why"], "job": "pass",
+                            "job_why": s["verdict"]["job_why"], "egress": "direct egress"}
+    # the job booked in the month as a block is, then settled at the scheduler's figure
+    jobs = [e for e in ctx.ledger.entries() if e["route"] == "personal-job"]
+    assert len(jobs) == 1 and jobs[0]["spend"] == pytest.approx(0.03) and jobs[0]["worst"] == pytest.approx(0.05)
+    assert runs.approved(api, job=True) is None and runs.approved(api) is None
+    # its job id said the moment it is known, with the command that ends it by that id
+    assert any(f"is {TINY} (to end it by hand: `scancel {TINY}`)" in line for line in said)
+    # the job's command and size as the maintainer approved
+    kw = dict(api.calls[names.index("submit_job_yes")][1])
+    assert kw["command"] == steward_checks.JOB_COMMAND == "sleep 60; hostname" and kw["walltime"] == "00:03:00"
+    assert kw["cores"] == 1 and kw["envelope"]["max_jobs"] == 1
+
+
+def test_a_facility_route_has_no_install_and_no_job_and_reads_its_end_over_the_personal_route(tmp_path):
+    api = _FakeSteward(kind="facility")
+    o, ctx, w, _said = _go(api, "facility", tmp=tmp_path)
+    names = [c[0] for c in api.calls]
+    assert "install" not in names and "job_terms" not in names and "end_read" not in names
+    assert o.later is not None and o.later.witness is w
+    assert o.stewards["block"]["end_accepted"] is True and "scheduler" not in o.stewards["block"]
+    # reconcile_later reads its bill and its End by job id over the personal route's login node
+    personal = _target("personal")
+    settled, _warn, _int = asyncio.run(runs.reconcile_later(api, personal, [o], ctx, sleep=lambda s: asyncio.sleep(0)))
+    assert settled[0].stewards["block"]["scheduler"]["state"] == "CANCELLED"
+    assert settled[0].stewards["verdict"]["block"] == "pass"
+    assert settled[0].stewards["job"] is None
+
+
+def test_no_steward_placed_is_a_pass_when_honest_and_the_node_is_still_probed(tmp_path):
+    api = _FakeSteward(placed="small")
+    o, _ctx, _w, _said = _go(api, tmp=tmp_path, expect=_expect(block_footprint=False, block_memory_gb=1.8))
+    names = [c[0] for c in api.calls]
+    assert "egress" in names   # the node probed all the same
+    assert [c for c in api.calls if c[0] == "read" and c[1] == "block"] == []
+    v = o.stewards["verdict"]
+    assert v["block"] == "pass" and "small" in v["block_why"]
+    # `small` where the block holds 4 GB or more is no honest answer
+    api = _FakeSteward(placed="small")
+    o, _ctx, _w, _said = _go(api, tmp=tmp_path, expect=_expect(block_footprint=True))
+    assert o.stewards["verdict"]["block"] == "fail"
+
+
+def test_a_steward_never_heard_is_judged_by_whether_the_node_reaches_the_exchange(tmp_path):
+    for egress, verdict in ((NOT_REACHED, "pass"), (REACHED, "fail")):
+        api = _FakeSteward(heard=False, egress=egress)
+        o, _ctx, _w, said = _go(api, tmp=tmp_path)
+        names = [c[0] for c in api.calls]
+        assert "log_tail" in names, "its log's tail read over the login node (free)"
+        assert "end_read" in names
+        assert o.stewards["block"]["heard"] is False and o.stewards["verdict"]["block"] == verdict, egress
+        assert any("NOT heard" in line for line in said)
+    # on a facility route (no login node) its log is read from the block itself
+    api = _FakeSteward(kind="facility", heard=False, egress=NOT_REACHED)
+    o, _ctx, _w, _said = _go(api, "facility", tmp=tmp_path)
+    assert "on_block_log" in [c[0] for c in api.calls]
+    assert o.stewards["egress"]["direct_ok"] is False
+
+
+def test_a_steward_heard_whose_end_did_not_go_through_it_fails(tmp_path):
+    api = _FakeSteward(end_accepted=False)
+    o, _ctx, _w, _said = _go(api, tmp=tmp_path)
+    assert o.stewards["verdict"]["block"] == "fail" and "did not go through it" in o.stewards["verdict"]["block_why"]
+    api = _FakeSteward(heartbeat=False)
+    o, _ctx, _w, _said = _go(api, tmp=tmp_path)
+    assert o.stewards["verdict"]["block"] == "fail" and "heartbeat" in o.stewards["verdict"]["block_why"]
+    api = _FakeSteward(end_delta=120.0)
+    o, _ctx, _w, _said = _go(api, tmp=tmp_path)
+    assert o.stewards["verdict"]["block"] == "fail" and o.stewards["block"]["scheduler"]["delta_s"] > 30
+
+
+def test_a_job_over_its_cap_is_never_confirmed(tmp_path):
+    api = _FakeSteward(job_terms=_job_terms(worst_case=0.2, rate=4.0))
+    o, ctx, _w, _said = _go(api, tmp=tmp_path)
+    names = [c[0] for c in api.calls]
+    assert "job_terms" in names and "submit_job_yes" not in names
+    assert o.stewards["job"]["skipped"].startswith("budget: runs: over budget")
+    assert o.stewards["verdict"]["job"] == "info"
+    assert [e for e in ctx.ledger.entries() if e["route"] == "personal-job"] == []
+    # nor one whose terms are not the job asked (a longer walltime)
+    api = _FakeSteward(job_terms=_job_terms(walltime="00:10:00"))
+    o, _ctx, _w, _said = _go(api, tmp=tmp_path)
+    assert "submit_job_yes" not in [c[0] for c in api.calls] and "walltime" in o.stewards["job"]["skipped"]
+
+
+def test_ctrl_c_during_the_job_cancels_it_by_its_own_id_and_the_route_is_interrupted(tmp_path):
+    api = _FakeSteward(job_hang=True)
+    o, _ctx, _w, _said = _go(api, tmp=tmp_path, cancel_after=0.2)
+    names = [c[0] for c in api.calls]
+    assert ("cancel_job", "job-1a2b") in api.calls and names.index("cancel_job") < names.index("teardown")
+    assert o.interrupted and o.result == "skipped"
+    assert o.stewards["job"]["cancelled_by_runner"]["status"] == "cancelled"
+
+
+def test_what_a_steward_did_never_changes_the_runs_result(tmp_path):
+    api = _FakeSteward(block_ref_error=True)
+    o, _ctx, _w, _said = _go(api, tmp=tmp_path)
+    assert (o.result, o.evidence["reconciled"]) == ("pass", True)
+    assert any("RuntimeError" in e for e in o.stewards["errors"])
+    assert "teardown" in [c[0] for c in api.calls]
+
+
+def test_the_jobs_yes_is_refused_at_run_time_without_its_own_budget_check(monkeypatch):
+    from hpc_bridge import server
+
+    reached: list[dict] = []
+
+    async def fake(app: Any, **kw: Any) -> None:
+        reached.append(kw)
+
+    monkeypatch.setattr(server, "_submit_job", fake)
+    app = _App()
+    billed = runs.Billed()
+    runs.approve(app, runs.Approval("anvil", "personal", "SU", 0.25, 0.5))   # the block's check is not the job's
+    with pytest.raises(runs.BudgetNotPassed):
+        asyncio.run(billed.submit_job_yes(app, command="x"))
+    assert reached == []
+    asyncio.run(billed.job_terms(app, command="x"))                           # the terms: never a spend confirmation
+    assert reached == [{"confirm_spend": False, "command": "x"}]
+    runs.approve_job(app, runs.Approval("anvil", "personal-job", "SU", 0.05, 0.06))
+    asyncio.run(billed.submit_job_yes(app, command="x"))
+    assert reached[-1] == {"confirm_spend": True, "command": "x"}
+    runs.revoke(app)
+    assert runs.approved(app, job=True) is None and runs.approved(app) is None
+
+
+def test_steward_checks_never_names_a_billed_entry_point():
+    """live/steward_checks.py reaches hpc-bridge's billed calls only through runs.Billed (the job's yes, the block's
+    commands): no submit_job, ensure_endpoint_up, batch, campaign, swarm or handoff name, no spend confirmation and no
+    compute shape of its own."""
+    banned = {"submit_job", "_submit_job", "run_batch", "_run_batch", "open_campaign", "_open_campaign", "open_swarm",
+              "_open_swarm", "ensure_endpoint_up", "_ensure_endpoint_up", "_batch_ensure_up", "export_handoff",
+              "_export_handoff"}
+    tree = ast.parse((LIVE / "steward_checks.py").read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            assert node.id not in banned, node.lineno
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in banned, node.lineno
+        if isinstance(node, ast.Call):
+            kw = {k.arg for k in node.keywords}
+            assert "confirm_spend" not in kw and "shape" not in kw, node.lineno
+
+
+# --------------------------------------------------------------------------------------------- what it reads
+
+
+def test_the_egress_probe_asks_each_path_and_judges_the_stewards_own():
+    cmd = steward_checks.egress_cmd("https://exchange.academy-agents.org/", None)
+    assert "env -u https_proxy" in cmd and "--max-time 10" in cmd and "--proxy" not in cmd
+    with_proxy = steward_checks.egress_cmd("https://exchange.academy-agents.org/", "http://proxy.example:3128")
+    assert "--proxy http://proxy.example:3128" in with_proxy
+    got = steward_checks.parse_egress(NOT_REACHED)
+    assert (got["direct_ok"], got["reaches"], got["path"], got["env_proxy"]) == (False, False, "direct", False)
+    via = steward_checks.parse_egress(NOT_REACHED + "HPCB_EGRESS_PROXY_HTTP=502\nHPCB_EGRESS_PROXY_RC=0\n")
+    assert (via["direct_ok"], via["reaches"], via["path"]) == (False, True, "proxy")   # any answer is a reach
+    env = steward_checks.parse_egress("HPCB_EGRESS_ENV=set\nHPCB_EGRESS_DIRECT_RC=28\nHPCB_EGRESS_AS_IS_RC=0\n")
+    assert (env["env_proxy"], env["reaches"], env["path"]) == (True, True, "as_is")
+    assert steward_checks.parse_egress("")["reaches"] is None
+    assert steward_checks.origin("https://exchange.academy-agents.org/v1") == "https://exchange.academy-agents.org/"
+
+
+def test_the_schedulers_end_is_read_by_job_id_on_both_schedulers():
+    assert steward_checks.end_cmd("slurm", JOB).startswith("env TZ=UTC0 SLURM_TIME_FORMAT=%s sacct -X -n -P -j 77654321")
+    assert "qstat -x -f -F json 8150.polaris-pbs-01" in steward_checks.end_cmd("pbs", "8150.polaris-pbs-01")
+    for bad in ("4242; rm -rf ~", "-u someone", ""):
+        with pytest.raises(ValueError):
+            steward_checks.end_cmd("slurm", bad)
+    got = steward_checks.parse_end("slurm", JOB, f"{JOB}|CANCELLED by 1|0:15|1765445501\nHPCB_END_RC=0\n")
+    assert got == {"read": True, "left": True, "state": "CANCELLED", "exit": "0:15", "end": 1765445501.0}
+    still = steward_checks.parse_end("slurm", JOB, f"{JOB}|RUNNING|0:0|Unknown\nHPCB_END_RC=0\n")
+    assert (still["left"], still["end"]) == (False, None)
+    pbs = json.dumps({"Jobs": {"8150.polaris-pbs-01.hsn": {"job_state": "F", "Exit_status": 271,
+                                                            "obittime": "Wed Dec 16 12:00:05 2026"}}})
+    got = steward_checks.parse_end("pbs", "8150.polaris-pbs-01", pbs + "\nHPCB_END_RC=0\n")
+    assert got["left"] and got["exit"] == 271 and got["end"] == 1797422405.0
+    assert steward_checks.parse_end("slurm", JOB, "boom")["read"] is False
+
+
+def test_the_jobs_price_never_understates_it_in_any_unit():
+    t = _job_terms()
+    fac = types.SimpleNamespace(partitions=None, allocation_units=None)
+    assert steward_checks.job_price(t, "SU", fac).worst == pytest.approx(0.05)
+    assert steward_checks.job_price(_job_terms(worst_case=0.09), "SU", fac).worst == pytest.approx(0.09)
+    nh = steward_checks.job_price(_job_terms(unit="node-hours", whole_node=True, cores_per_node=32), "node-hours", fac)
+    assert nh.worst == pytest.approx(0.05)
+    units = types.SimpleNamespace(billing_per_unit=1000)
+    gpu = _job_terms(gpus_per_node=1, cores_per_node=2, worst_case=50.0)
+    assert steward_checks.job_price(gpu, "GPU-hours", types.SimpleNamespace(partitions=None,
+                                                                            allocation_units=units)).worst == \
+        pytest.approx(0.05)
+    assert steward_checks.job_price(t, "GPU-hours", fac) is None   # no GPU held: a GPU-hours cap cannot price it
+
+
+def test_the_verdicts_say_no_steward_is_a_pass_only_when_honest():
+    v = steward_checks.verdicts
+    assert v({"block": {"mailbox": False, "why_none": "unreachable"}, "egress": {"reaches": False,
+                                                                                 "direct_ok": False}})["block"] == "pass"
+    assert v({"block": {"mailbox": False, "why_none": "unreachable"}, "egress": {"reaches": True}})["block"] == "info"
+    assert v({"block": {"mailbox": False, "why_none": "install_failed"}, "egress": {}})["block"] == "fail"
+    assert v({"block": {"mailbox": False, "why_none": "installing"}, "egress": {}})["block"] == "info"
+    assert v({"block": {}, "egress": {}})["block"] == "info"
+    # a job placed as an agent with no process to carry it is not heard, by design
+    j = {"job_id": "job-1", "mailbox": True, "heard": False}
+    assert v({"block": {}, "job": j, "egress": {"reaches": True}, "expect": {"job_carries": False}})["job"] == "info"
+    assert v({"block": {}, "job": j, "egress": {"reaches": True}, "expect": {"job_carries": True}})["job"] == "fail"
+    assert v({"block": {}, "job": {**j, "heard": True, "state_after": "exited", "rc": 3}, "egress": {},
+              "expect": {}})["job"] == "fail"
+
+
+def test_the_dry_runs_expectations_come_from_the_registry():
+    entries = manifest.seed_entries()
+    anvil = entries["anvil"].route("personal")
+    e = steward_checks.expect(anvil, _cfg(), "shared", ssh=True)
+    assert e.block_footprint is True and e.job_carries is True and e.node_exchange == "direct"
+    one = steward_checks.expect(anvil, manifest.RunsConfig(cap=manifest.Cap(0.5, "SU"), cores=1), "shared", ssh=True)
+    assert one.block_footprint is False and "small" in steward_checks.expect_words(one, ssh=True)
+    delta = entries["delta"].route("personal")
+    tiny = manifest.RunsConfig(cap=manifest.Cap(0.09, "GPU-hours"), cores=5, gpus=1,
+                               job=manifest.JobConfig(cores=1, gpus=1))
+    d = steward_checks.expect(delta, tiny, "gpuA40x4-interactive", ssh=True)
+    assert d.block_footprint is True and d.job_carries is False      # 1 core: 0.9 GB, under the 1 GB carrier floor
+    assert "will not be heard" in steward_checks.expect_words(d, ssh=True)
+    polaris = entries["polaris"].route("personal")
+    p = steward_checks.expect(polaris, manifest.RunsConfig(cap=manifest.Cap(0.09, "node-hours"), nodes=1), "debug",
+                              ssh=True)
+    assert p.block_footprint is True and p.node_exchange is None and not p.node_proxy
+    assert steward_checks.estimate(anvil, "SU", partition="shared", nodes=None, cores=3, gpus=None, whole=None,
+                                   walltime="00:05:00") == pytest.approx(0.25)
+    assert steward_checks.estimate(delta, "GPU-hours", partition="gpuA40x4-interactive", nodes=None, cores=5, gpus=1,
+                                   whole=None, walltime="00:05:00") == pytest.approx(0.0833, abs=1e-3)
+    assert steward_checks.estimate(polaris, "node-hours", partition="debug", nodes=1, cores=None, gpus=None,
+                                   whole=None, walltime="00:03:00") == pytest.approx(0.05)
+
+
+def test_the_sweeps_total_is_summed_per_unit_and_never_across_units():
+    e = _expect()
+    rows = [steward_checks.Planned("a (p)", "SU", 0.5, 0.25, 0.06, 0.05, e, True),
+            steward_checks.Planned("a (f)", "SU", 0.5, None, None, None, e, False),
+            steward_checks.Planned("d (p)", "GPU-hours", 0.09, 0.083, 0.06, 0.05, e, True)]
+    t = steward_checks.totals(rows)
+    assert t["SU"] == (pytest.approx(1.06), pytest.approx(0.8)) and t["GPU-hours"][0] == pytest.approx(0.15)
+    assert steward_checks.over_total(rows) == []
+    big = [*rows, steward_checks.Planned("x (p)", "SU", 1.0, 1.0, None, None, e, False)]
+    assert steward_checks.over_total(big) == ["2.06 SU (estimate 1.8)"]
+
+
+# --------------------------------------------------------------------------------------------- the job's config
+
+
+def test_a_runs_block_takes_a_job_within_the_stewards_sweeps_limits():
+    def parse(job: dict, gpu: bool = False) -> manifest.RunsConfig:
+        return manifest._runs_block({"cap": "0.5 SU", "cores": 3, "job": job}, gpu, "x")
+
+    j = parse({"cores": 1, "memory_gb": 2, "cap": "0.06 SU"}).job
+    assert j == manifest.JobConfig(cap=manifest.Cap(0.06, "SU"), cores=1, memory_gb=2.0, walltime="00:03:00")
+    assert manifest._runs_block({"cap": "0.5 SU"}, False, "x").the_job().cap == manifest.Cap(0.5, "SU")
+    for job, match in (({"walltime": "00:04:00"}, "walltime"), ({"cores": 5}, "cores"), ({"gpus": 1}, "opt-in"),
+                       ({"cap": "0.1 node-hours"}, "block's unit"), ({"nodes": 2}, "unknown"),
+                       ({"memory_gb": 64}, "memory_gb")):
+        with pytest.raises(manifest.ManifestError, match=match):
+            parse(job)
+    assert parse({"gpus": 1, "cores": 2}, gpu=True).job.gpus == 1
+
+
+# --------------------------------------------------------------------------------------------- the flag and the CLI
+
+
+def test_the_flag_reaches_hpc_bridge_as_the_product_reads_it(tmp_path, monkeypatch):
+    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR", "HPC_BRIDGE_TEST_GUARD",
+              *run.OVERRIDES):
+        monkeypatch.setenv(k, "x")   # restored after the test
+    monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://127.0.0.1:1/")
+    run.isolate(tmp_path, str(tmp_path / "cm"), stewards=True)
+    assert os.environ["HPC_BRIDGE_STEWARDS"] == "1" and "HPC_BRIDGE_EXCHANGE_URL" not in os.environ
+    assert "HPC_BRIDGE_STEWARD_TEST_TOKEN_S" not in os.environ
+    from hpc_bridge import config
+
+    assert config.stewards() is True
+    run.isolate(tmp_path, str(tmp_path / "cm"))          # without --stewards: off, whatever the shell had
+    assert os.environ["HPC_BRIDGE_STEWARDS"] == "0" and config.stewards() is False
+    # the runner's session carries the server's own reading (server.STEWARDS: once, at start)
+    from hpc_bridge import server
+
+    monkeypatch.setattr(server, "STEWARDS", True)
+    assert connects.HpcBridge().new_app().stewards is True
+    monkeypatch.setattr(server, "STEWARDS", False)
+    assert connects.HpcBridge().new_app().stewards is False
+
+
+MANIFEST_TEXT = """
+facilities:
+  - {id: anvil, name: Purdue Anvil, short: Anvil, org: Purdue, registry: anvil,
+     routes: {facility: globus, personal: key}, levels: [connects, runs],
+     needs: {facility: A project to charge and your Globus login, personal: A project to charge and an SSH key}}
+"""
+LOCAL_TEXT = """
+facilities:
+  anvil:
+    accounts: {facility: cis999111, personal: cis999111}
+    runs:
+      facility: {partition: shared, cores: 3, cap: 0.5 SU}
+      personal: {partition: shared, cores: 3, cap: 0.5 SU, job: {cores: 1, cap: 0.06 SU}}
+"""
+
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch):
+    """The runner's CLI with its own manifest, local file and root, no SSH and no Globus: every remote step a fake
+    (a worker in this process, hpc-bridge answered by `_FakeSteward`), the branch and the publish refused outright."""
+    (tmp_path / "facilities.yaml").write_text(MANIFEST_TEXT)
+    (tmp_path / "facilities.local.yaml").write_text(LOCAL_TEXT)
+    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR", "HPC_BRIDGE_TEST_GUARD",
+              *run.OVERRIDES):
+        monkeypatch.setenv(k, "")
+    monkeypatch.setattr(run, "keep_awake", lambda: False)
+    monkeypatch.setattr(run, "globus_login_required", lambda: False)
+    monkeypatch.setattr(workers, "START", workers.InThisProcess)
+
+    def refused(*a: Any, **kw: Any) -> None:
+        raise AssertionError("a stewards sweep touched the public branch")
+
+    monkeypatch.setattr(run.branch, "prepare", refused)
+    monkeypatch.setattr(run, "publish", refused)
+    monkeypatch.setattr(run, "write_verifications", refused)
+    fakes: list[_FakeSteward] = []
+
+    class Api(_FakeSteward):
+        def __init__(self) -> None:
+            super().__init__()
+            fakes.append(self)
+
+        async def connect(self, app: Any, facility: str, **kw: Any) -> Any:
+            self.kind = "facility" if facility == "anvil" else "personal"
+            return await super().connect(app, facility, **kw)
+
+        async def run_shell(self, app: Any, command: str) -> Any:   # the connects level's login checks
+            if "sinfo" in command:
+                return types.SimpleNamespace(phase="complete", exit_code=0, stdout="shared up 4-00:00:00 1/2/0/3 a\n",
+                                             stderr_snippet="", notice=None)
+            if "mybalance" in command:
+                return types.SimpleNamespace(phase="complete", exit_code=0, stdout="", stderr_snippet="", notice=None)
+            return await super().run_shell(app, command)
+
+    monkeypatch.setattr(steward_checks, "StewardApi", Api)
+    for knob in ("POLL_S", "COLD_POLL_S", "TEARDOWN_POLL_S"):
+        monkeypatch.setattr(connects, knob, 0)
+    for knob in ("HEARD_POLL_S", "END_POLL_S", "JOB_POLL_S", "INSTALL_POLL_S"):
+        monkeypatch.setattr(steward_checks, knob, 0)
+    args = ["--manifest", str(tmp_path / "facilities.yaml"), "--local", str(tmp_path / "facilities.local.yaml"),
+            "--root", str(tmp_path / "root"), "--ssh-control-dir", str(tmp_path / "cm"), "--level", "runs"]
+    return {"tmp": tmp_path, "args": args, "fakes": fakes}
+
+
+def test_stewards_needs_the_runs_level_and_keeps_its_results_local(cli, capsys):
+    base = cli["args"][:-2]
+    assert run.main([*base, "--stewards"], ask=lambda p: "") == run.EXIT_REFUSED
+    assert "--level runs" in capsys.readouterr().out
+    for extra in (["--push"], ["--results", str(cli["tmp"] / "r")]):
+        assert run.main([*cli["args"], "--stewards", *extra], ask=lambda p: "") == run.EXIT_REFUSED
+        assert "LOCAL" in capsys.readouterr().out
+
+
+def test_a_stewards_dry_run_says_each_block_its_job_the_spend_and_the_consent(cli, capsys, monkeypatch):
+    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    assert run.main([*cli["args"], "--stewards", "--dry-run"], ask=lambda p: "") == run.EXIT_OK
+    out = capsys.readouterr().out
+    assert "with stewards ON" in out
+    assert "+ one job: shared, 1 core, 00:03:00, cap 0.06 SU: `sleep 60; hostname`" in out
+    assert "expected: block steward: one expected; the exchange: direct" in out
+    assert "total SU: at most 1.06 (the caps), about 0.55 (the estimates)" in out
+    assert "--globus-login" in out and "Consent once, in your own terminal" in out
+    assert "cis999111" not in out and "c********" in out
+    assert not cli["fakes"]   # nothing remote
+
+
+def test_a_stewards_sweep_without_the_consent_runs_nothing(cli, capsys, monkeypatch):
+    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    assert run.main([*cli["args"], "--stewards"], ask=lambda p: "") == run.EXIT_REFUSED
+    out = capsys.readouterr().out
+    assert "--globus-login" in out and "Nothing was run." in out
+    assert not cli["fakes"]
+
+
+def test_a_stewards_sweep_past_the_budget_stops_before_anything(cli, capsys):
+    text = LOCAL_TEXT.replace("facility: {partition: shared, cores: 3, cap: 0.5 SU}",
+                              "facility: {partition: shared, cores: 3, cap: 1.5 SU}")
+    (cli["tmp"] / "facilities.local.yaml").write_text(text)
+    assert run.main([*cli["args"], "--stewards"], ask=lambda p: "") == run.EXIT_REFUSED
+    out = capsys.readouterr().out
+    assert "STOP: the caps sum past 2 in a unit (2.06 SU" in out and "Nothing was run." in out
+    assert not cli["fakes"]
+    assert run.main([*cli["args"], "--stewards", "--dry-run"], ask=lambda p: "") == run.EXIT_OK
+    assert "Nothing would run." in capsys.readouterr().out
+
+
+def test_a_stewards_sweep_end_to_end_keeps_everything_local(cli, capsys):
+    code = run.main([*cli["args"], "--stewards"], ask=lambda p: "")
+    out = capsys.readouterr().out
+    assert code == run.EXIT_OK, out
+    root = cli["tmp"] / "root"
+    saved = sorted((root / run.STEWARDS_DIR).glob("*.json"))
+    assert len(saved) == 1 and saved[0].stat().st_mode & 0o777 == 0o600
+    assert not (root / "results").exists() or not list((root / "results").glob("*.json"))
+    data = json.loads(saved[0].read_text())
+    assert data["stewards"] is True and {r["route"] for r in data["routes"]} == {"facility", "personal"}
+    personal = next(r for r in data["routes"] if r["route"] == "personal")
+    assert personal["verdict"]["block"] == "pass" and personal["verdict"]["job"] == "pass"
+    facility = next(r for r in data["routes"] if r["route"] == "facility")
+    assert facility["verdict"]["block"] == "pass" and facility["job"] is None
+    assert "raw" not in personal                              # what hpc-bridge said stays in the log
+    assert "cis999111" not in saved[0].read_text()            # scrubbed
+    assert "Stewards, per route:" in out and "anvil (personal): job PASS" in out
+
+
+def test_a_workers_outcome_carries_its_steward_evidence_back_as_json(tmp_path):
+    p = run.Planned(manifest.Facility("anvil", "Purdue Anvil", "anvil", (manifest.Route("personal", "key"),),
+                                      ("connects", "runs"), 0), manifest.Route("personal", "key"), "runs",
+                    _target())
+    job = workers.Job("anvil", [p], set(), "s", tmp_path, run.scrub.Scrubber(), True, True)
+    o = connects.Outcome("pass", "x", stewards={"verdict": {"block": "pass"}, "block": {"heard": True}})
+    back = workers.result_from(job, workers.result_text(job, workers.Result([(p, o)])))
+    assert back.done[0][1].stewards == {"verdict": {"block": "pass"}, "block": {"heard": True}}
+
+
+def test_globus_login_is_hpc_bridges_own_and_only_ever_the_maintainers_to_run():
+    class Flow:
+        def __init__(self, required: list[bool], mode: str = "browser", state: str = "done") -> None:
+            self.required, self.mode, self.state, self.error = required, mode, state, None
+
+        def login_required(self) -> bool:
+            return self.required.pop(0)
+
+        def start(self) -> Any:
+            return types.SimpleNamespace(mode=self.mode, login_url="https://auth.globus.org/x")
+
+        def wait(self, s: float) -> str:
+            return self.state
+
+        def complete_with_code(self, code: str) -> None:
+            raise RuntimeError("bad code")
+
+        def status(self) -> str:
+            return self.state
+
+    said: list[str] = []
+    assert run.globus_sign_in(stewards=True, flow=Flow([False]), out=said.append) == run.EXIT_OK
+    assert run.globus_sign_in(stewards=True, flow=Flow([True, False]), out=said.append) == run.EXIT_OK
+    assert any("Academy exchange" in s for s in said)
+    assert run.globus_sign_in(stewards=True, flow=Flow([True], mode="paste"), out=said.append,
+                              ask=lambda p: "x") == run.EXIT_REFUSED
+    # the sweep never calls it: only `--globus-login`, which runs nothing else
+    tree = ast.parse((LIVE / "run.py").read_text())
+    callers = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "globus_sign_in"]
+    assert len(callers) == 1
