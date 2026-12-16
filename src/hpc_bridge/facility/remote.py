@@ -226,6 +226,7 @@ def _ssh_config(host: str) -> dict[str, str]:
         out = subprocess.run(["ssh", "-G", "--", host], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                              timeout=10, check=False).stdout
     except Exception:  # noqa: BLE001 - no ssh binary / odd host -> no config known
+        _SSH_SEEN[host] = {}   # an answer too: kept, so no one runs it again
         return {}
     conf: dict[str, str] = {}
     for line in out.splitlines():
@@ -236,9 +237,11 @@ def _ssh_config(host: str) -> dict[str, str]:
     return conf
 
 
-def ssh_config_seen(host: str) -> dict[str, str]:
-    """What the last `ssh -G` for `host` answered in this process ({} if none ran): never runs ssh."""
-    return dict(_SSH_SEEN.get(host, {}))
+def ssh_config_seen(host: str) -> dict[str, str] | None:
+    """What the last `ssh -G` for `host` answered in this process — {} when it answered nothing, None when none ran:
+    never runs ssh."""
+    seen = _SSH_SEEN.get(host)
+    return None if seen is None else dict(seen)
 
 
 @dataclass(frozen=True)

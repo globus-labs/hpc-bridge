@@ -184,7 +184,9 @@ def _slurm_facility(profile, *, alias: str, user: str, auth_method: str = "ssh-k
     # The HostName the client's ssh config resolves the alias to, kept on the target (after any pin, which replaces
     # it) so no one runs ssh again to know it: the `ssh -G` this bind already ran (_ssh_config_user, _ssh_route), or —
     # a user from the environment and no pin — one run now, at bind time.
-    seen = ssh_config_seen(alias) or _ssh_config(alias)
+    seen = ssh_config_seen(alias)
+    if seen is None:   # none ran: an empty answer is an answer, and is not asked again
+        seen = _ssh_config(alias)
     if seen.get("hostname"):
         cli.target = replace(cli.target, ssh_hostname=seen["hostname"])
     return SlurmFacility(profile, cli, store=store, alias=alias, auth_method=auth_method)

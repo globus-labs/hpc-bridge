@@ -314,6 +314,19 @@ installed plugin only when that version changes); git tags mark releases.
       yourself:");
     - the long-token rule may follow a dot again;
     - `.sbatch`, `.pbs`, `.slurm`, `.qsub`, `.job` and `.sub` are file extensions, never a domain.
+  - review round 5 (proof `tests/test_report_issue_r5.py`): nothing is shown decoded; decoding only helps find a
+    value, and the body keeps the characters as written (round 4 decoded everything, and showed it):
+    - no global `%XX` decoding: the secret rules read the text as written (`hunter%202` whole); an escape is
+      decoded only inside a URL or query, and only of a letter, digit or `-._~/@:\`; elsewhere it ends a word for a
+      known value; format strings (`%20P`, `%4a`, `%02d`) stay;
+    - a known host's domain is never one a public or registry host sits under (a pinned Delta or Expanse node left
+      `login.delta.ncsa.illinois.edu` scrubbed), nor `ac.uk`-like; public and registry hosts are never matched
+      inside;
+    - a tab-continued line is joined only after a `qstat -f` attribute line (Java traces, Makefiles and Go panics
+      keep their tabs);
+    - HTML entities and comments stay as written, but for an invisible entity or an empty comment (they go) and a
+      letter's entity (read as the letter), so `&lt;!--` never hides the rest of an issue;
+    - an empty `ssh -G` answer is kept as an answer (`remote.ssh_config_seen` is None only when none ran).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers

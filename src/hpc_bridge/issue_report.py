@@ -29,7 +29,6 @@ import socket
 import tempfile
 import time
 import unicodedata
-import urllib.parse
 from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
@@ -147,10 +146,18 @@ _ANSI = re.compile(r"\x1b\[[0-?]{0,32}[ -/]{0,8}[@-~]|\x1b\][^\x07\x1b]{0,512}(?
 # Invisible characters that would split a value so no rule sees it, beside every format, line- and paragraph-separator
 # and control character (Unicode Cf, Zl, Zp, Cc; tabs and newlines kept).
 _INVISIBLE = frozenset("\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180e\u2060\u2061\u2062\u2063\u2064\u3164\uffa0")
-# What an encoded path, address or tilde reads as: decoded so the rules below see it (a report shows it decoded).
-_HTML_COMMENT = re.compile(r"<!--.{0,256}?-->", re.S)
-# A line continued: PBS's `qstat -f` wraps a long value with a newline and a tab; a name wrapped at a hyphen.
-_CONTINUED = re.compile(r"\n\t|(?<=[A-Za-z0-9]-)\n(?=[A-Za-z0-9])")
+# Nothing is shown decoded: an entity, a comment or an escape stays as it was written, but for what only splits a value.
+# An empty HTML comment splits a word (`qz<!-- -->mira`); a real one is text, kept.
+_EMPTY_COMMENT = re.compile(r"<!--[ \t]{0,16}-->")
+# An HTML entity: one that is invisible (`&shy;`, `&#8203;`) only splits a word and goes; one that is a letter or a
+# digit (`&#97;`) is what GitHub shows anyway, and is read as it; every other (`&lt;`, `&amp;`) stays as written.
+_ENTITY = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+# A name wrapped at a hyphen (`spark-\na7`).
+_HYPHEN_WRAP = re.compile(r"(?<=[A-Za-z0-9]-)\n(?=[A-Za-z0-9])")
+# A URL or a query string, the one place an escape is decoded — and only one of a character with no meaning there.
+_URLISH = re.compile(r"[^\s\"'<>`]{1,4096}")
+_ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
+_URL_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/@:\\")
 # An @mention as GitHub reads one: `(?:^|\W)@name`.
 _MENTION = re.compile(r"(?<!\w)@(?=[A-Za-z0-9][A-Za-z0-9-]{0,38}(?![A-Za-z0-9-]))")
 
@@ -163,16 +170,50 @@ def _visible(c: str) -> bool:
             and not 0xE0000 <= o <= 0xE01EF and not 0xFE00 <= o <= 0xFE0F)   # tags; variation selectors
 
 
+def _entity(m: re.Match[str]) -> str:
+    s = html.unescape(m.group(0))
+    if s and not any(_visible(c) for c in s):
+        return ""
+    return s if len(s) == 1 and s.isascii() and s.isalnum() else m.group(0)
+
+
+def _join_continued(text: str) -> str:
+    """PBS's `qstat -f` wraps a long value onto lines that start with a tab: joined, but only after an attribute line
+    (`Name = value`, `Job Id: …`) — a Java trace's `\\tat …`, a Makefile's recipe or a Go panic stay as written."""
+    if "\n\t" not in text:
+        return text
+    out: list[str] = []
+    for line in text.split("\n"):
+        if line.startswith("\t") and out and (" = " in out[-1] or out[-1].lstrip().startswith("Job Id:")):
+            out[-1] += line[1:]
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 def clean(text: str | None, *, one_line: bool = False) -> str:
-    """`text` as the rules read it: terminal escapes and HTML comments out; HTML entities (`&shy;`, `&#8203;`) and
-    every `%XX` decoded, and `\\/` read as `/`; then invisible characters out (tabs and newlines kept unless
-    `one_line`); and a continued line joined (PBS's newline-and-tab, a name wrapped at a hyphen). So nothing split or
-    encoded hides a value from them."""
+    """`text` as the rules read it, and as the report shows it: terminal escapes out; what only splits a word out
+    (an empty HTML comment, an invisible entity or character; tabs and newlines kept unless `one_line`); a letter's
+    entity read as the letter, and `\\/` as `/`; a `qstat -f` continuation and a name wrapped at a hyphen joined.
+    Nothing else is decoded — every other entity, comment and `%XX` is shown as written (a URL's escapes are read by
+    the scrubber, after the secrets)."""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    text = _HTML_COMMENT.sub("", _ANSI.sub("", text))
-    text = urllib.parse.unquote(html.unescape(text)).replace("\\/", "/")
-    text = _CONTINUED.sub("", "".join(c for c in text if _visible(c)))
+    text = _ENTITY.sub(_entity, _EMPTY_COMMENT.sub("", _ANSI.sub("", text))).replace("\\/", "/")
+    text = _HYPHEN_WRAP.sub("", _join_continued("".join(c for c in text if _visible(c))))
     return " ".join(text.split()) if one_line else text
+
+
+def _urlish(token: str) -> bool:
+    return "://" in token or re.search(r"[?&][\w.-]{1,64}=", token) is not None
+
+
+def _decode_url(m: re.Match[str]) -> str:
+    """A URL's (or query's) escapes of characters with no meaning there — letters, digits, `-._~/@:\\` — decoded, so a
+    path or an address in it is read; `%20`, `%25`, `%3D` and the rest stay as written. Other words: never."""
+    token = m.group(0)
+    if "%" not in token or not _urlish(token):
+        return token
+    return _ESCAPE.sub(lambda e: c if (c := chr(int(e.group(1), 16))) in _URL_SAFE else e.group(0), token)
 
 
 def _visible_only(text: str) -> str:
@@ -427,7 +468,7 @@ _SECRETS: tuple[_Rule, ...] = (
     _r("secret", r"(?i)(?<![A-Za-z])(?P<pre>(?:password|passphrase|passcode|token|secret)s?(?:[ \t]+(?:is|was|of))?"
                  r"[ \t]+[\"']?)(?P<val>[^\s\"',;]{3,128})", repl=_prose_secret),
     _r("uuid", rf"(?<![0-9a-fA-F-]){_HEX}{{8}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{12}}(?![0-9a-fA-F-])"),
-    _r("email", r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}"
+    _r("email", r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}(?:@|%40)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}"
                 r"\.[A-Za-z]{2,24}(?![A-Za-z0-9-])"),
 )
 # After the paths: a path's mixed-case segment is never taken for a token (the path rule has read it already). Before
@@ -441,7 +482,7 @@ _PATHS: tuple[_Rule, ...] = (
     _r("home", r"(?i)\b[A-Z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)(?!<)[^\\/\s\"']{1,64}"),
     _r("path", r"(?P<pre>\b[A-Za-z]:\\{1,2})(?!<)[^\\\s\"'<>|:*?]{1,255}(?:\\{1,2}[^\\\s\"'<>|:*?]{1,255}){0,63}"),
     _r("path", r"(?P<pre>(?<![\w\\])\\\\)[^\\\s\"'<>|:*?]{1,255}(?:\\[^\\\s\"'<>|:*?]{1,255}){1,63}"),
-    _r("user", r"(?P<pre>(?<![\w~])~)(?=[A-Za-z_])(?P<v>" + _NAME + ")", repl=_one("user")),        # ~alice
+    _r("user", r"(?P<pre>(?<![\w~])(?:~|%7[Ee]))(?=[A-Za-z_])(?P<v>" + _NAME + ")", repl=_one("user")),   # ~alice
     # host:/path (scp, rsync, PBS's Output_Path): the host
     _r("host", r"(?<![\w.:/-])(?P<v>[A-Za-z][A-Za-z0-9.-]{1,63})(?=:/(?!/))", repl=_one("host")),
 )
@@ -558,6 +599,15 @@ def _wordlike(user: bool = False) -> frozenset[str]:
     return words | _ROLE_USERS | _PRODUCT
 
 
+def _a_suffix(domain: str) -> bool:
+    """A country's shared second level (`ac.uk`, `co.jp`, `edu.au`): every site of the country sits under it."""
+    first, _, tld = domain.partition(".")
+    return len(tld) == 2 and tld.isalpha() and first in _SECOND_LEVELS
+
+
+_SECOND_LEVELS = _words("ac co com edu gov govt net org or ne go gob gouv mil nic res sch")
+
+
 def _expanded(known: Known) -> dict[str, set[str]]:
     """Each kind's values, with the forms the same value takes elsewhere: a dotted host's first label (`spark-a7` of
     `spark-a7.fakelab.org`) and its domain (`fakelab.org`, when not public); a PBS job id's number (5+ digits) and
@@ -573,8 +623,10 @@ def _expanded(known: Known) -> dict[str, set[str]]:
         if "." in h and not an_address and h.lower() not in public and not _public(h):
             label, domain = h.split(".", 1)
             hosts.add(label)
-            if "." in domain and domain.lower() not in public and not _public(domain):
-                hosts.add(domain)   # the site's own domain: its other nodes, `*.fakelab.org`
+            d = domain.lower()
+            if ("." in d and not _public(d) and not _a_suffix(d)
+                    and not any(p == d or p.endswith("." + d) for p in public)):
+                hosts.add(domain)   # the site's own domain (`*.fakelab.org`) — never one a public host sits under
     for j in list(jobs):
         head, dot, server = re.sub(r"\[\d{0,12}\]", "", j).partition(".")
         if dot and head.isdigit() and len(head) >= 5:
@@ -633,8 +685,9 @@ def _alternation(values: list[str]) -> str:
 
 
 _KIND_WORDS = frozenset(KINDS)   # a placeholder's word: never a known value (`host` would grow `<<host>>`)
-# What is never matched inside: a placeholder (of these kinds only: `<qzmira>` is text), and a product word.
-_PROTECTED = re.compile(r"(<(?:" + "|".join(re.escape(k) for k in KINDS) + r")>|hpc[-_]bridge)", re.I)
+# Where a whole-word value may start: no letter, digit or `_` before it — or an escape (`owner%20iris`), which is
+# never decoded outside a URL but still ends the word before.
+_START = r"(?:(?<![A-Za-z0-9_])|(?<=%[0-9A-Fa-f]{2}))"
 # A known host or user followed by more labels is a hostname (`fakec101.fakelab.org`): the labels go with it — but
 # never a file's extension (`<user>.log`, `<user>.sbatch`).
 _DOMAIN_AFTER = re.compile(r"<(?:host|user|facility)>((?:\.[A-Za-z0-9-]{1,63}){1,8})(?![\w-])")
@@ -687,8 +740,15 @@ class Scrubber:
                     self._kind_of[_norm(v)] = kind
                     by_how[how].append(v)
         self._token = re.compile(_alternation(by_how["token"]), re.I) if by_how["token"] else None
-        self._word = (re.compile(r"(?<![A-Za-z0-9_])(?:" + _alternation(by_how["word"]) + r")(?![A-Za-z0-9_])", re.I)
+        self._word = (re.compile(rf"{_START}(?:" + _alternation(by_how["word"]) + r")(?![A-Za-z0-9_])", re.I)
                       if by_how["word"] else None)
+        # Never matched inside: the kinds' placeholders, hpc-bridge, and the registry's public hosts (its seed files'
+        # and the bound facility's): `login.delta.ncsa.illinois.edu` stays whatever the pinned node's domain is.
+        public = sorted({h.lower() for h in known.public_hosts if h and "." in h} | _seed_hosts(),
+                        key=len, reverse=True)
+        self._protected = re.compile(
+            r"(<(?:" + "|".join(re.escape(k) for k in KINDS) + r")>|hpc[-_]bridge"
+            + "".join(rf"|(?<![\w.-]){re.escape(h)}(?![\w-])" for h in public) + ")", re.I)
         self._labels = [(kind, re.compile(rf"(?P<pre>{_LABEL_AT[kind]})(?P<v>{_alternation(vals)})"
                                           r"(?![A-Za-z0-9_-])", re.I))
                         for kind, vals in labels.items() if vals]
@@ -699,8 +759,13 @@ class Scrubber:
         text = text or ""
         for home in self._homes:   # the local home, literally (it may stand anywhere), but never a longer name
             text = self._sub("home", home, text, lambda m: "<home>")
-        for rule in _SECRETS:
+        for rule in _SECRETS:   # on the text as written: a `%20` never cuts a secret short
             text = self._apply(rule, text)
+        decoded = _URLISH.sub(_decode_url, text)
+        if decoded != text:   # a URL's escapes read; a secret they spelled (`u%3Apw%40host`) is read again
+            text = decoded
+            for rule in _SECRETS:
+                text = self._apply(rule, text)
         for rule in _PATHS:
             text = self._apply(rule, text)
         text = self._sub("path", _PATH, text, _path)
@@ -717,8 +782,8 @@ class Scrubber:
         if self._token is None and self._word is None and not self._digit_jobs and not self._labels:
             return text
         for _ in range(4):
-            new = "".join(part if _PROTECTED.fullmatch(part) else self._known_in(part)
-                          for part in _PROTECTED.split(text))
+            new = "".join(part if self._protected.fullmatch(part) else self._known_in(part)
+                          for part in self._protected.split(text))
             if new == text:
                 break
             text = new
@@ -728,7 +793,7 @@ class Scrubber:
 
     def _known_in(self, part: str) -> str:
         if self._digit_jobs:
-            part = re.sub(r"(?<!\d)\d{5,12}(?!\d)", self._digits, part)
+            part = re.sub(r"(?:(?<=%[0-9A-Fa-f]{2})|(?<![\d%]))\d{5,12}(?!\d)", self._digits, part)
         for rx in (self._token, self._word):
             if rx is not None:
                 part = rx.sub(self._replace_known, part)
