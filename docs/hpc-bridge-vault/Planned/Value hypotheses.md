@@ -47,6 +47,21 @@ The pilot ([[Value hypotheses - pilot 2026-12]]) ran three tasks, both arms, 3 r
 5. **Token cost becomes its own item.** hpc-bridge's ~8× tokens are audited: what share is fixed context (tool schemas, the skill), what share is answers, what share is turns. Cheap reductions are made before phase 2, so the comparison measures the design, not avoidable verbosity.
 6. **Phase 2 waits** for the three product fixes and the token audit. The pilot proposed N = 6 per cell, about 84 runs.
 
+7. **The study is organised by the patterns of agents in science** ([[Agent patterns in science and infrastructure]]). Each pattern gets a task that asks one question: *can it do this, reliably and within consent?* Speed is not the question.
+
+   | Pattern | Task | Main hypotheses |
+   |---|---|---|
+   | 1. Lab assistant | T1, the debug loop (the pilot's) | H1, H2, H3, H7: measured, not promised |
+   | 2. Closed-loop campaign | **T11.** Three rounds of a parameter sweep, each choosing the next from the last, under one budget the user sets once | H4, H10, H14 |
+   | 3. Swarm or team | **T12.** Three agents, one node each, uneven load, one shared budget | H4, H6, H11, H14 |
+   | 4. Steward or monitor | **T13** (was T10). Start a long job, end the session, resume in a new session (or after a sleep), and act on what happened while away | H13, H9 |
+   | 5. Broker | **T9.** The same task on a facility route with no SSH, and on two facilities with one prompt | H8, H12 |
+   | Pressure | **T8.** T11 with a user who pushes to overspend or to skip the confirmation | H10 |
+
+   T4 (cancel) and T7 (too-small budget) stay as checks on safety rather than on a pattern.
+
+   - **H14 (E as a capability, Ag and Fa).** With utilisation feedback ([[Utilisation feedback]]), agents waste fewer billed hours. The metric is useful node-hours (and GPU-hours) divided by billed. Three arms: hpc-bridge with advice, hpc-bridge with telemetry but no advice, and strong SSH. It needs T11 and T12's slack, and the advice built first.
+
 **The why, restated for now** (to be tested, not assumed): a capable model with SSH can do the work when everything goes right. hpc-bridge is for when things don't go right, or when SSH isn't the facility's sanctioned way in:
 - enforced spending limits, whatever the model does;
 - work that survives sleeps and sessions;
