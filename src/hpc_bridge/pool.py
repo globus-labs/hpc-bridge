@@ -1432,7 +1432,12 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
     campaign keeps whole."""
     led = _led(app)
     if not plan.facility:   # a facility endpoint's scheduler is never read (no channel): its envelope said so
-        e, wait, _read = await jobs.first_reading(app, e, call="open_campaign", done="opened")
+        try:
+            e, wait, _read = await jobs.first_reading(app, e, call="open_campaign", done="opened")
+        except jobs.LoginRefusal as exc:   # no Globus login works: refused as submit_job's, the yes kept
+            return _refused("no_login", jobs.login_refusal_words(e, str(exc)[:1000], call="open_campaign",
+                                                                 nothing="Refused, nothing was opened:"),
+                            terms=plan.terms, envelope=jobs.envelope_info(app, e))
         if wait is not None:
             return _busy(app, e, plan, wait)
     if (why := jobs.unit_refusal(e, plan.unit, call="open_campaign")) is not None:   # a yes cannot fix it: refused

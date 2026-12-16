@@ -41,7 +41,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import batch, jobs
+from . import batch, jobs, resources
 from .agents import Agent
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound
@@ -155,8 +155,10 @@ def _request_line(scheduler: str, nodes: int, walltime: str, queue: str | None, 
     `--no-requeue`): a rerun would bill a second walltime past the worst case the user confirmed. `gpus`: the route's
     default GPUs per node on Slurm (`spec_of`'s: Delta's personal route, whose GPU partitions refuse a job asking
     none)."""
-    if scheduler == "pbs":   # one whole node per chunk (scatter:excl), as Aurora's own examples ask
-        parts = ["qsub", f"-l select={nodes}", "-l place=scatter:excl", f"-l walltime={walltime}", "-r n"]
+    if scheduler == "pbs":   # one whole node per chunk (scatter:excl), as Aurora's own examples ask: resources'
+        # WHOLE_NODE_PLACE, the placement every whole-node PBS request of hpc-bridge's asks
+        parts = ["qsub", f"-l select={nodes}", f"-l place={resources.WHOLE_NODE_PLACE}", f"-l walltime={walltime}",
+                 "-r n"]
         parts += [f"-q {queue}"] if queue else []
         parts += [f"-A {account}"] if account else []
     else:

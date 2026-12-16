@@ -630,11 +630,12 @@ class JobStatus(_OmitsNullReason):
     """submit_job's answer. phase: needs_confirmation (nothing submitted: `reason` envelope_needed — no envelope yet;
     envelope_exhausted — it does not fit what is left; envelope_new_session — another session approved the envelope;
     and `terms` say what the yes approves) | needs_account | refused (`reason`; envelope_unit — a job the meter counts
-    bills in another unit than the envelope, never added nor converted) | busy (`reason` login_channel_busy |
-    meter_unread: nothing submitted and nothing refused — hpc-bridge's login channel was still busy, or the accounting
-    could not be read before the envelope's first job, or the job would fit once the jobs it could not read just now
-    are read as ended — their worst case is all that refuses it; the same call again shortly, no new yes) | queued |
-    running |
+    bills in another unit than the envelope, never added nor converted; no_login — no Globus login works, and the
+    notice says how to sign in) | busy (`reason` login_channel_busy |
+    meter_unread: nothing submitted and nothing refused — hpc-bridge's login channel was still busy or gave no
+    answer (still warming, timed out), or the accounting could not be read before the envelope's first job, or the job
+    would fit once the jobs it could not read just now are read as ended — their worst case is all that refuses it; the
+    same call again shortly, no new yes) | queued | running |
     done | failed | cancelled (the job, submitted)."""
 
     phase: JobPhase
@@ -1133,7 +1134,8 @@ class CampaignResult(_OmitsNullReason):
     `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
     (`reason`: stale_template, mep — a facility endpoint whose template could not be read —, not_rendered — a key the
     pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
-    envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, closed) | busy
+    envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, no_login — no
+    Globus login works, and the notice says how to sign in —, closed) | busy
     (`reason` login_channel_busy | meter_unread | deadline_unread: nothing opened and nothing refused — the
     envelope's first admission waits for one reading of what else the user runs, and the deadline said in the
     cluster's local time; the same call again shortly, no new yes) | open (`campaign`: opened — or resumed — with NO

@@ -168,6 +168,55 @@ installed plugin only when that version changes); git tags mark releases.
     result stream failed": no check is out and nothing is allocating. A poll whose look meets a handle another call
     settled meanwhile resolves from the handle's own future, and `poll_task(wait=…)` waits on the handle's current
     future (it waited the whole time on the SDK future it first read).
+- **Whole nodes on PBS hold one host each: every whole-node PBS request asks `place=scatter:excl`** (a user's agent
+  on 0.1.35, Polaris personal route, 2026-12-14; vault `Modules/jobs.md`, `resources.md`, `facility-remote.md`,
+  `handoff.md`, `swarm.md`; `resources.WHOLE_NODE_PLACE`, `pbs_wire`, `jobs.job_script`, `handoff._placed`; proof
+  `tests/test_pbs_place_scatter.py`). PBS counts a node's CPUs as it sees them — Polaris 64 (32 cores × 2 threads),
+  Crux 256 for 128 cores — so a chunk of the catalog's cores is part of a node to it. Old → new:
+  - `submit_job(nodes=10, partition="debug-scaling")` wrote `#PBS -l select=10:ncpus=32` with `#PBS -l place=excl`
+    alone: PBS packed two chunks a host, the job ran on 5 hosts (each listed twice) and the meter charged 10 ×
+    walltime → `place=scatter:excl` (each chunk a host of its own, no other job there), arrays too: nodes asked are
+    hosts held, so the node-hour terms are right. `cores=64` stays refused on a whole-node queue: the catalog's cores
+    stay the physical count, and the placement makes PBS's own count irrelevant;
+  - a block of hpc-bridge's own PBS template on an SSH route (parsl's `select=<nodes>:ncpus=<cpus_per_node>`, and
+    parsl has no placement setting) asked no place where the node's cores were known ("the node's ncpus fills it",
+    which it never did on an SMT node) → the same `#PBS -l place=scatter:excl` line after scheduler_options, one node
+    or many (a single-node block's config changes with it, so a block confirmed before the upgrade is another user
+    endpoint's after it). A slice asks what it asked before: its placement is a follow-up that needs a live check
+    (vault `Planned/Resource requests.md`), as is a submit_job script's missing `-r n` / `--no-requeue`
+    (`Modules/jobs.md`);
+  - an SSH PBS handoff's config (rendered by the consumer's pool from the record as it is) carried no placement → the
+    same line for whole nodes; its terms are unchanged;
+  - a swarm already asked `-l select=N -l place=scatter:excl` (now the same constant). A facility endpoint's template
+    writes its own select and place, and hpc-bridge adds none there: its blocks are one node (nodes= is refused
+    there), its campaign pools one-node blocks, and Jobs and swarms are SSH-only.
+- **A write of job.sh the login channel did not answer is `busy`, not a refusal said twice** (the same report; vault
+  `Modules/jobs.md`; `jobs.LoginUnanswered`, `LoginRefusal`, `_no_answer`, `_outcome_words`, `_said_line`,
+  `_login_words`, `login_refusal_words`, `write_job_script`, `first_reading`, `propose`). The login worker still
+  warming or lost (a WorkerLost), the write still running past its sync-wait, a timeout or hpc-bridge's own login
+  session held by an earlier command answered `refused` / `invalid`, "job.sh could not be written: job.sh could not
+  be written: no answer" → `busy` / `login_channel_busy`, "hpc-bridge's login channel did not answer (it came back
+  …), so its script could not be written; its reservation was released" — the same call later, with no new yes.
+  Every other answer is a refusal said once, in its own words (how it came back, its notice, and what it printed
+  that says what failed, quoted: a traceback's exception line, never the SDK's help appended after it): a Globus
+  API error, a task that failed to execute → `invalid`. Review rounds 1–2 on the branch:
+  - those failures had read as `busy` too, so an open envelope's next job met them on every call;
+  - no Globus login (none stored, or one Globus will not renew) → `refused`, reason `no_login` (open_swarm's name),
+    saying how to sign in — at the ask, at the yes and inside an open envelope alike, submit_job and open_campaign
+    alike (a first job's yes had answered `busy` / `meter_unread`, "the accounting is down", while a later job was
+    refused);
+  - the write keeps the shell's own error: a permission, quota or full-disk failure had read as "job.sh … exists"
+    (`2>/dev/null`; pre-existing), and a write a full disk cut short left a partial job.sh, read as "exists" too →
+    what the shell said, "exists" only on bash's noclobber refusal, and the partial file removed.
+  A swarm's submit still closes the swarm on a write that failed or gave no answer (a follow-up: vault
+  `Modules/swarm_sched.md`).
+- **A stale job or envelope reading says how old the ledger's last view is** (the same report; vault
+  `Modules/jobs.md`; `jobs._last_read`, `status`). "(Not read just now: …; this is the ledger's last view.)" →
+  "…; this is the ledger's last view, last read 1 h 24 m ago." on a job (its `metered_at`), and on an envelope, which
+  had said nothing (its `metered_at`, written only by a reading that worked). Checked with it: a stale view never
+  counts one of the envelope's own jobs below what it can bill — queued at its worst case, running at what it
+  charged plus the rest of its walltime, ended-but-unread still holding that rest — so it never admits past the cap
+  (pinned; nothing to fix).
 - **A block submit that exited 0, printed a job receipt or timed out no longer voids the spend confirmation: its job
   may exist**
   (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;

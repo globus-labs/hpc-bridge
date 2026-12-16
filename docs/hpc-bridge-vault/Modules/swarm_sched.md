@@ -26,6 +26,10 @@
 > [!warning] Not exercised hermetically
 > The meter's Slurm path for a swarm (the listing's sacct) has no hermetic world (the swarm tests run a fake PBS).
 
+## Follow-ups
+
+- **A job.sh write the login channel did not answer closes the swarm (logged 2026-12-15, not fixed).** `jobs.write_job_script` raises `LoginUnanswered` (a `JobRefusal`) when the login channel gives no answer — its worker still warming, a timeout, a task past its sync-wait, hpc-bridge's own login session held (`jobs._no_answer`). submit_job answers that `busy` (the same call later, the reservation released, the yes kept: [[jobs]]); a swarm's submit catches every `JobRefusal` and closes the swarm (`submit_failed`, "Nothing was submitted: hpc-bridge's login channel did not answer (…). The swarm is closed."), so the user must confirm a new one. Transient there too would mean undoing what the submit made before the write — the job row's reservation and the envelope — and releasing the claim so the swarm stays open to be collected again, as `_rebound` does for a rebind.
+
 > [!todo] Follow-up: `_named_cmd` can meet the SDK's line cut
 > On PBS it prints `qstat -f -F json` of every live job of the user, pretty-printed: past the SDK's 2,001-line snippet (a few dozen live jobs) `HPCB_NAMES_BEGIN` is lost and `_parse_named` reads it as not read (None — nothing false is said, but nothing is found by name either). The meter's fix applies as is ([[meter]] `_PBS_REDUCE`: keep `Job_Name` and `job_state`, one line). Logged with the loaded-login fix (#367/#368), not built.
 
