@@ -1260,3 +1260,65 @@ async def test_r3_t3_nothing_was_sent_only_when_no_start_marker_came_back(pbs, m
 def test_r3_t3_the_reads_start_markers_come_before_their_scheduler_commands():
     p, s = meter.pbs_cmd(), meter.slurm_cmd("now-60")
     assert p.index(meter.QSTAT_MARK) < p.index("qselect") and s.index(meter.SACCT_MARK) < s.index("sacct -X")
+
+
+# ==== train 2026-12-16: #369's no_login meets this branch's SSH ride (train review F1) ================================
+# The server marks a NO_LOGIN outcome as one that sent nothing (`server._run_shell`: `_ready_session` returned it), so
+# with an SSH connection already open the meter's read rides it and READS. The reading stands for status and cancel,
+# but no job or campaign can be written without a login: `Tick.login` is set all the same, and `first_reading` refuses
+# `no_login` before anything is reserved — the answer never depends on whether a master happens to be open.
+
+def _no_login_everywhere(monkeypatch):
+    from hpc_bridge.login import NO_LOGIN
+
+    async def login(app, cmd):
+        out = ShellOutcome(phase="failed", block_state="warm", notice=NO_LOGIN)
+        out._sent_nothing = True   # as server._run_shell marks every outcome `_ready_session` returned
+        return out
+
+    monkeypatch.setattr(jobs, "_login", login)
+
+
+@pytest.mark.parametrize("master_open", [True, False])
+async def test_train_f1_no_login_refuses_a_job_that_does_not_fit_before_any_cap_question(pbs, monkeypatch,
+                                                                                         master_open):
+    """BEFORE (the train at 8c7966d6, a master open): the ride read the scheduler, the job did not fit, and the answer
+    was envelope_exhausted — the envelope marked exhausted and the user asked to raise a cap that the write would then
+    refuse for no login. AFTER: refused, no_login, at the read, master open or not; the ride's reading is said, never
+    "could not be read" beside it."""
+    first = await _confirmed(pbs.app, command="sleep 3600", partition="workq", walltime="01:00:00",
+                             envelope={"cap": 10})
+    ssh = _users_ssh(pbs, open_=master_open)
+    _no_login_everywhere(monkeypatch)
+    from hpc_bridge import server
+
+    out = await server._submit_job(pbs.app, command="echo hi", partition="workq", walltime="03:00:00")   # 12 > 10 - 4
+    words = out.notice or ""
+    assert out.phase == "refused" and out.reason == "no_login", (out.phase, out.reason, words)
+    assert "call authenticate()" in words and "no new yes is needed" in words, words
+    env = jobs._ledger(pbs.app).envelope(first.envelope.envelope_id)
+    assert env["state"] == "open", env                                  # never marked exhausted
+    assert len(pbs.sched.calls("qsub")) == 1                            # only the first job's
+    if master_open:
+        assert len(ssh.scripts) == 1 and "The scheduler was read over an SSH connection already open" in words, words
+        assert "could not be read" not in words, words
+    else:
+        assert ssh.scripts == [] and "the scheduler could not be read" in words, words
+
+
+async def test_train_f1_no_login_refuses_open_campaign_on_slurm_with_a_master_open(tmp_path, monkeypatch):
+    """BEFORE: the read rode the open master and stood, and the next login call (Slurm's deadline in the cluster's local
+    time, `pool._deadline_local`) met no login: busy / deadline_unread, "call again in about 30 s" — a wait that never
+    clears. AFTER: refused, no_login, at the read, the yes kept on the envelope."""
+    from tests.test_campaign_phase3a import _open, _opened, _world
+
+    w = _world(tmp_path)
+    await _opened(w.app)                                                # an envelope open, read once
+    ssh = _UsersSsh(w.sched, tmp_path, open_=True)
+    w.app.facility.over_open_master = ssh
+    _no_login_everywhere(monkeypatch)
+    out = await _open(w.app)
+    words = out.notice or ""
+    assert out.phase == "refused" and out.reason == "no_login", (out.phase, out.reason, words)
+    assert "call open_campaign again" in words and "could not be read" not in words, words
+    assert len(ssh.scripts) == 1 and "The scheduler was read over an SSH connection already open" in words, words

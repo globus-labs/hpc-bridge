@@ -204,7 +204,10 @@ installed plugin only when that version changes); git tags mark releases.
   - no Globus login (none stored, or one Globus will not renew) → `refused`, reason `no_login` (open_swarm's name),
     saying how to sign in — at the ask, at the yes and inside an open envelope alike, submit_job and open_campaign
     alike (a first job's yes had answered `busy` / `meter_unread`, "the accounting is down", while a later job was
-    refused);
+    refused), and whether or not an SSH connection is already open: when the meter's read goes over one (the
+    loaded-login fix's ride) the reading stands for status and cancel, and the job or campaign is still refused
+    `no_login` at that read, before anything is reserved (the train's review, F1: it had been asked a cap raise, or
+    a Slurm campaign answered `busy` / `deadline_unread` again and again);
   - the write keeps the shell's own error: a permission, quota or full-disk failure had read as "job.sh … exists"
     (`2>/dev/null`; pre-existing), and a write a full disk cut short left a partial job.sh, read as "exists" too →
     what the shell said, "exists" only on bash's noclobber refusal, and the partial file removed.
