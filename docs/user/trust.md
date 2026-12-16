@@ -9,6 +9,9 @@
 - **Passwords never pass through the agent.** A facility that asks for a one-time code (TOTP or a Duo passcode) at
   login gets it from you in the chat, single-use. A facility that asks for a password gets nothing: the agent hands
   you an `ssh` command to run in your own terminal and shares that session.
+- **The steward's token:** the steward beside each job and block reports to the hosted Academy exchange with an
+  access token for that exchange alone, in a 0600 file in your home directory on the facility. It sends ids and
+  numbers, never file contents, command output or credentials ([The steward beside your work](stewards.md)).
 - **The agent runs as you** on the login node, so treat what it runs there as you would your own shell.
 
 The rest of this page is about the one thing that crosses the other way: what the facility prints.

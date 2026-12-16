@@ -1176,12 +1176,14 @@ async def _facility(app: AppCtx, recs: list[dict]) -> tuple[Any, CatalogEntry | 
 def _scratch(app: AppCtx, fac: Any, eid: str | None, facility: str | None, **kw: Any) -> AppCtx:
     """A context bound to one recorded endpoint for this stop alone (the session stays as it was). Pass the recorded
     entry as `bound_entry`: the scratch is then keyed by its catalog id (`facility_key`), as the session's envelopes,
-    hand submits and jobs are (review round 6, N3)."""
+    hand submits and jobs are (review round 6, N3). The session's stewards flags go with it (AppCtx.stewards and
+    .telemetry; the default is on): a session started with stewards off gets no steward call from such a stop either."""
     return AppCtx(facility=fac, profile=app.profile, machine=facility,
                   state=EndpointState(endpoint_id=eid, reused=eid is not None),
                   scratch_root=binding._resolve_scratch_root(fac), charge_factor=app.charge_factor,
                   runner_factory=app.runner_factory, login_flow=app.login_flow, ledger=app.ledger,
-                  session_token=app.session_token, batch_autoloop=False, **kw)
+                  session_token=app.session_token, batch_autoloop=False, stewards=app.stewards,
+                  telemetry=app.telemetry, **kw)
 
 
 async def _close(scratch: AppCtx) -> None:

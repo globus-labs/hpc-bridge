@@ -81,8 +81,9 @@ def reach() -> bool:
 
 
 # Whether a job hpc-bridge writes starts a steward beside its payload (vault `Modules/stewards.md`). This constant is
-# the default; changing it (and the consent note of `Planned/Stewards.md` §8) is the whole change.
-STEWARDS_DEFAULT = False
+# the default: on for every user since 2026-12-16 (the user's call; the consent note of `Planned/Stewards.md` §8, the
+# disclosure in docs/user/stewards.md). HPC_BRIDGE_STEWARDS=0 still turns it off.
+STEWARDS_DEFAULT = True
 
 
 def stewards() -> bool:
@@ -110,8 +111,9 @@ _SAID_INVALID: set[str] = set()
 
 # Whether the stewards also sample their node — its CPU, memory and load, their job's cgroup, its GPUs — into their
 # records' mailboxes once a minute, for the node telemetry page (vault `Planned/Node telemetry.md`). It rides the
-# stewards: with stewards off it does nothing. This constant is the default; changing it is the whole change.
-TELEMETRY_DEFAULT = False
+# stewards: with stewards off it does nothing. This constant is the default: on since 2026-12-16, with the stewards
+# (the user's call). HPC_BRIDGE_TELEMETRY=0 turns it off alone.
+TELEMETRY_DEFAULT = True
 
 
 def telemetry() -> bool:

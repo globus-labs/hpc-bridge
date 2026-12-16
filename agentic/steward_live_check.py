@@ -16,7 +16,8 @@ one in the session's compute block.
 1. The exchange token, from an Academy sign-in store (`--academy-home`; spikes/steward/tier2/SIGNIN.md), read with
    academy's own `get_user_app()` as spikes/steward/tier2/a9.py does, refreshed when it has under 6 h left, and handed
    to placement (`stewards.hand_token`). Stewards are on for this script's own AppCtx (`stewards=True`), never through
-   your environment (HPC_BRIDGE_STEWARDS is unset here, so hpc-bridge's own login asks only its usual scopes).
+   your environment (HPC_BRIDGE_STEWARDS is set to 0 here — stewards are on by default since 2026-12-16 — so
+   hpc-bridge's own login asks only its usual scopes).
 2. Connect Anvil's personal route (your own endpoint over SSH, Slurm) under an endpoint name of the check's own
    (ENDPOINT_NAME: never your own endpoint), then wait for the node program's install and its 0600 credential on the
    facility home — the steps every placement runs, done up front so the first job is not `installing`.
@@ -342,6 +343,9 @@ def isolate(state_dir: Path | None) -> None:
     os.environ.pop("HPC_BRIDGE_STATE_DIR", None)
     for k in OVERRIDES:
         os.environ.pop(k, None)
+    # on by default (2026-12-16): off in the environment, so hpc-bridge's login asks only its usual scopes; the
+    # check's own AppCtx turns stewards on for itself (`new_app`), with the token handed in
+    os.environ["HPC_BRIDGE_STEWARDS"] = "0"
     if state_dir is not None:
         os.environ["HPC_BRIDGE_STATE_DIR"] = str(state_dir)
         os.environ["CLAUDE_PLUGIN_DATA"] = str(state_dir / "plugin-data")
@@ -1801,13 +1805,15 @@ def _commit() -> str | None:
 
 
 def new_app() -> Any:
-    """hpc-bridge's app for the check, as the live runner builds one, with stewards on for it alone."""
+    """hpc-bridge's app for the check, as the live runner builds one, with stewards on for it alone — and node
+    telemetry off, as the check was proven (both are on by default since 2026-12-16; `isolate` turns them off in the
+    environment, so hpc-bridge's own login asks only its usual scopes)."""
     from hpc_bridge import server
     from hpc_bridge.endpoint import EndpointCLI
     from hpc_bridge.facility.local import LocalFacility
     from hpc_bridge.profile import Profile
 
-    return server.AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile(), stewards=True)
+    return server.AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile(), stewards=True, telemetry=False)
 
 
 async def run(check: Check, tok_exp: tuple[str, float]) -> int:

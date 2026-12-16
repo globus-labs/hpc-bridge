@@ -5,6 +5,13 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+**Upgrading: stewards and node telemetry are now on by default.** Your first Globus login after upgrading shows ONE
+extra consent page, for the Academy exchange. Each job and block hpc-bridge starts then runs a small steward process
+(about 80 MB) that reports its start, a heartbeat, its exit and, about once a minute, the node's numbers to the hosted
+exchange — never file contents, command output or credentials. `HPC_BRIDGE_STEWARDS=0` turns both off;
+`HPC_BRIDGE_TELEMETRY=0` turns telemetry off alone. Every field is listed under Changed below and in
+[docs/user/stewards.md](docs/user/stewards.md).
+
 ### Fixed
 - **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
   (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
@@ -1113,6 +1120,46 @@ installed plugin only when that version changes); git tags mark releases.
   carry them.
 
 ### Changed
+- **Stewards and node telemetry are on by default, for every user** (the user's decision, 2026-12-16; vault
+  `Planned/Stewards.md` R1, R4 and §8, `Planned/Node telemetry.md`, `Modules/stewards.md`, `config.md`,
+  `Reference/Configuration.md`; `config.STEWARDS_DEFAULT`, `config.TELEMETRY_DEFAULT`; what users are told:
+  `docs/user/stewards.md`, linked from the README, `docs/user/login.md` and `docs/user/trust.md`; proof
+  `tests/test_stewards.py::test_stewards_and_telemetry_are_on_by_default_and_each_0_turns_them_off`, through the real
+  server start). Old → new:
+  - unset, `HPC_BRIDGE_STEWARDS` and `HPC_BRIDGE_TELEMETRY` were off → both are on. `HPC_BRIDGE_STEWARDS=0` (or
+    `false`, `no`, `off`) turns both off; `HPC_BRIDGE_TELEMETRY=0` turns telemetry off alone. Both are read when the
+    server starts: a change needs a restart. Work already running keeps the steward it started with.
+  - **One extra consent.** On first use after upgrading, the Globus login shows ONE extra consent page, for the
+    Academy exchange: an existing login lacks the exchange's scope, so the first call that checks the login answers
+    `needs_login` once. A new user sees the page in the first login. With `HPC_BRIDGE_STEWARDS=0` it is not asked.
+  - **What runs.** Each billed job and compute block hpc-bridge starts runs a small steward process (about 80 MB)
+    beside the work, started by its own script: jobs on one node share one process; a block under 4 GB, and the free
+    login shape, get none. It ends with its job; it never starts, holds or extends one; it has no shell and answers
+    only `status`, `checkpoint` (a signal to its own job's work) and `end` (its own job's cancel).
+  - **What it sends**, to the hosted Academy exchange (`exchange.academy-agents.org`), into mailboxes there that belong
+    to the user's Globus identity: `started` (the job's end time and the steward's start-up times), a `heartbeat` every
+    30 s, `exit` (the exit code), `ending` (`end`, `walltime`, `signal` or `script_exited`, with the signal and its
+    time); each carries the steward's id, a sequence number, its clock, hpc-bridge's label for the job or block, the
+    scheduler, the job id and array task, and the node's hostname. With telemetry, about once a minute, a `sample`
+    (`counterpart.NodeSampler`, as `telemetry.clean_sample` keeps it): `node_cpu_pct`, `load1`, `ncpu`,
+    `mem_total_mb`, `mem_used_mb` (the node), `job_cpu_used`, `job_cpus`, `job_mem_mb`, `job_mem_limit_mb`,
+    `job_oom_kills` (the job's cgroup), `gpus` (per GPU, at most 16: `util`, `mem`, `total`), `unknown` (`node`,
+    `cgroup`, `gpu`, `sample`) and `period_s`.
+  - **What is never sent:** no file contents, no command output, no credentials — nor a path, a user name, a command
+    line or an environment variable. What reaches the facility is one exchange-only access token in a 0600 file; the
+    exchange's refresh token never leaves this machine.
+  - **No outbound network:** a facility whose registry entry says its compute nodes cannot reach the exchange
+    (`node_exchange: none`) gets no steward; where that is unknown the steward tries, gives up, and the job runs as it
+    would have. Safe either way: the scheduler stays the record of what ran and what it cost.
+  - An earlier endpoint's stop (`earlier._scratch`) takes the session's flags, so a session started with
+    `HPC_BRIDGE_STEWARDS=0` gets no steward call there (it took the module default, which is now on).
+  - Tests and tooling: CI's second unit and harness legs run with `HPC_BRIDGE_STEWARDS=0` (the default legs are now
+    "on"); `tests/conftest.py` refuses the hosted exchange's and Globus's hosts in the unit tier, and fails the session
+    if anything looked one up; the fake-cluster harness sets the flags on every cell (`run._scenario_server_env`: on,
+    with telemetry off, on the stewards profiles, as those cells were proven; off elsewhere); the live runner
+    (`live/run.py` `PINNED`), `agentic/steward_live_check.py`, `registry_reprove.py`, `byo_live_check.py`,
+    `mep_live_check.py`, `mep_no_account_check.py` and the fake cluster's stretch driver keep stewards off, as they
+    were proven.
 - **A long call's progress says what it is doing** (vault `Modules/server.md`; `server._heartbeat`, `_block_words`,
   `_command_words`, `_doing`; proof `tests/test_heartbeat.py`). Every 15 s a long call sent "<tool>: still working
   (N s)" → it says what this process knows: `ensure_endpoint_up: allocating nodes on 'debug' — 3 min`,

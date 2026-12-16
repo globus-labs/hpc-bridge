@@ -34,7 +34,11 @@ def main(argv: list[str]) -> int:
     for k in ("HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_ENDPOINT_NAME", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_ACCOUNT",
               "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_SEARCH_INDEX", "HPC_BRIDGE_STATE_DIR"):
         os.environ.pop(k, None)
+    # stewards and node telemetry are on by default (2026-12-16): this check was proven with them off, and its login
+    # asks only the endpoint's scopes, so they stay off here unless the caller sets HPC_BRIDGE_STEWARDS itself
+    os.environ.setdefault("HPC_BRIDGE_STEWARDS", "0")
 
+    from hpc_bridge import config
     from hpc_bridge.endpoint import EndpointCLI
     from hpc_bridge.facility.local import LocalFacility
     from hpc_bridge.login import LoginFlow, globus_identity_label
@@ -47,7 +51,8 @@ def main(argv: list[str]) -> int:
     print(f"identity: {globus_identity_label()}  | state dir: ~/.hpc-bridge (shared ControlMaster)")
 
     async def run() -> int:
-        app = AppCtx(facility=LocalFacility(EndpointCLI(user_dir=fresh / "globus_compute")), profile=Profile())
+        app = AppCtx(facility=LocalFacility(EndpointCLI(user_dir=fresh / "globus_compute")), profile=Profile(),
+                     stewards=config.stewards(), telemetry=config.telemetry())
         res = await _connect_facility(app, a.facility_id, ssh_host=a.ssh_host)
         print(f"1. connect(ssh_host={a.ssh_host!r}): phase={res.phase}\n   notice={(res.notice or '')[:600]!r}")
         if res.phase == "needs_preauth":

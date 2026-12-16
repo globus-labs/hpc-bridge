@@ -58,20 +58,22 @@ jobs:
       # Not `auto`: with psutil installed (a core dependency) it counts physical cores, which may be 2 on a 4-vCPU runner.
       - name: unit tier (hermetic)
         run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
-      # once more with stewards on (vault Planned/Stewards.md, R4): every test holds under both settings, so a change that
-      # only breaks with the flag on is caught here, not by the first user who turns it on
-      - name: unit tier, stewards on (hermetic)
+      # once more with stewards off (vault Planned/Stewards.md, R4): stewards and node telemetry are on by default since
+      # 2026-12-16, so the step above is "on"; every test holds under both settings, so a change that only breaks for a
+      # user who turned them off (HPC_BRIDGE_STEWARDS=0, which turns telemetry off too) is caught here
+      - name: unit tier, stewards off (hermetic)
         env:
-          HPC_BRIDGE_STEWARDS: "1"
+          HPC_BRIDGE_STEWARDS: "0"
         run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
       - name: agentic grading core (hermetic)
         working-directory: agentic/harness
         run: uv run --project ../.. python -m pytest -q -n logical -W error::DeprecationWarning
-      # once more with stewards on (vault Planned/Stewards.md, R4): the suite pins product wording under both settings
-      - name: agentic grading core, stewards on (hermetic)
+      # once more with stewards off (vault Planned/Stewards.md, R4; on is the default): the suite pins product wording
+      # under both settings
+      - name: agentic grading core, stewards off (hermetic)
         working-directory: agentic/harness
         env:
-          HPC_BRIDGE_STEWARDS: "1"
+          HPC_BRIDGE_STEWARDS: "0"
         run: uv run --project ../.. python -m pytest -q -n logical -W error::DeprecationWarning
 
   audit:

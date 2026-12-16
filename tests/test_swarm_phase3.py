@@ -824,6 +824,8 @@ async def test_no_secret_is_in_any_shell_text_the_job_script_or_the_config(tmp_p
 
 
 async def test_the_counterpart_is_laid_down_once_from_the_shipped_file(tmp_path, monkeypatch):
+    from hpc_bridge import node_install, telemetry
+
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     await _open(w, g)
@@ -831,8 +833,10 @@ async def test_the_counterpart_is_laid_down_once_from_the_shipped_file(tmp_path,
     shipped = (SRC / "counterpart.py").read_bytes()
     assert hashlib.sha256((d / "counterpart.py").read_bytes()).digest() == hashlib.sha256(shipped).digest()
     cfg = read_json(d / "counterpart.json")
-    assert cfg == {"exchange": w.exchange.url}                                 # nothing else: a swarm's own is in
-                                                                               # its job's argv
+    # nothing else: a swarm's own is in its job's argv — but the facility home's node-telemetry period, written by any
+    # install while stewards and telemetry are on (their default since 2026-12-16; the swarm role samples nothing)
+    assert cfg == {"exchange": w.exchange.url, **({"telemetry_s": node_install.TELEMETRY_S}
+                                                  if telemetry.on(w.app) else {})}
     uv = (w.home / "uv.calls").read_text()
     assert "uv venv" in uv and re.search(r"pip install .*academy-py==\d", uv), uv
     await _open(w, g, agents=2)                                                # a second swarm: nothing rebuilt

@@ -5,7 +5,7 @@
 
 ## One flag, and "no steward" everywhere
 
-- **`HPC_BRIDGE_STEWARDS`**, read only by [[config]] `stewards()` (its default `config.STEWARDS_DEFAULT = False`), once at start (`server.STEWARDS`), carried as `AppCtx.stewards`. Flipping that constant is the whole change to make stewards the default (plus the consent note of [[Stewards]] §8). No answer names the flag, and no wording says "opt-in" or "experimental" (pinned by `tests/test_stewards.py`).
+- **`HPC_BRIDGE_STEWARDS`**, read only by [[config]] `stewards()` (its default `config.STEWARDS_DEFAULT = True`, on for every user since 2026-12-16; `0`/`false`/`no`/`off` turns it off), once at start (`server.STEWARDS`), carried as `AppCtx.stewards`. Flipping that constant was the whole change to make stewards the default (plus the consent note of [[Stewards]] §8, and what users are told: `docs/user/stewards.md`). No answer names the flag, and no wording says "opt-in" or "experimental" (pinned by `tests/test_stewards.py`).
 - **Off:** `place` returns `Placement()` (no mailbox, no reason), writes no row and reaches nothing; every `job.sh` is byte for byte what it was (pinned against the code before stewards, and structurally: the flag-on script minus its five steward lines is the flag-off script).
 - **On:** every placement writes its `steward_box` row ([[ledger]]): a mailbox, or why there is none. Every reader takes absent evidence as the normal case.
 - Steward evidence **never writes a job, block, campaign or envelope row**, never moves a state, a charge or a hold, and never sets a `native_id`. A test runs the same meter readings with and without steward events and compares the rows.

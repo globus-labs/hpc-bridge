@@ -1,7 +1,8 @@
 """Node telemetry, hpc-bridge's side (vault `Planned/Node telemetry.md`; hpc_bridge.telemetry): a prototype's tests.
 
 What is pinned:
-- one flag, read only by `config.telemetry()`, default `config.TELEMETRY_DEFAULT` (off), carried as AppCtx.telemetry;
+- one flag, read only by `config.telemetry()`, default `config.TELEMETRY_DEFAULT` (on, since 2026-12-16; 0 turns it
+  off), carried as AppCtx.telemetry;
   it rides the stewards; no product wording says "opt-in" or "experimental", and none names the flag;
 - both settings: counterpart.json gains `telemetry_s` only with telemetry AND stewards on; off, the file and the
   install's command are byte for byte what they were;
@@ -65,14 +66,20 @@ def test_a_truthy_flag_turns_telemetry_on(monkeypatch, value):
     assert config.telemetry() is True
 
 
-@pytest.mark.parametrize("value", [None, "", "0", "false", "No", "off"])
-def test_unset_or_falsy_is_off(monkeypatch, capsys, value):
+@pytest.mark.parametrize("value", [None, ""])
+def test_unset_or_empty_is_the_default_and_the_default_is_on(monkeypatch, capsys, value):
     if value is None:
         monkeypatch.delenv("HPC_BRIDGE_TELEMETRY", raising=False)
-        assert config.telemetry() is config.TELEMETRY_DEFAULT is False
     else:
         monkeypatch.setenv("HPC_BRIDGE_TELEMETRY", value)
-        assert config.telemetry() is False
+    assert config.telemetry() is config.TELEMETRY_DEFAULT is True
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("value", ["0", "false", "No", "off"])
+def test_a_falsy_flag_turns_telemetry_off(monkeypatch, capsys, value):
+    monkeypatch.setenv("HPC_BRIDGE_TELEMETRY", value)
+    assert config.telemetry() is False
     assert capsys.readouterr().err == ""
 
 
@@ -86,14 +93,18 @@ def test_an_invalid_flag_is_the_default_said_once(monkeypatch, capsys):
 
 def test_an_app_carries_the_default_and_telemetry_rides_the_stewards():
     app = AppCtx(facility=FakeFacility(), profile=Profile())
-    assert app.telemetry is config.TELEMETRY_DEFAULT is False
+    assert app.telemetry is config.TELEMETRY_DEFAULT is True
+    assert telemetry.on(app) is (config.STEWARDS_DEFAULT and config.TELEMETRY_DEFAULT) is True
     assert not telemetry.on(AppCtx(facility=FakeFacility(), profile=Profile(), telemetry=True, stewards=False))
     assert telemetry.on(AppCtx(facility=FakeFacility(), profile=Profile(), telemetry=True, stewards=True))
 
 
-def test_the_server_reads_the_flag_once_when_it_starts():
+@pytest.mark.parametrize(("value", "want"), [(None, "True True"), ("1", "True True"), ("0", "False False")])
+def test_the_server_reads_the_flag_once_when_it_starts(value, want):
     env = {k: v for k, v in os.environ.items() if k not in ("HPC_BRIDGE_TELEMETRY",)}
-    env.update(HPC_BRIDGE_TELEMETRY="1", PYTHONPATH=str(Path(server.__file__).resolve().parents[1]))
+    if value is not None:
+        env["HPC_BRIDGE_TELEMETRY"] = value
+    env["PYTHONPATH"] = str(Path(server.__file__).resolve().parents[1])
     code = ("import asyncio; from hpc_bridge import server\n"
             "async def main():\n"
             "    async with server.lifespan(server.mcp) as app:\n"
@@ -101,7 +112,7 @@ def test_the_server_reads_the_flag_once_when_it_starts():
             "asyncio.run(main())")
     p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
     assert p.returncode == 0, p.stderr[-2000:]
-    assert p.stdout.strip().splitlines()[-1] == "True True", p.stdout
+    assert p.stdout.strip().splitlines()[-1] == want, p.stdout
 
 
 def test_only_config_reads_the_variable():

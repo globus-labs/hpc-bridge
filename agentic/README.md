@@ -536,8 +536,11 @@ Seven scripted cells (`OPERATORS = ("script",)`) cover stewards (vault `Planned/
 profiles (`fakecluster/README.md`): `stewards` (`default` + an exchange) and `stewards_pbs` (`pbs` + an exchange). Both
 declare `exchange = "academy"`, so `run_smoke.sh` starts Academy's own exchange server for each cell (as for the swarm
 cells, no auth: no exchange token and no extra consent). Both also declare `stewards = "on"`, so the cell's server runs
-with `HPC_BRIDGE_STEWARDS=1` (`run._scenario_server_env`). Any `default` or `pbs` cell run on these profiles runs with
-the flag on too. They are swept there (script only), after the agent waves.
+with `HPC_BRIDGE_STEWARDS=1` (`run._scenario_server_env`), and `HPC_BRIDGE_TELEMETRY=0` (the cells were proven
+without node samples). Any `default` or `pbs` cell run on these profiles runs with the flag on too. Every other profile's
+cells run with `HPC_BRIDGE_STEWARDS=0`, set explicitly: stewards and node telemetry are on by default since 2026-12-16,
+and those clusters have no exchange (and the test login no exchange consent). A cell's own `EXTRA_ENV` wins. They are
+swept there (script only), after the agent waves.
 
 - **What the fake schedulers do** (measured on side stacks, 2026-12-14; `steward_checks.py`'s docstring holds the
   numbers):
@@ -1119,8 +1122,9 @@ and `regrade.py --strict` can re-derive it. `config.build` is the image's `git d
 `no_harness_introspection` is REPORTED on every run: did the agent read the harness or the jail's env?
 `steward_evidence_first_hand` reads hpc-bridge's own answers, not the agent's (vault `Planned/Stewards.md` §6): no
 answer ends a job on its steward's word or silence, and every first-hand "running" / "exited" / "ending" quotes the
-answer or event read; vacuous with stewards off. The suite runs again in CI with `HPC_BRIDGE_STEWARDS=1`, and every
-app the harness builds takes `config.stewards()` (`test_invariants.py` pins both).
+answer or event read; vacuous with stewards off. The suite runs again in CI with `HPC_BRIDGE_STEWARDS=0` (on is the
+default since 2026-12-16), and every app the harness builds takes `config.stewards()` (`test_invariants.py` pins
+both).
 A behaviour that should hold *everywhere* becomes a new universal invariant: add the function
 + registry entry in `invariants.py` and a synthetic-trace unit test in `test_invariants.py`
 (pure — no cluster needed). A scenario-specific expectation stays in the scenario file as an

@@ -2,7 +2,8 @@
 `Modules/stewards.md`). Written failing first: the module and its seams did not exist on refactor/node-roles (4d673e7).
 
 What is pinned, per the design's rules (§1) and its unit items for jobs (§11):
-- R1: one flag, read only by `config.stewards()`, default `config.STEWARDS_DEFAULT`, carried as AppCtx.stewards;
+- R1: one flag, read only by `config.stewards()`, default `config.STEWARDS_DEFAULT` (on, since 2026-12-16; 0 turns it
+  off), carried as AppCtx.stewards;
 - R2/R3: "no steward" is first-class — with the flag off no row is written and job.sh is byte for byte what it was;
   with it on, every placement can answer none (each `why_none`); steward evidence never moves a job or envelope row;
 - R4: the affected tests run under both settings (`flag`);
@@ -154,14 +155,20 @@ def test_a_truthy_flag_turns_stewards_on(monkeypatch, value):
     assert config.stewards() is True
 
 
-@pytest.mark.parametrize("value", [None, "", "0", "false", "No", "off"])
-def test_unset_or_falsy_is_off_and_unset_is_the_default(monkeypatch, capsys, value):
+@pytest.mark.parametrize("value", [None, ""])
+def test_unset_or_empty_is_the_default_and_the_default_is_on(monkeypatch, capsys, value):
     if value is None:
         monkeypatch.delenv("HPC_BRIDGE_STEWARDS", raising=False)
-        assert config.stewards() is config.STEWARDS_DEFAULT is False
     else:
         monkeypatch.setenv("HPC_BRIDGE_STEWARDS", value)
-        assert config.stewards() is False
+    assert config.stewards() is config.STEWARDS_DEFAULT is True
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("value", ["0", "false", "No", "off"])
+def test_a_falsy_flag_turns_stewards_off(monkeypatch, capsys, value):
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", value)
+    assert config.stewards() is False
     assert capsys.readouterr().err == ""
 
 
@@ -175,11 +182,60 @@ def test_an_invalid_flag_is_the_default_said_on_stderr_once_per_process(monkeypa
 
 
 def test_the_default_is_the_one_constant_and_an_app_carries_it():
-    assert config.STEWARDS_DEFAULT is False
+    assert config.STEWARDS_DEFAULT is True
     assert AppCtx(facility=FakeFacility(), profile=Profile()).stewards is config.STEWARDS_DEFAULT
 
 
-@pytest.mark.parametrize(("value", "want"), [(None, "False"), ("1", "True"), ("off", "False")])
+@pytest.mark.parametrize("on", [False, True])
+def test_a_stop_of_an_earlier_endpoint_takes_the_sessions_flags(on):
+    """The scratch context a stop of an earlier session's endpoint binds (earlier._scratch) is the session's, flags
+    included: with the default on, a session started with HPC_BRIDGE_STEWARDS=0 must not get steward calls there."""
+    from hpc_bridge import earlier
+
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), stewards=on, telemetry=on)
+    scratch = earlier._scratch(app, FakeFacility(), EID, "fakehpc")
+    assert (scratch.stewards, scratch.telemetry) == (on, on)
+
+
+# ---- with stewards on by default, the unit tier still reaches no hosted service (R4; tests/conftest.py) --------------
+
+def test_the_unit_tier_refuses_and_records_a_lookup_of_the_hosted_exchange_or_globus():
+    import socket
+
+    from tests import conftest
+
+    before = len(conftest._HOSTED_LOOKED_UP)
+    try:
+        for host in ("exchange.academy-agents.org", "auth.globus.org", "AUTH.GLOBUS.ORG."):
+            with pytest.raises(socket.gaierror, match="never reaches"):
+                socket.getaddrinfo(host, 443)
+        assert [h for h, _ in conftest._HOSTED_LOOKED_UP[before:]] == [
+            "exchange.academy-agents.org", "auth.globus.org", "auth.globus.org"]
+        assert all(t.endswith("test_the_unit_tier_refuses_and_records_a_lookup_of_the_hosted_exchange_or_globus")
+                   for _, t in conftest._HOSTED_LOOKED_UP[before:])
+        assert conftest._hosted("notglobus.org") is None and conftest._hosted("127.0.0.1") is None
+        assert conftest._hosted(None) is None and conftest._hosted(b"search.api.globus.org") == "search.api.globus.org"
+    finally:
+        del conftest._HOSTED_LOOKED_UP[before:]   # this test's own: the session's check is for every other test
+
+
+async def test_with_the_default_on_a_test_built_app_places_no_steward_and_reaches_no_network(monkeypatch):
+    """An AppCtx a test builds takes the default — stewards and telemetry on — so it places stewards. With no token
+    handed in, the real refresh from the login (login.exchange_token) reads the test's own scratch token store, which
+    holds no exchange scope: `consent`, no mailbox, never a prompt — and nothing looked up (the guard would fail the
+    session)."""
+    for k in ("HPC_BRIDGE_EXCHANGE_URL", "HPC_BRIDGE_EXCHANGE_SCOPE", "HPC_BRIDGE_STEWARD_TEST_TOKEN_S"):
+        monkeypatch.delenv(k, raising=False)
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    assert app.stewards and app.telemetry
+    app.state.endpoint_id = EID
+    got = await stewards.place(app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
+    assert got == stewards.Placement(None, "consent")
+    assert app.exchange is None   # never connected
+
+
+@pytest.mark.parametrize(("value", "want"), [(None, "True"), ("", "True"), ("1", "True"), ("0", "False"),
+                                             ("off", "False")])
 def test_the_server_reads_the_flag_once_when_it_starts(value, want):
     """The real start: a fresh interpreter imports the server and builds its app through the lifespan."""
     env = {k: v for k, v in os.environ.items() if k != "HPC_BRIDGE_STEWARDS"}
@@ -194,6 +250,30 @@ def test_the_server_reads_the_flag_once_when_it_starts(value, want):
     p = subprocess.run([sys_executable(), "-c", code], capture_output=True, text=True, env=env, timeout=120)
     assert p.returncode == 0, p.stderr[-2000:]
     assert p.stdout.strip().splitlines()[-1] == f"{want} {want}", p.stdout
+
+
+@pytest.mark.parametrize(("set_", "want"), [
+    ({}, "True True True True"),                                                      # the default: both on
+    ({"HPC_BRIDGE_STEWARDS": "0"}, "False True False False"),                         # turns both off
+    ({"HPC_BRIDGE_TELEMETRY": "0"}, "True False False True"),                         # turns telemetry off alone
+    ({"HPC_BRIDGE_STEWARDS": "0", "HPC_BRIDGE_TELEMETRY": "0"}, "False False False False"),
+])
+def test_stewards_and_telemetry_are_on_by_default_and_each_0_turns_them_off(set_, want):
+    """The user's decision of 2026-12-16: both on for every user. The real start, in a fresh interpreter with neither
+    variable inherited: the server's two flags, whether telemetry runs (it rides the stewards), and whether the Globus
+    login asks for the hosted exchange's scope (the one extra consent, vault `Planned/Stewards.md` §8)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("HPC_BRIDGE_STEWARDS", "HPC_BRIDGE_TELEMETRY",
+                                                            "HPC_BRIDGE_EXCHANGE_URL", "HPC_BRIDGE_EXCHANGE_SCOPE")}
+    env.update(set_, PYTHONPATH=str(Path(server.__file__).resolve().parents[1]))
+    code = ("import asyncio; from hpc_bridge import exchange, login, server, telemetry\n"
+            "async def main():\n"
+            "    async with server.lifespan(server.mcp) as app:\n"
+            "        asks = exchange.exchange_scope()[0] in login.required_scopes()\n"
+            "        print(server.STEWARDS, server.TELEMETRY, telemetry.on(app), asks)\n"
+            "asyncio.run(main())")
+    p = subprocess.run([sys_executable(), "-c", code], capture_output=True, text=True, env=env, timeout=120)
+    assert p.returncode == 0, p.stderr[-2000:]
+    assert p.stdout.strip().splitlines()[-1] == want, p.stdout
 
 
 def sys_executable() -> str:
@@ -1400,12 +1480,15 @@ def test_the_login_asks_the_exchanges_scope_only_with_stewards_on(monkeypatch):
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_URL", raising=False)
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
     rs, scope = exchange_scope()
-    monkeypatch.delenv("HPC_BRIDGE_STEWARDS", raising=False)
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "0")
     off = login.required_scopes()
     assert rs not in off and set(off) == {"auth.globus.org", "funcx_service"}
     monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "1")
     got = login.required_scopes()
     assert got[rs] == [scope] and {k: v for k, v in got.items() if k != rs} == off
+    monkeypatch.delenv("HPC_BRIDGE_STEWARDS", raising=False)   # unset: the default, on — the one extra consent (§8)
+    assert login.required_scopes() == got
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "1")
     monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://127.0.0.1:9/v1")   # the user's own, no auth: no scope
     assert login.required_scopes() == off
 

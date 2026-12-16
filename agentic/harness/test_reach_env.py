@@ -17,15 +17,17 @@ _REACH_TOOL = re.compile(r"\b(run_batch|submit_job|export_handoff|open_campaign|
 _DEFAULT_PATH = ("hand_batch_job", "mep_hand_batch_job", "mep_hand_batch_job_ask")   # a hand sbatch: the REPL path
 
 
-def test_a_scenario_tagged_for_reach_work_gets_the_reach_tools_and_no_other_does(harness_run):
+def test_a_scenario_tagged_for_reach_work_gets_the_reach_tools_and_no_other_does(harness_run, monkeypatch):
+    monkeypatch.delenv("HPCB_TARGET_CAPS", raising=False)
     env = harness_run._scenario_server_env
-    assert env(SimpleNamespace(TAGS=["fake", "batch", "scripted"])) == {"HPC_BRIDGE_REACH": "1"}
+    off = {"HPC_BRIDGE_STEWARDS": "0"}   # set off, explicitly, on every profile but the stewards' own (on by default)
+    assert env(SimpleNamespace(TAGS=["fake", "batch", "scripted"])) == {"HPC_BRIDGE_REACH": "1", **off}
     assert env(SimpleNamespace(TAGS=["fake", "swarm"], EXTRA_ENV={"HPC_BRIDGE_SYNC_WAIT_S": "10"})) == {
-        "HPC_BRIDGE_SYNC_WAIT_S": "10", "HPC_BRIDGE_REACH": "1"}
-    assert env(SimpleNamespace(TAGS=["fake", "stop"])) is None
+        "HPC_BRIDGE_SYNC_WAIT_S": "10", "HPC_BRIDGE_REACH": "1", **off}
+    assert env(SimpleNamespace(TAGS=["fake", "stop"])) == off
     assert env(SimpleNamespace(TAGS=["fake"], EXTRA_ENV={"HPC_BRIDGE_TEARDOWN_WAIT_S": "1"})) == {
-        "HPC_BRIDGE_TEARDOWN_WAIT_S": "1"}
-    assert env(SimpleNamespace()) is None
+        "HPC_BRIDGE_TEARDOWN_WAIT_S": "1", **off}
+    assert env(SimpleNamespace()) == off
 
 
 def test_every_scenario_that_names_a_reach_tool_is_tagged_for_reach_work(harness_run, monkeypatch):
