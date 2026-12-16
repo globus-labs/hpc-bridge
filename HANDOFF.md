@@ -28,6 +28,26 @@ internal hostile pbs_mep slices nersc aurora stewards stewards_pbs stewards_pbs_
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
+## The value-study pilot's three product findings (2026-12-16, branch `fix/pilot-findings`) — built, hermetic gate green; no live check yet
+
+The pilot (PR #384, `Planned/Value hypotheses - pilot 2026-12.md` on its branch) found, on the fake cluster:
+1. **Esc on a login-node watch loop left it running, and the `scancel` queued behind it on the one login worker** (T4
+   of arm B, both runs). Now the login shape runs two workers (`shapes.LOGIN_WORKERS`), and a client-cancelled
+   login-node command is stopped (`server._stop_cancelled` → `session_shell.stop_command`: that command's own process
+   tree only, found by its random result key, this user's). Upgrading starts a new login user endpoint; the old one
+   runs on until the endpoint restarts.
+2. **`login_shell` met the one-time code again after `complete_preauth`**: the pin had its own `%C` socket. Now a pin
+   shares the alias's socket (`SshTarget.control_path`, `remote.alias_socket`).
+3. **The agent called 8–12 endpoint processes "one small process"**. Now `login_footprint` (`footprint.py`) is read on
+   the login node and said in connect / `ensure_endpoint_up(login)` / `status` / stop / teardown answers; the skill says
+   repeat it.
+Proofs `tests/test_login_stop_on_cancel.py` (real processes in the test's own group, as a worker runs them),
+`tests/test_one_master_after_preauth.py` (a fake `ssh` keyed as OpenSSH keys masters), `tests/test_login_footprint.py`;
+the node-side tests also pass on Linux (procps). A free fake-cluster cell, `agentic/fakecluster/bin/login_stop_cell.py`
+(no Globus: the stop on the real login node with real Slurm — the loop stopped, the `scancel` CANCELLED, another
+session and another user untouched), passed 12/12 on 2026-12-16. **Pending:** a fake-cluster re-run of
+`value_t4_bridge` (on PR #384's branch; it needs the real Globus registration) once both PRs are in.
+
 ## Lost results after a host sleep; one sign-in for a rebuild (2026-12-15, branch `feat/login-worker-recovery`) — built, hermetic gate green; no live check yet
 
 A field report (Polaris personal route, 0.1.35): after the server's laptop slept, the login shape read "allocating

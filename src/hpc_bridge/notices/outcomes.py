@@ -77,10 +77,32 @@ def _needs_confirmation_outcome(app: AppCtx, rt: ShapeRuntime) -> ShellOutcome:
 
 # A task whose call the client cancelled: the agent never saw its id, so a notice naming one says where it came from.
 _CLIENT_CANCELLED = "the command of a call the client cancelled — cancelling a call does not stop its command"
+_CANCELLED_HEAD = "the command of a call the client cancelled"
+
+
+def cancelled_words(stop: str | None) -> str:
+    """Where a client-cancelled task came from, and what became of it: on a billed block it runs on (`stop` None:
+    cancelling a call does not stop its command); on the login shape hpc-bridge stops it (`TaskHandle.stop`, the pilot
+    of 2026-12-16), said as far as its stop has told."""
+    if stop is None:
+        return _CLIENT_CANCELLED
+    if stop == "sending":
+        return f"{_CANCELLED_HEAD} — a login-node command stops with its call: hpc-bridge is stopping it"
+    if stop == "stopped":
+        return f"{_CANCELLED_HEAD} — hpc-bridge stopped it (TERM, then KILL for what ignored it)"
+    if stop == "queued":
+        return (f"{_CANCELLED_HEAD} — it had not started yet: hpc-bridge marked it to end at once, running nothing, "
+                "when it does")
+    if stop == "ended":
+        return f"{_CANCELLED_HEAD} — it had already ended when hpc-bridge's stop reached it"
+    if stop == "gone":
+        return f"{_CANCELLED_HEAD} — hpc-bridge's stop found it no longer running"
+    why = stop.split(":", 1)[1].strip() if ":" in stop else stop
+    return f"{_CANCELLED_HEAD} — hpc-bridge could not stop it ({why}), so it may still be running"
 
 
 def _busy_session_outcome(task_id: str | None, shape: str, session_id: str, *, client_cancelled: bool = False,
-                          internal: bool = False) -> ShellOutcome:
+                          internal: bool = False, stop: str | None = None) -> ShellOutcome:
     """The refusal of a second command on a session whose first still runs: a poll handle (`task_id`), or a call still
     inside its sync-wait (None: it has no task id yet — parallel tool calls on one session)."""
     if task_id is None:
@@ -97,7 +119,7 @@ def _busy_session_outcome(task_id: str | None, shape: str, session_id: str, *, c
             notice=(f"{BUSY_INTERNAL_HEAD}: an earlier scheduler command of hpc-bridge's own "
                     f"(task_id={task_id!r}) is still running in its login session. Try again in a little while."),
         )
-    origin = f": {_CLIENT_CANCELLED}" if client_cancelled else ""
+    origin = f": {cancelled_words(stop)}" if client_cancelled else ""
     return ShellOutcome(
         phase="failed",
         block_state="warm",
@@ -117,7 +139,7 @@ def _reserved_session_outcome(session_id: str) -> ShellOutcome:
 def _running_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, client_cancelled: bool = False,
                      reset: bool = False, block_state: BlockState = "warm",
                      block_left_s: float | None = None, kills: bool = True,
-                     from_start: bool = False) -> ShellOutcome:
+                     from_start: bool = False, stop: str | None = None) -> ShellOutcome:
     """`block_state`: "cold" once the block it went to was released under it (the shape is gone). `block_left_s`: what
     is left of the block's walltime (`_block_left_s`), when its start is known — a task never outlives its block —
     counted from its job's start as the scheduler reports it (`from_start`: `Block.scheduler_start`), else from its
@@ -125,7 +147,12 @@ def _running_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, client_canc
     `kills`: a billed shape's ceiling kills the task (runner._under_ceiling); the free login shape's only stops the
     worker waiting for it."""
     state = "the reset is still queued or running" if reset else "still running"
-    why = f"({_CLIENT_CANCELLED})" if client_cancelled else f"past the ~{int(SYNC_WAIT_S)}s sync-wait"
+    if client_cancelled and stop is not None:   # a login-node command hpc-bridge stops with its call
+        return ShellOutcome(
+            phase="running", block_state=block_state, task_id=task_id,
+            notice=f"{state} ({cancelled_words(stop)}). Poll for its result with poll_task({task_id!r}).",
+        )
+    why = f"({cancelled_words(stop)})" if client_cancelled else f"past the ~{int(SYNC_WAIT_S)}s sync-wait"
     if not kills:
         runs = (f"On the free login shape it is not killed at a ceiling: past ~{int(ceiling_s)}s the worker stops "
                 "waiting for it and answers exit 124, while the command itself runs on to its end")

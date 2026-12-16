@@ -11,6 +11,10 @@ from __future__ import annotations
 from typing import Any
 
 SHAPES = ("login", "compute")
+# The login shape's workers (`shape_config`): one for a command of the agent's, one more so hpc-bridge's own short
+# commands never wait behind it. Changing it gives the login shape a new user endpoint (the web service keys one on
+# its config): an endpoint stood up before keeps its old one running until the endpoint restarts.
+LOGIN_WORKERS = 2
 # The shapes a facility's own multi-user endpoint serves (MEPFacility.supported_shapes): its schema refuses the login
 # shape's LocalProvider block. What a facility route can do is read from these (catalog.entry.route_can).
 FACILITY_ENDPOINT_SHAPES = ("compute",)
@@ -28,11 +32,18 @@ def shape_config(shape: str, **overrides: Any) -> dict[str, Any]:
     string (so "PBSProProvider" becomes '"PBSProProvider"') — a template
     `{% if provider_type == 'PBSProProvider' %}` then silently drops the provider block.
     Bools pass through the sanitizer unchanged. The `compute` shape does NOT pin a
-    provider_type: the per-scheduler template supplies it (SlurmProvider / PBSProProvider)."""
+    provider_type: the per-scheduler template supplies it (SlurmProvider / PBSProProvider).
+
+    The login shape runs LOGIN_WORKERS workers: one more than a command needs, so hpc-bridge's own short commands (a
+    cancel's scancel/qdel, the stop's release, the meter's read, the stop of a command whose call was cancelled) do
+    not wait behind an agent command still running there (the pilot of 2026-12-16: a watch loop held the one worker,
+    and the scancel queued behind it until the job ended). Two workers cannot clobber one session: its cwd and env live
+    in files, and the server never sends a second command to a session whose first still runs
+    (server._ready_session)."""
     if shape == "login":
         base: dict[str, Any] = {
             "provider_type": "LocalProvider",
-            "max_workers_per_node": 1,
+            "max_workers_per_node": LOGIN_WORKERS,
             "compute": False,
         }
     elif shape == "compute":

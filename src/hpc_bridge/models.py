@@ -621,8 +621,25 @@ class _OmitsNullReason(ToolAnswer):
     @model_serializer(mode="wrap")
     def _omit_null_reason(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         out = handler(self)
-        if isinstance(out, dict) and out.get("reason") is None:
-            out = {k: v for k, v in out.items() if k != "reason"}
+        if isinstance(out, dict):   # (and the login footprint, where an answer has one: `_OmitsNullFootprint`)
+            out = {k: v for k, v in out.items() if not (k in _OMITTED_WHEN_NULL and v is None)}
+        return cast("dict[str, Any]", out)
+
+
+# The fields an answer leaves out when they are None: a refusal's `reason` (_OmitsNullReason) and the login-node
+# footprint (_OmitsNullFootprint, the value-study pilot of 2026-12-16), so an answer that has neither carries neither.
+_OMITTED_WHEN_NULL = frozenset({"reason", "login_footprint"})
+
+
+class _OmitsNullFootprint(ToolAnswer):
+    """An answer with a `login_footprint` (LoginFootprint), left out when it is None — an answer on a facility endpoint,
+    or one with no read of the login node, carries no new field (as _OmitsNullReason does for `reason`)."""
+
+    @model_serializer(mode="wrap")
+    def _omit_null_footprint(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        out = handler(self)
+        if isinstance(out, dict) and out.get("login_footprint", 0) is None:
+            out = {k: v for k, v in out.items() if k != "login_footprint"}
         return cast("dict[str, Any]", out)
 
 
@@ -719,6 +736,29 @@ class SizingCandidate(BaseModel):
     cores: int
     memory_gb: float | None = None
     concurrency: int
+
+
+class LoginFootprint(BaseModel):
+    """hpc-bridge's own processes on the login node, as ONE read there counted them (hpc_bridge.footprint; the
+    value-study pilot, 2026-12-16): its endpoint stays there between commands by design. `processes` counts the
+    endpoint's manager, its user endpoints, their interchanges, the worker pools (`pool_processes`: each pool and its
+    workers and helpers) and the launch shells that started them, plus any `other` process under them. `commands`:
+    commands running there at the read (an agent's or hpc-bridge's own; the read itself not counted), which end with
+    their work. `node`: the login node read; `read_at`: when (ISO-8601 UTC). `words`: all of it in one sentence — what
+    to tell the user, as it is."""
+
+    node: str
+    processes: int
+    managers: int = 0
+    user_endpoints: int = 0
+    interchanges: int = 0
+    worker_pools: int = 0
+    pool_processes: int = 0
+    launch_shells: int = 0
+    other: int = 0
+    commands: int = 0
+    read_at: str
+    words: str
 
 
 class BlockFacts(BaseModel):
@@ -857,6 +897,10 @@ class EndpointStatus(_OmitsNullReason):
     # meanwhile) and whose build has failed since — on the answer that first reports it (once): its key, name and
     # `error`. `env` stays the session's (unchanged).
     env_failed: EnvInfo | None = None
+    # an endpoint hpc-bridge stood up over SSH (the value-study pilot, 2026-12-16): its own processes on the login node,
+    # from one read there (LoginFootprint) — on the call that brings the login node up, a stop's answer (what is LEFT
+    # there: the endpoint stays for reuse) and a teardown's (read after it). Left out when None: no such read.
+    login_footprint: LoginFootprint | None = None
     # (not on the wire) the block part refused this call's arguments and set nothing — so the env asked with them is
     # not applied either (block environments, review R2-S1: never read from the notice's words)
     _nothing_set: bool = PrivateAttr(default=False)
@@ -968,7 +1012,7 @@ class LedgerEntry(BaseModel):
     env: str | None = None   # block environments: the env a batch or job runs in, in a few words
 
 
-class BatchStatus(ToolAnswer):
+class BatchStatus(_OmitsNullFootprint):
     """run_batch's and status's answer.
 
     phase: `admitting` — rows go to the confirmed block as window slots free; `waiting` — accepted, nothing admitted
@@ -1021,6 +1065,9 @@ class BatchStatus(ToolAnswer):
     campaign: CampaignInfo | None = None
     # swarm phase 3: a `swm-…` id's swarm (kind "swarm"): its job and its nodes
     swarm: SwarmStatus | None = None
+    # status() with no id, on an endpoint hpc-bridge stood up over SSH whose login node is up: hpc-bridge's own
+    # processes there, from one read (LoginFootprint; reused for a minute). Left out when None.
+    login_footprint: LoginFootprint | None = None
 
 
 class BlockLeft(BaseModel):
@@ -1359,7 +1406,7 @@ class RouteSummary(BaseModel):
     quick_start: str | None = None
 
 
-class ConnectFacilityResult(ToolAnswer):
+class ConnectFacilityResult(_OmitsNullFootprint):
     # needs_account: the facility is bound (an SSH facility's login node is up); `block` holds the first block's terms
     # and `allocations` the choices where the facility lists them -> ask the user, then ensure_endpoint_up(account=…).
     # provisioning: login node still warming (call again). needs_facility_details: not in the catalog
@@ -1415,6 +1462,9 @@ class ConnectFacilityResult(ToolAnswer):
     # phase="choose_route": the facility's routes, each with what it can do and what it needs. Empty otherwise.
     routes: list[RouteSummary] = []
     notice: str | None = None
+    # the login node up on an endpoint hpc-bridge stood up over SSH: hpc-bridge's own processes there, from one read
+    # (LoginFootprint; the value-study pilot, 2026-12-16). Left out when None.
+    login_footprint: LoginFootprint | None = None
 
 
 class LoginStatus(ToolAnswer):

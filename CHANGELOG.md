@@ -6,6 +6,48 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **Esc on a login-node command stops it, and a cancel never queues behind it** (the value-study pilot of 2026-12-16,
+  product finding 1 — T4 of arm B failed both times; vault `Modules/session_shell.md`, `server.md`, `shapes.md`,
+  `Planned/Value hypotheses - pilot 2026-12.md`; proof `tests/test_login_stop_on_cancel.py`). Old → new:
+  - the agent watched a batch job with a long `run_shell(shape="login")` loop; the user pressed Esc; the call ended
+    but the loop ran on (#175 keeps a cancelled call's command running, tracked), and the login shape had ONE worker,
+    so the `scancel` sent next — even from a session of its own — queued behind the loop and the job ran to DONE →
+    the login shape runs **two workers** (`shapes.LOGIN_WORKERS`): one for an agent command, one more so hpc-bridge's
+    own short commands (a cancel's scancel/qdel, the stop's release, the meter's read, the stop below) never wait
+    behind it. A session is still one shell: its cwd and env live in files, and the server never sends a second
+    command to a session whose first still runs.
+  - nothing could stop the loop → **a login-node command stops with its call**: a client cancel (Esc, a client
+    timeout) of an agent's `run_shell(shape="login")` sends `session_shell.stop_command` on the free worker, in
+    hpc-bridge's reserved control session (`server._stop_cancelled`). It stops ONLY that command: the wrapper leaves
+    its pid in the command's own results dir, and the stop kills that process only while it is this user's and its
+    command line carries that command's random key, then its process tree — frozen first, TERM, KILL after 3 s for
+    what ignored it; the command's rc reads 143. A command still queued when its call was cancelled ends at once,
+    having run nothing (a stop marker). Every answer naming the task says what the stop did ("hpc-bridge stopped it",
+    "it had not started…", "could not stop it (…), so it may still be running"). A command on a billed block still
+    runs on when its call is cancelled (#175, unchanged); a held hand submit (reach) is never stopped mid-adoption.
+  - **upgrading:** the login shape's config changed, so the web service starts a NEW login user endpoint for it; an
+    endpoint stood up before keeps its old one-worker user endpoint running beside it until the endpoint restarts
+    (`teardown_endpoint`, then `connect_facility`; the footprint below counts both).
+- **After a one-time code, `login_shell` and every other ssh ride the one shared connection** (the pilot, product
+  finding 2; vault `Modules/facility-remote.md`, `connect.md`; proof `tests/test_one_master_after_preauth.py`). Old →
+  new: `complete_preauth` opened the ControlMaster for the alias (`login`), the bring-up pinned the login node it
+  started on (`login02.hpcb.test`, a HostName override), and OpenSSH's `%C` hashes the HostName — another socket, so
+  `login_shell` opened a new connection and met the second factor again → a pinned target carries the ALIAS's own
+  socket as a literal path (`SshTarget.control_path`, worked out by one local `ssh -G` when the pin is made:
+  `remote.alias_socket`): one master per sign-in for `login_shell`, the bootstrap, the teardown and the SSH ride. The
+  pin still decides where a NEW connection lands, and every step that must run on the endpoint's node checks the node
+  first, as before; a master on another node no longer drops a good pin (it may be the alias's, which says nothing of
+  the pin). Where `ssh -G` cannot say, the pin keeps its own `%C` socket, as before.
+- **hpc-bridge states its own login-node footprint as measured** (the pilot's H9 and product finding 4: the agent said
+  "a small process" was left while 8–12 were; vault `Modules/footprint.md`; proof `tests/test_login_footprint.py`).
+  New `login_footprint` (`LoginFootprint`: the node, the endpoint's processes by role — manager, user endpoints,
+  interchanges, worker pools and their processes, launch shells — and the commands running there, with `words` to
+  repeat) on the answers that matter: the login node up (`connect_facility`, `ensure_endpoint_up(shape="login")`),
+  `status` (no id), `stop_endpoint` ("Left on the login node: …") and `teardown_endpoint` (read after it). One read
+  (`footprint.script`: one `ps` on the node) over the free login shape when it is already up — never bringing it up,
+  never a sign-in — reused for a minute; the teardown's rides its own connection after its steps. Left out when there
+  is no read. The skill tells the agent to repeat those words and never estimate; its own "a free login-node process"
+  is now "processes".
 - **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
   (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
   `notices.md`, `jobs.md`, `meter.md`, `facility-remote.md`, `connect.md`, `swarm_sched.md`, `Concepts/Warmth, the

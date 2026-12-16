@@ -169,6 +169,10 @@ def _no_client_view_in_unit_tests(monkeypatch, request):
     from hpc_bridge.facility import remote
 
     monkeypatch.setattr(remote, "_SSH_SEEN", {})   # what `ssh -G` answered: each test starts with none
+    # a pin's shared socket is the alias's as `ssh -G` works it out (`remote.alias_socket`): none here, so a pin keeps
+    # its own `%C` socket unless a test gives it one (or runs the real `ssh -G`: marked `real_alias_socket`)
+    if not request.node.get_closest_marker("real_alias_socket"):
+        monkeypatch.setattr(remote, "alias_socket", lambda target: None)
     if request.node.get_closest_marker("client_view"):
         return
 

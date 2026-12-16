@@ -363,9 +363,118 @@ _RESULT_KEY = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # (runner.KILL_GRACE_S) and a little more.
 KILL_MARGIN_S = 10
 
+# -- stopping one command (the pilot of 2026-12-16, product finding 1) ------------------------------------------------
+# An agent's login-node command whose call the client cancelled (Esc) kept running on the login shape's worker, and the
+# cancel that followed queued behind it. A STOPPABLE command (`wrap(stoppable=True)`) leaves its wrapper's pid in its
+# own results dir (`results/<key>/pid`) and, before anything else runs, checks for a stop marker there (`results/<key>/
+# stop`): one already there (its call cancelled while it was still queued) ends it at once, rc 143, having run nothing.
+# `stop_command` is the other half, sent on a channel of hpc-bridge's own: the marker FIRST, then the pid — so a wrapper
+# that starts in between sees the marker, and one that started before is found by its pid. It kills only that
+# command: the process its pid file names, and only while that process is this user's AND its command line names this
+# command's own results dir (its random key: no other command's wrapper carries it, so a recycled pid is never
+# taken), and then only that process's descendants — frozen first (STOP), so none can fork or exit in between; TERM,
+# then, after STOP_GRACE_S, KILL for the ones still there as they were (the same pid with the same command line). The
+# wrapper itself is KILLed last (it would run the rest of the command), and the command's rc reads 143. A process it
+# started that left the tree before the stop (a daemon that detached itself) is no longer the command's and is left.
+STOP_MARK = "HPCB_STOP"
+STOP_GRACE_S = 3
+_STOP_HEAD = ("printf '%s\\n' \"$$\" >| @@SD@@/results/@@KEY@@/pid 2>/dev/null\n"
+              "if [ -e @@SD@@/results/@@KEY@@/stop ]; then\n"
+              f"  printf '{STOP_MARK} stopped before it started: its call was cancelled\\n' >&2; exit 143\n"
+              "fi\n")
+_STOP_SH = r"""__hb_d=@@SD@@/results/@@KEY@@
+umask 077; mkdir -p "$__hb_d" 2>/dev/null
+if ! : >| "$__hb_d/stop" 2>/dev/null; then echo "@@MARK@@ FAILED cannot write its stop marker"; exit 0; fi
+if [ -e "$__hb_d/rc" ]; then echo "@@MARK@@ ENDED"; exit 0; fi
+__hb_p=$(cat "$__hb_d/pid" 2>/dev/null)
+case "$__hb_p" in ""|*[!0-9]*) echo "@@MARK@@ QUEUED"; exit 0;; esac
+__hb_me=$(id -u)
+# the one process the pid file names, only while it is ours and its command line names this command's results dir
+__hb_is() {
+  __hb_w=$(ps -ww -o uid= -o args= -p "$1" 2>/dev/null)
+  case "$__hb_w" in *"/results/@@KEY@@/"*) ;; *) return 1;; esac
+  [ "$(printf '%s\n' "$__hb_w" | awk '{ print $1; exit }')" = "$__hb_me" ]
+}
+if ! __hb_is "$__hb_p"; then
+  if [ -e "$__hb_d/rc" ]; then echo "@@MARK@@ ENDED"; else echo "@@MARK@@ GONE"; fi
+  exit 0
+fi
+# every process's pid, parent and command line, read once a round (ps prints each on one line: a newline in a command
+# line reads as a space on Linux, as \012 on BSD)
+__hb_table() { ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null; }
+# the descendants of $1 in the table on stdin, each as "pid<TAB>command line"
+__hb_tree() {
+  awk -v r="$1" '{ p = $1; a = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]?/, "", a); kid[$2] = kid[$2] " " p; args[p] = a }
+    END { n = split(kid[r], s, " "); i = 1
+          while (i <= n) { x = s[i++]; printf "%s\t%s\n", x, args[x]; m = split(kid[x], c, " ")
+                           for (j = 1; j <= m; j++) s[++n] = c[j] } }'
+}
+# frozen first, the wrapper and then its tree, until a round finds no one new: nothing forks or exits meanwhile
+kill -STOP "$__hb_p" 2>/dev/null
+__hb_t=""; __hb_i=0
+while [ "$__hb_i" -lt 8 ]; do
+  __hb_i=$((__hb_i + 1))
+  __hb_n=$(__hb_table | __hb_tree "$__hb_p")
+  [ -n "$__hb_n" ] && kill -STOP $(printf '%s\n' "$__hb_n" | cut -f1) 2>/dev/null
+  [ "$__hb_n" = "$__hb_t" ] && break
+  __hb_t=$__hb_n
+done
+__hb_k=0
+if [ -n "$__hb_t" ]; then
+  __hb_tp=$(printf '%s\n' "$__hb_t" | cut -f1)
+  __hb_k=$(printf '%s\n' "$__hb_tp" | wc -l | tr -d ' ')
+  __hb_tf=$(mktemp "${TMPDIR:-/tmp}/hpcb-stop.XXXXXX" 2>/dev/null) && printf '%s\n' "$__hb_t" >| "$__hb_tf" \
+    || __hb_tf=""
+  kill -TERM $__hb_tp 2>/dev/null; kill -CONT $__hb_tp 2>/dev/null
+  __hb_e=$(( $(date +%s) + @@GRACE@@ ))
+  while :; do
+    # the ones still there as they were frozen: the same pid with the same command line (else: still under the wrapper)
+    if [ -n "$__hb_tf" ]; then
+      __hb_l=$(__hb_table | awk 'NR == FNR { want[$0] = 1; next }
+        { p = $1; a = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]?/, "", a); if ((p "\t" a) in want) print p }' \
+        "$__hb_tf" -)
+    else
+      __hb_l=$(__hb_table | __hb_tree "$__hb_p" | cut -f1)
+    fi
+    [ -z "$__hb_l" ] && break
+    if [ "$(date +%s)" -ge "$__hb_e" ]; then kill -KILL $__hb_l 2>/dev/null; break; fi
+    sleep 0.2 2>/dev/null || sleep 1
+  done
+  [ -n "$__hb_tf" ] && rm -f "$__hb_tf"
+fi
+[ -e "$__hb_d/rc" ] || printf '143\n' >| "$__hb_d/rc" 2>/dev/null
+__hb_is "$__hb_p" && kill -KILL "$__hb_p" 2>/dev/null
+echo "@@MARK@@ DONE $__hb_k"
+"""
+
+
+def stop_command(session: Session, result_key: str) -> str:
+    """The script that stops ONE stoppable command (`wrap(stoppable=True)`): `session`'s command with `result_key`
+    — never another's (the block comment above). Its last line is `HPCB_STOP <verdict>`: DONE <n> (stopped; n
+    processes under its wrapper were sent TERM), QUEUED (it had not started: the marker ends it when it does), ENDED (it
+    had already ended), GONE (its wrapper is not there, and it left no exit status: nothing was killed), or FAILED
+    (the marker could not be written: nothing was done)."""
+    if not _RESULT_KEY.match(result_key):
+        raise ValueError(f"invalid result key {result_key!r}")
+    return (_STOP_SH.replace("@@SD@@", session.quoted_state_dir()).replace("@@KEY@@", result_key)
+            .replace("@@MARK@@", STOP_MARK).replace("@@GRACE@@", str(STOP_GRACE_S)))
+
+
+_STOP_VERDICT = re.compile(rf"^{STOP_MARK} (DONE|QUEUED|ENDED|GONE|FAILED)\b(.*)$", re.M)
+
+
+def stop_verdict(stdout: str | None) -> tuple[str, str] | None:
+    """`stop_command`'s verdict and the rest of its line, read from its output (the LAST such line); None when it
+    printed none (it did not run to its end)."""
+    found = _STOP_VERDICT.findall(stdout or "")
+    if not found:
+        return None
+    verdict, rest = found[-1]
+    return verdict.lower(), rest.strip()
+
 
 def wrap(command: str, session: Session, *, guard: Guard | None = None, result_key: str | None = None,
-         env_sh: str | None = None, kill_after_s: float | None = None) -> str:
+         env_sh: str | None = None, kill_after_s: float | None = None, stoppable: bool = False) -> str:
     """Wrap a command so cwd and env persist across calls (invisible to the model).
 
     ``guard``: the scheduler job the command must run in (the confirmed block's) and this dispatch's nonce. On any
@@ -375,6 +484,10 @@ def wrap(command: str, session: Session, *, guard: Guard | None = None, result_k
     ``env_sh``: the session's env (block environments: envs.activation_sh), run after the session's own .env and before
     the command; nothing it changed is persisted (`_ENV_KEEP`). When it refuses (the env gone, another architecture,
     the user's line failed) it exits envs.ENV_RC before the command, and the session's cwd and env stay as they were.
+
+    ``stoppable`` (needs ``result_key``): the wrapper leaves its pid in the command's results dir and ends at once,
+    rc 143, when a stop marker is already there — so `stop_command` can stop this command, and only this one. A stopped
+    command persists nothing: the session's cwd and env stay as they were before it.
 
     The command is base64-encoded and decoded+`eval`'d in the *current* shell, so
     arbitrary shell (brace groups, quotes, ``${VAR}``) cannot textually break out of
@@ -397,6 +510,10 @@ def wrap(command: str, session: Session, *, guard: Guard | None = None, result_k
         tee = _RESULT_TEE.replace("@@KEY@@", result_key)
         rc = _RESULT_RC.replace("@@KEY@@", result_key)
     head = f"mkdir -p {sd}/results/{result_key}\n{rc}" if result_key is not None else ""
+    if stoppable:
+        if result_key is None:
+            raise ValueError("a stoppable command needs a result key")
+        head += _STOP_HEAD.replace("@@KEY@@", result_key)
     if result_key is not None and kill_after_s is not None:
         # a billed shape's ceiling kills the command, and its shell with it, before the EXIT trap can write rc: the
         # epoch past which it cannot be running any more, so a read after the service's window can end (batch). Only

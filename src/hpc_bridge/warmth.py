@@ -85,7 +85,7 @@ from .lifecycle import BlockState, EndpointState, ProvisionResult, ensure_warm
 from .login import NO_LOGIN, LoginExpiredError, LoginNeededError
 from .models import ShellOutcome, Submission
 from .notices.block import _submit_rejection_cause
-from .notices.outcomes import _with_submission_notice
+from .notices.outcomes import _with_submission_notice, cancelled_words
 from .notices.phrases import personal_route_pointer
 from .notices.spend import _spend_floor_guidance, _terms_line
 from .runner import (
@@ -3141,6 +3141,9 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
         _note_dispatch(current, out, at=handle.done_at)
     else:
         out.block_state = "cold"  # its block was released, switched away from, or ended while it ran
+    if handle.client_cancelled and handle.stop is not None:   # a login-node command stopped with its call: said so
+        note = f"This is {cancelled_words(handle.stop)}."
+        out.notice = f"{out.notice} {note}" if out.notice else note
     return _with_submission_notice(out, handle.submission, handle.shape)
 
 def _finished_outcome(handle: TaskHandle) -> ShellOutcome:

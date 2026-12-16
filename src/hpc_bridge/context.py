@@ -436,9 +436,16 @@ class TaskHandle:
     # for recent activity on the idle clock (0.1.18).
     done_at: float | None = None
     # The client cancelled the call that dispatched it, inside its sync-wait (Esc in Claude Code → MCP
-    # notifications/cancelled). Cancelling a call does not cancel the command — it runs on the block — so it is
-    # tracked like any running task; the flag only makes the notices say where a task id the agent never saw came from.
+    # notifications/cancelled). On a billed block cancelling a call does not cancel the command — it runs on the block —
+    # so it is tracked like any running task; the flag makes the notices say where a task id the agent never saw came
+    # from. On the login shape hpc-bridge stops it too (`stop`).
     client_cancelled: bool = False
+    # A client-cancelled login-shape command's stop (server._stop_cancelled; the pilot of 2026-12-16): None — none asked
+    # (any other task); "sending" — on its way; else what the stop said: "stopped", "queued" (it had not started: it
+    # ends, having run nothing, when it does), "ended" (it had ended by itself), "gone", or "failed: <why>" — and
+    # "unsent: <why>" when the stop could not be sent, "unknown: <why>" when it went and no verdict came back. The
+    # command's own result still comes back through the task as any does.
+    stop: str | None = None
     # The shape runtime it was dispatched on. A stop can release the block (and drop that runtime) while a sent task
     # still runs; its result is then noted nowhere — never on a rebuilt or newer runtime. None: the shape's current one.
     runtime: ShapeRuntime | None = field(default=None, repr=False, compare=False)
@@ -712,6 +719,13 @@ class AppCtx:
     # A teardown whose login-node ops (gce stop + delete over SSH) outlived one tool call's wait: the ops run on in
     # this task; the next teardown_endpoint call reports its result (or waits again). See server._teardown_endpoint.
     teardown_task: asyncio.Task[Any] | None = None
+    # The stops of client-cancelled login-shape commands still on their way (server._start_stop): kept so none is
+    # garbage-collected mid-flight, each removed when it ends.
+    stop_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    # The last read of hpc-bridge's own footprint on the login node (server._login_footprint): (endpoint id,
+    # time.monotonic() of the read, the LoginFootprint) — reused for FOOTPRINT_REUSE_S, so a status polled often reads
+    # it once.
+    footprint: tuple[str, float, Any] | None = None
     # The endpoint `teardown_task` was started for, and how its block release went (None = still releasing,
     # True = confirmed, False = dispatched but NOT confirmed) — a finished result is replayed only for the endpoint
     # it belongs to, and the interim `tearing_down` notice says what is true of the release (review 2026-10-05).

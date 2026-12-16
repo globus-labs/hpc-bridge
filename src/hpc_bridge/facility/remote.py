@@ -32,8 +32,9 @@ from globus_compute_sdk.sdk.auth.token_storage import (
     _resolve_namespace,
 )
 
+from .. import footprint as _footprint
 from ..credentials import build_minimal_storage_db
-from ..models import AllocationUnits, PartitionShape
+from ..models import AllocationUnits, LoginFootprint, PartitionShape
 from ..profile import Profile
 from ..state import EndpointRecord, LoginNodeStore
 
@@ -103,6 +104,13 @@ class SshTarget:
     # binding._slurm_facility), kept so nothing has to run ssh again to know it — a bug report scrubs it as a host the
     # session knows (issue_report). None: not read (an env-set user, a test).
     ssh_hostname: str | None = None
+    # After a pin: the ALIAS's own ControlMaster socket, as a literal path (`ssh -G` of the alias: `alias_socket`), so
+    # the pinned target shares the one master of this sign-in — the one the user's sign-in opened for the alias, or
+    # one the pinned target opens there itself (its HostName override still decides where a NEW connection lands).
+    # `%C` hashes the HostName, so without it the pin was another socket: after a one-time code opened the alias's
+    # master, login_shell went to the pinned node over a new connection and met the second factor again (the
+    # value-study pilot, 2026-12-16, product finding 2). None: `{control_dir}/%C` (unpinned, or not resolvable).
+    control_path: str | None = None
 
     def __post_init__(self) -> None:
         # Defence in depth behind the model validators: never let a "-…" or whitespace host reach argv.
@@ -118,10 +126,10 @@ class SshTarget:
         return ["-o", f"HostName={self.host}"] if self._pinned() else []
 
     def _control_path(self) -> str:
-        # %C hashes localhost/HostName/port/user/ProxyJump: short (fits macOS' ~104-char socket-path limit) and
-        # auto-distinct after `rebind` overrides HostName, so the alias master and the pinned-node master land on
-        # separate sockets with no bookkeeping.
-        return f"{self.control_dir}/%C"
+        # %C hashes localhost/HostName/port/user/ProxyJump: short (fits macOS' ~104-char socket-path limit). A pin
+        # overrides the HostName, so a pinned target carries the alias's own socket instead (`control_path`): one
+        # master per sign-in, whichever target rides it.
+        return self.control_path or f"{self.control_dir}/%C"
 
     def argv(self, remote_cmd: str) -> list[str]:
         # Never-prompt (BatchMode fails fast instead of hanging on a password/MFA prompt). With an
@@ -364,6 +372,21 @@ def _alias_answers(route: SshRoute) -> bool | None:
     if route.proxied or not route.hostname:
         return None
     return _tcp_answers(route.hostname, route.port)
+
+
+def alias_socket(target: Any) -> str | None:
+    """The literal ControlMaster socket of `target`'s ALIAS — the target with no pin (the alias itself, no HostName
+    override) — as the client's ssh works it out (`SshTarget.resolved_control_path`: one local `ssh -G`, no
+    connection). What a pinned target shares (`SshTarget.control_path`, set by `RemoteEndpointCLI.rebind`). None with
+    multiplexing off or when ssh cannot say: the pin then keeps its own `%C` socket, as before. Blocks up to 10 s."""
+    alias = getattr(target, "ssh_alias", None) or getattr(target, "host", None)
+    if not alias or not getattr(target, "control_dir", None) or not isinstance(target, SshTarget):
+        return None
+    try:
+        return replace(target, host=alias, ssh_alias=None, host_key_alias=None, control_path=None
+                       ).resolved_control_path()
+    except Exception:  # noqa: BLE001 - nothing known: the pin's own socket, as before
+        return None
 
 
 def _is_pinned(target: Any) -> bool:
@@ -897,6 +920,17 @@ class RemoteEndpointCLI:
             m = re.search(rf"{_WRONG_NODE}(\S*)", err or "")
             if m:
                 raise WrongLoginNode(m.group(1) or "an unnamed node", self.login_node)
+
+    async def footprint(self, endpoint_id: str) -> LoginFootprint | None:
+        """hpc-bridge's processes of endpoint `endpoint_id` on the login node this target reaches
+        (hpc_bridge.footprint): ONE read over SSH, on the connection the caller's own steps went over (the
+        teardown's, after them: no new sign-in where that connection is a shared one). None when it cannot be read —
+        nothing is then said."""
+        try:
+            rc, out, _err = await ssh_exec(self.target, _footprint.script(endpoint_id), timeout=_TEARDOWN_SSH_S)
+        except Exception:  # noqa: BLE001 - a footprint is said only as read
+            return None
+        return _footprint.parse(out) if rc == 0 else None
 
     async def node_over_master(self, target: SshTarget) -> str | None:
         """The login node an ALREADY OPEN ControlMaster for `target` reaches (`uname -n` over it), else None. Never a
@@ -1509,13 +1543,18 @@ class RemoteEndpointCLI:
     def rebind(self, host: str, route: SshRoute | None = None) -> None:
         """Pin this CLI to a specific login node — `host`, as `_routable_pin` returned it — for reconnect and teardown.
         ssh still connects to the ALIAS, with only its HostName overridden (`SshTarget.ssh_alias`): the alias's Port,
-        User, ProxyJump and IdentityFile still apply, and its ControlMaster is keyed apart from the pinned one's (%C).
-        The host KEY is still checked against the name the user trusted (HostKeyAlias), so a pin cannot redirect to a
-        different machine. known_hosts keys it by the RESOLVED HostName (`globus1` stores its key under
-        `globus1.cs.uchicago.edu`: live 2026-09-04) — `[HostName]:port` off port 22 — hence `ssh -G` (`route`)."""
+        User, ProxyJump and IdentityFile still apply. Its ControlMaster is the ALIAS's own socket (`alias_socket`,
+        `SshTarget.control_path`): one master for the sign-in, so a one-time code the user gave for the alias serves
+        every later ssh to the pinned node too (the value-study pilot, 2026-12-16) — the pin decides only where a NEW
+        connection lands, and every step that must run on the endpoint's node checks the node it reached first
+        (`_node_check`). The host KEY is still checked against the name the user trusted (HostKeyAlias), so a pin cannot
+        redirect to a different machine. known_hosts keys it by the RESOLVED HostName (`globus1` stores its key under
+        `globus1.cs.uchicago.edu`: live 2026-09-04) — `[HostName]:port` off port 22 — hence `ssh -G` (`route`).
+        Blocks for one local `ssh -G` (no connection): call it off the event loop."""
         alias = self.target.ssh_alias or self.target.host
         trusted = self.target.host_key_alias or (route or _ssh_route(alias)).known_hosts_name
-        self.target = replace(self.target, host=host, ssh_alias=alias, host_key_alias=trusted)
+        socket = self.target.control_path or alias_socket(self.target)
+        self.target = replace(self.target, host=host, ssh_alias=alias, host_key_alias=trusted, control_path=socket)
 
 
 # The COMPUTE user endpoint (both templates) exits once idle (`idle_heartbeats_soft`, Profile.uep_idle_heartbeats;
@@ -2259,7 +2298,8 @@ class SlurmFacility:
             if not pinned or not self.alias or not _UNREACHABLE.search(str(exc)):
                 raise
             dead = target.host
-        self.cli.target = replace(target, host=self.alias, host_key_alias=None, ssh_alias=None)  # as before a pin
+        self.cli.target = replace(target, host=self.alias, host_key_alias=None, ssh_alias=None,  # as before a pin
+                                  control_path=None)
         self.cli.venv_ready = None
         self._past_dead_pin = dead
         try:
@@ -2426,8 +2466,8 @@ class SlurmFacility:
             # later control-plane ops — above all teardown — reach THIS node instead of
             # the round-robin alias. Without this, `stop` hits a different login node,
             # the daemon survives, and the endpoint is orphaned (the very failure the
-            # login-node pin exists to prevent).
-            self.cli.rebind(host)
+            # login-node pin exists to prevent). Off the loop: the pin reads the alias's socket (`ssh -G`).
+            await asyncio.to_thread(self.cli.rebind, host)
         return EndpointHandle(endpoint_id=eid, name=name, login_host=host, login_node=node)
 
     async def teardown(self, endpoint_id: str, *, wipe_credentials: bool = False) -> dict[str, Any]:
@@ -2568,13 +2608,22 @@ class SlurmFacility:
         target = getattr(self.cli, "target", None)
         ssh_kept = (shlex.join(target.control_argv("exit"))
                     if target is not None and getattr(target, "control_dir", None) else "")
+        # what of the endpoint is still on that login node, read after the teardown's steps over their own connection
+        # (the value-study pilot, 2026-12-16: the answer says it as measured) — only once the manager is known stopped
+        left = None
+        read = getattr(self.cli, "footprint", None)
+        if stopped is True and callable(read):
+            try:
+                left = await read(endpoint_id)
+            except Exception:  # noqa: BLE001 - a footprint is said only as read
+                left = None
         error = "" if stopped else said_end(err or "")
         if stopped is False and not (shutting_down or stuck) and not getattr(self.cli, "login_node", None):
             error += (" — no login node is recorded for this endpoint (it was started before hpc-bridge recorded "
                       "one), so hpc-bridge cannot tell whether this ssh reached the node its manager runs on; on a "
                       "login pool behind a load balancer a stop sent to another node fails this way")
         return {"stopped": stopped, "deleted": deleted, "credentials_wiped": wiped, "ssh_kept": ssh_kept,
-                "ssh_failed": False, "error": error,
+                "ssh_failed": False, "error": error, **({"footprint": left} if left is not None else {}),
                 "delete_error": delete_error, **({"record_error": record_error} if record_error else {}),
                 **({"credentials_unknown": True} if seed_unknown else {}),
                 # how long after its stop the manager was last read running, whether gce said it signalled it, whether
@@ -2625,7 +2674,7 @@ class SlurmFacility:
         """The CLI's target with no pin: the user's alias itself, as before a pin."""
         target = self.cli.target
         alias = self.alias or target.ssh_alias or target.host
-        return replace(target, host=alias, host_key_alias=None, ssh_alias=None)
+        return replace(target, host=alias, host_key_alias=None, ssh_alias=None, control_path=None)
 
     async def open_master(self, kept: Mapping[str, Any] | None = None, *,
                           deadline: float | None = None) -> tuple[SshTarget, str] | None:
@@ -2644,12 +2693,14 @@ class SlurmFacility:
         held = (kept or {}).get(str(target.ssh_alias or target.host))
         if held is not None and same_login(held, target) and held not in tried:
             tried.append(held)
+        checked: set[str] = set()   # a pin that shares the alias's socket (`SshTarget.control_path`) is checked once
         for t in tried:
             if (left := end - time.monotonic()) <= 0:
                 return None
             socket = await asyncio.to_thread(t.resolved_control_path, min(10.0, left))
-            if not socket or (left := end - time.monotonic()) <= 0:
+            if not socket or socket in checked or (left := end - time.monotonic()) <= 0:
                 continue
+            checked.add(socket)
             if await asyncio.to_thread(t.mux_alive, socket, min(10.0, left)):
                 return t, socket
         return None
@@ -2683,23 +2734,28 @@ class SlurmFacility:
         if not node or ask is None:
             return
         target, seen_elsewhere = self.cli.target, False
-        for t in (target, *([self._alias_target()] if _is_pinned(target) else [])):
+        # a pin that shares the alias's own socket (`SshTarget.control_path`) has one master to ask, and what node that
+        # master reached says nothing about the pin: it may be the alias's (the user's sign-in), never a pin dropped
+        shared = _is_pinned(target) and bool(getattr(target, "control_path", None))
+        for t in (target, *([self._alias_target()] if _is_pinned(target) and not shared else [])):
             here = await ask(t)
             if here == node:
                 if t is not target and not seen_elsewhere:
                     self._ridden_from = target   # the pin was not seen elsewhere: it serves the rest of the session
                 self.cli.target = t
                 return
-            if here is not None and _is_pinned(t):
+            if here is not None and _is_pinned(t) and not shared:
                 self._drop_pin()   # this address (or name) served another login node: it is no node's
                 seen_elsewhere = True
 
     def _on_another_node(self, wrong: WrongLoginNode, cancelled: list[str]) -> dict[str, Any]:
         """The teardown's report when a step's connection reached a login node other than the endpoint's: nothing was
         stopped or removed there; its scheduler blocks were cancelled (`cancelled`). A pinned route that did names no
-        node: the pin is dropped and the alias used from here. The error names both nodes and how the user opens a
-        connection that lands on the right one — on a load-balanced pool, a lottery."""
-        if _is_pinned(self.cli.target):
+        node: the pin is dropped and the alias used from here — unless the pin shares the alias's own socket
+        (`SshTarget.control_path`): then the master may be the alias's, which says nothing about the pin, and the pin
+        is kept (a new connection with its HostName lands on its node). The error names both nodes and how the user
+        opens a connection that lands on the right one — on a load-balanced pool, a lottery."""
+        if _is_pinned(self.cli.target) and not self.cli.target.control_path:
             self._drop_pin()
             self.cli.target = self._alias_target()
         target = self.cli.target

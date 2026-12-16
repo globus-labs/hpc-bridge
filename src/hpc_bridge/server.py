@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, ParamSpec, TypeVar
+from typing import Any, Literal, NamedTuple, ParamSpec, TypeVar, cast
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -31,6 +31,7 @@ from . import (
     display,
     earlier,
     envs,
+    footprint,
     handoff,
     issue_report,
     login_gate,
@@ -130,6 +131,7 @@ from .models import (
     FacilityDetails,
     IssueDraft,
     JobStatus,
+    LoginFootprint,
     LoginShellResult,
     LoginStatus,
     NodeResult,
@@ -1802,7 +1804,9 @@ async def ensure_endpoint_up(
         t0 = time.monotonic()
         first = await _ensure_endpoint_up(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
                                           whole_node, env=env, agent=agent, walltime=walltime)
-        return await _wait_for_block(app, shape, first, started=t0, wait_s=wait_s, agent=agent)
+        out = await _wait_for_block(app, shape, first, started=t0, wait_s=wait_s, agent=agent)
+        # the login node up: what of hpc-bridge's runs there, from one read (the value-study pilot, 2026-12-16)
+        return await _with_footprint(app, out) if shape == "login" and out.status == "up" else out
 
     return await _heartbeat(ctx, asked_then_waited(), "ensure_endpoint_up", state=lambda t: _block_words(app, shape, t))
 
@@ -2133,6 +2137,9 @@ async def _connect_facility(
     swarm_nodes.ensure_loop(app)
     await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
     stewards.ensure_rotation(app)   # an earlier process's records still open here: their credential kept fresh
+    # the login node up on an endpoint hpc-bridge stood up over SSH: what of hpc-bridge's runs there (one read)
+    if isinstance(res, ConnectFacilityResult) and res.phase not in _NO_FOOTPRINT_PHASES:
+        return await _with_footprint(app, res)
     return res
 
 
@@ -3860,10 +3867,15 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
     With more than one kind live it asks about every one in ONE question and does nothing until every answer is in:
     send them all in one call, as its notice names it (stop_endpoint(jobs=…, campaigns=…))."""
     app = ctx.request_context.lifespan_context
+
+    async def stopped() -> EndpointStatus:
+        st = await _stop_endpoint(app, jobs, handoffs, campaigns, swarms, agent=resolve_agent(ctx))
+        # what the stop LEAVES on the login node (the endpoint stays there for reuse), from one fresh read there: the
+        # agent says it as measured, never "a small process" (the value-study pilot, 2026-12-16)
+        return await _with_footprint(app, st, left=True) if st.status in ("down", "draining") else st
+
     # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
-    return with_open_work(app, await _heartbeat(ctx, _stop_endpoint(app, jobs, handoffs, campaigns, swarms,
-                                                                    agent=resolve_agent(ctx)), "stop_endpoint",
-                                                state=_doing("releasing the block")))
+    return with_open_work(app, await _heartbeat(ctx, stopped(), "stop_endpoint", state=_doing("releasing the block")))
 
 
 @_fills_spend
@@ -4474,6 +4486,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                 "block release dispatched but NOT confirmed — the facility's idle-release is the backstop")
     notice = f"endpoint fully torn down ({released}; manager gce-stopped + deleted)"
     teardown = getattr(fac, "teardown", None)
+    report: Any = None
     if teardown is not None:
         try:
             # the seeded token store leaves with the endpoint (B-03)
@@ -4538,6 +4551,10 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                 notice = f"endpoint fully torn down ({released}; {deleted}; {creds}{ssh})"
                 if report.get("record_error"):   # the login node's work is done; only the local record is stale
                     notice += f". But {report['record_error']}"
+                # what of it is left on that login node, read there after the teardown (the value-study pilot)
+                left = report.get("footprint")
+                if isinstance(left, LoginFootprint):
+                    notice += f". Read after the teardown: {footprint.words(left, when='after the teardown')}"
     async with app.lock:  # clear everything so a stray run_shell can't silently revive a stale endpoint
         # — unless a connect meanwhile bound a NEW endpoint: that state is its, not this teardown's to clear
         if app.state.endpoint_id in (eid, None):   # its blocks' hours stay in the session's spend (the boundary's)
@@ -4552,12 +4569,14 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                     b.no_stop = True
         earlier.end_endpoint(app, eid, "teardown")   # its blocks were released with it: their records close
     await warmth._flush_all(app, timeout=5.0)  # its record goes before the answer says it is gone
+    gone = report.get("footprint") if isinstance(report, dict) else None
     return EndpointStatus(
         status="down",
         block_state="cold",
         endpoint_id=eid,
         notice=notice + ". It will NOT be reused — a fresh connect_facility re-bootstraps over SSH. "
         "Do NOT call run_shell now (it would provision a new endpoint).",
+        login_footprint=gone if isinstance(gone, LoginFootprint) else None,
     )
 
 
@@ -4823,6 +4842,7 @@ async def _ready_locked(
     locked step that checks it (`_not_up_for_read`)."""
     busy = None
     busy_cancelled = False
+    busy_stop: str | None = None
     guard: session_shell.Guard | None = None
     async with app.lock:  # provision + bind the runner atomically (no race with a concurrent stop)
         # a jobs or pool tool call's command goes to the endpoint the call started on, or nowhere: checked here, in the
@@ -4856,7 +4876,7 @@ async def _ready_locked(
                 # this guard is what keeps it off a replacement the user never confirmed (session_shell).
                 guard = warmth._new_guard(rt)
             else:
-                busy_cancelled = app.tasks[busy].client_cancelled
+                busy_cancelled, busy_stop = app.tasks[busy].client_cancelled, app.tasks[busy].stop
     if not_warm == "needs_confirmation":  # billed shape, spend not acknowledged (or its block reaped) -> don't dispatch
         out = _needs_confirmation_outcome(app, rt)
         out.notice = earlier.spend_lead(app, rt) + (out.notice or "")   # an earlier server's block still billing here
@@ -4867,7 +4887,7 @@ async def _ready_locked(
         return await _cold_answer(app, shape, rt, not_warm)
     if busy is not None:  # a live task owns this session's cwd/env -> don't dispatch a second command
         return _busy_session_outcome(busy, shape, session_id, client_cancelled=busy_cancelled,
-                                     internal=session_id == _INTERNAL_SESSION)
+                                     internal=session_id == _INTERNAL_SESSION, stop=busy_stop)
     assert runner is not None  # _ensure_warm_runner returns None only after binding the runner
     return runner, session, rt, guard
 
@@ -4951,6 +4971,7 @@ async def _dispatch_counted(
     app: AppCtx, rt: ShapeRuntime, runner: GlobusRunner, shape: str, session_id: str, command: str,
     payload: Callable[[], str], *, agent_call: bool, reset: bool = False, submission: Submission | None = None,
     guard: session_shell.Guard | None = None, result_key: str | None = None, env: Any = None,
+    stop_key: str | None = None,
 ) -> ShellOutcome:
     """Submit `payload()` — a dispatch _ready_session counted in `rt.inflight` — wait the bounded sync-wait OFF the
     lock, and hand the count back on EVERY path. A failed submit is a dispatch failure like any other. A command still
@@ -4977,6 +4998,11 @@ async def _dispatch_counted(
     through the handle, which records the guard — whenever a poll resolves it, a client-cancelled call's command
     included. `env`: the session env's (nonce, activation) the payload carries (block environments), kept on the handle
     the same way — a refusal polled later is still a command that never ran (review S9).
+
+    `stop_key`: the command is a stoppable login-shape command of the agent's (session_shell `wrap(stoppable=True)`,
+    with this result key). A client cancel then also STOPS it (`_start_stop`, started in the same synchronous step as
+    the handle: the pilot of 2026-12-16 — the cancelled command had held the login worker, and the cancel the agent sent
+    next queued behind it until the job it was meant for ended).
 
     (A cancel BEFORE the submit — still in _ready_session — propagates from there with nothing counted or sent; the
     submit is synchronous, so once anything was sent the future is in hand.)"""
@@ -5063,8 +5089,10 @@ async def _dispatch_counted(
             _hand_back(rt, sent_block)
             counted = None
             if agent_call and fut is not None and not fut.done() and tracked():  # still running and reachable
-                _register_task(app, shape, session_id, command, fut, runner.walltime, client_cancelled=True,
-                               runtime=rt, reset=reset, submission=sub, guard=guard, env=env, block=sent_block)
+                tid = _register_task(app, shape, session_id, command, fut, runner.walltime, client_cancelled=True,
+                                     runtime=rt, reset=reset, submission=sub, guard=guard, env=env, block=sent_block)
+                if stop_key is not None:
+                    _start_stop(app, tid, session_id, stop_key)   # no await: the cancellation propagates at once
         raise
     finally:
         if counted is not None:  # an exception escaped before the count was handed back
@@ -5088,6 +5116,120 @@ def _hand_back(rt: ShapeRuntime, block: Block) -> None:
     """Hand back one dispatch's count (`_ready_session`): the runtime's, and the block's it went out on."""
     rt.inflight -= 1
     block.waiting = max(0, block.waiting - 1)
+
+
+# ---- a client-cancelled login-node command stops with its call (the pilot of 2026-12-16, product finding 1) ---------
+# The session hpc-bridge's control commands run in — the stop of a cancelled command, the read of its own footprint
+# (`_login_footprint`): reserved (`_RESERVED_SESSION_PREFIX`: no agent call may use it), and not the internal one, so a
+# slow scheduler read of hpc-bridge's own still running there never refuses them as busy. Each is read-only as far as
+# the session goes (no cd, no export), so two at once cannot disturb its cwd or env.
+_CONTROL_SESSION = f"{_RESERVED_SESSION_PREFIX}-control"
+# A stop's bound, from its send to its verdict: the stop itself takes session_shell.STOP_GRACE_S and a few seconds; the
+# rest is for the login shape's free worker to take it (shapes.LOGIN_WORKERS: one more than an agent command needs).
+STOP_WAIT_S = 60.0
+_STOP_STATES = {"done": "stopped", "queued": "queued", "ended": "ended", "gone": "gone"}
+
+
+def _start_stop(app: AppCtx, task_id: str, session_id: str, key: str) -> None:
+    """Start the stop of the client-cancelled login-shape command `task_id` (`_stop_cancelled`) as a task of its own.
+    Synchronous, with no await: a cancelled call starts it on its way out and propagates its cancellation at once. The
+    task runs in a detached context (jobs.detached_context): no answer is waiting for it, so it rides no SSH connection
+    — it goes to the login shape's free worker, or nowhere."""
+    handle = app.tasks.get(task_id)
+    if handle is None:
+        return
+    handle.stop = "sending"
+    task = asyncio.get_running_loop().create_task(_stop_cancelled(app, handle, session_id, key),
+                                                  context=jobmode.detached_context())
+    app.stop_tasks.add(task)
+    task.add_done_callback(app.stop_tasks.discard)
+
+
+async def _stop_cancelled(app: AppCtx, handle: TaskHandle, session_id: str, key: str) -> None:
+    """Stop one client-cancelled login-shape command — `session_id`'s command with result key `key`, and nothing else
+    (session_shell.stop_command: it kills only the process tree of the wrapper that carries that key, this user's) —
+    over the login shape's channel as an internal read (`_Read`, never waiting for the login worker to be idle): it
+    never provisions, never brings up a cold login shape, never goes to an endpoint bound since. Its verdict lands on
+    the handle (`TaskHandle.stop`), which every later answer naming the task says; the command's own result still
+    comes back through its task. A stop that could not be sent, or whose verdict did not come back, says so there:
+    never "stopped" without the stop's own word."""
+    # the endpoint the command went to (its runner's): the stop goes there, or nowhere (`_Read`: a re-bind since)
+    eid = getattr(getattr(handle.runtime, "runner", None), "endpoint_id", None) or app.state.endpoint_id
+    if eid is None:
+        handle.stop = "unsent: no endpoint is bound"
+        return
+    try:
+        script = session_shell.stop_command(Session(session_id, app.scratch_root), key)
+        out = await asyncio.wait_for(
+            _run_shell(app, script, session_id=_CONTROL_SESSION, shape="login", read=_Read(eid, False)), STOP_WAIT_S)
+    except TimeoutError:
+        handle.stop = f"unknown: hpc-bridge's stop did not answer within {STOP_WAIT_S:.0f} s"
+        return
+    except Exception as exc:  # noqa: BLE001 - a stop is best effort: its failure is said on the handle, never raised
+        handle.stop = " ".join(f"unsent: {type(exc).__name__}: {exc}".split())[:240]
+        return
+    verdict = session_shell.stop_verdict(out.stdout)
+    if verdict is None:
+        why = " ".join(str(out.notice or f"its channel answered {out.phase}").split())[:200]
+        handle.stop = f"{'unsent' if jobmode._sent_nothing(out) else 'unknown'}: {why}"
+        return
+    state, rest = verdict
+    handle.stop = _STOP_STATES.get(state) or f"failed: {rest or 'it said nothing more'}"
+
+
+# ---- hpc-bridge's own footprint on the login node (the pilot of 2026-12-16, its H9 and product finding 4) ------------
+# A read is reused this long (`AppCtx.footprint`): a status polled often reads it once a minute at most.
+FOOTPRINT_REUSE_S = 60.0
+# …and bounded by this: the read is one `ps` there, its wait the login shape's free worker (shapes.LOGIN_WORKERS).
+FOOTPRINT_WAIT_S = 20.0
+
+
+async def _login_footprint(app: AppCtx, *, fresh: bool = False) -> LoginFootprint | None:
+    """hpc-bridge's own processes on the login node (hpc_bridge.footprint), from ONE read there — only on an endpoint
+    hpc-bridge stood up over SSH whose login shape is up now: the read rides the login shape as an internal read
+    (`_Read`: it never brings a cold login shape up, never provisions, never signs in, never goes to another endpoint)
+    in hpc-bridge's control session. Reused for FOOTPRINT_REUSE_S unless `fresh` (a stop's answer reads it again).
+    None when there is no such read: no login shape, not up, or a read that failed or ran past FOOTPRINT_WAIT_S —
+    nothing is then said, never a guess."""
+    eid = app.state.endpoint_id
+    rt = app.shapes.get("login")
+    if (eid is None or getattr(app.facility, "login_exec", None) is None or not _has_login_shape(app) or rt is None
+            or rt.runner is None or rt.runner_stale or rt.block.warm_confirmed_at is None):
+        return None
+    held = app.footprint
+    if not fresh and held is not None and held[0] == eid and time.monotonic() - held[1] < FOOTPRINT_REUSE_S:
+        return cast("LoginFootprint", held[2])
+    try:
+        out = await asyncio.wait_for(_run_shell(app, footprint.script(eid), session_id=_CONTROL_SESSION, shape="login",
+                                                read=_Read(eid, False)), FOOTPRINT_WAIT_S)
+    except TimeoutError:
+        return None
+    except Exception:  # noqa: BLE001 - a footprint is said only as read: a failed read says nothing
+        return None
+    got = footprint.parse(getattr(out, "stdout", None))
+    if got is not None and app.state.endpoint_id == eid:
+        app.footprint = (eid, time.monotonic(), got)
+    return got
+
+
+_AnswerT = TypeVar("_AnswerT", EndpointStatus, ConnectFacilityResult, BatchStatus)
+# connect_facility's answers that say nothing of a login node up: no read for them (it would find none, or not yet)
+_NO_FOOTPRINT_PHASES = frozenset({"needs_login", "needs_preauth", "needs_facility_details", "proposed_facility_details",
+                                  "choose_route", "unsupported", "failed", "provisioning"})
+
+
+async def _with_footprint(app: AppCtx, out: _AnswerT, *, left: bool = False, fresh: bool = False) -> _AnswerT:
+    """`out` with hpc-bridge's login-node footprint (`_login_footprint`) in its `login_footprint` and one sentence of
+    its notice: its own `words`, after "Left on the login node:" on a stop's answer (`left`: what the stop leaves
+    there — the endpoint stays for reuse). Nothing added when there is no read."""
+    fp = await _login_footprint(app, fresh=fresh or left)
+    if fp is None:
+        return out
+    out.login_footprint = fp
+    words = f"{'Left on the login node: ' if left else ''}{fp.words}."
+    words = words[:1].upper() + words[1:]
+    out.notice = f"{out.notice} {words}" if out.notice else words
+    return out
 
 
 @_fills_spend
@@ -5132,14 +5274,17 @@ async def _run_shell(
         shared = batch.shared_worker_note(app, rt) if agent_call and shape == DEFAULT_SHAPE else None
         # a billed shape's ceiling kills the command (runner._under_ceiling): the session dir says by when it is over
         kill_after = runner.walltime if getattr(runner, "kills_at_ceiling", False) else None
+        # an agent's login-node command stops with its call (Esc): it can be found and stopped by its key alone
+        stop_key = key if agent_call and shape == "login" else None
     except BaseException:
         _uncount(app, rt, session_id, agent_call=agent_call)
         raise
     out = await _dispatch_counted(app, rt, runner, shape, session_id, command,
                                   lambda: session_shell.wrap(command, session, guard=guard, result_key=key,
-                                                             env_sh=env_sh, kill_after_s=kill_after),
+                                                             env_sh=env_sh, kill_after_s=kill_after,
+                                                             stoppable=stop_key is not None),
                                   agent_call=agent_call, submission=sub, guard=guard, result_key=key,
-                                  env=(nonce, use.act) if use.act is not None else None)
+                                  env=(nonce, use.act) if use.act is not None else None, stop_key=stop_key)
     if use.act is not None and (ref := envs.refusal(out.exit_code, out.stderr_snippet, nonce)) is not None:
         out.phase, out.notice = envs.refused(app, ref, use.act, out.stderr_snippet or "")
     if agent_call and (note := envs.take_note(app)):   # a pending env built (or not) since the last answer: said once
@@ -5297,7 +5442,7 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
     return _running_outcome(app, task_id, ceiling_s, client_cancelled=cancelled, reset=reset, block_state=block,
                             block_left_s=_block_left_s(current) if block == "warm" else None,
                             from_start=current is not None and current.block.scheduler_start is not None,
-                            kills=handle.shape != "login")
+                            kills=handle.shape != "login", stop=handle.stop if still is None else still.stop)
 
 
 async def _look_up_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
@@ -5513,7 +5658,10 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
                   limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                   active_only: bool = False, *, agent: Agent = IMPLICIT) -> BatchStatus:
     if id is None or id == "":   # no id: the ledger's listing — a read, which starts nothing
-        return batch.listing(app, offset=offset, limit=limit, facility=facility, active_only=active_only)
+        # …and, the login node up on an endpoint hpc-bridge stood up over SSH, what of hpc-bridge's runs there (one
+        # read on the free login shape, reused for a minute; never brought up for it)
+        return await _with_footprint(app, batch.listing(app, offset=offset, limit=limit, facility=facility,
+                                                        active_only=active_only))
     if isinstance(id, str) and id.startswith("swm-"):   # swarm phase 3: its job and its nodes
         return await swarm_nodes.status(app, agent, id)
     if isinstance(id, str) and id.startswith(("job-", "env-")):   # batch phase 2a: Jobs mode and the envelope
