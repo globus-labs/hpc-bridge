@@ -122,6 +122,12 @@ In Claude Code's terminal, a run of hpc-bridge calls reads as one line saying wh
 the facility, the block and the session's spend in view. The plugin draws this itself, and only in Claude Code: other
 MCP hosts are unaffected, and get the same line as the first field of every answer.
 
+### Reporting a bug
+
+When the agent meets what looks like a bug in hpc-bridge itself, it can draft a GitHub issue for you. The draft has
+usernames, home paths, accounts, job ids, hostnames, IPs and anything like a credential replaced by placeholders. You
+see all of it, you choose whether it includes hpc-bridge's recent notices, and nothing is posted without your yes.
+
 ### Picking up where you left off
 
 A block an earlier session left running is named when you reconnect. A yes on the same terms reuses it, anything else

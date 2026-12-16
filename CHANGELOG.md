@@ -481,6 +481,165 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **`report_issue`: an agent that meets an hpc-bridge bug drafts a GitHub issue, scrubbed, and posts it only on the
+  user's yes** (the user's decisions of 2026-12-15; vault `Modules/issue_report.md`, `Reference/The MCP tools.md`,
+  `Modules/server.md`, `display.md`, `models.md`, `context.md`; `issue_report.py`, `server.report_issue`,
+  `server._install_recent`, `models.IssueDraft`, `display._issue`; the skill's new section "When hpc-bridge itself gets
+  it wrong"; `.github/ISSUE_TEMPLATE/agent-report.md`; proof `tests/test_report_issue.py`). One new tool, always
+  registered: 15 tools by default, 21 with `HPC_BRIDGE_REACH=1`. Old → new:
+  - an agent that hit a wrong answer, a contradiction, a crash or a refusal that made no sense had no way to report it
+    but its own words → `report_issue(doing, expected, happened, facility)` drafts an issue for
+    `globus-labs/hpc-bridge`. It adds hpc-bridge's version, Python and OS, the bound facility and route, each block's
+    state and the one-line summaries of the last calls (the server now keeps the last 20 calls' outcomes in memory,
+    `AppCtx.recent_calls`). With `include_log_excerpt=true`, which the user must agree to, it also quotes hpc-bridge's
+    last notices: at most 8, 600 characters each and 4,000 in all;
+  - everything in the draft goes through one deterministic scrubber. Usernames (local and remote), home paths,
+    account codes, scheduler job ids, emails, login and compute node hostnames, IPs, Globus/endpoint UUIDs and
+    anything shaped like a credential become `<user>`, `<home>`, `<account>`, `<job-id>`, `<email>`, `<host>`,
+    `<ip>`, `<uuid>`, `<secret>`. The facility's public name is kept, and the body says what was replaced;
+  - it never posts and runs no command. The answer carries the duplicate search (`gh issue list --repo
+    globus-labs/hpc-bridge --search "…" --state all`) and the post (`gh issue create … --label agent-report --title …
+    --body-file …`; the repo's `agent-report` label exists, and the issue template carries it). The body file is written 0600 in the plugin's data directory or
+    hpc-bridge's state directory, never inside a git work tree. Its description carries the rule for a harness that
+    never loads the skill: never post without the user's explicit yes; search for duplicates first. Without `gh`,
+    or not signed in, the agent hands the user the text;
+  - `agentic/install_check/check.sh` expects 15 tools, and its Hermes check now names `status`, `cancel` and
+    `report_issue` (it named 12 of the 14 before, so it could not pass).
+  - review round 1 (the draft is PUBLIC; proof `tests/test_report_issue_r1.py`, the reviewers' corpus, fake values
+    only):
+    - the scrub runs twice (`issue_report.scrubbed_by`). What one rule finds (`qstat -u alice`) is learned and
+      replaced everywhere ("ran as alice", `/eagle/proj/alice`, the title), and it is counted once (the footer, the
+      answer and the headline had disagreed);
+    - a call that raised is recorded by its error's type only: FastMCP's validation error quoted the arguments (a
+      passcode sent as a number, an `sshpass -p` argv). A tool name that is not one of ours is `<unknown tool>`;
+    - every part is scrubbed before it is cut (the agent's facility had been cut to 80 characters first);
+    - wider rules:
+      - paths under a storage root become `/<root>/<path>/<file>` (new kind `<path>`);
+      - credentials: flags, `-p` after sshpass/mysql, `.netrc`, URL query secrets, `Cookie:`, `X-…-Key:`, any
+        `*PASS*`/`*SECRET*`/`*TOKEN*`/`*KEY*` assignment, quoted secrets, base64 with `/` or `+`, PGP and PuTTY
+        keys, `glpat-`;
+      - accounts: `…ACCOUNT=`, "project Foo", sacctmgr, the ACCESS lowercase and NCSA shapes;
+      - job ids: `job allocation N`, steps, array tasks, `slurm-N.out`;
+      - users: `ssh -l`, ssh config `User`, "runs as X", `whoami`, `ls -l`, a squeue/qstat table's USER column;
+      - hosts: any dotted name under a gTLD or a two-letter country code with two dots, "ran on a240",
+        "connect to host X", and IPv6 with digit-only groups;
+    - fewer over-scrubs: the registry's public login hosts and documentation sites stay; a known value under 4
+      characters, a common word (`root`) or a 4-digit job id is no longer replaced everywhere (a year stays); a
+      version (`globus-compute-endpoint 2.31.0.1`), `README.md` / `MANIFEST.in`, `gpu0`, `node-1` and digests stay;
+    - a facility the user registered themselves is written `<facility>`; only a registry id is shown by name;
+    - when the data directory, the state directory and the temporary directory are all inside a git work tree, no
+      body file is written (`body_file` null, the commands read standard input, the notice says why);
+    - terminal escapes, control, bidi and zero-width characters are taken out of the title and body, and an
+      @mention in the agent's words is broken (`@<!-- -->name`) so posting notifies nobody;
+    - the duplicate search sends only hpc-bridge's own words (tool names and states, `issue_report.vocabulary`).
+      The notice, the description and the skill now say: show the draft first, then search.
+  - review round 2 (simplified; proof `tests/test_report_issue_r2.py`, the reviewers' fresh corpus, fake values
+    only). Three layers, in order of trust:
+    - the values the session KNOWS to be private are authoritative, replaced case-insensitively to a fixed point:
+      - the local user, home and host, and the SSH user and HostName (the HostName from the `ssh -G` binding
+        already ran, round 3; the tool runs no command);
+      - the canary's user and node, each host's first label;
+      - every account of the profile, the blocks and the ledger, and the ledger's job ids;
+      - endpoint and task ids, and the facility names the user registered and their hosts;
+    - a few high-confidence, linear-time patterns:
+      - emails, IPs, UUIDs, URL userinfo;
+      - credentials (key=value tokenised, flags including `curl -u user:pw`, "password is X" prose, keys, long
+        hex/base64);
+      - ANY absolute path of two segments or more (system paths kept), after `:`, `=`, `file://`, `host:` or in a
+        PATH list, `C:/Users/…`, JSON-escaped and `%2F`-encoded paths, `~user`;
+      - one-line labels that never take a word of ours;
+      - hostnames under a domain, tightened so `logger.info(`, `self.name`, `np.int`, `README.en.md`,
+        `model.best.pt` and `settings.local.py` stay;
+    - the user's review of the whole draft, before anything is searched or posted (the description and the skill
+      also say: your own words and hpc-bridge's terms, never raw command or scheduler output or other people's
+      names).
+    - Learning from labels is gone. Round 1's "runs as X", "on X", "project X", "account X", table headers,
+      multi-line `-u` and `user=` in code over-reached and are removed. Round 1's corpus cases that leaned on them
+      are now scrubbed by known values.
+    - Linear time:
+      - every field and notice is read to 4,000 characters at whitespace BEFORE the scrub, the rest dropped;
+      - the draft runs in a thread (`asyncio.to_thread`);
+      - 100 KB of each adversarial shape now scrubs in about 0.1 s; round 1 took 97 s on 30 KB of `1.1.`.
+    - A failed self-registered facility is no longer published: `public` comes from provenance (the bound entry
+      came from the registry), and only then is its host spared.
+    - The footer counts only what stays visible after the cuts.
+    - The title is the first meaningful line, skipping fences, quotes and headings.
+    - Every `(?:^|\W)@name` is defused.
+    - Without a body file, the body goes through a quoted here-document (`--body-file - <<'HPCB_BODY'`).
+  - review round 3 (proof `tests/test_report_issue_r3.py`, fake values; the fake `ssh` is a wrapper script):
+    - **the tool runs no command.** Round 2's draft ran `ssh -G -- <alias>` for any dotless alias, and `ssh -G`
+      evaluates `Match exec`. Binding already runs `ssh -G` to read the user (`binding._ssh_config_user`). Now
+      `remote._ssh_config` keeps each answer (`ssh_config_seen`), and `binding._slurm_facility` puts its HostName on
+      the target (new `SshTarget.ssh_hostname`), where the scrubber's known values read it. A `[host]:port` is read
+      as its host;
+    - more forms of a known value are scrubbed:
+      - a known host's (or user's) trailing domain (`fakec101.fakelab.org` → `<host>`);
+      - values glued to letters or digits: 6+ characters match inside a token (`qzmira123`, `QzmiraLab`,
+        `fakealloc2025`), and a digit job id matches wherever no digit touches it (`job9200417`, `hpcb.o9200417`), by
+        a set look-up, so a 20,000-id ledger costs nothing extra;
+      - a PBS id's number and its server's first label;
+      - a UUID without dashes or with underscores, and underscore spellings of hyphenated names;
+    - safeguards:
+      - no match inside a placeholder, and the kinds' words are never values (a known `host` no longer grows
+        `<<host>>`);
+      - a person's login is scrubbed (`iris`); role logins are spared (round 4's final list: root, admin,
+        administrator, guest, nobody, user, users, test, daemon, node, agent, ubuntu, ec2-user, vscode,
+        codespace, runner, jovyan), and a login that is a word (`will`) only at a label;
+      - the home literal stops at a name's end;
+      - an address after a flag (`ping -c1 …`, `--ip …`) or in a private range is scrubbed;
+      - variation selectors are stripped;
+    - more user labels on one line: password and login prompts, `quotas for usr`, `-oUser=`, `<user>:password`;
+      Windows paths on any drive and UNC paths; "Job Id:";
+    - fewer over-scrubs: a path's mixed-case segment (a uv cache directory) is a `<path>`, never a `<secret>`, and
+      `localhost`, `127.0.0.1` and `::1` are never known values;
+    - the skill names the here-document's word as the one `create_command` gives (`_heredoc_word` may change it).
+  - review round 4 (proof `tests/test_report_issue_r4.py`, each rule pinned on both sides, scrubbed and kept):
+    - how a known value is matched is one rule (`issue_report._how`):
+      - a role or container login is never a value (`node`, `agent`, `ubuntu`, `runner`, …: `assign_node` and "the
+        login node" stay);
+      - a value that is a common, technical or product word (`will`, `config`, `server`, `head`) is matched only at a
+        label (`ssh -l`, `-u`, `as`, `user=`, `@`, `host=`, `--account`);
+      - a value is matched inside a longer token only when no such word holds it, so `ControlMaster`, `Submitted`,
+        `submit_job`, `globally` and `ServiceUnavailable` stay;
+      - any other is a whole word, with `_` part of the word;
+      - a PBS server label that is a word is no known host;
+    - only the kinds' placeholders are protected (`<qzmira>` is scrubbed), and so is `hpc-bridge` (a facility
+      called `hpc` leaves it whole);
+    - binding keeps the HostName on every path: after a pin, and with a user from `HPC_BRIDGE_SSH_USER` (it runs
+      `ssh -G` then, at bind time; the tool still runs none);
+    - decoded before matching: every `%XX`, HTML entities and comments, PBS's newline-and-tab continuations, and a name
+      wrapped at a hyphen;
+    - more known values: a pending one-time-code login's facility and host, its resume call, the manager's login node,
+      a known host's own domain, and the labels before it;
+    - a value's `-`, `_` and `.` match one another;
+    - hpc-bridge's own preauth notice is no longer read as a password ("a password and/or MFA/Duo"; "their password
+      yourself:");
+    - the long-token rule may follow a dot again;
+    - `.sbatch`, `.pbs`, `.slurm`, `.qsub`, `.job` and `.sub` are file extensions, never a domain.
+  - review round 5 (proof `tests/test_report_issue_r5.py`): nothing is shown decoded; decoding only helps find a
+    value, and the body keeps the characters as written (round 4 decoded everything, and showed it):
+    - no global `%XX` decoding: the secret rules read the text as written (`hunter%202` whole); an escape is
+      decoded only inside a URL or query, and only of a letter, digit or `-._~/@:\`; elsewhere it ends a word for a
+      known value; format strings (`%20P`, `%4a`, `%02d`) stay;
+    - a known host's domain is never one a public or registry host sits under (a pinned Delta or Expanse node left
+      `login.delta.ncsa.illinois.edu` scrubbed), nor `ac.uk`-like; public and registry hosts are never matched
+      inside;
+    - a tab-continued line is joined only after a `qstat -f` attribute line (Java traces, Makefiles and Go panics
+      keep their tabs);
+    - HTML entities and comments stay as written, but for an invisible entity or an empty comment (they go) and a
+      letter's entity (read as the letter), so `&lt;!--` never hides the rest of an issue;
+    - an empty `ssh -G` answer is kept as an answer (`remote.ssh_config_seen` is None only when none ran).
+  - review round 6 (proof `tests/test_report_issue_r6.py`):
+    - the finished body escapes the `&` of every entity left and the `<` of every HTML comment (outside code), so
+      GitHub shows them as written: no mention, markup or comment an entity spells or builds goes live, and no
+      comment hides text; an entity for `@`, `-`, `_` or `.` is read like a letter, so `&#64;name` is defused and
+      `spark&#45;a7` scrubbed; the recent tool calls are defused too;
+    - an escaped `-`, `_` or `.` matches inside a known value; a word never starts inside an escape (`%ABby`);
+    - a placeholder no longer ends a URL, and a home directory in a URL's path is scrubbed;
+    - a tab line is joined only after a `qstat -f` attribute line (four spaces, `Name = value`), never when it is
+      an attribute itself (Java traces with `count = 3` keep their tabs);
+    - a secret in a URL fragment (`#access_token=`, `#code=`) is scrubbed; `%40` makes an email only after a name
+      (`%-20s%40s.txt` stays), and a PBS id never starts right after an escape (`report%202026.pdf`).
 - **No re-bind while another call is in flight, and no counted call while a re-bind is** (approved by the user
   2026-12-16; vault `Modules/jobs.md` "The re-bind guard", `connect.md`; proof `tests/test_rebind_guard.py`). The
   root cause of every hazard the call-scoped endpoint (above) kept catching: `connect_facility` and

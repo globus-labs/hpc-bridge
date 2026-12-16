@@ -1569,5 +1569,24 @@ class NodeResult(_OmitsNullReason):
     notice: str | None = None
 
 
+class IssueDraft(ToolAnswer):
+    """report_issue's answer: a GitHub issue for hpc-bridge's own repo, drafted and scrubbed, and NEVER posted (the
+    issue_report module). phase drafted: `title` and `body` (markdown, also written to `body_file`, outside any git
+    work tree); `search_command` looks for a duplicate first, and `create_command` posts the draft, only on the user's
+    yes (the notice says so). `log_excerpt`: whether the body quotes hpc-bridge's last notices (the user's opt-in).
+    `scrubbed`: what the scrubber replaced, by kind (`user`, `account`, `job-id`, …) and count. phase refused: nothing
+    drafted, and the notice says why."""
+
+    phase: Literal["drafted", "refused"]
+    title: str = ""
+    body_file: str | None = None
+    search_command: str = ""
+    create_command: str = ""
+    log_excerpt: bool = False
+    scrubbed: dict[str, int] = Field(default_factory=dict)
+    body: str = ""
+    notice: str = ""
+
+
 EndpointStatus.model_rebuild()   # its `swarms` are defined above
 BatchStatus.model_rebuild()      # its `swarm` is defined above

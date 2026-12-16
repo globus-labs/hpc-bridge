@@ -33,6 +33,7 @@ from hpc_bridge.models import (
     ConnectFacilityResult,
     EndpointStatus,
     EnvelopeInfo,
+    IssueDraft,
     JobInfo,
     JobStatus,
     JobTerms,
@@ -144,6 +145,13 @@ SAMPLES: list[tuple[str, BaseModel, Call]] = [
                                                                   requested_at=1.0), job=_job()), Call("open_swarm")),
     ("assign_node", NodeResult(phase="assigned", swarm_id="swm-0123456789ab", handle="hnd-0123456789ab",
                                node=SwarmNode(node=2, state="assigned")), Call("assign_node")),
+    # the title and body are the agent's words, the commands hold a path: none of it reaches the headline
+    ("report_issue drafted", IssueDraft(phase="drafted", title=NASTY, body=NASTY, body_file="/home/alice/x.md",
+                                        search_command=f"gh issue list --search {SECRET}",
+                                        create_command="gh issue create --body-file /home/alice/x.md",
+                                        scrubbed={"user": 2, "job-id": 1}, log_excerpt=True, notice=NASTY),
+     Call("report_issue", facility="anvil")),
+    ("report_issue refused", IssueDraft(phase="refused", notice=NASTY), Call("report_issue")),
 ]
 
 
@@ -182,6 +190,8 @@ def test_every_answer_model_has_its_own_headline():
     (SAMPLES[8][1], SAMPLES[8][2], "anvil · stopped — spend stopped"),
     (SAMPLES[9][1], SAMPLES[9][2], "x · stop: draining — a block may still bill · job 1.pbsserver"),
     (SAMPLES[10][1], SAMPLES[10][2], "anvil · stop asks first about 1 job · nothing changed yet"),
+    (SAMPLES[-2][1], SAMPLES[-2][2], "issue draft ready — not posted · 3 items scrubbed · log excerpt included"),
+    (SAMPLES[-1][1], SAMPLES[-1][2], "report_issue refused — nothing drafted"),
 ])
 def test_what_a_headline_leads_with(answer, call, want):
     assert headline(answer, call) == want
@@ -399,6 +409,7 @@ FIRST_FOUR = {
     "CampaignResult": ("summary", "phase", "reason", "campaign"),
     "SwarmResult": ("summary", "phase", "reason", "confirm_command"),
     "NodeResult": ("summary", "phase", "reason", "handle"),
+    "IssueDraft": ("summary", "phase", "title", "body_file"),
 }
 # The models that leave out a `reason` that is None (models._OmitsNullReason): a host shows it exactly when there is
 # one, and without it shows these four.
@@ -457,7 +468,8 @@ def test_every_tool_answer_leads_with_its_summary_then_what_a_person_needs():
 _ARGS = {"complete_login": {"code": "x"}, "complete_preauth": {"code": "x"}, "connect_facility": {"facility": "anvil"},
          "login_shell": {"command": "hostname"}, "run_shell": {"command": "hostname"},
          "poll_task": {"task_id": "compute-1"}, "cancel": {"id": "batch-0123456789ab"},
-         "export_handoff": {"user_endpoint_config": {}}, "assign_node": {"swarm_id": "swm-0123456789ab", "worker": "w"}}
+         "export_handoff": {"user_endpoint_config": {}}, "assign_node": {"swarm_id": "swm-0123456789ab", "worker": "w"},
+         "report_issue": {"doing": "x", "expected": "y", "happened": "z"}}
 
 
 def _one_answer_per_tool() -> dict[str, BaseModel]:
@@ -473,7 +485,7 @@ def _one_answer_per_tool() -> dict[str, BaseModel]:
         "run_batch": by["status refused, free-text id"], "cancel": by["cancel"],
         "submit_job": JobStatus(phase="queued", job=_job()), "export_handoff": by["export_handoff"],
         "open_campaign": by["open_campaign open"], "open_swarm": by["open_swarm open"],
-        "assign_node": by["assign_node"],
+        "assign_node": by["assign_node"], "report_issue": by["report_issue drafted"],
     }
 
 

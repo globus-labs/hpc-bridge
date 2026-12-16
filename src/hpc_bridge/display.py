@@ -32,6 +32,7 @@ from .models import (
     CancelResult,
     ConnectFacilityResult,
     EndpointStatus,
+    IssueDraft,
     JobInfo,
     JobStatus,
     LoginShellResult,
@@ -417,6 +418,15 @@ def _node(res: NodeResult, call: Call) -> str:
     return _join(_our_id(res.swarm_id) or "assign_node", "refused", _reason(res.reason))
 
 
+def _issue(res: IssueDraft, call: Call) -> str:
+    """report_issue's answer: drafted or not, and that nothing was posted; never its title (the agent's words)."""
+    if res.phase != "drafted":
+        return "report_issue refused — nothing drafted"
+    n = sum(v for v in res.scrubbed.values() if isinstance(v, int) and not isinstance(v, bool))
+    return _join("issue draft ready — not posted", f"{n} item{'s' if n != 1 else ''} scrubbed" if n else None,
+                 "log excerpt included" if res.log_excerpt else None)
+
+
 def _generic(result: Any, call: Call) -> str:
     """Any other answer: its tool and its status or phase (a literal); never its notice."""
     state = getattr(result, "status", None) or getattr(result, "phase", None)
@@ -438,4 +448,5 @@ _HEADLINES: tuple[tuple[type, Callable[[Any, Call], str]], ...] = (
     (CampaignResult, _campaign),
     (SwarmResult, _swarm),
     (NodeResult, _node),
+    (IssueDraft, _issue),
 )
