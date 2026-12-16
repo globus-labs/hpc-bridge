@@ -53,6 +53,7 @@ from .facility.remote import (
     is_interactive_auth_failure,
     key_accepted_second_factor_pending,
     offers_one_time_code,
+    same_login,
 )
 from .lifecycle import EndpointState, ProvisionResult, ensure_warm
 from .models import ROUTES, BlockTerms, ConnectFacilityResult, FacilityDetails, SpendUnit, validate_host
@@ -295,6 +296,24 @@ def _master_alive(target) -> bool:
     """Is a shared SSH connection (ControlMaster) already open for `target`? (`SshTarget.master_alive`)"""
     alive = getattr(target, "master_alive", None)
     return bool(alive is not None and alive())
+
+
+async def _ride_pinned_master(app: AppCtx, fac, target) -> bool:
+    """A bring-up on an alias with no shared connection of its own: ride the one this session went over to a pinned
+    login node of the SAME alias, user and socket directory (`AppCtx.pinned_masters`, kept by server._login_gate when a
+    teardown rode it), while it is still open — never a new login. A bring-up may land on any login node, and this one
+    is the user's own sign-in, its host key checked against the alias's (HostKeyAlias). The bring-up then pins the node
+    it ran on, as any does. True when it rides one (the facility's CLI now targets it)."""
+    alias = str(getattr(target, "ssh_alias", None) or getattr(target, "host", None) or "")
+    kept = app.pinned_masters.get(alias) if alias else None
+    cli = getattr(fac, "cli", None)
+    if kept is None or cli is None or kept == target or not same_login(kept, target):
+        return False
+    if not await asyncio.to_thread(_master_alive, kept):
+        app.pinned_masters.pop(alias, None)   # closed (or expired): nothing to ride
+        return False
+    cli.target = kept
+    return True
 
 
 async def _online_endpoint(fac) -> str | None:
@@ -902,11 +921,12 @@ async def _bring_up_login(
     if getattr(entry, "auth_method", None) == "mfa-otp" and target is not None \
             and not await asyncio.to_thread(_master_alive, target):
         online = await _online_endpoint(fac)
-        if online is None:
+        if online is None and not await _ride_pinned_master(app, fac, target):
             app.pending_preauth = (facility, target)
             app.preauth_resume = f"connect_facility({facility!r})"
             return _needs_preauth_result(facility, target, otp_ok=True)
-        app.state = EndpointState(endpoint_id=online, reused=True)  # _provision then skips the bootstrap
+        if online is not None:
+            app.state = EndpointState(endpoint_id=online, reused=True)  # _provision then skips the bootstrap
     try:
         block = await warmth._provision(app, "login", force_canary=True)
         if not app.state.reused and app.state.endpoint_id:  # a FRESH bootstrap: later calls re-find it online
@@ -1331,7 +1351,7 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
     import shlex
 
     from .discovery import _probe_script, parse_probe
-    from .runner import _transient_dispatch_failure
+    from .runner import STREAM_UNKNOWN, _transient_dispatch_failure
     from .shapes import shape_config
 
     found = await _online_for_host(app, facility, host)
@@ -1351,6 +1371,8 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
             if check.ok:
                 break
             error = str(check.error or "")
+            if error == STREAM_UNKNOWN:
+                error = "timeout"   # whether it was answered is not known: waited on like a check still queued
             if error != "timeout" and not _transient_dispatch_failure(error):
                 return f"your endpoint {name} ({eid}) is listed online and {_answered(error)}"
             busy = busy or (error if error != "timeout" else "")

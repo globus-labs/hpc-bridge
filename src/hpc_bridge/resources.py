@@ -24,8 +24,8 @@ both; globus-compute-endpoint 4.18 passes every provider key through to the clas
   (an int, GB) → `#SBATCH --mem=Mg`, exporting PARSL_MEMORY_GB; `exclusive` → `#SBATCH --exclusive` (True by
   default); its `gpus_per_node` exists only from parsl 2026.04, so the GPU request is hpc-bridge's own
   `#SBATCH --gpus-per-node=G` in scheduler_options (any parsl).
-- PBSProProvider writes `#PBS -l select=<nodes>:ncpus=<cpus_per_node><:select_options>`; `place` only through
-  scheduler_options.
+- PBSProProvider writes `#PBS -l select=<nodes>:ncpus=<cpus_per_node><:select_options>`; it has no placement
+  setting, so `place` goes only through scheduler_options (its template writes them after the select): `pbs_wire`.
 - Launchers: SrunLauncher runs `srun --ntasks <nodes>` — a worker pool on EVERY node of the block, as a job step that
   holds the CPUs it was given (a user's own `srun` from inside it waits for them); SingleNodeLauncher starts
   <nodes> × tasks_per_node pools, all on the FIRST node; SimpleLauncher runs the command as is, once, in the batch
@@ -741,19 +741,29 @@ def slurm_wire(uec: Mapping[str, Any], size: Size) -> dict[str, Any]:
     return out
 
 
+# A whole-node PBS request — a job's, a swarm's, a block's, an SSH handoff's — asks this placement: each chunk on a host
+# of its own (scatter), no other job on it (excl). PBS counts a node's CPUs as it sees them: Polaris's 64 (32 cores × 2
+# threads), Crux's 256 for 128 cores. So a chunk of the catalog's cores is part of a node to it, and `place=excl` alone
+# — or the queue's default placement — packs several chunks on one host: a 10-node job on Polaris's debug-scaling ran
+# on 5 hosts while the meter charged 10 (a user's agent, 2026-12-14). With it, the nodes asked are the hosts held, and
+# the catalog's cores stay the physical count: the chunk's ncpus no longer decides how many hosts the job gets.
+WHOLE_NODE_PLACE = "scatter:excl"
+
+
 def pbs_wire(uec: Mapping[str, Any], size: Size, shape: PartitionShape | None) -> dict[str, Any]:
     """The PBS config hpc-bridge's template renders for `size`: ncpus (`cpus_per_node`), the chunk's memory and GPUs in
-    `select_options`, and a `place` only where one is needed — a slice where the default place is exclusive asks to
-    share (`shape.place`), a block of several nodes is scattered over distinct nodes (parsl's select is N chunks, which
-    a free placement may pack onto one node), whole nodes of unknown size ask for them exclusively. Never place=excl
-    for a slice."""
+    `select_options`, and a `place` as a `#PBS -l place=` line after scheduler_options' own (parsl's PBSProProvider has
+    no placement setting) — whole nodes WHOLE_NODE_PLACE however many, whatever their ncpus (a node's cores as the
+    catalog says them are fewer than PBS counts on an SMT node: they never fill it); a slice where the default place
+    is exclusive asks to share (`shape.place`), several slices are scattered over distinct nodes (parsl's select is N
+    chunks, which a free placement may pack onto one node). Never place=excl for a slice. (What a slice asks is a
+    follow-up of its own: vault `Planned/Resource requests.md`.)"""
     out = {k: v for k, v in uec.items() if k not in (CORES, MEM, GPUS, WHOLE)}
     place = None
-    if size.whole_node is True and size.why_whole is None:
-        if size.cores:
+    if size.whole_node is True:
+        if size.cores and size.why_whole is None:
             out["cpus_per_node"] = size.cores
-        else:
-            place = "scatter:excl" if size.nodes > 1 else "excl"
+        place = WHOLE_NODE_PLACE
     elif size.whole_node is False or size.wire_slice:
         if size.cores:
             out["cpus_per_node"] = size.cores

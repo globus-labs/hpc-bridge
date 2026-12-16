@@ -15,7 +15,9 @@ probe_pbs.out, 2026-11-01):
   of an ended job answers rc 0 and nothing (probe r1);
 - sbatch REFUSES a job whose time limit cannot end before its `--deadline` ("Requested time limit is invalid", probe
   r1); sacct's `Reason` says `None` for a pending job — squeue's `%r` has the reason (live r1: AssocGrpCPUMinutesLimit);
-- PBS: `qsub -h` holds (`H`), `qrls` releases, a qdel'd job is `F` with Exit_status 271, `Account_Name` may be absent;
+- PBS: `qsub -h` holds (`H`), `qrls` releases, a qdel'd job that ran is `F` with Exit_status 271 — one qdel'd while still
+  queued is `F` with NO Exit_status and no stime, substate 91 (OpenPBS 23.06.06 on the fake cluster's own image, probed
+  2026-12-15, #367) —, `Account_Name` may be absent;
   `qstat -t` lists an array's subjobs `N[i].server` beside its parent `N[].server`.
 
 Every invocation is logged (`calls`: argv, the TZ it ran under). Knobs: `sacct_down` (sacct fails, as with slurmdbd
@@ -24,7 +26,8 @@ list), `cancel_lag` (a scancel'd job stays listed COMPLETING for that many squeu
 sbatch/qsub is refused), `no_receipt` (the next sbatch or qsub exits 0 printing no job id; the job exists),
 `lost_submit` (the next qsub exits 0 printing nothing and makes no job), `qsub_hang` (every qsub waits that many seconds
 before it reads the state: a submit in flight), `qselect_fail` (qselect cannot reach the server, rc 1, while set),
-`qstat_tz` (qstat prints its times in that zone whatever TZ says, as a site's qstat might). sacct honours `-S` (a
+`qstat_tz` (qstat prints its times in that zone whatever TZ says, as a site's qstat might), `no_history` (a PBS server
+with job_history_enable off: `-x` lists no ended job). sacct honours `-S` (a
 `now-<seconds>` or a time: a job that ended before it is not listed) and prints `End` as an epoch under
 SLURM_TIME_FORMAT=%s; a PBS job shows its `ctime` (its submit) and, with `mtime` (epoch), that. PBS: `cancel_lag` keeps a qdel'd running job listed as exiting (`E`)
 for that many qstat reads; a job with `start_time` (epoch) shows it as `stime`, as qstat -f does, and its used walltime
@@ -673,7 +676,9 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
         out["stime"] = time.ctime(float(j["start_time"]))   # as PBS prints it: `Wed Dec  2 15:31:25 2026`
     if j.get("script_path"):   # PBS's default: <Job_Name>.o<seq> where it was submitted, as `host:/path`
         out["Output_Path"] = f"login:{Path(j['script_path']).parent}/{j['name']}.o{j['id']}"
-    if state == "F":
+    if state == "F" and raw == "CANCELLED" and not j.get("start_time") and not used:
+        out["substate"] = 91   # qdel'd while still queued: no Exit_status at all (the probe of 2026-12-15)
+    elif state == "F":
         out["Exit_status"] = 0 if raw == "COMPLETED" else 271 if raw == "CANCELLED" else 1
         if j.get("end_time"):   # when PBS recorded its end (qstat -x keeps it), in the reader's zone like stime
             out["obittime"] = time.ctime(float(j["end_time"]))
@@ -698,7 +703,7 @@ def qstat(argv: list[str], st: dict[str, Any]) -> int:
             if jid in hidden or (ids and jid not in want):
                 continue
             exiting = j["state"] == "CANCELLED" and j.get("cancel_reads", 0) > 0
-            if "-x" not in argv and j["state"] not in _LIVE and not exiting:
+            if ("-x" not in argv or st["knobs"].get("no_history")) and j["state"] not in _LIVE and not exiting:
                 continue
             if j.get("tasks"):
                 jobs[f"{jid}[].pbsserver"] = _pbs_job(j)
@@ -732,7 +737,8 @@ def qselect(argv: list[str], st: dict[str, Any]) -> int:
     for jid, j in sorted(st["jobs"].items(), key=lambda kv: int(kv[0])):
         if name is not None and j["name"] != name:
             continue
-        if not ("-x" in argv or j["state"] in _LIVE):
+        exiting = j["state"] == "CANCELLED" and j.get("cancel_reads", 0) > 0   # qdel'd, still exiting (E): listed
+        if not (("-x" in argv and not st["knobs"].get("no_history")) or j["state"] in _LIVE or exiting):
             continue
         if "-T" in argv and j.get("tasks"):
             for i in j["tasks"]["indices"]:

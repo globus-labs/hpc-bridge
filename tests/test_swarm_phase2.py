@@ -778,7 +778,7 @@ def test_open_swarm_is_the_one_new_tool_with_few_flat_arguments():
     from hpc_bridge import server
 
     tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
-    assert "open_swarm" in tools and len(tools) == 20, sorted(tools)          # phase 3 adds assign_node
+    assert "open_swarm" in tools and len(tools) == 21, sorted(tools)          # phase 3 adds assign_node; report_issue
     schema = tools["open_swarm"].inputSchema
     props = schema["properties"]
     assert set(props) == {"agents", "walltime", "nodes_per_agent", "queue", "account", "cap",

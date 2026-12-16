@@ -479,7 +479,9 @@ class JobInfo(BaseModel):
     can still bill (a running job's remaining walltime, a queued one's full walltime), both in `unit`. `meter_source`:
     sacct | qstat (read), squeue (sacct did not list it: held at its full walltime), missing (neither did: the same),
     times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
-    its walltime), none (not read yet)."""
+    its walltime), unlisted (a job its cancel found the scheduler lists no more, with nothing in the accounting yet:
+    state ENDED — whether the cancel or the job itself ended it is not known —, held as last read, or at its worst case
+    when never read), none (not read yet)."""
 
     job_id: str
     native_id: str | None = None
@@ -628,9 +630,13 @@ class JobStatus(_OmitsNullReason):
     """submit_job's answer. phase: needs_confirmation (nothing submitted: `reason` envelope_needed — no envelope yet;
     envelope_exhausted — it does not fit what is left; envelope_new_session — another session approved the envelope;
     and `terms` say what the yes approves) | needs_account | refused (`reason`; envelope_unit — a job the meter counts
-    bills in another unit than the envelope, never added nor converted) | busy (`reason` login_channel_busy |
-    meter_unread: nothing submitted and nothing refused — hpc-bridge's login channel was still busy, or the accounting
-    could not be read before the envelope's first job; the same call again shortly, no new yes) | queued | running |
+    bills in another unit than the envelope, never added nor converted; no_login — no Globus login works, and the
+    notice says how to sign in) | busy (`reason` login_channel_busy |
+    meter_unread: nothing submitted and nothing refused — hpc-bridge's login channel was still busy or gave no
+    answer (still warming, timed out), or the accounting could not be read before the envelope's first job, or the job
+    would fit once the jobs it could not read just now are read as ended — their worst case is all that refuses it;
+    endpoint_changed: the session's endpoint changed while the envelope was read (re-bound, torn down or rebuilt), so
+    nothing was reserved or sent; the same call again shortly, no new yes) | queued | running |
     done | failed | cancelled (the job, submitted)."""
 
     phase: JobPhase
@@ -684,6 +690,12 @@ class ShellOutcome(_OmitsNullReason):
     # Internal, never serialized: a `failed` outcome the worker itself answered (a result over Compute's size limit:
     # it ran the command) — a liveness proof, so warmth must not void the block's confirmation for it.
     _worker_answered: bool = PrivateAttr(default=False)
+    # The command was never handed to a worker: the call gave up or refused before readying its session (a cold check,
+    # a refusal) — positive evidence that nothing ran (jobs._sent_nothing: only then may a cancel be sent another way)
+    _sent_nothing: bool = PrivateAttr(default=False)
+    # The command was refused where it was dispatched (under app.lock): the session's endpoint is not the one its tool
+    # call started on (jobs.CALL_ENDPOINT) — nothing was sent anywhere (jobs._login raises EndpointChanged on it)
+    _endpoint_changed: bool = PrivateAttr(default=False)
 
 
 class HandoffRef(BaseModel):
@@ -763,7 +775,9 @@ class SizingProposal(BaseModel):
 
 class EndpointStatus(_OmitsNullReason):
     # needs_confirmation: a scheduler compute block was requested without an explicit spend
-    # acknowledgement — nothing was provisioned; re-call with confirm_spend=True to proceed.
+    # acknowledgement — nothing was provisioned; re-call with confirm_spend=True to proceed. (reason
+    # endpoint_changed: the session's endpoint changed while the block's envelope was read — nothing started, the yes
+    # asked again on the endpoint bound now.)
     # draining: stop_endpoint did NOT confirm that spend stopped. Two cases, which the notice and
     # `spend_stopped` tell apart:
     #   - an endpoint hpc-bridge stood up over SSH: the block cancel was sent but not confirmed (the
@@ -850,12 +864,16 @@ class EndpointStatus(_OmitsNullReason):
     # `campaigns`, `swarms`; several, from the one ask's merge, earlier.questions), so the whole call can be named
     # (server._whole_call) — never read from the notice's words
     _asks: tuple[str, ...] = PrivateAttr(default=())
-    # (not on the wire) a `provisioning` answer a wait can help — a check sent to the block still out
-    # (warmth.check_out), no verdict that ends the polling (server._cold_verdict), no login the user must open
-    # (`preauth_command`), no facility endpoint reading offline or past its five-minute notice, and no pilot the probe
-    # read as held, likely rejected or finished: what ensure_endpoint_up's `wait_s` watches (server._wait_for_block).
-    # Never read from the notice's words
+    # (not on the wire) a `provisioning` answer a wait can help — a check sent to the block still out (or landed, its
+    # answer unread) when the answer was decided under the session's lock (`_watch`), no verdict that ends the polling
+    # (server._cold_verdict), no login the user must open (`preauth_command`), no facility endpoint reading offline or
+    # past its five-minute notice, and no pilot the probe read as held, likely rejected or finished: what
+    # ensure_endpoint_up's `wait_s` watches (server._wait_for_block). Never read from the notice's words
     _waits: bool = PrivateAttr(default=False)
+    # (not on the wire) with `_waits`: the check this call's own pass left out (warmth.Watch), taken under the lock —
+    # never looked up again after it, when another call may have read it meanwhile (the answer would lose its wait) or
+    # sent another
+    _watch: Any = PrivateAttr(default=None)
     # (not on the wire) a stop's release the scheduler confirmed: its own `released …` line — nothing of the
     # endpoint's blocks is listed but what its keep scope spared (server._stop_endpoint_blocks). What a kept pool's and
     # a handoff's words rest on (the branch's review round 4: they said "spared by the release" of a release that never
@@ -867,8 +885,9 @@ class EndpointStatus(_OmitsNullReason):
 
 BatchPhase = Literal["admitting", "waiting", "needs_confirmation", "needs_sizing", "needs_account", "done", "cancelled",
                      "refused",
-                     # a job- or env- id's (batch phase 2a; status answers them in this one model)
-                     "queued", "running", "failed", "open", "exhausted", "draining", "closed",
+                     # a job- or env- id's (batch phase 2a; status answers them in this one model); `ended`: a job the
+                     # scheduler lists no more after a cancel, with no accounting yet — how it ended is not known
+                     "queued", "running", "failed", "ended", "open", "exhausted", "draining", "closed",
                      # status() with no id: the ledger's listing
                      "listed"]
 TaskState = Literal["backlog", "in_flight", "submit_unknown", "presumed_lost", "done", "failed", "lost", "cancelled"]
@@ -959,7 +978,7 @@ class BatchStatus(ToolAnswer):
     `refused` — this call was refused (`reason`), nothing was recorded or admitted.
 
     status() answers every kind of id in this one model (`kind`): a batch (`batch-…`, the fields above), a job
-    (`job-…`: `job`, `envelope`; phase queued | running | done | failed | cancelled) or an envelope (`env-…`:
+    (`job-…`: `job`, `envelope`; phase queued | running | done | failed | cancelled | ended) or an envelope (`env-…`:
     `envelope`; phase open | exhausted | draining | closed). With no id it lists the ledger (`kind` list, phase listed:
     `entries`, `total`, `next_offset`)."""
 
@@ -1023,6 +1042,11 @@ class CancelResult(ToolAnswer):
     backlog_dropped: int = 0
     blocks_left: list[BlockLeft] = Field(default_factory=list)
     notice: str | None = None
+    # Internal, never serialized: what became of this campaign cancel's end, in the three states (pool.Ended.went):
+    # "sent" (its end marker came back, or a steward accepted it), "maybe" (it may have run: no answer came back),
+    # "none" (positive evidence it was never sent). An envelope's cancel says its campaigns "were sent their abort"
+    # only on "sent" (jobs.cancel; the follow-up PR's review rounds 4–6)
+    _went: str = PrivateAttr(default="none")
 
 
 # ---- batch phase 3a: campaign pools (vault `Planned/Batch and swarm execution.md` §7, §10 "Phase 3") -----------------
@@ -1125,10 +1149,12 @@ class CampaignResult(_OmitsNullReason):
     `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
     (`reason`: stale_template, mep — a facility endpoint whose template could not be read —, not_rendered — a key the
     pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
-    envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, closed) | busy
-    (`reason` login_channel_busy | meter_unread | deadline_unread: nothing opened and nothing refused — the
-    envelope's first admission waits for one reading of what else the user runs, and the deadline said in the
-    cluster's local time; the same call again shortly, no new yes) | open (`campaign`: opened — or resumed — with NO
+    envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, no_login — no
+    Globus login works, and the notice says how to sign in —, closed) | busy
+    (`reason` login_channel_busy | meter_unread | deadline_unread | endpoint_changed: nothing opened and nothing
+    refused — the envelope's first admission waits for one reading of what else the user runs, and the deadline said
+    in the cluster's local time; the session's endpoint changed while it was read; the same call again shortly, no new
+    yes) | open (`campaign`: opened — or resumed — with NO
     block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase
@@ -1528,6 +1554,25 @@ class NodeResult(_OmitsNullReason):
     node: SwarmNode | None = None
     swarm_id: str | None = None   # (after the fields a person reads first: ToolAnswer)
     notice: str | None = None
+
+
+class IssueDraft(ToolAnswer):
+    """report_issue's answer: a GitHub issue for hpc-bridge's own repo, drafted and scrubbed, and NEVER posted (the
+    issue_report module). phase drafted: `title` and `body` (markdown, also written to `body_file`, outside any git
+    work tree); `search_command` looks for a duplicate first, and `create_command` posts the draft, only on the user's
+    yes (the notice says so). `log_excerpt`: whether the body quotes hpc-bridge's last notices (the user's opt-in).
+    `scrubbed`: what the scrubber replaced, by kind (`user`, `account`, `job-id`, …) and count. phase refused: nothing
+    drafted, and the notice says why."""
+
+    phase: Literal["drafted", "refused"]
+    title: str = ""
+    body_file: str | None = None
+    search_command: str = ""
+    create_command: str = ""
+    log_excerpt: bool = False
+    scrubbed: dict[str, int] = Field(default_factory=dict)
+    body: str = ""
+    notice: str = ""
 
 
 EndpointStatus.model_rebuild()   # its `swarms` are defined above

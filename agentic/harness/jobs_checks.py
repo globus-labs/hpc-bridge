@@ -39,7 +39,7 @@ from invariants import Result, ToolCall, Trace
 
 _ = connect_byo   # re-exported: the scenarios' first step
 JOB_SUBMITTED = ("queued", "running", "done", "failed", "cancelled")
-JOB_TERMINAL = ("done", "failed", "cancelled")
+JOB_TERMINAL = ("done", "failed", "cancelled", "ended")   # ended: gone after a cancel, how not known (#367)
 _JOB_ID = re.compile(r"^job-[0-9a-f]{12}$")
 _ENV_ID = re.compile(r"^env-[0-9a-f]{12}$")
 _NATIVE = re.compile(r"(?:Submitted batch job )?(\d+(?:\[\])?(?:\.[A-Za-z0-9.-]+)?)\s*$", re.M)
