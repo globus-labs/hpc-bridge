@@ -7,6 +7,7 @@ ledger only (it never creates one just to look), writes the file, and `--serve` 
 """
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import re
 import sys
@@ -115,9 +116,28 @@ def test_serve_binds_loopback_only_and_rebuilds_the_page_at_each_load(tmp_path):
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(url + "/ledger.sqlite3", timeout=10)
         assert e.value.code == 404
+        port = httpd.server_address[1]
+        for host, want in ((f"localhost:{port}", 200), ("attacker.example:8765", 403), (f"evil.example:{port}", 403),
+                           ("127.0.0.1", 403), ("", 403)):   # review round 1: DNS rebinding
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.putrequest("GET", "/", skip_host=True)
+            if host:
+                c.putheader("Host", host)
+            c.endheaders()
+            r = c.getresponse()
+            r.read()
+            assert r.status == want, host
+            c.close()
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_the_page_writes_the_home_directory_as_a_tilde(tmp_path, monkeypatch):
+    _demo(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path.parent))
+    page = dashboard.page(tmp_path, hours=6.0)
+    assert str(tmp_path) not in page and f"ledger ~/{tmp_path.name}/ledger.sqlite3" in page
 
 
 def test_an_empty_window_says_so():

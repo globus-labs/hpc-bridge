@@ -325,6 +325,13 @@ def _state_dir(given: str | None) -> Path:
     return Path(given).expanduser() if given else default()
 
 
+def _home_short(path: Path) -> str:
+    """`path` with the home directory written `~` (the page never shows the user's name)."""
+    home = str(Path.home())
+    s = str(path)
+    return "~" + s[len(home):] if home and (s == home or s.startswith(home.rstrip("/") + "/")) else s
+
+
 def page(state_dir: Path, *, hours: float, note: str | None = None, refresh_s: int | None = None,
          now: float | None = None) -> str:
     """The page from the ledger in `state_dir` (which must exist: it is never created just to look)."""
@@ -336,17 +343,23 @@ def page(state_dir: Path, *, hours: float, note: str | None = None, refresh_s: i
     led = Ledger.open(state_dir)
     try:
         t = time.time() if now is None else now
-        return render(telemetry.view(led, t, hours=hours), t, hours=hours, source=f"ledger {path}", note=note,
-                      refresh_s=refresh_s)
+        return render(telemetry.view(led, t, hours=hours), t, hours=hours, source=f"ledger {_home_short(path)}",
+                      note=note, refresh_s=refresh_s)
     finally:
         led.close()
 
 
 def serve(state_dir: Path, *, port: int, hours: float, note: str | None = None) -> ThreadingHTTPServer:
     """A server on 127.0.0.1 only (never another interface) whose `/` is the page, rebuilt from the ledger at each
-    load and reloading itself every REFRESH_S. The caller runs it (`serve_forever`)."""
+    load and reloading itself every REFRESH_S. Only a request that names this server itself in its Host header
+    (`127.0.0.1:<port>` or `localhost:<port>`) is answered; any other gets 403 — so a web page whose name was made to
+    point at 127.0.0.1 (DNS rebinding) cannot read it. The caller runs it (`serve_forever`)."""
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:   # (http.server's name)
+            port = self.server.server_address[1]
+            if (self.headers.get("Host") or "").strip().lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                self.send_error(403)
+                return
             if self.path.split("?", 1)[0] not in ("/", "/index.html"):
                 self.send_error(404)
                 return
