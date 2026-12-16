@@ -30,18 +30,6 @@ from tests.fakes import FakeFacility, fake_entry
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture(autouse=True)
-def no_ssh_g(monkeypatch):
-    """`ssh -G` reads the developer's real ssh config: never in a test. The aliases it would have been asked about."""
-    asked: list[str] = []
-
-    def fake(alias: str) -> tuple[str, str]:
-        asked.append(alias)
-        return "", ""
-
-    monkeypatch.setattr(report, "_ssh_names", fake)
-    return asked
-
 # ---- A. leaks: the patterns alone scrub each one (fake values only) -------------------------------------------------
 
 MUST_SCRUB: list[tuple[str, str, tuple[str, ...]]] = [
@@ -232,8 +220,7 @@ def test_a_known_value_is_replaced_wherever_it_stands(text):
 
 
 def test_a_known_host_s_first_label_is_known_too():
-    known = report.resolve_ssh(Known(hosts={"spark-a7.fakelab.org"}))
-    out = Scrubber(known)("spark-a7 is unreachable; ssh spark-a7.fakelab.org refused")
+    out = Scrubber(Known(hosts={"spark-a7.fakelab.org"}))("spark-a7 is unreachable; ssh spark-a7.fakelab.org refused")
     assert "spark-a7" not in out and "fakelab" not in out, out
 
 
@@ -346,9 +333,9 @@ def warm():
 def test_100kb_of_each_adversarial_shape_scrubs_in_under_a_second(warm, name):
     scrub = Scrubber(Known(users={"qzmira", "fakeuzr"}, hosts={"fakec101"}, accounts={"fakealloc"},
                            job_ids={"9200417"}))
-    t0 = time.perf_counter()
+    t0 = time.process_time()   # CPU time: what the scrub costs, whatever else the machine runs meanwhile
     scrub(SHAPES[name])
-    assert time.perf_counter() - t0 < 1.0, name
+    assert time.process_time() - t0 < 1.0, name
 
 
 def test_a_field_is_read_to_4000_characters_at_whitespace_before_the_scrub():
@@ -381,7 +368,8 @@ def fake_machine(monkeypatch, tmp_path):
 def _app(machine: str = "anvil", *, user: str | None = "fakeremote2", host: str = "login07.fakehpc.example.edu",
          alias: str | None = "fakehpc", registry: bool = True) -> AppCtx:
     fac = FakeFacility()
-    fac.cli = SimpleNamespace(target=SimpleNamespace(user=user, host=host, ssh_alias=alias, host_key_alias=None))
+    fac.cli = SimpleNamespace(target=SimpleNamespace(user=user, host=host, ssh_alias=alias, host_key_alias=None,
+                                                     ssh_hostname=None))
     app = AppCtx(facility=fac, profile=Profile())
     app.machine = machine
     if registry:
@@ -410,21 +398,14 @@ def _text(sc: dict) -> str:
     return sc["title"] + "\n" + sc["body"]
 
 
-# ---- 1. the remote user from ~/.ssh/config (`ssh -G`) ----------------------------------------------------------------
+# ---- 1. the remote user and the HostName connect resolved (round 3: never `ssh -G` from the tool) --------------------
 
-async def test_the_ssh_user_and_host_come_from_ssh_g_when_the_target_names_none(fake_machine, monkeypatch):
-    asked = []
-
-    def fake_ssh_g(alias: str) -> tuple[str, str]:
-        asked.append(alias)
-        return "qzmira", "spark-a7.fakelab.org"
-
-    monkeypatch.setattr(report, "_ssh_names", fake_ssh_g)
-    app = _app(user=None, host="fakelab", alias=None)
+async def test_the_hostname_connect_resolved_is_a_known_host(fake_machine):
+    app = _app(user="qzmira", host="fakelab", alias=None)
+    app.facility.cli.target.ssh_hostname = "spark-a7.fakelab.org"   # what binding kept from its own `ssh -G`
     sc = await _report(app, title="endpoint for qzmira never starts", happened=(
         "PATH=/usr/bin:/home/qzmira/.local/bin\nscp: fakelab:/scratch/qzmira/run/out.log: No such file\n"
         "SLURM_JOB_USER=qzmira; spark-a7 refused the connection"))
-    assert asked == ["fakelab"]
     for bit in ("qzmira", "spark-a7", "fakelab"):
         assert bit not in _text(sc), (bit, _text(sc))
 

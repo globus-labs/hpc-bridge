@@ -12,8 +12,8 @@ PUBLIC. Three things keep private data out of it, in this order of trust:
 3. the user, who sees the whole draft before anything is searched or posted (the skill and the tool's description).
 Nothing is guessed from a label any more (review round 2): that over-reached, and missed as much as it caught. The
 body is written to a file in hpc-bridge's data directory, never inside a git work tree, and the answer carries the
-`gh` commands that look for a duplicate and post it. This module runs no `gh` and reaches no network: the agent posts,
-on the user's yes. (It may run `ssh -G`, which reads the local ssh config and connects to nothing.)
+`gh` commands that look for a duplicate and post it. This module runs no command (no `gh`, no `ssh`: it reads what
+connect already resolved) and reaches no network: the agent posts, on the user's yes.
 """
 from __future__ import annotations
 
@@ -155,8 +155,9 @@ _MENTION = re.compile(r"(?<!\w)@(?=[A-Za-z0-9][A-Za-z0-9-]{0,38}(?![A-Za-z0-9-])
 def _visible(c: str) -> bool:
     if c in "\n\t":
         return True
-    return c not in _INVISIBLE and unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp", "Co", "Cs") and not (
-        0xE0000 <= ord(c) <= 0xE007F)
+    o = ord(c)
+    return (c not in _INVISIBLE and unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp", "Co", "Cs")
+            and not 0xE0000 <= o <= 0xE01EF and not 0xFE00 <= o <= 0xFE0F)   # tags; variation selectors
 
 
 def clean(text: str | None, *, one_line: bool = False) -> str:
@@ -207,7 +208,7 @@ def _tool_names() -> frozenset[str]:
 def never() -> frozenset[str]:
     """Words never replaced as a known value nor taken as a value: common words, hpc-bridge's tool names and every
     literal its answers' fields take (`vocabulary`)."""
-    return frozenset(w.lower() for w in _COMMON | _tool_names() | vocabulary())
+    return frozenset(w.lower() for w in _COMMON | _tool_names() | vocabulary() | frozenset(KINDS))
 
 
 # ---- the scrubber ---------------------------------------------------------------------------------------------------
@@ -331,11 +332,18 @@ def _getent(m: re.Match[str]) -> str:
     return f"<user>:x:{m.group('ids')}:{'<user>' if m.group('gecos') else ''}:"
 
 
+_PRIVATE_V4 = re.compile(r"(?:10|127)\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.")
+
+
 def _an_address(m: re.Match[str]) -> str:
-    """An IPv4 address, not a version after a package's name (`globus-compute-endpoint 2.31.0.1`): 64 characters of
-    look-back at most, so a long run stays linear."""
+    """An IPv4 address. Not one: a version after a package's name (`globus-compute-endpoint 2.31.0.1`), a word with a
+    hyphen that is not a flag (`-c1` and `--ip` are flags: what follows them is an address). A private address always
+    is one. 64 characters of look-back at most, so a long run stays linear."""
+    if _PRIVATE_V4.match(m.group(0)):
+        return "<ip>"
     before = re.search(r"(\S+)\s+$", m.string[max(0, m.start() - 64):m.start()])
-    if before is not None and ("-" in before.group(1) or before.group(1).lower() in ("version", "v")):
+    word = before.group(1) if before is not None else ""
+    if word and not word.startswith("-") and ("-" in word or word.lower() in ("version", "v")):
         return m.group(0)
     return "<ip>"
 
@@ -399,13 +407,20 @@ _SECRETS: tuple[_Rule, ...] = (
     _r("secret", r"(?i)(?<![A-Za-z])(?P<pre>(?:password|passphrase|passcode|token|secret)s?(?:[ \t]+(?:is|was|of))?"
                  r"[ \t]+[\"']?)(?P<val>[^\s\"',;]{3,128})", repl=_prose_secret),
     _r("uuid", rf"(?<![0-9a-fA-F-]){_HEX}{{8}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{12}}(?![0-9a-fA-F-])"),
-    # a long run of letters and digits (hex, base64, base64url): a token or a key
-    _r("secret", r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{24,8192}={0,2}(?![A-Za-z0-9+/=_-])", repl=_token_like),
     _r("email", r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}"
                 r"\.[A-Za-z]{2,24}(?![A-Za-z0-9-])"),
 )
+# After the paths: a path's mixed-case segment is never taken for a token (the path rule has read it already). Before
+# the known values: a PBS job id whole, before its server's known label breaks it apart.
+_AFTER_PATHS: tuple[_Rule, ...] = (
+    _r("job-id", r"(?<![\w.])\d{3,12}(?:\[\d{0,12}\])?\.[A-Za-z][\w-]{0,63}(?:\.[\w-]{1,63}){0,8}"),   # 4567890.pbs01
+    # a long run of letters and digits (hex, base64, base64url): a token or a key
+    _r("secret", r"(?<![A-Za-z0-9+/_.-])[A-Za-z0-9+/_-]{24,8192}={0,2}(?![A-Za-z0-9+/=_-])", repl=_token_like),
+)
 _PATHS: tuple[_Rule, ...] = (
     _r("home", r"(?i)\b[A-Z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)(?!<)[^\\/\s\"']{1,64}"),
+    _r("path", r"(?P<pre>\b[A-Za-z]:\\{1,2})(?!<)[^\\\s\"'<>|:*?]{1,255}(?:\\{1,2}[^\\\s\"'<>|:*?]{1,255}){0,63}"),
+    _r("path", r"(?P<pre>(?<![\w\\])\\\\)[^\\\s\"'<>|:*?]{1,255}(?:\\[^\\\s\"'<>|:*?]{1,255}){1,63}"),
     _r("user", r"(?P<pre>(?<![\w~])~)(?=[A-Za-z_])(?P<v>" + _NAME + ")", repl=_one("user")),        # ~alice
     # host:/path (scp, rsync, PBS's Output_Path): the host
     _r("host", r"(?<![\w.:/-])(?P<v>[A-Za-z][A-Za-z0-9.-]{1,63})(?=:/(?!/))", repl=_one("host")),
@@ -423,11 +438,15 @@ _LABELED: tuple[_Rule, ...] = (
     _r("user", r"(?P<pre>\buid=\d{1,10}\()(?P<v>" + _NAME + r")(?=\))", repl=_names("user")),          # id(1)
     _r("user", r"(?m)^(?P<v>" + _NAME + r"):x:(?P<ids>\d{1,10}:\d{1,10}):(?P<gecos>[^:\n]{0,256}):", repl=_getent),
     _r("user", r"(?i)(?P<pre>\b(?:for|by)[ \t]+user[ \t]+[\"']?)(?P<v>" + _NAME + ")", repl=_names("user")),
+    _r("user", r"(?i)(?P<pre>\b(?:password for|passphrase for|login for|quotas for usr|quotas for user)[ \t]+)"
+               r"(?P<v>" + _NAME + ")", repl=_names("user")),
+    _r("user", r"(?P<pre>[ \t]-o[ \t]?User=)(?P<v>" + _NAME + ")", repl=_names("user")),
     _r("user", r"(?i)(?P<pre>\buser[ \t]+)(?P<v>" + _NAME + r")(?=[ \t]+(?:is|was|has|does|cannot|not)\b)",
        repl=_names("user")),
     _r("user", r"(?i)(?P<pre>[\"'](?:name|full_name|display_name|given_name|family_name)[\"'][ \t]{0,3}:[ \t]{0,3}"
                r"[\"'])(?P<v>[^\"'\n<]{1,128})(?=[\"'])", repl=_one("user")),
     _r("user", r"(?<![\w.%+<>-])(?P<v>" + _NAME + r")(?=@(?!git\+)(?:[A-Za-z0-9]|<host>))", repl=_one("user")),
+    _r("secret", r"(?P<pre><user>:)(?P<val>[^\s:@/<>]{3,128})", repl=_prose_secret),
     # -- account codes, by flags that sit on one line, and by the shapes ACCESS, NERSC and NCSA give them
     _r("account", r"(?P<pre>--account(?:=|[ \t]{1,4})[\"']?)(?!<)[^\s\"',;]{1,64}"),
     _r("account", r"(?P<pre>(?:#SBATCH|#PBS|\bsbatch|\bqsub|\bsrun|\bsalloc)\b[^\n]{0,200}?[ \t]-[AP][ \t]{0,4}"
@@ -435,13 +454,12 @@ _LABELED: tuple[_Rule, ...] = (
     _r("account", r"\b(?:TG-|x-)?(?!(?:nid|gpu|cpu|uan)\d)[A-Za-z]{3}\d{6}\b|\bm\d{4}(?:_g)?\b"
                   r"|\b[a-z]{4}-(?:delta-(?:cpu|gpu)|dtai-gh)\b"),
     # -- scheduler job ids, by the scheduler's own words and shapes
-    _r("job-id", r"(?i)(?P<pre>\b(?:submitted batch job|job allocation|scancel|qdel|qhold|qrls|qalter|qsig"
+    _r("job-id", r"(?i)(?P<pre>\b(?:submitted batch job|job allocation|job id:?|scancel|qdel|qhold|qrls|qalter|qsig"
                  r"|\*\*\* job|(?:squeue|sacct|sstat)[ \t]+-j|qstat(?:[ \t]+-[A-Za-z]{1,4}){0,3}"
                  r"|scontrol[ \t]+\w{1,16}[ \t]+job(?:id)?)[ \t]{1,4})(?!<)\d{1,12}(?:\[\d{0,12}\])?"
                  r"(?:\.[A-Za-z][\w-]{0,63}(?:\.[\w-]{1,63}){0,8})?"),
     _r("job-id", r"(?i)(?P<pre>\b(?:(?:batch |array )?job|slurm|pbs)[ \t]{1,4})(?!<)"
                  r"(?:\d{1,12}\.[A-Za-z][\w-]{0,63}(?:\.[\w-]{1,63}){0,8}|\d{5,12}(?:_\d{1,8}|_?\[[\d,%-]{0,64}\])?)"),
-    _r("job-id", r"(?<![\w.])\d{3,12}(?:\[\d{0,12}\])?\.[A-Za-z][\w-]{0,63}(?:\.[\w-]{1,63}){0,8}"),   # 4567890.pbs01
     _r("job-id", r"(?<![\w.])\d{5,12}(?=\.(?:\d{1,6}|batch|extern|interactive)\b)"),                # a step
     _r("job-id", r"(?<![\w.])\d{5,12}(?=_(?:\d{1,8}|\[))"),                                         # an array task
     _r("job-id", r"(?P<pre>\bslurm-)\d{3,12}"),                                                      # slurm-N.out
@@ -480,11 +498,9 @@ _PATH = re.compile(r"(?:(?<![\w.~%/-])|(?<=file://))/" + _SEG + r"(?:/" + _SEG +
 
 @dataclass
 class Known:
-    """What the session knows to be private, by kind: AUTHORITATIVE, replaced wherever it appears as a whole word,
-    whatever its case, until nothing changes. A value shorter than 3 characters, or a common word (`root`), is never
-    replaced (`_global`). `keep`: names never replaced (the bound registry facility's public id). `public_hosts`:
-    hostnames the registry publishes. `ssh_aliases`: ssh names whose user and HostName `ssh -G` resolves when the draft
-    is built (off the event loop)."""
+    """What the session knows to be private, by kind: AUTHORITATIVE, replaced wherever it appears, whatever its case,
+    until nothing changes (`Scrubber`). `keep`: names never replaced (the bound registry facility's public id).
+    `public_hosts`: hostnames the registry publishes."""
 
     users: set[str] = field(default_factory=set)
     homes: set[str] = field(default_factory=set)
@@ -495,66 +511,154 @@ class Known:
     ids: set[str] = field(default_factory=set)
     keep: set[str] = field(default_factory=set)
     public_hosts: set[str] = field(default_factory=set)
-    ssh_aliases: set[str] = field(default_factory=set)
+
+
+# A login that is a role, not a person: never replaced as a known user (a person's login — `iris`, `will` — always is).
+_SYSTEM_USERS = _words("root admin administrator guest nobody user users test daemon")
+# The machine itself: never a known value (every report has them).
+_NOT_PRIVATE = _words("localhost localhost.localdomain ip6-localhost 127.0.0.1 ::1 0.0.0.0")
+
+
+def _host_of(value: str) -> str:
+    """A host as ssh may write it, `[host]:port` or `host:port`, without its brackets and port."""
+    m = re.fullmatch(r"\[([^\]]{1,253})\](?::\d{1,5})?|([^:\s]{1,253}):\d{1,5}", value)
+    return (m.group(1) or m.group(2)) if m else value
+
+
+def _expanded(known: Known) -> dict[str, set[str]]:
+    """Each kind's values, with the forms the same value takes elsewhere: a dotted host's first label (`spark-a7` of
+    `spark-a7.fakelab.org`) and its endpoint-name spelling (`spark-a7-fakelab-org`); a PBS job id's number (5+ digits)
+    and its server's first label (a host); a UUID without its dashes; a hyphenated name with underscores
+    (`spark_a7`). Never the machine itself (`localhost`)."""
+    public = {h.lower() for h in known.public_hosts if h} | _seed_hosts()
+    hosts = {_host_of(h.strip()) for h in known.hosts if h and h.strip()}
+    hosts = {h for h in hosts if h.lower() not in _NOT_PRIVATE}
+    jobs = {j.strip() for j in known.job_ids if j and j.strip()}
+    for h in list(hosts):
+        an_address = re.fullmatch(r"[\d.]+|[0-9A-Fa-f:]+", h) is not None
+        if "." in h and not an_address and h.lower() not in public and not _public(h):
+            hosts |= {h.split(".", 1)[0], h.replace(".", "-")}
+    hosts |= {h.replace("-", "_") for h in hosts if "-" in h}
+    for j in list(jobs):
+        head, dot, server = re.sub(r"\[\d{0,12}\]", "", j).partition(".")
+        if dot and head.isdigit() and len(head) >= 5:
+            jobs.add(head)
+            hosts.add(server.split(".", 1)[0])
+    ids = {i.strip() for i in known.ids if i and i.strip()}
+    uuids = {i for i in ids if re.fullmatch(rf"{_HEX}{{8}}(?:-{_HEX}{{4}}){{3}}-{_HEX}{{12}}", i)}
+    ids |= {i.replace("-", "") for i in uuids} | {i.replace("-", "_") for i in uuids}
+    facilities = {f.strip() for f in known.facilities if f}
+    facilities |= {f.replace("-", "_") for f in facilities if "-" in f}
+    return {"facility": facilities, "uuid": ids, "job-id": jobs,
+            "host": {h for h in hosts if h.lower() not in public and h.lower() not in _NOT_PRIVATE},
+            "account": {a.strip() for a in known.accounts if a}, "user": {u.strip() for u in known.users if u}}
 
 
 def _global(kind: str, v: str) -> bool:
-    """Whether a known value is replaced everywhere: 3+ characters and no common word; a job id of 5+ digits (or the
-    PBS form), so a year is never one."""
+    """Whether a known value is replaced everywhere. A user: 3+ characters and no role login (`root`). A job id: 5+
+    digits (a year never is one) or another form. Anything else: 3+ characters and no word of ours or of English
+    (`never`: a host called `login`, an account called `gpu`)."""
+    low = v.lower()
+    if low in _NOT_PRIVATE or low.startswith("<") or not re.search(r"[A-Za-z0-9]", v):
+        return False
     if kind == "job-id":
         return len(v) >= 5 or not v.isdigit()
-    return len(v) >= 3 and v.lower() not in never()
+    if kind == "user":
+        return len(v) >= 3 and low not in _SYSTEM_USERS and low not in _KIND_WORDS
+    return len(v) >= 3 and low not in never()
+
+
+_KIND_WORDS = frozenset(KINDS)   # a placeholder's word: never a known value (`host` would grow `<<host>>`)
+_PLACEHOLDER = re.compile(r"(<[a-z-]{2,12}>)")
+# A known host or user followed by more labels is a hostname (`fakec101.fakelab.org`): the labels go with it — but
+# never a file's extension (`<user>.log`).
+_DOMAIN_AFTER = re.compile(r"<(?:host|user|facility)>((?:\.[A-Za-z0-9-]{1,63}){1,8})(?![\w-])")
+_FILE_EXTS = _words("log out err txt json yaml yml toml cfg conf ini sh py md csv sock pid lock tmp bak gz tar zip "
+                    "o e py3 ipynb sif h5 nc dat bin")
 
 
 class Scrubber:
     """One deterministic pass over text: the known values, and the patterns. Each private thing becomes its kind's
     placeholder (`<user>`, `<account>`, …), counted by kind in `counts`. Every pattern is linear in the text's length
-    (bounded quantifiers, look-behinds at a token's start), so a crafted input cannot stall it."""
+    (bounded quantifiers, look-behinds at a token's start), so a crafted input cannot stall it.
+
+    A known value is matched without regard to case, and inside a longer token when it has 6+ characters
+    (`qzmira123`, `QzmiraLab`, `fakealloc2025`); a shorter one only as a whole word. A job id of digits is matched
+    wherever no digit touches it (`job9200417`, `hpcb.o9200417`), by a look-up in a set, so a ledger of thousands
+    costs nothing extra. Nothing inside a placeholder is ever matched."""
 
     def __init__(self, known: Known | None = None) -> None:
         known = known or Known()
         keep = {k.lower() for k in known.keep if k}
-        public = {h.lower() for h in known.public_hosts if h}
         self.counts: Counter[str] = Counter()
-        self._homes = sorted({h.rstrip("/\\") for h in known.homes if h and len(h.rstrip("/\\")) > 1}, key=len,
-                             reverse=True)
+        self._homes = [re.compile(re.escape(h) + r"(?![A-Za-z0-9_-])", re.I)
+                       for h in sorted({h.rstrip("/\\") for h in known.homes if h and len(h.rstrip("/\\")) > 1},
+                                       key=len, reverse=True)]
+        self._digit_jobs: set[str] = set()
         values: dict[str, str] = {}
-        for kind, items in (("facility", known.facilities), ("uuid", known.ids), ("job-id", known.job_ids),
-                            ("host", known.hosts), ("account", known.accounts), ("user", known.users)):
+        for kind, items in _expanded(known).items():
             for v in items:
-                v = (v or "").strip()
                 low = v.lower()
-                if (v and _global(kind, v) and low not in keep and low not in public and not _public(low)
-                        and not v.startswith("<") and re.search(r"[A-Za-z0-9]", v)):
+                if not _global(kind, v) or low in keep:
+                    continue
+                if kind == "job-id" and v.isdigit():
+                    self._digit_jobs.add(v)
+                else:
                     values.setdefault(low, kind)
         self._kind_of = values
-        alternatives = "|".join(re.escape(v) for v in sorted(values, key=len, reverse=True))
-        self._known = re.compile(rf"(?<![A-Za-z0-9])(?:{alternatives})(?![A-Za-z0-9])", re.I) if values else None
+        long_ = sorted((v for v in values if len(v) >= 6), key=len, reverse=True)
+        short = sorted((v for v in values if len(v) < 6), key=len, reverse=True)
+        self._long = re.compile("|".join(re.escape(v) for v in long_), re.I) if long_ else None
+        self._short = (re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in short) + r")(?![A-Za-z0-9])",
+                                  re.I) if short else None)
 
     def __call__(self, text: str | None) -> str:
         text = text or ""
-        for home in self._homes:   # the local home, literally (it may stand anywhere)
-            text = self._literal("home", home, text)
+        for home in self._homes:   # the local home, literally (it may stand anywhere), but never a longer name
+            text = self._sub("home", home, text, lambda m: "<home>")
         for rule in _SECRETS:
             text = self._apply(rule, text)
         for rule in _PATHS:
             text = self._apply(rule, text)
         text = self._sub("path", _PATH, text, _path)
+        for rule in _AFTER_PATHS:   # a long token never inside a path: the path rule has read those already
+            text = self._apply(rule, text)
         text = self._known_values(text)
         for rule in _LABELED:
             text = self._apply(rule, text)
         return text
 
     def _known_values(self, text: str) -> str:
-        """Every known value, case-insensitively, until nothing changes (a value may stand inside another's)."""
-        if self._known is None:
+        """Every known value, until nothing changes; then a known host's (or user's) trailing domain labels."""
+        if self._long is None and self._short is None and not self._digit_jobs:
             return text
         for _ in range(4):
-            new = self._known.sub(self._replace_known, text)
+            new = "".join(part if _PLACEHOLDER.fullmatch(part) else self._known_in(part)
+                          for part in _PLACEHOLDER.split(text))
             if new == text:
                 break
             text = new
-        return text
+        return _DOMAIN_AFTER.sub(self._domain, text)
+
+    def _known_in(self, part: str) -> str:
+        if self._digit_jobs:
+            part = re.sub(r"(?<!\d)\d{5,12}(?!\d)", self._digits, part)
+        for rx in (self._long, self._short):
+            if rx is not None:
+                part = rx.sub(self._replace_known, part)
+        return part
+
+    def _digits(self, m: re.Match[str]) -> str:
+        if m.group(0) not in self._digit_jobs:
+            return m.group(0)
+        self.counts["job-id"] += 1
+        return "<job-id>"
+
+    def _domain(self, m: re.Match[str]) -> str:
+        labels = m.group(1)
+        if labels.rsplit(".", 1)[-1].lower() in _FILE_EXTS:
+            return m.group(0)
+        return "<host>"
 
     def _apply(self, rule: _Rule, text: str) -> str:
         if rule.repl is not None:
@@ -573,13 +677,6 @@ class Scrubber:
                     self.counts[k] += 1
             return out
         return rx.sub(counted, text)
-
-    def _literal(self, kind: str, value: str, text: str) -> str:
-        n = text.count(value)
-        if n:
-            self.counts[kind] += n
-            text = text.replace(value, f"<{kind}>")
-        return text
 
     def _replace_known(self, m: re.Match[str]) -> str:
         kind = self._kind_of.get(m.group(0).lower(), "user")
@@ -612,15 +709,17 @@ def _seed_hosts() -> frozenset[str]:
 # ---- what the session knows to be private ---------------------------------------------------------------------------
 
 def known_values(app: AppCtx | None, setting: Setting | None = None) -> Known:
-    """Every value the session KNOWS to be private (read on the event loop: the ledger's connection is its thread's):
+    """Every value the session KNOWS to be private, read on the event loop (the ledger's connection is its thread's),
+    and never by running anything:
     - this machine: the login name (`$USER`, `$LOGNAME`, the home's name), the home and the hostname;
-    - the remote side: the SSH user and host, the alias (whose user and HostName `ssh -G` resolves later, off the loop:
-      `resolve_ssh`), the user, node and job a check reported, each host's first label too;
+    - the remote side: the SSH user, the host, the alias and the HostName `ssh -G` resolved for it when the facility
+      was bound (`SshTarget.ssh_hostname`), the user, node and job a check reported;
     - every account of the profile, the session's blocks and the ledger's envelopes, jobs and blocks;
     - the ledger's scheduler job ids; the endpoint and task ids;
     - the facility names the user registered, and their hosts.
     `setting`: the bound facility's provenance (a registry id is kept; a name the user gave is a value). Best effort: a
-    value that cannot be read is left out (the patterns still run)."""
+    value that cannot be read is left out (the patterns still run). The forms each value takes elsewhere (a host's
+    first label, a PBS id's number, a dashless UUID) are added by the Scrubber (`_expanded`)."""
     setting = setting or Setting()
     key = setting.facility or ""
     known = Known(public_hosts={h for h in setting.public_hosts if h})
@@ -646,7 +745,8 @@ def known_values(app: AppCtx | None, setting: Setting | None = None) -> Known:
     known.accounts.add(config.account() or "")
     if app is not None:
         _session_values(app, known)
-    _settle(known)
+    for kind in (known.users, known.homes, known.accounts, known.hosts, known.job_ids, known.facilities, known.ids):
+        kind.discard("")
     return known
 
 
@@ -679,11 +779,8 @@ def _session_values(app: AppCtx, known: Known) -> None:
     target = getattr(getattr(fac, "cli", None), "target", None)
     if target is not None:
         known.users.add(_text(getattr(target, "user", None)))
-        for attr in ("host", "ssh_alias", "host_key_alias"):
+        for attr in ("host", "ssh_alias", "host_key_alias", "ssh_hostname"):
             known.hosts.add(_text(getattr(target, attr, None)))
-        alias = _text(getattr(target, "ssh_alias", None)) or _text(getattr(target, "host", None))
-        if alias and (getattr(target, "user", None) is None or "." not in alias):
-            known.ssh_aliases.add(alias)   # its user, its HostName: `ssh -G`, when the draft is built
     known.hosts.add(_text(getattr(fac, "alias", None)))
     known.accounts.add(_text(getattr(getattr(fac, "profile", None), "account", None)))
     opts = getattr(fac, "_user_opts", None)   # a facility endpoint's template defaults (facility.mep)
@@ -702,7 +799,8 @@ def _session_values(app: AppCtx, known: Known) -> None:
 
 
 def _ledger_values(app: AppCtx, known: Known) -> None:
-    """The ledger's accounts and scheduler job ids: its envelopes', jobs' and open blocks'."""
+    """The ledger's accounts and scheduler job ids: its envelopes', jobs' and open blocks'. (Every row ever recorded:
+    the job ids that are digits cost a set look-up each, not a longer pattern.)"""
     ledger = app.ledger
     if ledger is None:
         return
@@ -721,41 +819,6 @@ def _ledger_values(app: AppCtx, known: Known) -> None:
             known.accounts.add(_text(b.get("account")))
     except Exception:  # noqa: BLE001 - a ledger that cannot be read adds nothing
         pass
-
-
-def _settle(known: Known) -> None:
-    """Empty values out; each dotted host also as its first label (`spark-a7` of `spark-a7.fakelab.org`) and as an
-    endpoint's name spells it (`spark-a7-fakelab-org`) — a public login host and a common word never."""
-    for kind in (known.users, known.homes, known.accounts, known.hosts, known.job_ids, known.facilities, known.ids):
-        kind.discard("")
-    extra: set[str] = set()
-    for h in known.hosts:
-        if "." in h and not _public(h) and h.lower() not in {p.lower() for p in known.public_hosts}:
-            extra.add(h.split(".", 1)[0])
-            extra.add(h.replace(".", "-"))
-    known.hosts |= {e for e in extra if e and e.lower() not in never()}
-
-
-@functools.lru_cache(maxsize=64)
-def _ssh_names(alias: str) -> tuple[str, str]:
-    """(user, HostName) of an ssh alias, as the client's ssh config resolves them (`ssh -G`, read locally, no
-    connection), cached for the process; ("", "") when ssh cannot say."""
-    from .facility.remote import _ssh_config
-
-    conf = _ssh_config(alias)
-    return conf.get("user", ""), conf.get("hostname", "")
-
-
-def resolve_ssh(known: Known) -> Known:
-    """`known` with each ssh alias's user and HostName added (and that host's first label): run off the event loop,
-    since `ssh -G` is a process."""
-    for alias in sorted(known.ssh_aliases):
-        user, host = _ssh_names(alias)
-        known.users.add(user)
-        known.hosts.add(host)
-    known.ssh_aliases = set()
-    _settle(known)
-    return known
 
 
 def _local_host() -> str:
@@ -827,7 +890,7 @@ def draft(app: AppCtx | None = None, *, doing: str, expected: str, happened: str
                  for c in calls[-SUMMARIES_SHOWN:]]
     notices = ([(c.tool, clean(_bound(c.notice))) for c in calls if c.notice][-EXCERPT_CALLS:]
                if include_log_excerpt else [])
-    scrub = Scrubber(resolve_ssh(known if known is not None else known_values(app, setting)))
+    scrub = Scrubber(known if known is not None else known_values(app, setting))
 
     happened_s = scrub(happened_c).strip()
     name = _MENTION.sub("", _cut(" ".join((scrub(title_c) if title_c else _title_line(happened_s)).split()),

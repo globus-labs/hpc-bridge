@@ -15,6 +15,7 @@ What is proved here, on fake data only (no real username, account, job id, host 
 """
 from __future__ import annotations
 
+import os
 import shlex
 import stat
 import sys
@@ -35,18 +36,6 @@ from tests.fakes import FakeFacility, fake_entry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-
-@pytest.fixture(autouse=True)
-def no_ssh_g(monkeypatch):
-    """`ssh -G` reads the developer's real ssh config: never in a test. The aliases it would have been asked about."""
-    asked: list[str] = []
-
-    def fake(alias: str) -> tuple[str, str]:
-        asked.append(alias)
-        return "", ""
-
-    monkeypatch.setattr(report, "_ssh_names", fake)
-    return asked
 
 # ---- the fake world -------------------------------------------------------------------------------------------------
 
@@ -224,7 +213,8 @@ def test_the_session_s_own_values_are_known(fake_machine):
     assert {SSH_HOST, "fakehpc", LOCAL_HOST, CANARY_HOST} <= known.hosts
     assert known.accounts >= {ACCOUNT} and known.job_ids >= {JOB}
     assert str(fake_machine) in known.homes and known.keep == {"anvil"}
-    assert {"login07", "login07-fakehpc-example-edu"} <= known.hosts   # the host's first label; its endpoint name
+    hosts = report._expanded(known)["host"]   # the forms a value takes elsewhere: the Scrubber adds them
+    assert {"login07", "login07-fakehpc-example-edu"} <= hosts   # the host's first label; its endpoint name
 
 
 def test_a_known_value_is_replaced_wherever_it_appears_but_never_the_facility_s_name(fake_machine):
@@ -394,11 +384,20 @@ def _audit(event: str, _args: tuple) -> None:
 sys.addaudithook(_audit)
 
 
-async def test_the_tool_spawns_no_process_and_opens_no_connection(fake_machine, no_ssh_g):
-    """A session whose target names its user and an FQDN host needs no `ssh -G` either: nothing at all runs."""
+@pytest.mark.client_view   # conftest leaves remote._ssh_config as it is: an `ssh -G` would really run (a fake)
+async def test_the_tool_spawns_no_process_and_opens_no_connection(fake_machine, tmp_path, monkeypatch):
+    """The realistic session: a pinned target behind a dotless ssh-config alias (`fakehpc`), the user named, as
+    binding always builds it. A FAKE `ssh` (a wrapper script, first on PATH) would log any call. Nothing runs: no
+    `gh`, no `ssh -G`, no connection."""
     global _WATCHING
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    (fakebin / "ssh").write_text('#!/bin/sh\necho "$@" >> "$FAKESSH_LOG"\nprintf "user qzmira\\n"\n')
+    (fakebin / "ssh").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fakebin}:{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("FAKESSH_LOG", str(tmp_path / "ssh.log"))
     app = _noisy_app(5, 200)
-    app.facility.cli.target.ssh_alias = None   # the host is an FQDN, the user is named: nothing to resolve
+    assert app.facility.cli.target.ssh_alias == "fakehpc"
     srv = _mcp(app)
     async with create_connected_server_and_client_session(srv._mcp_server) as client:
         _WATCHING = []
@@ -408,7 +407,8 @@ async def test_the_tool_spawns_no_process_and_opens_no_connection(fake_machine, 
         finally:
             _WATCHING = None
     assert not got.isError and got.structuredContent["phase"] == "drafted"
-    assert seen == [] and no_ssh_g == [], (seen, no_ssh_g)
+    assert seen == [], seen
+    assert not (tmp_path / "ssh.log").exists()
 
 
 async def test_the_watch_itself_sees_a_spawn():

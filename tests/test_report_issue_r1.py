@@ -22,19 +22,6 @@ from hpc_bridge.issue_report import Known, RecentCall, Scrubber
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeFacility, fake_entry
 
-
-@pytest.fixture(autouse=True)
-def no_ssh_g(monkeypatch):
-    """`ssh -G` reads the developer's real ssh config: never in a test. The aliases it would have been asked about."""
-    asked: list[str] = []
-
-    def fake(alias: str) -> tuple[str, str]:
-        asked.append(alias)
-        return "", ""
-
-    monkeypatch.setattr(report, "_ssh_names", fake)
-    return asked
-
 # ---- the corpus: (label, text, the private parts that must be gone) — pattern rules alone, nothing known -------------
 
 CORPUS: list[tuple[str, str, tuple[str, ...]]] = [

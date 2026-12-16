@@ -99,6 +99,10 @@ class SshTarget:
     # `host` — so the alias's Port, User, ProxyJump/ProxyCommand and IdentityFile all still apply (2026-11-03: a pin
     # that replaced the destination lost a port-forward's Port 2222). None when unpinned (`host` is the alias).
     ssh_alias: str | None = None
+    # The HostName the client's ssh config resolves the alias to (`ssh -G`, read when the facility was bound:
+    # binding._slurm_facility), kept so nothing has to run ssh again to know it — a bug report scrubs it as a host the
+    # session knows (issue_report). None: not read (an env-set user, a test).
+    ssh_hostname: str | None = None
 
     def __post_init__(self) -> None:
         # Defence in depth behind the model validators: never let a "-…" or whitespace host reach argv.
@@ -209,9 +213,13 @@ _TEARDOWN_SSH_S = 30.0
 _BOOTSTRAP_SSH_S = 900.0
 
 
+_SSH_SEEN: dict[str, dict[str, str]] = {}   # the last `ssh -G` answer per host (ssh_config_seen)
+
+
 def _ssh_config(host: str) -> dict[str, str]:
     """The client's effective ssh config for `host` — `ssh -G`, read locally, no connection: lower-case keys, the first
-    value of each. {} when ssh is unavailable or refuses the name."""
+    value of each. {} when ssh is unavailable or refuses the name. The answer is also kept (`ssh_config_seen`), so a
+    reader that only needs what binding already read runs nothing."""
     import subprocess
 
     try:
@@ -224,7 +232,13 @@ def _ssh_config(host: str) -> dict[str, str]:
         k, _, v = line.strip().partition(" ")
         if k and v.strip():
             conf.setdefault(k.lower(), v.strip())
+    _SSH_SEEN[host] = conf
     return conf
+
+
+def ssh_config_seen(host: str) -> dict[str, str]:
+    """What the last `ssh -G` for `host` answered in this process ({} if none ran): never runs ssh."""
+    return dict(_SSH_SEEN.get(host, {}))
 
 
 @dataclass(frozen=True)

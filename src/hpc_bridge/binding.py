@@ -131,7 +131,15 @@ def _ssh_config_user(host: str) -> str:
 def _slurm_facility(profile, *, alias: str, user: str, auth_method: str = "ssh-key") -> Facility:
     """Wire a Slurm `MachineProfile` into a `SlurmFacility` over SSH — shared by the catalog
     and the hardcoded-Anvil paths."""
-    from .facility.remote import RemoteEndpointCLI, SlurmFacility, SshTarget, _alias_answers, _routable_pin, _ssh_route
+    from .facility.remote import (
+        RemoteEndpointCLI,
+        SlurmFacility,
+        SshTarget,
+        _alias_answers,
+        _routable_pin,
+        _ssh_route,
+        ssh_config_seen,
+    )
     from .state import LoginNodeStore
 
     control_dir, persist = config._control_settings()  # multiplex all SSH over one ControlMaster (MFA-once)
@@ -142,6 +150,8 @@ def _slurm_facility(profile, *, alias: str, user: str, auth_method: str = "ssh-k
         key_path=os.path.expanduser(key) if key else None,
         control_dir=control_dir,
         control_persist=persist,
+        # the HostName `ssh -G` resolved for the alias when its user was read (_ssh_config_user): kept, never re-run
+        ssh_hostname=ssh_config_seen(alias).get("hostname") or None,
     )
     cli = RemoteEndpointCLI(target, profile.env_setup)
     store = LoginNodeStore()

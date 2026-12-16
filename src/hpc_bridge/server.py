@@ -5749,7 +5749,7 @@ async def report_issue(ctx: Context, doing: str, expected: str, happened: str, f
         app = ctx.request_context.lifespan_context
         setting = _report_setting(app)
         # what the session knows is read here, on the loop (the ledger's connection is its thread's); the draft — its
-        # `ssh -G`, its patterns, its file — runs in a thread, so no input can hold up the server
+        # patterns, its file — runs in a thread, so no input can hold up the server. Nothing runs a command.
         known, recent = issue_report.known_values(app, setting), list(app.recent_calls)
         return await asyncio.to_thread(
             functools.partial(issue_report.draft, doing=doing, expected=expected, happened=happened, facility=facility,
