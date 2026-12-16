@@ -203,15 +203,24 @@ installed plugin only when that version changes); git tags mark releases.
   - a mailbox read dropped any message that was not a steward event → it keeps a `sample` in a new ledger table,
     `node_sample` (created on open; no existing table changes; at most 1440 a steward, 7 days), never as evidence; and
     the server reads every live record's mailbox once a minute (bounded, the exchange only);
-  - `hpc-bridge dashboard [--state-dir] [--out] [--hours]` writes one self-contained HTML page (nothing fetched),
-    `--serve` serves it on 127.0.0.1 only, to a Host header naming localhost or 127.0.0.1, any port (403 otherwise): each node or
-    slice a steward witnesses, who holds it (job, block or campaign; session, envelope), what it bills — never
-    understated: a job's hold (its worst case until metered), a campaign's from its envelope's job rows, a block's time
-    held; a record whose steward is sampling counts as billing until the scheduler says it ended —, CPU, memory and GPU
-    charts, and fixed-rule flags — GPU idle while billed (on requested GPUs or GPU-hour terms only), an OOM kill,
-    memory near its limit, CPU idle while billed (never with GPUs busy or unseen), and silence as unknown (never
-    "down"). It reads the ledger only;
-  - `scripts/dashboard_demo.py` shows the page with six made-up scenarios and simulated samples (no facility).
+  - `hpc-bridge dashboard [--state-dir] [--out] [--hours]` writes one self-contained HTML page (nothing fetched: its
+    styles, script and data inline), laid out as the **timeline wall** (the design survey's direction C, the user's
+    pick; vault `Modules/dashboard.md`; `hpc_bridge/dashboard_page/`, `telemetry.timeline`): one row per holder (job,
+    block or campaign), ordered by waste so far, each expanding to one row per node; one cell per minute across the
+    window (15 min, 1 h, 3 h), now at the right; a collapsed row shows minute by minute the share of its nodes idle
+    while billed (magenta ◐), at memory risk (amber ▲), not reporting (grey hatch, ?) and an OOM kill (red ✕); flags on
+    the left, idle while billed accrued on the right; one crosshair; a holder's heatmap and a node's small multiples in
+    a drawer; one filter row (facility, holder kind, flag). Its data: per-minute series per node from the stewards'
+    samples — a gap stays a gap, silence stays grey "unknown" — and what bills, never understated: a job's hold (its
+    worst case until metered), a campaign's from its envelope's job rows, a block's time held, each in its own unit
+    (never added across units; a rate not known is said, never 0); a record whose steward is sampling counts as billing
+    until the scheduler says it ended. The flag rules are `flags_of`'s — GPU idle while billed (on requested GPUs or
+    GPU-hour terms only), an OOM kill, memory near its limit, CPU idle while billed (never with GPUs busy or unseen),
+    silence as unknown (never "down"). `--serve` serves it on 127.0.0.1 only, to a Host header naming localhost or
+    127.0.0.1, any port (403 otherwise). It reads the ledger only;
+  - `scripts/dashboard_demo.py` shows the page with ~600 simulated nodes in 30 holders over three hours (the design
+    mockup's scripted problems), through hpc-bridge's own code (`Ledger.add_samples`: many samples in one
+    transaction); no facility.
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers
