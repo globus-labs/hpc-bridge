@@ -15,8 +15,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # uv (hpc-bridge launches its MCP server via `uv run`) — pinned: a floating `latest` made builds drift by the day
 COPY --from=ghcr.io/astral-sh/uv:0.12.9 /uv /usr/local/bin/uv
 
-# The Python Agent SDK (bundles the Claude Code CLI it drives) — pinned; it releases near-daily
-RUN pip install --no-cache-dir claude-agent-sdk==0.2.152
+# The Python Agent SDK (bundles the Claude Code CLI it drives) — pinned; it releases near-daily. A side image may build
+# another (run_smoke.sh: HPCB_CLAUDE_AGENT_SDK): 0.2.152 bundles Claude Code 2.1.259, which refuses claude-opus-5-5
+# ("version 2.1.280 or newer is required"); 0.2.190 bundles 2.1.337 (the value study's pilot, 2026-12-16).
+ARG CLAUDE_AGENT_SDK_VERSION=0.2.152
+RUN pip install --no-cache-dir "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}"
 
 # NousResearch hermes-agent — a SECOND operator harness, so the same scenarios can be driven by a non-Claude model
 # (via ALCF inference) as well as by Claude Code. Only used when HPCB_OPERATOR=hermes; a no-op for the default Claude path.

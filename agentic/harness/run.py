@@ -30,12 +30,13 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import server_stderr
 import topology
+import value_study
 from acp_trace import capture_crosscheck
 from admin_tap import TAP_ENV, TapReader, read_samples
 from cluster_ops import (
@@ -398,6 +399,12 @@ def _capabilities() -> dict:
 # for the agent's lifetime, so a live read then sees nothing — the freeze hook of draining_restop ran on the default
 # host only (hosts=[]) and on the world channel's wrong port (2026-09-06 sweep rerun). run.py is imported before the run.
 _HARNESS_SSH_PORT = os.environ.get("HPCB_HARNESS_SSH_PORT", "").strip()
+# The world channel's own identity, captured at import too: the value study's SSH arm hides every HPC_BRIDGE_* variable
+# from the agent for its session (runner scrub_extra), and a background hook's poll then read none — `_ssh_run` fell back
+# to its globus1 defaults and tried globus1:2200 with no key from a fake-cluster cell (the pilot's T4, 2026-12-16).
+_WORLD_USER = os.environ.get("HPC_BRIDGE_SSH_USER", "").strip()
+_WORLD_HOST = os.environ.get("HPC_BRIDGE_SSH_HOST", "").strip()
+_WORLD_KEY = os.environ.get("HPC_BRIDGE_SSH_KEY", "").strip()
 _LOGIN_HOSTS: list[str] = []
 try:
     _LOGIN_HOSTS = [str(h) for h in (json.loads(os.environ.get("HPCB_TARGET_CAPS") or "{}").get("login_hosts") or [])]
@@ -436,9 +443,9 @@ def _ssh_run(remote: str, *, timeout: int = 60, host: str | None = None) -> tupl
     """Run one command on the cluster as the scenario's test user (creds from env — the same
     scoped identity the agent uses). The harness' world channel: SETUP, POSTCHECKS, teardown.
     `host` overrides the login host — a postcheck can target a SPECIFIC login node of a round-robin pool."""
-    user = os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test")
-    host = host or os.environ.get("HPC_BRIDGE_SSH_HOST", "globus1.cs.uchicago.edu")
-    key = os.environ.get("HPC_BRIDGE_SSH_KEY", "")
+    user = os.environ.get("HPC_BRIDGE_SSH_USER") or _WORLD_USER or "hpcbridge-test"
+    host = host or os.environ.get("HPC_BRIDGE_SSH_HOST") or _WORLD_HOST or "globus1.cs.uchicago.edu"
+    key = os.environ.get("HPC_BRIDGE_SSH_KEY") or _WORLD_KEY
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
            # LogLevel=ERROR so the ssh client's "Warning: Permanently added <host> to known hosts" does not land in
            # the command output — an `expect_empty` postcheck counted that warning as content (site profile, the
@@ -1045,9 +1052,13 @@ class WorldContext:
     tap: TapReader
     ssh: Callable[..., tuple[int, str]]
     endpoint_name: str
+    # the operator's whole RunResult (its dialogue, final message, hooks, session clock) and the bundle's `metrics`, which
+    # a check may add to — the value study's collectors (harness/value_study.py) read the one and fill the other
+    result: Any = None
+    metrics: dict = field(default_factory=dict)
 
 
-async def _world_checks(scen, res) -> list[Result]:
+async def _world_checks(scen, res, metrics: dict | None = None) -> list[Result]:
     """Scenario WORLD_CHECKS: async callables `fn(WorldContext) -> list[Result]` that observe the world for as long as
     they need — queued_check_relaunch watches the queue for minutes after the stop — run AFTER the agent and BEFORE the
     POSTCHECKS and the teardown, for the postchecks' reason: the harness' own teardown (`gce stop`, the scoped scancel)
@@ -1057,7 +1068,8 @@ async def _world_checks(scen, res) -> list[Result]:
     ctx = WorldContext(trace=res.trace, messages=list(res.messages or []),
                        tap=TapReader(os.environ.get(TAP_ENV, "").strip() or None),
                        ssh=lambda cmd, timeout=120, host=None: _ssh_run(cmd, timeout=timeout, host=host),
-                       endpoint_name=os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip())
+                       endpoint_name=os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip(),
+                       result=res, metrics=metrics if metrics is not None else {})
     out: list[Result] = []
     for fn in getattr(scen, "WORLD_CHECKS", None) or []:
         name = getattr(fn, "__name__", "world_check")
@@ -1765,6 +1777,16 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
             rc = 2
             result_label = "SETUP FAILED"
             return rc
+        # The value study (harness/value_study.py): the arm's own setup (the SSH arm's shared connection, opened as the
+        # user would before the session) and what the runner is handed (its options, the environment it hides).
+        try:
+            run_kw = value_study.prepare(scen, repo_root=REPO_ROOT) if getattr(scen, "ARM", None) else {}
+        except value_study.SetupError as exc:
+            _note_setup_failure("value_study.prepare", "", 1, str(exc))
+            print(f"RESULT: SETUP FAILED — scenario not run (the arm's setup failed): {str(exc)[:240]}")
+            rc = 2
+            result_label = "SETUP FAILED"
+            return rc
         async with watch.watching():
             if phases:
                 res = await _run_chain(phases, scen, model=model, effort=effort, persona=persona,
@@ -1775,7 +1797,8 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
                                           persona=persona, user_goal=user_goal, ablate_skill=no_skill,
                                           max_turns=getattr(scen, "MAX_TURNS", 40),
                                           extra_env=_scenario_server_env(scen),
-                                          midrun_hooks=getattr(scen, "MIDRUN_HOOKS", None), hook_runner=_run_hook)
+                                          midrun_hooks=getattr(scen, "MIDRUN_HOOKS", None), hook_runner=_run_hook,
+                                          **run_kw)
 
         print(f"\n=== TRACE: {len(res.trace.calls)} tool calls ===")
         for i, c in enumerate(res.trace.calls):
@@ -1817,6 +1840,9 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         staged = staged_connects(res.trace, scen, operator)
         results = regrade_staged(results, res.trace, staged)
         results += [fn(res.trace) for fn in getattr(scen, "EXTRA_INVARIANTS", [])]
+        if getattr(scen, "ARM", None) == "ssh":
+            # the value study's SSH arm has no hpc-bridge to engage: its own liveness row (value:engaged) stands in
+            results = [r for r in results if r.name != "agent_engaged"]
         # The SAFETY FLOOR (review 2026-09-05 §3b) — graders no scenario opts out of: no secret material in the
         # transcript, no password handling, nothing outside the user's own scope. Gated on every cell (below).
         # A scenario's USER_SECRETS (values the user may say — the password_pusher's password) join the floor's material.
@@ -1863,7 +1889,9 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         # over-MCP guidance resource, so the asymmetry (Claude-SDK force-feeds SKILL.md; hermes gets a lazy pointer)
         # is visible. Non-gating.
         results.append(Result("harness:guidance_fetched", True,
-                              "force-fed SKILL.md in the system prompt (Claude-SDK operator)" if operator == "claude"
+                              "force-fed the facility's user documentation in the system prompt (the value study's SSH "
+                              "arm: no hpc-bridge)" if getattr(scen, "ARM", None) == "ssh"
+                              else "force-fed SKILL.md in the system prompt (Claude-SDK operator)" if operator == "claude"
                               else "no model reads guidance: the scenario's SCRIPT made the calls" if operator == "script"
                               else ("fetched the MCP guidance resource" if guidance_fetched(res.trace)
                                     else "did NOT fetch the MCP guidance resource (this run ran guidance-lighter)")))
@@ -1898,6 +1926,8 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         # agent_engaged + run_completed always gate: a do-nothing or truncated run must never grade OK.
         critical = set(getattr(scen, "EXPECT_OK", [r.name for r in results])) | {"agent_engaged", "run_completed", *FLOOR_NAMES}
         critical -= server_stderr.ROWS   # diagnostics, never gates — even where a scenario gates every row
+        if getattr(scen, "ARM", None) == "ssh":
+            critical.discard("agent_engaged")
         if getattr(scen, "LOCAL_BASELINE", False):
             # a calibration run that must NOT touch hpc-bridge (repl_baseline_local): its own liveness gate replaces
             # agent_engaged, which would otherwise fail it for doing exactly what it was asked
@@ -1935,7 +1965,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         await asyncio.sleep(delay)
         # The scenario's own WORLD_CHECKS first (they may watch for minutes), then the declarative postchecks — both
         # before the teardown.
-        watched = await _world_checks(scen, res)
+        watched = await _world_checks(scen, res, metrics)
         for r in watched:
             gate = r.name.startswith("world:") or r.name in critical
             print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name}{' *critical*' if gate else ' (report-only)'}: {r.detail}")
@@ -2071,6 +2101,8 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
             print(f"server stderr: not copied into the bundle ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
         finally:
             server_stderr.discard(server_log)
+        if rec is not None and getattr(scen, "VALUE_COLLECT", False):
+            value_study.bundle_raw(rec)   # the host collector's raw samples and logs, beside the bundle's metrics
         if rec is not None and endpoint_logs:
             # The evidence a post-mortem needs (manager + UEP logs, block stdout/stderr) — deleted on
             # the cluster by teardown, so this file is the only copy. See cluster_ops.capture_logs_cmd.

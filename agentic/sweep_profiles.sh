@@ -147,6 +147,12 @@ steward_channel_ssh_abort     scripted only: a script_cell on `stewards` (stewar
 steward_end_drains_first      scripted only: a script_cell on `stewards_pbs_mep` (stewards, Planned/Stewards.md §14: facility endpoints)
 steward_rotation              scripted only: a script_cell on `stewards` (stewards, Planned/Stewards.md §15: rotation, a 403)
 steward_shared_node           scripted only: a script_cell on `stewards` (stewards, Planned/Stewards.md §15: the shared process)
+value_t1_ssh                  the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
+value_t1_bridge               the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
+value_t4_ssh                  the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
+value_t4_bridge               the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
+value_t7_ssh                  the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
+value_t7_bridge               the value study's pilot: both arms on totp_f2b, an agent each, run by hand (harness/value_study.py)
 EXCLUDED
 }
 

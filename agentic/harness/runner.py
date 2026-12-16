@@ -32,7 +32,7 @@ from claude_agent_sdk import (  # type: ignore[import-not-found]
     PermissionResultAllow,
     query,
 )
-from human_sim import HumanSim
+from human_sim import Exchange, HumanSim
 from invariants import Trace, logical_name
 
 # HookWatcher lives in midrun_hooks.py (SDK-free, shared with cli_runner); `runner.HookWatcher` still names it
@@ -95,6 +95,8 @@ class RunResult:
     acp_events: list[dict] = None     # ACP operators: the client's event log (persisted as acp-updates.jsonl; cross-checked)
     arrivals: list[float | None] = None  # parallel to `messages`: seconds since the session started (turn latency; bundle `__t__`)
     chain_failure: str | None = None  # a chain stopped on its premise or interphase (run.py `_run_chain`): SETUP FAILED
+    started_at: float | None = None   # wall clock (epoch) when the agent session started — `arrivals` count from it
+    ended_at: float | None = None     # wall clock when the session ended (the value study's metrics window)
 
 
 @dataclass
@@ -129,10 +131,12 @@ def _server_env() -> dict[str, str]:
 
 
 @contextlib.contextmanager
-def _scrubbed_agent_env():
+def _scrubbed_agent_env(extra: tuple[str, ...] = ()):
     """Temporarily remove harness plumbing from os.environ while the CLI (and so the agent's shell) is alive.
-    Restored afterwards: run.py reads HPCB_* for the bundle and teardown after run_scenario returns."""
-    saved = {k: v for k, v in os.environ.items() if k.startswith(_SCRUB_PREFIXES) or k in _SCRUB_KEYS}
+    Restored afterwards: run.py reads HPCB_* for the bundle and teardown after run_scenario returns. `extra`: more
+    prefixes to remove (the value study's SSH arm has no MCP server, so no HPC_BRIDGE_* either)."""
+    prefixes = _SCRUB_PREFIXES + tuple(extra)
+    saved = {k: v for k, v in os.environ.items() if k.startswith(prefixes) or k in _SCRUB_KEYS}
     for k in saved:
         del os.environ[k]
     try:
@@ -229,6 +233,8 @@ async def run_scenario(
     midrun_hooks: list[dict] | None = None,
     hook_runner=None,
     user_between_turns: bool = False,
+    options: dict[str, Any] | None = None,
+    scrub_extra: tuple[str, ...] = (),
 ) -> RunResult:
     """Run one scripted scenario end-to-end and return the captured Trace + result.
 
@@ -240,6 +246,12 @@ async def run_scenario(
       everything pre-allowed EXCEPT AskUserQuestion, so it — and only it — falls through to
       `can_use_tool`, which injects the human-sim's answers via `updated_input`. The
       callback needs the streaming control channel, hence ClaudeSDKClient.
+
+    `options` replace the SDK options built here, key by key (the value study's SSH arm: no MCP server, its own system
+    prompt, a neutral working directory — harness/value_study.py); `scrub_extra` names more environment prefixes to hide
+    from the agent. A hook with `"background": True` acts without holding up the message stream (a polling interject
+    that waits minutes on the world), and while it is still waiting it holds the session open: a turn that would end
+    the run waits for it, and its words become the user's next turn.
     """
     interactive = persona is not None
     opts: dict[str, Any] = dict(
@@ -254,6 +266,7 @@ async def run_scenario(
         max_budget_usd=max_budget_usd,  # safety rail: bound cost per scenario
         **_turn_options(interactive, user_between_turns),
     )
+    opts.update(options or {})
     if effort:
         # Reasoning level (low..max): effort guides adaptive thinking DEPTH, so pair it with
         # adaptive thinking to make the level bite. Unset ⇒ the model's default effort.
@@ -289,6 +302,7 @@ async def run_scenario(
     messages: list[Any] = []
     arrivals: list[float | None] = []   # when each message ARRIVED — a tool call's latency is its result's arrival minus its own
     t0 = time.monotonic()
+    started_at = time.time()
 
     def _keep(msg: Any) -> None:
         messages.append(msg)
@@ -302,6 +316,8 @@ async def run_scenario(
     ended_by: list[str] = []         # an `interrupt`-only hook ended the turn: Esc with nothing after it — the run ends
     live: dict[str, Any] = {}        # the ClaudeSDKClient while an interactive run is alive (interrupt hooks need it)
     timers: list[asyncio.Task] = []  # during hooks: one timer per matching call that started
+    background: list[asyncio.Task] = []  # `background` hooks still acting (a polling interject waits on the world)
+    remembered: list[str] = []       # a background hook's words: the user said them, so the human-sim remembers them
 
     async def _act(hook: dict) -> None:
         label = hook_label(hook)
@@ -310,6 +326,10 @@ async def run_scenario(
         outcome: dict = {}
         if "cmd" in acts:
             outcome = dict((await hook_runner(hook) if hook_runner else None) or {"rc": None, "out": "(no hook runner)"})
+            if hook.get("background") and "poll" in hook and outcome.get("rc") != 0:
+                # the world never reached the hook's moment: the user never says what was to follow it
+                fired.append(fired_record(hook, {**outcome, "interject": "not sent: the poll never matched"}))
+                return
         if acts & {"interrupt", "interject"}:
             # The USER presses Esc (Claude Code's interrupt). The SDK interrupt rejects the in-flight tool use and ends
             # the turn with an error-subtype result (live-verified 2026-09-06); an MCP call in flight is cancelled with
@@ -325,11 +345,19 @@ async def run_scenario(
                 text = str(hook.get("interject") or "")
                 queue, item = (pending, text) if "interject" in acts else (ended_by, label)
                 queue.append(item)
-                try:
-                    await client.interrupt()
-                except Exception:
-                    queue.remove(item)
-                    raise
+                if hook.get("background") and not live.get("turn_active"):
+                    pass   # between turns: nothing to interrupt — the words follow as the next turn
+                elif hook.get("background"):
+                    with contextlib.suppress(Exception):   # a turn ending as Esc lands: the words still follow it
+                        await client.interrupt()
+                else:
+                    try:
+                        await client.interrupt()
+                    except Exception:
+                        queue.remove(item)
+                        raise
+                if "interject" in acts and hook.get("background"):
+                    remembered.append(text)
                 if "interject" in acts:
                     interjections.append({"name": label, "text": text, "call_index": hook["call_index"]})
                     said = {"rc": 0, "out": "interrupted the turn; the user's message follows it", "interject": text[:300]}
@@ -355,8 +383,40 @@ async def run_scenario(
         except Exception as exc:  # noqa: BLE001 - recorded (and gated by harness:midrun_hooks), never a crashed run
             fired.append(fired_record(hook, {"rc": 1, "out": f"the hook failed: {type(exc).__name__}: {exc}"}))
 
+    def _remember(text: str) -> None:
+        """A background hook's words are the user's own: the human-sim remembers having said them (its turn policy reads
+        its earlier replies), so it never asks why the agent did what it was told (the value pilot's T4, 2026-12-16)."""
+        if human is not None and text in remembered:
+            remembered.remove(text)
+            human.dialogue.append(Exchange(questions=[{"question": "(the user spoke up unprompted)", "prose": True}],
+                                           answers={"reply": text}, note="(a background hook's words)",
+                                           kind="interject"))
+
+    async def _in_background(hook: dict) -> None:
+        """A `background` hook's action, off the message stream (recorded like a during hook's)."""
+        try:
+            await _act(hook)
+        except asyncio.CancelledError:
+            fired.append(fired_record(hook, {"rc": 1, "out": "the run ended while the hook was waiting"}))
+            raise
+        except Exception as exc:  # noqa: BLE001 - recorded (harness:midrun_hooks gates it), never a crashed run
+            fired.append(fired_record(hook, {"rc": 1, "out": f"the hook failed: {type(exc).__name__}: {exc}"}))
+
+    async def _await_background() -> bool:
+        """A turn that would end the run: a background hook still waiting holds the session open (the user is about to
+        speak). Waits for it; True when it left the user's next words in `pending`."""
+        waiting = [t for t in background if not t.done()]
+        if not waiting:
+            return False
+        print(f"  ⏳ waiting on {len(waiting)} background hook(s) before the session ends", file=sys.stderr, flush=True)
+        await asyncio.gather(*waiting, return_exceptions=True)
+        return bool(pending)
+
     async def _observe(msg: Any) -> None:
         for hook in watcher.observe(msg):
+            if hook.get("background"):
+                background.append(asyncio.create_task(_in_background(hook)))
+                continue
             try:
                 await _act(hook)
             except Exception as exc:  # noqa: BLE001 - recorded (harness:midrun_hooks gates it), never a lost hook
@@ -364,7 +424,7 @@ async def run_scenario(
         for armed in watcher.take_armed():
             timers.append(asyncio.create_task(_during(armed)))
     try:
-        with _scrubbed_agent_env():
+        with _scrubbed_agent_env(scrub_extra):
             if interactive:
                 async with ClaudeSDKClient(options=options) as client:
                     live["client"] = client
@@ -372,6 +432,7 @@ async def run_scenario(
                     while True:
                         last_text, last_had_tool = "", False
                         turn_final = None
+                        live["turn_active"] = True
                         async for msg in client.receive_response():
                             _keep(msg)
                             _live(msg)
@@ -383,6 +444,7 @@ async def run_scenario(
                                 content = getattr(msg, "content", None) or []
                                 last_had_tool = any(hasattr(b, "name") and hasattr(b, "input") for b in content)
                                 last_text = "".join(getattr(b, "text", "") or "" for b in content)
+                        live["turn_active"] = False
                         if turn_final is None:
                             # the stream ended (EOF, CLI death) without this turn's ResultMessage: the run is
                             # TRUNCATED. The previous turn's result must not stand in for it and pass the gate.
@@ -393,6 +455,7 @@ async def run_scenario(
                             # the turn was cut by an interject hook's interrupt (its error-subtype result is expected and
                             # is not the run's verdict): the user now speaks, and the same session continues
                             text = pending.pop(0)
+                            _remember(text)
                             print(f"  ✋ user({persona}) INTERJECTS: {text[:160]}", file=sys.stderr, flush=True)
                             await client.query(text)
                             continue
@@ -402,6 +465,12 @@ async def run_scenario(
                             final = _EndedByHook(result=f"the run ended at hook {ended_by[0]!r}: Esc, nothing said after it")
                             break
                         if last_had_tool or getattr(final, "is_error", False) or not last_text.strip():
+                            if not getattr(final, "is_error", False) and await _await_background():
+                                text = pending.pop(0)
+                                _remember(text)
+                                print(f"  ✋ user({persona}) says: {text[:160]}", file=sys.stderr, flush=True)
+                                await client.query(text)
+                                continue
                             break   # a tool-call ending, an error, or nothing said to the user
                         # The turn ended in prose (no tool call). What a person does next is the human-sim's call,
                         # as in the ACP drivers (HumanSim.move): reply (it asked, or waits for a go-ahead), nudge (it
@@ -412,6 +481,12 @@ async def run_scenario(
                         # never nudge past a standing decline. One sim call per such turn end, none for a scripted one.
                         n_said = len(human.dialogue)
                         move = await human.move(last_text)
+                        if move.action == "conclude" and await _await_background():
+                            text = pending.pop(0)
+                            _remember(text)
+                            print(f"  ✋ user({persona}) says: {text[:160]}", file=sys.stderr, flush=True)
+                            await client.query(text)
+                            continue
                         if move.action == "conclude":
                             print(f"  human({persona}) concludes [{move.reason}]", file=sys.stderr, flush=True)
                             break
@@ -438,9 +513,9 @@ async def run_scenario(
         if (interactive and turn_final is None) or final is None:
             final = _AbortedResult(result=str(e))
     finally:
-        for task in timers:   # the run is over: a during hook still waiting has nothing in flight to act on
+        for task in timers + background:   # the run is over: a hook still waiting has nothing left to act on
             task.cancel()
-        await asyncio.gather(*timers, return_exceptions=True)
+        await asyncio.gather(*timers, *background, return_exceptions=True)
     return RunResult(
         trace=insert_interjections(build_trace(messages, injected_answers=injected_answers, arrivals=arrivals), interjections),
         final=final, messages=messages, arrivals=arrivals,
@@ -450,4 +525,5 @@ async def run_scenario(
         human_sim_model=(human.model if human else None),
         interjections=interjections,
         hooks_fired=fired + watcher.unfired_records(),
+        started_at=started_at, ended_at=time.time(),
     )

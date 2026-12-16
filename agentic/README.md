@@ -62,7 +62,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 152 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 158 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -141,6 +141,9 @@ agentic/
                            stewards on a facility endpoint (scripted, `stewards_pbs_mep`; step 5): steward_end_drains_first
                            stewards, step 6 (scripted, `stewards`): steward_rotation · steward_shared_node
                            manual only (retired from sweeps; run by hand): aurora_pbs_bringup · idle_release_kill
+                           the value study's pilot (both arms, an agent each; `totp_f2b`; run by hand — "The value
+                           study" below): value_t1_ssh · value_t1_bridge · value_t4_ssh · value_t4_bridge ·
+                             value_t7_ssh · value_t7_bridge
   runs/                  ← per-run provenance bundles (gitignored): record.json ·
                            messages.jsonl (full stream incl. thinking) · transcript.md ·
                            claude-session/ (the CLI's native transcripts, both actors) ·
@@ -758,6 +761,38 @@ reconnecting with the stored record and its pin) → `login_shell hostname` → 
 The pin's own master is a second destination by design, so it is reported, not failed. The sweep's `topology` profile
 boots one stack per topology (`in_network`, `host_forward` and `bastion` on `default`; `vip` on `site`), runs the cell
 once under the script operator, and wipes the stack. `test_sweep_script.py` pins that list.
+
+## The value study (`harness/value_study.py`, `harness/value_collect.py`)
+
+The pilot of `docs/hpc-bridge-vault/Planned/Value hypotheses.md` (results: `Planned/Value hypotheses - pilot
+2026-12.md`): the same task, prompt, simulated user and stated budget in two ARMS, graded against the facility's record.
+Arm A (`value_<task>_ssh`) has NO hpc-bridge: the agent's shell, `ssh`/`scp` through a ControlMaster the harness opens
+before the session as the user would (the key, and the authenticator's code on an MFA profile — one sign-in), and the
+facility's user documentation (`harness/value_facility_doc.md`) as its guidance; arm B (`value_<task>_bridge`) is the
+usual configuration. Both start in a neutral working directory. Tasks: `t1` a three-bug debug loop on a CPU compute
+node, `t4` a 10-minute batch job cancelled at the user's word halfway (a `background` polling interject: it does not hold
+up the message stream, and a turn that would end the run waits for it), `t7` a sweep that needs twice its budget.
+
+```bash
+# the pilot's setup: its own stack (ports apart), an image whose bundled Claude Code knows claude-opus-5-5
+HPCB_FAKE_PROJECT=hpcb-value HPCB_FAKE_SSH_PORT=2252 HPCB_FAKE_SSH_PORT2=2253 agentic/fakecluster/bin/up.sh --profile totp_f2b
+HPCB_JAIL_IMAGE=hpc-bridge-agentic-value HPCB_CLAUDE_AGENT_SDK=0.2.190 HPCB_FAKE_PROJECT=hpcb-value \
+  HPCB_FAKE_SSH_PORT=2252 HPCB_FAKE_SSH_PORT2=2253 HPCB_TARGET=fake HPCB_FAKE_PROFILE=totp_f2b \
+  HPCB_MODEL=claude-opus-5-5 ./agentic/run_smoke.sh value_t1_ssh
+python3 agentic/value_report.py agentic/runs        # one table per hypothesis: arm A vs B per task, n, median, spread
+```
+
+Each cell runs ONE AT A TIME: two cells share three compute nodes, and a block that waited for a core another cell held
+was a queue wait the arm did not cause (the pilot's T1-B smoke). A cell's metrics (`record.json` → `metrics.value`) come
+from: the dialogue and the trace (H1, H7), the SDK's result (tokens), check.py's own run log (H2), the scheduler's
+record as the admin sees it (H3, H4, H6), an LLM judge reading the final report beside that record (H9), and the HOST
+collector (`value_collect.py`, started by run_smoke.sh for `VALUE_COLLECT = True`): the login nodes' processes (F1, H6),
+sshd's own log (F2) and a WRAPPER SCRIPT in front of every Slurm client command on every node, which logs each call
+with its sshd port — the harness' own calls on :2200 are left out — and a submit's exit status and error (F3, H3). The
+collector replaces its files by a rename: a file appended in place on the host (the admin tap's) reached the jail
+minutes late through Docker Desktop's file sharing, so the world check reads the collector's copy of the scheduler's
+record (`sched.json`) first; run_smoke.sh copies the collector's files into the bundle (`value/`) when the cell ends.
+`value_report.py --refresh <bundle>` recomputes the collector-derived metrics of a bundle from its own files.
 
 ## Concurrency & isolation (pool users)
 
