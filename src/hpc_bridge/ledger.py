@@ -1597,6 +1597,11 @@ class Ledger:
                       (at, envelope_id, "envelope.open", json.dumps({"cap": cap, "by": approved_by})))
         return envelope_id
 
+    def envelope_held(self, envelope_id: str) -> float:
+        """What the envelope holds now, read from its job rows (`envelope_hold`: each job's `job_hold`, plus the
+        unledgered jobs the meter counted) — never the spent / committed columns only a tick writes."""
+        return envelope_hold(self._con, envelope_id)[0]
+
     def envelope(self, envelope_id: str) -> dict[str, Any] | None:
         r = self._con.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
         return None if r is None else dict(r)

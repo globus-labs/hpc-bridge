@@ -48,13 +48,14 @@ def build(state_dir: Path, now: float, *, seed: int = 7) -> dict[str, str]:
     refs: dict[str, str] = {}
 
     def job(name: str, env: str, native: str, *, partition: str, cores: int, gpus: int, memory_gb: float,
-            state: str, started: float, charged: float, committed: float, ended: float | None = None) -> str:
+            state: str, started: float, charged: float, committed: float, ended: float | None = None,
+            meter: str = "sacct") -> str:
         jid = f"job-{_hex(r)}"
         led.reserve_job(env, jid, session=session, worst_case=committed + charged + 1, partition=partition,
                         native_id=native, state=state, now=started - 60, cores=cores, gpus=gpus,
                         memory_gb=memory_gb, walltime_s=8 * 3600.0, scheduler="slurm")
         led.update_job(jid, sched_state="RUNNING" if state == "running" else "FAILED", charged=charged,
-                       committed=committed, metered_at=now - 90, ended_at=ended)
+                       committed=committed, metered_at=now - 90, ended_at=ended, meter_source=meter)
         refs[name] = jid
         return jid
 
@@ -153,7 +154,7 @@ def build(state_dir: Path, now: float, *, seed: int = 7) -> dict[str, str]:
     # 5. a job whose steward has sent nothing for twenty minutes, though our reads succeed: unknown, nothing more
     q_start = now - 2 * 3600
     qj = job("quiet", env_cpu, "1004", partition="shared", cores=8, gpus=0, memory_gb=32.0, state="running",
-             started=q_start, charged=1.4, committed=4.0)
+             started=q_start, charged=1.4, committed=4.0, meter="none")   # not metered yet: its worst case shown
 
     def quiet_body(i: int, t: float) -> dict[str, Any]:
         return {**node(jitter(6.2, 0.5), jitter(70_000, 1000)), "job_cpu_used": jitter(6.0, 0.5), "job_cpus": 8,

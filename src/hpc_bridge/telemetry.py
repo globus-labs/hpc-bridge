@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .context import AppCtx
-from .ledger import Ledger
+from .ledger import JOB_ENDED, Ledger, job_hold
 from .node_install import TELEMETRY_S
 
 READ_EVERY_S = 60.0      # with telemetry on, every live record's mailbox is read this often
@@ -278,10 +278,12 @@ def flags_of(h: Holding, now: float) -> list[Flag]:
     """The fixed rules, on a steward's samples (oldest first) and its record's live state (by the ledger):
     - an OOM kill (critical): its job's cgroup counted one;
     - memory near its limit (warning): MEM_NEAR of its job's memory limit, at its newest sample;
-    - GPU idle while billed (serious): the record is live and bills GPUs, and every GPU its job sees was under
+    - GPU idle while billed (serious): the record is live and bills GPUs — on positive evidence only, its requested
+      GPUs or GPU-hour terms (`_record`), never because nvidia-smi listed some — and every GPU its job sees was under
       GPU_IDLE_PCT in each of its last IDLE_N samples, one stretch;
     - CPU idle while billed (warning): the record is live and its job used under CPU_IDLE_PCT of its CPUs in each of
-      its last IDLE_N samples, one stretch;
+      its last IDLE_N samples, one stretch — and its GPUs were idle too, or it has none and bills none (a job whose
+      few CPUs feed busy GPUs, or whose GPUs the steward cannot see, is not idle);
       (both idle rules speak of now, so they hold only while its newest sample is recent: read within SILENT_PERIODS
       periods of now — stale samples say nothing of now, and silence is said instead);
     - silence (unknown): live, and no sample for SILENT_PERIODS periods by a read of ours that succeeded; or our reads
@@ -305,7 +307,12 @@ def flags_of(h: Holding, now: float) -> list[Flag]:
         out.append(Flag("gpu_idle_billed", "serious", "GPU idle while billed",
                         f"Every GPU its job sees was under {GPU_IDLE_PCT:.0f} % in each of its last {IDLE_N} samples "
                         f"({_ago(IDLE_N * h.period_s)}), while the record bills GPUs."))
-    if whole and all(p.cpu_pct is not None and p.cpu_pct < CPU_IDLE_PCT for p in tail):
+    def gpus_quiet(p: Point) -> bool:
+        if p.gpus:
+            return p.gpu_max is not None and p.gpu_max < GPU_IDLE_PCT
+        return not h.bills_gpu and "gpu" not in (p.raw.get("unknown") or [])
+
+    if whole and all(p.cpu_pct is not None and p.cpu_pct < CPU_IDLE_PCT and gpus_quiet(p) for p in tail):
         out.append(Flag("cpu_idle_billed", "warning", "CPU idle while billed",
                         f"Its job used under {CPU_IDLE_PCT:.0f} % of its CPUs in each of its last {IDLE_N} samples "
                         f"({_ago(IDLE_N * h.period_s)}), while the record bills."))
@@ -323,41 +330,55 @@ def flags_of(h: Holding, now: float) -> list[Flag]:
     return out
 
 
+def _hold_words(hold: float, unit: str, metered: bool, metered_at: float | None) -> str:
+    if metered:
+        return f"holds {_num(hold)} {unit}: charged and committed by the scheduler's accounting" + (
+            f", metered {_when(metered_at)}" if metered_at else "")
+    return f"holds {_num(hold)} {unit}: its worst case, until the meter reads the scheduler's accounting"
+
+
 def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
-    """What the ledger says of record (`kind`, `ref`): holder, session, facility, partition, live, state, billing,
-    bills_gpu (None: by the samples — the GPUs its job's own cgroup sees are its own)."""
+    """What the ledger says of record (`kind`, `ref`): holder, session, facility, partition, live (it bills now, by the
+    ledger), ended (the scheduler says it ended), state, billing, and bills_gpu — only on positive evidence: a job's
+    requested GPUs or GPU-hour terms (a block's requested GPUs are not in the ledger: none). What it bills never
+    understates: a job's hold as its envelope counts it (`ledger.job_hold`: its worst case until the meter reads it),
+    a campaign's from its envelope's job rows (as `ledger.ceiling_share` reads them), a block's time held."""
     if kind == "job":
         j = led.job(ref) or {}
         e = led.envelope(str(j.get("envelope_id"))) if j.get("envelope_id") else None
         unit = str(j.get("unit") or (e or {}).get("unit") or "units")
-        live = j.get("state") == "running"
-        metered = f", metered {_when(j.get('metered_at'))}" if j.get("metered_at") else ""
+        metered = (j.get("meter_source") or "none") != "none"
         return {"holder": f"job {ref}" + (f" · envelope {j['envelope_id']}" if j.get("envelope_id") else ""),
                 "session": j.get("session_id") or j.get("approved_by"), "facility": (e or {}).get("facility"),
-                "partition": j.get("partition"),
-                "live": live, "state": " · ".join(str(x) for x in (j.get("state"), j.get("sched_state")) if x),
-                "billing": (f"charged {_num(j.get('charged'))} {unit}, committed {_num(j.get('committed'))} {unit} "
-                            f"(the scheduler's accounting{metered})") if j else "",
+                "partition": j.get("partition"), "live": j.get("state") == "running",
+                "ended": j.get("state") in JOB_ENDED,
+                "state": " · ".join(str(x) for x in (j.get("state"), j.get("sched_state")) if x),
+                "billing": _hold_words(job_hold(j), unit, metered, j.get("metered_at")) if j else "",
                 "bills_gpu": bool(j.get("gpus")) or "gpu" in unit.lower()}
     if kind == "block":
         k = led.block_record(ref) or {}
         up, ended = k.get("up_at"), k.get("ended_at")
-        live = up is not None and ended is None
         state = (f"ended {_when(ended)} ({k.get('ended_how') or 'released'})" if ended is not None
                  else f"up since {_when(up)}" if up is not None else "requested, not yet up")
         held = ("" if up is None else f"held {_ago(now - float(up))} so far: the scheduler bills its nodes while it is "
                 "held" if ended is None else f"held {_ago(float(ended) - float(up))}")
         return {"holder": f"block {k.get('request') or ref.split('/', 1)[-1]}", "session": k.get("session"),
-                "facility": k.get("facility"), "partition": k.get("partition"), "live": live, "state": state,
-                "billing": held, "bills_gpu": None}
+                "facility": k.get("facility"), "partition": k.get("partition"),
+                "live": up is not None and ended is None, "ended": ended is not None, "state": state,
+                "billing": held, "bills_gpu": False}
     m = led.campaign(ref) or {}
     e = led.envelope(str(m.get("envelope_id"))) if m.get("envelope_id") else None
     unit = str((e or {}).get("unit") or "units")
+    billing = ""
+    if e is not None:
+        res = led.job(str(m["job_id"])) if m.get("job_id") else None
+        billing = (f"its reservation (job {m['job_id']}) holds {_num(job_hold(res))} {unit}; " if res else "") + (
+            f"its envelope holds {_num(led.envelope_held(str(e['id'])))} {unit} (its jobs: charged and committed, or "
+            "the worst case until the meter reads them)")
     return {"holder": f"campaign {ref}" + (f" · envelope {m['envelope_id']}" if m.get("envelope_id") else ""),
             "session": m.get("session"), "facility": m.get("facility"), "partition": None,
-            "live": m.get("state") not in (None, "closed"), "state": str(m.get("state") or ""),
-            "billing": (f"its envelope: spent {_num(e.get('spent'))} {unit}, committed {_num(e.get('committed'))} "
-                        f"{unit}") if e else "", "bills_gpu": None if e is None or "gpu" not in unit.lower() else True}
+            "live": m.get("state") not in (None, "closed"), "ended": m.get("state") == "closed",
+            "state": str(m.get("state") or ""), "billing": billing, "bills_gpu": "gpu" in unit.lower()}
 
 
 def view(led: Ledger, now: float, *, hours: float = 6.0) -> list[Holding]:
@@ -388,17 +409,23 @@ def view(led: Ledger, now: float, *, hours: float = 6.0) -> list[Holding]:
             st = next((r for r in rows if r["agent"] == agent), {})
             samples = by_agent.get((kind, ref, agent), []) if agent else []
             pts = [point(float(s["at"]), s.get("t"), s.get("body") or {}) for s in samples]
-            gpu_seen = any(p.gpus for p in pts)
+            up = st.get("state", "up") == "up"
             h = Holding(kind=kind, ref=ref, agent=agent, holder=str(rec["holder"]), session=rec["session"],
                         facility=rec["facility"], partition=rec["partition"],
                         host=st.get("host") or next((s.get("host") for s in reversed(samples) if s.get("host")), None),
-                        native=st.get("native"), live=bool(rec["live"]) and st.get("state", "up") == "up",
+                        native=st.get("native"), live=bool(rec["live"]) and up,
                         current=agent is None or agent == current, state=str(rec["state"]),
-                        billing=str(rec["billing"]),
-                        bills_gpu=gpu_seen if rec["bills_gpu"] is None else bool(rec["bills_gpu"]),
+                        billing=str(rec["billing"]), bills_gpu=bool(rec["bills_gpu"]),
                         steward=_steward_words(st, agent, current), read_at=box.get("read_at"), points=pts)
             if pts and isinstance(pts[-1].raw.get("period_s"), int | float) and pts[-1].raw["period_s"] > 0:
                 h.period_s = float(pts[-1].raw["period_s"])
+            # its steward sampling now is a job that runs, and bills, until the scheduler says it ended (never shown
+            # as billing nothing because the ledger has not caught up: a block before its up_at, a job still queued)
+            if (not h.live and h.current and up and pts and not rec["ended"]
+                    and now - pts[-1].at <= SILENT_PERIODS * h.period_s):
+                h.live = True
+                h.state += (" · " if h.state else "") + ("its steward is sampling on its node: counted as running and "
+                                                         "billing until the scheduler says otherwise")
             h.flags = flags_of(h, now)
             out.append(h)
     out.sort(key=lambda h: (h.worst, not h.live, h.holder, h.agent or ""))

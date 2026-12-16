@@ -299,8 +299,9 @@ def test_the_demo_s_six_scenarios_are_flagged_as_their_rules_say(tmp_path):
                     "healthy": []}, keys
     assert hs[0].ref == refs["oom"]                     # the worst first
     gpu = by_ref[refs["gpu_idle"]]
-    assert gpu.live and gpu.bills_gpu and gpu.host == "g001" and "GPU-hours" in gpu.billing
-    assert "the scheduler's accounting" in gpu.billing
+    assert gpu.live and gpu.bills_gpu and gpu.host == "g001"
+    assert gpu.billing.startswith("holds 32 GPU-hours: charged and committed by the scheduler's accounting")
+    assert by_ref[refs["quiet"]].billing.startswith("holds 6.4 node-hours: its worst case")   # not metered yet
     block = by_ref[refs["block"]]
     assert block.holder.startswith("block blk-") and "held" in block.billing and not block.bills_gpu
     assert not by_ref[refs["oom"]].live                              # failed: it bills nothing now
@@ -396,6 +397,116 @@ def test_an_ended_record_s_steward_with_no_sample_is_not_shown(tmp_path):
         led.read_result("job", jid, ok=True, now=now - 10)
     hs = telemetry.view(led, now)
     assert [(h.ref, [f.key for f in h.flags]) for h in hs] == [("job-aaaaaaaaaaaa", ["no_sample"])]
+
+
+# ---- review round 1: billing never understated; a record whose steward samples bills ---------------------------------
+
+def _env(led, now, unit="node-hours"):
+    from hpc_bridge.ledger import Owner
+
+    led.add_envelope("env-0123456789ab", facility="f", account=None, unit=unit, cap=50.0, deadline=now + HOUR,
+                     approved_by="s1", owner=Owner.here(), now=now - 600)
+
+
+def test_an_unmetered_job_shows_its_hold_its_worst_case(tmp_path):
+    led = Ledger.open(tmp_path)
+    now = time.time()
+    _env(led, now)
+    led.reserve_job("env-0123456789ab", "job-aaaaaaaaaaaa", session="s1", worst_case=12.0, state="running",
+                    now=now - 600)
+    rec = telemetry._record(led, "job", "job-aaaaaaaaaaaa", now)
+    assert rec["billing"].startswith("holds 12 node-hours: its worst case")      # never "charged 0, committed 0"
+    led.update_job("job-aaaaaaaaaaaa", meter_source="sacct", charged=2.0, committed=3.5)
+    assert telemetry._record(led, "job", "job-aaaaaaaaaaaa", now)["billing"].startswith(
+        "holds 5.5 node-hours: charged and committed by the scheduler's accounting")
+
+
+def test_a_campaign_s_billing_is_read_from_its_envelope_s_job_rows(tmp_path):
+    from hpc_bridge.ledger import Owner
+
+    led = Ledger.open(tmp_path)
+    now = time.time()
+    _env(led, now)
+    led.reserve_job("env-0123456789ab", "job-cccccccccccc", session="s1", worst_case=9.0, state="running",
+                    source="campaign", now=now - 600)
+    led.reserve_job("env-0123456789ab", "job-dddddddddddd", session="s1", worst_case=4.0, state="queued",
+                    now=now - 600)
+    led.add_campaign("cmp-0123456789ab", facility="f", endpoint_id="e", scheduler="slurm", session="s1",
+                     owner=Owner.here(), uec={}, uec_hash="h", pool={}, terms={}, task_walltime_s=60.0,
+                     walltime_s=HOUR, max_blocks=1, nodes=1, workers_per_node=None, drain_period_s=60.0,
+                     max_idletime_s=60.0, deadline=now + HOUR, at_deadline="drain", envelope_id="env-0123456789ab",
+                     job_id="job-cccccccccccc", block_request=1, now=now - 600)
+    assert led.envelope("env-0123456789ab")["spent"] == 0                     # the tick-only columns: nothing yet
+    rec = telemetry._record(led, "campaign", "cmp-0123456789ab", now)
+    assert rec["billing"] == ("its reservation (job job-cccccccccccc) holds 9 node-hours; its envelope holds 13 "
+                              "node-hours (its jobs: charged and committed, or the worst case until the meter reads "
+                              "them)")
+
+
+def _sampling(led, kind, ref, now, *, rows=6, cpu=0.01, gpus=None):
+    agent = str(uuid.uuid4())
+    led.add_steward_box(kind, ref, mailbox=str(uuid.uuid4()), why_none=None, exchange="x", now=now - 2990)
+    led.hear(kind, ref, {"v": 1, "kind": "started", "agent": agent, "seq": 1, "t": now - 2900, "host": "c001",
+                         "job": "2001", "scheduler": "slurm"}, now - 2899)
+    for i in range(rows):
+        s = telemetry.clean_sample({"v": 1, "kind": "sample", "agent": agent, "seq": 2 + i, "t": now - 360 + 60 * i,
+                                    "host": "c001", "period_s": 60.0, "job_cpu_used": cpu, "job_cpus": 32,
+                                    "gpus": gpus})
+        led.add_sample(kind, ref, s, now - 358 + 60 * i)
+    led.read_result(kind, ref, ok=True, now=now - 5)
+
+
+def test_a_block_whose_steward_samples_before_its_up_at_bills(tmp_path):
+    led = Ledger.open(tmp_path)
+    now = time.time()
+    eid = str(uuid.uuid4())
+    led.record_block(eid, "blk-1", facility="f", entry=None, mep=False, scheduler="slurm", uec_hash="h",
+                     partition="cpu", account=None, walltime_s=4 * HOUR, session="s1", owner_host="h", owner_pid=1,
+                     owner_start=None, now=now - 3000)
+    _sampling(led, "block", f"{eid}/blk-1", now)
+    [h] = telemetry.view(led, now)
+    assert h.live and "counted as running and billing" in h.state and [f.key for f in h.flags] == ["cpu_idle_billed"]
+    led.end_blocks(eid, ["blk-1"], how="released", now=now - 1)              # the scheduler says it ended
+    [h] = telemetry.view(led, now)
+    assert not h.live and h.flags == []
+
+
+def test_a_job_still_queued_in_the_ledger_whose_steward_samples_bills(tmp_path):
+    led = Ledger.open(tmp_path)
+    now = time.time()
+    _env(led, now)
+    led.reserve_job("env-0123456789ab", "job-aaaaaaaaaaaa", session="s1", worst_case=3.0, state="queued",
+                    now=now - 600)
+    _sampling(led, "job", "job-aaaaaaaaaaaa", now, cpu=20.0)
+    [h] = telemetry.view(led, now)
+    assert h.live and "counted as running and billing" in h.state
+
+
+def test_gpu_idle_needs_requested_gpus_or_gpu_terms_never_a_listed_gpu(tmp_path):
+    """Review round 1: a CPU block whose nodes nvidia-smi lists idle GPUs on bills no GPU by any evidence: no
+    "GPU idle while billed"."""
+    led = Ledger.open(tmp_path)
+    now = time.time()
+    eid = str(uuid.uuid4())
+    led.record_block(eid, "blk-1", facility="f", entry=None, mep=False, scheduler="slurm", uec_hash="h",
+                     partition="cpu", account=None, walltime_s=4 * HOUR, session="s1", owner_host="h", owner_pid=1,
+                     owner_start=None, now=now - 3000)
+    led.block_up(eid, "blk-1", "2001", at=now - 2900)
+    _sampling(led, "block", f"{eid}/blk-1", now, cpu=20.0, gpus=[{"util": 0, "mem": 1, "total": 2}] * 4)
+    [h] = telemetry.view(led, now)
+    assert h.live and not h.bills_gpu and "gpu_idle_billed" not in [f.key for f in h.flags]
+
+
+def test_cpu_idle_never_fires_on_a_job_with_busy_or_unseen_gpus():
+    now = 1000.0 * 60
+    busy = [Point(at=now - 60 * (4 - i), t=now - 60 * (4 - i), cpu_pct=1.6, mem_pct=None, node_cpu_pct=None,
+                  node_mem_pct=None, gpu_mean=92.0, gpu_max=92.0, gpus=4, raw={"period_s": 60.0}) for i in range(5)]
+    assert _keys(_h(busy, now=now)) == []                                      # one core feeding four busy GPUs
+    unseen = [Point(at=p.at, t=p.t, cpu_pct=1.6, mem_pct=None, node_cpu_pct=None, node_mem_pct=None, gpu_mean=None,
+                    gpu_max=None, gpus=0, raw={"period_s": 60.0, "unknown": ["gpu"]}) for p in busy]
+    assert _keys(_h(unseen, bills_gpu=False, now=now)) == []                   # GPUs it cannot see: not idle
+    assert _keys(_h([Point(**{**p.__dict__, "raw": {"period_s": 60.0}}) for p in unseen], bills_gpu=True,
+                    now=now)) == []                                            # bills GPUs, none read: not idle
 
 
 def test_the_view_reads_the_ledger_only(tmp_path):
