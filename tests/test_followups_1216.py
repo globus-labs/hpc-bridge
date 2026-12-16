@@ -1186,3 +1186,104 @@ async def test_r4_a_stop_after_a_same_facility_rebuild_states_its_block_and_asks
     st = await server._stop_endpoint(app, jobs="cancel")
     assert st.reason == "endpoint_changed" and "Call stop_endpoint again" in (st.notice or ""), st
     assert "rebuilt or repaired" in (st.notice or "") and slurm.sched.calls("scancel") == [], st
+
+
+# ==== review round 5 of the follow-up PR: "sent" is a POSITIVE signal ======================================================
+
+def _rebind_of(app):
+    def rebind():
+        app.facility, app.machine = copy.copy(app.facility), "otherhpc"
+        app.state.endpoint_id = "other-eid"
+        app.shapes.clear()
+    return rebind
+
+
+@_NEEDS_BASH
+async def test_r5_f1_a_campaign_cancel_that_sent_nothing_is_never_said_sent(tmp_path):
+    """No re-bind: the campaign's own cancel is refused (drain-only here), nothing sent — round 4 had counted "not
+    marked unsent" as sent and said its campaign "were sent their abort"."""
+    from hpc_bridge import server
+    from tests.test_campaign_phase3a import _opened, _world
+
+    w = _world(tmp_path)
+    first = await _opened(w.app)
+    w.app.state.endpoint_id = "rebuilt-eid"   # an endpoint id the campaign was not opened on (no channel to it here)
+    res = await server._cancel(w.app, first.envelope.envelope_id, "abort")
+    words = res.notice or ""
+    assert "were sent their abort" not in words and "nothing was cancelled" in words, words
+
+
+@_NEEDS_BASH
+async def test_r5_f2_after_a_rebind_an_envelope_cancel_that_sent_nothing_says_so_with_each_campaigns_words(tmp_path,
+                                                                                                         monkeypatch):
+    from hpc_bridge import pool, server
+    from tests.test_campaign_phase3a import _opened, _world
+
+    w = _world(tmp_path)
+    first = await _opened(w.app)
+    cid = first.campaign.campaign_id
+    rebind = _rebind_of(w.app)
+    real = pool._begin_abort
+
+    def begin(app, camp):   # the connect that held app.lock lands as the abort's lock is released
+        n = real(app, camp)
+        rebind()
+        return n
+
+    monkeypatch.setattr(pool, "_begin_abort", begin)
+    before = len(w.login.commands)
+    res = await server._cancel(w.app, first.envelope.envelope_id, "abort")
+    words = res.notice or ""
+    assert len(w.login.commands) == before                                              # nothing sent anywhere
+    assert "were sent their abort" not in words and "nothing was cancelled" in words, words
+    assert f"{cid}: its user endpoint and its jobs were NOT ended" in words and "sent SIGTERM" not in words, words
+
+
+@_NEEDS_BASH
+async def test_r5_f3_after_a_move_the_admitted_block_is_said_to_bill_on(tmp_path, monkeypatch):
+    """The scancel went; the re-bind landed in its sync-wait. A's admitted compute block runs on (a re-bind drops the
+    shapes, not the block): round 4 said "Nothing of it can bill now"."""
+    from types import SimpleNamespace
+
+    from hpc_bridge import server, warmth
+    from tests.test_batch_phase2a import _app
+    from tests.test_sweep_20261206 import _PILOT, _confirmed_in_envelope
+
+    sched = FakeSched(tmp_path / "sched", user="u")   # test_batch_phase2a's `world`
+    world = SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched))
+    e1, rt = await _confirmed_in_envelope(world, monkeypatch)
+    j = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=60, timelimit_min=60, billing=4)
+    rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), j, time.monotonic()
+    warmth._saw_job(world.app, j, time.monotonic())
+    await server._status(world.app, e1)
+    rebind = _rebind_of(world.app)
+    real = jobs._login
+
+    async def login(app, cmd):
+        out = await real(app, cmd)
+        if jobs.CANCEL_BEGIN in cmd:
+            rebind()
+        return out
+
+    monkeypatch.setattr(jobs, "_login", login)
+    res = await server._cancel(world.app, e1, "abort")
+    words = res.notice or ""
+    assert world.sched.job(j)["state"] == "RUNNING"
+    assert "Nothing of it can bill now" not in words and "the compute block it admitted" in words, words
+    assert "may still bill until it idles out or a stop on fakehpc ends it" in words, words
+
+
+def test_r5_a_reconnect_or_the_other_route_is_never_the_same_facility(tmp_path):
+    """Only an env repair's new id (the same facility binding and route) is "the same call again"; a reconnect to the
+    same facility (a new binding) is not, so "call stop_endpoint again" never acts on the endpoint bound now."""
+    from dataclasses import replace
+
+    from tests.test_batch_phase2a import _app
+
+    app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
+    with jobs.bound_call(app):
+        app.state = replace(app.state, endpoint_id="repaired-eid")      # a repair: same binding
+        assert jobs.call_changed(app).same_facility
+        app.facility = copy.copy(app.facility)                          # a reconnect / the other route: same key
+        changed = jobs.call_changed(app)
+        assert not changed.same_facility and "another endpoint of it" in str(changed), str(changed)

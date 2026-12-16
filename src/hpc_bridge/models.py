@@ -1042,10 +1042,11 @@ class CancelResult(ToolAnswer):
     backlog_dropped: int = 0
     blocks_left: list[BlockLeft] = Field(default_factory=list)
     notice: str | None = None
-    # Internal, never serialized: nothing of this cancel reached a scheduler — the session's endpoint is not the one its
-    # call started on (jobs.EndpointChanged). An envelope's cancel says "nothing was cancelled" only when this holds
-    # for every part of it (jobs.cancel; the follow-up PR's review round 4)
-    _not_sent: bool = PrivateAttr(default=False)
+    # Internal, never serialized: POSITIVE evidence that this campaign cancel's end went — its command reached a login
+    # shell, or a steward accepted it (pool.Ended.sent). An envelope's cancel says its campaigns "were sent their abort"
+    # only on it, and "nothing was cancelled" when no part of it has it (jobs.cancel; the follow-up PR's review rounds
+    # 4–5: a refusal or a no-channel result had read as sent)
+    _sent: bool = PrivateAttr(default=False)
 
 
 # ---- batch phase 3a: campaign pools (vault `Planned/Batch and swarm execution.md` §7, §10 "Phase 3") -----------------

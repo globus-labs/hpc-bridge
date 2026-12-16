@@ -151,7 +151,11 @@ installed plugin only when that version changes); git tags mark releases.
     terms — so the agent's own yes then joins it; an envelope's cancel says "nothing was cancelled" only when nothing of
     it was sent — a scancel or a campaign abort that went on A is said as it went, its ended jobs recorded, with "again"
     only once A is bound again; a stop met by a same-facility rebuild states its block's real state and asks for the
-    stop again.)
+    stop again. Review round 5: "sent" is POSITIVE evidence — a campaign abort counts as sent only when its end reached
+    a login shell or a steward took it, so a refused or channel-less cancel is never "sent their abort"; after a move
+    each campaign's own words stay in the envelope's answer, A's admitted block is said to bill on until it idles out
+    or a stop on A ends it, never "Nothing of it can bill now"; and only an env repair on the same binding and route is
+    "the same call again" — a reconnect or the other route is not.)
   - a job.sh write a cold login worker never answered said "hpc-bridge's login channel did not answer (it came back
     cold_start: allocating nodes…)", which read as a block being allocated → "hpc-bridge's login channel is still
     starting: its login worker has not answered a check yet" (`jobs._no_answer_words`: the meter's plain words, the
