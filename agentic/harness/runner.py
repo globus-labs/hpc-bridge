@@ -235,6 +235,8 @@ async def run_scenario(
     user_between_turns: bool = False,
     options: dict[str, Any] | None = None,
     scrub_extra: tuple[str, ...] = (),
+    max_nudges: int | None = None,
+    nudge_delay_s: float = 0.0,
 ) -> RunResult:
     """Run one scripted scenario end-to-end and return the captured Trace + result.
 
@@ -251,7 +253,9 @@ async def run_scenario(
     prompt, a neutral working directory — harness/value_study.py); `scrub_extra` names more environment prefixes to hide
     from the agent. A hook with `"background": True` acts without holding up the message stream (a polling interject
     that waits minutes on the world), and while it is still waiting it holds the session open: a turn that would end
-    the run waits for it, and its words become the user's next turn.
+    the run waits for it, and its words become the user's next turn. `max_nudges` / `nudge_delay_s`: a patient user —
+    more "carry on"s, each after a pause (an agent waiting on a background watcher of its own ended its turns at once,
+    and three immediate nudges ended the session before its jobs had: the value pilot's T7-A).
     """
     interactive = persona is not None
     opts: dict[str, Any] = dict(
@@ -277,6 +281,8 @@ async def run_scenario(
     injected_answers: dict[str, dict[str, str]] = {}  # tool_use_id -> answers (structural record)
     if interactive:
         human = HumanSim(persona=persona, goal=user_goal, totp_secret=_SIM_TOTP_SECRET)
+        if max_nudges is not None:
+            human.max_nudges = max_nudges
 
         async def _gatekeeper(tool_name: str, tool_input: dict, ctx: Any):
             if tool_name == "AskUserQuestion":
@@ -493,6 +499,8 @@ async def run_scenario(
                         if len(human.dialogue) > n_said:   # where the user spoke: (calls, agent texts) before it
                             so_far = build_trace(messages)
                             human.dialogue[-1].at = (len(so_far.calls), len(so_far.texts))
+                        if move.action == "nudge" and nudge_delay_s > 0:
+                            await asyncio.sleep(nudge_delay_s)   # a person waits a while before "carry on"
                         print(f"  ! human({persona}) [{move.kind}]: {move.reply}", file=sys.stderr, flush=True)
                         await client.query(move.reply)
                     live.pop("client", None)   # before the client closes: a late hook must not interrupt a closing one

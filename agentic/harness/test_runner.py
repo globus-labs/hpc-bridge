@@ -234,6 +234,17 @@ def test_a_pause_is_nudged_until_the_nudge_budget_runs_out(runner):
     assert r.prose_followups == 0 and not r.followups_capped
 
 
+def test_a_patient_user_nudges_more_times_each_after_a_pause(runner):
+    pause = [AssistantMessage([TextBlock("Jobs submitted; I'll be notified when they finish.")]), ResultMessage()]
+    _Client.turns = [list(pause) for _ in range(7)]
+    _SIM_SCRIPT[:] = ['{"action": "nudge", "reply": "Please carry on.", "reason": "it paused"}'] * 6
+    t = time.monotonic()
+    r = asyncio.run(runner.run_scenario("go", repo_root=HERE.parents[1], persona="cooperative", max_nudges=5,
+                                        nudge_delay_s=0.05))
+    assert r.nudges == 5 and r.nudges_capped and _Client.queries[1:] == ["Please carry on."] * 5
+    assert time.monotonic() - t >= 5 * 0.05   # each nudge waited
+
+
 def test_a_menu_decline_is_never_nudged_past(runner):
     q = "Shall I provision one node on `debug` charging `lab` (~2 SU of 5000)?"
     _SIM_SCRIPT[:] = [json.dumps({"answers": {q: "No — don't provision anything today."}, "note": ""}),

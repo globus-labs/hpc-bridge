@@ -128,7 +128,8 @@ def test_the_ssh_config_reuses_the_shared_connection_and_never_starts_one():
 
 def test_prepare_gives_the_bridge_arm_only_a_neutral_working_directory(tmp_path):
     kw = vs.prepare(types.SimpleNamespace(ARM="bridge", MAX_BUDGET_USD=40.0), home=tmp_path)
-    assert kw == {"options": {"cwd": str(tmp_path / "work")}, "max_budget_usd": 40.0}
+    assert kw == {"options": {"cwd": str(tmp_path / "work")}, "max_budget_usd": 40.0, "max_nudges": 8,
+                  "nudge_delay_s": 45.0}
 
 
 def test_prepare_gives_the_ssh_arm_its_config_its_sign_in_and_no_hpc_bridge(tmp_path, monkeypatch):
