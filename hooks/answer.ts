@@ -174,6 +174,21 @@ export function asksThePerson(answer: Answer): boolean {
 export type GroupCall = { tool: string; isRunning: boolean; isErrored: boolean; isInterrupted: boolean; output?: unknown }
 
 /**
+ * Claude Code's own steps that ride in a run of MCP calls: loading a deferred tool's schema before its first call
+ * (seen live, 2026-12-15: `[ToolSearch, …list_facilities]`), and waiting for MCP servers to connect.
+ */
+const LOADERS: readonly string[] = ['ToolSearch', 'WaitForMcpServers']
+
+/**
+ * The hpc-bridge calls of a folded run, when the run holds nothing else but Claude Code's loaders; undefined for a
+ * run with any other tool (Bash, Read, …), or with no hpc-bridge call at all.
+ */
+export function ourCalls<C extends GroupCall>(calls: readonly C[]): C[] | undefined {
+  const rest = calls.filter(call => !LOADERS.includes(call.tool))
+  return rest.length > 0 && rest.every(call => HPC_TOOL.test(call.tool)) ? rest : undefined
+}
+
+/**
  * The line for a run of hpc-bridge calls: the latest finished call's summary, and how many calls the run holds
  * (`3 calls`, `3 calls · 1 running`). Undefined while no call has an answer to show: the engine's own line stands.
  */
@@ -191,11 +206,11 @@ export function groupLine(calls: readonly GroupCall[]): { summary: string; count
   return { summary: latest.summary, count }
 }
 
-// ---- the status line -----------------------------------------------------------------------------------------------
+// ---- the line above the prompt --------------------------------------------------------------------------------------
 
 /**
- * What the status line says, kept between answers: the bound facility (from a connect that bound one), the compute
- * block while it is warm or coming up, and the session's spend above 0 (the session's, across facilities).
+ * What the line above the prompt says, kept between answers: the bound facility (from a connect that bound one), the
+ * compute block while it is warm or coming up, and the session's spend above 0 (the session's, across facilities).
  */
 export type Bound = { facility?: string; block?: string; spend?: string }
 
@@ -235,8 +250,8 @@ function onLogin(input: unknown): boolean {
   return input.shape === 'login' || (typeof input.task_id === 'string' && input.task_id.startsWith('login-'))
 }
 
-/** The status line's text, or undefined (clear it) while nothing is bound, up or spent. */
-export function statusText(bound: Bound): string | undefined {
+/** The line above the prompt, or undefined (no line) while nothing is bound, up or spent. */
+export function bandText(bound: Bound): string | undefined {
   const parts = [bound.facility, bound.block, bound.spend].filter((part): part is string => part !== undefined)
   return parts.length > 0 ? ['hpc-bridge', ...parts].join(' · ') : undefined
 }

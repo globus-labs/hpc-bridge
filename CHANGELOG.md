@@ -393,8 +393,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers
-  `scripts/display_mod_fixtures.py` records from the server, and `tests/test_display_mod.py`). The plugin ships a Claude Code mod, a hooks module named in
-  hooks.json beside the credential guard. Old → new, for hpc-bridge's tools only:
+  `scripts/display_mod_fixtures.py` records from the server, and `tests/test_display_mod.py`). The plugin ships a
+  Claude Code mod, a hooks module named in hooks.json beside the credential guard. Old → new, for hpc-bridge's tools
+  only:
   - a call's result in the terminal (its JSON) → the answer's `summary`, and under it, dim, at most three short facts
     the summary does not say (`complete · block warm`), the whole answer one ctrl+o away; the full view (ctrl+o,
     `--verbose`), an errored call and an answer that hands the person a link or a command (`login_url`,
@@ -402,13 +403,18 @@ installed plugin only when that version changes); git tags mark releases.
     would bring a hidden field back, draw every result as before (VS Code's table already leads with `summary`);
   - a run of calls folded in the terminal, "Called plugin:hpc-bridge:endpoint 3 times" → `hpc-bridge · polaris ·
     compute block up on debug · job 1.pbsserver · session 0.42 NH  (3 calls)` (the latest finished call's summary;
-    `· 1 running` while one runs); a run with any other tool is left alone;
+    `· 1 running` while one runs). Claude Code's own loaders in the run (`ToolSearch`, which loads a deferred tool's
+    schema before its first call, and `WaitForMcpServers`) are passed over and not counted: live, every run that
+    began a session's use of a tool held `ToolSearch`, and the first build drew none of them. A run with any other
+    tool is left alone; `HPC_BRIDGE_DISPLAY_DEBUG=1` writes each run and who drew it to the debug log (tool names and
+    flags only);
   - on a phone, the engine's row whole, and a finished call's summary as one quiet line under it;
-  - the status line, on every surface: `hpc-bridge · polaris · compute block warm · session 0.42 NH` after each
-    answer (the facility a connect bound, which a connect to another facility replaces, dropping the old block; the
-    compute block while it is up or coming up, from every answer that says it on the compute shape; the session's
-    spend above 0, written as the server writes it), cleared while nothing is known, never set in a run that draws
-    nothing, and set after the call has returned, so it never holds the model's answer.
+  - a dim row of the plugin's own in the band above the prompt, on every surface that draws one (never `$.ui.status`,
+    which pins an amber notice with a warning glyph): `hpc-bridge · polaris · compute block warm · session 0.42 NH`
+    after each answer (the facility a connect bound, which a connect to another facility replaces, dropping the old
+    block; the compute block while it is up or coming up, from every answer that says it on the compute shape; the
+    session's spend above 0, written as the server writes it), no row while nothing is known, redrawn after the call
+    has returned, so it never holds the model's answer.
 
   The mod's tests (`claude plugin test .`) and its type-check run locally only: CI has no Claude Code. CI's
   `tests/test_display_mod.py` guards hooks.json, the tool pattern and the recorded answers' shapes, not the mod's

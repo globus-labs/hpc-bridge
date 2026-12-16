@@ -21,6 +21,8 @@ htmlcov/
 *.swp
 .idea/
 .vscode/
+# Written by a `claude --plugin-dir .` session beside the display mod (it extends the git-ignored .claude-plugin/types/)
+/tsconfig.json
 
 # Obsidian machine-local UI state (keep the vault, drop the cursor/layout)
 docs/hpc-bridge-vault/.obsidian/workspace.json
