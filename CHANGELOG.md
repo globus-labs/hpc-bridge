@@ -147,6 +147,11 @@ installed plugin only when that version changes); git tags mark releases.
     earlier-blocks reads; status('camp-…')'s abort, the campaign loop's at-deadline abort and the teardown's campaign
     stop, still unbound; the design that would close the class — connect_facility and teardown answering busy while a
     bound call is in flight — written up for the user.)
+    (Review round 4: an owed proposal is made too when another agent's yes covers the block — that answer states its
+    terms — so the agent's own yes then joins it; an envelope's cancel says "nothing was cancelled" only when nothing of
+    it was sent — a scancel or a campaign abort that went on A is said as it went, its ended jobs recorded, with "again"
+    only once A is bound again; a stop met by a same-facility rebuild states its block's real state and asks for the
+    stop again.)
   - a job.sh write a cold login worker never answered said "hpc-bridge's login channel did not answer (it came back
     cold_start: allocating nodes…)", which read as a block being allocated → "hpc-bridge's login channel is still
     starting: its login worker has not answered a check yet" (`jobs._no_answer_words`: the meter's plain words, the

@@ -2623,9 +2623,15 @@ def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None = No
                        envelope=_envelope_of(app, camp))
 
 
-@jobs.binds_call_endpoint(lambda exc, app, cid, mode="drain", **_kw: CancelResult(
-    id=str(cid), status="draining", mode="abort" if mode == "abort" else "drain",
-    notice=f"{cid}: nothing was cancelled — {exc}."))   # its sends: the endpoint it started on (round 2)
+def _unsent_cancel(exc: jobs.EndpointChanged, cid: str, mode: str) -> CancelResult:
+    """A campaign's cancel no send of which went (`jobs.EndpointChanged` its entry answers): nothing cancelled."""
+    out = CancelResult(id=str(cid), status="draining", mode="abort" if mode == "abort" else "drain",
+                       notice=f"{cid}: nothing was cancelled — {exc}.")
+    out._not_sent = True
+    return out
+
+
+@jobs.binds_call_endpoint(lambda exc, app, cid, mode="drain", **_kw: _unsent_cancel(exc, cid, mode))
 async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelResult:
     """cancel("camp-…"): drain — admit nothing more, let what is out finish (`down` once nothing is out and nothing of
     the pool is listed); abort — retire the config, drop the backlog, end the pool's user endpoint and its jobs, ITS
@@ -2693,11 +2699,13 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
             over = True
     if ended.changed is not None:   # the abort's end and listing were not sent: nothing on the facility was ended
         again = f" Call cancel('{cid}', '{mode}') again." if ended.changed.same_facility else ""
-        return CancelResult(id=cid, status="draining", mode=mode,  # type: ignore[arg-type]
-                            backlog_dropped=dropped, in_flight=holding,
-                            notice=(f"{cid}: its user endpoint and its jobs were NOT ended — {ended.changed}. It "
-                                    f"admits nothing more (its config retired, {dropped} backlog row(s) cancelled "
-                                    f"here), and what it runs can still bill.{again}"))
+        unsent = CancelResult(id=cid, status="draining", mode=mode,  # type: ignore[arg-type]
+                              backlog_dropped=dropped, in_flight=holding,
+                              notice=(f"{cid}: its user endpoint and its jobs were NOT ended — {ended.changed}. It "
+                                      f"admits nothing more (its config retired, {dropped} backlog row(s) cancelled "
+                                      f"here), and what it runs can still bill.{again}"))
+        unsent._not_sent = True
+        return unsent
     if mode == "abort":
         word = (f"aborted: its config retired, {dropped} backlog row(s) cancelled, its user endpoint sent SIGTERM and "
                 "its jobs cancelled (the session's block, other campaigns and Jobs-mode jobs untouched)")

@@ -613,7 +613,12 @@ async def _ensure_endpoint_up(
         afresh = (f"Not started: the last yes came under a block admission that was for another facility, and this is "
                   f"{start_key}'s block — ask the user about these terms, then call again with confirm_spend=True. ")
     if shape == DEFAULT_SHAPE and not confirm_spend and (other := _agent_not_covered(app, shape, agent)) is not None:
-        return _another_agents_yes_status(app, other)
+        if app.ask_again_on.get(agent.id) == start_key:   # this answer states the block's terms: the proposal owed is
+            del app.ask_again_on[agent.id]                # made — the user's next yes counts (review round 4, 1)
+        out = _another_agents_yes_status(app, other)
+        if afresh:
+            out.notice = f"{afresh}{out.notice or ''}"
+        return out
     since = time.monotonic()
     spec: envs.EnvSpec | None = None
     not_looked = ""
@@ -2926,12 +2931,16 @@ def _stop_moved(app: AppCtx) -> EndpointStatus | None:
     """A stop whose session moved off the facility and endpoint it started on (jobs.CALL_ENDPOINT): nothing more of it
     is done — `draining`, spend not confirmed stopped, in the words of what changed (jobs.endpoint_changed_words: on
     another facility, never to be repeated there without asking the user) — else None."""
-    if jobmode.call_changed(app) is None:
+    if (exc := jobmode.call_changed(app)) is None:
         return None
     words = jobmode.endpoint_changed_words(app, jobmode.CALL_ENDPOINT.get(), done="this stop did nothing more")
-    return EndpointStatus(status="draining", reason="endpoint_changed", block_state="cold",
+    # on the same facility (a rebuild or repair) the shapes stay, and its block may still be up and billing: its real
+    # state, and the same stop again (review round 4)
+    block = _block_word(app, DEFAULT_SHAPE) if exc.same_facility else "cold"
+    again = " Call stop_endpoint again." if exc.same_facility else ""
+    return EndpointStatus(status="draining", reason="endpoint_changed", block_state=block,
                           endpoint_id=app.state.endpoint_id, spend_stopped=None,
-                          notice=f"The stop is not done: {words}. What it was for can still bill.")
+                          notice=f"The stop is not done: {words}. What it was for can still bill.{again}")
 
 
 async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,

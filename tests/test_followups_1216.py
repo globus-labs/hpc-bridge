@@ -958,7 +958,8 @@ async def test_r3_4_a_campaign_abort_not_sent_says_nothing_was_ended(tmp_path, m
     fired = _rebind_on(monkeypatch, "HPCB_POOL_UEP", rebind)
     res = await server._cancel(w.app, cid, "abort")
     words = res.notice or ""
-    assert fired and not [c for c in w.login.commands[before:] if "HPCB_POOL_UEP" in c]   # nothing sent
+    assert fired and len(w.login.commands) == before   # nothing reached the login shell (round 4: a marker check
+    #                                                    had matched nothing the fake runner records)
     assert "sent SIGTERM" not in words and "NOT ended" in words and res.status == "draining", words
     assert "the session is now bound to otherhpc" in words and "again" not in words.split("—")[-1], words
 
@@ -1049,3 +1050,139 @@ def test_r3_a_nested_entry_keeps_the_outer_calls_endpoint(tmp_path):
             assert inner is outer and inner.endpoint == "fake-eid"
             assert jobs.call_changed(app) is not None
     assert jobs.CALL_ENDPOINT.get() is None
+
+
+# ==== review round 4 of the follow-up PR =====================================================================================
+
+@_NEEDS_BASH
+async def test_r4_1_an_owed_proposal_is_made_when_another_agents_yes_covers_the_block(slurm, monkeypatch):  # noqa: F811
+    """X's admission met a re-bind to B; Y then confirmed B's block. X's terms call came back through the other agent's
+    yes answer — an early return before the clearing — so X's yes was never taken (stuck until a re-bind)."""
+    from hpc_bridge import server
+    from hpc_bridge.agents import Agent
+
+    app = slurm.app
+    x, y = Agent("ag-x"), Agent("ag-y")
+    await _confirmed(app, command="sleep 3600", envelope={"cap": 400})
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    fired = _rebind_on(monkeypatch, meter.END_MARK, rebind)
+    refused = await server._ensure_endpoint_up(app, "compute", confirm_spend=True, partition="main",
+                                               walltime="01:00:00", agent=x)
+    assert fired and refused.reason == "endpoint_changed" and app.ask_again_on == {"ag-x": "otherhpc"}, refused
+    ys = await server._ensure_endpoint_up(app, "compute", confirm_spend=True, partition="main",
+                                          walltime="01:00:00", agent=y)
+    assert app.shapes["compute"].spend_confirmed, ys
+    terms = await server._ensure_endpoint_up(app, "compute", partition="main", walltime="01:00:00", agent=x)
+    assert terms.status == "needs_confirmation" and terms.block is not None and app.ask_again_on == {}, terms
+    yes = await server._ensure_endpoint_up(app, "compute", confirm_spend=True, partition="main",
+                                           walltime="01:00:00", agent=x)
+    assert "ag-x" in app.shapes["compute"].confirmed_by, (app.ask_again_on, yes)
+
+
+@_NEEDS_BASH
+async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_never_says_nothing_was_cancelled(
+        slurm, monkeypatch):  # noqa: F811
+    """The Jobs-mode scancel went to A and landed; the re-bind came during the envelope's campaign step. Round 3 had
+    answered "nothing was cancelled … nothing was sent" and skipped `_end_unlisted`, so A's ledger kept the job live."""
+    from hpc_bridge import pool, server
+    from hpc_bridge.models import CancelResult
+
+    app = slurm.app
+    a = await _confirmed(app, command="sleep 3600", envelope={"cap": 20})
+    env_id = a.envelope.envelope_id
+    _sched_b, _theirs, rebind = _facility_b(slurm)
+    led = jobs._ledger(app)
+    real_campaigns = type(led).campaigns
+
+    def campaigns(self, *args, **kw):
+        if kw.get("envelope_id") == env_id:
+            return [{"id": "camp-0123456789ab", "state": "open", "envelope_id": env_id}]
+        return real_campaigns(self, *args, **kw)
+
+    async def cancel_campaign(app_, cid, mode="drain"):
+        rebind()   # connect_facility(B) lands while the campaign's abort is out
+        return CancelResult(id=cid, status="draining", mode=mode, notice=f"{cid}: (its answer)")
+
+    monkeypatch.setattr(type(led), "campaigns", campaigns)
+    monkeypatch.setattr(pool, "_facility_pool", lambda cp: False)
+    monkeypatch.setattr(pool, "cancel_campaign", cancel_campaign)
+    res = await server._cancel(app, env_id, "abort")
+    words = res.notice or ""
+    assert slurm.sched.calls("scancel"), slurm.sched.calls("scancel")               # it went, on A
+    assert "nothing was cancelled" not in words and "nothing was sent" not in words, words
+    assert led.job(a.job.job_id)["state"] not in jobs.JOB_LIVE, led.job(a.job.job_id)   # what went is recorded
+    assert "connect_facility to fakehpc, then call cancel(" in words and "call cancel again" not in words, words
+
+
+@_NEEDS_BASH
+async def test_r4_2_an_envelopes_cancel_whose_campaign_abort_landed_never_says_nothing_was_cancelled(tmp_path,
+                                                                                                    monkeypatch):
+    """The campaign's end IS sent on A; the re-bind lands on its listing: never "nothing was cancelled" beside it."""
+    from hpc_bridge import server
+    from tests.test_campaign_phase3a import _opened, _world
+
+    w = _world(tmp_path)
+    first = await _opened(w.app)
+
+    def rebind():
+        w.app.facility, w.app.machine = copy.copy(w.app.facility), "otherhpc"
+        w.app.state.endpoint_id = "other-eid"
+        w.app.shapes.clear()
+
+    before = len(w.login.commands)
+    fired = _rebind_on(monkeypatch, "HPCB_POOL_PROCS", rebind)
+    res = await server._cancel(w.app, first.envelope.envelope_id, "abort")
+    words = res.notice or ""
+    assert fired and len(w.login.commands) > before                                   # its abort went, on A
+    assert "nothing was cancelled" not in words and "were sent their abort" in words, words
+
+
+@_NEEDS_BASH
+async def test_r4_4_a_rebind_during_the_stops_login_check_stops_nothing_anywhere(slurm, monkeypatch):  # noqa: F811
+    """The stop's snapshot is taken as it starts: a re-bind during its login check (before its question) is met by
+    its first check — no question on B, no cancel on B (a plain binding there, or no first check, had stopped B)."""
+    from hpc_bridge import server
+
+    app = slurm.app
+    a_fac, a_runner = app.facility, app.test_runner
+    await _confirmed(app, command="sleep 3600", envelope={"cap": 20})
+    sched_b, _theirs, rebind = _facility_b(slurm)
+    rebind()
+    b = await _confirmed(app, command="sleep 3600", envelope={"cap": 20})
+    app.facility, app.machine = a_fac, "fakehpc"
+    app.state.endpoint_id = "fake-eid"
+    app.shapes.clear()
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: a_runner
+
+    class _Login:
+        def login_required(self):   # connect_facility(B) lands while the stop checks its sign-in
+            rebind()
+            return False
+
+    app.login_flow = _Login()
+    st = await server._stop_endpoint(app, jobs="cancel")
+    words = st.notice or ""
+    assert sched_b.calls("scancel") == [] and slurm.sched.calls("scancel") == [], words
+    assert st.status == "draining" and st.reason == "endpoint_changed", st
+    assert "this call was for fakehpc, and the session is now bound to otherhpc" in words, words
+    assert jobs._ledger(app).envelope(b.envelope.envelope_id)["state"] == "open"
+
+
+@_NEEDS_BASH
+async def test_r4_a_stop_after_a_same_facility_rebuild_states_its_block_and_asks_again(slurm, monkeypatch):  # noqa: F811
+    from dataclasses import replace
+
+    from hpc_bridge import server
+
+    app = slurm.app
+    await _confirmed(app, command="sleep 3600", envelope={"cap": 20})
+
+    class _Login:
+        def login_required(self):   # an env repair's new endpoint id on the same facility, mid-call
+            app.state = replace(app.state, endpoint_id="repaired-eid")
+            return False
+
+    app.login_flow = _Login()
+    st = await server._stop_endpoint(app, jobs="cancel")
+    assert st.reason == "endpoint_changed" and "Call stop_endpoint again" in (st.notice or ""), st
+    assert "rebuilt or repaired" in (st.notice or "") and slurm.sched.calls("scancel") == [], st

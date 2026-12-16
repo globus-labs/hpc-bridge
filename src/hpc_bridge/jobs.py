@@ -3343,9 +3343,11 @@ def _changed_cancel(ident: str, mode: str, live: list[dict[str, Any]], exc: Endp
     nothing cancelled, nothing read or written — what can still bill named."""
     tail = f" {len(live)} job(s) can still bill: {', '.join(str(j.get('native_id') or j['id']) for j in live)}." \
         if live else ""
-    return CancelResult(id=str(ident), status="draining", mode="abort" if mode == "abort" else "drain",
-                        in_flight=len(live), blocks_left=_left(live),
-                        notice=f"{ident}: nothing was cancelled — {exc}.{tail}")
+    out = CancelResult(id=str(ident), status="draining", mode="abort" if mode == "abort" else "drain",
+                       in_flight=len(live), blocks_left=_left(live),
+                       notice=f"{ident}: nothing was cancelled — {exc}.{tail}")
+    out._not_sent = True
+    return out
 
 
 @says_ssh_rides
@@ -3405,6 +3407,7 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     # them (each its own pool only), and nothing of it is said to be over while one can still bill
     camp_left: list[CancelResult] = []
     fac_left: list[CancelResult] = []   # a facility endpoint's campaigns: drained, `draining` final there (phase 3b)
+    camp_sent = False   # an abort or drain of a campaign of it reached a scheduler
     if ENV_ID.match(ident):
         from . import pool
 
@@ -3414,12 +3417,18 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
                 fac_left.append(await pool.cancel_campaign(app, cp["id"], mode if steward else "drain"))
                 continue
             r = await pool.cancel_campaign(app, cp["id"], mode)
+            camp_sent = camp_sent or not r._not_sent
             if r.status != "down":
                 camp_left.append(r)
-    if (changed := call_changed(app)) is not None:   # its campaigns' ends not sent: said as such, nothing read after
-        out = _changed_cancel(ident, mode, live, changed)
+    moved = call_changed(app)   # the session moved during the campaign step (a nested cancel_campaign's sends refused)
+    sent = bool(acting and (natives or names)) or camp_sent or any(not r._not_sent for r in fac_left)
+    if moved is not None and not sent:   # nothing of it reached a scheduler: said so, nothing read after it
+        out = _changed_cancel(ident, mode, live, moved)
         out.notice = " ".join([out.notice or "", *(r.notice or r.id for r in camp_left + fac_left)])
         return out
+    # (something of it was sent on the call's endpoint: what came back is said as before — the tick after it writes
+    # nothing once the session moved — with a note that it did: review round 4, a cancel that went had read "nothing
+    # was cancelled")
     await tick(app, envelope_ids=[eid])
     rows = [led.job(j["id"]) or j for j in rows]
     if acting:   # a job the cancel's own read lists no more has ended, whatever the accounting says yet (#367)
@@ -3429,9 +3438,14 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     if e is not None and e["state"] == "draining" and not still and not camp_left and ident.startswith("env-") \
             and not led.campaigns(envelope_id=ident, states=("open", "paused", "aborting")):
         led.update_envelope(eid, state="closed", closed_at=_now())
+    # moved to another facility during the campaign step: what was sent is said, and "again" only once A is bound again
+    elsewhere = moved is not None and not moved.same_facility
+    was = CALL_ENDPOINT.get()
+    again_how = (f"connect_facility to {was.name if was else 'its facility'}, then call cancel('{ident}', '{mode}') "
+                 "again" if elsewhere else f"call cancel('{ident}', '{mode}') again")
     what = _cancel_words(said, [j for j in rows if j["id"] in {t["id"] for t in targets} and j.get("native_id")],
                          drain=mode == "drain", sched=scheduler_of(app),
-                         again=f"call cancel('{ident}', '{mode}') again") if acting and natives else ""
+                         again=again_how) if acting and natives else ""
     if not what and acting and said.unrun is not None:   # a cancel by name alone the login channel did not run (r2, S2)
         what = (f"the cancel by name may or may not have reached the scheduler ({said.unrun}) — call cancel('{ident}', "
                 f"'{mode}') again shortly" if said.maybe_sent else
@@ -3445,30 +3459,36 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
                 f"not known); whether it found a job the scheduler does not say here — the next reading shows it "
                 f"(status('{ident}'))")
     if not what:
-        what = "drained: it admits nothing more" if mode == "drain" else "nothing was cancelled"
+        what = ("drained: it admits nothing more" if mode == "drain" else
+                "no Jobs-mode job of it to cancel; its campaign(s) were sent their abort" if camp_sent else
+                "nothing was cancelled")
     status_ = "draining" if still or camp_left or fac_left else "down"
     listed = ", ".join(str(j.get("native_id") or f"{j['id']} (not yet submitted)") for j in still)
     again = " (abort ends them)" if mode == "drain" else " until it says down"
-    tail = (f" {len(still)} job(s) can still bill: {listed} — call cancel again{again}." if still else "")
+    tail = (f" {len(still)} job(s) can still bill: {listed} — "
+            + (f"{again_how}{again}." if elsewhere else f"call cancel again{again}.") if still else "")
     if camp_left:
         def _one(r: CancelResult) -> str:
             listed_ = ", ".join(b.job_id or "?" for b in r.blocks_left)
             return f"{r.id} ({r.in_flight} row(s) out" + (f", job(s) {listed_} listed" if listed_ else "") + ")"
 
         tail += (" Its campaign(s) can still bill: " + "; ".join(_one(r) for r in camp_left)
-                 + f" — call cancel('{ident}', '{mode}') again until it says down.")
+                 + f" — {again_how} until it says down.")
     if fac_left:   # drain-only there: final, never "call again"
         cannot = "an abort cannot be done there, so " if mode == "abort" and any(r.mode != "abort" for r in fac_left) \
             else ""
         tail += (f" Its campaign(s) on a facility endpoint are drained — {cannot}`draining` is final there (hpc-bridge "
                  "has no channel to that scheduler): " + " ".join(r.notice or r.id for r in fac_left))
-    block = _admitted_block_words(app, rows) if ident.startswith("env-") else None
+    block = _admitted_block_words(app, rows) if ident.startswith("env-") and moved is None else None
     if not still and not camp_left and not fac_left:
         tail = (" Nothing of it can bill now." if block is None else
                 f" Its jobs can bill no more, but {block}; any later envelope counts it.")
     elif block is not None:
         tail += f" Beside them, {block}."
     left = _left(still) + [b for r in camp_left + fac_left for b in r.blocks_left]
+    if moved is not None:   # what was sent is said above; nothing was read or sent after the session moved
+        tail += (" (" + endpoint_changed_words(app, CALL_ENDPOINT.get(), done="nothing more was read or sent after "
+                                                                            "its campaign step") + ".)")
     return CancelResult(id=ident, status=status_, mode=mode,  # type: ignore[arg-type]
                         in_flight=len(still) + sum(r.in_flight for r in camp_left + fac_left),
                         blocks_left=left, notice=f"{ident}: {what}.{tail}")
