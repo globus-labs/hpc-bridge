@@ -1071,6 +1071,30 @@ installed plugin only when that version changes); git tags mark releases.
   carry them.
 
 ### Changed
+- **The default skill is a third smaller: the reach tools' guidance is a file of its own, read only where those tools
+  are** (the value study's token audit, 2026-12-16; vault `Reference/Plugin packaging.md`, `Modules/reach.md`,
+  `Modules/server.md`; proof `tests/test_guidance.py`, `tests/test_plugin_packaging.py`,
+  `agentic/harness/test_reach_env.py`). Old → new:
+  - SKILL.md carried `run_batch`, `submit_job` and its budget envelope, `open_campaign` and `export_handoff` (~7.4k
+    tokens, a third of it) on every request, for tools a default server does not register, and agents searched for
+    them anyway (+120–130k tokens a run) → those sections are `skills/driving-hpc/reach.md`, word for word. SKILL.md
+    keeps the opt-in paragraph, which now says to read `reach.md` when the reach tools are among the agent's tools, and
+    that no search finds them otherwise. The stop's rules about batches, campaigns and handoffs stay in SKILL.md's
+    Stopping section, word for word (a stop and a teardown are always registered). SKILL.md: ~21.9k → ~15.2k tokens
+    (the audit's estimate); `reach.md` ~7.1k, read only with the reach tools on.
+  - Where `reach.md` reaches the agent: Claude Code reads it beside SKILL.md in the plugin; Codex, Pi and Hermes
+    install both files (`docs/user/other-hosts.md`, and the install check); over MCP a server with the reach tools
+    serves it as `hpcbridge://guidance/reach` (the wheel ships it beside SKILL.md); the agentic harness feeds it to a
+    reach cell's Claude-SDK operator and installs it for the CLI hosts.
+- **Tool descriptions no longer carry their docstrings' indentation** (`server._register_tools`: `inspect.cleandoc`;
+  proof `tests/test_tool_titles.py`). Before Python 3.13 every line of every description kept it: ~550 tokens over the
+  15 default tools (~900 with reach on), ~340 in the tools a run loads. The words are unchanged; Python 3.13 and later
+  already stripped it.
+- **A long wait is one call, and a sleep loop on the login shape is named for what it holds** (proof
+  `tests/test_guidance.py`). `poll_task`'s description and the skill say `wait` goes to 600 s (agents used 60–90 s and
+  polled more often than they needed to); the skill warns that a `sleep N; squeue` loop on the login shape holds its
+  one worker, which every session shares, so a `scancel` after it waits until the loop ends: look once per call, and
+  wait with `poll_task(task_id, wait=…)` or `status(id, wait_s=…)`. `ensure_endpoint_up(wait_s=…)` is unchanged.
 - **A long call's progress says what it is doing** (vault `Modules/server.md`; `server._heartbeat`, `_block_words`,
   `_command_words`, `_doing`; proof `tests/test_heartbeat.py`). Every 15 s a long call sent "<tool>: still working
   (N s)" → it says what this process knows: `ensure_endpoint_up: allocating nodes on 'debug' — 3 min`,

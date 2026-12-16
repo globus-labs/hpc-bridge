@@ -162,12 +162,15 @@ def _mcp_servers(repo_root: Path, extra_env: dict[str, str] | None = None) -> di
     }
 
 
-def _system_prompt(repo_root: Path, interactive: bool, include_skill: bool = True, between_turns: bool = False) -> str:
+def _system_prompt(repo_root: Path, interactive: bool, include_skill: bool = True, between_turns: bool = False,
+                   reach: bool = False) -> str:
     # First cut: inject the driving-hpc skill as standing guidance. (Faithful on-demand
     # Skill-tool loading is a later refinement; here we test whether the guidance CONTENT
     # drives the right behaviour.)
     # `between_turns`: a chain phase whose user answers in the NEXT turn (agent_cells.py) — never the autonomous
     # "no human" claim, which tells an agent to decide for the user (hermes did, the qwen pass of 2026-11-05).
+    # `reach`: the cell's server starts with HPC_BRIDGE_REACH=1, so the skill's reach.md (the reach tools' guidance,
+    # which SKILL.md points to and an installed plugin reads beside it) is fed after it, as the skill would be read.
     if between_turns and not interactive:
         lead = (
             "You are driving real HPC through the hpc-bridge tools on behalf of a user who answers BETWEEN your "
@@ -192,6 +195,8 @@ def _system_prompt(repo_root: Path, interactive: bool, include_skill: bool = Tru
         # pass-rate delta vs baseline IS the causal value of SKILL.md.
         return lead + "Use the tools' own descriptions to decide how to proceed."
     skill = (repo_root / "skills" / "driving-hpc" / "SKILL.md").read_text()
+    if reach:
+        skill += "\n\n" + (repo_root / "skills" / "driving-hpc" / "reach.md").read_text()
     return lead + "Follow this operational guidance:\n\n" + skill
 
 
@@ -263,7 +268,8 @@ async def run_scenario(
         allowed_tools=[f"mcp__endpoint__{t}" for t in HPC_BRIDGE_TOOLS] + ["Bash", "Read", "Write"],
         mcp_servers=_mcp_servers(repo_root, extra_env),
         system_prompt=_system_prompt(repo_root, interactive, include_skill=not ablate_skill,
-                                     between_turns=user_between_turns),
+                                     between_turns=user_between_turns,
+                                     reach=(extra_env or {}).get("HPC_BRIDGE_REACH") == "1"),
         setting_sources=[],  # SDK isolation: ignore host ~/.claude + project settings
         cwd=str(repo_root),
         max_turns=max_turns,            # safety rail: bound a runaway agent
