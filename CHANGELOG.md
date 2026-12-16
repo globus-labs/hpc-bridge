@@ -234,8 +234,8 @@ installed plugin only when that version changes); git tags mark releases.
   - review round 2 (simplified; proof `tests/test_report_issue_r2.py`, the reviewers' fresh corpus, fake values
     only). Three layers, in order of trust:
     - the values the session KNOWS to be private are authoritative, replaced case-insensitively to a fixed point:
-      - the local user, home and host, and the SSH user and HostName (`ssh -G` when the target names no user,
-        cached, off the event loop);
+      - the local user, home and host, and the SSH user and HostName (the HostName from the `ssh -G` binding
+        already ran, round 3; the tool runs no command);
       - the canary's user and node, each host's first label;
       - every account of the profile, the blocks and the ledger, and the ledger's job ids;
       - endpoint and task ids, and the facility names the user registered and their hosts;
@@ -264,6 +264,32 @@ installed plugin only when that version changes); git tags mark releases.
     - The title is the first meaningful line, skipping fences, quotes and headings.
     - Every `(?:^|\W)@name` is defused.
     - Without a body file, the body goes through a quoted here-document (`--body-file - <<'HPCB_BODY'`).
+  - review round 3 (proof `tests/test_report_issue_r3.py`, fake values; the fake `ssh` is a wrapper script):
+    - **the tool runs no command.** Round 2's draft ran `ssh -G -- <alias>` for any dotless alias, and `ssh -G`
+      evaluates `Match exec`. Binding already runs `ssh -G` to read the user (`binding._ssh_config_user`). Now
+      `remote._ssh_config` keeps each answer (`ssh_config_seen`), and `binding._slurm_facility` puts its HostName on
+      the target (new `SshTarget.ssh_hostname`), where the scrubber's known values read it. A `[host]:port` is read
+      as its host;
+    - more forms of a known value are scrubbed:
+      - a known host's (or user's) trailing domain (`fakec101.fakelab.org` → `<host>`);
+      - values glued to letters or digits: 6+ characters match inside a token (`qzmira123`, `QzmiraLab`,
+        `fakealloc2025`), and a digit job id matches wherever no digit touches it (`job9200417`, `hpcb.o9200417`), by
+        a set look-up, so a 20,000-id ledger costs nothing extra;
+      - a PBS id's number and its server's first label;
+      - a UUID without dashes or with underscores, and underscore spellings of hyphenated names;
+    - safeguards:
+      - no match inside a placeholder, and the kinds' words are never values (a known `host` no longer grows
+        `<<host>>`);
+      - for users only role logins are spared (`root`, `admin`, `guest`, `nobody`, `user`, `test`), so a person's
+        login that is a word (`iris`, `will`) is scrubbed;
+      - the home literal stops at a name's end;
+      - an address after a flag (`ping -c1 …`, `--ip …`) or in a private range is scrubbed;
+      - variation selectors are stripped;
+    - more user labels on one line: password and login prompts, `quotas for usr`, `-oUser=`, `<user>:password`;
+      Windows paths on any drive and UNC paths; "Job Id:";
+    - fewer over-scrubs: a path's mixed-case segment (a uv cache directory) is a `<path>`, never a `<secret>`, and
+      `localhost`, `127.0.0.1` and `::1` are never known values;
+    - the skill names the here-document's word as the one `create_command` gives (`_heredoc_word` may change it).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers
