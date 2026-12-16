@@ -582,8 +582,9 @@ def test_a_build_never_moves_aside_the_env_another_build_claimed_after_its_check
     _tool(tmp_path / "uvbin", "flock", "exit 1")   # the lock's wait ran out: both builds go on unlocked
     checked = tmp_path / "b.checked"
 
-    def wait_for(path: str) -> str:   # at most 30 s
-        return f'__w=0; while [ ! -e "{path}" ] && [ "$__w" -lt 600 ]; do sleep 0.05; __w=$((__w + 1)); done\n'
+    def wait_for(path: str) -> str:   # at most 30 s, then the build stops (exit 97, no answer line): never passes silently
+        return (f'__w=0; while [ ! -e "{path}" ] && [ "$__w" -lt 600 ]; do sleep 0.05; __w=$((__w + 1)); done; '
+                f'[ -e "{path}" ] || exit 97\n')
 
     def script(token: str, before: str, wait: str) -> str:
         text = envs.build_script(spec, key=key, root=str(tmp_path / "envs"), python=PY, token=token)
@@ -597,6 +598,7 @@ def test_a_build_never_moves_aside_the_env_another_build_claimed_after_its_check
     procs = [subprocess.Popen([_BASH, "-c", s], env=env, cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True) for s in (a, b)]
     outs = [p.communicate(timeout=120)[0] for p in procs]
+    assert [p.returncode for p in procs] == [0, 0], outs   # 97: an interleaving that never happened
     built = [envs.parse_build(o) for o in outs]
     assert all(bt is not None and bt.ok and bt.path == str(tmp_path / "envs" / f"{key}-{ARCH}") for bt in built), outs
     assert _beside(tmp_path / "envs") == [f"{key}-{ARCH}"]   # no `.broken.` copy, no `.failed` mark

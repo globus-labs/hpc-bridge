@@ -910,14 +910,18 @@ installed plugin only when that version changes); git tags mark releases.
 - **A wait on a block another call has just found up answers up, never "allocating nodes…" with no wait**
   (`server._block_answer`, `_finish_answer`, `_wait_for_block`, `EndpointStatus._watch`; vault `Modules/server.md`,
   `warmth.md`; proof `tests/test_wait_s.py::test_a_check_another_call_reads_while_this_answer_is_finished_is_still_waited_on`,
-  red on 018d4ec). Old → new: ensure_endpoint_up decided whether its `provisioning` answer offers a wait (`_waits`)
+  red on 018d4ec, `test_a_check_that_lands_inside_the_locked_step_is_still_waited_on` and
+  `test_a_check_another_call_read_as_failed_meanwhile_is_offered_no_wait`). Old → new: ensure_endpoint_up decided whether its `provisioning` answer offers a wait (`_waits`)
   off the session's lock, after the pilot probe, by looking the block's check up again; another call that took the
   lock meanwhile and read the landed check left none out, so the answer said "allocating nodes…" of a block already
   up, offered no wait, and a `wait_s` call returned it at once — and the wait looked its watch up again too, so it
-  could watch another call's check → the check is taken under the lock that decides the answer (`_Pending.watch`),
-  kept on the answer, and the wait watches exactly that one: read by another call, the wait's look answers from the
-  state that call left (up). Found as the flaky `test_two_waits_on_one_check_do_not_reap_the_block` (CI py3.14 on
-  #374).
+  could watch another call's check → the check is taken under the lock that decides the answer (`_Pending.watch`):
+  one still out, or one that landed there with its answer unread (`warmth.landed_unread`: the SDK's thread answered
+  it after the canary's wait gave up — review round 1 of #377); it is kept on the answer, and the wait watches that
+  check: read by another call, the wait's look answers from the state that call left (up). The answer's words offer
+  the wait only while that check is still out and the runner's own (`_still_watchable`): never on one another call
+  has read since — failed, its runner marked for a rebuild — though a `wait_s` call still says that failure. Found
+  as the flaky `test_two_waits_on_one_check_do_not_reap_the_block` (CI py3.14 on #374).
 - **Two builds of one env at once without `flock` no longer move the other's fresh claim aside** (`envs.build_script`;
   vault `Modules/envs.md`, `Planned/Block environments.md`; proof
   `tests/test_block_envs.py::test_two_login_builds_at_once_leave_one_env_and_nothing_else`, which failed about 1 run
@@ -942,10 +946,12 @@ installed plugin only when that version changes); git tags mark releases.
     27 and 109 of 300 on main, 50 and 162 of 300 on train/2026-12-16 (its first pass does more), 0 of 300 now.
   - `test_block_envs.py`: a deterministic test of the env-build race (above), beside the timing one it explains.
   - `test_stewards_mep.py`: the steward's stand-in writes its note (`ran`) whole, by a rename — `echo … > ran` made
-    the file before writing the line, and a test waiting for it to exist read it empty in a loaded full run.
-  - `test_cancel_stop_honesty.py`: `test_a_rebind_under_a_waiting_call` (logged 2026-12-14) and two siblings that
-    compute a stop inside a call's 0.3 s sync-wait hold that wait until the stop has answered (`_held_sync_wait`),
-    never on the clock. No failure reproduced (3,030 loaded runs on main, none in the last 20 failed CI runs): the
+    the file before writing the line, and a test waiting for it to exist read it empty in a loaded full run; the
+    lay-down test's install waits for the test's word (`go`), so "it returns at once" is shown by its return while
+    the install still waits, not by a 1.5 s clock.
+  - `test_cancel_stop_honesty.py`: `test_a_rebind_under_a_waiting_call` (logged 2026-12-14) and five siblings that
+    act inside a call's 0.3 s sync-wait (a stop, a release, a re-bind) hold that wait until they are done
+    (`_held_sync_wait`), never on the clock (the file runs in a third of the time). No failure reproduced (3,030 loaded runs on main, none in the last 20 failed CI runs): the
     window was wall-clock all the same.
 
 ## 0.1.35 — 2026-12-10 — a block as long as the work needs; a job carries the facility's own directives

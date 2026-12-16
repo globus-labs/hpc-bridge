@@ -843,19 +843,24 @@ def test_install_cmd_for_a_compute_node_falls_back_to_the_workers_python_and_the
 def test_lay_down_writes_the_credential_0600_with_its_expiry_and_starts_the_install_without_waiting(tmp_path,
                                                                                                   monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    started = time.monotonic()
-    got = counterpart.lay_down(node_install.COUNTERPART_DIR, TOKEN, 2_000_000_000.0,
-                               'sleep 2; echo ran > "$HOME/.hpc-bridge/counterpart/ran"')
-    assert time.monotonic() - started < 1.5                                   # it returns at once
-    assert got["install"] == "started" and got["credential"] == "0600" and TOKEN not in json.dumps(got)
+    # the install ends only once the test says (`go`, at most 30 s), and writes `ran` whole (a rename): lay_down
+    # returning while it still waits is "it returns at once" — never a wall-clock bound, which a loaded run outlasted
     d = tmp_path / ".hpc-bridge" / "counterpart"
+    install = ('i=0; while [ ! -e "$HOME/.hpc-bridge/counterpart/go" ] && [ "$i" -lt 600 ]; do sleep 0.05; '
+               'i=$((i + 1)); done; [ -e "$HOME/.hpc-bridge/counterpart/go" ] && '
+               'echo ran > "$HOME/.hpc-bridge/counterpart/ran.new" && '
+               'mv "$HOME/.hpc-bridge/counterpart/ran.new" "$HOME/.hpc-bridge/counterpart/ran"')
+    got = counterpart.lay_down(node_install.COUNTERPART_DIR, TOKEN, 2_000_000_000.0, install)
+    assert not (d / "ran").exists()                                          # back while its install still waits
+    assert got["install"] == "started" and got["credential"] == "0600" and TOKEN not in json.dumps(got)
     assert stat.S_IMODE(d.stat().st_mode) == 0o700
     cred = d / "credential"
     assert stat.S_IMODE(cred.stat().st_mode) == 0o600 and cred.read_text().strip() == TOKEN
     assert float((d / "credential.exp").read_text()) == 2_000_000_000.0
     assert counterpart.usable_credential(str(cred), now=1_999_999_000.0) == TOKEN
     assert counterpart.usable_credential(str(cred), now=2_000_000_000.0) is None   # past its stated expiry
-    deadline = time.monotonic() + 10
+    (d / "go").touch()                                                        # its install may end now
+    deadline = time.monotonic() + 30
     while not (d / "ran").exists() and time.monotonic() < deadline:
         time.sleep(0.1)
     assert (d / "ran").read_text().strip() == "ran"                           # the install ran, in the background

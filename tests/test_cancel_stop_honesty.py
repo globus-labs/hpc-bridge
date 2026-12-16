@@ -445,10 +445,12 @@ async def test_a_result_that_arrives_after_its_block_was_released_says_so(releas
 
 
 @pytest.mark.parametrize("how", ["timeout", "cancel"])
-async def test_a_sent_task_stays_tracked_when_its_block_is_released_under_it(released, how):
+async def test_a_sent_task_stays_tracked_when_its_block_is_released_under_it(released, how, monkeypatch):
     # e.g. a teardown's release while the call waited: the endpoint is still bound and the SDK still resolves the
-    # task, so it keeps a handle (stop refuses while it runs; poll_task returns it) — on no rebuilt runtime
-    app, rt, runner = _app(timeout=0.3 if how == "timeout" else 5.0)
+    # task, so it keeps a handle (stop refuses while it runs; poll_task returns it) — on no rebuilt runtime. Its
+    # sync-wait runs out once the release has dropped the shape (`_held_sync_wait`), never on a clock.
+    app, rt, runner = _app()
+    wait_over = _held_sync_wait(monkeypatch, runner)
     try:
         call = asyncio.ensure_future(server._heartbeat(_Ctx(), _run_shell(app, "python train.py", agent_call=True),
                                                        "run_shell"))
@@ -461,6 +463,7 @@ async def test_a_sent_task_stays_tracked_when_its_block_is_released_under_it(rel
             (tid, handle), = app.tasks.items()
             assert handle.client_cancelled
         else:
+            wait_over.set()
             out = await call
             assert out.phase == "running" and "released while this call waited" in out.notice
             assert out.block_state == "cold" and "stays warm" not in out.notice  # agrees with the stop's refusal
@@ -586,12 +589,14 @@ async def test_a_stops_own_cancel_still_queued_is_reported_as_sent(monkeypatch):
         runner.settle()
 
 
-async def test_a_released_task_past_its_ceiling_reads_cold(released):
-    app, rt, runner = _app(timeout=0.3)
+async def test_a_released_task_past_its_ceiling_reads_cold(released, monkeypatch):
+    app, rt, runner = _app()
+    wait_over = _held_sync_wait(monkeypatch, runner)   # its sync-wait runs out once the shape is dropped
     try:
         call = asyncio.ensure_future(_run_shell(app, "python train.py", agent_call=True))
         await _until(lambda: rt.inflight == 1)
         await warmth._drop_compute_shape(app)
+        wait_over.set()
         out = await call
         app.tasks[out.task_id].submitted_at -= app.tasks[out.task_id].ceiling_s + 1
         polled = await _poll_task(app, out.task_id)
@@ -618,9 +623,11 @@ async def test_a_login_task_past_its_ceiling_does_not_hold_the_stop(released):
 
 
 @pytest.mark.parametrize("how", ["timeout", "cancel"])
-async def test_a_task_whose_endpoint_is_unbound_under_it_is_reported_not_tracked(how):
-    # a teardown finished or a re-bind happened while the call waited: hpc-bridge abandons that endpoint's tasks
-    app, rt, runner = _app(timeout=0.3 if how == "timeout" else 5.0)
+async def test_a_task_whose_endpoint_is_unbound_under_it_is_reported_not_tracked(how, monkeypatch):
+    # a teardown finished or a re-bind happened while the call waited: hpc-bridge abandons that endpoint's tasks. Its
+    # sync-wait runs out once the shapes are dropped (`_held_sync_wait`), never on a clock.
+    app, rt, runner = _app()
+    wait_over = _held_sync_wait(monkeypatch, runner)
     try:
         call = asyncio.ensure_future(_run_shell(app, "python train.py", agent_call=True))
         await _until(lambda: rt.inflight == 1)
@@ -631,6 +638,7 @@ async def test_a_task_whose_endpoint_is_unbound_under_it_is_reported_not_tracked
             with pytest.raises(asyncio.CancelledError):
                 await call
         else:
+            wait_over.set()
             out = await call
             assert out.phase == "failed" and out.task_id is None and "do not assume spend has stopped" in out.notice
         assert app.tasks == {} and app.shapes == {}

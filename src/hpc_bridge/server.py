@@ -1317,9 +1317,10 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
                 and (estimate := await queues.while_queued(app, job, _login_reader(app, eid), what=f"pilot {job}"))):
             notice = f"{notice} {estimate}".strip()
     st.preauth_command = _env_repair_preauth(app) if st.status == "provisioning" else None
-    # what a wait can watch: a check sent to the block still out when this answer was decided under the lock (never one
-    # that failed: its failure is the answer), nothing the user must do, no verdict the probe read, and not a facility
-    # endpoint's block allocating so long that its notice asks the user to look instead. The check is the one taken
+    # what a wait can watch: a check sent to the block still out — or landed, its answer unread — when this answer was
+    # decided under the lock (never one that failed and was read: its failure is the answer), nothing the user must do,
+    # no verdict the probe read, and not a facility endpoint's block allocating so long that its notice asks the user
+    # to look instead. The check is the one taken
     # under the lock (`pending.watch`), never looked up again here: another call may have read it while the probe above
     # ran off the lock, and the wait's look then answers from the state that call left (up), where looking again found
     # nothing out and this answer said "allocating nodes…" of a block already up, with no wait (test_wait_s, 2026-12-16)
@@ -1328,10 +1329,23 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
                  and (probe is None or probe.category in ("unknown", "starting", "queued"))
                  and pending.watch is not None)
     st._watch = pending.watch if st._waits else None
-    if st._waits:
+    # the WORDS offer a wait only while that check is still this runner's, unread, and nothing under it changed: one
+    # another call read meanwhile — up, or failed and its runner marked for a rebuild — is no check left to wait on (the
+    # next call reads where the block stands). A wait_s call still watches it: its look answers from what that call
+    # recorded, or says the failure (`_wait_for_block`; review round 1 of #377)
+    if st._waits and _still_watchable(app, shape, pending.watch):
         notice = f"{notice}{_wait_advice(shape)}".strip()
     st.notice = _answer_notice(app, rt, applied, notice)
     return st
+
+
+def _still_watchable(app: AppCtx, shape: str, watch: warmth.Watch | None) -> bool:
+    """`watch` still holds (the same endpoint, runtime and runner, not marked for a rebuild) and its check is still the
+    runner's own, unread (`holds_check`; a runner without it: held)."""
+    if watch is None or not watch.holds(app, shape):
+        return False
+    holds_check = getattr(watch.runner, "holds_check", None)
+    return not callable(holds_check) or bool(holds_check(watch.check))
 
 
 def _wait_advice(shape: str) -> str:

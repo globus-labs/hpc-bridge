@@ -525,6 +525,57 @@ async def test_a_check_another_call_reads_while_this_answer_is_finished_is_still
     assert rt.reap.why is None and len(exs) == 1 and len(exs[-1].futs) == 1   # nothing sent, nothing reaped
 
 
+async def test_a_check_that_lands_inside_the_locked_step_is_still_waited_on(monkeypatch, _short_checks):
+    """Review round 1 of #377 (the reviewer's probe): the SDK's thread lands the check after the canary's wait gave up
+    and before the answer is decided, still under the lock (here: from the env repair `_provision` runs next). No call
+    has read it, so it is no longer "out" (`pending_check`) — but it is the runner's own, unread
+    (`warmth.landed_unread`): the answer still offers the wait on it, and the wait's one look reads it — up — never
+    "allocating nodes…" at once."""
+    app, exs = _real_app()
+    await server._ensure_endpoint_up(app, confirm_spend=True)   # the block's check: out
+    real = warmth._repair_broken_env
+    landed: list[bool] = []
+
+    async def repair(app_, shape, rt, block):
+        if not landed and exs[-1].futs and not exs[-1].futs[0].done():
+            landed.append(True)
+            exs[-1].futs[0].set_result(_ANSWER)   # the SDK's thread lands it now, under the lock
+        return await real(app_, shape, rt, block)
+
+    monkeypatch.setattr(warmth, "_repair_broken_env", repair)
+    st = await server.ensure_endpoint_up(_Ctx(app), wait_s=60)
+    assert landed and st.status == "up" and st.notice.startswith("After waiting "), st.notice
+    assert len(exs) == 1 and len(exs[-1].futs) == 1 and app.shapes["compute"].reap.why is None
+
+
+@pytest.mark.parametrize("wait_s", [0, 60])
+async def test_a_check_another_call_read_as_failed_meanwhile_is_offered_no_wait(monkeypatch, _short_checks, wait_s):
+    """Review round 1 of #377: while this call finishes its answer off the lock, another call reads the watched check
+    as FAILED (its runner marked for a rebuild). The answer offers no wait on it (`_still_watchable`); a wait_s call
+    still watches it and says the failure that call recorded — never a wait on a check known to have failed."""
+    app, exs = _real_app()
+    await server._ensure_endpoint_up(app, confirm_spend=True)
+    real = server._probe_cold_block
+    other: list = []
+
+    async def probe(*a, **k):
+        got = await real(*a, **k)
+        if not other:
+            other.append(None)
+            exs[-1].futs[0].set_exception(RuntimeError("Executor is shutdown"))
+            other[0] = await server._ensure_endpoint_up(app)   # another call reads the failure first
+        return got
+
+    monkeypatch.setattr(server, "_probe_cold_block", probe)
+    st = await server.ensure_endpoint_up(_Ctx(app), wait_s=wait_s)
+    assert app.shapes["compute"].runner_stale and "Executor is shutdown" in (other[0].notice or "")
+    assert "waits for it in one call" not in st.notice, st.notice
+    if wait_s:
+        head = st.notice.split("As this call began")[0]
+        assert "another call read the check this call waited for, and it had failed" in head, st.notice
+    assert len(exs) == 1   # nothing rebuilt or sent by this call
+
+
 @pytest.mark.parametrize("what", ["new_login", "partition_switch"])
 async def test_a_runner_marked_stale_for_another_reason_is_not_said_as_a_failed_check(what, _short_checks):
     """Review round 3 (1), the reviewer's probe: "another call read the check … and it had failed" only when the watched
