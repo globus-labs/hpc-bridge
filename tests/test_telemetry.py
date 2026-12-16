@@ -338,6 +338,8 @@ def test_gpu_idle_needs_its_whole_run_of_samples_every_gpu_and_a_live_billed_rec
     assert _keys(_h(idle, live=False, now=now)) == []                           # not billing now: no
     assert _keys(_h(idle, bills_gpu=False, now=now)) == []                      # bills no GPU: no
     assert _keys(_h([_pt(now - 3000, gpu=1.0)] + idle[1:], now=now)) == []      # a gap in the five: no stretch
+    stale = _h(idle, now=now + 3600)                                            # an hour on, nothing newer read
+    assert _keys(stale) == ["silent"]                                           # it says nothing of now: unknown
 
 
 def test_cpu_idle_oom_and_memory_near_the_limit():

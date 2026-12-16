@@ -282,6 +282,8 @@ def flags_of(h: Holding, now: float) -> list[Flag]:
       GPU_IDLE_PCT in each of its last IDLE_N samples, one stretch;
     - CPU idle while billed (warning): the record is live and its job used under CPU_IDLE_PCT of its CPUs in each of
       its last IDLE_N samples, one stretch;
+      (both idle rules speak of now, so they hold only while its newest sample is recent: read within SILENT_PERIODS
+      periods of now — stale samples say nothing of now, and silence is said instead);
     - silence (unknown): live, and no sample for SILENT_PERIODS periods by a read of ours that succeeded; or our reads
       of its mailbox not lately successful; or none read yet. Never an end: unknown is all it says."""
     out: list[Flag] = []
@@ -296,8 +298,9 @@ def flags_of(h: Holding, now: float) -> list[Flag]:
                         f"memory limit at {_when(last.t)}."))
     if not (h.live and h.current):
         return out
+    quiet = SILENT_PERIODS * h.period_s
     tail = pts[-IDLE_N:]
-    whole = len(tail) == IDLE_N and _stretch(tail, h.period_s)
+    whole = len(tail) == IDLE_N and _stretch(tail, h.period_s) and now - tail[-1].at <= quiet
     if h.bills_gpu and whole and all(p.gpu_max is not None and p.gpu_max < GPU_IDLE_PCT for p in tail):
         out.append(Flag("gpu_idle_billed", "serious", "GPU idle while billed",
                         f"Every GPU its job sees was under {GPU_IDLE_PCT:.0f} % in each of its last {IDLE_N} samples "
@@ -306,7 +309,6 @@ def flags_of(h: Holding, now: float) -> list[Flag]:
         out.append(Flag("cpu_idle_billed", "warning", "CPU idle while billed",
                         f"Its job used under {CPU_IDLE_PCT:.0f} % of its CPUs in each of its last {IDLE_N} samples "
                         f"({_ago(IDLE_N * h.period_s)}), while the record bills."))
-    quiet = SILENT_PERIODS * h.period_s
     if h.read_at is None or now - h.read_at > quiet:
         out.append(Flag("unread", "unknown", "Not read lately",
                         "Its mailbox has not been read successfully since "
