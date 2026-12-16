@@ -10,23 +10,22 @@ small jobs and blocks. Written failing first, against main at 892056b2:
    one-core Delta job's steward had no process to carry it).
 3. Expanse's memory per core, from SDSC's Expanse user guide ("Each standard node core will be allocated 1 GB of
    memory"), on `shared` and `debug`: a job's memory there was unknown, so it counted as small.
-4. The ALCF personal routes (Polaris, Crux): their compute nodes reach the exchange only through ALCF's proxy (A8), so
-   `node_exchange: proxy` with Aurora's `node_proxy` (the user's call, 2026-12-16).
+4. The ALCF routes (Polaris, Crux): their compute nodes reach the exchange only through ALCF's proxy (A8), so
+   `node_exchange: proxy` with Aurora's `node_proxy` (the user's calls, 2026-12-16) — end to end in
+   tests/test_steward_floors_r1.py, with review round 1's fixes.
 """
 from __future__ import annotations
 
-import time
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import node_install, resources, sizing, stewards
+from hpc_bridge import resources, stewards
 from hpc_bridge.catalog.bundled import BundledCatalog
-from hpc_bridge.facility.remote import profile_from_catalog_entry
 from hpc_bridge.models import PartitionShape
-from tests.test_stewards import HOUR, TOKEN, _world, no_login  # noqa: F401 - `no_login` is a fixture used below
 
-ALCF_PROXY = "http://proxy.alcf.anl.gov:3128"
+ACCOUNT = "abc123456"
 
 
 async def _shape(entry_id: str, partition: str) -> PartitionShape:
@@ -37,12 +36,6 @@ async def _shape(entry_id: str, partition: str) -> PartitionShape:
 
 
 # ---- 1 and 2: the floors, in the scheduler's MB ----------------------------------------------------------------------
-
-def test_the_floors_are_megabytes_a_jobs_1000_and_a_blocks_its_worker_pool_beside():
-    assert stewards.STEWARD_MIN_MEM_MB == 1000
-    assert stewards.BLOCK_MIN_MEM_MB == stewards.STEWARD_MIN_MEM_MB + sizing.pool_mb(2) == 1456
-    assert not hasattr(stewards, "STEWARD_MIN_MEM_GB") and not hasattr(stewards, "BLOCK_MIN_MEM_GB")
-
 
 def test_a_default_memory_is_read_exactly_never_as_the_words_say_it():
     """Delta's DefMemPerCPU=1000: the terms say 0.9 GB for one core (never more than it holds), the floor reads 1000."""
@@ -87,7 +80,7 @@ async def test_a_one_core_job_may_carry_its_nodes_steward_process(entry, part, k
 @pytest.mark.parametrize(("entry", "part", "kw", "ok"), [
     ("anvil", "shared", {"cores": 1}, True),                                # 1896 MB ≥ 1456: Anvil's 1-core block
     ("anvil", "debug", {"cores": None}, True),                              # a facility default: at least one core
-    ("delta", "gpuA40x4", {"cores": 1}, False),                        # 1000 MB, ~640 MB beside the pool
+    ("delta", "gpuA40x4", {"cores": 1}, False),                        # 1000 MB, ~544 MB beside the pool
     ("delta", "gpuA40x4", {"cores": 2}, True),                         # 2000 MB
     ("delta", "gpuA40x4", {"cores": 1, "memory_gb": 2}, True),         # 2048 MB asked
     ("expanse", "debug", {"cores": 1}, False),                         # 1000 MB
@@ -136,48 +129,56 @@ def test_a_block_reads_the_memory_it_is_sent_or_its_default_exactly(monkeypatch)
     assert got == {"default-2": True, "default-1": False, "mep-default": True, "sent-1.4": False, "sent-2": True}
 
 
-# ---- 3: Expanse's memory per core -----------------------------------------------------------------------------------
+# ---- 3: Expanse's memory per core, by its effect ---------------------------------------------------------------------
 
-async def test_expanse_states_sdscs_default_memory_per_core_on_its_shared_nodes():
+async def _expanse(monkeypatch, tmp_path, *, drop_memory: bool = False):
+    """Expanse's personal route as hpc-bridge binds it (its real SlurmFacility from the seed), on an app; `drop_memory`:
+    its partitions without the memory a core (as before this fix)."""
+    from hpc_bridge.binding import _facility_from_entry
+    from hpc_bridge.profile import Profile
+    from hpc_bridge.server import AppCtx
+
+    monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")   # never reads the user's ssh config
+    entry = await BundledCatalog().get("expanse")
+    assert entry is not None
+    fac = _facility_from_entry(entry, account=ACCOUNT)
+    fac.takes_resources = True
+    if drop_memory:
+        fac.profile = dataclasses.replace(fac.profile, partitions=tuple(
+            p.model_copy(update={"mem_per_core_mb": None, "block_memory_mb": None}) for p in fac.profile.partitions))
+    app = AppCtx(facility=fac, profile=Profile())
+    app.scratch_root = str(tmp_path / "scratch")
+    return app
+
+
+@pytest.mark.parametrize("partition", ["shared", "debug"])
+async def test_expanse_a_one_core_job_may_carry_its_nodes_steward_process(monkeypatch, tmp_path, partition):
     """SDSC's Expanse user guide, Job Charge Considerations: "Each standard node core will be allocated 1 GB of
-    memory" — written as 1000 MB, the reading never above what a core holds whether SDSC counts 1000 or 1024."""
-    for part in ("shared", "debug"):
-        shape = await _shape("expanse", part)
-        assert shape.mem_per_core_mb == 1000, part
+    memory" — 1000 MB in the seed. The job's own spec (jobs.spec_of, as submit_job builds it) then holds a known
+    memory, and its footprint passes the carrier floor; without it the memory was unknown, and counted as small."""
+    from hpc_bridge import jobs
+
+    for drop, ok in ((False, True), (True, False)):
+        app = await _expanse(monkeypatch, tmp_path, drop_memory=drop)
+        spec = jobs.spec_of(app, command="true", session_id="default", account=ACCOUNT, partition=partition,
+                            nodes=None, cores=1, memory_gb=None, gpus=None, whole_node=None, walltime="00:05:00",
+                            array=None, depends_on=None)
+        assert stewards.footprint_ok(whole_node=spec.whole_node, memory_gb=spec.memory_gb, cores=spec.cores,
+                                     shape=spec.shape) is ok, (drop, spec)
+
+
+async def test_expanse_a_two_core_block_says_its_default_memory_and_gets_its_steward(monkeypatch, tmp_path):
+    """The block's own sizing: two cores of `shared` hold 2000 MB by default — the terms say it, and its steward is
+    placed; without the memory a core the block's memory was unknown (`small`)."""
+    for drop, ok in ((False, True), (True, False)):
+        app = await _expanse(monkeypatch, tmp_path, drop_memory=drop)
+        uec = {"compute": True, "partition": "shared", "cores_per_node": 2, "exclusive": False,
+               "walltime": "00:30:00"}
+        size = app.facility.block_size(uec)
+        assert (size.memory_default, size.memory_gb) == ((True, 1.9) if ok else (False, None)), size
+        assert stewards.block_footprint(app, uec) is ok
     compute = await _shape("expanse", "compute")
     assert compute.kind == "whole_node" and compute.mem_per_core_mb is None    # whole nodes: no default per core
-
-
-# ---- 4: the ALCF personal routes reach the exchange through ALCF's proxy ---------------------------------------------
-
-@pytest.mark.parametrize("entry_id", ["polaris", "crux"])
-async def test_alcf_personal_routes_name_the_proxy_aurora_uses(entry_id):
-    aurora = await BundledCatalog().get("aurora")
-    entry = await BundledCatalog().get(entry_id)
-    assert aurora is not None and entry is not None
-    assert aurora.compute.node_proxy == ALCF_PROXY
-    personal = entry.route("personal")
-    assert personal.compute.node_exchange == "proxy"
-    assert personal.compute.node_proxy == aurora.compute.node_proxy
-    prof = profile_from_catalog_entry(personal, user="u", account="")
-    assert (prof.node_exchange, prof.node_proxy) == ("proxy", ALCF_PROXY)
-
-
-@pytest.mark.parametrize("entry_id", ["polaris", "crux"])
-async def test_the_proxy_reaches_the_stewards_placement_and_its_node_config(tmp_path, monkeypatch, no_login,  # noqa: F811
-                                                                            entry_id):
-    entry = await BundledCatalog().get(entry_id)
-    assert entry is not None
-    prof = profile_from_catalog_entry(entry.route("personal"), user="u", account="")
-    w = _world(tmp_path, on=True)
-    w.app.facility.profile = SimpleNamespace(scheduler="slurm", scheduler_options=None, node_proxy=prof.node_proxy,
-                                             node_exchange=prof.node_exchange)
-    assert stewards._node_exchange(w.app) == "proxy"
-    url = "https://exchange.example.org/v1"
-    assert node_install.node_config(w.app, url) == {"exchange": url, "proxy": ALCF_PROXY}
-    stewards.hand_token(w.app, TOKEN, time.time() + 48 * HOUR)
-    got = await stewards.place(w.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
-    assert got.mailbox is not None and got.why_none is None, got
 
 
 async def test_anvils_facility_route_default_block_of_one_core_gets_its_steward(monkeypatch):

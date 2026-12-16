@@ -733,8 +733,9 @@ create index if not exists steward_by_ref on steward (kind, ref);
 # - steward_box: one per record a steward was considered for — `kind` job | block | campaign, `ref` job.id |
 #   '<block.endpoint_id>/<block.request>' | campaign.id. `mailbox`: the record's on the exchange (null: no steward,
 #   and `why_none` says why: unreachable | small | consent | token_short | installing | install_failed | mailbox |
-#   not_rendered; `array`, before step 6, when an array job got none). `exchange`: the URL it lives on. `read_at`:
-#   our last read of it that succeeded (our clock); `read_error`: why the last read failed, cleared by a success.
+#   not_rendered | small_install; `array`, before step 6, when an array job got none). `exchange`: the URL it lives
+#   on. `read_at`: our last read of it that succeeded (our clock); `read_error`: why the last read failed, cleared by a
+#   success.
 #   `closed_at`: it and its stewards' mailboxes terminated.
 # - steward: one per steward heard. `native`: the scheduler job (an array task as Slurm's <id>_<task>, or PBS's own
 #   subjob id <id>[<task>].<server>: one steward per task, so an array's tasks are told apart); `end_time` as it read

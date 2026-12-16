@@ -34,6 +34,12 @@
       partition: queue              # PBS: hpc-bridge's partition is the template's `queue`
     scratch_root: "$HOME/.hpc-bridge"
     endpoint_name: alcf-crux-mep
+    # How a steward on a compute node reaches the exchange — a fact of the FACILITY, so both routes read it here (the
+    # personal route takes it: CatalogEntry.route), one facility home and one counterpart.json between them: through
+    # ALCF's proxy, as on Polaris and Aurora (the steward spike A8: Polaris's compute nodes reach nothing directly; A9's
+    # stewards ran through it). Crux's own egress has not been read live. The user's call, 2026-12-16.
+    node_proxy: "http://proxy.alcf.anl.gov:3128"
+    node_exchange: proxy
   defaults:
     partition: debug                # → queue; Crux's debug queue: small, short jobs, quick to start
     walltime: "00:15:00"
@@ -80,9 +86,8 @@
   # queues by a custom `queue_tags` resource the probe does not read), so the entry's whole-node partitions stand.
   # `defaults` are merged over the entry's. `verified_on`: the free live check of 2026-12-10 — the bring-up on a login
   # node, qstat -Q, qstat -Qf and pbsnodes -a through the login shape, a teardown to `down`; no block started, nothing
-  # billed. node_exchange / node_proxy: a steward's own traffic takes ALCF's proxy, as on Polaris and Aurora, whose
-  # compute nodes reach nothing directly (the steward spike A8; the user's call for Crux, 2026-12-16). Crux's own
-  # egress has not been read live.
+  # billed. Its compute nodes' reach (ALCF's proxy) is the entry's compute's, taken by this route: one facility home.
+  # Crux's own egress has not been read live.
   personal:
     ssh_host: crux.alcf.anl.gov
     auth_method: mfa-otp
@@ -93,8 +98,6 @@
       env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
       scratch_root: "/home/{user}/.hpc-bridge"
       scheduler_options: "#PBS -l filesystems=home"
-      node_proxy: "http://proxy.alcf.anl.gov:3128"
-      node_exchange: proxy
     defaults:
       partition: debug              # → the PBS queue; whole nodes (the entry's partitions)
       walltime: "00:30:00"

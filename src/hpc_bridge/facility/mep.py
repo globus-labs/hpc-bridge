@@ -154,7 +154,28 @@ class MEPFacility:
         """What a block of the compute config `uec` holds here, read from what this facility RECEIVES (`dispatch_uec`,
         its key_map undone) as its template renders it (`_rendered_size`): a slice only where the template renders
         `exclusive` false, on a partition the registry knows hands out slices (hpc_bridge.resources). `consumer`: a
-        handoff's consumer submits it, from a runtime hpc-bridge cannot see — rendered with no client runtime."""
+        handoff's consumer submits it, from a runtime hpc-bridge cannot see — rendered with no client runtime, and
+        sent as it is (no block memory). Otherwise with the partition's block memory where it applies
+        (`with_block_memory`), as `dispatch_uec` sends it."""
+        return self._block_size(uec if consumer else self.with_block_memory(uec), consumer=consumer)
+
+    def with_block_memory(self, uec: dict) -> dict:
+        """`uec` with the partition's block memory (resources.with_block_memory: Delta's 2000 MB, as this template's
+        whole GB) where a compute block asks no memory, its cores' default is less and its rate stays the same — the
+        terms (`block_size`) and the wire (`dispatch_uec`) read the same config. Unchanged otherwise (a new dict only
+        where it adds the memory)."""
+        from .. import resources
+
+        if not uec.get("compute") or uec.get(resources.MEM) is not None or not self.takes_size_key(resources.MEM):
+            return uec
+        shape = resources.shape_of(self.partitions, uec.get("partition"))
+        if shape is None or not shape.block_memory_mb:
+            return uec
+        size = self._block_size(uec)
+        got = resources.with_block_memory(size, shape, self.scheduler or "slurm", whole=True)
+        return uec if got is size else {**uec, resources.MEM: got.send_mem}
+
+    def _block_size(self, uec: dict, *, consumer: bool = False) -> Any:
         from .. import resources
 
         back = {dst: src for src, dst in self.key_map.items()}
@@ -185,7 +206,7 @@ class MEPFacility:
 
         if not isinstance(self.template_text, str):
             return sent, False, None, None
-        wire = self.dispatch_uec(dict(uec))
+        wire = self.dispatch_uec(dict(uec), block_memory=False)   # (`uec` carries it already where it applies)
         runtime = None if consumer else template_render.client_runtime()
         try:
             cfg = template_render.render(self.template_text, wire, runtime=runtime,
@@ -461,7 +482,7 @@ class MEPFacility:
                 self._note(f"keys not in the facility's template schema were dropped: {', '.join(dropped)}")
         return out
 
-    def dispatch_uec(self, uec: dict) -> dict:
+    def dispatch_uec(self, uec: dict, *, block_memory: bool = True) -> dict:
         """The config actually SENT with a submit: the runtime config minus the plugin's internal markers when
         the facility's schema forbids unknown keys. `compute: True` must stay in the runtime dict — the
         server's account/partition logic keys on it (dropping it there silently skipped the account the user
@@ -470,12 +491,15 @@ class MEPFacility:
         Slurm would raise the job to — the Anvil live test of 2026-11-10). A block's steward (stewards.KEY, carried in
         the runtime config and popped here, never sent as it is) becomes worker_init text after the rest is mapped:
         the snippet's facility form, then the config's own worker_init (stewards.into_facility_wire). A config without
-        the key is sent exactly as before."""
+        the key is sent exactly as before. The partition's block memory where it applies (`with_block_memory`;
+        `block_memory` False: the render `block_size` reads, whose config already carries it)."""
         from .. import stewards
 
         steward = uec.get(stewards.KEY)
         if stewards.KEY in uec:
             uec = {k: v for k, v in uec.items() if k != stewards.KEY}
+        if block_memory and callable(getattr(self, "with_block_memory", None)):   # (a duck-typed facility: none)
+            uec = self.with_block_memory(uec)
         wire = MEPFacility._wire(self, uec, cover=True)   # (called unbound by a duck-typed facility too)
         if steward is None:
             return wire

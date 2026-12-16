@@ -160,12 +160,13 @@ async def test_r1_a_derived_block_of_default_memory_rows_crossing_the_share_by_i
     app = _sized_app()
     # 16 rows × 1 CPU at the partition's 1896 MB: 17 CPUs, ⌈30336 + the pool's 1956 MB⌉ = 32 GB > 17 × 1896 MB — a
     # DEFAULTED memory is held to the cores' share (review round of #253: it had raised the block to 18 cores the user
-    # never asked for), so 31 GB and 17 CPUs
+    # never asked for), so 17 CPUs and EXACTLY their share, 32232 MB (PR #383's review round 1: held in whole GB
+    # rounded down, 31 GB, it was under the cores' own default)
     out = await _run(app, n=16, cores=1, concurrency=16)
     assert out.phase == "needs_confirmation", (out.phase, out.notice)
-    assert (out.block.cores_per_node, out.block.memory_gb, out.block.cores_asked) == (17, 31, None), out.block
+    assert (out.block.cores_per_node, out.block.memory_gb, out.block.cores_asked) == (17, 32232 / 1024, None), out.block
     b32 = sizing.derive_block(sizing.Sizing(cores=1, concurrency=32), shape=SHARED)
-    assert (b32.cores, b32.memory_gb) == (33, 61), b32                  # it had been 63 GB: 35 cores
+    assert (b32.cores, resources.mem_mb(b32.memory_gb)) == (33, 33 * 1896), b32   # it had been 63 GB: 35 cores
     assert resources.cores_for_memory(b32.cores, b32.memory_gb, SHARED) == 33
     # a memory the rows ASKED for is never held: 4 rows × 4 GB still raise to 10 (the test above)
     asked = sizing.derive_block(sizing.Sizing(cores=1, memory_mb=4096, concurrency=4), shape=SHARED)

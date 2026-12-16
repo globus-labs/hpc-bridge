@@ -68,6 +68,13 @@
 > window reads (the same request), and [[warmth]] `warm_template_reads` makes it in a thread before a block starts.
 > A handoff's terms read it with no client runtime (`block_size(consumer=True)`, in a worker thread): the consumer
 > submits from its own.
+> **A partition's block memory** (`with_block_memory`, PR #383, the user's call of 2026-12-16): where the partition
+> states one (`PartitionShape.block_memory_mb`: Delta's 2000 MB), a compute block that asks no memory, whose cores'
+> default is less and whose rate stays the same, asks it in this template's whole GB (2 GB) — `block_size` (the
+> terms, the footprint) and `dispatch_uec` (the wire) both read the config with it, so they agree. On Delta's `cpu`
+> 2 GB bills 1024 against one core's 1000: none is added there. A handoff's consumer config (`consumer=True`) is
+> sent as written. The render `block_size` reads goes through `dispatch_uec(…, block_memory=False)`: its config
+> already carries it.
 > A slice also needs a partition the entry calls per-core (review round 2); a curated whole-node partition is whole, and is sent
 > `exclusive: true` (where the template takes it) and none of the entry's slice (`cores_per_node: 1`, `mem_per_node`);
 > else the template's own default, costed as a whole node (review round 1). A whole node's cores: see the next note. Several nodes are not offered. The Anvil entry

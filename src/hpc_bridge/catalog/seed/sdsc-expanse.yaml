@@ -44,12 +44,21 @@
     # directive to request additional memory". Written as 1000 MB: the guide does not say whether its GB is 1000 or 1024
     # MB, and 1000 is never more than a core holds either way (memory said for a default is never over it). TODO: a
     # free read of DefMemPerCPU over the login shape (`scontrol show partition shared debug`) would settle the exact
-    # figure. `compute` hands out whole nodes, so no default a core is written there.
+    # figure. `compute` hands out whole nodes, so no default a core is written there. `block_memory_mb`: a block that
+    # asks no memory asks 2000 MB where its cores' default is less (one core), at the same rate
+    # (resources.with_block_memory) — the user's call of 2026-12-16, so a one-core block holds a steward beside its
+    # worker pool (stewards.BLOCK_MIN_MEM_MB). Free here by SDSC's charging above (a core with up to 2 GB is one SU).
+    # `max_mem_per_core_known: true` (no enforced per-core share: memory adds no cores): the same guide's shared-partition
+    # example asks `--ntasks-per-node=8` and `--mem=40G` — "The above script will run using 8 cores and 40 GB of memory"
+    # — and charges "the number of cores or the fraction of the memory requested, whichever is larger": memory is billed,
+    # never turned into cores. Stated for `debug` too (the same standard nodes and billing weights, read live
+    # 2026-12-12). The same free read (MaxMemPerCPU beside DefMemPerCPU) would confirm both.
     partitions:
       - {name: shared, kind: per_core, why: "per-core charging; QOS max 127 CPUs per job", cores: 128,
-         max_cores_per_job: 127, mem_per_core_mb: 1000}
+         max_cores_per_job: 127, mem_per_core_mb: 1000, max_mem_per_core_known: true, block_memory_mb: 2000}
       - {name: compute, kind: whole_node, why: "whole-node charging", cores: 128}
-      - {name: debug, max_walltime: "00:30:00", max_nodes_per_job: 2, mem_per_core_mb: 1000,
+      - {name: debug, max_walltime: "00:30:00", max_nodes_per_job: 2, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         block_memory_mb: 2000,
          why: "SDSC Expanse: for short tests; MaxTime 00:30:00, MaxNodes 2; billed as shared (read live 2026-12-12)"}
     # For a short test, the queue that usually starts sooner (hpc_bridge.queues): the terms say it, never switch to it.
     quick_partition: {shared: debug, compute: debug}
