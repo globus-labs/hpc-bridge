@@ -379,6 +379,9 @@ def test_a_facility_route_has_no_install_and_no_job_and_reads_its_end_over_the_p
     names = [c[0] for c in api.calls]
     assert "install" not in names and "job_terms" not in names and "end_read" not in names
     assert o.later is not None and o.later.witness is w
+    # the stop's note says the steward ended it, not that hpc-bridge could not (the live sweep, 2026-12-16)
+    assert any("its steward accepted the stop's end()" in n for n in o.notes)
+    assert not any("cannot cancel it" in n for n in o.notes)
     assert o.stewards["block"]["end_accepted"] is True and "scheduler" not in o.stewards["block"]
     # reconcile_later reads its bill and its End by job id over the personal route's login node
     personal = _target("personal")
@@ -459,6 +462,23 @@ def test_what_a_steward_did_never_changes_the_runs_result(tmp_path):
     assert (o.result, o.evidence["reconciled"]) == ("pass", True)
     assert any("RuntimeError" in e for e in o.stewards["errors"])
     assert "teardown" in [c[0] for c in api.calls]
+
+
+def test_a_job_on_a_whole_node_partition_asks_the_node_not_cores():
+    """Polaris's `debug` hands out whole nodes: hpc-bridge refuses cores= there (the live sweep, 2026-12-16)."""
+    entries = manifest.seed_entries()
+    polaris = entries["polaris"].route("personal")
+    t = connects.Target("polaris", "personal", "personal", connect_as="polaris-personal", entry=polaris,
+                        scheduler="pbs")
+    cfg = manifest.RunsConfig(cap=manifest.Cap(0.09, "node-hours"), nodes=1,
+                              job=manifest.JobConfig(cap=manifest.Cap(0.06, "node-hours")))
+    ask = runs.Ask(account="p", cfg=cfg, partition="debug", send_walltime=False, gpu_ok=True)
+    kw = steward_checks.Witness(t, ask)._job_kwargs(cfg.the_job())
+    assert kw["whole_node"] is True and "cores" not in kw and "memory_gb" not in kw
+    anvil = entries["anvil"].route("personal")
+    t2 = connects.Target("anvil", "personal", "personal", connect_as="anvil-personal", entry=anvil, scheduler="slurm")
+    kw2 = steward_checks.Witness(t2, _ask())._job_kwargs(_ask().cfg.the_job())
+    assert kw2["cores"] == 1 and "whole_node" not in kw2
 
 
 def test_the_jobs_yes_is_refused_at_run_time_without_its_own_budget_check(monkeypatch):

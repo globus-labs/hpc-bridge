@@ -929,7 +929,9 @@ def test_the_local_file_is_gitignored_and_its_example_validates():
     local = manifest.load_local(LIVE / "facilities.local.example.yaml", facilities)
     assert local.get("midway3").ssh_host
     assert local.get("anvil").runs["personal"].cap == manifest.Cap(0.5, "SU")   # stage 2's placeholder rows
-    assert local.get("delta").gpu and local.get("delta").runs["facility"].gpus == 1
+    # Delta's facility template sets the GPU itself and refuses gpus= (the stewards sweep, 2026-12-16): none asked there
+    assert local.get("delta").gpu and local.get("delta").runs["personal"].gpus == 1
+    assert local.get("delta").runs["facility"].gpus is None
     assert local.get("deltaai").runs["personal"].cap == manifest.Cap(0.3, "GPU-hours")   # the approved table's
     assert manifest.load_local(LIVE / "no-such-file.yaml", facilities).facilities == {}
 

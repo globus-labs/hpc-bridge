@@ -950,14 +950,20 @@ async def cpu_weight(api: Any, app: Any, partition: str | None, raw: dict[str, A
     return parse_cpu_weight(partition, out.stdout or "")
 
 
-def _may_bill(t: Target, blk: Block, *, released: bool) -> str:
+def _may_bill(t: Target, blk: Block, *, released: bool, steward_ended: bool = False) -> str:
     """What a block left after the runner is done with it may still bill, with its job id and the command that ends it
-    (by that id): the terminal's, never published."""
+    (by that id): the terminal's, never published. `steward_ended` (a stewards sweep): the facility stop's `end()` was
+    accepted by the block's steward, which is cancelling it — said so, the user's own command the fallback."""
     cancel = cancel_command(blk.scheduler, blk.job)
     end = (f" To end it now, on one of {t.facility}'s login nodes: `{cancel}`." if cancel else
            " Its job id is not known here (a facility endpoint names it once its block is up): list your jobs on one "
            f"of {t.facility}'s login nodes and cancel the hpc-bridge one by its id.")
     job = f"job {blk.job}" if blk.job else "its job"
+    if t.kind == "facility" and steward_ended:
+        return (f"{t.facility} (facility): the block, {job}: its steward accepted the stop's end() and is cancelling "
+                "it (first-hand; the scheduler's accounting is the confirmation)." + end.replace("To end it now",
+                                                                                                 "Should it still be "
+                                                                                                 "listed"))
     if t.kind == "facility":
         stop = "" if released else " (and its stop did not answer as it should)"
         return (f"{t.facility} (facility): the block, {job}, bills until the facility releases it — hpc-bridge's stop "
@@ -1099,7 +1105,8 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                                               outcome.detail)
                     blk.hpcb = _hpcb(api, app, rel, blk, facility)
                     if facility or not released:   # a drain as planned is a note; anything else a warning
-                        line = _may_bill(t, blk, released=released)
+                        line = _may_bill(t, blk, released=released, steward_ended=bool(
+                            witness is not None and witness.block.get("end_accepted")))
                         (notes if facility and released and ran and not interrupted else warnings).append(line)
                     try:
                         if facility and ran and not interrupted and ask.mep_uuid and fp0 is not None:

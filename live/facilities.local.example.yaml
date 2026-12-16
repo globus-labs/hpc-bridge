@@ -33,7 +33,7 @@ facilities:
     gpu: true
     accounts: {facility: abcd-delta-gpu, personal: abcd-delta-gpu}
     runs:
-      facility: {gpus: 1, cap: 0.5 GPU-hours}
+      facility: {cap: 0.5 GPU-hours}     # its template sets the GPU itself: gpus= is refused there
       personal: {gpus: 1, cap: 0.5 GPU-hours}
   deltaai:
     gpu: true

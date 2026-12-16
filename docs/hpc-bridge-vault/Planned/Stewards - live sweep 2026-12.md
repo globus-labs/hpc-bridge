@@ -1,7 +1,7 @@
 # Stewards: the live sweep (2026-12)
 
 > [!abstract] In one line
-> A billed live sweep with stewards ON across facilities, to show whether [[Stewards]] can become the default (`config.STEWARDS_DEFAULT`). Beside it, the one-rotation check (`live/rotation.py`, approved 2026-12-16, at most 25 SU). The runner's `--stewards` option (`live/steward_checks.py`) watches each route's block, and on an SSH route one tiny job, through its steward. It reads the block's `started` and heartbeats, the stop's `end()`, the scheduler's End and the job's `exit`. Where there is no steward it judges whether the reason given is honest. Built and dry-run on 2026-12-16 (the user's OK for "item one"). **Not run yet:** hpc-bridge's Globus login has to consent once to the exchange's scope (§8), and three facilities need their MFA sign-ins.
+> A billed live sweep with stewards ON across facilities, to show whether [[Stewards]] can become the default (`config.STEWARDS_DEFAULT`). Beside it, the one-rotation check (`live/rotation.py`, approved 2026-12-16, at most 25 SU). The runner's `--stewards` option (`live/steward_checks.py`) watches each route's block, and on an SSH route one tiny job, through its steward. It reads the block's `started` and heartbeats, the stop's `end()`, the scheduler's End and the job's `exit`. Where there is no steward it judges whether the reason given is honest. Built and run on 2026-12-16 (the user's OK for "item one"): 12 pass, 2 skipped; every steward heard started, sent heartbeats, answered first-hand and ended through `end()` within a second of the scheduler's record; every honest no-steward case (`small`, no egress) was said so. Results below.
 
 ## What the sweep does
 
@@ -47,15 +47,37 @@ Total, at most (the caps): **1.21 SU, 0.24 GPU-hours, 0.15 node-hours**. About (
 - Its personal route names no `node_proxy`, so its stewards try directly, are never heard, and the product claims nothing. The egress probe shows why.
 - The registry follow-up is for the user: either Polaris personal gets `node_exchange: proxy` with Aurora's `node_proxy` (stewards would then work there), or it gets `none` (an honest `unreachable`, no steward).
 
-## Status (2026-12-16)
+## Results: the sweep of 2026-12-16 (20:11–23:00 UTC)
 
-- Built, with tests: `tests/test_live_stewards.py`, plus the billed-names guard in `tests/test_live_runner.py`, which now admits the job's `_submit_job` in `live/runs.py` only, behind its own check.
-- The dry run is clean and nothing remote was touched.
-- **Not run.** Two things are in the way:
-  - **The Globus consent.** The stored login lacks the exchange's scope: `login_required()` is True with stewards on and False with them off.
-  - **The MFA sign-ins.** Delta (Duo), Expanse (ACCESS one-time code) and Polaris (MobilePASS+, login04) are not open.
-- Anvil needs only the consent (key-based SSH), and so does Delta's facility route. Delta facility's End and bill are read over Delta's personal route, so they stay unknown without Delta's sign-in.
-- The results go here once the sweep has run.
+Run after the user's Globus consent and MFA sign-ins: `--level runs --stewards --only anvil,delta,expanse,polaris`, under caffeinate, results local. **12 pass, 2 skipped, exit 0.** Each block and job was cancelled or completed, every endpoint was torn down, and nothing was left running.
+
+| Route | Block steward | The job's steward | Bill (scheduler) / cap |
+|---|---|---|---|
+| Anvil facility | **started** 12 s after the block's command, 1 heartbeat, `status()` answered from its node; the stop's **`end()` accepted** (`cancelling <job>`), and the scheduler's End **0.5 s** from the answer | — | 0.059 SU / 0.5 |
+| Anvil personal | **started** (+1.1 s), 1 heartbeat, `status()` answered; **`end()` accepted**, End **0.7 s** from the answer | **started, then `exit` rc 0**; COMPLETED | block 0.035 SU / 0.5; job 0.018 SU / 0.06 |
+| Delta personal | **started** (+1.1 s), 1 heartbeat, `status()` answered; **`end()` accepted**, End **0.6 s** from the answer | **started, then `exit` rc 0**; COMPLETED | block 0.014 GPU-h / 0.09; job 0.019 GPU-h / 0.06 |
+| Expanse personal | none: **`small`** (no memory a core in the registry: unknown counts as small), honest | **started, then `exit` rc 0**; COMPLETED (asked 2 GB) | block 0.011 SU / 0.09; job 0.018 SU / 0.06 |
+| Polaris personal | **placed, never heard** in 158 s; the node's egress probe reached nothing directly (curl rc 7), so the product made no claim: the honest no-steward case | not run: refused before any yes (the runner sent `cores=` to a whole-node queue; fixed since) | block 0.072 node-h / 0.09 |
+| Delta facility | skipped before anything billed: the runner sent `gpus=1`, which this template does not take (it sets the GPU itself); config fixed since | — | 0 |
+
+- **Spent:** 0.14 SU, 0.033 GPU-hours and 0.072 node-hours, against at most 1.21, 0.24 and 0.15. Every bill was within its worst case.
+- **Egress:**
+  - Anvil, Delta and Expanse compute nodes reach the hosted exchange directly. The exchange's root answers 502, and any answer counts as a reach.
+  - **Polaris has no direct egress** (A8). Its personal route gets ALCF's proxy on `fix/stewards-default-ready`, the user's call of 2026-12-16.
+- **The end through the steward.** Wherever a steward was heard (three blocks), the stop's `end()` was accepted, and the scheduler's End lay within a second of the answer. That includes the facility route: the stop answered `draining` with "END ACCEPTED BY ITS STEWARD". The runner's old note there ("drains … cannot cancel it") was its generic facility line, and it now says the steward ended the block.
+- **The jobs.** Every job steward that could run reported `started`, then `exit` rc 0, and the scheduler said COMPLETED (Anvil, Delta, Expanse). Each job's mailbox closed after.
+- **The install** was in place in 1–21 s on each SSH home (Polaris 21 s), so no first block met `installing`.
+- **Academy's workarounds held live.**
+  - Every heard steward registered and pushed to the hosted exchange with its credential, with no Globus login prompt on a node. That is the caller-token path `factory._auth_method = None` keeps open (hpc-bridge#353).
+  - The push heartbeat arrived within its 30 s.
+  - The client heartbeat task's restart (#343) only acts after a network error, and none happened, so it was not exercised.
+- **Not closed:** the Anvil facility block's record mailbox (`cfg:` record) stayed open after the detach. The next `close_ended` sweep from that state dir closes it.
+
+**What it says about the default.** Where a steward can be placed, it did everything the design asks, live on two facilities and both routes: it started, sent heartbeats, answered first-hand, and the end went through `end()` with the scheduler's confirmation. Where none can be, the answer was honest. The gaps are in the registry, not the steward:
+- Expanse records no memory per core, so its blocks are `small` and its jobs need `memory_gb`.
+- Delta's 1000 MB a core reads as 0.9 GB, under the 1 GB a job needs to carry its node's steward process.
+- One-core blocks are `small` on per-core partitions.
+- ALCF personal routes had no proxy (being fixed).
 
 ## The rotation check: one rotation (approved 2026-12-16, built, not run yet)
 

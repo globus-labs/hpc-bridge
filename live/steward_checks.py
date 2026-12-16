@@ -674,8 +674,12 @@ class Witness:
 
     def _job_kwargs(self, job: JobConfig) -> dict[str, Any]:
         part = job.partition or self.ask.partition
+        # a partition that hands out whole nodes takes no cores or memory (hpc-bridge refuses them: the live sweep
+        # of 2026-12-16 on Polaris's `debug`): the job asks the whole node
+        whole = getattr(_shape(self.t.entry, part), "kind", None) == "whole_node"
         kw: dict[str, Any] = {"command": JOB_COMMAND, "account": self.ask.account, "partition": part,
-                              "cores": job.cores, "gpus": job.gpus, "memory_gb": job.memory_gb,
+                              "cores": None if whole else job.cores, "whole_node": True if whole else None,
+                              "gpus": None if whole else job.gpus, "memory_gb": None if whole else job.memory_gb,
                               "walltime": job.walltime,
                               "envelope": {"max_jobs": 1, "deadline_hours": 1, "accounts": [self.ask.account],
                                            **({"partitions": [part]} if part else {})}}
