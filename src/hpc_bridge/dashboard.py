@@ -390,7 +390,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.serve:
         httpd = serve(state, port=args.port, hours=args.hours, note=args.note)
-        print(f"hpc-bridge dashboard: http://127.0.0.1:{httpd.server_address[1]}/ (Ctrl-C ends it)", flush=True)
+        print(f"hpc-bridge dashboard: http://127.0.0.1:{httpd.server_address[1]}/ (Ctrl-C ends it)", file=sys.stdout,
+              flush=True)
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
@@ -400,5 +401,5 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     out = Path(args.out).expanduser() if args.out else state / "dashboard.html"
     out.write_text(page(state, hours=args.hours, note=args.note))
-    print(f"hpc-bridge dashboard: wrote {out}")
+    print(f"hpc-bridge dashboard: wrote {out}", file=sys.stdout)   # (the command's answer: stdout on purpose)
     return 0
