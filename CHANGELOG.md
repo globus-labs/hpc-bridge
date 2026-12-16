@@ -1491,6 +1491,11 @@ installed plugin only when that version changes); git tags mark releases.
     act inside a call's 0.3 s sync-wait (a stop, a release, a re-bind) hold that wait until they are done
     (`_held_sync_wait`), never on the clock (the file runs in a third of the time). No failure reproduced (3,030 loaded runs on main, none in the last 20 failed CI runs): the
     window was wall-clock all the same.
+- **`test_report_issue_r3.py::test_a_ledger_of_20000_job_ids_costs_little` takes the best of three CPU runs**
+  (2026-12-17): it already timed CPU (`process_time`), yet its 4,000-character scrub measured 0.53–0.55 s against
+  its 0.5 s bound on loaded CI runners, where a quiet machine takes under 0.1 s. Each bound is now the best of up to
+  three runs, the cyclic collector off while each runs, stopping at the first under the bound; the bounds are
+  unchanged, so a regression, which costs every run, still fails.
 
 ## 0.1.35 — 2026-12-10 — a block as long as the work needs; a job carries the facility's own directives
 
