@@ -189,10 +189,12 @@ installed plugin only when that version changes); git tags mark releases.
   `HPC_BRIDGE_STEWARDS`. Old → new, with it on:
   - a steward sampled no resource use (liveness and process state only) → once a minute it pushes a `sample` into its
     record's existing mailbox: the node's CPU, memory and load (/proc), its job's cgroup (CPU cores in use, its CPUs,
-    memory and its limit, OOM kills; v2 and v1, at Slurm's job level) and the GPUs nvidia-smi lists (only where the
-    job's cgroup is the steward process's own). Standard library only; every read bounded (nvidia-smi 5 s and backed off
-    after a failure, a whole sample 10 s), rate-limited (30 s at most often), never resent, never a reason to stay up; a
-    reader that fails says `unknown`;
+    memory and its limit, OOM kills; v2 and v1, only at the job's own level — Slurm's `job_<id>`, PBS's job-id
+    directory; a shared cgroup such as `/` or slurmd's is `unknown`) and the GPUs nvidia-smi lists (only where the
+    job's cgroup is the steward process's own). Standard library only; every wait bounded (nvidia-smi 5 s, then killed
+    and abandoned — never waited on — and backed off; a whole sample 10 s, on a daemon thread of its own, never the
+    executor the steward's `status()`/`end()` and pushes need), rate-limited (30 s at most often), never resent, never a
+    reason to stay up; a reader that fails says `unknown`;
   - the facility home's counterpart.json gains `telemetry_s` (60) when the install runs with telemetry on; off, it is
     byte for byte as before. No job script and no block config changes either way (so no wire hash, and no second
     block);
@@ -200,10 +202,13 @@ installed plugin only when that version changes); git tags mark releases.
     `node_sample` (created on open; no existing table changes; at most 1440 a steward, 7 days), never as evidence; and
     the server reads every live record's mailbox once a minute (bounded, the exchange only);
   - `hpc-bridge dashboard [--state-dir] [--out] [--hours]` writes one self-contained HTML page (nothing fetched),
-    `--serve` serves it on 127.0.0.1 only: each node or slice a steward witnesses, who holds it (job, block or
-    campaign; session, envelope), what it bills (the meter's charged and committed; a block's time held), CPU, memory
-    and GPU charts, and fixed-rule flags — GPU idle while billed, an OOM kill, memory near its limit, CPU idle while
-    billed, and silence as unknown (never "down"). It reads the ledger only;
+    `--serve` serves it on 127.0.0.1 only, to a Host header naming 127.0.0.1 or localhost (403 otherwise): each node or
+    slice a steward witnesses, who holds it (job, block or campaign; session, envelope), what it bills — never
+    understated: a job's hold (its worst case until metered), a campaign's from its envelope's job rows, a block's time
+    held; a record whose steward is sampling counts as billing until the scheduler says it ended —, CPU, memory and GPU
+    charts, and fixed-rule flags — GPU idle while billed (on requested GPUs or GPU-hour terms only), an OOM kill,
+    memory near its limit, CPU idle while billed (never with GPUs busy or unseen), and silence as unknown (never
+    "down"). It reads the ledger only;
   - `scripts/dashboard_demo.py` shows the page with six made-up scenarios and simulated samples (no facility).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,

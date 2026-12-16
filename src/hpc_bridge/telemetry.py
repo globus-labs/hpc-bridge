@@ -17,8 +17,10 @@ This module:
   idle while billed, an OOM kill, memory near its limit, CPU idle while billed, and silence (unknown).
 
 The page is hpc_bridge.dashboard's. Silence is "unknown", never an end: a node that sends nothing may be asleep behind a
-proxy, or our reads may be failing. Telemetry never moves a job, block, campaign, envelope or steward row, never changes
-an answer's steward evidence, and never starts, holds or extends a block.
+proxy, or our reads may be failing. A SAMPLE never moves a job, block, campaign, envelope or steward row, and never
+becomes steward evidence. The once-a-minute READS do change evidence as any read does: they take the steward's events
+off the exchange and keep them (Ledger.hear), and record each read's outcome (`read_at`, `read_error`), so an answer's
+evidence reads fresher (or, after failed reads, `unread`). Nothing here starts, holds or extends a block.
 """
 from __future__ import annotations
 
