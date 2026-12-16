@@ -349,17 +349,22 @@ def page(state_dir: Path, *, hours: float, note: str | None = None, refresh_s: i
         led.close()
 
 
+def _host_name(header: str | None) -> str:
+    """The host name a Host header names, its port (`:<digits>`) taken off, in lower case; "" when there is none."""
+    h = (header or "").strip().lower()
+    name, sep, port = h.rpartition(":")
+    return name if sep and port.isdigit() else h
+
+
 def serve(state_dir: Path, *, port: int, hours: float, note: str | None = None) -> ThreadingHTTPServer:
     """A server on 127.0.0.1 only (never another interface) whose `/` is the page, rebuilt from the ledger at each
-    load and reloading itself every REFRESH_S. Only a request that names this server itself in its Host header
-    (`127.0.0.1:<port>` or `localhost:<port>`) is answered; any other gets 403 — so a web page whose name was made to
-    point at 127.0.0.1 (DNS rebinding) cannot read it. The caller runs it (`serve_forever`)."""
+    load and reloading itself every REFRESH_S. Only a request whose Host header names this machine's loopback by
+    name — `localhost` or `127.0.0.1`, any case, any port (a forwarded port, `ssh -L` or an editor's, arrives under
+    another) — is answered; any other gets 403, so a web page whose own name was made to point at 127.0.0.1 (DNS
+    rebinding) cannot read it. The caller runs it (`serve_forever`)."""
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:   # (http.server's name)
-            addr = self.server.server_address
-            port = addr[1] if isinstance(addr, tuple) and len(addr) > 1 else None
-            if port is None or (self.headers.get("Host") or "").strip().lower() not in (f"127.0.0.1:{port}",
-                                                                                       f"localhost:{port}"):
+            if _host_name(self.headers.get("Host")) not in ("localhost", "127.0.0.1"):
                 self.send_error(403)
                 return
             if self.path.split("?", 1)[0] not in ("/", "/index.html"):

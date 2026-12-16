@@ -117,8 +117,10 @@ def test_serve_binds_loopback_only_and_rebuilds_the_page_at_each_load(tmp_path):
             urllib.request.urlopen(url + "/ledger.sqlite3", timeout=10)
         assert e.value.code == 404
         port = httpd.server_address[1]
-        for host, want in ((f"localhost:{port}", 200), ("attacker.example:8765", 403), (f"evil.example:{port}", 403),
-                           ("127.0.0.1", 403), ("", 403)):   # review round 1: DNS rebinding
+        for host, want in ((f"localhost:{port}", 200), ("LOCALHOST:9999", 200), ("127.0.0.1", 200),
+                           ("127.0.0.1:18765", 200),   # review round 2: any port (ssh -L, an editor's forwarding)
+                           ("attacker.example:8765", 403), (f"evil.example:{port}", 403), ("localhost.evil:1", 403),
+                           ("127.0.0.1.nip.io:80", 403), ("", 403)):   # DNS rebinding: refused
             c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             c.putrequest("GET", "/", skip_host=True)
             if host:
