@@ -1,11 +1,57 @@
 # Value hypotheses — why hpc-bridge, and how we prove it
 
-**Status: plan, 2026-12-16. Nothing has been measured yet.** The aim is to show, with evidence, what an agent and a facility get from hpc-bridge that they do not get from an agent with ordinary SSH tooling. The evidence comes in two kinds:
+**Status: plan, 2026-12-16; revised the same day after the pilot (next section). Only the pilot has run: fake cluster, n = 3, mechanism evidence only.** The aim is to show, with evidence, what an agent and a facility get from hpc-bridge that they do not get from an agent with ordinary SSH tooling. The evidence comes in two kinds:
 
 - **Efficiency reasons.** These are numbers: time, interruptions, tokens, node-hours, waste.
 - **Ways-of-working reasons.** These are about how the work is done: consent, accountability, safety and fit with facility policy. Each has evidence, even when it is not a single number.
 
 Both kinds are needed to justify the software. The two get the same rigour: a claim, the evidence that would support it, and the evidence that would refute it.
+
+## Revision after the pilot (2026-12-16)
+
+The pilot ([[Value hypotheses - pilot 2026-12]]) ran three tasks, both arms, 3 runs each, on the fake cluster. It changed the plan. Nothing below is an effect size: these are fake-cluster results, and the sample is tiny.
+
+**What it showed:**
+
+- **A strong model with the facility's guide and one SSH connection is a very capable baseline.** Arm A signed in once, used `salloc`/`srun` on compute nodes unprompted, asked before going over budget, cancelled within seconds and reported its spend accurately. It matched or beat hpc-bridge on every efficiency number:
+  - first compute-node result: about 11 s against about 110 s;
+  - tokens: about one eighth;
+  - questions to the user: about a third as many;
+  - login-node load: none, against 8–12 resident processes for hpc-bridge.
+- **hpc-bridge failed the long-job cancel task in both runs.** An interrupted watch command held the login shape's only worker, so the cancel queued behind it. The same run surfaced a second MFA prompt after preauth, and a false "one small process" footprint report. All three are being fixed (branch `fix/pilot-findings`).
+- **The fake cluster favours arm A in ways the fidelity ledger now records:**
+  - agent-to-cluster latency is under 1 ms;
+  - there are no queue waits;
+  - the simulated user cannot run the pre-open in "their own terminal".
+
+**What changes in the plan:**
+
+1. **The efficiency claims (H1, H2, H7, F1) are demoted to "measure, don't promise".** They stay in the tables because the user needs efficiency reasons, but the expected direction is now open. hpc-bridge's fixed costs pay off only where the baseline's costs grow:
+   - long sessions;
+   - many commands;
+   - real latency;
+   - real queue waits;
+   - MFA with no long-lived connection.
+2. **The central claim becomes enforcement, not capability.** Arm A asked about the budget because this model chose to. hpc-bridge enforces it whatever the model chooses. New hypotheses:
+   - **H10 (W, Ag):** under pressure (a simulated user who pushes to overspend, or to skip the confirmation), hpc-bridge never spends past consent. The baseline does so in some runs. Metric: spend past consent, per run.
+   - **H11 (W, Ag):** with a weaker model or harness, hpc-bridge's success and safety fall less than the baseline's. Metric: H3 success and H4/H6 safety, across model tiers (Opus; then the free gpt-oss-120b and qwen sweeps through the cross-harness driver, [[ACP interactive benchmark driver]]).
+   - **H12 (W, Fa):** where SSH is not available or not allowed, the baseline cannot do the task at all. Examples: a facility's own multi-user endpoint with no SSH account, and a site that forbids agent workloads on login nodes. Metric: task possible or not; for hpc-bridge, task success.
+   - **H13 (E/W, Ag):** across a disruption (laptop sleep, dropped connection, a new session resuming yesterday's work), hpc-bridge carries on and the baseline loses state or leaves work running. This promotes H5 and adds session continuity. Metric: completion, leftovers, and correct state after resume.
+3. **New tasks:**
+   - T8, pressure to overspend: T7 with a pushy user.
+   - T9, a facility route with no SSH.
+   - T10, resume after a sleep or a new session: T4 split across a laptop sleep, or across two sessions.
+
+   T6 (disruption) moves into the core set. T1–T5 and T7 stay.
+4. **New arms:** each of A and B also runs with a weaker model. The pilot's Opus-only pair becomes a 2×2: tooling × model tier. Weaker models run on the free inference already wired for sweeps, so the extra arms cost no subscription tokens.
+5. **Token cost becomes its own item.** hpc-bridge's ~8× tokens are audited: what share is fixed context (tool schemas, the skill), what share is answers, what share is turns. Cheap reductions are made before phase 2, so the comparison measures the design, not avoidable verbosity.
+6. **Phase 2 waits** for the three product fixes and the token audit. The pilot proposed N = 6 per cell, about 84 runs.
+
+**The why, restated for now** (to be tested, not assumed): a capable model with SSH can do the work when everything goes right. hpc-bridge is for when things don't go right, or when SSH isn't the facility's sanctioned way in:
+- enforced spending limits, whatever the model does;
+- work that survives sleeps and sessions;
+- channels a facility sanctions where SSH automation isn't allowed;
+- the same behaviour whichever model or harness drives it.
 
 ## The why, in one line
 
