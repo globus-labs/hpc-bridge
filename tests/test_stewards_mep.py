@@ -124,6 +124,13 @@ def test_the_facility_snippet_names_no_version_so_a_build_changes_no_config(monk
     assert stewards.shipped_sha() == hashlib.sha256(b"# another build of counterpart.py\n").hexdigest()
 
 
+# The steward's stand-in (the venv's python): it notes its parent and arguments in `ran`, written WHOLE (a new file, then
+# a rename): a test that waits for `ran` to exist then reads all of it — `echo … > ran` made the file before it
+# wrote the line, and a loaded test run read it empty (2026-12-15: "expected at least 2, got 0").
+_RAN_STUB = ('#!/bin/sh\nd="$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID"\n'
+             'echo "$PPID $*" > "$d/ran.new" && mv "$d/ran.new" "$d/ran"\nsleep 60\n')
+
+
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 def test_the_facility_snippet_waits_for_its_own_blocks_lay_down_then_starts_the_steward_as_a_direct_child(tmp_path):
     """The first block on a facility home starts before its lay-down lands — and the home may already hold an OLDER
@@ -135,7 +142,7 @@ def test_the_facility_snippet_waits_for_its_own_blocks_lay_down_then_starts_the_
     nh = home / ".hpc-bridge" / "counterpart"
     (nh / "venv" / "bin").mkdir(parents=True)
     py = nh / "venv" / "bin" / "python"
-    py.write_text('#!/bin/sh\necho "$PPID $*" > "$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID/ran"\nsleep 60\n')
+    py.write_text(_RAN_STUB)
     py.chmod(0o755)
     for older in ("venv/.ready", "counterpart.json", "counterpart.py", "laid"):   # an older install, the home's mark
         (nh / older).write_text("{}")
@@ -176,7 +183,7 @@ def test_a_requeued_session_block_starts_its_steward_on_its_earlier_runs_lay_dow
     nh = tmp_path / "home" / ".hpc-bridge" / "counterpart"
     (nh / "venv" / "bin").mkdir(parents=True)
     py = nh / "venv" / "bin" / "python"
-    py.write_text('#!/bin/sh\necho "$PPID $*" > "$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID/ran"\nsleep 60\n')
+    py.write_text(_RAN_STUB)
     py.chmod(0o755)
     (nh / "jobs" / "4242").mkdir(parents=True)
     (nh / "jobs" / "4242" / "laid").touch()             # the earlier run's lay-down marked this job
