@@ -67,8 +67,9 @@ def _stat(busy: float, idle: float, cpus: int = 4) -> str:
 class FakeSmi:
     """nvidia-smi as `subprocess.Popen` gives it (a callable handed in: nothing on any PATH). It answers `out` with
     `rc`; or fails to start (`raises`); or its output never comes (`stuck`: each `communicate` raises TimeoutExpired at
-    its bound, as for a process in uninterruptible sleep, which a kill does not end); or (`forever`) `communicate`
-    never returns at all, whatever its timeout — worse than any real Popen — until `release` is set."""
+    its bound, as for a process in uninterruptible sleep, which a kill does not end — `poll()` says it still runs
+    until `ended` is set); or (`forever`) `communicate` never returns at all, whatever its timeout — worse than any
+    real Popen — until `release` is set."""
 
     calls: list[list[str]]
 
@@ -76,7 +77,7 @@ class FakeSmi:
                  forever: bool = False) -> None:
         self.out, self.rc, self.raises, self.stuck, self.forever = out, rc, raises, stuck, forever
         self.calls, self.waits, self.killed = [], [], 0
-        self.release = threading.Event()
+        self.release, self.ended = threading.Event(), threading.Event()
 
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
@@ -87,6 +88,10 @@ class FakeSmi:
 
         class Proc:
             returncode = None
+            stdout = None
+
+            def poll(self):
+                return None if smi.stuck and not smi.ended.is_set() else smi.rc
 
             def communicate(self, timeout=None):
                 smi.waits.append(timeout)
@@ -278,9 +283,116 @@ def test_an_nvidia_smi_that_fails_is_unknown_and_not_run_again_for_a_while(tmp_p
     assert "gpu" in s.sample(JOB_PID, 60)["unknown"] and len(calls) == 1     # backed off: not run again
     clock.t += 31                                            # past the back-off, and past the half period's reading
     s.sample(JOB_PID, 60)
+    if how == "stuck":   # its output never came: killed, one bounded wait more — and, still there, none other starts
+        assert len(calls) == 1 and smi.killed == 1 and smi.waits == [cp.SAMPLE_CMD_S, 1.0]
+    else:
+        assert len(calls) == 2
+
+
+def test_while_an_abandoned_nvidia_smi_lives_no_other_starts_however_many_back_offs_pass(tmp_path):
+    """Review round 2, F1: a wedged GPU leaves nvidia-smi in uninterruptible sleep — a kill does nothing. One was
+    started a new one every back-off, each kept open with its pipe (12 an hour, the fds gone in days). Now: after
+    many back-offs, exactly ONE was launched; once it has ended, the next back-off runs one again."""
+    smi = FakeSmi(stuck=True)
+    s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE, smi=smi)
+    for _ in range(12):                                      # an hour of back-offs
+        assert "gpu" in s.sample(JOB_PID, 60)["unknown"]
+        clock.t += cp.GPU_BACKOFF_S + 31
+    assert len(calls) == 1 and smi.killed == 1
+    smi.ended.set()                                          # it finally ended
+    smi.stuck = False
+    s.sample(JOB_PID, 60)
     assert len(calls) == 2
-    if how == "stuck":   # its output never came: killed, given one bounded wait more, then abandoned
-        assert smi.killed == 2 and smi.waits == [cp.SAMPLE_CMD_S, 1.0] * 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX child")
+def test_a_real_child_that_a_kill_does_not_end_is_launched_once(tmp_path, monkeypatch):
+    """F1 with a REAL child process (this interpreter, sleeping) whose kill is made to do nothing, as for a process
+    in uninterruptible sleep: after several back-offs, one child only."""
+    monkeypatch.setattr(cp, "SAMPLE_CMD_S", 0.2)
+    pids: list[int] = []
+
+    class Unkillable(subprocess.Popen):
+        def kill(self):   # the signal is pending; the process does not die
+            pass
+
+    def popen(argv, **kw):
+        p = Unkillable([sys.executable, "-c", "import time; time.sleep(30)"], **kw)
+        pids.append(p.pid)
+        return p
+
+    s, _, _, clock, _ = _world(tmp_path, me_line=V2_LINE, smi=FakeSmi())
+    s.popen = popen
+    try:
+        for _ in range(4):
+            assert s.gpus(30.0) == (None, True)
+            clock.t += cp.GPU_BACKOFF_S + 31
+        assert len(pids) == 1
+    finally:
+        for pid in pids:
+            try:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+
+
+def _no_sample_threads(s: float = 5.0) -> None:
+    """Every sample thread an earlier test left has finished (they hold the process's SAMPLE_THREADS slots)."""
+    end = time.monotonic() + s
+    while any(t.name == "hpcb-sample" and t.is_alive() for t in threading.enumerate()):
+        assert time.monotonic() < end, "a sample thread of an earlier test is still running"
+        time.sleep(0.05)
+
+
+async def test_a_sample_stuck_for_good_never_takes_the_steward_s_calls_with_it(tmp_path, monkeypatch):
+    """Review round 2, F2: `sample()` itself blocks for good, call after call. A sample on the event loop's default
+    executor would take its workers one by one, and the steward's calls (`serve`: status, end) wait behind them; on
+    threads of their own, the default executor stays free — here a small one, two workers."""
+    import concurrent.futures
+
+    _no_sample_threads()
+    s, *_ = _world(tmp_path)
+    monkeypatch.setattr(cp, "SAMPLE_S", 0.2)
+    hold = threading.Event()
+    stuck: list[int] = []
+    monkeypatch.setattr(s, "sample", lambda *_a: stuck.append(1) or hold.wait() or {})
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=2))
+    st = _steward(tmp_path)
+    st.later = lambda _s, _f: None
+    try:
+        for _ in range(4):
+            assert (await cp.sampled(s, st, 60.0))["unknown"] == ["sample"]
+        assert len(stuck) >= 2                                            # two stuck for good, at least
+        assert (await asyncio.wait_for(cp.serve(st, "status", {}), 2.0))["job"] == "4242"
+        assert (await asyncio.wait_for(cp.serve(st, "end", {}), 2.0))["cancelling"] == "4242"
+        assert await asyncio.wait_for(loop.run_in_executor(None, lambda: "free"), 2.0) == "free"   # (a push's
+        #   name lookup runs there too: hermetic, no resolver asked)
+    finally:
+        hold.set()
+        _no_sample_threads()
+
+
+async def test_with_every_sample_thread_stuck_the_next_sample_is_unknown_at_once(tmp_path, monkeypatch):
+    """Review round 2, F3: SAMPLE_THREADS samples stuck for good — the next starts no thread and says `unknown`
+    at once."""
+    _no_sample_threads()
+    s, *_ = _world(tmp_path)
+    monkeypatch.setattr(cp, "SAMPLE_S", 0.2)
+    hold = threading.Event()
+    started: list[int] = []
+    monkeypatch.setattr(s, "sample", lambda *_a: started.append(1) or hold.wait() or {})
+    st = _steward(tmp_path)
+    try:
+        for _ in range(cp.SAMPLE_THREADS):
+            assert (await cp.sampled(s, st, 60.0))["unknown"] == ["sample"]   # each past its bound
+        t0 = time.monotonic()
+        assert await cp.sampled(s, st, 60.0) == {"period_s": 60.0, "unknown": ["sample"]}
+        assert time.monotonic() - t0 < 0.1 and len(started) == cp.SAMPLE_THREADS   # no thread more, no wait
+    finally:
+        hold.set()
+        _no_sample_threads()
 
 
 async def test_an_nvidia_smi_that_never_returns_holds_up_nothing_else(tmp_path, monkeypatch):
@@ -288,6 +400,7 @@ async def test_an_nvidia_smi_that_never_returns_holds_up_nothing_else(tmp_path, 
     one thread running it is lost; every later sample says `gpu` unknown at once instead of queueing behind it; no
     more sample threads than SAMPLE_THREADS are ever running; and the event loop's default executor — the steward's
     calls (`serve`: status, end) and its exchange client's name lookups — stays free, even a small one."""
+    _no_sample_threads()
     smi = FakeSmi(forever=True)
     s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE, smi=smi)
     monkeypatch.setattr(cp, "SAMPLE_S", 0.3)
@@ -309,10 +422,11 @@ async def test_an_nvidia_smi_that_never_returns_holds_up_nothing_else(tmp_path, 
         assert (await asyncio.wait_for(cp.serve(st, "status", {}), 2.0))["job"] == "4242"   # status() answers
         st.later = lambda _s, _f: None
         assert (await asyncio.wait_for(cp.serve(st, "end", {}), 2.0))["cancelling"] == "4242"   # end() answers
-        assert await asyncio.wait_for(loop.getaddrinfo("localhost", 80), 2.0)   # a push's name lookup still runs
+        assert await asyncio.wait_for(loop.run_in_executor(None, lambda: "free"), 2.0) == "free"   # still free
         assert time.monotonic() - t0 < 2.0
     finally:
         smi.release.set()
+        _no_sample_threads()
 
 
 def test_at_most_gpus_max_gpus(tmp_path):
@@ -335,13 +449,19 @@ def test_a_reader_that_raises_is_unknown_never_the_steward_s_end(tmp_path, monke
 
 
 async def test_a_sample_past_its_bound_says_unknown(tmp_path, monkeypatch):
+    _no_sample_threads()
     s, *_ = _world(tmp_path)
     monkeypatch.setattr(cp, "SAMPLE_S", 0.2)
-    monkeypatch.setattr(s, "sample", lambda *_a: time.sleep(2) or {})
+    hold = threading.Event()
+    monkeypatch.setattr(s, "sample", lambda *_a: hold.wait(5) or {})
     st = _steward(tmp_path)
     t0 = time.monotonic()
-    got = await cp.sampled(s, st, 60.0)
-    assert got == {"period_s": 60.0, "unknown": ["sample"]} and time.monotonic() - t0 < 1.5
+    try:
+        got = await cp.sampled(s, st, 60.0)
+        assert got == {"period_s": 60.0, "unknown": ["sample"]} and time.monotonic() - t0 < 1.5
+    finally:
+        hold.set()
+        _no_sample_threads()
 
 
 # ---- (f) the event -------------------------------------------------------------------------------------------------

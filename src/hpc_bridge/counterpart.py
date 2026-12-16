@@ -1373,6 +1373,7 @@ class NodeSampler:
         self._node: tuple[float, dict[str, Any]] | None = None
         self._gpus: tuple[float, list[dict[str, Any]] | None, bool] | None = None
         self._gpu_off_until = 0.0
+        self._smi: Any = None   # an nvidia-smi left running (a wedged GPU): no other starts until it ends
         self._used: dict[str, tuple[float, float]] = {}   # a cgroup → (our clock, its CPU seconds) at its last look
         self._stat = self._cpu_times()                     # primed: the first node sample has its CPU use
 
@@ -1509,7 +1510,7 @@ class NodeSampler:
             got: tuple[list[dict[str, Any]] | None, bool]
             if exe is None:
                 got = (None, False)
-            elif now < self._gpu_off_until:
+            elif now < self._gpu_off_until or self._still_running():
                 got = (None, True)
             else:
                 got = self._nvidia_smi(exe)
@@ -1520,9 +1521,31 @@ class NodeSampler:
         finally:
             self._gpu_lock.release()
 
+    def _still_running(self) -> bool:
+        """An nvidia-smi abandoned earlier is still there (`poll`, which never waits). While it is, no other starts:
+        on a wedged GPU each would hang the same way — a process and an open pipe more every back-off, for good. Once
+        it has ended, its pipe is closed and it is let go."""
+        p = self._smi
+        if p is None:
+            return False
+        try:
+            if p.poll() is None:
+                return True
+        except (OSError, ValueError):
+            return True
+        self._smi = None
+        try:
+            if p.stdout is not None:
+                p.stdout.close()
+        except (OSError, ValueError, AttributeError):
+            pass
+        return False
+
     def _nvidia_smi(self, exe: str) -> tuple[list[dict[str, Any]] | None, bool]:
-        """nvidia-smi, run with every wait bounded: its output within SAMPLE_CMD_S, else it is killed and given 1 s
-        more — and then abandoned, never waited on (a process in uninterruptible sleep does not die of a kill)."""
+        """nvidia-smi, every wait ON it bounded: its output within SAMPLE_CMD_S, else it is killed and given 1 s more —
+        and then, still there, kept (`_smi`) but never waited on: a process in uninterruptible sleep does not die of a
+        kill, and while it lives no other nvidia-smi starts (`_still_running`). (Its spawn, and `which`, are not
+        bounded; a sample's thread lost in one is one of at most SAMPLE_THREADS.)"""
         try:
             p = self.popen([exe, "--query-gpu=utilization.gpu,memory.used,memory.total",
                             "--format=csv,noheader,nounits"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -1536,7 +1559,7 @@ class NodeSampler:
                 p.kill()
                 p.communicate(timeout=1.0)
             except (OSError, ValueError, subprocess.SubprocessError):
-                pass   # still there: abandoned, never waited on
+                self._smi = p   # still there: kept, never waited on; no other starts while it lives
             return None, True
         except (OSError, ValueError, subprocess.SubprocessError):
             return None, True
