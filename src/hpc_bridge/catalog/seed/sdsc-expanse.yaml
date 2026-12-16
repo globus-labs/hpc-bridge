@@ -38,11 +38,18 @@
     # (hpc-bridge counts Expanse's SU as cores × hours). `debug`, the queue for short tests, read live 2026-12-12
     # (free, read-only): MaxTime 00:30:00, MaxNodes 2, and the same TRESBillingWeights as `shared` (CPU=3600,
     # Mem=1800G) — not written here, as `shared`'s are not; whether it shares nodes was not read.
+    # The memory a core gets when a job asks none (`mem_per_core_mb`, on the standard nodes `shared` and `debug` run on):
+    # SDSC's Expanse user guide (www.sdsc.edu/systems/expanse/user_guide.html, Job Charge Considerations, read
+    # 2026-12-16): "Each standard node core will be allocated 1 GB of memory, users should explicitly include the --mem
+    # directive to request additional memory". Written as 1000 MB: the guide does not say whether its GB is 1000 or 1024
+    # MB, and 1000 is never more than a core holds either way (memory said for a default is never over it). TODO: a
+    # free read of DefMemPerCPU over the login shape (`scontrol show partition shared debug`) would settle the exact
+    # figure. `compute` hands out whole nodes, so no default a core is written there.
     partitions:
       - {name: shared, kind: per_core, why: "per-core charging; QOS max 127 CPUs per job", cores: 128,
-         max_cores_per_job: 127}
+         max_cores_per_job: 127, mem_per_core_mb: 1000}
       - {name: compute, kind: whole_node, why: "whole-node charging", cores: 128}
-      - {name: debug, max_walltime: "00:30:00", max_nodes_per_job: 2,
+      - {name: debug, max_walltime: "00:30:00", max_nodes_per_job: 2, mem_per_core_mb: 1000,
          why: "SDSC Expanse: for short tests; MaxTime 00:30:00, MaxNodes 2; billed as shared (read live 2026-12-12)"}
     # For a short test, the queue that usually starts sooner (hpc_bridge.queues): the terms say it, never switch to it.
     quick_partition: {shared: debug, compute: debug}

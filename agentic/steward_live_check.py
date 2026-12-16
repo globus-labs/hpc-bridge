@@ -20,7 +20,7 @@ one in the session's compute block.
 2. Connect Anvil's personal route (your own endpoint over SSH, Slurm) under an endpoint name of the check's own
    (ENDPOINT_NAME: never your own endpoint), then wait for the node program's install and its 0600 credential on the
    facility home — the steps every placement runs, done up front so the first job is not `installing`.
-3. Job 1, an exit: `sleep 60; exit 3` on 3 cores (the partition's default memory a core: 3 × 1896 MB passes the 4 GB
+3. Job 1, an exit: `sleep 60; exit 3` on 3 cores (the partition's default memory a core: 3 × 1896 MB passes the
    footprint rule), walltime 00:05:00. `status` every 15 s until it ends (at most 20 min queued, then 8 min running). Expected: "running" from a
    live status() answer while it runs; the steward's `exit` rc 3; the scheduler's FAILED 3:0 (the product's status
    and sacct over the login shape); the record's mailbox closed after (`steward_box.closed_at`).
@@ -126,7 +126,7 @@ MAX_JOBS = 2
 MAX_CORES = 4
 MAX_WALLTIME_S = 300          # 00:05:00
 MAX_SU = 1.0                  # the whole check, at most
-DEFAULT_CORES = 3             # 3 × 1896 MB a core on Anvil's debug: 5.5 GB, past the 4 GB footprint rule
+DEFAULT_CORES = 3             # 3 × 1896 MB a core on Anvil's debug: past the block's floor (stewards.BLOCK_MIN_MEM_MB)
 EXIT_CMD = "sleep 60; exit 3"
 CANCEL_CMD = "sleep 240"
 POLL_S = 15
@@ -448,13 +448,14 @@ def plan_of(a: argparse.Namespace, state_dir: Path | None) -> tuple[Plan | None,
                " — shorten --walltime, --pool-walltime or --pool-deadline-min" if facility and su_pool else "")
         no.append(f"spend: at most {total:.2f} SU, over the check's {MAX_SU:.1f} SU{why}")
     mem = resources._slice_memory(max(1, a.cores), shape)[0] if shape is not None else None
-    # every run has a block leg, whose steward is a process of its own: a block's floor (step 6 left jobs a lower one,
-    # for carrying their node's shared process, stewards.STEWARD_MIN_MEM_GB)
+    # every run has a block leg, whose steward is a process of its own: a block's floor (a job's is lower, for carrying
+    # its node's shared process, stewards.STEWARD_MIN_MEM_MB)
     ok = shape is not None and stewards.footprint_ok(whole_node=None, memory_gb=None, cores=max(1, a.cores),
-                                                     shape=shape, floor=stewards.BLOCK_MIN_MEM_GB)
+                                                     shape=shape, block=True)
     if shape is not None and not ok:
-        no.append(f"--cores {a.cores}: {mem} GB a node is under the footprint rule's {stewards.BLOCK_MIN_MEM_GB:g} GB, "
-                  "so no steward would be placed (at least 3 cores on debug)")
+        mb = stewards.node_memory_mb(whole_node=None, memory_gb=None, cores=max(1, a.cores), shape=shape)
+        no.append(f"--cores {a.cores}: {f'{mb:.0f} MB' if mb is not None else 'an unknown memory'} a node is under the "
+                  f"footprint rule's {stewards.BLOCK_MIN_MEM_MB} MB for a block, so no steward would be placed")
     out = Path(a.out).expanduser().resolve() if a.out else (state_dir / "steward-live-report.json" if state_dir
                                                              else None)
     plan = Plan(entry=entry, ssh_host=str(entry.ssh_host or "(none: zero SSH)"), partition=a.partition, cores=a.cores,
@@ -476,6 +477,15 @@ def _pool_bound(rate: float, walltime_s: int, horizon_s: float, min_charge_h: fl
     return float(jobs._up(pool.worst_case(max_blocks=1, rate=rate, walltime_s=walltime_s, idle_s=pool.ENGINE_IDLE_S,
                                           min_charge_h=min_charge_h, horizon_s=horizon_s, scheduler="slurm", after=2),
                           2))
+
+
+def _footprint_line(p: Plan) -> str:
+    """The plan's footprint line: the block's memory a node against its floor (stewards.BLOCK_MIN_MEM_MB)."""
+    from hpc_bridge import stewards
+
+    floor = stewards.BLOCK_MIN_MEM_MB
+    return (f"  footprint    {p.cores} cores × the partition's memory a core = {p.mem_gb:g} GB a node: "
+            + (f"a steward is placed ({floor} MB or more)" if p.steward_ok else f"under {floor} MB: no steward"))
 
 
 def plan_lines(p: Plan) -> list[str]:
@@ -503,8 +513,7 @@ def plan_lines(p: Plan) -> list[str]:
                      "then stop_endpoint: end() answered `cancelling <its job>`, down, CANCELLED, its mailbox closed "
                      "(an `ending` only if the scheduler signals first: a plain scancel kills at once)")
     if p.mem_gb is not None:
-        lines.append(f"  footprint    {p.cores} cores × the partition's memory a core = {p.mem_gb:g} GB a node: "
-                     + ("a steward is placed (4 GB or more)" if p.steward_ok else "under 4 GB: no steward"))
+        lines.append(_footprint_line(p))
     what = f"{p.jobs} job{'s' if p.jobs > 1 else ''}" + (" and the block" if p.block else "")
     lines.append(f"  spend        at most {p.cores} cores × {hours:.4f} h × {p.cpu_weight or 1:g} = {p.su_job:.2f} SU a job"
                  + (" or the block" if p.block else "") + f"; {p.su_total:.2f} SU in all ({what}; the check's cap: "
@@ -538,8 +547,7 @@ def _facility_plan_lines(p: Plan, weight: str, hours: float, used: bool) -> list
                      "expect a steward in its block, then cancel(<it>, 'abort') through its stewards: draining, end() "
                      "accepted once drained, never down")
     if p.mem_gb is not None:
-        lines.append(f"  footprint    {p.cores} cores × the partition's memory a core = {p.mem_gb:g} GB a node: "
-                     + ("a steward is placed (4 GB or more)" if p.steward_ok else "under 4 GB: no steward"))
+        lines.append(_footprint_line(p))
     lines.append(f"  spend        at most {p.cores} cores × {hours:.4f} h × {p.cpu_weight or 1:g} = {p.su_block:.2f} SU a "
                  f"block × {p.blocks}" + (f" + the pool's worst case {p.su_pool:.2f} SU (one block back to back to its "
                                           "deadline, plus two walltimes past it)" if p.pool else "")

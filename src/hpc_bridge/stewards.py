@@ -81,10 +81,21 @@ from . import batch, exchange, login, node_install
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape
 from .ledger import Ledger
+from .sizing import pool_mb
 
-# The footprint rule's floors (memory a node). A steward PROCESS costs ~80 MB (A5), charged to the job it runs in.
-STEWARD_MIN_MEM_GB = 1.0      # a job may CARRY its node's shared steward process (step 6; the user's call, 2026-12-14)
-BLOCK_MIN_MEM_GB = 4.0        # a block gets its own steward process (worker_init): 80 MB is 2 % of 4 GB (§13 Q2)
+# The footprint rule's floors: the memory a node of the allocation holds, in the scheduler's MB (what --mem asks and
+# its limit enforces). A steward PROCESS costs ~80 MB (A5), charged to the allocation it runs in, so it runs only where
+# what the user runs there keeps at least 1 GB — the user's call of 2026-12-14 (§13 Q14: ~8 %). "1 GB" counts 1000 MB:
+# a site that gives 1 GB a core writes 1000 (Delta's DefMemPerCPU) or 1024 (Slurm's 1G), and either is 1 GB to the
+# rule; the 24 MB between them is under a third of the steward. Read against a 1.0 GB floor, Delta's 1000 MB a core (0.9
+# GB as the terms say it, 0.977 GB exactly) had left every one-core Delta job without a process to carry its steward
+# (the live sweep's dry run, 2026-12-16).
+STEWARD_MIN_MEM_MB = 1000     # a job may CARRY its node's shared steward process (step 6)
+# A block's own steward process (its worker_init) runs beside the block's worker pool (the manager and its workers,
+# sizing.pool_mb), so a block keeps a job's 1000 MB for the user's commands beside that pool, at a small block's two
+# workers: 1456 MB (one core of Anvil's 1896 MB passes; one of Delta's or Expanse's 1000 MB does not — ~640 MB beside
+# the pool there, the steward 12 % of it). It was 4 GB (§13 Q2's first build), which no one-core block reached.
+BLOCK_MIN_MEM_MB = STEWARD_MIN_MEM_MB + pool_mb(2)
 PLACE_BUDGET_S = 30.0         # the whole placement, at most
 SILENT_S = 90.0               # 3 × the steward's 30 s heartbeat: silence counts past it, after a read that succeeded
 HEARD_SKEW_S = 900.0          # `current`'s allowance for the steward's clock against ours: a node clock 15 min off
@@ -261,32 +272,52 @@ class Placement:
     may_host: bool = True
 
 
-def footprint_ok(*, whole_node: bool | None, memory_gb: float | None, cores: int | None, shape: Any,
-                 floor: float | None = None) -> bool:
-    """The footprint rule: whole nodes, or at least `floor` a node — `memory_gb` when stated, else the partition's
-    per-core share times its cores (resources._slice_memory). Unknown counts as small.
-
-    What it decides (step 6, design §15): a steward process costs its node ~80 MB once, plus ~0.09 MB for each agent it
-    serves (A5), and the scheduler charges that process to the job whose allocation it runs in.
-    - A JOB (`floor` None: STEWARD_MIN_MEM_GB, 1 GB — the user's call, 2026-12-14; or the test-only knob) always gets
-      its steward, an agent of its node's shared process (~0.09 MB); the rule says only whether it may CARRY that
-      process (`Placement.may_host`): at 1 GB the process is ~8 % of the smallest job that may carry it, ~4 % of a
-      2 GB one-core slice, 2 % of 4 GB.
-    - A BLOCK (its own steward process, its worker_init) passes `floor=BLOCK_MIN_MEM_GB` (4 GB: 2 %, §13 Q2): under it,
-      none (`small`)."""
-    from .config import steward_test_host_gb
+def node_memory_mb(*, whole_node: bool | None, memory_gb: float | None, cores: int | None,
+                   shape: Any) -> float | None:
+    """The memory a node of the allocation holds, as the footprint rule reads it, in the scheduler's MB: a whole node,
+    the partition's node; a memory stated (asked of the scheduler), the MB it is asked as (resources.mem_mb); else the
+    partition's default for its cores, exactly (resources.default_memory_mb — never the one-decimal GB the terms say).
+    No cores stated counts one: an allocation holds at least one core, so at least one core's default (a facility
+    endpoint's template default — Anvil's and Delta's facility routes send one core — is read so). None: not known."""
+    from .resources import default_memory_mb, mem_mb
 
     if whole_node is True:
-        return True
-    mem = memory_gb
-    if not mem:
-        from .resources import _slice_memory
+        node = getattr(shape, "memory_gb", None)
+        return float(node) * 1024 if node else None
+    if memory_gb:
+        return float(mem_mb(float(memory_gb)))
+    mb = default_memory_mb(int(cores or 1), shape)
+    return float(mb) if mb is not None else None
 
-        mem = _slice_memory(int(cores or 1), shape)[0]
-    if floor is None:
-        knob = steward_test_host_gb()   # (a test-only knob for the carrier rule; None in every real use)
-        floor = STEWARD_MIN_MEM_GB if knob is None else knob
-    return mem is not None and float(mem) >= floor
+
+def floor_mb(*, block: bool = False) -> float:
+    """The footprint rule's floor: a block's own process BLOCK_MIN_MEM_MB; a job's carrier STEWARD_MIN_MEM_MB, or the
+    test-only knob (HPC_BRIDGE_STEWARD_TEST_HOST_GB, in GB of 1000 MB as the floor counts them; None in every real
+    use)."""
+    from .config import steward_test_host_gb
+
+    if block:
+        return float(BLOCK_MIN_MEM_MB)
+    knob = steward_test_host_gb()
+    return float(STEWARD_MIN_MEM_MB) if knob is None else knob * 1000
+
+
+def footprint_ok(*, whole_node: bool | None, memory_gb: float | None, cores: int | None, shape: Any,
+                 block: bool = False) -> bool:
+    """The footprint rule: whole nodes, or a node's memory (`node_memory_mb`: `memory_gb` when stated, else the
+    partition's default for its cores, exactly) at least the floor (`floor_mb`). Unknown counts as small.
+
+    What it decides (step 6, design §15): a steward process costs its node ~80 MB once, plus ~0.09 MB for each agent it
+    serves (A5), and the scheduler charges that process to the allocation it runs in.
+    - A JOB always gets its steward, an agent of its node's shared process (~0.09 MB); the rule says only whether it may
+      CARRY that process (`Placement.may_host`): STEWARD_MIN_MEM_MB, 1000 MB (the user's call, 2026-12-14) — the
+      process is ~8 % of the smallest job that may carry it, ~4 % of a 1896 MB one-core slice on Anvil.
+    - A BLOCK (`block`: its own steward process, its worker_init) needs BLOCK_MIN_MEM_MB, a job's floor beside the
+      block's own worker pool (1456 MB): under it, none (`small`)."""
+    if whole_node is True:
+        return True
+    mb = node_memory_mb(whole_node=whole_node, memory_gb=memory_gb, cores=cores, shape=shape)
+    return mb is not None and mb >= floor_mb(block=block)
 
 
 def _node_exchange(app: AppCtx) -> str | None:
@@ -751,16 +782,18 @@ def recorded_key(led: Ledger, eid: str, request: str) -> dict[str, str] | None:
 
 
 def block_footprint(app: AppCtx, uec: Mapping[str, Any]) -> bool:
-    """The footprint rule (`footprint_ok`, a block's floor: BLOCK_MIN_MEM_GB) for a block of compute config `uec`, by
-    what the facility would give it (terms.block_size). A size that cannot be read counts as small."""
-    from .terms import block_size
+    """The footprint rule (`footprint_ok`, a block's floor: BLOCK_MIN_MEM_MB) for a block of compute config `uec`, by
+    what the facility would give it (terms.block_size). Its memory: what the wire sends (`Size.send_mem`), else the
+    partition's default for its cores, exactly — never `Size.memory_gb`, which says a default to one decimal rounded
+    down. A size that cannot be read counts as small."""
+    from . import terms
 
     try:
-        size, shape = block_size(app, uec)
+        size, shape = terms.block_size(app, uec)
     except Exception:  # noqa: BLE001 - a size not read: small, so no steward
         return False
-    return footprint_ok(whole_node=size.whole_node, memory_gb=size.memory_gb, cores=size.cores, shape=shape,
-                        floor=BLOCK_MIN_MEM_GB)
+    return footprint_ok(whole_node=size.whole_node, memory_gb=size.send_mem, cores=size.cores, shape=shape,
+                        block=True)
 
 
 # ---- a compute block's steward: placed before the lock, taken under it --------------------------------------------

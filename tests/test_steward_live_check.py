@@ -79,7 +79,6 @@ def test_the_largest_plan_allowed_stays_at_the_cap_and_each_step_left_out_takes_
     (["--gres", "gpu:1"], "--gres gpu:1: never asked for here (CPU partitions only)"),
     (["--cores", "5"], "--cores 5: at most 4 a job"),
     (["--cores", "0"], "--cores 0: at most 4 a job (and at least 1)"),
-    (["--cores", "2"], "--cores 2: 3.7 GB a node is under the footprint rule's 4 GB, so no steward would be placed"),
     (["--walltime", "00:06:00"], "--walltime 00:06:00: at most 00:05:00 a job"),
     (["--walltime", "01:00:00"], "--walltime 01:00:00: at most 00:05:00 a job"),
     (["--walltime", "5 min"], "--walltime '5 min': HH:MM:SS"),
@@ -499,13 +498,29 @@ def test_the_facility_dry_run_prints_its_plan_bound_and_envelope_count(short):
     (["--ssh-host", "anvil"], "--ssh-host anvil: the facility route reaches Anvil with zero SSH"),
     (["--partition", "gpu"], "--partition gpu: a GPU partition — CPU partitions only"),
     (["--partition", "wholenode"], "--partition wholenode: it hands out whole nodes"),
-    (["--cores", "2"], "--cores 2: 3.7 GB a node is under the footprint rule's 4 GB"),
     (["--walltime", "00:06:00"], "--walltime 00:06:00: at most 00:05:00 a job"),
 ])
 def test_each_facility_refusal_comes_before_anything(short, args, why):
     rc, out = _run(short, "--route", "facility", "--dry-run", *args)
     assert rc == 2 and f"REFUSED: {why}" in out and "Nothing was submitted." in out, out
     assert not (short / "state").exists()
+
+
+@pytest.mark.parametrize("route", ["personal", "facility"])
+def test_the_blocks_footprint_floor_is_checked_in_mb_before_anything(monkeypatch, route):
+    """One core of Anvil's debug (1896 MB) clears a block's floor (stewards.BLOCK_MIN_MEM_MB, 1456 MB): no refusal.
+    Over a floor it would not clear, the plan refuses, naming both in MB."""
+    from hpc_bridge import stewards
+
+    mod = _module()
+    a = mod.parse(["--route", route, "--cores", "1", "--state-dir", "/tmp/x", "--academy-home", "/tmp/y",
+                   "--account", ACCOUNT])
+    _plan, no = mod.plan_of(a, None)
+    assert not [r for r in no if r.startswith("--cores")], no
+    monkeypatch.setattr(stewards, "BLOCK_MIN_MEM_MB", 2000)
+    _plan, no = mod.plan_of(a, None)
+    assert ("--cores 1: 1896 MB a node is under the footprint rule's 2000 MB for a block, so no steward would be "
+            "placed") in no, no
 
 
 def test_the_earlier_jobs_sacct_passes_only_cancelled_at_its_stewards_end_is_info_with_no_end_and_fails_otherwise():

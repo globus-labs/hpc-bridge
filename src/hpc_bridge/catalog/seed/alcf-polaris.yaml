@@ -71,6 +71,9 @@
   # are on /home); no billed block has run on this route yet. `defaults` are merged over the entry's (its whole-node
   # partitions inherited). `verified_on`: the free live check of 2026-12-09 — the bring-up on a login node, qstat -Q
   # and pbsnodes -a through the login shape, a teardown to `down`; no block started, nothing billed.
+  # node_exchange / node_proxy: Polaris's compute nodes reach nothing directly; only ALCF's proxy gets out (the steward
+  # spike A8, 2026-12-01, where A9's stewards then ran through it), so a steward's own traffic takes Aurora's proxy (the
+  # user's call, 2026-12-16). Without it, stewards here tried directly and were never heard.
   personal:
     ssh_host: polaris.alcf.anl.gov
     auth_method: mfa-otp
@@ -81,6 +84,8 @@
       env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
       scratch_root: "/home/{user}/.hpc-bridge"
       scheduler_options: "#PBS -l filesystems=home"
+      node_proxy: "http://proxy.alcf.anl.gov:3128"
+      node_exchange: proxy
     defaults:
       partition: debug              # → the PBS queue; whole nodes, 4 A100s (the entry's partitions)
       walltime: "00:30:00"

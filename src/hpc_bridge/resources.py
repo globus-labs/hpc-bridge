@@ -472,6 +472,18 @@ def _slice_memory(cores: int, shape: PartitionShape | None) -> tuple[float | Non
     return None, False, None
 
 
+def default_memory_mb(cores: int, shape: PartitionShape | None) -> int | None:
+    """The memory a slice of `cores` holds when it asks for none, in the scheduler's MB, EXACTLY: cores × DefMemPerCPU,
+    else the node's memory per core as `_slice_memory` proposes and sends it. Never the one-decimal GB `_slice_memory`
+    says (`tenth_down`, rounded down for words): a rule that compares a memory with a floor reads this (the stewards'
+    footprint rule — Delta's 1000 MB a core said 0.9 GB, under a 1 GB floor: the live sweep's dry run, 2026-12-16).
+    None: not known."""
+    if shape is not None and shape.mem_per_core_mb:
+        return cores * shape.mem_per_core_mb
+    gb = _slice_memory(cores, shape)[0]
+    return mem_mb(gb) if gb else None
+
+
 def _whole(nodes: int, shape: PartitionShape | None, gpus: int | None, **kw: Any) -> Size:
     """Whole nodes: the node's cores and memory where the partition's shape says them — never the cores asked or a
     `-c` in the options, which a whole node holds more than (review round 2)."""
