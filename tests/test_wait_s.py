@@ -169,7 +169,15 @@ async def test_a_failed_check_offers_no_wait_at_all(monkeypatch):
 async def test_a_wait_is_capped_and_still_coming_up_says_so(monkeypatch):
     app, built = _cold_app()
     calls = _spy(monkeypatch)
-    monkeypatch.setattr(server, "_WAIT_MAX_S", 0.3)
+    real = server._wait_for_block
+
+    async def capped(app_, shape, first, *, started, wait_s, **kw):
+        # the cap counts from the call's start: set as the wait begins, so the wait itself has 0.3 s of it whatever the
+        # first pass took (a fixed 0.3 s was spent by a slow first pass under a loaded test run: nothing was waited for)
+        monkeypatch.setattr(server, "_WAIT_MAX_S", time.monotonic() - started + 0.3)
+        return await real(app_, shape, first, started=started, wait_s=wait_s, **kw)
+
+    monkeypatch.setattr(server, "_wait_for_block", capped)
     t0 = time.monotonic()
     st = await server.ensure_endpoint_up(_Ctx(app), confirm_spend=True, wait_s=10_000)
     assert time.monotonic() - t0 < 30
@@ -451,7 +459,12 @@ async def test_a_check_another_call_read_first_is_not_a_reap(_short_checks):
 
 async def test_two_waits_on_one_check_do_not_reap_the_block(monkeypatch, _short_checks):
     """Review round 2 (1, 2), the reviewer's probe: two calls wait on the same block; the first look reads the landed
-    check and dates the block, the second answers up from that state. Neither reads the scheduler."""
+    check and dates the block, the second answers up from that state. Neither reads the scheduler.
+
+    The check lands once BOTH calls wait — never after a fixed delay: a first pass outlasting it under a loaded test run
+    read the landed check itself (up, no wait), and the other call's own pass then sent a new check, as every status
+    probe does (failed at random, CI py3.14, 2026-12-16). A check read between a call's locked step and its answer is
+    the next test's."""
     app, exs = _real_app()
     await server._ensure_endpoint_up(app, confirm_spend=True)
     seen: list[bool] = []
@@ -462,14 +475,105 @@ async def test_two_waits_on_one_check_do_not_reap_the_block(monkeypatch, _short_
         return await real(*a, **k)
 
     monkeypatch.setattr(server.queues, "before_submit", spy)
-    t1 = asyncio.create_task(server.ensure_endpoint_up(_Ctx(app), wait_s=5))
-    t2 = asyncio.create_task(server.ensure_endpoint_up(_Ctx(app), wait_s=5))
-    await asyncio.sleep(0.2)
+    waiting: set[asyncio.Task] = set()
+    real_sleep = server._wait_sleep
+
+    async def sleep(s: float) -> None:   # a call in its wait: its first pass answered, offering the wait
+        waiting.add(asyncio.current_task())
+        await real_sleep(s)
+
+    monkeypatch.setattr(server, "_wait_sleep", sleep)
+    t1 = asyncio.create_task(server.ensure_endpoint_up(_Ctx(app), wait_s=60))
+    t2 = asyncio.create_task(server.ensure_endpoint_up(_Ctx(app), wait_s=60))
+    end = time.monotonic() + 30
+    while len(waiting) < 2 and not (t1.done() or t2.done()):
+        assert time.monotonic() < end, "the two calls never both waited"
+        await asyncio.sleep(0.01)
+    assert len(waiting) == 2, (t1.done() and t1.result(), t2.done() and t2.result())
     exs[-1].futs[0].set_result(_ANSWER)
     a, b = await t1, await t2
     rt = app.shapes["compute"]
     assert a.status == "up" and b.status == "up" and rt.reap.why is None and rt.spend_confirmed
     assert True not in seen and len(exs) == 1 and len(exs[-1].futs) == 1
+
+
+async def test_a_check_another_call_reads_while_this_answer_is_finished_is_still_waited_on(monkeypatch,
+                                                                                          _short_checks):
+    """The race behind the flake above (2026-12-16): a call's locked step decides `provisioning` with its check out,
+    and finishes its answer off the lock (the pilot probe rides the login shape). Another call takes the lock meanwhile
+    and reads the landed check: the block is up. The answer still offers the wait on the check its own pass left out
+    (taken under the lock), so the wait's look answers up from the state that call left — never "allocating nodes…" of
+    a block already up, with no wait, as when the check was looked up again after the probe (none was out by then)."""
+    app, exs = _real_app()
+    await server._ensure_endpoint_up(app, confirm_spend=True)   # the block's check: out
+    real = server._probe_cold_block
+    other: list = []
+
+    async def probe(*a, **k):
+        got = await real(*a, **k)
+        if not other:   # (once) this call's answer is decided: the check lands, another call reads it first
+            other.append(None)
+            exs[-1].futs[0].set_result(_ANSWER)
+            other[0] = await server._ensure_endpoint_up(app)
+        return got
+
+    monkeypatch.setattr(server, "_probe_cold_block", probe)
+    st = await server.ensure_endpoint_up(_Ctx(app), wait_s=60)
+    rt = app.shapes["compute"]
+    assert other[0].status == "up"
+    assert st.status == "up" and st.notice.startswith("After waiting "), st.notice
+    assert rt.reap.why is None and len(exs) == 1 and len(exs[-1].futs) == 1   # nothing sent, nothing reaped
+
+
+async def test_a_check_that_lands_inside_the_locked_step_is_still_waited_on(monkeypatch, _short_checks):
+    """Review round 1 of #377 (the reviewer's probe): the SDK's thread lands the check after the canary's wait gave up
+    and before the answer is decided, still under the lock (here: from the env repair `_provision` runs next). No call
+    has read it, so it is no longer "out" (`pending_check`) — but it is the runner's own, unread
+    (`warmth.landed_unread`): the answer still offers the wait on it, and the wait's one look reads it — up — never
+    "allocating nodes…" at once."""
+    app, exs = _real_app()
+    await server._ensure_endpoint_up(app, confirm_spend=True)   # the block's check: out
+    real = warmth._repair_broken_env
+    landed: list[bool] = []
+
+    async def repair(app_, shape, rt, block):
+        if not landed and exs[-1].futs and not exs[-1].futs[0].done():
+            landed.append(True)
+            exs[-1].futs[0].set_result(_ANSWER)   # the SDK's thread lands it now, under the lock
+        return await real(app_, shape, rt, block)
+
+    monkeypatch.setattr(warmth, "_repair_broken_env", repair)
+    st = await server.ensure_endpoint_up(_Ctx(app), wait_s=60)
+    assert landed and st.status == "up" and st.notice.startswith("After waiting "), st.notice
+    assert len(exs) == 1 and len(exs[-1].futs) == 1 and app.shapes["compute"].reap.why is None
+
+
+@pytest.mark.parametrize("wait_s", [0, 60])
+async def test_a_check_another_call_read_as_failed_meanwhile_is_offered_no_wait(monkeypatch, _short_checks, wait_s):
+    """Review round 1 of #377: while this call finishes its answer off the lock, another call reads the watched check
+    as FAILED (its runner marked for a rebuild). The answer offers no wait on it (`_still_watchable`); a wait_s call
+    still watches it and says the failure that call recorded — never a wait on a check known to have failed."""
+    app, exs = _real_app()
+    await server._ensure_endpoint_up(app, confirm_spend=True)
+    real = server._probe_cold_block
+    other: list = []
+
+    async def probe(*a, **k):
+        got = await real(*a, **k)
+        if not other:
+            other.append(None)
+            exs[-1].futs[0].set_exception(RuntimeError("Executor is shutdown"))
+            other[0] = await server._ensure_endpoint_up(app)   # another call reads the failure first
+        return got
+
+    monkeypatch.setattr(server, "_probe_cold_block", probe)
+    st = await server.ensure_endpoint_up(_Ctx(app), wait_s=wait_s)
+    assert app.shapes["compute"].runner_stale and "Executor is shutdown" in (other[0].notice or "")
+    assert "waits for it in one call" not in st.notice, st.notice
+    if wait_s:
+        head = st.notice.split("As this call began")[0]
+        assert "another call read the check this call waited for, and it had failed" in head, st.notice
+    assert len(exs) == 1   # nothing rebuilt or sent by this call
 
 
 @pytest.mark.parametrize("what", ["new_login", "partition_switch"])

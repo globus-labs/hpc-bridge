@@ -24,10 +24,11 @@ The pieces, pure first:
   install into the activated env fails loudly instead of changing it under its key — its marker, `requirements.in`,
   `requirements.lock`, then claimed by ONE rename, which a non-empty target refuses: the env's path never holds a
   half-built env, and of two builds that reach the rename at once exactly one claims it. `flock`, where the node has
-  it, makes a second build wait for the first and find it built; without it (or once its wait runs out) one
-  interleaving is left — a build that re-checked just before the other's claim moves that fresh env aside as partly
-  purged and claims its own, and the other may answer FAILED with its mark beside a ready env (the vault's `envs`
-  note, its warning). A partly purged env is moved aside only once its rebuild is ready, and swept later),
+  it, makes a second build wait for the first and find it built; without it (or once its wait runs out) a build moves
+  aside only an env its re-check saw there and not whole — never one it found gone, which is the other build's claim
+  made since — so one narrow interleaving is left: a PARTLY PURGED env rebuilt by two builds at once, where the second
+  can move the first's fresh claim aside, and the first may answer FAILED with its mark beside a ready env (the vault's
+  `envs` note, its warning). A partly purged env is moved aside only once its rebuild is ready, and swept later),
   `check_script` (the full check: every RECORD-listed file present and the installed set as built), `activation_sh`
   (per command: the root and the env this user's alone, the marker, then VIRTUAL_ENV and PATH — or the user's line, a
   line that ends the shell included; anything else prints ONE nonce-tagged `HPCB_ENV_REFUSED` line and exits
@@ -765,13 +766,16 @@ env -u UV_MANAGED_PYTHON -u UV_NO_MANAGED_PYTHON \
 find "$__hb_b" ! -type l -exec chmod a-w {} + 2>/dev/null
 # another build of this env (no flock on the node, or its wait ran out) may have claimed a whole one meanwhile: that one
 # stands — rows may already run in it — and this one is discarded (review R2-N8)
-if [ "$(__hb_check "$__hb_d")" = ready ]; then
+__hb_s=$(__hb_check "$__hb_d")
+if [ "$__hb_s" = ready ]; then
   __hb_rm "$__hb_b"; __hb_b=""; rm -f "$__hb_log"
   __hb_ready 1; exit 0
 fi
 # a partly purged env is moved aside only now that its rebuild is ready: work still running in it keeps its files, and
-# a later build sweeps it once it is old (its age counted from now)
-if [ -e "$__hb_d" ]; then
+# a later build sweeps it once it is old (its age counted from now). Only an env the check above SAW (there, not
+# whole): one it found gone that is there now is another build's claim, made since — whole, and it stands (the rename
+# below finds it in place); moving it aside as broken left that build's env beside this one (2026-12-16)
+if [ "$__hb_s" != gone ] && [ -e "$__hb_d" ]; then
   mv "$__hb_d" "$__hb_r/.$__hb_k-$__hb_a.broken.$__hb_t" 2>/dev/null && touch "$__hb_r/.$__hb_k-$__hb_a.broken.$__hb_t"
 fi
 # the claim: ONE rename, which a non-empty target refuses — of two builds at once, the other's stays and this one goes

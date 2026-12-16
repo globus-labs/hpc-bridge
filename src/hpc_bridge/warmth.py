@@ -491,11 +491,23 @@ def check_out(app: AppCtx, shape: str) -> Any | None:
     return pending() if callable(pending) else None
 
 
+def landed_unread(app: AppCtx, shape: str) -> Any | None:
+    """The shape's current check once it has LANDED with its answer unread — still the runner's own check
+    (`GlobusRunner.holds_check`), no call has read it — or None. Read without building anything."""
+    rt = app.shapes.get(shape)
+    runner = rt.runner if rt is not None and not rt.runner_stale else None
+    current, holds = getattr(runner, "_canary_fut", None), getattr(runner, "holds_check", None)
+    return current if current is not None and current.done() and callable(holds) and holds(current) else None
+
+
 def watch_of(app: AppCtx, shape: str) -> Watch | None:
-    """A wait's watch of the shape as it stands now, or None when no check is out to watch (`check_out`)."""
+    """A wait's watch of the shape as it stands now, or None when there is no check to watch: one still out
+    (`check_out`), or one that has landed with its answer unread (`landed_unread`: the SDK's thread answered it after
+    the canary's wait gave up, before the answer was decided under the lock — the wait's one look reads it; review
+    round 1 of #377). Taken where the answer is decided (server._block_answer)."""
     rt = app.shapes.get(shape)
     eid = app.state.endpoint_id
-    check = check_out(app, shape)
+    check = check_out(app, shape) or landed_unread(app, shape)
     if rt is None or eid is None or check is None:
         return None
     return Watch(eid, rt, rt.runner, check)
