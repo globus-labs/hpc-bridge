@@ -9,7 +9,7 @@ and the only source of a charge.
 This module, for Jobs-mode jobs on SSH routes:
 - `place`: whether a job gets a steward, and what that needs — the node program's install (in a login session of its
   own), the exchange token in its 0600 file, the record's mailbox — or why not (`Placement.why_none`). Bounded at 30 s,
-  never under app.lock; after 3 placements in a row the exchange failed, none tried for 10 min (the breaker:
+  never under app.lock; after 3 placements in a row the exchange itself failed, none tried for 10 min (the breaker:
   `exchange_unavailable`). Called before the job's script is built, since the script is frozen and hashed.
 - `read`: the record's mailbox, read with a budget; each event kept in the ledger the moment it is read (a read takes
   it off the exchange), a duplicate dropped by (agent, seq).
@@ -106,6 +106,7 @@ BUILD_MIN_MEM_MB = 4096
 PLACE_BUDGET_S = 30.0         # the whole placement, at most
 BREAKER_FAILURES = 3          # the exchange failing this many placements in a row (no mailbox made: `mailbox`)…
 BREAKER_COOL_S = 600.0        # …skips every placement this long (`exchange_unavailable`, at once); then they try again
+BREAKER_QUIET_S = 1200.0      # a failure this long after the one before counts afresh: blips days apart never add up
 SILENT_S = 90.0              # 3 × the steward's 30 s heartbeat: silence counts past it, after a read that succeeded
 HEARD_SKEW_S = 900.0          # `current`'s allowance for the steward's clock against ours: a node clock 15 min off
                               # still counts a live steward (review round 2: at 120 s, ~3 min behind lost `end()`)
@@ -185,9 +186,10 @@ class Local:
     # the boxes whose mailbox the exchange said is gone (never read again by that loop)
     read_backoff: dict[tuple[str, str], tuple[int, float]] = field(default_factory=dict)
     read_gone: set[tuple[str, str]] = field(default_factory=set)
-    # the placement's breaker (`_breaker_open`, `_breaker_note`): placements in a row whose mailbox the exchange did not
-    # make, and the time (`_now`) before which no placement is tried
+    # the placement's breaker (`_breaker_open`, `_new_mailbox`): placements in a row whose mailbox the exchange itself
+    # failed to make, when the last of them failed, and the time (`_now`) before which no placement is tried
     exchange_failures: int = 0
+    exchange_failed_at: float = 0.0
     exchange_skip_until: float = 0.0
 
 
@@ -370,8 +372,9 @@ async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprin
     shared process it may not carry: `Placement.may_host`); an exchange token good until the next rotation can replace
     it, plus an hour (`consent`, `token_short`: `_cover`); the node program installed on the facility home, in the
     stewards' own login session (`installing`, `install_failed`); the token in its 0600 file (`install_failed`), written
-    by every placement; the record's mailbox (`mailbox`). After BREAKER_FAILURES `mailbox` answers in a row, none of
-    the last three steps is tried for BREAKER_COOL_S (`exchange_unavailable`, at once: the breaker). Every answer but
+    by every placement; the record's mailbox (`mailbox`). After BREAKER_FAILURES placements in a row the exchange
+    itself failed (`_new_mailbox`), none of the last three steps is tried for BREAKER_COOL_S (`exchange_unavailable`,
+    at once: the breaker). Every answer but
     "stewards off" writes the record's steward_box row, and a mailbox starts this process's rotation
     (`ensure_rotation`). Bounded at PLACE_BUDGET_S in all; never call it under app.lock. `token`: one handed in
     (`hand_token`)."""
@@ -408,37 +411,54 @@ async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
         hand_token(app, *token)
     step = ["unreachable"]
     try:
-        got = await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, step=step,
-                                            facility=facility, rendered=rendered, needs_landed=needs_landed,
-                                            builds=builds),
-                                     PLACE_BUDGET_S)
+        return await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, step=step,
+                                             facility=facility, rendered=rendered, needs_landed=needs_landed,
+                                             builds=builds),
+                                      PLACE_BUDGET_S)
     except Exception:  # noqa: BLE001 - out of time, or a step that raised: no steward, and why is the step it was on
-        got = Placement(None, step[0])
-    _breaker_note(app, got)
-    return got
+        return Placement(None, step[0])
 
 
 # ---- the placement's breaker ---------------------------------------------------------------------------------------
 #
 # In an exchange outage every placement spends up to its budget on a mailbox the exchange never makes, and every submit
-# and block waits for it. So, per process: once BREAKER_FAILURES placements in a row failed at the exchange (`mailbox`),
+# and block waits for it. So, per process: once BREAKER_FAILURES placements in a row failed at the exchange itself,
 # placements are skipped for BREAKER_COOL_S — `exchange_unavailable` at once, the job or block going ahead with no
 # steward, as for any other reason — and then tried again: a mailbox made closes the breaker, one more failure opens it
-# for another cool-down (while the exchange stays down, one placement in each tries it). Only the exchange counts: a
-# placement that answers before it (`small`, `consent`, `installing`, …) counts nothing either way.
+# for another cool-down (while the exchange stays down, one placement in each tries it). Only the exchange's own
+# failure counts (`_new_mailbox`): its call raised, or timed out with its whole CALL_TIMEOUT_S — never a call cut short
+# by the placement's own budget (a slow credential write before it, review round 1), nor a placement that answers
+# before it (`small`, `consent`, `installing`, …). "In a row": a failure more than BREAKER_QUIET_S after the one before
+# counts afresh, so blips days apart never add up (and one right after a cool-down is still in a row).
 
 def _breaker_open(app: AppCtx) -> bool:
     return _now() < local(app).exchange_skip_until
 
 
-def _breaker_note(app: AppCtx, got: Placement) -> None:
+async def _new_mailbox(app: AppCtx, kind: str, wait_s: float) -> str:
+    """The record's mailbox on the exchange (a UUID: it goes into job.sh), within `wait_s` — CALL_TIMEOUT_S, or less
+    when that is all the placement has left — kept on the breaker: a mailbox made closes it; the exchange's own failure
+    counts toward opening it. Raises as the call did."""
     loc = local(app)
-    if got.mailbox:
-        loc.exchange_failures, loc.exchange_skip_until = 0, 0.0
-    elif got.why_none == "mailbox":
-        loc.exchange_failures += 1
-        if loc.exchange_failures >= BREAKER_FAILURES:
-            loc.exchange_skip_until = _now() + BREAKER_COOL_S
+    try:
+        box = str(uuid.UUID(str(await asyncio.wait_for(_maybe(exchange.exchange_of(app).new_mailbox(kind)), wait_s))))
+    except TimeoutError:
+        if wait_s >= CALL_TIMEOUT_S:   # it had its whole call: the exchange did not answer
+            _breaker_failed(loc)
+        raise
+    except Exception:
+        _breaker_failed(loc)
+        raise
+    loc.exchange_failures = 0
+    return box
+
+
+def _breaker_failed(loc: Local) -> None:
+    now = _now()
+    loc.exchange_failures = loc.exchange_failures + 1 if now - loc.exchange_failed_at <= BREAKER_QUIET_S else 1
+    loc.exchange_failed_at = now
+    if loc.exchange_failures >= BREAKER_FAILURES:
+        loc.exchange_skip_until = now + BREAKER_COOL_S
 
 
 def _cover(walltime_s: float, *, rotates: bool) -> float:
@@ -477,8 +497,7 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
         if needs_landed and not _landed_covers(app, walltime_s + _margin()):
             return Placement(None, "installing")
         step[0] = "mailbox"
-        box = await asyncio.wait_for(_maybe(exchange.exchange_of(app).new_mailbox(kind)), min(CALL_TIMEOUT_S, left()))
-        return Placement(str(uuid.UUID(str(box))), None)
+        return Placement(await _new_mailbox(app, kind, min(CALL_TIMEOUT_S, left())), None)
     step[0] = "installing"
     if (why := await _install(app, deadline)) is not None:
         return Placement(None, why)
@@ -486,9 +505,7 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
     if tok is not None:   # written by EVERY placement: see `_credential`
         await _credential(app, tok, wait_s=left())
     step[0] = "mailbox"
-    ex = exchange.exchange_of(app)
-    box = await asyncio.wait_for(_maybe(ex.new_mailbox(kind)), min(CALL_TIMEOUT_S, left()))
-    return Placement(str(uuid.UUID(str(box))), None, may_host)   # a mailbox id is a UUID: it goes into job.sh
+    return Placement(await _new_mailbox(app, kind, min(CALL_TIMEOUT_S, left())), None, may_host)
 
 
 async def _install(app: AppCtx, deadline: float) -> str | None:

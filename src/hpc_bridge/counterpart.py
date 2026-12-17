@@ -2853,10 +2853,27 @@ def role_of(argv: list[str]) -> tuple[str, list[str]]:
     return str(a.role), rest
 
 
+def pin_venv() -> None:
+    """This process's imports kept in the venv build it started from. The facility home's `venv` is a link to one build
+    (`venv-<id>`: hpc_bridge.node_install.install_cmd), and Python reaches a venv's packages through the path it was
+    started by (sys.prefix is the link's path): an install that switched the link to a new build would hand this
+    running process's later imports that build's files. So every path under sys.prefix is pinned to the directory the
+    link names now; the install keeps the build before the current one, so a running steward's files stay. Never
+    raises (unpinned, as before)."""
+    try:
+        pre = sys.prefix
+        real = os.path.realpath(pre)
+        if real != pre:
+            sys.path[:] = [real + p[len(pre):] if p == pre or p.startswith(pre + os.sep) else p for p in sys.path]
+    except Exception:  # noqa: BLE001 - left as it was
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on the facility, with academy installed
-    """The role's start, its logs redacted (`redact_logs`) — what escapes a role is logged through them too, said by
-    `why`, its traceback redacted: exit status 1. Otherwise the role's own status (a steward's attach: ATTACH_STOP
-    ends its keeper's looks), else 0."""
+    """The role's start, its venv build pinned (`pin_venv`), its logs redacted (`redact_logs`) — what escapes a role is
+    logged through them too, said by `why`, its traceback redacted: exit status 1. Otherwise the role's own status (a
+    steward's attach: ATTACH_STOP ends its keeper's looks), else 0."""
+    pin_venv()
     redact_logs()
     role, rest = role_of(list(argv) if argv is not None else sys.argv[1:])
     try:

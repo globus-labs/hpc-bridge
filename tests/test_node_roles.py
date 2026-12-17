@@ -27,7 +27,6 @@ import gzip
 import hashlib
 import os
 import re
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -77,91 +76,73 @@ def test_the_shipped_file_refuses_an_unknown_role_before_it_reads_anything(tmp_p
     assert not any(home.iterdir())                                # no counterpart.json read, nothing made
 
 
-# ---- (c), (d), (e): the install, as main built it ----------------------------------------------------------------------
+# ---- (c), (d), (e): the install, pinned ---------------------------------------------------------------------------------
 
-# node_install.install_cmd's answers on main (0b53d56, then swarm_sched.install_cmd) for these two counterpart.json,
-# with the shipped file b"# the shipped program\n" and an install lock wait of 777 s.
-MAIN_PLAIN = (
-    'umask 077; d="$HOME/.hpc-bridge/counterpart"; '
-    'mkdir -p "$d" && chmod 700 "$d" || { echo "HPCB_CP_FAILED cannot create $d"; exit 0; }; '
-    'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w 777 9; '
-    'h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) | '
-    'cut -c1-64); if [ "$h" != "2b222d56bad33be2e3abddfa8c9ffb26217484ecd3db7b94e110be3c906d7bb7" ]; '
-    'then printf %s \'IyB0aGUgc2hpcHBlZCBwcm9ncmFtCg==\' | base64 --decode > "$d/counterpart.py.new" && mv '
-    '"$d/counterpart.py.new" "$d/counterpart.py"; fi; if [ ! -f "$d/venv/.ready" ]; '
-    'then u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
-    '{ rm -rf "$d/venv" && "$u" venv "$d/venv" --python ">=3.10" && "$u" pip install --python '
-    '"$d/venv/bin/python" "academy-py==1.0.0" && touch "$d/venv/.ready"; '
-    '} >"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; '
-    "fi; printf %s 'eyJleGNoYW5nZSI6ICJodHRwczovL2V4Y2hhbmdlLmV4YW1wbGUuaW52YWxpZCJ9' | base64 --decode "
-    '> "$d/counterpart.json"; echo HPCB_CP_READY'
-)
-MAIN_PROXY = (
-    'umask 077; d="$HOME/.hpc-bridge/counterpart"; '
-    'mkdir -p "$d" && chmod 700 "$d" || { echo "HPCB_CP_FAILED cannot create $d"; exit 0; }; '
-    'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w 777 9; '
-    'h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) | '
-    'cut -c1-64); if [ "$h" != "2b222d56bad33be2e3abddfa8c9ffb26217484ecd3db7b94e110be3c906d7bb7" ]; '
-    'then printf %s \'IyB0aGUgc2hpcHBlZCBwcm9ncmFtCg==\' | base64 --decode > "$d/counterpart.py.new" && mv '
-    '"$d/counterpart.py.new" "$d/counterpart.py"; fi; if [ ! -f "$d/venv/.ready" ]; '
-    'then u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
-    '{ { rm -rf "$d/venv" && "$u" venv "$d/venv" --python ">=3.10" && "$u" pip install --python '
-    '"$d/venv/bin/python" "academy-py==1.0.0" && touch "$d/venv/.ready"; '
-    '} || ( export https_proxy=http://proxy.example.invalid:3128 '
-    'http_proxy=http://proxy.example.invalid:3128 HTTPS_PROXY=http://proxy.example.invalid:3128 '
-    'HTTP_PROXY=http://proxy.example.invalid:3128; '
-    'rm -rf "$d/venv" && "$u" venv "$d/venv" --python ">=3.10" && "$u" pip install --python '
-    '"$d/venv/bin/python" "academy-py==1.0.0" && touch "$d/venv/.ready" ); '
-    '} >"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; '
-    "fi; printf %s 'eyJleGNoYW5nZSI6ICJodHRwczovL2V4Y2hhbmdlLmV4YW1wbGUuaW52YWxpZCIsICJwcm94eSI6ICJodHRwO"
-    'i8vcHJveHkuZXhhbXBsZS5pbnZhbGlkOjMxMjgifQ==\' | base64 --decode > "$d/counterpart.json"; '
-    'echo HPCB_CP_READY'
-)
+# node_install.install_cmd's answer, pinned byte for byte for a stand-in shipped file and constraints, an install lock
+# wait of 777 s, and two counterpart.json. Its history: main's (0b53d56, then swarm_sched.install_cmd); the shipped file
+# gzipped; the file in place checked after its write (stewards' review round 2); the block stewards' prune of jobs/
+# (step 4); then steward hardening — the venv built with the constraints, marked with what it was built for
+# (node_install.venv_tag), and (its review round 1) built BESIDE the one in use in a directory of its own
+# (node_install.venv_dir), the `venv` link switched to it only once it is whole, builds but this one and the one before
+# pruned, and the node program written only after that. The gzip payloads are computed (zlib builds differ).
+SHIPPED = b"# the shipped program\n"
+CONSTRAINTS = b"academy-py==1.0.0 ; python_full_version >= '3.11'\n"
+CFG_PLAIN = "eyJleGNoYW5nZSI6ICJodHRwczovL2V4Y2hhbmdlLmV4YW1wbGUuaW52YWxpZCJ9"
+CFG_PROXY = ("eyJleGNoYW5nZSI6ICJodHRwczovL2V4Y2hhbmdlLmV4YW1wbGUuaW52YWxpZCIsICJwcm94eSI6ICJodHRwOi8vcHJveHkuZXhhbXBsZS5p"
+             "bnZhbGlkOjMxMjgifQ==")
+PROXY = "http://proxy.example.invalid:3128"
 
 
-def _as_main_built_it_gzipped(main: str, src: bytes) -> str:
-    """main's command with only the shipped file's transfer changed — gzip-compressed, `gzip -dc` after the decode —
-    and, after the write, the file in place checked against the shipped sha256 (review round 2 of the stewards: READY
-    had been answered over an older file when the write failed), and, before its last word, the block stewards' prune
-    of jobs/ (stewards step 4: node_install.PRUNE_JOBS); and the venv as steward hardening builds it (2026-12-17):
-    built unless its marker holds `venv_tag()` (not merely exists), with the constraints file written first (gzipped,
-    as the shipped file) and passed as `-c`, and that tag written as its marker in place of a `touch`."""
+def _pinned(cfg64: str, proxy: str | None) -> str:
+    def packed(b: bytes) -> str:
+        return base64.b64encode(gzip.compress(b, mtime=0)).decode()
+
+    build = ('rm -rf "$d/$v" && "$u" venv "$d/$v" --python ">=3.10" && "$u" pip install --python "$d/$v/bin/python" '
+             '-c "$d/constraints.txt" "academy-py==1.0.0" && printf \'%s\\n\' "$t" > "$d/$v/.ready"')
+    if proxy:
+        build = (f"{{ {build}; }} || ( export https_proxy={proxy} http_proxy={proxy} HTTPS_PROXY={proxy} "
+                 f"HTTP_PROXY={proxy}; {build} )")
+    check = ('h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) | '
+             'cut -c1-64); if [ "$h" != "2b222d56bad33be2e3abddfa8c9ffb26217484ecd3db7b94e110be3c906d7bb7" ]; then ')
+    return ('umask 077; d="$HOME/.hpc-bridge/counterpart"; '
+            'mkdir -p "$d" && chmod 700 "$d" || { echo "HPCB_CP_FAILED cannot create $d"; exit 0; }; '
+            'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w 777 9; '
+            # the venv: this build's tag and directory (the stand-in constraints' hashes)
+            "t='academy-py==1.0.0 589245ead41e7aa1'; v=venv-451347bac1a1; "
+            'if [ "$(cat "$d/venv/.ready" 2>/dev/null)" != "$t" ]; then '
+            'if [ "$(cat "$d/$v/.ready" 2>/dev/null)" != "$t" ]; then '
+            'u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
+            f"{{ printf %s '{packed(CONSTRAINTS)}' | base64 --decode | gzip -dc > \"$d/constraints.txt\" && "
+            f"{{ {build}; }}; }} "
+            '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '
+            # the switch, once it is whole: an older install's `venv` directory moved aside, the link renamed into
+            # place, builds but this one and the one before pruned
+            'p=$(readlink "$d/venv" 2>/dev/null); if [ -z "$p" ] && [ -e "$d/venv" ]; then p=venv-0; '
+            'rm -rf "$d/venv-0" && mv "$d/venv" "$d/venv-0" '
+            '|| { echo "HPCB_CP_FAILED the counterpart venv not switched"; exit 0; }; fi; '
+            'rm -f "$d/venv.new"; ln -s "$v" "$d/venv.new" && { mv -T "$d/venv.new" "$d/venv" 2>/dev/null '
+            '|| { rm -f "$d/venv.new"; ln -sfn "$v" "$d/venv"; }; } '
+            '|| { echo "HPCB_CP_FAILED the counterpart venv not switched"; exit 0; }; '
+            'for o in "$d"/venv-*; do case "${o##*/}" in "$v"|"$p") ;; *) rm -rf "$o";; esac; done; fi; '
+            # the node program, only then
+            f"{check}printf %s '{packed(SHIPPED)}' | base64 --decode | gzip -dc > \"$d/counterpart.py.new\" "
+            '&& mv "$d/counterpart.py.new" "$d/counterpart.py"; fi; '
+            f'{check}rm -f "$d/counterpart.py.new"; echo "HPCB_CP_FAILED counterpart.py not written"; exit 0; fi; '
+            f"printf %s '{cfg64}' | base64 --decode > \"$d/counterpart.json\"; "
+            'find "$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null; '
+            'find "$d/nodes" -path "*/agents/*.json" -mtime +7 -exec rm -f {} + 2>/dev/null; '
+            'echo HPCB_CP_READY')
+
+
+def test_the_install_command_is_pinned(monkeypatch):
     from hpc_bridge import node_install
 
-    tag = shlex.quote(node_install.venv_tag())
-    c64 = base64.b64encode(gzip.compress(node_install.constraints(), mtime=0)).decode()
-    main = main.replace('if [ ! -f "$d/venv/.ready" ]; then u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); { ',
-                        f'if [ "$(cat "$d/venv/.ready" 2>/dev/null)" != {tag} ]; then u=$(command -v uv 2>/dev/null || '
-                        f'echo "$HOME/.local/bin/uv"); {{ printf %s \'{c64}\' | base64 --decode | gzip -dc > '
-                        '"$d/constraints.txt" && { ')
-    main = main.replace('} >"$d/venv.log"', '}; } >"$d/venv.log"')
-    main = main.replace('"$d/venv/bin/python" "academy-py==1.0.0" && touch "$d/venv/.ready"',
-                        f'"$d/venv/bin/python" -c "$d/constraints.txt" "academy-py==1.0.0" && printf \'%s\\n\' {tag} > '
-                        '"$d/venv/.ready"')
-    plain = base64.b64encode(src).decode()
-    packed = base64.b64encode(gzip.compress(src, mtime=0)).decode()
-    sha = hashlib.sha256(src).hexdigest()
-    out = main.replace(f"printf %s '{plain}' | base64 --decode > \"$d/counterpart.py.new\"",
-                       f"printf %s '{packed}' | base64 --decode | gzip -dc > \"$d/counterpart.py.new\"")
-    written = 'mv "$d/counterpart.py.new" "$d/counterpart.py"; fi; '
-    checked = (written + 'h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" '
-               f'2>/dev/null) | cut -c1-64); if [ "$h" != "{sha}" ]; then rm -f "$d/counterpart.py.new"; '
-               'echo "HPCB_CP_FAILED counterpart.py not written"; exit 0; fi; ')
-    out = out.replace(written, checked)
-    assert out != main and out.count("counterpart.py not written") == 1 and out.endswith("; echo HPCB_CP_READY")
-    return out.removesuffix("echo HPCB_CP_READY") + node_install.PRUNE_JOBS + "echo HPCB_CP_READY"
-
-
-def test_the_install_command_is_mains_with_the_shipped_file_gzipped(monkeypatch):
-    from hpc_bridge import node_install
-
-    src = b"# the shipped program\n"
-    monkeypatch.setattr(node_install, "shipped", lambda: src)
+    monkeypatch.setattr(node_install, "shipped", lambda: SHIPPED)
+    monkeypatch.setattr(node_install, "constraints", lambda: CONSTRAINTS)
     monkeypatch.setattr(node_install, "_lock_s", lambda: 777)
     url = "https://exchange.example.invalid"
-    assert node_install.install_cmd({"exchange": url}) == _as_main_built_it_gzipped(MAIN_PLAIN, src)
-    assert node_install.install_cmd({"exchange": url, "proxy": "http://proxy.example.invalid:3128"}) == \
-        _as_main_built_it_gzipped(MAIN_PROXY, src)
+    assert node_install.install_cmd({"exchange": url}) == _pinned(CFG_PLAIN, None)
+    assert node_install.install_cmd({"exchange": url, "proxy": PROXY}) == _pinned(CFG_PROXY, PROXY)
 
 
 def test_the_install_ships_counterpart_py_as_it_is():
@@ -171,7 +152,8 @@ def test_the_install_ships_counterpart_py_as_it_is():
     assert node_install.shipped() == src
     cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid"})
     assert hashlib.sha256(src).hexdigest() in cmd
-    packed = re.search(r"printf %s '([A-Za-z0-9+/=]+)' \| base64 --decode \| gzip -dc", cmd).group(1)
+    packed = re.search(r"printf %s '([A-Za-z0-9+/=]+)' \| base64 --decode \| gzip -dc > \"\$d/counterpart\.py\.new\"",
+                       cmd).group(1)
     out = subprocess.run(["sh", "-c", 'printf %s "$1" | base64 --decode | gzip -dc', "sh", packed],
                          capture_output=True, check=True).stdout
     assert out == src                                        # the login node's own decode gives the file back whole
@@ -198,7 +180,8 @@ def test_the_install_answers_ready_only_with_the_shipped_file_in_place(tmp_path,
     (d / "venv" / ".ready").write_text(node_install.venv_tag() + "\n")   # built for this build: nothing is built
     path = os.environ["PATH"]
     if case == "cut_short":
-        packed = re.search(r"printf %s '([A-Za-z0-9+/=]{1000,})' \| base64 --decode \| gzip -dc", cmd).group(1)
+        packed = re.search(r"printf %s '([A-Za-z0-9+/=]+)' \| base64 --decode \| gzip -dc > \"\$d/counterpart\.py\.new\"",
+                           cmd).group(1)
         cmd = cmd.replace(packed, packed[: len(packed) // 2])
     if case.startswith("no_gzip"):
         stub = tmp_path / "stub"

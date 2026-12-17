@@ -13,3 +13,6 @@ base = "pbs_mep"
 [capabilities]
 exchange = "academy"          # run_smoke.sh starts Academy's exchange server for each cell (the steward cells REQUIRE it)
 stewards = "on"               # the cell's server runs with HPC_BRIDGE_STEWARDS=1 (harness/run.py)
+
+[repo_files]                  # copied from the checkout by profile.py build: the boot build's constraints and academy pin
+"node_constraints.txt" = "src/hpc_bridge/node_constraints.txt"

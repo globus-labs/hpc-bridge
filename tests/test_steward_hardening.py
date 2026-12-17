@@ -140,15 +140,17 @@ def test_a_fresh_install_builds_with_the_constraints_and_marks_what_it_was_built
     assert _marker(home) == node_install.venv_tag() + "\n"
     assert (d / "constraints.txt").read_bytes() == node_install.constraints()
     assert (home / "constraints.seen").read_bytes() == node_install.constraints()   # as the build read it
-    assert _calls(home) == [f'uv venv {d}/venv --python >=3.10',
-                            f'uv pip install --python {d}/venv/bin/python -c {d}/constraints.txt {node_install.ACADEMY}']
+    v = d / node_install.venv_dir()                                    # its own directory; `venv` links to it (r1)
+    assert _calls(home) == [f'uv venv {v} --python >=3.10',
+                            f'uv pip install --python {v}/bin/python -c {d}/constraints.txt {node_install.ACADEMY}']
 
 
 @pytest.mark.parametrize("marker", ["", "academy-py==0.9.0 0123456789abcdef", "{academy} fedcba9876543210"],
                          ids=["empty-as-before", "older-academy", "other-dependencies"])
 def test_a_marker_without_a_version_or_with_an_old_one_reads_not_ready_and_is_rebuilt(tmp_path, marker):
     """An empty marker is what every install before this one left (`touch`); an older academy pin, or the same pin on
-    another dependency set, is another build: each is built again from nothing, by a first build's rules."""
+    another dependency set, is another build: each is built again from nothing, by a first build's rules — beside the
+    old one, which is kept as the one before (tests/test_steward_hardening_r1.py)."""
     home, env = _home(tmp_path)
     d = home / NH
     (d / "venv" / "lib").mkdir(parents=True)
@@ -158,6 +160,7 @@ def test_a_marker_without_a_version_or_with_an_old_one_reads_not_ready_and_is_re
     assert "HPCB_CP_READY" in out, out
     assert [c.split()[:2] for c in _calls(home)] == [["uv", "venv"], ["uv", "pip"]]
     assert not (d / "venv" / "lib" / "old-academy").exists()          # built again, not patched over
+    assert (d / "venv-0" / "lib" / "old-academy").exists()             # …beside it: the old one kept, as the one before
     assert _marker(home) == node_install.venv_tag() + "\n"
 
 
@@ -183,7 +186,7 @@ def test_a_compute_nodes_install_with_no_uv_builds_with_the_constraints_by_its_o
     (d / "venv" / ".ready").write_text("")                             # what an older install left
     out = _install(tmp_path, env, python=True)
     assert "HPCB_CP_READY" in out, out
-    assert _calls(home, "py.calls") == [f"py -m venv {d}/venv",
+    assert _calls(home, "py.calls") == [f"py -m venv {d / node_install.venv_dir()}",
                                         f"py -m pip install -q -c {d}/constraints.txt {node_install.ACADEMY}"]
     assert (home / "constraints.seen").read_bytes() == node_install.constraints()
     assert _marker(home) == node_install.venv_tag() + "\n"
@@ -252,18 +255,6 @@ def test_the_constraints_pin_academy_and_its_dependencies_as_the_lock_does():
     assert pins["academy-py"] == node_install.ACADEMY.split("==")[1]      # the install's pin is the lock's
     assert {"aiohttp", "globus-sdk", "pydantic", "pydantic-core", "redis", "yarl"} <= set(pins)
     assert text.isascii()   # pip reads it in the node's locale, which may be C
-
-
-def test_the_fake_mep_profiles_boot_build_marks_the_venv_as_the_install_reads_it():
-    """agentic's `stewards_pbs_mep` builds the node venv on the login node at boot so a facility block's lay-down builds
-    nothing on a compute node: it builds with the same constraints (its node_constraints.txt is a link to the package's)
-    and writes the same marker (the academy pin it names is ACADEMY). Run end to end in the Linux image, offline, with a
-    stub uv: its marker is venv_tag()'s, and the install after it builds nothing (the PR's description)."""
-    prof = ROOT / "agentic" / "fakecluster" / "profiles" / "stewards_pbs_mep"
-    assert (prof / "node_constraints.txt").read_bytes() == node_install.constraints()
-    script = (prof / "setup.d" / "login-stewards.sh").read_text()
-    assert f'tag="{node_install.ACADEMY} $h"' in script and "cut -c1-16" in script
-    assert f"-c '$d/constraints.txt' {node_install.ACADEMY}" in script and "touch" not in script
 
 
 def test_the_constraints_ship_in_the_package_and_a_change_rebuilds_uvx():
