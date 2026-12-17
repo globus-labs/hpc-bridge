@@ -199,16 +199,20 @@ async def test_anvils_facility_route_default_block_of_one_core_gets_its_steward(
     assert stewards.block_footprint(app, uec) is True
 
 
-async def test_expanse_a_whole_node_job_on_shared_is_priced_not_refused(monkeypatch, tmp_path):
-    """Review round 3, C2: with `shared`'s weights but no node memory, submit_job(whole_node=True) was refused as a
-    cost that cannot be bounded. Its standard node's memory is in the seed now: 128 cores × 3600 an hour (MAX_TRES:
-    the cores outweigh 243.3 GB × 1800), figured from the seed's weights and node alone."""
-    from hpc_bridge import jobs
-
+async def test_expanse_a_size_the_partition_decides_on_shared_is_priced_not_unbounded(monkeypatch, tmp_path):
+    """Review round 3, C2, by a size the partition decides (round 6: not submit_job(whole_node=True), which `shared`'s
+    QOS cap keeps from ever starting — below). `shared` carries its billing weights; without its node's memory a size
+    the partition decides (whole_node None, costed as a whole node) could not be priced at all. With the seed's
+    243.3 GB it is 128 cores × 3600 an hour (MAX_TRES: the cores outweigh 243.3 GB × 1800), figured from the seed's
+    weights and node alone."""
     app = await _expanse(monkeypatch, tmp_path)
-    spec = jobs.spec_of(app, command="true", session_id="default", account=ACCOUNT, partition="shared", nodes=None,
-                        cores=None, memory_gb=None, gpus=None, whole_node=True, walltime="00:05:00", array=None,
-                        depends_on=None)
-    shape = spec.shape
-    assert spec.whole_node is True and shape is not None and shape.billing is not None and shape.memory_gb
-    assert spec.rate == max(shape.cores * shape.billing["cpu"], shape.memory_gb * shape.billing["mem_gb"]) == 460800
+    shape = resources.shape_of(app.facility.partitions, "shared")
+    assert shape is not None and shape.billing is not None and shape.memory_gb
+    decided = resources.Size(nodes=1, whole_node=None, cores=4, wire_slice=True)
+    rate = resources.rate_of(decided, shape, "slurm")
+    want = max(shape.cores * shape.billing["cpu"], shape.memory_gb * shape.billing["mem_gb"])
+    assert rate is not None and rate[0] == want == 460800, rate
+    assert resources.rate_of(decided, shape.model_copy(update={"memory_gb": None}), "slurm") is None   # before C2
+    # priced is not startable: a whole node of `shared` is over its QOS cap (127 of 128 cores), which the block path
+    # checks (resources.cores_cap) and jobs' whole_node path does not yet — a follow-up, on main too
+    assert resources.cores_cap(shape.cores, 1, shape) == "over the QOS cap of 127 cores per job"

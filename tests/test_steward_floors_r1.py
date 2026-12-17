@@ -495,12 +495,14 @@ async def test_a_small_facility_blocks_placement_says_small_install(monkeypatch)
 # its own memory. The earlier server is gone BEFORE the second reads its view (round 4's T2: a view cached alive).
 
 async def _delta_server(monkeypatch, hub, *, on: bool, dead: bool = False, job: str = "41"):
-    """A server on Delta's facility route, bound by the flag it started with (`_mep` binds as lifespan and connect do)."""
+    """A server on Delta's facility route, bound by the flag it started with (`_mep` binds as lifespan and connect do),
+    with the real footprint rule (`footprint=False`: `stewards.block_footprint` not stubbed), so its steward's placement
+    reads the memory its config sends (round 6, T1)."""
     from tests.test_facility_cores import DELTA_SCHEMA, DELTA_TEMPLATE
     from tests.test_stewards_mep import _mep
 
     app = await _mep(monkeypatch, hub, on=on, dead=dead, job=job, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA,
-                     eid="delta")
+                     eid="delta", footprint=False)
     assert app.facility.block_memory is on
     return app
 
@@ -549,7 +551,16 @@ async def test_a_facility_restart_with_the_flag_flipped_names_the_earlier_block_
     assert terms.block_size(s2, _uec(s2))[0].memory_gb == own
     box = Ledger.open().steward_box("block", stewards.facility_ref(s2, eid, _uec(s2)))
     if second:                                                            # placed by the config it sends: 2 GB
-        assert box is not None and box["why_none"] == "small_install", box   # never built there, never `small`
+        assert stewards._block_memory(s2, _uec(s2)) == (False, 2048)
+        assert box is not None and box["why_none"] == "small_install", box   # over the block floor, under the build's
+        for on, mb, why in ((True, 2048, "small_install"), (False, 1000, "small")):   # the rule, at either memory
+            stewards.bind_facility(s2.facility, on)                       # (off: the same config, no block memory)
+            uec = _uec(s2)
+            assert stewards._block_memory(s2, uec) == (False, mb)
+            got = await stewards.prepare(s2, "block", walltime_s=1800, footprint_ok=stewards.block_footprint(s2, uec),
+                                         facility=True, builds=stewards.facility_builds_ok(s2, uec))
+            assert got.mailbox is None and got.why_none == why, (mb, got)
+        stewards.bind_facility(s2.facility, True)
     else:
         assert box is None                                                # stewards off: nothing placed
 
