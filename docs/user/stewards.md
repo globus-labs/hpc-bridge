@@ -7,17 +7,23 @@ answer more precisely (which node a job runs on, its exit code, a walltime or a 
 on your own machine (`hpc-bridge dashboard`). Both are on by default, and each turns off with one setting
 ([below](#turning-it-off)).
 
-## One extra consent at your next login
+## One optional consent, asked once
 
-The steward reports through the hosted **Academy exchange** (`exchange.academy-agents.org`), so hpc-bridge's Globus
-login also asks for permission to use it. If you logged in before this release, your next connect after you upgrade
-asks you to log in once more: the browser opens on Globus as before, with **one extra consent page, for the Academy
-exchange**. Approve it and you are done; later sessions do not ask again. A new user sees that page as part of the
-first login.
+The steward reports through the hosted **Academy exchange** (`exchange.academy-agents.org`), which needs your
+permission. That permission is **optional, and separate from hpc-bridge's own Globus login**: the login asks only what
+hpc-bridge itself needs (Globus Compute and Auth), and it is complete without it.
 
-Globus consent is all-or-nothing: if you decline that page, no login is stored at all, and every call keeps answering
-that a login is needed (its reason names the Academy exchange). To use hpc-bridge without stewards instead, set
-`HPC_BRIDGE_STEWARDS=0` ([below](#turning-it-off)) and restart; the login then asks only what it asked before.
+hpc-bridge asks for it the first time a steward is about to start (your first billed job or compute block in a
+session): Globus opens **one consent page, for the Academy exchange**, in your browser (or, in a remote session, the
+agent gives you a link and Globus shows a code to paste back). Your work does not wait for it: that first job or block
+simply runs without a steward.
+
+- **Approve it** and the jobs and blocks started after that get a steward, with no restart. Later sessions do not ask
+  again. If you approved it under an earlier release, nothing changes and nothing is asked.
+- **Decline it, or ignore it**, and nothing else changes: your login stays as it was, and hpc-bridge works as before,
+  without stewards, for the rest of that session. It is asked once per session, never again within it.
+- **Changed your mind?** Ask the agent to turn stewards on: it calls `authenticate(stewards=True)`, which shows the
+  same consent page again. To never be asked, set `HPC_BRIDGE_STEWARDS=0` ([below](#turning-it-off)).
 
 That permission stays on your machine. What reaches the facility is one access token for the exchange alone, good for
 48 hours, in a file only you can read (mode 600) in your home directory there. hpc-bridge writes a fresh one while your
@@ -86,7 +92,7 @@ whether or not a steward reports. A facility that would rather have none can ask
 
 | Setting | Effect |
 |---|---|
-| `HPC_BRIDGE_STEWARDS=0` | no stewards, so no node telemetry either; the login asks no consent for the exchange |
+| `HPC_BRIDGE_STEWARDS=0` | no stewards, so no node telemetry either; the consent for the exchange is never asked |
 | `HPC_BRIDGE_TELEMETRY=0` | stewards still run and report their events; no node samples |
 
 `false`, `no` and `off` work as well as `0`. Set it where every hpc-bridge server you run starts — the `env` block of

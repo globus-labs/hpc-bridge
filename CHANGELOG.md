@@ -5,6 +5,40 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+**Upgrading: the Academy exchange consent is now optional.** 0.1.36's upgrade note no longer holds: hpc-bridge's
+Globus login asks only what hpc-bridge itself needs (Globus Compute and Auth), and declining the exchange's consent no
+longer means "no stored login". The exchange's consent is asked separately, once per session, the first time a steward
+is about to start; declining or ignoring it means hpc-bridge works without stewards. If you already gave both
+consents, nothing changes and nothing is asked.
+
+### Changed
+- **The stewards' exchange consent is optional, and apart from the login** (the dependency-risk review: another
+  group's Globus Auth client had a veto over every login, SSH-only use included, and a scope change upstream would
+  have blocked everyone; the maintainer's call, 2026-12-17; vault `Planned/Stewards.md` §8, now B, `Modules/login.md`,
+  `Modules/login_gate.md`, `Planned/In-terminal Globus login.md`; proof `tests/test_optional_exchange_consent.py`). Old
+  → new: with stewards on, `login.required_scopes()` added the exchange's scope to the ONE login, and Globus consent is
+  all-or-nothing, so a decline stored no login and every call kept asking (`config.EXCHANGE_CONSENT_WHY` named
+  `HPC_BRIDGE_STEWARDS=0` and a restart as the way out) → the login is the endpoint's floor whatever the flag
+  (`required_scopes()`; `login.only_exchange_missing` and `login_gate._missing_why` are gone), and the exchange's
+  consent is a second login of its own against the same client and token store (`LoginFlow(exchange=True)`,
+  `AppCtx.exchange_flow`: the floor plus the exchange's scope, since a Globus login always asks `openid` and an
+  auth.globus.org token with `openid` alone would replace the stored one). A decline, or no answer, stores nothing, so
+  the login stays as it was.
+  - **Asked once per server, never waited for:** the first steward placement that finds no exchange token
+    (`stewards.NO_CONSENT`) arms that login (`login_gate.ask_exchange_consent`: browser, the consent page opens; paste,
+    a link and a code for `complete_login`) and goes on without a steward. The answer of the call that placed —
+    submit_job, ensure_endpoint_up, run_shell, run_batch, open_campaign — says so once (`login_gate.take_consent_note`:
+    `config.EXCHANGE_CONSENT_WHY`, rewritten: optional, the pointer to docs/user/stewards.md, what declining does; and
+    `config.EXCHANGE_CONSENT_LATER`, how to turn stewards on later). Reads, rotations and later placements never ask.
+  - **`authenticate(stewards=True)`** asks the consent when the user wants stewards after all; once given (browser, or
+    `complete_login(code)` for its paste link), the next placement gets a steward, with no restart. With stewards off
+    it asks nothing (`HPC_BRIDGE_STEWARDS=0` never asks the exchange).
+  - **`why_none` `consent` is now `no_exchange_consent`** (the steward_box row, `_token`'s and `rotate`'s answers, the
+    read error "not read: no exchange token here (no_exchange_consent)", the node-health page's words). Rows written
+    before keep `consent`.
+  - The registry's health check reads the login the same way (`LoginFlow()`), and docs/user/stewards.md, login.md,
+    trust.md and the README say the consent is optional.
+
 ## 0.1.36 — 2026-12-17 — stewards and node telemetry on by default; tool calls a person can read; Perlmutter, Aurora, Sophia and DeltaAI join the registry; terms in the allocation's own unit
 
 **Upgrading: stewards and node telemetry are now on by default.** Your first Globus login after upgrading shows ONE

@@ -177,7 +177,7 @@ def test_an_invalid_flag_is_the_default_said_on_stderr_once_per_process(monkeypa
     monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "maybe")
     assert config.stewards() is config.STEWARDS_DEFAULT
     assert "'maybe'" in capsys.readouterr().err
-    assert config.stewards() is config.STEWARDS_DEFAULT and login.required_scopes()   # read again: said no more
+    assert config.stewards() is config.STEWARDS_DEFAULT   # read again: said no more
     assert capsys.readouterr().err == ""
 
 
@@ -230,8 +230,8 @@ def test_the_unit_tier_refuses_and_records_a_lookup_of_the_hosted_exchange_or_gl
 async def test_with_the_default_on_a_test_built_app_places_no_steward_and_reaches_no_network(monkeypatch):
     """An AppCtx a test builds takes the default — stewards and telemetry on — so it places stewards. With no token
     handed in, the real refresh from the login (login.exchange_token) reads the test's own scratch token store, which
-    holds no exchange scope: `consent`, no mailbox, never a prompt — and nothing looked up (the guard would fail the
-    session)."""
+    holds no exchange scope: `no_exchange_consent`, no mailbox, never a prompt (no consent flow: nothing asked) — and
+    nothing looked up (the guard would fail the session)."""
     for k in ("HPC_BRIDGE_EXCHANGE_URL", "HPC_BRIDGE_EXCHANGE_SCOPE", "HPC_BRIDGE_STEWARD_TEST_TOKEN_S",
               "HPC_BRIDGE_STEWARDS", "HPC_BRIDGE_TELEMETRY"):
         monkeypatch.delenv(k, raising=False)   # the default, whatever leg of CI runs it
@@ -239,7 +239,7 @@ async def test_with_the_default_on_a_test_built_app_places_no_steward_and_reache
     assert app.stewards and app.telemetry
     app.state.endpoint_id = EID
     got = await stewards.place(app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
-    assert got == stewards.Placement(None, "consent")
+    assert got == stewards.Placement(None, "no_exchange_consent") and not app.exchange_note
     assert app.exchange is None   # never connected
     # ...and a mailbox an earlier session made, read with no token: one line of why, no call, no prompt (#378's B1)
     from hpc_bridge import batch, exchange
@@ -248,7 +248,8 @@ async def test_with_the_default_on_a_test_built_app_places_no_steward_and_reache
     led.add_steward_box("job", "job-0123456789ac", mailbox=str(uuid.uuid4()), why_none=None, now=time.time(),
                         exchange=exchange.DEFAULT_URL)
     assert await stewards.read(app, "job", "job-0123456789ac") is False
-    assert led.steward_box("job", "job-0123456789ac")["read_error"] == "not read: no exchange token here (consent)"
+    assert led.steward_box("job", "job-0123456789ac")["read_error"] == ("not read: no exchange token here "
+                                                                       "(no_exchange_consent)")
     assert app.exchange is None
 
 
@@ -349,15 +350,16 @@ def test_the_server_reads_the_flag_once_when_it_starts(value, want):
 
 
 @pytest.mark.parametrize(("set_", "want"), [
-    ({}, "True True True True"),                                                      # the default: both on
-    ({"HPC_BRIDGE_STEWARDS": "0"}, "False True False False"),                         # turns both off
-    ({"HPC_BRIDGE_TELEMETRY": "0"}, "True False False True"),                         # turns telemetry off alone
-    ({"HPC_BRIDGE_STEWARDS": "0", "HPC_BRIDGE_TELEMETRY": "0"}, "False False False False"),
+    ({}, "True True True False True"),                                                # the default: both on
+    ({"HPC_BRIDGE_STEWARDS": "0"}, "False True False False True"),                    # turns both off
+    ({"HPC_BRIDGE_TELEMETRY": "0"}, "True False False False True"),                   # turns telemetry off alone
+    ({"HPC_BRIDGE_STEWARDS": "0", "HPC_BRIDGE_TELEMETRY": "0"}, "False False False False True"),
 ])
 def test_stewards_and_telemetry_are_on_by_default_and_each_0_turns_them_off(set_, want):
     """The user's decision of 2026-12-16: both on for every user. The real start, in a fresh interpreter with neither
-    variable inherited: the server's two flags, whether telemetry runs (it rides the stewards), and whether the Globus
-    login asks for the hosted exchange's scope (the one extra consent, vault `Planned/Stewards.md` §8)."""
+    variable inherited: the server's two flags, whether telemetry runs (it rides the stewards), whether the Globus
+    login asks for the hosted exchange's scope — never, whatever the flags: that consent is optional, a login of its
+    own (vault `Planned/Stewards.md` §8, B, 2026-12-17) — and whether that consent's flow asks it."""
     env = {k: v for k, v in os.environ.items() if k not in ("HPC_BRIDGE_STEWARDS", "HPC_BRIDGE_TELEMETRY",
                                                             "HPC_BRIDGE_EXCHANGE_URL", "HPC_BRIDGE_EXCHANGE_SCOPE")}
     env.update(set_, PYTHONPATH=str(Path(server.__file__).resolve().parents[1]))
@@ -365,7 +367,8 @@ def test_stewards_and_telemetry_are_on_by_default_and_each_0_turns_them_off(set_
             "async def main():\n"
             "    async with server.lifespan(server.mcp) as app:\n"
             "        asks = exchange.exchange_scope()[0] in login.required_scopes()\n"
-            "        print(server.STEWARDS, server.TELEMETRY, telemetry.on(app), asks)\n"
+            "        apart = app.exchange_flow.exchange and app.exchange_flow is not app.login_flow\n"
+            "        print(server.STEWARDS, server.TELEMETRY, telemetry.on(app), asks, apart)\n"
             "asyncio.run(main())")
     p = subprocess.run([sys_executable(), "-c", code], capture_output=True, text=True, env=env, timeout=120)
     assert p.returncode == 0, p.stderr[-2000:]
@@ -486,10 +489,10 @@ async def test_known_or_unknown_reach_is_tried(tmp_path, monkeypatch, no_login, 
     assert got.mailbox is not None, got
 
 
-async def test_no_exchange_token_is_consent(tmp_path, monkeypatch, no_login):
+async def test_no_exchange_token_is_no_exchange_consent(tmp_path, monkeypatch, no_login):
     w = _world(tmp_path, on=True)
     got = await stewards.place(w.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
-    assert got == stewards.Placement(None, "consent") and no_login == [1]
+    assert got == stewards.Placement(None, "no_exchange_consent") and no_login == [1]
     assert w.login.commands == [] and w.exchange.boxes == {}
 
 
@@ -1570,70 +1573,52 @@ async def test_a_refused_job_closes_the_mailbox_its_placement_made(on):
 
 # ---- the login's scope and token (§8) --------------------------------------------------------------------------------
 
-def test_the_login_asks_the_exchanges_scope_only_with_stewards_on(monkeypatch):
+def test_the_login_never_asks_the_exchanges_scope_its_own_optional_consent_does(monkeypatch):
+    """§8, B (2026-12-17): hpc-bridge's own login is the endpoint's floor whatever the flag; the exchange's scope is
+    asked only by its own consent (`exchange=True`: the floor plus that scope), and an exchange of the user's own with
+    no auth needs none. (tests/test_optional_exchange_consent.py: the consent end to end.)"""
     from hpc_bridge.exchange import exchange_scope
 
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_URL", raising=False)
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
     rs, scope = exchange_scope()
-    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "0")
-    off = login.required_scopes()
-    assert rs not in off and set(off) == {"auth.globus.org", "funcx_service"}
-    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "1")
-    got = login.required_scopes()
+    for flag in ("0", "1", None):
+        if flag is None:
+            monkeypatch.delenv("HPC_BRIDGE_STEWARDS", raising=False)   # unset: the default, on
+        else:
+            monkeypatch.setenv("HPC_BRIDGE_STEWARDS", flag)
+        off = login.required_scopes()
+        assert rs not in off and set(off) == {"auth.globus.org", "funcx_service"}, flag
+    got = login.required_scopes(exchange=True)
     assert got[rs] == [scope] and {k: v for k, v in got.items() if k != rs} == off
-    monkeypatch.delenv("HPC_BRIDGE_STEWARDS", raising=False)   # unset: the default, on — the one extra consent (§8)
-    assert login.required_scopes() == got
-    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "1")
     monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://127.0.0.1:9/v1")   # the user's own, no auth: no scope
-    assert login.required_scopes() == off
+    assert login.required_scopes(exchange=True) == off
 
 
-class _ScopedApp:
-    """A stored login that holds the endpoint's floor and not the exchange's scope (a user who logged in before
-    stewards were the default, or declined that one page): login_required() only when the exchange's scope is asked."""
-
-    def __init__(self, stewards):
-        self.stewards = config.stewards() if stewards is None else stewards
-
-    def login_required(self) -> bool:
-        return bool(self.stewards)
-
-
-async def test_a_login_short_of_the_exchanges_scope_alone_says_so_in_one_line_and_names_the_way_out(monkeypatch):
-    """§8 with the default on (the review of #390): every scope held but the exchange's → the needs-login answer gives
-    its own reason — the Academy exchange's consent, that Globus consent is all-or-nothing (a decline stores no login,
-    so every call keeps asking), and the way to use hpc-bridge without stewards. Any other missing scope keeps the
-    general words; a flow of a test's own (app_factory) is never second-guessed."""
+async def test_the_consent_words_say_optional_what_declining_does_and_how_to_give_it_later(monkeypatch):
+    """The one ask's words (config.EXCHANGE_CONSENT_WHY, EXCHANGE_CONSENT_LATER): the Academy exchange, the pointer to
+    what stewards send, that it is optional and what declining does — nothing else changes — and how to turn stewards
+    on later. Never the old all-or-nothing warning, and no answer names the flag (R5). A login that is missing says
+    its own general words, never these."""
     from hpc_bridge import login_gate
-    from hpc_bridge.login import LoginFlow, LoginStart, only_exchange_missing
+    from hpc_bridge.login import LoginFlow, LoginStart
 
-    for k in ("HPC_BRIDGE_STEWARDS", "HPC_BRIDGE_EXCHANGE_URL", "HPC_BRIDGE_EXCHANGE_SCOPE"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setattr(login, "_default_app_factory", lambda manager, *, stewards=None: _ScopedApp(stewards))
-    flow = LoginFlow()
-    assert only_exchange_missing(flow) is True
-    assert only_exchange_missing(LoginFlow(app_factory=lambda m: _ScopedApp(True))) is False
+    why, later = config.EXCHANGE_CONSENT_WHY, config.EXCHANGE_CONSENT_LATER
+    for words in ("Academy exchange", "docs/user/stewards.md", "optional", "Declining or ignoring it changes nothing "
+                  "else", "without stewards"):
+        assert words in why, words
+    for words in ("all-or-nothing", "stores no login", "HPC_BRIDGE_STEWARDS", "restart"):
+        assert words not in why + later, words
+    assert "authenticate(stewards=True)" in later
     start = LoginStart(login_url="https://auth.globus.org/v2/oauth2/authorize?x=1", mode="browser", expires_at=0.0)
 
-    async def armed(f, mode=None):
+    async def armed(f, mode=None, **_kw):
         return start, "waiting"
 
     monkeypatch.setattr(login_gate, "_start_login_and_wait", armed)
+    flow = LoginFlow(app_factory=lambda m: SimpleNamespace(login_required=lambda: True))
     got = await login_gate._authenticate(AppCtx(facility=FakeFacility(), profile=Profile(), login_flow=flow))
-    assert got.phase == "needs_login" and config.EXCHANGE_CONSENT_WHY in got.notice, got.notice
-    for words in ("Academy exchange", "docs/user/stewards.md", "all-or-nothing", "declining it stores no login",
-                  "HPC_BRIDGE_STEWARDS=0", "restart"):
-        assert words in config.EXCHANGE_CONSENT_WHY, words
-    # the floor itself missing (a first login): the general words, never the exchange's
-    monkeypatch.setattr(login, "_default_app_factory", lambda manager, *, stewards=None: _ScopedApp(True))
-    assert only_exchange_missing(flow) is False
-    got = await login_gate._authenticate(AppCtx(facility=FakeFacility(), profile=Profile(), login_flow=flow))
-    assert got.phase == "needs_login" and config.EXCHANGE_CONSENT_WHY not in got.notice
-    # stewards off: the exchange is never asked, so never the reason
-    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "0")
-    monkeypatch.setattr(login, "_default_app_factory", lambda manager, *, stewards=None: _ScopedApp(stewards))
-    assert only_exchange_missing(flow) is False
+    assert got.phase == "needs_login" and why not in got.notice and "A Globus login is needed" in got.notice
 
 
 def test_the_login_floor_shipped_to_a_login_node_never_holds_the_exchange(monkeypatch):

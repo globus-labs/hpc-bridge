@@ -300,14 +300,14 @@ def test_the_login_check_asks_only_the_endpoint_scopes_never_the_stewards_exchan
     asked = []
 
     class _App:
-        def __init__(self, stewards):
-            asked.append(stewards)
+        def __init__(self, exchange):
+            asked.append(exchange)
 
         def login_required(self):
             return asked[-1] is not False   # the floor is held; the exchange's scope is not
 
     monkeypatch.delenv("HPC_BRIDGE_STEWARDS", raising=False)
-    monkeypatch.setattr(login, "_default_app_factory", lambda manager, *, stewards=None: _App(stewards))
+    monkeypatch.setattr(login, "_default_app_factory", lambda manager, *, exchange=False: _App(exchange))
     monkeypatch.setattr(health, "run_checks", lambda seeds, **kw: [])
     monkeypatch.setattr("globus_compute_sdk.Client", lambda *a, **k: object())
     health.main(["--skip", "index,ssh,releases,install"])

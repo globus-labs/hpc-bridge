@@ -61,10 +61,9 @@ def browser_flow(monkeypatch):
 def test_required_scopes_are_the_endpoint_floor_and_nothing_more(monkeypatch):
     # minimum = exactly what globus_compute_endpoint.auth.get_globus_app_with_scopes hard-requires
     # (parity with `globus-compute-endpoint login`); Search is NOT in the default consent — registry
-    # reads are anonymous for public entries. With stewards off: the case pinned here whatever the environment says
-    # (stewards are on by default, and CI runs the unit tier with HPC_BRIDGE_STEWARDS=0 too; the stewards-on scopes are
-    # the next test's).
-    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "0")
+    # reads are anonymous for public entries. With stewards on (the default) as off: the stewards' exchange is an
+    # optional consent of its own (the next test).
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "1")
     rs = required_scopes()
     assert set(rs) == {"auth.globus.org", "funcx_service"}, rs
     assert any("manage_projects" in s for s in rs["auth.globus.org"]) and any(s.endswith("openid") or s == "openid" for s in rs["auth.globus.org"])
@@ -73,19 +72,23 @@ def test_required_scopes_are_the_endpoint_floor_and_nothing_more(monkeypatch):
     assert any("search.api.globus.org:search" in s for s in with_search["search.api.globus.org"])
 
 
-def test_with_stewards_on_the_login_asks_for_the_exchange_scope_too(monkeypatch):
-    """Stewards on (vault `Planned/Stewards.md` §8, A): the floor plus the hosted exchange's scope, under its own
-    resource server — and nothing else; with an exchange of the user's own that has no scope, the floor alone."""
+def test_the_stewards_optional_consent_asks_the_floor_and_the_exchange_scope(monkeypatch):
+    """The stewards' exchange consent (vault `Planned/Stewards.md` §8, B): its own login asks the floor plus the hosted
+    exchange's scope, under its own resource server — and nothing else (the floor again, so the auth.globus.org token
+    it stores keeps `manage_projects`); with an exchange of the user's own that has no scope, the floor alone. The
+    login's own set never has it, whatever the stewards' flag."""
     from hpc_bridge.exchange import exchange_scope
 
-    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "1")
     for k in ("HPC_BRIDGE_EXCHANGE_SCOPE", "HPC_BRIDGE_EXCHANGE_URL"):
         monkeypatch.delenv(k, raising=False)
-    rs, x = required_scopes(), exchange_scope()
+    rs, x = required_scopes(exchange=True), exchange_scope()
     assert x is not None and set(rs) == {"auth.globus.org", "funcx_service", x[0]}, rs
-    assert rs[x[0]] == [x[1]]
+    assert rs[x[0]] == [x[1]] and {k: v for k, v in rs.items() if k != x[0]} == required_scopes()
+    for flag in ("0", "1"):
+        monkeypatch.setenv("HPC_BRIDGE_STEWARDS", flag)
+        assert set(required_scopes()) == {"auth.globus.org", "funcx_service"}
     monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://exchange.example.internal")
-    assert set(required_scopes()) == {"auth.globus.org", "funcx_service"}
+    assert set(required_scopes(exchange=True)) == {"auth.globus.org", "funcx_service"}
 
 
 def test_login_required_is_non_prompting_and_conservative():
@@ -204,9 +207,10 @@ def test_complete_with_code_requires_a_waiting_paste_flow(monkeypatch):
         flow.complete_with_code("abc")  # nothing waiting
     flow.start()
     stored = {}
-    monkeypatch.setattr("hpc_bridge.login_flow_manager.store_paste_tokens", lambda client, code: stored.update(code=code))
+    monkeypatch.setattr("hpc_bridge.login_flow_manager.store_paste_tokens",
+                        lambda client, code, *, exchange: stored.update(code=code, exchange=exchange))
     flow.complete_with_code("  the-code  ")
-    assert stored["code"] == "the-code" and flow.status() == "done"
+    assert stored == {"code": "the-code", "exchange": False} and flow.status() == "done"
 
 
 # --- the connect gate + tools -----------------------------------------------------------------------

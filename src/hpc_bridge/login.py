@@ -19,9 +19,11 @@ Two constraints are load-bearing:
   same set `globus-compute-endpoint login` requests) — with refresh tokens, so it is one browser
   round-trip for the lifetime of the install. Search is NOT requested: registry reads are anonymous
   for public entries; a `visible_to`-restricted registry would ask for it lazily via the same flow.
-  With stewards on (config.stewards), the exchange's scope joins it (`required_scopes`): a steward's
-  token is the one access token `exchange_token` refreshes from this login, so an existing login is
-  asked for that consent once.
+  The stewards' exchange is NOT in it either (since 2026-12-17; vault `Planned/Stewards.md` §8, B): its
+  consent is optional, a second login against the same app and store (`LoginFlow(exchange=True)`:
+  this set plus the exchange's scope), asked once a steward is about to be placed. Globus consent is
+  all-or-nothing per login, so a decline there stores nothing — and the login this set gave stays as
+  it was.
 
 Globus Auth allows native clients an implicit redirect to `localhost:<any-port>` (the SDK's own
 LocalServerLoginFlowManager relies on it), so nothing needs registering.
@@ -34,6 +36,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Literal
 
 LoginMode = Literal["browser", "paste"]
@@ -105,23 +108,22 @@ def login_expired(exc: BaseException | None) -> bool:
     return False
 
 
-def required_scopes(*, include_search: bool = False, stewards: bool | None = None) -> dict[str, list[str]]:
+def required_scopes(*, include_search: bool = False, exchange: bool = False) -> dict[str, list[str]]:
     """resource_server -> scopes to request in ONE consent. Default = the MINIMUM: exactly what a
     started endpoint hard-requires (Compute + Auth openid/manage_projects — from `credentials`,
-    resolved from the SDK so it tracks upstream; parity with `globus-compute-endpoint login`).
-    `include_search=True` adds Search read — only for a registry with non-public entries; public
-    entries are read anonymously, so it is not part of the default consent. `stewards`: whether the exchange's scope
-    joins (None: config.stewards(), the server's flag; False: the endpoint's floor alone, as the registry's health check
-    and `only_exchange_missing` read it)."""
-    from . import config
+    resolved from the SDK so it tracks upstream; parity with `globus-compute-endpoint login`), whatever the stewards'
+    flag: hpc-bridge's own login, and a complete one. `include_search=True` adds Search read — only for a registry with
+    non-public entries; public entries are read anonymously, so it is not part of the default consent. `exchange=True`:
+    the optional consent for the stewards' exchange (`LoginFlow(exchange=True)`) — this set plus the exchange's scope.
+    The set is the whole minimum again, not the exchange's scope alone: a Globus login always asks `openid`, and a
+    token for auth.globus.org with `openid` alone would replace the stored one that also holds `manage_projects`."""
     from .credentials import _required_scopes
 
     out = {rs: list(dict.fromkeys(scopes)) for rs, scopes in _required_scopes().items()}  # deduped, ordered
-    # with stewards on (config.stewards), the exchange's scope too: a steward's token comes from this one login (vault
-    # `Planned/Stewards.md` §8, A). An exchange of the user's own with no scope set needs none. The exchange's refresh
+    # the exchange's scope only for its own consent (vault `Planned/Stewards.md` §8, B): a steward's token comes from
+    # the login that consent stored. An exchange of the user's own with no scope set needs none. The exchange's refresh
     # token stays on this machine: the login node's copy holds the Compute and Auth records only (credentials).
-    on = config.stewards() if stewards is None else stewards
-    if on and (x := _exchange_scope()) is not None and x[1] not in out.setdefault(x[0], []):
+    if exchange and (x := _exchange_scope()) is not None and x[1] not in out.setdefault(x[0], []):
         out[x[0]].append(x[1])
     if include_search:
         out.setdefault("search.api.globus.org", [])
@@ -140,15 +142,16 @@ def exchange_token(app_factory: Callable | None = None) -> tuple[str, float | No
     """A freshly refreshed access token for the exchange (the stewards' credential, vault `Planned/Stewards.md` §8) and
     when it expires, from the stored login — the app's authorizer for the exchange's resource server, refreshed as
     `LoginFlow.check_stored_login(force_refresh=True)` does: one call to Globus Auth's token endpoint (network: call it
-    off the event loop). None when no exchange scope applies, when the stored login holds none (the user has not
-    consented to it), or when Globus Auth did not give one. Never prompts; never logs or raises the token."""
+    off the event loop). None when no exchange scope applies, when the stored login holds none (the user has not given
+    the optional consent: `LoginFlow(exchange=True)`), or when Globus Auth did not give one. Never prompts; never logs
+    or raises the token."""
     x = _exchange_scope()
     if x is None:
         return None
     rs, scope = x
     try:
-        app = (app_factory or _default_app_factory)(None)
-        if rs not in app.scope_requirements:   # stewards off: the stored login may still hold it (a flag flipped)
+        app = (app_factory or partial(_default_app_factory, exchange=True))(None)
+        if rs not in app.scope_requirements:   # (an app of a test's own)
             app.add_scope_requirements({rs: [scope]})
         # login_required() builds and caches the authorizers with the login-on-error handler OFF (as
         # check_stored_login): get_authorizer() below can never start the SDK's own stdin login
@@ -205,11 +208,15 @@ class LoginFlow:
     """The one in-flight login (per server process). `start()` is idempotent while a flow is live.
 
     `app_factory(manager)` builds the Globus app to log in with — the real one rides the Compute SDK
-    (see `_default_app_factory`); tests inject a fake. `mode_override` forces browser/paste."""
+    (see `_default_app_factory`); tests inject a fake. `mode_override` forces browser/paste. `exchange`: the optional
+    consent for the stewards' exchange (vault `Planned/Stewards.md` §8, B) — a second flow of its own, a login against
+    the same app and store asking `required_scopes(exchange=True)`; a decline, or no answer, stores nothing, and the
+    login hpc-bridge itself needs stays as it was."""
 
     app_factory: Callable | None = None
     mode_override: LoginMode | None = None
     ttl_s: float = FLOW_TTL_S
+    exchange: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _start: LoginStart | None = None
     _thread: threading.Thread | None = None
@@ -222,11 +229,18 @@ class LoginFlow:
 
     # ---- state ----------------------------------------------------------------------------------
 
+    def _app(self, manager):
+        """The Globus app this flow logs in with: a test's own (`app_factory`), else the real one — its scope set the
+        core login's, or with `exchange` the core set plus the stewards' exchange's (`required_scopes`)."""
+        if self.app_factory is not None:
+            return self.app_factory(manager)
+        return _default_app_factory(manager, exchange=True) if self.exchange else _default_app_factory(manager)
+
     def login_required(self) -> bool:
         """Non-prompting: does the stored credential satisfy every required scope? Errors (no
         storage.db, unreadable db) count as 'required' — the safe default for a first run."""
         try:
-            app = (self.app_factory or _default_app_factory)(None)
+            app = self._app(None)
             return bool(app.login_required())
         except Exception as exc:  # noqa: BLE001 - treat an unreadable credential as absent
             import sys
@@ -245,7 +259,7 @@ class LoginFlow:
         (`login_expired`), so only a new login helps. 'unchecked' (with why): no answer either way — no network,
         Globus unreachable, the stored login changed while it was read."""
         try:
-            app = (self.app_factory or _default_app_factory)(None)
+            app = self._app(None)
             # login_required() builds and caches every resource server's authorizer with the app's login-on-error
             # handler OFF, so get_authorizer() below returns those: it can never start the SDK's own stdin login
             if app.login_required():
@@ -267,6 +281,12 @@ class LoginFlow:
         with self._lock:
             self._expire_locked()
             return self._state
+
+    def waits_for_code(self) -> bool:
+        """A paste-back login of this flow waits for its one-time code (`complete_with_code`)."""
+        with self._lock:
+            self._expire_locked()
+            return self._state == "waiting" and self._start is not None and self._start.mode == "paste"
 
     def wait(self, timeout_s: float, poll_s: float = 0.25) -> str:
         """Block until the armed login leaves 'waiting' (done/failed/expired) or `timeout_s` passes;
@@ -321,7 +341,7 @@ class LoginFlow:
             url_ready.set()
 
         manager = CapturingLocalServerManager.build(on_url=on_url)
-        app = (self.app_factory or _default_app_factory)(manager)
+        app = self._app(manager)
 
         self._gen += 1
         gen = self._gen
@@ -362,7 +382,7 @@ class LoginFlow:
         from .login_flow_manager import paste_flow_url
 
         self._gen += 1
-        url, self._paste_client = paste_flow_url()
+        url, self._paste_client = paste_flow_url(exchange=self.exchange)
         self._state = "waiting"
         self._start = LoginStart(login_url=url, mode="paste", expires_at=time.monotonic() + self.ttl_s)
         if reason:
@@ -379,7 +399,7 @@ class LoginFlow:
             client = self._paste_client
             if client is None or self._state != "waiting" or (self._start and self._start.mode != "paste"):
                 raise RuntimeError("no paste-back login is waiting (or it expired) — call authenticate() first")
-        store_paste_tokens(client, code.strip())
+        store_paste_tokens(client, code.strip(), exchange=self.exchange)
         with self._lock:
             self._state = "done"
 
@@ -432,10 +452,11 @@ def globus_identity_label(*, fetch: bool = True) -> str | None:
     return _IDENTITY_LABEL
 
 
-def _default_app_factory(manager, *, stewards: bool | None = None):
+def _default_app_factory(manager, *, exchange: bool = False):
     """The REAL app: the Compute SDK's client id + token storage (so the endpoint can refresh what
     we obtain), our scope set, and — when given — our capturing loopback manager. With
-    manager=None it is a non-prompting instance for `login_required()` only. `stewards`: as `required_scopes`."""
+    manager=None it is a non-prompting instance for `login_required()` only. `exchange`: as `required_scopes` — the
+    optional consent's app, the same client and store with the stewards' exchange's scope too."""
     from globus_compute_sdk.sdk.auth.globus_app import DEFAULT_CLIENT_ID
     from globus_compute_sdk.sdk.auth.token_storage import get_token_storage
     from globus_sdk import GlobusAppConfig, NativeAppAuthClient, UserApp
@@ -454,22 +475,5 @@ def _default_app_factory(manager, *, stewards: bool | None = None):
                                      transport=RequestsTransport(http_timeout=CHECK_HTTP_TIMEOUT_S),
                                      retry_config=RetryConfig(max_retries=CHECK_MAX_RETRIES))
         app = UserApp(app_name=name, login_client=client, config=config)
-    app.add_scope_requirements(required_scopes(stewards=stewards))
+    app.add_scope_requirements(required_scopes(exchange=exchange))
     return app
-
-
-def only_exchange_missing(flow: LoginFlow) -> bool:
-    """Is the stored login short of the exchange's scope alone — every scope the endpoint needs held, the one the
-    stewards' exchange adds not (stewards on: a user who logged in before they were the default, or who declined that
-    one consent page)? Non-prompting: two local reads of the SDK's store. Only for the real app (a flow with no
-    `app_factory`); False on any doubt, so the needs-login answer keeps its general words."""
-    from . import config
-
-    if (not config.stewards() or not isinstance(flow, LoginFlow) or flow.app_factory is not None
-            or _exchange_scope() is None):   # (a flow of a test's own, or a stand-in: never second-guessed)
-        return False
-    try:
-        return (bool(_default_app_factory(None, stewards=True).login_required())
-                and not bool(_default_app_factory(None, stewards=False).login_required()))
-    except Exception:  # noqa: BLE001 - an unreadable store: say nothing more specific
-        return False

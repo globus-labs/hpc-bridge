@@ -252,16 +252,17 @@ def _ssh_left_note(app: AppCtx, old_eid: str, *, same: bool, queued: int, left: 
 
 def _login_notice(start: LoginStart, flow_error: str | None, *, facility: str | None = None,
                   waited_s: float | None = None, why: str | None = None,
-                  resume: str | None = "connect_facility") -> str:
+                  resume: str | None = "connect_facility", what: str = "A Globus login is needed") -> str:
     """The agent-facing instructions for a login, by mode. Same discipline as needs_preauth: relay
     the link, never ask for a password, never handle a token; in paste mode only a one-time code
     (not a token) passes through the chat. `why`: the reason a login is needed, when it is known. `resume`: the tool
     that carries on once the login landed; None — the call that asked (the startup gate's ensure_endpoint_up, run_shell,
-    or a reach tool through them) — says "this call"."""
+    or a reach tool through them) — says "this call". `what`: the opening words (the stewards' optional exchange
+    consent says its own: login_gate._exchange_consent)."""
     again, fresh = (f"call {resume} again", f"a new {resume}") if resume else ("make this call again", "the next call")
     for_what = f" before {facility!r} can be reached" if facility else ""
     why = why or "first use, or a stored credential missing a scope an endpoint needs"
-    head = f"A Globus login is needed{for_what} ({why}). "
+    head = f"{what}{for_what} ({why}). "
     tail = (" The login happens ONLY in the browser: never ask the user for a Globus password, and "
             "never paste the link into a shell.")
     prefix = f"({flow_error}) " if flow_error else ""

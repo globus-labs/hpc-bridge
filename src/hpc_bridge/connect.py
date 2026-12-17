@@ -645,7 +645,7 @@ async def _login_gate(app: AppCtx, facility: str, carried: str) -> str | Connect
     verdict = (await login_gate._stored_login(app.login_flow))[0] if app.login_flow is not None else "works"
     if app.login_flow is None or verdict not in ("missing", "expired"):
         return carried
-    why = login_gate.EXPIRED_WHY if verdict == "expired" else await login_gate._missing_why(app.login_flow)
+    why = login_gate.EXPIRED_WHY if verdict == "expired" else None
     start, status = await login_gate._start_login_and_wait(app.login_flow)
     if status != "done":
         return _needs_login_result(facility, start, app.login_flow.error,

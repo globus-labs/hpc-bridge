@@ -87,25 +87,27 @@ class CapturingLocalServerManager:
         )
 
 
-def paste_flow_url() -> tuple[str, object]:
+def paste_flow_url(*, exchange: bool = False) -> tuple[str, object]:
     """Start a native-app auth-code flow whose redirect is Globus's own 'copy this code' page. Returns
-    (authorize_url, client) — the client holds the PKCE verifier needed to exchange the code."""
+    (authorize_url, client) — the client holds the PKCE verifier needed to exchange the code. `exchange`: the
+    optional consent for the stewards' exchange (login.required_scopes)."""
     import globus_sdk
     from globus_compute_sdk.sdk.auth.globus_app import DEFAULT_CLIENT_ID
 
     from .login import required_scopes
 
-    scopes = [s for rs in required_scopes().values() for s in rs]
+    scopes = [s for rs in required_scopes(exchange=exchange).values() for s in rs]
     client = globus_sdk.NativeAppAuthClient(DEFAULT_CLIENT_ID)
     client.oauth2_start_flow(requested_scopes=scopes, refresh_tokens=True)
     return client.oauth2_get_authorize_url(), client
 
 
-def store_paste_tokens(client, code: str) -> None:
+def store_paste_tokens(client, code: str, *, exchange: bool = False) -> None:
     """Exchange a pasted one-time code and store the tokens where the Compute SDK (and the seeding)
     read them. Prefer the app's VALIDATING storage (it enforces the SDK's unchanging-identity check,
     so a paste login as a different Globus identity is refused like a browser login would be);
-    fall back to the raw SQLite storage only if the SDK's private attribute isn't there."""
+    fall back to the raw SQLite storage only if the SDK's private attribute isn't there. `exchange`: the code is the
+    optional exchange consent's (its app's scope set validates it)."""
     from globus_compute_sdk.sdk.auth.token_storage import get_token_storage
 
     from .login import _default_app_factory
@@ -113,7 +115,7 @@ def store_paste_tokens(client, code: str) -> None:
     token_response = client.oauth2_exchange_code_for_tokens(code)
     storage = None
     try:
-        app = _default_app_factory(None)
+        app = _default_app_factory(None, exchange=True) if exchange else _default_app_factory(None)
         # the VALIDATING storage first (unchanging-identity / scope checks), the raw one only as a fallback (B-01)
         storage = getattr(app, "token_storage", None) or getattr(app, "_token_storage", None)
     except Exception:  # noqa: BLE001

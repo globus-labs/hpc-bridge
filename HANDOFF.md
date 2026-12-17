@@ -53,9 +53,11 @@ the jail (`queued_check_relaunch` reads it too). Bundles: the main checkout's `a
   (`run._scenario_server_env`: stewards profiles on with telemetry off; elsewhere off); the live runner pins
   `HPC_BRIDGE_STEWARDS=0` (`live/run.py` `PINNED`), as do the one-off live checks. A steward leg for the runner would
   need the exchange consent in the maintainer's token store first.
-- Review round 1 (#390): a login short of the exchange's scope alone answers `needs_login` with its own reason
-  (`config.EXCHANGE_CONSENT_WHY`: all-or-nothing consent, and `HPC_BRIDGE_STEWARDS=0` as the way out) — the consent
-  stays required; making it optional is the user's call. Stewards off reaches no steward but `close_ended`. An
+- The exchange consent is OPTIONAL since 2026-12-17 (the dependency-risk review; vault `Planned/Stewards.md` §8, B):
+  never in the login, a second login of its own (`LoginFlow(exchange=True)`), asked once per server at the first
+  placement with no token (`login_gate.ask_exchange_consent`), or by `authenticate(stewards=True)`; a decline means
+  `no_exchange_consent` and nothing else. Needs one real login on the maintainer's machine to prove the browser page and
+  the paste link live. Stewards off reaches no steward but `close_ended`. An
   `AppCtx` built without the flags reads them (so CI's `=0` leg is really off). The one-off live checks force
   stewards off; the registry health check asks only the endpoint's scopes.
 - After the merge: a release, so the default reaches users; then `hpc-bridge dashboard --serve` to see the page.

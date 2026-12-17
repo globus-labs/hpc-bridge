@@ -275,6 +275,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         scratch_root=scratch,
         charge_factor=config.charge_factor(),
         login_flow=LoginFlow(),
+        exchange_flow=LoginFlow(exchange=True),   # the stewards' optional consent: asked once, never in the login
         # the startup pin's default terms (registry or preset; recorded only by a pin that succeeded); None unpinned
         terms_origin=binding._PINNED_ORIGIN.get(config.machine() or ""),
         pinned_machine=binding.pinned_id(),   # its facility key, however HPC_BRIDGE_MACHINE spelled it
@@ -779,9 +780,12 @@ async def _ensure_endpoint_up(
 def _said_landed(app: AppCtx, out: _Noticed) -> _Noticed:
     """The answer of a call that waited for a Globus login (login_gate._login_for) opens with who it landed as, once
     (security review B-02: a foreign identity completing the link is seen at once). run_batch's and submit_job's own
-    ensure-ups leave it for their answers (`_say_env`)."""
+    ensure-ups leave it for their answers (`_say_env`). And it ends with the one ask for the stewards' optional
+    exchange consent, when its placement asked it (login_gate.take_consent_note), once."""
     if landed := login_gate.take_landed(app):
         out.notice = landed + (out.notice or "")
+    if asked := login_gate.take_consent_note(app):
+        out.notice = f"{out.notice} {asked}" if out.notice else asked
     return out
 
 
@@ -2032,7 +2036,8 @@ async def _list_facilities(query: str = "") -> list[CatalogSummary]:
         raise
 
 
-async def authenticate(ctx: Context, force: bool = False, mode: LoginMode | None = None) -> LoginStatus:
+async def authenticate(ctx: Context, force: bool = False, mode: LoginMode | None = None,
+                       stewards: bool = False) -> LoginStatus:
     """Log in to Globus from the terminal — the ONE credential hpc-bridge needs (it covers computing,
     starting an endpoint, and reading the facility registry). Normally you don't call this: a
     connect_facility that needs it returns phase="needs_login" with the same link. Call it to log in
@@ -2042,15 +2047,20 @@ async def authenticate(ctx: Context, force: bool = False, mode: LoginMode | None
     this process receives the result — nothing to paste; just call connect_facility again afterwards.
     `login_mode="paste"` (remote/headless sessions): Globus shows a one-time code — ask the user to
     paste it and call complete_login(code). `mode="paste"` forces paste mode (e.g. no browser on this
-    machine). Never ask for a Globus password."""
-    return await _heartbeat(ctx, login_gate._authenticate(ctx.request_context.lifespan_context, force=force, mode=mode),
+    machine). Never ask for a Globus password.
+
+    stewards=True asks instead the OPTIONAL consent for the exchange job stewards report through (only when a notice
+    said how to turn them on): one Globus consent page; declining it changes nothing else."""
+    return await _heartbeat(ctx, login_gate._authenticate(ctx.request_context.lifespan_context, force=force, mode=mode,
+                                                          stewards=stewards),
                             "authenticate (waiting for the Globus login)")
 
 
 async def complete_login(code: str, ctx: Context) -> LoginStatus:
     """Finish a paste-mode Globus login with the one-time authorization code the user pasted (from
     the page Globus showed after they approved). Single-use and short-lived — not a password, not a
-    token. Only needed when authenticate()/connect_facility reported login_mode="paste"."""
+    token. Only needed when authenticate()/connect_facility reported login_mode="paste", or a notice's link for the
+    stewards' optional consent said to paste its code here."""
     return await login_gate._complete_login(ctx.request_context.lifespan_context, code)
 
 
@@ -5905,6 +5915,8 @@ async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, co
                                       campaign_id=campaign_id, agent_id=agent.id, exclude_jobs=exclude_jobs)
     if out.phase == "needs_confirmation" and (beside := earlier.handoff_note(app)):
         out.notice = beside + (out.notice or "")
+    if asked := login_gate.take_consent_note(app):   # its pool's placement asked the stewards' optional consent
+        out.notice = f"{out.notice} {asked}" if out.notice else asked
     return out
 
 

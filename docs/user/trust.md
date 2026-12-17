@@ -3,8 +3,8 @@
 ## What hpc-bridge holds, and what it never handles
 
 - **One credential: a Globus login** on the machine where your agent runs ([The Globus login](login.md)). After the
-  one-time setup, every command carries a scoped Globus token, never SSH material. The same login also covers the
-  Academy exchange the stewards report through (one consent page of its own).
+  one-time setup, every command carries a scoped Globus token, never SSH material. The Academy exchange the stewards
+  report through needs one optional consent of its own, asked separately; declining it changes nothing else.
 - **SSH is key-only and used once,** to set up the endpoint on an SSH facility (and again only for a teardown). A
   facility that runs its own endpoint needs no SSH at all.
 - **Passwords never pass through the agent.** A facility that asks for a one-time code (TOTP or a Duo passcode) at
