@@ -50,9 +50,10 @@ the jail (`queued_check_relaunch` reads it too). Bundles: the main checkout's `a
   opt-outs.
 - CI's second unit and harness legs now run with `HPC_BRIDGE_STEWARDS=0`. Both conftests refuse (and fail the session
   on) a lookup of the hosted exchange or Globus. The fake-cluster cells set the flags explicitly
-  (`run._scenario_server_env`: stewards profiles on with telemetry off; elsewhere off); the live runner pins
-  `HPC_BRIDGE_STEWARDS=0` (`live/run.py` `PINNED`), as do the one-off live checks. A steward leg for the runner would
-  need the exchange consent in the maintainer's token store first.
+  (`run._scenario_server_env`: stewards profiles on with telemetry off; elsewhere off), as do the one-off live
+  checks. The live runner tests what ships (#382): stewards on by default (the product's default; `--no-stewards` for
+  the old pin), telemetry riding them unless the maintainer's own `HPC_BRIDGE_TELEMETRY=0`; its sweeps need the
+  exchange consent in the maintainer's token store (`python -m live.run --globus-login`).
 - Review round 1 (#390): a login short of the exchange's scope alone answers `needs_login` with its own reason
   (`config.EXCHANGE_CONSENT_WHY`: all-or-nothing consent, and `HPC_BRIDGE_STEWARDS=0` as the way out) — the consent
   stays required; making it optional is the user's call. Stewards off reaches no steward but `close_ended`. An

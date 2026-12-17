@@ -104,8 +104,9 @@ class HpcBridge:
 
     def new_app(self) -> Any:
         """A fresh session, its stewards and node telemetry as the server reads them (config.stewards and
-        config.telemetry, their one readers): from HPC_BRIDGE_STEWARDS, which run.isolate sets before any worker starts
-        — 0 (run.PINNED), or 1 with `--stewards` — and HPC_BRIDGE_TELEMETRY, which rides them (on by default)."""
+        config.telemetry, their one readers): from HPC_BRIDGE_STEWARDS, which run.isolate settles before any worker
+        starts — the product's default (on) unless `--no-stewards` (0) — and HPC_BRIDGE_TELEMETRY, which rides them
+        (on by default; the maintainer's own 0 kept)."""
         from hpc_bridge import config
         from hpc_bridge.endpoint import EndpointCLI
         from hpc_bridge.facility.local import LocalFacility

@@ -71,15 +71,12 @@ OVERRIDES = ("HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_ENDPOINT_NAME", "HPC_BRIDGE_M
              "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_ROUTE", "HPC_BRIDGE_PARTITION", "HPC_BRIDGE_SSH_CONTROL_PERSIST",
              "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY", "HPC_BRIDGE_SCRATCH", "HPC_BRIDGE_REMOTE_VENV",
              "HPC_BRIDGE_CATALOG_FILE", "HPC_BRIDGE_CHARGE_FACTOR",
-             # a sweep's stewards are its `--stewards` alone (set again by `isolate`), on the hosted exchange, with
-             # no test-only token clock or carrier floor
+             # a sweep's stewards are the runner's alone (`isolate`: the product's default, on since 0.1.36, unless
+             # `--no-stewards`), on the hosted exchange, with no test-only token clock or carrier floor.
+             # HPC_BRIDGE_TELEMETRY is NOT here: node telemetry rides the stewards at the product's default (on), and
+             # the maintainer's own HPC_BRIDGE_TELEMETRY=0 is honoured
              "HPC_BRIDGE_STEWARDS", "HPC_BRIDGE_EXCHANGE_URL", "HPC_BRIDGE_EXCHANGE_SCOPE",
              "HPC_BRIDGE_STEWARD_TEST_TOKEN_S", "HPC_BRIDGE_STEWARD_TEST_HOST_GB")
-# Settings the runner pins, whatever the maintainer's environment says. Stewards and node telemetry are on by default
-# since 2026-12-16; the runner's routes were proven with them off, and with them off its Globus login asks only the
-# endpoint's scopes and no block's config carries a steward. The steward leg is the stewards sweep's: `--stewards`
-# sets HPC_BRIDGE_STEWARDS=1 in its place (`isolate`).
-PINNED = {"HPC_BRIDGE_STEWARDS": "0"}
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_PUBLIC, EXIT_GIT, EXIT_INTERRUPTED = 0, 1, 2, 3, 4, 130
 
 
@@ -91,14 +88,17 @@ def default_root() -> Path:
     return base / "hpcb-live"
 
 
-def isolate(root: Path, shared: str, *, stewards: bool = False) -> None:
+def isolate(root: Path, shared: str, *, stewards: bool | None = None) -> None:
     """The runner's own hpc-bridge state and plugin data, always, under `root`: HPC_BRIDGE_STATE_DIR (with
     HPC_BRIDGE_TEST_GUARD=1 hpc-bridge refuses its default, ~/.hpc-bridge, outright should anything unset it) and
     CLAUDE_PLUGIN_DATA (the registry's cache: a brought cluster's probe reads the registry first) — but the
     maintainer's SSH sign-ins shared: HPC_BRIDGE_SSH_CONTROL_DIR=`shared` (PR #322; older code ignores it). The
-    overrides go, and the PINNED settings are set. HPC_BRIDGE_STEWARDS is `--stewards`'s, 1 or 0 (PINNED), before
-    anything reads it: the workers inherit it, and hpc-bridge reads it once, as its server starts (`server.STEWARDS`;
-    the runner's session, `config.stewards`), and in its login's scopes."""
+    overrides go. The stewards are the runner's, before anything reads them — whatever the maintainer's shell says:
+    `stewards` None, the product's default (HPC_BRIDGE_STEWARDS unset: on since 0.1.36, so the runner tests what
+    ships); False (`--no-stewards`) 0; True 1 (the rotation check, which needs them whatever the default). The workers
+    inherit it, and hpc-bridge reads it once, as its server starts (`server.STEWARDS`; the runner's session,
+    `config.stewards`), and in its login's scopes. Node telemetry rides them as the product has it (on with them; the
+    maintainer's own HPC_BRIDGE_TELEMETRY=0 kept)."""
     state = root / "state"
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["HPC_BRIDGE_STATE_DIR"] = str(state)
@@ -107,9 +107,15 @@ def isolate(root: Path, shared: str, *, stewards: bool = False) -> None:
     os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
     for k in OVERRIDES:
         os.environ.pop(k, None)
-    os.environ.update(PINNED)
-    if stewards:   # the stewards sweep: its stewards on
-        os.environ["HPC_BRIDGE_STEWARDS"] = "1"
+    if stewards is not None:
+        os.environ["HPC_BRIDGE_STEWARDS"] = "1" if stewards else "0"
+
+
+def stewards_on() -> bool:
+    """Whether hpc-bridge's stewards are on, as it reads them (config.stewards, its one reader): after `isolate`."""
+    from hpc_bridge import config
+
+    return config.stewards()
 
 
 LOCK_FILE = "sweep.lock"
@@ -274,7 +280,10 @@ _SKIP_WORDS = {public.NO_HOST: "no ssh_host for it in live/facilities.local.yaml
                public.NOT_CONFIGURED: "no runs block for this route in live/facilities.local.yaml"}
 
 
-def describe(p: Planned, *, stewards: bool = False) -> str:
+def describe(p: Planned, *, stewards: bool = False, watch: bool = False) -> str:
+    """One plan line. A runs block with `stewards` on (the product's default) says what its steward should do and what
+    the stewards do to its bill (`steward_checks.bill_words`: nothing but the block memory, at the same rate); `watch`
+    (`--stewards`) adds the SSH route's tiny job."""
     head = f"  {p.facility.id:<11} {p.route.name:<9} {p.level:<9}"
     if p.skip == public.PAUSED:
         return f"{head} skipped: paused: {p.facility.paused}"
@@ -289,13 +298,15 @@ def describe(p: Planned, *, stewards: bool = False) -> str:
             return line
         ssh = p.target.kind != "facility"
         pad = " " * 34
-        if ssh:
+        if watch and ssh:
             j = a.cfg.the_job()
             line += (f"\n{pad}+ one job: {j.partition or part}, {j.cores} core{'s' if j.cores != 1 else ''}"
                      + (f", {j.gpus} GPU" if j.gpus else "") + (f", {j.memory_gb:g} GB" if j.memory_gb else "")
-                     + f", {j.walltime}, cap {j.cap}: `{steward_checks.JOB_COMMAND}`, its steward's start and exit")
+                     + f", {j.walltime}, cap {j.cap}: `{steward_checks.JOB_COMMAND}`, its steward's start and exit "
+                     "(asked as without stewards: a steward never changes a job's request)")
         e = steward_checks.expect(p.target.entry, a.cfg, a.partition, ssh=ssh)
-        return line + f"\n{pad}expected: {steward_checks.expect_words(e, ssh=ssh)}"
+        return (line + f"\n{pad}expected: {steward_checks.expect_words(e, ssh=ssh and watch)}"
+                + f"\n{pad}bill: {steward_checks.bill_words(e)}")
 
     if p.target.kind == "facility":
         return f"{head} attach to the facility's endpoint, then detach (zero SSH)"
@@ -541,16 +552,16 @@ def print_steward_budget(rows: Sequence[steward_checks.Planned], out: Callable[[
 
 
 def consent_line(root: Path) -> str:
-    """Whether hpc-bridge's stored Globus login holds what a stewards sweep needs (the exchange's scope joins it with
-    stewards on: vault Planned/Stewards.md §8) — a local read of the token store — and, when not, the one command the
+    """Whether hpc-bridge's stored Globus login holds what a sweep with stewards on needs (the exchange's scope joins
+    it: vault Planned/Stewards.md §8) — a local read of the token store — and, when not, the one command the
     maintainer runs in their own terminal (a browser opens Globus's consent page). The runner never runs it."""
     if not globus_login_required():
-        return "Globus login: holds every scope a stewards sweep needs (the Academy exchange's included)."
+        return "Globus login: holds every scope a sweep with stewards on needs (the Academy exchange's included)."
     py = shlex.quote(sys.executable)
-    cmd = (f"cd {shlex.quote(str(CHECKOUT))} && PYTHONPATH=src:. {py} -m live.run --stewards --level runs "
-           f"--globus-login --root {shlex.quote(str(root))}")
-    return ("Globus login: it lacks a scope a stewards sweep needs (with stewards on, hpc-bridge's login also asks "
-            "for the Academy exchange's: a consent page names it). Consent once, in your own terminal: " + cmd)
+    cmd = (f"cd {shlex.quote(str(CHECKOUT))} && PYTHONPATH=src:. {py} -m live.run --globus-login "
+           f"--root {shlex.quote(str(root))}")
+    return ("Globus login: it lacks a scope a sweep with stewards on needs (hpc-bridge's login also asks for the "
+            "Academy exchange's: a consent page names it). Consent once, in your own terminal: " + cmd)
 
 
 def globus_sign_in(*, stewards: bool, ask: Callable[[str], str] = input, out: Callable[[str], None] = print,
@@ -906,12 +917,18 @@ def _parser() -> argparse.ArgumentParser:
                     help="offer your own `ssh <alias> true` only where your ssh config keeps its master at least this "
                          f"long (default {signin.MIN_PERSIST_H:g}); else hpc-bridge's 24 h line")
     ap.add_argument("--stewards", action="store_true",
-                    help="with --level runs: hpc-bridge's stewards on (HPC_BRIDGE_STEWARDS=1) — each route's block, "
-                         "and on an SSH route one tiny job, watched through its steward; the results stay LOCAL "
-                         "(<root>/stewards/: nothing is published)")
+                    help="with --level runs: the stewards sweep — each route's block, and on an SSH route one tiny "
+                         "job (billed, its own cap), watched through its steward; the results stay LOCAL "
+                         "(<root>/stewards/: nothing is published). The stewards themselves are on in every sweep, "
+                         "as hpc-bridge ships them")
+    ap.add_argument("--no-stewards", action="store_true",
+                    help="hpc-bridge's stewards OFF (HPC_BRIDGE_STEWARDS=0, node telemetry with them), as the runner "
+                         "ran before 0.1.36: no block carries a steward and the Globus login asks only the "
+                         "endpoint's scopes. Default: the product's (on)")
     ap.add_argument("--globus-login", action="store_true",
                     help="sign in to Globus through hpc-bridge's own login, in your own terminal, with the scopes "
-                         "this sweep needs (with --stewards: the Academy exchange's too); nothing else runs")
+                         "this sweep needs (with stewards on, the default: the Academy exchange's too); nothing else "
+                         "runs")
     ap.add_argument("--manifest", type=Path, default=manifest.MANIFEST, help=argparse.SUPPRESS)
     ap.add_argument("--local", type=Path, default=manifest.LOCAL, help=argparse.SUPPRESS)
     return ap
@@ -929,6 +946,9 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
         return EXIT_REFUSED
     if a.jobs < 1:
         print(f"--jobs {a.jobs}: at least 1 (the facilities run at once, each in a worker of its own).")
+        return EXIT_REFUSED
+    if a.stewards and a.no_stewards:
+        print("--stewards watches the stewards; --no-stewards turns them off: one or the other.")
         return EXIT_REFUSED
     if a.stewards and a.level != "runs":
         print("--stewards watches the runs level's blocks and jobs: give --level runs too.")
@@ -948,9 +968,11 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     except signin.ControlDirError as exc:
         print(exc)
         return EXIT_REFUSED
-    isolate(root, shared, stewards=a.stewards)
+    # the product's default (on) unless --no-stewards; --stewards, which watches them, says on outright
+    isolate(root, shared, stewards=False if a.no_stewards else (True if a.stewards else None))
+    on = stewards_on()
     if a.globus_login:
-        return globus_sign_in(stewards=a.stewards, ask=ask)
+        return globus_sign_in(stewards=on, ask=ask)
     try:
         entries = manifest.seed_entries()
         facilities = manifest.load_manifest(a.manifest, registry={k: tuple(e.routes()) for k, e in entries.items()})
@@ -979,9 +1001,12 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
         except runs.LedgerError as exc:
             print(exc)
             return EXIT_REFUSED
-    print(f"hpc-bridge live sweep: level {a.level}{' with stewards ON' if a.stewards else ''}; the runner's dir {root}")
+    how = (" (--no-stewards)" if a.no_stewards else " (--stewards: each route watched through them)" if a.stewards
+           else " (the product's default)")
+    print(f"hpc-bridge live sweep: level {a.level}; hpc-bridge's stewards {'ON' if on else 'OFF'}{how}; the runner's "
+          f"dir {root}")
     for p in plan:
-        print(describe(p, stewards=a.stewards))
+        print(describe(p, stewards=on, watch=a.stewards))
     rows = steward_rows(plan) if a.stewards else []
     if a.stewards:
         print_steward_budget(rows)
@@ -1005,7 +1030,7 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
               f"leave a route out (--only). {'Nothing would run.' if a.dry_run else 'Nothing was run.'}")
         if not a.dry_run:
             return EXIT_REFUSED
-    if a.stewards and (a.dry_run or not globus_login_required()):   # a sweep without it says so once, below
+    if on and (a.dry_run or not globus_login_required()):   # a sweep without it says so once, below
         print(consent_line(root))
     if a.dry_run:
         if hosts:
@@ -1035,7 +1060,7 @@ def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facili
     branch's worktree, the sign-in round, the one clock reading, the facilities' workers (live/workers.py), then the
     results, written once."""
     if globus_login_required():
-        if a.stewards:
+        if stewards_on():   # the exchange's scope joins the endpoint's: the one consent, in the maintainer's terminal
             print(consent_line(root) + " Nothing was run.")
         else:
             print("No Globus login is stored (or it lacks a scope hpc-bridge needs): every route needs it. Log in "

@@ -1,10 +1,11 @@
-"""The `--stewards` sweep: the runs level with hpc-bridge's stewards on (vault `Planned/Stewards.md`; what a sweep
-found: `Planned/Stewards - live sweep 2026-12.md`). Its question: can stewards become the default?
+"""The `--stewards` sweep: the runs level with hpc-bridge's stewards on, each route watched through them (vault
+`Planned/Stewards.md`; what a sweep found: `Planned/Stewards - live sweep 2026-12.md`). Its first question — can
+stewards become the default? — is answered (0.1.36); every runner sweep now has them on, as the product ships them.
 
-With `--stewards` the runner sets HPC_BRIDGE_STEWARDS=1 for every hpc-bridge call it makes in-process, the way the
-product reads it: once, at server start (`server.STEWARDS`, which `HpcBridge.new_app` carries as `AppCtx.stewards`),
-and `login.required_scopes` asks the exchange's scope with it (Stewards.md §8). Each route that passes `runs` is then
-also watched (`Witness`):
+With `--stewards` the runner sets HPC_BRIDGE_STEWARDS=1 for every hpc-bridge call it makes in-process (without it, the
+product's default: on, unless `--no-stewards`), the way the product reads it: once, at server start
+(`server.STEWARDS`; the runner's session, `HpcBridge.new_app`, reads `config.stewards`), and `login.required_scopes`
+asks the exchange's scope with it (Stewards.md §8). Each route that passes `runs` is then also watched (`Witness`):
 
 1. **The block's steward** (`watch_block`, once the block ran its command): its placement as the ledger records it
    (`steward_box`: a mailbox, or why none — `small`, `unreachable`, `not_rendered`, `installing` …); where placed, its
@@ -35,6 +36,7 @@ import asyncio
 import calendar
 import contextlib
 import json
+import math
 import re
 import shlex
 import time
@@ -75,13 +77,18 @@ class Expect:
     yardstick), in the scheduler's MB as the product's footprint rule reads them (`stewards.footprint_ok`): the
     block's memory against a block's floor (stewards.BLOCK_MIN_MEM_MB: a job's 1000 MB beside the block's worker
     pool), the job's against the 1000 MB a job needs to carry its node's steward process (stewards.STEWARD_MIN_MEM_MB),
-    the registry's `node_exchange` and whether it names a proxy."""
+    the registry's `node_exchange` and whether it names a proxy. And what the stewards do to the block's bill: its
+    memory without them (`block_default_mb`) and, where they raise it to the partition's block memory, the rate it
+    bills at with and without (`block_rate`, the product's rate rule; `block_rate_same`: they agree)."""
     block_footprint: bool | None
     block_memory_mb: float | None
     job_carries: bool | None
     job_memory_mb: float | None
     node_exchange: str | None
     node_proxy: bool
+    block_default_mb: float | None = None
+    block_rate: str | None = None
+    block_rate_same: bool | None = None
 
 
 def _shape(entry: Any, partition: str | None) -> Any:
@@ -90,29 +97,46 @@ def _shape(entry: Any, partition: str | None) -> Any:
     return resources.shape_of(getattr(getattr(entry, "defaults", None), "partitions", None), partition)
 
 
-def _memory_mb(entry: Any, shape: Any, *, whole: bool | None, cores: int | None, memory_gb: float | None,
-               block: bool = False, ssh: bool = True) -> float | None:
+def _memory_mb(shape: Any, *, whole: bool | None, cores: int | None, memory_gb: float | None) -> float | None:
     """A node's memory in the scheduler's MB, as the footprint rule reads it (`stewards.node_memory_mb`'s rule): whole
-    nodes, the partition's node; a memory stated, the MB it is asked as; else its cores' default, exactly. A block
-    (`block`) that states none asks its partition's block memory where the product does with stewards on
-    (`resources.with_block_memory`: Delta's and Expanse's 2000 MB; a facility template's in whole GB). None: not
+    nodes, the partition's node; a memory stated, the MB it is asked as; else its cores' default, exactly. None: not
     known."""
     from hpc_bridge import resources
 
-    n = int(cores or 1)
-    if block and not whole and memory_gb is None and shape is not None and shape.block_memory_mb:
-        scheduler = getattr(getattr(entry, "compute", None), "scheduler", None) or "slurm"
-        size = resources.effective({resources.CORES: n, resources.WHOLE: False}, shape, channel="ssh",
-                                   scheduler=scheduler)
-        size = resources.with_block_memory(size, shape, scheduler, whole=not ssh)
-        memory_gb, n = size.send_mem, int(size.cores or n)
     if whole:
         node = getattr(shape, "memory_gb", None)
         return float(node) * 1024 if node else None
     if memory_gb:
         return float(resources.mem_mb(float(memory_gb)))
-    mb = resources.default_memory_mb(n, shape)
+    mb = resources.default_memory_mb(int(cores or 1), shape)
     return float(mb) if mb is not None else None
+
+
+def _block_memory(entry: Any, shape: Any, *, cores: int | None,
+                  ssh: bool) -> tuple[float | None, float | None, str | None, bool | None]:
+    """A slice block's memory in MB as the product asks it with stewards on, and without; and, where the two differ,
+    the rate each bills at (`resources.rate_of`) and whether they agree. With stewards on, a block that states no
+    memory asks its partition's block memory (`resources.with_block_memory`: Delta's and Expanse's 2000 MB on one
+    core; a facility template's in whole GB) — only where that rule shows the rate the same, so a steward never moves
+    the bill. (with, without, the rate, the same)."""
+    from hpc_bridge import resources
+
+    n = int(cores or 1)
+    without = _memory_mb(shape, whole=False, cores=n, memory_gb=None)
+    if shape is None or not shape.block_memory_mb:
+        return without, without, None, None
+    scheduler = getattr(getattr(entry, "compute", None), "scheduler", None) or "slurm"
+    size = resources.effective({resources.CORES: n, resources.WHOLE: False}, shape, channel="ssh",
+                               scheduler=scheduler)
+    raised = resources.with_block_memory(size, shape, scheduler, whole=not ssh)
+    if raised is size or not raised.send_mem:
+        return without, without, None, None
+    before, after = resources.rate_of(size, shape, scheduler), resources.rate_of(raised, shape, scheduler)
+    same = (before is not None and after is not None and before[1] == after[1]
+            and math.isclose(before[0], after[0], abs_tol=1e-9))
+    rate = (f"{after[0]:g} {after[1]} an hour" if same and after is not None else
+            f"{before[0] if before else '?'} → {after[0] if after else '?'} an hour")
+    return float(resources.mem_mb(float(raised.send_mem))), without, rate, same
 
 
 def expect(entry: Any, cfg: RunsConfig, partition: str | None, *, ssh: bool) -> Expect:
@@ -121,16 +145,36 @@ def expect(entry: Any, cfg: RunsConfig, partition: str | None, *, ssh: bool) -> 
 
     shape = _shape(entry, partition)
     whole = cfg.whole_node if cfg.whole_node is not None else (getattr(shape, "kind", None) == "whole_node" or None)
-    bmem = _memory_mb(entry, shape, whole=whole, cores=cfg.cores, memory_gb=None, block=True, ssh=ssh)
+    rate: str | None = None
+    same: bool | None = None
+    if whole:
+        bmem = bdef = _memory_mb(shape, whole=True, cores=cfg.cores, memory_gb=None)
+    else:
+        bmem, bdef, rate, same = _block_memory(entry, shape, cores=cfg.cores, ssh=ssh)
     block = True if whole else (None if bmem is None else bmem >= stewards.floor_mb(block=True))
     job = cfg.the_job()
     jshape = _shape(entry, job.partition or partition)
     jwhole = getattr(jshape, "kind", None) == "whole_node" or None
-    jmem = _memory_mb(entry, jshape, whole=jwhole, cores=job.cores, memory_gb=job.memory_gb) if ssh else None
+    jmem = _memory_mb(jshape, whole=jwhole, cores=job.cores, memory_gb=job.memory_gb) if ssh else None
     carries = (True if jwhole else (None if jmem is None else jmem >= stewards.STEWARD_MIN_MEM_MB)) if ssh else None
     compute = getattr(entry, "compute", None)
     return Expect(block, bmem, carries, jmem, getattr(compute, "node_exchange", None),
-                  bool(getattr(compute, "node_proxy", None)))
+                  bool(getattr(compute, "node_proxy", None)), bdef, rate, same)
+
+
+def bill_words(e: Expect) -> str:
+    """The dry run's line of what the stewards do to the block's bill: nothing, but for the block memory a one-core
+    block asks where the product's rule shows its rate the same (`_block_memory`). A job is asked as it would be
+    without them: a steward never changes a job's request."""
+    if e.block_rate is not None:
+        if e.block_rate_same:
+            return (f"block memory {e.block_default_mb:g} → {e.block_memory_mb:g} MB with stewards (the partition's "
+                    f"block memory), at the same rate, {e.block_rate}: the bill unchanged")
+        return (f"block memory {e.block_default_mb:g} → {e.block_memory_mb:g} MB with stewards, and the rate MOVES "
+                f"({e.block_rate}): look before running")
+    if e.block_memory_mb is None:
+        return "no memory added by the stewards (the block's memory not known): the bill as without them"
+    return f"no memory added by the stewards (the block holds {e.block_memory_mb:g} MB): the bill as without them"
 
 
 def expect_words(e: Expect, *, ssh: bool) -> str:

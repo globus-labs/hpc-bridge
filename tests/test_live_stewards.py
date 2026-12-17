@@ -602,8 +602,15 @@ def test_the_dry_runs_expectations_come_from_the_registry():
     assert small.block_footprint is False and small.block_memory_mb == 1000
     assert "small" in steward_checks.expect_words(small, ssh=True)
     delta = entries["delta"].route("personal")
-    # a one-core block asks its partition's block memory, as the product does with stewards on (#383): 2000 MB
-    assert steward_checks.expect(delta, one_core, "cpu", ssh=True).block_memory_mb == 2000
+    # a one-core block asks its partition's block memory, as the product does with stewards on (#383): 2000 MB, only
+    # where the product's rate rule bills it the same — the one thing a steward changes in a block's request
+    raised = steward_checks.expect(delta, one_core, "cpu", ssh=True)
+    assert raised.block_memory_mb == 2000 and raised.block_default_mb == 1000 and raised.block_rate_same is True
+    said = steward_checks.bill_words(raised)
+    assert "1000 → 2000 MB with stewards" in said and "at the same rate" in said and "the bill unchanged" in said
+    assert "the bill as without them" in steward_checks.bill_words(one)   # Anvil: nothing added
+    # a facility template takes whole GB: on Delta's `cpu` 2 GB would bill 2048 MB's share, so nothing is added there
+    assert steward_checks.expect(delta, one_core, "cpu", ssh=False).block_rate is None
     assert steward_checks.expect(expanse, one_core, "shared", ssh=True).block_footprint is True
     tiny = manifest.RunsConfig(cap=manifest.Cap(0.09, "GPU-hours"), cores=5, gpus=1,
                                job=manifest.JobConfig(cores=1, gpus=1))
@@ -672,19 +679,42 @@ def test_the_flag_reaches_hpc_bridge_as_the_product_reads_it(tmp_path, monkeypat
     from hpc_bridge import config
 
     assert config.stewards() is True
-    run.isolate(tmp_path, str(tmp_path / "cm"))          # without --stewards: off (run.PINNED), whatever the shell had
-    assert os.environ["HPC_BRIDGE_STEWARDS"] == "0" and config.stewards() is False
-    assert run.PINNED["HPC_BRIDGE_STEWARDS"] == "0"
+    # by default the product's own default (on since 0.1.36): the variable dropped, whatever the shell had ("x", "0")
+    run.isolate(tmp_path, str(tmp_path / "cm"))
+    assert "HPC_BRIDGE_STEWARDS" not in os.environ and config.stewards() is config.STEWARDS_DEFAULT is True
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "0")
+    run.isolate(tmp_path, str(tmp_path / "cm"))
+    assert run.stewards_on() is True
+    run.isolate(tmp_path, str(tmp_path / "cm"), stewards=False)   # --no-stewards
+    assert os.environ["HPC_BRIDGE_STEWARDS"] == "0" and config.stewards() is False and run.stewards_on() is False
     # the runner's session carries the flag as hpc-bridge reads it (config.stewards, from what isolate set) — never a
-    # reading this process's server took at its import, before isolate (stewards are on by default)
+    # reading this process's server took at its import, before isolate
     from hpc_bridge import server
 
     monkeypatch.setattr(server, "STEWARDS", True)
     assert connects.HpcBridge().new_app().stewards is False
-    run.isolate(tmp_path, str(tmp_path / "cm"), stewards=True)
+    run.isolate(tmp_path, str(tmp_path / "cm"))
     monkeypatch.setattr(server, "STEWARDS", False)
     app = connects.HpcBridge().new_app()
     assert app.stewards is True and app.telemetry is config.telemetry()
+
+
+def test_node_telemetry_follows_the_product_and_the_maintainers_own_off_is_kept(tmp_path, monkeypatch):
+    from hpc_bridge import config
+
+    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR", "HPC_BRIDGE_TEST_GUARD",
+              *run.OVERRIDES):
+        monkeypatch.setenv(k, "x")   # restored after the test
+    assert "HPC_BRIDGE_TELEMETRY" not in run.OVERRIDES
+    monkeypatch.delenv("HPC_BRIDGE_TELEMETRY", raising=False)
+    run.isolate(tmp_path, str(tmp_path / "cm"))
+    app = connects.HpcBridge().new_app()
+    assert app.stewards is True and app.telemetry is config.TELEMETRY_DEFAULT is True   # on, with the stewards
+    monkeypatch.setenv("HPC_BRIDGE_TELEMETRY", "0")   # the maintainer's own: kept
+    run.isolate(tmp_path, str(tmp_path / "cm"))
+    assert os.environ["HPC_BRIDGE_TELEMETRY"] == "0"
+    app = connects.HpcBridge().new_app()
+    assert app.stewards is True and app.telemetry is False
 
 
 MANIFEST_TEXT = """
@@ -764,13 +794,44 @@ def test_a_stewards_dry_run_says_each_block_its_job_the_spend_and_the_consent(cl
     monkeypatch.setattr(run, "globus_login_required", lambda: True)
     assert run.main([*cli["args"], "--stewards", "--dry-run"], ask=lambda p: "") == run.EXIT_OK
     out = capsys.readouterr().out
-    assert "with stewards ON" in out
+    assert "hpc-bridge's stewards ON (--stewards: each route watched through them)" in out
     assert "+ one job: shared, 1 core, 00:03:00, cap 0.06 SU: `sleep 60; hostname`" in out
+    assert "a steward never changes a job's request" in out
     assert "expected: block steward: one expected; the exchange: direct" in out
+    assert "bill: no memory added by the stewards (the block holds 5688 MB): the bill as without them" in out
     assert "total SU: at most 1.06 (the caps), about 0.55 (the estimates)" in out
     assert "--globus-login" in out and "Consent once, in your own terminal" in out
     assert "cis999111" not in out and "c********" in out
     assert not cli["fakes"]   # nothing remote
+
+
+def test_a_plain_dry_run_has_the_products_stewards_on_and_says_what_they_do_to_each_bill(cli, capsys, monkeypatch):
+    """The runner tests what ships: stewards on unless --no-stewards (the maintainer's shell does not decide it). With
+    them on, each runs block says its steward and its bill — the stewards add nothing to it but a partition's block
+    memory at the same rate — and the consent the exchange's scope needs; no job is run without --stewards."""
+    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "0")   # dropped: the runner's default is the product's
+    assert run.main([*cli["args"], "--dry-run"], ask=lambda p: "") == run.EXIT_OK
+    out = capsys.readouterr().out
+    assert "hpc-bridge's stewards ON (the product's default)" in out
+    assert "expected: block steward: one expected; the exchange: direct" in out
+    assert "bill: no memory added by the stewards" in out and "+ one job" not in out
+    assert "Stewards sweep, the spend" not in out
+    assert "--globus-login" in out and "Consent once, in your own terminal" in out
+    assert run.stewards_on() is True
+    assert not cli["fakes"]
+
+
+def test_no_stewards_turns_them_off_and_cannot_be_asked_with_stewards(cli, capsys, monkeypatch):
+    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    assert run.main([*cli["args"], "--no-stewards", "--dry-run"], ask=lambda p: "") == run.EXIT_OK
+    out = capsys.readouterr().out
+    assert "hpc-bridge's stewards OFF (--no-stewards)" in out
+    assert "bill:" not in out and "expected:" not in out and "Consent once" not in out
+    assert os.environ["HPC_BRIDGE_STEWARDS"] == "0" and run.stewards_on() is False
+    assert run.main([*cli["args"], "--no-stewards", "--stewards", "--dry-run"], ask=lambda p: "") == run.EXIT_REFUSED
+    assert "one or the other" in capsys.readouterr().out
+    assert not cli["fakes"]
 
 
 def test_a_stewards_sweep_without_the_consent_runs_nothing(cli, capsys, monkeypatch):

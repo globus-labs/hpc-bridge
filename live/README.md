@@ -19,6 +19,14 @@ scheduler's own record ([below](#a-runs-sweep)). `full` is not built yet.
 account, and some debug queues allow one job per user). Each worker's lines come prefixed `[<facility>]`; the sweep
 still writes one results file and one log, and pushes once.
 
+**It tests what ships: hpc-bridge's stewards are on** (the product's default since 0.1.36; [below](#a-stewards-sweep)).
+`--no-stewards` turns them off (`HPC_BRIDGE_STEWARDS=0`), as the runner ran before. Node telemetry rides them as the
+product has it (on), unless your own shell sets `HPC_BRIDGE_TELEMETRY=0`. With them on, hpc-bridge's Globus login also
+needs the Academy exchange's scope: `python -m live.run --globus-login`, once, in your own terminal. Each runs block's
+dry-run line says what its steward should do and what the stewards do to its bill: nothing, except a one-core block on
+a partition with block memory (Delta's and Expanse's 2000 MB), which is asked only where hpc-bridge's rate rule bills it
+the same. A job's request never changes.
+
 ```sh
 cp live/facilities.local.example.yaml live/facilities.local.yaml   # once: your SSH hosts (gitignored)
 python -m live.run --dry-run                 # the plan, and which MFA connections are open; nothing remote
@@ -165,18 +173,22 @@ second one says so and runs nothing (exit 2).
 
 ## A stewards sweep
 
-`--level runs --stewards` checks hpc-bridge's [stewards](../docs/hpc-bridge-vault/Planned/Stewards.md) live (on by
-default since 0.1.36; the runner pins them off otherwise, as its routes were proven without them). It runs the runs
-level with them on, and watches each route through them (`steward_checks.py`; vault
-`Planned/Stewards - live sweep 2026-12.md`).
+Every sweep runs hpc-bridge's [stewards](../docs/hpc-bridge-vault/Planned/Stewards.md) as it ships them (on).
+`--level runs --stewards` goes further: it watches each route through them, and on an SSH route runs one tiny job
+for its steward (`steward_checks.py`; vault `Planned/Stewards - live sweep 2026-12.md`). `--stewards` is no longer
+what turns them on; it is the watch, and it stays.
 
-- **The flag, as the product reads it.** `HPC_BRIDGE_STEWARDS` is set before any worker starts: 1 with the option,
-  0 without (`run.PINNED`), whatever your shell has. hpc-bridge reads it once, at server start, and the runner's
-  session reads it the same way. Node telemetry rides the stewards at its default (on) unless your shell sets
-  `HPC_BRIDGE_TELEMETRY=0`. Its Globus login then also asks for the Academy exchange's scope.
-- **The consent.** The sweep runs nothing while your stored login lacks that scope. The dry run says whether it does,
-  and gives the one command to run in your own terminal: `python -m live.run --stewards --level runs --globus-login`.
-  That is hpc-bridge's own login, and a browser opens Globus's consent page.
+- **The flag, as the product reads it.** `HPC_BRIDGE_STEWARDS` is the runner's, before any worker starts, whatever
+  your shell has: the product's default (on: the variable dropped) unless `--no-stewards` (0); `--stewards` and
+  `--no-stewards` together are refused. hpc-bridge reads it once, at server start, and the runner's session reads it
+  the same way. Node telemetry rides the stewards at its default (on) unless your shell sets `HPC_BRIDGE_TELEMETRY=0`.
+  With stewards on, its Globus login also asks for the Academy exchange's scope.
+- **The consent.** A sweep with stewards on runs nothing while your stored login lacks that scope. The dry run says
+  whether it does, and gives the one command to run in your own terminal: `python -m live.run --globus-login`. That
+  is hpc-bridge's own login, and a browser opens Globus's consent page.
+- **The bill.** Each block's dry-run line says what the stewards do to it: nothing, but a one-core block's partition
+  block memory where hpc-bridge's rate rule shows it billed the same (`steward_checks.bill_words`). The caps and the
+  month's ledger read hpc-bridge's own terms, which include it.
 - **Per route that passes runs:**
   - the node program's install is waited for first (SSH);
   - the block's steward: its placement (a mailbox, or why none), then its `started`, a heartbeat and a live `status()`;
@@ -194,7 +206,7 @@ level with them on, and watches each route through them (`steward_checks.py`; va
 
 ```sh
 python -m live.run --level runs --stewards --dry-run [--only anvil,delta]   # blocks, jobs, the spend, the consent
-python -m live.run --stewards --level runs --globus-login                   # once, in your own terminal
+python -m live.run --globus-login                                           # once, in your own terminal
 python -m live.run --level runs --stewards [--only anvil,delta]             # the sweep: results in <root>/stewards/
 ```
 
