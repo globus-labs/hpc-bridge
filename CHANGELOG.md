@@ -23,7 +23,10 @@ installed plugin only when that version changes); git tags mark releases.
     (MAX_TRES); on `cpu` 2000 MB bills exactly one core's 1000 — 2 GB would bill 1024, so the facility route's `cpu`
     adds none; on Expanse `shared` 2000 MB bills 3516 against a core's 3600. With stewards off every block, its terms
     and its facility config are what they were (`stewards.bind_facility` sets each facility's `block_memory` from the
-    server's flag). A memory asked, more cores, whole nodes, an exported handoff and jobs are untouched;
+    server's flag). A memory asked, more cores, whole nodes, an exported handoff and jobs are untouched. A server
+    restarted with the flag flipped takes its block record over with the memory it was sent with (a pin in the
+    session's config, `stewards.MEM_KEY`, never sent), so the config stays byte for byte the record's — one block,
+    never a second user endpoint (review round 3);
   - the floors were GB compared with the one-decimal GB the terms say a default in, so Delta's 1000 MB a core read 0.9
     GB and a one-core Delta job could not carry its node's steward process → the floors are the scheduler's MB
     (`STEWARD_MIN_MEM_MB` = 1000: the user's "1 GB", which a site's 1000 or 1024 MB a core meets) and the rule reads
@@ -36,8 +39,10 @@ installed plugin only when that version changes); git tags mark releases.
     weights** (`cpu: 3600`, `mem_gb: 1800`, `max_tres`: read live 2026-12-12, and SDSC's "the number of cores or the
     fraction of the memory requested, whichever is larger"), so its terms quote SU and count a memory: one core and
     16 GB is 8 SU an hour, never 1 (review round 2) — and say memory adds no cores (`max_mem_per_core_known`: the
-    guide's example runs `--ntasks-per-node=8 --mem=40G` "using 8 cores and 40 GB of memory"). `debug`'s node is not
-    described, so it carries neither;
+    guide's example runs `--ntasks-per-node=8 --mem=40G` "using 8 cores and 40 GB of memory"), and its node's memory,
+    243.3 GB (the guide's "Max. available memory per compute node --mem = 249208M"), so a whole node is priced
+    (128 SU an hour) — not refused as unbounded (review round 3). `debug`'s node is not described, so it carries
+    neither;
   - a block derived from a batch's rows held its defaulted memory to its cores' share in whole GB rounded DOWN: one row
     on Expanse (now that its memory a core is known) or Delta was 2 cores and 1 GB, under the 2000 MB its cores get by
     default, and a row using its ~1 GB was OOM-killed (review round 1) → a derived block never asks less than its

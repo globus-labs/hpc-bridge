@@ -54,11 +54,16 @@
     # `block_memory_mb` (`shared`): with stewards on, a block that asks no memory asks 2000 MB where its cores' default
     # is less (one core), only where its rate is shown the same (resources.with_block_memory) — the user's call of
     # 2026-12-16, so a one-core block holds a steward beside its worker pool (stewards.BLOCK_MIN_MEM_MB). Free here:
-    # 2000 MB bills 2000/1024 × 1800 = 3516, under one core's 3600.
+    # 2000 MB bills 2000/1024 × 1800 = 3516, under one core's 3600. `memory_gb` (`shared`, review round 3): what a job
+    # on a standard node may ask, from the same guide (Job Charge Considerations): "Max. available memory per compute
+    # node --mem = 249208M" (243.3 GB, rounded down; ~256 GB installed) — so a whole node, or a size the partition
+    # decides, is priced: max(128 × 3600, 243.3 × 1800) = 460800 an hour, 128 SU. The cores outweigh any memory up to
+    # 256 GB, so the figure cannot understate that quote. (A free read over the login shape was not possible: it asks
+    # for Expanse's one-time code.)
     partitions:
       - {name: shared, kind: per_core, why: "per-core charging; QOS max 127 CPUs per job", cores: 128,
-         max_cores_per_job: 127, mem_per_core_mb: 1000, max_mem_per_core_known: true, block_memory_mb: 2000,
-         billing: {cpu: 3600, mem_gb: 1800}, max_tres: true}
+         memory_gb: 243.3, max_cores_per_job: 127, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         block_memory_mb: 2000, billing: {cpu: 3600, mem_gb: 1800}, max_tres: true}
       - {name: compute, kind: whole_node, why: "whole-node charging", cores: 128}
       - {name: debug, max_walltime: "00:30:00", max_nodes_per_job: 2, mem_per_core_mb: 1000,
          why: "SDSC Expanse: for short tests; MaxTime 00:30:00, MaxNodes 2; billed as shared (read live 2026-12-12)"}

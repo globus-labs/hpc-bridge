@@ -146,7 +146,8 @@ async def _expanse(monkeypatch, tmp_path, *, drop_memory: bool = False):
     if drop_memory:
         fac.profile = dataclasses.replace(fac.profile, partitions=tuple(
             p.model_copy(update={"mem_per_core_mb": None, "block_memory_mb": None, "billing": None, "max_tres": False,
-                                 "max_mem_per_core_known": False}) for p in fac.profile.partitions))
+                                 "max_mem_per_core_known": False, "memory_gb": None})
+            for p in fac.profile.partitions))
     app = AppCtx(facility=fac, profile=Profile())
     app.scratch_root = str(tmp_path / "scratch")
     return app
@@ -196,3 +197,18 @@ async def test_anvils_facility_route_default_block_of_one_core_gets_its_steward(
     size, shape = terms.block_size(app, uec)
     assert shape is not None and shape.name == "shared" and size.cores == 1 and size.send_mem is None, size
     assert stewards.block_footprint(app, uec) is True
+
+
+async def test_expanse_a_whole_node_job_on_shared_is_priced_not_refused(monkeypatch, tmp_path):
+    """Review round 3, C2: with `shared`'s weights but no node memory, submit_job(whole_node=True) was refused as a
+    cost that cannot be bounded. Its standard node's memory is in the seed now: 128 cores × 3600 an hour (MAX_TRES:
+    the cores outweigh 243.3 GB × 1800), figured from the seed's weights and node alone."""
+    from hpc_bridge import jobs
+
+    app = await _expanse(monkeypatch, tmp_path)
+    spec = jobs.spec_of(app, command="true", session_id="default", account=ACCOUNT, partition="shared", nodes=None,
+                        cores=None, memory_gb=None, gpus=None, whole_node=True, walltime="00:05:00", array=None,
+                        depends_on=None)
+    shape = spec.shape
+    assert spec.whole_node is True and shape is not None and shape.billing is not None and shape.memory_gb
+    assert spec.rate == max(shape.cores * shape.billing["cpu"], shape.memory_gb * shape.billing["mem_gb"]) == 460800

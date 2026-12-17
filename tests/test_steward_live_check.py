@@ -508,15 +508,28 @@ def test_each_facility_refusal_comes_before_anything(short, args, why):
 
 @pytest.mark.parametrize("route", ["personal", "facility"])
 def test_the_blocks_footprint_floor_is_checked_in_mb_before_anything(monkeypatch, route):
-    """One core of Anvil's debug (1896 MB) clears a block's floor (stewards.BLOCK_MIN_MEM_MB, 1456 MB): no refusal.
-    Over a floor it would not clear, the plan refuses, naming both in MB."""
+    """One core of Anvil's debug (1896 MB) clears a block's floor (stewards.BLOCK_MIN_MEM_MB, 1456 MB): on the
+    personal route no refusal. On the facility route it is under the venv's build floor (stewards.BUILD_MIN_MEM_MB:
+    the product places `small_install` there unless the facility home is known ready, which a plan cannot know), so
+    the plan refuses it as the product would place it — review round 3's P2; 3 cores (5688 MB) clear both. Over a
+    floor it would not clear, the plan refuses, naming both in MB."""
     from hpc_bridge import stewards
 
     mod = _module()
     a = mod.parse(["--route", route, "--cores", "1", "--state-dir", "/tmp/x", "--academy-home", "/tmp/y",
                    "--account", ACCOUNT])
     _plan, no = mod.plan_of(a, None)
-    assert not [r for r in no if r.startswith("--cores")], no
+    refused = [r for r in no if r.startswith("--cores")]
+    if route == "facility":
+        assert refused == ["--cores 1: 1896 MB a node is under 4096 MB, where a facility block builds the node "
+                           "program's venv: it gets a steward only where the facility home's venv is known ready, "
+                           "else none (`small_install`) — ask at least 3 cores on Anvil"], no
+        three = mod.parse(["--route", route, "--cores", "3", "--state-dir", "/tmp/x", "--academy-home", "/tmp/y",
+                           "--account", ACCOUNT])
+        plan, no3 = mod.plan_of(three, None)
+        assert not [r for r in no3 if r.startswith("--cores")] and plan is not None and plan.steward_ok, no3
+    else:
+        assert refused == [], no
     monkeypatch.setattr(stewards, "BLOCK_MIN_MEM_MB", 2000)
     _plan, no = mod.plan_of(a, None)
     assert ("--cores 1: 1896 MB a node is under the footprint rule's 2000 MB for a block, so no steward would be "

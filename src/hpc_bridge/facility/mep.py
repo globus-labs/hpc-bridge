@@ -167,9 +167,9 @@ class MEPFacility:
         whole GB) where, with stewards on (`block_memory`), a compute block asks no memory, its cores' default is less
         and its rate is shown the same — the terms (`block_size`) and the wire (`dispatch_uec`) read the same config.
         Unchanged otherwise (a new dict only where it adds the memory)."""
-        from .. import resources
+        from .. import resources, stewards
 
-        if (not getattr(self, "block_memory", False) or not uec.get("compute") or uec.get(resources.MEM) is not None
+        if (not stewards.mem_on(self, uec) or not uec.get("compute") or uec.get(resources.MEM) is not None
                 or not self.takes_size_key(resources.MEM)):
             return uec
         shape = resources.shape_of(self.partitions, uec.get("partition"))
@@ -504,6 +504,8 @@ class MEPFacility:
             uec = {k: v for k, v in uec.items() if k != stewards.KEY}
         if block_memory and callable(getattr(self, "with_block_memory", None)):   # (a duck-typed facility: none)
             uec = self.with_block_memory(uec)
+        if stewards.MEM_KEY in uec:   # (the block memory pin: read above, never sent)
+            uec = {k: v for k, v in uec.items() if k != stewards.MEM_KEY}
         wire = MEPFacility._wire(self, uec, cover=True)   # (called unbound by a duck-typed facility too)
         if steward is None:
             return wire
@@ -514,6 +516,7 @@ class MEPFacility:
         # here so a value the server wrote under hpc-bridge's name after construction is renamed too. A None
         # value is not sent under the facility's name (a required key must fail as "missing", not as null).
         uec = dict(uec)
+        uec.pop("hpcb_block_memory", None)   # (stewards.MEM_KEY: a pin read before the wire, never sent)
         if uec.get("compute"):
             from .. import resources
 

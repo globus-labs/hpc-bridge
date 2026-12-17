@@ -118,6 +118,12 @@ CALLS_AT_ONCE = 50            # concurrent calls to stewards, at most (A6: a ser
 DISCARD_S = 3.0               # an unused placement's mailbox terminated, at most
 UNKNOWN_WALLTIME_S = 172800   # a block whose walltime cannot be read: its steward's end time (Slurm sets its own)
 KEY = "hpcb_steward"          # a block's steward in its runtime config: {"mailbox": <uuid>, "record": <label>}
+# A block config's block memory PINNED (bool), whatever this server's flag: as a record of it was sent (PR #383's review
+# round 3, C1). The partition's block memory (`bind_facility`) follows the server's stewards flag, so a restart with
+# the flag flipped would send the same terms with the memory added or gone — another user endpoint, a second billed
+# block. A config that takes a record over carries the memory its record was sent with (`mem_variants`); popped at
+# the wire like KEY (MEPFacility.dispatch_uec, SlurmFacility.dispatch_uec), so it is never sent and never hashed.
+MEM_KEY = "hpcb_block_memory"
 
 EVENT_KINDS = ("started", "heartbeat", "exit", "ending")
 REASONS = ("end", "walltime", "signal", "script_exited")
@@ -784,6 +790,34 @@ def set_key(uec: dict[str, Any], key: Mapping[str, str] | None) -> None:
         uec[KEY] = dict(key)
 
 
+def set_mem(uec: dict[str, Any], on: bool | None) -> None:
+    """`uec`'s block memory pinned on or off (MEM_KEY), or unpinned (None: the facility's own, by the server's flag)."""
+    if on is None:
+        uec.pop(MEM_KEY, None)
+    else:
+        uec[MEM_KEY] = bool(on)
+
+
+def mem_on(fac: Any, uec: Mapping[str, Any]) -> bool:
+    """Whether a block of config `uec` asks its partition's block memory: the config's pin (MEM_KEY), else the
+    facility's own (`block_memory`, by the server's stewards flag)."""
+    pin = uec.get(MEM_KEY)
+    return pin if isinstance(pin, bool) else bool(getattr(fac, "block_memory", False))
+
+
+def mem_variants(app: AppCtx, uec: Mapping[str, Any]) -> list[tuple[dict[str, Any], bool | None]]:
+    """The configs `uec` could be a record's under (review round 3, C1), each with the pin it would carry: as this
+    server sends it (its own pin, or none), then — where the facility can carry block memory — with the block memory
+    pinned the other way, as a server started with the other flag sent it. A record taken over under the second keeps
+    that pin, so its config is sent byte for byte as before whatever this server's flag."""
+    own = uec.get(MEM_KEY)
+    out: list[tuple[dict[str, Any], bool | None]] = [(dict(uec), own if isinstance(own, bool) else None)]
+    if hasattr(app.facility, "block_memory"):
+        flipped = not mem_on(app.facility, uec)
+        out.append(({**uec, MEM_KEY: flipped}, flipped))
+    return out
+
+
 def recorded_key(led: Ledger, eid: str, request: str) -> dict[str, str] | None:
     """The steward key block request `request` of endpoint `eid` was sent with, as its record says (`steward_box`):
     None when it had none (no box, a box with no mailbox, or a request keyed by its config: no steward ever). What a
@@ -915,8 +949,10 @@ def use_block(app: AppCtx, uec: dict[str, Any], request: int) -> None:
     prepared placement (`PREPARED`) and its steward_box row written — a mailbox, or why none (`small` when the config
     the lock left is under the footprint rule; `installing` when nothing was prepared: the endpoint was not up, or not
     yet read, before the lock). With stewards off: the key removed and nothing written, so the config is byte for byte
-    what it was. A local ledger write only: never the exchange or the login shape."""
+    what it was. A local ledger write only: never the exchange or the login shape. A new block request is a fresh
+    config: no block memory pin (the server's own)."""
     set_key(uec, None)
+    set_mem(uec, None)
     if not app.stewards:
         return
     prep = PREPARED.get()
@@ -1111,22 +1147,31 @@ async def _prepare_facility_block(app: AppCtx, uec: Mapping[str, Any], walltime_
 
 
 def facility_reattach(app: AppCtx, eid: str, uec: Mapping[str, Any]) -> tuple[bool, dict[str, str] | None]:
-    """(True, the key) when an open facility block record of this session — this process's own, or a gone server's of
-    this machine (earlier._whose: "mine" or "earlier"; never a live server's, nor another machine's) — is on the same
-    terms: its config, with the key its record holds (or none), hashes to the record's own (`uec_hash`), so the same
+    """(found, the key): `facility_take`'s, without the memory it was found under."""
+    found, key, _pin = facility_take(app, eid, uec)
+    return found, key
+
+
+def facility_take(app: AppCtx, eid: str, uec: Mapping[str, Any]
+                  ) -> tuple[bool, dict[str, str] | None, bool | None]:
+    """(True, the key, the block memory pin) when an open facility block record of this session — this process's
+    own, or a gone server's of this machine (earlier._whose: "mine" or "earlier"; never a live server's, nor another
+    machine's) — is on the same terms: its config, with the key its record holds (or none), hashes to the record's own
+    (`uec_hash`), so the same
     config goes to the same user endpoint and its block. This process's own records first (a session continues its own
     user endpoint), then a gone server's, the newest first in each. Passed over: one whose mailbox is closed
     (`recorded_key`: its key cannot be used again), and one a stop of this process is ending through its steward
-    (`ending`: a check sent there now could be answered by the block being cancelled). (False, None): none. Whatever
-    this process's flag (the warning box: a config without its key, or with another, is a new user endpoint and a
-    second billed block). Ledger reads only."""
+    (`ending`: a check sent there now could be answered by the block being cancelled). (False, None, None): none.
+    Whatever this process's flag (the warning box: a config without its key, or with another, is a new user endpoint
+    and a second billed block) — the steward key's and the block memory's alike (`mem_variants`: the pin its record
+    was sent with, review round 3's C1). Ledger reads only."""
     from . import earlier
 
     try:
         led = batch.ledger_of(app)
         rows = led.open_blocks(eid)
     except Exception:  # noqa: BLE001 - no record to read: nothing to take over
-        return False, None
+        return False, None, None
     bare = {k: v for k, v in uec.items() if k != KEY}
     mine: list[tuple[int, float, dict[str, Any]]] = []
     for r in rows:
@@ -1144,11 +1189,11 @@ def facility_reattach(app: AppCtx, eid: str, uec: Mapping[str, Any]) -> tuple[bo
             key = recorded_key(led, eid, str(r["request"]))
         except Exception:  # noqa: BLE001 - unread, or its mailbox closed: passed over
             continue
-        cand = dict(bare)
-        set_key(cand, key)
-        if earlier.wire_hash(app, cand) == r.get("uec_hash"):
-            return True, key
-    return False, None
+        for variant, pin in mem_variants(app, bare):
+            set_key(variant, key)
+            if earlier.wire_hash(app, variant) == r.get("uec_hash"):
+                return True, key, pin
+    return False, None, None
 
 
 ENDING_GRACE_S = 60.0   # after a steward accepted end(): its block's cancel runs 0.2 s later and the scheduler ends the
@@ -1199,33 +1244,43 @@ def facility_send_key(app: AppCtx, shape: str | None, rt: Any,
     - ("kept", the key the config carries, or None): `key_may_change` says no — a block of ours is up on it;
     - ("taken", the key, or None): a record of this session on the same terms is taken over (`facility_reattach`);
     - ("fresh", None): nothing to take over — a fresh placement's key, or none: it reaches no earlier record."""
+    mode, key, _pin = facility_send(app, shape, rt, uec)
+    return mode, key
+
+
+def facility_send(app: AppCtx, shape: str | None, rt: Any, uec: Mapping[str, Any] | None = None
+                  ) -> tuple[str, dict[str, str] | None, bool | None]:
+    """`facility_send_key`'s answer with the block memory pin the request will carry: kept, the config's own; taken,
+    its record's (`facility_take`); fresh, none (the server's flag)."""
     cfg = rt.user_endpoint_config if rt is not None else (uec or {})
     if rt is not None and shape is not None and not key_may_change(app, shape, rt):
-        kept = cfg.get(KEY)
-        return "kept", dict(kept) if isinstance(kept, Mapping) else None
+        kept, pin = cfg.get(KEY), cfg.get(MEM_KEY)
+        return "kept", (dict(kept) if isinstance(kept, Mapping) else None), (pin if isinstance(pin, bool) else None)
     from . import earlier
 
     eid = earlier.bound_eid(app)   # a facility pinned at startup: its own id, before the first bring-up binds it
     if not eid:
-        return "fresh", None
-    found, key = facility_reattach(app, eid, cfg)
-    return ("taken", key) if found else ("fresh", None)
+        return "fresh", None, None
+    found, key, pin = facility_take(app, eid, cfg)
+    return ("taken", key, pin) if found else ("fresh", None, None)
 
 
-def facility_reaches(app: AppCtx, uec: Mapping[str, Any], uec_hash: str | None) -> tuple[bool, dict[str, str] | None]:
+def facility_reaches(app: AppCtx, uec: Mapping[str, Any], uec_hash: str | None
+                     ) -> tuple[bool, dict[str, str] | None, bool | None]:
     """(whether a block request on config `uec` reaches the facility block record whose config hashes to `uec_hash`,
-    the key it will be sent with): that key (`facility_send_key`: kept, taken over, or fresh — read from the runtime
-    whose config `uec` is) makes its config that record's. A fresh key reaches no earlier record: every other block on
-    the same terms is a second block (earlier._second, must_ask)."""
+    the key it will be sent with, the block memory pin it will carry): that key and pin (`facility_send`: kept, taken
+    over, or fresh — read from the runtime whose config `uec` is) make its config that record's. A fresh key reaches
+    no earlier record: every other block on the same terms is a second block (earlier._second, must_ask)."""
     from . import earlier
 
     owner = next(((s, r) for s, r in app.shapes.items() if r.user_endpoint_config is uec), (None, None))
-    mode, key = facility_send_key(app, owner[0], owner[1], uec)
+    mode, key, pin = facility_send(app, owner[0], owner[1], uec)
     if mode == "fresh" or not uec_hash:
-        return False, None
+        return False, None, None
     cand = {k: v for k, v in uec.items() if k != KEY}
     set_key(cand, key)
-    return earlier.wire_hash(app, cand) == uec_hash, key
+    set_mem(cand, pin)
+    return earlier.wire_hash(app, cand) == uec_hash, key, pin
 
 
 def use_facility_block(app: AppCtx, shape: str, rt: Any) -> None:
@@ -1242,13 +1297,15 @@ def use_facility_block(app: AppCtx, shape: str, rt: Any) -> None:
     if not eid:
         return
     uec = rt.user_endpoint_config
-    mode, key = facility_send_key(app, shape, rt)
+    mode, key, pin = facility_send(app, shape, rt)
     if mode == "kept":
         return
     if mode == "taken":
         set_key(uec, key)
+        set_mem(uec, pin)   # (the block memory its record was sent with, whatever this server's flag: C1)
         return
     set_key(uec, None)
+    set_mem(uec, None)      # a fresh request: the server's own block memory
     prep = PREPARED.get() if app.stewards else None
     if prep is None:
         return

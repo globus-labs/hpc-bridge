@@ -362,6 +362,7 @@ async def _mep(monkeypatch, hub, *, on: bool, dead: bool = False, job: str = "41
         return runner
 
     app.runner_factory = factory
+    stewards.bind_facility(app.facility, on)   # as a server binds it by the flag it started with (lifespan, connect)
     if on:
         app.stewards = True
         app.exchange = hub.view()

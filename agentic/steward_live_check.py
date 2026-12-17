@@ -452,10 +452,18 @@ def plan_of(a: argparse.Namespace, state_dir: Path | None) -> tuple[Plan | None,
     # its node's shared process, stewards.STEWARD_MIN_MEM_MB)
     ok = shape is not None and stewards.footprint_ok(whole_node=None, memory_gb=None, cores=max(1, a.cores),
                                                      shape=shape, block=True)
+    mb = stewards.node_memory_mb(whole_node=None, memory_gb=None, cores=max(1, a.cores), shape=shape) if shape else None
+    said = f"{mb:.0f} MB" if mb is not None else "an unknown memory"
     if shape is not None and not ok:
-        mb = stewards.node_memory_mb(whole_node=None, memory_gb=None, cores=max(1, a.cores), shape=shape)
-        no.append(f"--cores {a.cores}: {f'{mb:.0f} MB' if mb is not None else 'an unknown memory'} a node is under the "
-                  f"footprint rule's {stewards.BLOCK_MIN_MEM_MB} MB for a block, so no steward would be placed")
+        no.append(f"--cores {a.cores}: {said} a node is under the footprint rule's {stewards.BLOCK_MIN_MEM_MB} MB for a "
+                  "block, so no steward would be placed")
+    elif shape is not None and facility and (mb is None or mb < stewards.BUILD_MIN_MEM_MB):
+        # the product's rule on a facility endpoint (stewards.facility_builds_ok): under the venv's build floor, a
+        # steward only where the facility home's venv is known ready — which a plan cannot know: `small_install` else
+        no.append(f"--cores {a.cores}: {said} a node is under {stewards.BUILD_MIN_MEM_MB} MB, where a facility block "
+                  "builds the node program's venv: it gets a steward only where the facility home's venv is known "
+                  "ready, else none (`small_install`) — ask at least 3 cores on Anvil")
+        ok = False
     out = Path(a.out).expanduser().resolve() if a.out else (state_dir / "steward-live-report.json" if state_dir
                                                              else None)
     plan = Plan(entry=entry, ssh_host=str(entry.ssh_host or "(none: zero SSH)"), partition=a.partition, cores=a.cores,

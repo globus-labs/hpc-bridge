@@ -2517,9 +2517,10 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
 
     if not _has_login_shape(app):
         if _billable(rt) and rt.user_endpoint_config.get("compute"):
-            before = rt.user_endpoint_config.get(stewards.KEY)
+            pinned = (stewards.KEY, stewards.MEM_KEY)   # its steward key and block memory pin: either moves the config
+            before = [rt.user_endpoint_config.get(k) for k in pinned]
             stewards.use_facility_block(app, shape, rt)
-            if rt.user_endpoint_config.get(stewards.KEY) != before:
+            if [rt.user_endpoint_config.get(k) for k in pinned] != before:
                 rt.runner_stale = True
         return
     if not (getattr(app.facility, "fresh_ueps", False) is True and _billable(rt)):

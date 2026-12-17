@@ -256,9 +256,10 @@ async def test_a_one_core_block_asks_2000_mb_at_the_same_bill_and_the_wire_sends
 
 @pytest.mark.parametrize(("entry_id", "part"), [("expanse", "shared"), ("expanse", "debug"), ("delta", "gpuA40x4"),
                                                 ("delta", "cpu")])
-async def test_with_stewards_off_a_one_core_block_is_mains(monkeypatch, entry_id, part):
-    """Round 2, F6: the block memory exists so a steward fits; with stewards off the block, its wire and its terms are
-    main's — `effective`'s size as it was, and no memory sent."""
+async def test_with_stewards_off_a_one_core_block_asks_no_block_memory(monkeypatch, entry_id, part):
+    """Round 2, F6: the block memory exists so a steward fits; with stewards off a one-core block asks none — its size
+    is `effective`'s own (the registry's partition as it is now: Expanse's terms changed on purpose, F1) and no memory
+    is sent (review round 3's P3: named for what it checks)."""
     fac = await _ssh_facility(monkeypatch, entry_id, on=False)
     shape = resources.shape_of(fac.profile.partitions, part)
     uec = _uec(fac, partition=part, cores_per_node=1, **({"gpus_per_node": 1} if shape and shape.gpus else {}))
@@ -482,3 +483,97 @@ async def test_a_small_facility_blocks_placement_says_small_install(monkeypatch)
     assert stewards.block_footprint(app, uec) is True                     # 1896 MB: a block's floor met
     got = await stewards._prepare_facility_block(app, uec, 900.0)
     assert got is not None and got.placement == stewards.Placement(None, "small_install"), got
+
+
+# ---- round 3, C1: the block memory never moves a block's config across a restart with the flag flipped ---------------
+
+async def _delta_server(monkeypatch, hub, *, on: bool, dead: bool = False):
+    """A server on Delta's facility route, bound by the flag it started with (`_mep` binds as lifespan and connect do)."""
+    from tests.test_facility_cores import DELTA_SCHEMA, DELTA_TEMPLATE
+    from tests.test_stewards_mep import _mep
+
+    app = await _mep(monkeypatch, hub, on=on, dead=dead, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA, eid="delta")
+    assert app.facility.block_memory is on
+    return app
+
+
+@pytest.mark.parametrize(("first", "second"), [(True, False), (False, True)])
+async def test_a_restart_with_the_flag_flipped_takes_its_block_over_byte_for_byte(monkeypatch, first, second):
+    """Review round 3, C1 (the facility route). Delta's default block asks 2 GB with stewards on and none off, so a server
+    restarted with the flag flipped sent the same terms with the memory added or gone — another user endpoint, a second
+    billed block, which no terms named. Now the record is taken over with the memory it was sent with (a pin), so the
+    config sent is the record's, byte for byte, in either order: one record, one block."""
+    from hpc_bridge import earlier
+    from hpc_bridge.ledger import Ledger
+    from hpc_bridge.server import _ensure_endpoint_up
+    from tests.swarm_world import FakeClock, FakeExchange
+    from tests.test_facility_cores import ACCOUNT
+    from tests.test_stewards_mep import _uec
+
+    hub = FakeExchange(FakeClock())
+    monkeypatch.setattr("hpc_bridge.login.exchange_token", lambda app_factory=None: None)
+    s1 = await _delta_server(monkeypatch, hub, on=first)
+    assert (await _ensure_endpoint_up(s1, shape="compute", account=ACCOUNT, confirm_spend=True)).status == "up"
+    eid = s1.state.endpoint_id
+    [record] = Ledger.open().open_blocks(eid)
+    sent1 = s1.built[-1]                                                  # the config the facility got
+    assert sent1.get("mem_per_node") == (2 if first else None), sent1
+
+    s2 = await _delta_server(monkeypatch, hub, on=second, dead=True)
+    assert (await _ensure_endpoint_up(s2, shape="compute", account=ACCOUNT, confirm_spend=True)).status == "up"
+    assert [r["request"] for r in Ledger.open().open_blocks(eid)] == [record["request"]]   # one record: its block
+    assert s2.built[-1] == sent1                                          # byte for byte the record's config
+    assert earlier.wire_hash(s2, dict(_uec(s2))) == record["uec_hash"]
+    assert _uec(s2).get(stewards.MEM_KEY) is first                       # pinned as it was sent
+    assert len(s2.built) == 1                                             # no second user endpoint, no second block
+
+
+@pytest.mark.parametrize(("first", "second"), [(True, False), (False, True)])
+async def test_an_ssh_blocks_record_matches_across_the_flag_flip(monkeypatch, first, second):
+    """Review round 3, C1 (an SSH route, `earlier._matched`). Delta's personal route: a one-core block's config as a
+    server with the flag `first` sent it is the record's; a server with the flag `second` matches it with the memory
+    pinned as it was sent, and adopting it sends the record's config."""
+    from hpc_bridge import earlier
+    from hpc_bridge.context import EarlierBlock
+    from hpc_bridge.profile import Profile
+    from hpc_bridge.server import AppCtx
+
+    async def server(on: bool) -> AppCtx:
+        fac = await _ssh_facility(monkeypatch, "delta", on=on)
+        fac.fresh_ueps = True
+        app = AppCtx(facility=fac, profile=Profile())
+        app.state.endpoint_id = "eid-delta"
+        return app
+
+    uec = {"compute": True, "walltime": "00:30:00", "partition": "gpuA40x4", "cores_per_node": 1, "gpus_per_node": 1}
+    s1 = await server(first)
+    sent1 = {**uec, "hpcb_block": 7}
+    recorded = earlier.wire_hash(s1, sent1)
+    assert ("--mem=2000M" in (s1.facility.dispatch_uec(dict(sent1)).get("scheduler_options") or "")) is first
+    b = EarlierBlock(endpoint_id="eid-delta", request="7", facility="delta", partition="gpuA40x4", account=None,
+                     uec_hash=recorded, scheduler="slurm", confirmed_at=0.0)
+    s2 = await server(second)
+    assert earlier.wire_hash(s2, sent1) != recorded                       # the raw config: another user endpoint
+    same, key, pin = earlier._matched(s2, b, dict(uec))
+    assert (same, key, pin) == (True, None, first)
+    adopted = dict(uec)
+    stewards.set_mem(adopted, pin)
+    adopted["hpcb_block"] = 7
+    assert earlier.wire_hash(s2, adopted) == recorded
+    assert s2.facility.dispatch_uec(dict(adopted)) == s1.facility.dispatch_uec(dict(sent1))
+    assert stewards.MEM_KEY not in s2.facility.dispatch_uec(dict(adopted))   # a pin is never sent
+
+
+# ---- round 3, C2: Expanse `shared`'s whole node is priced ------------------------------------------------------------
+
+async def test_expanses_whole_node_is_priced_from_its_weights():
+    """Review round 3, C2: with weights but no node memory, a whole node (or a size the partition decides) could not be
+    priced at all. Its standard node's memory is in the seed now: a whole node bills max(128 × 3600, its memory × 1800)
+    an hour under MAX_TRES — figured here from the weights and the seed's node alone."""
+    shape = await _shape("expanse", "shared")
+    assert shape.cores == 128 and shape.memory_gb
+    want = max(shape.cores * WEIGHTS[("expanse", "shared")][0], shape.memory_gb * WEIGHTS[("expanse", "shared")][1])
+    assert want == shape.cores * 3600                                      # the cores bill: never the memory
+    for size in (resources._whole(1, shape, None), resources.Size(nodes=1, whole_node=None, cores=4, wire_slice=True)):
+        rate = resources.rate_of(size, shape, "slurm")
+        assert rate is not None and rate[0] == pytest.approx(want), (size, rate)

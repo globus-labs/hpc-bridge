@@ -83,7 +83,8 @@ _NAME_KEYS = frozenset({"account", "queue", "partition", "qos", "constraint", "i
 _INT_KEYS = frozenset({"nodes_per_block", "init_blocks", "min_blocks", "max_blocks", "max_workers_per_node",
                        "cores_per_node", "cpus_per_node", "mem_per_node", "gpus_per_node", "hpcb_block"})
 RESERVED = frozenset({"endpoint_setup", "compute", "hpcb_block", "hpcb_pool",   # never the caller's to set
-                      "hpcb_steward"})   # (a block's steward: hpc_bridge.stewards.KEY)
+                      "hpcb_steward",    # (a block's steward: hpc_bridge.stewards.KEY)
+                      "hpcb_block_memory"})   # (a block memory pin: hpc_bridge.stewards.MEM_KEY)
 
 
 class HandoffRefusal(ValueError):
