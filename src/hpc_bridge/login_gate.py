@@ -16,7 +16,15 @@ from typing import Literal
 
 from . import config
 from .context import AppCtx
-from .login import LOGIN_EXPIRED, NO_LOGIN, LoginFlow, LoginMode, LoginStart, globus_identity_label
+from .login import (
+    LOGIN_EXPIRED,
+    NO_LOGIN,
+    LoginFlow,
+    LoginMode,
+    LoginStart,
+    globus_identity_label,
+    only_exchange_missing,
+)
 from .models import LoginStatus
 from .notices.connect import _login_notice
 from .warmth import _forget_identity_verdicts
@@ -50,6 +58,12 @@ async def _stored_login(flow: LoginFlow) -> tuple[Literal["missing", "works", "e
     return await asyncio.to_thread(flow.check_stored_login)
 
 
+async def _missing_why(flow: LoginFlow) -> str | None:
+    """The reason a login is needed when it is the exchange's consent alone (config.EXCHANGE_CONSENT_WHY), else None
+    (the notice's general words). Off the event loop: two local reads of the SDK's store."""
+    return config.EXCHANGE_CONSENT_WHY if await asyncio.to_thread(only_exchange_missing, flow) else None
+
+
 async def _login_for(app: AppCtx) -> str | None:
     """The login gate of a call that was about to reach the Globus Compute service with no login stored
     (warmth._require_login raised LoginNeededError): an ensure_endpoint_up, a run_shell or reset_session of the agent's,
@@ -66,12 +80,13 @@ async def _login_for(app: AppCtx) -> str | None:
         return NO_LOGIN
     if not await asyncio.to_thread(flow.login_required):
         return None
+    why = await _missing_why(flow)
     start, status = await _start_login_and_wait(flow)
     if status == "done":
         _forget_identity_verdicts(app)
         app.login_landed = "Globus login landed" + await _as_identity() + ". "
         return None
-    return _login_notice(start, flow.error, facility=app.pinned_machine, resume=None,
+    return _login_notice(start, flow.error, facility=app.pinned_machine, resume=None, why=why,
                          waited_s=config.login_wait_s() if status == "waiting" else None) + (
         " Nothing was sent or started.")
 
@@ -98,11 +113,11 @@ async def _authenticate(app: AppCtx, force: bool = False, mode: LoginMode | None
                 "Globus login present with every scope hpc-bridge needs; whether it still works could not be checked "
                 f"just now ({detail}). If dispatches then fail with a Globus login error, call "
                 "authenticate(force=True)."))
-        why = EXPIRED_WHY if verdict == "expired" else None
+        why = EXPIRED_WHY if verdict == "expired" else await _missing_why(flow)
     start, status = await _start_login_and_wait(flow, mode)
     if status == "done":
         _forget_identity_verdicts(app)
-        replaced = REPLACED if why else ""
+        replaced = REPLACED if why == EXPIRED_WHY else ""
         return LoginStatus(phase="logged_in", notice=(
             "Globus login completed in the browser" + await _as_identity() + replaced + "; carry on."))
     return LoginStatus(phase="needs_login", login_url=start.login_url, login_mode=start.mode,

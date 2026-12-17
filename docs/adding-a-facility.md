@@ -23,6 +23,11 @@ fresh install can list facilities with no login. The plugin never writes to it. 
    repairs that over SSH when it starts the endpoint, at the endpoint version and Python of the user's client. Do not
    hand-write `[ -d {venv} ] ||` / `command -v globus-compute-endpoint ||` guards: they keep a broken install. (The
    Expanse seed still holds the guarded line earlier releases generated; hpc-bridge reads such a line as its own.)
+   If you know whether the compute nodes reach the internet, say so in `compute.node_exchange`: `direct`,
+   `proxy` (through the entry's `compute.node_proxy`) or `none`. The steward beside each job and block
+   ([The steward beside your work](user/stewards.md)) reports from the compute node to the hosted Academy
+   exchange; with `none` hpc-bridge starts no steward there. Unset means unknown: the steward tries, and one that
+   cannot connect costs the job nothing.
 3. Open a pull request. A curator ingests it with `hpc-bridge-catalog <index-uuid> <seed>.yaml`
    (idempotent, keyed by subject) and it is live for everyone at the next `list_facilities()`.
 

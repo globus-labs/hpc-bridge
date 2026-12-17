@@ -55,6 +55,19 @@ def test_skill_has_frontmatter():
     assert "description:" in text
 
 
+def test_the_skill_s_reach_md_ships_beside_it_in_the_plugin_and_the_wheel():
+    # SKILL.md points to reach.md (the reach tools' guidance) as a file beside it: the plugin ships the directory, and
+    # the wheel force-includes both into hpc_bridge/_guidance/, where the server's resources find them.
+    import tomllib
+
+    assert "[reach.md](reach.md)" in (ROOT / "skills" / "driving-hpc" / "SKILL.md").read_text()
+    assert (ROOT / "skills" / "driving-hpc" / "reach.md").is_file()
+    forced = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["hatch"]["build"]["targets"]["wheel"][
+        "force-include"]
+    for name in ("SKILL.md", "reach.md"):
+        assert forced[f"skills/driving-hpc/{name}"] == f"hpc_bridge/_guidance/{name}", forced
+
+
 def test_mcp_launcher_finds_uv_off_path(tmp_path):
     # The desktop app / IDE extensions start the server with a minimal PATH that lacks uv's install dir
     # (readiness pass 2026-09-04): .mcp.json calls bin/run-with-uv, which locates uv and execs it.

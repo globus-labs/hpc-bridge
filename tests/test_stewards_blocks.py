@@ -512,6 +512,8 @@ async def _confirmed(monkeypatch, fac, *, on: bool, hub: FakeExchange, earlier_d
     app = _server(monkeypatch, fac, earlier_dead=earlier_dead)
     if on:
         _on(monkeypatch, app, hub, **kw)
+    else:
+        app.stewards = False   # off, explicitly: the default is on (2026-12-16)
     await _connect(app, listing)
     st = await _ensure_endpoint_up(app, confirm_spend=True)
     assert st.status == "up", st
@@ -910,6 +912,8 @@ async def test_a_campaigns_pool_blocks_carry_its_steward_and_flag_off_its_config
         w = _campaign_world(tmp_path / f"w{on}")
         if on:
             _on(monkeypatch, w.app, hub)
+        else:
+            w.app.stewards = False   # off, explicitly: the default is on (2026-12-16)
         out = await _opened(w.app)
         cid = out.campaign.campaign_id
         camp = batch.ledger_of(w.app).campaign(cid)

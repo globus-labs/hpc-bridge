@@ -1067,7 +1067,7 @@ def test_the_shared_dir_is_the_maintainers_unless_told_and_a_bad_one_is_refused(
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR"):
+    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR", *run.PINNED):
         monkeypatch.setenv(k, "")   # the runner sets them: restored after the test
     monkeypatch.setattr(subprocess, "run", _FakeSsh(set()))
     root = str(tmp_path / "root")
@@ -1086,7 +1086,7 @@ def test_the_runner_refuses_a_root_inside_the_maintainers_own_state(tmp_path, mo
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR"):
+    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR", *run.PINNED):
         monkeypatch.setenv(k, "")
     for root in (home / ".hpc-bridge", home / ".hpc-bridge" / "live"):
         assert run.main(["--dry-run", "--root", str(root), "--ssh-control-dir", str(tmp_path / "cm")],
@@ -1374,6 +1374,8 @@ def sweep_world(tmp_path, monkeypatch):
         monkeypatch.setenv(k, str(tmp_path / "unused"))                                    # restored after the test
     for k in run.OVERRIDES:   # the runner pops them: each is restored after the test
         monkeypatch.delenv(k, raising=False)
+    for k, v in run.PINNED.items():   # the runner sets them: each is restored after the test
+        monkeypatch.setenv(k, v)
     for k, v in JUNK_ENV.items():
         monkeypatch.setenv(k, v)
     fake_ssh = _FakeSsh({"cruxalias"})

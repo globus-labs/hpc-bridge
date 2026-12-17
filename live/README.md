@@ -165,13 +165,15 @@ second one says so and runs nothing (exit 2).
 
 ## A stewards sweep
 
-`--level runs --stewards` asks whether hpc-bridge's [stewards](../docs/hpc-bridge-vault/Planned/Stewards.md) can be
-the default. It runs the runs level with them on, and watches each route through them (`steward_checks.py`; vault
+`--level runs --stewards` checks hpc-bridge's [stewards](../docs/hpc-bridge-vault/Planned/Stewards.md) live (on by
+default since 0.1.36; the runner pins them off otherwise, as its routes were proven without them). It runs the runs
+level with them on, and watches each route through them (`steward_checks.py`; vault
 `Planned/Stewards - live sweep 2026-12.md`).
 
 - **The flag, as the product reads it.** `HPC_BRIDGE_STEWARDS` is set before any worker starts: 1 with the option,
-  0 without, whatever your shell has. hpc-bridge reads it once, at server start. Its Globus login then also asks for
-  the Academy exchange's scope.
+  0 without (`run.PINNED`), whatever your shell has. hpc-bridge reads it once, at server start, and the runner's
+  session reads it the same way. Node telemetry rides the stewards at its default (on) unless your shell sets
+  `HPC_BRIDGE_TELEMETRY=0`. Its Globus login then also asks for the Academy exchange's scope.
 - **The consent.** The sweep runs nothing while your stored login lacks that scope. The dry run says whether it does,
   and gives the one command to run in your own terminal: `python -m live.run --stewards --level runs --globus-login`.
   That is hpc-bridge's own login, and a browser opens Globus's consent page.

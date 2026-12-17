@@ -4,6 +4,7 @@ on round 2's build (ec904048). Fake values only; the fake `ssh` is a wrapper scr
 """
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import time
@@ -226,16 +227,39 @@ def test_the_skill_names_the_here_document_s_word_as_create_command_gives_it():
     assert "the word `create_command` names" in skill
 
 
+def _best_cpu_s(fn, bound: float, tries: int = 3):
+    """The CPU seconds `fn()` takes, and its result: the best of up to `tries` runs, the cyclic collector off while each
+    runs. On loaded CI runners the 4,000-character scrub below measured 0.53–0.55 s against its 0.5 s bound
+    (2026-12-16) where a quiet machine takes under 0.1 s: CPU time still grows on a busy machine (shared cores and
+    caches), and a collection of the whole xdist worker's heap, which other tests filled, can land inside the timing.
+    That noise only adds time, and only now and then; a regression adds it to every run, so the best of three still
+    fails it."""
+    best, out = float("inf"), None
+    for _ in range(tries):
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            t0 = time.process_time()
+            out = fn()
+            best = min(best, time.process_time() - t0)
+        finally:
+            if was_enabled:
+                gc.enable()
+        if best < bound:
+            break
+    return best, out
+
+
 def test_a_ledger_of_20000_job_ids_costs_little():
     """Digit job ids are a set look-up: 20,000 of them cost what one does. Accounts stay one pattern, whose cost grows
     with their number: 2,000 of them on a field as the draft reads it (4,000 characters) stay small."""
     text = ("  File \"/home/qzmira/x.py\", line 1\nKeyError: 9001234 on fakealloc17\n" * 1200)[:100_000]
     jobs = {str(9_000_000 + i) for i in range(20_000)}
-    t0 = time.process_time()
-    out = Scrubber(Known(users={"qzmira"}, job_ids=jobs, accounts={f"fakealloc{i}" for i in range(200)}))(text)
-    assert time.process_time() - t0 < 1.0
+    cost, out = _best_cpu_s(lambda: Scrubber(Known(users={"qzmira"}, job_ids=jobs,
+                                                   accounts={f"fakealloc{i}" for i in range(200)}))(text), 1.0)
+    assert cost < 1.0, cost
     assert "9001234" not in out and "fakealloc17" not in out
-    t0 = time.process_time()
-    out = Scrubber(Known(job_ids=jobs, accounts={f"fakealloc{i}" for i in range(2_000)}))(text[:report.INPUT_MAX])
-    assert time.process_time() - t0 < 0.5 and "fakealloc17" not in out
+    cost, out = _best_cpu_s(lambda: Scrubber(Known(job_ids=jobs, accounts={f"fakealloc{i}" for i in range(2_000)}))(
+        text[:report.INPUT_MAX]), 0.5)
+    assert cost < 0.5 and "fakealloc17" not in out, cost
 

@@ -102,8 +102,8 @@ class JobConfig:
     """The `--stewards` sweep's one tiny job on an SSH route (a runs block's `job: {…}`): `sleep 60; hostname` through
     submit_job, at most JOB_WALLTIME_MAX, its own cap (default: the block's), booked in the month as a block is. The
     partition defaults to the block's; the size to one core. A size only where the steward rule needs it: a GPU where
-    the partition refuses a job that asks none (Delta), more cores or memory where one core's share is under the 1 GB
-    a job needs to carry its node's steward process (stewards.STEWARD_MIN_MEM_GB)."""
+    the partition refuses a job that asks none (Delta), more cores or memory where one core's share is under the
+    1000 MB a job needs to carry its node's steward process (stewards.STEWARD_MIN_MEM_MB)."""
     cap: Cap | None = None
     partition: str | None = None
     cores: int = 1

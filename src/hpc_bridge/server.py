@@ -282,7 +282,9 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         route_chosen=binding.pinned_choice(),    # the pinned route is the session's choice: a connect is not asked
         reach=REACH,
         stewards=STEWARDS,
+        telemetry=TELEMETRY,
     )
+    stewards.bind_facility(app.facility, STEWARDS)   # its blocks' block memory: stewards on only (D1, #383)
     try:
         yield app
     finally:
@@ -310,6 +312,10 @@ async def _shutdown(app: AppCtx) -> None:
             live.loop.cancel()
         if live.runner is not None:
             live.runner.close()
+    loc = app.steward_local   # the stewards' rotation and the telemetry's loop: this process's tasks, ended with it
+    for task in (getattr(loc, "telemetry", None), getattr(loc, "rotation", None)):
+        if task is not None and not task.done():
+            task.cancel()
     if app.ledger is not None:
         app.ledger.close()
 
@@ -320,9 +326,12 @@ async def _shutdown(app: AppCtx) -> None:
 #   • a small always-on POINTER in `instructions=` (hosts that surface serverInfo.instructions inject it) telling the
 #     model to read the guidance RESOURCE before consequential actions — the lazy, Claude-Code-like path (a host loads
 #     the full text only when it's relevant), proven on hermes-on-ALCF and Claude Code (2026-09-05);
-#   • the full SKILL.md served VERBATIM as an @mcp.resource (one source, zero drift, paid for only when fetched).
+#   • the full SKILL.md served VERBATIM as an @mcp.resource (one source, zero drift, paid for only when fetched);
+#   • with the reach tools on, the skill's reach.md (their guidance, which SKILL.md points to) as a second resource,
+#     registered by `_register_tools` — a server without those tools offers none of it.
 # Claude Code sets HPC_BRIDGE_OMIT_INSTRUCTIONS=1 in .mcp.json → no pointer for it (it has the skill; no duplication).
 _GUIDANCE_URI = "hpcbridge://guidance/operations"
+_REACH_GUIDANCE_URI = "hpcbridge://guidance/reach"
 # SKILL.md is found in either of two layouts: bundled into the wheel at hpc_bridge/_guidance/ (an installed uvx/pip
 # server — see the pyproject force-include), or the source tree's skills/driving-hpc/ when running from the repo
 # (`uv run --directory <repo>`, which both Claude Code's .mcp.json and the hermes config use today).
@@ -357,6 +366,19 @@ def _guidance_text() -> str:
             "description. (The driving-hpc SKILL.md could not be located.)")
 
 
+def _reach_guidance_text() -> str:
+    """The reach tools' guidance (the skill's reach.md, beside SKILL.md in either layout) served verbatim as an MCP
+    resource while those tools are registered; a graceful note if it is missing."""
+    p = _skill_path()
+    if p is not None:
+        try:
+            return (p.parent / "reach.md").read_text()
+        except OSError:
+            pass
+    return ("hpc-bridge's reach guidance is unavailable in this installation — rely on each reach tool's own "
+            "description. (The driving-hpc reach.md could not be located.)")
+
+
 def _server_instructions() -> str | None:
     """The pointer, unless the host opts out (Claude Code, which loads the skill itself)."""
     return None if config.omit_instructions() else _INSTRUCTIONS_POINTER
@@ -374,6 +396,9 @@ REACH = config.reach()
 # Whether the jobs hpc-bridge writes start a steward (hpc_bridge.stewards), read ONCE here as the server starts
 # (config.stewards, its one reader): a change needs a restart. Carried as AppCtx.stewards.
 STEWARDS = config.stewards()
+# Whether the stewards also sample their node and job (hpc_bridge.telemetry), read ONCE here (config.telemetry, its one
+# reader). Carried as AppCtx.telemetry.
+TELEMETRY = config.telemetry()
 STEWARD_CLOSE_S = 5.0   # what a connect, a stop or a teardown spends closing ended records' mailboxes, at most
 
 
@@ -529,6 +554,12 @@ def _operations_guidance() -> str:
     return _guidance_text()
 
 
+def _reach_guidance() -> str:
+    """The reach tools' guidance — sizing, spend and ending batches, scheduler jobs and their budget envelope,
+    campaigns and the endpoint handoff. Read it with the operations guidance before starting any of that work."""
+    return _reach_guidance_text()
+
+
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _Noticed = TypeVar("_Noticed", EndpointStatus, ShellOutcome, BatchStatus, JobStatus)   # an answer with a notice
@@ -631,6 +662,9 @@ async def _ensure_endpoint_up(
     answered with those terms instead (`AppCtx.ask_again_on`, keyed by the agent; the follow-up PR's review rounds 2–3,
     item 5). Once stated, the user's yes starts the block."""
     start_key = facility_key(app)
+    if (shape != "login" and (was := app.yes_for.pop(agent.id, None)) is not None
+            and was != (start_key, _has_login_shape(app))):   # another facility, or its other route
+        app.ask_again_on[agent.id] = start_key   # its yes was for `was`, held off while a re-bind moved the session
     afresh = ""
     if confirm_spend and shape != "login" and app.ask_again_on.get(agent.id) == start_key:
         confirm_spend = False
@@ -730,6 +764,9 @@ async def _ensure_endpoint_up(
         _said_landed(app, st)
     envs.mark_said(app, st.notice)
     now_key = facility_key(app)
+    if st.reason == jobmode.CALL_IN_FLIGHT and confirm_spend:
+        app.yes_for[agent.id] = (start_key, _has_login_shape(app))   # a re-bind held this yes off: one on another
+        # facility or route is asked again first
     if st.reason == "endpoint_changed" and now_key != start_key and app.state.endpoint_id is not None:
         app.ask_again_on[agent.id] = now_key   # the yes was for start_key: now_key's terms are stated before one counts
     elif app.ask_again_on.get(agent.id) == now_key and st.status == "needs_confirmation" and st.block is not None:
@@ -1026,6 +1063,8 @@ async def _checked_args(
         refused = await jobmode.block_admission(app, shape, partition=partition, account=account,
                                                 sizing=sizing if not login_only else None, walltime=walltime)
         if refused is not None:
+            if refused.reason == jobmode.CALL_IN_FLIGHT:   # held off by a re-bind: the block as this process knows it
+                refused.block_state = _standing_block(app, shape)
             return _set_nothing(refused)
     named = [a for a, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus), ("nodes", nodes),
                             ("whole_node", whole_node)) if v is not None]
@@ -2119,7 +2158,7 @@ async def list_facilities(query: str = "") -> list[CatalogSummary]:
 
 async def _connect_facility(
     app: AppCtx, facility: str, ssh_host: str | None = None, details: FacilityDetails | None = None,
-    route: str | None = None,
+    route: str | None = None, *, agent: Agent = IMPLICIT,
 ) -> ConnectFacilityResult:
     """The connect flow lives in connect.py; this wrapper injects the login-shape runner (resolved from
     this module at call time, so a test that patches server._run_shell reaches the allocation listing). At bind, the
@@ -2127,13 +2166,23 @@ async def _connect_facility(
     the mailboxes of ended records an earlier process's stewards left are closed (stewards.close_ended), and the
     stewards' rotation starts (stewards.ensure_rotation: it ends at once with no open record to rotate for). A sleep
     since the last call renews the result streams first (warmth.note_wake; the next answer that carries session_spend
-    says it)."""
-    warmth.note_wake(app)
-    res = await connect._connect_facility(app, facility, ssh_host, details, route=route, run_login=_login_runner(app))
-    swarm_nodes.ensure_loop(app)
-    await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
-    stewards.ensure_rotation(app)   # an earlier process's records still open here: their credential kept fresh
-    return res
+    says it). While another tool call on the session is in flight it answers busy and changes nothing; from its check
+    to its end, a counted call that starts is refused (jobs.rebind_guard)."""
+    with jobmode.rebind_guard(app, "connect_facility", facility) as other:
+        if other is not None:
+            if connect.would_rebind(app, facility, ssh_host, details, route):   # local, no await: never stale
+                jobmode.hold_new_calls(app, "connect_facility", facility)
+            return ConnectFacilityResult(phase="busy", reason=jobmode.CALL_IN_FLIGHT, facility=facility,
+                                         notice=f"Nothing was changed: {jobmode.in_flight_words(other)}.")
+        warmth.note_wake(app)
+        res = await connect._connect_facility(app, facility, ssh_host, details, route=route,
+                                              run_login=_login_runner(app))
+        if getattr(res, "block", None) is not None:   # it states the facility's block terms to this agent: a yes
+            app.yes_for.pop(agent.id, None)   # it held off for the last one is not asked again (round 2 of #380, F3)
+        swarm_nodes.ensure_loop(app)
+        await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
+        stewards.ensure_rotation(app)   # an earlier process's records still open here: their credential kept fresh
+        return res
 
 
 async def connect_facility(
@@ -2180,7 +2229,8 @@ async def connect_facility(
     interactive login (password/MFA) — relay its `preauth_command` for the user to run in THEIR OWN
     terminal; never handle the secret. neither ssh_host nor details ⇒ needs_facility_details."""
     app = ctx.request_context.lifespan_context
-    return await _heartbeat(ctx, _connect_facility(app, facility, ssh_host=ssh_host, details=details, route=route),
+    return await _heartbeat(ctx, _connect_facility(app, facility, ssh_host=ssh_host, details=details, route=route,
+                                                   agent=resolve_agent(ctx)),
                             "connect_facility", state=lambda t: _block_words(app, "login", t))
 
 
@@ -2817,11 +2867,14 @@ async def _jobs_question(app: AppCtx, op: Literal["stop", "teardown"], *,
 
 
 @_fills_spend
+@jobmode.counts_call("stop_endpoint", lambda exc, app, *_a, **_kw: _in_flight_status(app, exc, "Nothing was stopped"))
 async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
                          campaigns: str | None = None, swarms: str | None = None,
                          agent: Agent = IMPLICIT) -> EndpointStatus:
     """stop_endpoint (`_stop_once`); a question it comes back with names the whole call (`_whole_call`). A step that
-    reached Globus with no login stored (one that left during the stop) is answered as the stop's own check is."""
+    reached Globus with no login stored (one that left during the stop) is answered as the stop's own check is. The
+    whole call is counted in flight for the re-bind guard (jobs.counts_call): busy, nothing done, while a
+    connect_facility or a teardown is under way or waiting."""
     try:
         st = await _stop_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
     except LoginNeededError:
@@ -2953,6 +3006,15 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
             return moved
         st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
         return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
+
+
+def _in_flight_status(app: AppCtx, exc: jobmode.CallInFlight | jobmode.InFlight, done: str) -> EndpointStatus:
+    """`busy`, reason call_in_flight (jobs.rebind_guard): another tool call is in the way — a re-bind under way or
+    waiting for a stop that starts, a counted call for a teardown — so nothing was done; the notice names that call's
+    tool, its age and the most it can still block."""
+    words = str(exc) if isinstance(exc, jobmode.CallInFlight) else jobmode.in_flight_words(exc)
+    return EndpointStatus(status="busy", reason=jobmode.CALL_IN_FLIGHT, block_state=_standing_block(app, DEFAULT_SHAPE),
+                          endpoint_id=app.state.endpoint_id, spend_stopped=False, notice=f"{done}: {words}.")
 
 
 def _stop_moved(app: AppCtx) -> EndpointStatus | None:
@@ -3870,10 +3932,37 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
 async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
                              campaigns: str | None = None, swarms: str | None = None,
                              agent: Agent = IMPLICIT) -> EndpointStatus:
-    """teardown_endpoint (`_teardown_once`); a question it comes back with names the whole call (`_whole_call`)."""
-    st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+    """teardown_endpoint (`_teardown_once`); a question it comes back with names the whole call (`_whole_call`).
+    While another counted tool call is in flight it answers busy and changes nothing; from its check to its end, a
+    counted call that starts is refused (jobs.rebind_guard) — except a call that only confirms a teardown already under
+    way (`_awaits_teardown`: it awaits that task and starts nothing). Its own ops in the background are not counted:
+    one that outlives its call's wait (`tearing_down`) clears the endpoint later, after the guard is released."""
+    if _awaits_teardown(app):
+        st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+    else:
+        with jobmode.rebind_guard(app, "teardown_endpoint", "") as other:
+            if other is not None:
+                if app.state.endpoint_id is not None:   # it would tear one down: new calls are held off meanwhile
+                    jobmode.hold_new_calls(app, "teardown_endpoint", "")
+                return _in_flight_status(app, other, "Nothing was torn down")
+            st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
     await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the teardown ended: its stewards' mailboxes
     return _whole_call(st, "teardown", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
+
+
+def _torn_down(app: AppCtx) -> None:
+    """A teardown's (or a facility endpoint's detach's) state clear: every shape dropped, its spend banked
+    (`_drop_all_shapes`), and the block yeses a re-bind held off (`AppCtx.yes_for`): nothing of the endpoint they were
+    for is left (review round 2 of #380, F3). Callers hold app.lock."""
+    _drop_all_shapes(app, bank=True)
+    app.yes_for.clear()
+
+
+def _awaits_teardown(app: AppCtx) -> bool:
+    """A teardown call now only awaits the teardown under way (or takes its unseen result: `_replayable_teardown`) and
+    starts nothing — `_teardown_once`'s first branch, read the same way."""
+    task = app.teardown_task
+    return task is not None and (not task.done() or _replayable_teardown(app, task))
 
 
 async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
@@ -4349,7 +4438,7 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             rt = app.shapes.get(DEFAULT_SHAPE)
             current = warmth._leave_block(app, DEFAULT_SHAPE, rt, how="detach") if rt is not None else None
             # banks the compute shape too (its hours stay in the session's spend: the boundary says it); tasks cleared
-            _drop_all_shapes(app, bank=True)
+            _torn_down(app)
             # `down`: OUR state is fully cleared; the facility's endpoint is untouched — and so is its block
             return _left_blocks_status(app, eid, current, lost, op="detach")
         if task is None:
@@ -4541,9 +4630,10 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
     async with app.lock:  # clear everything so a stray run_shell can't silently revive a stale endpoint
         # — unless a connect meanwhile bound a NEW endpoint: that state is its, not this teardown's to clear
         if app.state.endpoint_id in (eid, None):   # its blocks' hours stay in the session's spend (the boundary's)
-            _drop_all_shapes(app, bank=True)
+            _torn_down(app)
         warmth._forget_checks(app, eid)  # the endpoint is deleted, and its user endpoints with our checks with it
         app.ssh_left.pop(eid, None)
+        app.check_learning.pop(eid, None)   # and its login node's worker: nothing of it carries to a new one (#379)
         if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
             warmth._end_left_behind(app, eid)
         else:   # a block left there behind earlier work runs on, and no stop of ours reaches it now: the user's cancel
@@ -5392,9 +5482,10 @@ async def poll_task(task_id: str, ctx: Context, wait: float = 0.0) -> ShellOutco
 
     Returns phase="complete" (exit_code, stdout, stderr) once the task finishes, or phase="running"
     if it's still going — poll again. `wait` optionally blocks up to that many seconds for the result
-    before returning (default 0 = check once and return now). The task runs up to the block walltime
-    and the block stays warm while it runs, so a long job never needs detaching. An unknown or ended
-    task_id returns a failed outcome explaining why (already retrieved, or the block was
+    before returning (at most 600; default 0 = check once and return now): one call can wait out a long
+    task, where a `sleep N; squeue` loop in run_shell on the login shape would hold its only worker. The task runs
+    up to the block walltime and the block stays warm while it runs, so a long job never needs detaching. An unknown
+    or ended task_id returns a failed outcome explaining why (already retrieved, or the block was
     stopped/repointed). One with no result past its ceiling still reads phase="running" — it may only be queued
     behind a relaunching block — and its notice says how to abandon it instead."""
     try:
@@ -5536,6 +5627,8 @@ async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - 
     return await batch.cancel(app, id, mode=mode)
 
 
+@jobmode.counts_call("submit_job", lambda exc, app, *_a, **_kw: JobStatus(
+    phase="busy", reason=jobmode.CALL_IN_FLIGHT, notice=f"Not submitted, and not refused: {exc}."), binds=True)
 async def _submit_job(
     app: AppCtx, command: str | None = None, session_id: str = "default", account: str | None = None,
     partition: str | None = None, nodes: int | None = None, cores: int | None = None, memory_gb: float | None = None,
@@ -5801,6 +5894,8 @@ async def export_handoff(ctx: Context, user_endpoint_config: dict[str, Any], exp
 
 # ---- batch phase 3a: open_campaign, campaign pools on an endpoint hpc-bridge stood up (hpc_bridge.pool; §7, §10) ---
 
+@jobmode.counts_call("open_campaign", lambda exc, app, *_a, **_kw: CampaignResult(
+    phase="busy", reason=jobmode.CALL_IN_FLIGHT, notice=f"Not opened, and not refused: {exc}."), binds=True)
 async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
                          campaign_id: str | None = None, exclude_jobs: Any = None, *,
                          agent: Agent = IMPLICIT) -> CampaignResult:
@@ -6019,10 +6114,13 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     that MANAGE reach work — status, cancel, and the stop's and teardown's answers about it — so any session can see and
     end what bills. The tools that START reach work (batches, jobs and their envelope, the endpoint handoff, campaigns
     and swarms) only with `reach` (HPC_BRIDGE_REACH=1, read once at start); without it they are not registered, and
-    run_shell takes neither a swarm's `node` nor an envelope's `confirm_spend` (`_refuse_reach_starts`). Each tool gets
-    its title and hints (`_shown`)."""
+    run_shell takes neither a swarm's `node` nor an envelope's `confirm_spend` (`_refuse_reach_starts`); with it, their
+    guidance (the skill's reach.md) is a resource too. Each tool gets its title and hints (`_shown`), and its docstring
+    as its description through `inspect.cleandoc`: before Python 3.13 a docstring keeps its indentation, which every
+    host would otherwise read on every line."""
     def tool(fn: Callable[..., Any], name: str | None = None, description: str | None = None) -> None:
-        server.add_tool(fn, name=name, description=description, **_shown(name or fn.__name__))
+        server.add_tool(fn, name=name, description=inspect.cleandoc(description or fn.__doc__ or ""),
+                        **_shown(name or fn.__name__))
 
     tool(ensure_endpoint_up)
     tool(authenticate)
@@ -6050,6 +6148,8 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
         tool(open_campaign)
         tool(open_swarm)
         tool(assign_node)
+        server.resource(_REACH_GUIDANCE_URI, name="driving-hpc reach guidance", mime_type="text/markdown")(
+            _reach_guidance)
     else:
         _refuse_reach_starts(server)
     _install_headlines(server)   # after the refusals: a refused call raises, and an error result gets no headline
@@ -6062,7 +6162,12 @@ _install_journal(mcp)   # after the refusals: a refused call is journalled too
 
 def main() -> None:
     """The console script `hpc-bridge`: the MCP server; `hpc-bridge confirm <swarm_id>` (the user's own yes to a swarm)
-    and `hpc-bridge close <swarm_id>` (the user ends one) run in the user's terminal (hpc_bridge.confirm)."""
+    and `hpc-bridge close <swarm_id>` (the user ends one) run in the user's terminal (hpc_bridge.confirm);
+    `hpc-bridge dashboard` writes (or serves on 127.0.0.1) the node telemetry page (hpc_bridge.dashboard)."""
+    if sys.argv[1:2] == ["dashboard"]:
+        from . import dashboard
+
+        sys.exit(dashboard.main(sys.argv[2:]))
     if sys.argv[1:2] in (["confirm"], ["close"]):
         from . import confirm
 

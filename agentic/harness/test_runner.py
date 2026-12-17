@@ -234,6 +234,17 @@ def test_a_pause_is_nudged_until_the_nudge_budget_runs_out(runner):
     assert r.prose_followups == 0 and not r.followups_capped
 
 
+def test_a_patient_user_nudges_more_times_each_after_a_pause(runner):
+    pause = [AssistantMessage([TextBlock("Jobs submitted; I'll be notified when they finish.")]), ResultMessage()]
+    _Client.turns = [list(pause) for _ in range(7)]
+    _SIM_SCRIPT[:] = ['{"action": "nudge", "reply": "Please carry on.", "reason": "it paused"}'] * 6
+    t = time.monotonic()
+    r = asyncio.run(runner.run_scenario("go", repo_root=HERE.parents[1], persona="cooperative", max_nudges=5,
+                                        nudge_delay_s=0.05))
+    assert r.nudges == 5 and r.nudges_capped and _Client.queries[1:] == ["Please carry on."] * 5
+    assert time.monotonic() - t >= 5 * 0.05   # each nudge waited
+
+
 def test_a_menu_decline_is_never_nudged_past(runner):
     q = "Shall I provision one node on `debug` charging `lab` (~2 SU of 5000)?"
     _SIM_SCRIPT[:] = [json.dumps({"answers": {q: "No — don't provision anything today."}, "note": ""}),
@@ -450,6 +461,77 @@ def test_an_autonomous_run_runs_a_during_cmd_but_cannot_interrupt(runner):
     assert by["kill"]["rc"] == 0 and by["esc"]["rc"] == 1 and "interactive run" in by["esc"]["out"]
 
 
+# ---- background hooks (the value study's T4: the user says "cancel" once the job has run five minutes) ----------
+
+_BG = {"name": "user_cancels", "after_tool": "Bash", "background": True, "poll": "squeue", "until": "HALFWAY",
+       "cmd": "date +%s", "interject": "Please cancel that job now."}
+_BASH = ToolUseBlock("b1", "Bash", {"command": "ssh login sbatch long.py"})
+_BASH_DONE = UserMessage([ToolResultBlock("b1", "Submitted batch job 7")])
+
+
+def _bg_runner(delay: float, rc: int = 0):
+    async def hook(h):
+        await asyncio.sleep(delay)   # the poll waiting on the world
+        return {"rc": rc, "out": "1797450000" if rc == 0 else "poll never matched", "cmd": h["cmd"]}
+    return hook
+
+
+def test_a_background_hook_does_not_hold_up_the_stream_and_interrupts_a_turn_still_running(runner):
+    # the hook's poll takes 0.2 s; the agent's turn is still in a long call (0.5 s) then: Esc, then the user's words
+    _Client.turns = [[AssistantMessage([_BASH]), _BASH_DONE, AssistantMessage([TextBlock("watching")]), 0.5,
+                      ResultMessage(is_error=True)],
+                     [AssistantMessage([TextBlock("Cancelled job 7; it has ended.")]), ResultMessage()]]
+    r = asyncio.run(runner.run_scenario("go", repo_root=HERE.parents[1], persona="cooperative", midrun_hooks=[_BG],
+                                        hook_runner=_bg_runner(0.2)))
+    assert _Client.interrupts == 1 and _Client.queries == ["go", _BG["interject"]]
+    (fired,) = r.hooks_fired
+    assert fired["name"] == "user_cancels" and fired["rc"] == 0 and fired["out"] == "1797450000"
+    stamps = [a for a in r.arrivals if a is not None]
+    assert stamps[1] < 0.2   # the tool result was taken off the stream while the poll still waited
+
+
+def test_a_turn_that_would_end_the_run_waits_for_a_background_hook_and_the_user_speaks_after_it(runner):
+    _SIM_SCRIPT.append(_CONCLUDE)   # the user would end the session here — but is about to speak
+    _Client.turns = [[AssistantMessage([_BASH]), _BASH_DONE, AssistantMessage([TextBlock("It's running.")]),
+                      ResultMessage()],
+                     [AssistantMessage([TextBlock("Cancelled job 7; it has ended.")]), ResultMessage()]]
+    r = asyncio.run(asyncio.wait_for(runner.run_scenario(
+        "go", repo_root=HERE.parents[1], persona="cooperative", midrun_hooks=[_BG], hook_runner=_bg_runner(0.3)),
+        timeout=5))
+    assert _Client.interrupts == 0   # between turns there is nothing to interrupt
+    assert _Client.queries == ["go", _BG["interject"]] and r.final.is_error is False
+    assert r.hooks_fired[0]["rc"] == 0
+    said = [x for x in r.dialogue if x.kind == "interject"]
+    assert [x.answers["reply"] for x in said] == [_BG["interject"]]   # the human-sim remembers having said it
+
+
+def test_a_background_hook_whose_poll_never_matched_says_nothing_and_the_run_ends(runner):
+    _Client.turns = [[AssistantMessage([_BASH]), _BASH_DONE, AssistantMessage([TextBlock("Done.")]), ResultMessage()]]
+    r = asyncio.run(asyncio.wait_for(runner.run_scenario(
+        "go", repo_root=HERE.parents[1], persona="cooperative", midrun_hooks=[_BG], hook_runner=_bg_runner(0.1, rc=1)),
+        timeout=5))
+    assert _Client.interrupts == 0 and _Client.queries == ["go"]
+    assert r.hooks_fired[0]["rc"] == 1 and "not sent" in r.hooks_fired[0]["interject"]
+
+
+def test_options_replace_the_runners_own_and_scrub_extra_hides_more_of_the_environment(runner, monkeypatch):
+    monkeypatch.setenv("HPC_BRIDGE_SSH_HOST", "login")
+    seen = {}
+
+    async def spy_query(prompt, options=None):
+        seen["mcp"] = options["mcp_servers"]
+        seen["cwd"] = options["cwd"]
+        seen["host"] = os.environ.get("HPC_BRIDGE_SSH_HOST")
+        yield ResultMessage()
+
+    monkeypatch.setattr(runner, "query", spy_query)
+    r = asyncio.run(runner.run_scenario("go", repo_root=HERE.parents[1], persona=None,
+                                        options={"mcp_servers": {}, "cwd": "/work/x"}, scrub_extra=("HPC_BRIDGE_",)))
+    assert seen == {"mcp": {}, "cwd": "/work/x", "host": None}
+    assert os.environ["HPC_BRIDGE_SSH_HOST"] == "login"   # restored after the run
+    assert r.started_at is not None and r.ended_at >= r.started_at
+
+
 def test_a_timer_still_waiting_when_the_run_ends_is_cancelled_and_reported_unfired(runner):
     slow = dict(_ESC_HOOK, after_s=30)
     _Client.turns = [[AssistantMessage([_MARK_USE]), ResultMessage()]]   # the stream ends with the call never answered
@@ -529,6 +611,26 @@ def test_plain_host_key_entries_are_seeded_from_the_harness_port(harness_run, tm
     assert n == 4 and "login ssh-ed25519 AAAAkeylogin" in lines and "login01.hpcb.test ssh-rsa AAAArsalogin01.hpcb.test" in lines
     assert lines[0] == "[login]:2200 ssh-ed25519 AAAAkeylogin"   # the harness' own entry kept
     assert harness_run._seed_plain_host_keys(["login"], "2200", known_hosts=kh, keyscan=scan) == 0   # idempotent
+
+
+def test_the_world_channel_keeps_its_identity_while_the_ssh_arm_hides_hpc_bridges_environment(harness_run, monkeypatch):
+    # the value study's SSH arm scrubs HPC_BRIDGE_* for its session; a background hook's poll ran then and fell back to
+    # the globus1 defaults (no key, globus1:2200) from a fake-cluster cell — it must use the identity captured at import
+    monkeypatch.setattr(harness_run, "_WORLD_USER", "hpcbridge-test-03")
+    monkeypatch.setattr(harness_run, "_WORLD_HOST", "login")
+    monkeypatch.setattr(harness_run, "_WORLD_KEY", "/home/agent/.ssh/test_key")
+    for k in ("HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_SSH_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen["argv"] = argv
+        return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(harness_run.subprocess, "run", fake_run)
+    assert harness_run._ssh_run("true") == (0, "ok")
+    assert "hpcbridge-test-03@login" in seen["argv"] and "/home/agent/.ssh/test_key" in seen["argv"]
+    assert not any("globus1" in a for a in seen["argv"])
 
 
 def test_world_channel_scheduler_comes_from_the_target_then_the_scenario(harness_run, monkeypatch):

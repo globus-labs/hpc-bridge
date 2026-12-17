@@ -263,6 +263,7 @@ def test_counterpart_json_holds_the_exchange_and_the_facilitys_node_proxy():
 
 async def test_the_swarms_job_script_starts_the_counterpart_from_the_same_place_and_names_no_role(tmp_path,
                                                                                                     monkeypatch):
+    from hpc_bridge import node_install, telemetry
     from tests.swarm_world import BASH, counterpart_dir, pbs_world, read_json, swarm_job
     from tests.test_swarm_phase2 import _fake_globus
     from tests.test_swarm_phase3 import _open
@@ -272,7 +273,9 @@ async def test_the_swarms_job_script_starts_the_counterpart_from_the_same_place_
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     await _open(w, g)
-    assert read_json(counterpart_dir(w) / "counterpart.json") == {"exchange": w.exchange.url}   # no role in it, ever
+    got = read_json(counterpart_dir(w) / "counterpart.json")   # no role in it, ever (the node-telemetry period is
+    assert got == {"exchange": w.exchange.url,                 # the facility home's, with telemetry on: its default)
+                   **({"telemetry_s": node_install.TELEMETRY_S} if telemetry.on(w.app) else {})}
     text = Path(swarm_job(w)["script_path"]).read_text()
     assert '\n__hpcb_cp="$HOME/.hpc-bridge/counterpart"\n' in text
     cmd = re.search(r'^__hpcb_cmd="(.*)"$', text, re.M).group(1)

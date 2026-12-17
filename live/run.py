@@ -75,6 +75,11 @@ OVERRIDES = ("HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_ENDPOINT_NAME", "HPC_BRIDGE_M
              # no test-only token clock or carrier floor
              "HPC_BRIDGE_STEWARDS", "HPC_BRIDGE_EXCHANGE_URL", "HPC_BRIDGE_EXCHANGE_SCOPE",
              "HPC_BRIDGE_STEWARD_TEST_TOKEN_S", "HPC_BRIDGE_STEWARD_TEST_HOST_GB")
+# Settings the runner pins, whatever the maintainer's environment says. Stewards and node telemetry are on by default
+# since 2026-12-16; the runner's routes were proven with them off, and with them off its Globus login asks only the
+# endpoint's scopes and no block's config carries a steward. The steward leg is the stewards sweep's: `--stewards`
+# sets HPC_BRIDGE_STEWARDS=1 in its place (`isolate`).
+PINNED = {"HPC_BRIDGE_STEWARDS": "0"}
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_PUBLIC, EXIT_GIT, EXIT_INTERRUPTED = 0, 1, 2, 3, 4, 130
 
 
@@ -91,8 +96,9 @@ def isolate(root: Path, shared: str, *, stewards: bool = False) -> None:
     HPC_BRIDGE_TEST_GUARD=1 hpc-bridge refuses its default, ~/.hpc-bridge, outright should anything unset it) and
     CLAUDE_PLUGIN_DATA (the registry's cache: a brought cluster's probe reads the registry first) — but the
     maintainer's SSH sign-ins shared: HPC_BRIDGE_SSH_CONTROL_DIR=`shared` (PR #322; older code ignores it). The
-    overrides go. HPC_BRIDGE_STEWARDS is `--stewards`'s, 1 or 0, before anything reads it: the workers inherit it,
-    and hpc-bridge reads it once, as its server starts (`server.STEWARDS`), and in its login's scopes."""
+    overrides go, and the PINNED settings are set. HPC_BRIDGE_STEWARDS is `--stewards`'s, 1 or 0 (PINNED), before
+    anything reads it: the workers inherit it, and hpc-bridge reads it once, as its server starts (`server.STEWARDS`;
+    the runner's session, `config.stewards`), and in its login's scopes."""
     state = root / "state"
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["HPC_BRIDGE_STATE_DIR"] = str(state)
@@ -101,7 +107,9 @@ def isolate(root: Path, shared: str, *, stewards: bool = False) -> None:
     os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
     for k in OVERRIDES:
         os.environ.pop(k, None)
-    os.environ["HPC_BRIDGE_STEWARDS"] = "1" if stewards else "0"
+    os.environ.update(PINNED)
+    if stewards:   # the stewards sweep: its stewards on
+        os.environ["HPC_BRIDGE_STEWARDS"] = "1"
 
 
 LOCK_FILE = "sweep.lock"

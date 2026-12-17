@@ -198,7 +198,8 @@ def test_the_stand_in_confirm_is_the_products_own_and_its_token_opens_the_swarm(
 
 def test_run_gives_a_stand_in_cell_the_key_and_the_stand_ins_server_and_confirm(harness_run):
     stand = SimpleNamespace(TAGS=["fake", "swarm", "scripted"], SIGN_IN="stand-in")
-    assert harness_run._scenario_server_env(stand) == {"HPC_BRIDGE_REACH": "1"}   # recorded: never the key
+    assert harness_run._scenario_server_env(stand) == {"HPC_BRIDGE_REACH": "1",   # recorded: never the key
+                                                       "HPC_BRIDGE_STEWARDS": "0"}
     cmds = harness_run._signin_cmds(stand)
     assert cmds["secret_env"] == ss.signin_env()                       # the key: only the server and the confirm
     assert cmds["server_cmd"][-2:] == [str(HERE / "signin_standin.py"), "serve"]

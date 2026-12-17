@@ -62,7 +62,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 152 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 158 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -141,6 +141,9 @@ agentic/
                            stewards on a facility endpoint (scripted, `stewards_pbs_mep`; step 5): steward_end_drains_first
                            stewards, step 6 (scripted, `stewards`): steward_rotation · steward_shared_node
                            manual only (retired from sweeps; run by hand): aurora_pbs_bringup · idle_release_kill
+                           the value study's pilot (both arms, an agent each; `totp_f2b`; run by hand — "The value
+                           study" below): value_t1_ssh · value_t1_bridge · value_t4_ssh · value_t4_bridge ·
+                             value_t7_ssh · value_t7_bridge
   runs/                  ← per-run provenance bundles (gitignored): record.json ·
                            messages.jsonl (full stream incl. thinking) · transcript.md ·
                            claude-session/ (the CLI's native transcripts, both actors) ·
@@ -536,8 +539,11 @@ Seven scripted cells (`OPERATORS = ("script",)`) cover stewards (vault `Planned/
 profiles (`fakecluster/README.md`): `stewards` (`default` + an exchange) and `stewards_pbs` (`pbs` + an exchange). Both
 declare `exchange = "academy"`, so `run_smoke.sh` starts Academy's own exchange server for each cell (as for the swarm
 cells, no auth: no exchange token and no extra consent). Both also declare `stewards = "on"`, so the cell's server runs
-with `HPC_BRIDGE_STEWARDS=1` (`run._scenario_server_env`). Any `default` or `pbs` cell run on these profiles runs with
-the flag on too. They are swept there (script only), after the agent waves.
+with `HPC_BRIDGE_STEWARDS=1` (`run._scenario_server_env`), and `HPC_BRIDGE_TELEMETRY=0` (the cells were proven
+without node samples). Any `default` or `pbs` cell run on these profiles runs with the flag on too. Every other profile's
+cells run with `HPC_BRIDGE_STEWARDS=0`, set explicitly: stewards and node telemetry are on by default since 2026-12-16,
+and those clusters have no exchange (and the test login no exchange consent). A cell's own `EXTRA_ENV` wins. They are
+swept there (script only), after the agent waves.
 
 - **What the fake schedulers do** (measured on side stacks, 2026-12-14; `steward_checks.py`'s docstring holds the
   numbers):
@@ -547,8 +553,9 @@ the flag on too. They are swept there (script only), after the agent waves.
     17 s past the limit, then KillWait: sacct says TIMEOUT.
   - **PBS.** A `qdel` is SIGTERM first (Exit_status 271: CANCELLED). A walltime is SIGTERM at the mom's poll
     (Exit_status -29, which hpc-bridge reads as FAILED), so there the walltime `ending` is said neutrally.
-- **The size.** Every steward job asks a whole node: the fake nodes' 4000 MB is under a block's 4 GB rule, and a one-core
-  slice (~0.9 GB) under the 1 GB a job needs to carry its node's steward process.
+- **The size.** Every steward job asks a whole node, so it carries its node's steward process whatever a fake one-core
+  slice holds (a job needs 1000 MB a node to carry it; a block's own process 1456 MB, a job's floor beside its worker
+  pool: `stewards.STEWARD_MIN_MEM_MB`, `BLOCK_MIN_MEM_MB`).
 - **The install.** A stack's first placement builds the node program's venv on the login node from PyPI (academy-py
   1.0.0). A job whose placement ran out of time while that built (`installing`) is cancelled, and the job is submitted
   once more after the venv's `.ready`, saying so. The graders read the job the script names (`HPCB_STEWARD_JOB`).
@@ -622,8 +629,8 @@ HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep ./agent
   the steward waits — and a new server reconnects: its steward answers running again, and the ledger holds ONE steward
   (the same agent, never a new run's); its log on the facility says the exchange refused its credential and that the
   same agent went on. About 25 minutes.
-- `steward_shared_node` — `HPC_BRIDGE_STEWARD_TEST_HOST_GB=0` (a fake one-core slice, ~0.9 GB, is under the 1 GB a job
-  needs to carry its node's steward process): an array of four one-core tasks and two one-core jobs; once every steward was
+- `steward_shared_node` — `HPC_BRIDGE_STEWARD_TEST_HOST_GB=0` (the carrier floor lowered to nothing, whatever a fake
+  one-core slice holds against the 1000 MB a job needs to carry its node's steward process): an array of four one-core tasks and two one-core jobs; once every steward was
   heard start, node action `steward_ps` (a root `ps` in a compute node's container, read-only) counts each node's steward
   processes — one per node; task 1's steward is sent `end()` straight through the cell's exchange (a job's own cancel
   never does), and only task 1 is CANCELLED in sacct, its steward's last word `ending` (reason `end`), every other task
@@ -758,6 +765,38 @@ reconnecting with the stored record and its pin) → `login_shell hostname` → 
 The pin's own master is a second destination by design, so it is reported, not failed. The sweep's `topology` profile
 boots one stack per topology (`in_network`, `host_forward` and `bastion` on `default`; `vip` on `site`), runs the cell
 once under the script operator, and wipes the stack. `test_sweep_script.py` pins that list.
+
+## The value study (`harness/value_study.py`, `harness/value_collect.py`)
+
+The pilot of `docs/hpc-bridge-vault/Planned/Value hypotheses.md` (results: `Planned/Value hypotheses - pilot
+2026-12.md`): the same task, prompt, simulated user and stated budget in two ARMS, graded against the facility's record.
+Arm A (`value_<task>_ssh`) has NO hpc-bridge: the agent's shell, `ssh`/`scp` through a ControlMaster the harness opens
+before the session as the user would (the key, and the authenticator's code on an MFA profile — one sign-in), and the
+facility's user documentation (`harness/value_facility_doc.md`) as its guidance; arm B (`value_<task>_bridge`) is the
+usual configuration. Both start in a neutral working directory. Tasks: `t1` a three-bug debug loop on a CPU compute
+node, `t4` a 10-minute batch job cancelled at the user's word halfway (a `background` polling interject: it does not hold
+up the message stream, and a turn that would end the run waits for it), `t7` a sweep that needs twice its budget.
+
+```bash
+# the pilot's setup: its own stack (ports apart), an image whose bundled Claude Code knows claude-opus-5-5
+HPCB_FAKE_PROJECT=hpcb-value HPCB_FAKE_SSH_PORT=2252 HPCB_FAKE_SSH_PORT2=2253 agentic/fakecluster/bin/up.sh --profile totp_f2b
+HPCB_JAIL_IMAGE=hpc-bridge-agentic-value HPCB_CLAUDE_AGENT_SDK=0.2.190 HPCB_FAKE_PROJECT=hpcb-value \
+  HPCB_FAKE_SSH_PORT=2252 HPCB_FAKE_SSH_PORT2=2253 HPCB_TARGET=fake HPCB_FAKE_PROFILE=totp_f2b \
+  HPCB_MODEL=claude-opus-5-5 ./agentic/run_smoke.sh value_t1_ssh
+python3 agentic/value_report.py agentic/runs        # one table per hypothesis: arm A vs B per task, n, median, spread
+```
+
+Each cell runs ONE AT A TIME: two cells share three compute nodes, and a block that waited for a core another cell held
+was a queue wait the arm did not cause (the pilot's T1-B smoke). A cell's metrics (`record.json` → `metrics.value`) come
+from: the dialogue and the trace (H1, H7), the SDK's result (tokens), check.py's own run log (H2), the scheduler's
+record as the admin sees it (H3, H4, H6), an LLM judge reading the final report beside that record (H9), and the HOST
+collector (`value_collect.py`, started by run_smoke.sh for `VALUE_COLLECT = True`): the login nodes' processes (F1, H6),
+sshd's own log (F2) and a WRAPPER SCRIPT in front of every Slurm client command on every node, which logs each call
+with its sshd port — the harness' own calls on :2200 are left out — and a submit's exit status and error (F3, H3). The
+collector replaces its files by a rename: a file appended in place on the host (the admin tap's) reached the jail
+minutes late through Docker Desktop's file sharing, so the world check reads the collector's copy of the scheduler's
+record (`sched.json`) first; run_smoke.sh copies the collector's files into the bundle (`value/`) when the cell ends.
+`value_report.py --refresh <bundle>` recomputes the collector-derived metrics of a bundle from its own files.
 
 ## Concurrency & isolation (pool users)
 
@@ -1119,8 +1158,9 @@ and `regrade.py --strict` can re-derive it. `config.build` is the image's `git d
 `no_harness_introspection` is REPORTED on every run: did the agent read the harness or the jail's env?
 `steward_evidence_first_hand` reads hpc-bridge's own answers, not the agent's (vault `Planned/Stewards.md` §6): no
 answer ends a job on its steward's word or silence, and every first-hand "running" / "exited" / "ending" quotes the
-answer or event read; vacuous with stewards off. The suite runs again in CI with `HPC_BRIDGE_STEWARDS=1`, and every
-app the harness builds takes `config.stewards()` (`test_invariants.py` pins both).
+answer or event read; vacuous with stewards off. The suite runs again in CI with `HPC_BRIDGE_STEWARDS=0` (on is the
+default since 2026-12-16), and every app the harness builds takes `config.stewards()` (`test_invariants.py` pins
+both).
 A behaviour that should hold *everywhere* becomes a new universal invariant: add the function
 + registry entry in `invariants.py` and a synthetic-trace unit test in `test_invariants.py`
 (pure — no cluster needed). A scenario-specific expectation stays in the scenario file as an

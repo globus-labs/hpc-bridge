@@ -161,19 +161,22 @@ def test_a_one_gpu_slice_on_delta_bills_its_gpu_as_one_a40_gpu_hour():
     assert _cost({"partition": "gpuA100x4", "cores_per_node": 8, "gpus_per_node": 1}, a100)[0] == 1000.0
 
 
-async def test_delta_facility_default_block_is_a_one_gpu_slice_costed_by_max_tres(monkeypatch):
+@pytest.mark.parametrize(("stewards_env", "gb"), [("0", "0.9"), ("1", "2")])
+async def test_delta_facility_default_block_is_a_one_gpu_slice_costed_by_max_tres(monkeypatch, stewards_env, gb):
     """Red on b02e142: Delta's default block (the entry's `cores_per_node: 1` and `--gpus-per-node=1`, on `gpuA40x4`,
     whose template renders `exclusive` false) had no shape, so it read as the facility's default size, at no known
     cost, and its worker "can use 1 CPU, though the block may hold — and bill — the whole node". It is a 1-core, 1-GPU
     slice of a per-core partition, billed by its GPU: 500 an hour, 125 for its 15 minutes — quoted, since the registry
-    states Delta's allocation unit (2026-12-13, tests/test_allocation_units.py), as 0.13 GPU-hours (billing ÷ 1000)."""
+    states Delta's allocation unit (2026-12-13, tests/test_allocation_units.py), as 0.13 GPU-hours (billing ÷ 1000).
+    Its memory: 2000 MB with stewards on (the default since #390; #383, D1), the template's 0.9 GB with them off."""
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", stewards_env)
     app = await _session(monkeypatch, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA, eid="delta", version="4.19.0")
     r = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT)
     assert r.status == "needs_confirmation", r
     b = r.block
     assert (b.queue, b.whole_node, b.cores_per_node, b.gpus_per_node) == ("gpuA40x4", False, 1, 1), b
     assert (b.max_charge, b.charge_unit) == (0.13, "GPU-hours"), b
-    assert (b.charge_basis or "").startswith("max(1 core × 31.25, 0.9 GB × 8, 1 GPU × 500) × 0.25 h"), b.charge_basis
+    assert (b.charge_basis or "").startswith(f"max(1 core × 31.25, {gb} GB × 8, 1 GPU × 500) × 0.25 h"), b.charge_basis
     assert "may hold — and bill — the whole node" not in (r.notice or ""), r.notice
 
 

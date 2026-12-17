@@ -434,7 +434,9 @@ def fit(measure: BlockMeasure, sizing: Sizing) -> Fit:
 @dataclass(frozen=True)
 class DerivedBlock:
     cores: int
-    memory_gb: int | None           # None: a whole node's (its partition hands out only whole nodes)
+    # None: a whole node's (its partition hands out only whole nodes); a fraction where it is held to its cores' share
+    # in MB (`block_gb`)
+    memory_gb: float | None
     gpus: int
     workers: int | None             # None: the facility fixes its own (the terms say how many)
     nodes: int = 1
@@ -465,11 +467,12 @@ def pool_mb(workers: int) -> int:
     return POOL_BASE_MB + WORKER_MB * workers
 
 
-def derive_block(sizing: Sizing, *, shape: PartitionShape | None = None, workers_fixed: int | None = None
-                 ) -> DerivedBlock:
+def derive_block(sizing: Sizing, *, shape: PartitionShape | None = None, workers_fixed: int | None = None,
+                 whole_gb: bool = False) -> DerivedBlock:
     """N rows × (k CPUs, m, g GPUs) → the block: N·k + 1 CPUs, ⌈N·m + the pool's own⌉ GB, N·g GPUs, W = N + 1, one node.
     `workers_fixed`: a facility endpoint's own worker count (its template fixes it): not derived, and the concurrency
-    is bound by it. Refused (SizingRefusal) with the numbers when one node of `shape` cannot hold it."""
+    is bound by it. `whole_gb`: the block's memory goes to a facility's template, which takes whole GB (`block_gb`).
+    Refused (SizingRefusal) with the numbers when one node of `shape` cannot hold it."""
     n = sizing.concurrency
     if not n:
         raise SizingRefusal("a block derived from the rows needs a concurrency: how many rows at once")
@@ -484,17 +487,41 @@ def derive_block(sizing: Sizing, *, shape: PartitionShape | None = None, workers
     workers = None if workers_fixed is not None else n + 1
     m = row_memory_mb(sizing, shape)
 
-    def block_gb(rows: int) -> int:
-        """The memory of a block of `rows` rows: ⌈rows · m + the pool's own⌉ GB — and where the rows' memory is the
-        partition's DEFAULT (none asked), never above the block's cores' per-core share (the enforced one, else
-        DefMemPerCPU), as the plain default slice (resources._slice_memory): the pool and the whole-GB rounding had
-        pushed 16 rows' block over 17 × 1896 MB, raising it to 18 cores no one asked for (review round of #253).
-        Never below the rows' own default memory. A memory the rows asked for is never held."""
-        gb = max(1, math.ceil((rows * m + pool_mb(workers_fixed or rows + 1)) / 1024))
-        share = (resources.enforced_share_mb(shape) or (shape.mem_per_core_mb if shape is not None else None))
-        if sizing.memory_mb is None and share:
-            gb = min(gb, max((rows * k + 1) * share // 1024, math.ceil(rows * m / 1024), 1))
-        return gb
+    def block_gb(rows: int) -> float:
+        """The memory of a block of `rows` rows: ⌈rows · m + the pool's own⌉ GB. A memory the rows asked for is
+        never held. Where the rows' memory is the partition's DEFAULT (none asked):
+        - never below the block's cores' own default (cores × DefMemPerCPU): its cores get that much asking nothing
+          (PR #383's review round 1: held to the share in whole GB rounded DOWN, one row on Expanse's 1000 MB a core
+          was 2 cores and 1 GB — the row using its ~1 GB was OOM-killed; Delta the same);
+        - where memory could add cores (an enforced per-core share, or none known: not `max_mem_per_core_known` with
+          no value), never above the cores' share (the enforced one, else DefMemPerCPU), as the plain default slice
+          (resources._slice_memory): the pool and the whole-GB rounding had pushed 16 rows' block over 17 × 1896 MB,
+          raising it to 18 cores no one asked for (review round of #253). Held in MB, which hpc-bridge's own template
+          sends as the MB it is (`--mem=<MB>M`): exactly the cores' share, never less than their default. A
+          facility's template takes whole GB (`whole_gb`): rounded down there, so never above the share — which may
+          leave up to 1023 MB under the cores' default (Anvil's facility route), and never under the rows' own;
+        - where the partition adds no cores for memory (Delta: `max_mem_per_core_known`, no value), no cap: the rows'
+          need and the pool, in whole GB, at least the cores' default;
+        - except where memory bills by itself, its weight SUMMED with the cores' (`billing` with `mem_gb`, no
+          `max_tres`: DeltaAI, whose per-GPU default memory hpc-bridge does not model yet): held as before — the
+          cores' share in whole GB rounded down, never under the rows' own — so a derived block's quote never rises
+          for memory no row asked for (PR #383's review round 2, F5: 1 row's had gone from 36.84 to 45.90 an hour)."""
+        cores_ = rows * k + 1
+        mb = max(1024, math.ceil((rows * m + pool_mb(workers_fixed or rows + 1)) / 1024) * 1024)
+        if sizing.memory_mb is not None or shape is None:
+            return mb // 1024
+        default = cores_ * shape.mem_per_core_mb if shape.mem_per_core_mb else 0
+        share = resources.enforced_share_mb(shape) or shape.mem_per_core_mb
+        if share and (shape.billing or {}).get("mem_gb") and not shape.max_tres:
+            return min(mb // 1024, max(cores_ * share // 1024, math.ceil(rows * m / 1024), 1))
+        adds_cores = not (shape.max_mem_per_core_known and shape.max_mem_per_core_mb is None)
+        if not (share and adds_cores):
+            return max(mb, math.ceil(default / 1024) * 1024) // 1024
+        held = min(max(mb, default), cores_ * share)
+        if whole_gb:
+            return max(held // 1024, math.ceil(rows * m / 1024), 1)
+        held = max(held, rows * m)
+        return held // 1024 if held % 1024 == 0 else held / 1024
 
     memory_gb = block_gb(n)
     gpus = n * g
@@ -525,7 +552,8 @@ def derive_block(sizing: Sizing, *, shape: PartitionShape | None = None, workers
             return resources.cores_for_memory(c, block_gb(rows), shape) or c
 
         holds = held(n)
-        why = (f" ({memory_gb} GB needs {holds} cores' memory share, {resources.enforced_share_mb(shape)} MB each)"
+        why = (f" ({resources.memory_words(memory_gb)} needs {holds} cores' memory share, "
+               f"{resources.enforced_share_mb(shape)} MB each)"
                if holds > cores else "")
         if shape.cores and holds > shape.cores:
             fits = max([r for r in range(1, n) if held(r) <= shape.cores], default=0)
@@ -545,8 +573,9 @@ def derive_block(sizing: Sizing, *, shape: PartitionShape | None = None, workers
                                 f"{fits} rows of {k} CPUs at once" + less)
         if shape.memory_gb and memory_gb > shape.memory_gb:
             fits = int((shape.memory_gb * 1024 - pool_mb(n + 1)) // m)
-            raise SizingRefusal(f"{n} rows × {_gb(m)} + the pool's own = {memory_gb} GB; a node of {shape.name!r} "
-                                f"has {shape.memory_gb:g} GB: at most {max(0, fits)} rows at once. {multi}")
+            raise SizingRefusal(f"{n} rows × {_gb(m)} + the pool's own = {resources.memory_words(memory_gb)}; a node "
+                                f"of {shape.name!r} has {shape.memory_gb:g} GB: at most {max(0, fits)} rows at once. "
+                                f"{multi}")
         node_gpus = shape.node_gpus
         if gpus and node_gpus is not None and gpus > node_gpus:
             raise SizingRefusal(f"{n} rows × {g} GPU(s) = {gpus} GPUs; a node of {shape.name!r} has {node_gpus}: "

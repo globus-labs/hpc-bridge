@@ -472,6 +472,47 @@ def _slice_memory(cores: int, shape: PartitionShape | None) -> tuple[float | Non
     return None, False, None
 
 
+def default_memory_mb(cores: int, shape: PartitionShape | None) -> int | None:
+    """The memory a slice of `cores` holds when it asks for none, in the scheduler's MB, EXACTLY: cores × DefMemPerCPU,
+    else the node's memory per core as `_slice_memory` proposes and sends it. Never the one-decimal GB `_slice_memory`
+    says (`tenth_down`, rounded down for words): a rule that compares a memory with a floor reads this (the stewards'
+    footprint rule — Delta's 1000 MB a core said 0.9 GB, under a 1 GB floor: the live sweep's dry run, 2026-12-16).
+    None: not known."""
+    if shape is not None and shape.mem_per_core_mb:
+        return cores * shape.mem_per_core_mb
+    gb = _slice_memory(cores, shape)[0]
+    return mem_mb(gb) if gb else None
+
+
+def with_block_memory(size: Size, shape: PartitionShape | None, scheduler: str, *, whole: bool = False) -> Size:
+    """`size` asking its partition's block memory (`PartitionShape.block_memory_mb`: Delta's and Expanse's 2000 MB, the
+    user's call of 2026-12-16, with stewards on: the facility's `block_memory`) where it is a slice — or one the wire
+    asks for — that asks no memory and whose cores' default (`default_memory_mb`; no cores stated: one) is less; else
+    `size`, the very object. Only where it is shown free: the block's rate is known with and without it and the same
+    (`rate_of`: on Delta's `cpu` 2000 MB bills exactly one core's 1000, where 2 GB would bill 1024; on Expanse's
+    `shared` a core with up to 2 GB is one SU) — a rate not known (None: Expanse's `debug`, its node not described)
+    cannot show that, so nothing is added (PR #383's review round 2, F3). Never where an ENFORCED per-core share is
+    known (`enforced_share_mb`): a memory over it raises the cores, which this never re-covers (F4). The memory is
+    MB-exact on hpc-bridge's own template (`--mem=2000M`); `whole`: a facility's template takes whole GB (`whole_gb`,
+    as it is sent). A memory asked, whole nodes, a size the facility decides, and a partition stating none are never
+    touched: the terms and the wire read the same Size."""
+    floor = shape.block_memory_mb if shape is not None else None
+    if not floor or size.send_mem is not None or not (size.whole_node is False or size.wire_slice):
+        return size
+    if enforced_share_mb(shape) is not None:
+        return size
+    default = default_memory_mb(size.cores or 1, shape)
+    if default is not None and default >= floor:
+        return size
+    gb = float(whole_gb(floor / 1024)) if whole else floor / 1024
+    out = dataclasses.replace(size, memory_gb=gb, memory_default=False, send_mem=gb)
+    before, after = rate_of(size, shape, scheduler), rate_of(out, shape, scheduler)
+    if before is None or after is None:
+        return size
+    same = before[1] == after[1] and math.isclose(before[0], after[0], abs_tol=1e-9)
+    return out if same else size
+
+
 def _whole(nodes: int, shape: PartitionShape | None, gpus: int | None, **kw: Any) -> Size:
     """Whole nodes: the node's cores and memory where the partition's shape says them — never the cores asked or a
     `-c` in the options, which a whole node holds more than (review round 2)."""
@@ -955,11 +996,21 @@ def size_words(*, nodes: int | None, whole_node: bool | None, cores: int | None,
     return n + sent + gpu + (f" ({why})" if why else "")
 
 
+def memory_words(memory_gb: float) -> str:
+    """A memory asked, in words: as GB where it is a whole number of hundredths (12.5 GB, 2 GB), else as the MB it is
+    sent as (`mem_mb`): a block held to its cores' share, or a partition's block memory, is MB-exact — 2000 MB is
+    1.953125 GB, which said as GB read "1.95312 GB" (PR #383, review round 1)."""
+    if round(memory_gb, 2) == memory_gb:
+        return f"{memory_gb:g} GB"
+    return f"{mem_mb(memory_gb)} MB"
+
+
 def _gb(memory_gb: float, memory_default: bool) -> str:
-    # an asked size is said as asked (review G4: 12.5 GB had read "12 GB"); the partition's default per core, an
-    # estimate of what the scheduler gives, to one decimal and never rounded up (the Anvil live test of 2026-11-10: 8 ×
-    # 1896 MB read "15 GB", and 15 GB said back is over the cores' share — Slurm raised the job to 9 CPUs)
-    gb = f"{tenth_down(memory_gb):g} GB" if memory_default else f"{memory_gb:g} GB"
+    # an asked size is said as asked (review G4: 12.5 GB had read "12 GB"), a fraction past hundredths as its MB
+    # (`memory_words`); the partition's default per core, an estimate of what the scheduler gives, to one decimal and
+    # never rounded up (the Anvil live test of 2026-11-10: 8 × 1896 MB read "15 GB", and 15 GB said back is over the
+    # cores' share — Slurm raised the job to 9 CPUs)
+    gb = f"{tenth_down(memory_gb):g} GB" if memory_default else memory_words(memory_gb)
     return gb + (" (the partition's default per core)" if memory_default else "")
 
 

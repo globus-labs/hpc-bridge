@@ -299,7 +299,7 @@ def _ask(kind: str = "personal", cfg: manifest.RunsConfig | None = None) -> runs
 
 
 def _expect(**over: Any) -> steward_checks.Expect:
-    base = {"block_footprint": True, "block_memory_gb": 5.5, "job_carries": True, "job_memory_gb": 1.8,
+    base = {"block_footprint": True, "block_memory_mb": 5688.0, "job_carries": True, "job_memory_mb": 1896.0,
             "node_exchange": "direct", "node_proxy": False}
     base.update(over)
     return steward_checks.Expect(**base)
@@ -393,13 +393,13 @@ def test_a_facility_route_has_no_install_and_no_job_and_reads_its_end_over_the_p
 
 def test_no_steward_placed_is_a_pass_when_honest_and_the_node_is_still_probed(tmp_path):
     api = _FakeSteward(placed="small")
-    o, _ctx, _w, _said = _go(api, tmp=tmp_path, expect=_expect(block_footprint=False, block_memory_gb=1.8))
+    o, _ctx, _w, _said = _go(api, tmp=tmp_path, expect=_expect(block_footprint=False, block_memory_mb=1000.0))
     names = [c[0] for c in api.calls]
     assert "egress" in names   # the node probed all the same
     assert [c for c in api.calls if c[0] == "read" and c[1] == "block"] == []
     v = o.stewards["verdict"]
     assert v["block"] == "pass" and "small" in v["block_why"]
-    # `small` where the block holds 4 GB or more is no honest answer
+    # `small` where the block holds its floor (stewards.BLOCK_MIN_MEM_MB) or more is no honest answer
     api = _FakeSteward(placed="small")
     o, _ctx, _w, _said = _go(api, tmp=tmp_path, expect=_expect(block_footprint=True))
     assert o.stewards["verdict"]["block"] == "fail"
@@ -594,18 +594,32 @@ def test_the_dry_runs_expectations_come_from_the_registry():
     anvil = entries["anvil"].route("personal")
     e = steward_checks.expect(anvil, _cfg(), "shared", ssh=True)
     assert e.block_footprint is True and e.job_carries is True and e.node_exchange == "direct"
-    one = steward_checks.expect(anvil, manifest.RunsConfig(cap=manifest.Cap(0.5, "SU"), cores=1), "shared", ssh=True)
-    assert one.block_footprint is False and "small" in steward_checks.expect_words(one, ssh=True)
+    one_core = manifest.RunsConfig(cap=manifest.Cap(0.5, "SU"), cores=1)
+    one = steward_checks.expect(anvil, one_core, "shared", ssh=True)
+    assert one.block_footprint is True and one.block_memory_mb == 1896   # one core: 1896 MB, over a block's 1456
+    expanse = entries["expanse"].route("personal")
+    small = steward_checks.expect(expanse, one_core, "debug", ssh=True)   # 1000 MB, and no block memory there
+    assert small.block_footprint is False and small.block_memory_mb == 1000
+    assert "small" in steward_checks.expect_words(small, ssh=True)
     delta = entries["delta"].route("personal")
+    # a one-core block asks its partition's block memory, as the product does with stewards on (#383): 2000 MB
+    assert steward_checks.expect(delta, one_core, "cpu", ssh=True).block_memory_mb == 2000
+    assert steward_checks.expect(expanse, one_core, "shared", ssh=True).block_footprint is True
     tiny = manifest.RunsConfig(cap=manifest.Cap(0.09, "GPU-hours"), cores=5, gpus=1,
                                job=manifest.JobConfig(cores=1, gpus=1))
     d = steward_checks.expect(delta, tiny, "gpuA40x4-interactive", ssh=True)
-    assert d.block_footprint is True and d.job_carries is False      # 1 core: 0.9 GB, under the 1 GB carrier floor
+    assert d.block_footprint is True and d.job_carries is True        # 1 core: 1000 MB, the carrier floor exactly
+    low = manifest.RunsConfig(cap=manifest.Cap(0.09, "GPU-hours"), cores=5, gpus=1,
+                              job=manifest.JobConfig(cores=1, gpus=1, memory_gb=0.5))
+    d = steward_checks.expect(delta, low, "gpuA40x4-interactive", ssh=True)
+    assert d.job_carries is False and d.job_memory_mb == 512           # under the 1000 MB carrier floor
     assert "will not be heard" in steward_checks.expect_words(d, ssh=True)
     polaris = entries["polaris"].route("personal")
     p = steward_checks.expect(polaris, manifest.RunsConfig(cap=manifest.Cap(0.09, "node-hours"), nodes=1), "debug",
                               ssh=True)
-    assert p.block_footprint is True and p.node_exchange is None and not p.node_proxy
+    # ALCF's proxy on Polaris personal (the user's call of 2026-12-16, on main since)
+    assert p.block_footprint is True and p.node_exchange == "proxy" and p.node_proxy
+    assert "through the facility's proxy" in steward_checks.expect_words(p, ssh=True)
     assert steward_checks.estimate(anvil, "SU", partition="shared", nodes=None, cores=3, gpus=None, whole=None,
                                    walltime="00:05:00") == pytest.approx(0.25)
     assert steward_checks.estimate(delta, "GPU-hours", partition="gpuA40x4-interactive", nodes=None, cores=5, gpus=1,
@@ -658,15 +672,19 @@ def test_the_flag_reaches_hpc_bridge_as_the_product_reads_it(tmp_path, monkeypat
     from hpc_bridge import config
 
     assert config.stewards() is True
-    run.isolate(tmp_path, str(tmp_path / "cm"))          # without --stewards: off, whatever the shell had
+    run.isolate(tmp_path, str(tmp_path / "cm"))          # without --stewards: off (run.PINNED), whatever the shell had
     assert os.environ["HPC_BRIDGE_STEWARDS"] == "0" and config.stewards() is False
-    # the runner's session carries the server's own reading (server.STEWARDS: once, at start)
+    assert run.PINNED["HPC_BRIDGE_STEWARDS"] == "0"
+    # the runner's session carries the flag as hpc-bridge reads it (config.stewards, from what isolate set) — never a
+    # reading this process's server took at its import, before isolate (stewards are on by default)
     from hpc_bridge import server
 
     monkeypatch.setattr(server, "STEWARDS", True)
-    assert connects.HpcBridge().new_app().stewards is True
-    monkeypatch.setattr(server, "STEWARDS", False)
     assert connects.HpcBridge().new_app().stewards is False
+    run.isolate(tmp_path, str(tmp_path / "cm"), stewards=True)
+    monkeypatch.setattr(server, "STEWARDS", False)
+    app = connects.HpcBridge().new_app()
+    assert app.stewards is True and app.telemetry is config.telemetry()
 
 
 MANIFEST_TEXT = """

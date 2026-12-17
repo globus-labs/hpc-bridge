@@ -2,6 +2,8 @@
 not `run_shell`), with reach on and off; the read-only and destructive hints the three tools had are kept."""
 from __future__ import annotations
 
+import inspect
+
 import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -51,3 +53,19 @@ def test_every_tool_named_in_the_titles_is_registered():
     srv = FastMCP("endpoint")
     server._register_tools(srv, reach=True)
     assert set(server._TOOL_TITLES) == {t.name for t in srv._tool_manager.list_tools()}
+
+
+@pytest.mark.parametrize("reach", [False, True])
+async def test_every_description_is_its_docstring_without_the_indentation(reach):
+    """Before Python 3.13 a docstring keeps its indentation, and every host read it on every line of every description
+    (the token audit of 2026-12-16: ~3% of the tool schemas). A description is its docstring through inspect.cleandoc:
+    the same words, none of that whitespace."""
+    names = {"status": "status_tool", "cancel": "cancel_tool"}
+    for name, t in (await _listed(reach)).items():
+        desc = t.description or ""
+        assert desc and desc == inspect.cleandoc(desc), name
+        if reach and name == "run_shell":   # its own words, then the reach tools' (_RUN_SHELL_REACH_DOC)
+            doc = (server.run_shell.__doc__ or "") + " " + server._RUN_SHELL_REACH_DOC
+        else:
+            doc = getattr(server, names.get(name, name)).__doc__ or ""
+        assert desc.split() == doc.split(), name

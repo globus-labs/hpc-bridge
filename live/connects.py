@@ -103,15 +103,17 @@ class HpcBridge:
     """hpc-bridge's functions, looked up when called (a test patches them on `hpc_bridge.server`)."""
 
     def new_app(self) -> Any:
-        """A fresh session, its stewards as the server reads them: once, at start (`server.STEWARDS`, from
-        HPC_BRIDGE_STEWARDS, which run.isolate sets from `--stewards` before any worker starts)."""
-        from hpc_bridge import server
+        """A fresh session, its stewards and node telemetry as the server reads them (config.stewards and
+        config.telemetry, their one readers): from HPC_BRIDGE_STEWARDS, which run.isolate sets before any worker starts
+        — 0 (run.PINNED), or 1 with `--stewards` — and HPC_BRIDGE_TELEMETRY, which rides them (on by default)."""
+        from hpc_bridge import config
         from hpc_bridge.endpoint import EndpointCLI
         from hpc_bridge.facility.local import LocalFacility
         from hpc_bridge.profile import Profile
         from hpc_bridge.server import AppCtx
 
-        return AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile(), stewards=server.STEWARDS)
+        return AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile(), stewards=config.stewards(),
+                      telemetry=config.telemetry())
 
     async def connect(self, app: Any, facility: str, *, ssh_host: str | None = None, details: Any = None) -> Any:
         from hpc_bridge import server

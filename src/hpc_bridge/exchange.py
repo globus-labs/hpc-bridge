@@ -23,19 +23,105 @@ rotates. An exchange of the user's own with no scope set needs no token. Whether
 issued to hpc-bridge's client (the Compute SDK's) is a live check; its server code checks only the token's audience.
 The pilot checks it live; tests/test_exchange_cut.py runs it against Academy's own exchange server on 127.0.0.1 (a
 listen stream cut mid-body: `counterpart.guard_listen`, academy#421's stopgap).
+
+Academy's own Globus login NEVER runs in this process (the telemetry default's review, B1). academy-py 1.0.0's
+HttpExchangeFactory forces `auth_method="globus"` for the hosted exchange: a factory built with no Authorization
+header, and every transport's retry after a 403, then call `get_auth_headers("globus")` — Academy's command-line login,
+whose URL goes to stdout (the MCP server's JSON-RPC channel) and whose `click.prompt` blocks on stdin, on the event
+loop. So: no client is built without a token where one is needed (`NoExchangeToken`, before anything is sent); every
+factory built here carries `_auth_method = None` (a 403 then fails as a 403); and `guard_login` replaces Academy's
+`get_auth_headers` in this process with one that refuses any login (`LoginRefused`) — whatever path a later Academy
+takes. tests/test_exchange_auth.py pins all three against the real client.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import os
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any, Protocol
 
 from .context import AppCtx
 
 DEFAULT_URL = "https://exchange.academy-agents.org/v1"
+
+
+class NoExchangeToken(RuntimeError):
+    """This process holds no token for an exchange that needs one: no client was built and nothing was sent (Academy's
+    own login would have run in its place)."""
+
+
+class LoginRefused(RuntimeError):
+    """Academy asked for a Globus login in this process (`guard_login`): refused — it would print a URL on the MCP
+    server's stdout and wait on its stdin."""
+
+
+def guard_login() -> None:
+    """Academy's `get_auth_headers` replaced, in this process, by one that never logs in: no method (an exchange with
+    no auth) is no headers, as Academy's own; any other (`globus`) raises LoginRefused. Academy's client calls it when a
+    factory is built with no Authorization header and when a transport retries after a 403 (both forced to `globus` for
+    the hosted exchange); its login is a command-line flow — a URL on stdout, a prompt on stdin — which in the MCP
+    server would write into its JSON-RPC channel and block its event loop. hpc-bridge's exchange token comes from its
+    own login (hpc_bridge.login.exchange_token, which never prompts) or a swarm's confirmation, never from Academy's.
+    Patched once per process; the node program has its own answer (counterpart.steward_factory)."""
+    import academy.exchange.cloud.client as client
+    import academy.exchange.cloud.login as academy_login
+
+    if getattr(client.get_auth_headers, "hpcb_guarded", False):
+        return
+    original = client.get_auth_headers
+
+    def refused(method: Any, **_kw: Any) -> dict[str, str]:
+        if method is None:
+            return {}
+        raise LoginRefused(f"Academy asked for a {method!r} login: hpc-bridge never runs Academy's own login (its "
+                           "exchange token is hpc-bridge's login's, or a swarm's)")
+
+    refused.hpcb_guarded = True   # type: ignore[attr-defined]
+    refused.hpcb_original = original   # type: ignore[attr-defined]  # (a test restores Academy's own, to prove a path)
+    client.get_auth_headers = refused
+    academy_login.get_auth_headers = refused
+
+
+def needs_token(url: str) -> bool:
+    """Does the exchange at `url` need a token: Academy's hosted exchange (its client forces a Globus login without
+    one), or an exchange of the user's own given a scope (`HPC_BRIDGE_EXCHANGE_SCOPE`, as `exchange_scope` reads it);
+    an exchange of the user's own with none set has no auth."""
+    from academy.exchange.cloud.client import DEFAULT_EXCHANGE_URL
+
+    hosted = {str(DEFAULT_EXCHANGE_URL).rstrip("/"), DEFAULT_URL.rstrip("/")}
+    return url.rstrip("/") in hosted or bool(os.environ.get("HPC_BRIDGE_EXCHANGE_SCOPE", "").strip())
+
+
+# A read pass's one HTTP session (`one_session`): the reads it gathers share its connections (one TLS handshake, not
+# one a mailbox). Set only inside the pass's own task, so a read made elsewhere never uses (or closes) it.
+_PASS_SESSION: contextvars.ContextVar[Any] = contextvars.ContextVar("hpcb_exchange_pass", default=None)
+
+
+@contextlib.asynccontextmanager
+async def one_session(ex: Any, *, open_s: float = 10.0) -> AsyncIterator[None]:
+    """The reads made inside share one HTTP session of `ex`'s (`open_session`; one that has none, a test's, reads as
+    before), closed at the end. Opening it — which may build the client, under its lock, against an exchange that does
+    not answer — is bounded by `open_s` (the review's round 2: unbounded, it held the lock ~30 s a pass). A session that
+    cannot be opened (no token: `NoExchangeToken`; out of time) is no session: each read then decides for itself."""
+    opener = getattr(ex, "open_session", None)
+    session = None
+    if callable(opener):
+        try:
+            session = await asyncio.wait_for(opener(), max(0.1, open_s))
+        except Exception:  # noqa: BLE001 - no shared session: each read goes its own way, as before
+            session = None
+    tok = _PASS_SESSION.set(session)
+    try:
+        yield
+    finally:
+        _PASS_SESSION.reset(tok)
+        if session is not None:
+            with contextlib.suppress(Exception):
+                await session.close()
 
 
 def exchange_scope() -> tuple[str, str] | None:
@@ -152,22 +238,61 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token}"} if self._token else {}
 
-    async def _user(self) -> Any:
+    def _new_factory(self) -> Any:
+        """A factory for this client's exchange and token — never one that would log in: no token where one is needed
+        raises NoExchangeToken before anything is built or sent (Academy's constructor would run its own login), and
+        its `_auth_method` is None, so a 403's retry asks Globus for nothing and fails as the 403 it is (`guard_login`
+        refuses any login all the same)."""
         from academy.exchange.cloud.client import HttpExchangeFactory
 
-        from .counterpart import client_timeout, guard_listen
+        from .counterpart import client_timeout
+
+        guard_login()
+        if not self._token and needs_token(self.url):
+            raise NoExchangeToken("no exchange token is held here: nothing was sent to the exchange")
+        factory = HttpExchangeFactory(self.url, additional_headers=self._headers(), client_timeout=client_timeout())
+        factory._auth_method = None
+        return factory
+
+    async def _user(self) -> Any:
+        from .counterpart import guard_listen
 
         guard_listen()   # a cut or stalled listen stream must not silence this client's listener (#421)
         async with self._building:   # a renew round's gathered calls share ONE new client, never one each
             if self._client is None or self._client_token != self._token:   # a new token: a client that sends it
                 old = self._client
-                self._factory = HttpExchangeFactory(self.url, additional_headers=self._headers(),
-                                                    client_timeout=client_timeout())
+                self._factory = self._new_factory()
                 self._client = await self._factory.create_user_client(start_listener=True)
                 self._client_token = self._token
                 if old is not None:     # the old client's listener closed, never left running on the old token
                     await _close_client(old)
             return self._client
+
+    async def open_session(self) -> Any:
+        """One HTTP session for a read pass (`one_session`): with this client's headers and timeout, as each read's own
+        transport would make. NoExchangeToken where a token is needed and none is held."""
+        from academy.exchange.cloud.client import HttpExchangeTransport
+
+        await self._user()   # the factory, with this client's token (or NoExchangeToken)
+        return HttpExchangeTransport.create_session(self._factory._info)
+
+    async def _box_transport(self, box: Any) -> tuple[Any, Any]:
+        """A transport bound to mailbox `box`, and the session it was given: the read pass's shared one (`one_session`)
+        when there is one, else a session of its own (Academy's own `_create_transport`)."""
+        from academy.exchange.cloud.client import HttpExchangeTransport
+
+        await self._user()   # the factory, with this client's token (or NoExchangeToken)
+        shared = _PASS_SESSION.get()
+        if shared is not None and not shared.closed:
+            return HttpExchangeTransport(box, shared, self._factory._info, None), shared
+        return await self._factory._create_transport(mailbox_id=box), None
+
+    @staticmethod
+    async def _close_transport(transport: Any, shared: Any) -> None:
+        """A read's transport closed — its own session; never the pass's shared one, which the pass closes (a 403's
+        retry may have given the transport a session of its own: that one is closed)."""
+        if shared is None or transport._session is not shared:
+            await transport.close()
 
     async def reconnect(self, at: float | None = None) -> None:
         """A new client (and listener) on the next call: one whose listener died of a refused reopen, or hangs on a
@@ -237,9 +362,8 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         (TimeoutError): no evidence of silence."""
         from academy.identifier import AgentId
 
-        await self._user()   # the factory, with this client's token
         box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
-        transport = await self._factory._create_transport(mailbox_id=box)
+        transport, shared = await self._box_transport(box)   # the pass's session, else its own
         end = time.monotonic() + budget_s
         try:
             async with asyncio.timeout(budget_s + 2.0):   # its expiry raises TimeoutError out of this block: failed
@@ -252,7 +376,7 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
                 except TimeoutError:
                     pass   # idle for 1 s: the mailbox is empty
         finally:
-            await transport.close()
+            await self._close_transport(transport, shared)
 
     async def end_mailbox(self, mailbox: str) -> None:
         """A closed swarm's mailbox terminated, by the user's client (Academy's terminate: nothing if it is gone)."""

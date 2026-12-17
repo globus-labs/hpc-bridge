@@ -72,12 +72,14 @@ _STILL = ("PENDING", "RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED", "REQUE
 @dataclass(frozen=True)
 class Expect:
     """What the product should do with a route's block and job, read off the registry (the dry run's, and the verdict's
-    yardstick): the block's footprint against the 4 GB rule, the job's against the 1 GB a job needs to carry its
-    node's steward process, the registry's `node_exchange` and whether it names a proxy."""
+    yardstick), in the scheduler's MB as the product's footprint rule reads them (`stewards.footprint_ok`): the
+    block's memory against a block's floor (stewards.BLOCK_MIN_MEM_MB: a job's 1000 MB beside the block's worker
+    pool), the job's against the 1000 MB a job needs to carry its node's steward process (stewards.STEWARD_MIN_MEM_MB),
+    the registry's `node_exchange` and whether it names a proxy."""
     block_footprint: bool | None
-    block_memory_gb: float | None
+    block_memory_mb: float | None
     job_carries: bool | None
-    job_memory_gb: float | None
+    job_memory_mb: float | None
     node_exchange: str | None
     node_proxy: bool
 
@@ -88,14 +90,29 @@ def _shape(entry: Any, partition: str | None) -> Any:
     return resources.shape_of(getattr(getattr(entry, "defaults", None), "partitions", None), partition)
 
 
-def _memory(shape: Any, *, whole: bool | None, cores: int | None, memory_gb: float | None) -> float | None:
+def _memory_mb(entry: Any, shape: Any, *, whole: bool | None, cores: int | None, memory_gb: float | None,
+               block: bool = False, ssh: bool = True) -> float | None:
+    """A node's memory in the scheduler's MB, as the footprint rule reads it (`stewards.node_memory_mb`'s rule): whole
+    nodes, the partition's node; a memory stated, the MB it is asked as; else its cores' default, exactly. A block
+    (`block`) that states none asks its partition's block memory where the product does with stewards on
+    (`resources.with_block_memory`: Delta's and Expanse's 2000 MB; a facility template's in whole GB). None: not
+    known."""
     from hpc_bridge import resources
 
-    if memory_gb:
-        return float(memory_gb)
+    n = int(cores or 1)
+    if block and not whole and memory_gb is None and shape is not None and shape.block_memory_mb:
+        scheduler = getattr(getattr(entry, "compute", None), "scheduler", None) or "slurm"
+        size = resources.effective({resources.CORES: n, resources.WHOLE: False}, shape, channel="ssh",
+                                   scheduler=scheduler)
+        size = resources.with_block_memory(size, shape, scheduler, whole=not ssh)
+        memory_gb, n = size.send_mem, int(size.cores or n)
     if whole:
-        return float(shape.memory_gb) if shape is not None and shape.memory_gb else None
-    return resources._slice_memory(int(cores or 1), shape)[0] if shape is not None else None
+        node = getattr(shape, "memory_gb", None)
+        return float(node) * 1024 if node else None
+    if memory_gb:
+        return float(resources.mem_mb(float(memory_gb)))
+    mb = resources.default_memory_mb(n, shape)
+    return float(mb) if mb is not None else None
 
 
 def expect(entry: Any, cfg: RunsConfig, partition: str | None, *, ssh: bool) -> Expect:
@@ -104,13 +121,13 @@ def expect(entry: Any, cfg: RunsConfig, partition: str | None, *, ssh: bool) -> 
 
     shape = _shape(entry, partition)
     whole = cfg.whole_node if cfg.whole_node is not None else (getattr(shape, "kind", None) == "whole_node" or None)
-    bmem = _memory(shape, whole=whole, cores=cfg.cores, memory_gb=None)
-    block = True if whole else (None if bmem is None else bmem >= stewards.BLOCK_MIN_MEM_GB)
+    bmem = _memory_mb(entry, shape, whole=whole, cores=cfg.cores, memory_gb=None, block=True, ssh=ssh)
+    block = True if whole else (None if bmem is None else bmem >= stewards.floor_mb(block=True))
     job = cfg.the_job()
     jshape = _shape(entry, job.partition or partition)
     jwhole = getattr(jshape, "kind", None) == "whole_node" or None
-    jmem = _memory(jshape, whole=jwhole, cores=job.cores, memory_gb=job.memory_gb) if ssh else None
-    carries = (True if jwhole else (None if jmem is None else jmem >= stewards.STEWARD_MIN_MEM_GB)) if ssh else None
+    jmem = _memory_mb(entry, jshape, whole=jwhole, cores=job.cores, memory_gb=job.memory_gb) if ssh else None
+    carries = (True if jwhole else (None if jmem is None else jmem >= stewards.STEWARD_MIN_MEM_MB)) if ssh else None
     compute = getattr(entry, "compute", None)
     return Expect(block, bmem, carries, jmem, getattr(compute, "node_exchange", None),
                   bool(getattr(compute, "node_proxy", None)))
@@ -118,8 +135,11 @@ def expect(entry: Any, cfg: RunsConfig, partition: str | None, *, ssh: bool) -> 
 
 def expect_words(e: Expect, *, ssh: bool) -> str:
     """The dry run's line of what the product should do."""
+    from hpc_bridge import stewards
+
     if e.block_footprint is False:
-        block = f"none expected (`small`: {e.block_memory_gb:g} GB a node, under the block's 4 GB rule)"
+        block = (f"none expected (`small`: {e.block_memory_mb:g} MB a node, under a block's "
+                 f"{stewards.BLOCK_MIN_MEM_MB} MB)")
     elif e.block_footprint is None:
         block = "`small` likely (the partition's memory a core is not in the registry)"
     else:
@@ -132,8 +152,8 @@ def expect_words(e: Expect, *, ssh: bool) -> str:
     out = f"block steward: {block}; the exchange: {reach}"
     if ssh:
         if e.job_carries is False:
-            out += (f"; the job's steward: an agent with no process to carry it ({e.job_memory_gb:g} GB, under 1 GB): "
-                    "it will not be heard")
+            out += (f"; the job's steward: an agent with no process to carry it ({e.job_memory_mb:g} MB, under "
+                    f"{stewards.STEWARD_MIN_MEM_MB} MB): it will not be heard")
         elif e.job_carries is None:
             out += "; the job's steward: its memory is not known (unknown counts as small): it may not be heard"
         else:
@@ -930,20 +950,29 @@ def verdicts(r: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _block_floor_mb() -> int:
+    from hpc_bridge import stewards
+
+    return int(stewards.floor_mb(block=True))
+
+
 def _honest_none(why: str | None, eg: Mapping[str, Any], exp: Mapping[str, Any], *, block: bool) -> tuple[str, str]:
     if why == "small":
         if block and exp.get("block_footprint") is False:
-            return "pass", f"no steward, honestly: `small` ({exp.get('block_memory_gb')} GB a node, under 4 GB)"
+            return "pass", (f"no steward, honestly: `small` ({exp.get('block_memory_mb')} MB a node, under "
+                            f"{_block_floor_mb()} MB)")
         if block and exp.get("block_footprint") is None:
             return "pass", "no steward: `small` (the partition's memory a core is not known: unknown counts as small)"
-        return "fail", "no steward: `small`, yet the block holds 4 GB or more"
+        return "fail", f"no steward: `small`, yet the block holds {_block_floor_mb()} MB or more"
     if why == "unreachable":
         if eg.get("reaches") is False or eg.get("direct_ok") is False:
             return "pass", "no steward, honestly: `unreachable`, and the node did not reach the exchange"
         if eg.get("reaches"):
             return "info", "no steward: `unreachable` by the registry, yet the node reached the exchange"
         return "pass", "no steward: `unreachable` (the registry's word; the node not probed)"
-    if why in ("installing", "not_rendered"):
+    # `small_install`: a facility block under stewards.BUILD_MIN_MEM_MB whose facility home's venv is not known ready
+    # (#383): none, honestly, until a check-only lay-down finds the home built
+    if why in ("installing", "not_rendered", "small_install"):
         return "info", f"no steward: `{why}`"
     return "fail", f"no steward: `{why or 'no record of a placement'}`"
 
@@ -985,7 +1014,7 @@ def _job_verdict(j: Mapping[str, Any], eg: Mapping[str, Any], exp: Mapping[str, 
         return _honest_none(j.get("why_none"), eg, exp, block=False)
     if not j.get("heard"):
         if exp.get("job_carries") is False or exp.get("job_carries") is None:
-            return "info", "placed as an agent with no process to carry it (under 1 GB, or unknown): not heard"
+            return "info", "placed as an agent with no process to carry it (under 1000 MB, or unknown): not heard"
         if eg.get("reaches") is False:
             return "pass", "placed, never heard, and the node cannot reach the exchange: no claim made"
         return "fail", "placed and never heard, though the node reaches the exchange"
