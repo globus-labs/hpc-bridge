@@ -234,6 +234,33 @@ async def test_with_the_default_on_a_test_built_app_places_no_steward_and_reache
     assert app.exchange is None   # never connected
 
 
+async def test_a_background_loop_whose_cancel_was_swallowed_ends_instead_of_waiting_out_its_tick(monkeypatch):
+    """Python 3.11's `asyncio.wait_for` (and `shield` under it) swallows a cancel that lands just as its future
+    finishes, and a shutdown — a server's, or a test's event loop — cancels each task once. Found when stewards went on
+    by default: every test's loop teardown on 3.11 then waited out the telemetry reads' 60 s or the rotation's 15 min.
+    Simulated on any Python: each loop's pass swallows the cancel as 3.11 does; both loops still end at once."""
+    from hpc_bridge import batch, telemetry
+
+    async def swallowing(*_a, **_k):
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            return "rotated"   # 3.11's wait_for: the result its finished future had, the cancel lost
+
+    monkeypatch.setattr(stewards, "rotate", swallowing)
+    monkeypatch.setattr(telemetry, "read_once", swallowing)
+    monkeypatch.setattr(batch, "ledger_if_any", lambda a: SimpleNamespace(live_steward_boxes=lambda: [{"ref": "x"}]))
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), stewards=True, telemetry=True)
+    stewards.ensure_rotation(app)                       # starts both: the rotation and the telemetry's reads
+    loops = {stewards.local(app).rotation, stewards.local(app).telemetry}
+    assert None not in loops and len(loops) == 2
+    await asyncio.sleep(0.05)                           # each is inside its pass
+    for t in loops:
+        t.cancel()
+    done, _ = await asyncio.wait(loops, timeout=2.0)
+    assert done == loops                                # never asleep for its next tick
+
+
 @pytest.mark.parametrize(("value", "want"), [(None, "True"), ("", "True"), ("1", "True"), ("0", "False"),
                                              ("off", "False")])
 def test_the_server_reads_the_flag_once_when_it_starts(value, want):

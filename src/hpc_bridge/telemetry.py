@@ -171,6 +171,8 @@ def ensure_reads(app: AppCtx) -> None:
                 await read_once(app)
             except Exception:  # noqa: BLE001 - a failed pass is the next one's
                 pass
+            if stewards.cancel_requested():   # a cancel Python 3.11's wait_for swallowed: stop, never wait again
+                return
             await asyncio.sleep(READ_EVERY_S)
 
     try:

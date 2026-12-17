@@ -514,6 +514,16 @@ async def rotate(app: AppCtx) -> str:
     return "rotated"
 
 
+def cancel_requested() -> bool:
+    """Whether the running task was asked to stop. Python 3.11's `asyncio.wait_for` (and `shield` under it) can swallow
+    a cancel that lands just as the future it waits on finishes — it returns that result instead (3.12 rebuilt it on
+    `asyncio.timeout`) — and a shutdown cancels each task once. So each background loop here asks this before it waits
+    again: otherwise, on 3.11, a stopping server (or a test's event loop) waits out the loop's next tick — up to
+    ROTATE_TICK_S — before it can exit."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 def ensure_rotation(app: AppCtx) -> None:
     """This process's SSH rotation loop — started by a placement that made a mailbox, and at bind (server
     connect_facility): `rotate` every ROTATE_TICK_S (scaled by the test knob) until it answers `none` (nothing open to
@@ -533,7 +543,7 @@ def ensure_rotation(app: AppCtx) -> None:
                 how = await rotate(app)
             except Exception:  # noqa: BLE001 - a failed look is the next one's
                 how = "failed"
-            if how == "none":
+            if how == "none" or cancel_requested():
                 return
             await asyncio.sleep(max(1.0, ROTATE_TICK_S * _scale()))
 
@@ -1216,7 +1226,7 @@ async def _send_when_idle(app: AppCtx, shape: str, rt: Any, job: str, fn: Any, a
     (`prepared`): the check and the send in one locked step, with no network call under the lock — and the future kept
     (`Local.sent[keep]`) in that same step, so a stop's drain (also under the lock) never misses a send. None — not
     sent: the shape was dropped or replaced, its block is another job now, or the time ran out."""
-    while time.monotonic() < until:
+    while time.monotonic() < until and not cancel_requested():
         runner = rt.runner
         if not _still(app, shape, rt, job) or runner is None:
             return None

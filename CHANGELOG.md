@@ -1158,6 +1158,13 @@ telemetry off alone (for work started after the restart). Every field is listed 
     would have. Safe either way: the scheduler stays the record of what ran and what it cost.
   - An earlier endpoint's stop (`earlier._scratch`) takes the session's flags, so a session started with
     `HPC_BRIDGE_STEWARDS=0` gets no steward call there (it took the module default, which is now on).
+  - **The stewards' background loops end when cancelled, on Python 3.11 too** (`stewards.cancel_requested`: the
+    rotation loop, the telemetry reads, a facility lay-down's wait; proof
+    `tests/test_stewards.py::test_a_background_loop_whose_cancel_was_swallowed_ends_instead_of_waiting_out_its_tick`).
+    Python 3.11's `asyncio.wait_for` swallows a cancel that lands just as its future finishes (3.12 rebuilt it), and a
+    shutdown cancels each task once: with both on, a server exiting on 3.11 could wait out the loop's next tick — 60 s
+    of the telemetry reads, up to 15 min of the rotation. Found by CI's 3.11 legs, whose test teardowns did the same
+    once every test-built app had stewards on.
   - Tests and tooling: CI's second unit and harness legs run with `HPC_BRIDGE_STEWARDS=0` (the default legs are now
     "on"); `tests/conftest.py` refuses the hosted exchange's and Globus's hosts in the unit tier, and fails the session
     if anything looked one up; the fake-cluster harness sets the flags on every cell (`run._scenario_server_env`: on,

@@ -121,6 +121,7 @@ The design's §15 ([[Stewards]]); with stewards off nothing here runs or is writ
 
 - `_read`'s `keep` hands every message that is not a steward event (`clean` says None) to [[telemetry]] `keep`: a `sample` is kept in the ledger's `node_sample` with telemetry on, else dropped as before. Samples never reach `Ledger.hear`, a steward row or its evidence.
 - `ensure_rotation` starts [[telemetry]] `ensure_reads` first, so the telemetry's once-a-minute reads start on the same occasions as the rotation (a placement that made a mailbox, the bind); they run with telemetry on whatever the endpoint kind.
+- **Every background loop here ends when cancelled** — the rotation, the telemetry's reads, `_send_when_idle`'s wait — by asking `cancel_requested()` (the task's `cancelling()`) before it waits again: Python 3.11's `asyncio.wait_for` (and `shield` under it) swallows a cancel that lands just as its future finishes, and a shutdown cancels each task once, so a server exiting on 3.11 would otherwise wait out the next tick (60 s, up to 15 min). Found 2026-12-16 when stewards went on by default and CI's 3.11 legs waited in every test's loop teardown (`tests/test_stewards.py`, the swallowed-cancel test, simulates it on any Python).
 
 ## See also
 [[Stewards]] (the design; this note's `reported` value and the live `status()` refine its §6) · [[Job stewards]] (the spike evidence) · [[counterpart]] · [[node_install]] · [[exchange]] · [[jobs]] · [[ledger]] · [[login]] · [[Configuration]]
