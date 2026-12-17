@@ -137,16 +137,29 @@ _SAID_INVALID_TELEMETRY: set[str] = set()
 
 
 # How to turn node telemetry off, as the page and `hpc-bridge dashboard --help` say it (hpc_bridge.dashboard): here, so
-# the variables are named in one module only. Its claims are the code's: the server reads the flag once at its start
-# (`telemetry`); with it off no sample is kept (telemetry.sample_of) and the next install leaves `telemetry_s` out of
-# the facility home's counterpart.json (node_install.node_config); a running node process reads that file again at
-# each sampling tick (counterpart.TelemetrySwitch); samples kept expire after telemetry.KEEP_S (7 days).
+# the variables are named in one module only. Its claims are the code's: each server reads the flag once at its start
+# (`telemetry`); a server with it off keeps no sample (telemetry.sample_of), but one with it on, bound to the same
+# endpoint, reads the same mailboxes (telemetry._to_read); the next install leaves `telemetry_s` out of the facility
+# home's counterpart.json (node_install.node_config) — on an SSH route a steward placement's (stewards._install), on a
+# facility endpoint its next session block's lay-down (stewards.lay_down_soon: a placement there installs nothing); a
+# running node process reads that file again at each sampling tick (counterpart.TelemetrySwitch); samples kept expire
+# after telemetry.KEEP_S (7 days).
 TELEMETRY_OFF_WORDS = (
-    "To turn node telemetry off, set HPC_BRIDGE_TELEMETRY=0 where hpc-bridge's server starts (its MCP server's "
-    "environment) and restart it; HPC_BRIDGE_STEWARDS=0 turns it off with the stewards it rides. From then on no "
-    "sample is kept. Stewards already running on compute nodes stop sampling within a minute of the next steward "
-    "placement on their facility (its install rewrites the facility's counterpart.json without the sampling period), "
-    "else when their jobs end; what they send meanwhile is never kept. Samples already kept expire after 7 days.")
+    "To turn node telemetry off, set HPC_BRIDGE_TELEMETRY=0 in the environment of every hpc-bridge server you run "
+    "(each MCP server's) and restart them; HPC_BRIDGE_STEWARDS=0 turns it off with the stewards it rides. A server "
+    "with it off keeps no sample (one still on, bound to the same endpoint, would). Stewards already running on "
+    "compute nodes stop sampling within a minute of the next install on their facility, which rewrites its "
+    "counterpart.json without the sampling period (an SSH route's next steward placement, or a facility endpoint's "
+    "next session block), else when their jobs end; what they send meanwhile is never kept by a server with it off. "
+    "Samples already kept expire after 7 days.")
+
+# What one sample holds, as the page and `hpc-bridge dashboard --help` say it (the exact keys: vault
+# `Planned/Node telemetry.md` §1a; counterpart.NodeSampler.sample, job_gpus).
+TELEMETRY_SAMPLE_WORDS = (
+    "Each steward samples once a minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup); "
+    "the node's CPU count and memory size; and the utilisation and memory of the job's own GPUs, never another job's "
+    "(none where they cannot be told apart). The node's own CPU, load and memory use go only where the job's cgroup "
+    "cannot be read. Numbers only: no path, user name, process name or command.")
 
 
 def _test_number(name: str) -> float | None:

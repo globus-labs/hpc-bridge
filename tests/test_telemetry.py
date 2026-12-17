@@ -142,6 +142,14 @@ def test_the_page_and_the_command_s_help_say_how_to_turn_telemetry_off(capsys):
     said = " ".join(capsys.readouterr().out.split())
     assert "HPC_BRIDGE_TELEMETRY=0" in said and "HPC_BRIDGE_STEWARDS=0" in said and "restart" in said
     assert "within a minute" in config.TELEMETRY_OFF_WORDS and "7 days" in config.TELEMETRY_OFF_WORDS
+    # review round 2: the install that rewrites counterpart.json on a facility endpoint is its next session block's
+    # (a placement there installs nothing), and a server bound to the same endpoint with telemetry on still keeps them
+    assert "every hpc-bridge server" in config.TELEMETRY_OFF_WORDS
+    assert "a facility endpoint's next session block" in config.TELEMETRY_OFF_WORDS
+    assert "never another job's" in config.TELEMETRY_SAMPLE_WORDS
+    assert " ".join(config.TELEMETRY_SAMPLE_WORDS.split()) in said                  # what a sample holds, in --help
+    assert config.TELEMETRY_SAMPLE_WORDS in json.loads(html.split('id="hpcb-data">', 1)[1].split("</script>", 1)[0])[
+        "sampleWords"]                                                              # …and on the page
 
 
 # ---- both settings: counterpart.json -------------------------------------------------------------------------------
@@ -400,23 +408,76 @@ def _old_samples(led, now: float, n: int = 100, age: float = 9 * 86400.0) -> Non
 
 
 async def test_samples_past_their_week_are_pruned_with_nothing_live_and_telemetry_on_or_off(w, tflag, tmp_path):
-    """Review (L1, the probe's (a)): with no record live, a pass still prunes; with telemetry off, the bind's
-    `ensure_reads` does (samples kept before still expire); and the page prunes on load."""
+    """Review (L1, the probe's (a)): with no record live the loop still prunes — with telemetry on it lives with the
+    process; with it off it runs while samples are kept, prunes them and ends; and the page prunes on load."""
     from hpc_bridge import dashboard
 
     _old_samples(w.led, w.clock.t)
     assert w.led.samples_count() == 100
+    w.app.batch_autoloop = True
+    telemetry.ensure_reads(w.app)
+    task = stewards.local(w.app).telemetry
     if tflag:
-        assert await telemetry.read_once(w.app) == 0 and w.led.samples_count() == 0
+        for _ in range(100):
+            if w.led.samples_count() == 0:
+                break
+            await asyncio.sleep(0.02)
+        assert w.led.samples_count() == 0 and not task.done()    # pruned; the loop lives on
+        task.cancel()
     else:
-        telemetry.ensure_reads(w.app)
-        assert w.led.samples_count() == 0
+        await asyncio.wait_for(task, 5)                          # pruned, then ended: nothing left to expire
+        assert w.led.samples_count() == 0 and task.exception() is None
+    w.app.batch_autoloop = False
     _old_samples(w.led, time.time())
-    stewards.local(w.app).pruned_at = time.monotonic()    # pruned a moment ago: not again for PRUNE_EVERY_S
+    stewards.local(w.app).pruned_at = time.monotonic()           # pruned a moment ago: not again for PRUNE_EVERY_S
+    await telemetry.housekeep(w.app)
+    assert w.led.samples_count() == 100
+    dashboard.page(tmp_path / "state", hours=3.0)                # the page: pruned on load
+    assert w.led.samples_count() == 0
+
+
+async def test_a_prune_is_bounded_transactions_with_the_event_loop_free_between(w, tflag, monkeypatch):
+    """Review round 2 (the reviewer's probe_prune and probe_prune_old): one prune transaction over 300,000 expired rows
+    held the event loop and the ledger's write lock ~3 s. A prune is now transactions of at most PRUNE_CHUNK rows,
+    the loop free between each."""
+    monkeypatch.setattr(telemetry, "PRUNE_CHUNK", 1000)
+    for _ in range(35):
+        _old_samples(w.led, w.clock.t, n=100)
+    assert w.led.samples_count() == 3500
+    chunks: list[int] = []
+    real = w.led.prune_samples_chunk
+    monkeypatch.setattr(w.led, "prune_samples_chunk", lambda *a, **k: chunks.append(real(*a, **k)) or chunks[-1])
+    ticks: list[int] = []
+
+    async def ticker() -> None:
+        while True:
+            ticks.append(len(chunks))
+            await asyncio.sleep(0)
+
+    t = asyncio.ensure_future(ticker())
+    await asyncio.sleep(0)
+    assert await telemetry.prune_async(w.led) == 3500
+    t.cancel()
+    assert chunks == [1000, 1000, 1000, 500, 0] and w.led.samples_count() == 0
+    assert {1, 2, 3} <= set(ticks)                                # the loop ran between the chunks
+
+
+async def test_no_prune_at_a_placement_or_at_the_bind(w, tflag):
+    """Review round 2: the prune ran synchronously from `ensure_rotation` — at the bind, and at a placement under
+    app.lock. It runs only in the telemetry loop's own task now."""
+    _old_samples(w.led, w.clock.t)
+    stewards.ensure_rotation(w.app)              # (batch_autoloop off: no loop task either)
     telemetry.ensure_reads(w.app)
     assert w.led.samples_count() == 100
-    dashboard.page(tmp_path / "state", hours=3.0)          # the page: pruned on load
-    assert w.led.samples_count() == 0
+
+
+async def test_the_server_s_shutdown_ends_the_telemetry_loop_and_the_rotation(w, tflag):
+    loc = stewards.local(w.app)
+    loc.telemetry = asyncio.ensure_future(asyncio.sleep(3600))
+    loc.rotation = asyncio.ensure_future(asyncio.sleep(3600))
+    await server._shutdown(w.app)
+    await asyncio.sleep(0)
+    assert loc.telemetry.cancelled() and loc.rotation.cancelled()
 
 
 def test_the_table_is_bounded_whatever_the_number_of_stewards(tmp_path, monkeypatch):

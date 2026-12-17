@@ -13,7 +13,7 @@ series per node, a gap kept a gap); what holds each node and what it bills is th
 it — never understated. It reaches no facility and no exchange. Its writes to the ledger are two: opening it
 (`Ledger.open` adds any table or column an earlier build's file lacks) and the samples' prune (`telemetry.prune`:
 none older than 7 days); it writes no other row. The page and `--help` say how to turn telemetry off
-(config.TELEMETRY_OFF_WORDS).
+(config.TELEMETRY_OFF_WORDS), and what a sample holds (config.TELEMETRY_SAMPLE_WORDS).
 
 The page's code is in `dashboard_page/` (ported from the design mockup: `data.js` reads the embedded data, `ui.js`,
 `wall.js`, `page.js`, `core.css`); this module embeds it with the data. `hpc-bridge dashboard [--state-dir DIR] [--out
@@ -59,9 +59,9 @@ def render(payload: dict[str, Any], *, note: str | None = None, source: str = ""
     goes in by textContent (its script's own rule), and the data rides inside one JSON script element (`script_json`).
     `note`: a line in the top bar (the demo's: its samples are simulated). `source`: where the data came from (the
     ledger's path, the home directory written `~`). `refresh_s`: the page reloads itself (served)."""
-    from .config import TELEMETRY_OFF_WORDS
+    from .config import TELEMETRY_OFF_WORDS, TELEMETRY_SAMPLE_WORDS
 
-    data = dict(payload, note=note, source=source, optOut=TELEMETRY_OFF_WORDS)
+    data = dict(payload, note=note, source=source, optOut=TELEMETRY_OFF_WORDS, sampleWords=TELEMETRY_SAMPLE_WORDS)
     js = "\n".join(f"/* ---- {name} ---- */\n" + _asset(name) for name in PAGE_JS)
     refresh = f'<meta http-equiv="refresh" content="{int(refresh_s)}">' if refresh_s else ""
     return ("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -150,12 +150,12 @@ def serve(state_dir: Path, *, port: int, hours: float, note: str | None = None) 
 
 def main(argv: list[str] | None = None) -> int:
     """`hpc-bridge dashboard`: 0 once written (or served until Ctrl-C), 1 when there is no ledger to read."""
-    from .config import TELEMETRY_OFF_WORDS
+    from .config import TELEMETRY_OFF_WORDS, TELEMETRY_SAMPLE_WORDS
 
     p = argparse.ArgumentParser(prog="hpc-bridge dashboard", description=(
         "Write the node telemetry page: what the stewards on the nodes sampled, joined with what hpc-bridge's ledger "
         "says holds each node and what it bills. It reaches no facility; it drops samples older than 7 days and "
-        "writes nothing else to the ledger."), epilog=TELEMETRY_OFF_WORDS)
+        "writes nothing else to the ledger."), epilog=f"{TELEMETRY_SAMPLE_WORDS} {TELEMETRY_OFF_WORDS}")
     p.add_argument("--state-dir", default=None, help="hpc-bridge's state directory (its HPC_BRIDGE_STATE_DIR)")
     p.add_argument("--out", default=None, help="the HTML file to write (default: <state dir>/dashboard.html)")
     p.add_argument("--hours", type=float, default=DEFAULT_HOURS, help="how far back the page looks (default 3)")

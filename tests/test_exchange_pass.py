@@ -124,3 +124,19 @@ async def test_read_once_reads_every_live_mailbox_over_one_session(local, sessio
     assert len(led.samples_since(0)) == 5 and all(len(led.stewards_of("job", r)) == 1 for r in refs)
     assert stewards.local(app).read_backoff == {}
     await exchange._close_client(ex._client)
+
+
+async def test_opening_a_pass_s_session_is_bounded():
+    """Review round 2: opening the pass's session builds the client, under its lock; against an exchange that does
+    not answer it held that lock ~30 s a pass. It is bounded (`open_s`: read_once passes its pass budget), and a pass
+    whose session did not open reads as before, each read deciding for itself."""
+    import asyncio
+
+    class Unanswering:
+        async def open_session(self):
+            await asyncio.sleep(3600)
+
+    t0 = time.monotonic()
+    async with exchange.one_session(Unanswering(), open_s=0.3):
+        assert exchange._PASS_SESSION.get() is None
+    assert time.monotonic() - t0 < 2.0

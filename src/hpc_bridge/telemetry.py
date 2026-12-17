@@ -46,6 +46,7 @@ READ_BOXES_MAX = 200     # …of at most this many mailboxes (newest first): a s
 READ_BACKOFF_MAX_S = 900.0   # a mailbox whose reads keep failing is read at most this seldom
 KEEP_S = 7 * 86400.0     # no sample older than this is kept
 PRUNE_EVERY_S = 3600.0   # samples past KEEP_S (and past ledger.SAMPLES_MAX rows) dropped this often, whatever is live
+PRUNE_CHUNK = 5000       # …in transactions of at most this many rows each, the event loop free between them
 GPU_IDLE_PCT = 10.0      # a GPU under this utilisation is idle
 CPU_IDLE_PCT = 5.0       # a job using under this share of its CPUs is idle
 IDLE_N = 5               # …for this many samples in a row (five minutes at one a minute)
@@ -133,21 +134,43 @@ def keep(app: AppCtx, led: Ledger, kind: str, ref: str, ev: Any, at: float) -> b
 
 # ---- the reads -----------------------------------------------------------------------------------------------------
 
-def prune(led: Ledger, now: float | None = None) -> int:
-    """Samples read more than KEEP_S ago dropped, and the oldest past ledger.SAMPLES_MAX rows (the table's bound,
-    whatever the number of stewards) — telemetry on or off: a sample kept before telemetry was turned off still
-    expires. No VACUUM (ledger.SAMPLES_MAX says why). How many; never raises."""
+def _prune_chunk(led: Ledger, now: float | None) -> int:
+    """ONE bounded prune transaction (`Ledger.prune_samples_chunk`: at most PRUNE_CHUNK rows): how many; 0 on any
+    error (pruned at the next occasion)."""
     from .ledger import SAMPLES_MAX
 
     try:
-        return led.prune_samples((_now() if now is None else now) - KEEP_S, most=SAMPLES_MAX)
+        return led.prune_samples_chunk((_now() if now is None else now) - KEEP_S, most=SAMPLES_MAX,
+                                       limit=PRUNE_CHUNK)
     except Exception:  # noqa: BLE001 - pruned at the next occasion
         return 0
 
 
-def housekeep(app: AppCtx) -> None:
-    """`prune`, at most every PRUNE_EVERY_S in this process — called at every placement and bind (with telemetry on
-    or off) and by the read loop each pass, so samples expire on a timer whatever is live. Never raises."""
+def prune(led: Ledger, now: float | None = None) -> int:
+    """Samples read more than KEEP_S ago dropped, and the oldest past ledger.SAMPLES_MAX rows (the table's bound,
+    whatever the number of stewards) — in transactions of at most PRUNE_CHUNK rows each, so the ledger's write lock is
+    never held long by it. The dashboard command's (its own process, no event loop); the server prunes with
+    `prune_async`. No VACUUM (ledger.SAMPLES_MAX says why). How many; never raises."""
+    total = 0
+    while (n := _prune_chunk(led, now)) > 0:
+        total += n
+    return total
+
+
+async def prune_async(led: Ledger, now: float | None = None) -> int:
+    """`prune` for the server's event loop: the same bounded transactions, the loop free between each (the review's
+    round 2: one transaction over 300,000 expired rows held the loop, and the ledger's write lock, ~3 s). How many."""
+    total = 0
+    while (n := _prune_chunk(led, now)) > 0:
+        total += n
+        await asyncio.sleep(0)
+    return total
+
+
+async def housekeep(app: AppCtx) -> None:
+    """`prune_async`, at most every PRUNE_EVERY_S in this process — ONLY from the telemetry loop's own task (never at
+    a placement, under app.lock, nor on the bind's path), which runs with telemetry on, or with it off while the ledger
+    still keeps samples (they expire on a timer either way). Never raises."""
     from . import batch, stewards
 
     loc = stewards.local(app)
@@ -160,7 +183,7 @@ def housekeep(app: AppCtx) -> None:
         return
     if led is not None:
         loc.pruned_at = mono
-        prune(led)
+        await prune_async(led)
 
 
 def _to_read(app: AppCtx, led: Ledger) -> list[dict[str, Any]]:
@@ -207,8 +230,8 @@ async def read_once(app: AppCtx, *, budget_s: float = READ_BUDGET_S) -> int:
     """This process's live records' mailboxes read once (`_to_read`: its bound endpoint's, on its exchange, less the
     gone and the backed off), through stewards.read_how — its events kept as evidence, its samples kept together
     after each read — at most stewards.CALLS_AT_ONCE at a time, each bounded by the lesser of stewards.READ_S and what
-    is left of `budget_s`, all over ONE HTTP session (exchange.one_session: one TLS handshake a pass, not one a box). A
-    read the pass's limit cuts short writes no `read_error` (stewards: `cut`). Samples pruned when due (`housekeep`).
+    is left of `budget_s`, all over ONE HTTP session (exchange.one_session: one TLS handshake a pass, not one a box;
+    its opening bounded by `budget_s`). A read the pass's limit cuts short writes no `read_error` (stewards: `cut`).
     Returns how many reads succeeded. Never under app.lock; never raises."""
     from . import batch, exchange, stewards
 
@@ -219,7 +242,6 @@ async def read_once(app: AppCtx, *, budget_s: float = READ_BUDGET_S) -> int:
         boxes = _to_read(app, led) if led is not None else []
     except Exception:  # noqa: BLE001 - a ledger that cannot be read here: nothing to read
         return 0
-    housekeep(app)
     if led is None or not boxes:
         return 0
     deadline = time.monotonic() + budget_s
@@ -234,7 +256,7 @@ async def read_once(app: AppCtx, *, budget_s: float = READ_BUDGET_S) -> int:
 
     got: list[Any] = []
     try:
-        async with exchange.one_session(exchange.exchange_of(app)):
+        async with exchange.one_session(exchange.exchange_of(app), open_s=budget_s):
             got = await asyncio.wait_for(asyncio.gather(*(one(b) for b in boxes), return_exceptions=True),
                                          budget_s + 2.0)
     except Exception:  # noqa: BLE001 - a pass cut off: what it read is kept; the next pass reads the rest
@@ -246,15 +268,23 @@ async def read_once(app: AppCtx, *, budget_s: float = READ_BUDGET_S) -> int:
 
 def ensure_reads(app: AppCtx) -> None:
     """This process's telemetry loop — started with the stewards' rotation (a placement that made a mailbox, and at
-    bind): every READ_EVERY_S, `read_once` (when its bound endpoint has live records) and `housekeep` (the prune, on its
-    own hourly timer whatever is live). It lives with the process: with nothing live a pass is one ledger query.
-    Telemetry off: only `housekeep`, here (samples kept before still expire). `batch_autoloop` off (tests drive
-    `read_once` themselves): never started. It reads the exchange only: it never reaches a block."""
-    from . import stewards
+    bind; a task scheduled, never awaited, so safe under app.lock): every READ_EVERY_S, `read_once` (telemetry on; when
+    its bound endpoint has live records) and `housekeep` (the prune, on its own hourly timer whatever is live). With
+    telemetry on it lives with the process (with nothing live a pass is one ledger query); with it off it runs only
+    while the ledger still keeps samples — so they expire — and ends once none is left. `batch_autoloop` off (tests
+    drive `read_once` and `housekeep` themselves): never started. It reads the exchange only: it never reaches a block.
+    Cancelled at the server's shutdown (server._shutdown)."""
+    from . import batch, stewards
 
-    housekeep(app)
-    if not on(app) or not app.batch_autoloop:
+    if not app.batch_autoloop:
         return
+    if not on(app):
+        try:
+            led = batch.ledger_if_any(app)
+            if led is None or not led.has_samples():   # one indexed row looked up: nothing to expire, no loop
+                return
+        except Exception:  # noqa: BLE001 - a ledger that cannot be read here: nothing to prune from it
+            return
     loc = stewards.local(app)
     if loc.telemetry is not None and not loc.telemetry.done():
         return
@@ -262,7 +292,13 @@ def ensure_reads(app: AppCtx) -> None:
     async def run() -> None:
         while True:
             try:
-                await read_once(app)
+                if on(app):
+                    await read_once(app)
+                await housekeep(app)
+                if not on(app):
+                    led = batch.ledger_if_any(app)
+                    if led is None or not led.has_samples():
+                        return   # telemetry off and every sample gone: nothing left to do
             except Exception:  # noqa: BLE001 - a failed pass is the next one's
                 pass
             await asyncio.sleep(READ_EVERY_S)
@@ -443,10 +479,12 @@ def _hold_words(hold: float, unit: str, metered: bool, metered_at: float | None)
 
 
 def _tasks_now(j: Mapping[str, Any]) -> tuple[int, str]:
-    """How many of job `j`'s tasks bill now, never fewer than may (an array's rate is per task: jobs.Spec.rate), and
-    the words for it: one job, 1; a metered array, every task the meter's count says is neither pending nor ended (at
-    least 1 while the job runs); an array the meter has not counted, as many as may run at once — its throttle, else
-    every task."""
+    """How many of job `j`'s tasks may bill now — never fewer (an array's rate is per task: jobs.Spec.rate) — and the
+    words for it: one job, 1; an array, as many as may run at once — its throttle, else every task — less the tasks
+    the meter's count says ENDED (at least 1 while the job runs). Only the ended count is taken from the meter: it only
+    grows, so a stale count can only overstate; its RUNNING and PENDING counts are not (the review's round 2: a count
+    read 10 minutes before, 1 running and 9 pending, showed 2.0/h where up to 20/h may bill — and the meter counts a
+    task it did not list as pending)."""
     from .meter import _ENDED as SCHED_ENDED  # the scheduler states of a task that ended
 
     tasks = max(1, int(j.get("tasks") or 1))
@@ -456,14 +494,15 @@ def _tasks_now(j: Mapping[str, Any]) -> tuple[int, str]:
         counts = json.loads(j.get("array_counts") or "{}") if (j.get("meter_source") or "none") != "none" else {}
     except (TypeError, ValueError):
         counts = {}
-    if isinstance(counts, dict) and counts:
-        n = sum(int(v) for k, v in counts.items() if k != "PENDING" and k not in SCHED_ENDED and isinstance(v, int))
-        n = max(n, 1) if j.get("state") == "running" else n
-        return n, f"{n} of its {tasks} tasks running by the meter's count" + (
-            f" at {_when(j.get('metered_at'))}" if j.get("metered_at") else "")
+    ended = sum(int(v) for k, v in counts.items() if k in SCHED_ENDED and isinstance(v, int)) if isinstance(
+        counts, dict) else 0
     throttle = j.get("throttle")
     at_once = min(tasks, int(throttle)) if isinstance(throttle, int) and throttle > 0 else tasks
-    return at_once, f"up to {at_once} of its {tasks} tasks at once (not counted by the meter yet: never fewer)"
+    n = max(0, min(at_once, tasks - ended))
+    n = max(n, 1) if j.get("state") == "running" else n
+    by = (f"{ended} counted ended by the meter" + (f" at {_when(j.get('metered_at'))}" if j.get("metered_at") else "")
+          if ended else "none counted ended")
+    return n, f"up to {n} of its {tasks} tasks at once ({by}; never fewer)"
 
 
 def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
@@ -732,6 +771,11 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
                 "live": False, "state": h.state, "billing": h.billing, "nodes": [], "why": ""}
 
     sampling: dict[tuple[str, str], set[str]] = {}   # each record's tasks heard sampling now (an array's floor)
+    # what the ledger says bills now decides whether a record bills, whatever its stewards said (the review's round 2:
+    # a block still up whose steward sent `ending`, or a job still running after its steward's `exit` — a requeue,
+    # end() or a cancel that did not take — had dropped out of "billed now")
+    live_list = led.live_records()
+    live_now = set(live_list)
     for h in view(led, now, hours=T / 60.0):
         hd = holders.setdefault((h.kind, h.ref), holder(h))
         hd["live"] = hd["live"] or h.live
@@ -744,9 +788,13 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
         node = _node_series(h, start, T)
         if node is not None:
             hd["nodes"].append(node)
+    for key, hd in holders.items():   # its stewards all ended, yet the ledger says it bills: it bills, said so
+        if not hd["live"] and key in live_now:
+            hd["live"] = True
+            hd["why"] = hd["why"] or "its steward reported its end; the ledger says it still bills"
     # every record the ledger says bills now, heard or not — no steward at all (a facility whose nodes cannot reach
     # the exchange, one placed with stewards off) included: what bills now counts it by its own rate, never as 0
-    for kind, ref in led.live_records():
+    for kind, ref in live_list:
         if (kind, ref) in holders:
             continue
         rec = _record(led, kind, ref, now)
@@ -767,9 +815,9 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
             if not hd["live"]:
                 continue
             hd["nodes"].append(_not_reporting(hd, led, start, T))   # one row for the record: not reporting
-        live_now = len(sampling.get((hd["kind"], hd["ref"]), ()))
+        heard_now = len(sampling.get((hd["kind"], hd["ref"]), ()))
         if hd["live"] and hd["perTask"] is not None:   # an array's tasks heard sampling bill, whatever was counted
-            hd["rate"] = max(float(hd["rate"] or 0.0), float(hd["perTask"]) * live_now)
+            hd["rate"] = max(float(hd["rate"] or 0.0), float(hd["perTask"]) * heard_now)
         out.append(hd)
     seen: dict[str, int] = {}
     for hd in out:   # a short id for the page, unique

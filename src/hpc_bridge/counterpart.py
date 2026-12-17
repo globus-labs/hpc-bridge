@@ -119,6 +119,7 @@ SAMPLE_S = 10.0            # one whole sample, at most (it runs in a thread): pa
 SAMPLE_CMD_S = 5.0         # nvidia-smi, at most
 GPU_BACKOFF_S = 300.0      # an nvidia-smi that failed or ran past its bound is not run again for this long
 GPUS_MAX = 16              # a sample names at most this many GPUs
+GPUS_LISTED = 64           # nvidia-smi's rows read, at most (the job's own picked from them: `job_gpus`)
 READ_MAX = 65536           # a /proc or cgroup file is read this far, at most
 log = logging.getLogger("hpc_bridge.steward")
 
@@ -1371,9 +1372,11 @@ class NodeSampler:
 
     def __init__(self, *, proc: str = "/proc", cgroup: str = "/sys/fs/cgroup",
                  popen: Callable[..., Any] = subprocess.Popen, which: Callable[[str], str | None] = shutil.which,
-                 clock: Callable[[], float] = time.monotonic, me: int | None = None) -> None:
+                 clock: Callable[[], float] = time.monotonic, me: int | None = None,
+                 env: Mapping[str, str] | None = None) -> None:
         self.proc, self.cgroup, self.popen, self.which, self.clock = proc, cgroup, popen, which, clock
         self.me = os.getpid() if me is None else me
+        self.env: Mapping[str, str] = os.environ if env is None else env   # the job's devices (`job_gpus`)
         self._lock = threading.Lock()
         self._gpu_lock = threading.Lock()
         self._node: tuple[float, dict[str, Any]] | None = None
@@ -1553,7 +1556,7 @@ class NodeSampler:
         kill, and while it lives no other nvidia-smi starts (`_still_running`). (Its spawn, and `which`, are not
         bounded; a sample's thread lost in one is one of at most SAMPLE_THREADS.)"""
         try:
-            p = self.popen([exe, "--query-gpu=utilization.gpu,memory.used,memory.total",
+            p = self.popen([exe, "--query-gpu=index,uuid,utilization.gpu,memory.used,memory.total",
                             "--format=csv,noheader,nounits"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, text=True)
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -1578,11 +1581,12 @@ class NodeSampler:
             except ValueError:   # "[N/A]", "[Not Supported]"
                 return None
 
-        rows = []
-        for line in str(out or "").splitlines()[:GPUS_MAX]:
+        rows = []   # each GPU's index and UUID kept to tell the job's own (`job_gpus`), never sent
+        for line in str(out or "").splitlines()[:GPUS_LISTED]:
             cells = line.split(",")
-            if len(cells) == 3:
-                rows.append({"util": val(cells[0]), "mem": val(cells[1]), "total": val(cells[2])})
+            if len(cells) == 5:
+                rows.append({"index": cells[0].strip(), "uuid": cells[1].strip(), "util": val(cells[2]),
+                             "mem": val(cells[3]), "total": val(cells[4])})
         return rows, False
 
     # ---- one sample --------------------------------------------------------------------------------------------
@@ -1613,14 +1617,42 @@ class NodeSampler:
         try:
             mine, theirs = self.job_cgroup(self.me), self.job_cgroup(pid)
             if mine is not None and mine == theirs:
-                gpus, gpu_unknown = self.gpus(period / 2)
+                listed, gpu_unknown = self.gpus(period / 2)
+                if listed is not None and not gpu_unknown:
+                    gpus, gpu_unknown = self.job_gpus(listed, job_cpus=job.get("job_cpus"), ncpu=node.get("ncpu"))
             else:
                 gpu_unknown = self.which("nvidia-smi") is not None
         except Exception:  # noqa: BLE001
-            gpu_unknown = True
+            gpus, gpu_unknown = None, True
         if gpu_unknown:
             unknown.append("gpu")
-        return {"period_s": period, **node, **job, "gpus": gpus, "unknown": unknown}
+        sent = None if gpus is None else [{k: g.get(k) for k in ("util", "mem", "total")} for g in gpus[:GPUS_MAX]]
+        return {"period_s": period, **node, **job, "gpus": sent, "unknown": unknown}
+
+    def job_gpus(self, rows: list[dict[str, Any]], *, job_cpus: Any,
+                 ncpu: Any) -> tuple[list[dict[str, Any]] | None, bool]:
+        """The job's OWN GPUs among nvidia-smi's rows, and whether that is unknown — never a GPU that may be another
+        job's (the review's round 2: where a site does not constrain devices, nvidia-smi lists every GPU of the node).
+        By the devices the scheduler gave the job: `CUDA_VISIBLE_DEVICES`, else `SLURM_JOB_GPUS` (indices or UUIDs, as
+        nvidia-smi's `index` and `uuid` name them; empty, `NoDevFiles` or `-1`: it holds none — no GPUs, nothing
+        unknown). A name no row answers to (a MIG device, another numbering) tells nothing: (None, unknown). With no
+        such list, the job holds every GPU only where it holds every CPU of the node (its CPUs, `job_cpus`, at least
+        the node's, `ncpu`: no other job can be there); else (None, unknown). The environment is this process's —
+        the job's whose cgroup it shares, the only one whose GPUs are ever read (`sample`)."""
+        for var in ("CUDA_VISIBLE_DEVICES", "SLURM_JOB_GPUS"):
+            v = self.env.get(var)
+            if v is None:
+                continue
+            names = [x.strip() for x in v.split(",") if x.strip()]
+            if not names or names in (["NoDevFiles"], ["-1"]):
+                return None, False
+            picked = [r for r in rows if r.get("index") in names or r.get("uuid") in names]
+            if len(picked) != len(set(names)):
+                return None, True
+            return picked, False
+        if isinstance(job_cpus, int | float) and isinstance(ncpu, int | float) and ncpu > 0 and job_cpus >= ncpu:
+            return rows, False
+        return None, True
 
 
 _SAMPLER: list[NodeSampler] = []
@@ -1651,6 +1683,12 @@ class SampleRounds:
         self._lock = threading.Lock()
         self._pending: list[tuple[Steward, float, Callable[[dict[str, Any]], None]]] = []
         self._fresh: dict[object, float] = {}   # each serving thread → until when its current read counts as live
+
+    def serving(self) -> int:
+        """How many threads hold one of the process's SAMPLE_THREADS slots for these rounds now (a thread that gave
+        its slot back is only returning: it samples nothing more)."""
+        with self._lock:
+            return len(self._fresh)
 
     def ask(self, st: Steward, period: float, deliver: Callable[[dict[str, Any]], None]) -> bool:
         """`st`'s sample joins the round being taken, or starts one; `deliver` gets it (on that thread). False — no

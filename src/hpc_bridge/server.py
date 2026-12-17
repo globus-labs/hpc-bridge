@@ -311,6 +311,10 @@ async def _shutdown(app: AppCtx) -> None:
             live.loop.cancel()
         if live.runner is not None:
             live.runner.close()
+    loc = app.steward_local   # the stewards' rotation and the telemetry's loop: this process's tasks, ended with it
+    for task in (getattr(loc, "telemetry", None), getattr(loc, "rotation", None)):
+        if task is not None and not task.done():
+            task.cancel()
     if app.ledger is not None:
         app.ledger.close()
 
