@@ -510,6 +510,31 @@ def _tasks_now(j: Mapping[str, Any]) -> tuple[int, str]:
     return n, f"up to {n} of its {tasks} tasks at once ({by}; never fewer)"
 
 
+NOT_NOW = ("unconfirmed", "unread")   # the page's phases of a job the ledger says runs that it counts in nothing now
+
+
+def page_ran_out_at(j: Mapping[str, Any]) -> float | None:
+    """When ledger job `j`, last read running, can no longer be running BY THE PAGE'S RULE — the page only; or None
+    (not read running, an array, no sighting or time limit known). The same bound as the meter's (jobs.ran_out_at,
+    #368): one time limit (the larger of its walltime and the scheduler's last read) plus the scheduler's kill grace
+    after the latest reading that saw it running (jobs._seen_at). It differs in whom it covers: the meter's skips an
+    adopted job and never ends one that may rerun, because a stop must still ask for those and the meter stays
+    conservative; the page only says what can be running NOW, and a job seen running cannot still run past that bound
+    unless the scheduler ran it again — so the page shows any such job ended, not confirmed, "may have re-run" where it
+    could have, and in no figure of now. An array is left out: its tasks may start after the reading."""
+    from . import jobs
+
+    if (j.get("state") != "running" or int(j.get("tasks") or 1) > 1 or j.get("array_spec")
+            or (j.get("meter_source") or "none") == "none"
+            or (str(j.get("sched_state") or "").split() or [""])[0] not in ("RUNNING", "COMPLETING")):
+        return None
+    seen = jobs._seen_at(dict(j))
+    limit = max(float(j.get("walltime_s") or 0.0), float(j.get("limit_s") or 0.0))
+    if seen is None or limit <= 0:
+        return None
+    return seen + limit + jobs.RAN_OUT_GRACE_S
+
+
 def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
     """What the ledger says of record (`kind`, `ref`): holder, session, facility, partition, live (it bills now, by the
     ledger), ended (the scheduler says it ended), state, billing, and bills_gpu — only on positive evidence: a job's
@@ -521,10 +546,11 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
     is it over the task's nodes; a block bills each of its nodes (the ledger's node count) a node-hour an hour.
 
     And what the page says of it in plain words: `phase` (running, queued, ended — or `unconfirmed`: a job last read
-    running whose walltime has run out since, by jobs.ran_out_at, the walltime bound's one rule, #368: not live, and
-    never in what bills now), `last_read` (when a reading last saw it, jobs._seen_at), `ran_out` (when the bound
-    passed), `since` / `since_what` (submitted, up), its ids, and `whole_node` (it holds its nodes alone: every GPU the
-    sampler lists there is its own, so it bills GPUs where its node has some — `view`)."""
+    running whose walltime has run out since, by `page_ran_out_at`: not live, never in what bills now — or `unread`: a
+    job the ledger says runs that no reading has ever read, said so, never "running", in no figure of now either),
+    `last_read` (when a reading last saw it, jobs._seen_at), `ran_out` (when the bound passed), `may_rerun` and
+    `adopted`, `since` / `since_what` (submitted, adopted, up), its ids, and `whole_node` (it holds its nodes alone:
+    every GPU the sampler lists there is its own, so it bills GPUs where its node has some — `view`)."""
     if kind == "job":
         from . import jobs
 
@@ -535,11 +561,14 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
         per_task = float(j["rate"]) if isinstance(j.get("rate"), int | float) and j["rate"] > 0 else None
         n_tasks, why = _tasks_now(j)
         rate = None if per_task is None else per_task * n_tasks
-        bound = jobs.ran_out_at(j) if j else None
+        bound = page_ran_out_at(j) if j else None
         ran_out = bound if bound is not None and now > bound else None
         if j.get("meter_source") == jobs.RAN_OUT:   # the bound already ended it in the ledger (jobs.end_ran_out)
             ran_out = j.get("ended_at") or now
         state = str(j.get("state") or "")
+        adopted = j.get("source") == "adopt"
+        # the ledger says it runs, yet no reading ever read it (an adoption the meter has not read since): unknown
+        unread = state == "running" and not metered and jobs._seen_at(j) is None and ran_out is None
         return {"unit": unit, "rate": rate, "per_task": per_task,
                 "per_node": None if per_task is None else per_task / max(1, int(j.get("nodes") or 1)),
                 "rate_words": "" if rate is None else (f"{_num(rate)} {unit} an hour now" + (
@@ -548,16 +577,18 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
                 "ended_at": j.get("ended_at"),
                 "holder": f"job {ref}" + (f" · envelope {j['envelope_id']}" if j.get("envelope_id") else ""),
                 "session": j.get("session_id") or j.get("approved_by"), "facility": (e or {}).get("facility"),
-                "partition": j.get("partition"), "live": state == "running" and ran_out is None,
+                "partition": j.get("partition"),
+                "live": state == "running" and ran_out is None and not unread,
                 "ended": state in JOB_ENDED,
                 "state": " · ".join(str(x) for x in (j.get("state"), j.get("sched_state")) if x),
                 "billing": _hold_words(job_hold(j), unit, metered) if j else "",
                 "bills_gpu": bool(j.get("gpus")) or "gpu" in unit.lower(),
-                "phase": ("unconfirmed" if ran_out is not None else "running" if state == "running"
-                          else "ended" if state in JOB_ENDED else "queued"),
+                "phase": ("unconfirmed" if ran_out is not None else "unread" if unread
+                          else "running" if state == "running" else "ended" if state in JOB_ENDED else "queued"),
                 "outcome": state if state in JOB_ENDED else "", "last_read": jobs._seen_at(j) if j else None,
-                "ran_out": ran_out, "may_rerun": not j.get("no_requeue"),
-                "walltime_s": j.get("walltime_s"), "since": j.get("created_at"), "since_what": "submitted",
+                "ran_out": ran_out, "may_rerun": adopted or not j.get("no_requeue"), "adopted": adopted,
+                "walltime_s": j.get("walltime_s"), "since": j.get("created_at"),
+                "since_what": "adopted" if adopted else "submitted",
                 "native": j.get("native_id"), "envelope": j.get("envelope_id"), "shell": j.get("session_id"),
                 "whole_node": bool(j.get("whole_node")), "tasks": max(1, int(j.get("tasks") or 1))}
     if kind == "block":
@@ -625,6 +656,8 @@ def view(led: Ledger, now: float, *, hours: float = 6.0) -> list[Holding]:
                 newest[str(r.get("native") or "")] = str(r["agent"])
         current = set(newest.values())
         rec = _record(led, kind, ref, now)
+        if rec.get("phase") == "unread" and current:   # never read by the meter, but its steward said it started:
+            rec["phase"], rec["live"] = "running", True  # first-hand, so it runs by the ledger (quiet since: unknown)
         # a job that holds its nodes alone bills every GPU there (#395): its sampler counts them all as its own, so a
         # sample that lists GPUs is the positive evidence that it bills some
         if rec.get("whole_node") and not rec["bills_gpu"]:
@@ -816,7 +849,8 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
                 "rate": h.rate, "rateWhy": h.rate_words, "nodesHeld": h.nodes, "billsGpu": h.bills_gpu,
                 "live": False, "state": h.state, "billing": h.billing, "nodes": [], "why": "",
                 "phase": f.get("phase") or "", "outcome": f.get("outcome") or "", "lastRead": f.get("last_read"),
-                "ranOut": f.get("ran_out"), "mayRerun": bool(f.get("may_rerun")), "walltime": f.get("walltime_s"),
+                "ranOut": f.get("ran_out"), "mayRerun": bool(f.get("may_rerun")), "adopted": bool(f.get("adopted")),
+                "walltime": f.get("walltime_s"),
                 "since": f.get("since"), "sinceWhat": f.get("since_what") or "", "native": f.get("native"),
                 "envelope": f.get("envelope"), "shell": f.get("shell"), "tasks": f.get("tasks") or 1,
                 "heard": 0, "notSampled": 0, "notSampledWhy": ""}
@@ -844,7 +878,7 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
                 if h.began is not None and (hd["sinceWhat"] != "started" or h.began < hd["since"]):
                     hd["since"], hd["sinceWhat"] = h.began, "started"
     for key, hd in holders.items():   # its stewards all ended, yet the ledger says it bills: it bills, said so
-        if not hd["live"] and key in live_now and hd["phase"] != "unconfirmed":
+        if not hd["live"] and key in live_now and hd["phase"] not in NOT_NOW:
             hd["live"] = True
             hd["why"] = hd["why"] or "its steward reported its end; the ledger says it still bills"
     # every record the ledger says bills now, heard or not — no steward at all (a facility whose nodes cannot reach
@@ -866,11 +900,12 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
                      if box is not None and box.get("why_none") else "no steward was placed for it")
     out = []
     for hd in holders.values():
-        if not hd["nodes"] and not hd["live"] and hd["phase"] != "unconfirmed":
+        if not hd["nodes"] and not hd["live"] and hd["phase"] not in NOT_NOW:
             continue
-        if hd["live"]:
-            if hd["phase"] == "unconfirmed":   # past the bound by its last reading, yet its steward samples: it runs
-                hd["phase"], hd["ranOut"] = "running", None
+        if hd["live"] and hd["phase"] in NOT_NOW:   # past the bound, or never read, yet its steward samples: it runs
+            hd["phase"], hd["ranOut"] = "running", None
+        # the nodes it holds that no steward sampled: while it runs, and once it ended (its rows stay as they were)
+        if hd["live"] or hd["heard"]:
             held = hd["nodesHeld"] if isinstance(hd["nodesHeld"], int) and hd["nodesHeld"] > 0 else None
             hd["notSampled"] = max(0, held - hd["heard"]) if held is not None else (0 if hd["heard"] else 1)
             if hd["notSampled"]:

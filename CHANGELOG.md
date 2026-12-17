@@ -34,8 +34,9 @@ installed plugin only when that version changes); git tags mark releases.
     screen, a node's own charts on a click, and the ids behind a disclosure. "session floor" was the agent's
     run_shell session name for the job (`job.session_id`): now "agent's shell session", among the ids.
   - Payload (`telemetry.timeline`) format changes, no compatibility kept: a holder's one "not reporting" placeholder
-    node (`placeholder`, `count`) is gone — `heard` and `notSampled` / `notSampledWhy` say it; new `phase`, `outcome`,
-    `lastRead`, `ranOut`, `mayRerun`, `walltime`, `since` / `sinceWhat`, `native`, `envelope`, `shell`; `title` and
+    node (`placeholder`, `count`) is gone — `heard` and `notSampled` / `notSampledWhy` say it; new `phase` (running,
+    queued, ended, `unconfirmed`, `unread`), `outcome`, `lastRead`, `ranOut`, `mayRerun`, `adopted`, `walltime`,
+    `since` / `sinceWhat` (started, submitted, adopted, up), `native`, `envelope`, `shell`; `title` and
     `session` dropped; the payload gains `at` (its moment) and the page `docs` (its one link). The billing and rate
     words no longer carry a UTC time (`lastRead`, said in local time, does).
 - **A whole-node job's GPUs are all of its node's** (#395, option 2; vault `Planned/Node telemetry.md` §1a, §3). A
@@ -51,11 +52,22 @@ installed plugin only when that version changes); git tags mark releases.
 - **The node telemetry page no longer draws dead jobs as live, nor a multi-node job as one node** (the maintainer's
   ledger, 2026-12-17: five of six rows were jobs that had ended, counted in "32 nodes shown, 1 reporting" and in 31 of
   "billed now 36 node-hours/h"; #395). Old → new:
-  - a job last read RUNNING whose walltime has run out since (#368's bound, `jobs.ran_out_at`: the one rule, read in
-    one place) was live, in every figure of now, and drew a full window of hatched "no report" → "ended, not
-    confirmed": not live, in no figure of now (nodes held, billed now, idle now), in a collapsed group that says when
-    each was last read running — unless its steward still samples (then it runs). A job still within its walltime
-    but last read more than 15 minutes ago says "last read 5 h ago".
+  - a job last read RUNNING whose walltime has run out since was live, in every figure of now, and drew a full window
+    of hatched "no report" → "ended, not confirmed": not live, in no figure of now (nodes held, billed now, idle now),
+    in a collapsed group that says when each was last read running — unless its steward still samples (then it runs).
+    The page's bound (`telemetry.page_ran_out_at`) is #368's — one time limit plus the kill grace after the latest
+    sighting (`jobs._seen_at`) — over every single-task job read running, ADOPTED ones and ones that may rerun
+    included: the meter's own (`jobs.ran_out_at`, unchanged) skips those on purpose, as a stop must still ask for them,
+    but none can be running now unless the scheduler ran it again, so the page says "may have re-run: not confirmed"
+    (round 2: adopted jobs read RUNNING by qstat days before, far past their walltime, had still read "4 running · 21
+    nodes held · billed now 21 node-hours/h"). A job still within its walltime but last read more than 15 minutes ago
+    says "last read 5 h ago".
+  - a job the ledger says runs that no reading ever read (adopted, never read since) read "running · not read yet"
+    and counted → "never read": in no figure of now, in the same collapsed group ("not read since it was adopted 5
+    days ago"), and the summary line says "1 job never read: unknown" — never running, never idle. One whose steward
+    said it started is first-hand evidence: it runs.
+  - a multi-node job that had just ended lost its "1 of 5 sampled" and its rows not sampled → it keeps them ("1 of 5
+    sampled", "4 of its 5 nodes were not sampled").
   - a 5-node job with one steward (it runs on the job script's node) drew as one node ("1 node heard") → "1 of 5
     reporting" and 4 rows "not sampled", with why ("its steward samples only the node its job script runs on") —
     apart from "no report" (a steward heard that went quiet) and never read as idle. A record with no steward heard

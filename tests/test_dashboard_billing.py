@@ -98,6 +98,8 @@ def fleet(tmp_path):
     led.reserve_job(ENV, "job-cccccccccccc", session="s1", worst_case=12.0, nodes=1, rate=2.0, state="running",
                     now=now - HOUR)
     led.add_steward_box("job", "job-cccccccccccc", mailbox=None, why_none="unreachable", exchange=None, now=now - HOUR)
+    for jid in ("job-bbbbbbbbbbbb", "job-cccccccccccc"):   # read running by the meter (one never read is unknown)
+        led.update_job(jid, sched_state="RUNNING", meter_source="sacct", metered_at=now - 60, live_seen_at=now - 60)
     bare = _block(led, now, "blk-bare", nodes=1)
     led.update_job("job-aaaaaaaaaaaa", state="running")
     return tmp_path, led, now, {"array": "job-aaaaaaaaaaaa", "block": block, "unheard": "job-bbbbbbbbbbbb",
@@ -131,6 +133,8 @@ def test_an_array_bills_all_it_may_run_less_what_the_meter_counts_ended_and_neve
     led = _ledger(tmp_path, now)
     led.reserve_job(ENV, "job-aaaaaaaaaaaa", session="s1", worst_case=160.0, tasks=10, throttle=4, nodes=2, rate=2.0,
                     state="running", now=now - 3 * HOUR)
+    # listed running by squeue alone: read (one never read at all is unknown), but no accounting counted
+    led.update_job("job-aaaaaaaaaaaa", sched_state="RUNNING", meter_source="squeue", live_seen_at=now - 60)
     [h] = telemetry.timeline(led, now)["holders"]
     assert (h["rate"], h["perNode"]) == (8.0, 1.0)     # not metered: its throttle's 4 at once; a node: 2.0 over its 2
     assert "up to 4 of its 10 tasks at once" in h["rateWhy"] and h["notSampled"] == 8   # 4 tasks × 2 nodes

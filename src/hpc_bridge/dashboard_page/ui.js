@@ -194,10 +194,12 @@ function visible(win) {
    nodes they hold — reporting, not reporting, not sampled — and their rates, idle time and its accrual, each unit
    apart (never added across units; a rate not known here is said, never 0). */
 function fleetTotals(sums) {
-  const t = {live: 0, held: 0, reporting: 0, quiet: 0, notSampled: 0, bill: {}, waste: {}, acc: {}, rateUnknown: 0};
+  const t = {live: 0, held: 0, reporting: 0, quiet: 0, notSampled: 0, bill: {}, waste: {}, acc: {}, rateUnknown: 0,
+             unread: 0};
   const add = (o, u, v) => { o[u] = (o[u] || 0) + v; };
   for (const s of sums) {
     const h = s.h;
+    if (h.phase === "unread") t.unread++;   // never read: unknown, said apart, in nothing of now
     if (!h.live) continue;
     t.live++;
     const on = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent).length;
@@ -233,14 +235,18 @@ function placeWords(h) {
 }
 function plural(n, one, many) { return n + " " + (n === 1 ? one : (many || one + "s")); }
 /* "1 of 5 reporting" — the nodes it holds by the ledger, and those whose steward reports now (one node: whether it
-   reports, is not sampled, or went quiet). */
+   reports, is not sampled, or went quiet). Once it ended: "1 of 5 sampled", as it was while it ran. */
 function nodesWords(h, on) {
-  if (!h.live) return plural(h.held || h.n || 1, "node");
+  if (!h.live) {
+    const heard = h.nodes.filter((nd) => nd.current).length;
+    return heard && h.held > 1 ? heard + " of " + h.held + " sampled" : plural(h.held || h.n || 1, "node");
+  }
   if (h.held === 1) return "1 node, " + (on ? "reporting" : h.notSampled ? "not sampled" : "no report");
   return (on === h.held ? "all " + h.held : on ? on + " of " + h.held : "none of " + h.held) + " reporting";
 }
-/* Its state in plain words: running, queued, ended (and how), or ended but not confirmed. */
+/* Its state in plain words: running, queued, ended (and how), ended but not confirmed, or never read. */
 function phaseWords(h) {
+  if (h.phase === "unread") return "never read";
   if (h.phase === "unconfirmed") return "ended, not confirmed";
   if (h.phase === "ended") return "ended" + (h.outcome && h.outcome !== "ended" ? " (" + h.outcome + ")" : "");
   if (h.phase === "queued") return "queued";
@@ -253,7 +259,8 @@ function staleWords(h) {
   return AT - h.lastRead > 900 ? "last read " + agoSec(h.lastRead) : "";
 }
 function sinceWords(h) {
-  const what = h.sinceWhat === "started" ? "running since" : h.sinceWhat === "up" ? "up since" : "submitted";
+  const what = h.sinceWhat === "started" ? "running since" : h.sinceWhat === "up" ? "up since"
+    : h.sinceWhat === "adopted" ? "adopted" : "submitted";
   return h.since == null ? "" : what + " " + when(h.since);
 }
 function rateWords(h, long) {

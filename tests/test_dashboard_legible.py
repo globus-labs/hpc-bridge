@@ -129,7 +129,7 @@ def test_a_job_past_its_walltime_since_its_last_reading_is_ended_not_confirmed_a
     assert dead["ranOut"] == pytest.approx(bound) and dead["lastRead"] == pytest.approx(now - 3 * DAY)
     assert dead["notSampled"] == 0 and dead["nodes"] == []
     assert sum(h["rate"] for h in p["holders"] if h["live"]) == 5.0 + 1.0 + 2.0   # its 8/h is not billed now
-    # the rule is #368's, read in one place: telemetry never decides it on its own
+    # a submit_job job that asked no requeue: the page's bound (telemetry.page_ran_out_at) and the meter's agree
     led = Ledger.open(_tmp)
     try:
         assert jobs.ran_out_at(led.job(refs["dead"])) == pytest.approx(bound)
@@ -233,3 +233,129 @@ def test_the_page_in_jsdom_reads_plainly(tmp_path):
     assert "Ended, not confirmed" in dead and "walltime has run out since" in dead
     assert "Z" not in lead.split("since", 1)[1]                                     # local time, never UTC's "Z"
     assert "HPC_BRIDGE_TELEMETRY=0" in out["footer"]
+
+
+# ---- round 2 (the coordinator's render of #397 from a real ledger, 2026-12-17) ------------------------------------------
+# What it found: adopted jobs last read RUNNING days ago, far past their walltime, still counted as running and billing
+# (the meter's bound, jobs.ran_out_at, skips adopted jobs on purpose); a job adopted and never read read "running ·
+# not read yet" and counted too; a multi-node job that had just ended lost its "1 of 5 sampled" and its rows not
+# sampled. Shaped like those rows, made up: `build_r2`.
+
+R2 = {"adopted": "job-eeeeeeeeeee5", "unread": "job-fffffffffff6", "finished": "job-aaaaaaaaaab7"}
+
+
+def build_r2(state: Path, now: float) -> dict[str, str]:
+    """`build`'s ledger plus: an adopted job last read RUNNING (qstat) 5 days ago, its 4 h walltime long past, with
+    no sighting but that reading (`live_seen_at` unset) and no steward; a job adopted 5 days ago and never read; and a
+    5-node whole-node job with one steward that ended 20 minutes ago."""
+    refs = build(state, now)
+    led = Ledger.open(state)
+    a = R2["adopted"]
+    led.reserve_job("env-bbbbbbbbbbb2", a, session="s1", worst_case=32.0, nodes=8, rate=8.0, state="running",
+                    native_id="5501.pbs01", partition="workq", walltime_s=4 * HOUR, source="adopt",
+                    now=now - 5 * DAY - HOUR)
+    led.update_job(a, sched_state="RUNNING", meter_source="qstat", charged=3.0, committed=29.0,
+                   metered_at=now - 5 * DAY)
+    u = R2["unread"]
+    led.reserve_job("env-bbbbbbbbbbb2", u, session="s1", worst_case=12.0, nodes=1, rate=1.0, state="running",
+                    native_id="5502.pbs01", partition="workq", walltime_s=12 * HOUR, source="adopt",
+                    now=now - 5 * DAY)
+    f = R2["finished"]
+    led.reserve_job("env-aaaaaaaaaaa1", f, session="s1", worst_case=5.0, nodes=5, rate=5.0, state="running",
+                    native_id="4242002.pbs01", partition="debug-scaling", walltime_s=HOUR, whole_node=1,
+                    no_requeue=1, now=now - 70 * 60)
+    _steward(led, f, now - 20 * 60, "x1001c0s1b0n0", "4242002.pbs01", 40, lambda i, n: {
+        "node_cpu_pct": 55.0, "load1": 30.0, "ncpu": 64, "mem_total_mb": 515_000.0, "mem_used_mb": 90_000.0,
+        "unknown": ["cgroup"], "gpus": [{"util": 70.0, "mem": 20_000.0, "total": 40_960.0} for _ in range(4)]})
+    led.update_job(f, state="done", sched_state="COMPLETED", meter_source="qstat", exit_code=0, charged=0.9,
+                   committed=0.0, metered_at=now - 15 * 60, ended_at=now - 20 * 60)
+    led.close()
+    return {**refs, **R2}
+
+
+@pytest.fixture
+def r2(tmp_path):
+    now = time.time()
+    refs = build_r2(tmp_path, now)
+    led = Ledger.open(tmp_path)
+    try:
+        return tmp_path, now, refs, telemetry.timeline(led, now, minutes=180)
+    finally:
+        led.close()
+
+
+def test_an_adopted_job_read_running_long_past_its_walltime_is_ended_not_confirmed_on_the_page(r2):
+    """The page's bound (`telemetry.page_ran_out_at`), beside the meter's: a job read running cannot still run one
+    time limit plus the kill grace after that reading, adopted or not; the meter's own rule, which keeps an adopted
+    job (it may rerun), is left as it was."""
+    tmp, now, refs, p = r2
+    a = _by(p, refs["adopted"])
+    assert (a["live"], a["phase"], a["mayRerun"], a["adopted"]) == (False, "unconfirmed", True, True)
+    assert a["ranOut"] == pytest.approx(now - 5 * DAY + 4 * HOUR + earlier.WALLTIME_GRACE_S)
+    led = Ledger.open(tmp)
+    try:
+        assert jobs.ran_out_at(led.job(refs["adopted"])) is None                 # the meter's rule: unchanged
+    finally:
+        led.close()
+
+
+def test_a_job_never_read_is_never_running_and_in_no_figure_of_now(r2):
+    _tmp, now, refs, p = r2
+    u = _by(p, refs["unread"])
+    assert (u["live"], u["phase"], u["lastRead"], u["sinceWhat"]) == (False, "unread", None, "adopted")
+    assert u["since"] == pytest.approx(now - 5 * DAY)
+    # what bills now: the three of `build` that run, none of these
+    assert sum(h["rate"] for h in p["holders"] if h["live"]) == 5.0 + 1.0 + 2.0
+
+
+def test_an_ended_job_keeps_its_k_of_n_sampled(r2):
+    _tmp, _now, refs, p = r2
+    f = _by(p, refs["finished"])
+    assert (f["live"], f["phase"], f["outcome"]) == (False, "ended", "done")
+    assert (f["nodesHeld"], f["heard"], f["notSampled"]) == (5, 1, 4)
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+def test_the_page_s_totals_and_words_for_the_jobs_not_counted_now(r2):
+    _tmp, _now, refs, p = r2
+    stub = ("globalThis.document = {getElementById: () => ({textContent: " + json.dumps(json.dumps(p)) + "})};"
+            "globalThis.matchMedia = () => ({matches: false, addEventListener() {}});")
+    probe = f"""
+        const win = windowOf("1h");
+        const tot = fleetTotals(DATA.holders.map((h) => holderSummary(h, win)));
+        const by = (ref) => DATA.holders.find((h) => h.ref === ref);
+        const a = by({json.dumps(refs["adopted"])}), u = by({json.dumps(refs["unread"])});
+        const f = by({json.dumps(refs["finished"])});
+        return {{live: tot.live, held: tot.held, bill: tot.bill, unread: tot.unread,
+                 adopted: goneWords(a), unreadWords: goneWords(u), unreadLead: leadSentence(u),
+                 finishedNodes: nodesWords(f, 0), finishedLead: leadSentence(f)}};
+    """
+    code = stub + "\n" + "\n".join(dashboard._asset(n) for n in dashboard.PAGE_JS if n != "page.js") + \
+        "\nprocess.stdout.write(JSON.stringify((() => { " + probe + " })()));"
+    run = subprocess.run([NODE, "-"], input=code, capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stderr[-3000:]
+    got = json.loads(run.stdout)
+    assert (got["live"], got["held"], got["bill"], got["unread"]) == (3, 8, {"node-hours": 8}, 1)
+    assert "may have re-run: not confirmed" in got["adopted"] and "last read running" in got["adopted"]
+    assert got["unreadWords"] == "not read since it was adopted 5 days ago"
+    assert "never read" in got["unreadLead"] and "running" not in got["unreadLead"]
+    assert got["finishedNodes"] == "1 of 5 sampled" and "5 nodes, 1 sampled" in got["finishedLead"]
+
+
+def test_the_r2_page_in_jsdom(tmp_path):
+    from tests.test_dashboard_billing import _run_page
+
+    now = time.time()
+    refs = build_r2(tmp_path, now)
+    out = _run_page(tmp_path, dashboard.page(tmp_path, hours=3.0, now=now))
+    fl = out["fleetline"]
+    assert "3 running" in fl and "billed now 8 node-hours/h" in fl and "1 job never read: unknown" in fl, fl
+    rows = {h["id"]: h for h in out["holders"]}
+    for k in ("adopted", "unread", "dead"):
+        assert rows[refs[k]]["gone"], k
+    assert "may have re-run: not confirmed" in rows[refs["adopted"]]["text"]
+    assert "not read since it was adopted 5 days ago" in rows[refs["unread"]]["text"]
+    assert "running" not in rows[refs["unread"]]["text"]
+    assert "1 of 5 sampled" in rows[refs["finished"]]["text"] and not rows[refs["finished"]]["gone"]
+    assert out["rows"][refs["finished"]] == {"nodes": 5, "notSampled": 4, "band": False}
+    assert "Never read" in out["drawers"][refs["unread"]]

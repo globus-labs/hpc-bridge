@@ -1,15 +1,19 @@
 /* overview.js — the page's first view: one line of what bills now, then one table row per job (or block, or
    campaign): where it runs, its nodes and how many report, its state in plain words, since when, its rate, its CPU and
-   GPU now, its memory's peak, its flag, and a small strip of the window where it has samples. A job past its walltime
-   since it was last read running is in a collapsed group of its own, "ended, not confirmed", with when it was last
-   read: it is in no figure of now. A row opens the job's page (job.js). */
+   GPU now, its memory's peak, its flag, and a small strip of the window where it has samples. The jobs the ledger says
+   run that the page counts in nothing now are in one collapsed group below: those past their walltime since they were
+   last read running ("ended, not confirmed", with when they were last read) and those never read ("not read since it
+   was adopted 5 days ago"). A row opens the job's page (job.js). */
 
 const STRIPW = 132, STRIPH = 16;
+const NOT_NOW = ["unconfirmed", "unread"];   // (telemetry.NOT_NOW)
 
 function overview(main, {win, sums, tot}) {
   const live = rankHolders(sums.filter((s) => s.h.live));
-  const ended = rankHolders(sums.filter((s) => !s.h.live && s.h.phase !== "unconfirmed"));
-  const gone = sums.filter((s) => s.h.phase === "unconfirmed").sort((a, b) => (b.h.lastRead || 0) - (a.h.lastRead || 0));
+  const ended = rankHolders(sums.filter((s) => !s.h.live && !NOT_NOW.includes(s.h.phase)));
+  const gone = sums.filter((s) => NOT_NOW.includes(s.h.phase))
+    .sort((a, b) => (a.h.phase === b.h.phase ? (b.h.lastRead || b.h.since || 0) - (a.h.lastRead || a.h.since || 0)
+      : a.h.phase === "unconfirmed" ? -1 : 1));
   main.replaceChildren(summaryLine(tot, win));
   const box = el("div", {class: "tablebox"});
   main.append(box);
@@ -34,6 +38,7 @@ function summaryLine(tot, win) {
       : el("span", {class: "muted", text: "nothing idle while billed now"}));
     if (Object.keys(tot.acc).length) parts.push(sep(), el("span", null, "idle while billed in the last " + win.label.replace(" (all)", "") + " ", ...perUnit(tot.acc)));
   }
+  if (tot.unread) parts.push(sep(), el("span", null, el("b", {text: plural(tot.unread, "job")}), " never read: unknown"));
   return el("section", {class: "fleetline", "aria-label": "Now"}, ...parts);
 }
 
@@ -102,12 +107,22 @@ function stripCanvas(h, win) {
   return cv;
 }
 
-/* The jobs past their walltime since they were last read running: collapsed, each with when it was last read. */
+/* What a job counted in nothing now says of itself, in one line: "last read running Mon 14 Dec 13:25 (3 days ago) ·
+   its 6 h walltime has run out since[ · may have re-run: not confirmed]", or "not read since it was adopted 5 days
+   ago". */
+function goneWords(h) {
+  if (h.phase === "unread") {
+    return h.since == null ? "never read" : "not read since it was " + (h.adopted ? "adopted" : "submitted") + " " + agoSec(h.since);
+  }
+  return (h.lastRead == null ? "never read running" : "last read running " + when(h.lastRead) + " (" + agoSec(h.lastRead) + ")")
+    + " · its " + (h.walltime ? span(h.walltime) + " " : "") + "walltime has run out since"
+    + (h.mayRerun ? " · may have re-run: not confirmed" : "");
+}
+
+/* The jobs counted in nothing now, collapsed: those ended but not confirmed, then those never read. */
 function unconfirmedGroup(gone) {
-  const reads = gone.map((s) => s.h.lastRead).filter((x) => x != null);
-  const lo = Math.min(...reads), hi = Math.max(...reads);
-  const lastRead = !reads.length ? "" : lo === hi ? " · last read running " + when(lo)
-    : " · last read running between " + when(lo) + " and " + when(hi);
+  const n = (p) => gone.filter((s) => s.h.phase === p).length;
+  const ended = n("unconfirmed"), unread = n("unread");
   const tb = el("tbody");
   for (const s of gone) {
     const h = s.h;
@@ -115,12 +130,12 @@ function unconfirmedGroup(gone) {
       onclick: () => openHolder(h.id), onkeydown: (e) => { if (e.key === "Enter") openHolder(h.id); }},
       el("td", {class: "where"}, el("b", {text: facName(h.fac)}), h.part && h.part !== "–" ? " · " + h.part : ""),
       el("td", {class: "num", text: plural(h.held || 1, "node")}),
-      el("td", {text: h.lastRead == null ? "never read" : "last read running " + when(h.lastRead) + " (" + agoSec(h.lastRead) + ")"}),
-      el("td", {class: "muted", text: h.walltime ? "its " + span(h.walltime) + " walltime has run out since" : "its walltime has run out since"})));
+      el("td", {text: h.phase === "unread" ? "never read" : "ended, not confirmed"}),
+      el("td", {class: "muted", text: goneWords(h)})));
   }
+  const title = [ended ? plural(ended, "job") + " ended, not confirmed" : null, unread ? plural(unread, "job") + " never read" : null]
+    .filter(Boolean).join(" · ");
   return el("details", {class: "unconfirmed"},
-    el("summary", null, el("b", {text: plural(gone.length, "job") + " ended, not confirmed"}),
-      el("span", {class: "muted", text: lastRead + " · " + (gone.length === 1 ? "its walltime has" : "their walltimes have")
-        + " run out since: not counted in what bills now"})),
+    el("summary", null, el("b", {text: title}), el("span", {class: "muted", text: " · not counted in what bills now"})),
     el("table", {class: "t"}, tb));
 }

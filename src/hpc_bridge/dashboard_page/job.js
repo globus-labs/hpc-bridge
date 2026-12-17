@@ -60,11 +60,14 @@ function renderDrawer() {
 /* "Polaris · debug-scaling · 5 nodes, 1 reporting · running since 12:34 CST · 5 node-hours an hour" */
 function leadSentence(h) {
   const on = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent).length;
-  const nodes = !h.live || h.held === 1 ? nodesWords(h, on)
+  const heard = h.nodes.filter((nd) => nd.current).length;
+  const nodes = !h.live ? (heard && h.held > 1 ? h.held + " nodes, " + heard + " sampled" : plural(h.held || h.n || 1, "node"))
+    : h.held === 1 ? nodesWords(h, on)
     : h.held + " nodes, " + (on === h.held ? "all reporting" : on ? on + " reporting" : "none reporting");
   const tz = TZ ? " " + TZ : "";
   let state;
-  if (h.phase === "unconfirmed") state = "ended, not confirmed";
+  if (h.phase === "unread") state = "never read";
+  else if (h.phase === "unconfirmed") state = "ended, not confirmed";
   else if (h.phase === "ended") state = phaseWords(h) + (h.nodes.length ? " " + clock(Math.max(...h.nodes.map((nd) => nd.t1))) + tz : "");
   else state = (h.phase === "queued" ? "queued" : "") + (h.since != null ? (h.phase === "queued" ? ", " : "") + sinceWords(h) + tz : h.phase);
   return [placeWords(h), nodes, state, rateWords(h, true)].filter(Boolean).join(" · ");
@@ -76,19 +79,24 @@ function jobNotes(h, s) {
   const ul = el("ul", {class: "sentences"});
   const li = (ic, ...kids) => ul.append(el("li", null, ic, el("span", null, ...kids)));
   const read = h.lastRead == null ? null : when(h.lastRead) + (TZ ? " " + TZ : "") + " (" + agoSec(h.lastRead) + ")";
-  if (h.phase === "unconfirmed") {
+  if (h.phase === "unread") {
+    li(null, el("b", {text: "Never read. "}),
+      `hpc-bridge has not read this job since it was ${h.adopted ? "adopted" : "submitted"}${h.since != null ? " " + agoSec(h.since) + " (" + when(h.since) + (TZ ? " " + TZ : "") + ")" : ""}: `
+      + "whether it runs, and what it bills, is unknown. It is in no figure of now.");
+  } else if (h.phase === "unconfirmed") {
     li(null, el("b", {text: "Ended, not confirmed. "}),
       `It was last read running ${read || "when it was submitted"}, and its ${h.walltime ? span(h.walltime) + " " : ""}walltime has run out since. `
       + "The scheduler has not listed it since; it is in no figure of now."
-      + (h.mayRerun ? " (Its script did not ask the scheduler not to rerun it: a rerun would show at the next reading.)" : ""));
+      + (h.mayRerun ? ` It may have re-run (${h.adopted ? "an adopted job" : "its script did not ask the scheduler not to rerun it"}): not confirmed.` : ""));
   } else if (h.live && staleWords(h)) {
     li(null, el("b", {text: "Last read " + (read || "never") + ". "}),
       "hpc-bridge reads the scheduler while a session runs; what it says here is as of then.");
   }
-  if (h.live && h.notSampled) {
-    const all = h.notSampled >= h.held;
-    li(el("span", {class: "sw nosample"}), el("b", {text: (all ? (h.held === 1 ? "Its node is" : "Its " + h.held + " nodes are")
-      : h.notSampled + " of its " + h.held + " nodes are") + " not sampled"}),
+  if (h.notSampled) {
+    const all = h.notSampled >= h.held, verb = h.live ? (h.notSampled === 1 && !all ? "is" : "are") : (h.notSampled === 1 && !all ? "was" : "were");
+    const subj = all ? (h.held === 1 ? "Its node " + (h.live ? "is" : "was") : "Its " + h.held + " nodes " + verb)
+      : h.notSampled + " of its " + h.held + " nodes " + verb;
+    li(el("span", {class: "sw nosample"}), el("b", {text: subj + " not sampled"}),
       (h.notSampledWhy ? ": " + h.notSampledWhy : "") + ". Not sampled is not idle: nothing is known of " + (h.notSampled === 1 ? "it." : "them."));
   }
   // "Its sampled node has" / "2 of its 5 sampled nodes have"
@@ -117,11 +125,11 @@ function jobNotes(h, s) {
    max line above only where two nodes or more have values in the window; one time axis below. Returns the chart and
    the legend's items (what it drew). */
 function nodeChart(h, metric, win, W, sel) {
-  const LW = 168, VW = 78, TL = Math.max(240, Math.floor(W - LW - VW));
+  const LW = 168, VW = 96, TL = Math.max(240, Math.floor(W - LW - VW));
   const bw = TL / win.nb;
   const nodes = sortNodes(h.nodes, win);
-  const shownNs = h.live ? Math.min(h.notSampled, NOT_SAMPLED_ROWS) : 0;
-  const n = nodes.length + shownNs + (h.live && h.notSampled > NOT_SAMPLED_ROWS ? 1 : 0);
+  const shownNs = Math.min(h.notSampled, NOT_SAMPLED_ROWS);   // (kept once it ended, as while it ran)
+  const n = nodes.length + shownNs + (h.notSampled > NOT_SAMPLED_ROWS ? 1 : 0);
   const rh = n <= 8 ? 20 : n <= 24 ? 14 : n <= 64 ? 8 : 5;
   const seen = new Set();
   const box = el("div", {class: "chart", role: "group", "aria-label": METRIC[metric](h)[1] + " over the last " + win.label,
@@ -206,7 +214,7 @@ function nodeChart(h, metric, win, W, sel) {
       el("div", {class: "cval muted" + (small ? " sr-lab" : ""), text: "–"})));
     seen.add("notSampled");
   }
-  if (h.live && h.notSampled > NOT_SAMPLED_ROWS) {
+  if (h.notSampled > NOT_SAMPLED_ROWS) {
     box.append(el("div", {class: "crow nrow nosample-row"},
       el("div", {class: "clab muted", text: "+ " + (h.notSampled - NOT_SAMPLED_ROWS) + " more not sampled"}),
       el("div", {class: "ctl-cv"}, el("div", {class: "nstrack", style: "height:6px"})), el("div", {class: "cval"})));

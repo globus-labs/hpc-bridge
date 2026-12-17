@@ -5,8 +5,9 @@ What it is: one self-contained HTML file — no network, nothing fetched; its st
 The overview is one line of what bills now and one table row per job (or block, or campaign): where it runs, its nodes
 and how many report ("1 of 5 reporting"; a node no steward samples is "not sampled", never idle), its state in plain
 words, since when (the reader's local time), its rate, CPU and GPU now, memory peak, flag, and a small strip of the
-window where it has samples. A job past its walltime since it was last read running (jobs.ran_out_at, #368) is
-"ended, not confirmed": collapsed in a group of its own, in no figure of now. A row opens the job's page: one plain
+window where it has samples. A job past its walltime since it was last read running (telemetry.page_ran_out_at:
+#368's bound, adopted jobs too) is "ended, not confirmed", and one never read is "never read": both collapsed in a
+group of their own, in no figure of now. A row opens the job's page: one plain
 sentence, its notes, ONE chart on one time axis (a row per node, a cell per minute; the min / median / max line only
 where two nodes or more report), a legend of what is on screen, a node's own charts on a click, the ids behind a
 disclosure. The health data is the stewards' samples (hpc_bridge.telemetry.timeline: per-minute series per node, a
