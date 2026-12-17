@@ -980,6 +980,11 @@ class PersonalRoute(BaseModel):
     verified_on: datetime.date | None = None
 
 
+# A compute node's reach to the stewards' exchange: a fact of the facility, read by both routes from the entry's compute
+# (`CatalogEntry.route`), since both write one facility home's counterpart.json.
+NODE_REACH_KEYS = ("node_proxy", "node_exchange")
+
+
 # What each route is, in the words a refusal names it by.
 _ROUTE_WORDS = {"facility": "the facility's own multi-user endpoint",
                 "personal": "your own endpoint, which hpc-bridge stands up over SSH"}
@@ -1349,11 +1354,18 @@ class CatalogEntry(BaseModel):
         p = self.personal
         rid = f"{self.id}-personal"
         raw = self.model_dump(mode="json", exclude={"personal", "verification"})
+        compute = p.compute.model_dump(mode="json")
+        # how a compute node reaches the stewards' exchange is the FACILITY's: both routes write ONE facility home's
+        # counterpart.json (node_install.node_config), so the entry's own value stands for both (PR #383, review round
+        # 1: the last install had won); `personal_raw_problems` refuses a personal one that differs
+        for key in NODE_REACH_KEYS:
+            if getattr(self.compute, key) is not None:
+                compute[key] = getattr(self.compute, key)
         raw.update(
             id=rid, compute_mep_uuid=None, ssh_host=p.ssh_host, auth_method=p.auth_method,
             allocation=p.allocation.model_dump(mode="json") if p.allocation is not None else None,
             account_hint=p.account_hint if p.account_hint is not None else self.account_hint,
-            compute=p.compute.model_dump(mode="json"),
+            compute=compute,
             defaults={**self.defaults.model_dump(mode="json", exclude={"extra"}), **p.defaults},
             # the endpoint's own title, as a bring-your-own entry's: its name (the facility's is its endpoint's)
             display_name=p.compute.endpoint_name or f"hpc-bridge-{rid}",
@@ -1488,6 +1500,14 @@ def personal_raw_problems(row: Any) -> list[str]:
         block = raw.get(part)
         if isinstance(block, dict) and (typos := sorted(str(k) for k in set(block) - set(model.model_fields))):
             problems.append(f"personal.{part} has unknown key(s) {typos}")
+    got_entry, got_own = row.get("compute"), raw.get("compute")
+    entry_compute: dict[str, Any] = got_entry if isinstance(got_entry, dict) else {}
+    own: dict[str, Any] = got_own if isinstance(got_own, dict) else {}
+    for key in NODE_REACH_KEYS:
+        if own.get(key) is not None and own.get(key) != entry_compute.get(key):
+            problems.append(f"personal.compute.{key} {own.get(key)!r} is not the entry's "
+                            f"({entry_compute.get(key)!r}): both routes write one facility home's counterpart.json — "
+                            "set it on the entry's compute, which the personal route takes")
     if isinstance(raw.get("defaults"), dict) and "extra" in raw["defaults"]:
         problems.append("personal.defaults.extra is the facility template's own keys: a personal route runs "
                         "hpc-bridge's own template, which never reads them — take it out")

@@ -72,8 +72,8 @@ def test_the_seeds_name_their_quick_start_queues_and_describe_each():
 
 
 def test_the_quick_start_queues_carry_the_facts_read_live():
-    """Expanse `debug`: 30 min, 2 nodes, billed as `shared` (neither carries weights: hpc-bridge counts Expanse's SU as
-    cores × hours). Delta `gpuA40x4-interactive`: 1 h, 4 nodes, twice gpuA40x4's weights under MAX_TRES. DeltaAI
+    """Expanse `debug`: 30 min, 2 nodes, billed as `shared` (only `shared` carries the weights: `debug`'s node is not
+    described, so hpc-bridge counts its SU as cores × hours). Delta `gpuA40x4-interactive`: 1 h, 4 nodes, twice gpuA40x4's weights under MAX_TRES. DeltaAI
     `ghx4-interactive`: 2 h, 2 nodes, twice ghx4's, summed (the seed's max_tres: false reasoning stands). Anvil
     `gpu-debug`: its 16 GPU nodes, 30 min (its QOS), GRES/gpu=1.0."""
     def shape(eid: str, name: str) -> PartitionShape:
@@ -81,7 +81,10 @@ def test_the_quick_start_queues_carry_the_facts_read_live():
 
     debug = shape("expanse", "debug")
     assert (debug.max_walltime, debug.max_nodes_per_job, debug.billing, debug.kind) == ("00:30:00", 2, None, None)
-    assert shape("expanse", "shared").billing is None
+    # `shared` carries its weights (PR #383's review round 2: a memory there bills); `debug` not yet (its node is not
+    # described, so its weights could not price a block)
+    assert (shape("expanse", "shared").billing, shape("expanse", "shared").max_tres) == ({"cpu": 3600, "mem_gb": 1800},
+                                                                                       True)
     lane, base = shape("delta", "gpuA40x4-interactive"), shape("delta", "gpuA40x4")
     assert (lane.max_walltime, lane.max_nodes_per_job, lane.billing, lane.max_tres) == (
         "01:00:00", 4, {"cpu": 62.5, "mem_gb": 16.0, "gpu": 1000.0}, True)

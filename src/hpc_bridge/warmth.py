@@ -22,6 +22,7 @@ import contextlib
 import contextvars
 import dataclasses
 import inspect
+import json
 import math
 import queue
 import secrets
@@ -55,6 +56,7 @@ from .context import (
     LeftBehind,
     LeftBlock,
     LetGoRow,
+    LoginLearning,
     Presumed,
     Reap,
     Rejection,
@@ -556,6 +558,9 @@ def note_wake(app: AppCtx) -> float | None:
         if callable(renew):
             renew("this machine slept")
             renewed += 1
+    # a login runner kept for a reconnect (#379): its worker may have idle-released in the sleep, which monotonic time
+    # does not count — its proof of life carries over to none (review round 1 of #391, F2); the node's wait stands
+    app.check_learning = {eid: replace(t, proof=None) for eid, t in app.check_learning.items()}
     # a billed block confirmed seconds before the sleep must not pass the warm window after it (review round 1, #8): the
     # next command there is preceded by a check. Its spend confirmation, identity and clock are untouched. The FREE
     # login shape keeps its confirmation (review round 2, S2): the internal reads, the estimates and the stewards'
@@ -651,6 +656,16 @@ def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
         if idle:
             with contextlib.suppress(Exception):   # (a test's stand-in runner may refuse the attribute)
                 rt.runner.idle_window_s = float(idle)
+        # what the login runner this one replaces on the same endpoint learnt of its login node (`_retire_runner`),
+        # #379: the wait always (it is the node's); the worker's proof of life only for the same worker — the same
+        # config (user endpoint), answered since the endpoint's workers last started (review round 1 of #391)
+        if (eid is not None and (taught := app.check_learning.get(eid)) is not None
+                and getattr(rt.runner, "learns_wait", False) is True and callable(getattr(rt.runner, "carry", None))):
+            proof = taught.proof
+            if proof is not None and (taught.key != _login_key(rt.runner)
+                                      or proof <= app.worker_since.get(eid, -math.inf)):
+                proof = None
+            rt.runner.carry(taught.wait, proof)
         rt.runner_stale = False
         _void_warm(rt)
     return rt.runner
@@ -1297,6 +1312,8 @@ async def _provision(
     asked_size = rt.question_size or size_key(app, rt.user_endpoint_config) if new_request else None
     if app.state.endpoint_id is None and WATCH.get() is not None:
         raise WatchMoved   # a wait's look never bootstraps (server._ensure_up_steps checked it under this lock)
+    unbound = app.state.endpoint_id is None   # this call finds or starts the endpoint (below)
+    stamped = False   # a bootstrap below stamps its own fresh start at once
     if app.state.endpoint_id is None:
         bootstrap = getattr(app.facility, "bootstrap", None)
         if bootstrap is not None:
@@ -1310,8 +1327,18 @@ async def _provision(
                     raise LoginExpiredError(why)  # no SSH: the caller reports it (notices.phrases._hpc_bridge_error)
             handle = await bootstrap(app.profile)
             app.state = EndpointState(endpoint_id=handle.endpoint_id, reused=handle.reused)
+            if not handle.reused and handle.endpoint_id:
+                # started afresh: what its login node's checks taught was about a worker that is gone (#379) — said
+                # before anything below can raise (review round 1 of #391, P1)
+                _workers_started(app, handle.endpoint_id)
+                app.check_learning.pop(handle.endpoint_id, None)
+                stamped = True
     try:
         block, app.state = await ensure_warm(app.facility, app.profile, app.state)
+        if unbound and app.state.endpoint_id and not app.state.reused and not stamped:
+            # started afresh by this call through the facility's own provision (no bootstrap step): the same (#379)
+            _workers_started(app, app.state.endpoint_id)
+            app.check_learning.pop(app.state.endpoint_id, None)
         # Before the first runner for this endpoint exists: learn the worker_init the endpoint was configured with, so
         # its tasks carry that one (an SSH facility; once per endpoint id). Every path to an endpoint id passes here.
         adopt = getattr(app.facility, "adopt_endpoint", None)
@@ -1498,6 +1525,10 @@ async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: B
         # it: the restart runs on, and the next check reads how it ended (review round 1). What ends or replaces the
         # endpoint cancels it first (`_abandon_env_repairs`), and it asks before it stops or starts anything
         # (`wanted`: review round 2 — one left running restarted the endpoint after a teardown said it was gone)
+        # its workers are as good as restarted from here: a repair stops the manager before anything reads how it
+        # ended, and a call cancelled meanwhile, or a re-bind that drops the task unread (`_abandon_env_repairs`), never
+        # reaches the stamp after it (review round 2 of #391, C1) — a proof of life from before carries over to none
+        _workers_started(app, eid)
         task = asyncio.ensure_future(repair(app.profile, eid, wanted=_still_bound(app, eid)))
         app.env_repair_tasks[eid] = task
         task.add_done_callback(lambda t: t.cancelled() or t.exception())   # read, so an unread failure is not logged
@@ -1530,10 +1561,12 @@ async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: B
     envs.drop_runner(app)   # the manager restarted: the build runner is made afresh too (block environments, S7)
     app.env_repairs[eid] = (f"the endpoint could not start a user endpoint ({cause}): its environment was broken. "
                             f"hpc-bridge {done}. ")
+    _workers_started(app, eid)   # the manager restarted (stamped at the repair's start too, C1): F1, narrowed to now
     if new_eid and new_eid != eid:
         app.env_repairs[new_eid] = app.env_repairs[eid]
         app.env_repaired.add(new_eid)
         app.state = replace(app.state, endpoint_id=new_eid)
+        _workers_started(app, new_eid)
     grace = time.monotonic() + _REPAIR_CONFLICT_GRACE_S
     for other in app.shapes.values():
         other.runner_stale = True
@@ -1870,6 +1903,19 @@ def _locally_resolved(c: SentCheck) -> bool:
     exc = f.exception()
     return exc is None or isinstance(exc, TaskExecutionFailed) or never_sent(f)
 
+def _login_key(runner: Any) -> str | None:
+    """The config a login runner sends (as dispatched), which names its user endpoint: another config is another
+    user endpoint, so another worker, on the same endpoint id (a re-bind with other details=). None when unknown."""
+    uec = getattr(runner, "user_endpoint_config", None)
+    return json.dumps(uec, sort_keys=True, default=str) if isinstance(uec, dict) else None
+
+
+def _workers_started(app: AppCtx, eid: str) -> None:
+    """The endpoint `eid`'s workers started anew just now (a fresh start, a repair's restart of its manager): a proof
+    of life from before is about a worker that is gone (`AppCtx.worker_since`, `_runner_for`)."""
+    app.worker_since[eid] = time.monotonic()
+
+
 def _retire_runner(app: AppCtx, rt: ShapeRuntime) -> None:
     """Close a shape's runner — and, for a billed shape, first hand the checks it sent that no worker has answered to
     the endpoint (`AppCtx.sent_checks`), with the terms they asked for and the pilot that died there: closing it drops
@@ -1879,6 +1925,9 @@ def _retire_runner(app: AppCtx, rt: ShapeRuntime) -> None:
     if runner is None:
         return
     eid = getattr(runner, "endpoint_id", None)
+    if eid is not None and getattr(runner, "learns_wait", False) is True and callable(getattr(runner, "learnt", None)):
+        wait, proof = runner.learnt()   # the next login runner on this endpoint starts from it (#379)
+        app.check_learning[eid] = LoginLearning(wait, proof, _login_key(runner))
     if _billable(rt) and eid is not None and _has_login_shape(app):  # (a facility endpoint's stop never looks)
         sent: list[tuple[Any, Any, float]] = getattr(runner, "sent_checks", list)()
         if sent:

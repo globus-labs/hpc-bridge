@@ -93,24 +93,30 @@
     # 01:00:00, MaxNodes 4, TRESBillingWeights CPU=62.5, Mem=16G, GRES/gpu=1000 — twice gpuA40x4's, under the same
     # MAX_TRES. Its nodes are gpuA40x4's own, read live 2026-12-12: gpub[001-100] (100 nodes), CPUTot=64,
     # RealMemory=257637 MB (251.6 GB), Gres=gpu:nvidia_a40:4; DefMemPerCPU=1000 and no MaxMemPerCPU, as on gpuA40x4.
+    # `block_memory_mb`: with stewards on, a block that asks no memory asks 2000 MB where its cores' default is less (one
+    # core), and only where its rate is shown the same (resources.with_block_memory) — the user's call of 2026-12-16,
+    # so a one-core block holds a steward beside its worker pool (stewards.BLOCK_MIN_MEM_MB). Free here: under MAX_TRES a GPU partition's
+    # GPU outweighs it, and on `cpu` 2000 MB bills 1000, one core's (the facility route's template takes whole GB, so
+    # 2 GB, 1024 on `cpu`: not added there). Both routes inherit it.
     partitions:
       - {name: cpu, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 15 of 601 running jobs whole-node",
-         cores: 128, memory_gb: 251.6, gpus: 0, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         cores: 128, memory_gb: 251.6, gpus: 0, mem_per_core_mb: 1000, max_mem_per_core_known: true, block_memory_mb: 2000,
          billing: {cpu: 1000, mem_gb: 512}, max_tres: true}
       - {name: gpuA40x4, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 7 of 253 running jobs whole-node",
-         cores: 64, memory_gb: 251.6, gpus: 4, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         cores: 64, memory_gb: 251.6, gpus: 4, mem_per_core_mb: 1000, max_mem_per_core_known: true, block_memory_mb: 2000,
          billing: {cpu: 31.25, mem_gb: 8, gpu: 500}, max_tres: true}
       - {name: gpuA100x4, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 41 of 172 running jobs whole-node",
-         cores: 64, memory_gb: 251.6, gpus: 4, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         cores: 64, memory_gb: 251.6, gpus: 4, mem_per_core_mb: 1000, max_mem_per_core_known: true, block_memory_mb: 2000,
          billing: {cpu: 62.5, mem_gb: 16, gpu: 1000}, max_tres: true}
       - {name: gpuA100x8, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 0 of 15 running jobs whole-node",
-         cores: 128, memory_gb: 2015.6, gpus: 8, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         cores: 128, memory_gb: 2015.6, gpus: 8, mem_per_core_mb: 1000, max_mem_per_core_known: true, block_memory_mb: 2000,
          billing: {cpu: 93.75, mem_gb: 6, gpu: 1500}, max_tres: true}
       - {name: gpuH200x8, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 0 of 24 running jobs whole-node",
-         cores: 96, memory_gb: 2015.5, gpus: 8, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         cores: 96, memory_gb: 2015.5, gpus: 8, mem_per_core_mb: 1000, max_mem_per_core_known: true, block_memory_mb: 2000,
          max_nodes_per_job: 1, billing: {cpu: 250, mem_gb: 12, gpu: 3000}, max_tres: true}
       - {name: gpuA40x4-interactive, kind: per_core, why: "NCSA Delta: gpuA40x4's nodes for short tests; up to 1 h, 4
          nodes; twice its weights (read live 2026-12-12)", cores: 64, memory_gb: 251.6, gpus: 4, mem_per_core_mb: 1000,
+         block_memory_mb: 2000,
          max_mem_per_core_known: true, max_walltime: "01:00:00", max_nodes_per_job: 4,
          billing: {cpu: 62.5, mem_gb: 16, gpu: 1000}, max_tres: true}
     # For a short test, the queue that usually starts sooner (hpc_bridge.queues): the terms say it, never switch to it.

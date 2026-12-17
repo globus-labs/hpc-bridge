@@ -62,7 +62,8 @@ def test_required_scopes_are_the_endpoint_floor_and_nothing_more(monkeypatch):
     # minimum = exactly what globus_compute_endpoint.auth.get_globus_app_with_scopes hard-requires
     # (parity with `globus-compute-endpoint login`); Search is NOT in the default consent — registry
     # reads are anonymous for public entries. With stewards off: the case pinned here whatever the environment says
-    # (CI runs the unit tier with HPC_BRIDGE_STEWARDS=1 too; the stewards-on scopes are the next test's).
+    # (stewards are on by default, and CI runs the unit tier with HPC_BRIDGE_STEWARDS=0 too; the stewards-on scopes are
+    # the next test's).
     monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "0")
     rs = required_scopes()
     assert set(rs) == {"auth.globus.org", "funcx_service"}, rs

@@ -43,11 +43,11 @@ OTHER = "other"   # what an answer outside the lists below is recorded as
 # hpc-bridge's own literals (ConnectFacilityResult.phase, ShellOutcome.phase, EndpointStatus.status): a test holds
 # these sets to the models, so a new answer is added here or refused
 CONNECT_PHASES = frozenset({"needs_account", "provisioning", "needs_facility_details", "proposed_facility_details",
-                            "needs_preauth", "needs_login", "choose_route", "unsupported", "failed", OTHER})
+                            "needs_preauth", "needs_login", "choose_route", "busy", "unsupported", "failed", OTHER})
 SHELL_PHASES = frozenset({"complete", "cold_start", "failed", "needs_confirmation", "needs_account", "running",
                           "env_building", "refused", OTHER})
 STATUSES = frozenset({"up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
-                      "refused", "error", OTHER})
+                      "refused", "busy", "error", OTHER})
 STEPS = frozenset({"plan", "sign-in", "connect", "login", "versions", "scheduler", "allocations", "teardown",
                    "detach", "interrupted",
                    # the runs level's (stage 2)

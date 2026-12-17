@@ -83,13 +83,17 @@ async def diag(app) -> None:
 async def main() -> int:
     stage_credentials()
     sys.path.insert(0, str(REPO))  # tests.fakes (the FakeFacility placeholder AppCtx starts with)
-    from hpc_bridge import server
+    # stewards and node telemetry are on by default (2026-12-16); this driver was proven with them off (the fake cluster
+    # has no exchange), so they are off here whatever the environment says (as live/run.py PINNED)
+    os.environ["HPC_BRIDGE_STEWARDS"] = "0"
+    from hpc_bridge import config, server
     from hpc_bridge.profile import Profile
     from tests.fakes import FakeFacility
 
     facility = "fake"
     ssh_host = os.environ["HPC_BRIDGE_SSH_HOST"]
-    app = server.AppCtx(facility=FakeFacility(), profile=Profile())
+    app = server.AppCtx(facility=FakeFacility(), profile=Profile(), stewards=config.stewards(),
+                        telemetry=config.telemetry())
     say(f"connect_facility({facility!r}, ssh_host={ssh_host!r}) — discovery probe over SSH")
     r = await server._connect_facility(app, facility, ssh_host=ssh_host)
     show("connect#1", r)

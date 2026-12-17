@@ -166,8 +166,12 @@ def test_the_catalog_entry_has_the_polaris_seeds_shape(tmp_path):
     polaris = yaml.safe_load((HERE.parents[1] / "src/hpc_bridge/catalog/seed/alcf-polaris.yaml").read_text())[0]
     raw = yaml.safe_load(path.read_text())[0]
     # the same contract fields as the real entry's facility route (no verification: a fake is never proven against the
-    # registry; no `personal:` block: the fake is Polaris's multi-user endpoint, not its route over SSH)
-    assert set(polaris) - {"verification", "personal"} == set(raw) and set(polaris["compute"]) == set(raw["compute"])
+    # registry; no `personal:` block: the fake is Polaris's multi-user endpoint, not its route over SSH; no node reach:
+    # Polaris's compute nodes reach the stewards' exchange through ALCF's proxy, the fake's reach theirs directly)
+    from hpc_bridge.catalog.entry import NODE_REACH_KEYS
+
+    assert set(polaris) - {"verification", "personal"} == set(raw)
+    assert set(polaris["compute"]) - set(NODE_REACH_KEYS) == set(raw["compute"])
     assert raw["compute"]["key_map"] == polaris["compute"]["key_map"] == {"partition": "queue"}
     assert raw["compute"]["env_setup"] == polaris["compute"]["env_setup"] == ""       # the template's venv, no pin
     assert e.compute.scheduler == "pbs" and e.compute_mep_uuid == EID and e.ssh_host is None and e.account_required

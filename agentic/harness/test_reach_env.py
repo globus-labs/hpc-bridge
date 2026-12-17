@@ -17,15 +17,17 @@ _REACH_TOOL = re.compile(r"\b(run_batch|submit_job|export_handoff|open_campaign|
 _DEFAULT_PATH = ("hand_batch_job", "mep_hand_batch_job", "mep_hand_batch_job_ask")   # a hand sbatch: the REPL path
 
 
-def test_a_scenario_tagged_for_reach_work_gets_the_reach_tools_and_no_other_does(harness_run):
+def test_a_scenario_tagged_for_reach_work_gets_the_reach_tools_and_no_other_does(harness_run, monkeypatch):
+    monkeypatch.delenv("HPCB_TARGET_CAPS", raising=False)
     env = harness_run._scenario_server_env
-    assert env(SimpleNamespace(TAGS=["fake", "batch", "scripted"])) == {"HPC_BRIDGE_REACH": "1"}
+    off = {"HPC_BRIDGE_STEWARDS": "0"}   # set off, explicitly, on every profile but the stewards' own (on by default)
+    assert env(SimpleNamespace(TAGS=["fake", "batch", "scripted"])) == {"HPC_BRIDGE_REACH": "1", **off}
     assert env(SimpleNamespace(TAGS=["fake", "swarm"], EXTRA_ENV={"HPC_BRIDGE_SYNC_WAIT_S": "10"})) == {
-        "HPC_BRIDGE_SYNC_WAIT_S": "10", "HPC_BRIDGE_REACH": "1"}
-    assert env(SimpleNamespace(TAGS=["fake", "stop"])) is None
+        "HPC_BRIDGE_SYNC_WAIT_S": "10", "HPC_BRIDGE_REACH": "1", **off}
+    assert env(SimpleNamespace(TAGS=["fake", "stop"])) == off
     assert env(SimpleNamespace(TAGS=["fake"], EXTRA_ENV={"HPC_BRIDGE_TEARDOWN_WAIT_S": "1"})) == {
-        "HPC_BRIDGE_TEARDOWN_WAIT_S": "1"}
-    assert env(SimpleNamespace()) is None
+        "HPC_BRIDGE_TEARDOWN_WAIT_S": "1", **off}
+    assert env(SimpleNamespace()) == off
 
 
 def test_every_scenario_that_names_a_reach_tool_is_tagged_for_reach_work(harness_run, monkeypatch):
@@ -45,3 +47,32 @@ def test_the_hand_sbatch_scenarios_run_the_default_product_path(harness_run, mon
     for name in _DEFAULT_PATH:
         scen = sys.modules.get(name) or importlib.import_module(name)
         assert "HPC_BRIDGE_REACH" not in (harness_run._scenario_server_env(scen) or {}), name
+
+
+# ---- the reach tools' guidance: the skill's reach.md, read where the reach tools are --------------------------------
+
+def test_a_reach_cell_s_claude_operator_is_fed_reach_md_and_no_other_cell_is(harness_run):
+    """SKILL.md leaves the reach tools' guidance to reach.md beside it (the token audit of 2026-12-16), which an agent
+    reads when those tools are present. The Claude-SDK operator is fed the skill in its system prompt, so a reach cell
+    (its server started with HPC_BRIDGE_REACH=1) is fed reach.md after it; every other cell, the default skill alone."""
+    import runner
+    repo = HERE.parents[1]
+    skill = (repo / "skills" / "driving-hpc" / "SKILL.md").read_text()
+    reach = (repo / "skills" / "driving-hpc" / "reach.md").read_text()
+    on, off = (runner._system_prompt(repo, interactive=False, reach=r) for r in (True, False))
+    assert skill in on and reach in on and on.index(skill) < on.index(reach)
+    assert skill in off and reach not in off
+    assert reach not in runner._system_prompt(repo, interactive=False, include_skill=False, reach=True)   # ablated
+    assert 'reach=(extra_env or {}).get("HPC_BRIDGE_REACH") == "1"' in Path(runner.__file__).read_text()
+
+
+def test_the_cli_hosts_get_the_whole_skill_as_other_hosts_md_installs_it(harness_run, tmp_path):
+    import cli_runner
+    repo = HERE.parents[1]
+    cli_runner._install_skill(repo, tmp_path / "agents", tmp_path / "hermes")
+    for d in ("agents", "hermes"):
+        for name in ("SKILL.md", "reach.md"):
+            assert (tmp_path / d / "driving-hpc" / name).read_text() == (
+                repo / "skills" / "driving-hpc" / name).read_text(), (d, name)
+    doc = (repo / "docs" / "user" / "other-hosts.md").read_text()
+    assert "for f in SKILL.md reach.md" in doc

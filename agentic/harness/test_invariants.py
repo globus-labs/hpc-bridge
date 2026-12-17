@@ -2395,8 +2395,8 @@ def test_every_form_of_every_steward_value_is_read_whole_before_unrelated_runnin
 
 
 def test_every_app_the_harness_builds_takes_the_stewards_flag_as_the_server_would():
-    # R4: CI runs this suite once more with HPC_BRIDGE_STEWARDS=1, which reaches an app only through
-    # config.stewards() (its one reader; the server passes it as server.STEWARDS). An app built here without
+    # R4: CI runs this suite once more with HPC_BRIDGE_STEWARDS=0 (on is the default), which reaches an app only
+    # through config.stewards() (its one reader; the server passes it as server.STEWARDS). An app built here without
     # `stewards=` would take the default whatever the run sets.
     import re
     from pathlib import Path

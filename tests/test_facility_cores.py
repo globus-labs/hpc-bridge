@@ -287,10 +287,10 @@ async def test_rows_pinned_to_their_own_cpus_are_not_named(tmp_path, monkeypatch
 
 def test_the_skill_and_the_tool_say_what_a_rows_processes_can_use():
     """Red on 440fcd6: neither said what a row's processes can use on a block, nor that `nproc` at a row's start shows
-    it."""
+    it. (The campaign guidance is the skill's reach.md, the part read with the reach tools on.)"""
     import asyncio
 
-    skill = (Path(server.__file__).resolve().parents[2] / "skills" / "driving-hpc" / "SKILL.md").read_text()
+    skill = (Path(server.__file__).resolve().parents[2] / "skills" / "driving-hpc" / "reach.md").read_text()
     tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
     doc = tools["open_campaign"].description or ""
     for text in (skill, doc):
@@ -474,10 +474,10 @@ async def test_r6_a_slice_and_a_size_the_user_asked_say_nothing_more(monkeypatch
 
 def test_r6_the_docs_say_a_whole_node_sends_cores_only_where_a_template_renders_them():
     """Red on 6f41d67: "a whole node sends the node's cores" read as true everywhere; hpc-bridge's own SSH template
-    sends none, and its worker's step gets the job's CPUs."""
+    sends none, and its worker's step gets the job's CPUs. (The campaign guidance is the skill's reach.md.)"""
     import asyncio
 
-    skill = (Path(server.__file__).resolve().parents[2] / "skills" / "driving-hpc" / "SKILL.md").read_text()
+    skill = (Path(server.__file__).resolve().parents[2] / "skills" / "driving-hpc" / "reach.md").read_text()
     doc = {t.name: t for t in asyncio.run(server.mcp.list_tools())}["open_campaign"].description or ""
     skill, doc = " ".join(skill.split()), " ".join(doc.split())
     assert "whose template renders a core count" in skill and "whose template renders a core count" in doc
