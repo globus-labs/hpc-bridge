@@ -1525,6 +1525,10 @@ async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: B
         # it: the restart runs on, and the next check reads how it ended (review round 1). What ends or replaces the
         # endpoint cancels it first (`_abandon_env_repairs`), and it asks before it stops or starts anything
         # (`wanted`: review round 2 — one left running restarted the endpoint after a teardown said it was gone)
+        # its workers are as good as restarted from here: a repair stops the manager before anything reads how it
+        # ended, and a call cancelled meanwhile, or a re-bind that drops the task unread (`_abandon_env_repairs`), never
+        # reaches the stamp after it (review round 2 of #391, C1) — a proof of life from before carries over to none
+        _workers_started(app, eid)
         task = asyncio.ensure_future(repair(app.profile, eid, wanted=_still_bound(app, eid)))
         app.env_repair_tasks[eid] = task
         task.add_done_callback(lambda t: t.cancelled() or t.exception())   # read, so an unread failure is not logged
@@ -1557,7 +1561,7 @@ async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: B
     envs.drop_runner(app)   # the manager restarted: the build runner is made afresh too (block environments, S7)
     app.env_repairs[eid] = (f"the endpoint could not start a user endpoint ({cause}): its environment was broken. "
                             f"hpc-bridge {done}. ")
-    _workers_started(app, eid)   # the manager restarted: its old workers' proof of life carries over to none (F1)
+    _workers_started(app, eid)   # the manager restarted (stamped at the repair's start too, C1): F1, narrowed to now
     if new_eid and new_eid != eid:
         app.env_repairs[new_eid] = app.env_repairs[eid]
         app.env_repaired.add(new_eid)

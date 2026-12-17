@@ -563,6 +563,86 @@ async def test_391_p2_a_teardown_forgets_the_endpoints_login_learning(monkeypatc
     assert res.status == "down", res
     assert "fake-eid" not in app.check_learning, app.check_learning
 
+
+# ---- review round 2 of #391 ---------------------------------------------------------------------------------------------
+
+async def test_391_c1_a_repair_whose_caller_was_cancelled_then_a_rebind_carries_no_proof_from_before_it(monkeypatch):
+    """C1: the repair runs in a task of its own. Its caller is cancelled (an MCP client's timeout) and the repair goes
+    on to restart the manager. A connect then re-binds before any check reads the task: `_drop_all_shapes` ->
+    `_abandon_env_repairs` drops the finished task unread, so the stamp after it never ran, and the re-bind's
+    bootstrap found the endpoint online (reused) and stamped nothing either. The new runner carried the old worker's
+    proof and learnt the new worker's start. Now the workers are stamped as started when the repair task is made."""
+    from hpc_bridge import warmth
+    from hpc_bridge.runner import CanaryResult
+    from hpc_bridge.server import _ensure_endpoint_up
+
+    app = _loaded_app(monkeypatch, 9.6 / SCALE)
+    await _warm_login(app)
+    old = app.shapes["login"].runner
+    assert old.check_wait(BASE) > BASE and old._last_proof is not None
+    go = asyncio.Event()
+    restarted: list[float] = []
+
+    async def repair(profile, endpoint_id, *, wanted=None):
+        await go.wait()
+        restarted.append(time.monotonic())          # the manager, and every user endpoint with it, restarted
+        return ("restarted the endpoint on login01", endpoint_id)
+
+    app.facility.repair_endpoint_env = repair
+    rt = app.shapes["login"]
+    rt.last_canary = CanaryResult(ok=False, error=_BROKEN)
+    call = asyncio.ensure_future(warmth._repair_broken_env(app, "login", rt, "provisioning"))
+    await asyncio.sleep(0.05)
+    call.cancel()                                   # the client gave up on the call: the repair runs on
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    go.set()
+    await asyncio.sleep(0.05)
+    assert restarted, "the repair finished"
+    _next_workers_start_slowly(app, START)          # every worker from now on is a new one: it starts
+    warmth._drop_all_shapes(app, bank=True)         # connect_facility's re-bind (connect._rebind)
+    app.facility.reused = True                      # the restarted endpoint is online: the bootstrap reuses it
+    await _ensure_endpoint_up(app, shape="login")
+    new = app.shapes["login"].runner
+    assert new._proof_at_send is None, (new._proof_at_send, restarted)
+    await asyncio.sleep(START + 0.3)
+    assert new.check_wait(BASE) < 1.4 * START, new.check_wait(BASE)
+
+
+def test_391_p2_a_runner_with_no_executor_hands_on_no_proof_after_a_wake(monkeypatch):
+    """P2 (round 2): a login runner given a carried proof that never built an Executor (its first submit failed, or
+    nothing was sent yet). note_wake's renew had nothing to renew there (`_ex is None`), so `learnt()` still handed on
+    the pre-sleep proof, and a later re-bind carried it. Now that renew voids the proof too."""
+    from hpc_bridge import warmth
+
+    app = _loaded_app(monkeypatch, 9.6 / SCALE)
+    app.state.endpoint_id = "fake-eid"
+    pre_sleep = time.monotonic()
+    key = warmth._login_key(warmth._runner_for(app, "login"))
+    app.shapes["login"].runner = None
+    app.check_learning["fake-eid"] = _learning(0.7, pre_sleep, key=key)
+    r = warmth._runner_for(app, "login")
+    assert r._last_proof == pre_sleep and r._ex is None
+    app.sleep_mark = -1e9                           # the last call was long ago, the counter ran on: a sleep
+    monkeypatch.setattr(warmth, "sleep_counter", lambda: 1e9)
+    assert warmth.note_wake(app) is not None
+    warmth._drop_all_shapes(app, bank=True)         # a re-bind after the wake
+    assert _parts(app.check_learning["fake-eid"]) == (0.7, None), app.check_learning
+
+
+def test_391_the_login_key_is_the_same_for_the_same_config_across_rebinds(monkeypatch):
+    """A pin (round 2 found it sound): two runners of the same login config, one per re-bind, have the same key, so a
+    reconnect to the same user endpoint does carry the proof."""
+    from hpc_bridge import warmth
+
+    app = _loaded_app(monkeypatch, 9.6 / SCALE)
+    app.state.endpoint_id = "fake-eid"
+    a = warmth._login_key(warmth._runner_for(app, "login"))
+    warmth._drop_all_shapes(app, bank=True)
+    app.state.endpoint_id = "fake-eid"
+    assert a is not None and warmth._login_key(warmth._runner_for(app, "login")) == a
+
+
 # ==== #387: the PBS meter's read of a long history =====================================================================
 # The issue's read: 27 finished jobs of history, `qstat -x -f -F json` pretty-printed about 84 lines a job — the read
 # printed 2,272 lines (~110 KB). The SDK's ShellFunction keeps only a stream's last 2,001 lines.

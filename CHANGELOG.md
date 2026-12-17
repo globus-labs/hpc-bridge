@@ -22,7 +22,10 @@ installed plugin only when that version changes); git tags mark releases.
   anything that can raise, and at a repair's restart of the manager. A runner whose result stream is being renewed
   hands on no proof, a host sleep voids every kept one (`note_wake`), and a teardown forgets the endpoint's entry.
   Before this, a new runner could get the proof of a worker it no longer talked to, and learn a worker's start as the
-  node's answer time.) #373 (whole-node PBS placement) and
+  node's answer time. Review round 2: a repair stamps the workers as started when its task is made, so a call
+  cancelled meanwhile and a re-bind that drops the task unread still void the old proof; a `renew` with no Executor
+  voids the runner's carried proof. Known limit: a worker change hpc-bridge cannot see — another process restarting
+  the manager, a new Globus identity on the same endpoint — still carries the old proof; vault `Modules/runner.md`.) #373 (whole-node PBS placement) and
   #387 (the PBS meter's read of a long history) were already fixed here by #369, #372 and #376. The same file
   reproduces each at the issue's own numbers (`select=10:ncpus=32` with `place=excl` alone; 27 jobs of history, 2,272
   lines, through the SDK's 2,001-line cut). Each test fails on v0.1.35 and passes now.

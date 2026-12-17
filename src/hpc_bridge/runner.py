@@ -920,6 +920,8 @@ class GlobusRunner:
         with self._ex_lock:
             if self._ex is None:
                 self._renew_due = False
+                with self._learn_lock:   # nothing to renew, but a proof of life carried in from before is void too
+                    self._last_proof = None   # (review round 2 of #391, P2: it had survived a host sleep)
                 return
             self._renew_due = True
             if _nothing_unsent(self._ex):
