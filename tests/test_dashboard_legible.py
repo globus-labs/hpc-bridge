@@ -68,8 +68,8 @@ def build(state: Path, now: float) -> dict[str, str]:
     # 1. five whole nodes, one steward heard: node-wide CPU (no cgroup), four GPUs (the whole-node rule)
     w = REFS["whole"]
     led.reserve_job("env-aaaaaaaaaaa1", w, session="s1", worst_case=5.0, nodes=5, rate=5.0, state="running",
-                    native_id="8070738.pbs01", partition="debug-scaling", walltime_s=HOUR, whole_node=1,
-                    no_requeue=1, session_id="floor", now=now - 50 * 60)
+                    native_id="4242001.pbs01", partition="debug-scaling", walltime_s=HOUR, whole_node=1,
+                    no_requeue=1, session_id="main", now=now - 50 * 60)
     led.update_job(w, sched_state="RUNNING", meter_source="qstat", charged=3.5, committed=1.5, metered_at=now - 120,
                    live_seen_at=now - 120)
 
@@ -78,7 +78,7 @@ def build(state: Path, now: float) -> dict[str, str]:
         return {"node_cpu_pct": 38.0 if busy else 2.0, "load1": 24.0 if busy else 0.4, "ncpu": 64,
                 "mem_total_mb": 515_000.0, "mem_used_mb": 120_000.0 + 400 * i, "unknown": ["cgroup"],
                 "gpus": [{"util": (85.0 - g) if busy else 0.0, "mem": 30_000.0, "total": 40_960.0} for g in range(4)]}
-    _steward(led, w, now, "x1001c0s0b0n0", "8070738.pbs01", 45, whole_body)
+    _steward(led, w, now, "x1001c0s0b0n0", "4242001.pbs01", 45, whole_body)
     # 2. one node, its job's own cgroup read, busy
     s = REFS["single"]
     led.reserve_job("env-bbbbbbbbbbb2", s, session="s1", worst_case=8.0, nodes=1, rate=1.0, state="running",
@@ -152,7 +152,7 @@ def test_a_whole_node_job_with_one_steward_is_five_nodes_one_reporting_and_bills
     assert whole["billsGpu"]                                                  # whole node + its GPUs listed (#395)
     [node] = whole["nodes"]
     assert node["g"] == 4 and node["cpuSrc"] == "node" and whole["sinceWhat"] == "started"
-    assert (whole["shell"], whole["native"], whole["envelope"]) == ("floor", "8070738.pbs01", "env-aaaaaaaaaaa1")
+    assert (whole["shell"], whole["native"], whole["envelope"]) == ("main", "4242001.pbs01", "env-aaaaaaaaaaa1")
     single = _by(p, refs["single"])
     assert (single["heard"], single["notSampled"], single["billsGpu"]) == (1, 0, False)
 
@@ -228,7 +228,7 @@ def test_the_page_in_jsdom_reads_plainly(tmp_path):
     assert out["rows"][refs["whole"]] == {"nodes": 5, "notSampled": 4, "band": False}   # one node: no line
     legend = out["legends"][refs["whole"]]
     assert "idle while billed" in legend and "not sampled" in legend and "OOM kill" not in legend
-    assert "session floor" not in drawer and "agent's shell session" in drawer     # an id, named, behind its disclosure
+    assert "session main" not in drawer and "agent's shell session" in drawer      # an id, named, behind its disclosure
     dead = out["drawers"][refs["dead"]]
     assert "Ended, not confirmed" in dead and "walltime has run out since" in dead
     assert "Z" not in lead.split("since", 1)[1]                                     # local time, never UTC's "Z"

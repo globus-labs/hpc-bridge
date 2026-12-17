@@ -703,7 +703,7 @@ def test_a_whole_node_job_counts_every_gpu_of_its_node_as_its_own(tmp_path):
     and its cgroup cannot be read: the scheduler-named rule sends none (`gpu` unknown). The job holds the node alone,
     so every GPU nvidia-smi lists is its own."""
     s, _, _, _, calls = _world(tmp_path, me_line=PBS_NO_CGROUP, job_line=PBS_NO_CGROUP, gpus=FOUR,
-                               env={"PBS_JOBID": "8070738.pbs"})
+                               env={"PBS_JOBID": "4242001.pbs01"})
     got = s.sample(JOB_PID, 60)
     assert got["gpus"] is None and "gpu" in got["unknown"] and calls == []         # a slice's rule: none
     whole = s.sample(JOB_PID, 60, whole_node=True)
@@ -727,11 +727,11 @@ def test_the_whole_node_word_rides_the_attach_s_request_to_the_node_s_steward(tm
     it; and no word, no whole node."""
     kw = {"mailbox": MAILBOX, "record": "job-0123456789ab", "dir": str(tmp_path), "walltime_s": 600.0, "payload": True,
           "t0": None, "batch": os.getpid()}
-    env = {"PBS_JOBID": "8070738.pbs"}
+    env = {"PBS_JOBID": "4242001.pbs01"}
     for word, want in ((None, False), ("1", True), ("0", False)):
         req = cp.make_request(kw, {**env, **({cp.WHOLE_NODE_VAR: word} if word else {})}, keeper=1)
         assert req is not None and req["whole_node"] is want
-        assert cp.steward_of(json.loads(json.dumps(req)), host="x3016c0s7b0n0").whole_node is want
+        assert cp.steward_of(json.loads(json.dumps(req)), host="x1001c0s0b0n0").whole_node is want
     assert _steward(tmp_path).whole_node is False                                  # a block's own steward: never
 
 
