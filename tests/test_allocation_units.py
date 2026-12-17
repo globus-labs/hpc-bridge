@@ -258,15 +258,19 @@ async def test_delta_cpu_bills_its_cpu_allocation_in_core_hours():
     assert (b.charge_basis or "").endswith(" = 4000 billing units, 1000 per core-hour"), b.charge_basis
 
 
-async def test_delta_facility_routes_default_block_reads_in_gpu_hours_rounded_up(monkeypatch):
+@pytest.mark.parametrize(("stewards_env", "gb"), [("0", "0.9"), ("1", "2")])
+async def test_delta_facility_routes_default_block_reads_in_gpu_hours_rounded_up(monkeypatch, stewards_env, gb):
     """Red on 6b385c5 (125 billing units). The facility endpoint's default block — 1 core and 1 A40 GPU for 15 minutes,
-    billed by its GPU: 125 billing units — is 0.125 GPU-hours, quoted up to the cent: 0.13, never under the bill."""
+    billed by its GPU: 125 billing units — is 0.125 GPU-hours, quoted up to the cent: 0.13, never under the bill. With
+    stewards on (the default since #390) the block holds 2000 MB for its steward (#383, D1), stewards off the template's
+    0.9 GB: the GPU bills either way."""
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", stewards_env)
     app = await _session(monkeypatch, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA, eid="delta", version="4.19.0")
     r = await _terms(app, account=DELTA_ACCOUNT)
     b = r.block
     assert (b.queue, b.cores_per_node, b.gpus_per_node) == ("gpuA40x4", 1, 1), b
     assert (b.max_charge, b.charge_unit) == (0.13, "GPU-hours"), b
-    assert (b.charge_basis or "").startswith("max(1 core × 31.25, 0.9 GB × 8, 1 GPU × 500) × 0.25 h"), b.charge_basis
+    assert (b.charge_basis or "").startswith(f"max(1 core × 31.25, {gb} GB × 8, 1 GPU × 500) × 0.25 h"), b.charge_basis
     assert (b.charge_basis or "").endswith(" = 125 billing units, 1000 per GPU-hour"), b.charge_basis
     assert "at most 0.13 GPU-hours: " in (r.notice or ""), r.notice
 
