@@ -18,7 +18,8 @@
   the command (base64: no line of it can become a directive), its exit code written beside it. `{index}` — an array
   task's index — goes through phase 1's `substitute` (a value is data, never code).
 - **The meter** (hpc_bridge.meter) reads one bounded sacct (or qstat) per tick and never understates; the first job of
-  an envelope is admitted only after one reading of what else the user runs.
+  an envelope is admitted only after one reading of what else the user runs. A bind catches its facility up: one
+  background tick of every envelope this ledger holds there with a job still open (`ensure_catch_up`).
 - **D2** (round 3, the user's decision — what the design says): a recognised hand sbatch / qsub while this session's
   envelope is open asks first (needs_confirmation). On the yes the command runs UNMODIFIED inside one remote shell that
   lists the user's jobs immediately before it and — into the session dir, so it is taken when the command ENDS even
@@ -1514,6 +1515,130 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
     t.ok = view.ok
     t.error = view.error
     return t
+
+
+# ---- catch up on connect ---------------------------------------------------------------------------------------------
+# Job state is only pulled (sacct/squeue, qstat), and a session reads only its own envelope: a facility nobody connects
+# to keeps the ledger's last word. Crux jobs last read RUNNING on 11 December, three of them adopted, still counted as
+# running — on the dashboard, in the spend meter, in every stop's list — days past their walltime (2026-12-17). So a
+# bind (connect_facility) catches its facility up: ONE background tick (`tick`, the meter's own reading: every rule of
+# it holds — never below what a job charged, a failed read changes no state and keeps every hold, a job that may rerun
+# keeps its worst case, one squeue lists live again is revived) of every envelope this ledger holds there with a job the
+# meter reads still open — any session's, a gone server's, adopted jobs included —, not read by any server within
+# CATCH_UP_EVERY_S, the stalest first, at most CATCH_UP_MAX_ENVELOPES of them (the rest named in the journal: unread,
+# their last view and its age stand). It never blocks anything: it starts after the bind's answer, holds no lock and
+# counts as no call in flight (`detached_context`), and sends its read only while no tool call is in flight — a cancel
+# or a stop first of all — and the login shape is up with its worker idle (`batch.login_idle`): the read goes out at
+# once and its every scheduler command is bounded by the meter's own timeout. All of it within CATCH_UP_TIMEOUT_S.
+# One per facility at a time in this process, none within CATCH_UP_EVERY_S of the last read; across servers, an
+# envelope another server read within that time is not read again (its `metered_at`, in the shared ledger). Limits: a
+# facility endpoint (MEP) is never caught up (`ensure_catch_up`); jobs in another ledger (another machine, another
+# state dir) are not this one's to read.
+CATCH_UP_EVERY_S = 300.0        # a facility caught up at most this often by one server; an envelope read since is fresh
+CATCH_UP_TIMEOUT_S = 180.0      # the whole catch-up, its wait for a quiet login channel included
+CATCH_UP_MAX_ENVELOPES = 20     # the envelopes one catch-up reads, the stalest first
+_CATCH_UP_POLL_S = 1.0
+
+
+@dataclass
+class CatchUp:
+    """A facility's catch-up in this process (`AppCtx.catch_ups`): the envelopes it reads and the ones over its cap it
+    leaves unread (`skipped`), its task, when its read went out (`read_at`, monotonic; None: nothing was sent) and what
+    came of it (`outcome`, journaled as `meter.catch_up`)."""
+    facility: str
+    endpoint: str
+    envelopes: list[str]
+    skipped: list[str]
+    task: asyncio.Task[None] | None = None
+    read_at: float | None = None
+    outcome: str = "waiting for a quiet login channel"
+
+
+def _stale_envelopes(led: Ledger, fac: str, now: float) -> list[dict[str, Any]]:
+    """The envelopes on facility `fac` holding a job the meter reads (`tick`: never a block's or a campaign's
+    reservation, nor a swarm's job) that has not ended, which no server read within CATCH_UP_EVERY_S — the stalest
+    first."""
+    envs = led.envelopes(facility=fac)
+    if not envs:
+        return []
+    open_ = {j["envelope_id"] for j in led.jobs(envelope_ids=[e["id"] for e in envs], states=JOB_LIVE)
+             if j.get("source") not in NOT_TICKED}
+    stale = [e for e in envs if e["id"] in open_ and now - float(e.get("metered_at") or 0.0) >= CATCH_UP_EVERY_S]
+    return sorted(stale, key=lambda e: float(e.get("metered_at") or 0.0))
+
+
+def ensure_catch_up(app: AppCtx) -> CatchUp | None:
+    """At a bind (server._connect_facility): the bound facility's catch-up started in the background, or None — none
+    due (one running or read within CATCH_UP_EVERY_S here, or nothing stale), no endpoint, no ledger, the loops off
+    (`batch_autoloop`: tests drive `catch_up`), or a facility endpoint. Synchronous and local: the bind's answer and its
+    latency are what they were."""
+    eid = app.state.endpoint_id
+    if not app.batch_autoloop or eid is None:
+        return None
+    fac = facility_key(app)
+    if not _has_login_shape(app):
+        # a facility endpoint (MEP) has no free login channel: its every read rides a billed block, and a catch-up
+        # never spends one. Skipped (a later step may read on the first billed block's own reading).
+        batch.journal({"event": "meter.catch_up", "facility": fac, "outcome": "skipped: a facility endpoint has no "
+                                                                              "free login channel"})
+        return None
+    last = app.catch_ups.get(fac)
+    if last is not None and ((last.task is not None and not last.task.done())
+                             or (last.read_at is not None and time.monotonic() - last.read_at < CATCH_UP_EVERY_S)):
+        return None
+    led = batch.ledger_if_any(app)
+    stale = _stale_envelopes(led, fac, _now()) if led is not None else []
+    if not stale:
+        return None
+    ids = [e["id"] for e in stale]
+    c = CatchUp(fac, eid, ids[:CATCH_UP_MAX_ENVELOPES], ids[CATCH_UP_MAX_ENVELOPES:])
+    try:
+        c.task = asyncio.get_running_loop().create_task(catch_up(app, c), context=detached_context())
+    except RuntimeError:   # no running loop (a synchronous caller): the next bind starts it
+        return None
+    app.catch_ups[fac] = c
+    return c
+
+
+def _quiet(app: AppCtx) -> bool:
+    """No tool call in flight (a stop or a cancel above all: a catch-up never sends while one runs, nor while a connect
+    is still answering) and the login shape up with its one worker idle — so the read goes out at once."""
+    now = time.monotonic()
+    if any(_still_blocks(c, now) for c in app.calls_in_flight.values()):
+        return False
+    idle = batch.login_idle
+    return idle is not None and idle(app)
+
+
+async def catch_up(app: AppCtx, c: CatchUp) -> None:
+    """Catch-up `c`, to its end (`ensure_catch_up`): it waits for a quiet login channel (`_quiet`), then ticks the
+    envelopes of `c` no server has read meanwhile — ONE tick, ONE scheduler read —, all within CATCH_UP_TIMEOUT_S. Not
+    read (timed out, the session bound elsewhere, the read failed): the ledger's last view stands, its age said by
+    every answer, as for any unread tick. What it did, and every envelope it left unread, goes to the journal."""
+    try:
+        async with asyncio.timeout(CATCH_UP_TIMEOUT_S):
+            c.outcome = await _catch_up_read(app, c)
+    except TimeoutError:
+        c.outcome = f"not read: no quiet login channel, or no answer, within {CATCH_UP_TIMEOUT_S:.0f} s"
+    except Exception as exc:  # noqa: BLE001 - a background read: what it did not read is unread, never raised
+        c.outcome = f"not read: {type(exc).__name__}: {exc}"
+    batch.journal({"event": "meter.catch_up", "facility": c.facility, "envelopes": c.envelopes,
+                   "skipped": c.skipped, "outcome": c.outcome})
+
+
+async def _catch_up_read(app: AppCtx, c: CatchUp) -> str:
+    while not _quiet(app):
+        if app.state.endpoint_id != c.endpoint:
+            return "not read: the session was bound elsewhere"
+        await asyncio.sleep(_CATCH_UP_POLL_S)
+    if app.state.endpoint_id != c.endpoint:   # (no await from here to the tick's own binding)
+        return "not read: the session was bound elsewhere"
+    ids = [e["id"] for e in _stale_envelopes(_ledger(app), c.facility, _now()) if e["id"] in c.envelopes]
+    if not ids:
+        return "nothing to read: read meanwhile, or ended"
+    c.read_at = time.monotonic()
+    t = await tick(app, envelope_ids=ids)
+    return f"read {len(ids)} envelope(s)" if t.ok else f"not read: {t.error or 'no answer'}"
 
 
 # ---- views -----------------------------------------------------------------------------------------------------------

@@ -5,6 +5,23 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Added
+- **Catch up on connect: a bind reads, once, every open job the ledger holds on that facility** (the maintainer's
+  case, 2026-12-17; vault `Modules/jobs.md` "Catch up on connect", `meter.md`, `connect.md`, `server.md`; proof
+  `tests/test_catch_up_on_connect.py`). Old → new: four Crux jobs, three of them adopted, last read `RUNNING` on
+  11 December with 6–8 h walltimes, still read `RUNNING` days later — counted by the dashboard and the spend meter,
+  listed by every stop — because job state is only pulled and a session reads only its own envelope → when
+  `connect_facility` binds a facility with a login shape, ONE background meter tick reads every envelope this ledger
+  holds there with a job still open (any session's, a gone server's, adopted jobs included) that no server read in the
+  last 5 minutes, the stalest first, at most 20 (the rest named in the journal's `meter.catch_up` row, their last view
+  standing). It is the meter's own reading, so its rules hold: a failed read changes no state and drops no hold, a job
+  that may rerun keeps its worst case, a job past PBS's history and its walltime reads ended (unconfirmed) only when it
+  asked no requeue. It never blocks: the bind's answer and its latency are unchanged; it holds no lock, counts as no
+  call in flight, and sends only while no tool call (a cancel, a stop) is in flight and the login worker is idle; all
+  within 180 s. One at a time per facility, none within 5 minutes of the last read. Not on a facility endpoint (no
+  free login channel; a billed block is never spent to read), and not for jobs another ledger recorded. The agent
+  hears nothing new: `status` shows the new truth.
+
 ### Changed
 - **Every Jobs-mode job.sh asks no rerun: `#SBATCH --no-requeue`, `#PBS -r n`** (#393 review round 1, 2026-12-16;
   vault `Modules/jobs.md`). Slurm's `JobRequeue` defaults to 1 and PBS's `Rerunable` to y, so a node failure or a
