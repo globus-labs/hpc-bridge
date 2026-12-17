@@ -1575,8 +1575,8 @@ async def test_a_refused_job_closes_the_mailbox_its_placement_made(on):
 
 def test_the_login_never_asks_the_exchanges_scope_its_own_optional_consent_does(monkeypatch):
     """§8, B (2026-12-17): hpc-bridge's own login is the endpoint's floor whatever the flag; the exchange's scope is
-    asked only by its own consent (`exchange=True`: the floor plus that scope), and an exchange of the user's own with
-    no auth needs none. (tests/test_optional_exchange_consent.py: the consent end to end.)"""
+    asked only by its own consent (`exchange=True`: `openid` and that scope, never the floor), and an exchange of the
+    user's own with no auth needs none. (tests/test_optional_exchange_consent*.py: the consent end to end.)"""
     from hpc_bridge.exchange import exchange_scope
 
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_URL", raising=False)
@@ -1590,9 +1590,9 @@ def test_the_login_never_asks_the_exchanges_scope_its_own_optional_consent_does(
         off = login.required_scopes()
         assert rs not in off and set(off) == {"auth.globus.org", "funcx_service"}, flag
     got = login.required_scopes(exchange=True)
-    assert got[rs] == [scope] and {k: v for k, v in got.items() if k != rs} == off
+    assert got == {"auth.globus.org": ["openid"], rs: [scope]}   # never the floor: a login of its own (#399 r1)
     monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://127.0.0.1:9/v1")   # the user's own, no auth: no scope
-    assert login.required_scopes(exchange=True) == off
+    assert login.required_scopes(exchange=True) == {"auth.globus.org": ["openid"]}
 
 
 async def test_the_consent_words_say_optional_what_declining_does_and_how_to_give_it_later(monkeypatch):

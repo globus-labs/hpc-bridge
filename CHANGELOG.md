@@ -15,24 +15,38 @@ consents, nothing changes and nothing is asked.
 - **The stewards' exchange consent is optional, and apart from the login** (the dependency-risk review: another
   group's Globus Auth client had a veto over every login, SSH-only use included, and a scope change upstream would
   have blocked everyone; the maintainer's call, 2026-12-17; vault `Planned/Stewards.md` §8, now B, `Modules/login.md`,
-  `Modules/login_gate.md`, `Planned/In-terminal Globus login.md`; proof `tests/test_optional_exchange_consent.py`). Old
-  → new: with stewards on, `login.required_scopes()` added the exchange's scope to the ONE login, and Globus consent is
-  all-or-nothing, so a decline stored no login and every call kept asking (`config.EXCHANGE_CONSENT_WHY` named
-  `HPC_BRIDGE_STEWARDS=0` and a restart as the way out) → the login is the endpoint's floor whatever the flag
-  (`required_scopes()`; `login.only_exchange_missing` and `login_gate._missing_why` are gone), and the exchange's
-  consent is a second login of its own against the same client and token store (`LoginFlow(exchange=True)`,
-  `AppCtx.exchange_flow`: the floor plus the exchange's scope, since a Globus login always asks `openid` and an
-  auth.globus.org token with `openid` alone would replace the stored one). A decline, or no answer, stores nothing, so
-  the login stays as it was.
+  `Modules/login_gate.md`, `Planned/In-terminal Globus login.md`; proof `tests/test_optional_exchange_consent.py` and,
+  for its review round 1, `tests/test_optional_exchange_consent_r1.py`). Old → new: with stewards on,
+  `login.required_scopes()` added the exchange's scope to the ONE login, and Globus consent is all-or-nothing, so a
+  decline stored no login and every call kept asking (`config.EXCHANGE_CONSENT_WHY` named `HPC_BRIDGE_STEWARDS=0` and a
+  restart as the way out) → the login is the endpoint's floor whatever the flag (`required_scopes()`;
+  `login.only_exchange_missing` and `login_gate._missing_why` are gone), and the exchange's consent is a second login of
+  its own on the same client id (`LoginFlow(exchange=True)`, `AppCtx.exchange_flow`), asking `openid` and the
+  exchange's scope alone (`required_scopes(exchange=True)`), as the login's identity (`session_required_identities`;
+  one given as another identity is dropped, never used: `login.exchange_identity_ok`), into a namespace of its own in
+  the Compute SDK's storage.db (`login._exchange_storage`, `hpc-bridge-exchange/<the login's namespace>`). It never
+  touches, re-issues or replaces the login's tokens, and a decline, or no answer, stores nothing. A consent 0.1.36
+  stored in the login's namespace is adopted once (`login._adopt_0136`): nothing is asked of a user who gave both.
   - **Asked once per server, never waited for:** the first steward placement that finds no exchange token
-    (`stewards.NO_CONSENT`) arms that login (`login_gate.ask_exchange_consent`: browser, the consent page opens; paste,
-    a link and a code for `complete_login`) and goes on without a steward. The answer of the call that placed —
+    (`stewards.NO_CONSENT`) arms that login when the consent is missing, another identity's, or one Globus refuses to
+    renew — revoked, or expired unused (`login_gate.consent_state`; review round 1: a dead one read as held, and was
+    never asked again) (`login_gate.ask_exchange_consent`: browser, the consent page opens; paste, a link and a code
+    for `complete_login(code, stewards=True)`) and goes on without a steward. The answer of the call that placed —
     submit_job, ensure_endpoint_up, run_shell, run_batch, open_campaign — says so once (`login_gate.take_consent_note`:
     `config.EXCHANGE_CONSENT_WHY`, rewritten: optional, the pointer to docs/user/stewards.md, what declining does; and
     `config.EXCHANGE_CONSENT_LATER`, how to turn stewards on later). Reads, rotations and later placements never ask.
-  - **`authenticate(stewards=True)`** asks the consent when the user wants stewards after all; once given (browser, or
-    `complete_login(code)` for its paste link), the next placement gets a steward, with no restart. With stewards off
+  - **`authenticate(stewards=True)`** asks the consent when the user wants stewards after all; a held one is checked by
+    a refresh first (held and working: said so; refused: asked again), and `force=True` asks again regardless. Once
+    given (browser, or `complete_login(code, stewards=True)` for its paste link), stewards are on with no restart: work
+    placed after that gets one where its facility and size allow. hpc-bridge's own login comes first. With stewards off
     it asks nothing (`HPC_BRIDGE_STEWARDS=0` never asks the exchange).
+  - **`complete_login(code, stewards=…)`**: a pasted code reaches the flow it belongs to (`login_gate._consent_code`).
+    `stewards=True` is the consent's; unset, the one link waiting decides, and with none waiting, the link handed out
+    last (`LoginFlow.pasted_at`): a consent code after its ~10-minute link lapsed is told to get a fresh one
+    (`authenticate(stewards=True)`) and never reaches the login's flow; with both links waiting nothing is guessed
+    (review round 1).
+  - **A decline in the browser is not a browser failure:** the loopback listener notes Globus's `error` redirect
+    (`LoginFlow.declined`), so the next ask opens the browser again instead of paste mode (review round 1).
   - **`why_none` `consent` is now `no_exchange_consent`** (the steward_box row, `_token`'s and `rotate`'s answers, the
     read error "not read: no exchange token here (no_exchange_consent)", the node-health page's words). Rows written
     before keep `consent`.

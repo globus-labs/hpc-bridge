@@ -72,23 +72,23 @@ def test_required_scopes_are_the_endpoint_floor_and_nothing_more(monkeypatch):
     assert any("search.api.globus.org:search" in s for s in with_search["search.api.globus.org"])
 
 
-def test_the_stewards_optional_consent_asks_the_floor_and_the_exchange_scope(monkeypatch):
-    """The stewards' exchange consent (vault `Planned/Stewards.md` §8, B): its own login asks the floor plus the hosted
-    exchange's scope, under its own resource server — and nothing else (the floor again, so the auth.globus.org token
-    it stores keeps `manage_projects`); with an exchange of the user's own that has no scope, the floor alone. The
-    login's own set never has it, whatever the stewards' flag."""
+def test_the_stewards_optional_consent_asks_openid_and_the_exchange_scope_alone(monkeypatch):
+    """The stewards' exchange consent (vault `Planned/Stewards.md` §8, B; review round 1 of #399): its own login asks
+    `openid` (the identity, checked against the login's) and the hosted exchange's scope, under its own resource server
+    — never the floor, so it never re-issues the login's tokens (it stores into a namespace of its own); with an
+    exchange of the user's own that has no scope, `openid` alone. The login's own set never has it, whatever the
+    stewards' flag."""
     from hpc_bridge.exchange import exchange_scope
 
     for k in ("HPC_BRIDGE_EXCHANGE_SCOPE", "HPC_BRIDGE_EXCHANGE_URL"):
         monkeypatch.delenv(k, raising=False)
     rs, x = required_scopes(exchange=True), exchange_scope()
-    assert x is not None and set(rs) == {"auth.globus.org", "funcx_service", x[0]}, rs
-    assert rs[x[0]] == [x[1]] and {k: v for k, v in rs.items() if k != x[0]} == required_scopes()
+    assert x is not None and rs == {"auth.globus.org": ["openid"], x[0]: [x[1]]}, rs
     for flag in ("0", "1"):
         monkeypatch.setenv("HPC_BRIDGE_STEWARDS", flag)
         assert set(required_scopes()) == {"auth.globus.org", "funcx_service"}
     monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://exchange.example.internal")
-    assert set(required_scopes(exchange=True)) == {"auth.globus.org", "funcx_service"}
+    assert required_scopes(exchange=True) == {"auth.globus.org": ["openid"]}
 
 
 def test_login_required_is_non_prompting_and_conservative():

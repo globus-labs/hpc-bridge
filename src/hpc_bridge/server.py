@@ -2056,12 +2056,14 @@ async def authenticate(ctx: Context, force: bool = False, mode: LoginMode | None
                             "authenticate (waiting for the Globus login)")
 
 
-async def complete_login(code: str, ctx: Context) -> LoginStatus:
+async def complete_login(code: str, ctx: Context, stewards: bool | None = None) -> LoginStatus:
     """Finish a paste-mode Globus login with the one-time authorization code the user pasted (from
     the page Globus showed after they approved). Single-use and short-lived — not a password, not a
-    token. Only needed when authenticate()/connect_facility reported login_mode="paste", or a notice's link for the
-    stewards' optional consent said to paste its code here."""
-    return await login_gate._complete_login(ctx.request_context.lifespan_context, code)
+    token. Only needed when authenticate()/connect_facility reported login_mode="paste".
+
+    stewards=True: the code came from the page of the stewards' OPTIONAL consent (its notice says so); stewards=False:
+    from hpc-bridge's login page. Unset, the link that is waiting decides."""
+    return await login_gate._complete_login(ctx.request_context.lifespan_context, code, stewards=stewards)
 
 
 async def complete_preauth(code: str, ctx: Context) -> PreauthStatus:

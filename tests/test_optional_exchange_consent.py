@@ -73,26 +73,31 @@ def no_browser(monkeypatch):
 
 @pytest.fixture
 def store(monkeypatch):
-    """The Compute SDK's token store, in memory: `hold(core=…, exchange=…)` stores made-up token data, as a login that
-    gave those consents would."""
+    """The Compute SDK's token store, in memory — the login's namespace, and the stewards' consent's own namespace
+    (login._exchange_namespace) beside it: `hold(core=…, exchange=…)` stores made-up token data, as a login (and a
+    consent) of those scopes would."""
     from globus_compute_sdk.sdk.auth import token_storage as gc_storage
     from globus_sdk.token_storage import MemoryTokenStorage, TokenStorageData
 
-    st = MemoryTokenStorage()
+    st, consent = MemoryTokenStorage(), MemoryTokenStorage()
     monkeypatch.setattr(gc_storage, "get_token_storage", lambda: st)
+    monkeypatch.setattr(login, "_exchange_namespace", lambda _core: consent)
 
-    def hold(*, core: bool = True, exchange: bool = False) -> None:
-        scopes = {rs: list(s) for rs, s in _required_scopes().items()} if core else {}
-        if exchange:
-            rs, scope = _x()
-            scopes[rs] = [scope]
-        st.store_token_data_by_resource_server({
+    def put(where, scopes: dict[str, list[str]]) -> None:
+        where.store_token_data_by_resource_server({
             rs: TokenStorageData(resource_server=rs, identity_id="ident-0000-made-up", scope=" ".join(s),
                                  access_token=f"at-made-up-{rs[:8]}", refresh_token=f"rt-made-up-{rs[:8]}",
                                  expires_at_seconds=int(time.time()) + 3600, token_type="Bearer")
             for rs, s in scopes.items()})
 
-    st.hold = hold
+    def hold(*, core: bool = True, exchange: bool = False) -> None:
+        if core:
+            put(st, {rs: list(s) for rs, s in _required_scopes().items()})
+        if exchange:   # the consent's own login: openid and the exchange's scope, into its own namespace
+            rs, scope = _x()
+            put(consent, {"auth.globus.org": ["openid"], rs: [scope]})
+
+    st.hold, st.consent = hold, consent
     return st
 
 
@@ -175,11 +180,10 @@ async def test_with_stewards_on_and_no_exchange_consent_a_job_submits_with_none_
     notice = out.notice or ""
     assert notice.count(config.EXCHANGE_CONSENT_LATER) == 1, notice
     for words in ("Academy exchange", "optional", "docs/user/stewards.md", "Declining or ignoring it changes nothing",
-                  "complete_login(code)", "authenticate(stewards=True)"):
+                  "complete_login(code, stewards=True)", "authenticate(stewards=True)"):
         assert words in notice, words
     url = _url_in(notice)
-    assert _x()[1] in _scopes_of(url)                              # the consent's own login: the exchange's scope…
-    assert {s for ss in _required_scopes().values() for s in ss} <= _scopes_of(url)   # …with the login's own set
+    assert _scopes_of(url) == {"openid", _x()[1]}                 # the consent's own login: never the login's scopes
     assert w.app.exchange_flow.waits_for_code()
     # the next job: no steward still, and the ask is not repeated
     again = await _submit(w.app, command="sleep 60")
@@ -202,7 +206,7 @@ async def test_a_consent_given_later_turns_stewards_on_without_a_restart(tmp_pat
 
     def stored(client, code, *, exchange=False):   # the code's tokens, as Globus gives them for the consent's scopes
         pasted.append((code, exchange))
-        store.hold(core=True, exchange=True)
+        store.hold(core=False, exchange=True)
 
     monkeypatch.setattr(login_flow_manager, "store_paste_tokens", stored)
     done = await login_gate._complete_login(w.app, "made-up-one-time-code")   # the ask's own link, pasted back
@@ -211,8 +215,7 @@ async def test_a_consent_given_later_turns_stewards_on_without_a_restart(tmp_pat
     second = await _submit(w.app, command="sleep 60")                # the same server: no restart
     assert _box(w, second.job.job_id)["mailbox"] is not None, second.notice
     assert "--role steward" in _script(w, second.job.job_id)
-    held = await login_gate._authenticate(w.app, stewards=True)
-    assert held.phase == "logged_in" and held.notice == login_gate.CONSENT_HELD
+    # (a held consent is checked by a refresh before it is called held: tests/test_optional_exchange_consent_r1.py)
 
 
 async def test_authenticate_with_stewards_asks_the_consent_alone_and_a_decline_changes_nothing_else(
@@ -222,23 +225,25 @@ async def test_authenticate_with_stewards_asks_the_consent_alone_and_a_decline_c
     asked = await login_gate._authenticate(w.app, stewards=True)
     assert asked.phase == "needs_login" and asked.login_mode == "paste", asked
     assert _x()[1] in _scopes_of(asked.login_url) and "optional" in asked.notice
-    assert "complete_login(code)" in asked.notice and "Globus password" in asked.notice
+    assert "complete_login(code, stewards=True)" in asked.notice and "Globus password" in asked.notice
     # asked by the agent: a placement asks no more, and the job still submits
     out = await _submit(w.app, command="sleep 60", envelope=CAP)
     assert out.phase == "queued" and _box(w, out.job.job_id)["why_none"] == "no_exchange_consent"
     assert "Academy exchange" not in (out.notice or "")
-    # declined (Globus answers the flow with an error): said, and nothing else changes
+    # declined (Globus answers the flow with an error: the real path is tests/test_optional_exchange_consent_r1.py):
+    # said, and nothing else changes
     start = login.LoginStart(login_url="https://auth.globus.org/v2/oauth2/authorize?made=up", mode="browser",
                              expires_at=0.0)
 
     async def declined(flow, mode=None, *, rearm=True):
         assert rearm is False and flow is w.app.exchange_flow     # never the login's own flow, never re-armed
-        flow.error = "LocalServerLoginError: access_denied"
+        flow.declined, flow.error = True, "declined in the browser (Globus answered 'access_denied')"
         return start, "failed"
 
     monkeypatch.setattr(login_gate, "_start_login_and_wait", declined)
     got = await login_gate._authenticate(w.app, stewards=True)
-    assert got.phase == "failed" and "stay off" in got.notice and "everything else works" in got.notice, got
+    assert got.phase == "failed" and got.notice == login_gate.CONSENT_DECLINED, got
+    assert "stay off" in got.notice and "everything else works" in got.notice
     assert LoginFlow().login_required() is False and not _consented()
 
 

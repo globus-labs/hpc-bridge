@@ -22,6 +22,10 @@ class CapturingLocalServerManager:
 
         class _Manager(LocalServerLoginFlowManager):
             _server = None
+            declined: str | None = None   # Globus redirected back with an OAuth `error` (a decline): its code
+
+            def _note_declined(self, error: str) -> None:
+                self.declined = error[:80] or "error"
 
             def _get_authorize_url(self, auth_parameters, redirect_uri):
                 url = super()._get_authorize_url(auth_parameters, redirect_uri)
@@ -40,6 +44,8 @@ class CapturingLocalServerManager:
                     RedirectHTTPServer,
                 )
 
+                manager = self
+
                 class _QuietHandler(RedirectHandler):
                     def log_message(self, format, *args):  # noqa: A002 - BaseHTTPRequestHandler's signature
                         return None
@@ -55,6 +61,8 @@ class CapturingLocalServerManager:
                             self.send_response(404)
                             self.end_headers()
                             return
+                        if "code" not in q:   # Globus's own answer: the browser works, the user declined (#399 r1)
+                            manager._note_declined(q["error"][0])
                         super().do_GET()
 
                 server = RedirectHTTPServer(
@@ -90,16 +98,19 @@ class CapturingLocalServerManager:
 def paste_flow_url(*, exchange: bool = False) -> tuple[str, object]:
     """Start a native-app auth-code flow whose redirect is Globus's own 'copy this code' page. Returns
     (authorize_url, client) — the client holds the PKCE verifier needed to exchange the code. `exchange`: the
-    optional consent for the stewards' exchange (login.required_scopes)."""
+    optional consent for the stewards' exchange (login.required_scopes), asked as the login's identity where one is
+    stored (`session_required_identities`, as the browser flow asks it: login.LoginFlow._login_kwargs)."""
     import globus_sdk
     from globus_compute_sdk.sdk.auth.globus_app import DEFAULT_CLIENT_ID
 
-    from .login import required_scopes
+    from .login import login_identity, required_scopes
 
     scopes = [s for rs in required_scopes(exchange=exchange).values() for s in rs]
     client = globus_sdk.NativeAppAuthClient(DEFAULT_CLIENT_ID)
     client.oauth2_start_flow(requested_scopes=scopes, refresh_tokens=True)
-    return client.oauth2_get_authorize_url(), client
+    ident = login_identity() if exchange else None
+    return (client.oauth2_get_authorize_url(session_required_identities=[ident]) if ident
+            else client.oauth2_get_authorize_url()), client
 
 
 def store_paste_tokens(client, code: str, *, exchange: bool = False) -> None:

@@ -18,12 +18,18 @@ session): Globus opens **one consent page, for the Academy exchange**, in your b
 agent gives you a link and Globus shows a code to paste back). Your work does not wait for it: that first job or block
 simply runs without a steward.
 
-- **Approve it** and the jobs and blocks started after that get a steward, with no restart. Later sessions do not ask
-  again. If you approved it under an earlier release, nothing changes and nothing is asked.
+- **Approve it** and stewards are on: the jobs and blocks started after that get one where their facility and size
+  allow ([below](#what-runs-on-the-node)), with no restart. Later sessions do not ask again. If you approved it under
+  an earlier release, nothing changes and nothing is asked.
 - **Decline it, or ignore it**, and nothing else changes: your login stays as it was, and hpc-bridge works as before,
   without stewards, for the rest of that session. It is asked once per session, never again within it.
 - **Changed your mind?** Ask the agent to turn stewards on: it calls `authenticate(stewards=True)`, which shows the
   same consent page again. To never be asked, set `HPC_BRIDGE_STEWARDS=0` ([below](#turning-it-off)).
+
+The consent is a sign-in of its own, as the same Globus identity as your login, and its tokens are kept apart from
+your login's: giving it or declining it never touches the login hpc-bridge works with. If it stops working later
+(revoked at app.globus.org, or unused for months), the next job or block that would have a steward asks for it once
+more.
 
 That permission stays on your machine. What reaches the facility is one access token for the exchange alone, good for
 48 hours, in a file only you can read (mode 600) in your home directory there. hpc-bridge writes a fresh one while your
