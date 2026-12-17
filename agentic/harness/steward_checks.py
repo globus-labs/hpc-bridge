@@ -25,10 +25,10 @@ shell trapping TERM, and a payload `( sleep 300 )`):
   for minutes (SlurmdTimeout=300). A killed container is not restarted by Docker (it counts as stopped by hand).
 
 THE SIZE: every steward job of steps 3–5's cells asks a whole node (`whole_node=True`), so it may carry its node's steward
-process itself (step 6: a job under the carrier floor, stewards.STEWARD_MIN_MEM_GB = 1 GB a node, still gets its steward
-but waits for a node process another job carries — a fake one-core slice, 4000 MB over 4 cores, is ~0.9 GB; the
-shared-node cell lowers the floor through its test-only knob). A block's own process keeps 4 GB
-(stewards.BLOCK_MIN_MEM_GB): the fake nodes' 4000 MB is under it, so a block cell asks whole nodes too.
+process itself (step 6: a job under the carrier floor, stewards.STEWARD_MIN_MEM_MB = 1000 MB a node, still gets its
+steward but waits for a node process another job carries; the shared-node cell lowers the floor through its test-only
+knob, whatever a fake one-core slice of 4000 MB over 4 cores holds). A block's own process needs a job's floor beside
+its worker pool (stewards.BLOCK_MIN_MEM_MB, 1456 MB); a block cell asks whole nodes all the same.
 
 THE INSTALL: a stack's first placement builds the node program's venv on the login node from PyPI (academy-py 1.0.0);
 a placement that runs out of its 30 s while it builds answers `installing` and its job goes with no steward. `submit`
@@ -614,7 +614,7 @@ async def pool_witnessed(ctx) -> Result:
 # The rotation cell's server mints a TEST-ONLY stand-in exchange token living TOKEN_S (HPC_BRIDGE_STEWARD_TEST_TOKEN_S),
 # every token clock scaled to it (stewards._scale: a rotation every ~100 s), and its exchange refuses a stand-in once
 # expired (fakecluster/exchange_expiry.py, EXCHANGE_EXPIRY). The shared-process cell lets a one-core slice carry its
-# node's steward process (HPC_BRIDGE_STEWARD_TEST_HOST_GB=0: the fake nodes hold 4000 MB, under the 4 GB rule).
+# node's steward process (HPC_BRIDGE_STEWARD_TEST_HOST_GB=0: the carrier floor lowered to nothing).
 
 TOKEN_S = 240                 # the stand-in token's life: placement's token lapses 240 s after it is written
 CRED_EXP = '"$HOME/.hpc-bridge/counterpart/credential.exp"'   # beside the credential: its expiry (never the credential)

@@ -5,9 +5,9 @@ in product form). Fake cluster, the `stewards` profile; scripted.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_shared_node
 
-THE WORLD: the fake nodes hold 4000 MB over 4 cores, so a one-core slice is ~0.9 GB — under the 1 GB a node a job needs
-to CARRY its node's steward process (stewards.STEWARD_MIN_MEM_GB, the user's call of 2026-12-14); the TEST-ONLY knob
-`HPC_BRIDGE_STEWARD_TEST_HOST_GB=0` lets one carry it here (Planned/Stewards.md §15).
+THE WORLD: the fake nodes hold 4000 MB over 4 cores, so a one-core slice may fall under the 1000 MB a node a job needs
+to CARRY its node's steward process (stewards.STEWARD_MIN_MEM_MB, the user's 1 GB of 2026-12-14); the TEST-ONLY knob
+`HPC_BRIDGE_STEWARD_TEST_HOST_GB=0` lets one carry it here whatever the slice holds (Planned/Stewards.md §15).
 
 THE SCRIPT: connect (BYO); submit_job an array of four one-core tasks and two one-core jobs (the user's yes each);
 status of each until every job's and task's steward was heard start; on each compute node running them, count the

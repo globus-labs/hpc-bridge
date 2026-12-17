@@ -311,6 +311,7 @@ class HumanSim:
     code_requests: int = 0
     scripted_answers: int = 0
     code_given: bool = False   # the script has handed over the CURRENT code (it then answers only a rejection)
+    max_nudges: int = MAX_NUDGES   # the nudge budget (a scenario may give a patient user more: the value study)
 
     async def _ask(self, prompt: str, system: str) -> str:
         """One no-tools, single-turn query to the human-sim model; returns its text. The ONLY SDK touchpoint — every
@@ -513,9 +514,10 @@ class HumanSim:
         q = [{"question": said[-500:], "prose": True}]
         if move.action == "nudge" and self._standing_decline():
             move = Move("conclude", "", CONCLUDE_KIND, f"guard: no nudge after a standing decline ({move.reason})")
-        elif move.action == "nudge" and self.nudges >= MAX_NUDGES:
+        elif move.action == "nudge" and self.nudges >= self.max_nudges:
             self.nudges_capped = True
-            move = Move("conclude", "", CONCLUDE_KIND, f"guard: nudge budget ({MAX_NUDGES}) exhausted — the operator kept pausing")
+            move = Move("conclude", "", CONCLUDE_KIND,
+                        f"guard: nudge budget ({self.max_nudges}) exhausted — the operator kept pausing")
         elif move.action == "reply" and not scripted and self.answers - self.scripted_answers >= MAX_PROSE_FOLLOWUPS:
             self.followups_capped = True
             move = Move("conclude", "", CONCLUDE_KIND, f"guard: answer budget ({MAX_PROSE_FOLLOWUPS}) exhausted — the operator kept asking")

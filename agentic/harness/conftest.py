@@ -86,6 +86,39 @@ def _gc_audit(event: str, args: tuple) -> None:
 
 sys.addaudithook(_gc_audit)
 
+# The hosted Academy exchange and Globus: stewards and node telemetry are on by default (2026-12-16), so an app built
+# here places stewards; these tests reach neither. A name lookup of one is refused (socket.gaierror: to every client,
+# no network; a placement then says "no steward") and recorded, and the session fails at its end. As tests/conftest.py.
+_HOSTED = ("exchange.academy-agents.org", "globus.org", "globuscs.info", "globus.net")
+_HOSTED_EVENTS = frozenset({"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex"})
+_HOSTED_LOOKED_UP: list[str] = []
+
+
+def _hosted_audit(event: str, args: tuple) -> None:
+    if event not in _HOSTED_EVENTS or not args or args[0] is None:
+        return
+    try:
+        name = (os.fsdecode(args[0]) if isinstance(args[0], bytes) else str(args[0])).lower().rstrip(".")
+    except (TypeError, ValueError):
+        return
+    if any(name == h or name.endswith("." + h) for h in _HOSTED):
+        _HOSTED_LOOKED_UP.append(name)
+        import socket
+
+        raise socket.gaierror(socket.EAI_NONAME, f"the harness tests never reach {name} (agentic/harness/conftest.py)")
+
+
+sys.addaudithook(_hosted_audit)
+# ...and no proxy to go around it (a client behind HTTPS_PROXY never looks the name up here). As tests/conftest.py.
+for _k in [k for k in os.environ if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "ftp_proxy")]:
+    del os.environ[_k]
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _never_the_hosted_services():
+    yield
+    assert not _HOSTED_LOOKED_UP, f"harness tests looked up a hosted service: {sorted(set(_HOSTED_LOOKED_UP))[:10]}"
+
 
 @pytest.fixture(autouse=True, scope="session")
 def _never_the_real_globus_compute_store():

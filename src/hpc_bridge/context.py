@@ -17,8 +17,8 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from . import config as _config
 from .catalog.entry import CatalogEntry
-from .config import STEWARDS_DEFAULT
 from .facility.base import Facility
 from .issue_report import RECENT_KEPT, RecentCall
 from .lifecycle import EndpointState
@@ -420,6 +420,18 @@ class SshLeft:
     held: str | None = None      # a held block's cause (#212: runner.queued_cause): a job of it may be queued
 
 
+@dataclass(frozen=True)
+class LoginLearning:
+    """What a closed login runner had learnt of its endpoint's login node (`AppCtx.check_learning`; #379). `wait`: the
+    check wait its answers taught (runner.GlobusRunner.learnt); `proof`: when the worker it talked to last answered
+    (monotonic), None when not known or not trusted (a renewed result stream); `key`: the config that runner sent,
+    which names its user endpoint (warmth._login_key) — another config is another worker."""
+
+    wait: float | None
+    proof: float | None
+    key: str | None = None
+
+
 @dataclass
 class TaskHandle:
     """A dispatched command still running past the client sync-wait — a poll handle (phase="running").
@@ -665,6 +677,18 @@ class AppCtx:
     # same endpoint finds no compute shape to read and names this instead. Dropped by a confirmation there (the probe
     # then lists the endpoint's pilots itself), a stop (it cancels them) and a teardown.
     ssh_left: dict[str, SshLeft] = field(default_factory=dict)
+    # What the login shape's checks taught about an endpoint's login node, by endpoint id (`LoginLearning`): the wait
+    # its runner learnt, when the worker it talked to last answered, and that runner's config (its user endpoint). Kept
+    # when the runner is closed (a rebuild, a re-bind: warmth._retire_runner). The next login runner on the same
+    # endpoint starts from it (warmth._runner_for), so a connect_facility to a loaded login node does not start
+    # learning again (#379). The wait always carries over: it is the node's. The proof of life carries over only to a
+    # runner of the same config, and only when it is newer than the endpoint's last start (`worker_since`). Dropped
+    # when hpc-bridge starts that endpoint afresh or tears it down. A host sleep voids every proof (warmth.note_wake).
+    check_learning: dict[str, LoginLearning] = field(default_factory=dict)
+    # When each endpoint's workers last started anew, by endpoint id (monotonic): a fresh start (warmth._provision) or
+    # a repair's restart of its manager (warmth._repair_broken_env). A proof of life older than this is about a worker
+    # that is gone, and never carries over (`check_learning`; review round 1 of #391, F1).
+    worker_since: dict[str, float] = field(default_factory=dict)
     # The endpoints THIS session bootstrapped over SSH (a fresh start, not a reattach): endpoint id -> the facility id
     # it was started for. The very next connect re-finds that endpoint online and reads as `reused` — which used to
     # (a) skip the proven-cache commit forever and (b) tell the agent it 'reused an already-online endpoint' (live,
@@ -868,12 +892,16 @@ class AppCtx:
     # the tools that see and end it (hpc_bridge.reach).
     reach: bool = False
     # Whether the jobs this server writes start a steward (config.stewards, read once as server.STEWARDS): a small agent
-    # beside the payload that reports to the exchange first-hand (hpc_bridge.stewards). An AppCtx a test builds takes
-    # the default (config.STEWARDS_DEFAULT) unless the test says so. `steward_local`: this process's own part of it
-    # (stewards.Local: the install it waits on, the exchange token it holds, the credential it last wrote): never
-    # shown.
-    stewards: bool = STEWARDS_DEFAULT
+    # beside the payload that reports to the exchange first-hand (hpc_bridge.stewards). An AppCtx built without it — a
+    # test's, a tool's — reads the flag as the server would (config.stewards: unset is config.STEWARDS_DEFAULT, on), so
+    # the flag's 0 turns it off there too. `steward_local`: this process's own part of it (stewards.Local: the install
+    # it waits on, the exchange token it holds, the credential it last wrote): never shown.
+    stewards: bool = field(default_factory=_config.stewards)
     steward_local: Any = field(default=None, repr=False, compare=False)
+    # Whether the stewards also sample their node and job once a minute (config.telemetry, read once as
+    # server.TELEMETRY; hpc_bridge.telemetry): it rides the stewards, so with stewards off it does nothing. Built
+    # without it, read as the server would (config.telemetry).
+    telemetry: bool = field(default_factory=_config.telemetry)
     # The last tool calls' outcomes (issue_report.RecentCall: the tool, its one-line summary, its notice), newest last,
     # kept for a bug report (report_issue: the summaries always, the notices only in the user's opt-in excerpt). Filled
     # at the tool boundary (server._install_recent); in memory only, never written.
@@ -891,6 +919,19 @@ class AppCtx:
     # was for another facility (server._ensure_endpoint_up). Cleared once those terms are stated to that agent, and by a
     # re-bind or a teardown (warmth._drop_all_shapes)
     ask_again_on: dict[str, str] = field(default_factory=dict)
+    # The re-bind guard (jobs.rebind_guard): every bound tool call in flight and the re-bind under way (jobs.InFlight,
+    # by an entry's own key) — connect_facility and teardown_endpoint answer busy while one runs, and a bound call that
+    # starts during a re-bind does too. Shared by every agent of this server: they share the session's binding.
+    calls_in_flight: dict[object, Any] = field(default_factory=dict)
+    # A re-bind refused for a call in flight (jobs.InFlight, `waiting`): new counted calls are held off for
+    # jobs.REBIND_WAIT_S after its last try, so overlapping calls cannot keep it out for ever. None: no re-bind waits.
+    rebind_waiting: Any = None
+    # agent id -> the facility (its key, and its route: an endpoint of the user's own or not) a block yes of theirs was
+    # for, held off (busy, call_in_flight) while a re-bind was under way: their next billed ensure_endpoint_up on
+    # another facility or route states its terms first, as `ask_again_on` does (server._ensure_endpoint_up). Kept
+    # across the re-bind, which clears `ask_again_on`; dropped once a connect states the terms to that agent, and by
+    # a teardown.
+    yes_for: dict[str, tuple[str, bool]] = field(default_factory=dict)
     # the envelopes this session proposed and the user has not yet said yes to (jobs._proposal_key -> the cap shown,
     # what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
     jobs_proposals: dict[tuple, dict] = field(default_factory=dict)

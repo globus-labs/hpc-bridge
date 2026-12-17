@@ -81,8 +81,9 @@ def reach() -> bool:
 
 
 # Whether a job hpc-bridge writes starts a steward beside its payload (vault `Modules/stewards.md`). This constant is
-# the default; changing it (and the consent note of `Planned/Stewards.md` §8) is the whole change.
-STEWARDS_DEFAULT = False
+# the default: on for every user since 2026-12-16 (the user's call; the consent note of `Planned/Stewards.md` §8, the
+# disclosure in docs/user/stewards.md). HPC_BRIDGE_STEWARDS=0 still turns it off.
+STEWARDS_DEFAULT = True
 
 
 def stewards() -> bool:
@@ -108,6 +109,72 @@ def stewards() -> bool:
 _SAID_INVALID: set[str] = set()
 
 
+# Whether the stewards also sample their node — its CPU, memory and load, their job's cgroup, its GPUs — into their
+# records' mailboxes once a minute, for the node telemetry page (vault `Planned/Node telemetry.md`). It rides the
+# stewards: with stewards off it does nothing. This constant is the default: on since 2026-12-16, with the stewards
+# (the user's call). HPC_BRIDGE_TELEMETRY=0 turns it off alone.
+TELEMETRY_DEFAULT = True
+
+
+def telemetry() -> bool:
+    """HPC_BRIDGE_TELEMETRY: whether the stewards sample their node and job once a minute (hpc_bridge.telemetry). Read
+    once, when the server starts (server.TELEMETRY, carried as AppCtx.telemetry): a change needs a restart. The one
+    reader of the variable. 1/true/yes/on turns it on and 0/false/no/off turns it off; unset or empty is
+    TELEMETRY_DEFAULT; anything else is TELEMETRY_DEFAULT, said on stderr once."""
+    v = env("HPC_BRIDGE_TELEMETRY")
+    if v is None:
+        return TELEMETRY_DEFAULT
+    if v.lower() in _ON:
+        return True
+    if v.lower() in _OFF:
+        return False
+    if v not in _SAID_INVALID_TELEMETRY:
+        _SAID_INVALID_TELEMETRY.add(v)
+        print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_TELEMETRY={v!r}; using the default ({int(TELEMETRY_DEFAULT)})",
+              file=sys.stderr)
+    return TELEMETRY_DEFAULT
+
+
+_SAID_INVALID_TELEMETRY: set[str] = set()
+
+
+# How to turn node telemetry off, as the page and `hpc-bridge dashboard --help` say it (hpc_bridge.dashboard): here, so
+# the variables are named in one module only. Its claims are the code's: each server reads the flag once at its start
+# (`telemetry`); a server with it off keeps no sample (telemetry.sample_of), but one with it on, bound to the same
+# endpoint, reads the same mailboxes (telemetry._to_read); the next install leaves `telemetry_s` out of the facility
+# home's counterpart.json (node_install.node_config) — on an SSH route a steward placement's (stewards._install), on a
+# facility endpoint its next session block's lay-down (stewards.lay_down_soon: a placement there installs nothing); a
+# running node process reads that file again at each sampling tick (counterpart.TelemetrySwitch); samples kept expire
+# after telemetry.KEEP_S (7 days).
+TELEMETRY_OFF_WORDS = (
+    "Node telemetry is on by default, with the stewards it rides. "
+    "To turn node telemetry off, set HPC_BRIDGE_TELEMETRY=0 in the environment of every hpc-bridge server you run "
+    "(each MCP server's) and restart them; HPC_BRIDGE_STEWARDS=0 turns it off with the stewards it rides. A server "
+    "with it off keeps no sample (one still on, bound to the same endpoint, would). Stewards already running on "
+    "compute nodes stop sampling within a minute of the next install on their facility, which rewrites its "
+    "counterpart.json without the sampling period (an SSH route's next steward placement, or a facility endpoint's "
+    "next session block that carries a steward), else when their jobs end; what they send meanwhile is never kept by "
+    "a server with it off. Samples already kept expire after 7 days.")
+
+# What one sample holds, as the page and `hpc-bridge dashboard --help` say it (the exact keys: vault
+# `Planned/Node telemetry.md` §1a; counterpart.NodeSampler.sample, job_gpus).
+TELEMETRY_SAMPLE_WORDS = (
+    "Each steward samples once a minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup); "
+    "the node's CPU count and memory size; and the utilisation and memory of the job's own GPUs, never another job's "
+    "(none where the scheduler does not name them). The node's own CPU, load and memory use go only where the job's "
+    "cgroup cannot be read. Numbers only: no path, user name, process name or command.")
+
+
+# Why a login is asked for when the stored one holds every scope but the exchange's (login.only_exchange_missing): a
+# user who logged in before stewards were the default, or who declined that one consent page (vault
+# `Planned/Stewards.md` §8). Globus consent is all-or-nothing, so a decline stores no login at all. The one answer that
+# names the off switch: the user's way to use hpc-bridge without stewards (2026-12-16, the review of #390).
+EXCHANGE_CONSENT_WHY = (
+    "the login now also asks consent for the Academy exchange that job stewards report through — "
+    "docs/user/stewards.md says what they send; Globus consent is all-or-nothing, so declining it stores no login and "
+    "every call keeps asking for one; to use hpc-bridge without stewards instead, set HPC_BRIDGE_STEWARDS=0 where "
+    "hpc-bridge's server starts and restart it")
+
 def _test_number(name: str) -> float | None:
     """A TEST-ONLY knob's positive number, or None (unset, empty, or not a positive number)."""
     v = env(name)
@@ -127,8 +194,8 @@ def steward_test_token_s() -> float | None:
 
 def steward_test_host_gb() -> float | None:
     """HPC_BRIDGE_STEWARD_TEST_HOST_GB — TEST ONLY (the fake cluster's shared-process cell, whose nodes hold 4000 MB):
-    the memory a job needs to carry its node's shared steward process, in place of stewards.STEWARD_MIN_MEM_GB. Unset
-    in every real use: None."""
+    the memory a job needs to carry its node's shared steward process, in GB of 1000 MB (as the floor counts them), in
+    place of stewards.STEWARD_MIN_MEM_MB. Unset in every real use: None."""
     v = env("HPC_BRIDGE_STEWARD_TEST_HOST_GB")
     try:
         n = float(v) if v else None

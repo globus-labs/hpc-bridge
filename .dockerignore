@@ -11,3 +11,6 @@ agentic/**/sdkcheck
 agentic/runs
 docs/hpc-bridge-vault/Demos
 .DS_Store
+# the fake cluster's one-time-code secret (a local fixture): the harness hands it to the human-sim through the
+# environment; inside the jail image an agent could read it and mint its own codes
+agentic/fakecluster/.totp-secret

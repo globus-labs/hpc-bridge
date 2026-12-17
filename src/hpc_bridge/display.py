@@ -210,8 +210,8 @@ def _endpoint(st: EndpointStatus, call: Call) -> str:
         head, more = f"{what} needs your OK", _size(st.block)
     elif s == "needs_account":
         head, more = f"{what} needs an account", _size(st.block)
-    elif s == "refused":
-        head, more = "refused", _reason(st.reason)
+    elif s in ("refused", "busy"):
+        head, more = s, _reason(st.reason)
     else:   # down, draining, tearing_down
         head, more = f"{what} {s.replace('_', ' ')}", _reason(st.reason)
     return _join(fac, head, more, _cost(st.block), _spend(st))
@@ -242,6 +242,9 @@ def _stopped(st: EndpointStatus, call: Call) -> str:
         head = "teardown still running"
     elif s == "up":
         head = f"{'stop' if stop else 'teardown'} not done — work still holds the block"
+    elif s == "busy":   # the re-bind guard: another call is still running, nothing was done
+        return _join(fac, f"{'stop' if stop else 'teardown'} busy — another call is still running",
+                     "nothing changed", _spend(st))
     else:
         head = f"{'stop' if stop else 'teardown'}: {s.replace('_', ' ')}"
     return _join(fac, head, f"job {job}" if job else None, _spend(st))
@@ -295,6 +298,7 @@ def _connect(res: ConnectFacilityResult, call: Call) -> str:
         "choose_route": "two routes — choose facility or personal",
         "proposed_facility_details": "login node probed — proposed details to review",
         "needs_facility_details": "not in the registry — details needed",
+        "busy": "busy — another call is still running, nothing changed",
     }
     return _join(fac, words.get(p, f"connect {p}"))   # unsupported, failed: the notice says why
 

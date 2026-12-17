@@ -165,7 +165,12 @@ async def test_a_new_tokens_client_closes_the_old_ones_listener(monkeypatch):
     client_mod = types.ModuleType("academy.exchange.cloud.client")
     client_mod.HttpExchangeFactory = Factory
     client_mod.HttpExchangeTransport = type("HttpExchangeTransport", (), {"listen": None})   # what guard_listen wraps
+    client_mod.DEFAULT_EXCHANGE_URL = exchange.DEFAULT_URL   # what needs_token compares
+    client_mod.get_auth_headers = lambda method, **_kw: {}   # what guard_login replaces (in both modules)
+    login_mod = types.ModuleType("academy.exchange.cloud.login")
+    login_mod.get_auth_headers = client_mod.get_auth_headers
     monkeypatch.setitem(sys.modules, "academy.exchange.cloud.client", client_mod)
+    monkeypatch.setitem(sys.modules, "academy.exchange.cloud.login", login_mod)
     ex = exchange.AcademyExchange("https://exchange.example.invalid/v1", "tok-1")
     first = await ex._user()
     ex.adopt_token("tok-2", time.time() + 48 * 3600)                           # another swarm's token

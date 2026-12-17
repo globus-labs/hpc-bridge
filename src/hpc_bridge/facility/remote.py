@@ -1907,6 +1907,10 @@ class SlurmFacility:
         # until known. Only True gets the default slice of a per-core partition (hpc_bridge.resources); a request on an
         # endpoint whose template does not take it is refused (teardown and connect again to configure it).
         self.takes_resources: bool | None = None
+        # Whether its compute blocks ask their partition's block memory (`PartitionShape.block_memory_mb`, D1 of PR
+        # #383): only with stewards on — the binding sets it from the server's flag (stewards.bind_facility); off, the
+        # blocks are byte for byte what they were.
+        self.block_memory = False
         # Whether it renders what a campaign pool needs (`takes_pools`, batch phase 3a: drain_period, max_idletime);
         # None until known. A campaign on an endpoint whose template does not is refused (`stale_template`).
         self.takes_pools: bool | None = None
@@ -2042,8 +2046,11 @@ class SlurmFacility:
 
         shape = resources.shape_of(self.profile.partitions, uec.get("partition"))
         cpus = self.profile.cpus_per_node if self.profile.scheduler == "pbs" else None
-        return resources.effective(uec, shape, channel="ssh", takes=self.takes_resources, profile_cpus=cpus,
+        size = resources.effective(uec, shape, channel="ssh", takes=self.takes_resources, profile_cpus=cpus,
                                    scheduler=self.profile.scheduler, propose=propose)
+        if self.block_memory and propose and self.takes_resources is True:   # stewards on (D1): as sent, as said
+            size = resources.with_block_memory(size, shape, self.profile.scheduler or "slurm")
+        return size
 
     def config_template(self, hpc: Profile) -> tuple[str, dict]:
         """Return (jinja_template_str, default_user_opts) for the UEP template.

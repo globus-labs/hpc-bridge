@@ -435,6 +435,23 @@ def make_catalog():
     )
     return SearchCatalog(index_id=index, client=client, cache_dir=cache_dir)
 
+def local_catalog_entry(facility: str) -> CatalogEntry | None:
+    """The registry's entry for `facility` from local data only — the dev seam's file (HPC_BRIDGE_CATALOG_FILE) or the
+    offline copy of the public registry (the catalog cache `make_catalog` keeps) — never the network, never a write;
+    None on a miss or an unreadable copy (connect.would_rebind)."""
+    local = config.catalog_file()
+    try:
+        if local:
+            from .catalog.bundled import BundledCatalog
+
+            return BundledCatalog(local).lookup(facility)
+        from .catalog.search import from_cache
+
+        return from_cache(config.plugin_data_dir() / "catalog-cache", facility)
+    except Exception:  # noqa: BLE001 - an unreadable copy is a miss
+        return None
+
+
 def _session_endpoint_name(ssh_host: str) -> str:
     """A stable endpoint name for a session (BYO) facility, keyed on the **SSH host** — the canonical
     per-cluster identity — so it never SHARES a registration with another facility AND doesn't sprawl

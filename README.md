@@ -170,6 +170,13 @@ and used once. The agent never handles a password: a facility that wants one get
 terminal, and only a one-time code ever passes through the chat. What the facility prints reaches the agent as data,
 unfiltered, so read [Trusting the facility](docs/user/trust.md) before you connect to a cluster you don't fully trust.
 
+Each billed job and compute block also runs a small steward (about 80 MB) that reports to the hosted Academy exchange
+(`exchange.academy-agents.org`): when the work started and ended, a heartbeat, and about once a minute the job's CPU,
+memory and GPU use, a per-minute record linked on the exchange to your Globus identity. Ids and numbers only, never file
+contents, command output or credentials. The Globus login asks one extra consent for the exchange.
+`HPC_BRIDGE_STEWARDS=0` turns stewards off, and `HPC_BRIDGE_TELEMETRY=0` only the per-minute numbers:
+[The steward beside your work](docs/user/stewards.md) lists every field.
+
 ## Status
 
 **0.1.27.** Tested live on Purdue Anvil in November 2026, this release's batches, sized rows and environments
