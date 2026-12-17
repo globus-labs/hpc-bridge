@@ -468,8 +468,9 @@ class UnledgeredJob(BaseModel):
     named so, counted, and never offered for exclusion (#392). `unit`: what its figures count; one in another unit than
     its envelope's is never added to it, nor converted, and the envelope admits nothing while it can bill.
     `clock_unchecked`: an ended job the reading counted while no running job had checked the scheduler's clock (PBS with
-    nothing running): it may have ended up to 26 h before the envelope opened (meter.ZONE_MARGIN_S) — over, never
-    under; once a job runs, only what ran since the open counts."""
+    nothing running, or a running job whose times did not agree with it): it may have ended up to 26 h before the
+    envelope opened (meter.ZONE_MARGIN_S) — over, never under; once a running job checks the clock, only what ran since
+    the open counts."""
 
     native_id: str
     name: str | None = None

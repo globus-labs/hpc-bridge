@@ -45,7 +45,8 @@ SACCT_FIELDS = ("JobID", "JobName", "State", "ElapsedRaw", "TimelimitRaw", "Allo
 # since the open, a time the scheduler rounded)
 WINDOW_MARGIN_S = 120.0
 # How far before the open `window` cuts instead, on a read whose clock no running job has checked (`unchecked`: PBS with
-# nothing of the user's running, so nothing shows how qstat printed its times). Zone offsets run from UTC-12 to UTC+14,
+# nothing of the user's running, so nothing shows how qstat printed its times, or times that did not agree with the
+# clock: `_trust_clock`). Zone offsets run from UTC-12 to UTC+14,
 # so a time printed in one zone and read in another is off by at most 26 h: a job that ran inside the envelope is never
 # cut, whatever zone it was printed in, and one that ended up to 26 h before the open is counted — over by that at
 # most, never the two weeks of history qstat -x keeps (#392)
@@ -259,8 +260,9 @@ class SchedView:
     source: str = "sacct"
     calls: int = 0
     error: str = ""
-    # the scheduler side's clock at this read (CLOCK_MARK; PBS: qstat's `timestamp`) — None when it was not read, or
-    # when the read's times did not read true against it (`_trust_clock`): then `window` cuts nothing on this read
+    # the scheduler side's clock at this read (CLOCK_MARK; PBS: qstat's `timestamp`) — None when it was not read: then
+    # `window` cuts nothing on this read. Kept when the read's times do not read true against it (`_trust_clock`: not
+    # `verified`): an epoch has no zone (#392 review round 1)
     clock: float | None = None
     # the read's times are SHOWN to read true against `clock`: Slurm's always (epochs, no zone); PBS's only where a
     # running job shows it on this read (`_trust_clock`). `window` needs it
@@ -387,8 +389,7 @@ def parse_slurm(out: str) -> SchedView:
     clocks = re.findall(rf"^{CLOCK_MARK}(\d+)$", out, re.M)
     if v.ok and clocks:
         v.clock = float(clocks[-1])
-        _trust_clock(v, [])
-        v.verified = v.clock is not None   # its ends are epochs: no time zone to show
+        v.verified = _trust_clock(v, [])   # its ends are epochs: no time zone to show
     return v
 
 
@@ -397,23 +398,26 @@ def _epoch(text: Any) -> float | None:
     return float(text) if isinstance(text, str) and text.strip().isdigit() else None
 
 
-def _trust_clock(v: SchedView, running: list[tuple[float, float]]) -> None:
-    """Keep the read's clock only while its times read true against it: no end, and no running job's start, after it
-    (beyond CLOCK_TOLERANCE_S), and no running job (`running`: start, used walltime — PBS's) whose start plus its used
-    walltime lies more than USED_LAG_S from it. A PBS time printed in another zone than UTC reads hours early (west)
-    or late (east): an early end would drop a job that ran after the open, so that read cuts nothing (`window`). This
-    only ever takes trust away; what SHOWS a PBS read's zone is a running job that passes it (`parse_pbs`)."""
+def _trust_clock(v: SchedView, running: list[tuple[float, float]]) -> bool:
+    """Whether the read's times read true against its clock: no end, and no running job's start, after it (beyond
+    CLOCK_TOLERANCE_S), and no running job (`running`: start, used walltime — PBS's) whose start plus its used walltime
+    lies more than USED_LAG_S from it. A PBS time printed in another zone than UTC reads hours early (west) or late
+    (east): an early end would drop a job that ran after the open, so that read is not `verified`, and `window` cuts
+    ZONE_MARGIN_S before the open. The clock itself is kept — an epoch, with no zone in it: until #392's review round 1
+    it was dropped, that read cut nothing, and once a job ran whose start read early (or one resumed after a
+    suspension) the count jumped back to the whole history, past a cap the 26 h cut had set. This only ever takes
+    trust away; what SHOWS a PBS read's zone is a running job that passes it (`parse_pbs`)."""
     if v.clock is None:
-        return
+        return False
     late = v.clock + CLOCK_TOLERANCE_S
     ends = [r.ended_at for rows in v.rows.values() for r in rows if r.ended_at is not None]
-    if any(t > late for t in ends) or any(s > late or abs(s + used - v.clock) > USED_LAG_S for s, used in running):
-        v.clock = None
+    return not (any(t > late for t in ends)
+                or any(s > late or abs(s + used - v.clock) > USED_LAG_S for s, used in running))
 
 
 def unchecked(view: SchedView) -> bool:
     """The read has a clock, but nothing shows its times read true against it (`verified`: on PBS only a running job
-    shows it), so `window` cuts ZONE_MARGIN_S before the open."""
+    that agrees with it shows it; `_trust_clock`), so `window` cuts ZONE_MARGIN_S before the open."""
     return view.clock is not None and not view.verified
 
 
@@ -421,13 +425,17 @@ def window(view: SchedView, opened_at: float, read_at: float) -> float | None:
     """`unledgered`'s `since` for an envelope opened at `opened_at` (this machine's clock): its open on the scheduler's
     clock, less WINDOW_MARGIN_S. The two clocks' difference is this read's: `read_at` (this machine's clock once the
     read came back) less the scheduler side's clock during it — the larger of what it can be, so the cut is never
-    later than the open. Where nothing shows the read's times read true against its clock (`unchecked`), less
-    ZONE_MARGIN_S instead (review round 2: a qstat printing its own zone with nothing running had cut a 64-node job that
-    ran inside the window; #392: with no cut at all, a new PBS envelope counted two weeks of the user's history). None —
-    no window, everything counts — when the read has no clock it trusts."""
+    later than the open. Where nothing shows the read's times read true against its clock (`unchecked`), the earlier
+    of that open and `opened_at` itself (this machine's clock), less ZONE_MARGIN_S: nothing checked the read's clock
+    either, so the cut is safe if either clock is right (#392 review round 1: a login node's clock 27 h ahead had cut
+    a job that ran inside the envelope). Review round 2 of the window: a qstat printing its own zone with nothing
+    running had cut a 64-node job that ran inside it; #392: with no cut at all, a new PBS envelope counted two weeks of
+    the user's history. None — no window, everything counts — when the read has no clock."""
     if view.clock is None:
         return None
-    return opened_at - (read_at - view.clock) - (WINDOW_MARGIN_S if view.verified else ZONE_MARGIN_S)
+    if view.verified:
+        return opened_at - (read_at - view.clock) - WINDOW_MARGIN_S
+    return opened_at - max(0.0, read_at - view.clock) - ZONE_MARGIN_S
 
 
 def _pbs_secs(hms: Any) -> float | None:
@@ -543,10 +551,10 @@ def parse_pbs(out: str) -> SchedView:
             started=bool(j.get("stime")) or elapsed > 0, ended_at=ended_at))
     if isinstance(data.get("timestamp"), int | float):   # qstat's own clock (an epoch: no zone in it)
         v.clock = float(data["timestamp"])
-        _trust_clock(v, running)
-        # its times are shown to read as UTC only by a running job that passed: with none running, the wide window (a
-        # job of hpc-bridge's own proves nothing: a late qsub or a recycled id passes a misread off — review round 3)
-        v.verified = v.clock is not None and bool(running)
+        # its times are shown to read as UTC only by a running job that passed: with none running, or one that did not,
+        # the wide window (a job of hpc-bridge's own proves nothing: a late qsub or a recycled id passes a misread off —
+        # review round 3)
+        v.verified = _trust_clock(v, running) and bool(running)
     return v
 
 

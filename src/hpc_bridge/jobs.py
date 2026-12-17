@@ -1612,15 +1612,18 @@ def _unledgered_note(info: EnvelopeInfo) -> str:
 
 def _unchecked_words(rows: list[dict[str, Any]]) -> str:
     """Why ended jobs count on a read whose clock no running job checked (`UnledgeredJob.clock_unchecked`; #392: the
-    notice had not said, and offered them for exclusion), or ""."""
+    notice had not said, and offered them for exclusion), or "". True on every path to it — nothing running, or a
+    running job whose times did not agree with the clock (review round 1: "once a job of the user's is running" was
+    promised, and a running job may not check it)."""
     ids = [str(u["native_id"]) for u in rows if u.get("clock_unchecked")]
     if not ids:
         return ""
-    return (" No job is running yet to check the scheduler's clock against, so the count reaches back "
+    return (" The scheduler's clock was not checked on this reading (no job of the user's was running to check it "
+            "against, or the times it printed did not agree with it), so the count reaches back "
             f"{meter.ZONE_MARGIN_S / 3600:.0f} h before the envelope's open: finished job(s) {', '.join(ids)} may "
             "have ended before it (over, never under: a job that ran inside the envelope is never dropped, whatever "
-            "time zone the scheduler printed its times in). Once a job of the user's is running, a reading counts only "
-            "what ran since the open.")
+            "time zone the scheduler printed its times in). Once a running job checks it, a reading counts only what "
+            "ran since the open.")
 
 
 def session_blocks(app: AppCtx) -> set[str]:

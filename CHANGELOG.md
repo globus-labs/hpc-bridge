@@ -17,9 +17,11 @@ installed plugin only when that version changes); git tags mark releases.
   the user's running, no job shows how qstat prints its times, and the meter cut nothing: every job still in
   `qstat -x`'s history counted against a new budget until one of its jobs ran. It now counts back 26 hours before the
   budget opened (`meter.ZONE_MARGIN_S`: time zones run from UTC−12 to UTC+14), so a job that ran inside the budget is
-  never dropped, whatever zone qstat printed it in. Once a job is running, only what ran since the open counts, as
-  before. The notice says why finished jobs count while nothing is running. An ended job in the budget's figures
-  carries `clock_unchecked` when it was counted this way.
+  never dropped, whatever zone qstat printed it in. The same 26-hour cut applies when a running job's times disagree
+  with qstat's clock (a site whose qstat prints its own zone, a job resumed after a suspension), and the cut is the
+  earlier of the open on qstat's clock and on this machine's, so it holds if either clock is right. Once a running job
+  checks the clock, only what ran since the open counts, as before. The notice says why finished jobs count until
+  then. An ended job in the budget's figures carries `clock_unchecked` when it was counted this way.
 
 ## 0.1.36 — 2026-12-17 — stewards and node telemetry on by default; tool calls a person can read; Perlmutter, Aurora, Sophia and DeltaAI join the registry; terms in the allocation's own unit
 

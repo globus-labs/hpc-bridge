@@ -116,11 +116,15 @@ def test_the_margin_is_26_hours():
 @pytest.mark.parametrize("tz", ["Etc/GMT+12", "CST6CDT", "Etc/GMT-14"], ids=["utc-12", "us-central", "utc+14"])
 def test_a_job_that_ran_inside_the_window_is_never_cut_whatever_zone_qstat_printed(tz):
     """Guard for review round 2's rule (green on main, which cut nothing here): the 64-node job that ran 1-2 h after the
-    open, printed by a qstat in its own zone with nothing running, is counted whole — westmost and eastmost zones too."""
+    open, printed by a qstat in its own zone with nothing running, is counted whole — westmost and eastmost zones too.
+    Each case goes through the 26 h cut (review round 1: at fbb77bf1 the UTC+14 one, its end read after qstat's clock,
+    went through no cut at all); the margin's edge is test_issue_392_r1's."""
     from hpc_bridge import meter
 
     v = meter.parse_pbs(_pbs({"8.pbs": _ran_after_the_open(tz)}, timestamp=READ))
-    rows = meter.unledgered(v, set(), set(), horizon_s=3600, rate_of=_nodes, since=meter.window(v, OPEN, READ))
+    since = meter.window(v, OPEN, READ)
+    assert since == pytest.approx(OPEN - meter.ZONE_MARGIN_S, abs=1), (tz, since)
+    rows = meter.unledgered(v, set(), set(), horizon_s=3600, rate_of=_nodes, since=since)
     assert {u["native_id"]: u["charged"] for u in rows}.get("8") == pytest.approx(64.0), rows
 
 
@@ -157,7 +161,8 @@ async def test_polaris_a_new_proposal_counts_only_the_block_inside_the_margin_na
             "from another session)") in notice, notice
     assert not any(f"job {i} " in notice for i in ids[1:]), notice
     assert [u.native_id for u in out.envelope.unledgered] == [ids[0]], out.envelope
-    assert ("No job is running yet to check the scheduler's clock against, so the count reaches back 26 h before the "
+    assert ("The scheduler's clock was not checked on this reading (no job of the user's was running to check it "
+            "against, or the times it printed did not agree with it), so the count reaches back 26 h before the "
             f"envelope's open: finished job(s) {ids[0]} may have ended before it") in notice, notice
     _no_exclude_offer(notice)
 
