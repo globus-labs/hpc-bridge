@@ -114,7 +114,8 @@ function goneWords(h) {
   if (h.phase === "unread") {
     return h.since == null ? "never read" : "not read since it was " + (h.adopted ? "adopted" : "submitted") + " " + agoSec(h.since);
   }
-  return (h.lastRead == null ? "never read running" : "last read running " + when(h.lastRead) + " (" + agoSec(h.lastRead) + ")")
+  return (h.lastRead == null ? "never read running"
+    : (h.seenBy === "adoption" ? "seen running when it was adopted " : "last read running ") + when(h.lastRead) + " (" + agoSec(h.lastRead) + ")")
     + " · its " + (h.walltime ? span(h.walltime) + " " : "") + "walltime has run out since"
     + (h.mayRerun ? " · may have re-run: not confirmed" : "");
 }

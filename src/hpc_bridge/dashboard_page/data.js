@@ -42,6 +42,7 @@ function fromPayload() {
                sinceWhat: x.sinceWhat || "",
                native: x.native, envelope: x.envelope, shell: x.shell,
                nodesHeld: x.nodesHeld, heard: x.heard || 0, notSampled: x.notSampled || 0, notSampledWhy: x.notSampledWhy || "",
+               seenBy: x.seenBy || "", sampledPastBound: !!x.sampledPastBound, sampledNeverRead: !!x.sampledNeverRead,
                // idle time is counted in the bill's unit where a node's rate is known, else in node-hours (never mixed)
                wunit: known ? x.unit : "node-hours", wPerNode: known ? x.perNode : 1};
     let g = 0, t0 = T;
@@ -101,7 +102,8 @@ function deriveFlags(nd) {
   runs(idleC, B_WC);
   for (let t = nd.t0; t <= nd.t1; t++) {
     if (!present(t)) { fl[t] |= B_MISS; continue; }
-    if (nd.mem[t] !== NA && nd.mem[t] >= MEM_NEAR) fl[t] |= B_MEM;
+    // near its limit: never where the job's cgroup sets none (its memory is then a share of the node's)
+    if (nd.mem[t] !== NA && nd.mem[t] >= MEM_NEAR && !(nd.memSrc === "job" && nd.memLimit == null)) fl[t] |= B_MEM;
   }
   for (const o of nd.oom) { fl[o] |= B_OOM; for (let t = o; t <= nd.t1; t++) fl[t] |= B_OOMA; }
   let lastP = -1;
@@ -190,8 +192,11 @@ function facName(key) {
 function gb(mb) { return mb == null || !isFinite(mb) ? "?" : fmt(Math.round(mb / 1024 * 10) / 10); }
 
 /* ---------- windows and buckets ---------- */
+/* A key the URL hash gave, looked up in `obj` by its OWN keys only ("__proto__" or "constructor" is no key here). */
+function own(obj, key) { return typeof key === "string" && Object.prototype.hasOwnProperty.call(obj, key); }
 function windowOf(key) {
-  const w = WINDOWS[key] || WINDOWS["1h"];
+  if (!own(WINDOWS, key)) key = "1h";
+  const w = WINDOWS[key];
   const start = T - w.min, nb = Math.ceil(w.min / w.bucket);
   const buckets = [];
   for (let k = 0; k < nb; k++) buckets.push({a: start + k * w.bucket, b: Math.min(T, start + (k + 1) * w.bucket)});

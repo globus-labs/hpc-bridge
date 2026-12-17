@@ -90,14 +90,16 @@ state on your machine only: it reaches no facility, and changes nothing.
   those nodes.
 - **No report** (grey hatch): a steward was heard there and has sent nothing for 3 minutes. Unknown, not idle; the
   job still bills.
-- **Ended, not confirmed** (a collapsed group): a job last read running whose walltime has run out since. It cannot
-  still run, so it is in no figure of now, but the scheduler has not said how it ended; the page says when it was
-  last read, and "may have re-run" where the scheduler could have run it again (a job you adopted, or one whose script
-  allowed a rerun). A job still within its walltime but last read more than 15 minutes ago says "last read 3 h ago":
-  hpc-bridge reads the scheduler only while a session runs.
-- **Never read** (the same group): a job hpc-bridge holds as running that no reading has ever read, such as a job
-  adopted and not read since. Whether it runs is unknown, so it is in no figure of now either; the summary line says
-  how many there are.
+- **Ended, not confirmed** (a collapsed group): a job last seen running (by a reading of the scheduler, or when you
+  adopted it) whose walltime has run out since. It is in no figure of now, but the scheduler has not said how it
+  ended, and where it could have run it again (a job you adopted, or one whose script allowed a rerun) the page says
+  "may have re-run: not confirmed": it may still be running and billing. The page says when it was last seen. A job
+  adopted with no time limit of its own is never ended this way. A job still within its walltime but last read more
+  than 15 minutes ago says "last read 3 h ago": hpc-bridge reads the scheduler only while a session runs.
+- **Never read** (the same group): a job hpc-bridge holds as running that nothing has ever seen running. Whether it
+  runs is unknown, so it is in no figure of now either; the summary line says how many there are.
+- **Seen running by its steward:** a fresh sample from its steward outweighs all of these: the job runs, and it is
+  counted.
 - **Node CPU, Node memory:** where the job's own cgroup cannot be read, the figures are the whole node's, and say so.
 - **On a node your job holds whole** (whole nodes: PBS `place=excl`, Slurm `--exclusive`), every GPU of the node is the
   job's, so its GPUs are sampled and counted as billed.

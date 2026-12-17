@@ -7,9 +7,14 @@
 const METRIC = {
   gpu: () => ["GPU", "GPU utilisation, %"],
   cpu: (h) => (h.cpuNode ? ["Node CPU", "Node CPU, % of the node (the job's own cgroup could not be read)"] : ["CPU", "CPU, % of the job's CPUs"]),
-  mem: (h) => (h.memNode ? ["Node memory", "Node memory, % used (the job's own cgroup could not be read)"] : ["Memory", "Memory, % of the job's limit"]),
+  mem: (h) => (h.memNode ? ["Node memory", "Node memory, % used (the job's own cgroup could not be read)"]
+    : h.nodes.some((nd) => nd.memSrc === "job" && nd.memLimit == null) ? ["Memory", "Memory, % of the node's memory (no limit set)"]
+      : ["Memory", "Memory, % of the job's limit"]),
 };
 const NOT_SAMPLED_ROWS = 24;   // past this many, the rest are one row
+
+/* The metric the URL hash names, if it is one this page has for this job (never a prototype's key), else its own. */
+function metricOf(m, h) { return own(METRIC, m) && (m !== "gpu" || h.g) ? m : h.metric; }
 
 function renderDrawer() {
   if (!drawerEl) return;
@@ -20,7 +25,7 @@ function renderDrawer() {
   drawerEl.classList.add("open"); scrimEl.classList.add("open");
   const win = windowOf(S.w);
   const s = holderSummary(h, win);
-  const metric = S.m && METRIC[S.m] && (S.m !== "gpu" || h.g) ? S.m : h.metric;
+  const metric = metricOf(S.m, h);
   const sel = S.n !== "" ? h.nodes[Number(S.n)] : null;
 
   const head = el("div", {class: "dr-h"},
@@ -85,11 +90,18 @@ function jobNotes(h, s) {
       + "whether it runs, and what it bills, is unknown. It is in no figure of now.");
   } else if (h.phase === "unconfirmed") {
     li(null, el("b", {text: "Ended, not confirmed. "}),
-      `It was last read running ${read || "when it was submitted"}, and its ${h.walltime ? span(h.walltime) + " " : ""}walltime has run out since. `
+      `It was ${h.seenBy === "adoption" ? "seen running when it was adopted" : "last read running"} ${read || "when it was submitted"}, and its ${h.walltime ? span(h.walltime) + " " : ""}walltime has run out since. `
       + "The scheduler has not listed it since; it is in no figure of now."
       + (h.mayRerun ? ` It may have re-run (${h.adopted ? "an adopted job" : "its script did not ask the scheduler not to rerun it"}): not confirmed.` : ""));
+  } else if (h.sampledPastBound || h.sampledNeverRead) {   // a fresh sample beat the page's guess: say what was seen
+    const last = Math.max(-1, ...h.nodes.map((nd) => nd.now.lastP));
+    const when_ = last < 0 ? "lately" : ago(T - 1 - last);
+    li(null, el("b", {text: "Seen running by its steward. "}),
+      (h.sampledPastBound ? `Its walltime had run out by the last reading (${read || "unknown"}), yet its steward sampled ${when_}`
+        : `The scheduler has never been read for it, yet its steward sampled ${when_}`)
+      + ": it runs, so it is counted as running and billing until the scheduler says otherwise.");
   } else if (h.live && staleWords(h)) {
-    li(null, el("b", {text: "Last read " + (read || "never") + ". "}),
+    li(null, el("b", {text: (h.seenBy === "adoption" ? "Seen running when it was adopted " : "Last read ") + (read || "never") + ". "}),
       "hpc-bridge reads the scheduler while a session runs; what it says here is as of then.");
   }
   if (h.notSampled) {
@@ -246,7 +258,8 @@ function nodeDetail(nd, win) {
     el("a", {class: "back small", tabindex: 0, text: " close", onclick: () => setState({n: ""}, "drawer")})));
   box.append(el("div", {class: "kv"},
     el("span", null, el("b", {text: nd.ncpu == null ? "?" : String(nd.ncpu)}), nd.cpuSrc === "job" ? " CPUs (its job's)" : " CPUs (the node's)"),
-    el("span", null, el("b", {text: gb(nd.memTotal) + " GB"}), " memory" + (nd.memSrc === "job" ? ", job limit " + gb(nd.memLimit) + " GB" : "")),
+    el("span", null, el("b", {text: gb(nd.memTotal) + " GB"}), " memory" + (nd.memSrc !== "job" ? ""
+      : nd.memLimit == null ? ", job limit none set" : ", job limit " + gb(nd.memLimit) + " GB")),
     nd.g ? el("span", null, el("b", {text: nd.g + " GPUs"}), " × " + gb(nd.gpuTotal) + " GB") : el("span", {class: "muted", text: "no GPUs seen"}),
     nd.oomKills ? el("span", null, "OOM kills ", el("b", {text: String(nd.oomKills)})) : null));
   // node-wide numbers (other users' work too, on a shared node) are sent only where the job's own cgroup cannot be
@@ -255,7 +268,10 @@ function nodeDetail(nd, win) {
   const charts = [
     {short: nd.cpuSrc === "job" ? "CPU" : "Node CPU", cap: nd.cpuSrc === "job" ? `CPU · % of its job's ${nd.ncpu ?? "?"} CPUs` : "Node CPU · % of the node", get: (t) => nd.cpu[t]},
     ...(nodeWide ? [{short: "Load per CPU", cap: "Node load per CPU (load1 ÷ CPUs)", get: (t) => (isNaN(nd.load[t]) ? NA : nd.load[t] / nd.ncpu), max: 1.5}] : []),
-    {short: nd.memSrc === "job" ? "Memory" : "Node memory", cap: nd.memSrc === "job" ? `Memory · % of its job's ${gb(nd.memLimit)} GB limit` : "Node memory · % used", get: (t) => nd.mem[t], lim: MEM_NEAR},
+    {short: nd.memSrc === "job" ? "Memory" : "Node memory",
+     cap: nd.memSrc !== "job" ? "Node memory · % used" : nd.memLimit == null ? "Memory · % of the node's (its job sets no limit)"
+       : `Memory · % of its job's ${gb(nd.memLimit)} GB limit`,
+     get: (t) => nd.mem[t], lim: nd.memSrc === "job" && nd.memLimit == null ? null : MEM_NEAR},
   ];
   for (let k = 0; k < nd.g; k++) charts.push({short: `GPU ${k}`, cap: `GPU ${k} · utilisation %`, get: (t) => (nd.fl[t] & B_GUNK ? NA : nd.pg[k * T + t])});
   for (let k = 0; k < nd.g; k++) charts.push({short: `GPU ${k} memory`, cap: `GPU ${k} · memory, % of ${gb(nd.gpuTotal)} GB`, get: (t) => (nd.fl[t] & B_GUNK ? NA : nd.pm[k * T + t])});

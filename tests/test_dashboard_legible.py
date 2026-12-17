@@ -241,25 +241,32 @@ def test_the_page_in_jsdom_reads_plainly(tmp_path):
 # not read yet" and counted too; a multi-node job that had just ended lost its "1 of 5 sampled" and its rows not
 # sampled. Shaped like those rows, made up: `build_r2`.
 
-R2 = {"adopted": "job-eeeeeeeeeee5", "unread": "job-fffffffffff6", "finished": "job-aaaaaaaaaab7"}
+R2 = {"adopted": "job-eeeeeeeeeee5", "adopted_unread": "job-fffffffffff6", "finished": "job-aaaaaaaaaab7",
+      "unread": "job-0000000000f8"}
 
 
 def build_r2(state: Path, now: float) -> dict[str, str]:
-    """`build`'s ledger plus: an adopted job last read RUNNING (qstat) 5 days ago, its 4 h walltime long past, with
-    no sighting but that reading (`live_seen_at` unset) and no steward; a job adopted 5 days ago and never read; and a
-    5-node whole-node job with one steward that ended 20 minutes ago."""
+    """`build`'s ledger plus: an adopted job (a time limit of its own: `unheld` 1) last read RUNNING (qstat) 5 days
+    ago, its 4 h walltime long past, with no sighting but that reading (`live_seen_at` unset) and no steward; a job
+    adopted RUNNING 5 days ago and never read since (its adoption's read is its sighting: review round 3); a job the
+    ledger says runs that nothing ever saw running (its one reading listed nothing); and a 5-node whole-node job with
+    one steward that ended 20 minutes ago."""
     refs = build(state, now)
     led = Ledger.open(state)
     a = R2["adopted"]
     led.reserve_job("env-bbbbbbbbbbb2", a, session="s1", worst_case=32.0, nodes=8, rate=8.0, state="running",
-                    native_id="5501.pbs01", partition="workq", walltime_s=4 * HOUR, source="adopt",
+                    native_id="5501.pbs01", partition="workq", walltime_s=4 * HOUR, source="adopt", unheld=1,
                     now=now - 5 * DAY - HOUR)
     led.update_job(a, sched_state="RUNNING", meter_source="qstat", charged=3.0, committed=29.0,
                    metered_at=now - 5 * DAY)
-    u = R2["unread"]
-    led.reserve_job("env-bbbbbbbbbbb2", u, session="s1", worst_case=12.0, nodes=1, rate=1.0, state="running",
-                    native_id="5502.pbs01", partition="workq", walltime_s=12 * HOUR, source="adopt",
+    au = R2["adopted_unread"]
+    led.reserve_job("env-bbbbbbbbbbb2", au, session="s1", worst_case=12.0, nodes=1, rate=1.0, state="running",
+                    native_id="5502.pbs01", partition="workq", walltime_s=12 * HOUR, source="adopt", unheld=1,
                     now=now - 5 * DAY)
+    u = R2["unread"]
+    led.reserve_job("env-bbbbbbbbbbb2", u, session="s1", worst_case=8.0, nodes=2, rate=2.0, state="running",
+                    native_id="5503", partition="workq", walltime_s=4 * HOUR, now=now - 3 * DAY)
+    led.update_job(u, meter_source="missing", sched_state="UNKNOWN")
     f = R2["finished"]
     led.reserve_job("env-aaaaaaaaaaa1", f, session="s1", worst_case=5.0, nodes=5, rate=5.0, state="running",
                     native_id="4242002.pbs01", partition="debug-scaling", walltime_s=HOUR, whole_node=1,
@@ -299,13 +306,23 @@ def test_an_adopted_job_read_running_long_past_its_walltime_is_ended_not_confirm
         led.close()
 
 
-def test_a_job_never_read_is_never_running_and_in_no_figure_of_now(r2):
+def test_a_job_never_seen_running_is_never_running_and_in_no_figure_of_now(r2):
     _tmp, now, refs, p = r2
     u = _by(p, refs["unread"])
-    assert (u["live"], u["phase"], u["lastRead"], u["sinceWhat"]) == (False, "unread", None, "adopted")
-    assert u["since"] == pytest.approx(now - 5 * DAY)
+    assert (u["live"], u["phase"], u["lastRead"], u["sinceWhat"]) == (False, "unread", None, "submitted")
+    assert u["since"] == pytest.approx(now - 3 * DAY)
     # what bills now: the three of `build` that run, none of these
     assert sum(h["rate"] for h in p["holders"] if h["live"]) == 5.0 + 1.0 + 2.0
+
+
+def test_a_job_adopted_running_and_never_read_since_is_bounded_from_its_adoption(r2):
+    """Review round 3: the adoption's own scheduler read saw it running (`telemetry.page_seen_at`), so its walltime
+    bound counts from it — never "never read" forever, never "running" forever."""
+    _tmp, now, refs, p = r2
+    au = _by(p, refs["adopted_unread"])
+    assert (au["live"], au["phase"], au["seenBy"], au["mayRerun"]) == (False, "unconfirmed", "adoption", True)
+    assert au["lastRead"] == pytest.approx(now - 5 * DAY)
+    assert au["ranOut"] == pytest.approx(now - 5 * DAY + 12 * HOUR + earlier.WALLTIME_GRACE_S)
 
 
 def test_an_ended_job_keeps_its_k_of_n_sampled(r2):
@@ -325,10 +342,10 @@ def test_the_page_s_totals_and_words_for_the_jobs_not_counted_now(r2):
         const tot = fleetTotals(DATA.holders.map((h) => holderSummary(h, win)));
         const by = (ref) => DATA.holders.find((h) => h.ref === ref);
         const a = by({json.dumps(refs["adopted"])}), u = by({json.dumps(refs["unread"])});
-        const f = by({json.dumps(refs["finished"])});
+        const au = by({json.dumps(refs["adopted_unread"])}), f = by({json.dumps(refs["finished"])});
         return {{live: tot.live, held: tot.held, bill: tot.bill, unread: tot.unread,
-                 adopted: goneWords(a), unreadWords: goneWords(u), unreadLead: leadSentence(u),
-                 finishedNodes: nodesWords(f, 0), finishedLead: leadSentence(f)}};
+                 adopted: goneWords(a), adoptedUnread: goneWords(au), unreadWords: goneWords(u),
+                 unreadLead: leadSentence(u), finishedNodes: nodesWords(f, 0), finishedLead: leadSentence(f)}};
     """
     code = stub + "\n" + "\n".join(dashboard._asset(n) for n in dashboard.PAGE_JS if n != "page.js") + \
         "\nprocess.stdout.write(JSON.stringify((() => { " + probe + " })()));"
@@ -337,7 +354,9 @@ def test_the_page_s_totals_and_words_for_the_jobs_not_counted_now(r2):
     got = json.loads(run.stdout)
     assert (got["live"], got["held"], got["bill"], got["unread"]) == (3, 8, {"node-hours": 8}, 1)
     assert "may have re-run: not confirmed" in got["adopted"] and "last read running" in got["adopted"]
-    assert got["unreadWords"] == "not read since it was adopted 5 days ago"
+    assert got["adoptedUnread"].startswith("seen running when it was adopted ")
+    assert "may have re-run: not confirmed" in got["adoptedUnread"]
+    assert got["unreadWords"] == "not read since it was submitted 3 days ago"
     assert "never read" in got["unreadLead"] and "running" not in got["unreadLead"]
     assert got["finishedNodes"] == "1 of 5 sampled" and "5 nodes, 1 sampled" in got["finishedLead"]
 
@@ -351,10 +370,11 @@ def test_the_r2_page_in_jsdom(tmp_path):
     fl = out["fleetline"]
     assert "3 running" in fl and "billed now 8 node-hours/h" in fl and "1 job never read: unknown" in fl, fl
     rows = {h["id"]: h for h in out["holders"]}
-    for k in ("adopted", "unread", "dead"):
+    for k in ("adopted", "adopted_unread", "unread", "dead"):
         assert rows[refs[k]]["gone"], k
     assert "may have re-run: not confirmed" in rows[refs["adopted"]]["text"]
-    assert "not read since it was adopted 5 days ago" in rows[refs["unread"]]["text"]
+    assert "seen running when it was adopted" in rows[refs["adopted_unread"]]["text"]
+    assert "not read since it was submitted 3 days ago" in rows[refs["unread"]]["text"]
     assert "running" not in rows[refs["unread"]]["text"]
     assert "1 of 5 sampled" in rows[refs["finished"]]["text"] and not rows[refs["finished"]]["gone"]
     assert out["rows"][refs["finished"]] == {"nodes": 5, "notSampled": 4, "band": False}

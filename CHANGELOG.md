@@ -68,6 +68,17 @@ installed plugin only when that version changes); git tags mark releases.
     said it started is first-hand evidence: it runs.
   - a multi-node job that had just ended lost its "1 of 5 sampled" and its rows not sampled → it keeps them ("1 of 5
     sampled", "4 of its 5 nodes were not sampled").
+  - (#397 review, round 3) a job adopted while RUNNING read "never read" and out of billed now until the next tick
+    (`jobs._adopt_row` ledgers it from its own read, after the call's tick) → the adoption's read is a sighting
+    (`telemetry.page_seen_at`: the row's `created_at`), so it counts now, and its walltime bound counts from it — an
+    adopted job whose only reading failed (`missing`, `UNKNOWN`, no sighting time) no longer reads running forever.
+    "Never read" is keyed on no sighting time at all. A hand-adopted job with no time limit of its own (`unheld` 0:
+    its `walltime_s` is the envelope's horizon) is never bounded. A fresh steward sample beats the bound — the
+    meter's too (a row `jobs.end_ran_out` ended) — live, counted, and said ("Seen running by its steward"). A cgroup
+    read with no memory limit reads the job's own memory as a share of the node's ("no limit set"; never "could not
+    be read", never "near its limit"). A URL hash naming a prototype key (`m=__proto__`) no longer breaks the page,
+    and the page's listeners are attached before its first render. Payload: new `seenBy`, `sampledPastBound`,
+    `sampledNeverRead`; a node's `memLimit` is null where its job sets none.
   - a 5-node job with one steward (it runs on the job script's node) drew as one node ("1 node heard") → "1 of 5
     reporting" and 4 rows "not sampled", with why ("its steward samples only the node its job script runs on") —
     apart from "no report" (a steward heard that went quiet) and never read as idle. A record with no steward heard

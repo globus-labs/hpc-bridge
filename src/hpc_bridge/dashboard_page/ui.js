@@ -34,7 +34,7 @@ const S = Object.assign({}, DEFAULTS);
 function readHash() {
   const p = new URLSearchParams(location.hash.slice(1));
   for (const k of Object.keys(DEFAULTS)) S[k] = p.has(k) ? p.get(k) : DEFAULTS[k];
-  if (!WINDOWS[S.w]) S.w = "1h";
+  if (!own(WINDOWS, S.w)) S.w = "1h";
 }
 function writeHash() {
   const p = new URLSearchParams();
@@ -256,7 +256,8 @@ function phaseWords(h) {
 function staleWords(h) {
   if (h.kind !== "job" || !h.live) return "";
   if (h.lastRead == null) return "not read yet";
-  return AT - h.lastRead > 900 ? "last read " + agoSec(h.lastRead) : "";
+  if (AT - h.lastRead <= 900) return "";
+  return (h.seenBy === "adoption" ? "seen when adopted " : "last read ") + agoSec(h.lastRead);
 }
 function sinceWords(h) {
   const what = h.sinceWhat === "started" ? "running since" : h.sinceWhat === "up" ? "up since"
@@ -364,13 +365,14 @@ function boot(page) {
   drawerEl = el("aside", {class: "drawer", "aria-label": "Job detail"});
   document.body.append(wrap, scrimEl, drawerEl, tipEl, hatchDefs());
   applyTheme(t);
-  renderMain();
-  renderDrawer();
+  // the listeners first: whatever one render meets, the page still answers a hash change, Escape and a resize
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { applyTheme(theme); renderMain(); renderDrawer(); });
   let rt = 0;
   addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { renderMain(); renderDrawer(); }, 120); });
   addEventListener("keydown", (e) => { if (e.key === "Escape" && S.h) setState({h: "", n: "", m: ""}, "drawer"); });
   addEventListener("hashchange", () => { readHash(); renderMain(); renderDrawer(); });
+  renderMain();
+  renderDrawer();
 }
 function hatchDefs() {
   return sv("svg", {width: 0, height: 0, style: "position:absolute", "aria-hidden": "true"},
