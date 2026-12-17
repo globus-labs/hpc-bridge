@@ -46,7 +46,15 @@ the job has ended.
   `exit` (the exit code of your work) and `ending` (why it is ending: `end`, `walltime`, `signal` or `script_exited`,
   with the signal and when it came). Its answers to hpc-bridge's status calls carry the same facts: how long it has run
   and has left, the exit code, the reason it is ending.
-- **With node telemetry, about once a minute,** a `sample` of numbers only (about 0.5 KB, plus about 50 bytes a GPU):
+- **With node telemetry, about once a minute,** a `sample` of numbers only (about 0.5 KB, plus about 50 bytes a GPU).
+  In the words the node-health page and `hpc-bridge dashboard --help` use:
+
+> Each steward samples once a minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup);
+> the node's CPU count and memory size; and the utilisation and memory of the job's own GPUs, never another job's
+> (none where they cannot be told apart). The node's own CPU, load and memory use go only where the job's cgroup
+> cannot be read. Numbers only: no path, user name, process name or command.
+
+  Field by field:
 
 | Field | What |
 |---|---|
@@ -86,12 +94,16 @@ Claude Code's `settings.json`, or your other MCP host's settings for the server 
 each session runs a server of its own — and restart them: hpc-bridge reads both when it starts. A server still running
 with them on keeps going as it was.
 
-A change applies to jobs and blocks started after that. Stewards already running keep reporting until their jobs end.
-With telemetry turned off, they stop sampling within a minute of the next time hpc-bridge installs its steward settings
-on that facility: on an SSH route, its next job or block there; on a facility endpoint, its next session block (a
-campaign's pool never does). Until then they sample until their jobs end, and a server with telemetry off keeps
-nothing they send. Samples already kept on your machine expire after 7 days. `hpc-bridge dashboard --help` and the page
-itself say the same.
+A change applies to jobs and blocks started after that; stewards already running keep reporting their events until
+their jobs end. For the samples, in the words the node-health page and `hpc-bridge dashboard --help` use:
+
+> Node telemetry is on by default, with the stewards it rides. To turn node telemetry off, set HPC_BRIDGE_TELEMETRY=0
+> in the environment of every hpc-bridge server you run (each MCP server's) and restart them; HPC_BRIDGE_STEWARDS=0
+> turns it off with the stewards it rides. A server with it off keeps no sample (one still on, bound to the same
+> endpoint, would). Stewards already running on compute nodes stop sampling within a minute of the next install on
+> their facility, which rewrites its counterpart.json without the sampling period (an SSH route's next steward
+> placement, or a facility endpoint's next session block), else when their jobs end; what they send meanwhile is never
+> kept by a server with it off. Samples already kept expire after 7 days.
 
 With stewards off, hpc-bridge still closes the mailboxes an earlier session's stewards left once their jobs have
 ended; it reads no steward and sends nothing else.

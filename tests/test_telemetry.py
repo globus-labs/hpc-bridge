@@ -164,6 +164,16 @@ def test_the_page_and_the_command_s_help_say_how_to_turn_telemetry_off(capsys):
         "sampleWords"]                                                              # …and on the page
 
 
+def test_the_user_page_quotes_the_off_and_sample_words_exactly():
+    """docs/user/stewards.md quotes config.TELEMETRY_OFF_WORDS and TELEMETRY_SAMPLE_WORDS word for word (the review of
+    #390: never a paraphrase that drifts from what the page and `--help` say)."""
+    page = (Path(server.__file__).resolve().parents[2] / "docs" / "user" / "stewards.md").read_text()
+    flat = " ".join(line.removeprefix(">").strip() for line in page.splitlines())
+    flat = " ".join(flat.split())
+    for words in (config.TELEMETRY_OFF_WORDS, config.TELEMETRY_SAMPLE_WORDS):
+        assert " ".join(words.split()) in flat, words[:60]
+
+
 # ---- both settings: counterpart.json -------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("stewards_on", [False, True], ids=["stewards-off", "stewards-on"])
