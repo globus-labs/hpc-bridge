@@ -50,7 +50,7 @@ until hpc-bridge on your machine reads them.
 | `job_oom_kills` | how many times the job's memory limit killed a process (out-of-memory kills) |
 | `gpus` | for each GPU the job can see (at most 16): `util` (utilisation, %), `mem` and `total` (memory used and total, MB) |
 | `ncpu`, `mem_total_mb` | the node's size: how many CPUs and how much memory it has |
-| `node_cpu_pct`, `load1`, `mem_used_mb` | the whole node's CPU use (%), 1-minute load average and memory in use: sent only when your job's own figures cannot be read, and then marked as the node's (on a shared node they include other users' work) |
+| `node_cpu_pct`, `load1`, `mem_used_mb` | the whole node's CPU use (%), 1-minute load average and memory in use: sent only when your job's own figures cannot be read, and then `unknown` lists `cgroup` (on a shared node they include other users' work) |
 | `unknown` | which parts could not be read: `node`, `cgroup`, `gpu`, `sample` |
 | `period_s` | how often it samples, in seconds |
 
@@ -78,5 +78,7 @@ whether or not a steward reports. A facility that would rather have none can ask
 
 `false`, `no` and `off` work as well as `0`. Set it in the `env` block of Claude Code's `settings.json` (or your other
 MCP host's settings for the server, [Other MCP hosts](other-hosts.md)) and restart the session: hpc-bridge reads both
-when it starts. A change applies to jobs and blocks started after that. Work already running, and a steward process
-already running on a node, carry on as they started until they end.
+when it starts. A change applies to jobs and blocks started after that. Stewards already running keep reporting until
+their jobs end; with telemetry turned off they stop sampling within a minute of hpc-bridge's next job or block on that
+facility (it rewrites the facility's steward settings), and hpc-bridge keeps no sample they send meanwhile. Samples
+already kept on your machine expire after 7 days. `hpc-bridge dashboard --help` and the page itself say the same.

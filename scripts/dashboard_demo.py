@@ -15,6 +15,7 @@ Every name in it is made up (nodes c1001, g0401…; scheduler jobs 482113…; fa
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import random
 import sys
@@ -141,7 +142,7 @@ def build(state_dir: Path, now: float, *, seed: int = 7) -> dict[str, str]:
     request = f"blk-{_hex(r, 8)}"
     led.record_block(eid, request, facility="demo-cluster", entry=None, mep=False, scheduler="slurm",
                      uec_hash=_hex(r, 16), partition="debug", account=None, walltime_s=4 * 3600.0, session=session,
-                     owner_host="demo-laptop", owner_pid=1, owner_start=None, now=b_up - 120)
+                     owner_host="demo-laptop", owner_pid=1, owner_start=None, nodes=1, now=b_up - 120)
     led.block_up(eid, request, "2001", at=b_up)
     refs["block"] = f"{eid}/{request}"
 
@@ -339,9 +340,10 @@ def build_fleet(state_dir: Path, now: float, *, seed: int = 20261216) -> dict[st
             led.reserve_job(envelope(fac, unit), ref, session=session, worst_case=n * per_node * 8, nodes=1,
                             tasks=n, array_spec=f"0-{n - 1}" if n > 1 else None, partition=part, state="running",
                             native_id=native, now=began - 60, cores=ncpu, gpus=g, walltime_s=8 * 3600.0,
-                            rate=n * per_node, scheduler="slurm")
+                            rate=per_node, scheduler="slurm")   # a job's rate is per task (jobs.Spec.rate)
             led.update_job(ref, sched_state="RUNNING", meter_source="sacct", charged=round(n * per_node * hours, 2),
-                           committed=round(n * per_node * max(0.0, 8 - hours), 2), metered_at=now - 90)
+                           committed=round(n * per_node * max(0.0, 8 - hours), 2), metered_at=now - 90,
+                           array_counts=json.dumps({"RUNNING": n}) if n > 1 else "{}")
         elif kind == "campaign":
             ref = f"cmp-{_hex(r)}"
             job = f"job-{_hex(r)}"
@@ -360,7 +362,7 @@ def build_fleet(state_dir: Path, now: float, *, seed: int = 20261216) -> dict[st
             led.record_block(eid, request, facility=fac, entry=None, mep=False, scheduler="slurm",
                              uec_hash=_hex(r, 16), partition=part, account=None, walltime_s=12 * 3600.0,
                              session=session, owner_host="demo-laptop", owner_pid=1, owner_start=None,
-                             now=began - 120)
+                             nodes=n, now=began - 120)
             led.block_up(eid, request, native, at=began)
             ref = f"{eid}/{request}"
         refs[sid] = ref

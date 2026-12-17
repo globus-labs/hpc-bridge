@@ -138,6 +138,19 @@ def telemetry() -> bool:
 _SAID_INVALID_TELEMETRY: set[str] = set()
 
 
+# How to turn node telemetry off, as the page and `hpc-bridge dashboard --help` say it (hpc_bridge.dashboard): here, so
+# the variables are named in one module only. Its claims are the code's: the server reads the flag once at its start
+# (`telemetry`); with it off no sample is kept (telemetry.sample_of) and the next install leaves `telemetry_s` out of
+# the facility home's counterpart.json (node_install.node_config); a running node process reads that file again at
+# each sampling tick (counterpart.TelemetrySwitch); samples kept expire after telemetry.KEEP_S (7 days).
+TELEMETRY_OFF_WORDS = (
+    "To turn node telemetry off, set HPC_BRIDGE_TELEMETRY=0 where hpc-bridge's server starts (its MCP server's "
+    "environment) and restart it; HPC_BRIDGE_STEWARDS=0 turns it off with the stewards it rides. From then on no "
+    "sample is kept. Stewards already running on compute nodes stop sampling within a minute of the next steward "
+    "placement on their facility (its install rewrites the facility's counterpart.json without the sampling period), "
+    "else when their jobs end; what they send meanwhile is never kept. Samples already kept expire after 7 days.")
+
+
 def _test_number(name: str) -> float | None:
     """A TEST-ONLY knob's positive number, or None (unset, empty, or not a positive number)."""
     v = env(name)

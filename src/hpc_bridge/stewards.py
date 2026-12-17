@@ -90,6 +90,7 @@ SILENT_S = 90.0               # 3 × the steward's 30 s heartbeat: silence count
 HEARD_SKEW_S = 900.0          # `current`'s allowance for the steward's clock against ours: a node clock 15 min off
                               # still counts a live steward (review round 2: at 120 s, ~3 min behind lost `end()`)
 READ_S = 3.0                  # status(job-…)'s read of its mailbox, and close_ended's last read
+READ_FAIR_S = 2.0             # a read that times out with less than this to run proves nothing (an idle listen is 1 s)
 ASK_S = 3.0                   # status(job-…)'s `status()` call to a steward it heard start: the only "running" there is
 STATUS_S = 6.0                # all a status(job-…) spends on its steward — the read, the ask, the close — at most
 CLOSE_BUDGET_S = 10.0        # one close_ended sweep, at most: what it did not reach waits for the next
@@ -156,6 +157,11 @@ class Local:
     rotating: set[str] = field(default_factory=set)          # facility endpoints with a rotation on its way
     refreshing: Any = field(default=None, repr=False)         # the login refresh in flight (`_token`): one at a time
     telemetry: Any = None                                     # the telemetry's read loop (hpc_bridge.telemetry)
+    pruned_at: float | None = None                            # its last prune of the samples (monotonic)
+    # the telemetry loop's per-box state: (kind, ref) -> (failures in a row, monotonic time before which it waits), and
+    # the boxes whose mailbox the exchange said is gone (never read again by that loop)
+    read_backoff: dict[tuple[str, str], tuple[int, float]] = field(default_factory=dict)
+    read_gone: set[tuple[str, str]] = field(default_factory=set)
 
 
 def local(app: AppCtx) -> Local:
@@ -1482,8 +1488,30 @@ def clean(ev: Any) -> dict[str, Any] | None:
 async def read(app: AppCtx, kind: str, ref: str, *, budget_s: float = READ_S) -> bool | None:
     """The record's mailbox, read (bounded by `budget_s`): each event kept in the ledger the moment it is read
     (Ledger.hear: a duplicate dropped by agent and seq). True: the read succeeded (`read_at`); False: it failed
-    (`read_error` says why), the mailbox gone from the exchange included; None: no open mailbox to read."""
-    return {"read": True, "failed": False, "gone": False, "none": None}[await _read(app, kind, ref, budget_s=budget_s)]
+    (`read_error` says why), the mailbox gone from the exchange included, or it was not tried for want of a token
+    (`no_token`); None: no open mailbox to read."""
+    return {"read": True, "failed": False, "gone": False, "no_token": False, "cut": False,
+            "none": None}[await _read(app, kind, ref, budget_s=budget_s)]
+
+
+async def read_how(app: AppCtx, kind: str, ref: str, *, budget_s: float = READ_S) -> str:
+    """`read`, saying how it went (`_read`'s word: read, failed, gone, no_token, cut, none): the telemetry loop's
+    backoff reads it."""
+    return await _read(app, kind, ref, budget_s=budget_s)
+
+
+async def _no_token(app: AppCtx, wait_s: float) -> str | None:
+    """Why this process may not reach the exchange now — `_token`'s verdict (`consent`: no token at all) — or None:
+    it holds a token (refreshed from the login when short, as `_token` does), one still good past `wait_s` from now
+    though short of the hour's margin, or the exchange needs none. With no token, no call is made: Academy's client
+    would run its own login in its place (exchange.guard_login refuses it all the same)."""
+    _tok, why = await _token(app, _margin(), wait_s=wait_s)
+    if why is None:
+        return None
+    held = local(app).token
+    if why == "token_short" and held is not None and (held[1] is None or float(held[1]) > _now() + wait_s + 5.0):
+        return None   # short of the margin, still good for this call
+    return why
 
 
 def _gone(exc: BaseException) -> bool:
@@ -1498,7 +1526,11 @@ def _gone(exc: BaseException) -> bool:
 
 async def _read(app: AppCtx, kind: str, ref: str, *, budget_s: float) -> str:
     """`read`, saying how it went: "read", "failed", "gone" (the mailbox is terminated or unknown on the exchange: a
-    close cut off after its terminate, before its box was closed), or "none" (no open mailbox to read)."""
+    close cut off after its terminate, before its box was closed), "no_token" (not tried: this process holds no
+    exchange token — said in `read_error`, never a call that would make Academy log in), "cut" (it ran out of a budget
+    under READ_FAIR_S — what was left of its caller's time: a telemetry pass's limit, a slow token refresh —, which
+    proves nothing of the mailbox: nothing recorded), or "none" (no open mailbox to read). A read cancelled from
+    outside records nothing either (the cancel goes on)."""
     led = batch.ledger_if_any(app)
     if led is None:
         return "none"
@@ -1506,24 +1538,33 @@ async def _read(app: AppCtx, kind: str, ref: str, *, budget_s: float) -> str:
     if box is None or not box.get("mailbox") or box.get("closed_at") is not None:
         return "none"
     deadline = time.monotonic() + budget_s
-    await _token(app, _margin(), wait_s=budget_s)   # the login's, when the client's is short
+    if (why := await _no_token(app, budget_s / 2)) is not None:   # the login's, when the client's is short
+        led.read_result(kind, ref, ok=False, error=f"not read: no exchange token here ({why})", now=_now())
+        return "no_token"
     ex = exchange.exchange_of(app)
     if box.get("exchange") and box["exchange"] != ex.url:
         led.read_result(kind, ref, ok=False, error=f"its mailbox is on another exchange ({box['exchange']})",
                         now=_now())
         return "failed"
 
+    samples: list[tuple[dict[str, Any], float]] = []
+
     def keep(ev: Any) -> None:
         if (got := clean(ev)) is not None:
-            led.hear(kind, ref, got, _now())
-        else:   # a steward's `sample` (telemetry on): kept apart, never a steward's evidence
-            telemetry.keep(app, led, kind, ref, ev, _now())
+            led.hear(kind, ref, got, _now())   # evidence: kept the moment it is read
+        elif (s := telemetry.sample_of(app, ev)) is not None:   # a steward's `sample` (telemetry on): kept apart,
+            samples.append((s, _now()))                         # never evidence — all of the read's in one write
 
     spend = max(0.1, deadline - time.monotonic())   # what is left of the budget: the read's hard bound
     try:   # its own budget a second short of that, so a read that ends on time is never cut
-        await asyncio.wait_for(_maybe(ex.read_events(str(box["mailbox"]), keep, budget_s=max(0.1, spend - 1.0))),
-                               spend)
+        try:
+            await asyncio.wait_for(_maybe(ex.read_events(str(box["mailbox"]), keep, budget_s=max(0.1, spend - 1.0))),
+                                   spend)
+        finally:   # taken off the exchange: kept, however the read ended (a cancel included)
+            telemetry.keep_samples(led, kind, ref, samples)
     except Exception as exc:  # noqa: BLE001 - a read that failed is no evidence of silence: said, and tried again
+        if isinstance(exc, TimeoutError) and spend < READ_FAIR_S:
+            return "cut"   # out of what its caller had left, not of a fair read's time: what it read is kept
         led.read_result(kind, ref, ok=False, error=_why(exc), now=_now())
         return "gone" if _gone(exc) else "failed"
     led.read_result(kind, ref, ok=True, now=_now())
@@ -1560,7 +1601,8 @@ async def ask(app: AppCtx, kind: str, ref: str, *, budget_s: float | None = None
     if newest is None or next(r for r in rows if r["agent"] == newest)["state"] != "up":
         return {}
     deadline = time.monotonic() + budget
-    await _token(app, _margin(), wait_s=budget)   # the login's, when the client's is short
+    if await _no_token(app, budget / 2) is not None:   # the login's, when the client's is short; none: no call
+        return {}
     ex = exchange.exchange_of(app)
     left = deadline - time.monotonic()
     if left <= 0.1:

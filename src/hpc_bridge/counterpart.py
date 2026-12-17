@@ -50,6 +50,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import signal
@@ -113,6 +114,7 @@ IDENTITY_VARS = ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID", "S
 TELEMETRY_KEY = "telemetry_s"   # counterpart.json: the period of the samples; absent (the default), none are taken
 TELEMETRY_MIN_S = 30.0     # the rate limit: a sample at most this often, whatever counterpart.json asks
 TELEMETRY_MAX_S = 3600.0
+TELEMETRY_LOOK_S = 60.0    # with no period, counterpart.json is looked at again this often (telemetry turned on)
 SAMPLE_S = 10.0            # one whole sample, at most (it runs in a thread): past it, the sample says `unknown`
 SAMPLE_CMD_S = 5.0         # nvidia-smi, at most
 GPU_BACKOFF_S = 300.0      # an nvidia-smi that failed or ran past its bound is not run again for this long
@@ -1281,6 +1283,10 @@ def steward_of(req: Mapping[str, Any], *, host: str, clock: Callable[[], float] 
 
 SAMPLE_FIELDS = ("period_s", "node_cpu_pct", "load1", "ncpu", "mem_total_mb", "mem_used_mb", "job_cpu_used",
                  "job_cpus", "job_mem_mb", "job_mem_limit_mb", "job_oom_kills", "gpus", "unknown")
+# The node's own use — on a shared node, other users' work as well: sent only as a fallback, where the job's own cgroup
+# cannot be read (its sample then names `cgroup` unknown: these are node-wide). The node's size (`ncpu`,
+# `mem_total_mb`) describes nobody's work and always goes.
+NODE_WIDE = ("node_cpu_pct", "load1", "mem_used_mb")
 _JOB_CGROUP = re.compile(r"^job_[0-9]+$")   # Slurm's job-level cgroup: every step of the job is under it
 # PBS's cgroup hook (and Torque's): a directory named by the job's id under its own parent (`pbs_jobs.service/jobid/`,
 # `pbspro/`, `torque/`)
@@ -1585,7 +1591,9 @@ class NodeSampler:
         process's agents), the job's cgroup, and its GPUs — the GPUs nvidia-smi lists are those THIS process's
         cgroup may see, so they are the job's only when the job's cgroup is this process's own (a node's shared
         process serving another job's steward sees the job's that carries it: `gpu` is then unknown). `unknown`
-        names what could not be read (`node`, `cgroup`, `gpu`). Never raises."""
+        names what could not be read (`node`, `cgroup`, `gpu`). The node's own use (NODE_WIDE: on a shared node,
+        other users' work too) goes only where the job's cgroup could not be read — node-wide numbers in its place,
+        said by `cgroup` in `unknown`. Never raises."""
         unknown: list[str] = []
         try:
             node = self.node(period / 2)
@@ -1599,6 +1607,8 @@ class NodeSampler:
             job, read = {}, False
         if not read:
             unknown.append("cgroup")
+        else:   # the job's own numbers were read: nothing of the rest of the node's use is sent
+            node = {k: v for k, v in node.items() if k not in NODE_WIDE}
         gpus: list[dict[str, Any]] | None = None
         try:
             mine, theirs = self.job_cgroup(self.me), self.job_cgroup(pid)
@@ -1627,15 +1637,88 @@ def node_sampler() -> NodeSampler:
         return _SAMPLER[0]
 
 
+class SampleRounds:
+    """One sampling ROUND for every steward of this process that asks at once (the readiness review's L4: an array's
+    tasks packed onto one node, each its own agent of the node's shared process, all waking on the same tick — two
+    sample threads a process lost 28 of 32 of them). The agents' loops share the process's ticks (`until_tick`), so
+    they ask together; the first ask starts one thread (one of the process's SAMPLE_THREADS slots) that takes every
+    ask waiting — and every ask that comes while it works, in its next pass — reading the node once (its numbers kept
+    for half a period) and each job's own cgroup, then hands each its sample. A thread stuck in a read for SAMPLE_S
+    (a wedged GPU) no longer counts: the next ask starts another, while a slot is free; none free, unknown at once."""
+
+    def __init__(self, sampler: NodeSampler) -> None:
+        self.sampler = sampler
+        self._lock = threading.Lock()
+        self._pending: list[tuple[Steward, float, Callable[[dict[str, Any]], None]]] = []
+        self._fresh: dict[object, float] = {}   # each serving thread → until when its current read counts as live
+
+    def ask(self, st: Steward, period: float, deliver: Callable[[dict[str, Any]], None]) -> bool:
+        """`st`'s sample joins the round being taken, or starts one; `deliver` gets it (on that thread). False — no
+        thread could take it (every slot held by a stuck one): unknown at once."""
+        entry = (st, period, deliver)
+        with self._lock:
+            self._pending.append(entry)
+            now = time.monotonic()
+            if any(until > now for until in self._fresh.values()):
+                return True   # a thread at work takes it in its next pass
+            if not _SAMPLE_SLOTS.acquire(blocking=False):
+                self._pending.remove(entry)
+                return False
+            me = object()
+            self._fresh[me] = now + SAMPLE_S
+        try:
+            threading.Thread(target=self._serve, args=(me,), name="hpcb-sample", daemon=True).start()
+        except RuntimeError:
+            with self._lock:
+                self._fresh.pop(me, None)
+                if entry in self._pending:
+                    self._pending.remove(entry)
+            _SAMPLE_SLOTS.release()
+            return False
+        return True
+
+    def _serve(self, me: object) -> None:
+        while True:
+            with self._lock:
+                if not self._pending:   # nothing more: this thread ends, its slot free
+                    self._fresh.pop(me, None)
+                    _SAMPLE_SLOTS.release()
+                    return
+                batch, self._pending = self._pending, []
+            for st, period, deliver in batch:
+                with self._lock:
+                    self._fresh[me] = time.monotonic() + SAMPLE_S
+                try:
+                    got = self.sampler.sample(st.parent, period)
+                except BaseException:  # noqa: BLE001 - telemetry never ends a steward
+                    got = {"period_s": period, "unknown": ["sample"]}
+                try:
+                    deliver(got)
+                except Exception:  # noqa: BLE001 - its asker gone (its loop closed): nobody waits for it
+                    pass
+
+
+_ROUNDS_LOCK = threading.Lock()
+
+
+def rounds_of(sampler: NodeSampler) -> SampleRounds:
+    """`sampler`'s rounds (one per sampler: the process's one, `node_sampler`)."""
+    with _ROUNDS_LOCK:
+        got = getattr(sampler, "_rounds", None)
+        if got is None:
+            got = SampleRounds(sampler)
+            sampler._rounds = got   # type: ignore[attr-defined]
+        return got
+
+
 async def sampled(sampler: NodeSampler, st: Steward, period: float) -> dict[str, Any]:
     """One sample for steward `st`'s job, bounded by SAMPLE_S: one that failed or ran past it says `unknown`
-    (`sample`), never the steward's end. It runs on a DAEMON thread of its own, never the event loop's default
+    (`sample`), never the steward's end. It is taken in its sampler's round (`SampleRounds`: every steward of the
+    process asking at once, one thread, the node read once) on a DAEMON thread, never the event loop's default
     executor — which the steward's calls (`serve`: status, end) and its exchange client's name lookups need — and at
-    most SAMPLE_THREADS run at once (none free: unknown at once), so a reader stuck for good (a wedged GPU) costs one
-    thread and holds nothing else up, and never keeps the process from exiting."""
+    most SAMPLE_THREADS such threads run at once (none free: unknown at once), so a reader stuck for good (a wedged
+    GPU) costs one thread and holds nothing else up, and never keeps the process from exiting."""
     unknown = {"period_s": period, "unknown": ["sample"]}
-    if not _SAMPLE_SLOTS.acquire(blocking=False):
-        return unknown
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[dict[str, Any]] = loop.create_future()
 
@@ -1643,27 +1726,76 @@ async def sampled(sampler: NodeSampler, st: Steward, period: float) -> dict[str,
         if not fut.done():
             fut.set_result(r)
 
-    def work() -> None:
-        try:
-            r = sampler.sample(st.parent, period)
-        except BaseException:  # noqa: BLE001 - telemetry never ends a steward
-            r = unknown
-        finally:
-            _SAMPLE_SLOTS.release()
+    def deliver(r: dict[str, Any]) -> None:
         try:
             loop.call_soon_threadsafe(done, r)
         except RuntimeError:   # the loop has closed: nobody waits for it
             pass
 
-    try:
-        threading.Thread(target=work, name="hpcb-sample", daemon=True).start()
-    except RuntimeError:
-        _SAMPLE_SLOTS.release()
+    if not rounds_of(sampler).ask(st, period, deliver):
         return unknown
     try:
         return await asyncio.wait_for(asyncio.shield(fut), SAMPLE_S)
     except Exception:  # noqa: BLE001 - past its bound: unknown; the thread finishes (or not) on its own
         return unknown
+
+
+_PHASE = random.random() * 3600.0   # this process's tick phase: its agents sample together, other nodes' at other times
+
+
+def until_tick(period: float, now: float | None = None) -> float:
+    """Seconds to this process's next sampling tick (every `period`, at a phase of its own): its agents wake together,
+    so a round serves them all (`SampleRounds`), while other processes — other nodes — push at other moments. Never
+    under half a period (a first wait just short of a tick skips to the next, so no two samples come close)."""
+    t = time.monotonic() if now is None else now
+    w = period - ((t - _PHASE) % period)
+    return w + period if w < period / 2 else w
+
+
+class TelemetrySwitch:
+    """counterpart.json's sampling period, read again whenever the file changes (one `stat` a look; the readiness
+    review's opt-out lag: a long-lived node process read it once). Its install rewrites it — leaving `telemetry_s` out
+    once hpc-bridge's telemetry is off — and a running steward then stops sampling at its next tick; one turned back on
+    starts again. A file that cannot be read keeps the period it had."""
+
+    def __init__(self, path: str, period: float | None) -> None:
+        self.path = path
+        self._period = period
+        self._sig: tuple[int, int, int] | None = self._signature()
+
+    def _signature(self) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    def period(self) -> float | None:
+        """The period now (None: no samples)."""
+        sig = self._signature()
+        if sig is not None and sig != self._sig:
+            try:
+                with open(self.path) as fh:
+                    cfg = json.loads(fh.read(READ_MAX))
+                if isinstance(cfg, dict):
+                    self._period = telemetry_period(cfg)
+                    self._sig = sig
+            except (OSError, ValueError):
+                pass   # half written, or gone a moment: the period it had, and read again at the next look
+        return self._period
+
+
+_SWITCHES: dict[str, TelemetrySwitch] = {}
+
+
+def telemetry_switch(period: float | None, path: str | None = None) -> TelemetrySwitch:
+    """This process's switch on counterpart.json (`path`: the facility home's), started at `period` (what the process
+    read at its start)."""
+    where = path or os.path.join(HOME, "counterpart.json")
+    with _SAMPLER_LOCK:
+        if where not in _SWITCHES:
+            _SWITCHES[where] = TelemetrySwitch(where, period)
+        return _SWITCHES[where]
 
 
 # ================================================================================================================
@@ -2261,23 +2393,35 @@ def steward_agent(st: Steward, watch: CredentialWatch, slot: Slot) -> Any:   # p
 
         @loop
         async def take_samples(self, shutdown: asyncio.Event) -> None:
-            """The telemetry role (counterpart.json's `telemetry_s`; none: this loop only waits for the end): once a
-            period, one bounded sample of its node and its job (`sampled`), pushed as a heartbeat is — its `seq` taken
-            under the send lock, the push outside it, once, bounded, never resent. Nothing is sampled past its
-            terminal event, and nothing here holds the steward up: the loop ends with the agent, and a sample that
-            fails is said `unknown`, never raised."""
-            period = st.telemetry_s
-            if period is None:
-                await shutdown.wait()
-                return
+            """The telemetry role (counterpart.json's `telemetry_s`, read again whenever the file changes:
+            `TelemetrySwitch`; none: no samples, and it looks again every TELEMETRY_LOOK_S): at each of the process's
+            ticks (`until_tick`: every agent of the process together), one bounded sample of its node and its job
+            (`sampled`, in the process's one round), pushed as a heartbeat is — its `seq` taken under the send lock,
+            the push outside it, once, bounded, never resent. Nothing is sampled past its terminal event, and nothing
+            here holds the steward up: the loop ends with the agent, and a sample that fails is said `unknown`, never
+            raised."""
+            switch = telemetry_switch(st.telemetry_s)
             sampler = node_sampler()
-            await sampled(sampler, st, period)   # primes the job's CPU time: the first sample sent has its use
+            primed = False
             while not shutdown.is_set():
+                period = switch.period()
+                if period is None:   # telemetry off (or turned off since): no sample; look at the file again later
+                    primed = False
+                    try:
+                        await asyncio.wait_for(shutdown.wait(), TELEMETRY_LOOK_S)
+                        return
+                    except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
+                        continue
+                if not primed:   # primes the job's CPU time: the first sample sent has its use
+                    await sampled(sampler, st, period)
+                    primed = True
                 try:
-                    await asyncio.wait_for(shutdown.wait(), period)
+                    await asyncio.wait_for(shutdown.wait(), until_tick(period))
                     return
                 except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
                     pass
+                if switch.period() is None:
+                    continue
                 try:
                     body = await sampled(sampler, st, period)
                     async with self._sending:

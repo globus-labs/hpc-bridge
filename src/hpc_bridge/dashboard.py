@@ -10,7 +10,10 @@ idle-while-billed accrued on the right; one crosshair through every row; a holde
 small multiples (one axis each, one shared time axis) in a drawer; one time-window control and one filter row
 (facility, holder kind, flag). The health data is the stewards' samples (hpc_bridge.telemetry.timeline: per-minute
 series per node, a gap kept a gap); what holds each node and what it bills is the ledger's, as `telemetry.view` joins
-it — never understated. It READS the ledger only: it writes no row and reaches no facility.
+it — never understated. It reaches no facility and no exchange. Its writes to the ledger are two: opening it
+(`Ledger.open` adds any table or column an earlier build's file lacks) and the samples' prune (`telemetry.prune`:
+none older than 7 days); it writes no other row. The page and `--help` say how to turn telemetry off
+(config.TELEMETRY_OFF_WORDS).
 
 The page's code is in `dashboard_page/` (ported from the design mockup: `data.js` reads the embedded data, `ui.js`,
 `wall.js`, `page.js`, `core.css`); this module embeds it with the data. `hpc-bridge dashboard [--state-dir DIR] [--out
@@ -56,7 +59,9 @@ def render(payload: dict[str, Any], *, note: str | None = None, source: str = ""
     goes in by textContent (its script's own rule), and the data rides inside one JSON script element (`script_json`).
     `note`: a line in the top bar (the demo's: its samples are simulated). `source`: where the data came from (the
     ledger's path, the home directory written `~`). `refresh_s`: the page reloads itself (served)."""
-    data = dict(payload, note=note, source=source)
+    from .config import TELEMETRY_OFF_WORDS
+
+    data = dict(payload, note=note, source=source, optOut=TELEMETRY_OFF_WORDS)
     js = "\n".join(f"/* ---- {name} ---- */\n" + _asset(name) for name in PAGE_JS)
     refresh = f'<meta http-equiv="refresh" content="{int(refresh_s)}">' if refresh_s else ""
     return ("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -84,7 +89,8 @@ def _home_short(path: Path) -> str:
 
 def page(state_dir: Path, *, hours: float, note: str | None = None, refresh_s: int | None = None,
          now: float | None = None) -> str:
-    """The page from the ledger in `state_dir` (which must exist: it is never created just to look)."""
+    """The page from the ledger in `state_dir` (which must exist: it is never created just to look). Samples past
+    their 7 days are pruned first (`telemetry.prune`: they expire even where no server reads any more)."""
     from .ledger import Ledger
 
     path = state_dir / "ledger.sqlite3"
@@ -93,6 +99,7 @@ def page(state_dir: Path, *, hours: float, note: str | None = None, refresh_s: i
     led = Ledger.open(state_dir)
     try:
         t = time.time() if now is None else now
+        telemetry.prune(led, t)
         return render(telemetry.timeline(led, t, minutes=round(hours * 60)), note=note,
                       source=f"ledger {_home_short(path)}", refresh_s=refresh_s)
     finally:
@@ -125,7 +132,7 @@ def serve(state_dir: Path, *, port: int, hours: float, note: str | None = None) 
                 code = 200
             except Exception as exc:  # noqa: BLE001 - said on the page, never a traceback
                 empty = {"v": 1, "now": time.time() // 60 * 60, "T": round(hours * 60), "facilities": [], "kinds": [],
-                         "holders": [], "unheard": [], "rules": telemetry.timeline_rules()}
+                         "holders": [], "rules": telemetry.timeline_rules()}
                 body = render(empty, note=f"The ledger could not be read: {type(exc).__name__}").encode()
                 code = 500
             self.send_response(code)
@@ -143,9 +150,12 @@ def serve(state_dir: Path, *, port: int, hours: float, note: str | None = None) 
 
 def main(argv: list[str] | None = None) -> int:
     """`hpc-bridge dashboard`: 0 once written (or served until Ctrl-C), 1 when there is no ledger to read."""
+    from .config import TELEMETRY_OFF_WORDS
+
     p = argparse.ArgumentParser(prog="hpc-bridge dashboard", description=(
         "Write the node telemetry page: what the stewards on the nodes sampled, joined with what hpc-bridge's ledger "
-        "says holds each node and what it bills. It reads the ledger only."))
+        "says holds each node and what it bills. It reaches no facility; it drops samples older than 7 days and "
+        "writes nothing else to the ledger."), epilog=TELEMETRY_OFF_WORDS)
     p.add_argument("--state-dir", default=None, help="hpc-bridge's state directory (its HPC_BRIDGE_STATE_DIR)")
     p.add_argument("--out", default=None, help="the HTML file to write (default: <state dir>/dashboard.html)")
     p.add_argument("--hours", type=float, default=DEFAULT_HOURS, help="how far back the page looks (default 3)")
