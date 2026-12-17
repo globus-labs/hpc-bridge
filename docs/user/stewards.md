@@ -75,6 +75,31 @@ the node-health page.
 **What is never sent:** no file contents, no command output, no credentials. No file path, user name, command line or
 environment variable is ever sent either.
 
+## The node-health page
+
+`hpc-bridge dashboard` writes it (`--serve` serves it on `127.0.0.1`, rebuilt each minute). It reads hpc-bridge's
+state on your machine only: it reaches no facility, and changes nothing.
+
+- **One line** says what runs now, the nodes it holds and how many report, and what it bills now, an hour.
+- **One row per job** (or block, or campaign): where it runs (facility · queue), its nodes ("1 of 5 reporting"), its
+  state, since when (your local time), its rate, its CPU and GPU now, its memory's peak in the window, a flag, and a
+  small strip of the window where samples exist. A row opens the job's page: one sentence, a note on anything that
+  matters, one chart (a row per node, a cell per minute), and the ids behind "Ids and the ledger's words".
+- **Not sampled** (an empty outlined row): no steward samples that node. A job's steward runs on the node its job
+  script starts on, so a 5-node job has one node sampled and four not. Not sampled is not idle: nothing is known of
+  those nodes.
+- **No report** (grey hatch): a steward was heard there and has sent nothing for 3 minutes. Unknown, not idle; the
+  job still bills.
+- **Ended, not confirmed** (a collapsed group): a job last read running whose walltime has run out since. It cannot
+  still run, so it is in no figure of now, but the scheduler has not said how it ended; the page says when it was
+  last read. A job still within its walltime but last read more than 15 minutes ago says "last read 3 h ago":
+  hpc-bridge reads the scheduler only while a session runs.
+- **Node CPU, Node memory:** where the job's own cgroup cannot be read, the figures are the whole node's, and say so.
+- **On a node your job holds whole** (whole nodes: PBS `place=excl`, Slurm `--exclusive`), every GPU of the node is the
+  job's, so its GPUs are sampled and counted as billed.
+- **Flags:** ◐ GPU (or CPU) idle while billed — every GPU under 10 % (or the job's CPUs under 5 %, its GPUs quiet) for
+  5 samples in a row; ▲ memory at or above 90 % of the job's limit; ✕ an OOM kill.
+
 ## Facilities with no outbound network
 
 Some facilities' compute nodes cannot reach the internet. Where the registry knows it, hpc-bridge starts no steward

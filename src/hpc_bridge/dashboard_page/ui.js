@@ -320,7 +320,7 @@ function legend(items, rampLabel) {
     has("oom") ? el("span", {class: "item"}, icon("failure"), "OOM kill") : null,
     has("silent") ? el("span", {class: "item"}, el("span", {class: "sw hatch"}), "no report (unknown, not idle)") : null,
     has("notSampled") ? el("span", {class: "item"}, el("span", {class: "sw nosample"}), "not sampled (no steward on that node)") : null,
-    has("blank") ? el("span", {class: "item"}, el("span", {class: "sw blank"}), "not held then") : null);
+    has("blank") ? el("span", {class: "item", text: "blank: not held then"}) : null);
 }
 
 /* ---------- boot ---------- */

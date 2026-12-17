@@ -185,16 +185,17 @@ def test_the_page_s_totals_leave_the_ended_job_out_and_count_nodes_not_sampled_a
     _tmp, _now, refs, p = page_data
     stub = ("globalThis.document = {getElementById: () => ({textContent: " + json.dumps(json.dumps(p)) + "})};"
             "globalThis.matchMedia = () => ({matches: false, addEventListener() {}});")
-    probe = """
+    probe = f"""
         const win = windowOf("1h");
         const sums = DATA.holders.map((h) => holderSummary(h, win));
         const tot = fleetTotals(sums);
         const by = (ref) => DATA.holders.find((h) => h.ref === ref);
-        const w = by(%s), d = by(%s);
-        return {live: tot.live, held: tot.held, reporting: tot.reporting, notSampled: tot.notSampled, quiet: tot.quiet,
-                bill: tot.bill, lead: leadSentence(w), phase: phaseWords(d), place: placeWords(w),
-                cpuName: METRIC.cpu(w)[0], stale: staleWords(by(%s)), flags: holderSummary(w, win).flagKeys};
-    """ % (json.dumps(refs["whole"]), json.dumps(refs["dead"]), json.dumps(refs["stale"]))
+        const w = by({json.dumps(refs["whole"])}), d = by({json.dumps(refs["dead"])});
+        return {{live: tot.live, held: tot.held, reporting: tot.reporting, notSampled: tot.notSampled,
+                 quiet: tot.quiet, bill: tot.bill, lead: leadSentence(w), phase: phaseWords(d), place: placeWords(w),
+                 cpuName: METRIC.cpu(w)[0], stale: staleWords(by({json.dumps(refs["stale"])})),
+                 flags: holderSummary(w, win).flagKeys}};
+    """
     code = stub + "\n" + "\n".join(dashboard._asset(n) for n in dashboard.PAGE_JS if n != "page.js") + \
         "\nprocess.stdout.write(JSON.stringify((() => { " + probe + " })()));"
     run = subprocess.run([NODE, "-"], input=code, capture_output=True, text=True, timeout=120)

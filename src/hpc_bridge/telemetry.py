@@ -869,7 +869,7 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
         if not hd["nodes"] and not hd["live"] and hd["phase"] != "unconfirmed":
             continue
         if hd["live"]:
-            if hd["phase"] == "unconfirmed":   # past the bound by its last reading, yet its steward samples now: it runs
+            if hd["phase"] == "unconfirmed":   # past the bound by its last reading, yet its steward samples: it runs
                 hd["phase"], hd["ranOut"] = "running", None
             held = hd["nodesHeld"] if isinstance(hd["nodesHeld"], int) and hd["nodesHeld"] > 0 else None
             hd["notSampled"] = max(0, held - hd["heard"]) if held is not None else (0 if hd["heard"] else 1)

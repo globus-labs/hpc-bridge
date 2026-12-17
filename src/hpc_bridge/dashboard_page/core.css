@@ -112,8 +112,7 @@ details.unconfirmed[open]>summary{border-bottom:1px solid var(--grid)}
 .sw{display:inline-block;width:14px;height:12px;border-radius:2px;vertical-align:-2px;flex:0 0 auto}
 .hatch{background-color:var(--nodata-bg);
   background-image:repeating-linear-gradient(45deg,var(--nodata-line) 0 1.2px,transparent 1.2px 4px)}
-.sw.blank{border:1px solid var(--grid);background:var(--surface-1)}
-.sw.nosample,.nstrack{border:1px solid var(--axis);background:transparent}
+.sw.nosample,.nstrack{border:1px solid var(--axis);background:var(--wash)}
 .sw.band{background:var(--series-1);opacity:.35;height:10px}
 
 /* a job's page, over the overview */
