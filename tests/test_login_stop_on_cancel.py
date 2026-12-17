@@ -41,6 +41,12 @@ from tests.test_server import _FakeRunner, _Res
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the login node is a POSIX shell")
 
+# Where /proc is (every login node's Linux) a stop finds what the command started while it ended by the command's key
+# in its environment; elsewhere (macOS, a developer's machine) a stop whose processes outlived the TERM cannot say
+# nothing was left: PARTIAL where Linux says DONE (review round 3 of #386, item 4)
+_SWEEPS = Path("/proc/self/environ").exists()
+_LINGERED = "done" if _SWEEPS else "partial"
+
 
 # ---- a login node whose workers run real bash ------------------------------------------------------------------------
 
@@ -215,9 +221,12 @@ def _reap(*procs: subprocess.Popen) -> None:
     test, which a failed assertion may not have reached), anything else killed."""
     for p in procs:
         if p.poll() is None and hasattr(p, "hb"):
-            _stop(*p.hb)
+            try:
+                _stop(*p.hb)
+            except subprocess.TimeoutExpired:
+                pass
         if p.poll() is None:
-            p.kill()
+            _kill_tree(p.pid)   # (a stop that could not finish — a capped read on a loaded machine: its tree all the same)
         p.wait()
 
 
@@ -340,7 +349,7 @@ def test_the_stop_survives_a_term_ignoring_child(tmp_path):
     try:
         _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
         time.sleep(0.5)
-        assert _stop(root, "watch", k)[0] == "done"
+        assert _stop(root, "watch", k)[0] == _LINGERED
         assert target.wait(timeout=15) != 0
         time.sleep(0.3)
         assert not _pids_with(f"hpcb-t-stubborn-{k}")
@@ -564,6 +573,74 @@ def test_a_process_that_leaves_the_tree_while_frozen_is_resumed(tmp_path):
             pass
 
 
+def test_what_a_term_handler_starts_during_the_grace_is_ended_too(tmp_path):
+    # review round 3, item 4 (test_probe_grace_fork.py): a process that traps TERM ran on during the grace and started
+    # a child there; it was never tracked, so when its parent was KILLed it ran on behind a DONE. Now what appears under
+    # the tree during the grace is tracked and sent TERM, the survivors are frozen again and their new children KILLed
+    # with them, and (Linux) whatever carries the command's key and was not there when the stop began is KILLed too
+    root = tmp_path / "s"
+    k, = _keys(1)
+    mark = f"hpcb-t-grace-{k}"
+    body = f"bash -c 'trap \"(exec -a {mark} sleep 300) &\" TERM; while :; do sleep 0.1; done'"
+    p = _start(root, "watch", k, body)
+    try:
+        _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
+        time.sleep(0.5)
+        verdict = _stop(root, "watch", k)
+        time.sleep(0.5)
+        assert verdict is not None and verdict[0] == _LINGERED, verdict
+        assert not _pids_with(mark)
+    finally:
+        _reap(p)
+        for pid in _pids_with(mark):
+            os.kill(pid, 9)
+
+
+@pytest.mark.skipif(not _SWEEPS, reason="the key sweep reads /proc (a login node's Linux)")
+def test_a_child_whose_parent_ends_during_the_grace_is_found_by_the_key(tmp_path):
+    # the escape the tree cannot see: a TERM handler starts a child and its shell ends at once — the child is reparented
+    # out of every tree before any read sees it. It carries the command's key (`__hb_stopkey`): KILLed, DONE
+    root = tmp_path / "s"
+    k, = _keys(1)
+    mark = f"hpcb-t-escape-{k}"
+    body = f"bash -c 'trap \"(exec -a {mark} sleep 300) & exit 0\" TERM; while :; do sleep 0.1; done'"
+    p = _start(root, "watch", k, body)
+    try:
+        _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
+        time.sleep(0.5)
+        verdict = _stop(root, "watch", k)
+        time.sleep(0.5)
+        assert verdict is not None and verdict[0] == "done", verdict
+        assert not _pids_with(mark)
+    finally:
+        _reap(p)
+        for pid in _pids_with(mark):
+            os.kill(pid, 9)
+
+
+def test_a_daemon_the_command_left_before_the_stop_is_left(tmp_path):
+    # the key sweep takes only what started DURING the stop: a daemon the command detached earlier (it carries the key
+    # too) is no longer the command's, and is left — as before
+    root = tmp_path / "s"
+    k, = _keys(1)
+    mark = f"hpcb-t-daemon-{k}"
+    # (a subshell's background child: reparented at once, out of the tree)
+    body = f"(bash -c 'exec -a {mark} sleep 300' </dev/null >/dev/null 2>&1 &) ; while :; do sleep 0.2; done"
+    p = _start(root, "watch", k, body)
+    try:
+        _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
+        time.sleep(0.8)
+        assert _pids_with(mark)
+        verdict = _stop(root, "watch", k)
+        assert verdict is not None and verdict[0] == "done", verdict
+        time.sleep(0.3)
+        assert _pids_with(mark)
+    finally:
+        _reap(p)
+        for pid in _pids_with(mark):
+            os.kill(pid, 9)
+
+
 def _fake_scheduler_client(tmp_path: Path, *, ignores_term: bool) -> Path:
     d = tmp_path / "sched"
     d.mkdir(exist_ok=True)
@@ -586,7 +663,9 @@ def test_a_scheduler_client_gets_longer_and_a_kill_of_it_is_said(tmp_path, monke
         _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
         time.sleep(0.5)
         verdict = _stop(root, "watch", k)
-        assert verdict is not None and verdict[0] == "done" and verdict[1].endswith(said), verdict
+        # (one that ignored TERM outlived it: PARTIAL off Linux, the suffix carried there too)
+        assert verdict is not None and verdict[0] == (_LINGERED if ignores_term else "done"), verdict
+        assert verdict[1].endswith(said), verdict
         assert p.wait(timeout=15) != 0
         time.sleep(0.3)
         assert not _pids_with(str(client))
@@ -685,19 +764,37 @@ async def test_each_stop_verdict_is_said_as_the_stop_said_it(said, state):
         runner.settle()
 
 
-async def test_a_stop_that_outlives_its_sync_wait_is_waited_for():
-    # a login node under load: the stop's own task outlives the sync-wait — its verdict is polled for, within the stop's
-    # bound, never lost as "unknown" while it still runs (seen under a load average of 40, review round 2's gate)
-    app, runner = _blocking_app(timeout=0.3)
+async def test_a_stop_that_outlives_its_sync_wait_is_waited_for(monkeypatch):
+    # a login node under load: the stop's own task outlives its sync-wait — its verdict is polled for within the stop's
+    # bound, never lost as "unknown" while it still runs. The ratios are the product's (review round 3 of #386, item
+    # 1): the login runner's sync-wait (120 s) is LONGER than the stop's bound (60 s) — round 2's test had it shorter,
+    # and its poll never ran with the defaults. Here 6 s and 3 s; the stop's own sync-wait is a third of its bound
+    monkeypatch.setattr(server, "STOP_WAIT_S", 3.0)
+    app, runner = _blocking_app(timeout=6.0)
     try:
         login = _shape_runtime(app, "login")
         await _cancel_mid_wait(app, login, _run_shell(app, "sleep 99", shape="login", agent_call=True))
         (_tid, handle), = app.tasks.items()
         await _until(lambda: len(runner.commands) == 2)
-        await asyncio.sleep(0.8)                      # past the stop's sync-wait: it is a task of its own now
+        await asyncio.sleep(1.4)                      # past the stop's own sync-wait (1 s), inside its bound (3 s)
         assert handle.stop == "sending"
+        assert any(h.session_id == server._CONTROL_SESSION for h in app.tasks.values())   # a poll handle now
         runner.futures[1].set_result(_Res(0, "HPCB_STOP DONE 1\n", ""))
         await _until(lambda: handle.stop == "stopped", timeout=5.0)
+        assert not any(h.session_id == server._CONTROL_SESSION for h in app.tasks.values())   # claimed by the poll
+    finally:
+        runner.settle()
+
+
+async def test_a_stop_with_no_verdict_within_its_bound_is_said_unknown(monkeypatch):
+    monkeypatch.setattr(server, "STOP_WAIT_S", 1.5)
+    app, runner = _blocking_app(timeout=6.0)
+    try:
+        login = _shape_runtime(app, "login")
+        await _cancel_mid_wait(app, login, _run_shell(app, "sleep 99", shape="login", agent_call=True))
+        (_tid, handle), = app.tasks.items()
+        await _until(lambda: handle.stop not in (None, "sending"), timeout=10.0)
+        assert handle.stop.startswith("unknown")
     finally:
         runner.settle()
 

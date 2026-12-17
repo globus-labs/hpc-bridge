@@ -390,6 +390,9 @@ STOP_SCHED_GRACE_S = 10
 # every process-table read of a stop together (`__hb_capped`): a read stuck in the kernel never holds the worker
 STOP_READS_S = 20
 _STOP_HEAD = ("printf '%s\\n' \"$$\" >| @@SD@@/results/@@KEY@@/pid 2>/dev/null\n"
+              # every process the command starts carries its key in its environment (never persisted: `__hb_*`), so
+              # one it starts while a stop ends it is found even once it has left the tree (`stop_command`)
+              "export __hb_stopkey=@@KEY@@\n"
               "if [ -e @@SD@@/results/@@KEY@@/stop ]; then\n"
               f"  printf '{STOP_MARK} stopped before it started: its call was cancelled\\n' >&2; exit 143\n"
               "fi\n")
@@ -450,6 +453,8 @@ __hb_t=""; __hb_i=0
 while [ "$__hb_i" -lt 8 ]; do
   __hb_i=$((__hb_i + 1))
   __hb_tab=$(__hb_table) || __hb_undo "freeze"
+  # every pid there when the stop began: what carries the command's key and is not among them was started during it
+  [ "$__hb_i" = 1 ] && __hb_t0=$(printf '%s\n' "$__hb_tab" | awk '{ printf "%s ", $1 }')
   __hb_n=$(printf '%s\n' "$__hb_tab" | __hb_tree "$__hb_p")
   if [ -n "$__hb_n" ]; then
     __hb_np=$(printf '%s\n' "$__hb_n" | cut -f1)
@@ -459,7 +464,13 @@ while [ "$__hb_i" -lt 8 ]; do
   [ "$__hb_n" = "$__hb_t" ] && break
   __hb_t=$__hb_n
 done
-__hb_k=0; __hb_sched=""; __hb_grace=@@GRACE@@; __hb_unsure=""
+__hb_k=0; __hb_sched=""; __hb_grace=@@GRACE@@; __hb_unsure=""; __hb_lingered=""
+# what the tree started while it ended — a TERM handler's child — is the command's too (review round 3 of #386, item 4):
+# the descendants of the wrapper and of the processes tracked, not tracked yet, as "pid<TAB>command line"
+__hb_newer() {   # (by pid: one that ended since is a zombie of the frozen wrapper under another command line)
+  { for __hb_x in "$__hb_p" $1; do printf '%s\n' "$__hb_tab" | __hb_tree "$__hb_x"; done; } |
+    awk -F '\t' 'NR == FNR { want[$1] = 1; next } !($1 in want) && !seen[$1]++' "$__hb_tf" -
+}
 if [ -n "$__hb_t" ]; then
   __hb_tp=$(printf '%s\n' "$__hb_t" | cut -f1)
   __hb_k=$(printf '%s\n' "$__hb_tp" | wc -l | tr -d ' ')
@@ -467,6 +478,7 @@ if [ -n "$__hb_t" ]; then
   if printf '%s\n' "$__hb_t" | cut -f2- | grep -E -q '(^|/)(salloc|srun)( |$)'; then
     __hb_sched=termed; __hb_grace=@@SCHED_GRACE@@
   fi
+  # the processes tracked, as frozen (pid and command line): the tree, and what it starts from here on
   __hb_tf=$(mktemp "${TMPDIR:-/tmp}/hpcb-stop.XXXXXX" 2>/dev/null) && printf '%s\n' "$__hb_t" >| "$__hb_tf" \
     || __hb_tf=""
   # TERM to the tree as it stands; CONT to it and to every process frozen in an earlier round that has left it since (a
@@ -475,18 +487,37 @@ if [ -n "$__hb_t" ]; then
   __hb_e=$(( $(date +%s) + __hb_grace ))
   __hb_reads_until=$(( __hb_e + @@READS@@ ))
   while :; do
-    # the ones still there as they were frozen: the same pid with the same command line (else: still under the wrapper)
     # a read that fails after the TERM: what is left is not known — said, never DONE (review round 2, C1)
     __hb_tab=$(__hb_table) || { __hb_l=""; __hb_unsure=1; break; }
     if [ -n "$__hb_tf" ]; then
+      # the ones tracked still there as they were: the same pid with the same command line
       __hb_l=$(printf '%s\n' "$__hb_tab" | awk 'NR == FNR { want[$0] = 1; next }
         { p = $1; a = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]?/, "", a); if ((p "\t" a) in want) print p }' \
         "$__hb_tf" -)
+      # …and what appeared under the wrapper or under them since: tracked from now on, and sent TERM too
+      __hb_n=$(__hb_newer "$__hb_l")
+      if [ -n "$__hb_n" ]; then
+        __hb_lingered=1   # a process ran on after the TERM and started more: its handler, perhaps
+        printf '%s\n' "$__hb_n" >> "$__hb_tf"
+        __hb_np=$(printf '%s\n' "$__hb_n" | cut -f1)
+        kill -TERM $__hb_np 2>/dev/null
+        __hb_l="$__hb_l $__hb_np"
+      fi
     else
       __hb_l=$(printf '%s\n' "$__hb_tab" | __hb_tree "$__hb_p" | cut -f1)
     fi
-    [ -z "$__hb_l" ] && break
+    [ -z "$(printf '%s' "$__hb_l" | tr -d ' \n')" ] && break
     if [ "$(date +%s)" -ge "$__hb_e" ]; then
+      __hb_lingered=1   # something outlived the whole grace: it ran on, and may have started more
+      # frozen again, so nothing more starts; what they started meanwhile joins them; then all KILLed
+      kill -STOP $__hb_l 2>/dev/null
+      if [ -n "$__hb_tf" ] && __hb_tab=$(__hb_table); then
+        __hb_n=$(__hb_newer "$__hb_l" | cut -f1)
+        [ -n "$__hb_n" ] && kill -STOP $__hb_n 2>/dev/null
+        __hb_l="$__hb_l $__hb_n"
+      else
+        __hb_unsure=1
+      fi
       kill -KILL $__hb_l 2>/dev/null
       [ -n "$__hb_sched" ] && __hb_sched=killed
       break
@@ -495,11 +526,26 @@ if [ -n "$__hb_t" ]; then
   done
   [ -n "$__hb_tf" ] && rm -f "$__hb_tf"
 fi
+# whatever carries this command's own key (the wrapper exports it: `__hb_stopkey`) and was not there when the stop began
+# was started during it — by a process that forked and then ended, its child reparented out of every tree: KILLed too,
+# never left running behind a DONE (item 4). It reads /proc (every login node's Linux); where there is none, a stop
+# whose processes outlived the TERM cannot say nothing was left: PARTIAL.
+if [ -r /proc/self/environ ]; then
+  if __hb_esc=$(__hb_capped sh -c 'grep -l -a -F -s -- "$0" /proc/[0-9]*/environ; exit 0' "__hb_stopkey=@@KEY@@"); then
+    __hb_esc=$(printf '%s\n' "$__hb_esc" | sed -n 's|^/proc/\([0-9][0-9]*\)/environ$|\1|p' |
+      awk -v t0="$__hb_t0" 'BEGIN { n = split(t0, a, " "); for (i = 1; i <= n; i++) old[a[i]] = 1 } !($1 in old)')
+    [ -n "$__hb_esc" ] && { kill -STOP $__hb_esc 2>/dev/null; kill -KILL $__hb_esc 2>/dev/null; }
+  else
+    [ -n "$__hb_lingered" ] && __hb_unsure=1
+  fi
+elif [ -n "$__hb_lingered" ]; then
+  __hb_unsure=1
+fi
 [ -e "$__hb_d/rc" ] || printf '143\n' >| "$__hb_d/rc" 2>/dev/null
 # the wrapper has been frozen since its identity was proven: it can neither exec nor exit, so it is KILLed without a
 # read that could fail and leave it stopped for good (review round 2, C1)
 kill -KILL "$__hb_p" 2>/dev/null
-if [ -n "$__hb_unsure" ]; then echo "@@MARK@@ PARTIAL $__hb_k"; exit 0; fi
+if [ -n "$__hb_unsure" ]; then echo "@@MARK@@ PARTIAL $__hb_k${__hb_sched:+ sched-$__hb_sched}"; exit 0; fi
 echo "@@MARK@@ DONE $__hb_k${__hb_sched:+ sched-$__hb_sched}"
 """
 

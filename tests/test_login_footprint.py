@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 import time
@@ -354,8 +355,9 @@ async def test_a_held_read_says_its_age_and_is_never_what_a_stop_left(monkeypatc
     held = footprint.parse(_LINE, at=time.time() - 55)
     app.footprint = (EID, time.monotonic() - 55, held)
     st = await server._status(app)
-    assert st.login_footprint is not None and "(read 55 s ago)" in st.login_footprint.words
-    assert "(read 55 s ago)" in st.notice and "just now" not in st.login_footprint.words
+    # (`read_at` keeps whole seconds: 55 or 56 by the time it is said — review round 3, item 2)
+    assert st.login_footprint is not None and re.search(r"\(read 5[56] s ago\)", st.login_footprint.words)
+    assert re.search(r"\(read 5[56] s ago\)", st.notice) and "just now" not in st.login_footprint.words
     runner.fail_reads = True                       # the stop's fresh read does not come back
     st = await server.stop_endpoint(_Ctx(app))
     assert st.login_footprint is None and "Left on the login node: hpc-bridge" not in st.notice
@@ -386,13 +388,39 @@ def test_the_bare_login_runners_keep_one_worker(monkeypatch):
     # for (a login user endpoint never exits by itself: a new one would leave the old for good)
     from hpc_bridge import shapes, swarm_sched
 
-    assert shapes.plain_login_config()["max_workers_per_node"] == 1
-    assert shapes.plain_login_config() == {**shapes.shape_config("login"), "max_workers_per_node": 1}
+    # main's literal: the config those endpoints already run a user endpoint for (review round 3, item 3)
+    main_login = {"provider_type": "LocalProvider", "max_workers_per_node": 1, "compute": False}
+    assert shapes.plain_login_config() == main_login
     seen = {}
     app, _runner = _app()
     app.runner_factory = lambda eid, user_endpoint_config=None, **kw: seen.setdefault("uec", user_endpoint_config)
     swarm_sched._elsewhere(app, "other-eid")
-    assert seen["uec"]["max_workers_per_node"] == 1
+    assert seen["uec"] == main_login
+
+
+async def test_a_reattach_probe_sends_the_one_worker_login_config(monkeypatch):
+    # connect's reattach probe (a new laptop's first connect, through an endpoint already online) sends the bare login
+    # config: main's one-worker literal, never the login shape's two
+    from hpc_bridge import connect
+
+    class _Sent(Exception):
+        pass
+
+    async def online(app, facility, host):
+        return ("hpc-bridge-x", "eid-x", None)
+
+    seen = {}
+
+    def factory(eid, user_endpoint_config=None, **kw):
+        seen["uec"] = user_endpoint_config
+        raise _Sent
+
+    monkeypatch.setattr(connect, "_online_for_host", online)
+    app, _runner = _app()
+    app.runner_factory = factory
+    with pytest.raises(_Sent):
+        await connect._probe_through_endpoint(app, "fac", "host")
+    assert seen["uec"] == {"provider_type": "LocalProvider", "max_workers_per_node": 1, "compute": False}
 
 
 # ---- the teardown: what is left, read after it ----------------------------------------------------------------------

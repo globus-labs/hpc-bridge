@@ -10,7 +10,11 @@ the second worker would send it) — on the login node over plain ssh, then chec
 - the stop says DONE and the loop's wrapper and children are gone, the worker that ran it is alive and saw it end;
 - the `scancel` sent right after it lands: Slurm records the job CANCELLED (not COMPLETED);
 - what is not that command is untouched: the same user's command in another session, and another user's process
-  planted as a stop's target (GONE: nothing killed).
+  planted as a stop's target (GONE: nothing killed);
+- a stop during a 20000-variable persist leaves the session's env whole (review round 1 of #386, K1);
+- the failure paths, with a `ps` wrapper of our own in tmp on the node: a TERM-ignoring child, a table read failing
+  after the TERM (PARTIAL, nothing left frozen), a failed identity read (FAILED), a process that leaves the tree while
+  frozen (resumed) — review round 2 — and what a TERM handler starts during the grace (ended: round 3).
 
     HPCB_FAKE_PROJECT=hpcb-pilotfix HPCB_FAKE_SSH_PORT=2297 agentic/fakecluster/bin/up.sh   # (or compose up --no-build)
     PYTHONPATH=src python agentic/fakecluster/bin/login_stop_cell.py
@@ -162,6 +166,96 @@ def main() -> int:
     check("a stop while the wrapper persists 20000 variables leaves them all (ENDED)",
           verdict == ("ended", "") and out.strip() == "20000" and done.strip() == "0",
           f"verdict={verdict} lines={out.strip()} worker_rc={done.strip()}")
+    # ---- round 2's failure paths, on the real node (procps, a ps wrapper of our own in tmp on the node) ----
+    FAKE = f"{CELL}/fakebin"
+    def fake_ps(body: str) -> str:
+        return (f"mkdir -p {FAKE} && cat > {FAKE}/ps <<'HPCB_EOF'\n#!/bin/sh\n{body}\nexec /usr/bin/ps \"$@\"\nHPCB_EOF\n"
+                f"chmod +x {FAKE}/ps && rm -f {CELL}/table-reads && test ! -L {FAKE}/ps && echo FAKE_OK")
+    def stop_with_fake(sess, key) -> tuple[str, str] | None:
+        _rc, out, _err = ssh(USER_A, f"export PATH={FAKE}:$PATH\n" + session_shell.stop_command(sess, key), timeout=120)
+        return session_shell.stop_verdict(out)
+    def state(pid: str) -> str:
+        return ssh(USER_A, f"ps -o stat= -p {pid} 2>/dev/null")[1].strip()
+    def wrapper_pid(sess_name: str, key: str) -> str:
+        for _ in range(100):
+            out = ssh(USER_A, f"cat {ROOT_A}/sessions/{sess_name}/results/{key}/pid 2>/dev/null")[1].strip()
+            if out.isdigit():
+                return out
+            time.sleep(0.2)
+        return ""
+    def pids_with(text: str) -> list[str]:
+        out = ssh(USER_A, f"pgrep -u $(id -u) -f '{text}'")[1]
+        return out.split()
+
+    # (a) a TERM-trapping child, no failure: DONE, the child KILLed after the grace, nothing left frozen
+    c_sess = session_shell.Session("stubborn", ROOT_A)
+    k5 = secrets.token_hex(8)
+    ssh(USER_A, worker("w5", session_shell.wrap(f"bash -c \"trap '' TERM; sleep 410; : hpcb-cell-stub-{k5}\"",
+                                                c_sess, result_key=k5, stoppable=True)))
+    wp = wrapper_pid("stubborn", k5); time.sleep(1)
+    _rc, out, _err = ssh(USER_A, session_shell.stop_command(c_sess, k5), timeout=120)
+    v = session_shell.stop_verdict(out); time.sleep(1)
+    check("a TERM-ignoring child: DONE, KILLed after the grace, nothing left", v is not None and v[0] == "done"
+          and not pids_with(f"hpcb-cell-stub-{k5}") and state(wp) in ("", "Z"), f"verdict={v}")
+
+    # (b) C1: the table read after the TERM fails — PARTIAL (never DONE), the wrapper KILLed (never left in T), the
+    # TERM-ignoring child running on (never frozen)
+    ssh(USER_A, fake_ps(f'case "$*" in *"-A "*) n=$(cat {CELL}/table-reads 2>/dev/null || echo 0); n=$((n+1)); '
+                        f'echo $n > {CELL}/table-reads; [ $n -ge 3 ] && exit 1;; esac'))
+    k6 = secrets.token_hex(8)
+    ssh(USER_A, worker("w6", session_shell.wrap(f"bash -c \"trap '' TERM; sleep 411; : hpcb-cell-c1-{k6}\"",
+                                                c_sess, result_key=k6, stoppable=True)))
+    wp = wrapper_pid("stubborn", k6); time.sleep(1)
+    v = stop_with_fake(c_sess, k6); time.sleep(1)
+    left = pids_with(f"hpcb-cell-c1-{k6}")
+    frozen = [p for p in left if "T" in state(p)]
+    check("C1: a table read failing after the TERM is PARTIAL, the wrapper KILLed, nothing left frozen",
+          v is not None and v[0] in ("partial", "failed") and "T" not in state(wp) and not frozen,
+          f"verdict={v} wrapper_state={state(wp)!r} left={left} frozen={frozen}")
+    ssh(USER_A, f"kill -9 {' '.join(left)} 2>/dev/null; pkill -9 -u $(id -u) -f 'sleep 411'; true")
+
+    # (c) C3: the identity read fails while the wrapper runs — FAILED (never GONE), nothing killed, nothing frozen
+    ssh(USER_A, fake_ps('case "$*" in *"-o uid= -o args="*) exit 1;; esac'))
+    k7 = secrets.token_hex(8)
+    ssh(USER_A, worker("w7", session_shell.wrap(f"sleep 412; : {k7}", c_sess, result_key=k7, stoppable=True)))
+    wp = wrapper_pid("stubborn", k7); time.sleep(0.5)
+    v = stop_with_fake(c_sess, k7)
+    st = state(wp)
+    check("C3: a failed identity read is FAILED, nothing killed or frozen",
+          v is not None and v[0] == "failed" and "could not read the process table" in v[1] and st and "T" not in st,
+          f"verdict={v} wrapper_state={st!r}")
+    ssh(USER_A, session_shell.stop_command(c_sess, k7), timeout=120)   # (the real ps: stop it for good)
+
+    # (d) C2: a child whose parent exits right after the first table read is resumed, never left frozen
+    k8 = secrets.token_hex(8)
+    body = (f"bash -c 'sleep 413 & echo $! > {CELL}/c2.c; echo $$ > {CELL}/c2.b; wait'; "
+            "while true; do sleep 1; done")
+    ssh(USER_A, worker("w8", session_shell.wrap(body, c_sess, result_key=k8, stoppable=True)))
+    wrapper_pid("stubborn", k8); time.sleep(1)
+    ssh(USER_A, fake_ps(f'case "$*" in *"-A "*) if [ ! -e {CELL}/c2.once ]; then : > {CELL}/c2.once; '
+                        f'( sleep 0.1; kill -9 $(cat {CELL}/c2.b) ) & fi;; esac'))
+    v = stop_with_fake(c_sess, k8); time.sleep(1)
+    c = ssh(USER_A, f"cat {CELL}/c2.c")[1].strip()
+    st = state(c)
+    check("C2: a process that left the tree while frozen is resumed", v is not None and v[0] in ("done", "partial")
+          and "T" not in st, f"verdict={v} stray_state={st!r}")
+    ssh(USER_A, f"kill -9 {c} 2>/dev/null; true")
+
+    # (e) review round 3, item 4: what a TERM handler starts during the grace — under the tree, and (the handler's shell
+    # ending at once) reparented out of it — is ended too, found by the command's key; DONE, nothing of it left
+    for tag, handler in (("grace", "(exec -a MARK sleep 300) &"), ("escape", "(exec -a MARK sleep 300) & exit 0")):
+        kx = secrets.token_hex(8)
+        mark = f"hpcb-cell-{tag}-{kx}"
+        body = f"bash -c 'trap \"{handler.replace('MARK', mark)}\" TERM; while :; do sleep 0.1; done'"
+        ssh(USER_A, worker(f"w9{tag}", session_shell.wrap(body, c_sess, result_key=kx, stoppable=True)))
+        wrapper_pid("stubborn", kx); time.sleep(1)
+        _rc, out, _err = ssh(USER_A, session_shell.stop_command(c_sess, kx), timeout=120)
+        v = session_shell.stop_verdict(out); time.sleep(1)
+        left = pids_with(mark)
+        check(f"item 4 ({tag}): what a TERM handler starts during the grace is ended, and the verdict is DONE",
+              v is not None and v[0] == "done" and not left, f"verdict={v} left={left}")
+        ssh(USER_A, f"kill -9 {' '.join(left)} 2>/dev/null; true")
+
     # clean up what this cell started on the node
     ssh(USER_A, session_shell.stop_command(other, k2) + f"\nscancel {job} 2>/dev/null; rm -rf {CELL} {ROOT_A}")
     ssh(USER_B, f"kill {pb} 2>/dev/null; true")

@@ -25,7 +25,11 @@ installed plugin only when that version changes); git tags mark releases.
     for a scheduler client, `salloc`/`srun`, whose allocation it may otherwise leave billing: a KILL of one is said)
     for what ignored it; every process-table read capped. A read that fails says so — never "gone" while it runs (FAILED
     before the TERM, nothing killed; PARTIAL after it: "some may still be running"), the wrapper is never left frozen,
-    and a process that left the tree while frozen is resumed (review round 2). A command still queued when its call was cancelled ends at
+    and a process that left the tree while frozen is resumed (review round 2). What the command starts while it ends —
+    a TERM handler's child — is tracked and ended too: under the tree as it appears, and (every command carries its
+    own key in its environment, `__hb_stopkey`) one reparented out of it, found through /proc; off Linux, a stop
+    whose processes outlived the TERM says PARTIAL rather than claim nothing was left (review round 3). A stop that
+    outlives its own 20 s sync-wait on a loaded node is polled for its verdict within its 60 s bound. A command still queued when its call was cancelled ends at
     once, having run nothing (a stop marker). One that had ended its command and was persisting the session is left
     to finish (it writes its status first; the stop reads it again with the wrapper frozen), and the session's cwd
     and env are persisted through files renamed into place, so a stopped or killed wrapper never leaves a cut `.env`

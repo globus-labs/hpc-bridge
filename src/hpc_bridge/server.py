@@ -4983,7 +4983,7 @@ async def _dispatch_counted(
     app: AppCtx, rt: ShapeRuntime, runner: GlobusRunner, shape: str, session_id: str, command: str,
     payload: Callable[[], str], *, agent_call: bool, reset: bool = False, submission: Submission | None = None,
     guard: session_shell.Guard | None = None, result_key: str | None = None, env: Any = None,
-    stop_key: str | None = None,
+    stop_key: str | None = None, sync_wait: float | None = None,
 ) -> ShellOutcome:
     """Submit `payload()` — a dispatch _ready_session counted in `rt.inflight` — wait the bounded sync-wait OFF the
     lock, and hand the count back on EVERY path. A failed submit is a dispatch failure like any other. A command still
@@ -5011,6 +5011,9 @@ async def _dispatch_counted(
     included. `env`: the session env's (nonce, activation) the payload carries (block environments), kept on the handle
     the same way — a refusal polled later is still a command that never ran (review S9).
 
+    `sync_wait`: a shorter sync-wait than the runner's (an internal call that must hand back a poll handle within a
+    bound of its own: `_stop_cancelled`).
+
     `stop_key`: the command is a stoppable login-shape command of the agent's (session_shell `wrap(stoppable=True)`,
     with this result key). A client cancel then also STOPS it (`_start_stop`, started in the same synchronous step as
     the handle: the pilot of 2026-12-16 — the cancelled command had held the login worker, and the cancel the agent sent
@@ -5034,7 +5037,7 @@ async def _dispatch_counted(
             # on the record while it runs (#24): a server that restarts mid-command must still see it
             warmth._note_command_sent(app, shape, rt, fut, getattr(runner, "task_client", lambda: None)(),
                                       runner.walltime)
-            res = await wait_result(fut, runner.timeout)
+            res = await wait_result(fut, runner.timeout if sync_wait is None else min(runner.timeout, sync_wait))
         except concurrent.futures.CancelledError:
             # NOT this call (the client's cancel is asyncio's, handled below): the SDK cancelled the task before
             # sending it — its runner was closed under the call
@@ -5173,10 +5176,12 @@ async def _stop_cancelled(app: AppCtx, handle: TaskHandle, session_id: str, key:
     try:
         script = session_shell.stop_command(Session(session_id, app.scratch_root), key)
         deadline = time.monotonic() + STOP_WAIT_S
+        # its own sync-wait, a third of its bound (the login runner's is 120 s, past the stop's 60 s: review round 3 of
+        # #386, item 1): a slow login node hands back a poll handle in time, polled for its verdict within the bound —
+        # never lost as "unknown" while it still runs
         out = await asyncio.wait_for(
-            _run_shell(app, script, session_id=_CONTROL_SESSION, shape="login", read=_Read(eid, False)), STOP_WAIT_S)
-        # a slow login node: the stop outlived its sync-wait as a task of its own — its verdict is waited for, within
-        # the stop's bound, never lost as "unknown" while it still runs
+            _run_shell(app, script, session_id=_CONTROL_SESSION, shape="login", read=_Read(eid, False),
+                       sync_wait=STOP_WAIT_S / 3), STOP_WAIT_S)
         while out.phase == "running" and out.task_id and (left := deadline - time.monotonic()) > 0:
             out = await asyncio.wait_for(_poll_task(app, out.task_id, wait=min(left, 30.0)), left + 5.0)
     except TimeoutError:
@@ -5196,7 +5201,7 @@ async def _stop_cancelled(app: AppCtx, handle: TaskHandle, session_id: str, key:
     elif state == "done" and "sched-killed" in rest:      # a salloc/srun ignored TERM: its allocation may bill on
         handle.stop = "stopped: sched-killed"
     elif state == "partial":                              # TERM sent, the table unread after: some may still run
-        handle.stop = "partial"
+        handle.stop = "partial: sched" if "sched-" in rest else "partial"
     else:
         handle.stop = _STOP_STATES.get(state) or f"failed: {rest or 'it said nothing more'}"
 
@@ -5320,7 +5325,7 @@ async def _with_footprint(app: AppCtx, out: _AnswerT, *, left: bool = False, fre
 @_fills_spend
 async def _run_shell(
     app: AppCtx, command: str, session_id: str = "default", shape: str = DEFAULT_SHAPE, *, agent_call: bool = False,
-    confirm_spend: bool = False, agent: Agent = IMPLICIT, read: _Read | None = None,
+    confirm_spend: bool = False, agent: Agent = IMPLICIT, read: _Read | None = None, sync_wait: float | None = None,
 ) -> ShellOutcome:
     """`agent_call`: the agent's own command (the run_shell tool) — a client cancel keeps it tracked, and the internal
     session is off limits. Internal callers (the scheduler ops on the login shape) leave it False.
@@ -5369,7 +5374,8 @@ async def _run_shell(
                                                              env_sh=env_sh, kill_after_s=kill_after,
                                                              stoppable=stop_key is not None),
                                   agent_call=agent_call, submission=sub, guard=guard, result_key=key,
-                                  env=(nonce, use.act) if use.act is not None else None, stop_key=stop_key)
+                                  env=(nonce, use.act) if use.act is not None else None, stop_key=stop_key,
+                                  sync_wait=sync_wait)
     if use.act is not None and (ref := envs.refusal(out.exit_code, out.stderr_snippet, nonce)) is not None:
         out.phase, out.notice = envs.refused(app, ref, use.act, out.stderr_snippet or "")
     if agent_call and (note := envs.take_note(app)):   # a pending env built (or not) since the last answer: said once

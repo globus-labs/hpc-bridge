@@ -94,9 +94,12 @@ def cancelled_words(stop: str | None) -> str:
         return (f"{_CANCELLED_HEAD} — hpc-bridge stopped it, but a scheduler client it ran (salloc or srun) ignored "
                 "TERM and was KILLed: an allocation it held may bill until the scheduler notices — check the queue "
                 "(squeue -u $USER) and cancel what is left")
-    if stop == "partial":
-        return (f"{_CANCELLED_HEAD} — hpc-bridge ended its shell and sent what it started TERM, but could not read the "
-                "process table after that, so some of it may still be running")
+    if stop in ("partial", "partial: sched"):
+        return (f"{_CANCELLED_HEAD} — hpc-bridge ended its shell and sent what it started TERM, but could not make "
+                "sure all of it ended, so some of it may still be running"
+                + (" — and it ran a scheduler client (salloc or srun): an allocation it held may bill until the "
+                   "scheduler notices, so check the queue (squeue -u $USER) and cancel what is left"
+                   if stop == "partial: sched" else ""))
     if stop == "queued":
         return (f"{_CANCELLED_HEAD} — it had not started yet: hpc-bridge marked it to end at once, running nothing, "
                 "when it does")
