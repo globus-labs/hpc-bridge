@@ -54,6 +54,14 @@ def shape_config(shape: str, **overrides: Any) -> dict[str, Any]:
     return base
 
 
+def plain_login_config() -> dict[str, Any]:
+    """The login shape's bare config — no facility defaults — for the runners that send it as it stands (a swarm's
+    endpoint seen from elsewhere, a reattach's probe, the confirm screen): ONE worker, as before LOGIN_WORKERS, so it is
+    still the config those endpoints already run a user endpoint for. A login user endpoint never exits by itself, so a
+    changed one would leave the old running beside it for good (review round 2 of #386)."""
+    return shape_config("login", max_workers_per_node=1)
+
+
 # An env build's config: the login shape's plus this key (hpc_bridge.envs), so a build has a user endpoint of its own.
 BUILD_UEC_KEY = "hpcb_env_build"
 

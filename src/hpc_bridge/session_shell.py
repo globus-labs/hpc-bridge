@@ -404,17 +404,24 @@ __hb_me=$(id -u)
 # in the kernel never holds the worker this stop rides; a read that fails or is cut prints nothing
 __hb_reads_until=$(( $(date +%s) + @@READS@@ ))
 @@CAPPED@@
-# the one process the pid file names, only while it is ours and its command line names this command's results dir
+# the one process the pid file names, only while it is ours and its command line names this command's results dir:
+# 0 it is; 1 it is not (gone, another user's, another command line); 2 its read failed or was cut while the process is
+# there (`kill -0`: signalable, so ours) — never read as "gone" (review round 2 of #386, C3)
 __hb_is() {
-  __hb_w=$(__hb_capped ps -ww -o uid= -o args= -p "$1")
+  if ! __hb_w=$(__hb_capped ps -ww -o uid= -o args= -p "$1"); then
+    kill -0 "$1" 2>/dev/null && return 2
+    return 1
+  fi
   case "$__hb_w" in *"/results/@@KEY@@/"*) ;; *) return 1;; esac
   [ "$(printf '%s\n' "$__hb_w" | awk '{ print $1; exit }')" = "$__hb_me" ]
 }
-if ! __hb_is "$__hb_p"; then
+__hb_is "$__hb_p"; __hb_r=$?
+if [ "$__hb_r" = 2 ]; then echo "@@MARK@@ FAILED could not read the process table: nothing was killed"; exit 0; fi
+if [ "$__hb_r" != 0 ]; then
   if [ -e "$__hb_d/rc" ]; then echo "@@MARK@@ ENDED"
-  # still this user's, under that pid, but no longer the wrapper: the command replaced itself (exec) — never proven
-  # the command's, so never killed
-  elif [ "$(__hb_capped ps -o uid= -p "$__hb_p" | tr -d ' ')" = "$__hb_me" ]; then echo "@@MARK@@ GONE replaced"
+  # still there and signalable (ours) under that pid, but no longer the wrapper: the command replaced itself (exec) —
+  # never proven the command's, so never killed
+  elif kill -0 "$__hb_p" 2>/dev/null; then echo "@@MARK@@ GONE replaced"
   else echo "@@MARK@@ GONE"; fi
   exit 0
 fi
@@ -452,7 +459,7 @@ while [ "$__hb_i" -lt 8 ]; do
   [ "$__hb_n" = "$__hb_t" ] && break
   __hb_t=$__hb_n
 done
-__hb_k=0; __hb_sched=""; __hb_grace=@@GRACE@@
+__hb_k=0; __hb_sched=""; __hb_grace=@@GRACE@@; __hb_unsure=""
 if [ -n "$__hb_t" ]; then
   __hb_tp=$(printf '%s\n' "$__hb_t" | cut -f1)
   __hb_k=$(printf '%s\n' "$__hb_tp" | wc -l | tr -d ' ')
@@ -462,12 +469,15 @@ if [ -n "$__hb_t" ]; then
   fi
   __hb_tf=$(mktemp "${TMPDIR:-/tmp}/hpcb-stop.XXXXXX" 2>/dev/null) && printf '%s\n' "$__hb_t" >| "$__hb_tf" \
     || __hb_tf=""
-  kill -TERM $__hb_tp 2>/dev/null; kill -CONT $__hb_tp 2>/dev/null
+  # TERM to the tree as it stands; CONT to it and to every process frozen in an earlier round that has left it since (a
+  # child whose parent exited between a read and its STOP is reparented: resumed, never killed — review round 2, C2)
+  kill -TERM $__hb_tp 2>/dev/null; kill -CONT $__hb_tp $__hb_held 2>/dev/null
   __hb_e=$(( $(date +%s) + __hb_grace ))
   __hb_reads_until=$(( __hb_e + @@READS@@ ))
   while :; do
     # the ones still there as they were frozen: the same pid with the same command line (else: still under the wrapper)
-    __hb_tab=$(__hb_table) || { __hb_l=""; break; }
+    # a read that fails after the TERM: what is left is not known — said, never DONE (review round 2, C1)
+    __hb_tab=$(__hb_table) || { __hb_l=""; __hb_unsure=1; break; }
     if [ -n "$__hb_tf" ]; then
       __hb_l=$(printf '%s\n' "$__hb_tab" | awk 'NR == FNR { want[$0] = 1; next }
         { p = $1; a = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]?/, "", a); if ((p "\t" a) in want) print p }' \
@@ -486,20 +496,25 @@ if [ -n "$__hb_t" ]; then
   [ -n "$__hb_tf" ] && rm -f "$__hb_tf"
 fi
 [ -e "$__hb_d/rc" ] || printf '143\n' >| "$__hb_d/rc" 2>/dev/null
-__hb_is "$__hb_p" && kill -KILL "$__hb_p" 2>/dev/null
+# the wrapper has been frozen since its identity was proven: it can neither exec nor exit, so it is KILLed without a
+# read that could fail and leave it stopped for good (review round 2, C1)
+kill -KILL "$__hb_p" 2>/dev/null
+if [ -n "$__hb_unsure" ]; then echo "@@MARK@@ PARTIAL $__hb_k"; exit 0; fi
 echo "@@MARK@@ DONE $__hb_k${__hb_sched:+ sched-$__hb_sched}"
 """
 
 
 def stop_command(session: Session, result_key: str) -> str:
     """The script that stops ONE stoppable command (`wrap(stoppable=True)`): `session`'s command with `result_key` —
-    never another's (the block comment above). Its last line is `HPCB_STOP <verdict>`: DONE <n> (stopped; n processes
-    under its wrapper were sent TERM; `sched-killed` after it when a scheduler client among them ignored TERM and was
-    KILLed, `sched-termed` when one was there and ended on TERM), QUEUED (it had not started: the marker ends it when it
-    does), ENDED (it had already ended — or had ended its command and was persisting: it is left to finish), GONE (its
-    wrapper is not there and left no exit status; `GONE replaced` when that pid is still this user's under another
-    command line — the command may have `exec`ed itself: never proven the command's, never killed), or FAILED <why> (the
-    marker could not be written, or a process-table read failed midway: nothing was killed, what was frozen goes on)."""
+    never another's (the block comment above). Its last line is `HPCB_STOP <verdict>`: DONE <n> (stopped: n processes
+    under its wrapper were sent TERM, the ones that ignored it KILLed; `sched-killed` after it when a scheduler client
+    among them ignored TERM and was KILLed, `sched-termed` when one was there and ended on TERM), PARTIAL <n> (its
+    wrapper KILLed and its n processes sent TERM, but the process table could not be read after: some may still run),
+    QUEUED (it had not started: the marker ends it when it does), ENDED (it had already ended — or had ended its command
+    and was persisting: it is left to finish), GONE (its wrapper is not there and left no exit status; `GONE replaced`
+    when that pid is still there and ours under another command line — the command may have `exec`ed itself: never
+    proven the command's, never killed), or FAILED <why> (the marker could not be written, or a process-table read
+    failed — the identity read included: nothing was killed, what was frozen goes on)."""
     if not _RESULT_KEY.match(result_key):
         raise ValueError(f"invalid result key {result_key!r}")
     return (_STOP_SH.replace("@@CAPPED@@", CAPPED_SH.rstrip("\n"))
@@ -508,7 +523,7 @@ def stop_command(session: Session, result_key: str) -> str:
             .replace("@@SCHED_GRACE@@", str(STOP_SCHED_GRACE_S)).replace("@@READS@@", str(STOP_READS_S)))
 
 
-_STOP_VERDICT = re.compile(rf"^{STOP_MARK} (DONE|QUEUED|ENDED|GONE|FAILED)\b(.*)$", re.M)
+_STOP_VERDICT = re.compile(rf"^{STOP_MARK} (DONE|PARTIAL|QUEUED|ENDED|GONE|FAILED)\b(.*)$", re.M)
 
 
 def stop_verdict(stdout: str | None) -> tuple[str, str] | None:

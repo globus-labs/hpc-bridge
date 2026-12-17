@@ -145,11 +145,11 @@ async def _login_run(app: AppCtx, cmd: str, row: dict[str, Any] | None = None) -
 def _elsewhere(app: AppCtx, eid: str) -> Any:
     """A plain login-shape runner for endpoint `eid` (a swarm's, this process bound elsewhere): each command one
     task, its stdout and stderr the answer."""
-    from .shapes import shape_config
+    from .shapes import plain_login_config
 
     runner = app.swarm_logins.get(eid)
-    if runner is None:
-        runner = app.runner_factory(eid, user_endpoint_config=shape_config("login"), walltime=LOGIN_WAIT_S - 10.0,
+    if runner is None:   # (one worker: the user endpoint this config already has there — review round 2 of #386)
+        runner = app.runner_factory(eid, user_endpoint_config=plain_login_config(), walltime=LOGIN_WAIT_S - 10.0,
                                     timeout=LOGIN_WAIT_S)
         app.swarm_logins[eid] = runner
 

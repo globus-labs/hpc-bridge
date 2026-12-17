@@ -1339,7 +1339,7 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
     (`_online_for_host`), wait for its login worker to answer a check and run discovery's own probe THROUGH it — the
     login node's answers without an SSH login, which on a password + one-time-code site (nersc) is the user's terminal
     (the returning-user review, 2026-10-30). The login worker runs on the template the endpoint was configured with: the
-    check sends no interface or env_setup of ours (`shapes.shape_config("login")` alone), so the template's own defaults
+    check sends no interface or env_setup of ours (`shapes.plain_login_config()` alone), so the template's own defaults
     — the config that brought it up — apply.
 
     The wait: a check still queued is waited on, a transient refusal sent again after a growing back-off, any other
@@ -1352,7 +1352,7 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
 
     from .discovery import _probe_script, parse_probe
     from .runner import STREAM_UNKNOWN, _transient_dispatch_failure
-    from .shapes import shape_config
+    from .shapes import plain_login_config
 
     found = await _online_for_host(app, facility, host)
     if found is None:
@@ -1362,7 +1362,7 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
         return why
     t0 = _monotonic()
     deadline = t0 + _REATTACH_WAIT_S
-    runner = app.runner_factory(eid, user_endpoint_config=shape_config("login"))
+    runner = app.runner_factory(eid, user_endpoint_config=plain_login_config())
     try:
         backoff, busy, silent = _REATTACH_BACKOFF_S, "", False
         while True:

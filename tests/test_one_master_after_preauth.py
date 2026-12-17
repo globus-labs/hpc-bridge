@@ -286,7 +286,8 @@ async def test_the_ssh_ride_still_finds_the_alias_master_for_a_scheduler_command
 async def test_the_footprint_after_a_teardown_rides_only_a_master_on_the_node(tmp_path, fake_ssh, monkeypatch):
     # review round 1, F3: the teardown's read never signs in (a one-time-code host counts a failed one; fail2ban too)
     # and never reads another node's processes as this one's
-    eid = "f6b71914-31d4-49e0-acea-c9264084249f"
+    import uuid
+    eid = str(uuid.uuid4())   # this test's own: another test's process tree on this machine never counts here
     cli = _cli(tmp_path)
     _pin(cli)
     assert await cli.footprint(eid) is None                       # no master open: nothing read, nothing tried

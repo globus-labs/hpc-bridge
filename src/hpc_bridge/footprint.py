@@ -19,8 +19,10 @@ import time
 from datetime import UTC, datetime
 
 from .models import LoginFootprint
+from .session_shell import CAPPED_SH
 
 FOOTPRINT_MARK = "HPCB_FOOTPRINT"
+READS_S = 3   # the read's own cap (`__hb_capped`): within the server's 4 s bound on it
 _EID = re.compile(r"[0-9A-Fa-f][0-9A-Fa-f-]{7,63}")
 
 # The read: this user's processes (pid, parent, command line: ps prints each on one line), the endpoint's tree by role.
@@ -31,7 +33,12 @@ _EID = re.compile(r"[0-9A-Fa-f][0-9A-Fa-f-]{7,63}")
 # own shell, which with all it started is never counted (over the login shape it is itself a command under a worker).
 _SCRIPT = r"""__hb_me=$$
 __hb_node=$(uname -n 2>/dev/null)
-ps -U "$(id -u)" -ww -o pid= -o ppid= -o args= 2>/dev/null |
+# the table is read capped (`__hb_capped`, all within @@READS@@ s: a read stuck in the kernel never holds the worker),
+# and a read that fails or is cut says nothing at all — never a count of 0 (review round 2 of #386, P1)
+__hb_reads_until=$(( $(date +%s) + @@READS@@ ))
+@@CAPPED@@
+__hb_tab=$(__hb_capped ps -U "$(id -u)" -ww -o pid= -o ppid= -o args=) || exit 0
+printf '%s\n' "$__hb_tab" |
 awk -v eid="@@EID@@" -v me="$__hb_me" -v node="$__hb_node" '
 function rl(x,   a, pr, r0) {
   if (x in role) return role[x]
@@ -81,11 +88,39 @@ def script(endpoint_id: str) -> str:
     """The read for endpoint `endpoint_id` (its id is in every one of its processes' command lines); one line out."""
     if not _EID.fullmatch(endpoint_id or ""):
         raise ValueError(f"not an endpoint id: {endpoint_id!r}")
-    return _SCRIPT.replace("@@EID@@", endpoint_id).replace("@@MARK@@", FOOTPRINT_MARK)
+    return (_SCRIPT.replace("@@CAPPED@@", CAPPED_SH.rstrip("\n")).replace("@@READS@@", str(READS_S))
+            .replace("@@EID@@", endpoint_id).replace("@@MARK@@", FOOTPRINT_MARK))
 
 
 def _n(word: str, count: int, plural: str | None = None) -> str:
     return f"{count} {word if count == 1 else (plural or word + 's')}"
+
+
+def ago(read_at: str, now: float | None = None) -> float | None:
+    """Seconds since the read (`LoginFootprint.read_at`, ISO-8601 UTC), None when it cannot be read."""
+    try:
+        at = datetime.fromisoformat(read_at).timestamp()
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, (time.time() if now is None else now) - at)
+
+
+def _when(age: float | None) -> str:
+    if age is None:
+        return "at an unknown time"
+    if age < 10:
+        return "just now"
+    if age < 120:
+        return f"{int(age)} s ago"
+    if age < 7200:
+        return f"{int(age // 60)} min ago"
+    return f"{int(age // 3600)} h ago"
+
+
+def said(fp: LoginFootprint, now: float | None = None) -> LoginFootprint:
+    """`fp` as an answer says it NOW: its `words` rendered from its `read_at` ("read 40 s ago"), never the words of the
+    moment it was read — a held read is never "just now" (review round 2 of #386, C4)."""
+    return fp.model_copy(update={"words": words(fp, when=_when(ago(fp.read_at, now)))})
 
 
 def words(fp: LoginFootprint, *, when: str = "just now") -> str:
@@ -131,6 +166,4 @@ def parse(stdout: str | None, *, at: float | None = None) -> LoginFootprint | No
     if set(got) != set(_FIELDS):
         return None
     read_at = datetime.fromtimestamp(time.time() if at is None else at, tz=UTC).isoformat(timespec="seconds")
-    fp = LoginFootprint(node=m.group(1), read_at=read_at, words="", **got)
-    fp.words = words(fp)
-    return fp
+    return said(LoginFootprint(node=m.group(1), read_at=read_at, words="", **got))

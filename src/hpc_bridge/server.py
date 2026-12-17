@@ -3873,7 +3873,7 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
     app = ctx.request_context.lifespan_context
 
     async def stopped() -> EndpointStatus:
-        t0 = time.monotonic()
+        t0, began = time.monotonic(), time.time()
         st = await _stop_endpoint(app, jobs, handoffs, campaigns, swarms, agent=resolve_agent(ctx))
         if st.status not in ("down", "draining"):
             return st
@@ -3882,8 +3882,9 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
         # of the stop's own budget, else what is held (review round 1 of #386, F2)
         left_s = STOP_BUDGET_S - (time.monotonic() - t0) - 5.0
         if left_s < 1.0:
-            return await _with_footprint(app, st, left=True, wait=False)
-        return await _with_footprint(app, st, left=True, fresh=True, bound=min(FOOTPRINT_WAIT_S, left_s))
+            return await _with_footprint(app, st, left=True, wait=False, since=began)
+        return await _with_footprint(app, st, left=True, fresh=True, bound=min(FOOTPRINT_WAIT_S, left_s),
+                                     since=began)
 
     # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
     return with_open_work(app, await _heartbeat(ctx, stopped(), "stop_endpoint", state=_doing("releasing the block")))
@@ -5171,8 +5172,13 @@ async def _stop_cancelled(app: AppCtx, handle: TaskHandle, session_id: str, key:
         return
     try:
         script = session_shell.stop_command(Session(session_id, app.scratch_root), key)
+        deadline = time.monotonic() + STOP_WAIT_S
         out = await asyncio.wait_for(
             _run_shell(app, script, session_id=_CONTROL_SESSION, shape="login", read=_Read(eid, False)), STOP_WAIT_S)
+        # a slow login node: the stop outlived its sync-wait as a task of its own — its verdict is waited for, within
+        # the stop's bound, never lost as "unknown" while it still runs
+        while out.phase == "running" and out.task_id and (left := deadline - time.monotonic()) > 0:
+            out = await asyncio.wait_for(_poll_task(app, out.task_id, wait=min(left, 30.0)), left + 5.0)
     except TimeoutError:
         handle.stop = f"unknown: hpc-bridge's stop did not answer within {STOP_WAIT_S:.0f} s"
         return
@@ -5189,6 +5195,8 @@ async def _stop_cancelled(app: AppCtx, handle: TaskHandle, session_id: str, key:
         handle.stop = "gone: replaced"
     elif state == "done" and "sched-killed" in rest:      # a salloc/srun ignored TERM: its allocation may bill on
         handle.stop = "stopped: sched-killed"
+    elif state == "partial":                              # TERM sent, the table unread after: some may still run
+        handle.stop = "partial"
     else:
         handle.stop = _STOP_STATES.get(state) or f"failed: {rest or 'it said nothing more'}"
 
@@ -5202,6 +5210,8 @@ FOOTPRINT_REUSE_S = 60.0
 FOOTPRINT_WAIT_S = 4.0
 _NOT_READ = ("hpc-bridge's own processes on the login node: not read just now (a read goes out only while a login "
              "worker is free; the next answer may carry it).")
+_NOT_READ_LEFT = ("What the stop leaves on the login node: not read (no read during this stop came back; a read before "
+                  "it is never said as what it left).")
 
 
 def _footprint_eligible(app: AppCtx) -> str | None:
@@ -5271,28 +5281,38 @@ _NO_FOOTPRINT_PHASES = frozenset({"needs_login", "needs_preauth", "needs_facilit
 
 
 async def _with_footprint(app: AppCtx, out: _AnswerT, *, left: bool = False, fresh: bool = False,
-                          wait: bool = True, bound: float | None = None) -> _AnswerT:
+                          wait: bool = True, bound: float | None = None, since: float | None = None) -> _AnswerT:
     """`out` with hpc-bridge's login-node footprint (`_login_footprint`) in its `login_footprint` and one sentence of
     its notice: its own `words`, after "Left on the login node:" on a stop's answer (`left`: what the stop leaves
     there — the endpoint stays for reuse). `wait` False (status): never waits — what is held, else "not read just now"
     and a read started for the next answer (`_footprint_soon`). Where a read was possible but none came back, the
-    notice says it was not read (the skill: never a guess). Nothing at all where no read is possible."""
+    notice says it was not read (the skill: never a guess). Nothing at all where no read is possible. The words are
+    rendered NOW from the read's time ("read 40 s ago": `footprint.said`), and a stop's answer (`left`) counts only a
+    read made since `since` (the stop's start, epoch seconds) — never one from before it as what it left (review round
+    2 of #386, C4)."""
     eid = _footprint_eligible(app)
     if eid is None:
         return out
+    if left and since is None:
+        since = time.time()   # a stop's answer: only a read made during this call is what it left
     if wait:
         fp = await _login_footprint(app, fresh=fresh, bound=bound)
     else:
         fp = _footprint_held(app, eid)[1]
         if fp is None:
             _footprint_soon(app)
+    # read before this stop: not what it left (`read_at` keeps whole seconds: a second's slack)
+    if fp is not None and left and since is not None and (footprint.ago(fp.read_at) or 0.0) > time.time() - since + 1.0:
+        fp = None
     if fp is None:
-        out.notice = f"{out.notice} {_NOT_READ[:1].upper()}{_NOT_READ[1:]}" if out.notice else \
-            f"{_NOT_READ[:1].upper()}{_NOT_READ[1:]}"
+        miss = _NOT_READ_LEFT if left else f"{_NOT_READ[:1].upper()}{_NOT_READ[1:]}"
+        out.notice = f"{out.notice} {miss}" if out.notice else miss
         return out
+    fp = footprint.said(fp)
     out.login_footprint = fp
-    words = f"{'Left on the login node: ' if left else ''}{fp.words}."
-    words = words[:1].upper() + words[1:]
+    words = f"Left on the login node: {fp.words}." if left else f"{fp.words}."
+    if words.startswith("no "):
+        words = "N" + words[1:]
     out.notice = f"{out.notice} {words}" if out.notice else words
     return out
 

@@ -213,6 +213,10 @@ with no HostKeyAlias and no HostName override (`ssh_alias=None`), as before a pi
 
 **Campaign pools (batch phase 3a).** Both templates render the engine's `drain_period` (only when a config carries one) and `max_idletime: {{ max_idletime | default(<the endpoint's>) | float }}`; `takes_pools` reads both lines, and `SlurmFacility.takes_pools` is set by `provision` and learnt by `adopt_endpoint` as `takes_resources` is. An endpoint configured before is refused a campaign ([[pool]] `stale_template`).
 
+> [!note] Known limits (logged, not fixed: plausible, not seen — review round 2 of #386)
+> - **P2.** `login_exec` checks that the alias's master reaches the endpoint's node (`alias_master_on_node`), then runs the command over it with no node check in the command itself: a master replaced by one on another node in between would run that read-only command there.
+> - **P3.** `node_over_master` runs `uname -n` with `ssh_exec` (ControlMaster=auto) after its `ssh -O check`: a master that closes in between makes that one ssh a new BatchMode login (on a one-time-code host, a refused attempt).
+
 ## The footprint after a teardown (the value-study pilot, 2026-12-16; review round 1 of #386, F3)
 
 `RemoteEndpointCLI.footprint(eid)` runs [[footprint]]'s read ONLY over a shared connection already open that reaches the endpoint's login node — this target's own, else the alias's (`alias_master_on_node`) — by `mux_exec` (no config, BatchMode, ControlMaster=no: never a new login, so never a one-time-code host's failed attempt or a fail2ban strike), its command checking the node again (`_node_check()`), and only a read whose node is `login_node` counts. `_teardown` calls it once the manager is known stopped and its record deleted (no `delete_error`), after its steps; it returns it as `report["footprint"]` (absent when not read). A teardown that reached another node (WrongLoginNode) reads nothing, so "no process" is never said of the wrong node. [[server]] says it as "Read after the teardown: …" and sets the answer's `login_footprint`.

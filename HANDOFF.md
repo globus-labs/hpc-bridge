@@ -35,7 +35,7 @@ The pilot (PR #384, `Planned/Value hypotheses - pilot 2026-12.md` on its branch)
    of arm B, both runs). Now the login shape runs two workers (`shapes.LOGIN_WORKERS`), and a client-cancelled
    login-node command is stopped (`server._stop_cancelled` → `session_shell.stop_command`: that command's own process
    tree only, found by its random result key, this user's; one persisting is left to finish, and the persist is a
-   rename, never a truncation). Upgrading starts a new login user endpoint; the old one never exits by itself:
+   rename, never a truncation; a failed read is said as FAILED/PARTIAL, never "stopped" or "gone"). Upgrading starts a new login user endpoint; the old one never exits by itself:
    `teardown_endpoint` + `connect_facility` clears it.
 2. **`login_shell` met the one-time code again after `complete_preauth`**: the pin had its own `%C` socket. Now a pinned
    `login_exec` rides the alias's master, mux only, where it reaches the endpoint's node (`alias_master_on_node`; review

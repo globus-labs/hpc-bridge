@@ -23,7 +23,9 @@ installed plugin only when that version changes); git tags mark releases.
     its pid in the command's own results dir, and the stop kills that process only while it is this user's and its
     command line carries that command's random key, then its process tree — frozen first, TERM, KILL after 3 s (10 s
     for a scheduler client, `salloc`/`srun`, whose allocation it may otherwise leave billing: a KILL of one is said)
-    for what ignored it; every process-table read capped. A command still queued when its call was cancelled ends at
+    for what ignored it; every process-table read capped. A read that fails says so — never "gone" while it runs (FAILED
+    before the TERM, nothing killed; PARTIAL after it: "some may still be running"), the wrapper is never left frozen,
+    and a process that left the tree while frozen is resumed (review round 2). A command still queued when its call was cancelled ends at
     once, having run nothing (a stop marker). One that had ended its command and was persisting the session is left
     to finish (it writes its status first; the stop reads it again with the wrapper frozen), and the session's cwd
     and env are persisted through files renamed into place, so a stopped or killed wrapper never leaves a cut `.env`
@@ -35,7 +37,9 @@ installed plugin only when that version changes); git tags mark releases.
     endpoint stood up before keeps its old one-worker login user endpoint running beside it, and a login user
     endpoint never exits by itself (no idle exit on the login node): it stays until the endpoint restarts. To clear
     it: `teardown_endpoint`, then `connect_facility` (the footprint below counts it as a second user endpoint until
-    then). The env-build user endpoint keeps one worker, so it is the same one as before. An older hpc-bridge process
+    then). The env-build user endpoint and the bare login runners (a swarm's endpoint seen from elsewhere, a
+    reattach's probe, the confirm screen: `shapes.plain_login_config`) keep one worker, so they are the same ones as
+    before. An older hpc-bridge process
     still bound to the endpoint keeps sending to the old one; two hpc-bridge processes on one endpoint can now run
     commands of the same session at once (the server keeps one command a session only within its own process).
 - **After a one-time code, `login_shell` rides the shared connection — where it reaches the endpoint's node** (the
@@ -57,8 +61,9 @@ installed plugin only when that version changes); git tags mark releases.
   there, with `words` to repeat) on the answers that matter: the login node up (`connect_facility`,
   `ensure_endpoint_up(shape="login")`), `status` (no id), `stop_endpoint` ("Left on the login node: …") and
   `teardown_endpoint` (read after it). One `ps` on the node over the free login shape, sent only while a login worker
-  is free and bounded to 4 s — never bringing the shape up, never a sign-in — and held for a minute, a failed read
-  too; `status` never waits for one ("not read just now", and a read for the next answer), and the stop's keeps to
+  is free and bounded to 4 s (the `ps` itself capped at 3 s; a cut read says nothing, never 0) — never bringing the
+  shape up, never a sign-in — and held for a minute, a failed read too; its words say how old the read is ("read 40 s
+  ago"), and a stop says only a read made during it as what it left; `status` never waits for one ("not read just now", and a read for the next answer), and the stop's keeps to
   what is left of its budget. The teardown's rides only a shared connection already open on the endpoint's node,
   checking the node again — never a new login. Where a read was possible and none came back, the answer says it was
   not read. The skill tells the agent to repeat those words and never estimate; its own "a free login-node process"

@@ -98,7 +98,7 @@ def _kill_tree(pid: int) -> None:
             pass
 
 
-def _login_app(tmp_path: Path, *, timeout: float = 8.0) -> tuple[AppCtx, list[_BashPool]]:
+def _login_app(tmp_path: Path, *, timeout: float = 20.0) -> tuple[AppCtx, list[_BashPool]]:
     f = FakeFacility()
     f.workers = 1   # the manager is online
     app = AppCtx(facility=f, profile=Profile(), state=EndpointState(endpoint_id="fake-eid"))
@@ -161,7 +161,7 @@ async def test_esc_on_a_watch_loop_stops_it_and_the_scancel_then_lands(tmp_path)
         t0 = time.monotonic()
         out = await _run_shell(app, "echo scancel-landed", session_id="cancel", shape="login", agent_call=True)
         assert out.phase == "complete" and out.stdout.strip() == "scancel-landed", out
-        assert time.monotonic() - t0 < 6.0
+        assert time.monotonic() - t0 < 15.0     # (at once on an idle machine: no waiting behind the loop)
         # the loop was stopped by hpc-bridge's own stop, which said so
         await _until(lambda: handle.stop not in (None, "sending"), timeout=20.0)
         assert handle.stop == "stopped", handle.stop
@@ -310,7 +310,10 @@ def test_a_command_of_another_user_is_never_killed(tmp_path):
     try:
         _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
         env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ.get('PATH', '')}"}
-        assert _stop(root, "watch", k, env=env) == ("gone", "")
+        # (seen as another user's, it is not the wrapper: GONE — "replaced" here, as kill(2) still reaches it; a real
+        # other user's process refuses even that) — and nothing is killed
+        verdict = _stop(root, "watch", k, env=env)
+        assert verdict is not None and verdict[0] == "gone", verdict
         time.sleep(0.3)
         assert target.poll() is None
     finally:
@@ -461,10 +464,104 @@ def test_a_hung_process_table_never_holds_the_stop(tmp_path, monkeypatch):
         t0 = time.monotonic()
         verdict = _stop(root, "watch", k, env=env)
         assert time.monotonic() - t0 < 12
-        assert verdict is not None and verdict[0] in ("gone", "failed")
+        # review round 2, C3: a read cut while the command still runs is FAILED, never GONE
+        assert verdict is not None and verdict[0] == "failed", verdict
         assert p.poll() is None
     finally:
         _reap(p)
+
+
+def _state(pid: int) -> str:
+    return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+
+def _counting_ps(tmp_path: Path, *, fail_table_from: int | None = None, fail_identity: bool = False) -> Path:
+    """A `ps` of our own (a wrapper in tmp, calling the real one): the full-table reads (`-A`) from the n-th on fail,
+    or the identity read (`-o uid= -o args=`) fails — a transient failure, as a /proc read cut or EAGAIN would be."""
+    count = tmp_path / "table-reads"
+    body = (f'case "$*" in *"-A "*) n=$(cat {count} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {count}\n'
+            + (f'  [ $n -ge {fail_table_from} ] && exit 1;;\n' if fail_table_from else "  :;;\n")
+            + ('*"-o uid= -o args="*) exit 1;;\n' if fail_identity else "")
+            + "esac")
+    return _fake_ps(tmp_path, body)
+
+
+def test_a_failed_identity_read_is_failed_never_gone(tmp_path):
+    # review round 2, C3: an identity read that failed read like "not this process" — GONE, while it ran on
+    root = tmp_path / "s"
+    k, = _keys(1)
+    p = _start(root, "watch", k, "sleep 408")
+    fake = _counting_ps(tmp_path, fail_identity=True)
+    try:
+        _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
+        env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ.get('PATH', '')}"}
+        verdict = _stop(root, "watch", k, env=env)
+        assert verdict is not None and verdict[0] == "failed" and "could not read the process table" in verdict[1]
+        assert p.poll() is None and "T" not in _state(p.pid)
+    finally:
+        _reap(p)
+    from hpc_bridge.notices.outcomes import cancelled_words
+    assert "may still be running" in cancelled_words("failed: could not read the process table")
+
+
+def test_a_table_read_that_fails_after_the_term_never_says_done_nor_leaves_the_wrapper_frozen(tmp_path):
+    # review round 2, C1 (frozen_stubborn.py): after the TERM a table read failed, the KILL step was skipped, the final
+    # re-read failed too — the wrapper stayed SIGSTOPped for good, a TERM-ignoring child ran on, and the verdict said
+    # DONE. Now the wrapper (frozen since its identity was proven) is KILLed without a re-read, and the verdict says
+    # what is left may still run (PARTIAL) — or, when the failure came before the TERM, nothing was killed (FAILED)
+    root = tmp_path / "s"
+    k, = _keys(1)
+    p = _start(root, "watch", k, f"bash -c \"trap '' TERM; sleep 409; : hpcb-t-stubborn2-{k}\"")
+    fake = _counting_ps(tmp_path, fail_table_from=3)    # two freeze rounds read; the first read after the TERM fails
+    try:
+        _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
+        time.sleep(0.5)
+        env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ.get('PATH', '')}"}
+        verdict = _stop(root, "watch", k, env=env)
+        assert verdict is not None and verdict[0] in ("partial", "failed"), verdict
+        time.sleep(0.5)
+        if verdict[0] == "partial":
+            assert p.wait(timeout=10) != 0                     # the wrapper: KILLed, not left stopped
+        else:
+            assert p.poll() is None and "T" not in _state(p.pid)
+        for pid in _pids_with(f"hpcb-t-stubborn2-{k}"):        # whatever is left runs, never frozen
+            assert "T" not in _state(pid)
+    finally:
+        _reap(p)
+        for pid in _pids_with(f"hpcb-t-stubborn2-{k}") + _pids_with("sleep 409"):
+            os.kill(pid, 9)
+    from hpc_bridge.notices.outcomes import cancelled_words
+    assert "may still be running" in cancelled_words("partial")
+
+
+def test_a_process_that_leaves_the_tree_while_frozen_is_resumed(tmp_path):
+    # review round 2, C2 (stray_freeze.py): a child whose parent exits between a table read and its STOP is reparented
+    # and drops out of the tree — it was frozen and never resumed. Every process frozen is resumed now (never killed)
+    root = tmp_path / "s"
+    k, = _keys(1)
+    bpid, cpid = tmp_path / "bpid", tmp_path / "cpid"
+    body = f"bash -c 'sleep 401 & echo $! > {cpid}; echo $$ > {bpid}; wait'; while true; do sleep 1; done"
+    p = _start(root, "watch", k, body)
+    once = tmp_path / "once"
+    # the real ps; on the first full-table read the middle shell exits right after the table is read
+    fake = _fake_ps(tmp_path, f'case "$*" in *"-A "*) if [ ! -e {once} ]; then : > {once}; '
+                              f'( sleep 0.1; kill -9 $(cat {bpid}) ) & fi;; esac')
+    try:
+        _wait_file(cpid)
+        time.sleep(0.5)
+        env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ.get('PATH', '')}"}
+        verdict = _stop(root, "watch", k, env=env)
+        assert verdict is not None and verdict[0] in ("done", "partial"), verdict
+        c = int(cpid.read_text())
+        time.sleep(0.5)
+        st = _state(c)
+        assert st == "" or "T" not in st, st                    # gone, or running: never left frozen
+    finally:
+        _reap(p)
+        try:
+            os.kill(int(cpid.read_text()), 9)
+        except (OSError, ValueError):
+            pass
 
 
 def _fake_scheduler_client(tmp_path: Path, *, ignores_term: bool) -> Path:
@@ -566,6 +663,7 @@ async def test_a_cancelled_login_call_sends_the_stop_of_that_command_only():
                                          ("HPCB_STOP GONE\n", "gone"),
                                          ("HPCB_STOP GONE replaced\n", "gone: replaced"),
                                          ("HPCB_STOP DONE 2 sched-killed\n", "stopped: sched-killed"),
+                                         ("HPCB_STOP PARTIAL 3\n", "partial"),
                                          ("HPCB_STOP FAILED cannot write its stop marker\n",
                                           "failed: cannot write its stop marker"),
                                          ("", "unknown")])
@@ -583,6 +681,23 @@ async def test_each_stop_verdict_is_said_as_the_stop_said_it(said, state):
         assert "client cancelled" in polled.notice
         if state in ("unknown",):
             assert "could not stop it" in polled.notice and "may still be running" in polled.notice
+    finally:
+        runner.settle()
+
+
+async def test_a_stop_that_outlives_its_sync_wait_is_waited_for():
+    # a login node under load: the stop's own task outlives the sync-wait — its verdict is polled for, within the stop's
+    # bound, never lost as "unknown" while it still runs (seen under a load average of 40, review round 2's gate)
+    app, runner = _blocking_app(timeout=0.3)
+    try:
+        login = _shape_runtime(app, "login")
+        await _cancel_mid_wait(app, login, _run_shell(app, "sleep 99", shape="login", agent_call=True))
+        (_tid, handle), = app.tasks.items()
+        await _until(lambda: len(runner.commands) == 2)
+        await asyncio.sleep(0.8)                      # past the stop's sync-wait: it is a task of its own now
+        assert handle.stop == "sending"
+        runner.futures[1].set_result(_Res(0, "HPCB_STOP DONE 1\n", ""))
+        await _until(lambda: handle.stop == "stopped", timeout=5.0)
     finally:
         runner.settle()
 

@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -36,9 +37,10 @@ EID = "f6b71914-31d4-49e0-acea-c9264084249f"
 UEP = "6e0c73ef-7921-932b-0522-eddad59cd636"
 
 
-def _endpoint_tree(tmp: Path) -> tuple[subprocess.Popen, subprocess.Popen, Path]:
-    """Start a process tree shaped like the login node's endpoint; returns (the manager, the launch shell, the file the
-    worker's command writes its shell's pid to once it runs)."""
+def _endpoint_tree(tmp: Path, eid: str = EID) -> tuple[subprocess.Popen, subprocess.Popen, Path]:
+    """Start a process tree shaped like the login node's endpoint `eid` (each test its own id: tests running at once on
+    one machine never count each other's); returns (the manager, the launch shell, the file the worker's command writes
+    its shell's pid to once it runs)."""
     tmp.mkdir(parents=True, exist_ok=True)
     ready = tmp / "command-running"
 
@@ -50,7 +52,7 @@ def _endpoint_tree(tmp: Path) -> tuple[subprocess.Popen, subprocess.Popen, Path]
 
     inter = sh("ic.sh", 'exec -a "parsl: HTEX interchange" sleep 300')
     uep = sh("uep.sh", f'bash {inter} & wait')
-    manager = sh("mgr.sh", f'exec -a "Globus Compute Endpoint ({UEP}, uep.{EID}.{UEP}) [/venv/bin/python]" '
+    manager = sh("mgr.sh", f'exec -a "Globus Compute Endpoint ({UEP}, uep.{eid}.{UEP}) [/venv/bin/python]" '
                            f'bash {uep} & wait')
     cmd = sh("cmd.sh", f'echo $$ > {ready}; sleep 300')
     worker1 = sh("w1.sh", f'bash {cmd} & wait')
@@ -60,13 +62,13 @@ def _endpoint_tree(tmp: Path) -> tuple[subprocess.Popen, subprocess.Popen, Path]
               f'bash {worker1}) &\n'
               '(exec -a "python -c from multiprocessing.spawn import spawn_main; spawn_main(tracker_fd=13)" '
               'sleep 300) &\nwait')   # the second worker, idle
-    launch_dir = tmp / ".globus_compute" / f"uep.{EID}.{UEP}" / "submit_scripts"
+    launch_dir = tmp / ".globus_compute" / f"uep.{eid}.{UEP}" / "submit_scripts"
     launch_dir.mkdir(parents=True)
     launch = launch_dir / "parsl.GlobusComputeEngine-HighThroughputExecutor.block-0.sh"
     launch.write_text("#!/bin/bash\n(exec -a \"python -m parsl.executors.high_throughput.process_worker_pool "
                       f"--max_workers_per_node=2\" bash {pool}) &\nwait\n")
     launch.chmod(0o755)
-    mgr = subprocess.Popen(["bash", "-c", f'exec -a "Globus Compute Endpoint *({EID}, hpc-bridge-t) [/venv/bin/python]"'
+    mgr = subprocess.Popen(["bash", "-c", f'exec -a "Globus Compute Endpoint *({eid}, hpc-bridge-t) [/venv/bin/python]"'
                                           f' bash {manager}'])
     lsh = subprocess.Popen(["bash", str(launch)])
     return mgr, lsh, ready
@@ -98,13 +100,14 @@ def _wait(pred, timeout=10.0) -> None:
 
 
 def test_the_read_counts_the_endpoint_by_role_and_never_itself(tmp_path):
-    mgr, lsh, ready = _endpoint_tree(tmp_path / "node")
+    eid = str(uuid.uuid4())
+    mgr, lsh, ready = _endpoint_tree(tmp_path / "node", eid)
     try:
         _wait(ready.exists)
         time.sleep(0.3)
         # as hpc-bridge runs it over the login shape: a command of a worker itself — under that very worker
         worker_cmd = int(ready.read_text())
-        script = footprint.script(EID)
+        script = footprint.script(eid)
         here = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
         fp = footprint.parse(here.stdout)
         assert fp is not None, here.stdout + here.stderr
@@ -123,10 +126,10 @@ def test_the_read_counts_the_endpoint_by_role_and_never_itself(tmp_path):
 
 
 def test_another_endpoints_processes_are_not_counted(tmp_path):
-    mgr, lsh, ready = _endpoint_tree(tmp_path / "node")
+    mgr, lsh, ready = _endpoint_tree(tmp_path / "node", str(uuid.uuid4()))
     try:
         _wait(ready.exists)
-        other = "0f0f0f0f-0000-4000-8000-000000000000"
+        other = str(uuid.uuid4())
         fp = footprint.parse(subprocess.run(["bash", "-c", footprint.script(other)], capture_output=True,
                                             text=True, timeout=30).stdout)
         assert fp is not None and fp.processes == 0 and fp.commands == 0
@@ -142,10 +145,16 @@ def test_parse_and_the_id_it_reads():
     assert footprint.parse("HPCB_FOOTPRINT node=n processes=x managers=1") is None
     line = ("HPCB_FOOTPRINT node=login02 processes=10 managers=1 user_endpoints=1 interchanges=1 worker_pools=1 "
             "pool_processes=4 launch_shells=3 other=0 commands=0\n")
-    fp = footprint.parse("noise\n" + line, at=0)
-    assert fp is not None and fp.read_at == "1970-01-01T00:00:00+00:00"
-    assert fp.words == ("hpc-bridge's endpoint runs 10 processes on login02 (read just now): the endpoint's manager, "
-                        "1 user endpoint, 1 interchange, 1 worker pool (4 processes), 3 launch shells")
+    fp = footprint.parse("noise\n" + line)
+    assert fp is not None and fp.words == (
+        "hpc-bridge's endpoint runs 10 processes on login02 (read just now): the endpoint's manager, 1 user endpoint, "
+        "1 interchange, 1 worker pool (4 processes), 3 launch shells")
+    # a read's words say how old it is, from its own time (review round 2 of #386, C4): epoch 0 is never "just now"
+    old = footprint.parse(line, at=0)
+    assert old is not None and old.read_at == "1970-01-01T00:00:00+00:00"
+    assert "just now" not in old.words and " h ago)" in old.words
+    later = footprint.said(footprint.parse(line), now=time.time() + 75)
+    assert "(read 75 s ago)" in later.words or "(read 74 s ago)" in later.words
 
 
 # ---- where it is said -----------------------------------------------------------------------------------------------
@@ -324,7 +333,66 @@ async def test_the_stop_tool_says_what_it_leaves_and_keeps_to_its_budget(monkeyp
     app.footprint = None
     monkeypatch.setattr(server, "STOP_BUDGET_S", 3.0)
     st = await server.stop_endpoint(_Ctx(app))
-    assert _reads(runner) == reads and st.login_footprint is None and "not read just now" in st.notice
+    assert _reads(runner) == reads and st.login_footprint is None
+    assert "What the stop leaves on the login node: not read" in st.notice
+
+
+async def test_a_held_read_says_its_age_and_is_never_what_a_stop_left(monkeypatch):
+    # review round 2, C4 (stale_fresh.py): a read held 55 s was said as "(read just now)", and a pre-stop read whose
+    # fresh read did not come back was said as what the stop left. Now the words carry the read's age, and a stop counts
+    # only a read made during it
+    from hpc_bridge import scheduler_ops
+    from tests.test_server import _Ctx
+
+    async def release(a, eid, *rest, **kw):
+        return True, "released 1 block"
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+    app, runner = _app()
+    await _warm(app)
+    held = footprint.parse(_LINE, at=time.time() - 55)
+    app.footprint = (EID, time.monotonic() - 55, held)
+    st = await server._status(app)
+    assert st.login_footprint is not None and "(read 55 s ago)" in st.login_footprint.words
+    assert "(read 55 s ago)" in st.notice and "just now" not in st.login_footprint.words
+    runner.fail_reads = True                       # the stop's fresh read does not come back
+    st = await server.stop_endpoint(_Ctx(app))
+    assert st.login_footprint is None and "Left on the login node: hpc-bridge" not in st.notice
+    assert "What the stop leaves on the login node: not read" in st.notice
+
+
+def test_a_hung_process_table_says_nothing_rather_than_zero(tmp_path, monkeypatch):
+    # review round 2, P1: the read's `ps` had no cap. It is capped now (READS_S), and a read that fails or is cut prints
+    # no line at all — never "no process" on a node it could not read
+    import stat as _stat
+    real = subprocess.run(["/bin/sh", "-c", "command -v ps"], capture_output=True, text=True).stdout.strip()
+    d = tmp_path / "fakebin"
+    d.mkdir()
+    f = d / "ps"
+    f.write_text(f"#!/bin/sh\ncase \"$*\" in *\"-U \"*) sleep 60;; esac\nexec {real} \"$@\"\n")
+    f.chmod(f.stat().st_mode | _stat.S_IXUSR)
+    assert not f.is_symlink()
+    env = {**os.environ, "PATH": f"{d}{os.pathsep}{os.environ.get('PATH', '')}"}
+    t0 = time.monotonic()
+    out = subprocess.run(["bash", "-c", footprint.script(EID)], capture_output=True, text=True, timeout=30, env=env)
+    assert time.monotonic() - t0 < footprint.READS_S + 3
+    assert footprint.parse(out.stdout) is None and footprint.FOOTPRINT_MARK not in out.stdout
+
+
+def test_the_bare_login_runners_keep_one_worker(monkeypatch):
+    # review round 2, the upgrade gap: a swarm's endpoint seen from elsewhere, a reattach's probe and the confirm screen
+    # send the login shape's bare config — kept at one worker, the config those endpoints already run a user endpoint
+    # for (a login user endpoint never exits by itself: a new one would leave the old for good)
+    from hpc_bridge import shapes, swarm_sched
+
+    assert shapes.plain_login_config()["max_workers_per_node"] == 1
+    assert shapes.plain_login_config() == {**shapes.shape_config("login"), "max_workers_per_node": 1}
+    seen = {}
+    app, _runner = _app()
+    app.runner_factory = lambda eid, user_endpoint_config=None, **kw: seen.setdefault("uec", user_endpoint_config)
+    swarm_sched._elsewhere(app, "other-eid")
+    assert seen["uec"]["max_workers_per_node"] == 1
 
 
 # ---- the teardown: what is left, read after it ----------------------------------------------------------------------
