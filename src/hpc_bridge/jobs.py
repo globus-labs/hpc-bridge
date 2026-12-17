@@ -151,6 +151,23 @@ def _less_excluded(un: list[dict[str, Any]], excluded: set[str]) -> list[dict[st
     return [u for u in un if _own(u) or _base(u.get("native_id")) not in gone]
 
 
+def _with_last(fresh: list[dict[str, Any]], last: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The jobs hpc-bridge did not start, from a reading whose sacct answered and squeue did not (#393 review round 2):
+    sacct's rows (`fresh`, every job it lists counted now — a new envelope's last list is empty) and the last reading's
+    (`last`) together, so what only squeue listed stays counted — unread, never gone (review round 1). A job both list
+    counts at the larger of the two (sacct's on a tie): never below either source, since what sacct says ended may have
+    a next run only squeue shows (a requeue). The next reading squeue answers settles it."""
+    def hold(u: dict[str, Any]) -> float:
+        return float(u.get("charged") or 0.0) + float(u.get("committed") or 0.0)
+
+    out = {_base(u.get("native_id")): u for u in last}
+    for u in fresh:
+        base = _base(u.get("native_id"))
+        if base not in out or hold(u) >= hold(out[base]):
+            out[base] = u
+    return list(out.values())
+
+
 def unledgered_rows(e: dict[str, Any]) -> list[dict[str, Any]]:
     """The jobs hpc-bridge did not start that envelope `e`'s last reading found, less those it excludes: a reading a
     busy channel kept from running still lists a job the user excluded in this very call (review round 2)."""
@@ -1457,16 +1474,18 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
         excluded = set(json.loads(e.get("excluded") or "[]"))
         # an ended envelope's block is its reservation there, and a job the meter finds everywhere else
         known_e = known | {b for b, owner in ended.items() if owner == e["id"]}
-        if view.ok and view.live_read:   # (a squeue that did not answer: what only it lists is unread, never gone)
+        last = [u for u in json.loads(e.get("unledgered") or "[]") if _base(u.get("native_id")) not in known_e]
+        if view.ok:
             accts = {a for a in envelope_accounts(e) if a}
+            un = meter.unledgered(view, known_e, set(), accounts=accts or None, rate_of=_held_rate_of(app),
+                                  horizon_s=max(0.0, float(e["deadline"]) - now),
+                                  since=meter.window(view, float(e["created_at"]), now))
+            if not view.live_read:   # squeue did not answer: what only it listed is unread, never gone (#368 r1)
+                un = _with_last(un, last)
             # every row marked before the exclusions apply: hpc-bridge's own block is never excluded (review round 1)
-            un = _less_excluded(_mark_session_blocks(app, meter.unledgered(
-                view, known_e, set(), accounts=accts or None, rate_of=_held_rate_of(app),
-                horizon_s=max(0.0, float(e["deadline"]) - now),
-                since=meter.window(view, float(e["created_at"]), now))), excluded)
-        else:   # not read: the jobs it did not start keep their last count, never nothing (review B3; #368 r1)
-            un = _less_excluded(_mark_session_blocks(app, [u for u in json.loads(e.get("unledgered") or "[]")
-                                                           if _base(u.get("native_id")) not in known_e]), excluded)
+            un = _less_excluded(_mark_session_blocks(app, un), excluded)
+        else:   # not read: the jobs it did not start keep their last count, never nothing (review B3)
+            un = _less_excluded(_mark_session_blocks(app, last), excluded)
         counted = _counted(un, str(e.get("unit") or UNIT))   # one in another unit is listed, never added
         hold_un = sum(float(u["charged"]) + float(u["committed"]) for u in counted)
         mine = [j for j in by_env.get(e["id"], []) if j.get("state") != "refused"]
@@ -2010,6 +2029,14 @@ def facility_directives(app: AppCtx, sched: str) -> list[str]:
     return [ln.strip() for ln in str(opts).splitlines() if ln.strip().startswith(prefix + " ")]
 
 
+def asks_no_requeue(sched: str, spec: Spec) -> bool:
+    """Does the job's script ask no rerun (`--no-requeue`, `#PBS -r n`; the ledger's `no_requeue`)? Every job.sh does
+    but a PBS array's: OpenPBS and PBS Pro refuse a non-rerunable array at qsub, in either order ("qsub:  cannot
+    submit non-rerunable Array Job"; #393 review round 2), so one there stays rerunnable — a rerun may bill a second
+    walltime past its worst case (vault `Modules/jobs.md`, Follow-ups). The walltime bound never ends an array."""
+    return not (sched == "pbs" and spec.array)
+
+
 def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadline: float,
                steward: str | None = None, steward_host: bool = True) -> str:
     """The job's frozen script: the facility's own directives (`facility_directives`), the header from the terms (every
@@ -2030,9 +2057,11 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         if spec.gpus:
             sel += f":ngpus={spec.gpus}"
         # never rerun (`-r n`, as a swarm's request): PBS's Rerunable defaults to y, and a rerun under the same id would
-        # bill a second walltime past the worst case the user confirmed (#368 review round 1; `no_requeue`)
-        lines += [f"#PBS -N hpcb-{job_id}", f"#PBS -l select={sel}", f"#PBS -l walltime={_hms(spec.walltime_s)}",
-                  "#PBS -r n"]
+        # bill a second walltime past the worst case the user confirmed (#368 review round 1) — but an array, which
+        # qsub refuses non-rerunable (`asks_no_requeue`)
+        lines += [f"#PBS -N hpcb-{job_id}", f"#PBS -l select={sel}", f"#PBS -l walltime={_hms(spec.walltime_s)}"]
+        if asks_no_requeue(sched, spec):
+            lines.append("#PBS -r n")
         if spec.whole_node:   # one chunk per host, no other job there (resources.WHOLE_NODE_PLACE): PBS counts more
             # CPUs on a node than the catalog's cores, so place=excl alone packed two chunks a host (a slice asks no
             # place: a follow-up of its own, vault `Planned/Resource requests.md`)
@@ -3109,7 +3138,8 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
                         throttle=spec.throttle, depends_on=json.dumps(spec.depends), rate=spec.rate,
                         min_charge_h=spec.min_charge_h, deadline=deadline,
                         env=json.dumps(spec.env_rec) if spec.env_rec else None,
-                        no_requeue=1)   # its job.sh asks no rerun (`job_script`): the walltime bound may end it
+                        # its job.sh asks no rerun (`job_script`): the walltime bound may end it
+                        no_requeue=int(asks_no_requeue(scheduler_of(app), spec)))
     except EnvelopeExhausted as exc:
         if not read.ok and math.isfinite(exc.held) and _fits_at_last_charge(led, e, spec.worst_case):
             # refused ONLY because jobs this call could not read are held at their worst case (#368): busy, the yes

@@ -11,8 +11,11 @@ installed plugin only when that version changes); git tags mark releases.
   preemption reran a submit_job job under the same id, billing a second walltime past the worst case its terms and
   envelope hold (an understatement, logged 2026-12-15). Now such a job ends there, as a swarm's already did, and the
   worst case holds; a user who wants a rerun submits again. The ledger records it per job (`no_requeue`), which the
-  walltime bound below reads. The ledger's job table gains `live_seen_at`, `limit_s`, `no_requeue` and `revived_at`
-  (added on open).
+  walltime bound below reads. **A PBS array stays rerunnable** (no `-r n`, `no_requeue` 0): OpenPBS and PBS Pro's
+  qsub refuse a non-rerunable array ("qsub:  cannot submit non-rerunable Array Job"), so with `-r n` every PBS array
+  was refused (#393 review round 2; `jobs.asks_no_requeue`; the fake PBS now refuses the pair as qsub does). Its
+  rerun may still bill past its worst case (vault Follow-ups). The ledger's job table gains `live_seen_at`, `limit_s`,
+  `no_requeue` and `revived_at` (added on open).
 
 ### Fixed
 - **A job seen running past its time limit reads ended or past its walltime; a stop on one facility is no longer
@@ -39,8 +42,12 @@ installed plugin only when that version changes); git tags mark releases.
     job RUNNING, one squeue timeout ended it and a stop answered `down`, `spend_stopped` true, with no scancel; a
     revive on a PENDING listing read phase running; a job that may rerun was ended on the bound.)
   - a squeue that did not answer (`HPCB_SQUEUE_RC` non-zero) read as "lists nothing" → unread (`meter.SchedView.
-    live_read`): a job sacct does not list stays live in the reading, and the jobs hpc-bridge did not start keep their
-    last count (#393 review round 1).
+    live_read`): a job sacct does not list stays live in the reading, and the jobs hpc-bridge did not start are
+    counted from sacct's rows AND their last count (`jobs._with_last`: a job both list at the larger, never below
+    either source) (#393 review round 1; round 2: the tick had kept the last count alone and dropped every job sacct
+    had just listed, so a new envelope's first reading counted none of the user's jobs — cap 330, the user's own
+    320-unit job: a 16-unit submit_job was queued at 16.67 held where it must be refused at 336.67; proof
+    `tests/test_issues_368_367_r2.py`).
   - `stop_endpoint` on Anvil cancelled its block but answered `draining`, `spend_stopped: false`, naming 14 jobs on
     Polaris and Crux that it cannot cancel — so a stop on any facility could never reach `down` while another
     facility's meter was unread → a stop's `status`, `spend_stopped` and `jobs` speak for its own facility; another
