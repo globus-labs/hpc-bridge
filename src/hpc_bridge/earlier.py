@@ -562,45 +562,39 @@ class Reuse(NamedTuple):
 
     block: EarlierBlock
     steward: dict[str, str] | None
-    # the block memory pin its config matched with (stewards.MEM_KEY: as the record was sent, whatever this server's
-    # stewards flag — review round 3 of PR #383, C1); None: the server's own
-    memory: bool | None = None
 
 
-def _matched(app: AppCtx, b: EarlierBlock, uec: dict) -> tuple[bool, dict[str, str] | None, bool | None]:
-    """(whether `uec` would ask for b's user endpoint, the steward key that comparison put in, the block memory pin it
-    put in): the config it would send, with b's block request — and b's steward key as its record says, or none, and
-    the block memory as b was sent with, on or off, WHATEVER this process's flag (a block's config is byte for byte the
-    same for its life: hpc_bridge.stewards; `stewards.mem_variants`, review round 3 of PR #383) — is b's. A record
-    whose steward key cannot be read is never the same config: asked about, never reused under another one.
+def _matched(app: AppCtx, b: EarlierBlock, uec: dict) -> tuple[bool, dict[str, str] | None]:
+    """(whether `uec` would ask for b's user endpoint, the steward key that comparison put in): the config it would
+    send, with b's block request — and b's steward key as its record says, or none, WHATEVER this process's flag (a
+    block's config is byte for byte the same for its life: hpc_bridge.stewards) — is b's. A record whose steward key
+    cannot be read is never the same config: asked about, never reused under another one.
 
     A facility endpoint's record (`b.mep`): its key is one per session and terms, so the same terms are not the same
     user endpoint. The config it would send carries the key the block request will actually be sent with
-    (`stewards.facility_send`, the one answer warmth._fresh_block also sets it by: the key a block still up keeps,
+    (`stewards.facility_send_key`, the one answer warmth._fresh_block also sets it by: the key a block still up keeps,
     else the record of this session taken over — its own first —, else a fresh one), and only the record that key
     makes it is b's (`stewards.facility_reaches`); any other block on the same terms is a second block, which must_ask
     names."""
     from . import stewards
 
     if not b.uec_hash:
-        return False, None, None
+        return False, None
     if b.mep:
         try:
             return stewards.facility_reaches(app, uec, b.uec_hash)
         except Exception:  # noqa: BLE001 - the key it would be sent with unread: never the same config
-            return False, None, None
+            return False, None
     try:
         key = stewards.recorded_key(_ledger(app), b.endpoint_id, b.request)
     except Exception:  # noqa: BLE001 - its key unread: never matched, so never adopted without it
-        return False, None, None
+        return False, None
+    cand = dict(uec)
     n = block_number(int(b.request)) if b.request.isdigit() else None
-    for cand, pin in stewards.mem_variants(app, uec):
-        if n is not None:
-            cand["hpcb_block"] = n
-        stewards.set_key(cand, key)
-        if wire_hash(app, cand) == b.uec_hash:
-            return True, key, pin
-    return False, key, None
+    if n is not None:
+        cand["hpcb_block"] = n
+    stewards.set_key(cand, key)
+    return wire_hash(app, cand) == b.uec_hash, key
 
 
 def _same_config(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
@@ -618,8 +612,8 @@ def _reuse(app: AppCtx, b: EarlierBlock, uec: dict) -> Reuse | None:
         return None
     if any(state in ("H", "N") for _job, state, _r, _w in b.jobs):
         return None
-    same, key, pin = _matched(app, b, uec)
-    return Reuse(b, key, pin) if same else None
+    same, key = _matched(app, b, uec)
+    return Reuse(b, key) if same else None
 
 
 def _reusable(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
@@ -663,9 +657,6 @@ def adopt(app: AppCtx, rt: ShapeRuntime, reuse: Reuse) -> None:
         rt.runner_stale = True
     if reuse.steward != rt.user_endpoint_config.get(stewards.KEY):
         stewards.set_key(rt.user_endpoint_config, reuse.steward)
-        rt.runner_stale = True
-    if reuse.memory != rt.user_endpoint_config.get(stewards.MEM_KEY):   # (the block memory it was sent with: C1)
-        stewards.set_mem(rt.user_endpoint_config, reuse.memory)
         rt.runner_stale = True
     job = b.jobs[0][0] if b.jobs else b.job
     if job and job == b.job and b.up_at is not None:

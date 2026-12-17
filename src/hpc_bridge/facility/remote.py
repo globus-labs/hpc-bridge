@@ -1951,8 +1951,6 @@ class SlurmFacility:
         steward = uec.get(stewards.KEY)
         if stewards.KEY in uec:
             uec = {k: v for k, v in uec.items() if k != stewards.KEY}
-        if not uec.get("compute"):   # (a pin rides only a compute config; dropped from any other)
-            uec = {k: v for k, v in uec.items() if k != stewards.MEM_KEY}
         if self.endpoint_worker_init is not None and "worker_init" in uec:
             uec = {**uec, "worker_init": self.endpoint_worker_init}
         if not uec.get("compute"):
@@ -1963,8 +1961,7 @@ class SlurmFacility:
         derived = uec.get(resources.WORKERS)
         workers = derived if isinstance(derived, int) and not isinstance(derived, bool) and derived > 0 else (
             size.cores or sizing.WORKER_CEILING)
-        uec = {**{k: v for k, v in uec.items() if k not in (resources.WORKERS, stewards.MEM_KEY)},
-               "max_workers_per_node": workers}   # (the block memory pin read by block_size, never sent)
+        uec = {**{k: v for k, v in uec.items() if k != resources.WORKERS}, "max_workers_per_node": workers}
         if self.profile.scheduler == "pbs":
             wire = resources.pbs_wire(uec, size, resources.shape_of(self.profile.partitions, uec.get("partition")))
         else:
@@ -1983,9 +1980,7 @@ class SlurmFacility:
         cpus = self.profile.cpus_per_node if self.profile.scheduler == "pbs" else None
         size = resources.effective(uec, shape, channel="ssh", takes=self.takes_resources, profile_cpus=cpus,
                                    scheduler=self.profile.scheduler, propose=propose)
-        from .. import stewards
-
-        if stewards.mem_on(self, uec) and propose and self.takes_resources is True:   # stewards on (D1), or pinned
+        if self.block_memory and propose and self.takes_resources is True:   # stewards on (D1): as sent, as said
             size = resources.with_block_memory(size, shape, self.profile.scheduler or "slurm")
         return size
 

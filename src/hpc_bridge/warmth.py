@@ -990,28 +990,6 @@ def _presumed_release_at(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | N
     gone = _presumed_reaped(app, shape, rt)
     return gone[1] if gone is not None else None
 
-def _resolve_pin(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
-    """The block memory pin (stewards.MEM_KEY) the next block request of `rt` will carry, set on its config NOW — before
-    the spend question's terms, the size check and the yes read it (PR #383's review round 4) — as the yes will set
-    it: a record it takes over, the memory that record was sent with; else none, the server's own flag
-    (stewards.pin_for). Only while a new block request may be drawn: spend not confirmed, and no block of ours up on
-    the config (a facility endpoint: `key_may_change`; an SSH one: no block dated, nothing in flight)."""
-    from . import stewards
-
-    uec = rt.user_endpoint_config
-    if not (_billable(rt) and not rt.spend_confirmed and uec.get("compute")):
-        return
-    if not _has_login_shape(app):
-        if not stewards.key_may_change(app, shape, rt):
-            return
-    elif rt.block.since is not None or rt.inflight or _live_task_handles(app, shape):
-        return
-    pin = stewards.pin_for(app, uec)
-    if pin != uec.get(stewards.MEM_KEY):
-        stewards.set_mem(uec, pin)
-        rt.runner_stale = True
-
-
 def _mark_reaped(app: AppCtx, rt: ShapeRuntime, why: str, released_at: float | None, *, kicked: bool = False) -> None:
     """The block this shape's spend acknowledgement covered is gone: stop its clock (at the latest it could have
     lived, not now), forget its warmth, and require a fresh acknowledgement for the next block. `kicked`: the reap
@@ -1022,9 +1000,6 @@ def _mark_reaped(app: AppCtx, rt: ShapeRuntime, why: str, released_at: float | N
     rt.block = Block()   # with no cold clock of its own yet: never the gone block's
     rt.spend_confirmed = False
     rt.reap = Reap(why, kicked=kicked)
-    from . import stewards
-
-    stewards.set_mem(rt.user_endpoint_config, None)   # the gone block's memory pin: the next request resolves its own
 
 # -- the wrong-block guard (session_shell) -----------------------------------------------------------------------------
 # A check (the canary) runs only once the block's last proof of life is CANARY_TTL_S old, and every completed command
@@ -1275,7 +1250,6 @@ async def _provision(
     rt = _shape_runtime(app, shape)
     await warm_template_reads(app)
     _check_reaped(app, shape, rt)
-    _resolve_pin(app, shape, rt)   # the question, the size check and the yes read the memory the block will be sent
     if rt.reap.why is not None and not rt.reap.told:
         # The call that finds the reap answers needs_confirmation even if it carried confirm_spend=True: that
         # acknowledgement was given without knowing the block was gone. The user is asked for the NEW block.
@@ -1743,9 +1717,6 @@ def _void_request(app: AppCtx, rt: ShapeRuntime, cause: str, by_scheduler: bool)
     rt.spend_confirmed = False
     rt.block = Block()
     _forget_presumed(rt)
-    from . import stewards
-
-    stewards.set_mem(uec, None)   # its memory pin was that request's: the next resolves its own
     _check_resolved(app, rt)
     earlier.end_request(app, rt, "rejected")  # no job was issued: nothing of it for a later server to name or release
 
@@ -2541,15 +2512,14 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     steward key (stewards.use_facility_block) is one per session and terms — a record of this session on the same terms
     taken over with its own key (whatever the flag), else the call's prepared placement — set only where no block of
     ours is up on the config as it is (the same guard, stewards.key_may_change: a key changed under a block would
-    abandon it). `stewards.facility_send` is the one answer to which key that is; must_ask reads it too."""
+    abandon it). `stewards.facility_send_key` is the one answer to which key that is; must_ask reads it too."""
     from . import stewards
 
     if not _has_login_shape(app):
         if _billable(rt) and rt.user_endpoint_config.get("compute"):
-            pinned = (stewards.KEY, stewards.MEM_KEY)   # its steward key and block memory pin: either moves the config
-            before = [rt.user_endpoint_config.get(k) for k in pinned]
+            before = rt.user_endpoint_config.get(stewards.KEY)
             stewards.use_facility_block(app, shape, rt)
-            if [rt.user_endpoint_config.get(k) for k in pinned] != before:
+            if rt.user_endpoint_config.get(stewards.KEY) != before:
                 rt.runner_stale = True
         return
     if not (getattr(app.facility, "fresh_ueps", False) is True and _billable(rt)):
@@ -2764,9 +2734,6 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
         # a batch-derived block's worker count is that block's alone: ANY other block — another size, partition or
         # account — runs without it unless its own ask names one (review R2-E)
         uec.pop(resources.WORKERS, None)
-    from . import stewards
-
-    stewards.set_mem(uec, None)   # the left block's memory pin is its own: the new terms resolve theirs (_resolve_pin)
     for key, value in updates.items():
         if value is None:
             uec.pop(key, None)

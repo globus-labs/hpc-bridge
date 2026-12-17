@@ -521,7 +521,7 @@ async def test_a_restarted_server_of_another_build_takes_its_sessions_key_back(m
     k1, eid, wire = dict(_uec(s1)[stewards.KEY]), s1.state.endpoint_id, _sent(s1)
     monkeypatch.setattr(node_install, "shipped", lambda: b"# the next release's counterpart.py\n")
     s2 = await _mep(monkeypatch, hub, on=True, dead=True)
-    assert stewards.facility_take(s2, eid, _uec(s1)) == (True, k1, None)
+    assert stewards.facility_reattach(s2, eid, _uec(s1)) == (True, k1)
     await _gone_view(s2)
     await _yes(s2)                                                            # no spend question: that block
     assert _uec(s2)[stewards.KEY] == k1 and _sent(s2) == wire                 # the same config: its user endpoint
@@ -533,7 +533,7 @@ async def test_a_record_whose_mailbox_is_closed_is_never_reused_under_that_key(m
     await _yes(app)
     first, ref = dict(_uec(app)[stewards.KEY]), _box(app)["ref"]
     Ledger.open().close_box("block", ref)
-    found, key, _pin = stewards.facility_take(app, app.state.endpoint_id, _uec(app))
+    found, key = stewards.facility_reattach(app, app.state.endpoint_id, _uec(app))
     assert (found, key) == (False, None)                                      # a closed mailbox cannot be sent to
     with pytest.raises(LookupError):                  # nor recorded as that block's key: what reattach never sends
         stewards.recorded_key(Ledger.open(), app.state.endpoint_id, ref.split("/", 1)[1])
@@ -587,7 +587,7 @@ async def test_this_sessions_own_record_is_taken_first_and_a_gone_servers_on_the
 
 
 async def test_must_ask_reads_the_key_the_request_is_sent_with_a_block_up_keeps_its_own(monkeypatch, hub, no_login):
-    """Review round 1, point (b): must_ask and warmth._fresh_block read ONE answer (stewards.facility_send). With a
+    """Review round 1, point (b): must_ask and warmth._fresh_block read ONE answer (stewards.facility_send_key). With a
     block up, the config's current key is kept — even where reattach alone would pick another record (here: its own
     record's mailbox closed) — so a gone server's block on the same terms is a second block: must_ask names it."""
     s = await _mep(monkeypatch, hub, on=True)
@@ -600,8 +600,8 @@ async def test_must_ask_reads_the_key_the_request_is_sent_with_a_block_up_keeps_
     await _gone_view(s)                                                       # e's server gone; s's block still up
     rt, eid = s.shapes["compute"], s.state.endpoint_id
     assert rt.block.since is not None
-    assert stewards.facility_take(s, eid, _uec(s)) == (True, ke, None)        # reattach alone: e's record
-    assert stewards.facility_send(s, "compute", rt) == ("kept", ks, None)   # but the request keeps its own key
+    assert stewards.facility_reattach(s, eid, _uec(s)) == (True, ke)          # reattach alone: e's record
+    assert stewards.facility_send_key(s, "compute", rt) == ("kept", ks)       # but the request keeps its own key
     assert earlier.must_ask(s, rt)                                            # so e's block is a second one: asked
     stewards.use_facility_block(s, "compute", rt)
     assert _uec(s)[stewards.KEY] == ks                                        # and _fresh_block keeps it, the same
@@ -625,7 +625,7 @@ async def test_a_pinned_session_before_its_first_bring_up_reaches_the_gone_serve
     rt.user_endpoint_config["account"] = ACCOUNT
     assert [b.request for b in earlier._billing(s2)]                          # the gone server's block, named
     assert earlier.must_ask(s2, rt) is False                                  # as main: the block this reaches
-    assert stewards.facility_send(s2, "compute", rt) == ("taken", first, None)
+    assert stewards.facility_send_key(s2, "compute", rt) == ("taken", first)
     await _yes(s2)                                                            # no spend question first
     assert _uec(s2).get(stewards.KEY) == first and len(Ledger.open().open_blocks(eid)) == 1
 
