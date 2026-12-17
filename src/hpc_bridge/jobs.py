@@ -2068,7 +2068,8 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         if spec.depends:
             lines.append(f"#SBATCH --dependency=afterok:{':'.join(spec.depends)}")
     b64 = shlex.quote(base64.b64encode(spec.command.encode()).decode())
-    sw = steward_lines(job_id, steward, spec.walltime_s, host_ok=steward_host) if steward is not None else None
+    sw = (steward_lines(job_id, steward, spec.walltime_s, host_ok=steward_host, whole_node=bool(spec.whole_node))
+          if steward is not None else None)
     if sw is not None:
         lines.append(sw[0])   # the job script's start, first after the directives
     lines += [
@@ -2111,10 +2112,11 @@ STEWARD_WAIT_S = 15   # the most job.sh waits for a registered steward to report
 STEWARD_KEEP_S = 5    # how often a job's keeper looks that its node's shared steward process still runs…
 STEWARD_KEEP_MAX_S = 300   # …backing off, doubling, never past this, while its attaches leave no node process it sees
 ATTACH_STOP = 3       # the attach's exit status for "no node process can run here" (counterpart.ATTACH_STOP): it stops
+WHOLE_NODE_VAR = "HPCB_WHOLE_NODE"   # the attach's word that its job holds its nodes alone (counterpart.WHOLE_NODE_VAR)
 
 
 def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
-                  host_ok: bool = True) -> tuple[str, list[str], list[str]]:
+                  host_ok: bool = True, whole_node: bool = False) -> tuple[str, list[str], list[str]]:
     """The job.sh lines of a job's steward (vault `Planned/Stewards.md` §7, §15): (the job script's start, first after
     the directives; its start; and the wait, after the exit code is written, for a steward that registered THIS run
     (`steward.up`) to report it — `steward.done`, which the node's process writes once its report went — never more
@@ -2165,7 +2167,11 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
     marks = " ".join(f'"$__hpcb_m.{m}$__hpcb_s"' for m in ("up", "done", "term", "state"))
     head = (f'__hpcb_sw=; __hpcb_sig=; __hpcb_nh={nh}; __hpcb_m="$__hpcb_dir/steward"; '
             f'__hpcb_s="${{__hpcb_task:+.$__hpcb_task}}"; rm -f {marks}')
-    attach = ('"$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" --role steward --attach '
+    # a whole-node job (#395): its sampler counts every GPU on the node as the job's (counterpart.WHOLE_NODE_VAR). An
+    # environment word, never a flag: a node program installed by an older hpc-bridge ignores it, where an unknown flag
+    # would stop its steward
+    attach = (f"{WHOLE_NODE_VAR}=1 " if whole_node else "") + (
+              '"$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" --role steward --attach '
               f'--mailbox {box} --record {job_id} --payload --walltime-s {int(walltime_s)} --t0 "$__hpcb_t0" '
               '--dir "$__hpcb_dir" --batch "$1"' + (" --host-ok" if host_ok else ""))
     if host_ok:   # the keeper stays: it starts the node's process whenever none runs, until this job's report went
@@ -3109,7 +3115,8 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
                         throttle=spec.throttle, depends_on=json.dumps(spec.depends), rate=spec.rate,
                         min_charge_h=spec.min_charge_h, deadline=deadline,
                         env=json.dumps(spec.env_rec) if spec.env_rec else None,
-                        no_requeue=1)   # its job.sh asks no rerun (`job_script`): the walltime bound may end it
+                        no_requeue=1,   # its job.sh asks no rerun (`job_script`): the walltime bound may end it
+                        whole_node=1 if spec.whole_node else 0)   # it holds its nodes alone: their GPUs are its own
     except EnvelopeExhausted as exc:
         if not read.ok and math.isfinite(exc.held) and _fits_at_last_charge(led, e, spec.worst_case):
             # refused ONLY because jobs this call could not read are held at their worst case (#368): busy, the yes

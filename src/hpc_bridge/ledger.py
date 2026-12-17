@@ -847,7 +847,10 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # running, the scheduler's own time limit as last read, whether its script asked no requeue,
                           # and when squeue's listing revived a job the bound had ended (cleared by a sacct/qstat read)
                           ("live_seen_at", "real"), ("limit_s", "real"), ("no_requeue", "integer default 0"),
-                          ("revived_at", "real")],
+                          ("revived_at", "real"),
+                          # it holds its nodes alone (whole nodes: PBS place=excl, Slurm --exclusive): every GPU there
+                          # is its own (#395; the node telemetry page's GPU billing, telemetry._record)
+                          ("whole_node", "integer default 0")],
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
                   # last call, the job's start (stime), and where a

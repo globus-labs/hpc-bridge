@@ -1,7 +1,8 @@
 // The node telemetry page run in jsdom (tests/test_dashboard_billing.py; adapted from the readiness review's probe).
 // Usage: node dashboard_dom.js <path to the jsdom package> <page.html>. No network: the page is inline, no resource is
-// loaded; the canvas is a no-op. Prints one JSON object: the errors, the fleet line, the wall's holder rows, each
-// holder's drawer text (opened by the URL hash, as a click does), and the footer.
+// loaded; the canvas is a no-op. Prints one JSON object: the errors, the summary line, the overview's rows (the
+// ended-not-confirmed group's too, `gone`), each one's page text (opened by the URL hash, as a click does) and its
+// chart's node rows, the legend each page drew, and the footer.
 const {JSDOM, VirtualConsole} = require(process.argv[2]);
 const fs = require("fs");
 const html = fs.readFileSync(process.argv[3], "utf8");
@@ -26,19 +27,22 @@ const dom = new JSDOM(html, {
 const w = dom.window, doc = w.document;
 const text = (el) => (el ? el.textContent.replace(/\s+/g, " ").trim() : null);
 const out = {fleetline: text(doc.querySelector(".fleetline")), footer: text(doc.querySelector(".foot")),
-             holders: [...doc.querySelectorAll(".wholder")].map((r) => ({id: r.getAttribute("data-h"), text: text(r)})),
-             drawers: {}};
+             holders: [...doc.querySelectorAll("tr.jrow")].map((r) => ({id: r.getAttribute("data-h"), text: text(r),
+                                                                        gone: !!r.closest("details.unconfirmed")})),
+             drawers: {}, lead: {}, legends: {}, rows: {}};
+const go = (hash) => { w.location.hash = hash; w.dispatchEvent(new w.HashChangeEvent("hashchange")); };
 for (const h of out.holders) {
-  w.location.hash = "h=" + encodeURIComponent(h.id);
-  w.dispatchEvent(new w.HashChangeEvent("hashchange"));
+  go("h=" + encodeURIComponent(h.id));
   out.drawers[h.id] = text(doc.querySelector(".drawer"));
-  w.location.hash = "h=" + encodeURIComponent(h.id) + "&n=0";   // its first node's small multiples
-  w.dispatchEvent(new w.HashChangeEvent("hashchange"));
+  out.lead[h.id] = text(doc.querySelector(".drawer h2.lead"));
+  out.legends[h.id] = text(doc.querySelector(".drawer .legend"));
+  out.rows[h.id] = {nodes: doc.querySelectorAll(".drawer .nrow").length,
+                    notSampled: doc.querySelectorAll(".drawer .nosample-row").length,
+                    band: !!doc.querySelector(".drawer .crow.env")};
+  go("h=" + encodeURIComponent(h.id) + "&n=0");   // its first node's own charts
 }
-for (const win of ["15m", "1h", "3h"]) { w.location.hash = "w=" + win; w.dispatchEvent(new w.HashChangeEvent("hashchange")); }
-w.location.hash = "";
-w.dispatchEvent(new w.HashChangeEvent("hashchange"));
-for (const b of doc.querySelectorAll(".wtog")) b.click();   // every holder expanded: every node row drawn
-out.nodeRows = doc.querySelectorAll(".wnode").length;
+for (const win of ["15m", "1h", "3h"]) go("w=" + win);
+go("");
+out.nodeRows = Object.values(out.rows).reduce((a, r) => a + r.nodes, 0);
 out.errors = errors;
 console.log(JSON.stringify(out));

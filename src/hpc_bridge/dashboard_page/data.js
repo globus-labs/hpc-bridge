@@ -1,10 +1,12 @@
 /* data.js — the page's data: hpc-bridge's ledger as hpc_bridge.telemetry.timeline() reads it, embedded in the page as
-   JSON (#hpcb-data). Each holder (a job, block or campaign a steward witnesses) carries what the ledger says of it — its
-   billing words, its unit and rate, whether it bills now — and one per-minute series per node, from the stewards'
-   samples, over the window (the last minute is now). 255 is a minute with no reading: a gap, never interpolated.
-   The flag rules are telemetry.py's, their thresholds passed in the payload: every GPU under 10 % (or the job's CPUs
-   under 5 %, its GPUs quiet) for 5 samples in a row while billed, memory >= 90 % of its limit, an OOM kill, and silence
-   (no sample for 3 minutes) shown as unknown. Adapted from the design mockup's simulation (direction C). */
+   JSON (#hpcb-data). Each holder (a job, block or campaign a steward witnesses, or one the ledger says bills) carries
+   what the ledger says of it — its phase (running, queued, ended, or `unconfirmed`: past its walltime since it was last
+   read running), when it was last read, its billing words, its unit and rate, the nodes it holds and how many no
+   steward samples (`notSampled`) — and one per-minute series per node heard, from the stewards' samples, over the window
+   (the last minute is now). 255 is a minute with no reading: a gap, never interpolated. The flag rules are
+   telemetry.py's, their thresholds passed in the payload: every GPU under 10 % (or the job's CPUs under 5 %, its GPUs
+   quiet) for 5 samples in a row while billed, memory >= 90 % of its limit, an OOM kill, and silence (no sample for 3
+   minutes) shown as unknown. Times are shown in the reader's local time, its zone named. */
 
 const P = JSON.parse(document.getElementById("hpcb-data").textContent);
 const T = P.T;                 // minutes of history; index T-1 is "now"
@@ -32,10 +34,13 @@ function fromPayload() {
   const holders = [], nodes = [];
   P.holders.forEach((x, hi) => {
     const known = x.perNode != null && isFinite(x.perNode);
-    const h = {id: x.id, ref: x.ref, kind: x.kind, fac: x.fac, part: x.part, session: x.session, agent: x.session,
-               title: x.title, billing: x.billing, state: x.state, live: x.live, hi, nodes: [],
-               billsGpu: !!x.billsGpu, unit: x.unit, rate: x.rate == null ? null : x.rate,
+    const h = {id: x.id, ref: x.ref, kind: x.kind, fac: x.fac, part: x.part, billing: x.billing, state: x.state,
+               live: !!x.live, hi, nodes: [], billsGpu: !!x.billsGpu, unit: x.unit, rate: x.rate == null ? null : x.rate,
                perNode: known ? x.perNode : null, rateWhy: x.rateWhy || "", why: x.why || "",
+               phase: x.phase || (x.live ? "running" : "ended"), outcome: x.outcome || "", lastRead: x.lastRead,
+               ranOut: x.ranOut, mayRerun: !!x.mayRerun, walltime: x.walltime, since: x.since, sinceWhat: x.sinceWhat || "",
+               native: x.native, envelope: x.envelope, shell: x.shell,
+               nodesHeld: x.nodesHeld, heard: x.heard || 0, notSampled: x.notSampled || 0, notSampledWhy: x.notSampledWhy || "",
                // idle time is counted in the bill's unit where a node's rate is known, else in node-hours (never mixed)
                wunit: known ? x.unit : "node-hours", wPerNode: known ? x.perNode : 1};
     let g = 0, t0 = T;
@@ -43,8 +48,6 @@ function fromPayload() {
       const nd = {h, i, host: y.host, g: y.g || 0, t0: y.t0, t1: y.t1, key: x.id + "/" + i, ncpu: y.ncpu, memTotal: y.memTotal,
                   memLimit: y.memLimit, gpuTotal: y.gpuTotal, agent: y.agent || "", native: y.native, cpuSrc: y.cpuSrc,
                   memSrc: y.memSrc, last: y.last, current: y.current, steward: y.steward,
-                  // one row for a live record with no node heard: not reporting, standing for its `count` nodes
-                  placeholder: !!y.placeholder, count: y.placeholder ? Math.max(1, y.count || 1) : 1,
                   cpu: filled(y.cpu, T), mem: filled(y.mem, T), ncp: filled(y.ncp, T), nmm: filled(y.nmm, T),
                   gu: filled(y.gu, T), gx: filled(y.gx, T), pg: filled(y.pg, (y.g || 0) * T), pm: filled(y.pm, (y.g || 0) * T),
                   load: new Float32Array(T).fill(NaN), oom: (y.oom || []).slice(), oomKills: y.kills || 0,
@@ -58,7 +61,10 @@ function fromPayload() {
       h.nodes.push(nd); nodes.push(nd);
     });
     h.g = g; h.n = h.nodes.length; h.start = T - t0; h.metric = g > 0 ? "gpu" : "cpu";
-    h.note = [x.state, x.billing, x.rateWhy, x.why].filter(Boolean).join(" · ");
+    // node-wide numbers stand in where the job's own cgroup could not be read: said so wherever they are shown
+    h.cpuNode = h.nodes.some((nd) => nd.cpuSrc !== "job"); h.memNode = h.nodes.some((nd) => nd.memSrc !== "job");
+    // the nodes it holds by the ledger (never fewer than are heard); unknown: those heard and those not sampled
+    h.held = Math.max(Number.isFinite(x.nodesHeld) ? x.nodesHeld : 0, h.heard + h.notSampled);
     holders.push(h);
   });
   for (const nd of nodes) deriveFlags(nd);
@@ -118,14 +124,52 @@ function deriveFlags(nd) {
 
 const DATA = fromPayload();
 
-/* ---------- time ---------- */
+/* ---------- time: the reader's local time, its zone named once where it is shown ---------- */
 function minuteMs(t) { return NOW_MS - (T - 1 - t) * 60000; }
-function clock(t) { const d = new Date(minuteMs(t)); return String(d.getUTCHours()).padStart(2, "0") + ":" + String(d.getUTCMinutes()).padStart(2, "0") + "Z"; }
+/* The reader's zone, short: its name where a locale has one ("CST", "NZDT"), else its offset ("GMT+13"). */
+const TZ = (() => {
+  let got = "";
+  for (const loc of [undefined, "en-US", "en-GB", "en-AU", "en-NZ"]) {
+    try {
+      const p = new Intl.DateTimeFormat(loc, {timeZoneName: "short"}).formatToParts(new Date(NOW_MS || Date.now()));
+      const z = (p.find((x) => x.type === "timeZoneName") || {}).value || "";
+      if (z && !/^(GMT|UTC)[+-−]/.test(z)) return z;
+      got = got || z;
+    } catch (e) { /* the next */ }
+  }
+  return got;
+})();
+function hhmm(ms) { const d = new Date(ms); return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); }
+/* A minute index of the window as the local clock reads it: "14:05". */
+function clock(t) { return hhmm(minuteMs(t)); }
+/* A moment (epoch seconds) in local time: "14:05" today, else "Thu 11 Dec 14:05". */
+function when(sec) {
+  if (sec == null || !isFinite(sec)) return "–";
+  const d = new Date(sec * 1000), now = new Date(NOW_MS);
+  if (d.toDateString() === now.toDateString()) return hhmm(d);
+  return d.toLocaleDateString("en-GB", {weekday: "short", day: "numeric", month: "short"}).replace(",", "") + " " + hhmm(d);
+}
 function dur(min) {
   min = Math.max(0, Math.round(min));
   if (min < 60) return min + "m";
   const h = Math.floor(min / 60), m = min % 60;
   return h + "h" + (m ? String(m).padStart(2, "0") : "");
+}
+/* How long ago a moment (epoch seconds) was, in words: "4 min ago", "3 h ago", "6 days ago". */
+const AT = P.at || P.now + 60;   // the page's moment (P.now is the start of the last whole minute)
+function agoSec(sec) {
+  const s = Math.max(0, AT - sec);
+  if (s < 90) return "just now";
+  if (s < 5400) return Math.round(s / 60) + " min ago";
+  if (s < 2 * 86400) return Math.round(s / 3600) + " h ago";
+  return Math.round(s / 86400) + " days ago";
+}
+/* A span of seconds in words: "45 min", "8 h", "1.5 h". */
+function span(sec) {
+  if (sec == null || !isFinite(sec)) return "?";
+  if (sec < 5400) return Math.round(sec / 60) + " min";
+  const h = sec / 3600;
+  return (Number.isInteger(Math.round(h * 10) / 10) ? Math.round(h) : (Math.round(h * 10) / 10)) + " h";
 }
 function relMin(t) { const m = T - 1 - t; return m <= 0 ? "now" : "−" + m + "m"; }
 function ago(min) { return min <= 0 ? "now" : dur(min) + " ago"; }
@@ -133,12 +177,16 @@ function fmt(v) {
   if (v == null || !isFinite(v)) return "–";
   const a = Math.abs(v);
   if (a === 0) return "0";
+  if (Number.isInteger(v)) return v.toLocaleString("en-US");
   if (a < 10) return v.toFixed(1);
   return Math.round(v).toLocaleString("en-US");
 }
-function gb(mb) { return mb == null || !isFinite(mb) ? "?" : fmt(mb / 1024); }
-/* A unit short enough for the wall's narrow column (the drawer and the fleet line say it in full). */
-function shortUnit(u) { return u === "GPU-hours" ? "GPU-h" : u === "node-hours" ? "NH" : u; }
+/* The facility's name as a person says it: its registry key less the route ("polaris-personal" → "Polaris"). */
+function facName(key) {
+  const k = String(key || "").replace(/-(personal|mep)$/, "");
+  return k && k !== "–" ? k.charAt(0).toUpperCase() + k.slice(1) : "–";
+}
+function gb(mb) { return mb == null || !isFinite(mb) ? "?" : fmt(Math.round(mb / 1024 * 10) / 10); }
 
 /* ---------- windows and buckets ---------- */
 function windowOf(key) {
@@ -189,18 +237,12 @@ function nodeNowValue(nd, metric) {
 
 /* ---------- per-holder summary for a window ---------- */
 function holderSummary(h, win) {
-  const s = {h, n: h.nodes.length, silent: [], wasteNow: [], memNow: [], ooms: [], wasteAcc: 0, unknownBilled: 0, unknownWhy: null,
+  const s = {h, n: h.nodes.length, silent: [], wasteNow: [], memNow: [], ooms: [], wasteAcc: 0,
              wasteSince: null, memSince: null, memMax: 0, flagged: false, worst: 9};
   for (const nd of h.nodes) {
     const now = nd.now;
     s.wasteAcc += nodeWaste(nd, win);
-    if (now.silent) {
-      s.silent.push(nd);
-      // billed while unknown: since it was last heard, at a node's rate — never heard, or its rate not known: unknown
-      if (now.heardAgo == null) s.unknownWhy = s.unknownWhy || "never";
-      else if (h.perNode == null) s.unknownWhy = "rate";
-      s.unknownBilled = s.unknownWhy || s.unknownBilled == null ? null : s.unknownBilled + now.heardAgo * h.perNode / 60;
-    }
+    if (now.silent && h.live) s.silent.push(nd);   // (a record that bills no more: its quiet nodes are no flag)
     if (now.waste) { s.wasteNow.push(nd); s.wasteSince = s.wasteSince == null ? now.waste.start : Math.min(s.wasteSince, now.waste.start); }
     if (now.mem) { s.memNow.push(nd); s.memSince = s.memSince == null ? now.mem.start : Math.min(s.memSince, now.mem.start); s.memMax = Math.max(s.memMax, now.mem.pct); }
     if (now.oom) s.ooms.push({nd, at: now.oom.at});
@@ -218,6 +260,23 @@ function holderSummary(h, win) {
   if (s.memNow.length) s.flagKeys.push("mem");
   if (s.silent.length) s.flagKeys.push("silent");
   return s;
+}
+
+/* A holder's figures now, as the overview's columns show them: the CPU and GPU utilisation of its nodes reporting now
+   (one node: its value; more: their median, and the lowest and highest), whether its GPUs are unknown, and its memory's
+   highest share in the window (of the job's limit, or of the node where its cgroup was unread). */
+function holderNow(h, win) {
+  const on = h.nodes.filter((nd) => !nd.now.ended && !nd.now.silent);
+  const stat = (m) => {
+    const v = on.map((nd) => nodeNowValue(nd, m)).filter((x) => x >= 0 && x !== NA).sort((a, b) => a - b);
+    return v.length ? {v: v[Math.floor((v.length - 1) / 2)], lo: v[0], hi: v[v.length - 1], n: v.length} : null;
+  };
+  const gpuUnknown = on.some((nd) => nd.now.lastP >= 0 && (nd.fl[nd.now.lastP] & B_GUNK));
+  let memPeak = null;
+  for (const nd of h.nodes) {
+    for (let t = win.start; t < T; t++) { const v = valueAt(nd, "mem", t); if (v >= 0 && v !== NA) memPeak = Math.max(memPeak ?? 0, v); }
+  }
+  return {cpu: stat("cpu"), gpu: h.g ? stat("gpu") : null, gpuUnknown, memPeak, reporting: on.length};
 }
 
 /* Per-bucket roll-up of a holder: median/min/max of reporting nodes, the share of its held nodes in a waste state, at

@@ -112,13 +112,17 @@ def test_every_figure_is_the_ledger_s_rate_never_less(fleet):
     assert (array["rate"], array["perNode"], len(array["nodes"])) == (20.0, 2.0, 10)   # 10 tasks × 2.0, not 2.0
     assert "up to 10 of its 10 tasks at once (none counted ended; never fewer)" in array["rateWhy"]
     assert (block["rate"], block["perNode"]) == (4.0, 1.0)                              # its 4 nodes, 1 heard
+    # #395: the block's 3 nodes past its steward's are not sampled — counted apart, never as silent or idle
+    assert (block["heard"], block["notSampled"]) == (1, 3)
+    assert block["notSampledWhy"] == "its steward samples only the node its job script runs on"
+    assert (array["heard"], array["notSampled"]) == (10, 0)
     for name, rate, why in (("unheard", 3.0, "no steward heard yet"),
                             ("unreachable", 2.0, "no steward: its facility's compute nodes cannot reach the exchange"),
                             ("bare", 1.0, "no steward was placed for it")):
         h = _by_ref(p, refs[name])
         assert h["live"] and h["rate"] == rate and h["why"] == why, (name, h["rate"], h["why"])
-        [nd] = h["nodes"]                                            # one row: not reporting, every minute a gap
-        assert nd["placeholder"] and nd["t1"] == p["T"] - 1 and nd["count"] == 1 and nd["steward"] == why
+        # no node row: its one node is not sampled, and says why (#395) — never a row of "no report"
+        assert h["nodes"] == [] and (h["heard"], h["notSampled"], h["notSampledWhy"]) == (0, 1, why)
     assert sum(h["rate"] for h in p["holders"] if h["live"]) == 30.0
 
 
@@ -129,7 +133,7 @@ def test_an_array_bills_all_it_may_run_less_what_the_meter_counts_ended_and_neve
                     state="running", now=now - 3 * HOUR)
     [h] = telemetry.timeline(led, now)["holders"]
     assert (h["rate"], h["perNode"]) == (8.0, 1.0)     # not metered: its throttle's 4 at once; a node: 2.0 over its 2
-    assert "up to 4 of its 10 tasks at once" in h["rateWhy"] and h["nodes"][0]["count"] == 8
+    assert "up to 4 of its 10 tasks at once" in h["rateWhy"] and h["notSampled"] == 8   # 4 tasks × 2 nodes
     led.update_job("job-aaaaaaaaaaaa", meter_source="sacct",
                    array_counts=json.dumps({"RUNNING": 2, "COMPLETING": 1, "PENDING": 5, "COMPLETED": 2}))
     [h] = telemetry.timeline(led, now)["holders"]
@@ -254,22 +258,28 @@ def test_the_page_s_fleet_line_and_drawers_say_the_ledger_s_rates(fleet):
     fl = out["fleetline"]
     assert "billed now 30 node-hours/h" in fl, fl                   # 20 + 4 + 3 + 2 + 1, nothing left out
     assert "not known here" not in fl, fl
-    # 10 + 1 heard; a 4-node block's other 3 are not sampled (its one steward's node); three records not reporting
-    assert "14 nodes shown" in fl and "11 reporting" in fl and "3 no report" in fl, fl
+    # 10 + 1 heard; a 4-node block's other 3 are not sampled (its one steward's node), and so is each of the three
+    # records with no steward heard: counted apart, never as "no report" (#395)
+    assert "17 nodes held: 11 reporting, 6 not sampled" in fl and "no report" not in fl, fl
     by_id = {h["id"]: h for h in out["holders"]}
-    drawers = out["drawers"]
-    assert "now 20 node-hours/h" in drawers[refs["array"]]
-    assert "now 4.0 node-hours/h" in drawers[refs["block"].split("/", 1)[1]]
-    for name in ("unheard", "unreachable", "bare"):
+    drawers, lead = out["drawers"], out["lead"]
+    assert lead[refs["array"]].endswith("20 node-hours an hour")
+    blk = refs["block"].split("/", 1)[1]
+    assert lead[blk].endswith("4 node-hours an hour") and "4 nodes, 1 reporting" in lead[blk]
+    assert out["rows"][blk] == {"nodes": 4, "notSampled": 3, "band": False}
+    assert out["rows"][refs["array"]]["band"]                         # ten nodes report: the line across them
+    for name, why in (("unheard", "no steward heard yet"),
+                      ("unreachable", "no steward: its facility's compute nodes cannot reach the exchange"),
+                      ("bare", "no steward was placed for it")):
         hid = refs[name].split("/", 1)[-1]
         assert hid in by_id, (name, list(by_id))
         d = drawers[hid]
-        assert "Unknown, not down" in d and "unknown" in d, d
-        assert "so far while unknown" not in d and "what it billed while unknown is unknown" in d, d   # never "0 …"
-        assert "no nodes heard" in d, d
-    assert "no steward: its facility's compute nodes cannot reach the exchange" in drawers[refs["unreachable"]]
+        assert f"Its node is not sampled: {why}" in d and "Not sampled is not idle" in d, d
+        assert "so far while unknown" not in d and "No report" not in d, d   # never "0 …", never silent
+        # its one node not sampled: said in its sentence and its note, and no chart of an empty row
+        assert "1 node, not sampled" in lead[hid] and out["rows"][hid] == {"nodes": 0, "notSampled": 0, "band": False}
     assert "HPC_BRIDGE_TELEMETRY=0" in out["footer"]                 # how to turn it off, on the page
-    assert out["nodeRows"] >= 14
+    assert out["nodeRows"] == 10 + 4                                  # the array's ten; the block's one and three
 
 
 def test_the_600_node_demo_page_runs_with_no_error(tmp_path):

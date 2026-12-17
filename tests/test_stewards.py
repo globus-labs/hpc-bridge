@@ -639,7 +639,8 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
     assert off == jobs.job_script(w.app, **kw, steward=None)
     box = str(uuid.uuid4())
     with_sw = jobs.job_script(w.app, **kw, steward=box)
-    first, start, wait = jobs.steward_lines("job-0123456789ab", box, spec.walltime_s)
+    first, start, wait = jobs.steward_lines("job-0123456789ab", box, spec.walltime_s,
+                                            whole_node=bool(spec.whole_node))
     added = [first, *start, *wait]
     assert [ln for ln in with_sw.split("\n") if ln not in added] == off.split("\n")
     assert len(with_sw.split("\n")) == len(off.split("\n")) + len(added) == len(off.split("\n")) + 7
@@ -654,6 +655,14 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
     keeper = next(ln for ln in start if ln.startswith("__hpcb_keep()"))
     assert (f"--attach --mailbox {box} --record job-0123456789ab --payload --walltime-s 300" in keeper
             and '--batch "$1" --host-ok' in keeper)
+    # a whole-node job (this partition's): its attach says so in its environment, so its sampler counts the node's
+    # GPUs as its own (#395); never a flag, which an older node program would refuse
+    assert spec.whole_node and f'{jobs.WHOLE_NODE_VAR}=1 "$__hpcb_nh/venv/bin/python"' in keeper
+    from hpc_bridge import counterpart
+
+    assert jobs.WHOLE_NODE_VAR == counterpart.WHOLE_NODE_VAR and "--whole-node" not in keeper
+    sliced = jobs.steward_lines("job-0123456789ab", box, 300.0, whole_node=False)
+    assert jobs.WHOLE_NODE_VAR not in "\n".join(sliced[1])
 
 
 async def test_a_submitted_job_sh_with_a_steward_parses_and_holds_no_token(on):

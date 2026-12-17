@@ -1,0 +1,126 @@
+/* overview.js — the page's first view: one line of what bills now, then one table row per job (or block, or
+   campaign): where it runs, its nodes and how many report, its state in plain words, since when, its rate, its CPU and
+   GPU now, its memory's peak, its flag, and a small strip of the window where it has samples. A job past its walltime
+   since it was last read running is in a collapsed group of its own, "ended, not confirmed", with when it was last
+   read: it is in no figure of now. A row opens the job's page (job.js). */
+
+const STRIPW = 132, STRIPH = 16;
+
+function overview(main, {win, sums, tot}) {
+  const live = rankHolders(sums.filter((s) => s.h.live));
+  const ended = rankHolders(sums.filter((s) => !s.h.live && s.h.phase !== "unconfirmed"));
+  const gone = sums.filter((s) => s.h.phase === "unconfirmed").sort((a, b) => (b.h.lastRead || 0) - (a.h.lastRead || 0));
+  main.replaceChildren(summaryLine(tot, win));
+  const box = el("div", {class: "tablebox"});
+  main.append(box);
+  if (live.length || ended.length) box.append(jobTable(live.concat(ended), win));
+  else box.append(el("p", {class: "empty muted", text: sums.length ? "Nothing runs now." : "No job, block or campaign in this window."}));
+  if (gone.length) main.append(unconfirmedGroup(gone));
+}
+
+/* One line: what runs, the nodes it holds and how many report, what bills now, what idles while billed. */
+function summaryLine(tot, win) {
+  const sep = () => el("span", {class: "fl-sep", text: "·"});
+  const parts = [el("span", null, el("b", {text: String(tot.live)}), " running")];
+  if (tot.live) {
+    parts.push(sep(), el("span", null, el("b", {text: tot.held.toLocaleString("en-US")}), " " + (tot.held === 1 ? "node" : "nodes") + " held: ",
+      el("b", {text: tot.reporting.toLocaleString("en-US")}), " reporting",
+      tot.quiet ? ", " + tot.quiet.toLocaleString("en-US") + " no report" : "",
+      tot.notSampled ? ", " + tot.notSampled.toLocaleString("en-US") + " not sampled" : ""));
+    parts.push(sep(), el("span", null, "billed now ", ...perUnit(tot.bill, "/h"),
+      tot.rateUnknown ? ` (and ${tot.rateUnknown} more at a rate not known here)` : ""));
+    const idle = Object.keys(tot.waste).length;
+    parts.push(sep(), idle ? el("span", {class: "fl-waste"}, icon("waste"), " idle while billed now ", ...perUnit(tot.waste, "/h"))
+      : el("span", {class: "muted", text: "nothing idle while billed now"}));
+    if (Object.keys(tot.acc).length) parts.push(sep(), el("span", null, "idle while billed in the last " + win.label.replace(" (all)", "") + " ", ...perUnit(tot.acc)));
+  }
+  return el("section", {class: "fleetline", "aria-label": "Now"}, ...parts);
+}
+
+function jobTable(sums, win) {
+  const tb = el("tbody");
+  for (const s of sums) tb.append(jobRow(s, win));
+  const th = (t, cls, title) => el("th", {class: cls || null, text: t, title: title || null});
+  return el("table", {class: "t jobs"},
+    el("thead", null, el("tr", null, th("Where"), th("Nodes"), th("State"), th("Since" + (TZ ? " (" + TZ + ")" : "")),
+      th("Rate", "r"), th("CPU now", "r"), th("GPU now", "r"), th("Memory peak", "r", "the highest in the window"),
+      th("Flag"), th("Last " + win.label.replace(" (all)", ""), "strip"))), tb);
+}
+
+function pct(st) { return st == null ? null : Math.round(st.v) + " %"; }
+function jobRow(s, win) {
+  const h = s.h, now = holderNow(h, win);
+  const on = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent).length;
+  const stale = staleWords(h);
+  const cell = (cls, ...kids) => el("td", {class: cls || null}, ...kids);
+  const range = (st) => (st && st.n > 1 ? el("span", {class: "muted small", text: " " + Math.round(st.lo) + "–" + Math.round(st.hi)}) : null);
+  const gpu = h.g ? [pct(now.gpu) || (now.gpuUnknown ? "?" : "–"), range(now.gpu)] : [now.gpuUnknown ? "?" : "–"];
+  const strip = h.nodes.length ? stripCanvas(h, win) : el("span", {class: "muted small", text: h.live ? "not sampled" : ""});
+  const flag = holderChip(s);
+  const tr = el("tr", {class: "jrow click" + (h.live ? "" : " gone"), "data-h": h.id, tabindex: 0,
+    onclick: () => openHolder(h.id), onkeydown: (e) => { if (e.key === "Enter") openHolder(h.id); }},
+    cell("where", el("b", {text: facName(h.fac)}), h.part && h.part !== "–" ? " · " + h.part : "",
+      h.kind !== "job" ? el("span", {class: "muted", text: " · " + h.kind}) : null),
+    cell("num", nodesWords(h, on)),
+    cell(null, phaseWords(h), stale ? el("span", {class: "muted", text: " · " + stale}) : null,
+      !h.live && h.phase === "ended" && h.nodes.length ? el("span", {class: "muted", text: " " + clock(Math.max(...h.nodes.map((nd) => nd.t1)))}) : null),
+    cell("num", h.since == null ? "–" : when(h.since), h.sinceWhat === "submitted" ? el("span", {class: "muted small", text: " submitted"}) : null),
+    cell("r num", h.live ? rateWords(h) : "–"),
+    cell("r num", pct(now.cpu) || "–", range(now.cpu), now.cpu && h.cpuNode ? el("span", {class: "muted small", text: " node", title: "node-wide: the job's own cgroup could not be read"}) : null),
+    cell("r num", ...gpu),
+    cell("r num", now.memPeak == null ? "–" : Math.round(now.memPeak) + " %", now.memPeak != null && h.memNode ? el("span", {class: "muted small", text: " node"}) : null),
+    cell("flag", flag || ""),
+    cell("strip", strip));
+  return tr;
+}
+
+/* The window in one small strip: each cell the median of its nodes reporting (the blue ramp), magenta from the
+   baseline where any idles while billed (amber: memory at risk), the hatch where none reported, ✕ an OOM kill. */
+function stripCanvas(h, win) {
+  const cv = el("canvas", {class: "minis", role: "img", "aria-label": placeWords(h) + ": " + (h.metric === "gpu" ? "GPU" : "CPU") + " over the last " + win.label});
+  const ctx = sizeCanvas(cv, STRIPW, STRIPH);
+  const hb = holderBuckets(h, h.metric, win);
+  const bw = STRIPW / win.nb;
+  hb.forEach((b, k) => {
+    if (!b.held) return;
+    const x = k * bw, w = Math.max(1, bw - (bw >= 4 ? 1 : 0) + (bw >= 4 ? 0 : 0.4));
+    if (b.med == null) { ctx.fillStyle = hatch(ctx); ctx.fillRect(x, 0, w, STRIPH); return; }
+    ctx.fillStyle = rampColor(b.med); ctx.fillRect(x, 0, w, STRIPH);
+    if (b.waste > 0) { ctx.fillStyle = C.waste; ctx.fillRect(x, STRIPH - 4, w, 4); }
+    else if (b.risk > 0) { ctx.fillStyle = C.risk; ctx.fillRect(x, STRIPH - 4, w, 4); }
+  });
+  hb.forEach((b, k) => { if (b.oom) glyph(ctx, "failure", k * bw + bw / 2, STRIPH / 2, 5); });
+  cv.addEventListener("pointermove", (e) => {
+    const r = cv.getBoundingClientRect(), k = Math.min(win.nb - 1, Math.max(0, Math.floor((e.clientX - r.left) / r.width * win.nb)));
+    const b = hb[k], bk = b.bk;
+    showTip(e.clientX, e.clientY, [tV(!b.held ? "not held then" : b.med == null ? "no report" : Math.round(b.med) + " % " + (h.metric === "gpu" ? "GPU" : "CPU")),
+      tS((win.bucket === 1 ? clock(bk.a) : clock(bk.a) + "–" + clock(bk.b - 1)) + " (" + relMin(bk.b - 1) + ")"),
+      b.nWaste ? tF("waste", b.nWaste + " of " + b.held + " idle while billed") : null,
+      b.risk ? tF("risk", "memory ≥ 90 % of its limit") : null, b.oom ? tF("failure", "OOM kill") : null]);
+  });
+  cv.addEventListener("pointerleave", hideTip);
+  return cv;
+}
+
+/* The jobs past their walltime since they were last read running: collapsed, each with when it was last read. */
+function unconfirmedGroup(gone) {
+  const reads = gone.map((s) => s.h.lastRead).filter((x) => x != null);
+  const lo = Math.min(...reads), hi = Math.max(...reads);
+  const lastRead = !reads.length ? "" : lo === hi ? " · last read running " + when(lo)
+    : " · last read running between " + when(lo) + " and " + when(hi);
+  const tb = el("tbody");
+  for (const s of gone) {
+    const h = s.h;
+    tb.append(el("tr", {class: "jrow click gone", "data-h": h.id, tabindex: 0,
+      onclick: () => openHolder(h.id), onkeydown: (e) => { if (e.key === "Enter") openHolder(h.id); }},
+      el("td", {class: "where"}, el("b", {text: facName(h.fac)}), h.part && h.part !== "–" ? " · " + h.part : ""),
+      el("td", {class: "num", text: plural(h.held || 1, "node")}),
+      el("td", {text: h.lastRead == null ? "never read" : "last read running " + when(h.lastRead) + " (" + agoSec(h.lastRead) + ")"}),
+      el("td", {class: "muted", text: h.walltime ? "its " + span(h.walltime) + " walltime has run out since" : "its walltime has run out since"})));
+  }
+  return el("details", {class: "unconfirmed"},
+    el("summary", null, el("b", {text: plural(gone.length, "job") + " ended, not confirmed"}),
+      el("span", {class: "muted", text: lastRead + " · " + (gone.length === 1 ? "its walltime has" : "their walltimes have")
+        + " run out since: not counted in what bills now"})),
+    el("table", {class: "t"}, tb));
+}

@@ -161,7 +161,8 @@ TELEMETRY_OFF_WORDS = (
 TELEMETRY_SAMPLE_WORDS = (
     "Each steward samples once a minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup); "
     "the node's CPU count and memory size; and the utilisation and memory of the job's own GPUs, never another job's "
-    "(none where the scheduler does not name them). The node's own CPU, load and memory use go only where the job's "
+    "(every GPU of a node the job holds whole; elsewhere none the scheduler does not name). The node's own CPU, load "
+    "and memory use go only where the job's "
     "cgroup cannot be read. Numbers only: no path, user name, process name or command.")
 
 
