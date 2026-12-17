@@ -420,6 +420,18 @@ class SshLeft:
     held: str | None = None      # a held block's cause (#212: runner.queued_cause): a job of it may be queued
 
 
+@dataclass(frozen=True)
+class LoginLearning:
+    """What a closed login runner had learnt of its endpoint's login node (`AppCtx.check_learning`; #379). `wait`: the
+    check wait its answers taught (runner.GlobusRunner.learnt); `proof`: when the worker it talked to last answered
+    (monotonic), None when not known or not trusted (a renewed result stream); `key`: the config that runner sent,
+    which names its user endpoint (warmth._login_key) — another config is another worker."""
+
+    wait: float | None
+    proof: float | None
+    key: str | None = None
+
+
 @dataclass
 class TaskHandle:
     """A dispatched command still running past the client sync-wait — a poll handle (phase="running").
@@ -658,6 +670,18 @@ class AppCtx:
     # same endpoint finds no compute shape to read and names this instead. Dropped by a confirmation there (the probe
     # then lists the endpoint's pilots itself), a stop (it cancels them) and a teardown.
     ssh_left: dict[str, SshLeft] = field(default_factory=dict)
+    # What the login shape's checks taught about an endpoint's login node, by endpoint id (`LoginLearning`): the wait
+    # its runner learnt, when the worker it talked to last answered, and that runner's config (its user endpoint). Kept
+    # when the runner is closed (a rebuild, a re-bind: warmth._retire_runner). The next login runner on the same
+    # endpoint starts from it (warmth._runner_for), so a connect_facility to a loaded login node does not start
+    # learning again (#379). The wait always carries over: it is the node's. The proof of life carries over only to a
+    # runner of the same config, and only when it is newer than the endpoint's last start (`worker_since`). Dropped
+    # when hpc-bridge starts that endpoint afresh or tears it down. A host sleep voids every proof (warmth.note_wake).
+    check_learning: dict[str, LoginLearning] = field(default_factory=dict)
+    # When each endpoint's workers last started anew, by endpoint id (monotonic): a fresh start (warmth._provision) or
+    # a repair's restart of its manager (warmth._repair_broken_env). A proof of life older than this is about a worker
+    # that is gone, and never carries over (`check_learning`; review round 1 of #391, F1).
+    worker_since: dict[str, float] = field(default_factory=dict)
     # The endpoints THIS session bootstrapped over SSH (a fresh start, not a reattach): endpoint id -> the facility id
     # it was started for. The very next connect re-finds that endpoint online and reads as `reused` — which used to
     # (a) skip the proven-cache commit forever and (b) tell the agent it 'reused an already-online endpoint' (live,

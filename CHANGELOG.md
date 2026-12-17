@@ -6,6 +6,29 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **A reconnect to a loaded login node keeps the check wait its runner learnt** (#379: Polaris personal route, 0.1.35,
+  a login node at load ~336; vault `Modules/runner.md`, `warmth.md`, `Concepts/Warmth, the canary & cold-start.md`;
+  proof `tests/test_issues_373_379_387.py`). Old → new: the learnt wait below (#367, #368) lived in the login runner,
+  and every `connect_facility` re-binds and builds new runners. So a connect's own check waited the base 8 s and
+  missed on a node whose checks answer in ~9 s. That happened even right after run_shell had learnt the wait, and the
+  connect's "ensure_endpoint_up(shape='login', wait_s=60) … then call connect_facility again" never ended → what a
+  login runner learnt, and its worker's last proof of life, are kept by endpoint id when the runner is closed
+  (`GlobusRunner.learnt`, `AppCtx.check_learning`, `warmth._retire_runner`). The next login runner on the same endpoint
+  starts from them (`GlobusRunner.carry`, `warmth._runner_for`). They are dropped when hpc-bridge starts that endpoint
+  afresh, since its worker is then a new one. A billed shape keeps its fixed wait. (Review round 1: the learnt wait
+  always carries over, since it is the node's. The proof of life carries over only for the same worker: a runner
+  sending the same config, i.e. the same user endpoint (`LoginLearning.key`), with a proof newer than the endpoint's
+  last start (`AppCtx.worker_since`). That start is stamped at a fresh start, right after the bootstrap and before
+  anything that can raise, and at a repair's restart of the manager. A runner whose result stream is being renewed
+  hands on no proof, a host sleep voids every kept one (`note_wake`), and a teardown forgets the endpoint's entry.
+  Before this, a new runner could get the proof of a worker it no longer talked to, and learn a worker's start as the
+  node's answer time. Review round 2: a repair stamps the workers as started when its task is made, so a call
+  cancelled meanwhile and a re-bind that drops the task unread still void the old proof; a `renew` with no Executor
+  voids the runner's carried proof. Known limit: a worker change hpc-bridge cannot see — another process restarting
+  the manager, a new Globus identity on the same endpoint — still carries the old proof; vault `Modules/runner.md`.) #373 (whole-node PBS placement) and
+  #387 (the PBS meter's read of a long history) were already fixed here by #369, #372 and #376. The same file
+  reproduces each at the issue's own numbers (`select=10:ncpus=32` with `place=excl` alone; 27 jobs of history, 2,272
+  lines, through the SDK's 2,001-line cut). Each test fails on v0.1.35 and passes now.
 - **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
   (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
   `notices.md`, `jobs.md`, `meter.md`, `facility-remote.md`, `connect.md`, `swarm_sched.md`, `Concepts/Warmth, the

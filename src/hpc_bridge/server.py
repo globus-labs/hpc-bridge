@@ -4624,6 +4624,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
             _torn_down(app)
         warmth._forget_checks(app, eid)  # the endpoint is deleted, and its user endpoints with our checks with it
         app.ssh_left.pop(eid, None)
+        app.check_learning.pop(eid, None)   # and its login node's worker: nothing of it carries to a new one (#379)
         if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
             warmth._end_left_behind(app, eid)
         else:   # a block left there behind earlier work runs on, and no stop of ours reaches it now: the user's cancel
