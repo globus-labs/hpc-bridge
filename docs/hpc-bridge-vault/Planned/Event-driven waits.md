@@ -13,6 +13,7 @@ _Design note, 2026-12-16, against `main` at 892056b. Docs only: no product code 
 4. **Level 2 lives behind the same call.** On a host that declared the Tasks extension, a wait the bound would cut becomes a task handle that completes when the job ends. It needs the `mcp` 2.x migration plus the extension, from the SDK or written by hpc-bridge (§6.1). Until then, Tasks hosts get level 1.
 5. **Level 3 is described, not planned.** Events are already durable. Waking a new session needs a scheduled agent or a webhook.
 6. **The value claim is measured, not promised** (H15, §8): fewer turns and fewer scheduler queries per wait, with no loss of correctness.
+7. **In a local Claude Code terminal the plugin can deliver the wake itself** (§6.5, added 2026-12-17): a documented `asyncRewake` hook, or the plugin's mod. MCP Tasks doesn't wake there, and channels are a research preview (D6, D7).
 
 ## 1. The problem
 
@@ -161,6 +162,27 @@ Hosts without Tasks get level 1. Codex and Hermes can still get the interim wake
 6. **Scale.** Each wait is one SSE stream on the user's one exchange client. That is fine for the handful of jobs a session waits on: A5 ran 5,000 stewards on one exchange ([[Job stewards]]).
 7. **Level 2 only.** The watcher registry (one asyncio task per waited record, found again from the ledger after a restart) and the `tasks/get` handler (a ledger read).
 
+### 6.5 The local Claude Code terminal: wakes the plugin itself can deliver (added 2026-12-17)
+
+§6.2 leaves one gap: a local interactive terminal gets no documented wake from an MCP task. A docs check on 2026-12-17 (code.claude.com, not tried live) and the plugin mod API's types (Claude Code 2.1.337) found four host-side routes. All are Claude Code only; every other host keeps level 1 and D3.
+
+| Route | What it does | Status | Fit |
+|---|---|---|---|
+| **A plugin `asyncRewake` hook** | A command hook that "runs in the background and wakes Claude on exit code 2"; its stderr reaches Claude as a system reminder. "An `asyncRewake` hook that exits with code 2 wakes an idle session immediately." | Documented (hooks docs). Plugins ship hooks in `hooks/hooks.json` already. Claude Code "still enforces `timeout`" on it; the default and the largest allowed timeout are not confirmed. | **Best today.** A `PostToolUse` hook on a wait that ends on its bound runs `hpc-bridge wait <id>`. That is D3's command, started by the plugin instead of the agent, so no harness words are needed in a tool description. |
+| **The plugin's mod** (`hooks/display.tsx` already ships) | `$.prompt.submit({ text })` starts "a turn of its own, once the session is idle", framed as the plugin's message, never the person's words. `$.clock.every` and `$.fs.stat`/`read` let it watch a small file the server writes, at no token cost. A `tool.call` hook sees which waits this session asked for. | Types only (2.1.337): not in the public docs, not tried. Unknown: permission modes, the VS Code and desktop surfaces, `-p`/SDK (no prompt box). | Richer: it can coalesce several job ends into one wake, and draw the event in the display. It is newer API, so it needs a spike first. |
+| **Channels** (`claude/channel`) | An MCP server pushes `notifications/claude/channel` into the open session; "several notifications … are delivered together on the next turn". | Research preview. The user must start Claude Code with `--channels plugin:…`; non-allowlisted plugins need `--dangerously-load-development-channels`, which `-p` and the SDK ignore. Team and Enterprise orgs must enable `channelsEnabled`. Not on Bedrock, Vertex or Foundry. | The right shape, wrong time: revisit when it leaves preview. |
+| **MCP events beta** | `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` (v2.1.345+): the user asks Claude to subscribe to a named event and approves it. | Beta. The docs don't say how an event reaches the model or whether it wakes an idle session. | Watch it. |
+
+**A correction to D3's premise.** The public docs document a background command's exit starting a turn only for `-p` runs ("Claude then takes one more turn with the outcome"). For an idle interactive session they don't, and community reports say it is inconsistent. The Bash tool's own description ("re-invokes you when it exits") is the only basis. So D3 is reliable headless; in an interactive terminal, the `asyncRewake` hook is the documented wake.
+
+**Monitor** feeds each output line back mid-conversation, but each watch lasts 5 minutes by default and 30 at most. That is too short for most jobs, and its idle wake isn't documented either.
+
+**Rules for any host-side wake**, on top of §5's:
+- **Only this session's waits.** The wait's handle comes from this session's own tool result, so a second session on the same machine is never woken for someone else's job.
+- **One wake per wait, coalesced, never for heartbeats or samples.** Each wake costs a turn.
+- **It reports and asks nothing.** Its text is the `status` headline and "call status('job-…') for the details"; no instruction beyond that.
+- **The server's facts only.** The hook or mod relays what `status` would say; it adds nothing.
+
 ## 7. Build plan
 
 1. **Step 1, level 1a: the job wait, scheduler-paced** (no stewards needed).
@@ -208,6 +230,8 @@ Hosts without Tasks get level 1. Codex and Hermes can still get the interim wake
 - **D3. The interim CLI wake** (`hpc-bridge wait <id>` as a host background command) before Tasks: yes or no. Its words would go in a tool description, host-neutral, never in the skill.
 - **D4. The fallback interval without a steward:** 60 s proposed, never under 30 s.
 - **D5 (level 3, later).** Whether a read credential for the exchange may live off the laptop for a hook.
+- **D6. A local-terminal wake for Claude Code (§6.5):** (A) a plugin `asyncRewake` hook running D3's `hpc-bridge wait` (my lean: documented, small), (B) the plugin's mod with `$.prompt.submit` (after a spike), or (C) neither until MCP Tasks wakes locally or channels leave preview.
+- **D7. On by default, or opt-in?** Each wake costs the user a turn. My lean: on for waits the agent started (it asked to hear the answer), with `HPC_BRIDGE_WAKE=0` to turn it off.
 
 ## See also
 
