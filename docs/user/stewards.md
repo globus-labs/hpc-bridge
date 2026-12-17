@@ -51,8 +51,8 @@ the job has ended.
 
 > Each steward samples once a minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup);
 > the node's CPU count and memory size; and the utilisation and memory of the job's own GPUs, never another job's
-> (none where they cannot be told apart). The node's own CPU, load and memory use go only where the job's cgroup
-> cannot be read. Numbers only: no path, user name, process name or command.
+> (none where the scheduler does not name them). The node's own CPU, load and memory use go only where the job's
+> cgroup cannot be read. Numbers only: no path, user name, process name or command.
 
   Field by field:
 
@@ -61,7 +61,7 @@ the job has ended.
 | `job_cpu_used`, `job_cpus` | the CPU cores your job kept busy since the last sample; the cores it has |
 | `job_mem_mb`, `job_mem_limit_mb` | your job's memory in use; its limit |
 | `job_oom_kills` | how many times the job's memory limit killed a process (out-of-memory kills) |
-| `gpus` | for each of your job's own GPUs (at most 16): `util` (utilisation, %), `mem` and `total` (memory used and total, MB); `null`, with `gpu` in `unknown`, where they cannot be told apart from another job's |
+| `gpus` | for each of your job's own GPUs (at most 16): `util` (utilisation, %), `mem` and `total` (memory used and total, MB); `null`, with `gpu` in `unknown`, where the scheduler does not name the job's GPUs (so another job's are never sent) |
 | `ncpu`, `mem_total_mb` | the node's size: how many CPUs and how much memory it has |
 | `node_cpu_pct`, `load1`, `mem_used_mb` | the whole node's CPU use (%), 1-minute load average and memory in use: sent only when your job's own figures cannot be read, and then `unknown` lists `cgroup` (on a shared node they include other users' work) |
 | `unknown` | which parts could not be read: `node`, `cgroup`, `gpu`, `sample` |
@@ -102,8 +102,8 @@ their jobs end. For the samples, in the words the node-health page and `hpc-brid
 > turns it off with the stewards it rides. A server with it off keeps no sample (one still on, bound to the same
 > endpoint, would). Stewards already running on compute nodes stop sampling within a minute of the next install on
 > their facility, which rewrites its counterpart.json without the sampling period (an SSH route's next steward
-> placement, or a facility endpoint's next session block), else when their jobs end; what they send meanwhile is never
-> kept by a server with it off. Samples already kept expire after 7 days.
+> placement, or a facility endpoint's next session block that carries a steward), else when their jobs end; what they
+> send meanwhile is never kept by a server with it off. Samples already kept expire after 7 days.
 
 With stewards off, hpc-bridge still closes the mailboxes an earlier session's stewards left once their jobs have
 ended; it reads no steward and sends nothing else.

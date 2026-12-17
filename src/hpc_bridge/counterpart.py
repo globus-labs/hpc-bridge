@@ -1619,7 +1619,7 @@ class NodeSampler:
             if mine is not None and mine == theirs:
                 listed, gpu_unknown = self.gpus(period / 2)
                 if listed is not None and not gpu_unknown:
-                    gpus, gpu_unknown = self.job_gpus(listed, job_cpus=job.get("job_cpus"), ncpu=node.get("ncpu"))
+                    gpus, gpu_unknown = self.job_gpus(listed)
             else:
                 gpu_unknown = self.which("nvidia-smi") is not None
         except Exception:  # noqa: BLE001
@@ -1629,29 +1629,33 @@ class NodeSampler:
         sent = None if gpus is None else [{k: g.get(k) for k in ("util", "mem", "total")} for g in gpus[:GPUS_MAX]]
         return {"period_s": period, **node, **job, "gpus": sent, "unknown": unknown}
 
-    def job_gpus(self, rows: list[dict[str, Any]], *, job_cpus: Any,
-                 ncpu: Any) -> tuple[list[dict[str, Any]] | None, bool]:
-        """The job's OWN GPUs among nvidia-smi's rows, and whether that is unknown — never a GPU that may be another
-        job's (the review's round 2: where a site does not constrain devices, nvidia-smi lists every GPU of the node).
-        By the devices the scheduler gave the job: `CUDA_VISIBLE_DEVICES`, else `SLURM_JOB_GPUS` (indices or UUIDs, as
-        nvidia-smi's `index` and `uuid` name them; empty, `NoDevFiles` or `-1`: it holds none — no GPUs, nothing
-        unknown). A name no row answers to (a MIG device, another numbering) tells nothing: (None, unknown). With no
-        such list, the job holds every GPU only where it holds every CPU of the node (its CPUs, `job_cpus`, at least
-        the node's, `ncpu`: no other job can be there); else (None, unknown). The environment is this process's —
-        the job's whose cgroup it shares, the only one whose GPUs are ever read (`sample`)."""
+    def job_gpus(self, rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]] | None, bool]:
+        """The job's OWN GPUs among nvidia-smi's rows, and whether that is unknown — sent only where ownership is
+        certain, never a GPU that may be another job's (where a site does not constrain devices, nvidia-smi lists
+        every GPU of the node). By the devices the scheduler gave the job: `CUDA_VISIBLE_DEVICES`, else
+        `SLURM_JOB_GPUS` (indices or UUIDs, as nvidia-smi's `index` and `uuid` name them; empty or `-1`: it holds
+        none — no GPUs, nothing unknown). On Slurm (`SLURM_JOB_ID` set) a list counts only where Slurm corroborates
+        it for this job (`SLURM_JOB_GPUS` or `SLURM_GPUS_ON_NODE` set): a bare `CUDA_VISIBLE_DEVICES` may be the
+        submitter's, inherited. `NoDevFiles` is no list. A name no row answers to (a MIG device, another numbering)
+        tells nothing. No list, or none to trust: (None, unknown) — nothing is inferred from the job's CPUs (round 3:
+        on cgroup v2 with cores unconstrained, its cpuset is the parent's, every CPU). The environment is this
+        process's — the job's whose cgroup it shares, the only one whose GPUs are ever read (`sample`)."""
+        if self.env.get("SLURM_JOB_ID") and self.env.get("SLURM_JOB_GPUS") is None and self.env.get(
+                "SLURM_GPUS_ON_NODE") is None:
+            return None, True   # Slurm gave this job no GPU list of its own: any list here is not corroborated
         for var in ("CUDA_VISIBLE_DEVICES", "SLURM_JOB_GPUS"):
             v = self.env.get(var)
             if v is None:
                 continue
             names = [x.strip() for x in v.split(",") if x.strip()]
-            if not names or names in (["NoDevFiles"], ["-1"]):
+            if names == ["NoDevFiles"]:
+                continue   # no list (a placeholder, not "none"): the next, else unknown
+            if not names or names == ["-1"]:
                 return None, False
             picked = [r for r in rows if r.get("index") in names or r.get("uuid") in names]
             if len(picked) != len(set(names)):
                 return None, True
             return picked, False
-        if isinstance(job_cpus, int | float) and isinstance(ncpu, int | float) and ncpu > 0 and job_cpus >= ncpu:
-            return rows, False
         return None, True
 
 

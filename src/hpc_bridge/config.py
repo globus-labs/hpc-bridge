@@ -153,16 +153,16 @@ TELEMETRY_OFF_WORDS = (
     "with it off keeps no sample (one still on, bound to the same endpoint, would). Stewards already running on "
     "compute nodes stop sampling within a minute of the next install on their facility, which rewrites its "
     "counterpart.json without the sampling period (an SSH route's next steward placement, or a facility endpoint's "
-    "next session block), else when their jobs end; what they send meanwhile is never kept by a server with it off. "
-    "Samples already kept expire after 7 days.")
+    "next session block that carries a steward), else when their jobs end; what they send meanwhile is never kept by "
+    "a server with it off. Samples already kept expire after 7 days.")
 
 # What one sample holds, as the page and `hpc-bridge dashboard --help` say it (the exact keys: vault
 # `Planned/Node telemetry.md` §1a; counterpart.NodeSampler.sample, job_gpus).
 TELEMETRY_SAMPLE_WORDS = (
     "Each steward samples once a minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup); "
     "the node's CPU count and memory size; and the utilisation and memory of the job's own GPUs, never another job's "
-    "(none where they cannot be told apart). The node's own CPU, load and memory use go only where the job's cgroup "
-    "cannot be read. Numbers only: no path, user name, process name or command.")
+    "(none where the scheduler does not name them). The node's own CPU, load and memory use go only where the job's "
+    "cgroup cannot be read. Numbers only: no path, user name, process name or command.")
 
 
 # Why a login is asked for when the stored one holds every scope but the exchange's (login.only_exchange_missing): a

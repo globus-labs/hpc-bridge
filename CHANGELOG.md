@@ -78,6 +78,11 @@ telemetry off alone. Every field is listed under Changed below and in
     - the server's shutdown left the telemetry loop and the stewards' rotation running → cancelled; a pass's session
       opened with no bound (holding the client's lock ~30 s against an exchange that does not answer) → within the
       pass's budget.
+  - Review round 3: a requeued task's earlier run (`sacct -D`: NODE_FAIL, PREEMPTED) counted as an ended task (10
+    running read 9) → the counts past the array's tasks are discounted; GPUs are sent only where ownership is certain:
+    on Slurm a device list counts only where `SLURM_JOB_GPUS` or `SLURM_GPUS_ON_NODE` corroborates it, `NoDevFiles`
+    is no list, and nothing is inferred from the job's CPUs (else `gpus` null, `gpu` unknown); the opt-out words say
+    "a facility endpoint's next session block that carries a steward".
 - **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
   (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
   `notices.md`, `jobs.md`, `meter.md`, `facility-remote.md`, `connect.md`, `swarm_sched.md`, `Concepts/Warmth, the
@@ -1196,7 +1201,8 @@ telemetry off alone. Every field is listed under Changed below and in
     `false`, `no`, `off`) turns both off; `HPC_BRIDGE_TELEMETRY=0` turns telemetry off alone. Both are read when the
     server starts: a change needs a restart of every hpc-bridge server you run, and applies to work started after it;
     running stewards stop sampling within a minute of the next install on their facility — an SSH route's next
-    placement, a facility endpoint's next session block, never a pool's — else when their jobs end
+    placement, a facility endpoint's next session block that carries a steward, never a pool's — else when their jobs
+    end
     (`config.TELEMETRY_OFF_WORDS`). With stewards off a server still closes the mailboxes an earlier session's stewards
     left once their records ended, and sends nothing else: `status(job-…)` reads no mailbox and asks no `status()`.
   - **One extra consent.** On first use after upgrading, the Globus login shows ONE extra consent page, for the
@@ -1216,8 +1222,8 @@ telemetry off alone. Every field is listed under Changed below and in
     task) and `host` (the node's hostname). With telemetry, about once a minute, a `sample` of about 0.5 KB plus about
     50 B a GPU (`counterpart.NodeSampler`, as `telemetry.clean_sample` keeps it), numbers only: `job_cpu_used`,
     `job_cpus`, `job_mem_mb`, `job_mem_limit_mb`, `job_oom_kills` (the job's cgroup), `gpus` (the job's own GPUs only,
-    at most 16: `util`, `mem`, `total`; null, with `gpu` in `unknown`, where they cannot be told apart from another
-    job's), `ncpu`, `mem_total_mb` (the node's size), `node_cpu_pct`, `load1`, `mem_used_mb` (the whole node's use:
+    at most 16: `util`, `mem`, `total`; null, with `gpu` in `unknown`, where the scheduler does not name the job's
+    GPUs), `ncpu`, `mem_total_mb` (the node's size), `node_cpu_pct`, `load1`, `mem_used_mb` (the whole node's use:
     only where the job's own cgroup cannot be read, with `cgroup` in `unknown` — on a shared node they include other
     users' work), `unknown` (`node`, `cgroup`, `gpu`, `sample`) and `period_s`. Said plainly to users: a per-minute
     utilisation record of each job, linked on the exchange to their Globus identity. What a steward sends stays in

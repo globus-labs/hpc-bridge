@@ -159,6 +159,30 @@ def test_a_metered_array_s_stale_running_count_never_understates(tmp_path):
     assert h["rate"] == 20.0
 
 
+def test_a_requeued_task_s_earlier_run_is_never_counted_as_an_ended_task(tmp_path):
+    """Review round 3 (the reviewer's probe_requeue): an unthrottled 10-task array, every task running; task 3 was
+    requeued after a node failure, so `sacct -X -D` lists its earlier run as NODE_FAIL too. The meter's counts sum past
+    the tasks; that earlier run is no task that ended — 10 bill, not 9."""
+    from hpc_bridge import meter
+
+    def row(jid, state):
+        d = {"JobID": jid, "JobName": "arr", "State": state, "ElapsedRaw": "600", "TimelimitRaw": "60",
+             "AllocTRES": "billing=2,cpu=2", "ReqTRES": "billing=2,cpu=2", "Partition": "p", "Account": "a",
+             "ExitCode": "0:0", "Reason": "None", "End": "Unknown" if state == "RUNNING" else "1700000000"}
+        return "|".join(d.get(f, "") for f in meter.SACCT_FIELDS)
+
+    rows = [row(f"100_{i}", "RUNNING") for i in range(10)] + [row("100_3", "NODE_FAIL")]
+    out = (f"{meter.SACCT_MARK}\n" + "\n".join(rows) + "\nHPCB_SACCT_RC=0\n" + f"{meter.SQUEUE_MARK}\n"
+           + "\n".join(f"100_{i}|RUNNING|10:00|1:00:00|2|p|None|arr" for i in range(10))
+           + f"\nHPCB_SQUEUE_RC=0\n{meter.CLOCK_MARK}1700000600\n{meter.END_MARK}\n")
+    r = meter.job_reading({"native_id": "100", "tasks": 10, "rate": 2.0, "walltime_s": 3600, "worst_case": 200,
+                           "state": "running"}, meter.parse_slurm(out))
+    assert sum(r.counts.values()) == 11                 # the earlier run counted beside the ten
+    j = {"tasks": 10, "throttle": None, "state": "running", "meter_source": "sacct",
+         "array_counts": json.dumps(r.counts)}
+    assert telemetry._tasks_now(j)[0] == 10
+
+
 @pytest.mark.parametrize("kind", ["block", "job"])
 def test_a_live_record_whose_steward_reported_its_end_still_bills(tmp_path, kind):
     """Review round 2 (the reviewer's probe_b3, cases 1 and 1b): a 4-node block still up in the ledger whose steward sent
