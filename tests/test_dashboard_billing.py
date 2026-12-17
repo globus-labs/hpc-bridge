@@ -1,0 +1,223 @@
+"""The node telemetry page never understates what bills (the telemetry default's review, blocker B3).
+
+The review found four ways the page's billing figures fell short of the ledger's, against hpc-bridge's rule that spend
+is never understated:
+- an array: the product stores a job's rate PER TASK (jobs.Spec.rate), but the page showed it as the whole record's
+  (10 tasks running at 2.0/h showed "2.0/h", the truth 20) and a node's as that over every task's nodes;
+- a live record with no steward heard, or none at all (a facility whose nodes cannot reach the exchange), was left out
+  of "billed now", or named only in the footer;
+- a multi-node block's rate was the number of its stewards heard, not its nodes;
+- a node never heard read "0 … so far" while unknown.
+
+Pinned here: `telemetry.timeline`'s figures against the ledger's rates for an array (metered, unmetered with a
+throttle, and its tasks heard sampling as a floor), a multi-node block, a record never heard and records with no
+steward (one placed with none, one with no steward row); then THE PAGE ITSELF, run in jsdom
+(tests/dashboard_dom.js), for its fleet line and each holder's drawer — where jsdom is on this machine (`HPCB_JSDOM`,
+the jsdom package's directory, and node on the PATH or `HPCB_NODE`; nothing is downloaded: skipped without them).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+from hpc_bridge import dashboard, telemetry
+from hpc_bridge.ledger import Ledger, Owner
+
+HOUR = 3600.0
+ENV = "env-0123456789ab"
+
+
+def _ledger(tmp_path: Path, now: float) -> Ledger:
+    led = Ledger.open(tmp_path)
+    led.add_envelope(ENV, facility="fac", account=None, unit="node-hours", cap=1e4, deadline=now + 24 * HOUR,
+                     approved_by="s1", owner=Owner.here(), now=now - 6 * HOUR)
+    return led
+
+
+def _steward(led: Ledger, kind: str, ref: str, now: float, *, host: str, task: str | None = None,
+             box: str | None = None, minutes: int = 30, cpu: float = 30.0) -> str:
+    """A steward of record (`kind`, `ref`) heard start and sampling once a minute for `minutes`, up to now."""
+    agent = str(uuid.uuid4())
+    if led.steward_box(kind, ref) is None:
+        led.add_steward_box(kind, ref, mailbox=box or str(uuid.uuid4()), why_none=None,
+                            exchange="https://exchange.example.invalid/v1", now=now - 2 * HOUR)
+    led.hear(kind, ref, {"v": 1, "kind": "started", "agent": agent, "seq": 1, "t": now - minutes * 60 - 30,
+                         "host": host, "job": "4242", "task": task, "scheduler": "slurm"}, now - minutes * 60 - 30)
+    rows = [(telemetry.clean_sample({"v": 1, "kind": "sample", "agent": agent, "seq": 2 + i, "host": host,
+                                     "t": now - (minutes - i) * 60 + 5, "period_s": 60.0, "job_cpu_used": cpu / 100 * 8,
+                                     "job_cpus": 8, "job_mem_mb": 100.0, "job_mem_limit_mb": 1000.0,
+                                     "job_oom_kills": 0, "gpus": None, "unknown": []}), now - (minutes - i) * 60 + 6)
+            for i in range(minutes)]
+    led.add_samples(kind, ref, rows)
+    led.read_result(kind, ref, ok=True, now=now - 5)
+    return agent
+
+
+def _block(led: Ledger, now: float, request: str, *, nodes: int | None) -> str:
+    eid = str(uuid.uuid4())
+    led.record_block(eid, request, facility="fac", entry=None, mep=False, scheduler="slurm", uec_hash="h",
+                     partition="cpu", account=None, walltime_s=8 * HOUR, session="s1", owner_host="h", owner_pid=1,
+                     owner_start=None, nodes=nodes, now=now - 3 * HOUR)
+    led.block_up(eid, request, "5001", at=now - 2 * HOUR)
+    return f"{eid}/{request}"
+
+
+def _by_ref(payload: dict, ref: str) -> dict:
+    return next(h for h in payload["holders"] if h["ref"] == ref)
+
+
+@pytest.fixture
+def fleet(tmp_path):
+    """The four cases the review named, in one ledger: an array of 10 tasks at 2.0 node-hours an hour each, all ten
+    running by the meter and all heard; a 4-node block, its one steward heard; a job never heard (its mailbox made,
+    no steward yet); a job placed with no steward (its facility's nodes cannot reach the exchange); and a block with
+    no steward row at all. What bills now, by the ledger: 20 + 4 + 3 + 2 + 1 = 30 node-hours an hour."""
+    now = time.time()
+    led = _ledger(tmp_path, now)
+    led.reserve_job(ENV, "job-aaaaaaaaaaaa", session="s1", worst_case=160.0, tasks=10, nodes=1, rate=2.0,
+                    state="running", now=now - 3 * HOUR)
+    led.update_job("job-aaaaaaaaaaaa", meter_source="sacct", array_counts=json.dumps({"RUNNING": 10}),
+                   metered_at=now - 60)
+    box = str(uuid.uuid4())
+    for t in range(10):
+        _steward(led, "job", "job-aaaaaaaaaaaa", now, host=f"c{t:03d}", task=str(t), box=box)
+    block = _block(led, now, "blk-four", nodes=4)
+    _steward(led, "block", block, now, host="b001")
+    led.reserve_job(ENV, "job-bbbbbbbbbbbb", session="s1", worst_case=24.0, nodes=1, rate=3.0, state="running",
+                    now=now - HOUR)
+    led.add_steward_box("job", "job-bbbbbbbbbbbb", mailbox=str(uuid.uuid4()), why_none=None,
+                        exchange="https://exchange.example.invalid/v1", now=now - HOUR)
+    led.read_result("job", "job-bbbbbbbbbbbb", ok=True, now=now - 5)
+    led.reserve_job(ENV, "job-cccccccccccc", session="s1", worst_case=12.0, nodes=1, rate=2.0, state="running",
+                    now=now - HOUR)
+    led.add_steward_box("job", "job-cccccccccccc", mailbox=None, why_none="unreachable", exchange=None, now=now - HOUR)
+    bare = _block(led, now, "blk-bare", nodes=1)
+    led.update_job("job-aaaaaaaaaaaa", state="running")
+    return tmp_path, led, now, {"array": "job-aaaaaaaaaaaa", "block": block, "unheard": "job-bbbbbbbbbbbb",
+                                "unreachable": "job-cccccccccccc", "bare": bare}
+
+
+def test_every_figure_is_the_ledger_s_rate_never_less(fleet):
+    _tmp, led, now, refs = fleet
+    p = telemetry.timeline(led, now, minutes=180)
+    assert {h["ref"] for h in p["holders"]} == set(refs.values())
+    array, block = _by_ref(p, refs["array"]), _by_ref(p, refs["block"])
+    assert (array["rate"], array["perNode"], len(array["nodes"])) == (20.0, 2.0, 10)   # 10 tasks × 2.0, not 2.0
+    assert "10 of its 10 tasks running by the meter's count" in array["rateWhy"]
+    assert (block["rate"], block["perNode"]) == (4.0, 1.0)                              # its 4 nodes, 1 heard
+    for name, rate, why in (("unheard", 3.0, "no steward heard yet"),
+                            ("unreachable", 2.0, "no steward: its facility's compute nodes cannot reach the exchange"),
+                            ("bare", 1.0, "no steward was placed for it")):
+        h = _by_ref(p, refs[name])
+        assert h["live"] and h["rate"] == rate and h["why"] == why, (name, h["rate"], h["why"])
+        [nd] = h["nodes"]                                            # one row: not reporting, every minute a gap
+        assert nd["placeholder"] and nd["t1"] == p["T"] - 1 and nd["count"] == 1 and nd["steward"] == why
+    assert sum(h["rate"] for h in p["holders"] if h["live"]) == 30.0
+
+
+def test_an_array_bills_its_tasks_running_or_all_it_may_run_and_never_fewer_than_are_heard(tmp_path):
+    now = time.time()
+    led = _ledger(tmp_path, now)
+    led.reserve_job(ENV, "job-aaaaaaaaaaaa", session="s1", worst_case=160.0, tasks=10, throttle=4, nodes=2, rate=2.0,
+                    state="running", now=now - 3 * HOUR)
+    [h] = telemetry.timeline(led, now)["holders"]
+    assert (h["rate"], h["perNode"]) == (8.0, 1.0)     # not metered: its throttle's 4 at once; a node: 2.0 over its 2
+    assert "up to 4 of its 10 tasks at once" in h["rateWhy"] and h["nodes"][0]["count"] == 8
+    led.update_job("job-aaaaaaaaaaaa", meter_source="sacct",
+                   array_counts=json.dumps({"RUNNING": 2, "COMPLETING": 1, "PENDING": 5, "COMPLETED": 2}))
+    [h] = telemetry.timeline(led, now)["holders"]
+    assert h["rate"] == 6.0                             # running and completing: 3, by the meter's count
+    box = str(uuid.uuid4())
+    for t in range(4):                                  # four tasks heard sampling now: four bill, whatever was counted
+        _steward(led, "job", "job-aaaaaaaaaaaa", now, host=f"c{t:03d}", task=str(t), box=box)
+    [h] = telemetry.timeline(led, now)["holders"]
+    assert h["rate"] == 8.0
+
+
+def test_a_block_whose_node_count_is_not_in_the_ledger_is_said_unknown_never_its_stewards_heard(tmp_path):
+    now = time.time()
+    led = _ledger(tmp_path, now)
+    block = _block(led, now, "blk-old", nodes=None)
+    _steward(led, "block", block, now, host="b001")
+    [h] = telemetry.timeline(led, now)["holders"]
+    assert h["rate"] is None and h["live"]              # "a rate not known here" on the page, never 1
+
+
+def test_a_campaign_s_reservation_job_is_its_campaign_s_never_a_holder_of_its_own(tmp_path):
+    now = time.time()
+    led = _ledger(tmp_path, now)
+    led.reserve_job(ENV, "job-dddddddddddd", session="s1", worst_case=9.0, state="running", source="campaign",
+                    now=now - HOUR)
+    assert ("job", "job-dddddddddddd") not in led.live_records()
+
+
+# ---- the page itself, in jsdom ---------------------------------------------------------------------------------------
+
+def _jsdom() -> tuple[str, str] | None:
+    pkg = os.environ.get("HPCB_JSDOM", "")
+    node = os.environ.get("HPCB_NODE") or shutil.which("node")
+    if not pkg or not Path(pkg, "package.json").exists() or not node:
+        return None
+    return node, pkg
+
+
+def _run_page(tmp_path: Path, html: str) -> dict:
+    got = _jsdom()
+    if got is None:
+        pytest.skip("jsdom is not on this machine (HPCB_JSDOM: the jsdom package's directory; node on the PATH or "
+                    "HPCB_NODE): nothing is downloaded")
+    node, pkg = got
+    page = tmp_path / "page.html"
+    page.write_text(html)
+    p = subprocess.run([node, str(Path(__file__).with_name("dashboard_dom.js")), pkg, str(page)],
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stderr[-3000:]
+    out = json.loads(p.stdout.strip().splitlines()[-1])
+    assert out["errors"] == [], out["errors"]
+    return out
+
+
+def test_the_page_s_fleet_line_and_drawers_say_the_ledger_s_rates(fleet):
+    tmp, _led, now, refs = fleet
+    out = _run_page(tmp, dashboard.page(tmp, hours=3.0, now=now))
+    fl = out["fleetline"]
+    assert "billed now 30 node-hours/h" in fl, fl                   # 20 + 4 + 3 + 2 + 1, nothing left out
+    assert "not known here" not in fl, fl
+    # 10 + 1 heard; a 4-node block's other 3 are not sampled (its one steward's node); three records not reporting
+    assert "14 nodes shown" in fl and "11 reporting" in fl and "3 no report" in fl, fl
+    by_id = {h["id"]: h for h in out["holders"]}
+    drawers = out["drawers"]
+    assert "now 20 node-hours/h" in drawers[refs["array"]]
+    assert "now 4.0 node-hours/h" in drawers[refs["block"].split("/", 1)[1]]
+    for name in ("unheard", "unreachable", "bare"):
+        hid = refs[name].split("/", 1)[-1]
+        assert hid in by_id, (name, list(by_id))
+        d = drawers[hid]
+        assert "Unknown, not down" in d and "unknown" in d, d
+        assert "so far while unknown" not in d and "what it billed while unknown is unknown" in d, d   # never "0 …"
+        assert "no nodes heard" in d, d
+    assert "no steward: its facility's compute nodes cannot reach the exchange" in drawers[refs["unreachable"]]
+    assert "HPC_BRIDGE_TELEMETRY=0" in out["footer"]                 # how to turn it off, on the page
+    assert out["nodeRows"] >= 14
+
+
+def test_the_600_node_demo_page_runs_with_no_error(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("dashboard_demo", Path(__file__).resolve().parents[1] / "scripts" /
+                                                  "dashboard_demo.py")
+    demo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(demo)
+    if _jsdom() is None:
+        pytest.skip("jsdom is not on this machine")
+    now = time.time()
+    demo.build_fleet(tmp_path, now)
+    out = _run_page(tmp_path, dashboard.page(tmp_path, hours=3.0, now=now))
+    assert "billed now" in out["fleetline"] and len(out["holders"]) == 30

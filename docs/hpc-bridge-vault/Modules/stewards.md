@@ -119,7 +119,9 @@ The design's §15 ([[Stewards]]); with stewards off nothing here runs or is writ
 
 ## Telemetry ([[Node telemetry]], a prototype)
 
-- `_read`'s `keep` hands every message that is not a steward event (`clean` says None) to [[telemetry]] `keep`: a `sample` is kept in the ledger's `node_sample` with telemetry on, else dropped as before. Samples never reach `Ledger.hear`, a steward row or its evidence.
+- `_read`'s `keep` hands every message that is not a steward event (`clean` says None) to [[telemetry]] `sample_of`: a `sample`, with telemetry on, is kept in the ledger's `node_sample` — all of a read's together, in one transaction after it, however it ended (`telemetry.keep_samples`) — else dropped as before. Samples never reach `Ledger.hear`, a steward row or its evidence.
+- **No token, no call** (the telemetry default's review, B1): `_read` and `ask` go ahead only with a token (`_no_token`: `_token`'s verdict, or a held token still good for the call though short of the hour's margin, or none needed); otherwise a read records "not read: no exchange token here (<why>)" and returns `no_token`, and an ask answers nothing — never a call that would make Academy log in ([[exchange]] `guard_login`).
+- **A read cut short proves nothing** (L2): one that times out with less than `READ_FAIR_S` (2 s) to run — what its caller had left, a telemetry pass's limit or a slow refresh from the login — returns `cut` and records no `read_error`; one cancelled from outside records nothing either. `read_how` returns `_read`'s word (read, failed, gone, no_token, cut, none): the telemetry loop's backoff reads it. `Local` keeps the loop's `read_backoff`, `read_gone` and `pruned_at`.
 - `ensure_rotation` starts [[telemetry]] `ensure_reads` first, so the telemetry's once-a-minute reads start on the same occasions as the rotation (a placement that made a mailbox, the bind); they run with telemetry on whatever the endpoint kind.
 
 ## See also

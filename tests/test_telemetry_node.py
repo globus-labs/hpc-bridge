@@ -18,7 +18,10 @@ nvidia-smi that is a callable handed in — no command is put on any PATH. What 
 (e) a sampler that fails says `unknown`, never raises; `sampled` is bounded by SAMPLE_S;
 (f) the event: `Steward.sample_event` takes the next seq, carries the steward's identity and only the sample's fields,
     stays small, and is None once its terminal event is claimed;
-(g) Linux only: the real /proc and cgroup are read.
+(g) Linux only: the real /proc and cgroup are read;
+(h) the telemetry default's readiness review: the node's own use (`NODE_WIDE`) goes only where the job's cgroup cannot
+    be read (B2); one round serves every agent asking at once, the node read once, none lost (L4); a process's agents
+    share its ticks; counterpart.json is read again when it changes, so an opt-out lands within a tick (B2).
 
 Only the standard library and the node program are imported, so the file also runs in the fake node container
 (`--noconftest`), as the gate's Linux run does.
@@ -500,8 +503,79 @@ def test_a_full_sample_of_a_gpu_node_is_small(tmp_path):
     st.id = str(uuid.uuid4())
     ev = st.sample_event(s.sample(JOB_PID, 60))
     assert ev is not None and len(json.dumps(ev)) < 2048, len(json.dumps(ev))
+    # its job's cgroup read: every field but the node-wide ones (sent only where the cgroup cannot be read)
     assert set(ev) - {"v", "kind", "agent", "seq", "t", "record", "scheduler", "job", "task", "host"} == set(
-        cp.SAMPLE_FIELDS)
+        cp.SAMPLE_FIELDS) - set(cp.NODE_WIDE)
+
+
+# ---- review of the default: data minimisation, one round per tick, the opt-out read again ----------------------------
+
+def test_node_wide_numbers_go_only_where_the_job_s_cgroup_cannot_be_read(tmp_path):
+    """B2: on a shared node the node's CPU, load and memory used describe other users' work too: never sent beside
+    the job's own numbers; sent in their place (node-wide, `cgroup` unknown) where its cgroup cannot be read. The
+    node's size (CPUs, memory) describes nobody's work and always goes."""
+    s, proc, *_ = _world(tmp_path)
+    _w(proc / "stat", _stat(400, 1600))
+    got = s.sample(JOB_PID, 60)
+    assert "cgroup" not in got["unknown"] and got["job_mem_mb"] == 2048.0
+    assert not set(cp.NODE_WIDE) & set(got), got
+    assert got["ncpu"] == 4 and got["mem_total_mb"] == 16000.0
+    s2, proc2, *_ = _world(tmp_path / "shared", job_line="0::/system.slice/slurmd.service\n")
+    _w(proc2 / "stat", _stat(400, 1600))
+    got = s2.sample(JOB_PID, 60)
+    assert "cgroup" in got["unknown"] and got["job_mem_mb"] is None
+    assert (got["node_cpu_pct"], got["load1"], got["mem_used_mb"]) == (30.0, 1.5, 8000.0)
+
+
+async def test_one_round_serves_every_agent_of_the_process_and_reads_the_node_once(tmp_path, monkeypatch):
+    """L4 (the review's probe_slots): 32 array tasks packed onto one node, each an agent of its shared process, all
+    asking on the same tick — two sample threads a process lost 28 of 32. One round serves them all: none unknown, one
+    thread, the node read once."""
+    _no_sample_threads()
+    s, *_ = _world(tmp_path)
+    reads: list[int] = []
+    real = s._cpu_times
+    monkeypatch.setattr(s, "_cpu_times", lambda: reads.append(1) or real())
+    sts = []
+    for i in range(32):
+        st = _steward(tmp_path)
+        st.parent = 5000 + i
+        sts.append(st)
+    threads_before = {t.ident for t in threading.enumerate()}
+    got = await asyncio.gather(*(cp.sampled(s, st, 60.0) for st in sts))
+    assert sum(1 for g in got if "sample" in g["unknown"]) == 0, got[:3]
+    assert len(reads) == 1                                     # the node, once for all 32
+    started = [t for t in threading.enumerate() if t.name == "hpcb-sample" and t.ident not in threads_before]
+    assert len(started) <= 1
+    _no_sample_threads()
+
+
+def test_every_agent_of_a_process_shares_its_ticks_never_closer_than_half_a_period():
+    for t in (0.0, 13.7, 59.99, 1234.5):
+        w = cp.until_tick(60.0, now=t)
+        assert 30.0 <= w <= 90.0
+        assert (t + w - cp._PHASE) % 60.0 == pytest.approx(0.0, abs=1e-6) or (
+            t + w - cp._PHASE) % 60.0 == pytest.approx(60.0, abs=1e-6)   # on the process's tick
+
+
+def test_counterpart_json_is_read_again_when_it_changes_so_an_opt_out_lands_within_a_tick(tmp_path):
+    """B2 (the opt-out lag): a running node process reads counterpart.json again at each tick when it changed — the
+    next install leaves the period out once telemetry is off: no more samples; put back, they start again."""
+    path = tmp_path / "counterpart.json"
+    path.write_text(json.dumps({"exchange": "x", "telemetry_s": 60.0}))
+    sw = cp.TelemetrySwitch(str(path), 60.0)
+    assert sw.period() == 60.0
+    path.write_text(json.dumps({"exchange": "x"}))
+    os.utime(path, ns=(time.time_ns(), time.time_ns() + 1_000_000))
+    assert sw.period() is None
+    path.write_text("{\"exchange\": ")                             # half written: the period it had
+    os.utime(path, ns=(time.time_ns(), time.time_ns() + 2_000_000))
+    assert sw.period() is None
+    path.write_text(json.dumps({"exchange": "x", "telemetry_s": 120.0}))
+    os.utime(path, ns=(time.time_ns(), time.time_ns() + 3_000_000))
+    assert sw.period() == 120.0
+    path.unlink()                                                  # gone a moment: the period it had
+    assert sw.period() == 120.0
 
 
 def test_the_shipped_file_still_imports_only_the_standard_library_at_import(tmp_path):
@@ -522,10 +596,12 @@ def test_on_linux_the_real_proc_and_cgroup_are_read():
         x += i
     got = s.sample(os.getpid(), 60)
     assert "node" not in got["unknown"], got
-    assert got["ncpu"] and got["mem_total_mb"] and got["mem_used_mb"] is not None and got["load1"] is not None
-    assert 0.0 <= got["node_cpu_pct"] <= 100.0
-    if "cgroup" not in got["unknown"]:
+    assert got["ncpu"] and got["mem_total_mb"]
+    if "cgroup" not in got["unknown"]:   # the job's own numbers: nothing node-wide beside them
         assert got["job_mem_mb"] is not None or got["job_cpus"] is not None
+        assert not set(cp.NODE_WIDE) & set(got), got
+    else:                                # node-wide, in their place
+        assert got["mem_used_mb"] is not None and got["load1"] is not None and 0.0 <= got["node_cpu_pct"] <= 100.0
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc and cgroups are Linux's")

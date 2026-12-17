@@ -6,6 +6,49 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **Node telemetry: the readiness review's blockers, fixed before it ships on by default** (2026-12-16; vault
+  `Planned/Node telemetry.md` §1, §1a, §2, §4, §6, §7, `Modules/telemetry.md`, `dashboard.md`, `exchange.md`,
+  `stewards.md`, `counterpart.md`, `ledger.md`, `earlier.md`; proof `tests/test_exchange_auth.py`,
+  `tests/test_dashboard_billing.py` with `tests/dashboard_dom.js` (the page in jsdom, where `HPCB_JSDOM` names it),
+  `tests/test_exchange_pass.py`, and new cases in `tests/test_telemetry.py`, `tests/test_telemetry_node.py`). Old → new:
+  - (B1) the server's background read could start Academy's own interactive Globus login on the MCP server's stdio:
+    academy-py 1.0.0 forces `auth_method="globus"` for the hosted exchange, and with no token — or on any 403 — its
+    command-line login printed a URL to stdout (the JSON-RPC channel) and blocked on `click.prompt` from stdin, on the
+    event loop; the once-a-minute telemetry read made that unattended → no read or ask is tried without a token (it
+    says "not read: no exchange token here (consent)"), hpc-bridge's exchange client never builds a factory with no
+    token where one is needed (`exchange.NoExchangeToken`) and clears every factory's `_auth_method` (a 403 fails as a
+    403), and `exchange.guard_login` replaces Academy's `get_auth_headers` in the server process with one that refuses
+    any login (`LoginRefused`), whatever path a later Academy takes;
+  - (B2) on a shared node the node-wide numbers (`node_cpu_pct`, `load1`, `mem_used_mb`) described other users' work
+    too, in every sample → sent only where the job's own cgroup cannot be read (node-wide, `cgroup` named unknown); the
+    node's size (`ncpu`, `mem_total_mb`) still goes. The exact keys a sample can carry are listed in the vault (§1a);
+  - (B2) nothing said how to turn telemetry off (a test forbade naming the flag on the page or in the CLI) → the page's
+    footer and `hpc-bridge dashboard --help` say it (`config.TELEMETRY_OFF_WORDS`); a running node process read
+    counterpart.json once, so it sampled until its job ended after an opt-out → it reads the file again at each tick
+    when it changed (`counterpart.TelemetrySwitch`), so it stops within a minute of the next install (the next steward
+    placement on that facility after the restart) leaving the period out;
+  - (B3) the page understated what bills: an array's rate is stored per task but was shown as the whole record's (10
+    running tasks at 2.0/h read "2.0/h", the truth 20; a node's 0.2, the truth 2.0) → the record's rate is the per-task
+    rate times its tasks billing now (the meter's count; unmetered, all it may run at once — its throttle, else every
+    task; never fewer than are heard sampling); a multi-node block's rate was its stewards heard → its node count, now
+    recorded with the block (`block.nodes`; a block recorded before is "a rate not known here"); live records with no
+    steward heard, or none at all (a facility whose nodes cannot reach the exchange), were left out of "billed now" or
+    named only in the footer → each is a row, not reporting, counted at its ledger rate; a node never heard read
+    "0 … so far" → "what it billed while unknown is unknown". The demo stored the whole array's rate, hiding it → per
+    task. An array's tasks each have a current steward (it was the record's newest alone);
+  - (L1) samples were pruned only inside a read pass, so never with nothing live → an hourly timer whatever is live
+    (telemetry on or off), and the page prunes at each load; the table is bounded at `ledger.SAMPLES_MAX` rows (no
+    VACUUM: it would rewrite every session's ledger under an exclusive lock; freed pages are reused);
+  - (L2) the read loop read every live box on any endpoint, a TLS handshake each, and a read its pass cut short wrote
+    a false `read_error` → it reads only this process's bound endpoint's boxes on its own exchange, backs off a box
+    whose reads fail (to 15 min), never reads a gone mailbox again, at most 200 a pass, over ONE HTTP session
+    (`exchange.one_session`); a read cut short by what its caller had left (`stewards.READ_FAIR_S`) records nothing;
+  - (L4) a node's shared steward process took its samples on at most two threads without waiting, so array tasks
+    packed onto one node lost most of theirs (28 of 32 in the review's probe) → its agents share the process's ticks
+    and one round serves them all (`counterpart.SampleRounds`): the node read once, each job's cgroup, none lost;
+  - (L5) each sample was one ledger transaction on the event loop → a read's samples go in one transaction after it.
+  - Format changes (no migration needed): the ledger's `block` table gains `nodes` (added on open); a sample whose job
+    cgroup was read no longer carries `node_cpu_pct`, `load1` or `mem_used_mb`; the page's payload drops `unheard`.
 - **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
   (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
   `notices.md`, `jobs.md`, `meter.md`, `facility-remote.md`, `connect.md`, `swarm_sched.md`, `Concepts/Warmth, the

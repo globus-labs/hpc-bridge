@@ -187,7 +187,9 @@ function fleetTotals(sums) {
   const add = (o, u, v) => { o[u] = (o[u] || 0) + v; };
   for (const s of sums) {
     const h = s.h;
-    t.nodes += s.n; t.silent += s.silent.length; t.ended += h.nodes.filter((nd) => nd.now.ended).length;
+    // a record's one not-reporting row stands for the nodes it holds (`count`)
+    const cnt = (nds) => nds.reduce((a, nd) => a + nd.count, 0);
+    t.nodes += cnt(h.nodes); t.silent += cnt(s.silent); t.ended += cnt(h.nodes.filter((nd) => nd.now.ended));
     if (h.live) { if (h.rate == null) t.rateUnknown++; else add(t.bill, h.unit, h.rate); }
     if (s.wasteRate) add(t.waste, h.wunit, s.wasteRate);
     if (s.wasteAcc) add(t.acc, h.wunit, s.wasteAcc);
@@ -419,7 +421,8 @@ function boot(page) {
       "Each holder's unit stands apart: units are never added together. Idle time is counted in the holder's bill unit where its rate is known, else in node-hours. ",
       "Silence is shown as unknown, never as down; a gap stays a gap. ",
       "Flag rules as in hpc_bridge.telemetry: idle = every GPU under " + GPU_IDLE + " % (or the job's CPUs under " + CPU_IDLE + " %, its GPUs quiet) for " + IDLE_N + " samples in a row while billed; memory ≥ " + MEM_NEAR + " % of the job's limit; an OOM kill; no sample for " + SILENT_N + " minutes.",
-      DATA.unheard.length ? " Live with no steward heard yet: " + DATA.unheard.join("; ") + "." : "",
+      " A record that bills with no node heard (no steward heard yet, or none placed) is one row, not reporting, and counts in what bills now at its ledger rate. ",
+      P.optOut ? " " + P.optOut : "",
       " Read-only: this page changes nothing."));
   scrimEl = el("div", {class: "scrim", onclick: () => setState({h: "", n: "", m: ""}, "drawer")});
   drawerEl = el("aside", {class: "drawer", "aria-label": "Holder detail"});
@@ -471,7 +474,8 @@ function renderDrawer() {
     el("span", {class: "muted", text: [h.title, h.fac, "partition " + h.part, h.session ? "session " + h.session : null].filter(Boolean).join(" · ")})));
   if (h.note) body.append(el("div", {class: "muted", style: "font-size:12px", text: h.note}));
   body.append(el("div", {class: "kv"},
-    el("span", null, el("b", {text: String(s.n)}), " node" + (s.n === 1 ? "" : "s") + " heard" + (h.g ? " · up to " + h.g + " GPUs each" : "")),
+    (() => { const heard = h.nodes.filter((nd) => !nd.placeholder).length;
+             return el("span", null, el("b", {text: heard ? String(heard) : "no"}), " node" + (heard === 1 ? "" : "s") + " heard" + (h.g ? " · up to " + h.g + " GPUs each" : "")); })(),
     el("span", null, "bills ", el("b", {text: h.unit}), h.billsGpu ? " (GPUs billed)" : ""),
     h.live && h.rate != null ? el("span", null, "now ", el("b", {text: fmt(h.rate) + " " + h.unit + "/h"})) : null,
     el("span", null, "idle while billed in window ", el("b", {text: fmt(s.wasteAcc) + " " + h.wunit}))));
@@ -524,7 +528,10 @@ function sentences(h, s) {
   }
   if (s.silent.length) {
     ul.append(el("li", null, icon("unknown"), el("span", null, el("b", {text: "No report: "}),
-      `${s.silent.length} of ${s.n} nodes have sent nothing since ${clock(s.silentSince - 1)} (last heard ${ago(T - s.silentSince)}). Unknown, not down: the ${h.kind} still bills` + (s.unknownBilled == null ? " (its rate is not known here)." : `, ${fmt(s.unknownBilled)} ${h.unit} so far while unknown.`))));
+      (s.silent.every((nd) => nd.now.heardAgo == null)
+        ? `${s.silent.length === s.n ? "None" : s.silent.length} of its nodes ${s.silent.length === 1 ? "has" : "have"} been heard${h.why ? " (" + h.why + ")" : ""}. Unknown, not down: the ${h.kind} still bills`
+        : `${s.silent.length} of ${s.n} nodes have sent nothing since ${clock(s.silentSince - 1)} (last heard ${ago(T - s.silentSince)}). Unknown, not down: the ${h.kind} still bills`)
+      + (s.unknownWhy === "rate" ? " (its rate is not known here)." : s.unknownWhy === "never" ? (h.live && h.rate != null ? `, ${fmt(h.rate)} ${h.unit}/h now; what it billed while unknown is unknown.` : "; what it billed while unknown is unknown.") : `, ${fmt(s.unknownBilled)} ${h.unit} so far while unknown.`))));
   }
   if (!ul.children.length) ul.append(el("li", {class: "muted", text: "No flags in this window."}));
   return ul;
@@ -731,12 +738,13 @@ function nodeDetail(nd, win) {
     el("span", null, "OOM kills ", el("b", {text: String(nd.oomKills)})),
     nd.steward ? el("span", {class: "muted", text: nd.steward}) : null));
 
+  // node-wide numbers (the node's CPU, load and memory used: other users' work too, on a shared node) are sent only
+  // where the job's own cgroup cannot be read — then its charts are node-wide, said so; otherwise there are none
+  const nodeWide = nd.cpuSrc !== "job" || nd.memSrc !== "job";
   const charts = [
-    {short: nd.cpuSrc === "job" ? "Job CPU" : "CPU", cap: nd.cpuSrc === "job" ? `Job CPU (cgroup) · % of its ${nd.ncpu ?? "?"} CPUs` : "CPU · % of the node (its job's cgroup unread)", get: (t) => nd.cpu[t]},
-    {short: "Node CPU", cap: "Node CPU · % (/proc)", get: (t) => nd.ncp[t]},
-    {short: "Load per CPU", cap: "Load · per CPU (load1 ÷ CPUs)", get: (t) => (isNaN(nd.load[t]) ? NA : nd.load[t] / nd.ncpu), max: 1.5, unit: ""},
-    {short: nd.memSrc === "job" ? "Job memory" : "Memory", cap: nd.memSrc === "job" ? `Job memory (cgroup) · % of its ${gb(nd.memLimit)} GB limit` : "Memory · % of the node (its job's cgroup unread)", get: (t) => nd.mem[t], lim: MEM_NEAR},
-    {short: "Node memory", cap: "Node memory · % used", get: (t) => nd.nmm[t]},
+    {short: nd.cpuSrc === "job" ? "Job CPU" : "Node CPU", cap: nd.cpuSrc === "job" ? `Job CPU (cgroup) · % of its ${nd.ncpu ?? "?"} CPUs` : "Node CPU · % of the node, node-wide (its job's cgroup unread)", get: (t) => nd.cpu[t]},
+    ...(nodeWide ? [{short: "Load per CPU", cap: "Load per CPU · node-wide (load1 ÷ CPUs; its job's cgroup unread)", get: (t) => (isNaN(nd.load[t]) ? NA : nd.load[t] / nd.ncpu), max: 1.5, unit: ""}] : []),
+    {short: nd.memSrc === "job" ? "Job memory" : "Node memory", cap: nd.memSrc === "job" ? `Job memory (cgroup) · % of its ${gb(nd.memLimit)} GB limit` : "Node memory · % used, node-wide (its job's cgroup unread)", get: (t) => nd.mem[t], lim: MEM_NEAR},
   ];
   for (let k = 0; k < nd.g; k++) charts.push({short: `GPU ${k} util`, cap: `GPU ${k} · utilisation %`, get: (t) => (nd.fl[t] & B_GUNK ? NA : nd.pg[k * T + t])});
   for (let k = 0; k < nd.g; k++) charts.push({short: `GPU ${k} memory`, cap: `GPU ${k} · memory, % of ${gb(nd.gpuTotal)} GB`, get: (t) => (nd.fl[t] & B_GUNK ? NA : nd.pm[k * T + t])});
@@ -757,7 +765,7 @@ function nodeDetail(nd, win) {
     showTip(e.clientX, e.clientY, lines);
   };
   figs.forEach((f) => f.bind(sync));
-  box.append(el("div", {class: "sub-h"}, "Charts", el("span", {class: "muted", text: "one 0–100 % axis each (load: per CPU) · a hatch is time with no sample · hover any chart: all show that minute"})));
+  box.append(el("div", {class: "sub-h"}, "Charts", el("span", {class: "muted", text: "one 0–100 % axis each (load: per CPU) · a hatch is time with no sample · hover any chart: all show that minute" + (nodeWide ? "" : " · node-wide numbers are sent only where the job's own cgroup cannot be read")})));
   box.append(grid);
   box.append(el("div", {class: "sub-h"}, "Last sample, as the steward sent it", el("span", {class: "muted", text: "its numbers, as the ledger kept them"})));
   box.append(el("pre", {class: "raw", text: rawSample(nd)}));

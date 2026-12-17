@@ -35,7 +35,7 @@ function fromPayload() {
     const h = {id: x.id, ref: x.ref, kind: x.kind, fac: x.fac, part: x.part, session: x.session, agent: x.session,
                title: x.title, billing: x.billing, state: x.state, live: x.live, hi, nodes: [],
                billsGpu: !!x.billsGpu, unit: x.unit, rate: x.rate == null ? null : x.rate,
-               perNode: known ? x.perNode : null,
+               perNode: known ? x.perNode : null, rateWhy: x.rateWhy || "", why: x.why || "",
                // idle time is counted in the bill's unit where a node's rate is known, else in node-hours (never mixed)
                wunit: known ? x.unit : "node-hours", wPerNode: known ? x.perNode : 1};
     let g = 0, t0 = T;
@@ -43,6 +43,8 @@ function fromPayload() {
       const nd = {h, i, host: y.host, g: y.g || 0, t0: y.t0, t1: y.t1, key: x.id + "/" + i, ncpu: y.ncpu, memTotal: y.memTotal,
                   memLimit: y.memLimit, gpuTotal: y.gpuTotal, agent: y.agent || "", native: y.native, cpuSrc: y.cpuSrc,
                   memSrc: y.memSrc, last: y.last, current: y.current, steward: y.steward,
+                  // one row for a live record with no node heard: not reporting, standing for its `count` nodes
+                  placeholder: !!y.placeholder, count: y.placeholder ? Math.max(1, y.count || 1) : 1,
                   cpu: filled(y.cpu, T), mem: filled(y.mem, T), ncp: filled(y.ncp, T), nmm: filled(y.nmm, T),
                   gu: filled(y.gu, T), gx: filled(y.gx, T), pg: filled(y.pg, (y.g || 0) * T), pm: filled(y.pm, (y.g || 0) * T),
                   load: new Float32Array(T).fill(NaN), oom: (y.oom || []).slice(), oomKills: y.kills || 0,
@@ -56,11 +58,11 @@ function fromPayload() {
       h.nodes.push(nd); nodes.push(nd);
     });
     h.g = g; h.n = h.nodes.length; h.start = T - t0; h.metric = g > 0 ? "gpu" : "cpu";
-    h.note = [x.state, x.billing].filter(Boolean).join(" · ");
+    h.note = [x.state, x.billing, x.rateWhy, x.why].filter(Boolean).join(" · ");
     holders.push(h);
   });
   for (const nd of nodes) deriveFlags(nd);
-  return {holders, nodes, unheard: P.unheard || []};
+  return {holders, nodes};
 }
 
 /* The flag rules, per node per minute (bits in nd.fl), and its state now (nd.now). A node whose run ended (t1 before
@@ -187,14 +189,17 @@ function nodeNowValue(nd, metric) {
 
 /* ---------- per-holder summary for a window ---------- */
 function holderSummary(h, win) {
-  const s = {h, n: h.nodes.length, silent: [], wasteNow: [], memNow: [], ooms: [], wasteAcc: 0, unknownBilled: 0,
+  const s = {h, n: h.nodes.length, silent: [], wasteNow: [], memNow: [], ooms: [], wasteAcc: 0, unknownBilled: 0, unknownWhy: null,
              wasteSince: null, memSince: null, memMax: 0, flagged: false, worst: 9};
   for (const nd of h.nodes) {
     const now = nd.now;
     s.wasteAcc += nodeWaste(nd, win);
     if (now.silent) {
       s.silent.push(nd);
-      s.unknownBilled = h.perNode == null || s.unknownBilled == null ? null : s.unknownBilled + (now.heardAgo ?? 0) * h.perNode / 60;
+      // billed while unknown: since it was last heard, at a node's rate — never heard, or its rate not known: unknown
+      if (now.heardAgo == null) s.unknownWhy = s.unknownWhy || "never";
+      else if (h.perNode == null) s.unknownWhy = "rate";
+      s.unknownBilled = s.unknownWhy || s.unknownBilled == null ? null : s.unknownBilled + now.heardAgo * h.perNode / 60;
     }
     if (now.waste) { s.wasteNow.push(nd); s.wasteSince = s.wasteSince == null ? now.waste.start : Math.min(s.wasteSince, now.waste.start); }
     if (now.mem) { s.memNow.push(nd); s.memSince = s.memSince == null ? now.mem.start : Math.min(s.memSince, now.mem.start); s.memMax = Math.max(s.memMax, now.mem.pct); }

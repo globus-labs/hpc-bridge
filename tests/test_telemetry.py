@@ -1,13 +1,17 @@
 """Node telemetry, hpc-bridge's side (vault `Planned/Node telemetry.md`; hpc_bridge.telemetry): a prototype's tests.
 
 What is pinned:
-- one flag, read only by `config.telemetry()`, default `config.TELEMETRY_DEFAULT` (off), carried as AppCtx.telemetry;
-  it rides the stewards; no product wording says "opt-in" or "experimental", and none names the flag;
+- one flag, read only by `config.telemetry()`, default `config.TELEMETRY_DEFAULT`, carried as AppCtx.telemetry; it
+  rides the stewards; no product wording says "opt-in" or "experimental"; the page and `hpc-bridge dashboard --help`
+  say how to turn it off (config.TELEMETRY_OFF_WORDS);
 - both settings: counterpart.json gains `telemetry_s` only with telemetry AND stewards on; off, the file and the
   install's command are byte for byte what they were;
 - the reads: a record's mailbox read (stewards.read, whoever calls it) keeps its samples apart, deduplicated, only with
   telemetry on — and the steward evidence, job, block and envelope rows are the same either way; `read_once` reads
-  every live record (never an ended one) and nothing with telemetry off; the loop is never started off;
+  this process's bound endpoint's live records on its exchange (never an ended one, another server's, or one on
+  another exchange) and nothing with telemetry off; failures back off, a gone mailbox is read no more, a read cut
+  short by the pass writes no `read_error`, a read's samples go in one write; the loop is never started off and lives
+  with the process; samples are pruned on a timer whatever is live (and by the page), the table bounded in rows;
 - `clean_sample`: every value typed and bounded, junk dropped;
 - the ledger: samples kept per steward up to SAMPLES_KEPT, pruned by age;
 - `view` and `flags_of`: joined with the ledger (the demo's six scenarios: GPU idle while billed, memory near its
@@ -112,14 +116,32 @@ def test_only_config_reads_the_variable():
     assert named == ["config.py"], named
 
 
-def test_no_telemetry_wording_says_opt_in_or_experimental_or_names_a_flag():
+def test_no_telemetry_wording_says_opt_in_or_experimental():
     from hpc_bridge import counterpart, dashboard
 
-    banned = re.compile(r"opt-in|opt in|experimental|HPC_BRIDGE_TELEMETRY|HPC_BRIDGE_STEWARDS", re.I)
+    banned = re.compile(r"opt-in|opt in|experimental", re.I)
     for mod in (telemetry, dashboard):
         assert not banned.search(Path(mod.__file__).read_text()), mod.__name__
+    for name in os.listdir(dashboard.PAGE_DIR):
+        assert not banned.search((dashboard.PAGE_DIR / name).read_text()), name
     section = Path(counterpart.__file__).read_text().split("# ---- the telemetry role: what", 1)[1]
     assert not banned.search(section.split("# =====", 1)[0])
+
+
+def test_the_page_and_the_command_s_help_say_how_to_turn_telemetry_off(capsys):
+    """The readiness review (B2): telemetry on by default must say, where it is seen, how to turn it off — the page and
+    `hpc-bridge dashboard --help` (the words: config.TELEMETRY_OFF_WORDS, the one module that names the variables)."""
+    from hpc_bridge import dashboard
+
+    html = dashboard.render({"v": 1, "now": 0.0, "T": 180, "facilities": [], "kinds": [], "holders": [],
+                             "rules": telemetry.timeline_rules()})
+    assert config.TELEMETRY_OFF_WORDS in json.loads(html.split('id="hpcb-data">', 1)[1].split("</script>", 1)[0])[
+        "optOut"]
+    with pytest.raises(SystemExit):
+        dashboard.main(["--help"])
+    said = " ".join(capsys.readouterr().out.split())
+    assert "HPC_BRIDGE_TELEMETRY=0" in said and "HPC_BRIDGE_STEWARDS=0" in said and "restart" in said
+    assert "within a minute" in config.TELEMETRY_OFF_WORDS and "7 days" in config.TELEMETRY_OFF_WORDS
 
 
 # ---- both settings: counterpart.json -------------------------------------------------------------------------------
@@ -215,38 +237,199 @@ async def test_samples_never_move_a_steward_job_or_envelope_row(w, tflag):
                                                                                        "silent")
 
 
-async def test_read_once_reads_every_live_record_and_no_ended_one(w, tflag, monkeypatch):
+async def test_read_once_reads_this_endpoint_s_live_records_on_its_exchange_only(w, tflag, monkeypatch):
+    """Review (L2): a pass reads the live records of THIS process's bound endpoint, on its exchange — never an ended
+    one, another endpoint's (another server's), or one on another exchange, and writes no `read_error` for those."""
     read: list[tuple[str, str]] = []
 
     async def fake_read(app, kind, ref, *, budget_s):
         read.append((kind, ref))
         assert budget_s <= stewards.READ_S
-        return True
+        return "read"
 
-    monkeypatch.setattr(stewards, "read", fake_read)
+    monkeypatch.setattr(stewards, "read_how", fake_read)
     from hpc_bridge.ledger import Owner
 
-    w.led.add_envelope("env-0123456789ab", facility="f", account=None, unit="node-hours", cap=10.0,
-                       deadline=w.clock.t + HOUR, approved_by="s1", owner=Owner.here(), now=w.clock.t)
-    for jid, state in (("job-aaaaaaaaaaaa", "running"), ("job-bbbbbbbbbbbb", "done")):
-        w.led.reserve_job("env-0123456789ab", jid, session="s1", worst_case=1.0, state=state, now=w.clock.t)
-        _box(w, "job", jid)
+    for env, eid in (("env-0123456789ab", w.app.state.endpoint_id), ("env-ffffffffffff", str(uuid.uuid4()))):
+        w.led.add_envelope(env, facility="f", account=None, unit="node-hours", cap=10.0, deadline=w.clock.t + HOUR,
+                           approved_by="s1", owner=Owner.here(), now=w.clock.t, endpoint_id=eid)
+    for jid, env, state in (("job-aaaaaaaaaaaa", "env-0123456789ab", "running"),
+                            ("job-bbbbbbbbbbbb", "env-0123456789ab", "done"),
+                            ("job-cccccccccccc", "env-ffffffffffff", "running"),
+                            ("job-dddddddddddd", "env-0123456789ab", "running")):
+        w.led.reserve_job(env, jid, session="s1", worst_case=1.0, state=state, now=w.clock.t)
+        if jid == "job-dddddddddddd":   # its mailbox on another exchange
+            w.led.add_steward_box("job", jid, mailbox=str(uuid.uuid4()), why_none=None,
+                                  exchange="https://elsewhere.example.invalid/v1", now=w.clock.t)
+        else:
+            _box(w, "job", jid)
     got = await telemetry.read_once(w.app)
     if tflag:
         assert read == [("job", "job-aaaaaaaaaaaa")] and got == 1
     else:
         assert read == [] and got == 0
+    assert w.led.steward_box("job", "job-dddddddddddd")["read_error"] is None
+    w.app.state.endpoint_id = None   # no endpoint bound: nothing is read
+    read.clear()
+    assert await telemetry.read_once(w.app) == 0 and read == []
 
 
-async def test_the_read_loop_is_never_started_off_and_ends_with_nothing_live(w, tflag):
+async def test_a_box_whose_reads_fail_waits_longer_and_a_gone_one_is_read_no_more(w, tflag, monkeypatch):
+    """Review (L2): failures back off (READ_EVERY_S × 2^(n-1), at most READ_BACKOFF_MAX_S); a mailbox the exchange
+    says is gone is never read again by the loop; a read cut short changes nothing."""
+    if not tflag:
+        return
+    how = {"job-aaaaaaaaaaaa": "failed", "job-bbbbbbbbbbbb": "gone", "job-cccccccccccc": "cut"}
+    read: list[str] = []
+
+    async def fake_read(app, kind, ref, *, budget_s):
+        read.append(ref)
+        return how[ref]
+
+    monkeypatch.setattr(stewards, "read_how", fake_read)
+    from hpc_bridge.ledger import Owner
+
+    w.led.add_envelope("env-0123456789ab", facility="f", account=None, unit="node-hours", cap=10.0,
+                       deadline=w.clock.t + HOUR, approved_by="s1", owner=Owner.here(), now=w.clock.t,
+                       endpoint_id=w.app.state.endpoint_id)
+    for jid in how:
+        w.led.reserve_job("env-0123456789ab", jid, session="s1", worst_case=1.0, state="running", now=w.clock.t)
+        _box(w, "job", jid)
+    await telemetry.read_once(w.app)
+    assert sorted(read) == sorted(how)
+    loc = stewards.local(w.app)
+    fails, _until = loc.read_backoff[("job", "job-aaaaaaaaaaaa")]
+    assert fails == 1 and ("job", "job-bbbbbbbbbbbb") in loc.read_gone and ("job", "job-cccccccccccc") not in (
+        loc.read_backoff)
+    read.clear()
+    await telemetry.read_once(w.app)
+    assert read == ["job-cccccccccccc"]                    # the failed one waits; the gone one is read no more
+    loc.read_backoff[("job", "job-aaaaaaaaaaaa")] = (fails, 0.0)   # its wait is over
+    read.clear()
+    await telemetry.read_once(w.app)
+    assert sorted(read) == ["job-aaaaaaaaaaaa", "job-cccccccccccc"]
+    assert loc.read_backoff[("job", "job-aaaaaaaaaaaa")][0] == 2
+    for n in range(2, 12):                                 # bounded: never past READ_BACKOFF_MAX_S
+        loc.read_backoff[("job", "job-aaaaaaaaaaaa")] = (n, 0.0)
+        await telemetry.read_once(w.app)
+    left = loc.read_backoff[("job", "job-aaaaaaaaaaaa")][1] - time.monotonic()
+    assert telemetry.READ_BACKOFF_MAX_S - 5 < left <= telemetry.READ_BACKOFF_MAX_S
+    how["job-aaaaaaaaaaaa"] = "read"                       # a success clears it
+    loc.read_backoff[("job", "job-aaaaaaaaaaaa")] = (11, 0.0)
+    await telemetry.read_once(w.app)
+    assert ("job", "job-aaaaaaaaaaaa") not in loc.read_backoff
+
+
+async def test_a_read_cut_short_by_the_pass_s_limit_writes_no_read_error(w, tflag, monkeypatch):
+    """Review (L2): a read that runs out of what its pass had left (under stewards.READ_FAIR_S) proves nothing of the
+    mailbox: no `read_error`. One that hangs past a fair budget is said."""
+    if not tflag:
+        return
+    from hpc_bridge.ledger import Owner
+
+    async def hangs(mailbox, keep, *, budget_s):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(w.exchange, "read_events", hangs)
+    w.led.add_envelope("env-0123456789ab", facility="f", account=None, unit="node-hours", cap=10.0,
+                       deadline=w.clock.t + HOUR, approved_by="s1", owner=Owner.here(), now=w.clock.t,
+                       endpoint_id=w.app.state.endpoint_id)
+    w.led.reserve_job("env-0123456789ab", "job-aaaaaaaaaaaa", session="s1", worst_case=1.0, state="running",
+                      now=w.clock.t)
+    _box(w, "job", "job-aaaaaaaaaaaa")
+    assert await telemetry.read_once(w.app, budget_s=1.0) == 0
+    box = w.led.steward_box("job", "job-aaaaaaaaaaaa")
+    assert box["read_error"] is None and box["read_at"] is None
+    assert ("job", "job-aaaaaaaaaaaa") not in stewards.local(w.app).read_backoff
+    monkeypatch.setattr(stewards, "READ_FAIR_S", 0.3)    # the same hang, given what counts as a fair read: said
+    assert await stewards.read_how(w.app, "job", "job-aaaaaaaaaaaa", budget_s=0.6) == "failed"
+    assert "TimeoutError" in w.led.steward_box("job", "job-aaaaaaaaaaaa")["read_error"]
+
+
+async def test_a_read_keeps_its_samples_in_one_write_even_when_it_is_cut(w, tflag, monkeypatch):
+    """Review (L5): a read's samples are kept together, in one ledger transaction after it — however it ended."""
+    if not tflag:
+        return
+    box = _box(w)
+    st = w.exchange.steward(box, host="c001")
+    st.started()
+    for _ in range(5):
+        _sample(st)
+    writes: list[int] = []
+    real = w.led.add_samples
+    monkeypatch.setattr(w.led, "add_samples", lambda kind, ref, rows: writes.append(len(rows)) or real(kind, ref,
+                                                                                                         rows))
+    monkeypatch.setattr(w.led, "add_sample", lambda *a, **k: pytest.fail("one sample, one write"))
+    assert await stewards.read(w.app, "job", "job-0123456789ab") is True
+    assert writes == [5] and len(w.led.samples_since(0)) == 5
+
+    async def takes_then_hangs(mailbox, keep, *, budget_s):
+        while w.exchange.boxes.get(mailbox):
+            keep(w.exchange.boxes[mailbox].pop(0))
+        await asyncio.sleep(3600)
+
+    for _ in range(3):
+        _sample(st)
+    monkeypatch.setattr(w.exchange, "read_events", takes_then_hangs)
+    task = asyncio.ensure_future(stewards.read(w.app, "job", "job-0123456789ab", budget_s=30.0))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert writes == [5, 3] and len(w.led.samples_since(0)) == 8   # taken off the exchange: kept
+
+
+async def test_the_loop_is_never_started_off_and_lives_with_the_process(w, tflag):
+    """Review (L1): the loop no longer ends when nothing is live — its prune runs on a timer whatever is live."""
     w.app.batch_autoloop = True
     telemetry.ensure_reads(w.app)
     task = stewards.local(w.app).telemetry
     if not tflag:
         assert task is None
         return
-    await asyncio.wait_for(task, 5)   # no live record: the loop ends at once
-    assert task.done() and task.exception() is None
+    await asyncio.sleep(0.2)
+    assert not task.done()      # nothing live: it waits for the next pass (and the next prune), it does not end
+    task.cancel()
+
+
+def _old_samples(led, now: float, n: int = 100, age: float = 9 * 86400.0) -> None:
+    a = str(uuid.uuid4())
+    led.add_samples("job", "job-0123456789ab", [(telemetry.clean_sample({
+        "v": 1, "kind": "sample", "agent": a, "seq": 2 + i, "t": now - age + 60 * i}), now - age + 60 * i)
+        for i in range(n)])
+
+
+async def test_samples_past_their_week_are_pruned_with_nothing_live_and_telemetry_on_or_off(w, tflag, tmp_path):
+    """Review (L1, the probe's (a)): with no record live, a pass still prunes; with telemetry off, the bind's
+    `ensure_reads` does (samples kept before still expire); and the page prunes on load."""
+    from hpc_bridge import dashboard
+
+    _old_samples(w.led, w.clock.t)
+    assert w.led.samples_count() == 100
+    if tflag:
+        assert await telemetry.read_once(w.app) == 0 and w.led.samples_count() == 0
+    else:
+        telemetry.ensure_reads(w.app)
+        assert w.led.samples_count() == 0
+    _old_samples(w.led, time.time())
+    stewards.local(w.app).pruned_at = time.monotonic()    # pruned a moment ago: not again for PRUNE_EVERY_S
+    telemetry.ensure_reads(w.app)
+    assert w.led.samples_count() == 100
+    dashboard.page(tmp_path / "state", hours=3.0)          # the page: pruned on load
+    assert w.led.samples_count() == 0
+
+
+def test_the_table_is_bounded_whatever_the_number_of_stewards(tmp_path, monkeypatch):
+    from hpc_bridge import ledger
+
+    monkeypatch.setattr(ledger, "SAMPLES_MAX", 250)
+    led = Ledger.open(tmp_path)
+    now = time.time()
+    for hours in (3, 2, 1):   # three stewards' 100 minutes each, the first the oldest
+        _old_samples(led, now, n=100, age=hours * 3600.0)
+    assert led.samples_count() == 300
+    assert telemetry.prune(led, now) == 50 and led.samples_count() == 250
+    assert min(s["at"] for s in led.samples_since(0)) == now - 3 * 3600.0 + 60 * 50   # the oldest 50 went
 
 
 # ---- clean_sample ------------------------------------------------------------------------------------------------
