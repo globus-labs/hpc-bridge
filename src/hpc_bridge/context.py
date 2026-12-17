@@ -458,6 +458,9 @@ class TaskHandle:
     # "unsent: <why>" when the stop could not be sent, "unknown: <why>" when it went and no verdict came back. The
     # command's own result still comes back through the task as any does.
     stop: str | None = None
+    # That stop, while on its way (server._start_stop): the answer that claims the command's result waits for its
+    # verdict first (server._stop_verdict_first — the stop KILLs the wrapper last, so the result can come back first).
+    stop_task: asyncio.Task[Any] | None = field(default=None, repr=False, compare=False)
     # The shape runtime it was dispatched on. A stop can release the block (and drop that runtime) while a sent task
     # still runs; its result is then noted nowhere — never on a rebuilt or newer runtime. None: the shape's current one.
     runtime: ShapeRuntime | None = field(default=None, repr=False, compare=False)

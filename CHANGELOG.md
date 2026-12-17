@@ -37,6 +37,14 @@ installed plugin only when that version changes); git tags mark releases.
     cannot be proven the command's) and is said as maybe still running. Every answer naming the task says what the
     stop did. A command on a billed block still runs on when its call is cancelled (#175, unchanged); a held hand
     submit (reach) is never stopped mid-adoption.
+  - review round 1 after the merge with main (proof `tests/test_pilot_findings_r1.py`): the stop KILLs the wrapper
+    last and says its verdict after, so the command's result came back first and the answer that claimed it said
+    only "hpc-bridge is stopping it" — never a KILLed `salloc`'s "an allocation it held may bill", nor PARTIAL → a
+    poll reads such a task only once its stop has its verdict (within the stop's bound). A process that `exec`ed in
+    its TERM handler read as gone (it was tracked by pid and command line) and ran on behind a DONE → tracked by pid
+    and start time, so it is KILLed after the grace. On Linux, what a daemon the command detached before the stop
+    started while the stop ran inherited the command's key and was KILLed → what descends from such a daemon is left,
+    as the daemon is. A footprint not read was said "Hpc-bridge's own processes…" → "hpc-bridge".
   - **upgrading:** the login shape's config changed, so the web service starts a NEW login user endpoint for it. An
     endpoint stood up before keeps its old one-worker login user endpoint running beside it, and a login user
     endpoint never exits by itself (no idle exit on the login node): it stays until the endpoint restarts. To clear

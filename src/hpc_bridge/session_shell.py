@@ -377,10 +377,11 @@ KILL_MARGIN_S = 10
 # command: the process its pid file names, and only while that process is this user's AND its command line names this
 # command's own results dir (its random key: no other command's wrapper carries it, so a recycled pid is never
 # taken), and then only that process's descendants — frozen first (STOP), so none can fork or exit in between; TERM,
-# then, after STOP_GRACE_S (STOP_SCHED_GRACE_S for a scheduler client), KILL for the ones still there as they were (the
-# same pid with the same command line). The wrapper itself is KILLed last (it would run the rest of the command), and
-# the command's rc reads 143. A process it started that left the tree before the stop (a daemon that detached itself)
-# is no longer the command's and is left. A wrapper that had ended its command writes its status before it persists,
+# then, after STOP_GRACE_S (STOP_SCHED_GRACE_S for a scheduler client), KILL for the ones still there (the same pid
+# with the same start time: one that execs is still itself). The wrapper itself is KILLed last (it would run the rest
+# of the command), and the command's rc reads 143. A process it started that left the tree before the stop (a daemon
+# that detached itself) is no longer the command's and is left, with what it starts meanwhile. A wrapper that had
+# ended its command writes its status before it persists,
 # and the stop reads it again with the wrapper frozen: one persisting is let go (ENDED), so a stopped command persists
 # nothing and an ended one all of it (review round 1 of #386, K1). Every `ps` is capped (K3).
 STOP_MARK = "HPCB_STOP"
@@ -438,23 +439,37 @@ kill -STOP "$__hb_p" 2>/dev/null
 # frozen: it may have ended its command and begun persisting the session's cwd and env (it writes its status first)
 # — it then goes on and persists; a stopped command persists nothing
 if [ -e "$__hb_d/rc" ]; then kill -CONT "$__hb_p" 2>/dev/null; echo "@@MARK@@ ENDED"; exit 0; fi
-# every process's pid, parent and command line, read once a round (ps prints each on one line: a newline in a command
-# line reads as a space on Linux, as \012 on BSD)
-__hb_table() { __hb_capped ps -A -ww -o pid= -o ppid= -o args=; }
-# the descendants of $1 in the table on stdin, each as "pid<TAB>command line"
+# every process's pid, parent, state, start time and command line, read once a round (ps prints each on one line: a
+# newline in a command line reads as a space on Linux, as \012 on BSD; LC_ALL=C: the start time in five words)
+__hb_table() { ( LC_ALL=C; export LC_ALL; __hb_capped ps -A -ww -o pid= -o ppid= -o stat= -o lstart= -o args= ); }
+# the descendants of $1 in the table on stdin, each as "pid<TAB>start time<TAB>command line" — a process is the one
+# tracked while its pid and start time hold, whatever it calls itself since (an exec in a TERM handler: review round 1
+# at 434b7d12, item 3); a zombie is never among them (it has ended: only its parent's wait is left)
 __hb_tree() {
-  awk -v r="$1" '{ p = $1; a = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]?/, "", a); kid[$2] = kid[$2] " " p; args[p] = a }
+  awk -v r="$1" 'BEGIN { w = "[^ \t]+[ \t]+"; lead = "^[ \t]*" w w w w w w w w }   # pid ppid stat, 5 of start
+    { p = $1; a = $0; kid[$2] = kid[$2] " " p; st[p] = $3; id[p] = $4 " " $5 " " $6 " " $7 " " $8
+      sub(lead, "", a); args[p] = a }
     END { n = split(kid[r], s, " "); i = 1
-          while (i <= n) { x = s[i++]; printf "%s\t%s\n", x, args[x]; m = split(kid[x], c, " ")
-                           for (j = 1; j <= m; j++) s[++n] = c[j] } }'
+          while (i <= n) { x = s[i++]; if (st[x] !~ /^Z/) printf "%s\t%s\t%s\n", x, id[x], args[x]
+                           m = split(kid[x], c, " "); for (j = 1; j <= m; j++) s[++n] = c[j] } }'
+}
+# the pids whose environment carries this command's key (the wrapper exports it: `__hb_stopkey`), read from /proc
+__hb_keyed() {
+  __hb_kx=$(__hb_capped sh -c 'grep -l -a -F -s -- "$0" /proc/[0-9]*/environ; exit 0' "__hb_stopkey=@@KEY@@") \
+    || return 1
+  printf '%s\n' "$__hb_kx" | sed -n 's|^/proc/\([0-9][0-9]*\)/environ$|\1|p'
 }
 # frozen, its tree too, until a round finds no one new: nothing forks or exits meanwhile
-__hb_t=""; __hb_i=0
+__hb_t=""; __hb_i=0; __hb_k0=""; __hb_k0_unread=""
 while [ "$__hb_i" -lt 8 ]; do
   __hb_i=$((__hb_i + 1))
   __hb_tab=$(__hb_table) || __hb_undo "freeze"
-  # every pid there when the stop began: what carries the command's key and is not among them was started during it
-  [ "$__hb_i" = 1 ] && __hb_t0=$(printf '%s\n' "$__hb_tab" | awk '{ printf "%s ", $1 }')
+  if [ "$__hb_i" = 1 ]; then
+    # every pid there when the stop began: what carries the command's key and is not among them was started during it
+    __hb_t0=$(printf '%s\n' "$__hb_tab" | awk '{ printf "%s ", $1 }')
+    # …and which of them carry the key (where /proc is): one outside the tree had left it before the stop — a daemon
+    if [ -r /proc/self/environ ]; then __hb_k0=$(__hb_keyed) || __hb_k0_unread=1; fi
+  fi
   __hb_n=$(printf '%s\n' "$__hb_tab" | __hb_tree "$__hb_p")
   if [ -n "$__hb_n" ]; then
     __hb_np=$(printf '%s\n' "$__hb_n" | cut -f1)
@@ -467,7 +482,7 @@ done
 __hb_k=0; __hb_sched=""; __hb_grace=@@GRACE@@; __hb_unsure=""; __hb_lingered=""
 # what the tree started while it ended — a TERM handler's child — is the command's too (review round 3 of #386, item 4):
 # the descendants of the wrapper and of the processes tracked, not tracked yet, as "pid<TAB>command line"
-__hb_newer() {   # (by pid: one that ended since is a zombie of the frozen wrapper under another command line)
+__hb_newer() {   # (by pid)
   { for __hb_x in "$__hb_p" $1; do printf '%s\n' "$__hb_tab" | __hb_tree "$__hb_x"; done; } |
     awk -F '\t' 'NR == FNR { want[$1] = 1; next } !($1 in want) && !seen[$1]++' "$__hb_tf" -
 }
@@ -475,10 +490,10 @@ if [ -n "$__hb_t" ]; then
   __hb_tp=$(printf '%s\n' "$__hb_t" | cut -f1)
   __hb_k=$(printf '%s\n' "$__hb_tp" | wc -l | tr -d ' ')
   # a scheduler client (salloc, srun) gets longer to end on TERM: it gives its allocation back to the scheduler
-  if printf '%s\n' "$__hb_t" | cut -f2- | grep -E -q '(^|/)(salloc|srun)( |$)'; then
+  if printf '%s\n' "$__hb_t" | cut -f3- | grep -E -q '(^|/)(salloc|srun)( |$)'; then
     __hb_sched=termed; __hb_grace=@@SCHED_GRACE@@
   fi
-  # the processes tracked, as frozen (pid and command line): the tree, and what it starts from here on
+  # the processes tracked, as frozen (pid and start time): the tree, and what it starts from here on
   __hb_tf=$(mktemp "${TMPDIR:-/tmp}/hpcb-stop.XXXXXX" 2>/dev/null) && printf '%s\n' "$__hb_t" >| "$__hb_tf" \
     || __hb_tf=""
   # TERM to the tree as it stands; CONT to it and to every process frozen in an earlier round that has left it since (a
@@ -490,10 +505,10 @@ if [ -n "$__hb_t" ]; then
     # a read that fails after the TERM: what is left is not known — said, never DONE (review round 2, C1)
     __hb_tab=$(__hb_table) || { __hb_l=""; __hb_unsure=1; break; }
     if [ -n "$__hb_tf" ]; then
-      # the ones tracked still there as they were: the same pid with the same command line
-      __hb_l=$(printf '%s\n' "$__hb_tab" | awk 'NR == FNR { want[$0] = 1; next }
-        { p = $1; a = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]?/, "", a); if ((p "\t" a) in want) print p }' \
-        "$__hb_tf" -)
+      # the ones tracked still there: the same pid with the same start time — the same process, whatever its command
+      # line says now (one that execs in its TERM handler runs on as itself), and not a zombie (it has ended)
+      __hb_l=$(printf '%s\n' "$__hb_tab" | awk 'NR == FNR { split($0, f, "\t"); want[f[1] " " f[2]] = 1; next }
+        $3 !~ /^Z/ && (($1 " " $4 " " $5 " " $6 " " $7 " " $8) in want) { print $1 }' "$__hb_tf" -)
       # …and what appeared under the wrapper or under them since: tracked from now on, and sent TERM too
       __hb_n=$(__hb_newer "$__hb_l")
       if [ -n "$__hb_n" ]; then
@@ -531,9 +546,31 @@ fi
 # never left running behind a DONE (item 4). It reads /proc (every login node's Linux); where there is none, a stop
 # whose processes outlived the TERM cannot say nothing was left: PARTIAL.
 if [ -r /proc/self/environ ]; then
-  if __hb_esc=$(__hb_capped sh -c 'grep -l -a -F -s -- "$0" /proc/[0-9]*/environ; exit 0' "__hb_stopkey=@@KEY@@"); then
-    __hb_esc=$(printf '%s\n' "$__hb_esc" | sed -n 's|^/proc/\([0-9][0-9]*\)/environ$|\1|p' |
+  if __hb_esc=$(__hb_keyed); then
+    __hb_esc=$(printf '%s\n' "$__hb_esc" |
       awk -v t0="$__hb_t0" 'BEGIN { n = split(t0, a, " "); for (i = 1; i <= n; i++) old[a[i]] = 1 } !($1 in old)')
+    # …except what a daemon the command detached BEFORE the stop starts meanwhile (it inherits the key): the daemon's,
+    # left as the daemon is (review round 1 at 434b7d12, item 2). Those daemons: there when the stop began, carrying
+    # the key, never in the tree; what descends from one is theirs
+    __hb_d0=$(printf '%s\n' "$__hb_k0" | awk -v t0="$__hb_t0" -v mine="$__hb_held $__hb_p" '
+      BEGIN { n = split(t0, a, " "); for (i = 1; i <= n; i++) old[a[i]] = 1
+              n = split(mine, a, " "); for (i = 1; i <= n; i++) tree[a[i]] = 1 }
+      ($1 in old) && !($1 in tree) { printf "%s ", $1 }')
+    if [ -n "$__hb_esc" ] && [ -n "$__hb_k0_unread" ]; then
+      __hb_esc=""; __hb_unsure=1   # no daemon could be told from the command's: none killed, and said
+    elif [ -n "$__hb_esc" ] && [ -n "$__hb_d0" ]; then
+      if __hb_tab=$(__hb_table); then
+        __hb_esc=$(printf '%s\n' "$__hb_tab" | awk -v d="$__hb_d0" -v c="$(printf '%s ' $__hb_esc)" '
+          BEGIN { n = split(d, a, " "); for (i = 1; i <= n; i++) det[a[i]] = 1 }
+          { par[$1] = $2 }
+          END { m = split(c, b, " ")
+                for (i = 1; i <= m; i++) { x = b[i]; k = 0
+                  for (j = 0; j < 64 && x != ""; j++) { if (x in det) { k = 1; break }; x = par[x] }
+                  if (!k) print b[i] } }')
+      else
+        __hb_esc=""; __hb_unsure=1
+      fi
+    fi
     [ -n "$__hb_esc" ] && { kill -STOP $__hb_esc 2>/dev/null; kill -KILL $__hb_esc 2>/dev/null; }
   else
     [ -n "$__hb_lingered" ] && __hb_unsure=1

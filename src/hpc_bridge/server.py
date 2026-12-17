@@ -5246,8 +5246,23 @@ def _start_stop(app: AppCtx, task_id: str, session_id: str, key: str) -> None:
     handle.stop = "sending"
     task = asyncio.get_running_loop().create_task(_stop_cancelled(app, handle, session_id, key),
                                                   context=jobmode.detached_context())
+    handle.stop_task = task
     app.stop_tasks.add(task)
     task.add_done_callback(app.stop_tasks.discard)
+
+
+async def _stop_verdict_first(app: AppCtx, task_id: str) -> None:
+    """A client-cancelled login-shape command whose stop is still on its way: wait for the stop's verdict before
+    anything reads the task. The stop KILLs the command's wrapper as its last step and says its verdict after, so the
+    command's result comes back FIRST — and the answer that claims it is the last one to name the task: without the
+    verdict it said only "hpc-bridge is stopping it", never what the stop found (a KILLed salloc whose allocation may
+    bill, a PARTIAL stop) — review round 1 at 434b7d12, item 1. Bounded by the stop's own bound (it always ends with a
+    verdict, "unknown" at worst); a wait cut short (the caller cancelled) leaves the stop running."""
+    handle = app.tasks.get(task_id)
+    stop = getattr(handle, "stop_task", None)
+    if handle is None or handle.stop != "sending" or stop is None or stop.done():
+        return
+    await asyncio.wait({stop}, timeout=STOP_WAIT_S + 10.0)
 
 
 async def _stop_cancelled(app: AppCtx, handle: TaskHandle, session_id: str, key: str) -> None:
@@ -5400,7 +5415,7 @@ async def _with_footprint(app: AppCtx, out: _AnswerT, *, left: bool = False, fre
     if fp is not None and left and since is not None and (footprint.ago(fp.read_at) or 0.0) > time.time() - since + 1.0:
         fp = None
     if fp is None:
-        miss = _NOT_READ_LEFT if left else f"{_NOT_READ[:1].upper()}{_NOT_READ[1:]}"
+        miss = _NOT_READ_LEFT if left else _NOT_READ   # ("hpc-bridge" stays lower-case, a sentence's start too)
         out.notice = f"{out.notice} {miss}" if out.notice else miss
         return out
     fp = footprint.said(fp)
@@ -5555,7 +5570,8 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
     another process deleted the endpoint. So a pending task on a dead endpoint is reported as a
     terminal `failed` (orphaned) and its handle dropped. One still pending past its ceiling (counted from its
     submit) is still `running` — it may be queued behind another task or a relaunching block, or lost — and the
-    notice says so and what, for its shape, can abandon it."""
+    notice says so and what, for its shape, can abandon it. A client-cancelled login-shape command whose stop is still
+    on its way is read only once the stop has its verdict (within the stop's own bound: `_stop_verdict_first`)."""
     wait = max(0.0, min(wait, 600.0))  # a bounded courtesy wait; never an unbounded tool hang
     if task_id not in app.tasks and batch.is_task_uuid(task_id):
         # a Globus task id: the live handle that carries it, else a batch row or an interactive task in the ledger —
@@ -5565,6 +5581,9 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
             task_id = handle_id
         elif (by_uuid := await batch.poll_uuid(app, task_id)) is not None:
             return by_uuid
+    # a stop of its command still on its way (a client-cancelled login-shape call): its verdict first, so whichever
+    # answer claims the result says what the stop did
+    await _stop_verdict_first(app, task_id)
     async with app.lock:
         resolved = _resolve_task(app, task_id)
         if resolved is not None:
