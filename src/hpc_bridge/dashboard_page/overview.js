@@ -6,7 +6,6 @@
    was adopted 5 days ago"). A row opens the job's page (job.js). */
 
 const STRIPW = 132, STRIPH = 16;
-const NOT_NOW = ["unconfirmed", "unread"];   // (telemetry.NOT_NOW)
 
 function overview(main, {win, sums, tot}) {
   const live = rankHolders(sums.filter((s) => s.h.live));
@@ -37,6 +36,10 @@ function summaryLine(tot, win) {
     parts.push(sep(), idle ? el("span", {class: "fl-waste"}, icon("waste"), " idle while billed now ", ...perUnit(tot.waste, "/h"))
       : el("span", {class: "muted", text: "nothing idle while billed now"}));
     if (Object.keys(tot.acc).length) parts.push(sep(), el("span", null, "idle while billed in the last " + win.label.replace(" (all)", "") + " ", ...perUnit(tot.acc)));
+  }
+  // the second number: what the meter still holds against the caps for the jobs counted in nothing now
+  if (Object.keys(tot.capHeld).length) {
+    parts.push(sep(), el("span", null, "held against your caps: ", ...perUnit(tot.capHeld), " until the scheduler confirms"));
   }
   if (tot.unread) parts.push(sep(), el("span", null, el("b", {text: plural(tot.unread, "job")}), " never read: unknown"));
   return el("section", {class: "fleetline", "aria-label": "Now"}, ...parts);
@@ -132,11 +135,16 @@ function unconfirmedGroup(gone) {
       el("td", {class: "where"}, el("b", {text: facName(h.fac)}), h.part && h.part !== "–" ? " · " + h.part : ""),
       el("td", {class: "num", text: plural(h.held || 1, "node")}),
       el("td", {text: h.phase === "unread" ? "never read" : "ended, not confirmed"}),
+      el("td", {class: "num", text: heldWords(h)}),
       el("td", {class: "muted", text: goneWords(h)})));
   }
   const title = [ended ? plural(ended, "job") + " ended, not confirmed" : null, unread ? plural(unread, "job") + " never read" : null]
     .filter(Boolean).join(" · ");
+  const held = gone.filter((s) => s.h.capHeld > 0);
   return el("details", {class: "unconfirmed"},
-    el("summary", null, el("b", {text: title}), el("span", {class: "muted", text: " · not counted in what bills now"})),
+    el("summary", null, el("b", {text: title}), el("span", {class: "muted", text: " · not counted in what bills now"
+      + (held.length ? "; still held against your caps" : "")})),
+    held.length ? el("p", {class: "clear muted", text: "Held against your caps until the scheduler confirms how they ended. "
+      + clearWords(held.map((s) => s.h.fac))}) : null,
     el("table", {class: "t"}, tb));
 }

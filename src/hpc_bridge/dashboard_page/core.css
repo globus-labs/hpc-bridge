@@ -94,6 +94,8 @@ canvas.minis{display:block;border-radius:2px}
 details.unconfirmed{margin:14px 0 0;background:var(--surface-1);border:1px solid var(--border);border-radius:8px}
 details.unconfirmed>summary{cursor:pointer;padding:10px 14px;font-size:13.5px;list-style-position:inside}
 details.unconfirmed[open]>summary{border-bottom:1px solid var(--grid)}
+details.unconfirmed .clear{margin:8px 14px 2px;font-size:12.5px}
+details.unconfirmed table.t td:last-child{white-space:normal}
 
 /* tooltip */
 #tip{position:fixed;pointer-events:none;background:var(--surface-1);color:var(--text-primary);

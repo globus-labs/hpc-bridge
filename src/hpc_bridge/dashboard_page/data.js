@@ -11,6 +11,7 @@
 const P = JSON.parse(document.getElementById("hpcb-data").textContent);
 const T = P.T;                 // minutes of history; index T-1 is "now"
 const NA = 255;                // no sample (or no reading for that part)
+const NOT_NOW = ["unconfirmed", "unread"];   // the phases counted in nothing now (telemetry.NOT_NOW)
 const NOW_MS = P.now * 1000;
 const GPU_IDLE = P.rules.gpuIdle, CPU_IDLE = P.rules.cpuIdle, IDLE_N = P.rules.idleN, MEM_NEAR = P.rules.memNear;
 const SILENT_N = P.rules.silentN, GAP_MAX = Math.floor(P.rules.gap);   // samples further apart: not one stretch
@@ -43,6 +44,8 @@ function fromPayload() {
                native: x.native, envelope: x.envelope, shell: x.shell,
                nodesHeld: x.nodesHeld, heard: x.heard || 0, notSampled: x.notSampled || 0, notSampledWhy: x.notSampledWhy || "",
                seenBy: x.seenBy || "", sampledPastBound: !!x.sampledPastBound, sampledNeverRead: !!x.sampledNeverRead,
+               // what the spend meter holds for it against its envelope's cap (ledger.job_hold; `held` is nodes held)
+               capHeld: Number.isFinite(x.held) ? x.held : null,
                // idle time is counted in the bill's unit where a node's rate is known, else in node-hours (never mixed)
                wunit: known ? x.unit : "node-hours", wPerNode: known ? x.perNode : 1};
     let g = 0, t0 = T;

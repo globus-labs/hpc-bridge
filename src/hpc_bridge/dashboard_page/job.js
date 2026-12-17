@@ -104,6 +104,10 @@ function jobNotes(h, s) {
     li(null, el("b", {text: (h.seenBy === "adoption" ? "Seen running when it was adopted " : "Last read ") + (read || "never") + ". "}),
       "hpc-bridge reads the scheduler while a session runs; what it says here is as of then.");
   }
+  if (NOT_NOW.includes(h.phase) && h.capHeld > 0) {   // the page's "ended" and the meter's hold, both, plainly
+    li(null, el("b", {text: "Still held against your caps: " + fmt(h.capHeld) + " " + unitOf(h.capHeld, h.unit)}),
+      ", until the scheduler confirms how it ended. " + clearWords([h.fac]));
+  }
   if (h.notSampled) {
     const all = h.notSampled >= h.held, verb = h.live ? (h.notSampled === 1 && !all ? "is" : "are") : (h.notSampled === 1 && !all ? "was" : "were");
     const subj = all ? (h.held === 1 ? "Its node " + (h.live ? "is" : "was") : "Its " + h.held + " nodes " + verb)

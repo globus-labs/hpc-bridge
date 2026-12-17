@@ -80,7 +80,12 @@ environment variable is ever sent either.
 `hpc-bridge dashboard` writes it (`--serve` serves it on `127.0.0.1`, rebuilt each minute). It reads hpc-bridge's
 state on your machine only: it reaches no facility, and changes nothing.
 
-- **One line** says what runs now, the nodes it holds and how many report, and what it bills now, an hour.
+- **One line** says what runs now, the nodes it holds and how many report, and two numbers:
+  - **billed now**: what the jobs that can be running now bill, an hour;
+  - **held against your caps**: what hpc-bridge's spend meter still holds for the jobs the page no longer counts
+    (ended, not confirmed; never read) until the scheduler confirms how they ended, in each envelope's own unit. It
+    is the same figure `status` shows for those jobs. A job can read "ended, not confirmed" and still be held: both are
+    true until hpc-bridge next reads that facility's scheduler, which the next connect to it does, or a stop.
 - **One row per job** (or block, or campaign): where it runs (facility · queue), its nodes ("1 of 5 reporting"), its
   state, since when (your local time), its rate, its CPU and GPU now, its memory's peak in the window, a flag, and a
   small strip of the window where samples exist. A row opens the job's page: one sentence, a note on anything that

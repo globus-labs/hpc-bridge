@@ -266,7 +266,7 @@ def build_r2(state: Path, now: float) -> dict[str, str]:
     u = R2["unread"]
     led.reserve_job("env-bbbbbbbbbbb2", u, session="s1", worst_case=8.0, nodes=2, rate=2.0, state="running",
                     native_id="5503", partition="workq", walltime_s=4 * HOUR, now=now - 3 * DAY)
-    led.update_job(u, meter_source="missing", sched_state="UNKNOWN")
+    led.update_job(u, meter_source="missing", sched_state="UNKNOWN", committed=8.0)   # held at its worst case
     f = R2["finished"]
     led.reserve_job("env-aaaaaaaaaaa1", f, session="s1", worst_case=5.0, nodes=5, rate=5.0, state="running",
                     native_id="4242002.pbs01", partition="debug-scaling", walltime_s=HOUR, whole_node=1,

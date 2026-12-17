@@ -601,6 +601,8 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
                 "ended": state in JOB_ENDED,
                 "state": " · ".join(str(x) for x in (j.get("state"), j.get("sched_state")) if x),
                 "billing": _hold_words(job_hold(j), unit, metered) if j else "",
+                # what the spend meter holds for it against its envelope's cap (the figure `status` reads)
+                "held": job_hold(j) if j else None,
                 "bills_gpu": bool(j.get("gpus")) or "gpu" in unit.lower(),
                 "phase": ("unconfirmed" if ran_out is not None else "unread" if unread
                           else "running" if state == "running" else "ended" if state in JOB_ENDED else "queued"),
@@ -883,7 +885,7 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
                 "since": f.get("since"), "sinceWhat": f.get("since_what") or "", "native": f.get("native"),
                 "envelope": f.get("envelope"), "shell": f.get("shell"), "tasks": f.get("tasks") or 1,
                 "heard": 0, "notSampled": 0, "notSampledWhy": "", "seenBy": f.get("seen_by") or "",
-                "sampledPastBound": False, "sampledNeverRead": False}
+                "held": f.get("held"), "sampledPastBound": False, "sampledNeverRead": False}
 
     sampling: dict[tuple[str, str], set[str]] = {}   # each record's tasks heard sampling now (an array's floor)
     # what the ledger says bills now decides whether a record bills, whatever its stewards said (the review's round 2:
@@ -913,7 +915,13 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
             hd["why"] = hd["why"] or "its steward reported its end; the ledger says it still bills"
     # every record the ledger says bills now, heard or not — no steward at all (a facility whose nodes cannot reach
     # the exchange, one placed with stewards off) included: what bills now counts it by its own rate, never as 0
-    for kind, ref in live_list:
+    # …and every job the meter's own bound ended (jobs.end_ran_out: state ended, unconfirmed) that it still holds
+    # against its cap until the accounting lists it: the page's "ended, not confirmed", with its hold (round 4)
+    from . import jobs as jobs_mod
+
+    bound_ended = [("job", str(j["id"])) for j in led.jobs(states=("ended",))
+                   if j.get("meter_source") == jobs_mod.RAN_OUT and j.get("source") != "campaign" and job_hold(j) > 0]
+    for kind, ref in [*live_list, *bound_ended]:
         if (kind, ref) in holders:
             continue
         rec = _record(led, kind, ref, now)

@@ -27,6 +27,7 @@ const dom = new JSDOM(html, {
 const w = dom.window, doc = w.document;
 const text = (el) => (el ? el.textContent.replace(/\s+/g, " ").trim() : null);
 const out = {fleetline: text(doc.querySelector(".fleetline")), footer: text(doc.querySelector(".foot")),
+             clear: text(doc.querySelector("details.unconfirmed .clear")),
              holders: [...doc.querySelectorAll("tr.jrow")].map((r) => ({id: r.getAttribute("data-h"), text: text(r),
                                                                         gone: !!r.closest("details.unconfirmed")})),
              drawers: {}, lead: {}, legends: {}, rows: {}};

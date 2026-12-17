@@ -79,6 +79,13 @@ installed plugin only when that version changes); git tags mark releases.
     be read", never "near its limit"). A URL hash naming a prototype key (`m=__proto__`) no longer breaks the page,
     and the page's listeners are attached before its first render. Payload: new `seenBy`, `sampledPastBound`,
     `sampledNeverRead`; a node's `memLimit` is null where its job sets none.
+  - (round 4, the maintainer's call) the page and the spend meter disagreed in states: the page called a job ended
+    while the meter still held it → two numbers, both said plainly: "billed now" (unchanged) and "held against your
+    caps: 48 node-hours until the scheduler confirms" — each job counted in nothing now's hold as its envelope counts
+    it (`ledger.job_hold`, the figure `status` reads; payload `held`), per unit, never across units — with "still
+    held: 48 node-hours" on each row of the group and one line on how it clears (the next connect to that facility
+    reads it, or a stop). A job the meter's own bound ended (`jobs.end_ran_out`) that it still holds is in the group,
+    steward or not.
   - a 5-node job with one steward (it runs on the job script's node) drew as one node ("1 node heard") → "1 of 5
     reporting" and 4 rows "not sampled", with why ("its steward samples only the node its job script runs on") —
     apart from "no report" (a steward heard that went quiet) and never read as idle. A record with no steward heard

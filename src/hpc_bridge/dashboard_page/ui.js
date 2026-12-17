@@ -195,11 +195,14 @@ function visible(win) {
    apart (never added across units; a rate not known here is said, never 0). */
 function fleetTotals(sums) {
   const t = {live: 0, held: 0, reporting: 0, quiet: 0, notSampled: 0, bill: {}, waste: {}, acc: {}, rateUnknown: 0,
-             unread: 0};
+             unread: 0, capHeld: {}};
   const add = (o, u, v) => { o[u] = (o[u] || 0) + v; };
   for (const s of sums) {
     const h = s.h;
     if (h.phase === "unread") t.unread++;   // never read: unknown, said apart, in nothing of now
+    // the second number: what the spend meter still holds against the caps for the jobs counted in nothing now,
+    // until the scheduler confirms how they ended — each in its envelope's own unit
+    if (NOT_NOW.includes(h.phase) && h.capHeld > 0) add(t.capHeld, h.unit, h.capHeld);
     if (!h.live) continue;
     t.live++;
     const on = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent).length;
@@ -263,6 +266,14 @@ function sinceWords(h) {
   const what = h.sinceWhat === "started" ? "running since" : h.sinceWhat === "up" ? "up since"
     : h.sinceWhat === "adopted" ? "adopted" : "submitted";
   return h.since == null ? "" : what + " " + when(h.since);
+}
+/* "still held: 48 node-hours" — what the spend meter holds for a job counted in nothing now (none held: ""). */
+function heldWords(h) { return h.capHeld > 0 ? "still held: " + fmt(h.capHeld) + " " + unitOf(h.capHeld, h.unit) : ""; }
+/* How a hold clears: the next reading of its facility's scheduler — a connect to it reads its jobs, or a stop does. */
+function clearWords(facs) {
+  const names = [...new Set(facs.map(facName))];
+  return "The next connect to " + (names.length ? names.join(" or ") : "its facility") + " reads "
+    + (facs.length === 1 ? "it" : "them") + " and settles the hold, or a stop does.";
 }
 function rateWords(h, long) {
   if (!h.live) return "";
