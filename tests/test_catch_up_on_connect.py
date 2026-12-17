@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 import time
 from types import SimpleNamespace
@@ -256,40 +257,58 @@ async def test_a_failed_read_is_unread_and_drops_nothing(pbs, binds):
     assert sorted(j["id"] for j in await jobmode.billing_jobs(app, fresh=False)) == sorted(crux.adopted)
 
 
-async def test_past_pbs_history_a_job_that_may_rerun_keeps_its_worst_case_and_a_no_requeue_one_reads_ended(pbs, binds):
-    """Two jobs of an earlier session, 8 h each, read RUNNING six days ago — and gone from PBS's history since (past its
-    job_history_duration, `qstat -x` knows them no more). The catch-up's read works and lists neither. The one 0.1.35
-    submitted (no `-r n`: it may have rerun) stays live, past its walltime, unconfirmed, its 8 node-hours held (#393);
-    the one submitted no-requeue reads ended (unconfirmed), its hold kept until the accounting lists it — never missing
-    and running for ever."""
-    w = pbs
+async def _past_history(w) -> tuple[str, str]:
+    """Two jobs of an earlier session, 8 h each, read RUNNING six days ago — one 0.1.35 submitted (no `-r n`: it may
+    rerun), one submitted no-requeue — and gone from PBS's history since (past its job_history_duration, `qstat -x`
+    knows them no more)."""
     a = await _confirmed(w.app, command="sleep 3600", partition="workq", walltime="08:00:00", envelope={"cap": 100})
     b = await _confirmed(w.app, command="sleep 3600", partition="workq", walltime="08:00:00")
-    env = a.envelope.envelope_id
     for out in (a, b):
         w.sched.set(out.job.native_id.split(".")[0], state="RUNNING", start_time=time.time() - H)
         assert (await jobmode.status(w.app, out.job.job_id)).phase == "running"
     led = jobmode._ledger(w.app)
     led.update_job(a.job.job_id, no_requeue=0)                     # as 0.1.35 submitted it
     assert led.job(b.job.job_id)["no_requeue"] == 1
-    _days_ago(w.app, env, 6)
+    _days_ago(w.app, a.envelope.envelope_id, 6)
     for out in (a, b):
         _forget(w.sched, out.job.native_id)
     w.app.ledger.close()
-    app = _later_session(w)
-    led = jobmode._ledger(app)
-    before = _reads(w)
+    return a.job.job_id, b.job.job_id
 
+
+async def test_past_pbs_history_and_its_walltime_a_job_reads_ended_whatever_its_requeue_its_hold_kept(pbs, binds):
+    """The catch-up's read works and its live listing lists neither job (the maintainer's decision 1, 2026-12-17: a
+    rerun job would be listed queued or running). Past its walltime bound, each reads ended (unconfirmed) — the one
+    that may rerun too, which #393 had kept live for ever — its 8 node-hours held, off the billing lists."""
+    rerun, plain = await _past_history(pbs)
+    app = _later_session(pbs)
+    led = jobmode._ledger(app)
+    before = _reads(pbs)
     await server._connect_facility(app, FACILITY)
     c = await _caught_up(app)
+    assert _reads(pbs) == before + 1 and c.outcome.startswith("read"), c
+    for job in (rerun, plain):
+        row = led.job(job)
+        assert (row["state"], row["meter_source"]) == ("ended", jobmode.RAN_OUT), row
+        assert jobmode.job_hold(row) == pytest.approx(8.0), row                          # kept, never lowered
+    assert await jobmode.billing_jobs(app, fresh=False) == []
 
-    assert _reads(w) == before + 1 and c.outcome.startswith("read"), c
-    rerun, done = led.job(a.job.job_id), led.job(b.job.job_id)
-    assert rerun["state"] == "running" and jobmode.is_past(rerun), rerun
-    assert jobmode.job_hold(rerun) == pytest.approx(8.0), rerun                         # its worst case
-    assert done["state"] == "ended" and done["meter_source"] == jobmode.RAN_OUT, done
-    assert jobmode.job_hold(done) == pytest.approx(8.0), done                           # kept, never lowered
-    assert [j["id"] for j in await jobmode.billing_jobs(app, fresh=False)] == [a.job.job_id]
+
+async def test_past_pbs_history_with_the_listing_failed_a_job_that_may_rerun_keeps_its_worst_case(pbs, binds):
+    """The same, the read failing (qselect cannot reach the server): unread, so #393's rule stands — the job that may
+    rerun stays live, past its walltime, unconfirmed, its 8 node-hours held; the no-requeue one reads ended on the
+    bound alone, its hold kept."""
+    rerun, plain = await _past_history(pbs)
+    app = _later_session(pbs)
+    led = jobmode._ledger(app)
+    pbs.sched.knob(qselect_fail=True)
+    await server._connect_facility(app, FACILITY)
+    c = await _caught_up(app)
+    assert c.outcome.startswith("not read"), c
+    r, p = led.job(rerun), led.job(plain)
+    assert r["state"] == "running" and jobmode.is_past(r) and jobmode.job_hold(r) == pytest.approx(8.0), r
+    assert p["state"] == "ended" and jobmode.job_hold(p) == pytest.approx(8.0), p
+    assert [j["id"] for j in await jobmode.billing_jobs(app, fresh=False)] == [rerun]
 
 
 # ==== where it does not run ===========================================================================================
@@ -542,3 +561,162 @@ async def test_over_the_cap_the_stalest_envelopes_are_read_and_the_rest_named_un
     assert led.envelope(newer)["metered_at"] == pytest.approx(seen)      # not read: its last view stands
     assert led.envelope(old)["metered_at"] > time.time() - 60
     assert led.job("job-0d0d0d0d0d0d")["meter_source"] == "qstat"
+
+
+# ==== the maintainer's decision 1 (2026-12-17): unlisted by a live listing that answered, past its bound → ended =====
+# A requeued or rerun job is in the live listing (queued or running); an adopted one is the scheduler's like any other.
+# So an OK reading whose live listing answered and does not list a job last seen running, past its walltime bound, says
+# it bills nothing now: ended (unconfirmed), whatever its requeue setting, adopted or not — its hold kept at its worst.
+
+async def _adopted_running(w, *, read_ago_s: float) -> tuple[str, str, dict]:
+    """An earlier session's envelope holding one job the user submitted by hand (1 node, 6 h), adopted and read RUNNING
+    `read_ago_s` ago — then gone from PBS's history (`qstat -x` knows it no more)."""
+    app, sched = w.app, w.sched
+    first = await _confirmed(app, command="echo hi", partition="workq", walltime="00:10:00", envelope={"cap": 100})
+    env = first.envelope.envelope_id
+    sched.set(first.job.native_id.split(".")[0], state="COMPLETED", start_time=time.time() - 120,
+              end_time=time.time() - 60)
+    await jobmode.status(app, first.job.job_id)
+    nid = sched.add_job(name="mine", state="RUNNING", start_time=time.time() - H, timelimit_min=6 * 60, nodes=1)
+    out = await jobmode.submit_job(app, adopt=f"{nid}.pbsserver", confirm_spend=True)
+    job = out.job.job_id
+    await jobmode.status(app, job)
+    assert jobmode._ledger(app).job(job)["meter_source"] == "qstat"
+    _days_ago(app, env, read_ago_s / DAY)
+    record = sched.job(nid)
+    _forget(sched, nid)
+    app.ledger.close()
+    return env, job, record
+
+
+async def test_decision_1_an_adopted_job_past_history_and_its_bound_reads_ended_its_hold_kept(pbs, binds):
+    _env, job, _nid = await _adopted_running(pbs, read_ago_s=6 * DAY)
+    app = _later_session(pbs)
+    led = jobmode._ledger(app)
+    await server._connect_facility(app, FACILITY)
+    c = await _caught_up(app)
+    row = led.job(job)
+    assert c.outcome.startswith("read"), c
+    assert (row["state"], row["meter_source"]) == ("ended", jobmode.RAN_OUT), row
+    assert "neither queued nor running" in (row["reason"] or ""), row["reason"]
+    assert jobmode.job_hold(row) == pytest.approx(6.0), row                 # its worst case, kept
+    assert await jobmode.billing_jobs(app, fresh=False) == []                # off the billing lists
+    st = await jobmode.status(app, job)
+    assert st.phase == "ended" and "has ended (unconfirmed)" in (st.notice or ""), st
+
+
+async def test_decision_1_with_the_live_listing_failed_nothing_changes(pbs, binds):
+    _env, job, _nid = await _adopted_running(pbs, read_ago_s=6 * DAY)
+    app = _later_session(pbs)
+    led = jobmode._ledger(app)
+    pbs.sched.knob(qselect_fail=True)
+    await server._connect_facility(app, FACILITY)
+    await _caught_up(app)
+    row = led.job(job)
+    assert row["state"] == "running" and jobmode.job_hold(row) == pytest.approx(6.0), row
+    assert [j["id"] for j in await jobmode.billing_jobs(app, fresh=False)] == [job]
+
+
+async def test_decision_1_within_its_bound_nothing_changes(pbs, binds):
+    _env, job, _nid = await _adopted_running(pbs, read_ago_s=H)          # read an hour ago; a 6 h limit
+    app = _later_session(pbs)
+    led = jobmode._ledger(app)
+    await server._connect_facility(app, FACILITY)
+    await _caught_up(app)
+    assert led.job(job)["state"] == "running", led.job(job)
+
+
+async def test_decision_1_a_later_sighting_revives_it(pbs, binds):
+    _env, job, record = await _adopted_running(pbs, read_ago_s=6 * DAY)
+    app = _later_session(pbs)
+    led = jobmode._ledger(app)
+    await server._connect_facility(app, FACILITY)
+    await _caught_up(app)
+    assert led.job(job)["state"] == "ended"
+    st = pbs.sched.load()                                     # the scheduler lists it again, running (rerun)
+    st["jobs"][record["id"]] = {**record, "state": "RUNNING", "start_time": time.time() - 60, "end_time": None}
+    pbs.sched._save(st)
+    s = await jobmode.status(app, job)
+    row = led.job(job)
+    assert s.phase == "running" and row["state"] == "running" and row["ended_at"] is None, (s.phase, row)
+
+
+async def test_decision_1_on_slurm_unlisted_by_sacct_and_an_answering_squeue_reads_ended(slurm, binds, monkeypatch):
+    """On Slurm the live listing is squeue: a job sacct and an answering squeue both list no more, past its bound,
+    reads ended; with squeue timed out it is unread and stays as it was."""
+    from tests.test_issues_368_367 import _squeue_timed_out
+
+    w = slurm
+    a = await _confirmed(w.app, command="sleep 3600", walltime="06:00:00", envelope={"cap": 100})
+    w.sched.set(a.job.native_id, state="RUNNING", elapsed=int(H), start_time=time.time() - H)
+    await jobmode.status(w.app, a.job.job_id)
+    led = jobmode._ledger(w.app)
+    led.update_job(a.job.job_id, no_requeue=0)                     # it may rerun: #393 had never ended it
+    _days_ago(w.app, a.envelope.envelope_id, 6)
+    w.sched.knob(hide_sacct=[a.job.native_id], hide_squeue=[a.job.native_id])
+    w.app.ledger.close()
+
+    app = _later_session(w)
+    real = jobmode._login
+    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(real))
+    await server._connect_facility(app, FACILITY)
+    await _caught_up(app)
+    led = jobmode._ledger(app)
+    assert led.job(a.job.job_id)["state"] == "running", led.job(a.job.job_id)     # squeue unread: unchanged
+    monkeypatch.setattr(jobmode, "_login", real)                    # squeue answers, and lists it not
+    st = await jobmode.status(app, a.job.job_id)
+    row = led.job(a.job.job_id)
+    assert (row["state"], row["meter_source"]) == ("ended", jobmode.RAN_OUT), (st.phase, row)
+    assert jobmode.job_hold(row) == pytest.approx(row["worst_case"]), row
+
+
+# ==== the maintainer's decision 2 (2026-12-17): an abort at the deadline cancels only what the reading lists live ====
+
+async def _abort_envelope(w) -> tuple[str, str, str, str, str]:
+    """An earlier session's envelope set to abort at its deadline, with two 48 h jobs read RUNNING just now: one the
+    scheduler still runs, one it lists no more (gone from its history) — its deadline then passed."""
+    a = await _confirmed(w.app, command="sleep 3600", partition="workq", walltime="48:00:00",
+                         envelope={"cap": 400, "deadline_hours": 72, "at_deadline": "abort"})
+    b = await _confirmed(w.app, command="sleep 3600", partition="workq", walltime="48:00:00")
+    env = a.envelope.envelope_id
+    for out in (a, b):
+        w.sched.set(out.job.native_id.split(".")[0], state="RUNNING", start_time=time.time() - H)
+        await jobmode.status(w.app, out.job.job_id)
+    led = jobmode._ledger(w.app)
+    led.update_envelope(env, deadline=time.time() - 60, metered_at=time.time() - 600)
+    _forget(w.sched, b.job.native_id)
+    w.app.ledger.close()
+    return env, a.job.job_id, a.job.native_id, b.job.job_id, b.job.native_id
+
+
+async def test_decision_2_a_background_abort_cancels_only_the_job_the_reading_lists_live_and_says_it_once(pbs,
+                                                                                                          binds):
+    env, ja, na, jb, nb = await _abort_envelope(pbs)
+    app = _later_session(pbs)
+    await server._connect_facility(app, FACILITY)
+    await _caught_up(app)
+    sent = pbs.sched.calls("qdel")
+    assert any(na in " ".join(c) for c in sent), sent
+    assert not any(nb in " ".join(c) for c in sent), sent            # never by number, a job it lists no more
+    st = await jobmode.status(app, env)
+    words = st.notice or ""
+    said = re.search(r"deadline passed;.*?set to abort", words)
+    assert said is not None and f"cancelled {ja} ({na})" in said.group(0), words
+    assert jb not in said.group(0), said.group(0)
+    again = await jobmode.status(app, env)
+    assert "set to abort" not in (again.notice or ""), again.notice   # said once
+
+
+async def test_decision_2_with_the_live_listing_unread_nothing_is_cancelled_and_the_abort_waits(pbs, binds):
+    env, ja, na, _jb, _nb = await _abort_envelope(pbs)
+    app = _later_session(pbs)
+    led = jobmode._ledger(app)
+    pbs.sched.knob(qselect_fail=True)
+    await server._connect_facility(app, FACILITY)
+    await _caught_up(app)
+    assert pbs.sched.calls("qdel") == []
+    assert led.envelope(env)["state"] == "open"                       # not moved on: the next reading aborts
+    pbs.sched.knob(qselect_fail=False)
+    st = await jobmode.status(app, env)
+    assert any(na in " ".join(c) for c in pbs.sched.calls("qdel"))
+    assert f"cancelled {ja} ({na})" in (st.notice or ""), st.notice

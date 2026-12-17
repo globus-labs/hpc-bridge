@@ -27,6 +27,22 @@ installed plugin only when that version changes); git tags mark releases.
   walltime held. Where PBS keeps no history, no later reading corrected it → the tick takes its rows again once
   the read is back, and a job whose end was recorded after the read went out is left as it is; one that ended
   before and that the read lists live is still revived (#393).
+- **A job the live listing no longer lists, past its walltime, reads ended (unconfirmed), whatever its requeue
+  setting, adopted or not** (the maintainer's decision, 2026-12-17; vault `Modules/jobs.md`, `meter.md`). Old → new:
+  a job that may rerun, or an adopted one, read past PBS's history (about two weeks: `qstat -x` knows it no more)
+  stayed `running`, or past its walltime, for ever, and every stop asked about it → when an OK reading whose LIVE
+  listing answered (squeue on Slurm; qstat's own on PBS; never a failed or cut one) does not list it, past its
+  walltime bound it reads ended (unconfirmed) and leaves the billing lists, its hold kept at its worst case. A
+  requeued or rerun job is in the live listing, so its absence there means it is not billing now. A later reading
+  that lists it live revives it. Not an array, a job last read queued, or an adopted job with no time limit of its
+  own.
+- **An envelope's `abort` at its deadline cancels only what the reading lists live, and says so once** (the
+  maintainer's decision, 2026-12-17). Old → new: the tick's abort scancelled or qdel'd, by number, every live job of
+  the envelope in the ledger — a job the scheduler listed no more too (an id it may have given another job since) —
+  and no answer said it → only jobs this reading's live listing lists, queued or running; with that listing unread
+  the envelope waits, past its deadline and admitting nothing, for the next reading. What it cancelled is said once
+  by the next `status` of the envelope or of a job of it: "Envelope env-…'s deadline passed; hpc-bridge cancelled
+  job-… (…) at …Z, as the envelope was set to abort."
 
 ### Changed
 - **Every Jobs-mode job.sh asks no rerun: `#SBATCH --no-requeue`, `#PBS -r n`** (#393 review round 1, 2026-12-16;

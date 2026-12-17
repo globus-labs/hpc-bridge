@@ -951,6 +951,9 @@ class AppCtx:
     # (`jobs.CatchUp`: its task, when its read went out, what came of it) — one at a time per facility, and none again
     # within jobs.CATCH_UP_EVERY_S of a read.
     catch_ups: dict[str, Any] = field(default_factory=dict)
+    # An `abort` at an envelope's deadline that a tick carried out (jobs.abort_words), by envelope id: said ONCE, by the
+    # next status of the envelope or of a job of it — a catch-up's tick is no call the agent made.
+    deadline_aborts: dict[str, str] = field(default_factory=dict)
 
 
 def _facility_shapes(facility: object) -> tuple[str, ...]:
