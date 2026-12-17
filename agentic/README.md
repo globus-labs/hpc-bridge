@@ -599,7 +599,9 @@ image's venv must already hold every dependency the code needs: a missing one fa
 **A facility endpoint's steward** (step 5, `Planned/Stewards.md` §14): one more scripted cell, `steward_end_drains_first`,
 on the layered profile `stewards_pbs_mep` (`pbs_mep` + an exchange + stewards on; it needs what `pbs_mep` needs:
 `HPCB_MEP_EMAIL` and the owner's Globus login). The profile builds the node program's venv on the mapped account's home
-from the login node at boot (`setup.d/login-stewards.sh`), and its catalog says its queues hand out whole nodes, as
+from the login node at boot (`setup.d/login-stewards.sh`, with the package's node constraints — its `node_constraints.txt`
+is a link to them — and the marker `node_install.venv_tag()` writes, so a block's lay-down finds it ready and builds
+nothing), and its catalog says its queues hand out whole nodes, as
 Polaris's do (so the footprint rule places a steward). The cell, leg 1: the block up and its steward registered for the
 job (`steward.up`, read by a command on the block), then a command of ours freezes the block's worker pool and a checked
 `ensure_endpoint_up` leaves a check of ours queued — `stop_endpoint` sends no `end()` (NO CANCEL WAS ISSUED, naming the

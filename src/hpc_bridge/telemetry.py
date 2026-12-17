@@ -841,6 +841,7 @@ _NO_STEWARD = {"unreachable": "its facility's compute nodes cannot reach the exc
                "token_short": "the exchange token would not last its walltime",
                "installing": "the node program was still being installed", "install_failed": "the install failed",
                "mailbox": "its mailbox could not be made", "not_rendered": "its facility's template cannot carry one",
+               "exchange_unavailable": "the exchange failed the placements before it, so none was tried for a while",
                "array": "an array job placed before stewards served one"}
 
 

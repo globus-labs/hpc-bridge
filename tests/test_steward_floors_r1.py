@@ -398,14 +398,15 @@ def test_a_small_facility_block_builds_nothing(monkeypatch, memory_gb, ready, ok
 
 
 def test_home_ready_checks_and_writes_nothing(tmp_path, monkeypatch):
-    """The check-only task's function: whether ~/<rel>/venv/.ready is there — nothing written, nothing built."""
+    """The check-only task's function: whether ~/<rel>/venv/.ready is there, built for this build (steward hardening:
+    its marker holds node_install.venv_tag()) — nothing written, nothing built."""
     monkeypatch.setenv("HOME", str(tmp_path))
-    rel = node_install.COUNTERPART_DIR
-    assert node_install.home_ready(rel) == {"ready": False}
+    rel, tag = node_install.COUNTERPART_DIR, node_install.venv_tag()
+    assert node_install.home_ready(rel, tag) == {"ready": False}
     assert not (tmp_path / rel).exists()
     (tmp_path / rel / "venv").mkdir(parents=True)
-    (tmp_path / rel / "venv" / ".ready").touch()
-    assert node_install.home_ready(rel) == {"ready": True}
+    (tmp_path / rel / "venv" / ".ready").write_text(tag + "\n")
+    assert node_install.home_ready(rel, tag) == {"ready": True}
 
 
 async def _settled(app) -> None:
@@ -435,12 +436,13 @@ async def test_a_session_of_small_blocks_alone_reaches_ready_once_the_home_is_bu
 
     def submit_function(fn, *args):
         if fn is node_install.home_ready:
+            assert args == (node_install.COUNTERPART_DIR, node_install.venv_tag())   # this build's venv, checked
             lay.functions.append((fn, args))
             return _DoneFuture({"ready": home["built"]})
         return submitted(fn, *args)
 
     lay.submit_function = submit_function
-    eid, sha = app.state.endpoint_id, stewards.shipped_sha()
+    eid, sha = app.state.endpoint_id, stewards.home_build()
     names = lambda: [fn.__name__ for fn, _a in lay.functions]  # noqa: E731
 
     await _yes(app)                                                          # block 1: the home has no venv

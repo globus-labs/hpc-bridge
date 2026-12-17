@@ -9,7 +9,8 @@ and the only source of a charge.
 This module, for Jobs-mode jobs on SSH routes:
 - `place`: whether a job gets a steward, and what that needs — the node program's install (in a login session of its
   own), the exchange token in its 0600 file, the record's mailbox — or why not (`Placement.why_none`). Bounded at 30 s,
-  never under app.lock. Called before the job's script is built, since the script is frozen and hashed.
+  never under app.lock; after 3 placements in a row the exchange failed, none tried for 10 min (the breaker:
+  `exchange_unavailable`). Called before the job's script is built, since the script is frozen and hashed.
 - `read`: the record's mailbox, read with a budget; each event kept in the ledger the moment it is read (a read takes
   it off the exchange), a duplicate dropped by (agent, seq).
 - `ask`: one bounded `status()` call to each steward heard start, while the scheduler lists its job live — the only
@@ -103,7 +104,9 @@ BLOCK_MIN_MEM_MB = STEWARD_MIN_MEM_MB + pool_mb(2)
 # built there (`facility_builds_ok`, `small_install`: PR #383's review round 1).
 BUILD_MIN_MEM_MB = 4096
 PLACE_BUDGET_S = 30.0         # the whole placement, at most
-SILENT_S = 90.0               # 3 × the steward's 30 s heartbeat: silence counts past it, after a read that succeeded
+BREAKER_FAILURES = 3          # the exchange failing this many placements in a row (no mailbox made: `mailbox`)…
+BREAKER_COOL_S = 600.0        # …skips every placement this long (`exchange_unavailable`, at once); then they try again
+SILENT_S = 90.0              # 3 × the steward's 30 s heartbeat: silence counts past it, after a read that succeeded
 HEARD_SKEW_S = 900.0          # `current`'s allowance for the steward's clock against ours: a node clock 15 min off
                               # still counts a live steward (review round 2: at 120 s, ~3 min behind lost `end()`)
 READ_S = 3.0                  # status(job-…)'s read of its mailbox, and close_ended's last read
@@ -125,8 +128,9 @@ REASONS = ("end", "walltime", "signal", "script_exited")
 # Why a record has no steward (steward_box.why_none). `not_rendered`: a facility endpoint whose template cannot carry
 # the steward's worker_init as an added line (`facility_renders`). `small_install`: a facility block under
 # BUILD_MIN_MEM_MB whose facility home's venv is not known ready — it would build it in its own allocation.
+# `exchange_unavailable`: placed while the breaker is open (`_breaker_open`: the exchange failed the placements before).
 WHY_NONE = ("unreachable", "small", "consent", "token_short", "installing", "install_failed", "mailbox",
-            "not_rendered", "small_install")
+            "not_rendered", "small_install", "exchange_unavailable")
 EVIDENCE = ("running", "exited", "ending", "reported", "silent", "unread", "none")
 
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -181,6 +185,10 @@ class Local:
     # the boxes whose mailbox the exchange said is gone (never read again by that loop)
     read_backoff: dict[tuple[str, str], tuple[int, float]] = field(default_factory=dict)
     read_gone: set[tuple[str, str]] = field(default_factory=set)
+    # the placement's breaker (`_breaker_open`, `_breaker_note`): placements in a row whose mailbox the exchange did not
+    # make, and the time (`_now`) before which no placement is tried
+    exchange_failures: int = 0
+    exchange_skip_until: float = 0.0
 
 
 def local(app: AppCtx) -> Local:
@@ -362,9 +370,11 @@ async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprin
     shared process it may not carry: `Placement.may_host`); an exchange token good until the next rotation can replace
     it, plus an hour (`consent`, `token_short`: `_cover`); the node program installed on the facility home, in the
     stewards' own login session (`installing`, `install_failed`); the token in its 0600 file (`install_failed`), written
-    by every placement; the record's mailbox (`mailbox`). Every answer but "stewards off" writes the record's
-    steward_box row, and a mailbox starts this process's rotation (`ensure_rotation`). Bounded at PLACE_BUDGET_S in
-    all; never call it under app.lock. `token`: one handed in (`hand_token`)."""
+    by every placement; the record's mailbox (`mailbox`). After BREAKER_FAILURES `mailbox` answers in a row, none of
+    the last three steps is tried for BREAKER_COOL_S (`exchange_unavailable`, at once: the breaker). Every answer but
+    "stewards off" writes the record's steward_box row, and a mailbox starts this process's rotation
+    (`ensure_rotation`). Bounded at PLACE_BUDGET_S in all; never call it under app.lock. `token`: one handed in
+    (`hand_token`)."""
     got = await prepare(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, token=token)
     if not app.stewards:
         return got
@@ -398,12 +408,37 @@ async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
         hand_token(app, *token)
     step = ["unreachable"]
     try:
-        return await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, step=step,
-                                             facility=facility, rendered=rendered, needs_landed=needs_landed,
-                                             builds=builds),
-                                      PLACE_BUDGET_S)
+        got = await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, step=step,
+                                            facility=facility, rendered=rendered, needs_landed=needs_landed,
+                                            builds=builds),
+                                     PLACE_BUDGET_S)
     except Exception:  # noqa: BLE001 - out of time, or a step that raised: no steward, and why is the step it was on
-        return Placement(None, step[0])
+        got = Placement(None, step[0])
+    _breaker_note(app, got)
+    return got
+
+
+# ---- the placement's breaker ---------------------------------------------------------------------------------------
+#
+# In an exchange outage every placement spends up to its budget on a mailbox the exchange never makes, and every submit
+# and block waits for it. So, per process: once BREAKER_FAILURES placements in a row failed at the exchange (`mailbox`),
+# placements are skipped for BREAKER_COOL_S — `exchange_unavailable` at once, the job or block going ahead with no
+# steward, as for any other reason — and then tried again: a mailbox made closes the breaker, one more failure opens it
+# for another cool-down (while the exchange stays down, one placement in each tries it). Only the exchange counts: a
+# placement that answers before it (`small`, `consent`, `installing`, …) counts nothing either way.
+
+def _breaker_open(app: AppCtx) -> bool:
+    return _now() < local(app).exchange_skip_until
+
+
+def _breaker_note(app: AppCtx, got: Placement) -> None:
+    loc = local(app)
+    if got.mailbox:
+        loc.exchange_failures, loc.exchange_skip_until = 0, 0.0
+    elif got.why_none == "mailbox":
+        loc.exchange_failures += 1
+        if loc.exchange_failures >= BREAKER_FAILURES:
+            loc.exchange_skip_until = _now() + BREAKER_COOL_S
 
 
 def _cover(walltime_s: float, *, rotates: bool) -> float:
@@ -431,6 +466,8 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
         return Placement(None, "small")
     if facility and not builds:              # never a venv built in a small facility block (review round 1, #383)
         return Placement(None, "small_install")
+    if _breaker_open(app):                   # the exchange failed the placements before: none tried for a while
+        return Placement(None, "exchange_unavailable")
     may_host = footprint_ok if kind == "job" else True
     step[0] = "consent"
     tok, why = await _token(app, _cover(walltime_s, rotates=not (facility and needs_landed)), wait_s=left())
@@ -853,10 +890,17 @@ def _facility_eid(app: AppCtx) -> str | None:
     return str(eid) if eid else None
 
 
+def home_build() -> str:
+    """The build a facility home is known ready for (the ledger's `steward_home`): this node program (`shipped_sha`) on
+    this venv (node_install.venv_tag: the academy pin and the constraints' hash). A new academy or dependency set is
+    another build, whose venv the next install builds again, so a home is checked again for it."""
+    return f"{shipped_sha()} {node_install.venv_tag()}"
+
+
 def home_ready(app: AppCtx) -> bool:
     """The bound facility endpoint's facility home holds the node program's venv whole, as this build knows it: this
-    process's last lay-down there answered `ready`, or the ledger says so for this build's node program
-    (`steward_home`: a lay-down, or a small block's check-only lay-down, of this server or an earlier one)."""
+    process's last lay-down there answered `ready`, or the ledger says so for this build (`home_build`; `steward_home`:
+    a lay-down, or a small block's check-only lay-down, of this server or an earlier one)."""
     eid = _facility_eid(app)
     if eid is None:
         return False
@@ -864,14 +908,14 @@ def home_ready(app: AppCtx) -> bool:
     if got is not None and got[1] == "ready":
         return True
     try:
-        return batch.ledger_of(app).steward_home_ready(eid, shipped_sha())
+        return batch.ledger_of(app).steward_home_ready(eid, home_build())
     except Exception:  # noqa: BLE001 - not read: not known ready
         return False
 
 
 def _mark_home_ready(app: AppCtx, eid: str) -> None:
     try:
-        batch.ledger_of(app).mark_steward_home(eid, shipped_sha(), now=_now())
+        batch.ledger_of(app).mark_steward_home(eid, home_build(), now=_now())
     except Exception:  # noqa: BLE001 - not written: a later block checks again
         pass
 
@@ -1388,7 +1432,8 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
         exp = loc.token[1] if tok is not None and loc.token is not None else None
         cmd = node_install.install_cmd(node_install.node_config(app, exchange.exchange_of(app).url), python=True)
         fut = await _send_when_idle(app, shape, rt, job, counterpart.lay_down,
-                                    (node_install.COUNTERPART_DIR, tok or "", exp, cmd, shipped_sha(), LAID),
+                                    (node_install.COUNTERPART_DIR, tok or "", exp, cmd, shipped_sha(), LAID,
+                                     node_install.venv_tag()),
                                     time.monotonic() + walltime_s,
                                     keep=f"{eid}/{job}")
     except Exception:  # noqa: BLE001 - never sent: nothing of it is out (a send that raised kept nothing)
@@ -1437,7 +1482,8 @@ async def _check_home(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wall
     """The check-only task (`_check_home_soon`): "ready" (marked in the ledger), "not_ready", or why not
     (`not_sent`, `pending` — no answer in time, `failed`). Never raises."""
     try:
-        fut = await _send_when_idle(app, shape, rt, job, node_install.home_ready, (node_install.COUNTERPART_DIR,),
+        fut = await _send_when_idle(app, shape, rt, job, node_install.home_ready,
+                                    (node_install.COUNTERPART_DIR, node_install.venv_tag()),
                                     time.monotonic() + walltime_s, keep=f"{eid}/{job}")
     except Exception:  # noqa: BLE001 - never sent
         return "not_sent"

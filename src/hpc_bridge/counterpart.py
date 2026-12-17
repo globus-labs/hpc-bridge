@@ -1987,7 +1987,7 @@ def write_secret(rel: str, text: str, expires_at: float | None = None) -> dict[s
 
 
 def lay_down(rel: str, text: str, expires_at: float | None, cmd: str, sha: str = "",
-             laid: str = "") -> dict[str, str]:
+             laid: str = "", tag: str = "") -> dict[str, str]:
     """On a facility endpoint's block (no login shape there): what a steward needs on the facility home, by ONE task the
     user's yes covers (hpc_bridge.stewards.lay_down_soon), sent as its SOURCE (runner.submit_function), the token as
     its argument — never in a shell's text, an environment variable or the config:
@@ -2004,8 +2004,9 @@ def lay_down(rel: str, text: str, expires_at: float | None, cmd: str, sha: str =
       hpc_bridge.stewards.snippet —, which a session block's steward waits for; and the home's, ~/`rel`/`laid`, which
       a facility pool block's steward waits for (a pool sends no task of its own). Nothing here costs the payload a
       worker. A job directory the worker cannot name (neither variable set), or not there, gets none: no steward.
-    Returns what it did (`install`: "ready" — the venv was there already — or "started"; `laid`: the marker's job, or
-    "" when none will be written), never the token."""
+    Returns what it did (`install`: "ready" — the venv was there already, its `.ready` marker saying it was built for
+    `tag`, the server's node_install.venv_tag(); any other is built again by the install — or "started"; `laid`: the
+    marker's job, or "" when none will be written), never the token."""
     import os
     import shutil
     import subprocess
@@ -2034,7 +2035,11 @@ def lay_down(rel: str, text: str, expires_at: float | None, cmd: str, sha: str =
                 os.close(fd)
             os.replace(tmp, target)
         out["credential"] = "0600"
-    ready = os.path.exists(os.path.join(d, "venv", ".ready"))
+    try:
+        with open(os.path.join(d, "venv", ".ready")) as fh:
+            ready = bool(tag) and fh.read().strip() == tag
+    except OSError:
+        ready = False
     script = os.path.join(d, "install.sh")
     fd = os.open(script + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:

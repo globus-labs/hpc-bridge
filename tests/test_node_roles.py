@@ -27,6 +27,7 @@ import gzip
 import hashlib
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -122,9 +123,21 @@ def _as_main_built_it_gzipped(main: str, src: bytes) -> str:
     """main's command with only the shipped file's transfer changed — gzip-compressed, `gzip -dc` after the decode —
     and, after the write, the file in place checked against the shipped sha256 (review round 2 of the stewards: READY
     had been answered over an older file when the write failed), and, before its last word, the block stewards' prune
-    of jobs/ (stewards step 4: node_install.PRUNE_JOBS)."""
+    of jobs/ (stewards step 4: node_install.PRUNE_JOBS); and the venv as steward hardening builds it (2026-12-17):
+    built unless its marker holds `venv_tag()` (not merely exists), with the constraints file written first (gzipped,
+    as the shipped file) and passed as `-c`, and that tag written as its marker in place of a `touch`."""
     from hpc_bridge import node_install
 
+    tag = shlex.quote(node_install.venv_tag())
+    c64 = base64.b64encode(gzip.compress(node_install.constraints(), mtime=0)).decode()
+    main = main.replace('if [ ! -f "$d/venv/.ready" ]; then u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); { ',
+                        f'if [ "$(cat "$d/venv/.ready" 2>/dev/null)" != {tag} ]; then u=$(command -v uv 2>/dev/null || '
+                        f'echo "$HOME/.local/bin/uv"); {{ printf %s \'{c64}\' | base64 --decode | gzip -dc > '
+                        '"$d/constraints.txt" && { ')
+    main = main.replace('} >"$d/venv.log"', '}; } >"$d/venv.log"')
+    main = main.replace('"$d/venv/bin/python" "academy-py==1.0.0" && touch "$d/venv/.ready"',
+                        f'"$d/venv/bin/python" -c "$d/constraints.txt" "academy-py==1.0.0" && printf \'%s\\n\' {tag} > '
+                        '"$d/venv/.ready"')
     plain = base64.b64encode(src).decode()
     packed = base64.b64encode(gzip.compress(src, mtime=0)).decode()
     sha = hashlib.sha256(src).hexdigest()
@@ -182,7 +195,7 @@ def test_the_install_answers_ready_only_with_the_shipped_file_in_place(tmp_path,
     home = tmp_path / "home"
     d = home / node_install.COUNTERPART_DIR
     (d / "venv").mkdir(parents=True)
-    (d / "venv" / ".ready").write_text("")
+    (d / "venv" / ".ready").write_text(node_install.venv_tag() + "\n")   # built for this build: nothing is built
     path = os.environ["PATH"]
     if case == "cut_short":
         packed = re.search(r"printf %s '([A-Za-z0-9+/=]{1000,})' \| base64 --decode \| gzip -dc", cmd).group(1)

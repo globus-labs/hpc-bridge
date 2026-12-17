@@ -752,9 +752,9 @@ create index if not exists node_sample_by_at on node_sample (at);
 # - steward_box: one per record a steward was considered for — `kind` job | block | campaign, `ref` job.id |
 #   '<block.endpoint_id>/<block.request>' | campaign.id. `mailbox`: the record's on the exchange (null: no steward,
 #   and `why_none` says why: unreachable | small | consent | token_short | installing | install_failed | mailbox |
-#   not_rendered | small_install; `array`, before step 6, when an array job got none). `exchange`: the URL it lives
-#   on. `read_at`: our last read of it that succeeded (our clock); `read_error`: why the last read failed, cleared by a
-#   success.
+#   not_rendered | small_install | exchange_unavailable; `array`, before step 6, when an array job got none).
+#   `exchange`: the URL it lives on. `read_at`: our last read of it that succeeded (our clock); `read_error`: why the
+#   last read failed, cleared by a success.
 #   `closed_at`: it and its stewards' mailboxes terminated.
 # - steward: one per steward heard. `native`: the scheduler job (an array task as Slurm's <id>_<task>, or PBS's own
 #   subjob id <id>[<task>].<server>: one steward per task, so an array's tasks are told apart); `end_time` as it read
@@ -765,9 +765,9 @@ create index if not exists node_sample_by_at on node_sample (at);
 #   that took it; `state`
 #   up | exited | ending (its newest `exit` or `ending`); `rc` from `exit`, `reason` from `ending`.
 # - steward_home: a facility endpoint whose facility home holds the node program's venv whole (`venv/.ready`), as a
-#   lay-down or a small block's check-only lay-down on it answered, for the node program of build `sha`
-#   (stewards.shipped_sha) — so a block under stewards.BUILD_MIN_MEM_MB may carry a steward there without building it,
-#   in this server or a later one (PR #383's review round 2, F2).
+#   lay-down or a small block's check-only lay-down on it answered, for build `sha` (stewards.home_build: the node
+#   program's sha256 and its venv's tag, node_install.venv_tag) — so a block under stewards.BUILD_MIN_MEM_MB may carry a
+#   steward there without building it, in this server or a later one (PR #383's review round 2, F2).
 STEWARD_STATE = {"started": "up", "heartbeat": "up", "exit": "exited", "ending": "ending"}
 # node_sample (hpc_bridge.telemetry; vault `Planned/Node telemetry.md`): one row per `sample` a steward sent, kept as it
 # was read (written only with telemetry on). `agent`, `seq`: the steward and its event's seq (a copy read twice is

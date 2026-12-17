@@ -5,6 +5,27 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **A facility home's steward venv is rebuilt when academy-py or its dependencies change** (steward hardening; vault
+  `Planned/Stewards.md` §17, `Modules/node_install.md`; proof `tests/test_steward_hardening.py`). Old → new: the node
+  venv's `.ready` marker was empty, so bumping `node_install.ACADEMY` never rebuilt an existing home's venv, while
+  `counterpart.py` is replaced whenever its hash changes. New node code then ran on an old academy, the steward crashed,
+  and nothing was heard. Academy's own dependencies also floated on the node → the marker now names what the venv was
+  built for (`node_install.venv_tag()`: the academy pin and a hash of the constraints). Any other marker reads not
+  ready, and the next install builds the venv again by the existing rules: on SSH routes on the free login node; on a
+  facility endpoint by the lay-down's background build, which a block under 4 GB never runs (`small_install`). The
+  build now takes a constraints file (`src/hpc_bridge/node_constraints.txt`, `-c`): academy-py and every dependency of
+  it at the version `uv.lock` pins, which is what CI tests. `scripts/node_constraints.py` generates it from the lock,
+  and a test fails until it is regenerated after a `uv lock` that moves them. **Format change:** every existing
+  facility home's venv (empty marker) is rebuilt once, on its next install; `steward_home` rows (a facility home known
+  ready) are keyed by the venv's tag too, so homes are checked again.
+- **An exchange outage no longer slows every submit and block** (steward hardening; vault `Planned/Stewards.md` §17,
+  `Modules/stewards.md`). Old → new: each steward placement could spend its whole budget (up to 30 s) on a mailbox the
+  exchange never made, and every job and block waited for it → after 3 placements in a row fail at the exchange, this
+  server skips placing stewards for 10 minutes (`stewards.BREAKER_FAILURES`, `BREAKER_COOL_S`). Each record placed then
+  gets no steward, `why_none` `exchange_unavailable`, at once, and the job or block goes ahead. After the cool-down the
+  next placement tries again: one success closes the breaker, and one more failure opens it for another 10 minutes.
+
 ## 0.1.36 — 2026-12-17 — stewards and node telemetry on by default; tool calls a person can read; Perlmutter, Aurora, Sophia and DeltaAI join the registry; terms in the allocation's own unit
 
 **Upgrading: stewards and node telemetry are now on by default.** Your first Globus login after upgrading shows ONE

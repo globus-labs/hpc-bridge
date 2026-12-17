@@ -51,7 +51,8 @@ packages = ["src/hpc_bridge"]
 # replace the defaults, so pyproject.toml must be listed explicitly.
 [tool.uv]
 cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }, { file = "src/**/*.yaml" }, { file = "src/**/*.sh" },
-              { file = "src/**/*.js" }, { file = "src/**/*.css" }]   # (the dashboard page's code: hpc_bridge/dashboard_page/)
+              { file = "src/**/*.js" }, { file = "src/**/*.css" },   # (the dashboard page's code: hpc_bridge/dashboard_page/)
+              { file = "src/**/*.txt" }]   # (the node venv's constraints: hpc_bridge/node_constraints.txt)
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
