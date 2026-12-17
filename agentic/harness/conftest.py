@@ -109,6 +109,9 @@ def _hosted_audit(event: str, args: tuple) -> None:
 
 
 sys.addaudithook(_hosted_audit)
+# ...and no proxy to go around it (a client behind HTTPS_PROXY never looks the name up here). As tests/conftest.py.
+for _k in [k for k in os.environ if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "ftp_proxy")]:
+    del os.environ[_k]
 
 
 @pytest.fixture(autouse=True, scope="session")

@@ -1194,11 +1194,16 @@ telemetry off alone. Every field is listed under Changed below and in
   server start). Old → new:
   - unset, `HPC_BRIDGE_STEWARDS` and `HPC_BRIDGE_TELEMETRY` were off → both are on. `HPC_BRIDGE_STEWARDS=0` (or
     `false`, `no`, `off`) turns both off; `HPC_BRIDGE_TELEMETRY=0` turns telemetry off alone. Both are read when the
-    server starts: a change needs a restart, and applies to work started after it; running stewards stop sampling
-    within a minute of the next placement on their facility (`config.TELEMETRY_OFF_WORDS`), else when their jobs end.
+    server starts: a change needs a restart of every hpc-bridge server you run, and applies to work started after it;
+    running stewards stop sampling within a minute of the next install on their facility — an SSH route's next
+    placement, a facility endpoint's next session block, never a pool's — else when their jobs end
+    (`config.TELEMETRY_OFF_WORDS`). With stewards off a server still closes the mailboxes an earlier session's stewards
+    left once their records ended, and sends nothing else: `status(job-…)` reads no mailbox and asks no `status()`.
   - **One extra consent.** On first use after upgrading, the Globus login shows ONE extra consent page, for the
     Academy exchange: an existing login lacks the exchange's scope, so the first call that checks the login answers
-    `needs_login` once. A new user sees the page in the first login. With `HPC_BRIDGE_STEWARDS=0` it is not asked.
+    `needs_login` once, with its own reason (`config.EXCHANGE_CONSENT_WHY`, below). A new user sees the page in the
+    first login. With `HPC_BRIDGE_STEWARDS=0` it is not asked. Globus consent is all-or-nothing: declining that page
+    stores no login, so every call keeps answering `needs_login`.
   - **What runs.** Each billed job and compute block hpc-bridge starts runs a small steward process (about 80 MB)
     beside the work, started by its own script: jobs on one node share one process; a block under 4 GB, and the free
     login shape, get none. It ends with its job; it never starts, holds or extends one; it has no shell and answers
@@ -1208,13 +1213,15 @@ telemetry off alone. Every field is listed under Changed below and in
     30 s, `exit` (the exit code), `ending` (`end`, `walltime`, `signal` or `script_exited`, with the signal and its
     time); each, samples too, carries the envelope `v`, `kind`, `agent` (the steward's id), `seq`, `t` (its clock),
     `record` (hpc-bridge's label for the job or block), `scheduler`, `job` (the scheduler's job id), `task` (its array
-    task) and `host` (the node's hostname). With telemetry, about once a minute, a `sample` of about 480 bytes
-    (`counterpart.NodeSampler`, as `telemetry.clean_sample` keeps it), numbers only: `job_cpu_used`, `job_cpus`,
-    `job_mem_mb`, `job_mem_limit_mb`, `job_oom_kills` (the job's cgroup), `gpus` (per GPU, at most 16: `util`, `mem`,
-    `total`), `ncpu`, `mem_total_mb` (the node's size), `node_cpu_pct`, `load1`, `mem_used_mb` (the whole node's use:
+    task) and `host` (the node's hostname). With telemetry, about once a minute, a `sample` of about 0.5 KB plus about
+    50 B a GPU (`counterpart.NodeSampler`, as `telemetry.clean_sample` keeps it), numbers only: `job_cpu_used`,
+    `job_cpus`, `job_mem_mb`, `job_mem_limit_mb`, `job_oom_kills` (the job's cgroup), `gpus` (the job's own GPUs only,
+    at most 16: `util`, `mem`, `total`; null, with `gpu` in `unknown`, where they cannot be told apart from another
+    job's), `ncpu`, `mem_total_mb` (the node's size), `node_cpu_pct`, `load1`, `mem_used_mb` (the whole node's use:
     only where the job's own cgroup cannot be read, with `cgroup` in `unknown` — on a shared node they include other
     users' work), `unknown` (`node`, `cgroup`, `gpu`, `sample`) and `period_s`. Said plainly to users: a per-minute
-    utilisation record of each job, linked on the exchange to their Globus identity.
+    utilisation record of each job, linked on the exchange to their Globus identity. What a steward sends stays in
+    those mailboxes until hpc-bridge reads it (taking it off) or closes the mailbox once the job has ended.
   - **What is never sent:** no file contents, no command output, no credentials — nor a path, a user name, a command
     line or an environment variable. What reaches the facility is one exchange-only access token in a 0600 file; the
     exchange's refresh token never leaves this machine.
@@ -1230,13 +1237,28 @@ telemetry off alone. Every field is listed under Changed below and in
     shutdown cancels each task once: with both on, a server exiting on 3.11 could wait out the loop's next tick — 60 s
     of the telemetry reads, up to 15 min of the rotation. Found by CI's 3.11 legs, whose test teardowns did the same
     once every test-built app had stewards on.
+  - **A login short of the exchange's consent alone says so** (the review of #390; `login.only_exchange_missing`,
+    `login_gate._missing_why`; proof `tests/test_stewards.py::test_a_login_short_of_the_exchanges_scope_alone_…`).
+    "A Globus login is needed (first use, or a stored credential missing a scope an endpoint needs)" → "A Globus login
+    is needed (the login now also asks consent for the Academy exchange that job stewards report through —
+    docs/user/stewards.md says what they send; Globus consent is all-or-nothing, so declining it stores no login and
+    every call keeps asking for one; to use hpc-bridge without stewards instead, set HPC_BRIDGE_STEWARDS=0 where
+    hpc-bridge's server starts and restart it)", from connect_facility, authenticate and the startup gate. The consent
+    stays required. SKILL.md has the agent relay that reason every time it appears.
+  - **The registry's health check asks only the endpoint's scopes** (`catalog/health.py`:
+    `required_scopes(stewards=False)`), so the `globus-compute-endpoint login` it names fixes what it reports.
+  - **An `AppCtx` built without the flags reads them as the server would** (`field(default_factory=config.stewards)`,
+    telemetry likewise): a test's or a tool's app, built with `HPC_BRIDGE_STEWARDS=0`, is off.
   - Tests and tooling: CI's second unit and harness legs run with `HPC_BRIDGE_STEWARDS=0` (the default legs are now
-    "on"); `tests/conftest.py` refuses the hosted exchange's and Globus's hosts in the unit tier, and fails the session
-    if anything looked one up; the fake-cluster harness sets the flags on every cell (`run._scenario_server_env`: on,
-    with telemetry off, on the stewards profiles, as those cells were proven; off elsewhere); the live runner
-    (`live/run.py` `PINNED`), `agentic/steward_live_check.py`, `registry_reprove.py`, `byo_live_check.py`,
-    `mep_live_check.py`, `mep_no_account_check.py` and the fake cluster's stretch driver keep stewards off, as they
-    were proven.
+    "on"), and with test-built apps now reading the flag, every test holds under both; one matrix entry runs the unit
+    tier once more with `HPC_BRIDGE_TELEMETRY=0` (stewards on, telemetry off). `tests/conftest.py` and the harness's
+    refuse the hosted exchange's and Globus's hosts, drop any `*_PROXY` setting that would route around that, and fail
+    the session if anything looked one up. The fake-cluster harness sets the flags on every cell
+    (`run._scenario_server_env`: on, with telemetry off, on the stewards profiles, as those cells were proven; off
+    elsewhere). The live runner (`live/run.py` `PINNED`), `agentic/steward_live_check.py`, `registry_reprove.py`,
+    `byo_live_check.py`, `mep_live_check.py`, `mep_no_account_check.py` and the fake cluster's stretch driver set
+    `HPC_BRIDGE_STEWARDS=0` whatever the environment says (an assignment, not a default: the maintainer's own
+    environment says 1), as they were proven.
 - **A long call's progress says what it is doing** (vault `Modules/server.md`; `server._heartbeat`, `_block_words`,
   `_command_words`, `_doing`; proof `tests/test_heartbeat.py`). Every 15 s a long call sent "<tool>: still working
   (N s)" → it says what this process knows: `ensure_endpoint_up: allocating nodes on 'debug' — 3 min`,

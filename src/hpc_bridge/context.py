@@ -17,8 +17,8 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from . import config as _config
 from .catalog.entry import CatalogEntry
-from .config import STEWARDS_DEFAULT, TELEMETRY_DEFAULT
 from .facility.base import Facility
 from .issue_report import RECENT_KEPT, RecentCall
 from .lifecycle import EndpointState
@@ -852,15 +852,16 @@ class AppCtx:
     # the tools that see and end it (hpc_bridge.reach).
     reach: bool = False
     # Whether the jobs this server writes start a steward (config.stewards, read once as server.STEWARDS): a small agent
-    # beside the payload that reports to the exchange first-hand (hpc_bridge.stewards). An AppCtx a test builds takes
-    # the default (config.STEWARDS_DEFAULT) unless the test says so. `steward_local`: this process's own part of it
-    # (stewards.Local: the install it waits on, the exchange token it holds, the credential it last wrote): never
-    # shown.
-    stewards: bool = STEWARDS_DEFAULT
+    # beside the payload that reports to the exchange first-hand (hpc_bridge.stewards). An AppCtx built without it — a
+    # test's, a tool's — reads the flag as the server would (config.stewards: unset is config.STEWARDS_DEFAULT, on), so
+    # the flag's 0 turns it off there too. `steward_local`: this process's own part of it (stewards.Local: the install
+    # it waits on, the exchange token it holds, the credential it last wrote): never shown.
+    stewards: bool = field(default_factory=_config.stewards)
     steward_local: Any = field(default=None, repr=False, compare=False)
     # Whether the stewards also sample their node and job once a minute (config.telemetry, read once as
-    # server.TELEMETRY; hpc_bridge.telemetry): it rides the stewards, so with stewards off it does nothing.
-    telemetry: bool = TELEMETRY_DEFAULT
+    # server.TELEMETRY; hpc_bridge.telemetry): it rides the stewards, so with stewards off it does nothing. Built
+    # without it, read as the server would (config.telemetry).
+    telemetry: bool = field(default_factory=_config.telemetry)
     # The last tool calls' outcomes (issue_report.RecentCall: the tool, its one-line summary, its notice), newest last,
     # kept for a bug report (report_issue: the summaries always, the notices only in the user's opt-in excerpt). Filled
     # at the tool boundary (server._install_recent); in memory only, never written.

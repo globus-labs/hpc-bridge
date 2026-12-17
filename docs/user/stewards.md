@@ -15,6 +15,10 @@ asks you to log in once more: the browser opens on Globus as before, with **one 
 exchange**. Approve it and you are done; later sessions do not ask again. A new user sees that page as part of the
 first login.
 
+Globus consent is all-or-nothing: if you decline that page, no login is stored at all, and every call keeps answering
+that a login is needed (its reason names the Academy exchange). To use hpc-bridge without stewards instead, set
+`HPC_BRIDGE_STEWARDS=0` ([below](#turning-it-off)) and restart; the login then asks only what it asked before.
+
 That permission stays on your machine. What reaches the facility is one access token for the exchange alone, good for
 48 hours, in a file only you can read (mode 600) in your home directory there. hpc-bridge writes a fresh one while your
 work runs; should one lapse, the steward goes quiet and your work carries on. That file never holds your Globus Compute
@@ -31,8 +35,9 @@ login or any other credential.
 
 ## What it sends
 
-The steward sends to the Academy exchange, into mailboxes there that belong to your Globus identity, where they wait
-until hpc-bridge on your machine reads them.
+The steward sends to the Academy exchange, into mailboxes there that belong to your Globus identity. Messages stay in
+those mailboxes until hpc-bridge on your machine reads them (it takes them off as it reads) or closes the mailbox once
+the job has ended.
 
 - **On every message**, events and samples alike: its format version and kind, the steward's own id (a random UUID), a
   sequence number, the time, hpc-bridge's label for the job or block, the scheduler (Slurm or PBS), the job id the
@@ -41,14 +46,14 @@ until hpc-bridge on your machine reads them.
   `exit` (the exit code of your work) and `ending` (why it is ending: `end`, `walltime`, `signal` or `script_exited`,
   with the signal and when it came). Its answers to hpc-bridge's status calls carry the same facts: how long it has run
   and has left, the exit code, the reason it is ending.
-- **With node telemetry, about once a minute,** a `sample` of numbers only (about 480 bytes):
+- **With node telemetry, about once a minute,** a `sample` of numbers only (about 0.5 KB, plus about 50 bytes a GPU):
 
 | Field | What |
 |---|---|
 | `job_cpu_used`, `job_cpus` | the CPU cores your job kept busy since the last sample; the cores it has |
 | `job_mem_mb`, `job_mem_limit_mb` | your job's memory in use; its limit |
 | `job_oom_kills` | how many times the job's memory limit killed a process (out-of-memory kills) |
-| `gpus` | for each GPU the job can see (at most 16): `util` (utilisation, %), `mem` and `total` (memory used and total, MB) |
+| `gpus` | for each of your job's own GPUs (at most 16): `util` (utilisation, %), `mem` and `total` (memory used and total, MB); `null`, with `gpu` in `unknown`, where they cannot be told apart from another job's |
 | `ncpu`, `mem_total_mb` | the node's size: how many CPUs and how much memory it has |
 | `node_cpu_pct`, `load1`, `mem_used_mb` | the whole node's CPU use (%), 1-minute load average and memory in use: sent only when your job's own figures cannot be read, and then `unknown` lists `cgroup` (on a shared node they include other users' work) |
 | `unknown` | which parts could not be read: `node`, `cgroup`, `gpu`, `sample` |
@@ -76,9 +81,17 @@ whether or not a steward reports. A facility that would rather have none can ask
 | `HPC_BRIDGE_STEWARDS=0` | no stewards, so no node telemetry either; the login asks no consent for the exchange |
 | `HPC_BRIDGE_TELEMETRY=0` | stewards still run and report their events; no node samples |
 
-`false`, `no` and `off` work as well as `0`. Set it in the `env` block of Claude Code's `settings.json` (or your other
-MCP host's settings for the server, [Other MCP hosts](other-hosts.md)) and restart the session: hpc-bridge reads both
-when it starts. A change applies to jobs and blocks started after that. Stewards already running keep reporting until
-their jobs end; with telemetry turned off they stop sampling within a minute of hpc-bridge's next job or block on that
-facility (it rewrites the facility's steward settings), and hpc-bridge keeps no sample they send meanwhile. Samples
-already kept on your machine expire after 7 days. `hpc-bridge dashboard --help` and the page itself say the same.
+`false`, `no` and `off` work as well as `0`. Set it where every hpc-bridge server you run starts — the `env` block of
+Claude Code's `settings.json`, or your other MCP host's settings for the server ([Other MCP hosts](other-hosts.md));
+each session runs a server of its own — and restart them: hpc-bridge reads both when it starts. A server still running
+with them on keeps going as it was.
+
+A change applies to jobs and blocks started after that. Stewards already running keep reporting until their jobs end.
+With telemetry turned off, they stop sampling within a minute of the next time hpc-bridge installs its steward settings
+on that facility: on an SSH route, its next job or block there; on a facility endpoint, its next session block (a
+campaign's pool never does). Until then they sample until their jobs end, and a server with telemetry off keeps
+nothing they send. Samples already kept on your machine expire after 7 days. `hpc-bridge dashboard --help` and the page
+itself say the same.
+
+With stewards off, hpc-bridge still closes the mailboxes an earlier session's stewards left once their jobs have
+ended; it reads no steward and sends nothing else.

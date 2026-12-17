@@ -59,11 +59,19 @@ jobs:
       - name: unit tier (hermetic)
         run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
       # once more with stewards off (vault Planned/Stewards.md, R4): stewards and node telemetry are on by default since
-      # 2026-12-16, so the step above is "on"; every test holds under both settings, so a change that only breaks for a
-      # user who turned them off (HPC_BRIDGE_STEWARDS=0, which turns telemetry off too) is caught here
+      # 2026-12-16, so the step above is "on". Every app a test builds without `stewards=` reads the flag as the server
+      # does (context.AppCtx: default_factory=config.stewards), so this leg runs them all off: a change that only breaks
+      # for a user who turned them off (HPC_BRIDGE_STEWARDS=0, which turns telemetry off too) is caught here
       - name: unit tier, stewards off (hermetic)
         env:
           HPC_BRIDGE_STEWARDS: "0"
+        run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
+      # and once, on one matrix entry, with stewards on and telemetry off (HPC_BRIDGE_TELEMETRY=0): the third setting a
+      # user may pick; one entry only, to keep CI's time
+      - name: unit tier, stewards on, telemetry off (hermetic)
+        if: matrix.python == '3.14' && matrix.os == 'ubuntu-24.04'
+        env:
+          HPC_BRIDGE_TELEMETRY: "0"
         run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
       - name: agentic grading core (hermetic)
         working-directory: agentic/harness

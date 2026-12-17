@@ -13,5 +13,7 @@ Split step 2 (2026-09-03). Before, 26 inline `os.environ.get` reads in `server.p
 
 A numeric tunable is read through `_env_float` or `_env_int`: unset or empty is the default, and a value that is not a number keeps the default with one line on stderr — never an exception (code review 2026-12 #22: an invalid `HPC_BRIDGE_RELEASE_ATTEMPTS` or `_BACKOFF_S` had made every `stop_endpoint` raise before its cancel, and three knobs read elsewhere had crashed the import). The meter's timeout reads `SYNC_WAIT_S` from here, not the variable again ([[meter]]). `HPC_BRIDGE_LEASE_STALE_S`, `HPC_BRIDGE_BATCH_MARGIN_S` and `HPC_BRIDGE_BATCH_MIN_FREE_MB` are gone: plain constants (`ledger.LEASE_STALE_S`, `batch.MARGIN_S`, `row_engine.MIN_FREE_MB`; tests set `Ledger.lease_stale_s`).
 
+`EXCHANGE_CONSENT_WHY` is the needs-login reason when the stored login holds every scope but the stewards' exchange's ([[login]] `only_exchange_missing`): the Academy exchange, that Globus consent is all-or-nothing (a decline stores no login), and `HPC_BRIDGE_STEWARDS=0` as the way out — the one answer that names the flag ([[Stewards]] R5). `TELEMETRY_OFF_WORDS` opens "Node telemetry is on by default". An `AppCtx` built without the flags reads them through `stewards()` and `telemetry()` ([[context]]).
+
 ## See also
 [[server]] · [[Configuration]] · [[context]]

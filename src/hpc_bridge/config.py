@@ -165,6 +165,16 @@ TELEMETRY_SAMPLE_WORDS = (
     "cannot be read. Numbers only: no path, user name, process name or command.")
 
 
+# Why a login is asked for when the stored one holds every scope but the exchange's (login.only_exchange_missing): a
+# user who logged in before stewards were the default, or who declined that one consent page (vault
+# `Planned/Stewards.md` §8). Globus consent is all-or-nothing, so a decline stores no login at all. The one answer that
+# names the off switch: the user's way to use hpc-bridge without stewards (2026-12-16, the review of #390).
+EXCHANGE_CONSENT_WHY = (
+    "the login now also asks consent for the Academy exchange that job stewards report through — "
+    "docs/user/stewards.md says what they send; Globus consent is all-or-nothing, so declining it stores no login and "
+    "every call keeps asking for one; to use hpc-bridge without stewards instead, set HPC_BRIDGE_STEWARDS=0 where "
+    "hpc-bridge's server starts and restart it")
+
 def _test_number(name: str) -> float | None:
     """A TEST-ONLY knob's positive number, or None (unset, empty, or not a positive number)."""
     v = env(name)

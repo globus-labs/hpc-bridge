@@ -28,7 +28,9 @@ your identity, plus your Globus identity information. One more consent page, for
 exchange**, lets the steward beside each job and block report through it ([The steward beside your
 work](stewards.md)). If you logged in before stewards were on by default, your first login check after
 the upgrade asks you to log in once more for that page alone; with `HPC_BRIDGE_STEWARDS=0` it is not
-asked. hpc-bridge does not ask for file transfer, search, or any other Globus service.
+asked. Globus consent is all-or-nothing: declining that page stores no login, so every call keeps asking for
+one; to use hpc-bridge without stewards, set `HPC_BRIDGE_STEWARDS=0` and restart instead. hpc-bridge does not
+ask for file transfer, search, or any other Globus service.
 
 ## Paste mode
 

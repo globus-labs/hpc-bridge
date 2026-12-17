@@ -35,8 +35,8 @@ def main(argv: list[str]) -> int:
               "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_SEARCH_INDEX", "HPC_BRIDGE_STATE_DIR"):
         os.environ.pop(k, None)
     # stewards and node telemetry are on by default (2026-12-16): this check was proven with them off, and its login
-    # asks only the endpoint's scopes, so they stay off here unless the caller sets HPC_BRIDGE_STEWARDS itself
-    os.environ.setdefault("HPC_BRIDGE_STEWARDS", "0")
+    # asks only the endpoint's scopes, so they are off here whatever the environment says (as live/run.py PINNED)
+    os.environ["HPC_BRIDGE_STEWARDS"] = "0"
 
     from hpc_bridge import config
     from hpc_bridge.endpoint import EndpointCLI

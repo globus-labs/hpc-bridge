@@ -105,6 +105,10 @@ def _hosted_audit(event: str, args: tuple) -> None:
 
 
 sys.addaudithook(_hosted_audit)
+# ...and no proxy to go around it: with HTTPS_PROXY set, a client asks the proxy for the hosted name and never looks it
+# up here (the review of #390). Dropped before any test runs; a test that wants a proxy sets one itself.
+for _k in [k for k in os.environ if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "ftp_proxy")]:
+    del os.environ[_k]
 
 
 @pytest.fixture(autouse=True)

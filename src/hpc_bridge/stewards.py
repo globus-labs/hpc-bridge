@@ -1852,7 +1852,9 @@ async def look(app: AppCtx, kind: str, ref: str, *, live: bool, running: bool, b
     """All a status(job-…) spends on its steward, within ONE budget (STATUS_S, 6 s): while the scheduler lists the job
     (`live`), its mailbox read (READ_S); while it lists it running, one `status()` call to its current steward
     (`ask`, ASK_S); then `close_ended` with what is left. Each step is bounded by the lesser of its own bound and what
-    is left; one cut off leaves its box for the next look. Returns the live answers."""
+    is left; one cut off leaves its box for the next look. Returns the live answers. Stewards off on this server: no
+    read and no ask, even of a record an earlier stewards-on server left — only the close (`close_ended`: the mailboxes
+    of records the scheduler says ended, the one thing a server with stewards off still sends)."""
     deadline = time.monotonic() + budget_s
 
     def left() -> float:
@@ -1860,7 +1862,7 @@ async def look(app: AppCtx, kind: str, ref: str, *, live: bool, running: bool, b
 
     answers: Answers = {}
     led = batch.ledger_if_any(app)
-    if live and led is not None and led.steward_box(kind, ref) is not None:
+    if app.stewards and live and led is not None and led.steward_box(kind, ref) is not None:
         try:
             await asyncio.wait_for(read(app, kind, ref, budget_s=min(READ_S, left())), max(0.1, left()))
         except Exception:  # noqa: BLE001 - a read cut off: no evidence of anything, read again next time

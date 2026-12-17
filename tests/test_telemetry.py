@@ -94,7 +94,9 @@ def test_an_invalid_flag_is_the_default_said_once(monkeypatch, capsys):
     assert config.telemetry() is config.TELEMETRY_DEFAULT and capsys.readouterr().err == ""
 
 
-def test_an_app_carries_the_default_and_telemetry_rides_the_stewards():
+def test_an_app_carries_the_default_and_telemetry_rides_the_stewards(monkeypatch):
+    for k in ("HPC_BRIDGE_STEWARDS", "HPC_BRIDGE_TELEMETRY"):   # the default, whatever leg of CI runs it
+        monkeypatch.delenv(k, raising=False)
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     assert app.telemetry is config.TELEMETRY_DEFAULT is True
     assert telemetry.on(app) is (config.STEWARDS_DEFAULT and config.TELEMETRY_DEFAULT) is True
