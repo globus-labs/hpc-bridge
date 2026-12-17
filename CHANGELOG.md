@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.36 — 2026-12-17 — stewards and node telemetry on by default; tool calls a person can read; Perlmutter, Aurora, Sophia and DeltaAI join the registry; terms in the allocation's own unit
+
 **Upgrading: stewards and node telemetry are now on by default.** Your first Globus login after upgrading shows ONE
 extra consent page, for the Academy exchange. Each job and block hpc-bridge starts then runs a small steward process
 (about 80 MB) that reports to the hosted exchange its start, a heartbeat, its exit and, about once a minute, the job's
