@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import dataclasses
 import io
 import json
 import os
@@ -228,8 +229,28 @@ def _minutes_later(app, seconds: float = 180.0) -> None:
     for name in ("warm_confirmed_at", "last_proof_at"):
         if getattr(rt.block, name, None) is not None:
             setattr(rt.block, name, getattr(rt.block, name) - seconds)
-    for key, (wait, proof) in list((getattr(app, "check_learning", None) or {}).items()):
-        app.check_learning[key] = (wait, None if proof is None else proof - seconds)
+    for key, taught in list((getattr(app, "check_learning", None) or {}).items()):
+        wait, proof = _parts(taught)
+        if proof is not None:
+            app.check_learning[key] = (dataclasses.replace(taught, proof=proof - seconds)
+                                       if dataclasses.is_dataclass(taught) else (wait, proof - seconds))
+    for key, since in list((getattr(app, "worker_since", None) or {}).items()):
+        app.worker_since[key] = since - seconds
+
+
+def _learning(wait, proof, key=None):
+    """An entry of `AppCtx.check_learning` (on a6f7cbad, before round 1 of #391, a bare (wait, proof) tuple: the
+    round-1 tests then fail on their assertions, not on this helper)."""
+    try:
+        from hpc_bridge.context import LoginLearning
+    except ImportError:
+        return (wait, proof)
+    return LoginLearning(wait, proof, key)
+
+
+def _parts(taught) -> tuple:
+    """(wait, proof) of an entry of `AppCtx.check_learning`, in either form."""
+    return (taught.wait, taught.proof) if hasattr(taught, "wait") else (taught[0], taught[1])
 
 
 async def _ensure_and_wait(app, wait_s: float):
@@ -327,7 +348,7 @@ async def test_379_an_endpoint_started_afresh_starts_its_learning_afresh(monkeyp
     from hpc_bridge import warmth
 
     app = _loaded_app(monkeypatch, 9.6 / SCALE)
-    app.check_learning["fake-eid"] = (14.4 / SCALE, time.monotonic())
+    app.check_learning["fake-eid"] = _learning(14.4 / SCALE, time.monotonic())
     await warmth._provision(app, "login", force_canary=True)          # FakeFacility.provision: reused=False
     r = app.shapes["login"].runner
     assert "fake-eid" not in app.check_learning
@@ -341,18 +362,206 @@ async def test_379_only_a_free_login_runner_carries_and_only_to_its_own_endpoint
 
     app = _loaded_app(monkeypatch, 9.6 / SCALE)
     app.state.endpoint_id = "fake-eid"
-    app.check_learning["other-eid"] = (14.4 / SCALE, time.monotonic())
+    app.check_learning["other-eid"] = _learning(14.4 / SCALE, time.monotonic())
     login = warmth._runner_for(app, "login")
     assert login.check_wait(BASE) == BASE                   # another endpoint's memory: not this one's
     login._wait_learnt, login._last_proof = 0.7, time.monotonic()
     warmth._retire_runner(app, app.shapes["login"])
-    assert app.check_learning["fake-eid"][0] == 0.7
+    assert _parts(app.check_learning["fake-eid"])[0] == 0.7
     app.shapes["login"].runner = None
     assert warmth._runner_for(app, "login").check_wait(BASE) == pytest.approx(0.7)
-    app.check_learning["fake-eid"] = (0.7, time.monotonic())
+    app.check_learning["fake-eid"] = _learning(0.7, time.monotonic())
     compute = warmth._runner_for(app, "compute")
     assert compute.check_wait(BASE) == BASE                 # a billed shape: its fixed wait, whatever was learnt
 
+
+# ---- review round 1 of #391: a carried proof of life is the same worker's, or none ----------------------------------
+# F1–F3 share one cause: the proof was keyed by endpoint id alone, so a new runner could get the proof of a worker it no
+# longer talks to. Its first check then waited out a worker start and learnt that start as the node's answer time (the
+# learnt wait rose toward 120 s, held under the session's lock on each late check). Each test fails on a6f7cbad.
+
+START = 60.0 / SCALE    # a 60 s worker start, scaled
+
+_BROKEN = ("ComputeAPIError[SEMANTICALLY_INVALID]: Request payload failed validation: Unable to start user endpoint "
+           "process for hpcbridge-test [exit code: 73; (ModuleNotFoundError) No module named 'jinja2']")
+
+
+async def _warm_login(app) -> list[str]:
+    """The login shape brought up and kept in use until its wait is learnt (warm on the last call)."""
+    from hpc_bridge.server import _ensure_endpoint_up
+
+    said = []
+    for _ in range(4):
+        said.append((await _ensure_endpoint_up(app, shape="login")).status)
+        await _settle(app)
+        _minutes_later(app, 60.0)
+    assert said[-1] == "up", said
+    return said
+
+
+def _next_workers_start_slowly(app, start_s: float) -> None:
+    """From now on every new Executor of the node answers its checks after `start_s`: a worker starting."""
+    from hpc_bridge.runner import GlobusRunner
+
+    def factory(eid, user_endpoint_config=None, walltime=None, timeout=120.0, **_kw):
+        return GlobusRunner(eid, executor_factory=lambda: _LoadedLoginNode(start_s, app.checks), timeout=timeout,
+                            walltime=walltime, user_endpoint_config=user_endpoint_config)
+
+    app.runner_factory = factory
+
+
+async def test_391_f1_a_repair_restart_carries_no_proof_from_before_it(monkeypatch):
+    """F1 (a regression against main): `_repair_broken_env` restarts the endpoint's manager on the same endpoint id and
+    marks every runner stale. The login runner rebuilt after it had been given the OLD runner's proof of life, so its
+    first check — a worker starting — was learnt (90 s of wait on a6f7cbad). Now the restart stamps the endpoint's
+    workers as started (`AppCtx.worker_since`) and an older proof carries over to none; the node's wait still does."""
+    from hpc_bridge import warmth
+    from hpc_bridge.runner import CanaryResult
+
+    app = _loaded_app(monkeypatch, 9.6 / SCALE)
+    await _warm_login(app)
+    old = app.shapes["login"].runner
+    learnt = old.check_wait(BASE)
+    assert learnt > BASE and old._last_proof is not None
+
+    async def repair(profile, endpoint_id, *, wanted=None):
+        return ("restarted the endpoint on login01", endpoint_id)
+
+    app.facility.repair_endpoint_env = repair
+    _next_workers_start_slowly(app, START)
+    rt = app.shapes["login"]
+    rt.last_canary = CanaryResult(ok=False, error=_BROKEN)
+    await warmth._repair_broken_env(app, "login", rt, "provisioning")
+    new = app.shapes["login"].runner
+    assert new is not old and new._proof_at_send is None, new._proof_at_send     # no proof from before the restart
+    assert app.shapes["login"].last_canary.wait_s == pytest.approx(learnt)     # waited the node's carried wait
+    await asyncio.sleep(START + 0.3)                                            # the restart's first answer lands
+    assert new.check_wait(BASE) < 1.4 * START, new.check_wait(BASE)             # ...and the start was not learnt
+
+
+async def test_391_p1_a_fresh_start_is_stamped_before_anything_after_it_can_raise(monkeypatch):
+    """P1: a bootstrap that started the endpoint afresh, then a probe that raised. The start must already be on the
+    record (`worker_since`, and the old learning gone): the stamp used to come after `ensure_warm`, which the raise
+    skipped, so the next call (the endpoint now bound: no bootstrap) carried the old worker's proof."""
+    from hpc_bridge import lifecycle, warmth
+    from hpc_bridge.facility.base import EndpointHandle
+
+    app = _loaded_app(monkeypatch, 9.6 / SCALE)
+    before = time.monotonic()
+    app.check_learning["fake-eid"] = _learning(14.4 / SCALE, before - 1.0, key="any")
+
+    async def bootstrap(profile):
+        return EndpointHandle(endpoint_id="fake-eid", name="fake", reused=False)
+
+    async def probe_raises(facility, state):
+        raise RuntimeError("the manager's status could not be read")
+
+    app.facility.bootstrap = bootstrap
+    monkeypatch.setattr(lifecycle, "probe", probe_raises)
+    with pytest.raises(RuntimeError):
+        await warmth._provision(app, "login", force_canary=True)
+    assert app.state.endpoint_id == "fake-eid"
+    assert getattr(app, "worker_since", {}).get("fake-eid", 0.0) >= before, getattr(app, "worker_since", None)
+    assert "fake-eid" not in app.check_learning
+
+
+async def test_391_f2_a_sleep_then_a_connect_carries_no_proof_of_before_the_sleep(monkeypatch):
+    """F2: after a host sleep `note_wake` renews the login runner, so its next answer is not learnt (`_skip_gen`). A
+    connect's re-bind then retired it and carried its pre-sleep proof — monotonic time does not count the sleep — into
+    a new runner with no such guard, whose first check (a worker that idle-released in the sleep, so a start) was
+    learnt. Now a runner whose stream is being renewed hands on no proof (`learnt`), and note_wake voids every kept
+    one."""
+    from hpc_bridge import warmth
+    from hpc_bridge.server import _ensure_endpoint_up
+
+    app = _loaded_app(monkeypatch, 9.6 / SCALE)
+    await _warm_login(app)
+    old = app.shapes["login"].runner
+    _next_workers_start_slowly(app, START)
+    old.renew("this machine slept")                    # what note_wake does to every runner
+    assert old._renew_due or old._skip_gen is not None
+    warmth._drop_all_shapes(app, bank=True)            # a connect's re-bind (connect._rebind)
+    assert _parts(app.check_learning["fake-eid"])[1] is None, app.check_learning
+    app.facility.reused = True
+    await _ensure_endpoint_up(app, shape="login")
+    new = app.shapes["login"].runner
+    assert new._proof_at_send is None, new._proof_at_send
+    await asyncio.sleep(START + 0.3)
+    assert new.check_wait(BASE) < 1.4 * START, new.check_wait(BASE)
+
+
+def test_391_f2_note_wake_voids_every_kept_proof_and_keeps_the_waits(monkeypatch):
+    from hpc_bridge import warmth
+
+    app = _loaded_app(monkeypatch, 9.6 / SCALE)
+    app.check_learning["a"] = _learning(0.7, time.monotonic(), key="k")
+    app.check_learning["b"] = _learning(None, time.monotonic(), key="k")
+    app.sleep_mark = -1e9                              # the last call was long ago, the counter ran on: a sleep
+    monkeypatch.setattr(warmth, "sleep_counter", lambda: 1e9)
+    assert warmth.note_wake(app) is not None
+    assert {k: _parts(t) for k, t in app.check_learning.items()} == {"a": (0.7, None), "b": (None, None)}
+
+
+async def test_391_f2_control_the_renewed_runner_itself_still_skips_its_first_answer(monkeypatch):
+    """Control (passes on a6f7cbad too): with no re-bind, the renewed runner's first answer after the wake is not
+    learnt — the guard F2's carry had bypassed."""
+    from hpc_bridge.server import _ensure_endpoint_up
+
+    app = _loaded_app(monkeypatch, 9.6 / SCALE)
+    await _warm_login(app)
+    old = app.shapes["login"].runner
+    old._factory = lambda: _LoadedLoginNode(START, app.checks)   # its renewal's new Executor: a start
+    old.renew("this machine slept")
+    old._canary_done_at = (old._canary_done_at or time.monotonic()) - 120.0
+    app.shapes["login"].block.warm_confirmed_at = None
+    await _ensure_endpoint_up(app, shape="login")
+    await asyncio.sleep(START + 0.3)
+    assert old.check_wait(BASE) < 1.4 * START, old.check_wait(BASE)
+
+
+async def test_391_f3_a_rebind_with_another_login_config_carries_no_proof_of_the_other_worker(monkeypatch):
+    """F3: details= (partition, interface, walltime, …) reach the login shape's config through the facility's
+    template defaults. Another config is another user endpoint on the same endpoint id: a new worker, which must start.
+    The old worker's proof made that start's answer learnt. Now the proof carries over only to a runner sending the
+    same config (`LoginLearning.key`); the node's wait carries over either way."""
+    from hpc_bridge import warmth
+    from hpc_bridge.server import _ensure_endpoint_up
+
+    app = _loaded_app(monkeypatch, 9.6 / SCALE)
+    await _warm_login(app)
+    old = app.shapes["login"].runner
+    learnt, old_uec = old.check_wait(BASE), dict(old.user_endpoint_config)
+    _next_workers_start_slowly(app, START)
+    warmth._drop_all_shapes(app, bank=True)            # the re-bind
+    app.facility.reused = True
+    app.facility.config_template = lambda p: ("tpl", {"partition": "debug", "interface": "hsn0"})
+    await _ensure_endpoint_up(app, shape="login")
+    new = app.shapes["login"].runner
+    assert new.user_endpoint_config != old_uec
+    assert new._proof_at_send is None, new._proof_at_send
+    assert app.shapes["login"].last_canary.wait_s == pytest.approx(learnt)     # waited the node's carried wait
+    await asyncio.sleep(START + 0.3)
+    assert new.check_wait(BASE) < 1.4 * START, new.check_wait(BASE)
+
+
+async def test_391_p2_a_teardown_forgets_the_endpoints_login_learning(monkeypatch):
+    """P2: teardown deletes the endpoint and its user endpoints; what its login node's worker taught goes with it, as
+    its checks and `ssh_left` do (server._finish_teardown) — even what the teardown's own drop of the shapes kept."""
+    from hpc_bridge import server
+
+    class _TornDown(type(_loaded_app(monkeypatch, 0.0).facility)):
+        async def teardown(self, eid, *, wipe_credentials=False):
+            return {"stopped": True, "deleted": True}
+
+    app = _loaded_app(monkeypatch, 9.6 / SCALE)
+    app.facility = _TornDown()
+    app.facility.workers = 1
+    await _warm_login(app)
+    assert app.state.endpoint_id == "fake-eid"
+    app.check_learning["fake-eid"] = _learning(0.7, time.monotonic())
+    res = await server._finish_teardown(app, "fake-eid")
+    assert res.status == "down", res
+    assert "fake-eid" not in app.check_learning, app.check_learning
 
 # ==== #387: the PBS meter's read of a long history =====================================================================
 # The issue's read: 27 finished jobs of history, `qstat -x -f -F json` pretty-printed about 84 lines a job — the read

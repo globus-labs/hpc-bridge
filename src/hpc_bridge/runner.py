@@ -1213,9 +1213,13 @@ class GlobusRunner:
 
     def learnt(self) -> tuple[float | None, float | None]:
         """What this runner's checks taught (`_wait_learnt`) and when its worker last showed it was there
-        (`_last_proof`, monotonic): the runner that replaces it on the same endpoint starts from them (`carry`)."""
+        (`_last_proof`, monotonic): the runner that replaces it on the same endpoint starts from them (`carry`). The
+        proof is None while a renewal of its result stream is due or its first answer over the new one has not come
+        (`_renew_due`, `_skip_gen`): after a host sleep the worker may be gone, and monotonic time does not count the
+        sleep (review round 1 of #391, F2)."""
         with self._learn_lock:
-            return self._wait_learnt, self._last_proof
+            renewing = self._renew_due or self._skip_gen is not None
+            return self._wait_learnt, None if renewing else self._last_proof
 
     def carry(self, wait: float | None, proof: float | None) -> None:
         """Start from what the runner this one replaces on the same endpoint learnt (`learnt`; warmth._runner_for). A

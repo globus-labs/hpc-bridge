@@ -15,7 +15,14 @@ installed plugin only when that version changes); git tags mark releases.
   login runner learnt, and its worker's last proof of life, are kept by endpoint id when the runner is closed
   (`GlobusRunner.learnt`, `AppCtx.check_learning`, `warmth._retire_runner`). The next login runner on the same endpoint
   starts from them (`GlobusRunner.carry`, `warmth._runner_for`). They are dropped when hpc-bridge starts that endpoint
-  afresh, since its worker is then a new one. A billed shape keeps its fixed wait. #373 (whole-node PBS placement) and
+  afresh, since its worker is then a new one. A billed shape keeps its fixed wait. (Review round 1: the learnt wait
+  always carries over, since it is the node's. The proof of life carries over only for the same worker: a runner
+  sending the same config, i.e. the same user endpoint (`LoginLearning.key`), with a proof newer than the endpoint's
+  last start (`AppCtx.worker_since`). That start is stamped at a fresh start, right after the bootstrap and before
+  anything that can raise, and at a repair's restart of the manager. A runner whose result stream is being renewed
+  hands on no proof, a host sleep voids every kept one (`note_wake`), and a teardown forgets the endpoint's entry.
+  Before this, a new runner could get the proof of a worker it no longer talked to, and learn a worker's start as the
+  node's answer time.) #373 (whole-node PBS placement) and
   #387 (the PBS meter's read of a long history) were already fixed here by #369, #372 and #376. The same file
   reproduces each at the issue's own numbers (`select=10:ncpus=32` with `place=excl` alone; 27 jobs of history, 2,272
   lines, through the SDK's 2,001-line cut). Each test fails on v0.1.35 and passes now.
