@@ -72,6 +72,62 @@ def _gc_audit(event: str, args: tuple) -> None:
 
 sys.addaudithook(_gc_audit)
 
+# The hosted services. Stewards and node telemetry are on by default (config.STEWARDS_DEFAULT, TELEMETRY_DEFAULT; the
+# user's decision of 2026-12-16), so every AppCtx a test builds, and the unit tier's server, places stewards and reads
+# their mailboxes — and the unit tier reaches neither the hosted Academy exchange (exchange.DEFAULT_URL) nor Globus (its
+# Auth refreshes the exchange's token; Compute; Search), for them or for anything else. PREVENTED: a name lookup of one
+# of them in this process is refused by the audit hook below with the resolver's own error (socket.gaierror), which
+# every client reads as no network: a placement then answers "no steward" (`consent`, `mailbox`), the path vault
+# `Planned/Stewards.md` R2 makes first-class. DETECTED: each refused lookup is recorded with its test, and the session
+# fails at its end (`_never_the_hosted_services`). A test that needs an exchange serves Academy's own on 127.0.0.1
+# (tests/test_steward_exchange.py), which is never refused.
+_HOSTED = ("exchange.academy-agents.org", "globus.org", "globuscs.info", "globus.net")
+_HOSTED_EVENTS = frozenset({"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex"})
+_HOSTED_LOOKED_UP: list[tuple[str, str]] = []
+_CURRENT_TEST = [""]
+
+
+def _hosted(host: object) -> str | None:
+    """The hosted service `host` names (it or a subdomain of one of _HOSTED), or None (pure: records nothing)."""
+    try:
+        name = (os.fsdecode(host) if isinstance(host, bytes) else str(host)).lower().rstrip(".")
+    except (TypeError, ValueError):
+        return None
+    return name if host is not None and any(name == h or name.endswith("." + h) for h in _HOSTED) else None
+
+
+def _hosted_audit(event: str, args: tuple) -> None:
+    if event in _HOSTED_EVENTS and args and (name := _hosted(args[0])) is not None:
+        _HOSTED_LOOKED_UP.append((name, _CURRENT_TEST[0]))
+        import socket
+
+        raise socket.gaierror(socket.EAI_NONAME, f"the unit tier never reaches {name} (tests/conftest.py)")
+
+
+sys.addaudithook(_hosted_audit)
+# ...and no proxy to go around it: with HTTPS_PROXY set, a client asks the proxy for the hosted name and never looks it
+# up here (the review of #390). Dropped before any test runs; a test that wants a proxy sets one itself.
+for _k in [k for k in os.environ if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "ftp_proxy")]:
+    del os.environ[_k]
+
+
+@pytest.fixture(autouse=True)
+def _name_the_test_for_the_hosted_guard(request):
+    _CURRENT_TEST[0] = request.node.nodeid
+    yield
+    _CURRENT_TEST[0] = ""
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _never_the_hosted_services():
+    from urllib.parse import urlsplit
+
+    from hpc_bridge import exchange
+
+    assert _hosted(urlsplit(exchange.DEFAULT_URL).hostname), exchange.DEFAULT_URL   # the guard covers the real one
+    yield
+    assert not _HOSTED_LOOKED_UP, f"tests looked up a hosted service: {sorted(set(_HOSTED_LOOKED_UP))[:10]}"
+
 
 @pytest.fixture(autouse=True, scope="session")
 def _never_the_real_globus_compute_store():

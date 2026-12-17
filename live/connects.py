@@ -102,12 +102,15 @@ class HpcBridge:
     """hpc-bridge's functions, looked up when called (a test patches them on `hpc_bridge.server`)."""
 
     def new_app(self) -> Any:
+        from hpc_bridge import config
         from hpc_bridge.endpoint import EndpointCLI
         from hpc_bridge.facility.local import LocalFacility
         from hpc_bridge.profile import Profile
         from hpc_bridge.server import AppCtx
 
-        return AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile())
+        # the flags as the server reads them (run.PINNED sets HPC_BRIDGE_STEWARDS for the runner)
+        return AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile(), stewards=config.stewards(),
+                      telemetry=config.telemetry())
 
     async def connect(self, app: Any, facility: str, *, ssh_host: str | None = None, details: Any = None) -> Any:
         from hpc_bridge import server

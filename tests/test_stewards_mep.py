@@ -354,6 +354,7 @@ async def _mep(monkeypatch, hub, *, on: bool, dead: bool = False, job: str = "41
     app.ledger = Ledger.open()
     if dead:
         app.ledger.pid_alive = lambda pid: False
+        app.earlier.clear()   # read again with the others gone (its connect cached them alive: PR #383's round 4, T2)
     app.lay = runner = _LayRunner(app.state.endpoint_id, job=job, pending=pending, app=app)
     app.built = []
 
@@ -362,8 +363,9 @@ async def _mep(monkeypatch, hub, *, on: bool, dead: bool = False, job: str = "41
         return runner
 
     app.runner_factory = factory
+    stewards.bind_facility(app.facility, on)   # as a server binds it by the flag it started with (lifespan, connect)
+    app.stewards = on   # off, explicitly, when not on: the default is on (2026-12-16)
     if on:
-        app.stewards = True
         app.exchange = hub.view()
         stewards.hand_token(app, TOKEN, time.time() + 96 * 3600)
         if footprint:

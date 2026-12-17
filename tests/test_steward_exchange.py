@@ -89,9 +89,11 @@ class TapExchange(CuttingExchange):
         return [tap], [heartbeats]
 
 
-def _home(tmp_path: Path, url: str, lower: dict[str, str] | None = None) -> tuple[Path, Path]:
+def _home(tmp_path: Path, url: str, lower: dict[str, str] | None = None,
+          cfg: dict | None = None) -> tuple[Path, Path]:
     """The facility home as the install leaves it (the shipped counterpart.py, counterpart.json), and a job dir.
-    `lower`: a constant's line in the copy, replaced (its process is not this one)."""
+    `lower`: a constant's line in the copy, replaced (its process is not this one). `cfg`: more of counterpart.json
+    (the telemetry's period)."""
     from hpc_bridge import counterpart
 
     home = tmp_path / "home"
@@ -102,7 +104,7 @@ def _home(tmp_path: Path, url: str, lower: dict[str, str] | None = None) -> tupl
         assert text.count(old) == 1, old
         text = text.replace(old, new)
     (d / "counterpart.py").write_text(text)
-    (d / "counterpart.json").write_text(json.dumps({"exchange": url}))
+    (d / "counterpart.json").write_text(json.dumps({"exchange": url, **(cfg or {})}))
     job = tmp_path / "job"
     job.mkdir()
     return home, job
@@ -248,6 +250,48 @@ async def test_the_shipped_steward_registers_and_sends_its_events_into_the_recor
         assert await _events(ex, reader, box) == []                                  # read once: nothing left
         log = _log(tmp_path)
         assert "CancelledError" not in log and " ERROR " not in log and "Traceback" not in log, log[-3000:]
+    finally:
+        await _close(proc, (maker, reader), ex)
+
+
+async def test_with_telemetry_its_samples_go_into_the_same_mailbox_between_its_events(tmp_path):
+    """The telemetry role (vault `Planned/Node telemetry.md`): with counterpart.json's `telemetry_s` (its floor lowered
+    in the copy), the shipped steward pushes a `sample` once a period into the record's mailbox — each taking the next
+    seq, between its heartbeats, none after its exit — and each passes hpc-bridge's own check (telemetry.clean_sample).
+    On Linux its node's numbers are read; elsewhere they are said unknown. Its other events are as without it."""
+    from hpc_bridge import telemetry
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange()
+    url = await ex.start()
+    maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _home(tmp_path, url, {"TELEMETRY_MIN_S = 30.0": "TELEMETRY_MIN_S = 0.2"}, cfg={"telemetry_s": 0.4})
+    proc = None
+    try:
+        box = await maker.new_mailbox()
+        proc = _start(tmp_path, home, job, box, SLURM_JOB)
+        await _up(tmp_path, proc, job)
+        got: list[dict] = []
+        await _gather(ex, reader, box, got, lambda g: sum(e["kind"] == "sample" for e in g) >= 3,
+                      what="no three samples")
+        (job / "exit_code").write_text("0\n")
+        await _until(lambda: proc.poll() is not None, s=15, what="it did not end after reporting the exit")
+        got += await _events(ex, reader, box)
+        samples = [e for e in got if e["kind"] == "sample"]
+        kept = [telemetry.clean_sample(e) for e in samples]
+        assert all(k is not None for k in kept), samples[:2]
+        seqs = [e["seq"] for e in got if e["kind"] in ("sample", "heartbeat")]
+        assert len(seqs) == len(set(seqs)), seqs                                # one seq per event, never reused
+        exit_seq = next(e["seq"] for e in got if e["kind"] == "exit")
+        assert all(e["seq"] < exit_seq for e in samples), [(e["kind"], e["seq"]) for e in got]
+        first = samples[0]
+        assert set(first) >= COMMON | {"period_s", "unknown"} and first["period_s"] == 0.4, first
+        if sys.platform.startswith("linux"):
+            assert "node" not in first["unknown"] and first["ncpu"] and first["mem_total_mb"], first
+        else:
+            assert "node" in first["unknown"], first
+        log = _log(tmp_path)
+        assert "a sample:" not in log and "Traceback" not in log, log[-3000:]
     finally:
         await _close(proc, (maker, reader), ex)
 

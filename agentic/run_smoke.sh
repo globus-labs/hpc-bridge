@@ -181,7 +181,10 @@ if [ -z "${HPCB_SKIP_BUILD:-}" ]; then   # the suite runner builds once, then se
   python3 "$REPO_ROOT/agentic/harness/prev_release.py" export "$REPO_ROOT" \
     || echo "ERROR: the older hpc-bridge releases could not be exported (the reason is above) — a cell that runs one is SETUP FAILED" >&2
   echo "building jail image ($JAIL_IMAGE)…"
+  # HPCB_CLAUDE_AGENT_SDK: another Agent SDK release for this image (the Dockerfile's pin otherwise) — a model the pinned
+  # SDK's bundled Claude Code does not know yet needs a newer one (claude-opus-5-5: 0.2.190; give the image its own tag)
   docker build --provenance=false -t "$JAIL_IMAGE" --build-arg "GIT_DESCRIBE=$GIT_DESCRIBE" \
+    ${HPCB_CLAUDE_AGENT_SDK:+--build-arg "CLAUDE_AGENT_SDK_VERSION=$HPCB_CLAUDE_AGENT_SDK"} \
     -f "$REPO_ROOT/agentic/Dockerfile" "$REPO_ROOT" >/dev/null
 fi
 IMAGE_ID="$(docker image inspect -f '{{.Id}}' "$JAIL_IMAGE" 2>/dev/null || echo unknown)"   # pins the code the cell ran
@@ -423,6 +426,38 @@ if [ -n "${HPCB_KNOB_ADMIN_TAP:-}" ]; then
   echo "admin tap: the scheduler as its admin, sampled into $TAP_FILE (pid $TAP_PID)"
 fi
 
+# ---- the VALUE STUDY's host collector (scenario VALUE_COLLECT; harness/value_collect.py) ----
+# What the facility sees of the run, read as root in the fake cluster's own containers: the pool user's processes on
+# the login nodes, sshd's log, and a wrapper log of every Slurm command (installed before the cell). Into the runs
+# volume, where the scenario's world check reads it in the jail (HPCB_VALUE_DIR) and the bundle keeps a copy (value/);
+# stopped and its directory removed by the EXIT trap.
+VALUE_PID=""; VALUE_DIR=""
+stop_value() {
+  if [ -n "$VALUE_PID" ]; then kill "$VALUE_PID" 2>/dev/null; wait "$VALUE_PID" 2>/dev/null || true; fi
+  VALUE_PID=""
+  if [ -n "$VALUE_DIR" ] && [ -d "$VALUE_DIR" ]; then
+    # the host's own copy into the bundle (value/): complete, where the jail's view of a file appended on the host can lag
+    local b; b="$(ls -d "$RUNS_HOST/$RUNID"-* 2>/dev/null | head -1 || true)"
+    if [ -n "$b" ] && [ -d "$b" ] && [ ! -L "$b" ]; then
+      mkdir -p "$b/value" && find "$VALUE_DIR" -maxdepth 1 -type f ! -name '*.tmp' -exec cp {} "$b/value/" \;
+    fi
+    rm -rf "$VALUE_DIR"
+  fi
+}
+if [ -n "${HPCB_KNOB_VALUE_COLLECT:-}" ]; then
+  [ "$HPCB_T_NAME" = fake ] || { echo "ERROR: scenario '$SCENARIO' declares VALUE_COLLECT: the fake target only"; exit 2; }
+  VALUE_DIR="$RUNS_HOST/.value-$RUNID"
+  mkdir -p "$VALUE_DIR"
+  trap 'stop_netns; stop_exchange; stop_nodes; stop_tap; stop_value' EXIT   # replaced below by the full trap
+  python3 "$REPO_ROOT/agentic/harness/value_collect.py" collect --out "$VALUE_DIR" --user "$SSH_USER" \
+    --project "${HPCB_FAKE_PROJECT:-hpcb-fake}" --parent-pid "$$" &
+  VALUE_PID=$!
+  for _ in $(seq 1 60); do [ -f "$VALUE_DIR/install.json" ] && break; sleep 1; done
+  [ -f "$VALUE_DIR/install.json" ] || { echo "ERROR: the value collector did not start (no install report)"; exit 1; }
+  ARGS+=( -e HPCB_VALUE_DIR="/work/hpc-bridge/agentic/runs/.value-$RUNID" )
+  echo "value collector: the login nodes, sshd's log and the scheduler's commands, sampled into $VALUE_DIR (pid $VALUE_PID)"
+fi
+
 # ---- cluster-ADMIN world changes (scenario ADMIN_SETUP / ADMIN_CLEANUP; `{user}` = this cell's pool user) ----
 # Run through the target's admin channel (targets.py: fake = `docker exec` into slurmctld or pbsserver, as root; a real
 # facility has none — we are not its admin — so such a cell refuses to run here; run_suite skips it earlier).
@@ -448,13 +483,13 @@ if [ -n "${HPCB_KNOB_ADMIN_SETUP:-}${HPCB_KNOB_ADMIN_CLEANUP:-}" ]; then
     [ -z "${HPCB_KNOB_ADMIN_CLEANUP:-}" ] || admin_run cleanup "$HPCB_KNOB_ADMIN_CLEANUP" || echo "WARN: admin cleanup incomplete — check the cluster's accounting for $SSH_USER"
   }
   if [ -n "${HPCB_KNOB_ADMIN_SETUP:-}" ]; then
-    trap 'stop_netns; stop_exchange; stop_nodes; stop_tap; admin_cleanup; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
+    trap 'stop_netns; stop_exchange; stop_nodes; stop_tap; stop_value; admin_cleanup; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
     admin_run setup "$HPCB_KNOB_ADMIN_SETUP" || { echo "ERROR: admin setup failed — not launching the cell"; exit 1; }
   else
-    trap 'stop_netns; stop_exchange; stop_nodes; stop_tap; admin_cleanup; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
+    trap 'stop_netns; stop_exchange; stop_nodes; stop_tap; stop_value; admin_cleanup; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
   fi
 else
-  trap 'stop_netns; stop_exchange; stop_nodes; stop_tap; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
+  trap 'stop_netns; stop_exchange; stop_nodes; stop_tap; stop_value; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
 fi
 
 # The cell runs as a CHILD so a SIGTERM/SIGINT to this script reaches it (docker run proxies the signal into the

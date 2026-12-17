@@ -1277,7 +1277,10 @@ def _changed_open(exc: jobs.EndpointChanged) -> CampaignResult:
 
 
 @jobs.says_ssh_rides   # its envelope's first reading may go over an SSH connection already open: said (review r1, E)
-@jobs.binds_call_endpoint(lambda exc, app, **_kw: _changed_open(exc))   # its sends: the endpoint it started on
+@jobs.binds_call_endpoint(   # its sends: the endpoint it started on
+    lambda exc, app, **_kw: _changed_open(exc), tool="open_campaign",
+    waiting=lambda exc, app, **_kw: CampaignResult(phase="busy", reason=jobs.CALL_IN_FLIGHT,
+                                                   notice=f"Not opened, and not refused: {exc}."))
 async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
                         campaign_id: str | None = None, agent_id: str = "", exclude_jobs: Any = None
                         ) -> CampaignResult:
@@ -2399,6 +2402,8 @@ class StewardChannel:
 
     async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
         cid = str(camp["id"])
+        if not app.stewards:   # (channel_for never hands this channel out then; a server with them off reads none)
+            return Listing(False, said="this server has stewards off: its stewards' mailbox is not read")
         try:
             ok = await stewards.read(app, "campaign", cid, budget_s=stewards.READ_S) is True
             heard = _led(app).stewards_of("campaign", cid)
@@ -2641,7 +2646,9 @@ def _moved_campaign(app: AppCtx, cid: str, mode: str, went: str, dropped: int, h
     return out
 
 
-@jobs.binds_call_endpoint(lambda exc, app, cid, mode="drain", **_kw: _moved_campaign(app, cid, mode, "none", 0, 0))
+@jobs.binds_call_endpoint(lambda exc, app, cid, mode="drain", **_kw: _moved_campaign(app, cid, mode, "none", 0, 0),
+                          tool="cancel",
+                          waiting=lambda exc, app, cid, mode="drain", **_kw: jobs.in_flight_cancel(cid, mode, exc))
 async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelResult:
     """cancel("camp-…"): drain — admit nothing more, let what is out finish (`down` once nothing is out and nothing of
     the pool is listed); abort — retire the config, drop the backlog, end the pool's user endpoint and its jobs, ITS

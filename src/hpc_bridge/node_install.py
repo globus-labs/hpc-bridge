@@ -42,13 +42,21 @@ def _lock_s() -> int:
     return int(_task_ceiling_s(shape_config("login")))
 
 
+TELEMETRY_S = 60.0   # counterpart.json's `telemetry_s` with telemetry on: each steward samples its node once a minute
+
+
 def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
     """counterpart.json: the exchange the node program reaches, and the facility's `node_proxy` (its details or
-    catalog entry: the one way in), which is the node program's alone."""
+    catalog entry: the one way in), which is the node program's alone. With telemetry on (and stewards: it rides them),
+    `telemetry_s`: the period of the stewards' samples of their node (counterpart.telemetry_period; vault
+    `Planned/Node telemetry.md`). A setting of the facility home, as the node it samples is shared: never a job's or a
+    block's, so no job script and no block's config changes with it. Off, the file is what it was."""
     cfg: dict[str, Any] = {"exchange": exchange_url}
     if (proxy := getattr(getattr(app.facility, "profile", None), "node_proxy", None)
             or getattr(app.facility, "node_proxy", None)):   # (a facility endpoint's: its catalog entry's own)
         cfg["proxy"] = str(proxy)
+    if getattr(app, "stewards", False) and getattr(app, "telemetry", False):
+        cfg["telemetry_s"] = TELEMETRY_S
     return cfg
 
 
@@ -109,6 +117,16 @@ def install_cmd(cfg: dict[str, Any], *, python: bool = False) -> str:
             '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '
             f"printf %s '{cfg64}' | base64 --decode > \"$d/counterpart.json\"; "
             f'{PRUNE_JOBS}echo HPCB_CP_READY')
+
+
+def home_ready(rel: str) -> dict[str, bool]:
+    """On a facility endpoint's block (a function task, sent as its source: self-contained): whether the facility
+    home's node program venv is whole — ~/`rel`/venv/.ready, which install_cmd writes last. CHECKED ONLY: nothing is
+    written, nothing built, so a block too small to build it may ask (stewards' check-only lay-down: PR #383's review
+    round 2, F2)."""
+    import os
+
+    return {"ready": os.path.isfile(os.path.join(os.path.expanduser("~"), rel, "venv", ".ready"))}
 
 
 # a block's steward keeps its log and marker under jobs/<its job's id> (stewards.snippet): pruned after 7 days; and

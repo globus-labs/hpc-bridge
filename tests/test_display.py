@@ -398,7 +398,7 @@ async def test_the_headline_names_the_bound_facility_and_the_shape(monkeypatch):
 FIRST_FOUR = {
     "EndpointStatus": ("summary", "status", "reason", "block_state"),
     "ShellOutcome": ("summary", "phase", "reason", "exit_code"),
-    "ConnectFacilityResult": ("summary", "phase", "facility", "reused"),
+    "ConnectFacilityResult": ("summary", "phase", "reason", "facility"),
     "LoginStatus": ("summary", "phase", "login_url", "login_mode"),
     "PreauthStatus": ("summary", "phase", "preauth_command", "notice"),
     "LoginShellResult": ("summary", "exit_code", "stdout", "stderr_snippet"),
@@ -416,6 +416,7 @@ FIRST_FOUR = {
 SHOWN_WITHOUT_REASON = {
     "EndpointStatus": ("summary", "status", "block_state", "session_spend"),
     "ShellOutcome": ("summary", "phase", "exit_code", "stdout"),
+    "ConnectFacilityResult": ("summary", "phase", "facility", "reused"),
     "JobStatus": ("summary", "phase", "job", "terms"),
     "HandoffResult": ("summary", "phase", "terms", "path"),
     "CampaignResult": ("summary", "phase", "campaign", "terms"),

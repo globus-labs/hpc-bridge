@@ -19,6 +19,24 @@ def _not_found(exc: BaseException) -> bool:
     return getattr(exc, "http_status", None) == 404 or "404" in str(exc)
 
 
+def cache_file(cache_dir: Path, subject: str) -> Path:
+    """The offline copy's file of one name (`SearchCatalog._remember` writes every name an entry was asked by)."""
+    # percent-escape chars illegal in filenames on some OSes (':' on Windows, '/' everywhere)
+    safe = subject.replace("%", "%25").replace("/", "%2F").replace(":", "%3A")
+    return Path(cache_dir) / f"{safe}.json"
+
+
+def from_cache(cache_dir: Path, subject: str) -> CatalogEntry | None:
+    """The offline copy of the registry's entry for `subject`, read locally (no network, no write), or None."""
+    cached = cache_file(cache_dir, subject)
+    if cached.exists():
+        try:
+            return CatalogEntry.model_validate(json.loads(cached.read_text()))
+        except Exception:  # noqa: BLE001 - a transport failure lists nothing; the caller degrades honestly
+            pass  # corrupt/stale cache — a hard miss, not a hardcoded fallback
+    return None
+
+
 class SearchCatalog:
     """Globus Search backed — the runtime catalog. There is **no bundled fallback**: a subject the
     index can't resolve returns ``None`` (a hard failure; the soft agent-discovery fallback is a
@@ -33,9 +51,7 @@ class SearchCatalog:
         self._cache_dir.mkdir(parents=True, exist_ok=True)
 
     def _cache_file(self, subject: str) -> Path:
-        # percent-escape chars illegal in filenames on some OSes (':' on Windows, '/' everywhere)
-        safe = subject.replace("%", "%25").replace("/", "%2F").replace(":", "%3A")
-        return self._cache_dir / f"{safe}.json"
+        return cache_file(self._cache_dir, subject)
 
     async def get(self, machine_id: str) -> CatalogEntry | None:
         """Resolve a subject or a bare id. Returns None only when the registry answered "no such
@@ -105,13 +121,7 @@ class SearchCatalog:
         return None
 
     def _from_cache(self, subject: str) -> CatalogEntry | None:
-        cached = self._cache_file(subject)
-        if cached.exists():
-            try:
-                return CatalogEntry.model_validate(json.loads(cached.read_text()))
-            except Exception:  # noqa: BLE001 - a transport failure lists nothing; the caller degrades honestly
-                pass  # corrupt/stale cache — a hard miss, not a hardcoded fallback
-        return None
+        return from_cache(self._cache_dir, subject)
 
     async def discover(self, query: str) -> list[CatalogSummary]:
         try:
