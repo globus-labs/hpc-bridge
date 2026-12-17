@@ -40,6 +40,26 @@ for F1–F3. Needs an image with Agent SDK 0.2.190 (`HPCB_CLAUDE_AGENT_SDK`; 0.2
 node), the runner's handling of Claude Code's own background-event turns, and the stale view of the admin tap's file in
 the jail (`queued_check_relaunch` reads it too). Bundles: the main checkout's `agentic/runs/*-value_t*`.
 
+## Stewards and node telemetry on by default (2026-12-16, branch `feat/stewards-telemetry-default-on`, stacked on #378)
+
+- The user's decision: `config.STEWARDS_DEFAULT` and `TELEMETRY_DEFAULT` are `True`. `HPC_BRIDGE_STEWARDS=0` turns both
+  off; `HPC_BRIDGE_TELEMETRY=0` turns telemetry off alone. Every existing user sees ONE extra consent page (the Academy
+  exchange) at the first login check after upgrading; the maintainer's own login will ask too.
+- What users are told: `docs/user/stewards.md` (linked from the README, `login.md`, `trust.md`) and the note at the top
+  of the CHANGELOG's Unreleased section: what runs, every field sent, what is never sent, no-network facilities, the
+  opt-outs.
+- CI's second unit and harness legs now run with `HPC_BRIDGE_STEWARDS=0`. Both conftests refuse (and fail the session
+  on) a lookup of the hosted exchange or Globus. The fake-cluster cells set the flags explicitly
+  (`run._scenario_server_env`: stewards profiles on with telemetry off; elsewhere off); the live runner pins
+  `HPC_BRIDGE_STEWARDS=0` (`live/run.py` `PINNED`), as do the one-off live checks. A steward leg for the runner would
+  need the exchange consent in the maintainer's token store first.
+- Review round 1 (#390): a login short of the exchange's scope alone answers `needs_login` with its own reason
+  (`config.EXCHANGE_CONSENT_WHY`: all-or-nothing consent, and `HPC_BRIDGE_STEWARDS=0` as the way out) — the consent
+  stays required; making it optional is the user's call. Stewards off reaches no steward but `close_ended`. An
+  `AppCtx` built without the flags reads them (so CI's `=0` leg is really off). The one-off live checks force
+  stewards off; the registry health check asks only the endpoint's scopes.
+- After the merge: a release, so the default reaches users; then `hpc-bridge dashboard --serve` to see the page.
+
 ## Lost results after a host sleep; one sign-in for a rebuild (2026-12-15, branch `feat/login-worker-recovery`) — built, hermetic gate green; no live check yet
 
 A field report (Polaris personal route, 0.1.35): after the server's laptop slept, the login shape read "allocating

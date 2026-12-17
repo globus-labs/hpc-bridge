@@ -2402,6 +2402,8 @@ class StewardChannel:
 
     async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
         cid = str(camp["id"])
+        if not app.stewards:   # (channel_for never hands this channel out then; a server with them off reads none)
+            return Listing(False, said="this server has stewards off: its stewards' mailbox is not read")
         try:
             ok = await stewards.read(app, "campaign", cid, budget_s=stewards.READ_S) is True
             heard = _led(app).stewards_of("campaign", cid)

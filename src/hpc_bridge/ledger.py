@@ -733,6 +733,19 @@ create table if not exists steward_home (
   ready_at real not null,
   primary key (endpoint, sha)
 );
+create table if not exists node_sample (
+  agent text not null,
+  seq integer not null,
+  kind text not null,
+  ref text not null,
+  host text,
+  t real,
+  at real not null,
+  body text not null,
+  primary key (agent, seq)
+);
+create index if not exists node_sample_by_ref on node_sample (kind, ref, at);
+create index if not exists node_sample_by_at on node_sample (at);
 """
 # The stewards' two tables (hpc_bridge.stewards; vault `Planned/Stewards.md` §5). Written only with stewards on; steward
 # evidence never writes a job, block, campaign or envelope row.
@@ -756,6 +769,17 @@ create table if not exists steward_home (
 #   (stewards.shipped_sha) — so a block under stewards.BUILD_MIN_MEM_MB may carry a steward there without building it,
 #   in this server or a later one (PR #383's review round 2, F2).
 STEWARD_STATE = {"started": "up", "heartbeat": "up", "exit": "exited", "ending": "ending"}
+# node_sample (hpc_bridge.telemetry; vault `Planned/Node telemetry.md`): one row per `sample` a steward sent, kept as it
+# was read (written only with telemetry on). `agent`, `seq`: the steward and its event's seq (a copy read twice is
+# dropped); `kind`, `ref`: its record (steward_box); `host`: its node as it said it; `t`: its own clock; `at`: our clock
+# at the read that took it; `body`: its numbers, JSON (telemetry.clean_sample). Bounded: SAMPLES_KEPT a steward, and
+# none older than telemetry.KEEP_S. A sample never moves a steward row, its evidence, or any job, block, campaign or
+# envelope row.
+SAMPLES_KEPT = 1440   # a steward's newest samples kept: a day at one a minute
+# The whole table's bound, whatever the number of stewards (telemetry.prune): about 200 MB at the ~700 bytes a row of a
+# 4-GPU node — 600 nodes' 8 hours. No VACUUM: it rewrites the whole ledger (every session's) under an exclusive lock;
+# the pages a prune frees are reused by the next samples, so the file stays near its high-water mark, which this bounds.
+SAMPLES_MAX = 300_000
 
 # A Jobs-mode job's states (batch phase 2a). Admission holds a reservation from `reserved` on; a job the scheduler can
 # still bill is LIVE (a reserved row has not reached the scheduler yet but may at any moment; a held hand submit is ours
@@ -850,7 +874,8 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   # machine's stable identity (review round 2: never the hostname, which a laptop's network changes)
                   # (#212) why the request's job may be queued though its check failed — its submit command exited 0,
                   # printed a job receipt or timed out (runner.queued_cause): a later server names it, never reuses it
-                  "block": [("owner_ns", "text"), ("owner_machine", "text"), ("held", "text")]}
+                  # its nodes (nodes_per_block): what it bills an hour while held (the node telemetry page)
+                  "block": [("owner_ns", "text"), ("owner_machine", "text"), ("held", "text"), ("nodes", "integer")]}
 
 
 class Ledger:
@@ -1493,7 +1518,8 @@ class Ledger:
     def record_block(self, endpoint_id: str, request: str, *, facility: str | None, entry: str | None, mep: bool,
                      scheduler: str | None, uec_hash: str | None, partition: str | None, account: str | None,
                      walltime_s: float | None, session: str, owner_host: str, owner_pid: int, owner_start: str | None,
-                     owner_ns: str | None = None, owner_machine: str | None = None, now: float | None = None) -> None:
+                     owner_ns: str | None = None, owner_machine: str | None = None, nodes: int | None = None,
+                     now: float | None = None) -> None:
         """A billed block request, recorded when spend is confirmed for it — before its check is sent: the endpoint,
         the block request (`hpcb_block`, else the config's hash), how to reach the endpoint again (the facility id and
         the catalog entry it was bound from), its terms and the server that asked. The same request asked again (a
@@ -1503,13 +1529,15 @@ class Ledger:
         the ended block's job and its age, and was closed as past its walltime before the new block answered). The
         owner and terms are the new confirmation's, and it is open again. A held mark (`held`, #212) goes either way: a
         new confirmation's check is the user's yes for whatever that request starts now (review round 2: a
-        config-keyed row kept a stale mark, and a later server called the legitimate block that came up held)."""
+        config-keyed row kept a stale mark, and a later server called the legitimate block that came up held).
+        `nodes`: how many nodes the block asks for (its config's nodes_per_block): what it bills an hour while held, in
+        node-hours (hpc_bridge.telemetry's page); None, not known."""
         at = time.time() if now is None else now
         with self._tx() as c:
             c.execute(
                 "insert into block (endpoint_id, request, facility, entry, mep, scheduler, uec_hash, partition, "
                 "account, walltime_s, confirmed_at, session, owner_host, owner_pid, owner_start, owner_ns, "
-                "owner_machine) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "owner_machine, nodes) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "on conflict (endpoint_id, request) do update set "
                 "job = case when block.ended_at is null then block.job else null end, "
                 "up_at = case when block.ended_at is null then block.up_at else null end, "
@@ -1519,9 +1547,10 @@ class Ledger:
                 "partition = excluded.partition, account = excluded.account, walltime_s = excluded.walltime_s, "
                 "confirmed_at = excluded.confirmed_at, session = excluded.session, owner_host = excluded.owner_host, "
                 "owner_pid = excluded.owner_pid, owner_start = excluded.owner_start, owner_ns = excluded.owner_ns, "
-                "owner_machine = excluded.owner_machine, ended_at = null, ended_how = null",
+                "owner_machine = excluded.owner_machine, nodes = excluded.nodes, ended_at = null, ended_how = null",
                 (endpoint_id, request, facility, entry, int(bool(mep)), scheduler, uec_hash, partition, account,
-                 walltime_s, at, session, owner_host, owner_pid, owner_start, owner_ns, owner_machine))
+                 walltime_s, at, session, owner_host, owner_pid, owner_start, owner_ns, owner_machine,
+                 None if nodes is None else max(1, int(nodes))))
 
     def block_up(self, endpoint_id: str, request: str, job: str, *, at: float | None = None) -> None:
         """The block asked for under `request` came up as scheduler job `job` (a check reported it). When it came up
@@ -1587,6 +1616,11 @@ class Ledger:
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (at, envelope_id, "envelope.open", json.dumps({"cap": cap, "by": approved_by})))
         return envelope_id
+
+    def envelope_held(self, envelope_id: str) -> float:
+        """What the envelope holds now, read from its job rows (`envelope_hold`: each job's `job_hold`, plus the
+        unledgered jobs the meter counted) — never the spent / committed columns only a tick writes."""
+        return envelope_hold(self._con, envelope_id)[0]
 
     def envelope(self, envelope_id: str) -> dict[str, Any] | None:
         r = self._con.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
@@ -2481,6 +2515,122 @@ class Ledger:
             "and k.endpoint_id = ? and k.ended_at is null)) or "
             "(b.kind = 'campaign' and exists (select 1 from campaign m where m.id = b.ref and m.endpoint_id = ? "
             "and m.state != 'closed'))) order by b.created_at", (endpoint_id, endpoint_id, endpoint_id))]
+
+    def live_steward_boxes(self, endpoint_id: str | None = None) -> list[dict[str, Any]]:
+        """Every open mailbox whose record is still live — a job not in JOB_ENDED, a block record with no `ended_at`, a
+        campaign not closed — on endpoint `endpoint_id` (a job's by its envelope's; None: any endpoint): what the
+        telemetry reads (hpc_bridge.telemetry, its own bound endpoint's). Newest first."""
+        ended = ", ".join(repr(s) for s in JOB_ENDED)
+        on = "" if endpoint_id is None else " and e.endpoint_id = :eid"
+        on_k = "" if endpoint_id is None else " and k.endpoint_id = :eid"
+        on_m = "" if endpoint_id is None else " and m.endpoint_id = :eid"
+        return [dict(r) for r in self._con.execute(
+            "select b.* from steward_box b where b.closed_at is null and b.mailbox is not null and ("
+            "(b.kind = 'job' and exists (select 1 from job j left join envelope e on e.id = j.envelope_id where "
+            f"j.id = b.ref and j.state not in ({ended}){on})) or "
+            "(b.kind = 'block' and exists (select 1 from block k where k.endpoint_id || '/' || k.request = b.ref "
+            f"and k.ended_at is null{on_k})) or "
+            f"(b.kind = 'campaign' and exists (select 1 from campaign m where m.id = b.ref and m.state != 'closed'"
+            f"{on_m}))) order by b.created_at desc", {"eid": endpoint_id})]
+
+    def add_sample(self, kind: str, ref: str, sample: Mapping[str, Any], at: float) -> bool:
+        """One steward's `sample` (telemetry.clean_sample's), read at `at` (our clock): kept unless a copy of it is
+        (the same agent and seq); the steward's older samples past SAMPLES_KEPT dropped. True when it was new."""
+        body = {k: v for k, v in sample.items() if k not in ("v", "kind", "agent", "seq", "t", "host", "record",
+                                                                 "scheduler", "job", "task")}
+        with self._tx(immediate=True) as c:
+            new = c.execute("insert into node_sample (agent, seq, kind, ref, host, t, at, body) values "
+                            "(?,?,?,?,?,?,?,?) on conflict (agent, seq) do nothing",
+                            (str(sample["agent"]), int(sample["seq"]), kind, ref, sample.get("host"), sample.get("t"),
+                             at, json.dumps(body, sort_keys=True))).rowcount == 1
+            if new:
+                c.execute("delete from node_sample where agent = ? and seq <= (select seq from node_sample where "
+                          "agent = ? order by seq desc limit 1 offset ?)", (str(sample["agent"]),
+                                                                            str(sample["agent"]), SAMPLES_KEPT))
+            return new
+
+    def steward_boxes_since(self, since: float) -> list[dict[str, Any]]:
+        """The records a steward was placed for whose mailbox is open, or closed at or after `since`: what the node
+        telemetry page shows (hpc_bridge.telemetry.view). Newest first."""
+        return [dict(r) for r in self._con.execute(
+            "select * from steward_box where mailbox is not null and (closed_at is null or closed_at >= ?) "
+            "order by created_at desc", (since,))]
+
+    def block_record(self, ref: str) -> dict[str, Any] | None:
+        """The block record whose steward ref is `ref` ('<endpoint>/<request>')."""
+        r = self._con.execute("select * from block where endpoint_id || '/' || request = ?", (ref,)).fetchone()
+        return None if r is None else dict(r)
+
+    def add_samples(self, kind: str, ref: str, samples: Iterable[tuple[Mapping[str, Any], float]]) -> int:
+        """Many samples of record (`kind`, `ref`) at once — each (telemetry.clean_sample's sample, our clock at its
+        read) — in ONE transaction, as `add_sample` keeps them one by one (a copy dropped; each steward's oldest past
+        SAMPLES_KEPT dropped). How many were new."""
+        skip = ("v", "kind", "agent", "seq", "t", "host", "record", "scheduler", "job", "task")
+        rows = [(str(s["agent"]), int(s["seq"]), kind, ref, s.get("host"), s.get("t"), at,
+                 json.dumps({k: v for k, v in s.items() if k not in skip}, sort_keys=True)) for s, at in samples]
+        with self._tx(immediate=True) as c:
+            before = c.total_changes
+            c.executemany("insert into node_sample (agent, seq, kind, ref, host, t, at, body) values "
+                          "(?,?,?,?,?,?,?,?) on conflict (agent, seq) do nothing", rows)
+            new = c.total_changes - before
+            for agent in {r[0] for r in rows}:
+                c.execute("delete from node_sample where agent = ? and seq <= (select seq from node_sample where "
+                          "agent = ? order by seq desc limit 1 offset ?)", (agent, agent, SAMPLES_KEPT))
+            return int(new)
+
+    def prune_samples_chunk(self, before: float, *, most: int | None = None, limit: int = 5000) -> int:
+        """ONE transaction of a prune, at most `limit` rows: the oldest samples read before `before` (our clock), else
+        — `most` given — the oldest past `most` rows in all (the table's bound whatever the number of stewards:
+        SAMPLES_MAX). How many (0: nothing left to prune). A prune is these chunks one after the other
+        (telemetry.prune / prune_async), so the write lock is held at most one chunk at a time."""
+        lim = max(1, int(limit))
+        with self._tx(immediate=True) as c:
+            n = int(c.execute("delete from node_sample where rowid in (select rowid from node_sample where at < ? "
+                              "order by at limit ?)", (before, lim)).rowcount)
+            if n == 0 and most is not None:
+                excess = int(c.execute("select count(*) from node_sample").fetchone()[0]) - max(0, int(most))
+                if excess > 0:
+                    n = int(c.execute("delete from node_sample where rowid in (select rowid from node_sample order by "
+                                      "at limit ?)", (min(excess, lim),)).rowcount)
+            return n
+
+    def prune_samples(self, before: float, *, most: int | None = None) -> int:
+        """`prune_samples_chunk` until nothing is left to prune: how many in all."""
+        total = 0
+        while (n := self.prune_samples_chunk(before, most=most)) > 0:
+            total += n
+        return total
+
+    def samples_count(self) -> int:
+        """How many samples the ledger keeps."""
+        return int(self._con.execute("select count(*) from node_sample").fetchone()[0])
+
+    def has_samples(self) -> bool:
+        """Does the ledger keep any sample (one indexed row looked up)?"""
+        return self._con.execute("select 1 from node_sample limit 1").fetchone() is not None
+
+    def live_records(self) -> list[tuple[str, str]]:
+        """Every record the ledger says bills now — a job `running` (not a campaign's reservation: its campaign stands
+        for it), a block record up and not ended, a campaign not closed — whether a steward was placed for it or not:
+        what the node telemetry page counts in what bills now (hpc_bridge.telemetry.timeline), each by its own rate.
+        (kind, ref), as steward_box keys them."""
+        return [(str(r[0]), str(r[1])) for r in self._con.execute(
+            "select 'job', id from job where state = 'running' and source != 'campaign' union all "
+            "select 'block', endpoint_id || '/' || request from block where up_at is not null and ended_at is null "
+            "union all select 'campaign', id from campaign where state != 'closed'")]
+
+    def samples_since(self, since: float) -> list[dict[str, Any]]:
+        """Every sample read at or after `since` (our clock), its body parsed: oldest first, by record, then steward."""
+        out = []
+        for r in self._con.execute("select * from node_sample where at >= ? order by kind, ref, agent, seq",
+                                   (since,)):
+            d = dict(r)
+            try:
+                d["body"] = json.loads(d["body"])
+            except (TypeError, ValueError):
+                d["body"] = {}
+            out.append(d)
+        return out
 
     def close_box(self, kind: str, ref: str, now: float | None = None) -> None:
         """The record's mailbox and its stewards' were terminated on the exchange."""

@@ -364,8 +364,8 @@ async def _mep(monkeypatch, hub, *, on: bool, dead: bool = False, job: str = "41
 
     app.runner_factory = factory
     stewards.bind_facility(app.facility, on)   # as a server binds it by the flag it started with (lifespan, connect)
+    app.stewards = on   # off, explicitly, when not on: the default is on (2026-12-16)
     if on:
-        app.stewards = True
         app.exchange = hub.view()
         stewards.hand_token(app, TOKEN, time.time() + 96 * 3600)
         if footprint:

@@ -62,9 +62,13 @@ def main(argv: list[str]) -> int:
     for k in ("HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_ENDPOINT_NAME", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_ACCOUNT",
               "HPC_BRIDGE_SSH_HOST"):
         os.environ.pop(k, None)
+    # stewards and node telemetry are on by default (2026-12-16): this check was proven with them off, and its login
+    # asks only the endpoint's scopes, so they are off here whatever the environment says (as live/run.py PINNED)
+    os.environ["HPC_BRIDGE_STEWARDS"] = "0"
 
     import yaml
 
+    from hpc_bridge import config
     from hpc_bridge.catalog.entry import CatalogEntry, facility_fingerprint
     from hpc_bridge.endpoint import EndpointCLI
     from hpc_bridge.facility.local import LocalFacility
@@ -96,7 +100,8 @@ def main(argv: list[str]) -> int:
         from globus_compute_sdk import Client
 
         before = facility_fingerprint(await asyncio.to_thread(Client().get_endpoint_metadata, entry.compute_mep_uuid))
-        app = AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile())
+        app = AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile(), stewards=config.stewards(),
+                     telemetry=config.telemetry())
         # prove the SEED as written, not whatever the index serves — its facility route (a personal one beside it is
         # re-proved by hand: it needs the user's credentials)
         app.session_facilities[entry.id] = entry.route("facility")

@@ -92,18 +92,24 @@ def _short(d: dict, n: int = 72) -> str:
 REACH_TAGS = frozenset({"batch", "jobs", "envelope", "campaign", "handoff", "swarm"})
 
 
-def _scenario_server_env(scen) -> dict[str, str] | None:
+def _scenario_server_env(scen) -> dict[str, str]:
     """The env the scenario's hpc-bridge server gets beyond the harness's own: its EXTRA_ENV, plus HPC_BRIDGE_REACH=1
-    when it is about reach work (REACH_TAGS), plus HPC_BRIDGE_STEWARDS=1 on a cluster whose profile says
-    `stewards = "on"` (fakecluster/profiles/stewards: every cell run there runs with stewards on). The one place every
-    run path (an agent, a chain phase, a script) reads. The run's record keeps it (config["extra_env"]), so nothing
-    secret goes here: the sign-in stand-in's key is `_signin_cmds`'s `secret_env`."""
+    when it is about reach work (REACH_TAGS), plus the stewards' flags, always set (stewards and node telemetry are on
+    by default since 2026-12-16): HPC_BRIDGE_STEWARDS=1 on a cluster whose profile says `stewards = "on"`
+    (fakecluster/profiles/stewards: every cell run there runs with stewards on), with HPC_BRIDGE_TELEMETRY=0 (those
+    cells were proven without node samples), and HPC_BRIDGE_STEWARDS=0 everywhere else (no exchange there, and a login
+    of the endpoint's scopes alone). A cell's own EXTRA_ENV wins. The one place every run path (an agent, a chain phase,
+    a script) reads. The run's record keeps it (config["extra_env"]), so nothing secret goes here: the sign-in
+    stand-in's key is `_signin_cmds`'s `secret_env`."""
     env = dict(getattr(scen, "EXTRA_ENV", None) or {})
     if REACH_TAGS & set(getattr(scen, "TAGS", None) or ()):
         env.setdefault("HPC_BRIDGE_REACH", "1")
     if str(_capabilities().get("stewards") or "") == "on":
         env.setdefault("HPC_BRIDGE_STEWARDS", "1")
-    return env or None
+        env.setdefault("HPC_BRIDGE_TELEMETRY", "0")
+    else:
+        env.setdefault("HPC_BRIDGE_STEWARDS", "0")
+    return env
 
 
 # A swarm cell's out-of-band user (`SIGN_IN = "stand-in"`, script operator only): its server and the user's confirm

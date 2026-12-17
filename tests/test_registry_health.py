@@ -291,6 +291,29 @@ def test_no_login_is_a_finding_not_a_crash(monkeypatch, capsys):
     assert "login: no valid Globus login" in capsys.readouterr().out
 
 
+def test_the_login_check_asks_only_the_endpoint_scopes_never_the_stewards_exchange(monkeypatch, capsys):
+    """Stewards on by default (the review of #390, 6): a curator logged in with `globus-compute-endpoint login` holds
+    the Compute and Auth scopes, not the exchange's — the health check must not call that login missing, since the
+    remedy it names would never add the exchange's scope."""
+    from hpc_bridge import login
+
+    asked = []
+
+    class _App:
+        def __init__(self, stewards):
+            asked.append(stewards)
+
+        def login_required(self):
+            return asked[-1] is not False   # the floor is held; the exchange's scope is not
+
+    monkeypatch.delenv("HPC_BRIDGE_STEWARDS", raising=False)
+    monkeypatch.setattr(login, "_default_app_factory", lambda manager, *, stewards=None: _App(stewards))
+    monkeypatch.setattr(health, "run_checks", lambda seeds, **kw: [])
+    monkeypatch.setattr("globus_compute_sdk.Client", lambda *a, **k: object())
+    health.main(["--skip", "index,ssh,releases,install"])
+    assert asked == [False] and "login: no valid Globus login" not in capsys.readouterr().out
+
+
 def test_the_notification_text_travels_as_an_argument(monkeypatch):
     seen = {}
     monkeypatch.setattr(health.sys, "platform", "darwin")

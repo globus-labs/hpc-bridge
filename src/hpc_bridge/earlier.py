@@ -198,6 +198,15 @@ def _mono(wall: float) -> float:
 # --- the record ------------------------------------------------------------------------------------------------------
 
 
+def _nodes(app: AppCtx, uec: dict[str, Any]) -> int | None:
+    """How many nodes a block of `uec` asks for (its nodes_per_block, else the profile's, as cost._block_nodes reads
+    it): what it bills an hour while held. None when it cannot be read."""
+    try:
+        return max(1, int(uec.get("nodes_per_block") or app.profile.nodes_per_block or 1))
+    except (TypeError, ValueError):
+        return None
+
+
 def record_request(app: AppCtx, rt: ShapeRuntime) -> None:
     """Spend was confirmed for a NEW block request on the bound endpoint (warmth._provision, once its block request is
     drawn and before its check is sent): recorded, with how to reach the endpoint again — the facility id and the
@@ -225,7 +234,7 @@ def record_request(app: AppCtx, rt: ShapeRuntime) -> None:
             partition=uec.get("partition"), account=uec.get("account"),
             walltime_s=config._parse_hhmmss(uec.get("walltime")) or None, session=app.session_token,
             owner_host=me.host, owner_pid=me.pid, owner_start=me.started, owner_ns=_me_ns(),
-            owner_machine=_machine_id())
+            owner_machine=_machine_id(), nodes=_nodes(app, uec))
         rt.unrecorded = None
     except NetworkFilesystemError as exc:
         rt.unrecorded = str(exc)   # the ledger cannot live there: nothing can be recorded
@@ -1176,14 +1185,16 @@ async def _facility(app: AppCtx, recs: list[dict]) -> tuple[Any, CatalogEntry | 
 def _scratch(app: AppCtx, fac: Any, eid: str | None, facility: str | None, **kw: Any) -> AppCtx:
     """A context bound to one recorded endpoint for this stop alone (the session stays as it was). Pass the recorded
     entry as `bound_entry`: the scratch is then keyed by its catalog id (`facility_key`), as the session's envelopes,
-    hand submits and jobs are (review round 6, N3)."""
+    hand submits and jobs are (review round 6, N3). The session's stewards flags go with it (AppCtx.stewards and
+    .telemetry; the default is on): a session started with stewards off gets no steward call from such a stop either."""
     from . import stewards
 
     return AppCtx(facility=stewards.bind_facility(fac, app.stewards), profile=app.profile, machine=facility,
                   state=EndpointState(endpoint_id=eid, reused=eid is not None),
                   scratch_root=binding._resolve_scratch_root(fac), charge_factor=app.charge_factor,
                   runner_factory=app.runner_factory, login_flow=app.login_flow, ledger=app.ledger,
-                  session_token=app.session_token, batch_autoloop=False, **kw)
+                  session_token=app.session_token, batch_autoloop=False, stewards=app.stewards,
+                  telemetry=app.telemetry, **kw)
 
 
 async def _close(scratch: AppCtx) -> None:
