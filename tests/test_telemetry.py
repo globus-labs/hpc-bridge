@@ -145,7 +145,7 @@ def test_the_page_and_the_command_s_help_say_how_to_turn_telemetry_off(capsys):
     # review round 2: the install that rewrites counterpart.json on a facility endpoint is its next session block's
     # (a placement there installs nothing), and a server bound to the same endpoint with telemetry on still keeps them
     assert "every hpc-bridge server" in config.TELEMETRY_OFF_WORDS
-    assert "a facility endpoint's next session block" in config.TELEMETRY_OFF_WORDS
+    assert "a facility endpoint's next session block that carries a steward" in config.TELEMETRY_OFF_WORDS
     assert "never another job's" in config.TELEMETRY_SAMPLE_WORDS
     assert " ".join(config.TELEMETRY_SAMPLE_WORDS.split()) in said                  # what a sample holds, in --help
     assert config.TELEMETRY_SAMPLE_WORDS in json.loads(html.split('id="hpcb-data">', 1)[1].split("</script>", 1)[0])[

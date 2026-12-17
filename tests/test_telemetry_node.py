@@ -255,8 +255,7 @@ def test_cpus_in_a_cpuset_list(spec, want):
 # ---- (d) the GPUs ------------------------------------------------------------------------------------------------
 
 def test_nvidia_smi_s_rows_are_the_job_s_gpus_where_its_cgroup_is_this_process_s(tmp_path):
-    # the job holds every CPU of the node (its cpuset 0-3,8 against /proc/stat's 4): every GPU is its own
-    s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE,
+    s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE, env={"CUDA_VISIBLE_DEVICES": "0,1"},
                                    gpus="0, GPU-a, 37, 1024, 40960\n1, GPU-b, [N/A], 10, 40960\n")
     got = s.sample(JOB_PID, 60)
     assert got["gpus"] == [{"util": 37.0, "mem": 1024.0, "total": 40960.0},
@@ -439,7 +438,8 @@ async def test_an_nvidia_smi_that_never_returns_holds_up_nothing_else(tmp_path, 
 
 
 def test_at_most_gpus_max_gpus(tmp_path):
-    s, *_ = _world(tmp_path, me_line=V2_LINE, gpus="".join(f"{i}, GPU-{i}, 1, 2, 3\n" for i in range(40)))
+    s, *_ = _world(tmp_path, me_line=V2_LINE, gpus="".join(f"{i}, GPU-{i}, 1, 2, 3\n" for i in range(40)),
+                   env={"CUDA_VISIBLE_DEVICES": ",".join(str(i) for i in range(40))})
     assert len(s.sample(JOB_PID, 60)["gpus"]) == cp.GPUS_MAX
 
 
@@ -504,7 +504,8 @@ def test_no_sample_once_its_terminal_event_is_claimed(tmp_path):
 
 def test_a_full_sample_of_a_gpu_node_is_small(tmp_path):
     s, *_ = _world(tmp_path, me_line=V2_LINE,
-                   gpus="".join(f"{i}, GPU-{i:032x}, {i}, 40000, 81920\n" for i in range(cp.GPUS_MAX)))
+                   gpus="".join(f"{i}, GPU-{i:032x}, {i}, 40000, 81920\n" for i in range(cp.GPUS_MAX)),
+                   env={"CUDA_VISIBLE_DEVICES": ",".join(str(i) for i in range(cp.GPUS_MAX))})
     st = _steward(tmp_path)
     st.id = str(uuid.uuid4())
     ev = st.sample_event(s.sample(JOB_PID, 60))
@@ -646,7 +647,12 @@ def test_a_slice_gets_only_the_gpus_the_scheduler_gave_its_job(tmp_path, env, wa
     assert all(set(g) == {"util", "mem", "total"} for g in got["gpus"])   # its index and UUID are never sent
 
 
-@pytest.mark.parametrize("env", [{}, {"CUDA_VISIBLE_DEVICES": "MIG-1c2d"}, {"CUDA_VISIBLE_DEVICES": "0,7"}])
+@pytest.mark.parametrize("env", [{}, {"CUDA_VISIBLE_DEVICES": "MIG-1c2d"}, {"CUDA_VISIBLE_DEVICES": "0,7"},
+                                 # round 3 (G3): NoDevFiles is no list, never "holds none" (a busy GPU node's job
+                                 # would read CPU-idle)
+                                 {"CUDA_VISIBLE_DEVICES": "NoDevFiles"},
+                                 # round 3 (G2): on Slurm, a bare CUDA_VISIBLE_DEVICES may be the submitter's
+                                 {"SLURM_JOB_ID": "4242", "CUDA_VISIBLE_DEVICES": "1"}])
 def test_a_slice_whose_devices_cannot_be_told_sends_no_gpu_and_says_unknown(tmp_path, env):
     """No device list, a MIG device, or a name no row answers to: the GPUs listed may be other jobs' — none is sent,
     and `gpu` is unknown."""
@@ -654,20 +660,28 @@ def test_a_slice_whose_devices_cannot_be_told_sends_no_gpu_and_says_unknown(tmp_
     assert got["gpus"] is None and "gpu" in got["unknown"]
 
 
-@pytest.mark.parametrize("value", ["", "NoDevFiles", "-1"])
+@pytest.mark.parametrize("value", ["", "-1"])
 def test_a_job_given_no_gpu_sends_none_and_nothing_unknown(tmp_path, value):
     got = _slice(tmp_path, {"CUDA_VISIBLE_DEVICES": value}).sample(JOB_PID, 60)
     assert got["gpus"] is None and "gpu" not in got["unknown"]
 
 
-def test_a_job_holding_every_cpu_of_its_node_holds_every_gpu(tmp_path):
-    """No device list (a site that sets none), but the job's CPUs are all the node's: no other job can be there."""
+def test_a_job_holding_every_cpu_with_no_device_list_still_sends_no_gpu(tmp_path):
+    """Round 3 (G1): nothing is inferred from the job's CPUs — on cgroup v2 with cores unconstrained its cpuset is
+    the parent's, every CPU of the node — so with no device list, no GPU is sent and `gpu` is unknown."""
     s, proc, job, *_ = _world(tmp_path, me_line=V2_LINE, gpus=FOUR)
     _w(proc / "stat", _stat(100, 900, cpus=8))
     _w(job / "cpuset.cpus.effective", "0-7\n")
     s._stat = s._cpu_times()
     got = s.sample(JOB_PID, 60)
-    assert [g["util"] for g in got["gpus"]] == [10.0, 20.0, 30.0, 40.0] and "gpu" not in got["unknown"]
+    assert got["gpus"] is None and "gpu" in got["unknown"]
+
+
+@pytest.mark.parametrize("corroborated", [{"SLURM_GPUS_ON_NODE": "1"}, {"SLURM_JOB_GPUS": "1"}])
+def test_on_slurm_a_device_list_counts_where_slurm_gave_this_job_gpus(tmp_path, corroborated):
+    """Round 3 (G2): on Slurm a list counts only with Slurm's own word for this job."""
+    got = _slice(tmp_path, {"SLURM_JOB_ID": "4242", "CUDA_VISIBLE_DEVICES": "1", **corroborated}).sample(JOB_PID, 60)
+    assert [g["util"] for g in got["gpus"]] == [20.0] and "gpu" not in got["unknown"]
 
 
 def test_the_job_s_gpu_past_the_first_sixteen_listed_is_found(tmp_path):

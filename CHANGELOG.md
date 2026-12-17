@@ -70,6 +70,11 @@ installed plugin only when that version changes); git tags mark releases.
     - the server's shutdown left the telemetry loop and the stewards' rotation running → cancelled; a pass's session
       opened with no bound (holding the client's lock ~30 s against an exchange that does not answer) → within the
       pass's budget.
+  - Review round 3: a requeued task's earlier run (`sacct -D`: NODE_FAIL, PREEMPTED) counted as an ended task (10
+    running read 9) → the counts past the array's tasks are discounted; GPUs are sent only where ownership is certain:
+    on Slurm a device list counts only where `SLURM_JOB_GPUS` or `SLURM_GPUS_ON_NODE` corroborates it, `NoDevFiles`
+    is no list, and nothing is inferred from the job's CPUs (else `gpus` null, `gpu` unknown); the opt-out words say
+    "a facility endpoint's next session block that carries a steward".
 - **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
   (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
   `notices.md`, `jobs.md`, `meter.md`, `facility-remote.md`, `connect.md`, `swarm_sched.md`, `Concepts/Warmth, the

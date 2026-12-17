@@ -494,8 +494,11 @@ def _tasks_now(j: Mapping[str, Any]) -> tuple[int, str]:
         counts = json.loads(j.get("array_counts") or "{}") if (j.get("meter_source") or "none") != "none" else {}
     except (TypeError, ValueError):
         counts = {}
-    ended = sum(int(v) for k, v in counts.items() if k in SCHED_ENDED and isinstance(v, int)) if isinstance(
-        counts, dict) else 0
+    counts = counts if isinstance(counts, dict) else {}
+    ended = sum(int(v) for k, v in counts.items() if k in SCHED_ENDED and isinstance(v, int))
+    # `sacct -D` lists a requeued task's earlier run too (NODE_FAIL, PREEMPTED…) while the task itself runs: the rows
+    # past `tasks` are such earlier runs, never tasks that ended (round 3: 10 running and one earlier NODE_FAIL read 9)
+    ended = max(0, ended - max(0, sum(int(v) for v in counts.values() if isinstance(v, int)) - tasks))
     throttle = j.get("throttle")
     at_once = min(tasks, int(throttle)) if isinstance(throttle, int) and throttle > 0 else tasks
     n = max(0, min(at_once, tasks - ended))
