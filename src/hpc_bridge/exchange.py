@@ -102,15 +102,16 @@ _PASS_SESSION: contextvars.ContextVar[Any] = contextvars.ContextVar("hpcb_exchan
 
 
 @contextlib.asynccontextmanager
-async def one_session(ex: Any) -> AsyncIterator[None]:
+async def one_session(ex: Any, *, open_s: float = 10.0) -> AsyncIterator[None]:
     """The reads made inside share one HTTP session of `ex`'s (`open_session`; one that has none, a test's, reads as
-    before), closed at the end. A session that cannot be opened (no token: `NoExchangeToken`) is no session: each read
-    then decides for itself (and skips)."""
+    before), closed at the end. Opening it — which may build the client, under its lock, against an exchange that does
+    not answer — is bounded by `open_s` (the review's round 2: unbounded, it held the lock ~30 s a pass). A session that
+    cannot be opened (no token: `NoExchangeToken`; out of time) is no session: each read then decides for itself."""
     opener = getattr(ex, "open_session", None)
     session = None
     if callable(opener):
         try:
-            session = await opener()
+            session = await asyncio.wait_for(opener(), max(0.1, open_s))
         except Exception:  # noqa: BLE001 - no shared session: each read goes its own way, as before
             session = None
     tok = _PASS_SESSION.set(session)

@@ -110,7 +110,7 @@ def test_every_figure_is_the_ledger_s_rate_never_less(fleet):
     assert {h["ref"] for h in p["holders"]} == set(refs.values())
     array, block = _by_ref(p, refs["array"]), _by_ref(p, refs["block"])
     assert (array["rate"], array["perNode"], len(array["nodes"])) == (20.0, 2.0, 10)   # 10 tasks × 2.0, not 2.0
-    assert "10 of its 10 tasks running by the meter's count" in array["rateWhy"]
+    assert "up to 10 of its 10 tasks at once (none counted ended; never fewer)" in array["rateWhy"]
     assert (block["rate"], block["perNode"]) == (4.0, 1.0)                              # its 4 nodes, 1 heard
     for name, rate, why in (("unheard", 3.0, "no steward heard yet"),
                             ("unreachable", 2.0, "no steward: its facility's compute nodes cannot reach the exchange"),
@@ -122,7 +122,7 @@ def test_every_figure_is_the_ledger_s_rate_never_less(fleet):
     assert sum(h["rate"] for h in p["holders"] if h["live"]) == 30.0
 
 
-def test_an_array_bills_its_tasks_running_or_all_it_may_run_and_never_fewer_than_are_heard(tmp_path):
+def test_an_array_bills_all_it_may_run_less_what_the_meter_counts_ended_and_never_fewer_than_are_heard(tmp_path):
     now = time.time()
     led = _ledger(tmp_path, now)
     led.reserve_job(ENV, "job-aaaaaaaaaaaa", session="s1", worst_case=160.0, tasks=10, throttle=4, nodes=2, rate=2.0,
@@ -133,12 +133,52 @@ def test_an_array_bills_its_tasks_running_or_all_it_may_run_and_never_fewer_than
     led.update_job("job-aaaaaaaaaaaa", meter_source="sacct",
                    array_counts=json.dumps({"RUNNING": 2, "COMPLETING": 1, "PENDING": 5, "COMPLETED": 2}))
     [h] = telemetry.timeline(led, now)["holders"]
-    assert h["rate"] == 6.0                             # running and completing: 3, by the meter's count
+    assert h["rate"] == 8.0                             # the meter's RUNNING count is not taken: 4 may run at once
+    led.update_job("job-aaaaaaaaaaaa", array_counts=json.dumps({"RUNNING": 1, "COMPLETED": 7, "FAILED": 1}))
+    [h] = telemetry.timeline(led, now)["holders"]
+    assert h["rate"] == 4.0 and "8 counted ended by the meter" in h["rateWhy"]   # 10 less 8 ended: 2 tasks
     box = str(uuid.uuid4())
-    for t in range(4):                                  # four tasks heard sampling now: four bill, whatever was counted
+    for t in range(3):                                  # three tasks heard sampling now: three bill, whatever was counted
         _steward(led, "job", "job-aaaaaaaaaaaa", now, host=f"c{t:03d}", task=str(t), box=box)
     [h] = telemetry.timeline(led, now)["holders"]
-    assert h["rate"] == 8.0
+    assert h["rate"] == 6.0
+
+
+def test_a_metered_array_s_stale_running_count_never_understates(tmp_path):
+    """Review round 2 (the reviewer's probe_b3, case 2): 10 tasks, no throttle, the meter's last count 1 running and 9
+    pending, read 10 minutes ago — all 9 may have started since (and the meter counts a task it did not list as
+    pending). It showed 2.0/h; up to 20/h may bill."""
+    now = time.time()
+    led = _ledger(tmp_path, now)
+    led.reserve_job(ENV, "job-ffffffffffff", session="s1", worst_case=160.0, tasks=10, nodes=1, rate=2.0,
+                    state="running", now=now - 3 * HOUR)
+    led.update_job("job-ffffffffffff", meter_source="sacct", array_counts=json.dumps({"RUNNING": 1, "PENDING": 9}),
+                   metered_at=now - 600)
+    assert telemetry._tasks_now(led.job("job-ffffffffffff"))[0] == 10
+    [h] = telemetry.timeline(led, now)["holders"]
+    assert h["rate"] == 20.0
+
+
+@pytest.mark.parametrize("kind", ["block", "job"])
+def test_a_live_record_whose_steward_reported_its_end_still_bills(tmp_path, kind):
+    """Review round 2 (the reviewer's probe_b3, cases 1 and 1b): a 4-node block still up in the ledger whose steward sent
+    `ending`, and a job still running in the ledger after its steward's `exit` (a requeue, end(), a cancel that did
+    not take) — billed now read 0. What the ledger says bills decides."""
+    now = time.time()
+    led = _ledger(tmp_path, now)
+    if kind == "block":
+        ref, rate = _block(led, now, "blk-four", nodes=4), 4.0
+        end = {"kind": "ending", "reason": "signal"}
+    else:
+        ref, rate = "job-eeeeeeeeeeee", 3.0
+        led.reserve_job(ENV, ref, session="s1", worst_case=24.0, nodes=1, rate=3.0, state="running", now=now - HOUR)
+        end = {"kind": "exit", "rc": 0}
+    agent = _steward(led, kind, ref, now, host="b001", minutes=30)
+    led.hear(kind, ref, {"v": 1, "agent": agent, "seq": 999, "t": now - 120, **end}, now - 120)
+    assert (kind, ref) in led.live_records()
+    [h] = telemetry.timeline(led, now)["holders"]
+    assert h["live"] and h["rate"] == rate, (h["live"], h["rate"])
+    assert h["why"] == "its steward reported its end; the ledger says it still bills"
 
 
 def test_a_block_whose_node_count_is_not_in_the_ledger_is_said_unknown_never_its_stewards_heard(tmp_path):

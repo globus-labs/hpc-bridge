@@ -422,6 +422,7 @@ function boot(page) {
       "Silence is shown as unknown, never as down; a gap stays a gap. ",
       "Flag rules as in hpc_bridge.telemetry: idle = every GPU under " + GPU_IDLE + " % (or the job's CPUs under " + CPU_IDLE + " %, its GPUs quiet) for " + IDLE_N + " samples in a row while billed; memory ≥ " + MEM_NEAR + " % of the job's limit; an OOM kill; no sample for " + SILENT_N + " minutes.",
       " A record that bills with no node heard (no steward heard yet, or none placed) is one row, not reporting, and counts in what bills now at its ledger rate. ",
+      P.sampleWords ? " " + P.sampleWords : "",
       P.optOut ? " " + P.optOut : "",
       " Read-only: this page changes nothing."));
   scrimEl = el("div", {class: "scrim", onclick: () => setState({h: "", n: "", m: ""}, "drawer")});

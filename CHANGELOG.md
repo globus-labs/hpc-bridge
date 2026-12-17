@@ -57,6 +57,27 @@ telemetry off alone. Every field is listed under Changed below and in
   - (L5) each sample was one ledger transaction on the event loop → a read's samples go in one transaction after it.
   - Format changes (no migration needed): the ledger's `block` table gains `nodes` (added on open); a sample whose job
     cgroup was read no longer carries `node_cpu_pct`, `load1` or `mem_used_mb`; the page's payload drops `unheard`.
+  - Review round 2 (proof: new cases in `tests/test_dashboard_billing.py`, `tests/test_telemetry.py`,
+    `tests/test_telemetry_node.py`, `tests/test_exchange_pass.py`, each red on the round-1 head):
+    - a record still live in the ledger whose steward had reported its end (a block up after its steward's `ending`, a
+      job running after its steward's `exit`: a requeue, `end()`, a cancel that did not take) dropped out of "billed
+      now" → what the ledger says bills decides, said "its steward reported its end; the ledger says it still bills";
+    - a metered array took the meter's last RUNNING count (1 running and 9 pending, read 10 min before, showed 2.0/h
+      where up to 20/h may bill) → as many as may run at once less what the meter counts ENDED (it only grows);
+    - the prune was one transaction on the event loop (~3 s over 300,000 expired rows, holding the write lock), and
+      ran at the bind and at a placement under `app.lock` → transactions of at most 5,000 rows, the loop free between
+      them, only from the telemetry loop's own task (which, with telemetry off, runs only while samples are kept);
+    - the opt-out words said running stewards stop after "the next steward placement" — a facility endpoint's placement
+      installs nothing — and that "no sample is kept", which holds per server → "the next install on their facility
+      (an SSH route's next steward placement, or a facility endpoint's next session block)", and "every hpc-bridge
+      server you run";
+    - on a site that does not constrain devices a sample listed every GPU of the node, other jobs' too → only the
+      job's own (`CUDA_VISIBLE_DEVICES`, else `SLURM_JOB_GPUS`; with no list, every GPU only where the job holds every
+      CPU of the node; otherwise none, `gpu` unknown). nvidia-smi is asked each GPU's index and UUID, never sent. The
+      page and `--help` now also say what a sample holds (`config.TELEMETRY_SAMPLE_WORDS`);
+    - the server's shutdown left the telemetry loop and the stewards' rotation running → cancelled; a pass's session
+      opened with no bound (holding the client's lock ~30 s against an exchange that does not answer) → within the
+      pass's budget.
 - **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
   (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
   `notices.md`, `jobs.md`, `meter.md`, `facility-remote.md`, `connect.md`, `swarm_sched.md`, `Concepts/Warmth, the

@@ -2556,19 +2556,36 @@ class Ledger:
                           "agent = ? order by seq desc limit 1 offset ?)", (agent, agent, SAMPLES_KEPT))
             return int(new)
 
-    def prune_samples(self, before: float, *, most: int | None = None) -> int:
-        """Samples read before `before` (our clock) dropped, and — `most` given — the oldest past `most` rows in all (a
-        bound on the table whatever the number of stewards: SAMPLES_MAX). How many."""
+    def prune_samples_chunk(self, before: float, *, most: int | None = None, limit: int = 5000) -> int:
+        """ONE transaction of a prune, at most `limit` rows: the oldest samples read before `before` (our clock), else
+        — `most` given — the oldest past `most` rows in all (the table's bound whatever the number of stewards:
+        SAMPLES_MAX). How many (0: nothing left to prune). A prune is these chunks one after the other
+        (telemetry.prune / prune_async), so the write lock is held at most one chunk at a time."""
+        lim = max(1, int(limit))
         with self._tx(immediate=True) as c:
-            n = int(c.execute("delete from node_sample where at < ?", (before,)).rowcount)
-            if most is not None:
-                n += int(c.execute("delete from node_sample where rowid in (select rowid from node_sample order by at "
-                                   "desc limit -1 offset ?)", (max(0, int(most)),)).rowcount)
+            n = int(c.execute("delete from node_sample where rowid in (select rowid from node_sample where at < ? "
+                              "order by at limit ?)", (before, lim)).rowcount)
+            if n == 0 and most is not None:
+                excess = int(c.execute("select count(*) from node_sample").fetchone()[0]) - max(0, int(most))
+                if excess > 0:
+                    n = int(c.execute("delete from node_sample where rowid in (select rowid from node_sample order by "
+                                      "at limit ?)", (min(excess, lim),)).rowcount)
             return n
+
+    def prune_samples(self, before: float, *, most: int | None = None) -> int:
+        """`prune_samples_chunk` until nothing is left to prune: how many in all."""
+        total = 0
+        while (n := self.prune_samples_chunk(before, most=most)) > 0:
+            total += n
+        return total
 
     def samples_count(self) -> int:
         """How many samples the ledger keeps."""
         return int(self._con.execute("select count(*) from node_sample").fetchone()[0])
+
+    def has_samples(self) -> bool:
+        """Does the ledger keep any sample (one indexed row looked up)?"""
+        return self._con.execute("select 1 from node_sample limit 1").fetchone() is not None
 
     def live_records(self) -> list[tuple[str, str]]:
         """Every record the ledger says bills now — a job `running` (not a campaign's reservation: its campaign stands

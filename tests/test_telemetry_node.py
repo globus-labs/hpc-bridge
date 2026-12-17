@@ -114,7 +114,8 @@ class FakeSmi:
 
 
 def _world(tmp: Path, *, me_line: str | None = None, job_line: str = V2_LINE, gpus: str | None = None,
-           gpu_rc: int = 0, gpu_raises: BaseException | None = None, smi: FakeSmi | None = None):
+           gpu_rc: int = 0, gpu_raises: BaseException | None = None, smi: FakeSmi | None = None,
+           env: dict[str, str] | None = None):
     proc, cg = tmp / "proc", tmp / "cg"
     _w(proc / "stat", _stat(100, 900))
     _w(proc / "loadavg", "1.50 1.20 1.00 2/300 4242\n")
@@ -131,7 +132,7 @@ def _world(tmp: Path, *, me_line: str | None = None, job_line: str = V2_LINE, gp
     clock = Clock()
     s = cp.NodeSampler(proc=str(proc), cgroup=str(cg), popen=fake,
                        which=lambda name: "/opt/fake/bin/nvidia-smi" if gpus is not None or gpu_rc or gpu_raises
-                       or smi is not None else None, clock=clock, me=ME)
+                       or smi is not None else None, clock=clock, me=ME, env={} if env is None else env)
     s.smi = fake
     return s, proc, job, clock, fake.calls
 
@@ -241,7 +242,7 @@ def test_on_v1_a_controller_with_no_job_level_is_left_out_and_pbs_s_job_level_is
 def test_gpus_from_a_process_cgroup_with_no_job_of_its_own_are_unknown(tmp_path):
     """Both the steward and the job in `/` (no job-level cgroup): the same cgroup, but not one the job alone holds —
     the GPUs nvidia-smi lists are not shown as the job's."""
-    s, _, _, _, calls = _world(tmp_path, me_line="0::/\n", job_line="0::/\n", gpus="90, 1, 2\n")
+    s, _, _, _, calls = _world(tmp_path, me_line="0::/\n", job_line="0::/\n", gpus="0, GPU-a, 90, 1, 2\n")
     got = s.sample(JOB_PID, 60)
     assert got["gpus"] is None and "gpu" in got["unknown"] and calls == []
 
@@ -254,19 +255,22 @@ def test_cpus_in_a_cpuset_list(spec, want):
 # ---- (d) the GPUs ------------------------------------------------------------------------------------------------
 
 def test_nvidia_smi_s_rows_are_the_job_s_gpus_where_its_cgroup_is_this_process_s(tmp_path):
-    s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE, gpus="37, 1024, 40960\n[N/A], 10, 40960\n")
+    # the job holds every CPU of the node (its cpuset 0-3,8 against /proc/stat's 4): every GPU is its own
+    s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE,
+                                   gpus="0, GPU-a, 37, 1024, 40960\n1, GPU-b, [N/A], 10, 40960\n")
     got = s.sample(JOB_PID, 60)
     assert got["gpus"] == [{"util": 37.0, "mem": 1024.0, "total": 40960.0},
                            {"util": None, "mem": 10.0, "total": 40960.0}]
     assert "gpu" not in got["unknown"]
-    assert calls[0][1:] == ["--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"]
+    assert calls[0][1:] == ["--query-gpu=index,uuid,utilization.gpu,memory.used,memory.total",
+                            "--format=csv,noheader,nounits"]
     clock.t += 10
     s.sample(JOB_PID, 60)
     assert len(calls) == 1                                  # within the half period: run once
 
 
 def test_another_job_s_view_of_the_gpus_is_not_this_job_s(tmp_path):
-    s, _, _, _, calls = _world(tmp_path, gpus="90, 1, 2\n")   # this process: another cgroup (a node's shared process)
+    s, _, _, _, calls = _world(tmp_path, gpus="0, GPU-a, 90, 1, 2\n")   # this process: another cgroup (a node's shared process)
     got = s.sample(JOB_PID, 60)
     assert got["gpus"] is None and "gpu" in got["unknown"] and calls == []
 
@@ -406,7 +410,7 @@ async def test_an_nvidia_smi_that_never_returns_holds_up_nothing_else(tmp_path, 
     _no_sample_threads()
     smi = FakeSmi(forever=True)
     s, _, _, clock, calls = _world(tmp_path, me_line=V2_LINE, smi=smi)
-    monkeypatch.setattr(cp, "SAMPLE_S", 0.3)
+    monkeypatch.setattr(cp, "SAMPLE_S", 1.0)   # the stuck one costs it once; the rest finish in ms (margin under load)
     loop = asyncio.get_running_loop()
     import concurrent.futures
 
@@ -420,7 +424,9 @@ async def test_an_nvidia_smi_that_never_returns_holds_up_nothing_else(tmp_path, 
         assert got[0] == {"period_s": 60.0, "unknown": ["sample"]}      # the stuck one: past its bound
         assert all("gpu" in g["unknown"] and "sample" not in g["unknown"] for g in got[1:]), got[1:]
         assert len(calls) == 1                                          # never a second nvidia-smi behind it
-        assert sum(t.name == "hpcb-sample" and t.is_alive() for t in threading.enumerate()) <= cp.SAMPLE_THREADS
+        # never more threads sampling than SAMPLE_THREADS: those holding a slot (one that gave its slot back is only
+        # returning — counting live threads caught one finishing, seen once on CI under load)
+        assert cp.rounds_of(s).serving() <= cp.SAMPLE_THREADS
         t0 = time.monotonic()
         assert (await asyncio.wait_for(cp.serve(st, "status", {}), 2.0))["job"] == "4242"   # status() answers
         st.later = lambda _s, _f: None
@@ -433,14 +439,14 @@ async def test_an_nvidia_smi_that_never_returns_holds_up_nothing_else(tmp_path, 
 
 
 def test_at_most_gpus_max_gpus(tmp_path):
-    s, *_ = _world(tmp_path, me_line=V2_LINE, gpus="".join(f"{i}, 1, 2\n" for i in range(40)))
+    s, *_ = _world(tmp_path, me_line=V2_LINE, gpus="".join(f"{i}, GPU-{i}, 1, 2, 3\n" for i in range(40)))
     assert len(s.sample(JOB_PID, 60)["gpus"]) == cp.GPUS_MAX
 
 
 # ---- (e) never raises, always bounded --------------------------------------------------------------------------------
 
 def test_a_reader_that_raises_is_unknown_never_the_steward_s_end(tmp_path, monkeypatch):
-    s, *_ = _world(tmp_path, me_line=V2_LINE, gpus="1, 1, 1\n")
+    s, *_ = _world(tmp_path, me_line=V2_LINE, gpus="0, GPU-a, 1, 1, 1\n")
 
     def boom(*_a, **_k):
         raise RuntimeError("a reader broke")
@@ -498,7 +504,7 @@ def test_no_sample_once_its_terminal_event_is_claimed(tmp_path):
 
 def test_a_full_sample_of_a_gpu_node_is_small(tmp_path):
     s, *_ = _world(tmp_path, me_line=V2_LINE,
-                   gpus="".join(f"{i}, 40000, 81920\n" for i in range(cp.GPUS_MAX)))
+                   gpus="".join(f"{i}, GPU-{i:032x}, {i}, 40000, 81920\n" for i in range(cp.GPUS_MAX)))
     st = _steward(tmp_path)
     st.id = str(uuid.uuid4())
     ev = st.sample_event(s.sample(JOB_PID, 60))
@@ -541,12 +547,13 @@ async def test_one_round_serves_every_agent_of_the_process_and_reads_the_node_on
         st = _steward(tmp_path)
         st.parent = 5000 + i
         sts.append(st)
-    threads_before = {t.ident for t in threading.enumerate()}
+    serving: list[int] = []
+    real_sample = s.sample
+    monkeypatch.setattr(s, "sample", lambda *a: serving.append(cp.rounds_of(s).serving()) or real_sample(*a))
     got = await asyncio.gather(*(cp.sampled(s, st, 60.0) for st in sts))
     assert sum(1 for g in got if "sample" in g["unknown"]) == 0, got[:3]
     assert len(reads) == 1                                     # the node, once for all 32
-    started = [t for t in threading.enumerate() if t.name == "hpcb-sample" and t.ident not in threads_before]
-    assert len(started) <= 1
+    assert len(serving) == 32 and max(serving) <= cp.SAMPLE_THREADS   # never more threads at it than slots
     _no_sample_threads()
 
 
@@ -610,3 +617,63 @@ def test_on_linux_sampled_runs_off_the_event_loop_and_returns_numbers(tmp_path):
     st.parent = os.getpid()
     got = asyncio.run(cp.sampled(cp.NodeSampler(which=lambda _n: None), st, 60.0))
     assert got["period_s"] == 60.0 and "sample" not in got["unknown"] and got["ncpu"]
+
+
+# ---- review round 2: never another job's GPUs --------------------------------------------------------------------------
+
+FOUR = "".join(f"{i}, GPU-{i:04d}, {10 * (i + 1)}, {i}, 81920\n" for i in range(4))   # a node's 4 GPUs, all listed
+
+
+def _slice(tmp_path, env):
+    """A job holding 2 of the node's 8 CPUs (a slice: other jobs may share the node) on a site whose nvidia-smi lists
+    every GPU of the node (devices not constrained), its cgroup the steward process's own."""
+    s, proc, job, *_ = _world(tmp_path, me_line=V2_LINE, gpus=FOUR, env=env)
+    _w(proc / "stat", _stat(100, 900, cpus=8))
+    _w(job / "cpuset.cpus.effective", "2-3\n")
+    s._stat = s._cpu_times()
+    return s
+
+
+@pytest.mark.parametrize(("env", "want"), [
+    ({"CUDA_VISIBLE_DEVICES": "1,3"}, [20.0, 40.0]),                        # by index
+    ({"CUDA_VISIBLE_DEVICES": "GPU-0002"}, [30.0]),                         # by UUID
+    ({"SLURM_JOB_GPUS": "0"}, [10.0]),                                      # Slurm's own, where CUDA's is unset
+    ({"CUDA_VISIBLE_DEVICES": "2", "SLURM_JOB_GPUS": "0,1"}, [30.0]),       # CUDA's first
+])
+def test_a_slice_gets_only_the_gpus_the_scheduler_gave_its_job(tmp_path, env, want):
+    got = _slice(tmp_path, env).sample(JOB_PID, 60)
+    assert [g["util"] for g in got["gpus"]] == want and "gpu" not in got["unknown"]
+    assert all(set(g) == {"util", "mem", "total"} for g in got["gpus"])   # its index and UUID are never sent
+
+
+@pytest.mark.parametrize("env", [{}, {"CUDA_VISIBLE_DEVICES": "MIG-1c2d"}, {"CUDA_VISIBLE_DEVICES": "0,7"}])
+def test_a_slice_whose_devices_cannot_be_told_sends_no_gpu_and_says_unknown(tmp_path, env):
+    """No device list, a MIG device, or a name no row answers to: the GPUs listed may be other jobs' — none is sent,
+    and `gpu` is unknown."""
+    got = _slice(tmp_path, env).sample(JOB_PID, 60)
+    assert got["gpus"] is None and "gpu" in got["unknown"]
+
+
+@pytest.mark.parametrize("value", ["", "NoDevFiles", "-1"])
+def test_a_job_given_no_gpu_sends_none_and_nothing_unknown(tmp_path, value):
+    got = _slice(tmp_path, {"CUDA_VISIBLE_DEVICES": value}).sample(JOB_PID, 60)
+    assert got["gpus"] is None and "gpu" not in got["unknown"]
+
+
+def test_a_job_holding_every_cpu_of_its_node_holds_every_gpu(tmp_path):
+    """No device list (a site that sets none), but the job's CPUs are all the node's: no other job can be there."""
+    s, proc, job, *_ = _world(tmp_path, me_line=V2_LINE, gpus=FOUR)
+    _w(proc / "stat", _stat(100, 900, cpus=8))
+    _w(job / "cpuset.cpus.effective", "0-7\n")
+    s._stat = s._cpu_times()
+    got = s.sample(JOB_PID, 60)
+    assert [g["util"] for g in got["gpus"]] == [10.0, 20.0, 30.0, 40.0] and "gpu" not in got["unknown"]
+
+
+def test_the_job_s_gpu_past_the_first_sixteen_listed_is_found(tmp_path):
+    many = "".join(f"{i}, GPU-{i:04d}, {i}, 1, 2\n" for i in range(24))
+    s, proc, job, *_ = _world(tmp_path, me_line=V2_LINE, gpus=many, env={"CUDA_VISIBLE_DEVICES": "20"})
+    _w(proc / "stat", _stat(100, 900, cpus=8))
+    _w(job / "cpuset.cpus.effective", "2-3\n")
+    got = s.sample(JOB_PID, 60)
+    assert [g["util"] for g in got["gpus"]] == [20.0]
