@@ -5,6 +5,22 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **A job another hpc-bridge session started is named as one, not "not started by hpc-bridge"** (#392: 0.1.35 on
+  Anvil, 0.1.36 on Polaris; vault `Modules/jobs.md`). The budget's count of jobs this server's ledger does not have
+  called every one "not started by hpc-bridge" and offered `exclude_jobs` for it, including another session's
+  `submit_job` job (`hpcb-job-…`) and the Globus Compute pilot blocks earlier sessions' endpoints started. They are now
+  named by their scheduler name: "an hpc-bridge job from another session, not in this ledger" and "a Globus Compute
+  endpoint's block (likely hpc-bridge's, from another session)". They are still counted, since they bill the same
+  account, and no notice offers to exclude them.
+- **A new PBS budget no longer counts two weeks of finished jobs** (#392; vault `Modules/meter.md`). With nothing of
+  the user's running, no job shows how qstat prints its times, and the meter cut nothing: every job still in
+  `qstat -x`'s history counted against a new budget until one of its jobs ran. It now counts back 26 hours before the
+  budget opened (`meter.ZONE_MARGIN_S`: time zones run from UTC−12 to UTC+14), so a job that ran inside the budget is
+  never dropped, whatever zone qstat printed it in. Once a job is running, only what ran since the open counts, as
+  before. The notice says why finished jobs count while nothing is running. An ended job in the budget's figures
+  carries `clock_unchecked` when it was counted this way.
+
 ## 0.1.36 — 2026-12-17 — stewards and node telemetry on by default; tool calls a person can read; Perlmutter, Aurora, Sophia and DeltaAI join the registry; terms in the allocation's own unit
 
 **Upgrading: stewards and node telemetry are now on by default.** Your first Globus login after upgrading shows ONE

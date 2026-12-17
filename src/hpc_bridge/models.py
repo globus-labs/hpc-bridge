@@ -463,8 +463,13 @@ class UnledgeredJob(BaseModel):
     `taken_for_block` (with `session_block`), a Globus Compute pilot taken for it while its job is not known (it is
     starting, or up with no worker naming its job yet) — another of the account's may be counted so, never one of the
     session's left out; `other_session_block`, another hpc-bridge session's block on this endpoint (its block record:
-    an earlier session's, or a concurrent live one's). `unit`: what its figures count; one in another unit than its
-    envelope's is never added to it, nor converted, and the envelope admits nothing while it can bill."""
+    an earlier session's, or a concurrent live one's). A job whose `name` says it is hpc-bridge's though no ledger here
+    has it (`hpcb-job-…`: another server's; `parsl.Globus…`: a Globus Compute endpoint's block, likely hpc-bridge's) is
+    named so, counted, and never offered for exclusion (#392). `unit`: what its figures count; one in another unit than
+    its envelope's is never added to it, nor converted, and the envelope admits nothing while it can bill.
+    `clock_unchecked`: an ended job the reading counted while no running job had checked the scheduler's clock (PBS with
+    nothing running): it may have ended up to 26 h before the envelope opened (meter.ZONE_MARGIN_S) — over, never
+    under; once a job runs, only what ran since the open counts."""
 
     native_id: str
     name: str | None = None
@@ -475,6 +480,7 @@ class UnledgeredJob(BaseModel):
     taken_for_block: bool = False
     other_session_block: bool = False
     unit: str | None = None
+    clock_unchecked: bool = False
 
 
 class JobInfo(BaseModel):
