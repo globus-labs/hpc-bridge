@@ -26,7 +26,9 @@ installed plugin only when that version changes); git tags mark releases.
     server's flag). A memory asked, more cores, whole nodes, an exported handoff and jobs are untouched. A server
     restarted with the flag flipped takes its block record over with the memory it was sent with (a pin in the
     session's config, `stewards.MEM_KEY`, never sent), so the config stays byte for byte the record's — one block,
-    never a second user endpoint (review round 3);
+    never a second user endpoint (review round 3). The pin is resolved before the spend question, so the question,
+    the yes, the wire and the steward's placement read the same memory; a switch of terms, a reap or a rejected
+    request clears it (review round 4);
   - the floors were GB compared with the one-decimal GB the terms say a default in, so Delta's 1000 MB a core read 0.9
     GB and a one-core Delta job could not carry its node's steward process → the floors are the scheduler's MB
     (`STEWARD_MIN_MEM_MB` = 1000: the user's "1 GB", which a site's 1000 or 1024 MB a core meets) and the rule reads

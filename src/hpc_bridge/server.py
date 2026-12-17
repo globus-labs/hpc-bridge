@@ -892,6 +892,9 @@ async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
         return None   # …or the spend question the reap's finding asks
     if app.login_flow is not None and await asyncio.to_thread(app.login_flow.login_required):
         return None   # …or LoginNeededError (the login gate runs, and the pass after it prepares)
+    # the block memory the yes will send (a record it takes over, its memory as sent; else the server's own): the
+    # placement reads the config the block will have (review round 4 of PR #383: a stale pin had placed `small`)
+    stewards.set_mem(after, stewards.pin_for(app, after))
     return await stewards.prepare_block(app, shape, after, confirm_spend=confirm_spend, changes=after != now)
 
 
@@ -2320,7 +2323,7 @@ async def _stop_mep(app: AppCtx, eid: str | None) -> EndpointStatus:
                 ref = stewards.facility_box(app, eid, rt.user_endpoint_config)
                 refs += [ref] if ref is not None else []
             # marked before the lock goes: a confirmation while end() is out takes another key (another user
-            # endpoint), so no check of it is ever answered by the block being ended (stewards.facility_reattach)
+            # endpoint), so no check of it is ever answered by the block being ended (stewards.facility_take)
             stewards.mark_ending(app, refs)
             warmth._drop_compute_shape_locked(app)  # its spend stays in the session total (app.released_spend)
         out = _mep_stop_answer(app, eid, current, lost)

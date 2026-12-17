@@ -576,7 +576,7 @@ def _matched(app: AppCtx, b: EarlierBlock, uec: dict) -> tuple[bool, dict[str, s
 
     A facility endpoint's record (`b.mep`): its key is one per session and terms, so the same terms are not the same
     user endpoint. The config it would send carries the key the block request will actually be sent with
-    (`stewards.facility_send_key`, the one answer warmth._fresh_block also sets it by: the key a block still up keeps,
+    (`stewards.facility_send`, the one answer warmth._fresh_block also sets it by: the key a block still up keeps,
     else the record of this session taken over — its own first —, else a fresh one), and only the record that key
     makes it is b's (`stewards.facility_reaches`); any other block on the same terms is a second block, which must_ask
     names."""
