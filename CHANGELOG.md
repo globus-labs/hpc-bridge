@@ -537,9 +537,9 @@ telemetry off alone. Every field is listed under Changed below and in
   `ledger.md`, `node_install.md`, `stewards.md`, `config.md`, `Reference/Configuration.md`; `counterpart.NodeSampler`,
   `JobSteward.take_samples`, `telemetry.py`, `dashboard.py`; proof `tests/test_telemetry_node.py` — also run in the
   fake node image on Linux —, `tests/test_telemetry.py`, `tests/test_dashboard.py`, and
-  `tests/test_steward_exchange.py`'s telemetry test against Academy's own exchange). Off by default behind ONE flag,
-  `HPC_BRIDGE_TELEMETRY` (read once by `config.telemetry()`, `AppCtx.telemetry`), which rides
-  `HPC_BRIDGE_STEWARDS`. Old → new, with it on:
+  `tests/test_steward_exchange.py`'s telemetry test against Academy's own exchange). Behind ONE flag,
+  `HPC_BRIDGE_TELEMETRY` (read once by `config.telemetry()`, `AppCtx.telemetry`), which rides `HPC_BRIDGE_STEWARDS`:
+  on by default since 2026-12-16 (Changed, below). Old → new, with it on:
   - a steward sampled no resource use (liveness and process state only) → once a minute it pushes a `sample` into its
     record's existing mailbox: the node's CPU, memory and load (/proc), its job's cgroup (CPU cores in use, its CPUs,
     memory and its limit, OOM kills; v2 and v1, only at the job's own level — Slurm's `job_<id>`, PBS's job-id
@@ -794,7 +794,7 @@ telemetry off alone. Every field is listed under Changed below and in
     `phase · swarm_id · handle · node` → `summary · phase · handle · node` (each with no `reason`; with one, it comes
     third); every other answer gains `summary` first and keeps its order.
 - **Stewards, step 6: rotation, one shared steward process per node, and an agent run again after a 403 (behind
-  `HPC_BRIDGE_STEWARDS`, default off)** (vault `Planned/Stewards.md` §15, `Modules/stewards.md`,
+  `HPC_BRIDGE_STEWARDS`, on by default since 2026-12-16)** (vault `Planned/Stewards.md` §15, `Modules/stewards.md`,
   `Modules/counterpart.md`; `src/hpc_bridge/stewards.py`, `counterpart.py`, `jobs.py`, `ledger.py`, `server.py`,
   `config.py`; proof `tests/test_stewards_step6.py`, `tests/test_steward_exchange.py`, `tests/test_stewards.py`; fake
   cells `steward_rotation`, `steward_shared_node`). With the flag off every config, wire hash, script and answer is
@@ -936,7 +936,8 @@ telemetry off alone. Every field is listed under Changed below and in
     as `<unloggable record>`. The credential is written beside and put in place (`os.replace`), and a missing or
     blank file reads as "not yet" (the token held is kept). A second `end()` leaves `cancel: sent`. A heartbeat takes
     its `seq` under the send lock and is pushed outside it, so an `exit` never waits behind one.
-- **A steward beside each `submit_job` job on an SSH route, behind `HPC_BRIDGE_STEWARDS` (default off)** (vault
+- **A steward beside each `submit_job` job on an SSH route, behind `HPC_BRIDGE_STEWARDS` (on by default since
+  2026-12-16)** (vault
   `Modules/stewards.md`, `Planned/Stewards.md` step 3; `src/hpc_bridge/stewards.py`, `config.py`, `context.py`,
   `server.py`, `jobs.py`, `ledger.py`, `exchange.py`, `login.py`, `swarm_sched.py`, `catalog/entry.py`,
   `facility/remote.py`, the Anvil seed; proof `tests/test_stewards.py`). A steward is the node program's second role:
@@ -1063,9 +1064,9 @@ telemetry off alone. Every field is listed under Changed below and in
     still `queued` (squeue lists the job before sacct does), so the cells read the scheduler's state; on the fake PBS
     the session's queue is the probe's `debug`, so `steward_no_exchange` names the queue it holds; and PBS runs a killed
     mom's job again once the mom is back (its qdel cannot reach the mom before), so a later run's steward is allowed.
-- **Stewards on facility endpoints — the session's block and campaign pools — behind `HPC_BRIDGE_STEWARDS` (default
-  off)** (the job stewards' step 5; vault `Planned/Stewards.md` step 5 and its addendum, `Modules/stewards.md`,
-  `counterpart.md`, `node_install.md`, `pool.md`, `facility-mep.md`, `server.md`; `src/hpc_bridge/stewards.py`,
+- **Stewards on facility endpoints — the session's block and campaign pools — behind `HPC_BRIDGE_STEWARDS` (on by
+  default since 2026-12-16)** (the job stewards' step 5; vault `Planned/Stewards.md` step 5 and its addendum,
+  `Modules/stewards.md`, `counterpart.md`, `node_install.md`, `pool.md`, `facility-mep.md`, `server.md`; `src/hpc_bridge/stewards.py`,
   `counterpart.py`, `node_install.py`, `facility/mep.py`, `warmth.py`, `server.py`, `notices/stop.py`, `pool.py`,
   `ledger.py`; proof `tests/test_stewards_mep.py`, `tests/test_steward_live_check.py`). A facility's multi-user endpoint
   gives hpc-bridge no login shape and no cancel channel. Old → new, with stewards on:

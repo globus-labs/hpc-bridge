@@ -232,6 +232,15 @@ async def test_with_the_default_on_a_test_built_app_places_no_steward_and_reache
     got = await stewards.place(app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
     assert got == stewards.Placement(None, "consent")
     assert app.exchange is None   # never connected
+    # ...and a mailbox an earlier session made, read with no token: one line of why, no call, no prompt (#378's B1)
+    from hpc_bridge import batch, exchange
+
+    led = batch.ledger_of(app)
+    led.add_steward_box("job", "job-0123456789ac", mailbox=str(uuid.uuid4()), why_none=None, now=time.time(),
+                        exchange=exchange.DEFAULT_URL)
+    assert await stewards.read(app, "job", "job-0123456789ac") is False
+    assert led.steward_box("job", "job-0123456789ac")["read_error"] == "not read: no exchange token here (consent)"
+    assert app.exchange is None
 
 
 async def test_a_background_loop_whose_cancel_was_swallowed_ends_instead_of_waiting_out_its_tick(monkeypatch):
