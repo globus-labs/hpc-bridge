@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -484,6 +485,21 @@ def _state(pid: int) -> str:
     return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
 
 
+def _children(pid: int) -> list[int]:
+    table = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True).stdout
+    return [int(a) for a, b in (ln.split() for ln in table.splitlines()) if int(b) == pid]
+
+
+def _kill_all(*pids: int) -> None:
+    """A test's cleanup: each pid once — one may be gone by now (ended, or KILLed and already reaped: a CI runner's
+    init reaps an orphan at once), which is no failure of the test."""
+    for pid in dict.fromkeys(pids):
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+
+
 def _counting_ps(tmp_path: Path, *, fail_table_from: int | None = None, fail_identity: bool = False) -> Path:
     """A `ps` of our own (a wrapper in tmp, calling the real one): the full-table reads (`-A`) from the n-th on fail,
     or the identity read (`-o uid= -o args=`) fails — a transient failure, as a /proc read cut or EAGAIN would be."""
@@ -520,25 +536,30 @@ def test_a_table_read_that_fails_after_the_term_never_says_done_nor_leaves_the_w
     # what is left may still run (PARTIAL) — or, when the failure came before the TERM, nothing was killed (FAILED)
     root = tmp_path / "s"
     k, = _keys(1)
-    p = _start(root, "watch", k, f"bash -c \"trap '' TERM; sleep 409; : hpcb-t-stubborn2-{k}\"")
+    mark = f"hpcb-t-stubborn2-{k}"
+    p = _start(root, "watch", k, f"bash -c \"trap '' TERM; sleep 409; : {mark}\"")
     fake = _counting_ps(tmp_path, fail_table_from=3)    # two freeze rounds read; the first read after the TERM fails
+    stubborn: list[int] = []
     try:
         _wait_file(root / "sessions" / "watch" / "results" / k / "pid")
-        time.sleep(0.5)
+        # the whole tree up — its leaf, the `sleep 409`, runs and nothing forks after it — so the stop's two freeze
+        # rounds read the same tree and its third table read is the first after the TERM, whatever the load
+        t0 = time.monotonic()
+        while not ((stubborn := [x for x in _pids_with(mark) if x != p.pid]) and _children(stubborn[0])):
+            assert time.monotonic() - t0 < 10, "the command never started"
+            time.sleep(0.05)
+        stubborn += _children(stubborn[0])
         env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ.get('PATH', '')}"}
         verdict = _stop(root, "watch", k, env=env)
-        assert verdict is not None and verdict[0] in ("partial", "failed"), verdict
-        time.sleep(0.5)
-        if verdict[0] == "partial":
-            assert p.wait(timeout=10) != 0                     # the wrapper: KILLed, not left stopped
-        else:
-            assert p.poll() is None and "T" not in _state(p.pid)
-        for pid in _pids_with(f"hpcb-t-stubborn2-{k}"):        # whatever is left runs, never frozen
-            assert "T" not in _state(pid)
+        # what is left after the TERM is not known: never DONE
+        assert verdict is not None and verdict[0] == "partial", verdict
+        # the wrapper, frozen since its identity was proven, KILLed without a re-read — never left stopped
+        assert p.wait(timeout=10) == -signal.SIGKILL
+        # what ignored the TERM runs on, resumed with the tree — never left frozen (it is what PARTIAL warns of)
+        assert all((st := _state(pid)) and "T" not in st for pid in stubborn), [_state(pid) for pid in stubborn]
     finally:
         _reap(p)
-        for pid in _pids_with(f"hpcb-t-stubborn2-{k}") + _pids_with("sleep 409"):
-            os.kill(pid, 9)
+        _kill_all(*stubborn, *_pids_with(mark))
     from hpc_bridge.notices.outcomes import cancelled_words
     assert "may still be running" in cancelled_words("partial")
 
@@ -592,8 +613,7 @@ def test_what_a_term_handler_starts_during_the_grace_is_ended_too(tmp_path):
         assert not _pids_with(mark)
     finally:
         _reap(p)
-        for pid in _pids_with(mark):
-            os.kill(pid, 9)
+        _kill_all(*_pids_with(mark))
 
 
 @pytest.mark.skipif(not _SWEEPS, reason="the key sweep reads /proc (a login node's Linux)")
@@ -614,8 +634,7 @@ def test_a_child_whose_parent_ends_during_the_grace_is_found_by_the_key(tmp_path
         assert not _pids_with(mark)
     finally:
         _reap(p)
-        for pid in _pids_with(mark):
-            os.kill(pid, 9)
+        _kill_all(*_pids_with(mark))
 
 
 def test_a_daemon_the_command_left_before_the_stop_is_left(tmp_path):
@@ -637,8 +656,7 @@ def test_a_daemon_the_command_left_before_the_stop_is_left(tmp_path):
         assert _pids_with(mark)
     finally:
         _reap(p)
-        for pid in _pids_with(mark):
-            os.kill(pid, 9)
+        _kill_all(*_pids_with(mark))
 
 
 def _fake_scheduler_client(tmp_path: Path, *, ignores_term: bool) -> Path:
