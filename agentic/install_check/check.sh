@@ -35,9 +35,12 @@ nf=$(jq -r '.facilities | length' <<<"$out" 2>/dev/null || echo 0)
 
 # the skill, installed where Codex and Pi look (~/.agents/skills) and where Hermes looks (~/.hermes/skills)
 for d in "$HOME/.agents/skills/driving-hpc" "$HOME/.hermes/skills/driving-hpc"; do
-  mkdir -p "$d" && curl -fsSL "https://raw.githubusercontent.com/globus-labs/hpc-bridge/${REF}/skills/driving-hpc/SKILL.md" -o "$d/SKILL.md"
+  mkdir -p "$d" && for f in SKILL.md reach.md; do
+    curl -fsSL "https://raw.githubusercontent.com/globus-labs/hpc-bridge/${REF}/skills/driving-hpc/$f" -o "$d/$f"
+  done
 done
-[[ -s "$HOME/.agents/skills/driving-hpc/SKILL.md" ]] && pass "skill: downloaded" || fail "skill: download"
+[[ -s "$HOME/.agents/skills/driving-hpc/SKILL.md" && -s "$HOME/.agents/skills/driving-hpc/reach.md" ]] \
+  && pass "skill: downloaded (SKILL.md + reach.md)" || fail "skill: download"
 
 # 3. Pi: add with direct exposure (the default `codemode` hides the tools from the model), then a 300 s timeout
 export PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0

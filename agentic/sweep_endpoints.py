@@ -15,10 +15,13 @@ Scope — deliberately narrow, the identity is the maintainer's own:
 Dry-run by default: prints exactly what it would do. `--apply` executes. Run from the repo root:
     uv run --extra integration python agentic/sweep_endpoints.py            # plan
     uv run --extra integration python agentic/sweep_endpoints.py --apply    # do it
+    … --runid 1797445159-99245 --runid …   # only these runs' records and managers (other sessions' runs untouched)
+    … --project hpcb-value                 # a fake stack of its own (HPCB_FAKE_PROJECT): its login containers
 """
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shlex
 import subprocess
@@ -26,9 +29,12 @@ import sys
 
 KEEP = {"globus-cluster-mep", "hpc-bridge-anvil", "hpc-bridge-aurora", "hpc-bridge-globus1", "hpc-bridge-midway3"}
 FAKE_LOGIN_CONTAINERS = ("hpcb-fake-login-1", "hpcb-fake-login02-1")
+ONLY: set[str] = set()   # --runid: the only harness records (and managers) this sweep may touch, by name
 
 
 def _harness_record(name: str) -> bool:
+    if ONLY:
+        return name in ONLY
     return name.startswith("hpc-bridge-fake-") or name == "hpc-bridge-dev"
 
 
@@ -43,12 +49,12 @@ def _manager_name(args: str) -> str | None:
     return m.group(1) if m else None
 
 
-def sweep_fake_managers(apply: bool) -> None:
+def sweep_fake_managers(apply: bool, containers: tuple[str, ...] = FAKE_LOGIN_CONTAINERS) -> None:
     """Kill orphaned HARNESS managers in the fake login containers — by PID, and only those whose endpoint name is a
     harness record. The `mep` profile runs two root facility MEPs (`hpcb-mep-strict`, `hpcb-mep-open`) in the same
     container for its whole life; a blanket `pkill -f 'Globus Compute Endpoint'` killed them too (2026-09-22)."""
     print("== fake login containers: orphan endpoint managers ==")
-    for c in FAKE_LOGIN_CONTAINERS:
+    for c in containers:
         rc, ps = _docker(c, "ps -eo pid=,user=,etime=,args= | grep 'Globus Compute Endpoint' | grep -v grep")
         if rc not in (0, 1):
             print(f"  {c}: not reachable ({ps[:80]}) — skipped")
@@ -113,11 +119,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--apply", action="store_true", help="execute (default: dry-run plan)")
     ap.add_argument("--records-only", action="store_true", help="skip the fake-container manager sweep")
+    ap.add_argument("--runid", action="append", default=[],
+                    help="only this run's record and manager (hpc-bridge-fake-<runid>); repeat for several")
+    ap.add_argument("--project", default=os.environ.get("HPCB_FAKE_PROJECT") or "hpcb-fake",
+                    help="the fake stack whose login containers to sweep (HPCB_FAKE_PROJECT)")
     args = ap.parse_args()
+    ONLY.update(f"hpc-bridge-fake-{r}" for r in args.runid)
     if not args.apply:
         print("DRY RUN — pass --apply to execute\n")
     if not args.records_only:
-        sweep_fake_managers(args.apply)
+        sweep_fake_managers(args.apply, (f"{args.project}-login-1", f"{args.project}-login02-1"))
     sweep_records(args.apply)
     return 0
 

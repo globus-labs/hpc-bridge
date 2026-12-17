@@ -5,7 +5,168 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+**Upgrading: stewards and node telemetry are now on by default.** Your first Globus login after upgrading shows ONE
+extra consent page, for the Academy exchange. Each job and block hpc-bridge starts then runs a small steward process
+(about 80 MB) that reports to the hosted exchange its start, a heartbeat, its exit and, about once a minute, the job's
+CPU, memory and GPU use: a per-minute record of each job, linked on the exchange to your Globus identity. It never sends
+file contents, command output or credentials. `HPC_BRIDGE_STEWARDS=0` turns both off; `HPC_BRIDGE_TELEMETRY=0` turns
+telemetry off alone. Every field is listed under Changed below and in
+[docs/user/stewards.md](docs/user/stewards.md).
+
 ### Fixed
+- **A reconnect to a loaded login node keeps the check wait its runner learnt** (#379: Polaris personal route, 0.1.35,
+  a login node at load ~336; vault `Modules/runner.md`, `warmth.md`, `Concepts/Warmth, the canary & cold-start.md`;
+  proof `tests/test_issues_373_379_387.py`). Old → new: the learnt wait below (#367, #368) lived in the login runner,
+  and every `connect_facility` re-binds and builds new runners. So a connect's own check waited the base 8 s and
+  missed on a node whose checks answer in ~9 s. That happened even right after run_shell had learnt the wait, and the
+  connect's "ensure_endpoint_up(shape='login', wait_s=60) … then call connect_facility again" never ended → what a
+  login runner learnt, and its worker's last proof of life, are kept by endpoint id when the runner is closed
+  (`GlobusRunner.learnt`, `AppCtx.check_learning`, `warmth._retire_runner`). The next login runner on the same endpoint
+  starts from them (`GlobusRunner.carry`, `warmth._runner_for`). They are dropped when hpc-bridge starts that endpoint
+  afresh, since its worker is then a new one. A billed shape keeps its fixed wait. (Review round 1: the learnt wait
+  always carries over, since it is the node's. The proof of life carries over only for the same worker: a runner
+  sending the same config, i.e. the same user endpoint (`LoginLearning.key`), with a proof newer than the endpoint's
+  last start (`AppCtx.worker_since`). That start is stamped at a fresh start, right after the bootstrap and before
+  anything that can raise, and at a repair's restart of the manager. A runner whose result stream is being renewed
+  hands on no proof, a host sleep voids every kept one (`note_wake`), and a teardown forgets the endpoint's entry.
+  Before this, a new runner could get the proof of a worker it no longer talked to, and learn a worker's start as the
+  node's answer time. Review round 2: a repair stamps the workers as started when its task is made, so a call
+  cancelled meanwhile and a re-bind that drops the task unread still void the old proof; a `renew` with no Executor
+  voids the runner's carried proof. Known limit: a worker change hpc-bridge cannot see — another process restarting
+  the manager, a new Globus identity on the same endpoint — still carries the old proof; vault `Modules/runner.md`.) #373 (whole-node PBS placement) and
+  #387 (the PBS meter's read of a long history) were already fixed here by #369, #372 and #376. The same file
+  reproduces each at the issue's own numbers (`select=10:ncpus=32` with `place=excl` alone; 27 jobs of history, 2,272
+  lines, through the SDK's 2,001-line cut). Each test fails on v0.1.35 and passes now.
+- **Stewards are no longer quietly absent from common small jobs and blocks** (the live stewards sweep's dry run, PR
+  #382; vault `Planned/Stewards.md` §16, `Modules/stewards.md`, `resources.md`, `sizing.md`, `node_install.md`; proof
+  `tests/test_steward_floors.py`, `tests/test_steward_floors_r1.py`). Old → new:
+  - a block's own steward process needed 4 GB a node, so every one-core block was `small` (Anvil's facility route's
+    default block of one core, 1896 MB, included) → a block needs a job's floor beside its own worker pool,
+    `stewards.BLOCK_MIN_MEM_MB` = 1000 + `sizing.pool_mb(2)` = 1456 MB: one core of Anvil gets a steward; one core
+    holding only 1000 MB would stay `small` (~544 MB beside the pool, where the ~80 MB steward would be ~15 %; a
+    steward must not push the user's work into OOM);
+  - (the user's call, 2026-12-16) **with stewards on**, Delta's and Expanse `shared`'s blocks that ask no memory ask
+    **2000 MB** where their cores' default is less (one core), and only where the block's rate is SHOWN the same
+    (`PartitionShape.block_memory_mb`, `resources.with_block_memory`; a rate not known adds nothing — Expanse's
+    `debug`, its node not described — and an enforced per-core share adds nothing): a one-core block there holds its
+    steward, and the terms say the real request ("2000 MB" on the personal routes, sent as `--mem=2000M`; "2 GB" on
+    Delta's facility route, whose template takes whole GB). Free there: on Delta's GPU partitions the GPU outweighs it
+    (MAX_TRES); on `cpu` 2000 MB bills exactly one core's 1000 — 2 GB would bill 1024, so the facility route's `cpu`
+    adds none; on Expanse `shared` 2000 MB bills 3516 against a core's 3600. With stewards off every block, its terms
+    and its facility config are what they were (`stewards.bind_facility` sets each facility's `block_memory` from the
+    server's flag). A memory asked, more cores, whole nodes, an exported handoff and jobs are untouched. Known
+    limit: a server restarted with the stewards flag flipped asks before a new block, names the earlier open block
+    (which idles out), and does not take it over: the block memory differs. The same, with stewards on, on an upgrade
+    from 0.1.35, whose blocks asked no memory (with stewards off the wire is main's, so its block is taken over as
+    before);
+  - the floors were GB compared with the one-decimal GB the terms say a default in, so Delta's 1000 MB a core read 0.9
+    GB and a one-core Delta job could not carry its node's steward process → the floors are the scheduler's MB
+    (`STEWARD_MIN_MEM_MB` = 1000: the user's "1 GB", which a site's 1000 or 1024 MB a core meets) and the rule reads
+    the exact memory (`stewards.node_memory_mb`, `resources.default_memory_mb`); a block reads the memory its wire
+    sends. `STEWARD_MIN_MEM_GB` and `BLOCK_MIN_MEM_GB` are gone; `footprint_ok(…, floor=)` is now `block=`; the
+    test-only `HPC_BRIDGE_STEWARD_TEST_HOST_GB` counts GB of 1000 MB;
+  - Expanse's partitions stated no memory a core, so a job's memory there was unknown and counted as small → `shared`
+    and `debug` say `mem_per_core_mb: 1000`, from SDSC's Expanse user guide ("Each standard node core will be allocated
+    1 GB of memory"); a slice's terms there now say its default memory too. **`shared` now carries its billing
+    weights** (`cpu: 3600`, `mem_gb: 1800`, `max_tres`: read live 2026-12-12, and SDSC's "the number of cores or the
+    fraction of the memory requested, whichever is larger"), so its terms quote SU and count a memory: one core and
+    16 GB is 8 SU an hour, never 1 (review round 2) — and say memory adds no cores (`max_mem_per_core_known`: the
+    guide's example runs `--ntasks-per-node=8 --mem=40G` "using 8 cores and 40 GB of memory"), and its node's memory,
+    243.3 GB (the guide's "Max. available memory per compute node --mem = 249208M"), so a whole node, or a size the
+    partition decides, is priced again (128 SU an hour; review round 3). A whole node of `shared` is still over its
+    QOS cap of 127 cores: priced, it never starts (jobs' `whole_node` path does not check that cap — on main too).
+    `debug`'s node is not described, so it carries neither;
+  - a block derived from a batch's rows held its defaulted memory to its cores' share in whole GB rounded DOWN: one row
+    on Expanse (now that its memory a core is known) or Delta was 2 cores and 1 GB, under the 2000 MB its cores get by
+    default, and a row using its ~1 GB was OOM-killed (review round 1) → a derived block never asks less than its
+    cores' own default; where memory could add cores it is held to exactly their share, in MB (`--mem=<MB>M`), and
+    where the partition adds none (Delta) it is not held at all. A facility's template takes whole GB, so there it is
+    still rounded down where memory could add cores (Anvil's facility route: up to 1023 MB under the default). Where
+    memory bills by itself, summed (DeltaAI, whose per-GPU default memory is not modelled), it is held as before, so
+    no derived block's quote moves anywhere in the registry (review round 2; the reviewer's sweep is a test). A memory
+    past hundredths of a GB is said as its MB (`resources.memory_words`);
+  - a facility block under 4 GB a node would now carry a steward, and its lay-down builds the node program's venv
+    (academy-py, ~100–300 MB while it runs) in the block's own allocation where the facility home has none → under
+    `stewards.BUILD_MIN_MEM_MB` (4096) a facility block gets a steward only where the home's venv is known ready —
+    this process's lay-down said so, or the ledger does for this build (new table `steward_home`) — otherwise none,
+    `why_none` `small_install`, and that block sends a CHECK-ONLY lay-down (`node_install.home_ready`: nothing written
+    or built). Once the home is built, its answer lands in the ledger and the next fresh placement on the endpoint —
+    this server's or a later one's — carries a steward (review round 2);
+  - the ALCF routes named no proxy, so their stewards tried directly and were never heard (Polaris's compute nodes
+    reach nothing directly, A8) → Polaris and Crux say `node_exchange: proxy` with Aurora's `node_proxy`, on the
+    entry's compute, for BOTH routes (the user's calls, 2026-12-16): the two routes write one facility home's
+    `counterpart.json`, so a compute node's reach is the facility's — a personal route takes the entry's
+    (`CatalogEntry.route`), and the curator refuses a personal value that differs (`personal_raw_problems`).
+  - **The registry needs a re-ingest** for installed clients to see the Expanse, Delta and ALCF fields.
+- **Node telemetry: the readiness review's blockers, fixed before it ships on by default** (2026-12-16; vault
+  `Planned/Node telemetry.md` §1, §1a, §2, §4, §6, §7, `Modules/telemetry.md`, `dashboard.md`, `exchange.md`,
+  `stewards.md`, `counterpart.md`, `ledger.md`, `earlier.md`; proof `tests/test_exchange_auth.py`,
+  `tests/test_dashboard_billing.py` with `tests/dashboard_dom.js` (the page in jsdom, where `HPCB_JSDOM` names it),
+  `tests/test_exchange_pass.py`, and new cases in `tests/test_telemetry.py`, `tests/test_telemetry_node.py`). Old → new:
+  - (B1) the server's background read could start Academy's own interactive Globus login on the MCP server's stdio:
+    academy-py 1.0.0 forces `auth_method="globus"` for the hosted exchange, and with no token — or on any 403 — its
+    command-line login printed a URL to stdout (the JSON-RPC channel) and blocked on `click.prompt` from stdin, on the
+    event loop; the once-a-minute telemetry read made that unattended → no read or ask is tried without a token (it
+    says "not read: no exchange token here (consent)"), hpc-bridge's exchange client never builds a factory with no
+    token where one is needed (`exchange.NoExchangeToken`) and clears every factory's `_auth_method` (a 403 fails as a
+    403), and `exchange.guard_login` replaces Academy's `get_auth_headers` in the server process with one that refuses
+    any login (`LoginRefused`), whatever path a later Academy takes;
+  - (B2) on a shared node the node-wide numbers (`node_cpu_pct`, `load1`, `mem_used_mb`) described other users' work
+    too, in every sample → sent only where the job's own cgroup cannot be read (node-wide, `cgroup` named unknown); the
+    node's size (`ncpu`, `mem_total_mb`) still goes. The exact keys a sample can carry are listed in the vault (§1a);
+  - (B2) nothing said how to turn telemetry off (a test forbade naming the flag on the page or in the CLI) → the page's
+    footer and `hpc-bridge dashboard --help` say it (`config.TELEMETRY_OFF_WORDS`); a running node process read
+    counterpart.json once, so it sampled until its job ended after an opt-out → it reads the file again at each tick
+    when it changed (`counterpart.TelemetrySwitch`), so it stops within a minute of the next install (the next steward
+    placement on that facility after the restart) leaving the period out;
+  - (B3) the page understated what bills: an array's rate is stored per task but was shown as the whole record's (10
+    running tasks at 2.0/h read "2.0/h", the truth 20; a node's 0.2, the truth 2.0) → the record's rate is the per-task
+    rate times its tasks billing now (the meter's count; unmetered, all it may run at once — its throttle, else every
+    task; never fewer than are heard sampling); a multi-node block's rate was its stewards heard → its node count, now
+    recorded with the block (`block.nodes`; a block recorded before is "a rate not known here"); live records with no
+    steward heard, or none at all (a facility whose nodes cannot reach the exchange), were left out of "billed now" or
+    named only in the footer → each is a row, not reporting, counted at its ledger rate; a node never heard read
+    "0 … so far" → "what it billed while unknown is unknown". The demo stored the whole array's rate, hiding it → per
+    task. An array's tasks each have a current steward (it was the record's newest alone);
+  - (L1) samples were pruned only inside a read pass, so never with nothing live → an hourly timer whatever is live
+    (telemetry on or off), and the page prunes at each load; the table is bounded at `ledger.SAMPLES_MAX` rows (no
+    VACUUM: it would rewrite every session's ledger under an exclusive lock; freed pages are reused);
+  - (L2) the read loop read every live box on any endpoint, a TLS handshake each, and a read its pass cut short wrote
+    a false `read_error` → it reads only this process's bound endpoint's boxes on its own exchange, backs off a box
+    whose reads fail (to 15 min), never reads a gone mailbox again, at most 200 a pass, over ONE HTTP session
+    (`exchange.one_session`); a read cut short by what its caller had left (`stewards.READ_FAIR_S`) records nothing;
+  - (L4) a node's shared steward process took its samples on at most two threads without waiting, so array tasks
+    packed onto one node lost most of theirs (28 of 32 in the review's probe) → its agents share the process's ticks
+    and one round serves them all (`counterpart.SampleRounds`): the node read once, each job's cgroup, none lost;
+  - (L5) each sample was one ledger transaction on the event loop → a read's samples go in one transaction after it.
+  - Format changes (no migration needed): the ledger's `block` table gains `nodes` (added on open); a sample whose job
+    cgroup was read no longer carries `node_cpu_pct`, `load1` or `mem_used_mb`; the page's payload drops `unheard`.
+  - Review round 2 (proof: new cases in `tests/test_dashboard_billing.py`, `tests/test_telemetry.py`,
+    `tests/test_telemetry_node.py`, `tests/test_exchange_pass.py`, each red on the round-1 head):
+    - a record still live in the ledger whose steward had reported its end (a block up after its steward's `ending`, a
+      job running after its steward's `exit`: a requeue, `end()`, a cancel that did not take) dropped out of "billed
+      now" → what the ledger says bills decides, said "its steward reported its end; the ledger says it still bills";
+    - a metered array took the meter's last RUNNING count (1 running and 9 pending, read 10 min before, showed 2.0/h
+      where up to 20/h may bill) → as many as may run at once less what the meter counts ENDED (it only grows);
+    - the prune was one transaction on the event loop (~3 s over 300,000 expired rows, holding the write lock), and
+      ran at the bind and at a placement under `app.lock` → transactions of at most 5,000 rows, the loop free between
+      them, only from the telemetry loop's own task (which, with telemetry off, runs only while samples are kept);
+    - the opt-out words said running stewards stop after "the next steward placement" — a facility endpoint's placement
+      installs nothing — and that "no sample is kept", which holds per server → "the next install on their facility
+      (an SSH route's next steward placement, or a facility endpoint's next session block)", and "every hpc-bridge
+      server you run";
+    - on a site that does not constrain devices a sample listed every GPU of the node, other jobs' too → only the
+      job's own (`CUDA_VISIBLE_DEVICES`, else `SLURM_JOB_GPUS`; with no list, every GPU only where the job holds every
+      CPU of the node; otherwise none, `gpu` unknown). nvidia-smi is asked each GPU's index and UUID, never sent. The
+      page and `--help` now also say what a sample holds (`config.TELEMETRY_SAMPLE_WORDS`);
+    - the server's shutdown left the telemetry loop and the stewards' rotation running → cancelled; a pass's session
+      opened with no bound (holding the client's lock ~30 s against an exchange that does not answer) → within the
+      pass's budget.
+  - Review round 3: a requeued task's earlier run (`sacct -D`: NODE_FAIL, PREEMPTED) counted as an ended task (10
+    running read 9) → the counts past the array's tasks are discounted; GPUs are sent only where ownership is certain:
+    on Slurm a device list counts only where `SLURM_JOB_GPUS` or `SLURM_GPUS_ON_NODE` corroborates it, `NoDevFiles`
+    is no list, and nothing is inferred from the job's CPUs (else `gpus` null, `gpu` unknown); the opt-out words say
+    "a facility endpoint's next session block that carries a steward".
 - **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
   (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
   `notices.md`, `jobs.md`, `meter.md`, `facility-remote.md`, `connect.md`, `swarm_sched.md`, `Concepts/Warmth, the
@@ -481,6 +642,48 @@ installed plugin only when that version changes); git tags mark releases.
   teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
+- **Node telemetry, a prototype: the stewards sample their node, and `hpc-bridge dashboard` shows it** (step 7 of
+  the stewards; vault `Planned/Node telemetry.md`, `Modules/telemetry.md`, `dashboard.md`, `counterpart.md`,
+  `ledger.md`, `node_install.md`, `stewards.md`, `config.md`, `Reference/Configuration.md`; `counterpart.NodeSampler`,
+  `JobSteward.take_samples`, `telemetry.py`, `dashboard.py`; proof `tests/test_telemetry_node.py` — also run in the
+  fake node image on Linux —, `tests/test_telemetry.py`, `tests/test_dashboard.py`, and
+  `tests/test_steward_exchange.py`'s telemetry test against Academy's own exchange). Behind ONE flag,
+  `HPC_BRIDGE_TELEMETRY` (read once by `config.telemetry()`, `AppCtx.telemetry`), which rides `HPC_BRIDGE_STEWARDS`:
+  on by default since 2026-12-16 (Changed, below). Old → new, with it on:
+  - a steward sampled no resource use (liveness and process state only) → once a minute it pushes a `sample` into its
+    record's existing mailbox: the node's CPU, memory and load (/proc), its job's cgroup (CPU cores in use, its CPUs,
+    memory and its limit, OOM kills; v2 and v1, only at the job's own level — Slurm's `job_<id>`, PBS's job-id
+    directory; a shared cgroup such as `/` or slurmd's is `unknown`) and the GPUs nvidia-smi lists (only where the
+    job's cgroup is the steward process's own). Standard library only; every wait on nvidia-smi bounded (its output
+    5 s, then killed; one still there — a wedged GPU — is kept, never waited on, and no other starts while it lives;
+    backed off), a whole sample 10 s on a daemon thread of its own, at most two at once, never the executor the
+    steward's `status()`/`end()` and pushes need (the spawn and the PATH lookup themselves are not bounded: a thread
+    lost in one is one of those two), rate-limited (30 s at most often), never resent, never a
+    reason to stay up; a reader that fails says `unknown`;
+  - the facility home's counterpart.json gains `telemetry_s` (60) when the install runs with telemetry on; off, it is
+    byte for byte as before. No job script and no block config changes either way (so no wire hash, and no second
+    block);
+  - a mailbox read dropped any message that was not a steward event → it keeps a `sample` in a new ledger table,
+    `node_sample` (created on open; no existing table changes; at most 1440 a steward, 7 days), never as evidence; and
+    the server reads every live record's mailbox once a minute (bounded, the exchange only);
+  - `hpc-bridge dashboard [--state-dir] [--out] [--hours]` writes one self-contained HTML page (nothing fetched: its
+    styles, script and data inline), laid out as the **timeline wall** (the design survey's direction C, the user's
+    pick; vault `Modules/dashboard.md`; `hpc_bridge/dashboard_page/`, `telemetry.timeline`): one row per holder (job,
+    block or campaign), ordered by waste so far, each expanding to one row per node; one cell per minute across the
+    window (15 min, 1 h, 3 h), now at the right; a collapsed row shows minute by minute the share of its nodes idle
+    while billed (magenta ◐), at memory risk (amber ▲), not reporting (grey hatch, ?) and an OOM kill (red ✕); flags on
+    the left, idle while billed accrued on the right; one crosshair; a holder's heatmap and a node's small multiples in
+    a drawer; one filter row (facility, holder kind, flag). Its data: per-minute series per node from the stewards'
+    samples — a gap stays a gap, silence stays grey "unknown" — and what bills, never understated: a job's hold (its
+    worst case until metered), a campaign's from its envelope's job rows, a block's time held, each in its own unit
+    (never added across units; a rate not known is said, never 0); a record whose steward is sampling counts as billing
+    until the scheduler says it ended. The flag rules are `flags_of`'s — GPU idle while billed (on requested GPUs or
+    GPU-hour terms only), an OOM kill, memory near its limit, CPU idle while billed (never with GPUs busy or unseen),
+    silence as unknown (never "down"). `--serve` serves it on 127.0.0.1 only, to a Host header naming localhost or
+    127.0.0.1, any port (403 otherwise). It reads the ledger only;
+  - `scripts/dashboard_demo.py` shows the page with ~600 simulated nodes in 30 holders over three hours (the design
+    mockup's scripted problems), through hpc-bridge's own code (`Ledger.add_samples`: many samples in one
+    transaction); no facility.
 - **`report_issue`: an agent that meets an hpc-bridge bug drafts a GitHub issue, scrubbed, and posts it only on the
   user's yes** (the user's decisions of 2026-12-15; vault `Modules/issue_report.md`, `Reference/The MCP tools.md`,
   `Modules/server.md`, `display.md`, `models.md`, `context.md`; `issue_report.py`, `server.report_issue`,
@@ -640,6 +843,53 @@ installed plugin only when that version changes); git tags mark releases.
       an attribute itself (Java traces with `count = 3` keep their tabs);
     - a secret in a URL fragment (`#access_token=`, `#code=`) is scrubbed; `%40` makes an email only after a name
       (`%-20s%40s.txt` stays), and a PBS id never starts right after an escape (`report%202026.pdf`).
+- **No re-bind while another call is in flight, and no counted call while a re-bind is** (approved by the user
+  2026-12-16; vault `Modules/jobs.md` "The re-bind guard", `connect.md`; proof `tests/test_rebind_guard.py`). The
+  root cause of every hazard the call-scoped endpoint (above) kept catching: `connect_facility` and
+  `teardown_endpoint` could re-bind the session while another tool call was still running on the old endpoint. Old →
+  new:
+  - a `connect_facility` or `teardown_endpoint` while a call ran (`submit_job`, `open_campaign` or a stop — each for
+    its whole call, prologue included —, a `status` or `cancel` of a job or envelope, a campaign's `cancel`, a block's
+    admission; any agent's) re-bound under it, and that call's later sends were refused one by one → it answers `busy`
+    (`ConnectFacilityResult.phase` and `EndpointStatus.status` gain `busy`, reason `call_in_flight`) and changes
+    nothing: "Nothing was changed: a call on polaris (endpoint …) is still running (submit_job, started 12 s ago; it
+    blocks for at most 6 min more): call again when it ends" — the other call's tool, age and the most it can still
+    block, never its arguments.
+  - a counted call that started while a re-bind was under way bound to whatever the session held at that instant
+    (once, no endpoint at all) → it answers `busy` (`call_in_flight`) at its entry, before it sends anything:
+    submit_job and open_campaign `busy`, a block's admission and a stop `busy`, status `refused`, a cancel `refused`.
+    The words say where the re-bind takes the session and that it is not a plain retry: "a connect_facility to B,
+    moving the session from A (endpoint …), is under way (…) — nothing was sent. Once it has run, check which facility
+    the session is bound to before repeating this call: it was for A, and so was any yes the user gave for it" (after
+    a teardown: "this call needs connect_facility to A first"). A block's yes held off so, repeated on another
+    facility or route, states that facility's terms first (`AppCtx.yes_for` → `ask_again_on`, as the backstop's rule
+    does) — unless a connect's own answer has stated them to that agent since; a teardown drops it. A stop held off by
+    a teardown is told to call again (it answers down then), not to connect first. A
+    warm block's poll is not held off: a block's admission answers its early cases, which send nothing, first, and a
+    held-off one says the block as it stands (`block_state`), never "cold" for a warm one.
+  - The guard is a try-lock: the check and the entry are one synchronous step on the event loop, so no call starts
+    between a re-bind's check and its re-bind, and neither side ever waits, so nothing holds app.lock across a wait.
+    Two re-binds keep the ordering they had under app.lock (a connect queued behind another resolves again; a
+    teardown's ops refuse a connect), and a `teardown_endpoint` that only confirms a teardown under way awaits it and
+    is never busy. A re-bind refused for a call in flight, that would move the session (`connect.would_rebind`:
+    local data only, decided before any await — the session's config, the registry's offline copy, the BYO cache;
+    never a registry read; a typo, a facility with two routes and none named, or one no local data knows, would
+    not), holds NEW counted calls off for
+    `jobs.REBIND_WAIT_S` (60 s) after its last try ("… is waiting for the calls in flight to end"), so overlapping
+    calls of several agents cannot keep it out — never a stop or a cancel, which only reduce spend; the calls already
+    running finish. Not counted: a nested entry of a call already counted, the re-bind
+    tool's own call, and background tasks (batch, campaign and swarm loops, the teardown's own ops), which are
+    long-lived and would block a connect for good — a teardown that answered `tearing_down` clears the endpoint in its
+    task after the guard is released. An entry older than `jobs.IN_FLIGHT_MAX_S` (300 s plus one sync-wait, 420 s by
+    default: past the longest a tool call is built to run) is presumed stuck and blocks nothing more, so a hung call
+    cannot wedge the session — a re-bind at app.lock is kept while it waits for the lock (whoever holds it bounds
+    that wait) and bounded by `jobs.REBIND_AT_LOCK_MAX_S` from when it holds it (65 min: a first SSH bootstrap's four
+    900 s steps plus a tool call's 300 s; no call could send meanwhile anyway), and every busy answer says the most the
+    other call can still block. submit_job and open_campaign are bound to their endpoint from the server's entry when
+    one is bound, so the call-scoped endpoint, which stays the backstop, covers their prologue's sends too; an env
+    repair in the prologue (the same facility and route, a new id) is taken again at the call's own entry, as before.
+  - Not covered (unchanged): `ensure_endpoint_up`'s steward and earlier-blocks reads after a block's admission (vault
+    `Modules/jobs.md`, item 2), and the unbound campaign paths (`status('camp-…')`, the campaign loop's abort).
 - **In Claude Code's terminal, each hpc-bridge call reads as its one-line summary** (Layer 2; vault
   `Modules/display-mod.md`, `display.md` "Layer 2", `Reference/Plugin packaging.md`; `hooks/display.tsx`,
   `hooks/answer.ts`, `hooks/hooks.json`; proof `hooks/display.test.tsx` under `claude plugin test .`, on answers
@@ -701,7 +951,7 @@ installed plugin only when that version changes); git tags mark releases.
     `phase · swarm_id · handle · node` → `summary · phase · handle · node` (each with no `reason`; with one, it comes
     third); every other answer gains `summary` first and keeps its order.
 - **Stewards, step 6: rotation, one shared steward process per node, and an agent run again after a 403 (behind
-  `HPC_BRIDGE_STEWARDS`, default off)** (vault `Planned/Stewards.md` §15, `Modules/stewards.md`,
+  `HPC_BRIDGE_STEWARDS`, on by default since 2026-12-16)** (vault `Planned/Stewards.md` §15, `Modules/stewards.md`,
   `Modules/counterpart.md`; `src/hpc_bridge/stewards.py`, `counterpart.py`, `jobs.py`, `ledger.py`, `server.py`,
   `config.py`; proof `tests/test_stewards_step6.py`, `tests/test_steward_exchange.py`, `tests/test_stewards.py`; fake
   cells `steward_rotation`, `steward_shared_node`). With the flag off every config, wire hash, script and answer is
@@ -843,7 +1093,8 @@ installed plugin only when that version changes); git tags mark releases.
     as `<unloggable record>`. The credential is written beside and put in place (`os.replace`), and a missing or
     blank file reads as "not yet" (the token held is kept). A second `end()` leaves `cancel: sent`. A heartbeat takes
     its `seq` under the send lock and is pushed outside it, so an `exit` never waits behind one.
-- **A steward beside each `submit_job` job on an SSH route, behind `HPC_BRIDGE_STEWARDS` (default off)** (vault
+- **A steward beside each `submit_job` job on an SSH route, behind `HPC_BRIDGE_STEWARDS` (on by default since
+  2026-12-16)** (vault
   `Modules/stewards.md`, `Planned/Stewards.md` step 3; `src/hpc_bridge/stewards.py`, `config.py`, `context.py`,
   `server.py`, `jobs.py`, `ledger.py`, `exchange.py`, `login.py`, `swarm_sched.py`, `catalog/entry.py`,
   `facility/remote.py`, the Anvil seed; proof `tests/test_stewards.py`). A steward is the node program's second role:
@@ -970,9 +1221,9 @@ installed plugin only when that version changes); git tags mark releases.
     still `queued` (squeue lists the job before sacct does), so the cells read the scheduler's state; on the fake PBS
     the session's queue is the probe's `debug`, so `steward_no_exchange` names the queue it holds; and PBS runs a killed
     mom's job again once the mom is back (its qdel cannot reach the mom before), so a later run's steward is allowed.
-- **Stewards on facility endpoints — the session's block and campaign pools — behind `HPC_BRIDGE_STEWARDS` (default
-  off)** (the job stewards' step 5; vault `Planned/Stewards.md` step 5 and its addendum, `Modules/stewards.md`,
-  `counterpart.md`, `node_install.md`, `pool.md`, `facility-mep.md`, `server.md`; `src/hpc_bridge/stewards.py`,
+- **Stewards on facility endpoints — the session's block and campaign pools — behind `HPC_BRIDGE_STEWARDS` (on by
+  default since 2026-12-16)** (the job stewards' step 5; vault `Planned/Stewards.md` step 5 and its addendum,
+  `Modules/stewards.md`, `counterpart.md`, `node_install.md`, `pool.md`, `facility-mep.md`, `server.md`; `src/hpc_bridge/stewards.py`,
   `counterpart.py`, `node_install.py`, `facility/mep.py`, `warmth.py`, `server.py`, `notices/stop.py`, `pool.py`,
   `ledger.py`; proof `tests/test_stewards_mep.py`, `tests/test_steward_live_check.py`). A facility's multi-user endpoint
   gives hpc-bridge no login shape and no cancel channel. Old → new, with stewards on:
@@ -1071,6 +1322,104 @@ installed plugin only when that version changes); git tags mark releases.
   carry them.
 
 ### Changed
+- **The default skill is a third smaller: the reach tools' guidance is a file of its own, read only where those tools
+  are** (the value study's token audit, 2026-12-16; vault `Reference/Plugin packaging.md`, `Modules/reach.md`,
+  `Modules/server.md`; proof `tests/test_guidance.py`, `tests/test_plugin_packaging.py`,
+  `agentic/harness/test_reach_env.py`). Old → new:
+  - SKILL.md carried `run_batch`, `submit_job` and its budget envelope, `open_campaign` and `export_handoff` (~7.4k
+    tokens, a third of it) on every request, for tools a default server does not register, and agents searched for
+    them anyway (+120–130k tokens a run) → those sections are `skills/driving-hpc/reach.md`, word for word. SKILL.md
+    keeps the opt-in paragraph, which now says to read `reach.md` when the reach tools are among the agent's tools, and
+    that no search finds them otherwise. The stop's rules about batches, campaigns and handoffs stay in SKILL.md's
+    Stopping section, word for word (a stop and a teardown are always registered). SKILL.md: ~21.9k → ~15.2k tokens
+    (the audit's estimate); `reach.md` ~7.1k, read only with the reach tools on.
+  - Where `reach.md` reaches the agent: Claude Code reads it beside SKILL.md in the plugin; Codex, Pi and Hermes
+    install both files (`docs/user/other-hosts.md`, and the install check); over MCP a server with the reach tools
+    serves it as `hpcbridge://guidance/reach` (the wheel ships it beside SKILL.md); the agentic harness feeds it to a
+    reach cell's Claude-SDK operator and installs it for the CLI hosts.
+- **Tool descriptions no longer carry their docstrings' indentation** (`server._register_tools`: `inspect.cleandoc`;
+  proof `tests/test_tool_titles.py`). Before Python 3.13 every line of every description kept it: ~550 tokens over the
+  15 default tools (~900 with reach on), ~340 in the tools a run loads. The words are unchanged; Python 3.13 and later
+  already stripped it.
+- **A long wait is one call, and a sleep loop on the login shape is named for what it holds** (proof
+  `tests/test_guidance.py`). `poll_task`'s description and the skill say `wait` goes to 600 s (agents used 60–90 s and
+  polled more often than they needed to); the skill warns that a `sleep N; squeue` loop on the login shape holds its
+  one worker, which every session shares, so a `scancel` after it waits until the loop ends: look once per call, and
+  wait with `poll_task(task_id, wait=…)` or `status(id, wait_s=…)`. `ensure_endpoint_up(wait_s=…)` is unchanged.
+- **Stewards and node telemetry are on by default, for every user** (the user's decision, 2026-12-16; vault
+  `Planned/Stewards.md` R1, R4 and §8, `Planned/Node telemetry.md`, `Modules/stewards.md`, `config.md`,
+  `Reference/Configuration.md`; `config.STEWARDS_DEFAULT`, `config.TELEMETRY_DEFAULT`; what users are told:
+  `docs/user/stewards.md`, linked from the README, `docs/user/login.md` and `docs/user/trust.md`; proof
+  `tests/test_stewards.py::test_stewards_and_telemetry_are_on_by_default_and_each_0_turns_them_off`, through the real
+  server start). Old → new:
+  - unset, `HPC_BRIDGE_STEWARDS` and `HPC_BRIDGE_TELEMETRY` were off → both are on. `HPC_BRIDGE_STEWARDS=0` (or
+    `false`, `no`, `off`) turns both off; `HPC_BRIDGE_TELEMETRY=0` turns telemetry off alone. Both are read when the
+    server starts: a change needs a restart of every hpc-bridge server you run, and applies to work started after it;
+    running stewards stop sampling within a minute of the next install on their facility — an SSH route's next
+    placement, a facility endpoint's next session block that carries a steward, never a pool's — else when their jobs
+    end
+    (`config.TELEMETRY_OFF_WORDS`). With stewards off a server still closes the mailboxes an earlier session's stewards
+    left once their records ended, and sends nothing else: `status(job-…)` reads no mailbox and asks no `status()`.
+  - **One extra consent.** On first use after upgrading, the Globus login shows ONE extra consent page, for the
+    Academy exchange: an existing login lacks the exchange's scope, so the first call that checks the login answers
+    `needs_login` once, with its own reason (`config.EXCHANGE_CONSENT_WHY`, below). A new user sees the page in the
+    first login. With `HPC_BRIDGE_STEWARDS=0` it is not asked. Globus consent is all-or-nothing: declining that page
+    stores no login, so every call keeps answering `needs_login`.
+  - **What runs.** Each billed job and compute block hpc-bridge starts runs a small steward process (about 80 MB)
+    beside the work, started by its own script: jobs on one node share one process; a block under 4 GB, and the free
+    login shape, get none. It ends with its job; it never starts, holds or extends one; it has no shell and answers
+    only `status`, `checkpoint` (a signal to its own job's work) and `end` (its own job's cancel).
+  - **What it sends**, to the hosted Academy exchange (`exchange.academy-agents.org`), into mailboxes there that belong
+    to the user's Globus identity: `started` (the job's end time and the steward's start-up times), a `heartbeat` every
+    30 s, `exit` (the exit code), `ending` (`end`, `walltime`, `signal` or `script_exited`, with the signal and its
+    time); each, samples too, carries the envelope `v`, `kind`, `agent` (the steward's id), `seq`, `t` (its clock),
+    `record` (hpc-bridge's label for the job or block), `scheduler`, `job` (the scheduler's job id), `task` (its array
+    task) and `host` (the node's hostname). With telemetry, about once a minute, a `sample` of about 0.5 KB plus about
+    50 B a GPU (`counterpart.NodeSampler`, as `telemetry.clean_sample` keeps it), numbers only: `job_cpu_used`,
+    `job_cpus`, `job_mem_mb`, `job_mem_limit_mb`, `job_oom_kills` (the job's cgroup), `gpus` (the job's own GPUs only,
+    at most 16: `util`, `mem`, `total`; null, with `gpu` in `unknown`, where the scheduler does not name the job's
+    GPUs), `ncpu`, `mem_total_mb` (the node's size), `node_cpu_pct`, `load1`, `mem_used_mb` (the whole node's use:
+    only where the job's own cgroup cannot be read, with `cgroup` in `unknown` — on a shared node they include other
+    users' work), `unknown` (`node`, `cgroup`, `gpu`, `sample`) and `period_s`. Said plainly to users: a per-minute
+    utilisation record of each job, linked on the exchange to their Globus identity. What a steward sends stays in
+    those mailboxes until hpc-bridge reads it (taking it off) or closes the mailbox once the job has ended.
+  - **What is never sent:** no file contents, no command output, no credentials — nor a path, a user name, a command
+    line or an environment variable. What reaches the facility is one exchange-only access token in a 0600 file; the
+    exchange's refresh token never leaves this machine.
+  - **No outbound network:** a facility whose registry entry says its compute nodes cannot reach the exchange
+    (`node_exchange: none`) gets no steward; where that is unknown the steward tries, gives up, and the job runs as it
+    would have. Safe either way: the scheduler stays the record of what ran and what it cost.
+  - An earlier endpoint's stop (`earlier._scratch`) takes the session's flags, so a session started with
+    `HPC_BRIDGE_STEWARDS=0` gets no steward call there (it took the module default, which is now on).
+  - **The stewards' background loops end when cancelled, on Python 3.11 too** (`stewards.cancel_requested`: the
+    rotation loop, the telemetry reads, a facility lay-down's wait; proof
+    `tests/test_stewards.py::test_a_background_loop_whose_cancel_was_swallowed_ends_instead_of_waiting_out_its_tick`).
+    Python 3.11's `asyncio.wait_for` swallows a cancel that lands just as its future finishes (3.12 rebuilt it), and a
+    shutdown cancels each task once: with both on, a server exiting on 3.11 could wait out the loop's next tick — 60 s
+    of the telemetry reads, up to 15 min of the rotation. Found by CI's 3.11 legs, whose test teardowns did the same
+    once every test-built app had stewards on.
+  - **A login short of the exchange's consent alone says so** (the review of #390; `login.only_exchange_missing`,
+    `login_gate._missing_why`; proof `tests/test_stewards.py::test_a_login_short_of_the_exchanges_scope_alone_…`).
+    "A Globus login is needed (first use, or a stored credential missing a scope an endpoint needs)" → "A Globus login
+    is needed (the login now also asks consent for the Academy exchange that job stewards report through —
+    docs/user/stewards.md says what they send; Globus consent is all-or-nothing, so declining it stores no login and
+    every call keeps asking for one; to use hpc-bridge without stewards instead, set HPC_BRIDGE_STEWARDS=0 where
+    hpc-bridge's server starts and restart it)", from connect_facility, authenticate and the startup gate. The consent
+    stays required. SKILL.md has the agent relay that reason every time it appears.
+  - **The registry's health check asks only the endpoint's scopes** (`catalog/health.py`:
+    `required_scopes(stewards=False)`), so the `globus-compute-endpoint login` it names fixes what it reports.
+  - **An `AppCtx` built without the flags reads them as the server would** (`field(default_factory=config.stewards)`,
+    telemetry likewise): a test's or a tool's app, built with `HPC_BRIDGE_STEWARDS=0`, is off.
+  - Tests and tooling: CI's second unit and harness legs run with `HPC_BRIDGE_STEWARDS=0` (the default legs are now
+    "on"), and with test-built apps now reading the flag, every test holds under both; one matrix entry runs the unit
+    tier once more with `HPC_BRIDGE_TELEMETRY=0` (stewards on, telemetry off). `tests/conftest.py` and the harness's
+    refuse the hosted exchange's and Globus's hosts, drop any `*_PROXY` setting that would route around that, and fail
+    the session if anything looked one up. The fake-cluster harness sets the flags on every cell
+    (`run._scenario_server_env`: on, with telemetry off, on the stewards profiles, as those cells were proven; off
+    elsewhere). The live runner (`live/run.py` `PINNED`), `agentic/steward_live_check.py`, `registry_reprove.py`,
+    `byo_live_check.py`, `mep_live_check.py`, `mep_no_account_check.py` and the fake cluster's stretch driver set
+    `HPC_BRIDGE_STEWARDS=0` whatever the environment says (an assignment, not a default: the maintainer's own
+    environment says 1), as they were proven.
 - **A long call's progress says what it is doing** (vault `Modules/server.md`; `server._heartbeat`, `_block_words`,
   `_command_words`, `_doing`; proof `tests/test_heartbeat.py`). Every 15 s a long call sent "<tool>: still working
   (N s)" → it says what this process knows: `ensure_endpoint_up: allocating nodes on 'debug' — 3 min`,
@@ -1420,6 +1769,11 @@ installed plugin only when that version changes); git tags mark releases.
     act inside a call's 0.3 s sync-wait (a stop, a release, a re-bind) hold that wait until they are done
     (`_held_sync_wait`), never on the clock (the file runs in a third of the time). No failure reproduced (3,030 loaded runs on main, none in the last 20 failed CI runs): the
     window was wall-clock all the same.
+- **`test_report_issue_r3.py::test_a_ledger_of_20000_job_ids_costs_little` takes the best of three CPU runs**
+  (2026-12-17): it already timed CPU (`process_time`), yet its 4,000-character scrub measured 0.53–0.55 s against
+  its 0.5 s bound on loaded CI runners, where a quiet machine takes under 0.1 s. Each bound is now the best of up to
+  three runs, the cyclic collector off while each runs, stopping at the first under the bound; the bounds are
+  unchanged, so a regression, which costs every run, still fails.
 
 ## 0.1.35 — 2026-12-10 — a block as long as the work needs; a job carries the facility's own directives
 

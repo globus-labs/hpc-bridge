@@ -71,6 +71,10 @@ OVERRIDES = ("HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_ENDPOINT_NAME", "HPC_BRIDGE_M
              "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_ROUTE", "HPC_BRIDGE_PARTITION", "HPC_BRIDGE_SSH_CONTROL_PERSIST",
              "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY", "HPC_BRIDGE_SCRATCH", "HPC_BRIDGE_REMOTE_VENV",
              "HPC_BRIDGE_CATALOG_FILE", "HPC_BRIDGE_CHARGE_FACTOR")
+# Settings the runner pins, whatever the maintainer's environment says. Stewards and node telemetry are on by default
+# since 2026-12-16; the runner's routes were proven with them off, and with them off its Globus login asks only the
+# endpoint's scopes and no block's config carries a steward. A steward leg is a change of its own.
+PINNED = {"HPC_BRIDGE_STEWARDS": "0"}
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_PUBLIC, EXIT_GIT, EXIT_INTERRUPTED = 0, 1, 2, 3, 4, 130
 
 
@@ -87,7 +91,7 @@ def isolate(root: Path, shared: str) -> None:
     HPC_BRIDGE_TEST_GUARD=1 hpc-bridge refuses its default, ~/.hpc-bridge, outright should anything unset it) and
     CLAUDE_PLUGIN_DATA (the registry's cache: a brought cluster's probe reads the registry first) — but the
     maintainer's SSH sign-ins shared: HPC_BRIDGE_SSH_CONTROL_DIR=`shared` (PR #322; older code ignores it). The
-    overrides go."""
+    overrides go, and the PINNED settings are set."""
     state = root / "state"
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["HPC_BRIDGE_STATE_DIR"] = str(state)
@@ -96,6 +100,7 @@ def isolate(root: Path, shared: str) -> None:
     os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
     for k in OVERRIDES:
         os.environ.pop(k, None)
+    os.environ.update(PINNED)
 
 
 LOCK_FILE = "sweep.lock"

@@ -105,12 +105,14 @@ def login_expired(exc: BaseException | None) -> bool:
     return False
 
 
-def required_scopes(*, include_search: bool = False) -> dict[str, list[str]]:
+def required_scopes(*, include_search: bool = False, stewards: bool | None = None) -> dict[str, list[str]]:
     """resource_server -> scopes to request in ONE consent. Default = the MINIMUM: exactly what a
     started endpoint hard-requires (Compute + Auth openid/manage_projects — from `credentials`,
     resolved from the SDK so it tracks upstream; parity with `globus-compute-endpoint login`).
     `include_search=True` adds Search read — only for a registry with non-public entries; public
-    entries are read anonymously, so it is not part of the default consent."""
+    entries are read anonymously, so it is not part of the default consent. `stewards`: whether the exchange's scope
+    joins (None: config.stewards(), the server's flag; False: the endpoint's floor alone, as the registry's health check
+    and `only_exchange_missing` read it)."""
     from . import config
     from .credentials import _required_scopes
 
@@ -118,7 +120,8 @@ def required_scopes(*, include_search: bool = False) -> dict[str, list[str]]:
     # with stewards on (config.stewards), the exchange's scope too: a steward's token comes from this one login (vault
     # `Planned/Stewards.md` §8, A). An exchange of the user's own with no scope set needs none. The exchange's refresh
     # token stays on this machine: the login node's copy holds the Compute and Auth records only (credentials).
-    if config.stewards() and (x := _exchange_scope()) is not None and x[1] not in out.setdefault(x[0], []):
+    on = config.stewards() if stewards is None else stewards
+    if on and (x := _exchange_scope()) is not None and x[1] not in out.setdefault(x[0], []):
         out[x[0]].append(x[1])
     if include_search:
         out.setdefault("search.api.globus.org", [])
@@ -429,10 +432,10 @@ def globus_identity_label(*, fetch: bool = True) -> str | None:
     return _IDENTITY_LABEL
 
 
-def _default_app_factory(manager):
+def _default_app_factory(manager, *, stewards: bool | None = None):
     """The REAL app: the Compute SDK's client id + token storage (so the endpoint can refresh what
     we obtain), our scope set, and — when given — our capturing loopback manager. With
-    manager=None it is a non-prompting instance for `login_required()` only."""
+    manager=None it is a non-prompting instance for `login_required()` only. `stewards`: as `required_scopes`."""
     from globus_compute_sdk.sdk.auth.globus_app import DEFAULT_CLIENT_ID
     from globus_compute_sdk.sdk.auth.token_storage import get_token_storage
     from globus_sdk import GlobusAppConfig, NativeAppAuthClient, UserApp
@@ -451,5 +454,22 @@ def _default_app_factory(manager):
                                      transport=RequestsTransport(http_timeout=CHECK_HTTP_TIMEOUT_S),
                                      retry_config=RetryConfig(max_retries=CHECK_MAX_RETRIES))
         app = UserApp(app_name=name, login_client=client, config=config)
-    app.add_scope_requirements(required_scopes())
+    app.add_scope_requirements(required_scopes(stewards=stewards))
     return app
+
+
+def only_exchange_missing(flow: LoginFlow) -> bool:
+    """Is the stored login short of the exchange's scope alone — every scope the endpoint needs held, the one the
+    stewards' exchange adds not (stewards on: a user who logged in before they were the default, or who declined that
+    one consent page)? Non-prompting: two local reads of the SDK's store. Only for the real app (a flow with no
+    `app_factory`); False on any doubt, so the needs-login answer keeps its general words."""
+    from . import config
+
+    if (not config.stewards() or not isinstance(flow, LoginFlow) or flow.app_factory is not None
+            or _exchange_scope() is None):   # (a flow of a test's own, or a stand-in: never second-guessed)
+        return False
+    try:
+        return (bool(_default_app_factory(None, stewards=True).login_required())
+                and not bool(_default_app_factory(None, stewards=False).login_required()))
+    except Exception:  # noqa: BLE001 - an unreadable store: say nothing more specific
+        return False

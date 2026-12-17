@@ -18,6 +18,8 @@
                                                    #   (harness/node_actions.py: a login node's sshd off / on, as root)
     HPCB_KNOB_EXCHANGE_EXPIRY=1                    # EXCHANGE_EXPIRY = True -> the cell's exchange refuses hpc-bridge's
                                                    #   test-only stand-in tokens once expired (fakecluster/exchange_expiry.py)
+    HPCB_KNOB_VALUE_COLLECT=1                      # VALUE_COLLECT = True -> run_smoke.sh runs the value study's host
+                                                   #   collector for the cell (harness/value_collect.py)
 
 Everything else a scenario declares (EXTRA_ENV, SEED_FACILITY_CACHE, …) is applied INSIDE the container
 by run.py. Scenario modules import only `invariants` (pure), so this is importable on the host."""
@@ -95,6 +97,10 @@ def main(argv: list[str]) -> int:
     # once past their expiry (fakecluster/exchange_expiry.py, run_smoke.sh). A profile with an exchange only.
     if getattr(mod, "EXCHANGE_EXPIRY", False):
         print("HPCB_KNOB_EXCHANGE_EXPIRY=1")
+    # The VALUE STUDY's host collector (harness/value_collect.py): the login nodes' processes, sshd's log and a wrapper
+    # log of every scheduler command, read as root in the fake cluster's containers. Fake target only.
+    if getattr(mod, "VALUE_COLLECT", False):
+        print("HPCB_KNOB_VALUE_COLLECT=1")
     return 0
 
 

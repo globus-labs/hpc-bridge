@@ -26,17 +26,20 @@ What you bring is the same as for Claude Code — a Globus login and access to a
 ## Give the agent the guidance (all hosts)
 
 hpc-bridge's operating guidance is a skill (`driving-hpc`). Codex, Pi and Hermes all read Agent Skills — install it
-once, and the agent knows the spend gate, the waits, and how to stop:
+once, and the agent knows the spend gate, the waits, and how to stop. The skill is two files: `SKILL.md`, and
+`reach.md`, which the agent reads only when the [reach tools](#turning-on-the-reach-tools) are on:
 
 ```bash
 # Codex and Pi read ~/.agents/skills; Hermes reads ~/.hermes/skills
 for d in ~/.agents/skills/driving-hpc ~/.hermes/skills/driving-hpc; do
-  mkdir -p "$d" && curl -fsSL https://raw.githubusercontent.com/globus-labs/hpc-bridge/main/skills/driving-hpc/SKILL.md -o "$d/SKILL.md"
+  mkdir -p "$d" && for f in SKILL.md reach.md; do
+    curl -fsSL "https://raw.githubusercontent.com/globus-labs/hpc-bridge/main/skills/driving-hpc/$f" -o "$d/$f"
+  done
 done
 ```
 
-Without it the server still offers the same text as the MCP resource `hpcbridge://guidance/operations`, but most hosts
-truncate or hide it — the skill is the reliable path.
+Without it the server still offers the same text as the MCP resource `hpcbridge://guidance/operations` (and, with the
+reach tools on, `hpcbridge://guidance/reach`), but most hosts truncate or hide it — the skill is the reliable path.
 
 ## Codex
 

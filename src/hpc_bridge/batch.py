@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
-from . import dispatch, row_engine, session_shell, warmth
+from . import dispatch, resources, row_engine, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
@@ -663,7 +663,8 @@ def _would_need(s: sz.Sizing) -> str:
         d = sz.derive_block(dataclasses.replace(s, concurrency=min(n, sz.WIDTH_CAP)))
     except sz.SizingRefusal as exc:
         return str(exc)
-    return (f"{n} row(s) at once of {s.cores} CPU(s) would need a block of {d.cores} CPUs and {d.memory_gb} GB"
+    mem = resources.memory_words(d.memory_gb) if d.memory_gb else "the node's memory"
+    return (f"{n} row(s) at once of {s.cores} CPU(s) would need a block of {d.cores} CPUs and {mem}"
             + (f" and {d.gpus} GPU(s)" if d.gpus else "") + " — a different block, which needs the user's yes "
             "(stop_endpoint, then run_batch with this size asks for it; or ensure_endpoint_up(cores=…, memory_gb=…))")
 
@@ -794,7 +795,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
                                  reason="a block derived from the rows needs a concurrency: how many rows at once",
                                  facts=facts_of(None, shape_, workers_fixed=fixed))
         try:
-            derived = sz.derive_block(asked, shape=shape_, workers_fixed=fixed)
+            derived = sz.derive_block(asked, shape=shape_, workers_fixed=fixed, whole_gb=not _has_login_shape(app))
         except sz.SizingRefusal as exc:
             return refused(str(exc))
     # a yes starts a block derived from the rows only when an answer of this process quoted exactly it (review round
@@ -822,7 +823,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
             fixed = _fixed_workers(app)
             out.sizing = _sizing_model(asked, derived=True)
             out.sizing.slots = asked.concurrency
-            mem = f"{derived.memory_gb} GB" if derived.memory_gb else "the node's memory"
+            mem = resources.memory_words(derived.memory_gb) if derived.memory_gb else "the node's memory"
             unsaid = (" This yes was for a block no answer had shown yet, so nothing started: these are its terms — "
                       "with the user's yes to THEM, send the same call again (confirm_spend=True)." if unseen else "")
             b0 = out.block
@@ -996,7 +997,8 @@ def _rederive(app: AppCtx, b: dict[str, Any], pre: ShapeRuntime | None) -> tuple
                   memory_mb=None if "memory_gb" in defaulted else base.get("memory_mb"),
                   gpus=int(base.get("gpus") or 0), concurrency=int(base["concurrency"]), pin=bool(b.get("pin", 1)))
     try:
-        return sz.derive_block(s, shape=_partition_shape(app), workers_fixed=_fixed_workers(app)), s
+        return sz.derive_block(s, shape=_partition_shape(app), workers_fixed=_fixed_workers(app),
+                               whole_gb=not _has_login_shape(app)), s
     except sz.SizingRefusal:
         return None
 

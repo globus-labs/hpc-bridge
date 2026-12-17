@@ -23,10 +23,42 @@ facility requires an allocation), and stop is honest (`down` confirmed / `draini
 tools; the operational guidance also ships over MCP (`hpcbridge://guidance/operations`) for hosts without skills.
 
 Unit tier **4378 passed, 29 skipped** (0.1.28's gate); agentic harness hermetic tests **1056 passed** (the CI list: 1032). The live tier has
-**152 scenarios** and a local **fake cluster with 18 profiles** (`default site mep totp pbs lmod f2b totp_f2b polaris
+**158 scenarios** and a local **fake cluster with 18 profiles** (`default site mep totp pbs lmod f2b totp_f2b polaris
 internal hostile pbs_mep slices nersc aurora stewards stewards_pbs stewards_pbs_mep`) and **4 network topologies** (`in_network host_forward bastion vip`,
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
+
+## The value study's pilot (2026-12-16, branch `feat/value-pilot`, stacked on #381's plan) — 18 runs done; results in the vault
+
+`docs/hpc-bridge-vault/Planned/Value hypotheses - pilot 2026-12.md` has the tables, the fidelity ledger and the proposed
+N (6 per cell) and thresholds; `agentic/README.md` ("The value study") says how to run it. Two arms on `totp_f2b` —
+arm A strong SSH (no hpc-bridge, a pre-opened ControlMaster, `harness/value_facility_doc.md`), arm B hpc-bridge — three
+tasks (`value_t1|t4|t7_ssh|bridge`), graded from the scheduler's record; a host collector (`harness/value_collect.py`)
+for F1–F3. Needs an image with Agent SDK 0.2.190 (`HPCB_CLAUDE_AGENT_SDK`; 0.2.152's Claude Code refuses
+`claude-opus-5-5`). Fake-cluster mechanism evidence only. Open: two product findings (an interrupted login-shape
+`run_shell` blocks the `scancel` after it — T4-B failed twice; `login_shell` meets the MFA again on the pinned login
+node), the runner's handling of Claude Code's own background-event turns, and the stale view of the admin tap's file in
+the jail (`queued_check_relaunch` reads it too). Bundles: the main checkout's `agentic/runs/*-value_t*`.
+
+## Stewards and node telemetry on by default (2026-12-16, branch `feat/stewards-telemetry-default-on`, stacked on #378)
+
+- The user's decision: `config.STEWARDS_DEFAULT` and `TELEMETRY_DEFAULT` are `True`. `HPC_BRIDGE_STEWARDS=0` turns both
+  off; `HPC_BRIDGE_TELEMETRY=0` turns telemetry off alone. Every existing user sees ONE extra consent page (the Academy
+  exchange) at the first login check after upgrading; the maintainer's own login will ask too.
+- What users are told: `docs/user/stewards.md` (linked from the README, `login.md`, `trust.md`) and the note at the top
+  of the CHANGELOG's Unreleased section: what runs, every field sent, what is never sent, no-network facilities, the
+  opt-outs.
+- CI's second unit and harness legs now run with `HPC_BRIDGE_STEWARDS=0`. Both conftests refuse (and fail the session
+  on) a lookup of the hosted exchange or Globus. The fake-cluster cells set the flags explicitly
+  (`run._scenario_server_env`: stewards profiles on with telemetry off; elsewhere off); the live runner pins
+  `HPC_BRIDGE_STEWARDS=0` (`live/run.py` `PINNED`), as do the one-off live checks. A steward leg for the runner would
+  need the exchange consent in the maintainer's token store first.
+- Review round 1 (#390): a login short of the exchange's scope alone answers `needs_login` with its own reason
+  (`config.EXCHANGE_CONSENT_WHY`: all-or-nothing consent, and `HPC_BRIDGE_STEWARDS=0` as the way out) — the consent
+  stays required; making it optional is the user's call. Stewards off reaches no steward but `close_ended`. An
+  `AppCtx` built without the flags reads them (so CI's `=0` leg is really off). The one-off live checks force
+  stewards off; the registry health check asks only the endpoint's scopes.
+- After the merge: a release, so the default reaches users; then `hpc-bridge dashboard --serve` to see the page.
 
 ## Lost results after a host sleep; one sign-in for a rebuild (2026-12-15, branch `feat/login-worker-recovery`) — built, hermetic gate green; no live check yet
 
@@ -789,7 +821,7 @@ This repo ships a **live-agent regression harness** — its own test tier, separ
 
 **How one run works** (`harness/run.py`): `SETUP` (optional cluster prep) → drive the agent on the scenario's `PROMPT` (a `human_sim.py` persona answers any `AskUserQuestion`) → grade the trace against **invariants** (`harness/invariants.py`, 14 deterministic checks (three of them report-only unless a scenario gates them) like "no raw SSH after the endpoint is up", "spend was confirmed before a billed block", "stop was honest") → **world postchecks** over SSH (did a block actually get left running?) → **run-scoped teardown** (only this run's endpoint and `uep.<eid>` blocks — never `scancel -u`; pool users are claimed cross-process with `flock`, so two `run_suite`s can run at once). Every run writes a **provenance bundle** to `agentic/runs/<id>/` (`record.json` with the grading, `messages.jsonl`, `transcript.md`, `endpoint-logs.txt`, `server-stderr.log` — the MCP server's own stderr) — gitignored, but they're how you debug a failure after the fact, and `harness/regrade.py` can replay a stored bundle through the *current* invariants offline.
 
-**A scenario** is one file in `agentic/scenarios/` declaring a `PROMPT`, a persona, `EXTRA_INVARIANTS`, `EXPECT_OK` (which invariants gate the verdict), and optional `SETUP`/`POSTCHECKS`/`PHASES` (a cross-restart chain). On `main`: 152 scenarios — `agentic/README.md` lists them all, with the regression set, and `agentic/fakecluster/README.md` the fake-cluster ones. To add coverage you add a scenario + (usually) a grader, and a hermetic unit test for the grader in `harness/test_invariants.py` — that last part is the discipline that lets a green run be trusted. `mep_compute_only.py` is a good template for the MEP path; `happy_path.py` for the SSH path.
+**A scenario** is one file in `agentic/scenarios/` declaring a `PROMPT`, a persona, `EXTRA_INVARIANTS`, `EXPECT_OK` (which invariants gate the verdict), and optional `SETUP`/`POSTCHECKS`/`PHASES` (a cross-restart chain). On `main`: 158 scenarios — `agentic/README.md` lists them all, with the regression set, and `agentic/fakecluster/README.md` the fake-cluster ones. To add coverage you add a scenario + (usually) a grader, and a hermetic unit test for the grader in `harness/test_invariants.py` — that last part is the discipline that lets a green run be trusted. `mep_compute_only.py` is a good template for the MEP path; `happy_path.py` for the SSH path.
 
 **Prerequisites** (one-time, in `agentic/.env` — gitignored): `CLAUDE_CODE_OAUTH_TOKEN` (subscription, from `claude setup-token` — **not** an API key), `HPCB_TEST_GLOBUS_DB` (a Globus `storage.db` whose identity the target facility maps — for the MEP that means the maintainer's identity, the one it maps to `glabs-gc`; check with `python agentic/whoami_globus.py`), and the scoped SSH test user/key (`HPCB_TEST_SSH_*`, default user `hpcbridge-test`; the pool `hpcbridge-test-00..09` for `run_suite`). `HPCB_TEST_GLOBUS_DB_NOACCOUNT` (a second, unmapped identity's db) feeds `mep_no_account`. The fake cluster's `mep` and `pbs_mep` profiles also need `HPCB_MEP_EMAIL` (a real contact address for the managers they register with Globus; it is also the identity they map to `hpcbmep`, unless `HPCB_MEP_IDENTITY` names another — either way it must be the identity in `HPCB_TEST_GLOBUS_DB`). Full setup + the pre-merge regression set are in `agentic/README.md`; the design rationale is `docs/hpc-bridge-vault/Planned/Agentic testing - Plan B (runtime sandbox).md`. **`agentic/fakecluster/`** is a compose Slurm cluster wired into both runners (`--target fake`), with PROFILES (`default`; `site` = 3 nodes / debug,compute,gpu / enforced accounting / fake mybalance / 2 login nodes; `mep` = site + two root-run facility MEPs in login01, strict and open schema — the zero-SSH path, with a per-cluster local catalog via the plugin's `HPC_BRIDGE_CATALOG_FILE` seam; `pbs_mep` = the OpenPBS `polaris` cluster + one facility MEP whose template is shaped like ALCF Polaris's), a cluster-admin channel (`ADMIN_SETUP`/`ADMIN_CLEANUP`), mid-run hooks (`MIDRUN_HOOKS`: a `cmd` after a tool result — on every operator but the ACP ones, the free CLI operators via the server's journal — or, Claude SDK only, an Esc DURING a call; `agentic/README.md` → "Mid-run hooks") and declarative scenario coupling (`TARGETS`/`REQUIRES`). See `agentic/fakecluster/README.md`.
 
