@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import shutil
 import time
 from types import SimpleNamespace
@@ -672,6 +671,14 @@ async def test_decision_1_on_slurm_unlisted_by_sacct_and_an_answering_squeue_rea
 
 # ==== the maintainer's decision 2 (2026-12-17): an abort at the deadline cancels only what the reading lists live ====
 
+def _abort_note(words: str | None, env: str) -> str:
+    """The once-only note of a tick's abort at the envelope's deadline, as a status of the envelope opens with it."""
+    words = words or ""
+    at = words.find(f"Envelope {env}'s deadline passed; it was set to abort")
+    end = words.find(f" {env}: ", at)
+    return words[at:end if end > at else len(words)] if at >= 0 else ""
+
+
 async def _abort_envelope(w) -> tuple[str, str, str, str, str]:
     """An earlier session's envelope set to abort at its deadline, with two 48 h jobs read RUNNING just now: one the
     scheduler still runs, one it lists no more (gone from its history) — its deadline then passed."""
@@ -699,10 +706,9 @@ async def test_decision_2_a_background_abort_cancels_only_the_job_the_reading_li
     assert any(na in " ".join(c) for c in sent), sent
     assert not any(nb in " ".join(c) for c in sent), sent            # never by number, a job it lists no more
     st = await jobmode.status(app, env)
-    words = st.notice or ""
-    said = re.search(r"deadline passed;.*?set to abort", words)
-    assert said is not None and f"cancelled {ja} ({na})" in said.group(0), words
-    assert jb not in said.group(0), said.group(0)
+    note = _abort_note(st.notice, env)
+    assert f"sent the cancel of {ja} ({na}), which the scheduler lists no more" in note, note
+    assert jb not in note and "cancelled" not in note, note           # what was seen, never the exit code's word
     again = await jobmode.status(app, env)
     assert "set to abort" not in (again.notice or ""), again.notice   # said once
 
@@ -719,4 +725,164 @@ async def test_decision_2_with_the_live_listing_unread_nothing_is_cancelled_and_
     pbs.sched.knob(qselect_fail=False)
     st = await jobmode.status(app, env)
     assert any(na in " ".join(c) for c in pbs.sched.calls("qdel"))
-    assert f"cancelled {ja} ({na})" in (st.notice or ""), st.notice
+    assert f"sent the cancel of {ja} ({na})" in _abort_note(st.notice, env), st.notice
+
+
+# ==== review round 2 of #398 ===========================================================================================
+
+async def test_r2_c1_a_job_that_finished_on_its_own_is_never_said_cancelled_by_hpc_bridge(pbs, binds, monkeypatch):
+    """C1: the abort's note said "hpc-bridge cancelled job-…" from the qdel's exit status alone; a job listed RUNNING
+    that completed on its own before the qdel reached it was said cancelled, while its status then read done. The note
+    says what was seen after the cancel (its own listing, as the cancel tool reads it): sent, and listed no more —
+    ended, by the cancel or on its own, not known; the job reads ended at once, done once the accounting says so."""
+    env, ja, na, _jb, _nb = await _abort_envelope(pbs)
+    app = _later_session(pbs)
+    real = jobmode._scancel
+
+    async def finishes_first(ap, natives, **kw):   # it completes on its own after the read, before the qdel
+        pbs.sched.set(na.split(".")[0], state="COMPLETED", end_time=time.time() - 1)
+        return await real(ap, natives, **kw)
+
+    monkeypatch.setattr(jobmode, "_scancel", finishes_first)
+    await server._connect_facility(app, FACILITY)
+    await _caught_up(app)
+    monkeypatch.setattr(jobmode, "_scancel", real)
+    led = jobmode._ledger(app)
+    assert led.job(ja)["state"] == "ended" and led.job(ja)["meter_source"] == "unlisted", led.job(ja)
+    st = await jobmode.status(app, env)
+    note = _abort_note(st.notice, env)
+    assert f"sent the cancel of {ja} ({na}), which the scheduler lists no more" in note, note
+    assert "not known" in note and "cancelled" not in note, note
+    job = await jobmode.status(app, ja)
+    assert job.phase == "done", job                                  # the scheduler: it completed by itself
+
+
+async def test_r2_c1_on_slurm_a_job_squeue_lists_completing_is_never_sent_the_abort(slurm, binds):
+    """C1: a Slurm job that finished on its own and is still on its way out (squeue lists it COMPLETING) is in the live
+    listing, but not queued or running: the abort leaves it alone, and the note never names it."""
+    w = slurm
+    a = await _confirmed(w.app, command="sleep 3600", walltime="48:00:00",
+                         envelope={"cap": 400, "deadline_hours": 72, "at_deadline": "abort"})
+    b = await _confirmed(w.app, command="sleep 3600", walltime="48:00:00")
+    for out in (a, b):
+        w.sched.set(out.job.native_id, state="RUNNING", elapsed=int(H), start_time=time.time() - H)
+        await jobmode.status(w.app, out.job.job_id)
+    w.sched.set(b.job.native_id, state="COMPLETING")
+    led = jobmode._ledger(w.app)
+    led.update_envelope(a.envelope.envelope_id, deadline=time.time() - 60, metered_at=time.time() - 600)
+    w.app.ledger.close()
+    app = _later_session(w)
+    await server._connect_facility(app, FACILITY)
+    await _caught_up(app)
+    sent = [" ".join(c) for c in w.sched.calls("scancel")]
+    assert any(a.job.native_id in c for c in sent) and not any(b.job.native_id in c for c in sent), sent
+    note = _abort_note((await jobmode.status(app, a.envelope.envelope_id)).notice, a.envelope.envelope_id)
+    assert a.job.job_id in note and b.job.job_id not in note, note
+
+
+async def test_r2_c1_on_slurm_with_squeue_timed_out_and_sacct_ok_the_abort_waits(slurm, binds, monkeypatch):
+    """The live listing is squeue: with it timed out (sacct answering), nothing is cancelled and the envelope waits —
+    said once by its status — for a reading whose squeue answers, which aborts it."""
+    from tests.test_issues_368_367 import _squeue_timed_out
+
+    w = slurm
+    a = await _confirmed(w.app, command="sleep 3600", walltime="48:00:00",
+                         envelope={"cap": 400, "deadline_hours": 72, "at_deadline": "abort"})
+    w.sched.set(a.job.native_id, state="RUNNING", elapsed=int(H), start_time=time.time() - H)
+    await jobmode.status(w.app, a.job.job_id)
+    env = a.envelope.envelope_id
+    jobmode._ledger(w.app).update_envelope(env, deadline=time.time() - 60, metered_at=time.time() - 600)
+    w.app.ledger.close()
+    app = _later_session(w)
+    real = jobmode._login
+    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(real))
+    await server._connect_facility(app, FACILITY)
+    await _caught_up(app)
+    assert w.sched.calls("scancel") == []
+    led = jobmode._ledger(app)
+    assert led.envelope(env)["state"] == "open", led.envelope(env)
+    first = await jobmode.status(app, env)
+    assert "its abort waits for a reading" in (first.notice or ""), first.notice
+    second = await jobmode.status(app, env)
+    assert "its abort waits for a reading" not in (second.notice or ""), second.notice    # said once
+    monkeypatch.setattr(jobmode, "_login", real)
+    st = await jobmode.status(app, env)
+    assert any(a.job.native_id in " ".join(c) for c in w.sched.calls("scancel"))
+    assert f"sent the cancel of {a.job.job_id}" in _abort_note(st.notice, env), st.notice
+
+
+async def test_r2_c2_a_job_that_ended_once_and_ran_again_is_never_reopened_by_an_older_reading(pbs, binds, monkeypatch):
+    """C2: `ended_at` was stamped only when empty, so a job that ended once (failed) and was read running again
+    (rerun) kept its OLD end time; another server's cancel then recorded its end with it, and a reading that went out
+    before that cancel wrote the job back `running`. Every live → ended stamps the time anew; a revive clears it."""
+    w = pbs
+    a = await _confirmed(w.app, command="sleep 3600", partition="workq", walltime="48:00:00",
+                         envelope={"cap": 400, "deadline_hours": 72})
+    nid, jid = a.job.native_id.split(".")[0], a.job.job_id
+    led = jobmode._ledger(w.app)
+    w.sched.set(nid, state="RUNNING", start_time=time.time() - 2 * H)
+    await jobmode.status(w.app, jid)
+    w.sched.set(nid, state="FAILED", end_time=time.time() - H)
+    await jobmode.status(w.app, jid)
+    assert led.job(jid)["state"] == "failed" and led.job(jid)["ended_at"]
+    w.sched.set(nid, state="RUNNING", start_time=time.time() - 60, end_time=None)     # rerun
+    await jobmode.status(w.app, jid)
+    assert led.job(jid)["state"] == "running" and led.job(jid)["ended_at"] is None, led.job(jid)
+    _days_ago(w.app, a.envelope.envelope_id, 1)
+    w.app.ledger.close()
+
+    app = _later_session(w)
+    _real, held, go = _hold_catch_up(monkeypatch, app, after=True)
+    await server._connect_facility(app, FACILITY)
+    await asyncio.wait_for(held.wait(), 30)              # read RUNNING; not yet written
+    other = _later_session(w)
+    other.batch_autoloop = False
+    await asyncio.wait_for(jobmode.cancel(other, jid, "abort"), 30)
+    led = jobmode._ledger(app)
+    before = led.job(jid)
+    assert before["state"] not in jobmode.JOB_LIVE, before
+    go.set()
+    await _caught_up(app)
+    assert led.job(jid)["state"] == before["state"], (before["state"], led.job(jid)["state"])
+
+
+async def test_r2_c3_a_rebind_while_the_deadline_cancel_is_out_keeps_its_note_and_moves_the_envelope(pbs, binds,
+                                                                                                     monkeypatch):
+    """C3: the tick returned at `_rebound` right after its qdel — before the note was recorded and the envelope moved
+    on — so a cancel that went (the catch-up's tick is no call the re-bind guard counts) was never said. The note and
+    the envelope's move are written first."""
+    env, ja, na, _jb, _nb = await _abort_envelope(pbs)
+    app = _later_session(pbs)
+    real = jobmode._scancel
+    eid = app.state.endpoint_id
+
+    async def rebound_meanwhile(ap, natives, **kw):
+        said = await real(ap, natives, **kw)            # the qdel went, and ran
+        ap.state.endpoint_id = "eid-rebuilt-0000"       # the session's endpoint changed while it was out
+        return said
+
+    monkeypatch.setattr(jobmode, "_scancel", rebound_meanwhile)
+    await server._connect_facility(app, FACILITY)
+    await _caught_up(app)
+    monkeypatch.setattr(jobmode, "_scancel", real)
+    assert any(na in " ".join(c) for c in pbs.sched.calls("qdel"))
+    assert jobmode._ledger(app).envelope(env)["state"] in ("draining", "closed")
+    app.state.endpoint_id = eid
+    st = await jobmode.status(app, env)
+    assert f"sent the cancel of {ja} ({na})" in _abort_note(st.notice, env), st.notice
+
+
+def test_r2_decision_1_still_leaves_an_array_a_job_last_read_queued_and_an_adopted_job_with_no_limit():
+    """Unlisted by a live listing that answered, the bound still needs a job last seen running, of one task, with a
+    time limit of its own: an array's tasks, a queued job's start, an unlimited adopted job's end are not known."""
+    old = time.time() - 30 * DAY
+    running = {"id": "job-0e0e0e0e0e0e", "state": "running", "source": "submit_job", "native_id": "4343",
+               "meter_source": "missing", "sched_state": "RUNNING", "metered_at": old, "live_seen_at": old,
+               "walltime_s": H, "tasks": 1}
+    assert jobmode.ran_out_at(running, unlisted=True) is not None
+    assert jobmode.ran_out_at({**running, "tasks": 4, "array_spec": "1-4"}, unlisted=True) is None
+    assert jobmode.ran_out_at({**running, "sched_state": "PENDING", "state": "queued"}, unlisted=True) is None
+    adopted = {**running, "source": "adopt"}
+    assert jobmode.ran_out_at({**adopted, "unheld": 1}, unlisted=True) is not None
+    assert jobmode.ran_out_at({**adopted, "unheld": 0, "walltime_s": 30 * DAY + H}, unlisted=True) is None
+    assert jobmode.ran_out_at({**adopted, "unheld": 1}, unlisted=False) is None          # only the listing ends it

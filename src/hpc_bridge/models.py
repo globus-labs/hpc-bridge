@@ -585,9 +585,10 @@ class EnvelopeRequest(BaseModel):
     job's worst case); `deadline_hours` (default 24, at most 168); `max_jobs` (array tasks counted);
     `max_nodes_per_block`; allowed `accounts` / `partitions` (default: this job's account, any partition);
     `at_deadline`: drain (admit no more) or abort (cancel what is still running: its jobs at hpc-bridge's first
-    reading of the envelope after the deadline — the next tool call that reads it, from any session —, a campaign's
-    pool at its server's next pass; an adopted job with a time limit of its own runs on to it); `site_backstop`: the
-    user's own words for a site limit that holds jobs past a cap (else "none")."""
+    reading of the envelope after the deadline whose live listing (squeue, qstat) answers — the next tool call that
+    reads it, from any session, or a connect's catch-up —, only those that listing shows queued or running; a
+    campaign's pool at its server's next pass; an adopted job with a time limit of its own runs on to it);
+    `site_backstop`: the user's own words for a site limit that holds jobs past a cap (else "none")."""
 
     cap: float | None = None
     deadline_hours: float | None = None

@@ -954,6 +954,8 @@ class AppCtx:
     # An `abort` at an envelope's deadline that a tick carried out (jobs.abort_words), by envelope id: said ONCE, by the
     # next status of the envelope or of a job of it — a catch-up's tick is no call the agent made.
     deadline_aborts: dict[str, str] = field(default_factory=dict)
+    # …and the envelopes whose abort waits for a reading whose live listing answers, said once by their status
+    abort_waits_said: set[str] = field(default_factory=set)
 
 
 def _facility_shapes(facility: object) -> tuple[str, ...]:

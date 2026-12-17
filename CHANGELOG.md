@@ -40,9 +40,15 @@ installed plugin only when that version changes); git tags mark releases.
   maintainer's decision, 2026-12-17). Old → new: the tick's abort scancelled or qdel'd, by number, every live job of
   the envelope in the ledger — a job the scheduler listed no more too (an id it may have given another job since) —
   and no answer said it → only jobs this reading's live listing lists, queued or running; with that listing unread
-  the envelope waits, past its deadline and admitting nothing, for the next reading. What it cancelled is said once
-  by the next `status` of the envelope or of a job of it: "Envelope env-…'s deadline passed; hpc-bridge cancelled
-  job-… (…) at …Z, as the envelope was set to abort."
+  the envelope waits, past its deadline and admitting nothing, for the next reading, and its status says so once. A
+  job on its way out (COMPLETING, PBS's E) is left alone. What the cancel did is read from its own listing right after
+  it, never from its exit status: a job listed no more reads ended at once. It is said once by the next `status` of
+  the envelope or of a job of it: "Envelope env-…'s deadline passed; it was set to abort, so at …Z hpc-bridge sent the
+  cancel of job-… (…), which the scheduler lists no more (ended — by the cancel or on its own, not known)." A cancel
+  that did not run to its end leaves the envelope as it is, and the next reading sends it again (it had been lost).
+  The words of `EnvelopeRequest.at_deadline` and of a hand-submitted job with no time limit say the same.
+  Every live → ended reading now stamps the job's end time anew, and a revive clears it, so a reading older than a
+  later cancel never reopens a job that had ended once before (review round 2 of #398).
 
 ### Changed
 - **Every Jobs-mode job.sh asks no rerun: `#SBATCH --no-requeue`, `#PBS -r n`** (#393 review round 1, 2026-12-16;

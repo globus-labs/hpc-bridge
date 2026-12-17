@@ -1226,9 +1226,12 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float,
         upd["live_seen_at"] = now   # seen running, by whichever reading: the bound counts from the latest (r1, P1b)
     if revived:   # the bound was wrong for this job: never again until the accounting reads it (r1, P1)
         upd["revived_at"] = now
-    if state not in JOB_LIVE and not j.get("ended_at"):
+    # every live → ended stamps the end anew, and a job read live again is not ended, whatever had ended it: `sent`
+    # compares the LATEST end (review round 2 of #398, C2: a rerun job kept its first end's time, and a later cancel's
+    # end, recorded with it, was then reopened by a reading older than that cancel)
+    if state not in JOB_LIVE and (j.get("state") in JOB_LIVE or not j.get("ended_at")):
         upd["ended_at"] = now
-    elif state in JOB_LIVE and j.get("meter_source") == RAN_OUT:   # the bound's end, read live again: not ended
+    elif state in JOB_LIVE and j.get("ended_at"):
         upd["ended_at"] = None
     led.update_job(j["id"], **upd)
     j.update(upd)
@@ -1547,16 +1550,24 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
                  if e.get("at_deadline") == "abort" else [])
         if (float(e["deadline"]) <= now and e["state"] in ENVELOPE_ADMITTING   # its deadline: admit no more
                 and not (abort and not (view.ok and view.live_read))):
-            upd2["state"] = "draining" if live else "closed"
-            upd2["close_reason"] = "its deadline passed"
-            if go := [j for j in abort if _base(j["native_id"]) in view.live]:
-                said = await _scancel(app, [str(j["native_id"]) for j in go])
-                if _rebound(app, facility, endpoint):   # bound elsewhere meanwhile: nothing more is written
-                    return changed(signin)
-                done = ([j for j in go if str(j["native_id"]) not in said.failed]
-                        if said.unrun is None and said.error is None else [])
-                if done:   # said once, by the next status of the envelope or of a job of it (`status`)
-                    app.deadline_aborts[e["id"]] = abort_words(e["id"], done, now)
+            # queued or running in the live listing — never a job on its way out (COMPLETING, PBS's E): it ended on
+            # its own, and its cancel's "already completing" would read as sent (review round 2 of #398, C1)
+            go = [j for j in abort if view.live.get(_base(j["native_id"])) not in (None, *meter._LEAVING)]
+            said = await _scancel(app, [str(j["native_id"]) for j in go], listing=True) if go else None
+            if said is not None and said.changed is not None:   # refused before it was sent: the endpoint went
+                return changed(signin)
+            if said is None or (said.unrun is None and said.error is None):   # (else not run: the next reading)
+                if said is not None:   # what the cancel did, read as the cancel tool reads it: its own listing
+                    _end_unlisted(led, go, said.listed)
+                    # said once, by the next status of the envelope or of a job of it (`status`)
+                    app.deadline_aborts[e["id"]] = abort_words(e["id"], go, said, now)
+                upd2["state"] = "draining" if any(j.get("state") in JOB_LIVE for j in live) else "closed"
+                upd2["close_reason"] = "its deadline passed"
+            if said is not None and _rebound(app, facility, endpoint):
+                # bound elsewhere while its cancel was out: the cancel went, so its note (above) and the envelope's
+                # move are kept, and nothing more is written (review round 2 of #398, C3)
+                led.update_envelope(e["id"], **{k: upd2[k] for k in ("state", "close_reason") if k in upd2})
+                return changed(signin)
         elif e["state"] == "draining" and not live:
             upd2["state"] = "closed"
             upd2["closed_at"] = now
@@ -1695,13 +1706,41 @@ async def _catch_up_read(app: AppCtx, c: CatchUp) -> str:
 
 # ---- views -----------------------------------------------------------------------------------------------------------
 
-def abort_words(envelope_id: str, jobs: list[dict[str, Any]], at: float) -> str:
-    """What a tick's `abort` at an envelope's deadline did, said once to the agent (`AppCtx.deadline_aborts`): "Envelope
-    env-…'s deadline passed; hpc-bridge cancelled job-… (1234.server) at 2026-12-17T20:05:00Z, as the envelope was set
-    to abort." """
-    named = ", ".join(f"{j['id']} ({j.get('native_id')})" for j in jobs)
-    return (f"Envelope {envelope_id}'s deadline passed; hpc-bridge cancelled {named} at {iso_utc(at)}, as the "
-            "envelope was set to abort.")
+def abort_waits(e: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
+    """Is envelope `e` past its deadline, set to abort, still admitting, with a job its abort would cancel — waiting
+    for a reading whose live listing answers (`tick`)?"""
+    return (e.get("at_deadline") == "abort" and e.get("state") in ENVELOPE_ADMITTING
+            and float(e["deadline"]) <= _now()
+            and any(j.get("state") in JOB_LIVE and j.get("native_id") and not j.get("unheld")
+                    and j.get("source") != "pool_block" for j in rows))
+
+
+def abort_words(envelope_id: str, jobs: list[dict[str, Any]], said: Cancelled, at: float) -> str:
+    """What a tick's `abort` at an envelope's deadline did, said once to the agent (`AppCtx.deadline_aborts`) — what was
+    SEEN after the cancel, never its exit status (review B8; review round 2 of #398, C1): its own listing right after
+    it (`Cancelled.listed`) says which of `jobs` the scheduler lists no more (ended: by the cancel or on its own, not
+    known) and which it still lists; with that listing unread, only that the cancel was sent. "Envelope env-…'s
+    deadline passed; it was set to abort, so at 2026-12-17T20:05:00Z hpc-bridge sent the cancel of job-… (1234.server),
+    which the scheduler lists no more (ended — by the cancel or on its own, not known)." """
+    def named(js: list[dict[str, Any]]) -> str:
+        return ", ".join(f"{j['id']} ({j.get('native_id')})" for j in js)
+
+    refused = [j for j in jobs if str(j.get("native_id")) in said.failed]
+    went = [j for j in jobs if j not in refused]
+    listed = said.listed
+    parts = []
+    if gone := [j for j in went if listed is not None and _base(j.get("native_id")) not in listed]:
+        parts.append(f"{named(gone)}, which the scheduler lists no more (ended — by the cancel or on its own, not "
+                     "known)")
+    if still := [j for j in went if listed is not None and _base(j.get("native_id")) in listed]:
+        parts.append(f"{named(still)}, which the scheduler still lists (on its way out, or not ended yet)")
+    if unread := [j for j in went if listed is None]:
+        parts.append(f"{named(unread)} (not read after it)")
+    if refused:
+        parts.append(f"{named(refused)}, which the scheduler did not cancel ("
+                     + "; ".join(said.why(str(j.get('native_id'))) for j in refused)[:300] + ")")
+    return (f"Envelope {envelope_id}'s deadline passed; it was set to abort, so at {iso_utc(at)} hpc-bridge sent the "
+            f"cancel of {'; '.join(parts)}.")
 
 
 def _last_read(at: Any, now: float) -> str:
@@ -3579,6 +3618,11 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
                  f"{_last_read(e.get('metered_at'), _now())}.)")
     if aborted := app.deadline_aborts.pop(ident, None):   # (said once: the tick's abort at its deadline)
         note = f"{aborted} {note}"
+    elif abort_waits(e, led.jobs(envelope_id=ident)) and ident not in app.abort_waits_said:   # (said once too)
+        app.abort_waits_said.add(ident)
+        note += (" Its deadline has passed and it is set to abort: its abort waits for a reading whose live listing "
+                 "(squeue on Slurm, qstat on PBS) answers — hpc-bridge cancels only what that listing shows queued or "
+                 "running, never a job by number unseen. Until then it admits nothing more.")
     phase = einfo.state if einfo.state != "proposed" else "open"
     return BatchStatus(kind="envelope", phase=phase, envelope=einfo, notice=note + extra)
 
@@ -4443,7 +4487,8 @@ def _adopted_words(j: dict[str, Any]) -> str:
     return ((", appeared while your approved command ran" if j.get("hand") else ", adopted")
             + (", no envelope deadline" if j.get("unheld") else
                ", no time limit of its own: counted only to the envelope's deadline; only at_deadline abort ends it, "
-               "at hpc-bridge's first reading of the envelope after that deadline"))
+               "at hpc-bridge's first reading of the envelope after that deadline whose live listing (squeue, qstat) "
+               "answers and shows it queued or running"))
 
 
 @dataclass
@@ -4639,8 +4684,9 @@ def _unlimited_words(e: dict[str, Any], ids: list[str]) -> str:
     if e.get("at_deadline") == "abort":
         return (f" Except {', '.join(ids)}: no time limit, so it is counted to the envelope's deadline "
                 f"({iso_utc(float(e['deadline']))}), and nothing else bounds it: at_deadline abort cancels it at "
-                "hpc-bridge's first reading of the envelope after that deadline — the next tool call that reads it, "
-                "from any session; until then it keeps billing.")
+                "hpc-bridge's first reading of the envelope after that deadline whose live listing (squeue, qstat) "
+                "answers and shows it queued or running — the next tool call that reads it, from any session, or a "
+                "connect's catch-up; until then it keeps billing.")
     return (f" Except {', '.join(ids)}: no time limit, so its count runs only to the envelope's deadline "
             f"({iso_utc(float(e['deadline']))}) and nothing bounds what it bills after that — a drain does not end it "
             "(at_deadline drain), and hpc-bridge never cancels it on its own: give it a walltime, or cancel it.")
