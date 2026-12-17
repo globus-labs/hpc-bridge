@@ -27,11 +27,11 @@ installed plugin only when that version changes); git tags mark releases.
     and flag only where the data has more than one kind, or a flag. The fine print is one line, a link to the user's
     page, and the opt-out words one disclosure away.
   - a job's drawer (a min / median / max chart above a per-node strip, two time axes, a node table repeating the
-    strip, "job job-…" twice, "running · RUNNING", UTC timestamps, "session floor") → a job's page: one sentence
+    strip, "job job-…" twice, "running · RUNNING", UTC timestamps, "session <name>") → a job's page: one sentence
     ("Polaris · debug-scaling · 5 nodes, 1 reporting · running since 12:34 CST · 5 node-hours an hour"), a note for
     what matters (ended but not confirmed, last read long ago, nodes not sampled, each flag), ONE chart on one time axis
     (a row per node; the min / median / max line only where two nodes or more report), a legend of only what is on
-    screen, a node's own charts on a click, and the ids behind a disclosure. "session floor" was the agent's
+    screen, a node's own charts on a click, and the ids behind a disclosure. "session <name>" was the agent's
     run_shell session name for the job (`job.session_id`): now "agent's shell session", among the ids.
   - Payload (`telemetry.timeline`) format changes, no compatibility kept: a holder's one "not reporting" placeholder
     node (`placeholder`, `count`) is gone — `heard` and `notSampled` / `notSampledWhy` say it; new `phase` (running,
