@@ -306,16 +306,6 @@ def test_the_install_script_never_writes_through_a_symlink_and_only_over_its_own
         assert subprocess.run(["bash", "-n"], input=script, text=True).returncode == 0
 
 
-def _bash_ok() -> bool:
-    try:
-        out = subprocess.run(["bash", "-c", "echo ${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}"], capture_output=True,
-                             text=True).stdout.strip()
-        return int(out or 0) >= 44   # `wait $!` on a process substitution
-    except (OSError, ValueError):
-        return False
-
-
-@pytest.mark.skipif(not _bash_ok(), reason="needs bash >= 4.4 (the cluster's); macOS ships 3.2")
 def test_a_submit_wrapper_logs_the_call_its_exit_status_and_its_error_and_passes_both_streams(tmp_path):
     fake = tmp_path / "sbatch-real"
     fake.write_text("#!/bin/bash\necho 'Submitted batch job 7'\necho 'sbatch: error: Invalid account' >&2\nexit 1\n")

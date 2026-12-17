@@ -58,11 +58,11 @@ exec /usr/bin/{cmd} "$@"
 """
 _ACTION_WRAPPER = r"""#!/bin/bash
 # hpcb-value wrapper (agentic/harness/value_collect.py): run the real command, then log the call and how it ended.
+# Its stderr goes to a file and is relayed after it exits: a `2> >(tee …)` process substitution was not reliably
+# waited for, and the log's error field came out empty now and then (CI, py3.11 ubuntu-latest, 2026-12-17).
 a="$*"; a="${a//$'\n'/ }"; a="${a//$'\t'/ }"
 err="$(mktemp /tmp/.hpcb-sched.XXXXXX 2>/dev/null)" || exec /usr/bin/{cmd} "$@"
-/usr/bin/{cmd} "$@" 2> >(tee "$err" >&2)
-rc=$?
-wait $! 2>/dev/null
+/usr/bin/{cmd} "$@" 2>"$err"; rc=$?; cat "$err" >&2
 msg="$(grep -m1 -i 'error' "$err" 2>/dev/null | tr '\t\n' '  ' | cut -c1-200)"
 rm -f "$err"
 printf '%s\t%s\t%s\t%s\t%s\t%s\trc=%s\t%s\n' "$(date +%s.%N)" "$(id -un)" "$(hostname -s)" "${SSH_CONNECTION##* }" \
