@@ -19,6 +19,7 @@ The worlds: the REAL registry entries (src/hpc_bridge/catalog/seed) and Delta's 
 the last section: each still reconciles."""
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -314,12 +315,22 @@ async def test_a_partition_whose_kind_has_no_unit_named_keeps_billing_units():
     assert (gpu.block.max_charge, gpu.block.charge_unit) == (1.0, "GPU-hours"), gpu.block
 
 
-async def test_expanse_states_no_charge_so_its_terms_are_unchanged():
-    """Expanse's partitions carry no billing weights in the registry, so its terms state no charge at all (node-hours
-    and the cores held): its allocation units change nothing there. They are the live runner's factor for its bill."""
+# SDSC Expanse `shared`'s TRESBillingWeights, read live 2026-12-12 (the seed's comment): a core 3600, a GB 1800, under
+# MAX_TRES — SDSC's "the number of cores or the fraction of the memory requested, whichever is larger"; an SU is 3600.
+EXPANSE_CPU_W, EXPANSE_MEM_W, EXPANSE_SU = 3600.0, 1800.0, 3600.0
+
+
+@pytest.mark.parametrize(("kw", "billing_h"), [
+    ({"cores": 1}, max(EXPANSE_CPU_W, EXPANSE_MEM_W * 1000 / 1024)),                 # its default: the core bills
+    ({"cores": 1, "memory_gb": 16}, max(EXPANSE_CPU_W, EXPANSE_MEM_W * 16)),          # 16 GB: 8 SU an hour, never 1
+])
+async def test_expanse_shared_states_its_charge_with_its_memory(kw, billing_h):
+    """PR #383's review round 2, F1: Expanse `shared`'s weights are in the registry, so its terms charge memory as SDSC
+    bills it — the bill figured here from the weights alone, never from hpc-bridge's own rate rule."""
     app = _ssh_app("expanse", "abc123")
-    r = await _terms(app, account="abc123", partition="shared", cores=1, walltime="00:05:00")
-    assert (r.block.max_charge, r.block.charge_unit, r.block.charge_basis) == (None, None, None), r.block
+    r = await _terms(app, account="abc123", partition="shared", walltime="00:05:00", **kw)
+    su = billing_h * (5 / 60) / EXPANSE_SU
+    assert r.block.charge_unit == "SU" and r.block.max_charge == pytest.approx(math.ceil(su * 100) / 100), r.block
     assert r.block.max_node_hours == 0.09
 
 

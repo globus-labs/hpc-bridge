@@ -36,6 +36,7 @@ Each chat session typically runs a fresh server process against the same state d
 - A cold stop reaches an endpoint through a block record: one whose only leftover is a handoff (our own block already released) is not found from a process with nothing bound — connect_facility first, then `stop_endpoint(handoffs="cancel")`.
 - With nothing on record, a stop with live Jobs-mode jobs answers as before (`jobs.stop_without_channel`).
 - Two new servers reusing the same dead server's block both ride it (accepted, review round 1).
+- A server restarted with the stewards flag flipped asks before a new block, names the earlier open block (which idles out), and does not take it over: the block memory differs. Only where a block asks its partition's block memory (with stewards on, a one-core block asking no memory on Delta's partitions or Expanse `shared`: [[resources]] `with_block_memory`, PR #383's D1); the same, with stewards on, on an upgrade from 0.1.35, whose blocks asked no memory (with stewards off the wire is main's, so the old block is taken over as before). Its question names it as any block on other terms (`_why_not`: "terms"; on a facility endpoint, unverified), and a yes starts a second block beside it ([[stewards]]).
 
 ## See also
 [[ledger]] · [[warmth]] · [[connect]] · [[server]] · [[Cost control]] · [[scheduler_ops]] · [[notices]]

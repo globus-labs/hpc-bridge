@@ -81,10 +81,27 @@ from . import batch, exchange, login, node_install
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape
 from .ledger import Ledger
+from .sizing import pool_mb
 
-# The footprint rule's floors (memory a node). A steward PROCESS costs ~80 MB (A5), charged to the job it runs in.
-STEWARD_MIN_MEM_GB = 1.0      # a job may CARRY its node's shared steward process (step 6; the user's call, 2026-12-14)
-BLOCK_MIN_MEM_GB = 4.0        # a block gets its own steward process (worker_init): 80 MB is 2 % of 4 GB (§13 Q2)
+# The footprint rule's floors: the memory a node of the allocation holds, in the scheduler's MB (what --mem asks and
+# its limit enforces). A steward PROCESS costs ~80 MB (A5), charged to the allocation it runs in, so it runs only where
+# what the user runs there keeps at least 1 GB — the user's call of 2026-12-14 (§13 Q14: ~8 %). "1 GB" counts 1000 MB:
+# a site that gives 1 GB a core writes 1000 (Delta's DefMemPerCPU) or 1024 (Slurm's 1G), and either is 1 GB to the
+# rule; the 24 MB between them is under a third of the steward. Read against a 1.0 GB floor, Delta's 1000 MB a core (0.9
+# GB as the terms say it, 0.977 GB exactly) had left every one-core Delta job without a process to carry its steward
+# (the live sweep's dry run, 2026-12-16).
+STEWARD_MIN_MEM_MB = 1000     # a job may CARRY its node's shared steward process (step 6)
+# A block's own steward process (its worker_init) runs beside the block's worker pool (the manager and its workers,
+# sizing.pool_mb), so a block keeps a job's 1000 MB for the user's commands beside that pool, at a small block's two
+# workers: 1456 MB (one core of Anvil's 1896 MB passes; one of Delta's or Expanse's 1000 MB does not — ~544 MB beside
+# the pool there, 1000 − pool_mb(2), the steward ~15 % of it; those partitions' blocks ask 2000 MB where it is free:
+# `PartitionShape.block_memory_mb`). It was 4 GB (§13 Q2's first build), which no one-core block reached.
+BLOCK_MIN_MEM_MB = STEWARD_MIN_MEM_MB + pool_mb(2)
+# A facility endpoint's block builds the node program's venv itself where the facility home has none yet (its
+# lay-down, `lay_down_soon`: academy-py, ~100–300 MB while it builds, inside the block's own allocation). Only at the
+# first build's floor, 4 GB a node (2 %); under it, a steward only where the home's venv is known ready, so nothing is
+# built there (`facility_builds_ok`, `small_install`: PR #383's review round 1).
+BUILD_MIN_MEM_MB = 4096
 PLACE_BUDGET_S = 30.0         # the whole placement, at most
 SILENT_S = 90.0               # 3 × the steward's 30 s heartbeat: silence counts past it, after a read that succeeded
 HEARD_SKEW_S = 900.0          # `current`'s allowance for the steward's clock against ours: a node clock 15 min off
@@ -105,9 +122,10 @@ KEY = "hpcb_steward"          # a block's steward in its runtime config: {"mailb
 EVENT_KINDS = ("started", "heartbeat", "exit", "ending")
 REASONS = ("end", "walltime", "signal", "script_exited")
 # Why a record has no steward (steward_box.why_none). `not_rendered`: a facility endpoint whose template cannot carry
-# the steward's worker_init as an added line (`facility_renders`).
+# the steward's worker_init as an added line (`facility_renders`). `small_install`: a facility block under
+# BUILD_MIN_MEM_MB whose facility home's venv is not known ready — it would build it in its own allocation.
 WHY_NONE = ("unreachable", "small", "consent", "token_short", "installing", "install_failed", "mailbox",
-            "not_rendered")
+            "not_rendered", "small_install")
 EVIDENCE = ("running", "exited", "ending", "reported", "silent", "unread", "none")
 
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -146,6 +164,7 @@ class Local:
     ready: set[str] = field(default_factory=set)
     token: tuple[str, float | None] | None = field(default=None, repr=False)
     laid: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
+    checked: dict[str, asyncio.Future[Any]] = field(default_factory=dict)   # small blocks' check-only lay-downs
     sent: dict[str, Any] = field(default_factory=dict)       # each block's newest task of ours (lay-down, rotation)
     landed: dict[str, tuple[float | None, str]] = field(default_factory=dict)
     ended: set[str] = field(default_factory=set)
@@ -261,32 +280,63 @@ class Placement:
     may_host: bool = True
 
 
-def footprint_ok(*, whole_node: bool | None, memory_gb: float | None, cores: int | None, shape: Any,
-                 floor: float | None = None) -> bool:
-    """The footprint rule: whole nodes, or at least `floor` a node — `memory_gb` when stated, else the partition's
-    per-core share times its cores (resources._slice_memory). Unknown counts as small.
+def bind_facility(fac: Any, on: bool) -> Any:
+    """A facility as a server binds it (its startup pin, connect_facility, a stop's scratch context): its compute blocks
+    ask their partition's block memory (`block_memory`: Delta's and Expanse's 2000 MB on a one-core block, D1 of PR
+    #383) only with stewards on — the memory exists so a steward fits beside the block's pool; off, every block, its
+    terms and its facility config are byte for byte what they were (review round 2, F6). The flag is read once, at
+    server start (server.STEWARDS). Returns `fac`."""
+    if hasattr(fac, "block_memory"):
+        fac.block_memory = bool(on)
+    return fac
 
-    What it decides (step 6, design §15): a steward process costs its node ~80 MB once, plus ~0.09 MB for each agent it
-    serves (A5), and the scheduler charges that process to the job whose allocation it runs in.
-    - A JOB (`floor` None: STEWARD_MIN_MEM_GB, 1 GB — the user's call, 2026-12-14; or the test-only knob) always gets
-      its steward, an agent of its node's shared process (~0.09 MB); the rule says only whether it may CARRY that
-      process (`Placement.may_host`): at 1 GB the process is ~8 % of the smallest job that may carry it, ~4 % of a
-      2 GB one-core slice, 2 % of 4 GB.
-    - A BLOCK (its own steward process, its worker_init) passes `floor=BLOCK_MIN_MEM_GB` (4 GB: 2 %, §13 Q2): under it,
-      none (`small`)."""
-    from .config import steward_test_host_gb
+
+def node_memory_mb(*, whole_node: bool | None, memory_gb: float | None, cores: int | None,
+                   shape: Any) -> float | None:
+    """The memory a node of the allocation holds, as the footprint rule reads it, in the scheduler's MB: a whole node,
+    the partition's node; a memory stated (asked of the scheduler), the MB it is asked as (resources.mem_mb); else the
+    partition's default for its cores, exactly (resources.default_memory_mb — never the one-decimal GB the terms say).
+    No cores stated counts one: an allocation holds at least one core, so at least one core's default (a facility
+    endpoint's template default — Anvil's and Delta's facility routes send one core — is read so). None: not known."""
+    from .resources import default_memory_mb, mem_mb
 
     if whole_node is True:
-        return True
-    mem = memory_gb
-    if not mem:
-        from .resources import _slice_memory
+        node = getattr(shape, "memory_gb", None)
+        return float(node) * 1024 if node else None
+    if memory_gb:
+        return float(mem_mb(float(memory_gb)))
+    mb = default_memory_mb(int(cores or 1), shape)
+    return float(mb) if mb is not None else None
 
-        mem = _slice_memory(int(cores or 1), shape)[0]
-    if floor is None:
-        knob = steward_test_host_gb()   # (a test-only knob for the carrier rule; None in every real use)
-        floor = STEWARD_MIN_MEM_GB if knob is None else knob
-    return mem is not None and float(mem) >= floor
+
+def floor_mb(*, block: bool = False) -> float:
+    """The footprint rule's floor: a block's own process BLOCK_MIN_MEM_MB; a job's carrier STEWARD_MIN_MEM_MB, or the
+    test-only knob (HPC_BRIDGE_STEWARD_TEST_HOST_GB, in GB of 1000 MB as the floor counts them; None in every real
+    use)."""
+    from .config import steward_test_host_gb
+
+    if block:
+        return float(BLOCK_MIN_MEM_MB)
+    knob = steward_test_host_gb()
+    return float(STEWARD_MIN_MEM_MB) if knob is None else knob * 1000
+
+
+def footprint_ok(*, whole_node: bool | None, memory_gb: float | None, cores: int | None, shape: Any,
+                 block: bool = False) -> bool:
+    """The footprint rule: whole nodes, or a node's memory (`node_memory_mb`: `memory_gb` when stated, else the
+    partition's default for its cores, exactly) at least the floor (`floor_mb`). Unknown counts as small.
+
+    What it decides (step 6, design §15): a steward process costs its node ~80 MB once, plus ~0.09 MB for each agent it
+    serves (A5), and the scheduler charges that process to the allocation it runs in.
+    - A JOB always gets its steward, an agent of its node's shared process (~0.09 MB); the rule says only whether it may
+      CARRY that process (`Placement.may_host`): STEWARD_MIN_MEM_MB, 1000 MB (the user's call, 2026-12-14) — the
+      process is ~8 % of the smallest job that may carry it, ~4 % of a 1896 MB one-core slice on Anvil.
+    - A BLOCK (`block`: its own steward process, its worker_init) needs BLOCK_MIN_MEM_MB, a job's floor beside the
+      block's own worker pool (1456 MB): under it, none (`small`)."""
+    if whole_node is True:
+        return True
+    mb = node_memory_mb(whole_node=whole_node, memory_gb=memory_gb, cores=cores, shape=shape)
+    return mb is not None and mb >= floor_mb(block=block)
 
 
 def _node_exchange(app: AppCtx) -> str | None:
@@ -323,7 +373,7 @@ async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprin
 
 async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool,
                   token: tuple[str, float | None] | None = None, facility: bool = False, rendered: bool = True,
-                  needs_landed: bool = False) -> Placement:
+                  needs_landed: bool = False, builds: bool = True) -> Placement:
     """`place`'s answer, with no row written: for a record whose ref is not known yet — a block's request, drawn
     under app.lock (`use_block` writes its row), a campaign's id (pool._open_in writes it). Stewards off:
     `Placement()`, nothing reached. Bounded at PLACE_BUDGET_S; never call it under app.lock.
@@ -332,7 +382,9 @@ async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
     the steward's worker_init (`not_rendered`, the mode's rule, `facility_renders`). There is no install or credential
     step: both come later, by one confirmed task on the block itself (`lay_down_soon`), and the steward waits for them.
     `needs_landed` (a facility pool, which sends no such task of its own): the install and a credential covering the
-    walltime and an hour must have landed by this process's last lay-down on this endpoint, else `installing`."""
+    walltime and an hour must have landed by this process's last lay-down on this endpoint, else `installing`.
+    `builds` False (a facility session block, `facility_builds_ok`): its lay-down would build the venv in a block
+    under BUILD_MIN_MEM_MB — `small_install`."""
     if not app.stewards:
         return Placement()
     if token is not None:
@@ -340,7 +392,8 @@ async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
     step = ["unreachable"]
     try:
         return await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, step=step,
-                                             facility=facility, rendered=rendered, needs_landed=needs_landed),
+                                             facility=facility, rendered=rendered, needs_landed=needs_landed,
+                                             builds=builds),
                                       PLACE_BUDGET_S)
     except Exception:  # noqa: BLE001 - out of time, or a step that raised: no steward, and why is the step it was on
         return Placement(None, step[0])
@@ -356,7 +409,8 @@ def _cover(walltime_s: float, *, rotates: bool) -> float:
 
 
 async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool, step: list[str],
-                 facility: bool = False, rendered: bool = True, needs_landed: bool = False) -> Placement:
+                 facility: bool = False, rendered: bool = True, needs_landed: bool = False,
+                 builds: bool = True) -> Placement:
     deadline = time.monotonic() + PLACE_BUDGET_S
 
     def left() -> float:
@@ -368,6 +422,8 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
         return Placement(None, "not_rendered")
     if not footprint_ok and kind != "job":   # a job's steward is an agent of its node's shared process (step 6)
         return Placement(None, "small")
+    if facility and not builds:              # never a venv built in a small facility block (review round 1, #383)
+        return Placement(None, "small_install")
     may_host = footprint_ok if kind == "job" else True
     step[0] = "consent"
     tok, why = await _token(app, _cover(walltime_s, rotates=not (facility and needs_landed)), wait_s=left())
@@ -750,17 +806,68 @@ def recorded_key(led: Ledger, eid: str, request: str) -> dict[str, str] | None:
     return key_of(mailbox, facility_label(mailbox))
 
 
-def block_footprint(app: AppCtx, uec: Mapping[str, Any]) -> bool:
-    """The footprint rule (`footprint_ok`, a block's floor: BLOCK_MIN_MEM_GB) for a block of compute config `uec`, by
-    what the facility would give it (terms.block_size). A size that cannot be read counts as small."""
-    from .terms import block_size
+def _block_memory(app: AppCtx, uec: Mapping[str, Any]) -> tuple[bool, float | None]:
+    """(whole nodes, the memory a node holds in MB) for a block of compute config `uec`, by what the facility would
+    give it (terms.block_size): its memory what the wire sends (`Size.send_mem`), else the partition's default for its
+    cores, exactly (`node_memory_mb`) — never `Size.memory_gb`, which says a default to one decimal rounded down. A
+    size that cannot be read: (False, None), small."""
+    from . import terms
 
     try:
-        size, shape = block_size(app, uec)
+        size, shape = terms.block_size(app, uec)
     except Exception:  # noqa: BLE001 - a size not read: small, so no steward
+        return False, None
+    if size.whole_node is True:
+        return True, None
+    return False, node_memory_mb(whole_node=size.whole_node, memory_gb=size.send_mem, cores=size.cores, shape=shape)
+
+
+def block_footprint(app: AppCtx, uec: Mapping[str, Any]) -> bool:
+    """The footprint rule (`footprint_ok`, a block's floor: BLOCK_MIN_MEM_MB) for a block of compute config `uec`
+    (`_block_memory`). A size that cannot be read counts as small."""
+    whole, mb = _block_memory(app, uec)
+    return whole or (mb is not None and mb >= floor_mb(block=True))
+
+
+def _facility_eid(app: AppCtx) -> str | None:
+    eid = app.state.endpoint_id or getattr(app.facility, "endpoint_id", None)
+    return str(eid) if eid else None
+
+
+def home_ready(app: AppCtx) -> bool:
+    """The bound facility endpoint's facility home holds the node program's venv whole, as this build knows it: this
+    process's last lay-down there answered `ready`, or the ledger says so for this build's node program
+    (`steward_home`: a lay-down, or a small block's check-only lay-down, of this server or an earlier one)."""
+    eid = _facility_eid(app)
+    if eid is None:
         return False
-    return footprint_ok(whole_node=size.whole_node, memory_gb=size.memory_gb, cores=size.cores, shape=shape,
-                        floor=BLOCK_MIN_MEM_GB)
+    got = local(app).landed.get(eid)
+    if got is not None and got[1] == "ready":
+        return True
+    try:
+        return batch.ledger_of(app).steward_home_ready(eid, shipped_sha())
+    except Exception:  # noqa: BLE001 - not read: not known ready
+        return False
+
+
+def _mark_home_ready(app: AppCtx, eid: str) -> None:
+    try:
+        batch.ledger_of(app).mark_steward_home(eid, shipped_sha(), now=_now())
+    except Exception:  # noqa: BLE001 - not written: a later block checks again
+        pass
+
+
+def facility_builds_ok(app: AppCtx, uec: Mapping[str, Any]) -> bool:
+    """Whether a facility endpoint's block of config `uec` may carry a steward as far as its venv goes: the facility
+    home's node program known ready (`home_ready`: nothing would be built), or the block at least BUILD_MIN_MEM_MB a
+    node (or whole nodes), where its lay-down may build it. Under it, with the home not known ready, its lay-down
+    would build academy-py's venv (~100–300 MB while it runs) inside the block's own allocation: no steward
+    (`small_install`) — and that block sends a check-only lay-down instead (`lay_down_soon`), so once the home is
+    built the next fresh placement on the endpoint carries one."""
+    if home_ready(app):
+        return True
+    whole, mb = _block_memory(app, uec)
+    return whole or (mb is not None and mb >= BUILD_MIN_MEM_MB)
 
 
 # ---- a compute block's steward: placed before the lock, taken under it --------------------------------------------
@@ -999,7 +1106,7 @@ async def _prepare_facility_block(app: AppCtx, uec: Mapping[str, Any], walltime_
             pass
     rendered = await asyncio.to_thread(facility_renders, app, dict(uec))
     got = await prepare(app, "block", walltime_s=walltime_s, footprint_ok=block_footprint(app, uec), facility=True,
-                        rendered=rendered)
+                        rendered=rendered, builds=facility_builds_ok(app, uec))
     return Prepared(got, exchange.exchange_of(app).url if got.mailbox else None)
 
 
@@ -1148,6 +1255,8 @@ def use_facility_block(app: AppCtx, shape: str, rt: Any) -> None:
     got = prep.placement
     if got.mailbox and not block_footprint(app, uec):
         got = Placement(None, "small")
+    elif got.mailbox and not facility_builds_ok(app, uec):
+        got = Placement(None, "small_install")
     trial = dict(uec)
     if got.mailbox:
         set_key(trial, key_of(got.mailbox, facility_label(got.mailbox)))
@@ -1167,11 +1276,14 @@ def lay_down_soon(app: AppCtx, shape: str, rt: Any) -> None:
     ahead of the command a run_shell's own provisioning step is about to submit — that one is counted (`inflight`)
     before the lock is let go, and the lay-down waits for the next idle moment. It returns at once (the install runs on
     in the background, counterpart.lay_down). A stop sends no `end()` while it is out (`lay_down_done`,
-    server._facility_drained): a task still queued would make the user endpoint start another block (A4)."""
+    server._facility_drained): a task still queued would make the user endpoint start another block (A4). A block with
+    no key because it was too small to build the venv (`small_install`) gets a check-only task instead
+    (`_check_home_soon`)."""
     if not app.stewards or shape == "login" or _has_login_shape(app):
         return
     uec = getattr(rt, "user_endpoint_config", None) or {}
     if not isinstance(uec.get(KEY), Mapping):
+        _check_home_soon(app, shape, rt, uec)   # a block too small to build the venv: whether the home has it
         return
     eid, job = app.state.endpoint_id, rt.block.job
     if not eid or not job or not callable(getattr(rt.runner, "submit_function", None)):
@@ -1273,8 +1385,55 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
     if isinstance(got, dict) and got.get("install") in ("ready", "started"):
         loc.landed[eid] = (exp, str(got["install"]))
         loc.written[eid] = (_now(), exp)   # the rotation counts from it (`rotation_due`)
+        if got["install"] == "ready":
+            _mark_home_ready(app, eid)
         return str(got["install"])
     return "install_failed"
+
+
+def _check_home_soon(app: AppCtx, shape: str, rt: Any, uec: Mapping[str, Any]) -> None:
+    """A facility block with no steward because it was too small to build the node program's venv (its record's
+    `small_install`): ONE check-only task to it once it answered (node_install.home_ready: the home's venv whole or
+    not — nothing written, nothing built), sent at an idle moment as a lay-down is (`_send_when_idle`, the same drain
+    rule: `lay_down_done`). Where it answers ready, the ledger says so for this build (`steward_home`), so the next
+    fresh placement on the endpoint — this server's or a later one's — carries a steward. Once per block job; nothing
+    once the home is known ready."""
+    eid, job = app.state.endpoint_id, rt.block.job
+    if not eid or not job or not callable(getattr(rt.runner, "submit_function", None)) or home_ready(app):
+        return
+    loc = local(app)
+    if f"{eid}/{job}" in loc.checked:
+        return
+    try:
+        row = batch.ledger_of(app).steward_box("block", facility_ref(app, str(eid), uec))
+    except Exception:  # noqa: BLE001 - its record unread: nothing to check for
+        return
+    if row is None or row.get("why_none") != "small_install":
+        return
+    walltime_s = float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S)
+    loc.checked[f"{eid}/{job}"] = asyncio.ensure_future(_check_home(app, shape, rt, str(eid), str(job), walltime_s))
+
+
+async def _check_home(app: AppCtx, shape: str, rt: Any, eid: str, job: str, walltime_s: float) -> str:
+    """The check-only task (`_check_home_soon`): "ready" (marked in the ledger), "not_ready", or why not
+    (`not_sent`, `pending` — no answer in time, `failed`). Never raises."""
+    try:
+        fut = await _send_when_idle(app, shape, rt, job, node_install.home_ready, (node_install.COUNTERPART_DIR,),
+                                    time.monotonic() + walltime_s, keep=f"{eid}/{job}")
+    except Exception:  # noqa: BLE001 - never sent
+        return "not_sent"
+    if fut is None:
+        return "not_sent"
+    try:
+        got = await asyncio.wait_for(asyncio.to_thread(fut.result, LAY_DOWN_S), LAY_DOWN_S + 5.0)
+    except (TimeoutError, concurrent.futures.TimeoutError):
+        return "pending"
+    except Exception:  # noqa: BLE001 - the task failed: it is done
+        return "failed"
+    if isinstance(got, dict) and got.get("ready") is True:
+        _mark_home_ready(app, eid)
+        return "ready"
+    return "not_ready"
 
 
 def lay_down_done(app: AppCtx, eid: str | None, job: str | None) -> bool:

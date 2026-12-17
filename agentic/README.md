@@ -550,8 +550,9 @@ the flag on too. They are swept there (script only), after the agent waves.
     17 s past the limit, then KillWait: sacct says TIMEOUT.
   - **PBS.** A `qdel` is SIGTERM first (Exit_status 271: CANCELLED). A walltime is SIGTERM at the mom's poll
     (Exit_status -29, which hpc-bridge reads as FAILED), so there the walltime `ending` is said neutrally.
-- **The size.** Every steward job asks a whole node: the fake nodes' 4000 MB is under a block's 4 GB rule, and a one-core
-  slice (~0.9 GB) under the 1 GB a job needs to carry its node's steward process.
+- **The size.** Every steward job asks a whole node, so it carries its node's steward process whatever a fake one-core
+  slice holds (a job needs 1000 MB a node to carry it; a block's own process 1456 MB, a job's floor beside its worker
+  pool: `stewards.STEWARD_MIN_MEM_MB`, `BLOCK_MIN_MEM_MB`).
 - **The install.** A stack's first placement builds the node program's venv on the login node from PyPI (academy-py
   1.0.0). A job whose placement ran out of time while that built (`installing`) is cancelled, and the job is submitted
   once more after the venv's `.ready`, saying so. The graders read the job the script names (`HPCB_STEWARD_JOB`).
@@ -625,8 +626,8 @@ HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep ./agent
   the steward waits — and a new server reconnects: its steward answers running again, and the ledger holds ONE steward
   (the same agent, never a new run's); its log on the facility says the exchange refused its credential and that the
   same agent went on. About 25 minutes.
-- `steward_shared_node` — `HPC_BRIDGE_STEWARD_TEST_HOST_GB=0` (a fake one-core slice, ~0.9 GB, is under the 1 GB a job
-  needs to carry its node's steward process): an array of four one-core tasks and two one-core jobs; once every steward was
+- `steward_shared_node` — `HPC_BRIDGE_STEWARD_TEST_HOST_GB=0` (the carrier floor lowered to nothing, whatever a fake
+  one-core slice holds against the 1000 MB a job needs to carry its node's steward process): an array of four one-core tasks and two one-core jobs; once every steward was
   heard start, node action `steward_ps` (a root `ps` in a compute node's container, read-only) counts each node's steward
   processes — one per node; task 1's steward is sent `end()` straight through the cell's exchange (a job's own cancel
   never does), and only task 1 is CANCELLED in sacct, its steward's last word `ending` (reason `end`), every other task

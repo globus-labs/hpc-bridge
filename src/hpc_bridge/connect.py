@@ -26,7 +26,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-from . import binding, config, earlier, jobs, login_gate, reach, warmth
+from . import binding, config, earlier, jobs, login_gate, reach, stewards, warmth
 from .catalog.entry import CatalogEntry, facility_id_problem, route_limits, shown
 from .catalog.parsers import PARSERS
 from .context import (
@@ -923,7 +923,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     app.job_seen_since = {k: t for k, t in app.job_seen_since.items() if here is not None and k[0] == here}
     if not app.left_blocks and (here is None or here != old_eid):
         app.worker_user = None
-    app.facility = fac
+    app.facility = stewards.bind_facility(fac, app.stewards)   # (its blocks' block memory: stewards on only)
     app.bound_entry = entry   # what this binding was built from: only its pending config may be committed as proven
     app.personal_route = offer  # where a facility endpoint's limits point (notices.phrases.personal_route_pointer)
     app.dropped_binding = None  # a new facility object: what a dropped config's bring-up refused is behind it

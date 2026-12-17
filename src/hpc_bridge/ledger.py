@@ -727,14 +727,21 @@ create table if not exists steward (
   t_last real
 );
 create index if not exists steward_by_ref on steward (kind, ref);
+create table if not exists steward_home (
+  endpoint text not null,
+  sha text not null,
+  ready_at real not null,
+  primary key (endpoint, sha)
+);
 """
 # The stewards' two tables (hpc_bridge.stewards; vault `Planned/Stewards.md` §5). Written only with stewards on; steward
 # evidence never writes a job, block, campaign or envelope row.
 # - steward_box: one per record a steward was considered for — `kind` job | block | campaign, `ref` job.id |
 #   '<block.endpoint_id>/<block.request>' | campaign.id. `mailbox`: the record's on the exchange (null: no steward,
 #   and `why_none` says why: unreachable | small | consent | token_short | installing | install_failed | mailbox |
-#   not_rendered; `array`, before step 6, when an array job got none). `exchange`: the URL it lives on. `read_at`:
-#   our last read of it that succeeded (our clock); `read_error`: why the last read failed, cleared by a success.
+#   not_rendered | small_install; `array`, before step 6, when an array job got none). `exchange`: the URL it lives
+#   on. `read_at`: our last read of it that succeeded (our clock); `read_error`: why the last read failed, cleared by a
+#   success.
 #   `closed_at`: it and its stewards' mailboxes terminated.
 # - steward: one per steward heard. `native`: the scheduler job (an array task as Slurm's <id>_<task>, or PBS's own
 #   subjob id <id>[<task>].<server>: one steward per task, so an array's tasks are told apart); `end_time` as it read
@@ -744,6 +751,10 @@ create index if not exists steward_by_ref on steward (kind, ref);
 #   `last_seq`: the newest event taken (one at or below it is a duplicate, dropped); `last_heard`: our clock at the read
 #   that took it; `state`
 #   up | exited | ending (its newest `exit` or `ending`); `rc` from `exit`, `reason` from `ending`.
+# - steward_home: a facility endpoint whose facility home holds the node program's venv whole (`venv/.ready`), as a
+#   lay-down or a small block's check-only lay-down on it answered, for the node program of build `sha`
+#   (stewards.shipped_sha) — so a block under stewards.BUILD_MIN_MEM_MB may carry a steward there without building it,
+#   in this server or a later one (PR #383's review round 2, F2).
 STEWARD_STATE = {"started": "up", "heartbeat": "up", "exit": "exited", "ending": "ending"}
 
 # A Jobs-mode job's states (batch phase 2a). Admission holds a reservation from `reserved` on; a job the scheduler can
@@ -2380,6 +2391,17 @@ class Ledger:
     def steward_box(self, kind: str, ref: str) -> dict[str, Any] | None:
         r = self._con.execute("select * from steward_box where kind = ? and ref = ?", (kind, ref)).fetchone()
         return None if r is None else dict(r)
+
+    def mark_steward_home(self, endpoint: str, sha: str, now: float | None = None) -> None:
+        """Endpoint `endpoint`'s facility home holds the node program's venv whole, for build `sha` (steward_home)."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            c.execute("insert into steward_home (endpoint, sha, ready_at) values (?,?,?) "
+                      "on conflict (endpoint, sha) do nothing", (endpoint, sha, at))
+
+    def steward_home_ready(self, endpoint: str, sha: str) -> bool:
+        return self._con.execute("select 1 from steward_home where endpoint = ? and sha = ?",
+                                 (endpoint, sha)).fetchone() is not None
 
     def open_steward_boxes(self, kind: str) -> list[dict[str, Any]]:
         """The records of `kind` whose mailbox is open (a steward was placed, and it is not closed). Oldest first."""

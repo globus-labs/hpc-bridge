@@ -161,6 +161,11 @@ class PartitionShape(BaseModel):
     # MaxMemPerNode) or a registry entry states it. True with max_mem_per_core_mb None: there is none (no CPUs are
     # added for memory); False: not known (the terms say the scheduler may give and bill more cores than asked).
     max_mem_per_core_known: bool = False
+    # The memory a BLOCK that asks none asks, in MB, where its cores' default (DefMemPerCPU × cores) is less and its
+    # rate stays the same (resources.with_block_memory): NCSA Delta's and SDSC Expanse's 2000 MB, the user's call of
+    # 2026-12-16 — so a one-core block holds a steward beside its worker pool (stewards.BLOCK_MIN_MEM_MB) at no cost
+    # (a core and up to 2 GB bill alike there). A catalog fact, never discovered; None: none.
+    block_memory_mb: int | None = None
     max_cores_per_node: int | None = None  # Slurm MaxCPUsPerNode: a job's cores on one node of this partition
     # the nodes the partition has: Slurm, TotalNodes; PBS, the nodes serving the queue that can run a job — none that is
     # down, offline, state-unknown… (Polaris lists a login node, `state-unknown,down`); None: not known
@@ -216,8 +221,8 @@ class PartitionShape(BaseModel):
         text = "".join(ch for ch in v if ch.isprintable()).strip()
         return text[:120] or None
 
-    @field_validator("cores", "mem_per_core_mb", "max_mem_per_core_mb", "max_cores_per_node", "nodes",
-                     "max_cores_per_job", "max_nodes_per_job", "max_gpus_per_job",
+    @field_validator("cores", "mem_per_core_mb", "max_mem_per_core_mb", "block_memory_mb", "max_cores_per_node",
+                     "nodes", "max_cores_per_job", "max_nodes_per_job", "max_gpus_per_job",
                      mode="before")
     @classmethod
     def _count(cls, v: Any) -> int | None:

@@ -416,28 +416,28 @@ async def test_the_whole_placement_is_bounded(on, monkeypatch):
 
 @pytest.mark.parametrize(("kw", "ok"), [
     ({"whole_node": True, "memory_gb": None, "cores": None, "shape": None}, True),     # whole nodes
-    ({"whole_node": False, "memory_gb": 4.0, "cores": 2, "shape": SLICED}, True),      # 4 GB stated
-    ({"whole_node": False, "memory_gb": 3.9, "cores": 2, "shape": SLICED}, False),
-    ({"whole_node": False, "memory_gb": None, "cores": 4, "shape": SLICED}, True),     # 4 cores × 1 GB a core
-    ({"whole_node": False, "memory_gb": None, "cores": 2, "shape": SLICED}, False),    # 2 GB
+    ({"whole_node": False, "memory_gb": 1.5, "cores": 1, "shape": SLICED}, True),      # 1536 MB stated
+    ({"whole_node": False, "memory_gb": 1.4, "cores": 1, "shape": SLICED}, False),     # 1434 MB
+    ({"whole_node": False, "memory_gb": None, "cores": 2, "shape": SLICED}, True),     # 2 cores × 1024 MB a core
+    ({"whole_node": False, "memory_gb": None, "cores": 1, "shape": SLICED}, False),    # 1024 MB
     ({"whole_node": False, "memory_gb": None, "cores": 2, "shape": None}, False),      # unknown: small
 ])
 def test_the_footprint_rule_of_a_blocks_own_process(kw, ok):
-    """A block's own steward process: 4 GB a node (BLOCK_MIN_MEM_GB: 80 MB is 2 %)."""
-    assert stewards.footprint_ok(**kw, floor=stewards.BLOCK_MIN_MEM_GB) is ok
+    """A block's own steward process: a job's 1000 MB beside the block's worker pool (BLOCK_MIN_MEM_MB, 1456 MB)."""
+    assert stewards.footprint_ok(**kw, block=True) is ok
 
 
 @pytest.mark.parametrize(("kw", "ok"), [
     ({"whole_node": True, "memory_gb": None, "cores": None, "shape": None}, True),
-    ({"whole_node": False, "memory_gb": 1.0, "cores": 1, "shape": SLICED}, True),      # 1 GB stated
-    ({"whole_node": False, "memory_gb": 0.9, "cores": 1, "shape": SLICED}, False),
-    ({"whole_node": False, "memory_gb": None, "cores": 1, "shape": SLICED}, True),     # one core × 1 GB a core
+    ({"whole_node": False, "memory_gb": 1.0, "cores": 1, "shape": SLICED}, True),      # 1 GB stated: 1024 MB
+    ({"whole_node": False, "memory_gb": 0.9, "cores": 1, "shape": SLICED}, False),     # 922 MB
+    ({"whole_node": False, "memory_gb": None, "cores": 1, "shape": SLICED}, True),     # one core × 1024 MB a core
     ({"whole_node": False, "memory_gb": None, "cores": 1, "shape": None}, False),      # unknown: small
 ])
 def test_the_footprint_rule_for_carrying_a_nodes_shared_process(kw, ok):
-    """A job may carry its node's shared steward process at 1 GB a node (STEWARD_MIN_MEM_GB: the user's call,
+    """A job may carry its node's shared steward process at 1000 MB a node (STEWARD_MIN_MEM_MB: the user's 1 GB,
     2026-12-14)."""
-    assert stewards.STEWARD_MIN_MEM_GB == 1.0 and stewards.BLOCK_MIN_MEM_GB == 4.0
+    assert stewards.STEWARD_MIN_MEM_MB == 1000 and stewards.BLOCK_MIN_MEM_MB == 1456
     assert stewards.footprint_ok(**kw) is ok
 
 

@@ -127,8 +127,8 @@ def steward_test_token_s() -> float | None:
 
 def steward_test_host_gb() -> float | None:
     """HPC_BRIDGE_STEWARD_TEST_HOST_GB — TEST ONLY (the fake cluster's shared-process cell, whose nodes hold 4000 MB):
-    the memory a job needs to carry its node's shared steward process, in place of stewards.STEWARD_MIN_MEM_GB. Unset
-    in every real use: None."""
+    the memory a job needs to carry its node's shared steward process, in GB of 1000 MB (as the floor counts them), in
+    place of stewards.STEWARD_MIN_MEM_MB. Unset in every real use: None."""
     v = env("HPC_BRIDGE_STEWARD_TEST_HOST_GB")
     try:
         n = float(v) if v else None
