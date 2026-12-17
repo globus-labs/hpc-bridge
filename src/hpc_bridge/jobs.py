@@ -1187,12 +1187,24 @@ def _state_of(r: meter.Reading, row: dict[str, Any]) -> str:
     return str(row.get("state"))
 
 
-def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float) -> bool:
+def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float, *,
+                   sent: float | None = None) -> bool:
     """One meter reading of ledger job `j` written to its row (and to `j`): what it charged and can still charge, its
     state, its exit code once it ended with one. False when nothing is written: an ended job the accounting does not
     list now keeps what it was last read at. Every job row is metered by this one rule (a swarm's too). It also keeps
     what the walltime bound counts from (`ran_out_at`): when ANY reading — squeue's too — last saw the job running
-    (`live_seen_at`), and the scheduler's own time limit as last read (`limit_s`)."""
+    (`live_seen_at`), and the scheduler's own time limit as last read (`limit_s`).
+
+    The reading is recorded on the row as it stands NOW, never on the caller's older copy of it (review round 1 of
+    #398: a tick's rows, taken before its read went out, wrote a job a cancel had ended meanwhile back `running` —
+    and where the scheduler keeps no history, no later reading lists it to correct that). `sent`: when the reading's
+    read went out — a job whose end was recorded since (`ended_at` from then on: another call's cancel, another
+    server's) is newer than anything the reading says of it, so it is left as it is. A job that ended before the read
+    went out and that the read lists live is running again, as the scheduler's later word (#393)."""
+    if (cur := led.job(j["id"])) is not None:
+        j.update(cur)
+    if sent is not None and j.get("state") not in JOB_LIVE and float(j.get("ended_at") or 0.0) >= sent:
+        return False
     # one the walltime bound ended (`end_ran_out`) that squeue lists live again: its scheduler's word wins — running
     # only while squeue says it runs (review round 1, P3: a requeued job listed PENDING had read phase running)
     revived = r.source == "squeue" and r.live and j.get("meter_source") == RAN_OUT
@@ -1398,6 +1410,7 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
         return Tick(False, error=_busy_words(held, wait_s), busy=True)
     if _rebound(app, facility, endpoint):   # bound elsewhere while it waited its turn: nothing is read for it
         return changed()
+    sent = _now()   # (at the latest when the read went out: an end recorded since is newer than what it says)
     try:
         out = await _login(app, cmd)
     except EndpointChanged:   # refused before it went, or where it was dispatched: nothing was read
@@ -1430,6 +1443,12 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
         raw = ssh.text
     if _rebound(app, facility, endpoint):   # bound elsewhere while it read: what came back is written nowhere
         return changed(signin)
+    # the rows as they stand now, not as they stood when the read went out (those set only `earliest`): what another
+    # call wrote meanwhile — a cancel's end, an envelope closed — is what this reading is recorded on (review round 1
+    # of #398; `record_reading` takes each job's current row again, past the awaits below)
+    all_envs = led.envelopes(facility=fac)
+    envs = [e for e in all_envs if e["id"] in env_ids]
+    jobs = led.jobs(envelope_ids=[e["id"] for e in all_envs])
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     now = _now()
     t = Tick(True, login=signin)
@@ -1466,7 +1485,7 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
         if j["envelope_id"] not in env_ids or j.get("state") == "refused" or j.get("source") in NOT_TICKED:
             continue   # a block's reservation holds its worst case (its own job is `known` once linked); a swarm's job
         r = meter.job_reading(j, view)   # is metered by the swarm's own look, with this same reading
-        if record_reading(led, j, r, now):
+        if record_reading(led, j, r, now, sent=sent):
             t.readings[j["id"]] = r
     # one last read running that this reading did not list (unread, or no history) and whose walltime has run out
     # since bills nothing more (#368)

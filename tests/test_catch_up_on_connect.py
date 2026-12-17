@@ -395,9 +395,100 @@ async def test_a_catch_up_read_in_flight_never_holds_a_cancel_or_a_stop(pbs, bin
     assert q.status == "needs_confirmation" and [j.job_id for j in q.jobs] == [b], q
     await server._connect_facility(app, FACILITY)
     assert app.catch_ups[jobmode.facility_key(app)] is c and not c.task.done()    # one at a time
+    ended = jobmode._ledger(app).job(a)["state"]
+    assert ended not in jobmode.JOB_LIVE, ended
     go.set()
     await _caught_up(app)
     assert c.read_at is not None, c
+    assert jobmode._ledger(app).job(a)["state"] == ended                          # the cancel's end stands
+
+
+# ==== an older snapshot never reopens what ended meanwhile (review round 1 of #398) ==================================
+# The tick took its job rows BEFORE its read went out, and wrote them back after: a job a cancel ended while the read
+# was out — this server's own, or another server's on the same ledger, which the catch-up cannot see — came back
+# `running`, and where the scheduler keeps no history no later reading ever lists it again to correct that.
+
+def _hold_catch_up(monkeypatch, app, *, after: bool = False):
+    """The catch-up's read waits for `go`: before it is sent (`after` False), or once it has come back, before the
+    tick sees it (`after`: the scheduler answered while the job still ran; what its ledger row says by then is newer)."""
+    real, held, go = jobmode._login, asyncio.Event(), asyncio.Event()
+
+    async def login(ap, cmd):
+        c = app.catch_ups.get(jobmode.facility_key(app))
+        if c is None or asyncio.current_task() is not c.task:
+            return await real(ap, cmd)
+        out = await real(ap, cmd) if after else None
+        held.set()
+        await go.wait()
+        return out if after else await real(ap, cmd)
+
+    monkeypatch.setattr(jobmode, "_login", login)
+    return real, held, go
+
+
+async def test_a_job_cancelled_while_the_read_is_out_is_never_reopened_by_the_older_snapshot(pbs, binds, monkeypatch):
+    """The reviewer's case: the catch-up's tick has its rows (the job `running`); a cancel ends the job; PBS keeps no
+    history, so the read does not list it. The job had come back `running`, `missing`, its 48 node-hours held — and
+    every later reading, finding it missing too, kept it so. It stays as the cancel left it, then and after."""
+    _env, (a, _b) = await _still_open(pbs)
+    app = _later_session(pbs)
+    real, held, go = _hold_catch_up(monkeypatch, app)
+    await server._connect_facility(app, FACILITY)
+    await asyncio.wait_for(held.wait(), 30)
+    out = await asyncio.wait_for(jobmode.cancel(app, a, "abort"), 30)
+    assert out.status in ("cancelled", "down", "draining"), out
+    led = jobmode._ledger(app)
+    before = led.job(a)
+    assert before["state"] not in jobmode.JOB_LIVE, before
+    _forget(pbs.sched, before["native_id"])            # no job history: `qstat -x` lists it no more
+    go.set()
+    await _caught_up(app)
+    row = led.job(a)
+    assert (row["state"], row["meter_source"]) == (before["state"], before["meter_source"]), row
+    monkeypatch.setattr(jobmode, "_login", real)
+    await jobmode.status(app, a)                        # the next reading
+    row = led.job(a)
+    assert row["state"] not in jobmode.JOB_LIVE, row
+    assert a not in [j["id"] for j in await jobmode.billing_jobs(app, fresh=False)]
+
+
+async def test_a_reading_that_came_back_before_another_servers_cancel_never_reopens_it(pbs, binds, monkeypatch):
+    """The scheduler answered the catch-up's read while the job still ran (it lists it RUNNING); before the tick wrote
+    it, another server on the same ledger cancelled the job and recorded its end. That reading is older than the end:
+    it never reopens the job — then, with no history, nothing would ever have closed it again."""
+    _env, (a, _b) = await _still_open(pbs)
+    app = _later_session(pbs)
+    real, held, go = _hold_catch_up(monkeypatch, app, after=True)
+    await server._connect_facility(app, FACILITY)
+    await asyncio.wait_for(held.wait(), 30)              # read, RUNNING; not yet written
+    other = _later_session(pbs)                          # another server, the same ledger
+    other.batch_autoloop = False
+    out = await asyncio.wait_for(jobmode.cancel(other, a, "abort"), 30)
+    assert out.status in ("cancelled", "down", "draining"), out
+    led = jobmode._ledger(app)
+    before = led.job(a)
+    assert before["state"] not in jobmode.JOB_LIVE, before
+    go.set()
+    await _caught_up(app)
+    assert led.job(a)["state"] == before["state"], led.job(a)
+    _forget(pbs.sched, before["native_id"])
+    monkeypatch.setattr(jobmode, "_login", real)
+    await jobmode.status(app, a)
+    assert led.job(a)["state"] not in jobmode.JOB_LIVE, led.job(a)
+
+
+async def test_a_later_reading_that_lists_an_ended_job_running_still_revives_it(pbs, binds, monkeypatch):
+    """The other side of the rule (#393): a job the walltime bound ended BEFORE the read went out, that the read lists
+    RUNNING (requeued, say), is running again — the scheduler's later word wins."""
+    _env, (a, _b) = await _still_open(pbs)
+    app = _later_session(pbs)
+    led = jobmode._ledger(app)
+    led.update_job(a, state="ended", sched_state="ENDED", meter_source=jobmode.RAN_OUT, ended_at=time.time() - 60,
+                   reason=jobmode.RAN_OUT_REASON)
+    await server._connect_facility(app, FACILITY)
+    await _caught_up(app)
+    row = led.job(a)
+    assert row["state"] == "running" and row["ended_at"] is None, row
 
 
 # ==== bounded: one per facility, once in a while ======================================================================

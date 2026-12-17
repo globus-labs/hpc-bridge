@@ -21,6 +21,12 @@ installed plugin only when that version changes); git tags mark releases.
   within 180 s. One at a time per facility, none within 5 minutes of the last read. Not on a facility endpoint (no
   free login channel; a billed block is never spent to read), and not for jobs another ledger recorded. The agent
   hears nothing new: `status` shows the new truth.
+  Every tick now records a reading on the job's row as it stands when the reading comes back (review round 1 of
+  #398). Old → new: a tick took the job rows before its read went out and wrote them back, so a job a cancel ended
+  meanwhile (this server's, or another server's on the same ledger) came back `running`, `missing`, its full
+  walltime held. Where PBS keeps no history, no later reading corrected it → the tick takes its rows again once
+  the read is back, and a job whose end was recorded after the read went out is left as it is; one that ended
+  before and that the read lists live is still revived (#393).
 
 ### Changed
 - **Every Jobs-mode job.sh asks no rerun: `#SBATCH --no-requeue`, `#PBS -r n`** (#393 review round 1, 2026-12-16;
