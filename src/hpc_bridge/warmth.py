@@ -651,6 +651,11 @@ def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
         if idle:
             with contextlib.suppress(Exception):   # (a test's stand-in runner may refuse the attribute)
                 rt.runner.idle_window_s = float(idle)
+        # what the login runner this one replaces on the same endpoint learnt of its login node (`_retire_runner`):
+        # a re-bind or a rebuild leaves that node and its worker as they were (#379)
+        if (eid is not None and (taught := app.check_learning.get(eid)) is not None
+                and getattr(rt.runner, "learns_wait", False) is True and callable(getattr(rt.runner, "carry", None))):
+            rt.runner.carry(*taught)
         rt.runner_stale = False
         _void_warm(rt)
     return rt.runner
@@ -1297,6 +1302,7 @@ async def _provision(
     asked_size = rt.question_size or size_key(app, rt.user_endpoint_config) if new_request else None
     if app.state.endpoint_id is None and WATCH.get() is not None:
         raise WatchMoved   # a wait's look never bootstraps (server._ensure_up_steps checked it under this lock)
+    unbound = app.state.endpoint_id is None   # this call finds or starts the endpoint (below)
     if app.state.endpoint_id is None:
         bootstrap = getattr(app.facility, "bootstrap", None)
         if bootstrap is not None:
@@ -1312,6 +1318,9 @@ async def _provision(
             app.state = EndpointState(endpoint_id=handle.endpoint_id, reused=handle.reused)
     try:
         block, app.state = await ensure_warm(app.facility, app.profile, app.state)
+        if unbound and app.state.endpoint_id and not app.state.reused:
+            # started afresh by this call: what its login node's checks taught was about a worker that is gone (#379)
+            app.check_learning.pop(app.state.endpoint_id, None)
         # Before the first runner for this endpoint exists: learn the worker_init the endpoint was configured with, so
         # its tasks carry that one (an SSH facility; once per endpoint id). Every path to an endpoint id passes here.
         adopt = getattr(app.facility, "adopt_endpoint", None)
@@ -1879,6 +1888,8 @@ def _retire_runner(app: AppCtx, rt: ShapeRuntime) -> None:
     if runner is None:
         return
     eid = getattr(runner, "endpoint_id", None)
+    if eid is not None and getattr(runner, "learns_wait", False) is True and callable(getattr(runner, "learnt", None)):
+        app.check_learning[eid] = runner.learnt()   # the next login runner on this endpoint starts from it (#379)
     if _billable(rt) and eid is not None and _has_login_shape(app):  # (a facility endpoint's stop never looks)
         sent: list[tuple[Any, Any, float]] = getattr(runner, "sent_checks", list)()
         if sent:

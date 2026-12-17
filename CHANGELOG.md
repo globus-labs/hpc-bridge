@@ -6,6 +6,19 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **A reconnect to a loaded login node keeps the check wait its runner learnt** (#379: Polaris personal route, 0.1.35,
+  a login node at load ~336; vault `Modules/runner.md`, `warmth.md`, `Concepts/Warmth, the canary & cold-start.md`;
+  proof `tests/test_issues_373_379_387.py`). Old → new: the learnt wait below (#367, #368) lived in the login runner,
+  and every `connect_facility` re-binds and builds new runners. So a connect's own check waited the base 8 s and
+  missed on a node whose checks answer in ~9 s. That happened even right after run_shell had learnt the wait, and the
+  connect's "ensure_endpoint_up(shape='login', wait_s=60) … then call connect_facility again" never ended → what a
+  login runner learnt, and its worker's last proof of life, are kept by endpoint id when the runner is closed
+  (`GlobusRunner.learnt`, `AppCtx.check_learning`, `warmth._retire_runner`). The next login runner on the same endpoint
+  starts from them (`GlobusRunner.carry`, `warmth._runner_for`). They are dropped when hpc-bridge starts that endpoint
+  afresh, since its worker is then a new one. A billed shape keeps its fixed wait. #373 (whole-node PBS placement) and
+  #387 (the PBS meter's read of a long history) were already fixed here by #369, #372 and #376. The same file
+  reproduces each at the issue's own numbers (`select=10:ncpus=32` with `place=excl` alone; 27 jobs of history, 2,272
+  lines, through the SDK's 2,001-line cut). Each test fails on v0.1.35 and passes now.
 - **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
   (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
   `notices.md`, `jobs.md`, `meter.md`, `facility-remote.md`, `connect.md`, `swarm_sched.md`, `Concepts/Warmth, the

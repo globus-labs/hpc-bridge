@@ -658,6 +658,12 @@ class AppCtx:
     # same endpoint finds no compute shape to read and names this instead. Dropped by a confirmation there (the probe
     # then lists the endpoint's pilots itself), a stop (it cancels them) and a teardown.
     ssh_left: dict[str, SshLeft] = field(default_factory=dict)
+    # What the login shape's checks taught about an endpoint's login node, by endpoint id: the wait its runner learnt
+    # and when that endpoint's worker last answered (monotonic: runner.GlobusRunner.learnt). Kept when the runner is
+    # closed (a rebuild, a re-bind: warmth._retire_runner) and given to the next login runner on the same endpoint
+    # (warmth._runner_for), so a connect_facility to a loaded login node does not start learning again (#379). Dropped
+    # when hpc-bridge starts that endpoint afresh (warmth._provision): its worker is a new one.
+    check_learning: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
     # The endpoints THIS session bootstrapped over SSH (a fresh start, not a reattach): endpoint id -> the facility id
     # it was started for. The very next connect re-finds that endpoint online and reads as `reused` — which used to
     # (a) skip the proven-cache commit forever and (b) tell the agent it 'reused an already-online endpoint' (live,

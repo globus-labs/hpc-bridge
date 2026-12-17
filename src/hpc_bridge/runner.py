@@ -1211,6 +1211,23 @@ class GlobusRunner:
             cur = self._wait_learnt
             self._wait_learnt = target if cur is None or target >= cur else (cur + target) / 2
 
+    def learnt(self) -> tuple[float | None, float | None]:
+        """What this runner's checks taught (`_wait_learnt`) and when its worker last showed it was there
+        (`_last_proof`, monotonic): the runner that replaces it on the same endpoint starts from them (`carry`)."""
+        with self._learn_lock:
+            return self._wait_learnt, self._last_proof
+
+    def carry(self, wait: float | None, proof: float | None) -> None:
+        """Start from what the runner this one replaces on the same endpoint learnt (`learnt`; warmth._runner_for). A
+        re-bind or a rebuild leaves the login node and its worker as they were. So this runner's first check waits as
+        long as the old one's would have, and is learnt from in the same way when the worker answered within its idle
+        window (#379: each connect_facility built a new runner, whose first check waited the base 8 s and missed on a
+        loaded node)."""
+        with self._learn_lock:
+            self._wait_learnt = wait if self._wait_learnt is None else self._wait_learnt
+            if proof is not None and (self._last_proof is None or proof > self._last_proof):
+                self._last_proof = proof
+
     def check_wait(self, base: float) -> float:
         """How long this runner's next check is waited for: `base` (config.canary_timeout_s), or — on a free login-node
         shape (`learns_wait`) whose checks have answered slowly — what its own answers took (`_learn_from`), capped at
