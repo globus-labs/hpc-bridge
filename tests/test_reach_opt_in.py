@@ -198,7 +198,9 @@ async def test_reach_off_stop_keeps_another_facilitys_job_and_releases_this_sess
     for out in (first, kept):
         st = out.structuredContent
         assert not out.isError and _released(world), st                  # this session's block: released
-        assert st["status"] == "draining" and st["spend_stopped"] is False, st   # the job: named, still billing
+        # the job: named apart, still counted (#368: another facility's job no longer holds this stop from `down`)
+        assert st["status"] == "down" and st["spend_stopped"] is True and st["jobs"] == [], st
+        assert [j["job_id"] for j in st["jobs_elsewhere"]] == [jid] and "still counted" in st["notice"], st
         assert jid in st["notice"] and "connect_facility to polaris" in st["notice"], st
 
 

@@ -6,6 +6,32 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **A job last read running past its walltime reads ended; a stop on one facility is no longer held from `down` by
+  another facility's jobs** (#368's last comment, 2026-12-16; #367 and the rest of #368 were fixed by the entries
+  below; vault `Modules/jobs.md`, `meter.md`, `models.md`, `display.md`, `earlier.md`; skill `driving-hpc`; proof
+  `tests/test_issues_368_367.py`).
+  Old → new:
+  - Crux jobs with 6 h and 8 h walltimes, last read `RUNNING` on 11 December, still read `RUNNING`, "up to 8–33
+    node-hours more", on the 16th → a job last read running cannot run past one walltime after that reading, plus the
+    scheduler's kill grace (120 s, the rule a block's record closes by): past it, with no scheduler read, it is
+    `ended` (unconfirmed; `meter_source` `walltime`), nothing more can bill, and its status says "has ended
+    (unconfirmed): it was last read 5 d 0 h ago as running, and its walltime (08:00:00) has run out since, so it bills
+    nothing more; up to 32 node-hours is held until the accounting lists it" (`jobs.ran_out_at`, `end_ran_out`). Its
+    hold stays its full walltime until a reading settles it — the envelope's room never grows on the bound — and a
+    reading that lists it settles it (what it ran, or running again). Only a submit_job job of one task last read
+    `RUNNING`: a queued, held or suspended job, an array and an adopted job have no such bound. A requeue or a
+    suspension after the reading would run past it (vault Follow-ups).
+  - `stop_endpoint` on Anvil cancelled its block but answered `draining`, `spend_stopped: false`, naming 14 jobs on
+    Polaris and Crux that it cannot cancel — so a stop on any facility could never reach `down` while another
+    facility's meter was unread → a stop's `status`, `spend_stopped` and `jobs` speak for its own facility; another
+    facility's jobs of ours come back in the new `EndpointStatus.jobs_elsewhere`, each with how it ends
+    (`connect_facility` to it, then `cancel`), said as still counted, never as stopped ("Elsewhere, not this stop's to
+    end: … This answer's status and spend_stopped are for <facility> alone"), and the tool call's headline reads
+    "anvil · stopped — spend stopped here · 8 jobs elsewhere still counted" (`display._stopped`; the display mod's
+    recorded answers carry the new field); a stop with nothing bound, which reaches several endpoints and answers
+    once, keeps each part's list (`earlier._combined`). A job of the stop's own facility that no cancel reaches (a
+    facility endpoint's) still keeps it from `down`. A teardown keeps its old answer for them (`draining`, named in
+    `jobs`; vault Follow-ups).
 - **A heavily loaded login node no longer reads cold all day; cancel and the meter say what happened when it does**
   (#367, #368: Polaris personal route, 0.1.34, a login node at load ~280 on 256 threads; vault `Modules/runner.md`,
   `notices.md`, `jobs.md`, `meter.md`, `facility-remote.md`, `connect.md`, `swarm_sched.md`, `Concepts/Warmth, the
