@@ -917,12 +917,16 @@ def _state_of(r: meter.Reading, row: dict[str, Any]) -> str:
 def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float) -> bool:
     """One meter reading of ledger job `j` written to its row (and to `j`): what it charged and can still charge, its
     state, its exit code once it ended with one. False when nothing is written: an ended job the accounting does not
-    list now keeps what it was last read at. Every job row is metered by this one rule (a swarm's too)."""
+    list now keeps what it was last read at. Every job row is metered by this one rule (a swarm's too). It also keeps
+    what the walltime bound counts from (`ran_out_at`): when ANY reading — squeue's too — last saw the job running
+    (`live_seen_at`), and the scheduler's own time limit as last read (`limit_s`)."""
     # one the walltime bound ended (`end_ran_out`) that squeue lists live again: its scheduler's word wins — running
+    # only while squeue says it runs (review round 1, P3: a requeued job listed PENDING had read phase running)
     revived = r.source == "squeue" and r.live and j.get("meter_source") == RAN_OUT
     if r.source in ("missing", "squeue") and j.get("state") not in JOB_LIVE and not revived:
         return False
-    state = "running" if revived else _state_of(r, j)
+    word = (str(r.state or "").split() or [""])[0]
+    state = ("queued" if word == "PENDING" else "running") if revived else _state_of(r, j)
     upd = {"charged": r.charged, "committed": r.committed, "meter_source": r.source, "sched_state": r.state,
            "array_counts": json.dumps(r.counts), "state": state, "reason": r.reason}
     if r.source not in ("missing", "squeue"):   # read: its exit code only once it ended with one (None until)
@@ -930,6 +934,13 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float)
         # when the meter last READ it: a reading that did not list it (a failed one makes every job `missing`) never
         # moves it, so a stale view says its true age (`_last_read`, #368)
         upd["metered_at"] = now
+        upd["revived_at"] = None   # the accounting read it: the bound may count from this reading again
+    if r.limit_s is not None:
+        upd["limit_s"] = r.limit_s
+    if r.source != "missing" and word in ("RUNNING", "COMPLETING"):
+        upd["live_seen_at"] = now   # seen running, by whichever reading: the bound counts from the latest (r1, P1b)
+    if revived:   # the bound was wrong for this job: never again until the accounting reads it (r1, P1)
+        upd["revived_at"] = now
     if state not in JOB_LIVE and not j.get("ended_at"):
         upd["ended_at"] = now
     elif state in JOB_LIVE and j.get("meter_source") == RAN_OUT:   # the bound's end, read live again: not ended
@@ -939,44 +950,79 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float)
     return True
 
 
-# A job last read running cannot still run once one walltime has passed since that reading (it had started by then) and
-# the scheduler's kill grace after it — the rule a block's record closes by (`earlier.WALLTIME_GRACE_S`). No scheduler
-# read is needed: Crux jobs last read RUNNING on 11 December still read RUNNING, "up to 8–33 node-hours more", on the
-# 16th (#368). A requeue (a second run) or a suspension (the walltime clock stops) aside — the meter's one-run worst
-# case has the same limit for a requeue. Only a job hpc-bridge submitted (the walltime is the one its script asked),
-# of one task: an array's tasks may start later, and an adopted job's walltime may be its envelope's horizon.
+# A job seen running cannot still run once one time limit has passed since it was last seen so (it had started by
+# then), plus the scheduler's kill grace — the rule a block's record closes by (`earlier.WALLTIME_GRACE_S`). No
+# scheduler read is needed: Crux jobs last read RUNNING on 11 December still read RUNNING, "up to 8–33 node-hours more",
+# on the 16th (#368). It counts from the LATEST sighting by any reading (`live_seen_at`, squeue's too, or `metered_at`)
+# and the larger of the walltime asked and the scheduler's own limit as last read (`limit_s`: an extension); a job
+# squeue listed live after the bound had ended it (`revived_at`) is never bound again until the accounting reads it
+# (review round 1, P1/P1b). Only a job hpc-bridge submitted, of one task: an array's tasks may start later, and an
+# adopted job's walltime may be its envelope's horizon. A job that may RERUN under the same id — one whose script did
+# not ask `--no-requeue` / `-r n` (`no_requeue`: Slurm's JobRequeue and PBS's Rerunable default to a rerun on a node
+# failure or a preemption) — is never ended on the bound: it is said past its walltime, unconfirmed, and stays live
+# and counted, so a stop still asks for it and offers its cancel (round 1: a stop never says down on an inference
+# that may be wrong). A suspension (its walltime clock stops) or a site's OverTimeLimit past the grace would run past
+# the bound: logged (vault `Modules/jobs.md`, Follow-ups).
 RAN_OUT = "walltime"   # its `meter_source` once ended so
 RAN_OUT_GRACE_S = earlier.WALLTIME_GRACE_S
-RAN_OUT_REASON = ("its walltime ran out since it was last read running: it has ended (unconfirmed — the scheduler has "
+RAN_OUT_REASON = ("its walltime ran out since it was last seen running: it has ended (unconfirmed — the scheduler has "
                   "not listed it since)")
+# …and the reason a job that may rerun is given instead (never ended on the bound)
+PAST_WALLTIME = "past its walltime, unconfirmed"
 
 
 def ran_out_at(j: dict[str, Any]) -> float | None:
-    """When ledger job `j`, last read running, has certainly stopped running (RAN_OUT's rule), or None: no such bound
-    — not read running (queued, held or suspended: it may start or resume any time), squeue's live listing its
-    scheduler's last word (at a time not recorded), an array, an adopted job, no reading time or walltime known."""
+    """When ledger job `j`, last seen running, has certainly stopped running (RAN_OUT's rule), or None: no such bound
+    — not seen running (queued, held or suspended: it may start or resume any time), revived by squeue since the
+    accounting last read it, an array, an adopted job, no sighting or time limit known."""
     if (j.get("state") != "running" or (j.get("source") or "submit_job") != "submit_job" or not j.get("native_id")
-            or int(j.get("tasks") or 1) > 1 or j.get("array_spec")
-            or (j.get("meter_source") or "none") in ("none", "squeue")
+            or int(j.get("tasks") or 1) > 1 or j.get("array_spec") or j.get("revived_at") is not None
+            or (j.get("meter_source") or "none") == "none"
             or (str(j.get("sched_state") or "").split() or [""])[0] not in ("RUNNING", "COMPLETING")):
         return None
-    at, wall = j.get("metered_at"), float(j.get("walltime_s") or 0.0)
-    if at is None or wall <= 0:
+    seen = max(float(j.get("metered_at") or 0.0), float(j.get("live_seen_at") or 0.0))
+    limit = max(float(j.get("walltime_s") or 0.0), float(j.get("limit_s") or 0.0))
+    if seen <= 0 or limit <= 0:
         return None
-    return float(at) + wall + RAN_OUT_GRACE_S
+    return seen + limit + RAN_OUT_GRACE_S
+
+
+def _seen_at(j: dict[str, Any]) -> float | None:
+    """When a reading last saw job `j` running (or last read it): what the walltime bound counts from."""
+    seen = max(float(j.get("metered_at") or 0.0), float(j.get("live_seen_at") or 0.0))
+    return seen or None
+
+
+def past_words(j: dict[str, Any]) -> str:
+    """The reason of a job past its bound that may rerun (`end_ran_out`): "past its walltime, unconfirmed: not read
+    since 2026-12-11T10:00:00Z"."""
+    return f"{PAST_WALLTIME}: not read since {iso_utc(_seen_at(j)) or 'it was submitted'}"
+
+
+def is_past(j: dict[str, Any] | JobInfo) -> bool:
+    """Is this live job one `end_ran_out` said past its walltime (it may rerun, so it was not ended)?"""
+    reason = j.get("reason") if isinstance(j, dict) else j.reason
+    return str(reason or "").startswith(PAST_WALLTIME)
 
 
 def end_ran_out(led: Ledger, rows: list[dict[str, Any]], now: float) -> None:
-    """Each job of `rows` past `ran_out_at` is ended (unconfirmed) — state `ended`, `sched_state` ENDED, no exit code,
-    `meter_source` RAN_OUT (#368): nothing more can bill, so a stop does not count it as billing and its status never
-    says "more". Its hold stays as last read (what it charged plus what it could still bill: its full walltime), never
-    less, until a reading that lists it settles it (`record_reading`: what it ran, or running again)."""
+    """Each job of `rows` past `ran_out_at` (#368). One whose script asked no requeue (`no_requeue`) is ended
+    (unconfirmed) — state `ended`, `sched_state` ENDED, no exit code, `meter_source` RAN_OUT: nothing more can bill, so
+    a stop does not count it, and its status never says "more". One that may rerun is only said past its walltime
+    (`past_words`, its reason): still live and counted, so a stop asks for it, offers its cancel and is never `down`
+    on it. Either keeps its hold as last read (what it charged plus what it could still bill: its full walltime),
+    never less, until a reading that lists it settles it (`record_reading`: what it ran, or running again)."""
     for j in rows:
         by = ran_out_at(j)
         if by is None or now <= by:
             continue
-        upd: dict[str, Any] = {"state": "ended", "sched_state": "ENDED", "meter_source": RAN_OUT, "ended_at": now,
-                               "exit_code": None, "reason": RAN_OUT_REASON}
+        if j.get("no_requeue"):
+            upd: dict[str, Any] = {"state": "ended", "sched_state": "ENDED", "meter_source": RAN_OUT,
+                                   "ended_at": now, "exit_code": None, "reason": RAN_OUT_REASON}
+        elif j.get("reason") != (words := past_words(j)):
+            upd = {"reason": words}
+        else:
+            continue
         led.update_job(j["id"], **upd)
         j.update(upd)
 
@@ -1156,14 +1202,14 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
         excluded = set(json.loads(e.get("excluded") or "[]"))
         # an ended envelope's block is its reservation there, and a job the meter finds everywhere else
         known_e = known | {b for b, owner in ended.items() if owner == e["id"]}
-        if view.ok:
+        if view.ok and view.live_read:   # (a squeue that did not answer: what only it lists is unread, never gone)
             accts = {a for a in envelope_accounts(e) if a}
             # every row marked before the exclusions apply: hpc-bridge's own block is never excluded (review round 1)
             un = _less_excluded(_mark_session_blocks(app, meter.unledgered(
                 view, known_e, set(), accounts=accts or None, rate_of=_held_rate_of(app),
                 horizon_s=max(0.0, float(e["deadline"]) - now),
                 since=meter.window(view, float(e["created_at"]), now))), excluded)
-        else:   # not read: the jobs it did not start keep their last count, never nothing (review B3)
+        else:   # not read: the jobs it did not start keep their last count, never nothing (review B3; #368 r1)
             un = _less_excluded(_mark_session_blocks(app, [u for u in json.loads(e.get("unledgered") or "[]")
                                                            if _base(u.get("native_id")) not in known_e]), excluded)
         counted = _counted(un, str(e.get("unit") or UNIT))   # one in another unit is listed, never added
@@ -1341,7 +1387,7 @@ def _bills_note(info: EnvelopeInfo, *, inside: bool = False) -> str:
             and j.state != "ENDED"]
     # an ended job waiting for a reading bills nothing more: it is held, as last read, until the accounting lists it
     parts = [f"{j.job_id} ({j.native_id}) has ended"
-             + (" (its walltime ran out since it was last read running; unconfirmed)" if j.meter_source == RAN_OUT
+             + (" (its time limit ran out since it was last seen running; unconfirmed)" if j.meter_source == RAN_OUT
                 else "")
              + f"; up to {fig_up(j.charged + j.committed)} is held until the accounting lists it"
              for j in info.jobs if j.state == "ENDED" and j.committed > 0]
@@ -1349,7 +1395,8 @@ def _bills_note(info: EnvelopeInfo, *, inside: bool = False) -> str:
              + (", adopted, no envelope deadline" if j.unheld else
                 ", adopted, no time limit of its own: counted only to the deadline" if j.source == "adopt" else "")
              + (f", held by a site limit: {j.reason}" if j.state == "PENDING" and site_limit(j.reason) else "")
-             + f", {fig(j.charged)} charged, up to {fig_up(j.committed)} more)" for j in live]
+             + (f", {j.reason}; up to {fig_up(j.charged + j.committed)} held)" if is_past(j) else
+                f", {fig(j.charged)} charged, up to {fig_up(j.committed)} more)") for j in live]
     parts += [f"job {u.native_id} ({u.name or '?'}, {u.state}: "
               + (_block_words(u.model_dump(), inside=inside) or "not started by hpc-bridge")
               + (f", {fig(u.charged)} + {fig_up(u.committed)} {u.unit}: never added to {info.unit}, so nothing more is "
@@ -1727,7 +1774,10 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
                     else f":mem={resources.mem_mb(spec.memory_gb)}mb")
         if spec.gpus:
             sel += f":ngpus={spec.gpus}"
-        lines += [f"#PBS -N hpcb-{job_id}", f"#PBS -l select={sel}", f"#PBS -l walltime={_hms(spec.walltime_s)}"]
+        # never rerun (`-r n`, as a swarm's request): PBS's Rerunable defaults to y, and a rerun under the same id would
+        # bill a second walltime past the worst case the user confirmed (#368 review round 1; `no_requeue`)
+        lines += [f"#PBS -N hpcb-{job_id}", f"#PBS -l select={sel}", f"#PBS -l walltime={_hms(spec.walltime_s)}",
+                  "#PBS -r n"]
         if spec.whole_node:   # one chunk per host, no other job there (resources.WHOLE_NODE_PLACE): PBS counts more
             # CPUs on a node than the catalog's cores, so place=excl alone packed two chunks a host (a slice asks no
             # place: a follow-up of its own, vault `Planned/Resource requests.md`)
@@ -1741,8 +1791,10 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         if spec.depends:
             lines.append(f"#PBS -W depend=afterok:{':'.join(spec.depends)}")
     else:
+        # never requeued (`--no-requeue`: Slurm's JobRequeue defaults to 1 — a node failure or a preemption reruns it)
         lines += [f"#SBATCH --job-name=hpcb-{job_id}", f"#SBATCH --nodes={spec.nodes}",
-                  f"#SBATCH --time={_hms(spec.walltime_s)}", f"#SBATCH --deadline={DEADLINE_MARK}"]
+                  f"#SBATCH --time={_hms(spec.walltime_s)}", f"#SBATCH --deadline={DEADLINE_MARK}",
+                  "#SBATCH --no-requeue"]
         if spec.partition:
             lines.append(f"#SBATCH --partition={spec.partition}")
         if spec.account:
@@ -2799,7 +2851,8 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
                         memory_gb=spec.memory_gb, gpus=spec.gpus, walltime_s=spec.walltime_s, array_spec=spec.array,
                         throttle=spec.throttle, depends_on=json.dumps(spec.depends), rate=spec.rate,
                         min_charge_h=spec.min_charge_h, deadline=deadline,
-                        env=json.dumps(spec.env_rec) if spec.env_rec else None)
+                        env=json.dumps(spec.env_rec) if spec.env_rec else None,
+                        no_requeue=1)   # its job.sh asks no rerun (`job_script`): the walltime bound may end it
     except EnvelopeExhausted as exc:
         if not read.ok and math.isfinite(exc.held) and _fits_at_last_charge(led, e, spec.worst_case):
             # refused ONLY because jobs this call could not read are held at their worst case (#368): busy, the yes
@@ -2991,9 +3044,14 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
         note = f"{ident} ({row.get('native_id') or 'not submitted'}): {info.state}"
         if info.state == "ENDED" and info.meter_source == RAN_OUT:   # (`end_ran_out`): held, never "more" (#368)
             note = (f"{ident} ({row.get('native_id')}) has ended (unconfirmed): it was "
-                    f"{_last_read(row.get('metered_at'), _now())} as running, and its walltime ({info.walltime}) has "
-                    "run out since, so it bills nothing more; up to "
-                    f"{fig_up(info.charged + info.committed)} {info.unit} is held until the accounting lists it.")
+                    f"{_last_read(_seen_at(row), _now())} as running, and its time limit has run out since, so it "
+                    f"bills nothing more; up to {fig_up(info.charged + info.committed)} {info.unit} is held until the "
+                    "accounting lists it.")
+        elif is_past(info):   # it may rerun: never ended on the bound — held, still counted (#368 review round 1)
+            note = (f"{ident} ({row.get('native_id')}): {info.state} when last read — {info.reason}; up to "
+                    f"{fig_up(info.charged + info.committed)} {info.unit} is held until a reading settles it, and it "
+                    "still counts as able to bill (its script did not ask no requeue, so the scheduler may have run "
+                    f"it again): cancel('{ident}', 'abort') ends it if it runs.")
         elif info.state == "ENDED":   # ended, how not known (`_end_unlisted`): held as last read, never "more" (r2, R3)
             note = (f"{ident} ({row.get('native_id')}) has ended — the scheduler lists it no more, and it is not known "
                     "whether the cancel or the job itself ended it; up to "
@@ -4542,7 +4600,8 @@ def _jobs_words(app: AppCtx, rows: list[dict[str, Any]]) -> str:
         where = _facility_of(led, j, cache)
         out.append(f"{j.get('native_id') or 'not yet submitted'} ({j['id']}, {info.state}"
                    + (f", {info.reason}" if info.reason else "")
-                   + f", up to {fig_up(info.committed)} {info.unit} more, envelope {j['envelope_id']}"
+                   + (f", up to {fig_up(info.charged + info.committed)} {info.unit} held" if is_past(info) else
+                      f", up to {fig_up(info.committed)} {info.unit} more") + f", envelope {j['envelope_id']}"
                    + (f", on {where}: connect_facility to it to cancel it" if where and where != fac else "")
                    + _adopted_words(j) + ")")
     return "; ".join(out)
@@ -4902,7 +4961,8 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
 
 
 def elsewhere(app: AppCtx, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The jobs of `rows` on another facility than the one bound (#368): their envelope's facility is another, and it
+    """The jobs of `rows` on another facility (or another route to it: each route has a key of its own) than the one
+    bound (#368): their envelope's facility is another, and it
     was not made through the endpoint bound here (the same endpoint under another name is the same scheduler, as
     `_not_ours_here` has it). A job whose envelope cannot be read is never one: it stays the stop's own."""
     led, fac, eid = _ledger(app), facility_key(app), app.state.endpoint_id
@@ -4923,10 +4983,13 @@ def _said_elsewhere(app: AppCtx, st: EndpointStatus, away: list[dict[str, Any]])
     if not away:
         return st
     st.jobs_elsewhere = [job_info(j) for j in away]
+    # a facility's other route has a key of its own (`anvil` / `anvil-personal`): "facility or route", each named
+    led = _ledger(app)
+    where = sorted({str((led.envelope(str(j["envelope_id"])) or {}).get("facility")) for j in away})
     st.notice = (f"{st.notice or ''} Elsewhere, not this stop's to end: {len(away)} Jobs-mode job(s) of ours on "
-                 f"another facility can still bill and are still counted — {_jobs_words(app, away)}: "
-                 f"{_no_cancel_here(app, away)}. This answer's status and spend_stopped are for {facility_key(app)} "
-                 "alone; calling stop_endpoint again here does not end them.").strip()
+                 f"another facility or route ({', '.join(where)}) can still bill and are still counted — "
+                 f"{_jobs_words(app, away)}: {_no_cancel_here(app, away)}. This answer's status and spend_stopped are "
+                 f"for {facility_key(app)} alone; calling stop_endpoint again here does not end them.").strip()
     return st
 
 

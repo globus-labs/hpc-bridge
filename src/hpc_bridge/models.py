@@ -481,8 +481,8 @@ class JobInfo(BaseModel):
     times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
     its walltime), unlisted (a job its cancel found the scheduler lists no more, with nothing in the accounting yet:
     state ENDED — whether the cancel or the job itself ended it is not known —, held as last read, or at its worst case
-    when never read), walltime (a job last read running whose walltime has run out since, with no reading to say how
-    it ended: state ENDED, unconfirmed, held as last read — #368), none (not read yet)."""
+    when never read), walltime (a job submitted no-requeue, last seen running, whose time limit has run out since, with
+    no reading to say how it ended: state ENDED, unconfirmed, held as last read — #368), none (not read yet)."""
 
     job_id: str
     native_id: str | None = None
