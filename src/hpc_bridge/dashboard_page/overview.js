@@ -3,25 +3,28 @@
    GPU now, its memory's peak, its flag, and a small strip of the window where it has samples. The jobs the ledger says
    run that the page counts in nothing now are in one collapsed group below: those past their walltime since they were
    last read running ("ended, not confirmed", with when they were last read) and those never read ("not read since it
-   was adopted 5 days ago"). A row opens the job's page (job.js). */
+   was adopted 5 days ago"). A swarm's job is one row named by its swarm ("Aurora · capacity · swarm swm-…"), "queued:
+   4 nodes requested" while its job waits; its page lists its nodes. A row opens the job's page (job.js). */
 
 const STRIPW = 132, STRIPH = 16;
 
 function overview(main, {win, sums, tot}) {
   const live = rankHolders(sums.filter((s) => s.h.live));
-  const ended = rankHolders(sums.filter((s) => !s.h.live && !NOT_NOW.includes(s.h.phase)));
+  const queued = rankHolders(sums.filter((s) => !s.h.live && s.h.phase === "queued"));   // a swarm's job waiting
+  const ended = rankHolders(sums.filter((s) => !s.h.live && s.h.phase !== "queued" && !NOT_NOW.includes(s.h.phase)));
   const gone = sums.filter((s) => NOT_NOW.includes(s.h.phase))
     .sort((a, b) => (a.h.phase === b.h.phase ? (b.h.lastRead || b.h.since || 0) - (a.h.lastRead || a.h.since || 0)
       : a.h.phase === "unconfirmed" ? -1 : 1));
   main.replaceChildren(summaryLine(tot, win));
   const box = el("div", {class: "tablebox"});
   main.append(box);
-  if (live.length || ended.length) box.append(jobTable(live.concat(ended), win));
+  if (live.length || queued.length || ended.length) box.append(jobTable(live.concat(queued, ended), win));
   else box.append(el("p", {class: "empty muted", text: sums.length ? "Nothing runs now." : "No job, block or campaign in this window."}));
   if (gone.length) main.append(unconfirmedGroup(gone));
 }
 
-/* One line: what runs, the nodes it holds and how many report, what bills now, what idles while billed. */
+/* One line: what runs, the nodes it holds and how many report, what bills now, what idles while billed (and, nodes
+   not sampled or silent, that whether they idle is unknown). */
 function summaryLine(tot, win) {
   const sep = () => el("span", {class: "fl-sep", text: "·"});
   const parts = [el("span", null, el("b", {text: String(tot.live)}), " running")];
@@ -32,9 +35,13 @@ function summaryLine(tot, win) {
       tot.notSampled ? ", " + tot.notSampled.toLocaleString("en-US") + " not sampled" : ""));
     parts.push(sep(), el("span", null, "billed now ", ...perUnit(tot.bill, "/h"),
       tot.rateUnknown ? ` (and ${tot.rateUnknown} more at a rate not known here)` : ""));
-    const idle = Object.keys(tot.waste).length;
+    // what idles while billed now — and, where nodes are not sampled or silent, that their idleness is unknown: never
+    // "nothing idle" beside nodes nothing is known of
+    const idle = Object.keys(tot.waste).length, unknown = idleUnknownWords(tot);
     parts.push(sep(), idle ? el("span", {class: "fl-waste"}, icon("waste"), " idle while billed now ", ...perUnit(tot.waste, "/h"))
-      : el("span", {class: "muted", text: "nothing idle while billed now"}));
+      : unknown ? el("span", {class: "muted"}, icon("unknown"), " idle unknown: " + unknown)
+        : el("span", {class: "muted", text: "nothing idle while billed now"}));
+    if (idle && unknown) parts.push(sep(), el("span", {class: "muted"}, icon("unknown"), " idle unknown: " + unknown));
     if (Object.keys(tot.acc).length) parts.push(sep(), el("span", null, "idle while billed in the last " + win.label.replace(" (all)", "") + " ", ...perUnit(tot.acc)));
   }
   // the second number: what the meter still holds against the caps for the jobs counted in nothing now
@@ -63,12 +70,13 @@ function jobRow(s, win) {
   const cell = (cls, ...kids) => el("td", {class: cls || null}, ...kids);
   const range = (st) => (st && st.n > 1 ? el("span", {class: "muted small", text: " " + Math.round(st.lo) + "–" + Math.round(st.hi)}) : null);
   const gpu = h.g ? [pct(now.gpu) || (now.gpuUnknown ? "?" : "–"), range(now.gpu)] : [now.gpuUnknown ? "?" : "–"];
-  const strip = h.nodes.length ? stripCanvas(h, win) : el("span", {class: "muted small", text: h.live ? "not sampled" : ""});
+  const strip = h.nodes.length ? stripCanvas(h, win)
+    : el("span", {class: "muted small", text: h.live ? "not sampled" : h.phase === "queued" ? "queued" : ""});
   const flag = holderChip(s);
-  const tr = el("tr", {class: "jrow click" + (h.live ? "" : " gone"), "data-h": h.id, tabindex: 0,
+  const tr = el("tr", {class: "jrow click" + (h.live || h.phase === "queued" ? "" : " gone"), "data-h": h.id, tabindex: 0,
     onclick: () => openHolder(h.id), onkeydown: (e) => { if (e.key === "Enter") openHolder(h.id); }},
     cell("where", el("b", {text: facName(h.fac)}), h.part && h.part !== "–" ? " · " + h.part : "",
-      h.kind !== "job" ? el("span", {class: "muted", text: " · " + h.kind}) : null),
+      h.swarm ? el("span", {class: "muted", text: " · swarm " + h.swarm.id}) : h.kind !== "job" ? el("span", {class: "muted", text: " · " + h.kind}) : null),
     cell("num", nodesWords(h, on)),
     cell(null, phaseWords(h), stale ? el("span", {class: "muted", text: " · " + stale}) : null,
       !h.live && h.phase === "ended" && h.nodes.length ? el("span", {class: "muted", text: " " + clock(Math.max(...h.nodes.map((nd) => nd.t1)))}) : null),

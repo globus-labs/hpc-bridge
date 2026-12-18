@@ -1021,12 +1021,13 @@ class BatchTaskResult(BaseModel):
 
 class LedgerEntry(BaseModel):
     """One record of the ledger, as status() with no id lists it — read from the ledger alone (nothing is ticked or
-    collected). `counts`: a batch's rows (done, failed, cancelled, in_flight), a job's array tasks by state. An
-    envelope's `spent` / `committed` / `cap` are its meter's last reading. `stale`: why an ACTIVE record looks abandoned
-    (its server gone, its block's config retired, its last reading old) — status(id) or cancel(id) acts on it."""
+    collected). `counts`: a batch's rows (done, failed, cancelled, in_flight), a job's array tasks by state, a swarm's
+    nodes by state (starting, free, assigned, draining, lost, ended). An envelope's `spent` / `committed` / `cap` are
+    its meter's last reading. `stale`: why an ACTIVE record looks abandoned (its server gone, its block's config
+    retired, its last reading old) — status(id) or cancel(id) acts on it."""
 
     id: str
-    kind: Literal["batch", "job", "envelope", "campaign"]
+    kind: Literal["batch", "job", "envelope", "campaign", "swarm"]
     facility: str | None = None
     state: str
     active: bool

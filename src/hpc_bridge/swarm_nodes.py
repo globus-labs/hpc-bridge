@@ -930,18 +930,80 @@ async def _hear_started(app: AppCtx, row: dict[str, Any], now: float) -> None:
     sid = row["id"]
     if not _missing(led, sid):
         return
-
-    def keep(m: dict[str, Any]) -> None:
-        if m.get("swarm") == sid and isinstance(m.get("node"), int) and m.get("counterpart"):
-            led.say_swarm_node(sid, m["node"], {"counterpart": str(m["counterpart"]), "host": m.get("host"),
-                                                "began": m.get("began"), "read_at": now})
-
+    samples: list[tuple[dict[str, Any], float]] = []
     if row.get("mailbox"):
         try:
-            await asyncio.wait_for(_maybe(exchange_of(app).read_started(str(row["mailbox"]), keep)), CALL_TIMEOUT_S)
+            await asyncio.wait_for(_maybe(exchange_of(app).read_started(str(row["mailbox"]),
+                                                                        _box_keep(app, led, row, now, samples))),
+                                   CALL_TIMEOUT_S)
         except Exception:  # noqa: BLE001 - what it read is kept; the rest waits on the exchange for the next look
             pass
+        finally:   # its counterparts' samples it took off the exchange: kept (telemetry on), never lost to this read
+            _keep_samples(led, row, samples)
     await _adopt(app, row, [], now)
+
+
+def _box_keep(app: AppCtx, led: Ledger, row: dict[str, Any], now: float,
+              samples: list[tuple[dict[str, Any], float]]) -> Any:
+    """What a read of the swarm's mailbox does with each message, whoever reads it (the tick's `_hear_started`, the
+    telemetry pass's `read_box`): a counterpart's "started" kept on its node's row at once (`say_swarm_node`: confirmed
+    later by `_adopt`); a `sample` of this swarm's job (telemetry on: `telemetry.sample_of`) collected, to be kept with
+    the read's others in one write (`_keep_samples`) — anything else dropped. Two readers of one mailbox take each
+    message once between them, and either keeps both kinds: nothing one reads is lost to the other."""
+    from . import telemetry
+
+    sid = row["id"]
+
+    def keep(m: Any) -> None:
+        if not isinstance(m, dict):
+            return
+        if m.get("kind") == "started":
+            if m.get("swarm") == sid and isinstance(m.get("node"), int) and m.get("counterpart"):
+                led.say_swarm_node(sid, m["node"], {"counterpart": str(m["counterpart"]), "host": m.get("host"),
+                                                    "began": m.get("began"), "read_at": now})
+        elif (m.get("swarm") == sid and m.get("record") == row.get("job_id")
+              and (s := telemetry.sample_of(app, m)) is not None):
+            samples.append((s, _now()))
+
+    return keep
+
+
+def _keep_samples(led: Ledger, row: dict[str, Any], samples: list[tuple[dict[str, Any], float]]) -> int:
+    """A read's samples kept in ONE ledger write, keyed to the swarm's job record (kind `job`, its job id) and each
+    counterpart (its agent id: `swarm_node.counterpart`, which the page joins its node by)."""
+    from . import telemetry
+
+    if not samples or not row.get("job_id") or row["job_id"] == "submitting":
+        return 0
+    return telemetry.keep_samples(led, "job", str(row["job_id"]), samples)
+
+
+async def read_box(app: AppCtx, row: dict[str, Any], *, budget_s: float) -> str:
+    """The swarm's mailbox read once for the telemetry pass (hpc_bridge.telemetry.read_once): every message waiting
+    (`read_events`, bounded by `budget_s`), each kept as `_box_keep` says — its counterparts' samples, and any
+    "started" the tick has not read yet. How it went, as stewards.read_how says it: "read" (`swarm.read_at` set),
+    "failed", "gone" (the mailbox is terminated: the swarm closed), or "cut" (out of the pass's time: proves nothing).
+    What it took is kept, however it ended."""
+    from . import stewards
+
+    led = _led(app)
+    if not row.get("mailbox"):
+        return "none"
+    samples: list[tuple[dict[str, Any], float]] = []
+    spend = max(0.1, budget_s)
+    try:
+        try:
+            await asyncio.wait_for(_maybe(exchange_of(app).read_events(
+                str(row["mailbox"]), _box_keep(app, led, row, _now(), samples), budget_s=max(0.1, spend - 1.0))),
+                spend)
+        finally:
+            _keep_samples(led, row, samples)
+    except Exception as exc:  # noqa: BLE001 - a read that failed: tried again, backed off by the pass
+        if isinstance(exc, TimeoutError) and spend < stewards.READ_FAIR_S:
+            return "cut"
+        return "gone" if stewards._gone(exc) else "failed"
+    led.update_swarm(str(row["id"]), read_at=_now())   # its nodes' silence counts only after a read that succeeded
+    return "read"
 
 
 async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
@@ -1062,7 +1124,12 @@ async def reconcile(app: AppCtx) -> None:
 def ensure_loop(app: AppCtx) -> None:
     """This process's background loop — started by any swarm call and at bind (`batch_autoloop`): reconcile once,
     then a tick every LOOP_S while a swarm on any facility can bill, its name is swept, or its own login session is
-    still to reset (`_sweeping`)."""
+    still to reset (`_sweeping`). The telemetry's reads start with it (`telemetry.ensure_reads`, with telemetry on:
+    its counterparts' samples are read from the swarm's mailbox once a minute)."""
+    from . import telemetry
+
+    if app.batch_autoloop:
+        telemetry.ensure_reads(app)
     if not app.batch_autoloop or (app.swarm_loop is not None and not app.swarm_loop.done()):
         return
 

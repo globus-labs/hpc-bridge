@@ -1,8 +1,9 @@
 /* job.js — a job's page (a block's or a campaign's too), opened from its row: one plain sentence first (where, its
    nodes and how many report, its state and since when, its rate), then what is worth knowing (ended but not
-   confirmed, last read long ago, nodes not sampled, a flag), then ONE chart on one time axis: a row per node, a cell
-   per minute (the min / median / max line above it only where two nodes or more report), a row per node not sampled;
-   a legend of what is on screen only; a node's own charts when its row is clicked; and the ids behind a disclosure. */
+   confirmed, last read long ago, nodes not sampled, a flag), a swarm's job its nodes one per row (host, worker, state,
+   CPU and memory now, flag), then ONE chart on one time axis: a row per node, a cell per minute (the min / median / max
+   line above it only where two nodes or more report), a row per node not sampled; a legend of what is on screen only;
+   a node's own charts when its row is clicked; and the ids behind a disclosure. */
 
 const METRIC = {
   gpu: () => ["GPU", "GPU utilisation, %"],
@@ -36,6 +37,7 @@ function renderDrawer() {
   body.append(el("h2", {class: "lead", text: leadSentence(h)}));
   const notes = jobNotes(h, s);
   if (notes.children.length) body.append(notes);
+  if (h.swarm && h.phase !== "queued" && h.swarm.nodes.length) body.append(swarmTable(h));
 
   let chartBox = null;
   if (h.nodes.length) {   // (none heard: its note says so — a chart of empty rows would say nothing more)
@@ -62,11 +64,14 @@ function renderDrawer() {
   drawerEl._sel = selKey;
 }
 
-/* "Polaris · debug-scaling · 5 nodes, 1 reporting · running since 12:34 CST · 5 node-hours an hour" */
+/* "Polaris · debug-scaling · 5 nodes, 1 reporting · running since 12:34 CST · 5 node-hours an hour"; a swarm's:
+   "Aurora · capacity · swarm swm-… · 4 nodes, 3 reporting · …", or "… · queued: 4 nodes requested, submitted 12:00". */
 function leadSentence(h) {
   const on = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent).length;
   const heard = h.nodes.filter((nd) => nd.current).length;
-  const nodes = !h.live ? (heard && h.held > 1 ? h.held + " nodes, " + heard + " sampled" : plural(h.held || h.n || 1, "node"))
+  const queuedSwarm = h.swarm && h.phase === "queued";   // its phase says the nodes it asked
+  const nodes = queuedSwarm ? null
+    : !h.live ? (heard && h.held > 1 ? h.held + " nodes, " + heard + " sampled" : plural(h.held || h.n || 1, "node"))
     : h.held === 1 ? nodesWords(h, on)
     : h.held + " nodes, " + (on === h.held ? "all reporting" : on ? on + " reporting" : "none reporting");
   const tz = TZ ? " " + TZ : "";
@@ -74,8 +79,9 @@ function leadSentence(h) {
   if (h.phase === "unread") state = "never read";
   else if (h.phase === "unconfirmed") state = "ended, not confirmed";
   else if (h.phase === "ended") state = phaseWords(h) + (h.nodes.length ? " " + clock(Math.max(...h.nodes.map((nd) => nd.t1))) + tz : "");
-  else state = (h.phase === "queued" ? "queued" : "") + (h.since != null ? (h.phase === "queued" ? ", " : "") + sinceWords(h) + tz : h.phase);
-  return [placeWords(h), nodes, state, rateWords(h, true)].filter(Boolean).join(" · ");
+  else if (h.phase === "queued") state = phaseWords(h) + (h.since != null ? ", " + sinceWords(h) + tz : "");
+  else state = h.since != null ? sinceWords(h) + tz : h.phase;
+  return [placeWords(h) + (h.swarm ? " " + h.swarm.id : ""), nodes, state, rateWords(h, true)].filter(Boolean).join(" · ");
 }
 
 /* What is worth knowing beyond the sentence, each one line: ended but not confirmed; last read long ago; nodes not
@@ -103,6 +109,11 @@ function jobNotes(h, s) {
   } else if (h.live && staleWords(h)) {
     li(null, el("b", {text: (h.seenBy === "adoption" ? "Seen running when it was adopted " : "Last read ") + (read || "never") + ". "}),
       "hpc-bridge reads the scheduler while a session runs; what it says here is as of then.");
+  }
+  if (h.swarm && h.phase === "queued") {   // a swarm's job waiting: what it asked, and what it holds meanwhile
+    li(null, el("b", {text: "Queued: " + plural(h.swarm.requested || h.held || 1, "node") + " requested. "}),
+      "Its job waits for the scheduler: nothing bills yet, and its nodes are not sampled until it runs."
+      + (h.capHeld > 0 ? ` Held against your caps meanwhile: ${fmt(h.capHeld)} ${unitOf(h.capHeld, h.unit)}, its worst case.` : ""));
   }
   if (NOT_NOW.includes(h.phase) && h.capHeld > 0) {   // the page's "ended" and the meter's hold, both, plainly
     li(null, el("b", {text: "Still held against your caps: " + fmt(h.capHeld) + " " + unitOf(h.capHeld, h.unit)}),
@@ -134,6 +145,40 @@ function jobNotes(h, s) {
       `${some(s.silent.length)} sent nothing since ${clock(s.silentSince - 1)}. Unknown, not idle: it still bills.`);
   }
   return ul;
+}
+
+/* ---------- a swarm's nodes ---------- */
+/* A swarm's job, node by node (every node of its job, sampled or not): its host, the worker holding it (the swarm's
+   assignment) and its state (held · free · busy …), its CPU and memory now, its GPUs now where it has some sampled
+   ("?" where unknown), and its flag now. A sampled node's row opens its own charts; one not sampled says so — unknown,
+   never idle. */
+function swarmTable(h) {
+  const th = (t, cls) => el("th", {class: cls || null, text: t});
+  const tb = el("tbody");
+  const now = (nd, m) => {
+    const v = nodeNowValue(nd, m);
+    return v === -1 ? "–" : v === NA ? (m === "gpu" ? "?" : "no report") : Math.round(v) + " %";
+  };
+  for (const n of h.swarm.nodes) {
+    const nd = h.nodes.find((x) => x.idx === n.idx && x.current) || null;
+    const f = nd ? nodeFlagNow(nd) : null;
+    const gpu = !nd ? null : nd.g ? now(nd, "gpu")
+      : nd.now.lastP >= 0 && (nd.fl[nd.now.lastP] & B_GUNK) ? "?" : "–";
+    const cells = [el("td", {class: "num", text: String(n.idx)}), el("td", {text: n.host || "–"}),
+      el("td", {text: n.worker || "–"}), el("td", {text: n.state || "–"})];
+    if (nd) {
+      cells.push(el("td", {class: "r num", text: now(nd, "cpu")}), el("td", {class: "r num", text: now(nd, "mem")}),
+        el("td", {class: "r num", text: gpu}), el("td", {class: "flag"}, f ? chip(f) : ""));
+    } else {
+      cells.push(el("td", {class: "muted", colspan: 4}, el("span", {class: "sw nosample"}), " not sampled: unknown, not idle"));
+    }
+    tb.append(el("tr", nd ? {class: "click", tabindex: 0, "data-node": String(nd.i),
+      onclick: () => setState({n: String(nd.i)}, "drawer"), onkeydown: (e) => { if (e.key === "Enter") setState({n: String(nd.i)}, "drawer"); }}
+      : {class: "nosample-node"}, ...cells));
+  }
+  return el("table", {class: "t swarmnodes", "aria-label": "Swarm " + h.swarm.id + ": its nodes"},
+    el("thead", null, el("tr", null, th("Node", "num"), th("Host"), th("Worker"), th("State"), th("CPU now", "r"),
+      th("Memory now", "r"), th("GPU now", "r"), th("Flag"))), tb);
 }
 
 /* ---------- the one chart ---------- */
@@ -206,7 +251,8 @@ function nodeChart(h, metric, win, W, sel) {
     row.forEach((c, k) => { if (c.fl & B_OOM) { glyph(ctx, "failure", (k + 0.5) * bw, H / 2, Math.max(3.5, Math.min(6, H / 2))); seen.add("oom"); } });
     const v = nodeNowValue(nd, metric), f = nodeFlagNow(nd);
     const now = nd.now.ended ? "ended " + clock(nd.t1) : v === NA ? "no report" : v === -1 ? "–" : Math.round(v) + " %";
-    const label = nd.host + (nd.current ? "" : " (earlier run)");
+    const label = (nd.idx != null ? "node " + nd.idx + " · " : "") + nd.host + (nd.worker ? " · " + nd.worker : "")
+      + (nd.current ? "" : " (earlier run)");
     const rowEl = el("div", {class: "crow nrow click" + (sel === nd ? " sel" : ""), tabindex: 0, "data-node": String(nd.i),
       onclick: () => setState({n: String(nd.i)}, "drawer"), onkeydown: (e) => { if (e.key === "Enter") setState({n: String(nd.i)}, "drawer"); }},
       el("div", {class: "clab" + (small ? " sr-lab" : ""), title: label}, f ? icon(FLAGDEF[f].icon, 11) : null, el("span", {text: label})),
@@ -222,10 +268,13 @@ function nodeChart(h, metric, win, W, sel) {
     cv.addEventListener("pointerleave", () => { showX(null); hideTip(); });
     box.append(rowEl);
   });
-  // the nodes it holds that no steward samples: a row each (never a value, never idle), then the rest as one
+  // the nodes it holds that no steward samples: a row each (never a value, never idle), then the rest as one — a
+  // swarm's each by its index and host
+  const unsampled = h.swarm ? h.swarm.nodes.filter((x) => !x.sampled) : [];
   for (let i = 0; i < shownNs; i++) {
+    const sn = unsampled[i];
     box.append(el("div", {class: "crow nrow nosample-row"},
-      el("div", {class: "clab muted" + (small ? " sr-lab" : ""), text: "node not sampled"}),
+      el("div", {class: "clab muted" + (small ? " sr-lab" : ""), text: sn ? "node " + sn.idx + (sn.host ? " · " + sn.host : "") + ": not sampled" : "node not sampled"}),
       el("div", {class: "ctl-cv"}, el("div", {class: "nstrack", style: `height:${rh - (rh >= 8 ? 2 : 1)}px`})),
       el("div", {class: "cval muted" + (small ? " sr-lab" : ""), text: "–"})));
     seen.add("notSampled");
@@ -257,8 +306,10 @@ function nodeChart(h, metric, win, W, sel) {
 function nodeDetail(nd, win) {
   const h = nd.h, n = nd.now;
   const box = el("section", {class: "nodedetail"});
-  box.append(el("h3", null, nd.host, el("span", {class: "muted", text: " · " + (n.lastP < 0 ? "no sample yet"
-    : n.ended ? "its steward ended " + clock(nd.t1) : "last sample " + clock(n.lastP) + (n.silent ? " (" + ago(n.heardAgo) + ": unknown since)" : ""))}),
+  const title = nd.idx != null ? swarmNodeWords({idx: nd.idx, host: nd.host, worker: nd.worker, state: nd.nodeState}) : nd.host;
+  box.append(el("h3", null, title, el("span", {class: "muted", text: " · " + (n.lastP < 0 ? "no sample yet"
+    : n.ended ? (nd.idx != null ? "its counterpart" : "its steward") + " ended " + clock(nd.t1)
+      : "last sample " + clock(n.lastP) + (n.silent ? " (" + ago(n.heardAgo) + ": unknown since)" : ""))}),
     el("a", {class: "back small", tabindex: 0, text: " close", onclick: () => setState({n: ""}, "drawer")})));
   box.append(el("div", {class: "kv"},
     el("span", null, el("b", {text: nd.ncpu == null ? "?" : String(nd.ncpu)}), nd.cpuSrc === "job" ? " CPUs (its job's)" : " CPUs (the node's)"),
@@ -366,6 +417,7 @@ function idsDetails(h) {
   const row = (k, v) => (v == null || v === "" ? null : el("tr", null, el("th", {text: k}), el("td", {text: String(v)})));
   return el("details", {class: "ids"}, el("summary", {text: "Ids and the ledger's words"}),
     el("table", {class: "t kvt"}, el("tbody", null,
+      row("swarm", h.swarm ? h.swarm.id + (h.swarm.state ? " (" + h.swarm.state + ")" : "") : null),
       row(h.kind === "job" ? "hpc-bridge job" : h.kind, h.ref),
       row("envelope", h.envelope),
       row("scheduler's job id", h.native),
@@ -375,5 +427,5 @@ function idsDetails(h) {
       row("its rate", h.rateWhy),
       row("last read by the meter", h.lastRead == null ? null : when(h.lastRead) + (TZ ? " " + TZ : "") + " (" + agoSec(h.lastRead) + ")"),
       row("its walltime", h.walltime ? span(h.walltime) : null),
-      row("why no steward", h.why))));
+      row(h.swarm ? "why not sampled" : "why no steward", h.why))));
 }

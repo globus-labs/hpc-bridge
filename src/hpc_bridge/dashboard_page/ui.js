@@ -214,6 +214,15 @@ function fleetTotals(sums) {
   }
   return t;
 }
+/* Which nodes billing now nothing can be said of, for the summary line's idle part: "4 nodes not sampled", "4 nodes
+   not sampled, 1 no report", "1 node no report" — "" where every node held reports. "Nothing idle while billed now"
+   is said only then: a node not sampled, or silent, is unknown, never idle and never not idle. */
+function idleUnknownWords(tot) {
+  const parts = [];
+  if (tot.notSampled) parts.push(plural(tot.notSampled, "node") + " not sampled");
+  if (tot.quiet) parts.push((parts.length ? tot.quiet.toLocaleString("en-US") : plural(tot.quiet, "node")) + " no report");
+  return parts.join(", ");
+}
 /* A unit as said of `v` of it: "1 node-hour", "5 node-hours". */
 function unitOf(v, unit) { return v === 1 ? String(unit).replace(/s$/, "") : unit; }
 function perUnit(o, suffix) {
@@ -232,9 +241,15 @@ function rankHolders(sums) {
 }
 
 /* ---------- words a person reads ---------- */
-/* "Polaris · debug-scaling" (and the kind, where it is not a job). */
+/* "Polaris · debug-scaling" (and the kind, where it is not a job; "swarm" for a swarm's job). */
 function placeWords(h) {
-  return facName(h.fac) + (h.part && h.part !== "–" ? " · " + h.part : "") + (h.kind !== "job" ? " · " + h.kind : "");
+  return facName(h.fac) + (h.part && h.part !== "–" ? " · " + h.part : "")
+    + (h.swarm ? " · swarm" : h.kind !== "job" ? " · " + h.kind : "");
+}
+/* A swarm's node as a person reads it: "node 2 · x4102c0s2b0n0 · held by worker-1 (busy)", or "… · free". */
+function swarmNodeWords(n) {
+  const who = n.worker ? "held by " + n.worker + (n.state && n.state !== "held" ? " (" + n.state + ")" : "") : (n.state || "");
+  return ["node " + n.idx, n.host || null, who || null].filter(Boolean).join(" · ");
 }
 function plural(n, one, many) { return n + " " + (n === 1 ? one : (many || one + "s")); }
 /* "1 of 5 reporting" — the nodes it holds by the ledger, and those whose steward reports now (one node: whether it
@@ -252,7 +267,7 @@ function phaseWords(h) {
   if (h.phase === "unread") return "never read";
   if (h.phase === "unconfirmed") return "ended, not confirmed";
   if (h.phase === "ended") return "ended" + (h.outcome && h.outcome !== "ended" ? " (" + h.outcome + ")" : "");
-  if (h.phase === "queued") return "queued";
+  if (h.phase === "queued") return h.swarm ? "queued: " + plural(h.swarm.requested || h.held || 1, "node") + " requested" : "queued";
   return "running";
 }
 /* "last read 3 h ago", where the meter last read it more than 15 minutes ago (nothing where it is recent or a block). */
@@ -338,7 +353,7 @@ function legend(items, rampLabel) {
     has("risk") ? el("span", {class: "item"}, icon("risk"), "memory ≥ 90 % of its limit") : null,
     has("oom") ? el("span", {class: "item"}, icon("failure"), "OOM kill") : null,
     has("silent") ? el("span", {class: "item"}, el("span", {class: "sw hatch"}), "no report (unknown, not idle)") : null,
-    has("notSampled") ? el("span", {class: "item"}, el("span", {class: "sw nosample"}), "not sampled (no steward on that node)") : null,
+    has("notSampled") ? el("span", {class: "item"}, el("span", {class: "sw nosample"}), "not sampled (nothing samples that node: unknown, not idle)") : null,
     has("blank") ? el("span", {class: "item", text: "blank: not held then"}) : null);
 }
 
