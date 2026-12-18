@@ -604,8 +604,8 @@ def globus_sign_in(*, stewards: bool, ask: Callable[[str], str] = input, out: Ca
                 return EXIT_REFUSED
             state = f.status()
         if state != "done" or f.login_required():
-            out(f"The sign-in did not complete ({state}{': ' + f.error if getattr(f, 'error', None) else ''}). "
-                f"Nothing changed for {what}.")
+            err = getattr(f, "error", None)
+            out(f"The sign-in did not complete ({state}{': ' + str(err) if err else ''}). Nothing changed for {what}.")
             return EXIT_REFUSED
     if not asked:
         out("Your Globus login already holds everything this sweep needs: nothing to do.")
