@@ -205,18 +205,19 @@ def test_a_running_steward_keeps_its_own_builds_files_after_a_switch(tmp_path):
 # ---- 2. the breaker counts only the exchange's own failure, in a row ---------------------------------------------------
 
 async def test_a_mailbox_call_cut_short_by_the_placements_budget_counts_nothing(on, monkeypatch):  # noqa: F811
-    """The reviewer's repro, turned around: a healthy exchange (0.2 s a mailbox), a slow login shape whose credential
-    write takes ~0.9 of the placement's budget, so the mailbox call gets what is left and times out. Those are the
-    placement's budget, not the exchange: the breaker stays closed, and the next placement gets its mailbox."""
-    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 1.0)                 # (30 s in use; the shape is the same)
+    """The reviewer's repro, turned around: a healthy exchange (0.8 s a mailbox), a slow login shape whose credential
+    write takes 0.75 of the placement's budget, so the mailbox call gets what is left and times out. Those are the
+    placement's budget, not the exchange: the breaker stays closed, and the next placement gets its mailbox.
+    (Sized so the steps before the write may take up to ~0.5 s on a loaded CI runner and the shape still holds.)"""
+    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 2.0)                 # (30 s in use; the shape is the same)
     real_write, made_by = node_install.write_credential, on.exchange.new_mailbox
 
     async def slow_write(app, tok, expires_at=None):
-        await asyncio.sleep(0.9)
+        await asyncio.sleep(1.5)
         return await real_write(app, tok, expires_at)
 
     async def healthy(kind: str = "swarm") -> str:
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.8)
         return made_by(kind)
 
     assert (await _place(on, "job-0000000000w0")).mailbox is not None    # warm: the install done, as in use
@@ -234,7 +235,9 @@ async def test_a_placement_whose_own_budget_ends_at_the_mailbox_counts_nothing(o
     placement's own time, never given its whole call — so nothing is counted, and every placement still tries."""
     await _place(on, "job-0000000000w0")
     calls = _hang(on)
-    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 0.3)
+    # well under CALL_TIMEOUT_S (10 s), yet room for the steps before the mailbox on a loaded CI runner: at 0.3 s the
+    # budget once ran out in the install step there (`install_failed`, py3.11/ubuntu-latest, train C)
+    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 2.0)
     for i in range(stewards.BREAKER_FAILURES + 1):
         assert (await _place(on, f"job-00000000000{i}")).why_none == "mailbox"
     assert len(calls) == stewards.BREAKER_FAILURES + 1 and stewards.local(on.app).exchange_failures == 0
