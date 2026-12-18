@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.37 — 2026-12-17 — the Academy consent is optional; a truthful, legible dashboard; catch-up on connect; steward hardening; job-state fixes
+
 **Upgrading: the Academy exchange consent is now optional.** 0.1.36's upgrade note no longer holds: hpc-bridge's
 Globus login asks only what hpc-bridge itself needs (Globus Compute and Auth), and declining the exchange's consent no
 longer means "no stored login". The exchange's consent is asked separately, once per session, the first time a steward
