@@ -25,6 +25,8 @@ simply runs without a steward.
   without stewards, for the rest of that session. It is asked once per session, never again within it.
 - **Changed your mind?** Ask the agent to turn stewards on: it calls `authenticate(stewards=True)`, which shows the
   same consent page again. To never be asked, set `HPC_BRIDGE_STEWARDS=0` ([below](#turning-it-off)).
+- **Declining a page asked again** while an earlier consent still works changes nothing: that consent stands and
+  stewards stay on, and the answer says so.
 
 The consent is a sign-in of its own, as the same Globus identity as your login, and its tokens are kept apart from
 your login's: giving it or declining it never touches the login hpc-bridge works with. If it stops working later

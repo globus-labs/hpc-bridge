@@ -378,6 +378,20 @@ consents, nothing changes and nothing is asked.
   the next placement tries again: one success closes the breaker, and one more failure opens it for another 10 minutes.
   Only the exchange's own failure counts (its call raised, or timed out with its whole 10 s), never a call cut short by
   the placement's own budget; a failure more than 20 minutes after the one before counts afresh (`BREAKER_QUIET_S`).
+- **The stewards consent's answers say what stands, under a headline of their own** (train C; the maintainer's real
+  login check of #399; vault `Modules/login_gate.md`, `display.md`, `models.md`; proof
+  `tests/test_train_c_consent_words.py`). Old → new: `authenticate(stewards=True, force=True)` declined on Globus's page
+  answered "Globus login failed" and "job stewards stay off in this server", though the earlier consent was still
+  stored and working (and stewards rightly stayed on) → a consent answer carries `LoginStatus.consent` (given, held,
+  declined, link lapsed, …) and its headline is the consent's ("stewards consent: declined — earlier consent stands,
+  stewards on"), never the login's. After a declined, lapsed or failed ask the consent's store is checked by a refresh:
+  one that works → "your earlier consent still stands, so stewards stay on" (`consent_stands`); none → "job stewards
+  stay off; your Globus login is unaffected", and `authenticate(stewards=True)` asks again. Any OAuth error redirect
+  without a code reads as a decline, so the words no longer claim one: Globus's own error code is kept in the answer's
+  `oauth_error` (`access_denied` is the Deny button). A login's own answer carries none of the new fields.
+- **Node-health rows written before #399 read as "no exchange token here"** (train C; proof
+  `tests/test_train_c_consent_words.py`): a `why_none` of `consent`, the name before `no_exchange_consent`, showed as
+  the raw key on the page; it now has the same words.
 
 ## 0.1.36 — 2026-12-17 — stewards and node telemetry on by default; tool calls a person can read; Perlmutter, Aurora, Sophia and DeltaAI join the registry; terms in the allocation's own unit
 

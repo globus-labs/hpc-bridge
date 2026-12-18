@@ -313,6 +313,7 @@ class LoginFlow:
     _state: Literal["idle", "waiting", "done", "failed", "expired"] = "idle"
     error: str | None = None
     declined: bool = False
+    oauth_error: str | None = None   # with `declined`: the OAuth error code Globus redirected back with, as it said it
     pasted_at: float | None = None
     _gen: int = 0  # per-attempt generation: a dead worker from an EARLIER attempt must not touch state
     _browser_failed: bool = False  # a browser attempt died (no browser, the flow broke) -> paste next; not a decline
@@ -425,7 +426,7 @@ class LoginFlow:
                 mode = self.mode_override or (
                     "paste" if (self._browser_failed or not _browser_available()) else "browser"
                 )
-            self.error, self.declined = None, False
+            self.error, self.declined, self.oauth_error = None, False, None
             if mode == "browser":
                 return self._start_browser_locked()
             return self._start_paste_locked()
@@ -464,7 +465,7 @@ class LoginFlow:
                     # TTL expiry / a mode switch raises here too and must NOT demote every later login to paste.
                     said = getattr(manager, "declined", None)
                     if said:
-                        self.declined = True
+                        self.declined, self.oauth_error = True, str(said)
                         self.error = f"declined in the browser (Globus answered {said!r})"[:300]
                     else:
                         self._browser_failed = True

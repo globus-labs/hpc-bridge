@@ -33,7 +33,7 @@ from .login import (
     forget_exchange_consent,
     globus_identity_label,
 )
-from .models import LoginStatus
+from .models import ConsentOutcome, LoginStatus
 from .notices.connect import _login_notice
 from .warmth import _forget_identity_verdicts
 
@@ -190,11 +190,19 @@ CONSENT_NOT_NEEDED = "The exchange job stewards report through here needs no Glo
 CONSENT_HELD = f"The Academy exchange consent is held and works: {CONSENT_ON}."
 CONSENT_LOGIN_FIRST = ("hpc-bridge's own Globus login comes first, and none is stored: call authenticate() and give "
                        "the user its link; then authenticate(stewards=True) asks the stewards' consent.")
-CONSENT_DECLINED = ("The Academy exchange consent was declined in the browser: job stewards stay off in this "
-                    "server, and everything else works. If the user changes their mind, authenticate(stewards=True) "
-                    "opens the consent page again.")
-CONSENT_LAPSED = ("The consent link lapsed unanswered: job stewards stay off in this server, and everything else "
-                  "works. authenticate(stewards=True) gives a fresh one.")
+# An ask that gave no new consent — declined, lapsed, failed — says what stands after it (`_no_new_consent`), never
+# "stewards stay off" while a consent that works is still stored (train C, the maintainer's real login check: a forced
+# re-ask declined left the earlier consent working, and the answer said stewards stay off). Any OAuth error redirect
+# without a code reads as a decline (login_flow_manager), so the words never claim it was one: Globus's own code is in
+# the answer's `oauth_error`.
+DECLINED_WHY = ("The consent page came back without a consent (Globus answered with an error, most often the user's "
+                "Deny; its code is in oauth_error)")
+LAPSED_WHY = "The consent link lapsed unanswered"
+KEPT = "your earlier consent still stands, so stewards stay on; nothing changed"
+STAY_OFF = "job stewards stay off; your Globus login is unaffected, and everything else works"
+ASK_AGAIN = "authenticate(stewards=True) asks again."
+CONSENT_DECLINED = f"{DECLINED_WHY}: {STAY_OFF}. {ASK_AGAIN}"
+CONSENT_LAPSED = f"{LAPSED_WHY}: {STAY_OFF}. authenticate(stewards=True) gives a fresh one."
 CONSENT_OTHER_IDENTITY = ("That consent was given as another Globus identity than hpc-bridge's login, so it is not "
                           "used and was not kept: job stewards stay off, and everything else works. "
                           "authenticate(stewards=True) asks again; the user signs in as the identity of hpc-bridge's "
@@ -216,9 +224,29 @@ async def _consent_landed(app: AppCtx, flow: LoginFlow) -> LoginStatus:
     kept (the real store: `exchange_identity_ok`, as a swarm's sign-in is checked)."""
     if flow.app_factory is None and not await asyncio.to_thread(exchange_identity_ok):
         await asyncio.to_thread(forget_exchange_consent)
-        return LoginStatus(phase="failed", notice=CONSENT_OTHER_IDENTITY)
-    return LoginStatus(phase="logged_in", notice=(
+        return LoginStatus(phase="failed", consent="other_identity", consent_stands=False,
+                           notice=CONSENT_OTHER_IDENTITY)
+    return LoginStatus(phase="logged_in", consent="given", consent_stands=True, notice=(
         "Consent for the Academy exchange given" + await _as_identity() + f": {CONSENT_ON}, with no restart."))
+
+
+async def _no_new_consent(flow: LoginFlow, outcome: ConsentOutcome, why: str, again: str) -> LoginStatus:
+    """An ask that gave no new consent (`outcome`: declined, lapsed, failed — a code not taken), said by what stands
+    after it: the consent's store is checked as `consent_state` checks it (one forced refresh). A consent that works
+    is still there ⇒ stewards stay on, and the answer says so — nothing per server turns them off: a placement reads
+    the store (stewards._token). None stored, or none that works ⇒ stewards stay off, the login untouched. Not checked
+    (no answer either way) ⇒ said so. `again`: how to ask once more."""
+    state, detail = await consent_state(flow)
+    stands = True if state == "works" else None if state == "unchecked" else False
+    if stands:
+        words = f"{why}: {KEPT}."
+    elif stands is None:
+        words = (f"{why}. An earlier consent is still stored, but whether it works could not be checked just now "
+                 f"({detail}); if work keeps getting no steward, authenticate(stewards=True, force=True) asks again.")
+    else:
+        words = f"{why}: {STAY_OFF}. {again}"
+    return LoginStatus(phase="failed", consent=outcome, consent_stands=stands, notice=words,
+                       oauth_error=flow.oauth_error if outcome == "declined" else None)
 
 
 async def _exchange_consent(app: AppCtx, mode: LoginMode | None, force: bool = False) -> LoginStatus:
@@ -231,11 +259,11 @@ async def _exchange_consent(app: AppCtx, mode: LoginMode | None, force: bool = F
     from .exchange import exchange_scope
 
     if not app.stewards:
-        return LoginStatus(phase="failed", notice=CONSENT_STEWARDS_OFF)
+        return LoginStatus(phase="failed", consent="off", notice=CONSENT_STEWARDS_OFF)
     if exchange_scope() is None:
-        return LoginStatus(phase="logged_in", notice=CONSENT_NOT_NEEDED)
+        return LoginStatus(phase="logged_in", consent="not_needed", notice=CONSENT_NOT_NEEDED)
     if app.login_flow is not None and await asyncio.to_thread(app.login_flow.login_required):
-        return LoginStatus(phase="failed", notice=CONSENT_LOGIN_FIRST)
+        return LoginStatus(phase="failed", consent="login_first", notice=CONSENT_LOGIN_FIRST)
     flow = app.exchange_flow
     if flow is None:
         flow = app.exchange_flow = LoginFlow(exchange=True)
@@ -244,9 +272,9 @@ async def _exchange_consent(app: AppCtx, mode: LoginMode | None, force: bool = F
     if not force:
         state, why = await consent_state(flow)
         if state == "works":
-            return LoginStatus(phase="logged_in", notice=CONSENT_HELD)
+            return LoginStatus(phase="logged_in", consent="held", consent_stands=True, notice=CONSENT_HELD)
         if state == "unchecked":   # no answer either way: never call a consent dead for a network error
-            return LoginStatus(phase="logged_in", notice=(
+            return LoginStatus(phase="logged_in", consent="unchecked", notice=(
                 f"The Academy exchange consent is held; whether it still works could not be checked just now ({why}). "
                 "If work keeps getting no steward, call authenticate(stewards=True, force=True)."))
         if state == "other_identity":
@@ -255,15 +283,18 @@ async def _exchange_consent(app: AppCtx, mode: LoginMode | None, force: bool = F
     if status == "done":
         return await _consent_landed(app, flow)
     if status == "failed":
-        return LoginStatus(phase="failed", notice=CONSENT_DECLINED if flow.declined else (
-            f"The consent page could not be completed in a browser here ({flow.error}): job stewards stay off for "
-            "now, and everything else works. authenticate(stewards=True) asks again with a link to open anywhere and "
-            "a code to paste back."))
+        if flow.declined:
+            return await _no_new_consent(flow, "declined", DECLINED_WHY, ASK_AGAIN)
+        return await _no_new_consent(flow, "failed", f"The consent page could not be completed in a browser here "
+                                     f"({flow.error})", "authenticate(stewards=True) asks again with a link to open "
+                                     "anywhere and a code to paste back.")
     if status == "expired":
-        return LoginStatus(phase="failed", notice=CONSENT_LAPSED)
+        return await _no_new_consent(flow, "lapsed", LAPSED_WHY, "authenticate(stewards=True) gives a fresh one.")
     what = ("The optional Globus consent for job stewards is asked again (the one given earlier no longer works)"
             if state == "expired" else "The optional Globus consent for job stewards is asked")
-    return LoginStatus(phase="needs_login", login_url=start.login_url, login_mode=start.mode,
+    return LoginStatus(phase="needs_login", consent="asked",
+                       consent_stands=False if state in ("missing", "expired", "other_identity") else None,
+                       login_url=start.login_url, login_mode=start.mode,
                        notice=_login_notice(start, flow.error, resume="authenticate(stewards=True)", what=what,
                                             complete=CONSENT_COMPLETE,
                                             waited_s=config.login_wait_s() if status == "waiting" else None,
@@ -327,7 +358,7 @@ async def _complete_login(app: AppCtx, code: str, stewards: bool | None = None) 
     if whose:
         x = app.exchange_flow
         if x is None or not x.waits_for_code():
-            return LoginStatus(phase="failed", notice=CONSENT_LINK_GONE)
+            return LoginStatus(phase="failed", consent="link_gone", notice=CONSENT_LINK_GONE)
         return await _complete_consent(app, x, code)
     flow = app.login_flow
     if flow is None:
@@ -350,9 +381,8 @@ async def _complete_consent(app: AppCtx, flow: LoginFlow, code: str) -> LoginSta
     try:
         await asyncio.to_thread(flow.complete_with_code, code)
     except Exception as exc:  # noqa: BLE001 - a bad/expired code is a structured outcome, not a crash
-        return LoginStatus(phase="failed", notice=(
-            f"consent code not accepted: {type(exc).__name__}: {exc}"[:300] + " — job stewards stay off in this "
-            "server, and everything else works; authenticate(stewards=True) gives a fresh link."))
+        return await _no_new_consent(flow, "failed", f"consent code not accepted: {type(exc).__name__}: {exc}"[:300],
+                                     "authenticate(stewards=True) gives a fresh link.")
     return await _consent_landed(app, flow)
 
 

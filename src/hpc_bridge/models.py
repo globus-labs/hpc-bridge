@@ -643,6 +643,8 @@ class _OmitsNullReason(ToolAnswer):
 # The fields an answer leaves out when they are None: a refusal's `reason` (_OmitsNullReason) and the login-node
 # footprint (_OmitsNullFootprint, the value-study pilot of 2026-12-16), so an answer that has neither carries neither.
 _OMITTED_WHEN_NULL = frozenset({"reason", "login_footprint"})
+# …and a LoginStatus's stewards-consent fields (LoginStatus), so a login's own answer carries none of them
+_CONSENT_FIELDS = frozenset({"consent", "consent_stands", "oauth_error"})
 
 
 class _OmitsNullFootprint(ToolAnswer):
@@ -1500,13 +1502,33 @@ class ConnectFacilityResult(_OmitsNullReason):   # (its `login_footprint` too: _
     login_footprint: LoginFootprint | None = None
 
 
+ConsentOutcome = Literal["given", "held", "unchecked", "asked", "declined", "lapsed", "failed", "other_identity",
+                         "link_gone", "login_first", "off", "not_needed"]
+
+
 class LoginStatus(ToolAnswer):
-    """Result of authenticate() / complete_login(): where the Globus login stands."""
+    """Result of authenticate() / complete_login(): where the Globus login stands — or, for the stewards' optional
+    exchange consent (authenticate(stewards=True), complete_login(code, stewards=True); vault `Planned/Stewards.md` §8,
+    B), where that consent stands, never said as the login's: `consent` (the outcome, which the headline reads: never
+    "Globus login failed"), `consent_stands` (after this answer, a consent that works is stored, so stewards are on:
+    a declined, lapsed or failed re-ask leaves an earlier one standing; None: not checked), and `oauth_error` (the
+    error code Globus redirected back with — any error redirect without a code reads as a decline, so this tells
+    `access_denied`, the Deny button, from anything else). The three are left out of a login's own answer."""
 
     phase: Literal["logged_in", "needs_login", "failed"]
+    consent: ConsentOutcome | None = None   # left out of a login's own answer: it then leads as it did
     login_url: str | None = None
     login_mode: Literal["browser", "paste"] | None = None
+    consent_stands: bool | None = None
     notice: str | None = None
+    oauth_error: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_null_consent(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        out = handler(self)
+        if isinstance(out, dict):
+            out = {k: v for k, v in out.items() if not (k in _CONSENT_FIELDS and v is None)}
+        return cast("dict[str, Any]", out)
 
 
 class PreauthStatus(ToolAnswer):
