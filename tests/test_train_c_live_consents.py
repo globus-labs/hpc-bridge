@@ -70,7 +70,8 @@ def test_a_current_login_with_a_stale_consent_is_refused_and_only_the_consent_is
     flows[True].refresh = "expired"   # stored, but Globus refuses to renew it: present, not current
     assert _sweep(cli, "--stewards") == run.EXIT_REFUSED
     out = capsys.readouterr().out
-    assert "python -m live.run --globus-login" in out and "Nothing was run." in out, out
+    # the runner names this interpreter (sys.executable: `python3` on CI's runners), so match from its `-m` on
+    assert " -m live.run --globus-login" in out and "Nothing was run." in out, out
     assert "the Academy exchange's consent: not current" in out and "hpc-bridge's login: not current" not in out
     assert not cli["fakes"]                                    # nothing remote
     assert _sweep(cli, "--globus-login") == run.EXIT_OK        # asks again only what is not current
@@ -93,7 +94,7 @@ def test_a_stale_login_is_refused_whatever_the_stewards(cli, flows, capsys, extr
     flows[False].refresh = "expired"
     assert _sweep(cli, *extra) == run.EXIT_REFUSED
     out = capsys.readouterr().out
-    assert "hpc-bridge's login: not current" in out and "python -m live.run --globus-login" in out, out
+    assert "hpc-bridge's login: not current" in out and " -m live.run --globus-login" in out, out
     assert "Nothing was run." in out and not cli["fakes"]
 
 
