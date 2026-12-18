@@ -966,6 +966,15 @@ class AppCtx:
     swarm_loop: Any = None
     swarm_ticks: int = 0
     swarm_logins: dict[str, Any] = field(default_factory=dict)
+    # Catch up on connect (jobs.ensure_catch_up): this process's latest catch-up of each facility, by facility key
+    # (`jobs.CatchUp`: its task, when its read went out, what came of it) — one at a time per facility, and none again
+    # within jobs.CATCH_UP_EVERY_S of a read.
+    catch_ups: dict[str, Any] = field(default_factory=dict)
+    # An `abort` at an envelope's deadline that a tick carried out (jobs.abort_words), by envelope id: said ONCE, by the
+    # next status of the envelope or of a job of it — a catch-up's tick is no call the agent made.
+    deadline_aborts: dict[str, str] = field(default_factory=dict)
+    # …and the envelopes whose abort waits for a reading whose live listing answers, said once by their status
+    abort_waits_said: set[str] = field(default_factory=set)
 
 
 def _facility_shapes(facility: object) -> tuple[str, ...]:

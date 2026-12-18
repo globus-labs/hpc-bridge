@@ -147,6 +147,16 @@ one; everything after the pick sees one route's plain entry (`CatalogEntry.route
 - **Switching routes is a re-bind**, as switching facility is: `connect_facility(…, route=…)` again. A campaign stays
   on the endpoint it started on, so a facility campaign stays drain-only after a switch ([[pool]]).
 
+## After the bind: the facility caught up (2026-12-17)
+Job state is only pulled, so a facility nobody connected to keeps the ledger's last word on its jobs (Crux jobs last
+read `RUNNING` six days before). The bind itself is unchanged — its answer and its latency are what they were — but
+`server._connect_facility`, once this flow answers `needs_account` or `provisioning` on a route with a login shape,
+starts ONE background catch-up ([[jobs]] "Catch up on connect"): every envelope this ledger holds on the facility
+with a job still open, any session's, read by one meter tick after the answer, once the login shape is up and idle and
+no tool call is in flight. A `provisioning` answer's catch-up waits for the login shape (within its 180 s); the
+connect the agent makes once it is up starts none while that one runs. A facility route (MEP) is never caught up: it
+has no free login channel, and a billed block is never spent to read.
+
 ## See also
 [[server]] · [[binding]] · [[warmth]] · [[login_gate]] · [[notices]] · [[Facility routes]]
 

@@ -2166,9 +2166,11 @@ async def _connect_facility(
 ) -> ConnectFacilityResult:
     """The connect flow lives in connect.py; this wrapper injects the login-shape runner (resolved from
     this module at call time, so a test that patches server._run_shell reaches the allocation listing). At bind, the
-    swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility), and
-    the mailboxes of ended records an earlier process's stewards left are closed (stewards.close_ended), and the
-    stewards' rotation starts (stewards.ensure_rotation: it ends at once with no open record to rotate for). A sleep
+    swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility), a
+    bind with a login shape catches the facility up — every open job this ledger holds there read once, in the
+    background, after this answer (jobs.ensure_catch_up) —, the mailboxes of ended records an earlier process's
+    stewards left are closed (stewards.close_ended), and the stewards' rotation starts (stewards.ensure_rotation: it
+    ends at once with no open record to rotate for). A sleep
     since the last call renews the result streams first (warmth.note_wake; the next answer that carries session_spend
     says it). While another tool call on the session is in flight it answers busy and changes nothing; from its check
     to its end, a counted call that starts is refused (jobs.rebind_guard)."""
@@ -2184,6 +2186,8 @@ async def _connect_facility(
         if getattr(res, "block", None) is not None:   # it states the facility's block terms to this agent: a yes
             app.yes_for.pop(agent.id, None)   # it held off for the last one is not asked again (round 2 of #380, F3)
         swarm_nodes.ensure_loop(app)
+        if getattr(res, "phase", None) in ("needs_account", "provisioning"):   # bound, its login shape up or coming up
+            jobmode.ensure_catch_up(app)   # every open job of this ledger here read once, in the background
         await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)
         stewards.ensure_rotation(app)   # an earlier process's records still open here: their credential kept fresh
         # the login node up on an endpoint hpc-bridge stood up over SSH: what of hpc-bridge's runs there (one read)
@@ -2594,6 +2598,13 @@ def _not_up_for_read(app: AppCtx, shape: str, read: _Read) -> str | None:
     if read.spare and rt.inflight + len(_live_task_handles(app, shape)) >= LOGIN_WORKERS:
         return "not read: every login worker is busy"
     return None
+
+
+def _login_idle(app: AppCtx) -> bool:
+    """The bound endpoint's login shape is up and its one worker runs nothing (`_not_up_for_read`'s idle read): a look,
+    without app.lock — what a catch-up on connect waits for before its read (jobs.catch_up); the dispatch checks the
+    endpoint again under the lock."""
+    return _not_up_for_read(app, "login", _Read(app.state.endpoint_id, True)) is None
 
 
 # A stop's ONE budget, under the 300 s a client gives a tool call (review r3; the branch's review rounds 2 and 3). Its
@@ -5778,6 +5789,7 @@ async def reset_session(
 batch.login_runner = _login_runner   # the free login-shape channel the batch engine's markers and job looks ride
 batch.login_reader = _login_reader   # …and a read on it that never provisions (a queued Job's estimated start)
 batch.login_busy = lambda app: _busy_session(app, "login", _INTERNAL_SESSION)   # an op of ours still holds it
+batch.login_idle = lambda app: _login_idle(app)   # the login shape up, its worker running nothing (a catch-up's wait)
 
 
 async def _batch_ensure_up(app: AppCtx, confirm_spend: bool, size: Any = None, *,

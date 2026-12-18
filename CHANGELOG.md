@@ -5,6 +5,51 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Added
+- **Catch up on connect: a bind reads, once, every open job the ledger holds on that facility** (the maintainer's
+  case, 2026-12-17; vault `Modules/jobs.md` "Catch up on connect", `meter.md`, `connect.md`, `server.md`; proof
+  `tests/test_catch_up_on_connect.py`). Old → new: four Crux jobs, three of them adopted, last read `RUNNING` on
+  11 December with 6–8 h walltimes, still read `RUNNING` days later — counted by the dashboard and the spend meter,
+  listed by every stop — because job state is only pulled and a session reads only its own envelope → when
+  `connect_facility` binds a facility with a login shape, ONE background meter tick reads every envelope this ledger
+  holds there with a job still open (any session's, a gone server's, adopted jobs included) that no server read in the
+  last 5 minutes, the stalest first, at most 20 (the rest named in the journal's `meter.catch_up` row, their last view
+  standing). It is the meter's own reading, so its rules hold: a failed read changes no state and drops no hold, a job
+  that may rerun keeps its worst case, a job past PBS's history and its walltime reads ended (unconfirmed) only when it
+  asked no requeue. It never blocks: the bind's answer and its latency are unchanged; it holds no lock, counts as no
+  call in flight, and sends only while no tool call (a cancel, a stop) is in flight and the login worker is idle; all
+  within 180 s. One at a time per facility, none within 5 minutes of the last read. Not on a facility endpoint (no
+  free login channel; a billed block is never spent to read), and not for jobs another ledger recorded. The agent
+  hears nothing new: `status` shows the new truth.
+  Every tick now records a reading on the job's row as it stands when the reading comes back (review round 1 of
+  #398). Old → new: a tick took the job rows before its read went out and wrote them back, so a job a cancel ended
+  meanwhile (this server's, or another server's on the same ledger) came back `running`, `missing`, its full
+  walltime held. Where PBS keeps no history, no later reading corrected it → the tick takes its rows again once
+  the read is back, and a job whose end was recorded after the read went out is left as it is; one that ended
+  before and that the read lists live is still revived (#393).
+- **A job the live listing no longer lists, past its walltime, reads ended (unconfirmed), whatever its requeue
+  setting, adopted or not** (the maintainer's decision, 2026-12-17; vault `Modules/jobs.md`, `meter.md`). Old → new:
+  a job that may rerun, or an adopted one, read past PBS's history (about two weeks: `qstat -x` knows it no more)
+  stayed `running`, or past its walltime, for ever, and every stop asked about it → when an OK reading whose LIVE
+  listing answered (squeue on Slurm; qstat's own on PBS; never a failed or cut one) does not list it, past its
+  walltime bound it reads ended (unconfirmed) and leaves the billing lists, its hold kept at its worst case. A
+  requeued or rerun job is in the live listing, so its absence there means it is not billing now. A later reading
+  that lists it live revives it. Not an array, a job last read queued, or an adopted job with no time limit of its
+  own.
+- **An envelope's `abort` at its deadline cancels only what the reading lists live, and says so once** (the
+  maintainer's decision, 2026-12-17). Old → new: the tick's abort scancelled or qdel'd, by number, every live job of
+  the envelope in the ledger — a job the scheduler listed no more too (an id it may have given another job since) —
+  and no answer said it → only jobs this reading's live listing lists, queued or running; with that listing unread
+  the envelope waits, past its deadline and admitting nothing, for the next reading, and its status says so once. A
+  job on its way out (COMPLETING, PBS's E) is left alone. What the cancel did is read from its own listing right after
+  it, never from its exit status: a job listed no more reads ended at once. It is said once by the next `status` of
+  the envelope or of a job of it: "Envelope env-…'s deadline passed; it was set to abort, so at …Z hpc-bridge sent the
+  cancel of job-… (…), which the scheduler lists no more (ended — by the cancel or on its own, not known)." A cancel
+  that did not run to its end leaves the envelope as it is, and the next reading sends it again (it had been lost).
+  The words of `EnvelopeRequest.at_deadline` and of a hand-submitted job with no time limit say the same.
+  Every live → ended reading now stamps the job's end time anew, and a revive clears it, so a reading older than a
+  later cancel never reopens a job that had ended once before (review round 2 of #398).
+
 ### Changed
 - **Every Jobs-mode job.sh asks no rerun: `#SBATCH --no-requeue`, `#PBS -r n`** (#393 review round 1, 2026-12-16;
   vault `Modules/jobs.md`). Slurm's `JobRequeue` defaults to 1 and PBS's `Rerunable` to y, so a node failure or a

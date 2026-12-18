@@ -16,7 +16,7 @@
 | Tool | Helper | Does |
 |---|---|---|
 | `list_facilities` | `_list_facilities` | browse the public registry ([[Facility catalog]]) — anonymous, agent-safe summaries with `routes` (each route's `route`, `can`, `needs`) |
-| `connect_facility` | `_connect_facility` | **the facility's route first** (`route=`: two routes and none named answers `choose_route`, before anything else — [[connect]] `_route_step`), then the **login gate**, then resolve (details → registry → cache → probe) and bind the chosen route: bring up the login shape + list allocations (SSH), or attach with zero SSH (`_connect_mep`) |
+| `connect_facility` | `_connect_facility` | **the facility's route first** (`route=`: two routes and none named answers `choose_route`, before anything else — [[connect]] `_route_step`), then the **login gate**, then resolve (details → registry → cache → probe) and bind the chosen route: bring up the login shape + list allocations (SSH), or attach with zero SSH (`_connect_mep`); then, on an answer that bound a facility with a login shape (`needs_account`, `provisioning`), its **catch-up** starts in the background ([[jobs]] "Catch up on connect": every open job this ledger holds there read once, after the answer, never blocking it or a cancel or stop; `batch.login_idle` → `_login_idle` is what it waits for) |
 | `authenticate` | `_authenticate` | the Globus login gate as a tool: arm a login (browser loopback / paste), wait, report `LoginStatus` |
 | `complete_login` | `_complete_login` | finish a paste-mode login with the one-time auth code |
 | `ensure_endpoint_up` | `_ensure_endpoint_up` | provision/probe; report warm via the canary; thread account/partition; surface pilot state, dispatch failures, the terminal NO ACCOUNT |
