@@ -2,7 +2,9 @@
    JSON (#hpcb-data). Each holder (a job, block or campaign a steward witnesses, or one the ledger says bills) carries
    what the ledger says of it — its phase (running, queued, ended, or `unconfirmed`: past its walltime since it was last
    read running), when it was last read, its billing words, its unit and rate, the nodes it holds and how many no
-   steward samples (`notSampled`) — and one per-minute series per node heard, from the stewards' samples, over the window
+   steward samples (`notSampled`); a swarm's job its `swarm` (its id, queue, nodes asked, and each node's host, worker
+   and state, its counterparts' samples its nodes' series) — and one per-minute series per node heard, from the
+   stewards' samples, over the window
    (the last minute is now). 255 is a minute with no reading: a gap, never interpolated. The flag rules are
    telemetry.py's, their thresholds passed in the payload: every GPU under 10 % (or the job's CPUs under 5 %, its GPUs
    quiet) for 5 samples in a row while billed, memory >= 90 % of its limit, an OOM kill, and silence (no sample for 3
@@ -44,6 +46,8 @@ function fromPayload() {
                native: x.native, envelope: x.envelope, shell: x.shell,
                nodesHeld: x.nodesHeld, heard: x.heard || 0, notSampled: x.notSampled || 0, notSampledWhy: x.notSampledWhy || "",
                seenBy: x.seenBy || "", sampledPastBound: !!x.sampledPastBound, sampledNeverRead: !!x.sampledNeverRead,
+               // a swarm's job: its id, queue, the nodes it asked, and each node's host, worker and state (else null)
+               swarm: x.swarm || null,
                // what the spend meter holds for it against its envelope's cap (ledger.job_hold; `held` is nodes held)
                capHeld: Number.isFinite(x.held) ? x.held : null,
                // idle time is counted in the bill's unit where a node's rate is known, else in node-hours (never mixed)
@@ -53,6 +57,8 @@ function fromPayload() {
       const nd = {h, i, host: y.host, g: y.g || 0, t0: y.t0, t1: y.t1, key: x.id + "/" + i, ncpu: y.ncpu, memTotal: y.memTotal,
                   memLimit: y.memLimit, gpuTotal: y.gpuTotal, agent: y.agent || "", native: y.native, cpuSrc: y.cpuSrc,
                   memSrc: y.memSrc, last: y.last, current: y.current, steward: y.steward,
+                  // a swarm's node: its index in the job, the worker holding it, its state (held, free, busy …)
+                  idx: Number.isInteger(y.idx) ? y.idx : null, worker: y.worker || null, nodeState: y.nodeState || null,
                   cpu: filled(y.cpu, T), mem: filled(y.mem, T), ncp: filled(y.ncp, T), nmm: filled(y.nmm, T),
                   gu: filled(y.gu, T), gx: filled(y.gx, T), pg: filled(y.pg, (y.g || 0) * T), pm: filled(y.pm, (y.g || 0) * T),
                   load: new Float32Array(T).fill(NaN), oom: (y.oom || []).slice(), oomKills: y.kills || 0,

@@ -5,6 +5,49 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Added
+- **A swarm's nodes are sampled, and the node telemetry page shows a swarm as a swarm** (gap 2 of the Aurora scale
+  scenarios, the maintainer's approval of 2026-12-18; vault `Planned/Node telemetry.md` §1b, §4, `Planned/Agent
+  swarms.md` §13, `Modules/counterpart.md`, `telemetry.md`, `dashboard.md`, `swarm_nodes.md`; proof
+  `tests/test_swarm_telemetry.py`, `tests/test_telemetry_node_swarm.py`). Old → new: a running swarm's job was one
+  row, "none of 4 reporting", every node "not sampled: no steward was placed for it", billed at 4 node-hours an hour,
+  beside "nothing idle while billed now"; nothing per node or per worker, no swarm id, nothing while queued → each
+  node's counterpart samples its node (and its job's cgroup where readable) once a period, as a steward does: the same
+  sampler, period, bounds and opt-out (`HPC_BRIDGE_TELEMETRY=0` / `HPC_BRIDGE_STEWARDS=0` on the installing server),
+  pushed once, never resent, into the swarm's own mailbox (the one each counterpart's `started` goes to: no new
+  mailbox, flag or job-script line). hpc-bridge reads it in the telemetry pass (the swarms the process owns), and the
+  tick's read for `started` keeps any sample it takes, so nothing is lost between the two readers; samples are kept
+  keyed to the swarm's job record and the counterpart, with the node's index and host. The page joins each sample to
+  its node by the node's confirmed counterpart (a sample from any other agent is never shown) and shows the swarm: its
+  row "Aurora · capacity · swarm swm-…", "3 of 4 reporting", its rate; "queued: 4 nodes requested" while its job
+  waits; its page a node table (host, the worker holding it, held / free / busy, CPU and memory now, GPU now, flag),
+  a chart row per node, and the flags per node. Billed now is its job's, as for any job; while its job waits, its
+  worst case counts in the summary line's "held against your caps" ("…, a queued swarm's worst case"), once. The
+  sampler never takes the counterpart's own lock on its event loop: an action holding it (a command's start, a
+  reset's kills, a /proc scan) cannot freeze the counterpart's listener, heartbeat and answers.
+- **`status()` with no id lists each swarm itself** (`kind: swarm`: active while open or closing, its nodes counted by
+  state, its job and envelope named), not just its job and envelope. Reach's note of open work (reach off) names
+  each swarm once, and says `status()` lists swarms.
+
+### Fixed
+- **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node
+  telemetry.md` §1, §3, §7). Old → new: the sampler asked only `nvidia-smi`, so a node with GPUs and none of it —
+  Aurora's six Intel GPUs a node — read "no GPUs", and "CPU idle while billed" took them for quiet: a job keeping its
+  GPUs busy from a few CPU cores (one core is 0.5 % of 208) was flagged idle while billed → with no nvidia-smi the
+  node program looks for a GPU maker's DRM device under `/sys/class/drm` (Intel, AMD or NVIDIA by PCI vendor; a BMC's
+  display is none) and, finding one, says its GPUs are unknown; the CPU-idle flag then stays silent. A CPU-only node
+  still reads "no GPUs"; NVIDIA nodes are read as before. As a backstop on the server, a job holding whole nodes whose
+  partition's registry entry gives them GPUs (recorded at submit: the ledger's new `job.node_gpus`) reads its GPUs
+  unknown on the page ("?") and in the flags wherever its samples list none. Reading Intel's GPUs (`xpu-smi`) is a
+  follow-up: it cannot be tested without Aurora.
+- **The page never says "nothing idle while billed now" beside nodes nothing samples**: it says what is unknown,
+  "idle unknown: 4 nodes not sampled" (and "N no report" for silent ones), beside "idle while billed now" where a node
+  idles.
+- **A swarm's job row is marked as asking no rerun** (`no_requeue`, as its `-r n` / `--no-requeue` asks) and as holding
+  its nodes whole, so the page never says "may have re-run" for it.
+
+Ledger: `job` gains `node_gpus`, `swarm` gains `read_at` (added on open; nothing migrates).
+
 ## 0.1.37 — 2026-12-17 — the Academy consent is optional; a truthful, legible dashboard; catch-up on connect; steward hardening; job-state fixes
 
 **Upgrading: the Academy exchange consent is now optional.** 0.1.36's upgrade note no longer holds: hpc-bridge's

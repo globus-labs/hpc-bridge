@@ -157,9 +157,9 @@ class Exchange(Protocol):
         ...
 
     async def read_started(self, mailbox: str, keep: Callable[[dict[str, Any]], None]) -> None:
-        """The "started" messages waiting in `mailbox`, each handed to `keep` the moment it is read: a read takes a
-        message off the exchange (by whichever process reads first), so a timeout or a cancel after it loses
-        nothing."""
+        """The "started" messages waiting in `mailbox` (and the counterparts' `sample`s beside them: a read takes
+        both), each handed to `keep` the moment it is read: a read takes a message off the exchange (by whichever
+        process reads first), so a timeout or a cancel after it loses nothing."""
         ...
 
     async def read_events(self, mailbox: str, keep: Callable[[dict[str, Any]], None], *, budget_s: float) -> None:
@@ -337,9 +337,10 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         return str(reg.agent_id.uid)
 
     async def read_started(self, mailbox: str, keep: Callable[[dict[str, Any]], None]) -> None:
-        """The counterparts' "started" messages waiting in `mailbox`: a short listen on it (a transport of its own,
-        bound to it, through the guarded listen), each message read once and handed to `keep` at once — the ledger
-        then holds it (swarm_nodes._hear_started)."""
+        """The counterparts' "started" messages waiting in `mailbox`, and their `sample`s (the telemetry role's, which
+        share the mailbox): a short listen on it (a transport of its own, bound to it, through the guarded listen),
+        each message read once and handed to `keep` at once — the ledger then holds it (swarm_nodes._hear_started,
+        `_box_keep`: a sample taken here is kept, never lost to this read)."""
         from academy.identifier import AgentId
 
         await self._user()   # the factory, with the swarm's token
@@ -348,7 +349,7 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         try:
             async for m in transport.listen(timeout=1.0):
                 for a in _events(m):
-                    if a.get("kind") == "started":
+                    if a.get("kind") in ("started", "sample"):
                         keep(a)
         except TimeoutError:
             pass

@@ -850,7 +850,11 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           ("revived_at", "real"),
                           # it holds its nodes alone (whole nodes: PBS place=excl, Slurm --exclusive): every GPU there
                           # is its own (#395; the node telemetry page's GPU billing, telemetry._record)
-                          ("whole_node", "integer default 0")],
+                          ("whole_node", "integer default 0"),
+                          # the GPUs each of its nodes has by its partition's registry entry, for a job that holds its
+                          # nodes whole (null: not known, or a slice): a node that sampled none of them reads its GPUs
+                          # unknown on the node telemetry page, never "none" (telemetry.view; Aurora's Intel GPUs)
+                          ("node_gpus", "integer")],
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
                   # last call, the job's start (stime), and where a
@@ -869,7 +873,10 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                             ("sweep", "integer default 0"),
                             # (stage B r6) the scratch root its own login session (its qsub's) is under, until that
                             # session's cwd and env files are reset on the login node after the swarm ends
-                            ("session_root", "text")],
+                            ("session_root", "text"),
+                            # the telemetry pass's last read of its mailbox that succeeded (our clock): its nodes'
+                            # silence counts only after one (telemetry.read_once, swarm_nodes.read_box)
+                            ("read_at", "real")],
                   # (slice 7 review r3) the counterpart ids read for a node from the swarm's mailbox and not yet
                   # confirmed (JSON [{counterpart, host, began, read_at}]): a read takes a message off the exchange, so
                   # what it read is kept here until its counterpart answers (`swarm_nodes._adopt`)
@@ -2105,6 +2112,11 @@ class Ledger:
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (at, swarm_id, "swarm.request", json.dumps({"coordinator": coordinator, "digest": digest})))
             return dict(c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone())
+
+    def swarm_of_job(self, job_id: str) -> dict[str, Any] | None:
+        """The swarm whose job is ledger job `job_id` (its row), or None."""
+        r = self._con.execute("select * from swarm where job_id = ?", (job_id,)).fetchone()
+        return None if r is None else dict(r)
 
     def swarm(self, swarm_id: str) -> dict[str, Any] | None:
         r = self._con.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()

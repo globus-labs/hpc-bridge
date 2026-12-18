@@ -3047,7 +3047,8 @@ def _reading_stale(read_at: Any, now: float) -> str | None:
 
 def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | None = None,
             active_only: bool = False) -> BatchStatus:
-    """status() with no id: every batch, Jobs-mode job and envelope in the ledger, active first, then newest first —
+    """status() with no id: every batch, Jobs-mode job, envelope, campaign and swarm (an open or closing one active,
+    its nodes counted by state, its job and envelope named) in the ledger, active first, then newest first —
     one page of at most LIST_MAX. A READ of the ledger: nothing is ticked, admitted, collected or leased, so a listing
     never starts work, and a record that looks abandoned is said to be (`stale`), never changed."""
     try:
@@ -3088,6 +3089,23 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             counts={"done": cc.get("done", 0), "failed": cc.get("failed", 0), "cancelled": cc.get("cancelled", 0),
                     "in_flight": held_c},
             command=_preview(f"up to {cp['max_blocks']} block(s), envelope {cp.get('envelope_id')}"))))
+    for sw in led.swarms():   # a swarm beside its job and envelope: its nodes by state, its job and envelope named
+        nodes = led.swarm_nodes(sw["id"])
+        try:
+            terms = json.loads(sw.get("terms") or "{}")
+        except (TypeError, ValueError):
+            terms = {}
+        job = sw.get("job_id") if sw.get("job_id") not in (None, "submitting") else None
+        out.append((float(sw["created_at"]), LedgerEntry(
+            id=sw["id"], kind="swarm", facility=sw.get("facility"), state=str(sw["state"]),
+            active=sw["state"] in ("open", "closing"), created_at=_iso(float(sw["created_at"])) or "",
+            tasks=len(nodes) or terms.get("nodes_per_job"),
+            counts={s: sum(1 for n in nodes if n["state"] == s) for s in sorted({str(n["state"]) for n in nodes})},
+            command=_preview(", ".join(w for w in (
+                f"job {job}" if job else None,
+                f"envelope {sw['envelope_id']}" if sw.get("envelope_id") else None,
+                f"{terms.get('agents')} agent(s)" if terms.get("agents") else None,
+                f"queue {terms['queue']}" if terms.get("queue") else None) if w)))))
     for j in led.jobs():
         if j.get("source") == "campaign":   # a campaign's reservation: listed as its campaign
             continue
