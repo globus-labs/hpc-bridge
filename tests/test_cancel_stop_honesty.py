@@ -287,6 +287,10 @@ async def test_a_cancelled_login_call_does_not_hold_the_compute_stop(monkeypatch
         await _cancel_mid_wait(app, login, _run_shell(app, "make -j8", shape="login", agent_call=True))
         (tid, handle), = app.tasks.items()
         assert handle.shape == "login" and handle.client_cancelled and handle.session_id == "default"
+        # a login-node command stops with its call (the pilot of 2026-12-16): its stop goes out in a session of its own
+        await _until(lambda: any(f"sessions/{server._CONTROL_SESSION}" in c for c in runner.commands))
+        runner.futures[-1].set_result(_Res(0, "HPCB_STOP DONE 2\n", ""))
+        await _until(lambda: handle.stop == "stopped")
         n = len(runner.commands)
         stop = asyncio.ensure_future(_stop_endpoint(app))
         await _until(lambda: len(runner.commands) == n + 1)  # the scancel IS sent

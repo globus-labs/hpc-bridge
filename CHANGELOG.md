@@ -5,6 +5,396 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+**Upgrading: the Academy exchange consent is now optional.** 0.1.36's upgrade note no longer holds: hpc-bridge's
+Globus login asks only what hpc-bridge itself needs (Globus Compute and Auth), and declining the exchange's consent no
+longer means "no stored login". The exchange's consent is asked separately, once per session, the first time a steward
+is about to start; declining or ignoring it means hpc-bridge works without stewards. If you already gave both
+consents, nothing changes and nothing is asked.
+
+### Added
+- **Catch up on connect: a bind reads, once, every open job the ledger holds on that facility** (the maintainer's
+  case, 2026-12-17; vault `Modules/jobs.md` "Catch up on connect", `meter.md`, `connect.md`, `server.md`; proof
+  `tests/test_catch_up_on_connect.py`). Old → new: four Crux jobs, three of them adopted, last read `RUNNING` on
+  11 December with 6–8 h walltimes, still read `RUNNING` days later — counted by the dashboard and the spend meter,
+  listed by every stop — because job state is only pulled and a session reads only its own envelope → when
+  `connect_facility` binds a facility with a login shape, ONE background meter tick reads every envelope this ledger
+  holds there with a job still open (any session's, a gone server's, adopted jobs included) that no server read in the
+  last 5 minutes, the stalest first, at most 20 (the rest named in the journal's `meter.catch_up` row, their last view
+  standing). It is the meter's own reading, so its rules hold: a failed read changes no state and drops no hold, a job
+  that may rerun keeps its worst case, a job past PBS's history and its walltime reads ended (unconfirmed) only when it
+  asked no requeue. It never blocks: the bind's answer and its latency are unchanged; it holds no lock, counts as no
+  call in flight, and sends only while no tool call (a cancel, a stop) is in flight and the login worker is idle; all
+  within 180 s. One at a time per facility, none within 5 minutes of the last read. Not on a facility endpoint (no
+  free login channel; a billed block is never spent to read), and not for jobs another ledger recorded. The agent
+  hears nothing new: `status` shows the new truth.
+  Every tick now records a reading on the job's row as it stands when the reading comes back (review round 1 of
+  #398). Old → new: a tick took the job rows before its read went out and wrote them back, so a job a cancel ended
+  meanwhile (this server's, or another server's on the same ledger) came back `running`, `missing`, its full
+  walltime held. Where PBS keeps no history, no later reading corrected it → the tick takes its rows again once
+  the read is back, and a job whose end was recorded after the read went out is left as it is; one that ended
+  before and that the read lists live is still revived (#393).
+- **A job the live listing no longer lists, past its walltime, reads ended (unconfirmed), whatever its requeue
+  setting, adopted or not** (the maintainer's decision, 2026-12-17; vault `Modules/jobs.md`, `meter.md`). Old → new:
+  a job that may rerun, or an adopted one, read past PBS's history (about two weeks: `qstat -x` knows it no more)
+  stayed `running`, or past its walltime, for ever, and every stop asked about it → when an OK reading whose LIVE
+  listing answered (squeue on Slurm; qstat's own on PBS; never a failed or cut one) does not list it, past its
+  walltime bound it reads ended (unconfirmed) and leaves the billing lists, its hold kept at its worst case. A
+  requeued or rerun job is in the live listing, so its absence there means it is not billing now. A later reading
+  that lists it live revives it. Not an array, a job last read queued, or an adopted job with no time limit of its
+  own.
+- **An envelope's `abort` at its deadline cancels only what the reading lists live, and says so once** (the
+  maintainer's decision, 2026-12-17). Old → new: the tick's abort scancelled or qdel'd, by number, every live job of
+  the envelope in the ledger — a job the scheduler listed no more too (an id it may have given another job since) —
+  and no answer said it → only jobs this reading's live listing lists, queued or running; with that listing unread
+  the envelope waits, past its deadline and admitting nothing, for the next reading, and its status says so once. A
+  job on its way out (COMPLETING, PBS's E) is left alone. What the cancel did is read from its own listing right after
+  it, never from its exit status: a job listed no more reads ended at once. It is said once by the next `status` of
+  the envelope or of a job of it: "Envelope env-…'s deadline passed; it was set to abort, so at …Z hpc-bridge sent the
+  cancel of job-… (…), which the scheduler lists no more (ended — by the cancel or on its own, not known)." A cancel
+  that did not run to its end leaves the envelope as it is, and the next reading sends it again (it had been lost).
+  The words of `EnvelopeRequest.at_deadline` and of a hand-submitted job with no time limit say the same.
+  Every live → ended reading now stamps the job's end time anew, and a revive clears it, so a reading older than a
+  later cancel never reopens a job that had ended once before (review round 2 of #398).
+- **The live runner's stewards sweep: `--level runs --stewards`** (vault `Planned/Stewards - live sweep 2026-12.md`;
+  `live/steward_checks.py`; proof `tests/test_live_stewards.py`). The runs level with hpc-bridge's stewards on
+  (`HPC_BRIDGE_STEWARDS=1`, set before any worker starts and read once at server start), each route watched through
+  them. Each route's block steward is watched: its placement or why none, `started`, a heartbeat, a live `status()`,
+  an egress probe from the block, the stop's `end()` and the scheduler's End. On an SSH route one tiny job (`sleep 60; hostname`, at most
+  3 min, its own cap and budget check) has its steward's `started` and `exit` read. The dry run's yardstick is the
+  product's footprint rule in the scheduler's MB (a block's floor `stewards.BLOCK_MIN_MEM_MB`, with its partition's
+  block memory where the product asks it; a job's carrier `STEWARD_MIN_MEM_MB`); `small_install` is an honest "none".
+  The results stay local (`<root>/stewards/`): nothing is published and no seed changes. The sweep refuses past 2 a
+  unit in caps, and while hpc-bridge's login or the exchange's consent is not current (without the consent no steward
+  is placed); `--globus-login` is the maintainer's one command for both, in their own terminal. A runs block's `job: {…}` sizes the job. The billed-names guard admits
+  `_submit_job` in `live/runs.py` only, behind the job's own check.
+  The stewards' rotation check, one rotation (`python -m live.rotation`; proof `tests/test_live_rotation.py`; the
+  user's OK of 2026-12-16, at most 25 SU):
+  - one 1-core job on Anvil personal, walltime 23 h; `status` every 10 minutes keeps the login shape up for the rotation;
+  - `credential.exp` is read hourly; the check ends once the rewrite and a first-hand answer after it are seen;
+  - otherwise the job is cancelled by its id at 22.5 h; sacct confirms; the job is booked and settled in the month;
+  - it runs under caffeinate, with its own endpoint and session, and logs locally.
+
+### Changed
+- **Every Jobs-mode job.sh asks no rerun: `#SBATCH --no-requeue`, `#PBS -r n`** (#393 review round 1, 2026-12-16;
+  vault `Modules/jobs.md`). Slurm's `JobRequeue` defaults to 1 and PBS's `Rerunable` to y, so a node failure or a
+  preemption reran a submit_job job under the same id, billing a second walltime past the worst case its terms and
+  envelope hold (an understatement, logged 2026-12-15). Now such a job ends there, as a swarm's already did, and the
+  worst case holds; a user who wants a rerun submits again. The ledger records it per job (`no_requeue`), which the
+  walltime bound below reads. **A PBS array stays rerunnable** (no `-r n`, `no_requeue` 0): OpenPBS and PBS Pro's
+  qsub refuse a non-rerunable array ("qsub:  cannot submit non-rerunable Array Job"), so with `-r n` every PBS array
+  was refused (#393 review round 2; `jobs.asks_no_requeue`; the fake PBS now refuses the pair as qsub does). Its
+  rerun may still bill past its worst case (vault Follow-ups). The ledger's job table gains `live_seen_at`, `limit_s`,
+  `no_requeue` and `revived_at` (added on open).
+- **`hpc-bridge dashboard` reads plainly** (the maintainer's first look at a real session, 2026-12-17: "it comes
+  across very busy. Legibility is really important"; vault `Modules/dashboard.md`, `Planned/Node telemetry.md` §4;
+  user page `docs/user/stewards.md`, "The node-health page"; proof `tests/test_dashboard_legible.py`). Old → new:
+  - the timeline wall (a full-width canvas per holder, five filter controls, a nine-symbol legend, three lines of
+    instructions, a paragraph of fine print) → one summary line ("3 running · 8 nodes held: 2 reporting, 6 not
+    sampled · billed now 8 node-hours/h") and one table row per job: where (facility · queue), nodes ("1 of 5
+    reporting"), state in plain words, since (the reader's local time, its zone named), rate, CPU now, GPU now, memory
+    peak, flag, and a small strip of the window only where samples exist. The window and facility controls stay; kind
+    and flag only where the data has more than one kind, or a flag. The fine print is one line, a link to the user's
+    page, and the opt-out words one disclosure away.
+  - a job's drawer (a min / median / max chart above a per-node strip, two time axes, a node table repeating the
+    strip, "job job-…" twice, "running · RUNNING", UTC timestamps, "session <name>") → a job's page: one sentence
+    ("Polaris · debug-scaling · 5 nodes, 1 reporting · running since 12:34 CST · 5 node-hours an hour"), a note for
+    what matters (ended but not confirmed, last read long ago, nodes not sampled, each flag), ONE chart on one time axis
+    (a row per node; the min / median / max line only where two nodes or more report), a legend of only what is on
+    screen, a node's own charts on a click, and the ids behind a disclosure. "session <name>" was the agent's
+    run_shell session name for the job (`job.session_id`): now "agent's shell session", among the ids.
+  - Payload (`telemetry.timeline`) format changes, no compatibility kept: a holder's one "not reporting" placeholder
+    node (`placeholder`, `count`) is gone — `heard` and `notSampled` / `notSampledWhy` say it; new `phase` (running,
+    queued, ended, `unconfirmed`, `unread`), `outcome`, `lastRead`, `ranOut`, `mayRerun`, `adopted`, `walltime`,
+    `since` / `sinceWhat` (started, submitted, adopted, up), `native`, `envelope`, `shell`; `title` and
+    `session` dropped; the payload gains `at` (its moment) and the page `docs` (its one link). The billing and rate
+    words no longer carry a UTC time (`lastRead`, said in local time, does).
+- **A whole-node job's GPUs are all of its node's** (#395, option 2; vault `Planned/Node telemetry.md` §1a, §3). A
+  job that holds its nodes alone (whole nodes: PBS `place=…:excl`, Slurm `--exclusive`) sets `HPCB_WHOLE_NODE=1` in its
+  steward's attach (`jobs.steward_lines`; an environment word, never a flag, so a node program installed by an older
+  hpc-bridge ignores it), and its sampler then counts every GPU nvidia-smi lists as the job's (`counterpart.
+  NodeSampler.sample(whole_node=)`), whatever the scheduler named: Polaris's `select=5:ncpus=32` with
+  `place=scatter:excl` names no `ngpus`, so its 4 GPUs a node read unknown. The ledger's job table gains `whole_node`
+  (added on open; written at submit), and such a job whose node lists GPUs bills GPUs, so "GPU idle while billed" can
+  fire there (`telemetry.view`). `config.TELEMETRY_SAMPLE_WORDS` (the page, `--help`, the user page) says so.
+- **The stewards' exchange consent is optional, and apart from the login** (the dependency-risk review: another
+  group's Globus Auth client had a veto over every login, SSH-only use included, and a scope change upstream would
+  have blocked everyone; the maintainer's call, 2026-12-17; vault `Planned/Stewards.md` §8, now B, `Modules/login.md`,
+  `Modules/login_gate.md`, `Planned/In-terminal Globus login.md`; proof `tests/test_optional_exchange_consent.py` and,
+  for its review round 1, `tests/test_optional_exchange_consent_r1.py`). Old → new: with stewards on,
+  `login.required_scopes()` added the exchange's scope to the ONE login, and Globus consent is all-or-nothing, so a
+  decline stored no login and every call kept asking (`config.EXCHANGE_CONSENT_WHY` named `HPC_BRIDGE_STEWARDS=0` and a
+  restart as the way out) → the login is the endpoint's floor whatever the flag (`required_scopes()`;
+  `login.only_exchange_missing` and `login_gate._missing_why` are gone), and the exchange's consent is a second login of
+  its own on the same client id (`LoginFlow(exchange=True)`, `AppCtx.exchange_flow`), asking `openid` and the
+  exchange's scope alone (`required_scopes(exchange=True)`), as the login's identity (`session_required_identities`;
+  one given as another identity is dropped, never used: `login.exchange_identity_ok`), into a namespace of its own in
+  the Compute SDK's storage.db (`login._exchange_storage`, `hpc-bridge-exchange/<the login's namespace>`). It never
+  touches, re-issues or replaces the login's tokens, and a decline, or no answer, stores nothing. A consent 0.1.36
+  stored in the login's namespace is adopted once (`login._adopt_0136`): nothing is asked of a user who gave both.
+  - **Asked once per server, never waited for:** the first steward placement that finds no exchange token
+    (`stewards.NO_CONSENT`) arms that login when the consent is missing, another identity's, or one Globus refuses to
+    renew — revoked, or expired unused (`login_gate.consent_state`; review round 1: a dead one read as held, and was
+    never asked again) (`login_gate.ask_exchange_consent`: browser, the consent page opens; paste, a link and a code
+    for `complete_login(code, stewards=True)`) and goes on without a steward. The answer of the call that placed —
+    submit_job, ensure_endpoint_up, run_shell, run_batch, open_campaign — says so once (`login_gate.take_consent_note`:
+    `config.EXCHANGE_CONSENT_WHY`, rewritten: optional, the pointer to docs/user/stewards.md, what declining does; and
+    `config.EXCHANGE_CONSENT_LATER`, how to turn stewards on later). Reads, rotations and later placements never ask.
+  - **`authenticate(stewards=True)`** asks the consent when the user wants stewards after all; a held one is checked by
+    a refresh first (held and working: said so; refused: asked again), and `force=True` asks again regardless. Once
+    given (browser, or `complete_login(code, stewards=True)` for its paste link), stewards are on with no restart: work
+    placed after that gets one where its facility and size allow. hpc-bridge's own login comes first. With stewards off
+    it asks nothing (`HPC_BRIDGE_STEWARDS=0` never asks the exchange).
+  - **`complete_login(code, stewards=…)`**: a pasted code reaches the flow it belongs to (`login_gate._consent_code`).
+    `stewards=True` is the consent's; unset, the one link waiting decides, and with none waiting, the link handed out
+    last (`LoginFlow.pasted_at`): a consent code after its ~10-minute link lapsed is told to get a fresh one
+    (`authenticate(stewards=True)`) and never reaches the login's flow; with both links waiting nothing is guessed
+    (review round 1).
+  - **A decline in the browser is not a browser failure:** the loopback listener notes Globus's `error` redirect
+    (`LoginFlow.declined`), so the next ask opens the browser again instead of paste mode (review round 1).
+  - **`why_none` `consent` is now `no_exchange_consent`** (the steward_box row, `_token`'s and `rotate`'s answers, the
+    read error "not read: no exchange token here (no_exchange_consent)", the node-health page's words). Rows written
+    before keep `consent`.
+  - The registry's health check reads the login the same way (`LoginFlow()`), and docs/user/stewards.md, login.md,
+    trust.md and the README say the consent is optional.
+- **The live runner tests what ships: hpc-bridge's stewards are on in every sweep** (the maintainer's call,
+  2026-12-17; vault `Planned/Live facility testing.md`, `Planned/Stewards - live sweep 2026-12.md`, `live/README.md`;
+  proof `tests/test_live_stewards.py`, `tests/test_live_runner.py`). Old → new:
+  - the runner pinned `HPC_BRIDGE_STEWARDS=0` (`run.PINNED`) → it drops the variable before any worker starts,
+    whatever the shell had, so the product's own default applies (on since 0.1.36); `--no-stewards` sets 0, as
+    before; `PINNED` is gone;
+  - node telemetry rides them as the product has it (on); the maintainer's own `HPC_BRIDGE_TELEMETRY=0` is kept;
+  - with stewards on, every sweep needs the exchange's consent for the stewards to be heard — optional in hpc-bridge
+    and asked apart from its login (above): without it no steward is placed — and runs nothing without it. Before
+    any sweep, hpc-bridge's login and that consent must each be CURRENT, checked by a real refresh, never only stored
+    (the maintainer's decision, train C; `run.globus_state`, #399's `consent_state` for the consent): one missing or
+    refused a refresh (revoked, or expired unused) and the sweep refuses with the one command,
+    `python -m live.run --globus-login` (no `--stewards` needed), which asks again only what is not current;
+    `authenticate(stewards=True)` in a session asks the consent too (proof `tests/test_train_c_live_consents.py`);
+  - each runs block's dry-run line says what its steward should do and what the stewards do to its bill
+    (`steward_checks.bill_words`): nothing, but a one-core block's partition block memory (Delta's and Expanse's
+    2000 MB), asked only where the product's rate rule bills it the same — the line gives the rate; a job's request
+    never changes. The caps and the month's ledger read hpc-bridge's own terms, as before;
+  - `--stewards` stays, as the watch (below), no longer what turns them on; with `--no-stewards` it is refused.
+
+### Fixed
+- **The node telemetry page no longer draws dead jobs as live, nor a multi-node job as one node** (the maintainer's
+  ledger, 2026-12-17: five of six rows were jobs that had ended, counted in "32 nodes shown, 1 reporting" and in 31 of
+  "billed now 36 node-hours/h"; #395). Old → new:
+  - a job last read RUNNING whose walltime has run out since was live, in every figure of now, and drew a full window
+    of hatched "no report" → "ended, not confirmed": not live, in no figure of now (nodes held, billed now, idle now),
+    in a collapsed group that says when each was last read running — unless its steward still samples (then it runs).
+    The page's bound (`telemetry.page_ran_out_at`) is #368's — one time limit plus the kill grace after the latest
+    sighting (`jobs._seen_at`) — over every single-task job read running, ADOPTED ones and ones that may rerun
+    included: the meter's own (`jobs.ran_out_at`, unchanged) skips those on purpose, as a stop must still ask for them,
+    but none can be running now unless the scheduler ran it again, so the page says "may have re-run: not confirmed"
+    (round 2: adopted jobs read RUNNING by qstat days before, far past their walltime, had still read "4 running · 21
+    nodes held · billed now 21 node-hours/h"). A job still within its walltime but last read more than 15 minutes ago
+    says "last read 5 h ago".
+  - a job the ledger says runs that no reading ever read (adopted, never read since) read "running · not read yet"
+    and counted → "never read": in no figure of now, in the same collapsed group ("not read since it was adopted 5
+    days ago"), and the summary line says "1 job never read: unknown" — never running, never idle. One whose steward
+    said it started is first-hand evidence: it runs.
+  - a multi-node job that had just ended lost its "1 of 5 sampled" and its rows not sampled → it keeps them ("1 of 5
+    sampled", "4 of its 5 nodes were not sampled").
+  - (#397 review, round 3) a job adopted while RUNNING read "never read" and out of billed now until the next tick
+    (`jobs._adopt_row` ledgers it from its own read, after the call's tick) → the adoption's read is a sighting
+    (`telemetry.page_seen_at`: the row's `created_at`), so it counts now, and its walltime bound counts from it — an
+    adopted job whose only reading failed (`missing`, `UNKNOWN`, no sighting time) no longer reads running forever.
+    "Never read" is keyed on no sighting time at all. A hand-adopted job with no time limit of its own (`unheld` 0:
+    its `walltime_s` is the envelope's horizon) is never bounded. A fresh steward sample beats the bound — the
+    meter's too (a row `jobs.end_ran_out` ended) — live, counted, and said ("Seen running by its steward"). A cgroup
+    read with no memory limit reads the job's own memory as a share of the node's ("no limit set"; never "could not
+    be read", never "near its limit"). A URL hash naming a prototype key (`m=__proto__`) no longer breaks the page,
+    and the page's listeners are attached before its first render. Payload: new `seenBy`, `sampledPastBound`,
+    `sampledNeverRead`; a node's `memLimit` is null where its job sets none.
+  - (round 4, the maintainer's call) the page and the spend meter disagreed in states: the page called a job ended
+    while the meter still held it → two numbers, both said plainly: "billed now" (unchanged) and "held against your
+    caps: 48 node-hours until the scheduler confirms" — each job counted in nothing now's hold as its envelope counts
+    it (`ledger.job_hold`, the figure `status` reads; payload `held`), per unit, never across units — with "still
+    held: 48 node-hours" on each row of the group and one line on how it clears (the next connect to that facility
+    reads it, or a stop). A job the meter's own bound ended (`jobs.end_ran_out`) that it still holds is in the group,
+    steward or not.
+  - a 5-node job with one steward (it runs on the job script's node) drew as one node ("1 node heard") → "1 of 5
+    reporting" and 4 rows "not sampled", with why ("its steward samples only the node its job script runs on") —
+    apart from "no report" (a steward heard that went quiet) and never read as idle. A record with no steward heard
+    is all its nodes not sampled (it was one row of hatched "no report").
+  - its node-wide CPU (no cgroup read) was labelled "% of the job's CPUs" → "Node CPU, % of the node (the job's own
+    cgroup could not be read)", and "node" beside the overview's figure; memory likewise.
+- **A job seen running past its time limit reads ended or past its walltime; a stop on one facility is no longer
+  held from `down` by another facility's jobs** (#368's last comment, 2026-12-16; #367 and the rest of #368 were fixed
+  in 0.1.36; vault `Modules/jobs.md`, `meter.md`, `models.md`, `display.md`, `earlier.md`; skill
+  `driving-hpc`; proof `tests/test_issues_368_367.py`).
+  Old → new:
+  - Crux jobs with 6 h and 8 h walltimes, last read `RUNNING` on 11 December, still read `RUNNING`, "up to 8–33
+    node-hours more", on the 16th → a job seen running cannot run past one time limit after it was last seen so —
+    counted from the latest sighting by ANY reading (sacct, qstat or squeue: `live_seen_at`), the larger of the
+    walltime asked and the scheduler's own limit as last read (`limit_s`, an extension), plus the scheduler's kill
+    grace (120 s, the rule a block's record closes by), with no scheduler read (`jobs.ran_out_at`, `end_ran_out`). A
+    job whose job.sh asked no requeue (below) is then `ended` (unconfirmed; `meter_source` `walltime`): "has ended
+    (unconfirmed): it was last read 5 d 0 h ago as running, and its time limit has run out since, so it bills nothing
+    more; up to 32 node-hours is held until the accounting lists it", and a stop no longer counts it. A job that may
+    rerun (submitted before this) is never ended on the bound: it reads "past its walltime, unconfirmed: not read
+    since 2026-12-11T…Z", never "more", and stays live and counted — a stop on its facility asks for it with that
+    reason, offers its cancel and stays `draining` until a reading confirms. Either keeps its full walltime held until
+    a reading settles it (the envelope's room never grows on the bound). A squeue listing a job the bound ended
+    revives it (queued when squeue says PENDING) and keeps the bound off until a sacct/qstat reading. Only a
+    submit_job job of one task last read `RUNNING`: a queued, held or suspended job, an array and an adopted job have
+    no such bound. A suspension, or a site's OverTimeLimit past the grace, would run past it (vault Follow-ups).
+    (#393 review round 1: the bound had counted from the last sacct/qstat reading alone, so after squeue listed the
+    job RUNNING, one squeue timeout ended it and a stop answered `down`, `spend_stopped` true, with no scancel; a
+    revive on a PENDING listing read phase running; a job that may rerun was ended on the bound.)
+  - a squeue that did not answer (`HPCB_SQUEUE_RC` non-zero) read as "lists nothing" → unread (`meter.SchedView.
+    live_read`): a job sacct does not list stays live in the reading, and the jobs hpc-bridge did not start are
+    counted from sacct's rows AND their last count (`jobs._with_last`: a job both list at the larger, never below
+    either source) (#393 review round 1; round 2: the tick had kept the last count alone and dropped every job sacct
+    had just listed, so a new envelope's first reading counted none of the user's jobs — cap 330, the user's own
+    320-unit job: a 16-unit submit_job was queued at 16.67 held where it must be refused at 336.67; proof
+    `tests/test_issues_368_367_r2.py`).
+  - `stop_endpoint` on Anvil cancelled its block but answered `draining`, `spend_stopped: false`, naming 14 jobs on
+    Polaris and Crux that it cannot cancel — so a stop on any facility could never reach `down` while another
+    facility's meter was unread → a stop's `status`, `spend_stopped` and `jobs` speak for its own facility; another
+    facility's jobs of ours come back in the new `EndpointStatus.jobs_elsewhere`, each with how it ends
+    (`connect_facility` to it, then `cancel`), said as still counted, never as stopped ("Elsewhere, not this stop's to
+    end: N Jobs-mode job(s) of ours on another facility or route (alcf-crux) … This answer's status and spend_stopped
+    are for <facility> alone": a facility's other route has a key of its own, so it is named), and the tool call's
+    headline reads "anvil · stopped — spend stopped here · 8 jobs elsewhere still counted" (`display._stopped`; the
+    display mod's recorded answers carry the new field); a stop with nothing bound, which reaches several endpoints
+    and answers once, keeps each part's list (`earlier._combined`). A job of the stop's own facility that no cancel
+    reaches (a facility endpoint's) still keeps it from `down`. A teardown keeps its old answer for them (`draining`,
+    named in `jobs`; vault Follow-ups).
+- **A job another hpc-bridge session started is named as one, not "not started by hpc-bridge"** (#392: 0.1.35 on
+  Anvil, 0.1.36 on Polaris; vault `Modules/jobs.md`). The budget's count of jobs this server's ledger does not have
+  called every one "not started by hpc-bridge" and offered `exclude_jobs` for it, including another session's
+  `submit_job` job (`hpcb-job-…`) and the Globus Compute pilot blocks earlier sessions' endpoints started. They are now
+  named by their scheduler name: "an hpc-bridge job from another session, not in this ledger" and "a Globus Compute
+  endpoint's block (likely hpc-bridge's, from another session)". They are still counted, since they bill the same
+  account, and no notice offers to exclude them.
+- **A new PBS budget no longer counts two weeks of finished jobs** (#392; vault `Modules/meter.md`). With nothing of
+  the user's running, no job shows how qstat prints its times, and the meter cut nothing: every job still in
+  `qstat -x`'s history counted against a new budget until one of its jobs ran. It now counts back 26 hours before the
+  budget opened (`meter.ZONE_MARGIN_S`: time zones run from UTC−12 to UTC+14), so a job that ran inside the budget is
+  never dropped, whatever zone qstat printed it in. The same 26-hour cut applies when a running job's times disagree
+  with qstat's clock (a site whose qstat prints its own zone, a job resumed after a suspension), and the cut is the
+  earlier of the open on qstat's clock and on this machine's, so it holds if either clock is right. Once a running job
+  checks the clock, only what ran since the open counts, as before. The notice says why finished jobs count until
+  then. An ended job in the budget's figures carries `clock_unchecked` when it was counted this way.
+- **Esc on a login-node command stops it, and a cancel never queues behind it** (the value-study pilot of 2026-12-16,
+  product finding 1 — T4 of arm B failed both times; review round 1 of #386; vault `Modules/session_shell.md`,
+  `server.md`, `shapes.md`, `Planned/Value hypotheses - pilot 2026-12.md`; proof `tests/test_login_stop_on_cancel.py`,
+  fake-cluster cell `agentic/fakecluster/bin/login_stop_cell.py`). Old → new:
+  - the agent watched a batch job with a long `run_shell(shape="login")` loop; the user pressed Esc; the call ended
+    but the loop ran on (#175 keeps a cancelled call's command running, tracked), and the login shape had ONE worker,
+    so the `scancel` sent next — even from a session of its own — queued behind the loop and the job ran to DONE →
+    the login shape runs **two workers** (`shapes.LOGIN_WORKERS`): one for an agent command, one more so hpc-bridge's
+    own short commands (a cancel's scancel/qdel, the stop's release, the meter's read, the stop below) never wait
+    behind it. A session is still one shell: its cwd and env live in files, and the server never sends a second
+    command to a session whose first still runs. (Two agent commands running at once can still take both: logged.)
+  - nothing could stop the loop → **a login-node command stops with its call**: a client cancel (Esc, a client
+    timeout) of an agent's `run_shell(shape="login")` sends `session_shell.stop_command` on the free worker, in
+    hpc-bridge's reserved control session (`server._stop_cancelled`). It stops ONLY that command: the wrapper leaves
+    its pid in the command's own results dir, and the stop kills that process only while it is this user's and its
+    command line carries that command's random key, then its process tree — frozen first, TERM, KILL after 3 s (10 s
+    for a scheduler client, `salloc`/`srun`, whose allocation it may otherwise leave billing: a KILL of one is said)
+    for what ignored it; every process-table read capped. A read that fails says so — never "gone" while it runs (FAILED
+    before the TERM, nothing killed; PARTIAL after it: "some may still be running"), the wrapper is never left frozen,
+    and a process that left the tree while frozen is resumed (review round 2). What the command starts while it ends —
+    a TERM handler's child — is tracked and ended too: under the tree as it appears, and (every command carries its
+    own key in its environment, `__hb_stopkey`) one reparented out of it, found through /proc; off Linux, a stop
+    whose processes outlived the TERM says PARTIAL rather than claim nothing was left (review round 3). A stop that
+    outlives its own 20 s sync-wait on a loaded node is polled for its verdict within its 60 s bound. A command still queued when its call was cancelled ends at
+    once, having run nothing (a stop marker). One that had ended its command and was persisting the session is left
+    to finish (it writes its status first; the stop reads it again with the wrapper frozen), and the session's cwd
+    and env are persisted through files renamed into place, so a stopped or killed wrapper never leaves a cut `.env`
+    (review round 1, K1: a 20000-line .env had read 0 lines). A command that `exec`ed itself is never killed (it
+    cannot be proven the command's) and is said as maybe still running. Every answer naming the task says what the
+    stop did. A command on a billed block still runs on when its call is cancelled (#175, unchanged); a held hand
+    submit (reach) is never stopped mid-adoption.
+  - review round 1 after the merge with main (proof `tests/test_pilot_findings_r1.py`): the stop KILLs the wrapper
+    last and says its verdict after, so the command's result came back first and the answer that claimed it said
+    only "hpc-bridge is stopping it" — never a KILLed `salloc`'s "an allocation it held may bill", nor PARTIAL → a
+    poll reads such a task only once its stop has its verdict (within the stop's bound). A process that `exec`ed in
+    its TERM handler read as gone (it was tracked by pid and command line) and ran on behind a DONE → tracked by pid
+    and start time, so it is KILLed after the grace. On Linux, what a daemon the command detached before the stop
+    started while the stop ran inherited the command's key and was KILLed → what descends from such a daemon is left,
+    as the daemon is. A footprint not read was said "Hpc-bridge's own processes…" → "hpc-bridge".
+  - **upgrading:** the login shape's config changed, so the web service starts a NEW login user endpoint for it. An
+    endpoint stood up before keeps its old one-worker login user endpoint running beside it, and a login user
+    endpoint never exits by itself (no idle exit on the login node): it stays until the endpoint restarts. To clear
+    it: `teardown_endpoint`, then `connect_facility` (the footprint below counts it as a second user endpoint until
+    then). The env-build user endpoint and the bare login runners (a swarm's endpoint seen from elsewhere, a
+    reattach's probe, the confirm screen: `shapes.plain_login_config`) keep one worker, so they are the same ones as
+    before. An older hpc-bridge process
+    still bound to the endpoint keeps sending to the old one; two hpc-bridge processes on one endpoint can now run
+    commands of the same session at once (the server keeps one command a session only within its own process).
+- **After a one-time code, `login_shell` rides the shared connection — where it reaches the endpoint's node** (the
+  pilot, product finding 2; review round 1 of #386, S1; vault `Modules/facility-remote.md`, `connect.md`; proof
+  `tests/test_one_master_after_preauth.py`). Old → new: `complete_preauth` opened the ControlMaster for the alias
+  (`login`), the bring-up pinned the login node it started on (`login02.hpcb.test`, a HostName override), and
+  OpenSSH's `%C` hashes the HostName — another socket, so `login_shell` opened a new connection and met the second
+  factor again → a pinned target with no shared connection of its own rides the ALIAS's master, mux only, when that
+  master is open and reaches the endpoint's own login node — asked each time (`RemoteEndpointCLI.alias_master_on_node`:
+  the control dir is shared by every hpc-bridge process, and another session's master for the alias may sit on another
+  node). Otherwise the pin keeps its own socket, as before (a round-0 version shared the alias's socket outright, and
+  a pin then rode another session's master to the wrong node). A bring-up on a pin checks the node in each of its
+  steps (`list`, the pid-file sweep, the config writes, `start`: `steps_on_node`), so a pin that lands elsewhere
+  changes nothing there.
+- **hpc-bridge states its own login-node footprint as measured** (the pilot's H9 and product finding 4: the agent said
+  "a small process" was left while 8–12 were; review round 1 of #386, F1–F3; vault `Modules/footprint.md`; proof
+  `tests/test_login_footprint.py`). New `login_footprint` (`LoginFootprint`: the node, the endpoint's processes by role
+  — manager, user endpoints, interchanges, worker pools and their processes, launch shells — and the commands running
+  there, with `words` to repeat) on the answers that matter: the login node up (`connect_facility`,
+  `ensure_endpoint_up(shape="login")`), `status` (no id), `stop_endpoint` ("Left on the login node: …") and
+  `teardown_endpoint` (read after it). One `ps` on the node over the free login shape, sent only while a login worker
+  is free and bounded to 4 s (the `ps` itself capped at 3 s; a cut read says nothing, never 0) — never bringing the
+  shape up, never a sign-in — and held for a minute, a failed read too; its words say how old the read is ("read 40 s
+  ago"), and a stop says only a read made during it as what it left; `status` never waits for one ("not read just now", and a read for the next answer), and the stop's keeps to
+  what is left of its budget. The teardown's rides only a shared connection already open on the endpoint's node,
+  checking the node again — never a new login. Where a read was possible and none came back, the answer says it was
+  not read. The skill tells the agent to repeat those words and never estimate; its own "a free login-node process"
+  is now "processes".
+- **A facility home's steward venv is rebuilt when academy-py or its dependencies change** (steward hardening; vault
+  `Planned/Stewards.md` §17, `Modules/node_install.md`; proof `tests/test_steward_hardening.py`,
+  `tests/test_steward_hardening_r1.py`). Old → new: the node venv's `.ready` marker was empty, so bumping
+  `node_install.ACADEMY` never rebuilt an existing home's venv, while `counterpart.py` is replaced whenever its hash
+  changes. New node code then ran on an old academy, the steward crashed, and nothing was heard. Academy's own
+  dependencies also floated on the node → the marker now names what the venv was built for (`node_install.venv_tag()`:
+  the academy pin and a hash of the constraints). Any other marker reads not ready, and the next install builds this
+  build's venv by the existing rules: on SSH routes on the free login node; on a facility endpoint by the lay-down's
+  background build, which a block under 4 GB never runs (`small_install`). It is built BESIDE the venv in use, in a
+  directory of its own (`venv-<id>`); the home's `venv` becomes a link, switched to the new build only once it is whole,
+  and the node program is replaced only after that. So a build that fails or is cut short leaves the working venv and
+  its node program as they were. A build counts as whole only with its marker and its python (a broken one heals), and
+  an older build is kept for 7 days after it goes out of use (`node_install.KEEP_BUILD_DAYS`) for any steward still
+  running from it (each pins its own build's files at start). The build takes a constraints file (`src/hpc_bridge/node_constraints.txt`, `-c`):
+  academy-py and every dependency of it at the version `uv.lock` pins, which is what CI tests.
+  `scripts/node_constraints.py` generates it from the lock, and a test fails until it is regenerated after a `uv lock`
+  that moves them. **Format change:** every existing facility home's venv (an empty marker, a real `venv` directory) is
+  built once more on its next install and the old one moved aside to `venv-0`; `steward_home` rows (a facility home
+  known ready) are keyed by the venv's tag too, so homes are checked again. `MAX_CMD_BYTES` (a test-only cap on the
+  login install command) goes from 64 to 72 KiB, still well inside Linux's 128 KiB argument limit.
+- **An exchange outage no longer slows every submit and block** (steward hardening; vault `Planned/Stewards.md` §17,
+  `Modules/stewards.md`). Old → new: each steward placement could spend its whole budget (up to 30 s) on a mailbox the
+  exchange never made, and every job and block waited for it → after 3 placements in a row fail at the exchange itself,
+  this server skips placing stewards for 10 minutes (`stewards.BREAKER_FAILURES`, `BREAKER_COOL_S`). Each record placed
+  then gets no steward, `why_none` `exchange_unavailable`, at once, and the job or block goes ahead. After the cool-down
+  the next placement tries again: one success closes the breaker, and one more failure opens it for another 10 minutes.
+  Only the exchange's own failure counts (its call raised, or timed out with its whole 10 s), never a call cut short by
+  the placement's own budget; a failure more than 20 minutes after the one before counts afresh (`BREAKER_QUIET_S`).
+- **The stewards consent's answers say what stands, under a headline of their own** (train C; the maintainer's real
+  login check of #399; vault `Modules/login_gate.md`, `display.md`, `models.md`; proof
+  `tests/test_train_c_consent_words.py`). Old → new: `authenticate(stewards=True, force=True)` declined on Globus's page
+  answered "Globus login failed" and "job stewards stay off in this server", though the earlier consent was still
+  stored and working (and stewards rightly stayed on) → a consent answer carries `LoginStatus.consent` (given, held,
+  declined, link lapsed, …) and its headline is the consent's ("stewards consent: declined — earlier consent stands,
+  stewards on"), never the login's. After a declined, lapsed or failed ask the consent's store is checked by a refresh:
+  one that works → "your earlier consent still stands, so stewards stay on" (`consent_stands`); none → "job stewards
+  stay off; your Globus login is unaffected", and `authenticate(stewards=True)` asks again. Any OAuth error redirect
+  without a code reads as a decline, so the words no longer claim one: Globus's own error code is kept in the answer's
+  `oauth_error` (`access_denied` is the Deny button). A login's own answer carries none of the new fields.
+- **Node-health rows written before #399 read as "no exchange token here"** (train C; proof
+  `tests/test_train_c_consent_words.py`): a `why_none` of `consent`, the name before `no_exchange_consent`, showed as
+  the raw key on the page; it now has the same words.
+
 ## 0.1.36 — 2026-12-17 — stewards and node telemetry on by default; tool calls a person can read; Perlmutter, Aurora, Sophia and DeltaAI join the registry; terms in the allocation's own unit
 
 **Upgrading: stewards and node telemetry are now on by default.** Your first Globus login after upgrading shows ONE

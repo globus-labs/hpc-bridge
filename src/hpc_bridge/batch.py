@@ -111,6 +111,9 @@ login_reader: Callable[[AppCtx, str | None], Callable[[str], Awaitable[ShellOutc
 # ...and the task id of a scheduler command of hpc-bridge's own still running on that channel (its internal login
 # session: the next one would fail at once as busy), else None — what Jobs mode's admission reads wait for.
 login_busy: Callable[[AppCtx], str | None] | None = None
+# ...and whether the bound endpoint's login shape is up with its one worker running nothing (`server._login_idle`): what
+# a catch-up on connect waits for before its read (jobs.catch_up), so the read goes out at once, queued behind nothing.
+login_idle: Callable[[AppCtx], bool] | None = None
 
 
 def _now() -> float:

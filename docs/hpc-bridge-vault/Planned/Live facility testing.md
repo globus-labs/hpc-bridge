@@ -597,7 +597,8 @@ and publishes once; the hand-over files are removed.
 - **The Globus login, signed in once.** hpc-bridge keeps no tokens of its own: `hpc_bridge/login.py` rides the Globus
   Compute SDK's token store, `storage.db` in `~/.globus_compute` (or `GLOBUS_COMPUTE_USER_DIR`), which
   `HPC_BRIDGE_STATE_DIR` does not move; the runner sets neither. So every worker reads the one store the parent checked
-  (`globus_login_required`) — a test reads each worker's store path and finds the parent's. Sharing it is safe: it is
+  (`globus_state`, each part refreshed: current, not just present) — a test reads each worker's store path and finds
+  the parent's. Sharing it is safe: it is
   SQLite (the SDK's `SQLiteTokenStorage`), whose file lock orders the writes of a refresh, and Globus Auth's refresh
   tokens stay valid while they are used (not single-use), so workers refreshing at once all stay signed in. A login
   copied to a login node is built from it in a temp dir of its own (`credentials.build_minimal_storage_db`).
@@ -626,6 +627,12 @@ and publishes once; the hand-over files are removed.
   other tests run each worker in the test's own process (`workers.InThisProcess`, through the same JSON hand-back),
   where their fakes are.
 
+## With stewards on (2026-12-16; the default since 2026-12-17)
+
+**The runner tests what ships** (the maintainer's call, 2026-12-17, #382): hpc-bridge's stewards are on in every sweep, as the product's default (0.1.36) has them — `run.isolate` drops `HPC_BRIDGE_STEWARDS` whatever the shell had, so the product's own default applies, read as the product reads it. `--no-stewards` sets it to 0, as the runner ran before (`PINNED`, gone). Node telemetry rides them as the product has it (on), and the maintainer's own `HPC_BRIDGE_TELEMETRY=0` is kept. With them on, every sweep needs the Academy exchange's consent for the stewards to be heard — optional in hpc-bridge and asked apart from its login since 2026-12-17 ([[Stewards]] §8, B) — beside the login itself (`python -m live.run --globus-login`, run by the maintainer, or `authenticate(stewards=True)` in a session); a sweep without them runs nothing. Each must be CURRENT, not just present: before any sweep `run.globus_state` refreshes both (the maintainer's decision, train C), and `--globus-login` asks again only the one that is not current. Each runs block's dry-run line says what its steward should do and what the stewards do to its bill: nothing but a one-core block's partition block memory (Delta's and Expanse's 2000 MB), asked only where the product's rate rule bills it the same (`steward_checks.bill_words`); the caps and the month's ledger read hpc-bridge's own terms, which include it, and a job's request never changes.
+
+`--level runs --stewards` is the watch: on each route it watches the block's steward, the stop's `end()` and the scheduler's End, and on an SSH route one tiny job's steward (`live/steward_checks.py`). Its results stay local (`<root>/stewards/`): nothing is published. It no longer turns the stewards on (they are on); it stays, as the watch, and with `--no-stewards` it is refused. The plan, the dry run and the rotation check (finished 2026-12-17: PASS) are in [[Stewards - live sweep 2026-12]].
+
 ## Open (to settle in the build)
 - ~~Where the runner lives~~: a top-level `live/` (L9, 2026-12-11).
 - What `full` asks of a swarm on facilities whose small jobs queue for hours. The swarm step may move to its own level.
@@ -633,4 +640,4 @@ and publishes once; the hand-over files are removed.
 - Bridges-2 was down for a migration from 2026-11-09 (4–6 weeks): `paused:` in the manifest skips it, if it still is.
 
 ## See also
-[[Facility routes]] · [[Registry health]] · [[MFA and interactive SSH auth]] · [[Cost control]] · [[Batch and swarm execution]] · [[Agent swarms]] · [[Facility catalog]]
+[[Facility routes]] · [[Registry health]] · [[MFA and interactive SSH auth]] · [[Cost control]] · [[Batch and swarm execution]] · [[Agent swarms]] · [[Facility catalog]] · [[Stewards - live sweep 2026-12]]

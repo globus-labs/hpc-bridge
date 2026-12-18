@@ -929,7 +929,9 @@ def test_the_local_file_is_gitignored_and_its_example_validates():
     local = manifest.load_local(LIVE / "facilities.local.example.yaml", facilities)
     assert local.get("midway3").ssh_host
     assert local.get("anvil").runs["personal"].cap == manifest.Cap(0.5, "SU")   # stage 2's placeholder rows
-    assert local.get("delta").gpu and local.get("delta").runs["facility"].gpus == 1
+    # Delta's facility template sets the GPU itself and refuses gpus= (the stewards sweep, 2026-12-16): none asked there
+    assert local.get("delta").gpu and local.get("delta").runs["personal"].gpus == 1
+    assert local.get("delta").runs["facility"].gpus is None
     assert local.get("deltaai").runs["personal"].cap == manifest.Cap(0.3, "GPU-hours")   # the approved table's
     assert manifest.load_local(LIVE / "no-such-file.yaml", facilities).facilities == {}
 
@@ -1065,7 +1067,7 @@ def test_the_shared_dir_is_the_maintainers_unless_told_and_a_bad_one_is_refused(
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR", *run.PINNED):
+    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR", "HPC_BRIDGE_STEWARDS"):
         monkeypatch.setenv(k, "")   # the runner sets them: restored after the test
     monkeypatch.setattr(subprocess, "run", _FakeSsh(set()))
     root = str(tmp_path / "root")
@@ -1084,7 +1086,7 @@ def test_the_runner_refuses_a_root_inside_the_maintainers_own_state(tmp_path, mo
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR", *run.PINNED):
+    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR", "HPC_BRIDGE_STEWARDS"):
         monkeypatch.setenv(k, "")
     for root in (home / ".hpc-bridge", home / ".hpc-bridge" / "live"):
         assert run.main(["--dry-run", "--root", str(root), "--ssh-control-dir", str(tmp_path / "cm")],
@@ -1102,22 +1104,29 @@ BILLED_NAMES = {"submit_job", "_submit_job", "run_batch", "_run_batch", "open_ca
 
 
 BLOCK_NAMES = {"ensure_endpoint_up", "_ensure_endpoint_up"}   # the runs level's one block, in live/runs.py alone
+JOB_NAMES = {"_submit_job"}   # the stewards sweep's one job (live/steward_checks.py), through live/runs.py alone
 
 
-def _guarded(fn: ast.AST) -> bool:
+def _guarded(fn: ast.AST, *, job: bool = False) -> bool:
     """Whether a function's first statement (after its docstring) is `_require_approval(app)`: the budget check
-    passed for this app, or nothing below it runs."""
+    passed for this app, or nothing below it runs. `job`: the job's own check, `_require_approval(app, job=True)`."""
     body = [s for s in getattr(fn, "body", []) if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
     first = body[0] if body else None
-    return (isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
-            and isinstance(first.value.func, ast.Name) and first.value.func.id == "_require_approval")
+    if not (isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
+            and isinstance(first.value.func, ast.Name) and first.value.func.id == "_require_approval"):
+        return False
+    kw = {k.arg: k.value for k in first.value.keywords}
+    said_job = isinstance(kw.get("job"), ast.Constant) and kw["job"].value is True
+    return said_job if job else True
 
 
 def test_the_runner_never_names_anything_that_bills():
     """The second line (the first is the runtime guard in the end-to-end sweeps): no Jobs, batches, campaigns, swarms
     or handoffs anywhere in live/'s source; no compute shape and no spend confirmation outside live/runs.py; and in
     live/runs.py, every spend confirmation and every compute-shape command sits in a function that first checks the
-    budget passed for that app (`_require_approval`)."""
+    budget passed for that app (`_require_approval`). The one exception: the stewards sweep's job, `_submit_job` in
+    live/runs.py alone — read for its terms with confirm_spend=False, or confirmed behind the JOB's own check
+    (`_require_approval(app, job=True)`)."""
     for path in sorted(LIVE.glob("*.py")):
         tree = ast.parse(path.read_text())
         billed_here = path.name == "runs.py"
@@ -1132,7 +1141,7 @@ def test_the_runner_never_names_anything_that_bills():
 
         for node in ast.walk(tree):
             where = f"{path.name}:{getattr(node, 'lineno', '?')}"
-            names = BILLED_NAMES - (BLOCK_NAMES if billed_here else set())
+            names = BILLED_NAMES - (BLOCK_NAMES | JOB_NAMES if billed_here else set())
             if isinstance(node, ast.Name):
                 assert node.id not in names, where
             if isinstance(node, ast.Attribute):
@@ -1150,6 +1159,12 @@ def test_the_runner_never_names_anything_that_bills():
             if confirms or (off_login and not reads_terms):
                 assert billed_here, f"{where}: a billed call outside live/runs.py"
                 assert _guarded(fn_of(node)), f"{where}: a billed call before the budget check (_require_approval)"
+            func = node.func
+            called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+            if called in JOB_NAMES:   # the job: its terms read (confirm_spend=False), or its yes behind its own check
+                assert billed_here, f"{where}: a job outside live/runs.py"
+                assert reads_terms or (confirms and _guarded(fn_of(node), job=True)), \
+                    f"{where}: a job's yes before its own budget check (_require_approval(app, job=True))"
 
 
 def test_the_runner_cancels_only_by_job_id():
@@ -1357,10 +1372,8 @@ def sweep_world(tmp_path, monkeypatch):
     monkeypatch.setenv("LOGNAME", "zqlocal")
     for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR"):   # the runner sets them:
         monkeypatch.setenv(k, str(tmp_path / "unused"))                                    # restored after the test
-    for k in run.OVERRIDES:   # the runner pops them: each is restored after the test
+    for k in run.OVERRIDES:   # the runner pops them (HPC_BRIDGE_STEWARDS among them): restored after the test
         monkeypatch.delenv(k, raising=False)
-    for k, v in run.PINNED.items():   # the runner sets them: each is restored after the test
-        monkeypatch.setenv(k, v)
     for k, v in JUNK_ENV.items():
         monkeypatch.setenv(k, v)
     fake_ssh = _FakeSsh({"cruxalias"})
@@ -1382,7 +1395,7 @@ def sweep_world(tmp_path, monkeypatch):
         monkeypatch.setattr(server, name, _guard(violations, name, getattr(server, name)))
     monkeypatch.setattr(swarm, "open_swarm", _guard(violations, "open_swarm", swarm.open_swarm))
     monkeypatch.setattr(pool, "open_campaign", _guard(violations, "open_campaign", pool.open_campaign))
-    monkeypatch.setattr(run, "globus_login_required", lambda: False)
+    monkeypatch.setattr(run, "globus_state", lambda: {"login": ("works", None)})   # never the real token store
     monkeypatch.setattr(run, "keep_awake", lambda: False)   # no real caffeinate from a test
     # each facility's worker runs here, where the fakes are (a worker process would reach the real hpc-bridge);
     # tests/live_fake_worker.py starts real worker processes with fakes of their own
@@ -1560,9 +1573,10 @@ def test_only_and_levels_beyond_runs_are_checked(sweep_world, capsys):
 @SWEEP
 def test_no_globus_login_stops_before_anything(sweep_world, monkeypatch, capsys):
     w = sweep_world
-    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    monkeypatch.setattr(run, "globus_state", lambda: {"login": ("missing", None)})
     assert run.main(w["args"], ask=lambda p: "", clock=lambda: NOW) == 2
-    assert "Globus" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Globus" in out and "--globus-login" in out
     assert not w["hpcb"].calls and not (w["tmp"] / "results").exists()
 
 

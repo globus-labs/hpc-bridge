@@ -7,17 +7,31 @@ answer more precisely (which node a job runs on, its exit code, a walltime or a 
 on your own machine (`hpc-bridge dashboard`). Both are on by default, and each turns off with one setting
 ([below](#turning-it-off)).
 
-## One extra consent at your next login
+## One optional consent, asked once
 
-The steward reports through the hosted **Academy exchange** (`exchange.academy-agents.org`), so hpc-bridge's Globus
-login also asks for permission to use it. If you logged in before this release, your next connect after you upgrade
-asks you to log in once more: the browser opens on Globus as before, with **one extra consent page, for the Academy
-exchange**. Approve it and you are done; later sessions do not ask again. A new user sees that page as part of the
-first login.
+The steward reports through the hosted **Academy exchange** (`exchange.academy-agents.org`), which needs your
+permission. That permission is **optional, and separate from hpc-bridge's own Globus login**: the login asks only what
+hpc-bridge itself needs (Globus Compute and Auth), and it is complete without it.
 
-Globus consent is all-or-nothing: if you decline that page, no login is stored at all, and every call keeps answering
-that a login is needed (its reason names the Academy exchange). To use hpc-bridge without stewards instead, set
-`HPC_BRIDGE_STEWARDS=0` ([below](#turning-it-off)) and restart; the login then asks only what it asked before.
+hpc-bridge asks for it the first time a steward is about to start (your first billed job or compute block in a
+session): Globus opens **one consent page, for the Academy exchange**, in your browser (or, in a remote session, the
+agent gives you a link and Globus shows a code to paste back). Your work does not wait for it: that first job or block
+simply runs without a steward.
+
+- **Approve it** and stewards are on: the jobs and blocks started after that get one where their facility and size
+  allow ([below](#what-runs-on-the-node)), with no restart. Later sessions do not ask again. If you approved it under
+  an earlier release, nothing changes and nothing is asked.
+- **Decline it, or ignore it**, and nothing else changes: your login stays as it was, and hpc-bridge works as before,
+  without stewards, for the rest of that session. It is asked once per session, never again within it.
+- **Changed your mind?** Ask the agent to turn stewards on: it calls `authenticate(stewards=True)`, which shows the
+  same consent page again. To never be asked, set `HPC_BRIDGE_STEWARDS=0` ([below](#turning-it-off)).
+- **Declining a page asked again** while an earlier consent still works changes nothing: that consent stands and
+  stewards stay on, and the answer says so.
+
+The consent is a sign-in of its own, as the same Globus identity as your login, and its tokens are kept apart from
+your login's: giving it or declining it never touches the login hpc-bridge works with. If it stops working later
+(revoked at app.globus.org, or unused for months), the next job or block that would have a steward asks for it once
+more.
 
 That permission stays on your machine. What reaches the facility is one access token for the exchange alone, good for
 48 hours, in a file only you can read (mode 600) in your home directory there. hpc-bridge writes a fresh one while your
@@ -51,8 +65,9 @@ the job has ended.
 
 > Each steward samples once a minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup);
 > the node's CPU count and memory size; and the utilisation and memory of the job's own GPUs, never another job's
-> (none where the scheduler does not name them). The node's own CPU, load and memory use go only where the job's
-> cgroup cannot be read. Numbers only: no path, user name, process name or command.
+> (every GPU of a node the job holds whole; elsewhere none the scheduler does not name). The node's own CPU, load
+> and memory use go only where the job's cgroup cannot be read. Numbers only: no path, user name, process name or
+> command.
 
   Field by field:
 
@@ -61,7 +76,7 @@ the job has ended.
 | `job_cpu_used`, `job_cpus` | the CPU cores your job kept busy since the last sample; the cores it has |
 | `job_mem_mb`, `job_mem_limit_mb` | your job's memory in use; its limit |
 | `job_oom_kills` | how many times the job's memory limit killed a process (out-of-memory kills) |
-| `gpus` | for each of your job's own GPUs (at most 16): `util` (utilisation, %), `mem` and `total` (memory used and total, MB); `null`, with `gpu` in `unknown`, where the scheduler does not name the job's GPUs (so another job's are never sent) |
+| `gpus` | for each of your job's own GPUs (at most 16): `util` (utilisation, %), `mem` and `total` (memory used and total, MB). On a node your job holds whole (no other job can run there), every GPU of the node is its own; elsewhere `null`, with `gpu` in `unknown`, where the scheduler does not name the job's GPUs (so another job's are never sent) |
 | `ncpu`, `mem_total_mb` | the node's size: how many CPUs and how much memory it has |
 | `node_cpu_pct`, `load1`, `mem_used_mb` | the whole node's CPU use (%), 1-minute load average and memory in use: sent only when your job's own figures cannot be read, and then `unknown` lists `cgroup` (on a shared node they include other users' work) |
 | `unknown` | which parts could not be read: `node`, `cgroup`, `gpu`, `sample` |
@@ -73,6 +88,42 @@ the node-health page.
 
 **What is never sent:** no file contents, no command output, no credentials. No file path, user name, command line or
 environment variable is ever sent either.
+
+## The node-health page
+
+`hpc-bridge dashboard` writes it (`--serve` serves it on `127.0.0.1`, rebuilt each minute). It reads hpc-bridge's
+state on your machine only: it reaches no facility, and changes nothing.
+
+- **One line** says what runs now, the nodes it holds and how many report, and two numbers:
+  - **billed now**: what the jobs that can be running now bill, an hour;
+  - **held against your caps**: what hpc-bridge's spend meter still holds for the jobs the page no longer counts
+    (ended, not confirmed; never read) until the scheduler confirms how they ended, in each envelope's own unit. It
+    is the same figure `status` shows for those jobs. A job can read "ended, not confirmed" and still be held: both are
+    true until hpc-bridge next reads that facility's scheduler, which the next connect to it does, or a stop.
+- **One row per job** (or block, or campaign): where it runs (facility · queue), its nodes ("1 of 5 reporting"), its
+  state, since when (your local time), its rate, its CPU and GPU now, its memory's peak in the window, a flag, and a
+  small strip of the window where samples exist. A row opens the job's page: one sentence, a note on anything that
+  matters, one chart (a row per node, a cell per minute), and the ids behind "Ids and the ledger's words".
+- **Not sampled** (an empty outlined row): no steward samples that node. A job's steward runs on the node its job
+  script starts on, so a 5-node job has one node sampled and four not. Not sampled is not idle: nothing is known of
+  those nodes.
+- **No report** (grey hatch): a steward was heard there and has sent nothing for 3 minutes. Unknown, not idle; the
+  job still bills.
+- **Ended, not confirmed** (a collapsed group): a job last seen running (by a reading of the scheduler, or when you
+  adopted it) whose walltime has run out since. It is in no figure of now, but the scheduler has not said how it
+  ended, and where it could have run it again (a job you adopted, or one whose script allowed a rerun) the page says
+  "may have re-run: not confirmed": it may still be running and billing. The page says when it was last seen. A job
+  adopted with no time limit of its own is never ended this way. A job still within its walltime but last read more
+  than 15 minutes ago says "last read 3 h ago": hpc-bridge reads the scheduler only while a session runs.
+- **Never read** (the same group): a job hpc-bridge holds as running that nothing has ever seen running. Whether it
+  runs is unknown, so it is in no figure of now either; the summary line says how many there are.
+- **Seen running by its steward:** a fresh sample from its steward outweighs all of these: the job runs, and it is
+  counted.
+- **Node CPU, Node memory:** where the job's own cgroup cannot be read, the figures are the whole node's, and say so.
+- **On a node your job holds whole** (whole nodes: PBS `place=excl`, Slurm `--exclusive`), every GPU of the node is the
+  job's, so its GPUs are sampled and counted as billed.
+- **Flags:** ◐ GPU (or CPU) idle while billed — every GPU under 10 % (or the job's CPUs under 5 %, its GPUs quiet) for
+  5 samples in a row; ▲ memory at or above 90 % of the job's limit; ✕ an OOM kill.
 
 ## Facilities with no outbound network
 
@@ -86,7 +137,7 @@ whether or not a steward reports. A facility that would rather have none can ask
 
 | Setting | Effect |
 |---|---|
-| `HPC_BRIDGE_STEWARDS=0` | no stewards, so no node telemetry either; the login asks no consent for the exchange |
+| `HPC_BRIDGE_STEWARDS=0` | no stewards, so no node telemetry either; the consent for the exchange is never asked |
 | `HPC_BRIDGE_TELEMETRY=0` | stewards still run and report their events; no node samples |
 
 `false`, `no` and `off` work as well as `0`. Set it where every hpc-bridge server you run starts — the `env` block of

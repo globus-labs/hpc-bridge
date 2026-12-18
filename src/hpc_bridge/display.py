@@ -231,8 +231,9 @@ def _stopped(st: EndpointStatus, call: Call) -> str:
     if s == "down":
         if st.spend_stopped is False:   # a facility endpoint's detach: its block bills on
             head = "detached — a block may still bill"
-        elif stop:
-            head = "stopped — spend stopped" if st.spend_stopped else "stopped"
+        elif stop:   # its own facility's spend: another facility's jobs are named apart (#368)
+            here = " here" if st.jobs_elsewhere else ""
+            head = f"stopped — spend stopped{here}" if st.spend_stopped else "stopped"
         else:
             head = "endpoint torn down"
     elif s == "draining":
@@ -247,7 +248,9 @@ def _stopped(st: EndpointStatus, call: Call) -> str:
                      "nothing changed", _spend(st))
     else:
         head = f"{'stop' if stop else 'teardown'}: {s.replace('_', ' ')}"
-    return _join(fac, head, f"job {job}" if job else None, _spend(st))
+    n = len(st.jobs_elsewhere)
+    away = f"{n} job{'s' if n != 1 else ''} elsewhere still counted" if n else None
+    return _join(fac, head, f"job {job}" if job else None, away, _spend(st))
 
 
 def _shell(out: ShellOutcome, call: Call) -> str:
@@ -311,7 +314,21 @@ def _facilities(items: list[CatalogSummary], call: Call) -> str:
     return f"{head}: {', '.join(ids)}" if ids else head
 
 
+# The stewards consent's own outcomes (LoginStatus.consent): never said as the Globus login's (train C: a declined
+# consent re-ask read "Globus login failed"). An ask that gave no new consent says what stands (`consent_stands`).
+_CONSENT_HEADS = {"given": "given", "held": "held", "unchecked": "held (not checked just now)",
+                  "asked": "open the link it gives", "declined": "declined", "lapsed": "link lapsed",
+                  "failed": "not completed", "other_identity": "another identity's — not kept",
+                  "link_gone": "no link waits for that code", "login_first": "Globus login first",
+                  "off": "not asked — stewards off here", "not_needed": "not needed here"}
+
+
 def _login(st: LoginStatus, call: Call) -> str:
+    if st.consent is not None:
+        head = f"stewards consent: {_CONSENT_HEADS.get(st.consent, st.consent)}"
+        if st.consent in ("declined", "lapsed", "failed") and st.consent_stands is not None:
+            head += " — earlier consent stands, stewards on" if st.consent_stands else " — stewards off"
+        return head
     return {"logged_in": "Globus login: signed in", "needs_login": "Globus login needed — open the link it gives",
             "failed": "Globus login failed"}.get(st.phase, f"Globus login: {st.phase}")
 

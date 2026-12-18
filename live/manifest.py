@@ -33,8 +33,15 @@ FACILITY_KEYS = {"id", "name", "short", "org", "registry", "routes", "levels", "
 PRIVATE_KEYS = {"account", "accounts", "alias", "aliases", "ssh_alias", "ssh_host", "host", "user", "username",
                 "login", "login_name", "project", "projects", "allocation", "allocations", "gpu", "charge", "email"}
 LOCAL_KEYS = {"ssh_host", "accounts", "gpu", "runs"}
-# a route's runs block (stage 2): the small billed block it may start, and the most it may cost
-RUNS_KEYS = {"partition", "cores", "gpus", "whole_node", "nodes", "walltime", "cap", "queue_wait_min"}
+# a route's runs block (stage 2): the small billed block it may start, and the most it may cost; `job`: the one tiny
+# submit_job job a `--stewards` sweep adds on an SSH route (live/steward_checks.py)
+RUNS_KEYS = {"partition", "cores", "gpus", "whole_node", "nodes", "walltime", "cap", "queue_wait_min", "job"}
+JOB_KEYS = {"partition", "cores", "gpus", "memory_gb", "walltime", "cap"}
+JOB_WALLTIME_MAX = "00:03:00"   # the stewards sweep's job: `sleep 60; hostname`, at most 3 minutes (the maintainer)
+JOB_CORES_MAX = 4
+JOB_GPUS_MAX = 1
+JOB_MEMORY_MAX_GB = 8.0
+_JOB_MAX_MIN = int(JOB_WALLTIME_MAX[:2]) * 60 + int(JOB_WALLTIME_MAX[3:5])
 UNITS = ("SU", "GPU-hours", "node-hours")
 _UNIT_WORDS = {"SU": "SU", "GPU-hours": "GPU-hours", "GPU-h": "GPU-hours", "node-hours": "node-hours",
                "node-h": "node-hours"}
@@ -91,10 +98,26 @@ class Cap:
 
 
 @dataclass(frozen=True)
+class JobConfig:
+    """The `--stewards` sweep's one tiny job on an SSH route (a runs block's `job: {…}`): `sleep 60; hostname` through
+    submit_job, at most JOB_WALLTIME_MAX, its own cap (default: the block's), booked in the month as a block is. The
+    partition defaults to the block's; the size to one core. A size only where the steward rule needs it: a GPU where
+    the partition refuses a job that asks none (Delta), more cores or memory where one core's share is under the
+    1000 MB a job needs to carry its node's steward process (stewards.STEWARD_MIN_MEM_MB)."""
+    cap: Cap | None = None
+    partition: str | None = None
+    cores: int = 1
+    gpus: int | None = None
+    memory_gb: float | None = None
+    walltime: str = JOB_WALLTIME_MAX
+
+
+@dataclass(frozen=True)
 class RunsConfig:
     """One route's runs block (the local file's `runs: {route: …}`): what ensure_endpoint_up is asked for — a
     partition (default: the registry route's), a size (default: the route's), a walltime — and its cap. The queue
-    budget: how long the block may wait to start before it is stopped."""
+    budget: how long the block may wait to start before it is stopped. `job`: the stewards sweep's job (None: its
+    defaults)."""
     cap: Cap
     partition: str | None = None
     cores: int | None = None
@@ -103,6 +126,14 @@ class RunsConfig:
     nodes: int | None = None
     walltime: str = DEFAULT_WALLTIME
     queue_wait_min: int = DEFAULT_QUEUE_WAIT_MIN
+    job: JobConfig | None = None
+
+    def the_job(self) -> JobConfig:
+        """The stewards sweep's job for this route: as configured, its cap the block's where none is given."""
+        job = self.job or JobConfig()
+        return job if job.cap is not None else JobConfig(cap=self.cap, partition=job.partition, cores=job.cores,
+                                                         gpus=job.gpus, memory_gb=job.memory_gb,
+                                                         walltime=job.walltime)
 
 
 @dataclass(frozen=True)
@@ -325,15 +356,8 @@ def _runs_block(raw: Any, gpu: bool, where: str) -> RunsConfig:
         raise ManifestError(f"{where}: `runs` maps a route to its block ({{partition, cores, …, cap}})")
     if set(raw) - RUNS_KEYS:
         raise ManifestError(f"{where}: unknown key(s) {sorted(set(raw) - RUNS_KEYS)} (known: {sorted(RUNS_KEYS)})")
-    m = _CAP.fullmatch(raw["cap"]) if isinstance(raw.get("cap"), str) else None
-    unit = _UNIT_WORDS.get(m["u"]) if m else None
-    if m is None or unit is None or float(m["n"]) <= 0:
-        raise ManifestError(f"{where}: `cap` is the most the block may cost, a number and a unit: e.g. `0.5 SU`, "
-                            f"`0.25 GPU-hours`, `0.25 node-hours` (units: {', '.join(UNITS)})")
-    amount = float(m["n"])
-    if amount > RUN_CAP_MAX:
-        raise ManifestError(f"{where}: `cap` {amount:g} {unit}: the standing budget allows at most {RUN_CAP_MAX:g} a "
-                            "run (decision L5)")
+    cap = _cap(raw.get("cap"), where)
+    unit = cap.unit
     sizes: dict[str, Any] = {}
     for key, least in (("cores", 1), ("gpus", 0), ("nodes", 1), ("queue_wait_min", 1)):
         v = raw.get(key)
@@ -352,9 +376,57 @@ def _runs_block(raw: Any, gpu: bool, where: str) -> RunsConfig:
         raise ManifestError(f"{where}: `walltime` is HH:MM:00, in whole minutes (default {DEFAULT_WALLTIME})")
     if not gpu and (sizes["gpus"] or unit == "GPU-hours"):
         raise ManifestError(f"{where}: a GPU block is opt-in (decision L5): set `gpu: true` for this facility")
-    return RunsConfig(cap=Cap(amount, unit), partition=part, cores=sizes["cores"], gpus=sizes["gpus"],
+    job = _job_block(raw["job"], gpu, unit, f"{where}.job") if raw.get("job") is not None else None
+    return RunsConfig(cap=cap, partition=part, cores=sizes["cores"], gpus=sizes["gpus"],
                       whole_node=whole, nodes=sizes["nodes"], walltime=wt,
-                      queue_wait_min=sizes["queue_wait_min"] or DEFAULT_QUEUE_WAIT_MIN)
+                      queue_wait_min=sizes["queue_wait_min"] or DEFAULT_QUEUE_WAIT_MIN, job=job)
+
+
+def _cap(raw: Any, where: str) -> Cap:
+    m = _CAP.fullmatch(raw) if isinstance(raw, str) else None
+    unit = _UNIT_WORDS.get(m["u"]) if m else None
+    if m is None or unit is None or float(m["n"]) <= 0:
+        raise ManifestError(f"{where}: `cap` is the most the block may cost, a number and a unit: e.g. `0.5 SU`, "
+                            f"`0.25 GPU-hours`, `0.25 node-hours` (units: {', '.join(UNITS)})")
+    amount = float(m["n"])
+    if amount > RUN_CAP_MAX:
+        raise ManifestError(f"{where}: `cap` {amount:g} {unit}: the standing budget allows at most {RUN_CAP_MAX:g} a "
+                            "run (decision L5)")
+    return Cap(amount, unit)
+
+
+def _job_block(raw: Any, gpu: bool, block_unit: str, where: str) -> JobConfig:
+    """A runs block's `job` (the stewards sweep's tiny job), checked: one node, at most JOB_CORES_MAX cores,
+    JOB_GPUS_MAX GPU (opt-in, as a block's), JOB_MEMORY_MAX_GB, a walltime of at most JOB_WALLTIME_MAX; its cap in the
+    block's unit (the month's ledger counts both in one)."""
+    if not isinstance(raw, dict):
+        raise ManifestError(f"{where}: `job` is the stewards sweep's job ({{partition, cores, gpus, memory_gb, "
+                            "walltime, cap}})")
+    if set(raw) - JOB_KEYS:
+        raise ManifestError(f"{where}: unknown key(s) {sorted(set(raw) - JOB_KEYS)} (known: {sorted(JOB_KEYS)})")
+    cap = _cap(raw["cap"], where) if raw.get("cap") is not None else None
+    if cap is not None and cap.unit != block_unit:
+        raise ManifestError(f"{where}: `cap` is in the block's unit ({block_unit}): the month counts both in it")
+    cores, gpus, mem = raw.get("cores", 1), raw.get("gpus"), raw.get("memory_gb")
+    if not (isinstance(cores, int) and not isinstance(cores, bool) and 1 <= cores <= JOB_CORES_MAX):
+        raise ManifestError(f"{where}: `cores` is a whole number from 1 to {JOB_CORES_MAX}")
+    if gpus is not None and not (isinstance(gpus, int) and not isinstance(gpus, bool) and 0 <= gpus <= JOB_GPUS_MAX):
+        raise ManifestError(f"{where}: `gpus` is 0 or {JOB_GPUS_MAX}")
+    if gpus and not gpu:
+        raise ManifestError(f"{where}: a GPU job is opt-in (decision L5): set `gpu: true` for this facility")
+    if mem is not None and not (isinstance(mem, int | float) and not isinstance(mem, bool)
+                                and 0 < mem <= JOB_MEMORY_MAX_GB):
+        raise ManifestError(f"{where}: `memory_gb` is a number above 0, at most {JOB_MEMORY_MAX_GB:g}")
+    part = raw.get("partition")
+    if part is not None and not (isinstance(part, str) and PARTITION.fullmatch(part)):
+        raise ManifestError(f"{where}: `partition` is a partition or queue name ({PARTITION.pattern})")
+    wt = raw.get("walltime", JOB_WALLTIME_MAX)
+    w = _WALLTIME.fullmatch(wt) if isinstance(wt, str) else None
+    minutes = int(w["h"]) * 60 + int(w["m"]) if w else 0
+    if w is None or not 1 <= minutes <= _JOB_MAX_MIN:
+        raise ManifestError(f"{where}: `walltime` is HH:MM:00, from 00:01:00 to {JOB_WALLTIME_MAX}")
+    return JobConfig(cap=cap, partition=part, cores=cores, gpus=gpus,
+                     memory_gb=float(mem) if mem is not None else None, walltime=wt)
 
 
 def load_local(path: Path, facilities: Sequence[Facility]) -> Local:

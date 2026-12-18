@@ -463,8 +463,14 @@ class UnledgeredJob(BaseModel):
     `taken_for_block` (with `session_block`), a Globus Compute pilot taken for it while its job is not known (it is
     starting, or up with no worker naming its job yet) — another of the account's may be counted so, never one of the
     session's left out; `other_session_block`, another hpc-bridge session's block on this endpoint (its block record:
-    an earlier session's, or a concurrent live one's). `unit`: what its figures count; one in another unit than its
-    envelope's is never added to it, nor converted, and the envelope admits nothing while it can bill."""
+    an earlier session's, or a concurrent live one's). A job whose `name` says it is hpc-bridge's though no ledger here
+    has it (`hpcb-job-…`: another server's; `parsl.Globus…`: a Globus Compute endpoint's block, likely hpc-bridge's) is
+    named so, counted, and never offered for exclusion (#392). `unit`: what its figures count; one in another unit than
+    its envelope's is never added to it, nor converted, and the envelope admits nothing while it can bill.
+    `clock_unchecked`: an ended job the reading counted while no running job had checked the scheduler's clock (PBS with
+    nothing running, or a running job whose times did not agree with it): it may have ended up to 26 h before the
+    envelope opened (meter.ZONE_MARGIN_S) — over, never under; once a running job checks the clock, only what ran since
+    the open counts."""
 
     native_id: str
     name: str | None = None
@@ -475,6 +481,7 @@ class UnledgeredJob(BaseModel):
     taken_for_block: bool = False
     other_session_block: bool = False
     unit: str | None = None
+    clock_unchecked: bool = False
 
 
 class JobInfo(BaseModel):
@@ -486,7 +493,8 @@ class JobInfo(BaseModel):
     times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
     its walltime), unlisted (a job its cancel found the scheduler lists no more, with nothing in the accounting yet:
     state ENDED — whether the cancel or the job itself ended it is not known —, held as last read, or at its worst case
-    when never read), none (not read yet)."""
+    when never read), walltime (a job submitted no-requeue, last seen running, whose time limit has run out since, with
+    no reading to say how it ended: state ENDED, unconfirmed, held as last read — #368), none (not read yet)."""
 
     job_id: str
     native_id: str | None = None
@@ -584,9 +592,10 @@ class EnvelopeRequest(BaseModel):
     job's worst case); `deadline_hours` (default 24, at most 168); `max_jobs` (array tasks counted);
     `max_nodes_per_block`; allowed `accounts` / `partitions` (default: this job's account, any partition);
     `at_deadline`: drain (admit no more) or abort (cancel what is still running: its jobs at hpc-bridge's first
-    reading of the envelope after the deadline — the next tool call that reads it, from any session —, a campaign's
-    pool at its server's next pass; an adopted job with a time limit of its own runs on to it); `site_backstop`: the
-    user's own words for a site limit that holds jobs past a cap (else "none")."""
+    reading of the envelope after the deadline whose live listing (squeue, qstat) answers — the next tool call that
+    reads it, from any session, or a connect's catch-up —, only those that listing shows queued or running; a
+    campaign's pool at its server's next pass; an adopted job with a time limit of its own runs on to it);
+    `site_backstop`: the user's own words for a site limit that holds jobs past a cap (else "none")."""
 
     cap: float | None = None
     deadline_hours: float | None = None
@@ -626,8 +635,27 @@ class _OmitsNullReason(ToolAnswer):
     @model_serializer(mode="wrap")
     def _omit_null_reason(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         out = handler(self)
-        if isinstance(out, dict) and out.get("reason") is None:
-            out = {k: v for k, v in out.items() if k != "reason"}
+        if isinstance(out, dict):   # (and the login footprint, where an answer has one: `_OmitsNullFootprint`)
+            out = {k: v for k, v in out.items() if not (k in _OMITTED_WHEN_NULL and v is None)}
+        return cast("dict[str, Any]", out)
+
+
+# The fields an answer leaves out when they are None: a refusal's `reason` (_OmitsNullReason) and the login-node
+# footprint (_OmitsNullFootprint, the value-study pilot of 2026-12-16), so an answer that has neither carries neither.
+_OMITTED_WHEN_NULL = frozenset({"reason", "login_footprint"})
+# …and a LoginStatus's stewards-consent fields (LoginStatus), so a login's own answer carries none of them
+_CONSENT_FIELDS = frozenset({"consent", "consent_stands", "oauth_error"})
+
+
+class _OmitsNullFootprint(ToolAnswer):
+    """An answer with a `login_footprint` (LoginFootprint), left out when it is None — an answer on a facility endpoint,
+    or one with no read of the login node, carries no new field (as _OmitsNullReason does for `reason`)."""
+
+    @model_serializer(mode="wrap")
+    def _omit_null_footprint(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        out = handler(self)
+        if isinstance(out, dict) and out.get("login_footprint", 0) is None:
+            out = {k: v for k, v in out.items() if k != "login_footprint"}
         return cast("dict[str, Any]", out)
 
 
@@ -727,6 +755,29 @@ class SizingCandidate(BaseModel):
     cores: int
     memory_gb: float | None = None
     concurrency: int
+
+
+class LoginFootprint(BaseModel):
+    """hpc-bridge's own processes on the login node, as ONE read there counted them (hpc_bridge.footprint; the
+    value-study pilot, 2026-12-16): its endpoint stays there between commands by design. `processes` counts the
+    endpoint's manager, its user endpoints, their interchanges, the worker pools (`pool_processes`: each pool and its
+    workers and helpers) and the launch shells that started them, plus any `other` process under them. `commands`:
+    commands running there at the read (an agent's or hpc-bridge's own; the read itself not counted), which end with
+    their work. `node`: the login node read; `read_at`: when (ISO-8601 UTC). `words`: all of it in one sentence — what
+    to tell the user, as it is."""
+
+    node: str
+    processes: int
+    managers: int = 0
+    user_endpoints: int = 0
+    interchanges: int = 0
+    worker_pools: int = 0
+    pool_processes: int = 0
+    launch_shells: int = 0
+    other: int = 0
+    commands: int = 0
+    read_at: str
+    words: str
 
 
 class BlockFacts(BaseModel):
@@ -832,7 +883,8 @@ class EndpointStatus(_OmitsNullReason):
     # endpoint, the block left running (the notice names the command that ends it). None: unknown, or no block.
     block_job_id: str | None = None
     # stop_endpoint / teardown_endpoint: is the spend stopped? True ONLY when an SSH stop's cancel was confirmed
-    # (`down`). False: a block may still bill — a facility endpoint left one running or a check of ours queued there
+    # (`down`) — on the facility stopped: another facility's jobs of ours are `jobs_elsewhere`, still counted (#368).
+    # False: a block may still bill — a facility endpoint left one running or a check of ours queued there
     # (never True on a facility endpoint: nothing here can cancel its block), the stop was refused, a command of
     # ours is still out on an endpoint that reads offline (`draining`, nothing released: it may still run on a block
     # already submitted), or a check or command of ours is still pending on an endpoint that reads offline (its state
@@ -854,6 +906,11 @@ class EndpointStatus(_OmitsNullReason):
     # scheduler id, state and what it can still bill. needs_confirmation asks jobs="cancel"|"keep"; a stop or a teardown
     # that kept them, or whose cancel is not confirmed, names them here (draining, never down).
     jobs: list[JobInfo] = Field(default_factory=list)
+    # stop_endpoint: Jobs-mode jobs of ours on ANOTHER facility than the one stopped, which no call here can end (#368)
+    # — each with how it ends (connect_facility to its facility, then cancel), still counted, never said stopped. A
+    # stop's `status`, `spend_stopped` and `jobs` speak for its own facility alone: `down` with this list non-empty
+    # means nothing of ours bills THERE, never that all spending stopped.
+    jobs_elsewhere: list[JobInfo] = Field(default_factory=list)
     # stop_endpoint / teardown_endpoint while an endpoint handoff (export_handoff, batch phase 2b) of this endpoint is
     # unexpired, or its canary is still out: each one. On an endpoint hpc-bridge stood up, needs_confirmation asks
     # handoffs="cancel"|"keep"; a stop that kept one names it (draining). On a facility endpoint it is only named.
@@ -870,6 +927,10 @@ class EndpointStatus(_OmitsNullReason):
     # meanwhile) and whose build has failed since — on the answer that first reports it (once): its key, name and
     # `error`. `env` stays the session's (unchanged).
     env_failed: EnvInfo | None = None
+    # an endpoint hpc-bridge stood up over SSH (the value-study pilot, 2026-12-16): its own processes on the login node,
+    # from one read there (LoginFootprint) — on the call that brings the login node up, a stop's answer (what is LEFT
+    # there: the endpoint stays for reuse) and a teardown's (read after it). Left out when None: no such read.
+    login_footprint: LoginFootprint | None = None
     # (not on the wire) the block part refused this call's arguments and set nothing — so the env asked with them is
     # not applied either (block environments, review R2-S1: never read from the notice's words)
     _nothing_set: bool = PrivateAttr(default=False)
@@ -981,7 +1042,7 @@ class LedgerEntry(BaseModel):
     env: str | None = None   # block environments: the env a batch or job runs in, in a few words
 
 
-class BatchStatus(ToolAnswer):
+class BatchStatus(_OmitsNullFootprint):
     """run_batch's and status's answer.
 
     phase: `admitting` — rows go to the confirmed block as window slots free; `waiting` — accepted, nothing admitted
@@ -1034,6 +1095,9 @@ class BatchStatus(ToolAnswer):
     campaign: CampaignInfo | None = None
     # swarm phase 3: a `swm-…` id's swarm (kind "swarm"): its job and its nodes
     swarm: SwarmStatus | None = None
+    # status() with no id, on an endpoint hpc-bridge stood up over SSH whose login node is up: hpc-bridge's own
+    # processes there, from one read (LoginFootprint; reused for a minute). Left out when None.
+    login_footprint: LoginFootprint | None = None
 
 
 class BlockLeft(BaseModel):
@@ -1373,7 +1437,7 @@ class RouteSummary(BaseModel):
     quick_start: str | None = None
 
 
-class ConnectFacilityResult(_OmitsNullReason):
+class ConnectFacilityResult(_OmitsNullReason):   # (its `login_footprint` too: _OMITTED_WHEN_NULL)
     # needs_account: the facility is bound (an SSH facility's login node is up); `block` holds the first block's terms
     # and `allocations` the choices where the facility lists them -> ask the user, then ensure_endpoint_up(account=…).
     # provisioning: login node still warming (call again). needs_facility_details: not in the catalog
@@ -1433,15 +1497,38 @@ class ConnectFacilityResult(_OmitsNullReason):
     # phase="choose_route": the facility's routes, each with what it can do and what it needs. Empty otherwise.
     routes: list[RouteSummary] = []
     notice: str | None = None
+    # the login node up on an endpoint hpc-bridge stood up over SSH: hpc-bridge's own processes there, from one read
+    # (LoginFootprint; the value-study pilot, 2026-12-16). Left out when None.
+    login_footprint: LoginFootprint | None = None
+
+
+ConsentOutcome = Literal["given", "held", "unchecked", "asked", "declined", "lapsed", "failed", "other_identity",
+                         "link_gone", "login_first", "off", "not_needed"]
 
 
 class LoginStatus(ToolAnswer):
-    """Result of authenticate() / complete_login(): where the Globus login stands."""
+    """Result of authenticate() / complete_login(): where the Globus login stands — or, for the stewards' optional
+    exchange consent (authenticate(stewards=True), complete_login(code, stewards=True); vault `Planned/Stewards.md` §8,
+    B), where that consent stands, never said as the login's: `consent` (the outcome, which the headline reads: never
+    "Globus login failed"), `consent_stands` (after this answer, a consent that works is stored, so stewards are on:
+    a declined, lapsed or failed re-ask leaves an earlier one standing; None: not checked), and `oauth_error` (the
+    error code Globus redirected back with — any error redirect without a code reads as a decline, so this tells
+    `access_denied`, the Deny button, from anything else). The three are left out of a login's own answer."""
 
     phase: Literal["logged_in", "needs_login", "failed"]
+    consent: ConsentOutcome | None = None   # left out of a login's own answer: it then leads as it did
     login_url: str | None = None
     login_mode: Literal["browser", "paste"] | None = None
+    consent_stands: bool | None = None
     notice: str | None = None
+    oauth_error: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_null_consent(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        out = handler(self)
+        if isinstance(out, dict):
+            out = {k: v for k, v in out.items() if not (k in _CONSENT_FIELDS and v is None)}
+        return cast("dict[str, Any]", out)
 
 
 class PreauthStatus(ToolAnswer):

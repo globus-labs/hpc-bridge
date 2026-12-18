@@ -9,7 +9,8 @@ and the only source of a charge.
 This module, for Jobs-mode jobs on SSH routes:
 - `place`: whether a job gets a steward, and what that needs — the node program's install (in a login session of its
   own), the exchange token in its 0600 file, the record's mailbox — or why not (`Placement.why_none`). Bounded at 30 s,
-  never under app.lock. Called before the job's script is built, since the script is frozen and hashed.
+  never under app.lock; after 3 placements in a row the exchange itself failed, none tried for 10 min (the breaker:
+  `exchange_unavailable`). Called before the job's script is built, since the script is frozen and hashed.
 - `read`: the record's mailbox, read with a budget; each event kept in the ledger the moment it is read (a read takes
   it off the exchange), a duplicate dropped by (agent, seq).
 - `ask`: one bounded `status()` call to each steward heard start, while the scheduler lists its job live — the only
@@ -60,10 +61,13 @@ This module, for Jobs-mode jobs on SSH routes:
 the job's script is byte for byte what it was; with them on, every placement can answer none, and every reader takes
 absent evidence as the normal case. Steward evidence never writes a job, block, campaign or envelope row.
 
-The token (the design's §8, A): with stewards on, hpc-bridge's own Globus login asks for the exchange's scope too
-(login.required_scopes), and a steward gets one freshly refreshed access token from it (login.exchange_token), written
-into the facility home's 0600 credential file by a function task (node_install.write_credential). `hand_token` lets a
-caller hand one in instead (a live test with no hpc-bridge login). A token is never shown, logged or put in a script.
+The token (the design's §8, B since 2026-12-17): the exchange's consent is OPTIONAL — never part of hpc-bridge's own
+Globus login (login.required_scopes), but a second login of its own (login.LoginFlow(exchange=True)), asked once per
+server by the first placement that finds no token (`NO_CONSENT`: login_gate.ask_exchange_consent, which never waits for
+it), or by authenticate(stewards=True). A steward gets one freshly refreshed access token from the login that consent
+stored (login.exchange_token), written into the facility home's 0600 credential file by a function task
+(node_install.write_credential). `hand_token` lets a caller hand one in instead (a live test with no hpc-bridge login).
+A token is never shown, logged or put in a script.
 """
 from __future__ import annotations
 
@@ -103,7 +107,10 @@ BLOCK_MIN_MEM_MB = STEWARD_MIN_MEM_MB + pool_mb(2)
 # built there (`facility_builds_ok`, `small_install`: PR #383's review round 1).
 BUILD_MIN_MEM_MB = 4096
 PLACE_BUDGET_S = 30.0         # the whole placement, at most
-SILENT_S = 90.0               # 3 × the steward's 30 s heartbeat: silence counts past it, after a read that succeeded
+BREAKER_FAILURES = 3          # the exchange failing this many placements in a row (no mailbox made: `mailbox`)…
+BREAKER_COOL_S = 600.0        # …skips every placement this long (`exchange_unavailable`, at once); then they try again
+BREAKER_QUIET_S = 1200.0      # a failure this long after the one before counts afresh: blips days apart never add up
+SILENT_S = 90.0              # 3 × the steward's 30 s heartbeat: silence counts past it, after a read that succeeded
 HEARD_SKEW_S = 900.0          # `current`'s allowance for the steward's clock against ours: a node clock 15 min off
                               # still counts a live steward (review round 2: at 120 s, ~3 min behind lost `end()`)
 READ_S = 3.0                  # status(job-…)'s read of its mailbox, and close_ended's last read
@@ -122,11 +129,15 @@ KEY = "hpcb_steward"          # a block's steward in its runtime config: {"mailb
 
 EVENT_KINDS = ("started", "heartbeat", "exit", "ending")
 REASONS = ("end", "walltime", "signal", "script_exited")
-# Why a record has no steward (steward_box.why_none). `not_rendered`: a facility endpoint whose template cannot carry
-# the steward's worker_init as an added line (`facility_renders`). `small_install`: a facility block under
-# BUILD_MIN_MEM_MB whose facility home's venv is not known ready — it would build it in its own allocation.
-WHY_NONE = ("unreachable", "small", "consent", "token_short", "installing", "install_failed", "mailbox",
-            "not_rendered", "small_install")
+# Why a record has no steward (steward_box.why_none). `no_exchange_consent` (NO_CONSENT): no exchange token from the
+# login — the user has not given the optional consent (or none could be refreshed); asked once per server
+# (login_gate.ask_exchange_consent). `not_rendered`: a facility endpoint whose template cannot carry the steward's
+# worker_init as an added line (`facility_renders`). `small_install`: a facility block under BUILD_MIN_MEM_MB whose
+# facility home's venv is not known ready — it would build it in its own allocation. `exchange_unavailable`: placed
+# while the breaker is open (`_breaker_open`: the exchange failed the placements before).
+NO_CONSENT = "no_exchange_consent"
+WHY_NONE = ("unreachable", "small", NO_CONSENT, "token_short", "installing", "install_failed", "mailbox",
+            "not_rendered", "small_install", "exchange_unavailable")
 EVIDENCE = ("running", "exited", "ending", "reported", "silent", "unread", "none")
 
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -181,6 +192,11 @@ class Local:
     # the boxes whose mailbox the exchange said is gone (never read again by that loop)
     read_backoff: dict[tuple[str, str], tuple[int, float]] = field(default_factory=dict)
     read_gone: set[tuple[str, str]] = field(default_factory=set)
+    # the placement's breaker (`_breaker_open`, `_new_mailbox`): placements in a row whose mailbox the exchange itself
+    # failed to make, when the last of them failed, and the time (`_now`) before which no placement is tried
+    exchange_failures: int = 0
+    exchange_failed_at: float = 0.0
+    exchange_skip_until: float = 0.0
 
 
 def local(app: AppCtx) -> Local:
@@ -242,10 +258,11 @@ def _keep_refreshed(loc: Local, fut: asyncio.Future[Any]) -> None:
 
 
 async def _token(app: AppCtx, cover_s: float, *, wait_s: float) -> tuple[str | None, str | None]:
-    """(the exchange token, None) good for `cover_s` more seconds, or (None, why): `consent` — none at all (the stored
-    login holds no exchange scope); `token_short` — the one held expires sooner. No exchange scope applies (an exchange
-    of the user's own with no auth): (None, None), and none is needed. Refreshed from the login (`login.exchange_token`,
-    off the event loop, waited for at most `wait_s`) only when the one held does not cover. A refresh the wait cuts
+    """(the exchange token, None) good for `cover_s` more seconds, or (None, why): `no_exchange_consent` (NO_CONSENT) —
+    none at all (the stored login holds no consent to the exchange); `token_short` — the one held expires sooner. No
+    exchange scope applies (an exchange of the user's own with no auth): (None, None), and none is needed. Refreshed
+    from the login (`login.exchange_token`, off the event loop, waited for at most `wait_s`) only when the one held does
+    not cover. A refresh the wait cuts
     short is not dropped: it runs on (one at a time, `Local.refreshing`) and its token is kept when it lands
     (`_keep_refreshed`), so a caller with a short wait — a facility rotation's 10-s ride — finds it next time. (The
     test-only knob's stand-in, minted here, in place of the login's: `_stand_in`.)"""
@@ -267,7 +284,7 @@ async def _token(app: AppCtx, cover_s: float, *, wait_s: float) -> tuple[str | N
         if got is not None and (loc.token is None or not _short(got, float(loc.token[1] or 0.0))):
             loc.token = got
     if loc.token is None:
-        return None, "consent"
+        return None, NO_CONSENT
     if _short(loc.token, until):
         return None, "token_short"
     return loc.token[0], None
@@ -360,11 +377,15 @@ async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprin
     the facility's compute nodes can reach the exchange (`node_exchange` none: `unreachable`; unknown: try); the mode's
     rule (a block or campaign under the footprint rule: `small`; a job under it still gets one, an agent of its node's
     shared process it may not carry: `Placement.may_host`); an exchange token good until the next rotation can replace
-    it, plus an hour (`consent`, `token_short`: `_cover`); the node program installed on the facility home, in the
+    it, plus an hour (`no_exchange_consent` — the optional consent then asked once per server, never waited for:
+    login_gate.ask_exchange_consent —, `token_short`: `_cover`); the node program installed on the facility home, in the
     stewards' own login session (`installing`, `install_failed`); the token in its 0600 file (`install_failed`), written
-    by every placement; the record's mailbox (`mailbox`). Every answer but "stewards off" writes the record's
-    steward_box row, and a mailbox starts this process's rotation (`ensure_rotation`). Bounded at PLACE_BUDGET_S in
-    all; never call it under app.lock. `token`: one handed in (`hand_token`)."""
+    by every placement; the record's mailbox (`mailbox`). After BREAKER_FAILURES placements in a row the exchange
+    itself failed (`_new_mailbox`), none of the last three steps is tried for BREAKER_COOL_S (`exchange_unavailable`,
+    at once: the breaker). Every answer but
+    "stewards off" writes the record's steward_box row, and a mailbox starts this process's rotation
+    (`ensure_rotation`). Bounded at PLACE_BUDGET_S in all; never call it under app.lock. `token`: one handed in
+    (`hand_token`)."""
     got = await prepare(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, token=token)
     if not app.stewards:
         return got
@@ -406,6 +427,48 @@ async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
         return Placement(None, step[0])
 
 
+# ---- the placement's breaker ---------------------------------------------------------------------------------------
+#
+# In an exchange outage every placement spends up to its budget on a mailbox the exchange never makes, and every submit
+# and block waits for it. So, per process: once BREAKER_FAILURES placements in a row failed at the exchange itself,
+# placements are skipped for BREAKER_COOL_S — `exchange_unavailable` at once, the job or block going ahead with no
+# steward, as for any other reason — and then tried again: a mailbox made closes the breaker, one more failure opens it
+# for another cool-down (while the exchange stays down, one placement in each tries it). Only the exchange's own
+# failure counts (`_new_mailbox`): its call raised, or timed out with its whole CALL_TIMEOUT_S — never a call cut short
+# by the placement's own budget (a slow credential write before it, review round 1), nor a placement that answers
+# before it (`small`, `consent`, `installing`, …). "In a row": a failure more than BREAKER_QUIET_S after the one before
+# counts afresh, so blips days apart never add up (and one right after a cool-down is still in a row).
+
+def _breaker_open(app: AppCtx) -> bool:
+    return _now() < local(app).exchange_skip_until
+
+
+async def _new_mailbox(app: AppCtx, kind: str, wait_s: float) -> str:
+    """The record's mailbox on the exchange (a UUID: it goes into job.sh), within `wait_s` — CALL_TIMEOUT_S, or less
+    when that is all the placement has left — kept on the breaker: a mailbox made closes it; the exchange's own failure
+    counts toward opening it. Raises as the call did."""
+    loc = local(app)
+    try:
+        box = str(uuid.UUID(str(await asyncio.wait_for(_maybe(exchange.exchange_of(app).new_mailbox(kind)), wait_s))))
+    except TimeoutError:
+        if wait_s >= CALL_TIMEOUT_S:   # it had its whole call: the exchange did not answer
+            _breaker_failed(loc)
+        raise
+    except Exception:
+        _breaker_failed(loc)
+        raise
+    loc.exchange_failures, loc.exchange_skip_until = 0, 0.0   # closed: count and cool-down (review round 2)
+    return box
+
+
+def _breaker_failed(loc: Local) -> None:
+    now = _now()
+    loc.exchange_failures = loc.exchange_failures + 1 if now - loc.exchange_failed_at <= BREAKER_QUIET_S else 1
+    loc.exchange_failed_at = now
+    if loc.exchange_failures >= BREAKER_FAILURES:
+        loc.exchange_skip_until = now + BREAKER_COOL_S
+
+
 def _cover(walltime_s: float, *, rotates: bool) -> float:
     """How long the token a placement writes must last (step 6). Where hpc-bridge rotates the facility home's
     credential — every SSH record (over the free login shape), and a facility endpoint's session block (by a task
@@ -431,17 +494,24 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
         return Placement(None, "small")
     if facility and not builds:              # never a venv built in a small facility block (review round 1, #383)
         return Placement(None, "small_install")
+    if _breaker_open(app):                   # the exchange failed the placements before: none tried for a while
+        return Placement(None, "exchange_unavailable")
     may_host = footprint_ok if kind == "job" else True
-    step[0] = "consent"
+    step[0] = NO_CONSENT
     tok, why = await _token(app, _cover(walltime_s, rotates=not (facility and needs_landed)), wait_s=left())
+    if why == NO_CONSENT:
+        # the optional consent, asked once per server and never waited for: this record goes on without a steward. A
+        # placement the budget cuts short does not cut the ask short; its words then ride a later answer.
+        from . import login_gate
+
+        await asyncio.shield(asyncio.ensure_future(login_gate.ask_exchange_consent(app)))
     if why is not None:
         return Placement(None, why)
     if facility:
         if needs_landed and not _landed_covers(app, walltime_s + _margin()):
             return Placement(None, "installing")
         step[0] = "mailbox"
-        box = await asyncio.wait_for(_maybe(exchange.exchange_of(app).new_mailbox(kind)), min(CALL_TIMEOUT_S, left()))
-        return Placement(str(uuid.UUID(str(box))), None)
+        return Placement(await _new_mailbox(app, kind, min(CALL_TIMEOUT_S, left())), None)
     step[0] = "installing"
     if (why := await _install(app, deadline)) is not None:
         return Placement(None, why)
@@ -449,9 +519,7 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
     if tok is not None:   # written by EVERY placement: see `_credential`
         await _credential(app, tok, wait_s=left())
     step[0] = "mailbox"
-    ex = exchange.exchange_of(app)
-    box = await asyncio.wait_for(_maybe(ex.new_mailbox(kind)), min(CALL_TIMEOUT_S, left()))
-    return Placement(str(uuid.UUID(str(box))), None, may_host)   # a mailbox id is a UUID: it goes into job.sh
+    return Placement(await _new_mailbox(app, kind, min(CALL_TIMEOUT_S, left())), None, may_host)
 
 
 async def _install(app: AppCtx, deadline: float) -> str | None:
@@ -551,8 +619,8 @@ async def rotate(app: AppCtx) -> str:
     """One look of the SSH rotation (`ensure_rotation`): `none` — nothing to rotate for (stewards off, no endpoint
     bound, a facility endpoint, no token applies, no record of the bound endpoint with an open mailbox: the loop ends);
     `fresh` — the credential last written is not due (`rotation_due`); `rotated` — a fresh token written; or why not
-    now (`down`: the login shape is not up; `consent`, `token_short`: no token to write; `failed`): tried again at the
-    next look. Never under app.lock; never raises."""
+    now (`down`: the login shape is not up; `no_exchange_consent`, `token_short`: no token to write; `failed`): tried
+    again at the next look. Never under app.lock; never raises."""
     eid = app.state.endpoint_id
     if not app.stewards or not eid or not _has_login_shape(app) or not _needs_token():
         return "none"
@@ -643,8 +711,8 @@ async def _rotate_facility(app: AppCtx, shape: str, rt: Any, eid: str, job: str,
     """`rotate_soon`'s task: the token (refreshed when short), the write sent at an idle moment before `until` (its
     ride's deadline, taken when the block answered: ROTATE_RIDE_S after it — the refresh and the send both inside it;
     `_send_when_idle`, its future kept as the block's newest task of ours: a stop's drain waits for it), its answer
-    awaited at most ROTATE_SEND_S. Returns `rotated`, or why not (`consent`, `token_short`, `not_sent`, `failed`,
-    `pending`). Never raises; the token is never shown."""
+    awaited at most ROTATE_SEND_S. Returns `rotated`, or why not (`no_exchange_consent`, `token_short`, `not_sent`,
+    `failed`, `pending`). Never raises; the token is never shown."""
     from . import counterpart
 
     try:
@@ -853,10 +921,17 @@ def _facility_eid(app: AppCtx) -> str | None:
     return str(eid) if eid else None
 
 
+def home_build() -> str:
+    """The build a facility home is known ready for (the ledger's `steward_home`): this node program (`shipped_sha`) on
+    this venv (node_install.venv_tag: the academy pin and the constraints' hash). A new academy or dependency set is
+    another build, whose venv the next install builds again, so a home is checked again for it."""
+    return f"{shipped_sha()} {node_install.venv_tag()}"
+
+
 def home_ready(app: AppCtx) -> bool:
     """The bound facility endpoint's facility home holds the node program's venv whole, as this build knows it: this
-    process's last lay-down there answered `ready`, or the ledger says so for this build's node program
-    (`steward_home`: a lay-down, or a small block's check-only lay-down, of this server or an earlier one)."""
+    process's last lay-down there answered `ready`, or the ledger says so for this build (`home_build`; `steward_home`:
+    a lay-down, or a small block's check-only lay-down, of this server or an earlier one)."""
     eid = _facility_eid(app)
     if eid is None:
         return False
@@ -864,14 +939,14 @@ def home_ready(app: AppCtx) -> bool:
     if got is not None and got[1] == "ready":
         return True
     try:
-        return batch.ledger_of(app).steward_home_ready(eid, shipped_sha())
+        return batch.ledger_of(app).steward_home_ready(eid, home_build())
     except Exception:  # noqa: BLE001 - not read: not known ready
         return False
 
 
 def _mark_home_ready(app: AppCtx, eid: str) -> None:
     try:
-        batch.ledger_of(app).mark_steward_home(eid, shipped_sha(), now=_now())
+        batch.ledger_of(app).mark_steward_home(eid, home_build(), now=_now())
     except Exception:  # noqa: BLE001 - not written: a later block checks again
         pass
 
@@ -1373,8 +1448,8 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
     (node_install.install_cmd, its venv by the worker's own Python where `uv` is missing), one function task
     (counterpart.lay_down) sent at an idle moment (`_send_when_idle`), its Compute future kept (`Local.sent`: what
     `lay_down_done` reads) and its answer awaited at most LAY_DOWN_S. Returns the install's answer ("ready",
-    "started"), or why not (`consent`, `token_short`, `not_sent`, `install_failed`, `pending` — no answer in time:
-    the task may still be queued); what landed is kept (`Local.landed`), for a pool's placement. Never raises; the
+    "started"), or why not (`no_exchange_consent`, `token_short`, `not_sent`, `install_failed`, `pending` — none in
+    time: the task may still be queued); what landed is kept (`Local.landed`), for a pool's placement. Never raises; the
     token is never shown."""
     from . import counterpart
 
@@ -1388,7 +1463,8 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
         exp = loc.token[1] if tok is not None and loc.token is not None else None
         cmd = node_install.install_cmd(node_install.node_config(app, exchange.exchange_of(app).url), python=True)
         fut = await _send_when_idle(app, shape, rt, job, counterpart.lay_down,
-                                    (node_install.COUNTERPART_DIR, tok or "", exp, cmd, shipped_sha(), LAID),
+                                    (node_install.COUNTERPART_DIR, tok or "", exp, cmd, shipped_sha(), LAID,
+                                     node_install.venv_tag()),
                                     time.monotonic() + walltime_s,
                                     keep=f"{eid}/{job}")
     except Exception:  # noqa: BLE001 - never sent: nothing of it is out (a send that raised kept nothing)
@@ -1437,7 +1513,8 @@ async def _check_home(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wall
     """The check-only task (`_check_home_soon`): "ready" (marked in the ledger), "not_ready", or why not
     (`not_sent`, `pending` — no answer in time, `failed`). Never raises."""
     try:
-        fut = await _send_when_idle(app, shape, rt, job, node_install.home_ready, (node_install.COUNTERPART_DIR,),
+        fut = await _send_when_idle(app, shape, rt, job, node_install.home_ready,
+                                    (node_install.COUNTERPART_DIR, node_install.venv_tag()),
                                     time.monotonic() + walltime_s, keep=f"{eid}/{job}")
     except Exception:  # noqa: BLE001 - never sent
         return "not_sent"
@@ -1660,9 +1737,9 @@ async def read_how(app: AppCtx, kind: str, ref: str, *, budget_s: float = READ_S
 
 
 async def _no_token(app: AppCtx, wait_s: float) -> str | None:
-    """Why this process may not reach the exchange now — `_token`'s verdict (`consent`: no token at all) — or None:
-    it holds a token (refreshed from the login when short, as `_token` does), one still good past `wait_s` from now
-    though short of the hour's margin, or the exchange needs none. With no token, no call is made: Academy's client
+    """Why this process may not reach the exchange now — `_token`'s verdict (`no_exchange_consent`: none at all) — or
+    None: it holds a token (refreshed from the login when short, as `_token` does), one still good past `wait_s` from
+    now though short of the hour's margin, or the exchange needs none. With no token, no call is made: Academy's client
     would run its own login in its place (exchange.guard_login refuses it all the same)."""
     _tok, why = await _token(app, _margin(), wait_s=wait_s)
     if why is None:

@@ -17,7 +17,9 @@ probe_pbs.out, 2026-11-01):
   r1); sacct's `Reason` says `None` for a pending job — squeue's `%r` has the reason (live r1: AssocGrpCPUMinutesLimit);
 - PBS: `qsub -h` holds (`H`), `qrls` releases, a qdel'd job that ran is `F` with Exit_status 271 — one qdel'd while still
   queued is `F` with NO Exit_status and no stime, substate 91 (OpenPBS 23.06.06 on the fake cluster's own image, probed
-  2026-12-15, #367) —, `Account_Name` may be absent;
+  2026-12-15, #367) —, `Account_Name` may be absent; a job is rerunnable unless it asks `-r n` (`rerunable`), and an
+  array (`-J`) that asks it is refused, either order, as OpenPBS's qsub refuses it ("cannot submit non-rerunable Array
+  Job"; #393 review round 2); a Slurm job requeueable unless it asks `--no-requeue` (`requeue`);
   `qstat -t` lists an array's subjobs `N[i].server` beside its parent `N[].server`.
 
 Every invocation is logged (`calls`: argv, the TZ it ran under). Knobs: `sacct_down` (sacct fails, as with slurmdbd
@@ -285,6 +287,8 @@ def sbatch(argv: list[str], st: dict[str, Any]) -> int:
                    array=opts.get("array"), tasks=tasks, script=script, script_path=script_path, via="sbatch",
                    tz=os.environ.get("TZ"), argv=argv, dependency=opts.get("dependency"),
                    comment=opts.get("comment"), submit_env=_submit_env(),
+                   # Slurm's JobRequeue defaults to 1: requeued on a node failure unless the job asks --no-requeue
+                   requeue=not opts.get("no-requeue"),
                    billing=int(opts.get("cpus-per-task", 0) or 0) * nodes or st["cores_per_node"] * nodes)
     st["jobs"][jid] = job
     if knobs.get("no_receipt"):
@@ -586,7 +590,7 @@ def _pbs_opts(args: list[str]) -> dict[str, Any]:
         a = args[i]
         if a == "-h":
             o["hold"] = True
-        elif a in ("-l", "-q", "-A", "-N", "-J", "-o", "-W", "-j", "-v"):
+        elif a in ("-l", "-q", "-A", "-N", "-J", "-o", "-W", "-j", "-v", "-r"):
             v = args[i + 1]
             i += 1
             if a == "-l":
@@ -618,6 +622,9 @@ def qsub(argv: list[str], st: dict[str, Any]) -> int:
     opts.pop("_rest", None)
     lines = opts["l"] + cli["l"]
     opts.update({k: v for k, v in cli.items() if k != "l"})
+    if opts.get("J") and str(opts.get("r", "y")) == "n":   # OpenPBS / PBS Pro qsub.c (NO_RERUN_ARRAY), either order
+        print("qsub:  cannot submit non-rerunable Array Job", file=sys.stderr)
+        return 2
     walltime = next((x.split("=", 1)[1] for x in lines if x.startswith("walltime=")), "00:30:00")
     select = next((x.split("=", 1)[1] for x in lines if x.startswith("select=")), "1")
     nodes = int(select.split(":")[0])
@@ -637,7 +644,8 @@ def qsub(argv: list[str], st: dict[str, Any]) -> int:
                                timelimit_min=_minutes(walltime), held=held, held_at_submit=held,
                                reason="held" if held else "", array=opts.get("J"), tasks=tasks, script=script,
                                script_path=script_path, via="qsub", tz=os.environ.get("TZ"), argv=argv,
-                               billing=ncpus * nodes, submit_env=_submit_env())
+                               billing=ncpus * nodes, submit_env=_submit_env(),
+                               rerunable=str(opts.get("r", "y")) != "n")   # PBS's Rerunable: y unless `-r n`
     if st["knobs"].get("no_receipt"):
         st["knobs"]["no_receipt"] = False
         return 0

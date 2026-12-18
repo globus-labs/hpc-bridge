@@ -1224,7 +1224,8 @@ def _unreachable(blocks: list[EarlierBlock], facility: str | None, eid: str, hos
 def _combined(parts: list[EndpointStatus]) -> EndpointStatus:
     """Several stops as one answer: the worst status, spend_stopped true only when every part's was, and every part's
     Jobs-mode jobs, handoffs and swarms (review round 2: jobs and handoffs had been dropped; the 2026-12 modelling
-    review: swarms too)."""
+    review: swarms too), and their jobs on other facilities (#368: `jobs_elsewhere`, less any a part names as its
+    own)."""
     if len(parts) == 1:
         return parts[0]
     rank = {"up": 0, "draining": 1, "down": 2}
@@ -1236,5 +1237,13 @@ def _combined(parts: list[EndpointStatus]) -> EndpointStatus:
         spend_stopped=True if all(s is True for s in stopped) else (False if False in stopped else None),
         notice=" Also: ".join((p.notice or "").strip() for p in parts))
     out.jobs, out.handoffs, out.swarms = _lists(parts)
+    # another facility's jobs (#368): each once, and never one that a part names as its own
+    mine = {j.job_id for j in out.jobs}
+    away: dict[str, Any] = {}
+    for p in parts:
+        for j in p.jobs_elsewhere:
+            if j.job_id not in mine:
+                away.setdefault(j.job_id, j)
+    out.jobs_elsewhere = list(away.values())
     out._asks = _asked(parts)
     return out

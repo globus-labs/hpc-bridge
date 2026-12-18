@@ -1058,7 +1058,9 @@ def _runner(app: AppCtx) -> Any:
         raise RuntimeError("no endpoint is up yet to build on")
     from . import warmth
 
-    uec = {**warmth._seed_uec(app, "login"), BUILD_UEC_KEY: True}
+    # ONE worker, as before the login shape took two (review round 1 of #386, W2): a build is one task at a time, and
+    # this config is then the one an endpoint stood up earlier already runs a build user endpoint for — no second one
+    uec = {**warmth._seed_uec(app, "login"), BUILD_UEC_KEY: True, "max_workers_per_node": 1}
     uec = getattr(app.facility, "dispatch_uec", lambda d: d)(uec)
     want = (str(eid), json.dumps(uec, sort_keys=True, default=str))
     if app.env_runner is not None and app.env_runner_key == want:

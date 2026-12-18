@@ -448,9 +448,19 @@ class TaskHandle:
     # for recent activity on the idle clock (0.1.18).
     done_at: float | None = None
     # The client cancelled the call that dispatched it, inside its sync-wait (Esc in Claude Code → MCP
-    # notifications/cancelled). Cancelling a call does not cancel the command — it runs on the block — so it is
-    # tracked like any running task; the flag only makes the notices say where a task id the agent never saw came from.
+    # notifications/cancelled). On a billed block cancelling a call does not cancel the command — it runs on the block —
+    # so it is tracked like any running task; the flag makes the notices say where a task id the agent never saw came
+    # from. On the login shape hpc-bridge stops it too (`stop`).
     client_cancelled: bool = False
+    # A client-cancelled login-shape command's stop (server._stop_cancelled; the pilot of 2026-12-16): None — none asked
+    # (any other task); "sending" — on its way; else what the stop said: "stopped", "queued" (it had not started: it
+    # ends, having run nothing, when it does), "ended" (it had ended by itself), "gone", or "failed: <why>" — and
+    # "unsent: <why>" when the stop could not be sent, "unknown: <why>" when it went and no verdict came back. The
+    # command's own result still comes back through the task as any does.
+    stop: str | None = None
+    # That stop, while on its way (server._start_stop): the answer that claims the command's result waits for its
+    # verdict first (server._stop_verdict_first — the stop KILLs the wrapper last, so the result can come back first).
+    stop_task: asyncio.Task[Any] | None = field(default=None, repr=False, compare=False)
     # The shape runtime it was dispatched on. A stop can release the block (and drop that runtime) while a sent task
     # still runs; its result is then noted nowhere — never on a rebuilt or newer runtime. None: the shape's current one.
     runtime: ShapeRuntime | None = field(default=None, repr=False, compare=False)
@@ -723,6 +733,15 @@ class AppCtx:
     # What a Globus login that landed while a call waited for it (login_gate._login_for) says — who it landed as — on
     # that call's answer (login_gate.take_landed; "" once said).
     login_landed: str = ""
+    # The OPTIONAL consent for the stewards' exchange (vault `Planned/Stewards.md` §8, B): a second login of its own
+    # (LoginFlow(exchange=True)), never part of `login_flow`'s. Asked once per server, by the first placement that found
+    # no exchange token (login_gate.ask_exchange_consent: `exchange_asked`), or by authenticate(stewards=True); what
+    # that ask says rides the answer of the call that placed (`exchange_note`, login_gate.take_consent_note; "" once
+    # said).
+    # None ⇒ never asked (hermetic tests); lifespan installs the real one.
+    exchange_flow: LoginFlow | None = None
+    exchange_asked: bool = False
+    exchange_note: str = ""
     # The SSH target a connect_facility just refused with needs_preauth (facility id, target): what
     # complete_preauth(code) opens the shared connection for. Cleared once opened.
     pending_preauth: tuple[str, Any] | None = None
@@ -736,6 +755,15 @@ class AppCtx:
     # A teardown whose login-node ops (gce stop + delete over SSH) outlived one tool call's wait: the ops run on in
     # this task; the next teardown_endpoint call reports its result (or waits again). See server._teardown_endpoint.
     teardown_task: asyncio.Task[Any] | None = None
+    # The stops of client-cancelled login-shape commands still on their way (server._start_stop): kept so none is
+    # garbage-collected mid-flight, each removed when it ends.
+    stop_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    # The last read of hpc-bridge's own footprint on the login node (server._login_footprint): (endpoint id,
+    # time.monotonic() of the read, the LoginFootprint — None for a read that failed) — reused for FOOTPRINT_REUSE_S,
+    # so a status polled often sends one read a minute at most.
+    footprint: tuple[str, float, Any] | None = None
+    # A footprint read started for the next answer (server._footprint_soon: status never waits for one); one at a time.
+    footprint_task: asyncio.Task[Any] | None = None
     # The endpoint `teardown_task` was started for, and how its block release went (None = still releasing,
     # True = confirmed, False = dispatched but NOT confirmed) — a finished result is replayed only for the endpoint
     # it belongs to, and the interim `tearing_down` notice says what is true of the release (review 2026-10-05).
@@ -947,6 +975,15 @@ class AppCtx:
     swarm_loop: Any = None
     swarm_ticks: int = 0
     swarm_logins: dict[str, Any] = field(default_factory=dict)
+    # Catch up on connect (jobs.ensure_catch_up): this process's latest catch-up of each facility, by facility key
+    # (`jobs.CatchUp`: its task, when its read went out, what came of it) — one at a time per facility, and none again
+    # within jobs.CATCH_UP_EVERY_S of a read.
+    catch_ups: dict[str, Any] = field(default_factory=dict)
+    # An `abort` at an envelope's deadline that a tick carried out (jobs.abort_words), by envelope id: said ONCE, by the
+    # next status of the envelope or of a job of it — a catch-up's tick is no call the agent made.
+    deadline_aborts: dict[str, str] = field(default_factory=dict)
+    # …and the envelopes whose abort waits for a reading whose live listing answers, said once by their status
+    abort_waits_said: set[str] = field(default_factory=set)
 
 
 def _facility_shapes(facility: object) -> tuple[str, ...]:

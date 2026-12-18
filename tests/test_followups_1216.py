@@ -311,7 +311,9 @@ async def test_c_without_a_rebind_the_aborts_scancel_goes_on_the_endpoint_read(s
     t = await jobs.tick(slurm.app, envelope_ids=[eid])
     assert t.ok, t
     assert any(native.split(".")[0] in c for c in slurm.sched.calls("scancel")), slurm.sched.calls("scancel")
-    assert jobs._ledger(slurm.app).envelope(eid)["state"] == "draining"
+    # the abort reads its own cancel's listing (#398 review round 2, C1): the job listed no more has ended, so the
+    # envelope closes at once (it drained to closed at the next reading before)
+    assert jobs._ledger(slurm.app).envelope(eid)["state"] == "closed"
 
 
 @_NEEDS_BASH

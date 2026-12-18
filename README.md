@@ -173,7 +173,8 @@ unfiltered, so read [Trusting the facility](docs/user/trust.md) before you conne
 Each billed job and compute block also runs a small steward (about 80 MB) that reports to the hosted Academy exchange
 (`exchange.academy-agents.org`): when the work started and ended, a heartbeat, and about once a minute the job's CPU,
 memory and GPU use, a per-minute record linked on the exchange to your Globus identity. Ids and numbers only, never file
-contents, command output or credentials. The Globus login asks one extra consent for the exchange.
+contents, command output or credentials. The exchange needs one optional Globus consent, asked once, apart from the
+login: declining it means no stewards, and nothing else changes.
 `HPC_BRIDGE_STEWARDS=0` turns stewards off, and `HPC_BRIDGE_TELEMETRY=0` only the per-minute numbers:
 [The steward beside your work](docs/user/stewards.md) lists every field.
 

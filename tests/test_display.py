@@ -399,7 +399,9 @@ FIRST_FOUR = {
     "EndpointStatus": ("summary", "status", "reason", "block_state"),
     "ShellOutcome": ("summary", "phase", "reason", "exit_code"),
     "ConnectFacilityResult": ("summary", "phase", "reason", "facility"),
-    "LoginStatus": ("summary", "phase", "login_url", "login_mode"),
+    # `consent` only on the stewards consent's answers (train C); a login's own leaves it out and leads with
+    # summary, phase, login_url, login_mode, as before (tests/test_train_c_consent_words.py)
+    "LoginStatus": ("summary", "phase", "consent", "login_url"),
     "PreauthStatus": ("summary", "phase", "preauth_command", "notice"),
     "LoginShellResult": ("summary", "exit_code", "stdout", "stderr_snippet"),
     "BatchStatus": ("summary", "phase", "kind", "tasks"),
@@ -423,6 +425,8 @@ SHOWN_WITHOUT_REASON = {
     "SwarmResult": ("summary", "phase", "confirm_command", "swarm"),
     "NodeResult": ("summary", "phase", "handle", "node"),
 }
+# A LoginStatus leaves its stewards-consent fields out on a login's own answer (train C), which then shows these four
+SHOWN_WITHOUT_CONSENT = {"LoginStatus": ("summary", "phase", "login_url", "login_mode")}
 # Scalars only among the fields a host shows first (its drawing of a nested object or a list in one cell is unknown),
 # but for the object an answer is about where its model has no scalar left to say it with — never an internal list or
 # config, an id, or the notice.
@@ -455,7 +459,7 @@ def test_every_tool_answer_leads_with_its_summary_then_what_a_person_needs():
         assert next(iter(props)) == "summary" and props["summary"]["type"] == "string", t.name
         assert "safe to show" in props["summary"]["description"].lower(), t.name
         assert ("reason" not in t.output_schema.get("required", [])), t.name   # a left-out reason still validates
-        for f in {*FIRST_FOUR[name], *SHOWN_WITHOUT_REASON.get(name, ())}:
+        for f in {*FIRST_FOUR[name], *SHOWN_WITHOUT_REASON.get(name, ()), *SHOWN_WITHOUT_CONSENT.get(name, ())}:
             assert _is_scalar(props[f]) or (name, f) in THE_OBJECT, (t.name, f)
         models[name] = model
     assert set(models) == set(FIRST_FOUR)
@@ -523,6 +527,8 @@ async def test_every_tool_answer_carries_its_headline_as_its_summary_and_nothing
             assert answer.summary == "", t.name
             name = type(answer).__name__
             shown = SHOWN_WITHOUT_REASON.get(name) if "reason" not in sc else FIRST_FOUR[name]
+            if name in SHOWN_WITHOUT_CONSENT and "consent" not in sc:   # a login's own answer (train C)
+                shown = SHOWN_WITHOUT_CONSENT[name]
             assert tuple(sc)[:4] == (shown or FIRST_FOUR[name]), (t.name, tuple(sc)[:4])
 
 

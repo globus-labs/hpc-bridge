@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fake-cluster PROFILES with inheritance. A profile dir (profiles/<name>/) holds profile.toml, slurm.conf and
-optional gres.conf / job_submit.lua / compose.override.yml / setup.d/<role>[-<tag>].sh / other fixture dirs. A profile
+optional gres.conf / job_submit.lua / compose.override.yml / setup.d/<role>[-<tag>].sh / other fixture dirs, and may
+name files of the checkout to copy in (`[repo_files] <name> = "<path in the repo>"`, e.g. the node constraints). A profile
 may name its BASE compose file (`compose = "docker-compose.pbs.yml"` — a different scheduler is a different stack) and
 may declare `base = "<other>"`: it then LAYERS on that profile — files merged (the derived profile's win),
 [capabilities] merged (derived keys win), every compose.override.yml in the chain passed to compose (base first), and
@@ -23,6 +24,7 @@ import tomllib
 from pathlib import Path
 
 PROFILES_DIR = Path(__file__).resolve().parent.parent / "profiles"
+REPO = PROFILES_DIR.parent.parent.parent   # the checkout: a profile's [repo_files] are paths in it
 _SKIP = {"profile.toml", "compose.override.yml"}  # merged/handled separately, never copied as files
 
 
@@ -111,6 +113,13 @@ def build(name: str, outdir: Path) -> dict:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if not dst.is_file() or dst.read_bytes() != src.read_bytes():
                     shutil.copy2(src, dst)
+    # [repo_files] name = "<path in the checkout>": a file of the product a profile's setup reads (the node venv's
+    # constraints), copied from the checkout as it is — never a copy kept in the profile, never a link
+    for dst_name, src_rel in (manifest(name).get("repo_files") or {}).items():
+        src, dst = REPO / str(src_rel), outdir / str(dst_name)
+        wanted.add(dst)
+        if not dst.is_file() or dst.read_bytes() != src.read_bytes():
+            shutil.copy2(src, dst)
     wanted.add(outdir / "profile.toml")
     for stale in sorted((p for p in outdir.rglob("*") if p not in wanted), key=lambda p: -len(p.parts)):
         if stale.is_dir():
@@ -126,7 +135,9 @@ def build(name: str, outdir: Path) -> dict:
     for k, v in m.items():
         if k in ("name", "description", "layers", "capabilities") or not isinstance(v, dict):
             continue
-        lines += ["", f"[{k}]"] + [f"{kk} = {json.dumps(vv)}" for kk, vv in v.items()]
+        # a key that is not bare (a file name: `[repo_files]`) quoted, else TOML would read its dot as a nested table
+        lines += ["", f"[{k}]"] + [f"{kk if kk.replace('_', '').replace('-', '').isalnum() else json.dumps(kk)} = "
+                                   f"{json.dumps(vv)}" for kk, vv in v.items()]
     text = "\n".join(lines) + "\n"
     if not (outdir / "profile.toml").is_file() or (outdir / "profile.toml").read_text() != text:
         (outdir / "profile.toml").write_text(text)
