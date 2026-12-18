@@ -84,6 +84,7 @@ class Job:
     root: Path                 # the runner's dir: the worker's hpc-bridge state under it, and the month's ledger
     scrubber: scrub.Scrubber   # the terminal's scrub
     runs: bool = False         # the runs level is in the sweep (its ledger: <root>/spend.json)
+    stewards: bool = False     # a stewards sweep: each runs level watched (live.steward_checks)
 
 
 @dataclass
@@ -94,11 +95,12 @@ class Result:
 
 
 def jobs_for(plan: Sequence[Planned], *, closed: set[str], sweep: str, root: Path, scrubber: scrub.Scrubber,
-             runs_level: bool) -> list[Job]:
+             runs_level: bool, stewards: bool = False) -> list[Job]:
     """One job per facility, in the plan's order, each with its steps in the plan's order."""
     jobs: dict[str, Job] = {}
     for p in plan:
-        job = jobs.setdefault(p.facility.id, Job(p.facility.id, [], closed, sweep, root, scrubber, runs_level))
+        job = jobs.setdefault(p.facility.id, Job(p.facility.id, [], closed, sweep, root, scrubber, runs_level,
+                                                 stewards))
         job.steps.append(p)
     return list(jobs.values())
 
@@ -142,13 +144,14 @@ def work(job: Job, *, pressed: list[int] | None = None, clock: Callable[[], dt.d
     kept whatever happens (a KeyboardInterrupt raised in the sweep included: the step in flight is then recorded as
     interrupted, with what it may have left), and at the runs level a facility route's block whose accounting was never
     read is settled as not read."""
-    from live import run  # here, not at the top: run.py imports this module
+    from live import run, steward_checks  # here, not at the top: run.py imports this module
 
     own_state(job.root, job.facility)
     progress = run.Progress()
     ctx = runs.Ctx(runs.Ledger(job.root / "spend.json"), job.sweep, now=clock) if job.runs else None
-    sweep = run.sweep(job.steps, runs.Billed() if ctx is not None else HpcBridge(), closed=job.closed,
-                      progress=progress, scrubber=job.scrubber, out=out, ctx=ctx)
+    api = (steward_checks.StewardApi() if job.stewards else runs.Billed()) if ctx is not None else HpcBridge()
+    sweep = run.sweep(job.steps, api, closed=job.closed, progress=progress, scrubber=job.scrubber, out=out, ctx=ctx,
+                      stewards=job.stewards and ctx is not None)
     try:
         asyncio.run(_until_pressed(sweep, pressed if pressed is not None else []))
     except KeyboardInterrupt:   # raised in the sweep and not handled by its route

@@ -17,6 +17,9 @@
 #                               standing budget). The worst case comes from hpc-bridge's own terms for the block; over
 #                               the cap, or over 20 in the facility's month (<root>/spend.json), it is skipped.
 #               queue_wait_min  how long it may wait to start before it is stopped (default 90: waiting is free)
+#               job             `--stewards` only (live/steward_checks.py): the one tiny job on an SSH route,
+#                               `sleep 60; hostname` — {partition, cores (1-4, default 1), gpus (0-1), memory_gb,
+#                               walltime (at most 00:03:00, the default), cap (the block's unit; default the block's)}
 #             A route with no account or no runs block is skipped at the runs level.
 # scrub: more strings never to publish. Your local login name and the login names your ~/.ssh/config gives each host
 #   are scrubbed already, as are these accounts and hosts.
@@ -25,12 +28,12 @@ facilities:
     accounts: {facility: abc123456, personal: abc123456}
     runs:
       facility: {partition: shared, cores: 1, cap: 0.5 SU}
-      personal: {partition: shared, cores: 1, cap: 0.5 SU}
+      personal: {partition: shared, cores: 1, cap: 0.5 SU, job: {cores: 1, cap: 0.06 SU}}
   delta:
     gpu: true
     accounts: {facility: abcd-delta-gpu, personal: abcd-delta-gpu}
     runs:
-      facility: {gpus: 1, cap: 0.5 GPU-hours}
+      facility: {cap: 0.5 GPU-hours}     # its template sets the GPU itself: gpus= is refused there
       personal: {gpus: 1, cap: 0.5 GPU-hours}
   deltaai:
     gpu: true

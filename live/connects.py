@@ -96,19 +96,23 @@ class Outcome:
     notes: list[str] = field(default_factory=list)           # local only (the terminal): worth saying, not a warning
     later: Any = None           # local only (live.runs.Block): a block whose accounting is read later
     verify: dict[str, Any] | None = None   # local only (live.runs): a facility route's verification block
+    stewards: dict[str, Any] | None = None   # local only (live.steward_checks): a stewards sweep's evidence
 
 
 class HpcBridge:
     """hpc-bridge's functions, looked up when called (a test patches them on `hpc_bridge.server`)."""
 
     def new_app(self) -> Any:
+        """A fresh session, its stewards and node telemetry as the server reads them (config.stewards and
+        config.telemetry, their one readers): from HPC_BRIDGE_STEWARDS, which run.isolate settles before any worker
+        starts — the product's default (on) unless `--no-stewards` (0) — and HPC_BRIDGE_TELEMETRY, which rides them
+        (on by default; the maintainer's own 0 kept)."""
         from hpc_bridge import config
         from hpc_bridge.endpoint import EndpointCLI
         from hpc_bridge.facility.local import LocalFacility
         from hpc_bridge.profile import Profile
         from hpc_bridge.server import AppCtx
 
-        # the flags as the server reads them (run.PINNED sets HPC_BRIDGE_STEWARDS for the runner)
         return AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile(), stewards=config.stewards(),
                       telemetry=config.telemetry())
 

@@ -626,6 +626,12 @@ and publishes once; the hand-over files are removed.
   other tests run each worker in the test's own process (`workers.InThisProcess`, through the same JSON hand-back),
   where their fakes are.
 
+## With stewards on (2026-12-16; the default since 2026-12-17)
+
+**The runner tests what ships** (the maintainer's call, 2026-12-17, #382): hpc-bridge's stewards are on in every sweep, as the product's default (0.1.36) has them — `run.isolate` drops `HPC_BRIDGE_STEWARDS` whatever the shell had, so the product's own default applies, read as the product reads it. `--no-stewards` sets it to 0, as the runner ran before (`PINNED`, gone). Node telemetry rides them as the product has it (on), and the maintainer's own `HPC_BRIDGE_TELEMETRY=0` is kept. With them on, every sweep needs hpc-bridge's Globus login to have consented to the exchange's scope (`python -m live.run --globus-login`, run by the maintainer); a sweep without it runs nothing. Each runs block's dry-run line says what its steward should do and what the stewards do to its bill: nothing but a one-core block's partition block memory (Delta's and Expanse's 2000 MB), asked only where the product's rate rule bills it the same (`steward_checks.bill_words`); the caps and the month's ledger read hpc-bridge's own terms, which include it, and a job's request never changes.
+
+`--level runs --stewards` is the watch: on each route it watches the block's steward, the stop's `end()` and the scheduler's End, and on an SSH route one tiny job's steward (`live/steward_checks.py`). Its results stay local (`<root>/stewards/`): nothing is published. It no longer turns the stewards on (they are on); it stays, as the watch, and with `--no-stewards` it is refused. The plan, the dry run and the rotation check (finished 2026-12-17: PASS) are in [[Stewards - live sweep 2026-12]].
+
 ## Open (to settle in the build)
 - ~~Where the runner lives~~: a top-level `live/` (L9, 2026-12-11).
 - What `full` asks of a swarm on facilities whose small jobs queue for hours. The swarm step may move to its own level.
@@ -633,4 +639,4 @@ and publishes once; the hand-over files are removed.
 - Bridges-2 was down for a migration from 2026-11-09 (4–6 weeks): `paused:` in the manifest skips it, if it still is.
 
 ## See also
-[[Facility routes]] · [[Registry health]] · [[MFA and interactive SSH auth]] · [[Cost control]] · [[Batch and swarm execution]] · [[Agent swarms]] · [[Facility catalog]]
+[[Facility routes]] · [[Registry health]] · [[MFA and interactive SSH auth]] · [[Cost control]] · [[Batch and swarm execution]] · [[Agent swarms]] · [[Facility catalog]] · [[Stewards - live sweep 2026-12]]

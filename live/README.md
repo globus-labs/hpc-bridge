@@ -19,6 +19,14 @@ scheduler's own record ([below](#a-runs-sweep)). `full` is not built yet.
 account, and some debug queues allow one job per user). Each worker's lines come prefixed `[<facility>]`; the sweep
 still writes one results file and one log, and pushes once.
 
+**It tests what ships: hpc-bridge's stewards are on** (the product's default since 0.1.36; [below](#a-stewards-sweep)).
+`--no-stewards` turns them off (`HPC_BRIDGE_STEWARDS=0`), as the runner ran before. Node telemetry rides them as the
+product has it (on), unless your own shell sets `HPC_BRIDGE_TELEMETRY=0`. With them on, hpc-bridge's Globus login also
+needs the Academy exchange's scope: `python -m live.run --globus-login`, once, in your own terminal. Each runs block's
+dry-run line says what its steward should do and what the stewards do to its bill: nothing, except a one-core block on
+a partition with block memory (Delta's and Expanse's 2000 MB), which is asked only where hpc-bridge's rate rule bills it
+the same. A job's request never changes.
+
 ```sh
 cp live/facilities.local.example.yaml live/facilities.local.yaml   # once: your SSH hosts (gitignored)
 python -m live.run --dry-run                 # the plan, and which MFA connections are open; nothing remote
@@ -65,6 +73,8 @@ way a facility or a route leaves, and the files on the branch are always exactly
 | `workers.py` | one worker process per facility, at most `--jobs` at once: started, watched, Ctrl-C passed on, gathered |
 | `connects.py` | the `connects` level over hpc-bridge's functions |
 | `runs.py` | the `runs` level: the budget check, the block, the accounting read, the reconciliation, the month's ledger |
+| `steward_checks.py` | `--stewards`: each route's block and job watched through its steward, the verdicts, kept local |
+| `rotation.py` | the stewards' rotation check, one rotation: one ~20 h job on Anvil, its credential rewritten once |
 | `verification.py` | a registry entry's `verification` block, written into the seed (also `agentic/registry_reprove.py`'s) |
 | `signin.py` | the sign-in round, on your shared SSH sign-ins |
 | `public.py` | the allow-list the public files are built from and checked against |
@@ -160,5 +170,59 @@ second one says so and runs nothing (exit 2).
    runs row says which.
 5. A facility route's pass writes its registry entry's `verification` block into this checkout's seed
    (`src/hpc_bridge/catalog/seed/<file>.yaml`), as `agentic/registry_reprove.py` does: review and commit it, then ingest.
+
+## A stewards sweep
+
+Every sweep runs hpc-bridge's [stewards](../docs/hpc-bridge-vault/Planned/Stewards.md) as it ships them (on).
+`--level runs --stewards` goes further: it watches each route through them, and on an SSH route runs one tiny job
+for its steward (`steward_checks.py`; vault `Planned/Stewards - live sweep 2026-12.md`). `--stewards` is no longer
+what turns them on; it is the watch, and it stays.
+
+- **The flag, as the product reads it.** `HPC_BRIDGE_STEWARDS` is the runner's, before any worker starts, whatever
+  your shell has: the product's default (on: the variable dropped) unless `--no-stewards` (0); `--stewards` and
+  `--no-stewards` together are refused. hpc-bridge reads it once, at server start, and the runner's session reads it
+  the same way. Node telemetry rides the stewards at its default (on) unless your shell sets `HPC_BRIDGE_TELEMETRY=0`.
+  With stewards on, its Globus login also asks for the Academy exchange's scope.
+- **The consent.** A sweep with stewards on runs nothing while your stored login lacks that scope. The dry run says
+  whether it does, and gives the one command to run in your own terminal: `python -m live.run --globus-login`. That
+  is hpc-bridge's own login, and a browser opens Globus's consent page.
+- **The bill.** Each block's dry-run line says what the stewards do to it: nothing, but a one-core block's partition
+  block memory where hpc-bridge's rate rule shows it billed the same (`steward_checks.bill_words`). The caps and the
+  month's ledger read hpc-bridge's own terms, which include it.
+- **Per route that passes runs:**
+  - the node program's install is waited for first (SSH);
+  - the block's steward: its placement (a mailbox, or why none), then its `started`, a heartbeat and a live `status()`;
+  - an egress probe from the block to the exchange's address (directly, as the job's environment has it, and through
+    the registry's `node_proxy`);
+  - the stop's `end()` calls, recorded, and the scheduler's End for the block's job, by its id;
+  - on an SSH route, one tiny job: the runs block's `job: {cores, gpus, memory_gb, walltime ≤ 00:03:00, cap}`,
+    default one core with the block's cap, running `sleep 60; hostname`. Its steward's `started` and `exit` are read,
+    and it is booked and settled in the month as a block is. Its yes sits behind its own budget check.
+- **No steward** passes when it is honest: a `why_none` the facts bear out, or a steward never heard on a node that
+  cannot reach the exchange.
+- **Kept local.** Nothing is published, and no seed is changed. `--push`, `--apply`, `--retire` and `--results` are
+  refused. The results go to `<root>/stewards/<sweep>.json`. The sweep stops before anything if the caps, summed
+  per unit, pass 2.
+
+```sh
+python -m live.run --level runs --stewards --dry-run [--only anvil,delta]   # blocks, jobs, the spend, the consent
+python -m live.run --globus-login                                           # once, in your own terminal
+python -m live.run --level runs --stewards [--only anvil,delta]             # the sweep: results in <root>/stewards/
+```
+
+**The rotation check, one rotation** (`rotation.py`, approved 2026-12-16, at most 25 SU):
+- One 1-core job on Anvil personal's `shared` partition, walltime 23 h, with its steward. It is held while hpc-bridge
+  rewrites the stewards' credential, about 20 h in.
+- `status` runs every 10 minutes to keep the login shape up, and `credential.exp` is read hourly (every 10 minutes
+  once the rewrite is due).
+- It ends once the rewrite and a first-hand answer after it are both seen. Otherwise the job is cancelled by its id at
+  22.5 h. Either way sacct confirms the end.
+- It uses an endpoint and a session of its own, runs under caffeinate, and logs to `<root>/stewards/rotation-*.log`.
+  Its 23 SU booking takes Anvil's month past the runner's 20, so run a sweep's Anvil routes first.
+
+```sh
+python -m live.rotation --dry-run     # the job, the cap, the month, the consent; nothing remote
+python -m live.rotation --yes         # about 20.5 h, about 20.5 SU (at most 23)
+```
 
 The live-agent tier, which drives a model and costs money, is `agentic/`; it stays separate.

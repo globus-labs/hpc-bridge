@@ -55,6 +55,24 @@ consents, nothing changes and nothing is asked.
   The words of `EnvelopeRequest.at_deadline` and of a hand-submitted job with no time limit say the same.
   Every live → ended reading now stamps the job's end time anew, and a revive clears it, so a reading older than a
   later cancel never reopens a job that had ended once before (review round 2 of #398).
+- **The live runner's stewards sweep: `--level runs --stewards`** (vault `Planned/Stewards - live sweep 2026-12.md`;
+  `live/steward_checks.py`; proof `tests/test_live_stewards.py`). The runs level with hpc-bridge's stewards on
+  (`HPC_BRIDGE_STEWARDS=1`, set before any worker starts and read once at server start), each route watched through
+  them. Each route's block steward is watched: its placement or why none, `started`, a heartbeat, a live `status()`,
+  an egress probe from the block, the stop's `end()` and the scheduler's End. On an SSH route one tiny job (`sleep 60; hostname`, at most
+  3 min, its own cap and budget check) has its steward's `started` and `exit` read. The dry run's yardstick is the
+  product's footprint rule in the scheduler's MB (a block's floor `stewards.BLOCK_MIN_MEM_MB`, with its partition's
+  block memory where the product asks it; a job's carrier `STEWARD_MIN_MEM_MB`); `small_install` is an honest "none".
+  The results stay local (`<root>/stewards/`): nothing is published and no seed changes. The sweep refuses past 2 a
+  unit in caps, and while hpc-bridge's Globus login lacks the exchange's scope; `--globus-login` is the maintainer's
+  one consent, in their own terminal. A runs block's `job: {…}` sizes the job. The billed-names guard admits
+  `_submit_job` in `live/runs.py` only, behind the job's own check.
+  The stewards' rotation check, one rotation (`python -m live.rotation`; proof `tests/test_live_rotation.py`; the
+  user's OK of 2026-12-16, at most 25 SU):
+  - one 1-core job on Anvil personal, walltime 23 h; `status` every 10 minutes keeps the login shape up for the rotation;
+  - `credential.exp` is read hourly; the check ends once the rewrite and a first-hand answer after it are seen;
+  - otherwise the job is cancelled by its id at 22.5 h; sacct confirms; the job is booked and settled in the month;
+  - it runs under caffeinate, with its own endpoint and session, and logs locally.
 
 ### Changed
 - **Every Jobs-mode job.sh asks no rerun: `#SBATCH --no-requeue`, `#PBS -r n`** (#393 review round 1, 2026-12-16;
@@ -138,6 +156,20 @@ consents, nothing changes and nothing is asked.
     before keep `consent`.
   - The registry's health check reads the login the same way (`LoginFlow()`), and docs/user/stewards.md, login.md,
     trust.md and the README say the consent is optional.
+- **The live runner tests what ships: hpc-bridge's stewards are on in every sweep** (the maintainer's call,
+  2026-12-17; vault `Planned/Live facility testing.md`, `Planned/Stewards - live sweep 2026-12.md`, `live/README.md`;
+  proof `tests/test_live_stewards.py`, `tests/test_live_runner.py`). Old → new:
+  - the runner pinned `HPC_BRIDGE_STEWARDS=0` (`run.PINNED`) → it drops the variable before any worker starts,
+    whatever the shell had, so the product's own default applies (on since 0.1.36); `--no-stewards` sets 0, as
+    before; `PINNED` is gone;
+  - node telemetry rides them as the product has it (on); the maintainer's own `HPC_BRIDGE_TELEMETRY=0` is kept;
+  - with stewards on, every sweep needs the exchange's consent in hpc-bridge's Globus login and runs nothing without
+    it; the one command is `python -m live.run --globus-login` (no `--stewards` needed);
+  - each runs block's dry-run line says what its steward should do and what the stewards do to its bill
+    (`steward_checks.bill_words`): nothing, but a one-core block's partition block memory (Delta's and Expanse's
+    2000 MB), asked only where the product's rate rule bills it the same — the line gives the rate; a job's request
+    never changes. The caps and the month's ledger read hpc-bridge's own terms, as before;
+  - `--stewards` stays, as the watch (below), no longer what turns them on; with `--no-stewards` it is refused.
 
 ### Fixed
 - **The node telemetry page no longer draws dead jobs as live, nor a multi-node job as one node** (the maintainer's
