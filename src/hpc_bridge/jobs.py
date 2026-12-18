@@ -142,6 +142,12 @@ def _own(u: dict[str, Any]) -> bool:
     return bool(u.get("session_block") or u.get("other_session_block"))
 
 
+def _unknown_job(u: dict[str, Any]) -> bool:
+    """A meter row neither marked as hpc-bridge's own block nor named as hpc-bridge's (`_named_as`, #392): the only kind
+    a notice calls a job hpc-bridge did not start and offers to exclude_jobs."""
+    return not _own(u) and _named_as(u.get("name")) is None
+
+
 def _less_excluded(un: list[dict[str, Any]], excluded: set[str]) -> list[dict[str, Any]]:
     """The meter's rows less the jobs the user excluded — never hpc-bridge's own block, whatever was excluded before it
     was known to be one (review round 1: a yes no reading came before, a block a restart had forgotten). Matched by
@@ -178,15 +184,18 @@ def _other_unit_words(other: list[dict[str, Any]], unit: str, *, call: str | Non
     """Why nothing more is admitted, and the ways out that exist: `call`, the tool being answered, when it takes
     exclude_jobs (submit_job, open_campaign); None for one that does not (a compute block's admission)."""
     ids = ", ".join(f"{u['native_id']} ({u.get('name') or '?'}, {u.get('unit')}"
-                    + (f": {_SHORT[k]}" if (k := _block_kind(u)) else "") + ")" for u in other)
+                    + (f": {_SHORT[k]}" if (k := _block_kind(u)) else
+                       f": {n}" if (n := _named_as(u.get("name"))) else "") + ")" for u in other)
     way = (f"call {call} again with exclude_jobs=[its id] and their yes (confirm_spend=True)" if call else
            "the next submit_job or open_campaign can exclude it with their yes (exclude_jobs=[its id], "
            "confirm_spend=True); this call takes no exclude_jobs")
     # hpc-bridge's own blocks are counted, never excluded (sweep 2026-12-06, P1): only the others get that way out —
-    # and no step is named for them, which may have ended (review round 1)
-    theirs = any(not _own(u) for u in other)
+    # and no step is named for them, which may have ended (review round 1); nor is it offered for one named as
+    # hpc-bridge's (#392)
+    theirs = any(_unknown_job(u) for u in other)
     own = any(_own(u) for u in other)
-    return (f"the meter counts job(s){' hpc-bridge did not start' if not own else ''}, on a queue counted in another "
+    strange = all(_unknown_job(u) for u in other)
+    return (f"the meter counts job(s){' hpc-bridge did not start' if strange else ''}, on a queue counted in another "
             f"unit than this envelope's {unit} — {ids} — and the two are never added together nor converted, so "
             "nothing more is admitted while they can bill: wait for them to end, or ask the user to cancel them"
             + (f"; if the user says one is not hpc-bridge's to count, {way}" if theirs else "")
@@ -1625,6 +1634,25 @@ _REFUSED_AS = {"session": "this session's own block",
 # It does not single out this endpoint's, so it is read only while the session's block's job is not known
 # (`_block_job_unknown`).
 _PILOT_NAME = "parsl."
+# A row no ledger here has whose NAME says it is hpc-bridge's (#392: another server's job read "not started by
+# hpc-bridge" and was offered for exclusion). The name is all the meter reads that can say so (sacct's JobName, qstat's
+# Job_Name; beside them only the queue and account, never a working directory or an output path). Counted all the same
+# — it bills the same account — and named so, never offered to exclude_jobs as a job hpc-bridge did not start.
+# - `hpcb-<ledger id>`: another hpc-bridge server's submit_job job (`job_script`) or swarm job (swarm_sched)
+OTHER_SESSION_JOB = "an hpc-bridge job from another session, not in this ledger"
+_JOB_NAMES = ("hpcb-job-", "hpcb-swm-")
+# - a Globus Compute endpoint's block (GlobusComputeEngine's, GlobusMPIEngine's): most likely an earlier hpc-bridge
+#   server's endpoint's, but it may be an endpoint of the user's own, so never said for certain
+GC_BLOCK = "a Globus Compute endpoint's block (likely hpc-bridge's, from another session)"
+_GC_BLOCK_NAME = "parsl.Globus"
+
+
+def _named_as(name: Any) -> str | None:
+    """What a meter row's name says it is, when it says hpc-bridge's (OTHER_SESSION_JOB, GC_BLOCK), or None."""
+    n = str(name or "")
+    if n.startswith(_JOB_NAMES):
+        return OTHER_SESSION_JOB
+    return GC_BLOCK if n.startswith(_GC_BLOCK_NAME) else None
 
 
 def _block_kind(u: dict[str, Any]) -> str | None:
@@ -1637,11 +1665,12 @@ def _block_kind(u: dict[str, Any]) -> str | None:
 
 
 def _block_words(u: dict[str, Any], *, inside: bool = False) -> str | None:
-    """A marked row's words (`inside`: its envelope holds a block reservation), or None."""
+    """A marked row's words (`inside`: its envelope holds a block reservation), else what its name says it is
+    (`_named_as`), or None: a job hpc-bridge did not start."""
     kind = _block_kind(u)
     if kind == "session":
         return SESSION_BLOCK_IN if inside else SESSION_BLOCK
-    return {"taken": TAKEN_BLOCK, "other": OTHER_SESSION_BLOCK}.get(kind or "")
+    return {"taken": TAKEN_BLOCK, "other": OTHER_SESSION_BLOCK}.get(kind or "") or _named_as(u.get("name"))
 
 
 def _ended(state: str | None) -> bool:
@@ -1682,13 +1711,37 @@ def _bills_note(info: EnvelopeInfo, *, inside: bool = False) -> str:
 
 def _unledgered_note(info: EnvelopeInfo) -> str:
     """The jobs hpc-bridge did not start, which the user may say are not theirs to count (never one of hpc-bridge's own
-    blocks: it bills the same allocation, and is counted as such)."""
-    theirs = [u for u in info.unledgered if not (u.session_block or u.other_session_block)]
-    if not theirs:
+    blocks: it bills the same allocation, and is counted as such); those named as hpc-bridge's (#392), counted and said
+    so; and why ended ones count on a read whose clock nothing checked (`_unchecked_words`)."""
+    rows = [u.model_dump() for u in info.unledgered]
+    named = [u for u in rows if not _own(u) and _named_as(u["name"])]
+    theirs = [u for u in rows if _unknown_job(u)]
+    out = ""
+    if named:
+        out += (" It also counts " + ", ".join(f"{u['native_id']} ({u['name']}: {_named_as(u['name'])})"
+                                               for u in named)
+                + ": each bills the same account, so it counts here too.")
+    if theirs:
+        ids = ", ".join(f"{u['native_id']} ({u['name'] or '?'})" for u in theirs)
+        out += (f" It counts job(s) hpc-bridge did not start: {ids} — if the user says one is not theirs to count "
+                "here, pass exclude_jobs=[…] with their yes (confirm_spend=True) and it is never counted again.")
+    return out + _unchecked_words(rows)
+
+
+def _unchecked_words(rows: list[dict[str, Any]]) -> str:
+    """Why ended jobs count on a read whose clock no running job checked (`UnledgeredJob.clock_unchecked`; #392: the
+    notice had not said, and offered them for exclusion), or "". True on every path to it — nothing running, or a
+    running job whose times did not agree with the clock (review round 1: "once a job of the user's is running" was
+    promised, and a running job may not check it)."""
+    ids = [str(u["native_id"]) for u in rows if u.get("clock_unchecked")]
+    if not ids:
         return ""
-    ids = ", ".join(f"{u.native_id} ({u.name or '?'})" for u in theirs)
-    return (f" It counts job(s) hpc-bridge did not start: {ids} — if the user says one is not theirs to count here, "
-            "pass exclude_jobs=[…] with their yes (confirm_spend=True) and it is never counted again.")
+    return (" The scheduler's clock was not checked on this reading (no job of the user's was running to check it "
+            "against, or the times it printed did not agree with it), so the count reaches back "
+            f"{meter.ZONE_MARGIN_S / 3600:.0f} h before the envelope's open: finished job(s) {', '.join(ids)} may "
+            "have ended before it (over, never under: a job that ran inside the envelope is never dropped, whatever "
+            "time zone the scheduler printed its times in). Once a running job checks it, a reading counts only what "
+            "ran since the open.")
 
 
 def session_blocks(app: AppCtx) -> set[str]:
@@ -2668,9 +2721,10 @@ async def propose(app: AppCtx, req: EnvelopeRequest, *, proposals: dict[tuple, d
     elif held:
         note = (f" Already held on this facility and account: {fig_up(held_sum)} {unit}, which counts against any "
                 f"envelope here — {_held_words(held)}.")
-        if any(not _own(u) for u in held):   # never one of hpc-bridge's own blocks
+        if any(_unknown_job(u) for u in held):   # never one of hpc-bridge's own blocks, nor one named so (#392)
             note += (" If a job hpc-bridge did not start is not the user's to count here, pass exclude_jobs=[…] "
                      "with their yes and it is never counted.")
+        note += _unchecked_words(held)
     else:
         note = ""
     def answer(kind: Literal["open", "propose", "ask", "refused"], reason: str = "", words: str = "") -> Proposal:

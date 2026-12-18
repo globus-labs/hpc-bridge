@@ -69,14 +69,15 @@ def _ran_after_the_open(tz: str) -> dict:
 
 # ---- 1. a PBS read cuts only where its time zone is shown --------------------------------------------------------------
 
-def test_a_pbs_read_with_nothing_running_and_nothing_of_ours_cuts_nothing():
-    """The reviewer's R2-P4: qstat printing US Central, nothing running. Red on d973b68 (the 64-node job was cut)."""
+def test_a_pbs_read_with_nothing_running_and_nothing_of_ours_cuts_nothing_that_ran_inside_the_window():
+    """The reviewer's R2-P4: qstat printing US Central, nothing running. Red on d973b68 (the 64-node job was cut).
+    Since #392 such a read cuts ZONE_MARGIN_S (26 h) before the open, not nothing: the job is still counted."""
     from hpc_bridge import meter
 
     queued = {"Job_Name": "waiting", "job_state": "Q", "queue": "prod", "qtime": _at(OPEN - 600, "CST6CDT"),
               "Resource_List": {"walltime": "01:00:00", "nodect": 1}}
     v = meter.parse_pbs(_pbs({"8.pbs": _ran_after_the_open("CST6CDT"), "9.pbs": queued}, timestamp=READ))
-    assert meter.window(v, OPEN, READ) is None
+    assert meter.window(v, OPEN, READ) == pytest.approx(OPEN - meter.ZONE_MARGIN_S)
     rows = meter.unledgered(v, set(), set(), horizon_s=3600, rate_of=_nodes, since=meter.window(v, OPEN, READ))
     assert {u["native_id"]: u["charged"] for u in rows}["8"] == pytest.approx(64.0), rows
 
@@ -145,12 +146,16 @@ async def test_a_job_of_ours_with_a_late_or_recycled_ctime_proves_nothing(pbs, r
 async def test_a_first_proposal_on_pbs_with_nothing_to_show_the_zone_counts_the_history(pbs):  # noqa: F811
     """The rule's cost, said plainly: a first proposal on PBS, with nothing of the user's running and no job of
     hpc-bridge's own in qstat's history, cannot show the zone, so the user's ended jobs are held too (over, never under).
-    Red on d973b68 (it cut them)."""
+    Red on d973b68 (it cut them). Since #392 only those of the last ZONE_MARGIN_S (26 h): one of 20 h before is held,
+    one of 2 days before is not (it had been, with two weeks of history)."""
     now = time.time()
+    recent = pbs.sched.add_job(name="recent", state="COMPLETED", nodes=1, queue="workq", timelimit_min=60,
+                               start_time=now - 20 * 3600 - 3600, end_time=now - 20 * 3600)
     old = pbs.sched.add_job(name="old", state="COMPLETED", nodes=1, queue="workq", timelimit_min=60,
                             start_time=now - 2 * 86400 - 3600, end_time=now - 2 * 86400)
     out = await _submit(pbs.app, command="sleep 60", partition="workq")
-    assert out.reason == "envelope_needed" and old in (out.notice or ""), out.notice
+    assert out.reason == "envelope_needed" and f"job {recent} " in (out.notice or ""), out.notice
+    assert f"job {old} " not in (out.notice or ""), out.notice
 
 
 # ---- 2. the clock is the command's own line ------------------------------------------------------------------------------

@@ -166,16 +166,18 @@ async def test_pbs_times_printed_west_of_utc_cut_nothing(pbs):  # noqa: F811
 
 def test_pbs_times_that_read_after_qstats_own_clock_cut_nothing():
     """The other way (east of UTC): an end, or a running job's start, after qstat's own clock. Red on 6480e89 (no
-    clock was read)."""
+    clock was read). Since #392's review round 1 such a read keeps its clock, untrusted (not `verified`): it cuts
+    ZONE_MARGIN_S before the open, never the tight window."""
     from hpc_bridge import meter
 
     now = OPEN + 600
     ahead = {"1.pbs": {"Job_Name": "r", "job_state": "R", "queue": "q", "stime": _at(now + 9 * 3600 - 600),
                        "Resource_List": {"walltime": "02:00:00", "nodect": 1},
                        "resources_used": {"walltime": "00:10:00"}}}
-    assert meter.parse_pbs(_pbs(ahead, timestamp=now)).clock is None
+    assert not meter.parse_pbs(_pbs(ahead, timestamp=now)).verified
     fine = {"1.pbs": {**ahead["1.pbs"], "stime": _at(now - 600)}}
-    assert meter.parse_pbs(_pbs(fine, timestamp=now)).clock == pytest.approx(now)
+    v = meter.parse_pbs(_pbs(fine, timestamp=now))
+    assert v.clock == pytest.approx(now) and v.verified
 
 
 # ---- 4. a PBS end with no obittime ------------------------------------------------------------------------------------
