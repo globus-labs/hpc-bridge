@@ -714,8 +714,9 @@ async def test_the_lay_down_is_one_function_task_on_the_block_the_token_its_argu
     await _landed(app)
     (fn, args), = app.lay.functions
     assert fn is counterpart.lay_down
-    rel, tok, exp, cmd, sha, laid = args
+    rel, tok, exp, cmd, sha, laid, tag = args
     assert sha == stewards.shipped_sha() and laid == stewards.LAID
+    assert tag == node_install.venv_tag() and f"t={shlex.quote(tag)};" in cmd   # its `ready`: this build's venv
     assert rel == node_install.COUNTERPART_DIR and tok == TOKEN and exp > time.time() + 48 * 3600
     assert TOKEN not in cmd and "HPCB_PY" in cmd and "HPCB_CP_READY" in cmd                # its install, by any Python
     assert TOKEN not in json.dumps(app.built) and all(TOKEN not in c for c in app.lay.commands)
@@ -835,7 +836,7 @@ def test_install_cmd_for_a_compute_node_falls_back_to_the_workers_python_and_the
     cfg = {"exchange": "https://exchange.example.invalid/v1"}
     login_cmd, node_cmd = node_install.install_cmd(cfg), node_install.install_cmd(cfg, python=True)
     assert "HPCB_PY" not in login_cmd and 'if [ -x "$u" ]' not in login_cmd    # the login shape's: as before
-    assert 'if [ -x "$u" ]; then' in node_cmd and '"$HPCB_PY" -m venv "$d/venv"' in node_cmd
+    assert 'if [ -x "$u" ]; then' in node_cmd and '"$HPCB_PY" -m venv "$d/$v"' in node_cmd   # its own build's dir
     assert node_install.install_cmd(cfg, python=False) == login_cmd
     assert len(node_cmd.encode()) <= node_install.MAX_CMD_BYTES
     if BASH is not None:

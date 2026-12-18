@@ -737,15 +737,24 @@ esac
 async def _frozen(on, command: str) -> tuple[Path, str]:
     out = await _submit(on.app, command=command, walltime="00:05:00")
     path = Path(on.app.scratch_root) / "jobs" / out.job.job_id / "job.sh"
-    py = on.home / node_install.COUNTERPART_DIR / "venv" / "bin" / "python"
+    # `venv` is a link to the build in use (node_install.venv_dir): written in that build's own directory, never
+    # through a link, and only a plain file of this test's home
+    py = (on.home / node_install.COUNTERPART_DIR / "venv").resolve() / "bin" / "python"
+    assert not py.is_symlink() and on.home.resolve() in py.parents, py
     py.write_text(_STUB)
     py.chmod(0o755)
     return path, out.job.job_id
 
 
+def _uninstall(on) -> None:
+    """No node program's venv on the home: its `venv` link removed (the link alone), or an older install's directory."""
+    venv = on.home / node_install.COUNTERPART_DIR / "venv"
+    venv.unlink() if venv.is_symlink() else shutil.rmtree(venv)
+
+
 def _run(on, path: Path, mode: str, *, installed: bool = True) -> tuple[subprocess.CompletedProcess, float]:
     if not installed:
-        shutil.rmtree(on.home / node_install.COUNTERPART_DIR / "venv")
+        _uninstall(on)
     env = {**on.login.env(), "SLURM_JOB_ID": "1001", "STEWARD_MODE": mode}
     t0 = time.monotonic()
     p = subprocess.run([BASH, str(path)], cwd=str(path.parent), env=env, capture_output=True, text=True, timeout=60)
@@ -793,7 +802,7 @@ def _cancelled(on, path: Path, mode: str, *, installed: bool = True, sig: int = 
     scancel, as slurmstepd delivers it — once its payload (and, installed, its steward) is up. (the script, seconds to
     its end)"""
     if not installed:
-        shutil.rmtree(on.home / node_install.COUNTERPART_DIR / "venv")
+        _uninstall(on)
     env = {**on.login.env(), "SLURM_JOB_ID": "1001", "STEWARD_MODE": mode}
     p = subprocess.Popen([BASH, str(path)], cwd=str(path.parent), env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, start_new_session=True)

@@ -315,6 +315,34 @@ consents, nothing changes and nothing is asked.
   checking the node again — never a new login. Where a read was possible and none came back, the answer says it was
   not read. The skill tells the agent to repeat those words and never estimate; its own "a free login-node process"
   is now "processes".
+- **A facility home's steward venv is rebuilt when academy-py or its dependencies change** (steward hardening; vault
+  `Planned/Stewards.md` §17, `Modules/node_install.md`; proof `tests/test_steward_hardening.py`,
+  `tests/test_steward_hardening_r1.py`). Old → new: the node venv's `.ready` marker was empty, so bumping
+  `node_install.ACADEMY` never rebuilt an existing home's venv, while `counterpart.py` is replaced whenever its hash
+  changes. New node code then ran on an old academy, the steward crashed, and nothing was heard. Academy's own
+  dependencies also floated on the node → the marker now names what the venv was built for (`node_install.venv_tag()`:
+  the academy pin and a hash of the constraints). Any other marker reads not ready, and the next install builds this
+  build's venv by the existing rules: on SSH routes on the free login node; on a facility endpoint by the lay-down's
+  background build, which a block under 4 GB never runs (`small_install`). It is built BESIDE the venv in use, in a
+  directory of its own (`venv-<id>`); the home's `venv` becomes a link, switched to the new build only once it is whole,
+  and the node program is replaced only after that. So a build that fails or is cut short leaves the working venv and
+  its node program as they were. A build counts as whole only with its marker and its python (a broken one heals), and
+  an older build is kept for 7 days after it goes out of use (`node_install.KEEP_BUILD_DAYS`) for any steward still
+  running from it (each pins its own build's files at start). The build takes a constraints file (`src/hpc_bridge/node_constraints.txt`, `-c`):
+  academy-py and every dependency of it at the version `uv.lock` pins, which is what CI tests.
+  `scripts/node_constraints.py` generates it from the lock, and a test fails until it is regenerated after a `uv lock`
+  that moves them. **Format change:** every existing facility home's venv (an empty marker, a real `venv` directory) is
+  built once more on its next install and the old one moved aside to `venv-0`; `steward_home` rows (a facility home
+  known ready) are keyed by the venv's tag too, so homes are checked again. `MAX_CMD_BYTES` (a test-only cap on the
+  login install command) goes from 64 to 72 KiB, still well inside Linux's 128 KiB argument limit.
+- **An exchange outage no longer slows every submit and block** (steward hardening; vault `Planned/Stewards.md` §17,
+  `Modules/stewards.md`). Old → new: each steward placement could spend its whole budget (up to 30 s) on a mailbox the
+  exchange never made, and every job and block waited for it → after 3 placements in a row fail at the exchange itself,
+  this server skips placing stewards for 10 minutes (`stewards.BREAKER_FAILURES`, `BREAKER_COOL_S`). Each record placed
+  then gets no steward, `why_none` `exchange_unavailable`, at once, and the job or block goes ahead. After the cool-down
+  the next placement tries again: one success closes the breaker, and one more failure opens it for another 10 minutes.
+  Only the exchange's own failure counts (its call raised, or timed out with its whole 10 s), never a call cut short by
+  the placement's own budget; a failure more than 20 minutes after the one before counts afresh (`BREAKER_QUIET_S`).
 
 ## 0.1.36 — 2026-12-17 — stewards and node telemetry on by default; tool calls a person can read; Perlmutter, Aurora, Sophia and DeltaAI join the registry; terms in the allocation's own unit
 
