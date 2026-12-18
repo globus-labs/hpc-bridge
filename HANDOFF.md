@@ -74,8 +74,9 @@ the jail (`queued_check_relaunch` reads it too). Bundles: the main checkout's `a
   on) a lookup of the hosted exchange or Globus. The fake-cluster cells set the flags explicitly
   (`run._scenario_server_env`: stewards profiles on with telemetry off; elsewhere off), as do the one-off live
   checks. The live runner tests what ships (#382): stewards on by default (the product's default; `--no-stewards` for
-  the old pin), telemetry riding them unless the maintainer's own `HPC_BRIDGE_TELEMETRY=0`; its sweeps need the
-  exchange consent in the maintainer's token store (`python -m live.run --globus-login`).
+  the old pin), telemetry riding them unless the maintainer's own `HPC_BRIDGE_TELEMETRY=0`; with them on, its sweeps
+  need the exchange consent in the maintainer's token store for the stewards to be heard (optional in the product,
+  below; `python -m live.run --globus-login` asks the login and then the consent, each only when missing).
 - The exchange consent is OPTIONAL since 2026-12-17 (the dependency-risk review; vault `Planned/Stewards.md` §8, B):
   never in the login, a second login of its own (`LoginFlow(exchange=True)`), asked once per server at the first
   placement with no token (`login_gate.ask_exchange_consent`), or by `authenticate(stewards=True)`; a decline means

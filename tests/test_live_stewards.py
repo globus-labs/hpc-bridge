@@ -904,12 +904,46 @@ def test_globus_login_is_hpc_bridges_own_and_only_ever_the_maintainers_to_run():
             return self.state
 
     said: list[str] = []
-    assert run.globus_sign_in(stewards=True, flow=Flow([False]), out=said.append) == run.EXIT_OK
-    assert run.globus_sign_in(stewards=True, flow=Flow([True, False]), out=said.append) == run.EXIT_OK
+    assert run.globus_sign_in(stewards=True, flow=Flow([False]), consent=Flow([False]), out=said.append) == run.EXIT_OK
+    assert said == ["Your Globus login already holds everything this sweep needs: nothing to do."]
+    assert run.globus_sign_in(stewards=True, flow=Flow([True, False]), consent=Flow([True, False]),
+                              out=said.append) == run.EXIT_OK
     assert any("Academy exchange" in s for s in said)
-    assert run.globus_sign_in(stewards=True, flow=Flow([True], mode="paste"), out=said.append,
+    assert run.globus_sign_in(stewards=True, flow=Flow([True], mode="paste"), consent=Flow([]), out=said.append,
                               ask=lambda p: "x") == run.EXIT_REFUSED
+    # the exchange's consent is a login of its own (optional in hpc-bridge, vault Planned/Stewards.md §8, B): with the
+    # login held only it is asked, and with stewards off never
+    said.clear()
+    assert run.globus_sign_in(stewards=True, flow=Flow([False]), consent=Flow([True, False]),
+                              out=said.append) == run.EXIT_OK
+    assert any("the Academy exchange's consent" in s for s in said)
+    assert not any("hpc-bridge's own login" in s for s in said)
+    assert run.globus_sign_in(stewards=False, flow=Flow([False]), consent=Flow([]), out=said.append) == run.EXIT_OK
     # the sweep never calls it: only `--globus-login`, which runs nothing else
     tree = ast.parse((LIVE / "run.py").read_text())
     callers = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "globus_sign_in"]
     assert len(callers) == 1
+
+
+def test_the_sweeps_globus_check_reads_the_exchange_consent_apart_and_only_with_stewards_on(monkeypatch):
+    """The exchange's consent is a login of its own since #399 (vault Planned/Stewards.md §8, B), never in hpc-bridge's
+    login: a sweep with stewards on reads both stores, one with them off the login's alone. Fakes only: no store read."""
+    from hpc_bridge import login
+
+    held = {False: True, True: False}   # the login stored; the exchange's consent not
+
+    class Flow:
+        def __init__(self, exchange: bool = False) -> None:
+            self.exchange = exchange
+
+        def login_required(self) -> bool:
+            return not held[self.exchange]
+
+    monkeypatch.setattr(login, "LoginFlow", Flow)
+    monkeypatch.setattr(run, "stewards_on", lambda: True)
+    assert run.globus_login_required() is True
+    monkeypatch.setattr(run, "stewards_on", lambda: False)
+    assert run.globus_login_required() is False
+    held[True] = True
+    monkeypatch.setattr(run, "stewards_on", lambda: True)
+    assert run.globus_login_required() is False

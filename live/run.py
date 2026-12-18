@@ -171,9 +171,13 @@ def keep_awake(platform: str = sys.platform, spawn: Callable[..., Any] = subproc
 
 
 def globus_login_required() -> bool:
+    """Whether what this sweep needs of Globus is not stored (a local read of the token store): hpc-bridge's own login,
+    which every route needs, and, with stewards on, the Academy exchange's consent — optional in hpc-bridge and asked
+    apart from its login (`LoginFlow(exchange=True)`; vault Planned/Stewards.md §8, B), but without it no steward is
+    placed (`no_exchange_consent`), so a sweep with stewards on would hear none."""
     from hpc_bridge.login import LoginFlow
 
-    return LoginFlow().login_required()
+    return LoginFlow().login_required() or (stewards_on() and LoginFlow(exchange=True).login_required())
 
 
 def ssh_view(host: str) -> tuple[set[str], set[str]]:
@@ -552,50 +556,62 @@ def print_steward_budget(rows: Sequence[steward_checks.Planned], out: Callable[[
 
 
 def consent_line(root: Path) -> str:
-    """Whether hpc-bridge's stored Globus login holds what a sweep with stewards on needs (the exchange's scope joins
-    it: vault Planned/Stewards.md §8) — a local read of the token store — and, when not, the one command the
-    maintainer runs in their own terminal (a browser opens Globus's consent page). The runner never runs it."""
+    """Whether the token store holds what a sweep with stewards on needs (`globus_login_required`: hpc-bridge's login
+    and the Academy exchange's consent, optional in hpc-bridge and asked apart from its login — vault
+    Planned/Stewards.md §8, B — but what lets the stewards be heard) — a local read — and, when not, the one command
+    the maintainer runs in their own terminal (a browser opens Globus's consent page). The runner never runs it."""
     if not globus_login_required():
-        return "Globus login: holds every scope a sweep with stewards on needs (the Academy exchange's included)."
+        return ("Globus: hpc-bridge's login and the Academy exchange's consent are stored, so the stewards can be "
+                "heard.")
     py = shlex.quote(sys.executable)
     cmd = (f"cd {shlex.quote(str(CHECKOUT))} && PYTHONPATH=src:. {py} -m live.run --globus-login "
            f"--root {shlex.quote(str(root))}")
-    return ("Globus login: it lacks a scope a sweep with stewards on needs (hpc-bridge's login also asks for the "
-            "Academy exchange's: a consent page names it). Consent once, in your own terminal: " + cmd)
+    return ("Globus: a sweep with stewards on needs hpc-bridge's login and the Academy exchange's consent, and one is "
+            "not stored. The consent is optional in hpc-bridge and asked apart from its login, but without it no "
+            "steward is placed, so none is heard (in a session, authenticate(stewards=True) asks it). Consent once, "
+            "in your own terminal (it asks only what is missing): " + cmd)
 
 
 def globus_sign_in(*, stewards: bool, ask: Callable[[str], str] = input, out: Callable[[str], None] = print,
-                   wait_s: float = 600.0, flow: Any = None) -> int:
-    """`--globus-login`: hpc-bridge's own Globus login (login.LoginFlow), with the scopes this sweep needs (stewards
-    on: the exchange's too), run in the maintainer's own terminal — a browser opens Globus's consent page (or, with no
-    browser, a link and a code to paste). Nothing else runs. The runner never calls it on its own."""
+                   wait_s: float = 600.0, flow: Any = None, consent: Any = None) -> int:
+    """`--globus-login`: hpc-bridge's own Globus login (login.LoginFlow), then, with stewards on, the Academy exchange's
+    consent — a second login of its own (`LoginFlow(exchange=True)`: optional in hpc-bridge, vault Planned/Stewards.md
+    §8, B, but what lets this sweep's stewards be heard) — each only when not stored, run in the maintainer's own
+    terminal: a browser opens Globus's consent page (or, with no browser, a link and a code to paste). Nothing else
+    runs. The runner never calls it on its own."""
     from hpc_bridge.login import LoginFlow, required_scopes
 
-    flow = flow or LoginFlow()
-    if not flow.login_required():
-        out("Your Globus login already holds every scope this sweep needs: nothing to do.")
-        return EXIT_OK
-    servers = ", ".join(sorted(required_scopes()))
-    out(f"Globus sign-in through hpc-bridge's own login, for: {servers}"
-        + (" (the Academy exchange's scope: stewards on)" if stewards else "") + ".")
-    start = flow.start()
-    if start.mode == "browser":
-        out(f"A browser opens Globus's consent page; if it does not, open: {start.login_url}")
-        state = flow.wait(wait_s)
-    else:
-        out(f"Open this link, sign in, and paste the code Globus shows: {start.login_url}")
-        try:
-            flow.complete_with_code(ask("code: ").strip())
-        except Exception as exc:  # noqa: BLE001 - said by its class: the code was not taken
-            out(f"The code was not taken ({type(exc).__name__}). Nothing changed.")
+    steps = [(flow or LoginFlow(), "hpc-bridge's own login", required_scopes())]
+    if stewards:
+        steps.append((consent or LoginFlow(exchange=True), "the Academy exchange's consent (stewards on)",
+                      required_scopes(exchange=True)))
+    asked = False
+    for f, what, scopes in steps:
+        if not f.login_required():
+            continue
+        asked = True
+        out(f"Globus sign-in through {what}, for: {', '.join(sorted(scopes))}.")
+        start = f.start()
+        if start.mode == "browser":
+            out(f"A browser opens Globus's consent page; if it does not, open: {start.login_url}")
+            state = f.wait(wait_s)
+        else:
+            out(f"Open this link, sign in, and paste the code Globus shows: {start.login_url}")
+            try:
+                f.complete_with_code(ask("code: ").strip())
+            except Exception as exc:  # noqa: BLE001 - said by its class: the code was not taken
+                out(f"The code was not taken ({type(exc).__name__}). Nothing changed for {what}.")
+                return EXIT_REFUSED
+            state = f.status()
+        if state != "done" or f.login_required():
+            out(f"The sign-in did not complete ({state}{': ' + f.error if getattr(f, 'error', None) else ''}). "
+                f"Nothing changed for {what}.")
             return EXIT_REFUSED
-        state = flow.status()
-    if state == "done" and not flow.login_required():
-        out("Signed in: your Globus login holds every scope this sweep needs.")
-        return EXIT_OK
-    out(f"The sign-in did not complete ({state}{': ' + flow.error if getattr(flow, 'error', None) else ''}). "
-        "Nothing changed.")
-    return EXIT_REFUSED
+    if not asked:
+        out("Your Globus login already holds everything this sweep needs: nothing to do.")
+    else:
+        out("Signed in: your Globus login holds everything this sweep needs.")
+    return EXIT_OK
 
 
 def save_stewards(root: Path, sweep_id: str, records: list[dict[str, Any]], done: Sequence[tuple[Planned, Outcome]],
@@ -923,12 +939,12 @@ def _parser() -> argparse.ArgumentParser:
                          "as hpc-bridge ships them")
     ap.add_argument("--no-stewards", action="store_true",
                     help="hpc-bridge's stewards OFF (HPC_BRIDGE_STEWARDS=0, node telemetry with them), as the runner "
-                         "ran before 0.1.36: no block carries a steward and the Globus login asks only the "
-                         "endpoint's scopes. Default: the product's (on)")
+                         "ran before 0.1.36: no block carries a steward and the Academy exchange's consent is not "
+                         "needed. Default: the product's (on)")
     ap.add_argument("--globus-login", action="store_true",
-                    help="sign in to Globus through hpc-bridge's own login, in your own terminal, with the scopes "
-                         "this sweep needs (with stewards on, the default: the Academy exchange's too); nothing else "
-                         "runs")
+                    help="sign in to Globus through hpc-bridge's own login, in your own terminal, and with stewards "
+                         "on (the default) give the Academy exchange's consent, optional in hpc-bridge but what lets "
+                         "the stewards be heard; each only when not stored; nothing else runs")
     ap.add_argument("--manifest", type=Path, default=manifest.MANIFEST, help=argparse.SUPPRESS)
     ap.add_argument("--local", type=Path, default=manifest.LOCAL, help=argparse.SUPPRESS)
     return ap
@@ -1060,7 +1076,7 @@ def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facili
     branch's worktree, the sign-in round, the one clock reading, the facilities' workers (live/workers.py), then the
     results, written once."""
     if globus_login_required():
-        if stewards_on():   # the exchange's scope joins the endpoint's: the one consent, in the maintainer's terminal
+        if stewards_on():   # the login or the exchange's own consent: the one command, in the maintainer's terminal
             print(consent_line(root) + " Nothing was run.")
         else:
             print("No Globus login is stored (or it lacks a scope hpc-bridge needs): every route needs it. Log in "

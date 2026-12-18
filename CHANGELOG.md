@@ -64,8 +64,8 @@ consents, nothing changes and nothing is asked.
   product's footprint rule in the scheduler's MB (a block's floor `stewards.BLOCK_MIN_MEM_MB`, with its partition's
   block memory where the product asks it; a job's carrier `STEWARD_MIN_MEM_MB`); `small_install` is an honest "none".
   The results stay local (`<root>/stewards/`): nothing is published and no seed changes. The sweep refuses past 2 a
-  unit in caps, and while hpc-bridge's Globus login lacks the exchange's scope; `--globus-login` is the maintainer's
-  one consent, in their own terminal. A runs block's `job: {…}` sizes the job. The billed-names guard admits
+  unit in caps, and while the token store lacks hpc-bridge's login or the exchange's consent (without it no steward is
+  placed); `--globus-login` is the maintainer's one command for both, in their own terminal. A runs block's `job: {…}` sizes the job. The billed-names guard admits
   `_submit_job` in `live/runs.py` only, behind the job's own check.
   The stewards' rotation check, one rotation (`python -m live.rotation`; proof `tests/test_live_rotation.py`; the
   user's OK of 2026-12-16, at most 25 SU):
@@ -163,8 +163,11 @@ consents, nothing changes and nothing is asked.
     whatever the shell had, so the product's own default applies (on since 0.1.36); `--no-stewards` sets 0, as
     before; `PINNED` is gone;
   - node telemetry rides them as the product has it (on); the maintainer's own `HPC_BRIDGE_TELEMETRY=0` is kept;
-  - with stewards on, every sweep needs the exchange's consent in hpc-bridge's Globus login and runs nothing without
-    it; the one command is `python -m live.run --globus-login` (no `--stewards` needed);
+  - with stewards on, every sweep needs the exchange's consent for the stewards to be heard — optional in hpc-bridge
+    and asked apart from its login (above): without it no steward is placed — and runs nothing without it; the one
+    command is `python -m live.run --globus-login` (no `--stewards` needed), which asks hpc-bridge's login and then
+    the consent (`LoginFlow(exchange=True)`), each only when missing; `authenticate(stewards=True)` in a session asks
+    the consent too;
   - each runs block's dry-run line says what its steward should do and what the stewards do to its bill
     (`steward_checks.bill_words`): nothing, but a one-core block's partition block memory (Delta's and Expanse's
     2000 MB), asked only where the product's rate rule bills it the same — the line gives the rate; a job's request
