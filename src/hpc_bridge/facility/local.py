@@ -5,6 +5,7 @@ import asyncio
 import yaml
 
 from ..profile import Profile
+from ..shapes import LOGIN_WORKERS
 from .base import EndpointHandle
 
 
@@ -34,7 +35,9 @@ class LocalFacility:
         return {
             "engine": {
                 "type": "GlobusComputeEngine",
-                "max_workers_per_node": 1,
+                # one worker for a command, one more for hpc-bridge's own (shapes.LOGIN_WORKERS: the stop of a command
+                # whose call was cancelled never waits behind that command)
+                "max_workers_per_node": LOGIN_WORKERS,
                 # ShellFunctions expect a per-task sandbox dir; our session shim cd's to an
                 # absolute <scratch>/sessions/<id> path so the sandbox landing dir is harmless.
                 "run_in_sandbox": True,

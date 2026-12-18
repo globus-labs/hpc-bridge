@@ -32,8 +32,9 @@ from globus_compute_sdk.sdk.auth.token_storage import (
     _resolve_namespace,
 )
 
+from .. import footprint as _footprint
 from ..credentials import build_minimal_storage_db
-from ..models import AllocationUnits, PartitionShape
+from ..models import AllocationUnits, LoginFootprint, PartitionShape
 from ..profile import Profile
 from ..state import EndpointRecord, LoginNodeStore
 
@@ -867,6 +868,33 @@ class RemoteEndpointCLI:
         # The login node the endpoint's manager runs on (its `uname -n`): set by the start that launched it, or from the
         # endpoint record. None = not known (an endpoint an older plugin started): the steps then check nothing.
         self.login_node: str | None = None
+        # A bring-up on a PINNED target with its node known (SlurmFacility.provision): the endpoint's name, so each of
+        # its steps — `list`, the pid-file sweep, the config writes, `start` — runs only where `_node_check` lets it, in
+        # the same command (a load-balanced pin lands a new connection anywhere: review round 1 of #386, S1). None: no
+        # check.
+        self.steps_on_node: str | None = None
+
+    def _unpinned(self) -> SshTarget:
+        """This target with no pin: the user's alias itself."""
+        alias = self.target.ssh_alias or self.target.host
+        return replace(self.target, host=alias, host_key_alias=None, ssh_alias=None)
+
+    async def alias_master_on_node(self) -> tuple[SshTarget, str] | None:
+        """A PINNED target's way onto the shared connection the user's sign-in opened for the ALIAS (the value-study
+        pilot, 2026-12-16, product finding 2: after `complete_preauth` opened the alias's master, `login_shell` to the
+        pinned node met the one-time code again — `%C` hashes the pin's HostName, another socket): (the alias's target,
+        its literal socket) — only while that master is open AND reaches the endpoint's own login node
+        (`node_over_master`, asked now: the control dir is shared by every hpc-bridge process, and another one's master
+        for the alias may sit on another node — review round 1 of #386, S1). None: not pinned, the node not known,
+        multiplexing off, none open, or open on another node. Never a new login."""
+        node = self.login_node
+        if not _is_pinned(self.target) or not node or not self.target.control_dir:
+            return None
+        alias = self._unpinned()
+        if await self.node_over_master(alias) != node:
+            return None
+        socket = await asyncio.to_thread(alias.resolved_control_path)
+        return (alias, socket) if socket else None
 
     async def _gce(self, *args: str, timeout: float = 120.0, on_node: str | None = None) -> tuple[int, str, str]:
         """`globus-compute-endpoint <args>` over ssh. `on_node`: the endpoint's name, for a step that changes the login
@@ -897,6 +925,31 @@ class RemoteEndpointCLI:
             m = re.search(rf"{_WRONG_NODE}(\S*)", err or "")
             if m:
                 raise WrongLoginNode(m.group(1) or "an unnamed node", self.login_node)
+
+    async def footprint(self, endpoint_id: str) -> LoginFootprint | None:
+        """hpc-bridge's processes of endpoint `endpoint_id` on the endpoint's login node (hpc_bridge.footprint): ONE
+        read ONLY over a shared connection already open that reaches that node (this target's own, else the alias's),
+        its command checking the node again (`_node_check`) — never a new login (a one-time-code host would count it,
+        and fail2ban with it), never another node's processes said of this one (review round 1 of #386, F3). None when
+        it cannot be read so: nothing is then said."""
+        node = self.login_node
+        if not node or not self.target.control_dir:
+            return None
+        got: tuple[SshTarget, str] | None = None
+        if await self.node_over_master(self.target) == node:
+            socket = await asyncio.to_thread(self.target.resolved_control_path)
+            got = (self.target, socket) if socket else None
+        if got is None:
+            got = await self.alias_master_on_node()
+        if got is None:
+            return None
+        try:
+            rc, out, _err = await mux_exec(got[0], got[1], self._node_check() + _footprint.script(endpoint_id),
+                                           timeout=_TEARDOWN_SSH_S)
+        except Exception:  # noqa: BLE001 - a footprint is said only as read
+            return None
+        fp = _footprint.parse(out) if rc == 0 else None
+        return fp if fp is not None and fp.node == node else None
 
     async def node_over_master(self, target: SshTarget) -> str | None:
         """The login node an ALREADY OPEN ControlMaster for `target` reaches (`uname -n` over it), else None. Never a
@@ -1007,14 +1060,21 @@ class RemoteEndpointCLI:
     async def login_exec(self, command: str) -> tuple[int, str, str]:
         """Run a read-only command on the login node over SSH for facility discovery
         (sinfo/sacctmgr/module). Unlike `_gce` it does NOT source the endpoint venv — base
-        login-node tools are already on PATH — and it provisions nothing."""
+        login-node tools are already on PATH — and it provisions nothing. A pinned target with no shared connection of
+        its own rides the alias's when that one reaches the endpoint's node (`alias_master_on_node`, mux only), never a
+        new login that would meet a one-time code again."""
+        if (_is_pinned(self.target) and self.login_node and self.target.control_dir
+                and not await asyncio.to_thread(self.target.master_alive)):
+            got = await self.alias_master_on_node()
+            if got is not None:
+                return await mux_exec(got[0], got[1], command, timeout=120.0)
         return await ssh_exec(self.target, command, login=True)
 
     async def configure(self, name: str, multi_user: bool = False) -> None:
         # Force --multi-user false (personal endpoint): the default auto-selects from
         # POSIX caps and can silently create an identity-mapping MEP — see endpoint.py.
         rc, out, err = await self._gce("configure", "--multi-user", "true" if multi_user else "false", name,
-                                       timeout=_BOOTSTRAP_SSH_S)
+                                       timeout=_BOOTSTRAP_SSH_S, on_node=self.steps_on_node)
         if rc != 0:
             msg = (err or out).strip()
             if "already" in msg.lower() or "configexists" in msg.lower():  # dir exists -> fine
@@ -1059,7 +1119,7 @@ class RemoteEndpointCLI:
         """'running' | 'configured' | None — drives idempotent (re)provisioning. A `list` that fails reads None, as
         it always has (teardown's re-checks rely on it never raising for that); its words are kept in
         `last_list_error`, which a refused `start` quotes."""
-        rc, out, err = await self._gce("list")
+        rc, out, err = await self._gce("list", on_node=self.steps_on_node)
         self.last_list_error = (_cli_said(out, err) or f"rc={rc}") if rc != 0 else None
         if rc != 0:
             return None
@@ -1078,7 +1138,10 @@ class RemoteEndpointCLI:
     async def _write_file(self, path: str, content: str) -> None:
         # Double-quote (NOT shlex.quote) so the remote shell expands $HOME; content
         # rides stdin so it needs no escaping. `path` is a controlled config path.
-        rc, out, err = await ssh_exec(self.target, f'cat > "{path}"', stdin=content)
+        check = self._node_check(self.steps_on_node) if self.steps_on_node else ""
+        rc, out, err = await ssh_exec(self.target, f'{check}cat > "{path}"', stdin=content)
+        if check:
+            self._raise_if_wrong_node(rc, err)
         if rc != 0:
             raise RuntimeError(f"remote write {path} failed: {(err or out).strip()}")
 
@@ -1184,13 +1247,17 @@ class RemoteEndpointCLI:
         return await self._await_endpoint_id(name), host, addr
 
     async def _start_once(self, name: str) -> tuple[int, str, str]:
+        check = self._node_check(self.steps_on_node) if self.steps_on_node else ""
         inner = (
-            f"{self._env_prefix()}globus-compute-endpoint start {shlex.quote(name)} "
+            f"{check}{self._env_prefix()}globus-compute-endpoint start {shlex.quote(name)} "
             "--detach && echo HPCB_HOST=$(hostname -f) "
             "&& echo \"HPCB_ADDR=$(echo \"$SSH_CONNECTION\" | awk '{print $3}')\" "
             "&& echo \"HPCB_NODE=$(uname -n)\""
         )
-        return await ssh_exec(self.target, inner, login=True, timeout=_BOOTSTRAP_SSH_S)
+        rc, out, err = await ssh_exec(self.target, inner, login=True, timeout=_BOOTSTRAP_SSH_S)
+        if check:
+            self._raise_if_wrong_node(rc, err)
+        return rc, out, err
 
     def _start_failed(self, rc: int, out: str, err: str, probe: PidFile | None = None) -> RuntimeError:
         """The error for a start that failed for good. Its own words, LAST — never the login shell's startup lines
@@ -1374,10 +1441,11 @@ class RemoteEndpointCLI:
             return  # not a plain UUID -> don't build a remote glob from it
         # endpoint_id is a validated UUID (no shell metacharacters); the glob expands remotely, and
         # `rm -f` is silent when it matches nothing (a clean endpoint).
+        check = self._node_check(self.steps_on_node) if self.steps_on_node else ""   # (another node: nothing done)
         try:
             await ssh_exec(
                 self.target,
-                f'rm -f "$HOME"/.globus_compute/uep.{endpoint_id}.*/daemon.pid',
+                f'{check}rm -f "$HOME"/.globus_compute/uep.{endpoint_id}.*/daemon.pid',
                 timeout=_TEARDOWN_SSH_S,
             )
         except Exception:  # noqa: BLE001 - cleanup must never break teardown
@@ -2371,6 +2439,21 @@ class SlurmFacility:
         return report
 
     async def provision(self, hpc: Profile) -> EndpointHandle:
+        """`_provision`, its steps checking the node in their own commands when the target is pinned and its node known
+        (`RemoteEndpointCLI.steps_on_node`; review round 1 of #386, S1): a pin that lands elsewhere — a load-balanced
+        address — raises WrongLoginNode before anything is changed there."""
+        cli = self.cli
+        target = getattr(cli, "target", None)
+        checks = hasattr(cli, "steps_on_node") and _is_pinned(target) and bool(getattr(cli, "login_node", None))
+        if checks:
+            cli.steps_on_node = self.profile.endpoint_name
+        try:
+            return await self._provision(hpc)
+        finally:
+            if checks:
+                cli.steps_on_node = None
+
+    async def _provision(self, hpc: Profile) -> EndpointHandle:
         # Idempotent: reuse a running endpoint; configure only if it doesn't exist yet
         # (re-configuring an existing one raises ConfigExists).
         name = self.profile.endpoint_name
@@ -2575,13 +2658,24 @@ class SlurmFacility:
         target = getattr(self.cli, "target", None)
         ssh_kept = (shlex.join(target.control_argv("exit"))
                     if target is not None and getattr(target, "control_dir", None) else "")
+        # what of the endpoint is still on its login node, read after the steps — only once the manager is known
+        # stopped and its record removed, only over a shared connection already open on that node, its command checking
+        # the node again (`RemoteEndpointCLI.footprint`; review round 1 of #386, F3): never a new login, never another
+        # node's processes said of this one. Not read: nothing is said.
+        left = None
+        read = getattr(self.cli, "footprint", None)
+        if stopped is True and deleted and not delete_error and callable(read):
+            try:
+                left = await read(endpoint_id)
+            except Exception:  # noqa: BLE001 - a footprint is said only as read
+                left = None
         error = "" if stopped else said_end(err or "")
         if stopped is False and not (shutting_down or stuck) and not getattr(self.cli, "login_node", None):
             error += (" — no login node is recorded for this endpoint (it was started before hpc-bridge recorded "
                       "one), so hpc-bridge cannot tell whether this ssh reached the node its manager runs on; on a "
                       "login pool behind a load balancer a stop sent to another node fails this way")
         return {"stopped": stopped, "deleted": deleted, "credentials_wiped": wiped, "ssh_kept": ssh_kept,
-                "ssh_failed": False, "error": error,
+                "ssh_failed": False, "error": error, **({"footprint": left} if left is not None else {}),
                 "delete_error": delete_error, **({"record_error": record_error} if record_error else {}),
                 **({"credentials_unknown": True} if seed_unknown else {}),
                 # how long after its stop the manager was last read running, whether gce said it signalled it, whether

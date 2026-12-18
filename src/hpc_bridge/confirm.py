@@ -438,9 +438,9 @@ def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[s
 def _login_runner_for(row: dict[str, Any]) -> Callable[[str], str]:   # pragma: no cover - needs the live endpoint
     """The swarm's endpoint's free login shape, from the user's terminal (a Globus Compute task, as the server's)."""
     from .runner import GlobusRunner
-    from .shapes import shape_config
+    from .shapes import plain_login_config
 
-    runner = GlobusRunner(str(row["endpoint_id"]), user_endpoint_config=shape_config("login"), timeout=120.0)
+    runner = GlobusRunner(str(row["endpoint_id"]), user_endpoint_config=plain_login_config(), timeout=120.0)
 
     def run(cmd: str) -> str:
         res = runner.submit(cmd).result(timeout=180)

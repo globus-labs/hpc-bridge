@@ -91,8 +91,10 @@ def test_wrap_hardens_permissions_and_persists_state():
     assert "umask 077" in w  # .cwd/.env created 0600, dir 0700
     assert f"mkdir -p {sd}" in w
     assert f"{sd}/.cwd" in w and f"{sd}/.env" in w
-    assert f"pwd >| {sd}/.cwd" in w
-    assert f">| {sd}/.env 2>/dev/null" in w  # env persisted (`>|`: a noclobber the command set never stops it)
+    # persisted through files of the wrapper's own, renamed into place (`>|`: a noclobber the command set never stops
+    # them; the rename: a wrapper killed mid-write never leaves a cut .env — review round 1 of #386, K1)
+    assert f"pwd >| {sd}/.cwd.hb$$" in w and f"mv -f {sd}/.cwd.hb$$ {sd}/.cwd" in w
+    assert f">| {sd}/.env.hb$$ 2>/dev/null" in w and f"mv -f {sd}/.env.hb$$ {sd}/.env" in w
 
 
 def test_wrap_first_call_defaults_into_session_dir():

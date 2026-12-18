@@ -76,6 +76,80 @@ installed plugin only when that version changes); git tags mark releases.
   earlier of the open on qstat's clock and on this machine's, so it holds if either clock is right. Once a running job
   checks the clock, only what ran since the open counts, as before. The notice says why finished jobs count until
   then. An ended job in the budget's figures carries `clock_unchecked` when it was counted this way.
+- **Esc on a login-node command stops it, and a cancel never queues behind it** (the value-study pilot of 2026-12-16,
+  product finding 1 — T4 of arm B failed both times; review round 1 of #386; vault `Modules/session_shell.md`,
+  `server.md`, `shapes.md`, `Planned/Value hypotheses - pilot 2026-12.md`; proof `tests/test_login_stop_on_cancel.py`,
+  fake-cluster cell `agentic/fakecluster/bin/login_stop_cell.py`). Old → new:
+  - the agent watched a batch job with a long `run_shell(shape="login")` loop; the user pressed Esc; the call ended
+    but the loop ran on (#175 keeps a cancelled call's command running, tracked), and the login shape had ONE worker,
+    so the `scancel` sent next — even from a session of its own — queued behind the loop and the job ran to DONE →
+    the login shape runs **two workers** (`shapes.LOGIN_WORKERS`): one for an agent command, one more so hpc-bridge's
+    own short commands (a cancel's scancel/qdel, the stop's release, the meter's read, the stop below) never wait
+    behind it. A session is still one shell: its cwd and env live in files, and the server never sends a second
+    command to a session whose first still runs. (Two agent commands running at once can still take both: logged.)
+  - nothing could stop the loop → **a login-node command stops with its call**: a client cancel (Esc, a client
+    timeout) of an agent's `run_shell(shape="login")` sends `session_shell.stop_command` on the free worker, in
+    hpc-bridge's reserved control session (`server._stop_cancelled`). It stops ONLY that command: the wrapper leaves
+    its pid in the command's own results dir, and the stop kills that process only while it is this user's and its
+    command line carries that command's random key, then its process tree — frozen first, TERM, KILL after 3 s (10 s
+    for a scheduler client, `salloc`/`srun`, whose allocation it may otherwise leave billing: a KILL of one is said)
+    for what ignored it; every process-table read capped. A read that fails says so — never "gone" while it runs (FAILED
+    before the TERM, nothing killed; PARTIAL after it: "some may still be running"), the wrapper is never left frozen,
+    and a process that left the tree while frozen is resumed (review round 2). What the command starts while it ends —
+    a TERM handler's child — is tracked and ended too: under the tree as it appears, and (every command carries its
+    own key in its environment, `__hb_stopkey`) one reparented out of it, found through /proc; off Linux, a stop
+    whose processes outlived the TERM says PARTIAL rather than claim nothing was left (review round 3). A stop that
+    outlives its own 20 s sync-wait on a loaded node is polled for its verdict within its 60 s bound. A command still queued when its call was cancelled ends at
+    once, having run nothing (a stop marker). One that had ended its command and was persisting the session is left
+    to finish (it writes its status first; the stop reads it again with the wrapper frozen), and the session's cwd
+    and env are persisted through files renamed into place, so a stopped or killed wrapper never leaves a cut `.env`
+    (review round 1, K1: a 20000-line .env had read 0 lines). A command that `exec`ed itself is never killed (it
+    cannot be proven the command's) and is said as maybe still running. Every answer naming the task says what the
+    stop did. A command on a billed block still runs on when its call is cancelled (#175, unchanged); a held hand
+    submit (reach) is never stopped mid-adoption.
+  - review round 1 after the merge with main (proof `tests/test_pilot_findings_r1.py`): the stop KILLs the wrapper
+    last and says its verdict after, so the command's result came back first and the answer that claimed it said
+    only "hpc-bridge is stopping it" — never a KILLed `salloc`'s "an allocation it held may bill", nor PARTIAL → a
+    poll reads such a task only once its stop has its verdict (within the stop's bound). A process that `exec`ed in
+    its TERM handler read as gone (it was tracked by pid and command line) and ran on behind a DONE → tracked by pid
+    and start time, so it is KILLed after the grace. On Linux, what a daemon the command detached before the stop
+    started while the stop ran inherited the command's key and was KILLed → what descends from such a daemon is left,
+    as the daemon is. A footprint not read was said "Hpc-bridge's own processes…" → "hpc-bridge".
+  - **upgrading:** the login shape's config changed, so the web service starts a NEW login user endpoint for it. An
+    endpoint stood up before keeps its old one-worker login user endpoint running beside it, and a login user
+    endpoint never exits by itself (no idle exit on the login node): it stays until the endpoint restarts. To clear
+    it: `teardown_endpoint`, then `connect_facility` (the footprint below counts it as a second user endpoint until
+    then). The env-build user endpoint and the bare login runners (a swarm's endpoint seen from elsewhere, a
+    reattach's probe, the confirm screen: `shapes.plain_login_config`) keep one worker, so they are the same ones as
+    before. An older hpc-bridge process
+    still bound to the endpoint keeps sending to the old one; two hpc-bridge processes on one endpoint can now run
+    commands of the same session at once (the server keeps one command a session only within its own process).
+- **After a one-time code, `login_shell` rides the shared connection — where it reaches the endpoint's node** (the
+  pilot, product finding 2; review round 1 of #386, S1; vault `Modules/facility-remote.md`, `connect.md`; proof
+  `tests/test_one_master_after_preauth.py`). Old → new: `complete_preauth` opened the ControlMaster for the alias
+  (`login`), the bring-up pinned the login node it started on (`login02.hpcb.test`, a HostName override), and
+  OpenSSH's `%C` hashes the HostName — another socket, so `login_shell` opened a new connection and met the second
+  factor again → a pinned target with no shared connection of its own rides the ALIAS's master, mux only, when that
+  master is open and reaches the endpoint's own login node — asked each time (`RemoteEndpointCLI.alias_master_on_node`:
+  the control dir is shared by every hpc-bridge process, and another session's master for the alias may sit on another
+  node). Otherwise the pin keeps its own socket, as before (a round-0 version shared the alias's socket outright, and
+  a pin then rode another session's master to the wrong node). A bring-up on a pin checks the node in each of its
+  steps (`list`, the pid-file sweep, the config writes, `start`: `steps_on_node`), so a pin that lands elsewhere
+  changes nothing there.
+- **hpc-bridge states its own login-node footprint as measured** (the pilot's H9 and product finding 4: the agent said
+  "a small process" was left while 8–12 were; review round 1 of #386, F1–F3; vault `Modules/footprint.md`; proof
+  `tests/test_login_footprint.py`). New `login_footprint` (`LoginFootprint`: the node, the endpoint's processes by role
+  — manager, user endpoints, interchanges, worker pools and their processes, launch shells — and the commands running
+  there, with `words` to repeat) on the answers that matter: the login node up (`connect_facility`,
+  `ensure_endpoint_up(shape="login")`), `status` (no id), `stop_endpoint` ("Left on the login node: …") and
+  `teardown_endpoint` (read after it). One `ps` on the node over the free login shape, sent only while a login worker
+  is free and bounded to 4 s (the `ps` itself capped at 3 s; a cut read says nothing, never 0) — never bringing the
+  shape up, never a sign-in — and held for a minute, a failed read too; its words say how old the read is ("read 40 s
+  ago"), and a stop says only a read made during it as what it left; `status` never waits for one ("not read just now", and a read for the next answer), and the stop's keeps to
+  what is left of its budget. The teardown's rides only a shared connection already open on the endpoint's node,
+  checking the node again — never a new login. Where a read was possible and none came back, the answer says it was
+  not read. The skill tells the agent to repeat those words and never estimate; its own "a free login-node process"
+  is now "processes".
 
 ## 0.1.36 — 2026-12-17 — stewards and node telemetry on by default; tool calls a person can read; Perlmutter, Aurora, Sophia and DeltaAI join the registry; terms in the allocation's own unit
 
