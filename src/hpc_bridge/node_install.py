@@ -147,16 +147,19 @@ def install_cmd(cfg: dict[str, Any], *, python: bool = False) -> str:
             '|| { echo "HPCB_CP_FAILED cannot create $d"; exit 0; }; '
             # one install at a time per facility home (two collects, or a restart's resend, never race on a build or
             # the switch): where the login node has flock (util-linux), the second waits for the first — at most an
-            # install task's own ceiling, as envs' builds wait (by then the first was killed) — then finds it whole
+            # install task's own ceiling, as envs' builds wait — then finds it whole. It may give way (the first is
+            # not always killed by then): a build is whole only with its marker and its python, and the prune never
+            # touches a build in progress (`_SWITCH_VENV`)
             f'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w {_lock_s()} 9; '
-            # the venv: unless the link's build is this one, this build's directory (unless whole already), then the
-            # switch
-            f't={shlex.quote(venv_tag())}; v={venv_dir()}; '
-            'if [ "$(cat "$d/venv/.ready" 2>/dev/null)" != "$t" ]; then '
-            'if [ "$(cat "$d/$v/.ready" 2>/dev/null)" != "$t" ]; then '
+            # the venv: unless the link names this build, whole, this build's directory (unless whole already: built
+            # again where it is not, a build that lost its files included), then — once it is whole — the switch
+            f't={shlex.quote(venv_tag())}; v={venv_dir()}; {_WHOLE}'
+            'if ! whole "$d/venv"; then '
+            'if ! whole "$d/$v"; then '
             'u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
             f"{{ printf %s '{c64}' | base64 --decode | gzip -dc > \"$d/constraints.txt\" && {{ {build}; }}; }} "
             '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '
+            'whole "$d/$v" || { echo "HPCB_CP_FAILED the counterpart venv is not whole (see $d/venv.log)"; exit 0; }; '
             f'{_SWITCH_VENV}fi; '
             # the node program only once its venv is whole and in use
             f'{_SHA_OF_CP}; '
@@ -170,32 +173,47 @@ def install_cmd(cfg: dict[str, Any], *, python: bool = False) -> str:
             f'{PRUNE_JOBS}echo HPCB_CP_READY')
 
 
+KEEP_BUILD_DAYS = 7   # a venv build out of use (the link switched away from it) is kept this long: what a steward
+                      # started under it (pinned to it: counterpart.pin_venv) may still run from; as PRUNE_JOBS's 7 days
+
+# A build is whole only with its marker (this build's tag) AND an executable python: a marker alone survives a prune
+# cut short after bin/ went, or a concurrent install's prune of a build in progress that uv then half recreates
+# (review round 2 of steward hardening). Checked on the link (a broken build in use heals) and on this build's own
+# directory, before building and again before the switch.
+_WHOLE = 'whole() { [ "$(cat "$1/.ready" 2>/dev/null)" = "$t" ] && [ -x "$1/bin/python" ]; }; '
 # The venv's switch to this build ($v, built whole): a directory an older install left as `venv` itself moved aside
 # first (to venv-0); the link replaced by a rename (GNU `mv -T`: atomic, so `venv` is never missing), else (BSD) by
-# `ln -sfn`; then every build but this one and the one before ($p) removed. A running steward keeps its own build's
-# files (counterpart.pin_venv), so the one before stays while a steward may still run from it.
+# `ln -sfn`; the build it leaves ($p) marked out of use from now (its `.ready` touched). Then a build is pruned only if
+# it is neither this one nor the one before AND has been out of use for KEEP_BUILD_DAYS — a running steward keeps its
+# own build's files (counterpart.pin_venv) — or, with no `.ready`, has not changed for as long (a build in progress,
+# another install's, is never touched); its `.ready` goes first, so a prune cut short never leaves a build marked whole.
 _SWITCH_VENV = ('p=$(readlink "$d/venv" 2>/dev/null); if [ -z "$p" ] && [ -e "$d/venv" ]; then p=venv-0; '
                 'rm -rf "$d/venv-0" && mv "$d/venv" "$d/venv-0" '
                 '|| { echo "HPCB_CP_FAILED the counterpart venv not switched"; exit 0; }; fi; '
                 'rm -f "$d/venv.new"; ln -s "$v" "$d/venv.new" && { mv -T "$d/venv.new" "$d/venv" 2>/dev/null '
                 '|| { rm -f "$d/venv.new"; ln -sfn "$v" "$d/venv"; }; } '
                 '|| { echo "HPCB_CP_FAILED the counterpart venv not switched"; exit 0; }; '
-                'for o in "$d"/venv-*; do case "${o##*/}" in "$v"|"$p") ;; *) rm -rf "$o";; esac; done; ')
+                '[ -z "$p" ] || [ ! -e "$d/$p/.ready" ] || touch "$d/$p/.ready"; '
+                'for o in "$d"/venv-*; do case "${o##*/}" in "$v"|"$p") ;; *) m="$o/.ready"; [ -e "$m" ] || m="$o"; '
+                f'[ -z "$(find "$m" -maxdepth 0 -mtime +{KEEP_BUILD_DAYS} 2>/dev/null)" ] '
+                '|| { rm -f "$o/.ready"; rm -rf "$o"; };; esac; done; ')
 
 
 def home_ready(rel: str, tag: str) -> dict[str, bool]:
     """On a facility endpoint's block (a function task, sent as its source: self-contained): whether the facility
     home's node program venv is whole AND built for this build — ~/`rel`/venv/.ready, which install_cmd writes last,
-    holds `tag` (the server's `venv_tag()`; any other marker is a venv the next install builds again). CHECKED ONLY:
-    nothing is written, nothing built, so a block too small to build it may ask (stewards' check-only lay-down: PR
-    #383's review round 2, F2)."""
+    holds `tag` (the server's `venv_tag()`; any other marker is a venv the next install builds again), and its python
+    is there (install_cmd's `whole`). CHECKED ONLY: nothing is written, nothing built, so a block too small to build
+    it may ask (stewards' check-only lay-down: PR #383's review round 2, F2)."""
     import os
 
+    venv = os.path.join(os.path.expanduser("~"), rel, "venv")
     try:
-        with open(os.path.join(os.path.expanduser("~"), rel, "venv", ".ready")) as fh:
-            return {"ready": bool(tag) and fh.read().strip() == tag}
+        with open(os.path.join(venv, ".ready")) as fh:
+            marked = bool(tag) and fh.read().strip() == tag
     except OSError:
         return {"ready": False}
+    return {"ready": marked and os.access(os.path.join(venv, "bin", "python"), os.X_OK)}
 
 
 # a block's steward keeps its log and marker under jobs/<its job's id> (stewards.snippet): pruned after 7 days; and

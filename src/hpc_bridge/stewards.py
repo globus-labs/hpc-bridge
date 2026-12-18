@@ -449,7 +449,7 @@ async def _new_mailbox(app: AppCtx, kind: str, wait_s: float) -> str:
     except Exception:
         _breaker_failed(loc)
         raise
-    loc.exchange_failures = 0
+    loc.exchange_failures, loc.exchange_skip_until = 0, 0.0   # closed: count and cool-down (review round 2)
     return box
 
 

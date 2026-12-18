@@ -201,11 +201,18 @@ def test_home_ready_reads_what_the_venv_was_built_for_and_writes_nothing(tmp_pat
     assert node_install.home_ready(NH, tag) == {"ready": False}
     assert not (tmp_path / NH).exists()
     marker = tmp_path / NH / "venv" / ".ready"
-    marker.parent.mkdir(parents=True)
+    _python(marker.parent)                                             # whole: its python too (review round 2)
     for text, ready in (("", False), ("academy-py==0.9.0 0123456789abcdef\n", False), (tag + "\n", True)):
         marker.write_text(text)
         assert node_install.home_ready(NH, tag) == {"ready": ready}, text
-    assert sorted(p.name for p in (tmp_path / NH).rglob("*")) == [".ready", "venv"]
+    assert sorted(p.name for p in (tmp_path / NH).rglob("*")) == [".ready", "bin", "python", "venv"]
+
+
+def _python(venv: Path) -> None:
+    """A stand-in python in `venv` (a plain file of the test's own, executable): what makes a marked venv whole."""
+    (venv / "bin").mkdir(parents=True, exist_ok=True)
+    (venv / "bin" / "python").write_text("#!/bin/sh\nexit 0\n")
+    (venv / "bin" / "python").chmod(0o755)
 
 
 @pytest.mark.parametrize(("marker", "said"), [(None, "started"), ("", "started"), ("old", "started"),
@@ -218,7 +225,7 @@ def test_a_facility_lay_down_says_ready_only_for_this_builds_venv(tmp_path, monk
         monkeypatch.delenv(k, raising=False)
     tag = node_install.venv_tag()
     if marker is not None:
-        (tmp_path / NH / "venv").mkdir(parents=True)
+        _python(tmp_path / NH / "venv")
         (tmp_path / NH / "venv" / ".ready").write_text({"tag": tag + "\n", "old": "academy-py==0.9.0 0\n"}.get(marker,
                                                                                                                ""))
     got = counterpart.lay_down(NH, "", None, "true", "", "", tag)

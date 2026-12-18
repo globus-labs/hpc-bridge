@@ -17,8 +17,9 @@ installed plugin only when that version changes); git tags mark releases.
   background build, which a block under 4 GB never runs (`small_install`). It is built BESIDE the venv in use, in a
   directory of its own (`venv-<id>`); the home's `venv` becomes a link, switched to the new build only once it is whole,
   and the node program is replaced only after that. So a build that fails or is cut short leaves the working venv and
-  its node program as they were, and the build before is kept for any steward still running from it (each pins its own
-  build's files at start). The build takes a constraints file (`src/hpc_bridge/node_constraints.txt`, `-c`):
+  its node program as they were. A build counts as whole only with its marker and its python (a broken one heals), and
+  an older build is kept for 7 days after it goes out of use (`node_install.KEEP_BUILD_DAYS`) for any steward still
+  running from it (each pins its own build's files at start). The build takes a constraints file (`src/hpc_bridge/node_constraints.txt`, `-c`):
   academy-py and every dependency of it at the version `uv.lock` pins, which is what CI tests.
   `scripts/node_constraints.py` generates it from the lock, and a test fails until it is regenerated after a `uv lock`
   that moves them. **Format change:** every existing facility home's venv (an empty marker, a real `venv` directory) is

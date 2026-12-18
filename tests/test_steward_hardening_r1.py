@@ -25,6 +25,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -136,10 +137,13 @@ def _other_build(monkeypatch, n: int) -> None:
 
 
 def test_a_further_build_prunes_all_but_the_current_one_and_the_one_before(tmp_path, monkeypatch):
+    """…of the builds out of use for KEEP_BUILD_DAYS (review round 2: tests/test_steward_hardening_r2.py)."""
     home, env = _home(tmp_path)
     d = _as_0_1_36_left_it(home)
     _install(tmp_path, env)
     first = node_install.venv_dir()
+    t = time.time() - (node_install.KEEP_BUILD_DAYS + 1) * 86400
+    os.utime(d / "venv-0" / ".ready", (t, t))                           # out of use a week and a day
     _other_build(monkeypatch, 1)
     out = _install(tmp_path, env)
     second = node_install.venv_dir()

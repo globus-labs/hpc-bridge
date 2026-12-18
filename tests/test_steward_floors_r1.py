@@ -404,7 +404,9 @@ def test_home_ready_checks_and_writes_nothing(tmp_path, monkeypatch):
     rel, tag = node_install.COUNTERPART_DIR, node_install.venv_tag()
     assert node_install.home_ready(rel, tag) == {"ready": False}
     assert not (tmp_path / rel).exists()
-    (tmp_path / rel / "venv").mkdir(parents=True)
+    (tmp_path / rel / "venv" / "bin").mkdir(parents=True)
+    (tmp_path / rel / "venv" / "bin" / "python").write_text("#!/bin/sh\nexit 0\n")   # whole: its python too
+    (tmp_path / rel / "venv" / "bin" / "python").chmod(0o755)
     (tmp_path / rel / "venv" / ".ready").write_text(tag + "\n")
     assert node_install.home_ready(rel, tag) == {"ready": True}
 

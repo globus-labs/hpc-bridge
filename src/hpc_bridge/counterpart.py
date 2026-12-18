@@ -2035,9 +2035,10 @@ def lay_down(rel: str, text: str, expires_at: float | None, cmd: str, sha: str =
                 os.close(fd)
             os.replace(tmp, target)
         out["credential"] = "0600"
-    try:
+    try:   # whole, as the install's `whole` reads it: this build's marker and its python
         with open(os.path.join(d, "venv", ".ready")) as fh:
             ready = bool(tag) and fh.read().strip() == tag
+        ready = ready and os.access(os.path.join(d, "venv", "bin", "python"), os.X_OK)
     except OSError:
         ready = False
     script = os.path.join(d, "install.sh")
@@ -2858,8 +2859,8 @@ def pin_venv() -> None:
     (`venv-<id>`: hpc_bridge.node_install.install_cmd), and Python reaches a venv's packages through the path it was
     started by (sys.prefix is the link's path): an install that switched the link to a new build would hand this
     running process's later imports that build's files. So every path under sys.prefix is pinned to the directory the
-    link names now; the install keeps the build before the current one, so a running steward's files stay. Never
-    raises (unpinned, as before)."""
+    link names now; the install keeps a build for KEEP_BUILD_DAYS after the link leaves it (and the one before the
+    current one always), so a running steward's files stay. Never raises (unpinned, as before)."""
     try:
         pre = sys.prefix
         real = os.path.realpath(pre)

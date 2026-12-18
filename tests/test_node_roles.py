@@ -84,7 +84,8 @@ def test_the_shipped_file_refuses_an_unknown_role_before_it_reads_anything(tmp_p
 # (step 4); then steward hardening — the venv built with the constraints, marked with what it was built for
 # (node_install.venv_tag), and (its review round 1) built BESIDE the one in use in a directory of its own
 # (node_install.venv_dir), the `venv` link switched to it only once it is whole, builds but this one and the one before
-# pruned, and the node program written only after that. The gzip payloads are computed (zlib builds differ).
+# pruned, and the node program written only after that; (review round 2) whole meaning its marker AND its python, and
+# a build pruned only once out of use for KEEP_BUILD_DAYS. The gzip payloads are computed (zlib builds differ).
 SHIPPED = b"# the shipped program\n"
 CONSTRAINTS = b"academy-py==1.0.0 ; python_full_version >= '3.11'\n"
 CFG_PLAIN = "eyJleGNoYW5nZSI6ICJodHRwczovL2V4Y2hhbmdlLmV4YW1wbGUuaW52YWxpZCJ9"
@@ -109,21 +110,27 @@ def _pinned(cfg64: str, proxy: str | None) -> str:
             'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w 777 9; '
             # the venv: this build's tag and directory (the stand-in constraints' hashes)
             "t='academy-py==1.0.0 589245ead41e7aa1'; v=venv-451347bac1a1; "
-            'if [ "$(cat "$d/venv/.ready" 2>/dev/null)" != "$t" ]; then '
-            'if [ "$(cat "$d/$v/.ready" 2>/dev/null)" != "$t" ]; then '
+            # whole: its marker AND its python (review round 2)
+            'whole() { [ "$(cat "$1/.ready" 2>/dev/null)" = "$t" ] && [ -x "$1/bin/python" ]; }; '
+            'if ! whole "$d/venv"; then '
+            'if ! whole "$d/$v"; then '
             'u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
             f"{{ printf %s '{packed(CONSTRAINTS)}' | base64 --decode | gzip -dc > \"$d/constraints.txt\" && "
             f"{{ {build}; }}; }} "
             '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '
+            'whole "$d/$v" || { echo "HPCB_CP_FAILED the counterpart venv is not whole (see $d/venv.log)"; exit 0; }; '
             # the switch, once it is whole: an older install's `venv` directory moved aside, the link renamed into
-            # place, builds but this one and the one before pruned
+            # place, the build it leaves marked out of use, and builds out of use for a week pruned (round 2)
             'p=$(readlink "$d/venv" 2>/dev/null); if [ -z "$p" ] && [ -e "$d/venv" ]; then p=venv-0; '
             'rm -rf "$d/venv-0" && mv "$d/venv" "$d/venv-0" '
             '|| { echo "HPCB_CP_FAILED the counterpart venv not switched"; exit 0; }; fi; '
             'rm -f "$d/venv.new"; ln -s "$v" "$d/venv.new" && { mv -T "$d/venv.new" "$d/venv" 2>/dev/null '
             '|| { rm -f "$d/venv.new"; ln -sfn "$v" "$d/venv"; }; } '
             '|| { echo "HPCB_CP_FAILED the counterpart venv not switched"; exit 0; }; '
-            'for o in "$d"/venv-*; do case "${o##*/}" in "$v"|"$p") ;; *) rm -rf "$o";; esac; done; fi; '
+            '[ -z "$p" ] || [ ! -e "$d/$p/.ready" ] || touch "$d/$p/.ready"; '
+            'for o in "$d"/venv-*; do case "${o##*/}" in "$v"|"$p") ;; *) m="$o/.ready"; [ -e "$m" ] || m="$o"; '
+            '[ -z "$(find "$m" -maxdepth 0 -mtime +7 2>/dev/null)" ] '
+            '|| { rm -f "$o/.ready"; rm -rf "$o"; };; esac; done; fi; '
             # the node program, only then
             f"{check}printf %s '{packed(SHIPPED)}' | base64 --decode | gzip -dc > \"$d/counterpart.py.new\" "
             '&& mv "$d/counterpart.py.new" "$d/counterpart.py"; fi; '
@@ -176,8 +183,10 @@ def test_the_install_answers_ready_only_with_the_shipped_file_in_place(tmp_path,
     cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid"})
     home = tmp_path / "home"
     d = home / node_install.COUNTERPART_DIR
-    (d / "venv").mkdir(parents=True)
-    (d / "venv" / ".ready").write_text(node_install.venv_tag() + "\n")   # built for this build: nothing is built
+    (d / "venv" / "bin").mkdir(parents=True)                             # whole for this build: nothing is built
+    (d / "venv" / "bin" / "python").write_text("#!/bin/sh\nexit 0\n")    # (a stand-in, a plain file of this test's)
+    (d / "venv" / "bin" / "python").chmod(0o755)
+    (d / "venv" / ".ready").write_text(node_install.venv_tag() + "\n")
     path = os.environ["PATH"]
     if case == "cut_short":
         packed = re.search(r"printf %s '([A-Za-z0-9+/=]+)' \| base64 --decode \| gzip -dc > \"\$d/counterpart\.py\.new\"",
