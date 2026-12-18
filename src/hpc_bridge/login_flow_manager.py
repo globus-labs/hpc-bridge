@@ -22,6 +22,10 @@ class CapturingLocalServerManager:
 
         class _Manager(LocalServerLoginFlowManager):
             _server = None
+            declined: str | None = None   # Globus redirected back with an OAuth `error` (a decline): its code
+
+            def _note_declined(self, error: str) -> None:
+                self.declined = error[:80] or "error"
 
             def _get_authorize_url(self, auth_parameters, redirect_uri):
                 url = super()._get_authorize_url(auth_parameters, redirect_uri)
@@ -40,6 +44,8 @@ class CapturingLocalServerManager:
                     RedirectHTTPServer,
                 )
 
+                manager = self
+
                 class _QuietHandler(RedirectHandler):
                     def log_message(self, format, *args):  # noqa: A002 - BaseHTTPRequestHandler's signature
                         return None
@@ -55,6 +61,8 @@ class CapturingLocalServerManager:
                             self.send_response(404)
                             self.end_headers()
                             return
+                        if "code" not in q:   # Globus's own answer: the browser works, the user declined (#399 r1)
+                            manager._note_declined(q["error"][0])
                         super().do_GET()
 
                 server = RedirectHTTPServer(
@@ -87,25 +95,30 @@ class CapturingLocalServerManager:
         )
 
 
-def paste_flow_url() -> tuple[str, object]:
+def paste_flow_url(*, exchange: bool = False) -> tuple[str, object]:
     """Start a native-app auth-code flow whose redirect is Globus's own 'copy this code' page. Returns
-    (authorize_url, client) — the client holds the PKCE verifier needed to exchange the code."""
+    (authorize_url, client) — the client holds the PKCE verifier needed to exchange the code. `exchange`: the
+    optional consent for the stewards' exchange (login.required_scopes), asked as the login's identity where one is
+    stored (`session_required_identities`, as the browser flow asks it: login.LoginFlow._login_kwargs)."""
     import globus_sdk
     from globus_compute_sdk.sdk.auth.globus_app import DEFAULT_CLIENT_ID
 
-    from .login import required_scopes
+    from .login import login_identity, required_scopes
 
-    scopes = [s for rs in required_scopes().values() for s in rs]
+    scopes = [s for rs in required_scopes(exchange=exchange).values() for s in rs]
     client = globus_sdk.NativeAppAuthClient(DEFAULT_CLIENT_ID)
     client.oauth2_start_flow(requested_scopes=scopes, refresh_tokens=True)
-    return client.oauth2_get_authorize_url(), client
+    ident = login_identity() if exchange else None
+    return (client.oauth2_get_authorize_url(session_required_identities=[ident]) if ident
+            else client.oauth2_get_authorize_url()), client
 
 
-def store_paste_tokens(client, code: str) -> None:
+def store_paste_tokens(client, code: str, *, exchange: bool = False) -> None:
     """Exchange a pasted one-time code and store the tokens where the Compute SDK (and the seeding)
     read them. Prefer the app's VALIDATING storage (it enforces the SDK's unchanging-identity check,
     so a paste login as a different Globus identity is refused like a browser login would be);
-    fall back to the raw SQLite storage only if the SDK's private attribute isn't there."""
+    fall back to the raw SQLite storage only if the SDK's private attribute isn't there. `exchange`: the code is the
+    optional exchange consent's (its app's scope set validates it)."""
     from globus_compute_sdk.sdk.auth.token_storage import get_token_storage
 
     from .login import _default_app_factory
@@ -113,7 +126,7 @@ def store_paste_tokens(client, code: str) -> None:
     token_response = client.oauth2_exchange_code_for_tokens(code)
     storage = None
     try:
-        app = _default_app_factory(None)
+        app = _default_app_factory(None, exchange=True) if exchange else _default_app_factory(None)
         # the VALIDATING storage first (unchanging-identity / scope checks), the raw one only as a fallback (B-01)
         storage = getattr(app, "token_storage", None) or getattr(app, "_token_storage", None)
     except Exception:  # noqa: BLE001

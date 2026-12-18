@@ -24,13 +24,12 @@ for nothing extra; those redirects are the facility's policy, enforced by Globus
 ## What you are consenting to
 
 The minimum the Globus Compute software itself asks for: permission to submit compute tasks under
-your identity, plus your Globus identity information. One more consent page, for the **Academy
-exchange**, lets the steward beside each job and block report through it ([The steward beside your
-work](stewards.md)). If you logged in before stewards were on by default, your first login check after
-the upgrade asks you to log in once more for that page alone; with `HPC_BRIDGE_STEWARDS=0` it is not
-asked. Globus consent is all-or-nothing: declining that page stores no login, so every call keeps asking for
-one; to use hpc-bridge without stewards, set `HPC_BRIDGE_STEWARDS=0` and restart instead. hpc-bridge does not
-ask for file transfer, search, or any other Globus service.
+your identity, plus your Globus identity information. That is the whole login. One more consent page,
+for the **Academy exchange** that the steward beside each job and block reports through, is optional and
+asked separately, the first time a steward is about to start ([The steward beside your
+work](stewards.md)). Declining it, or ignoring it, leaves your login as it was: hpc-bridge works as
+before, without stewards. With `HPC_BRIDGE_STEWARDS=0` it is never asked. hpc-bridge does not ask for
+file transfer, search, or any other Globus service.
 
 ## Paste mode
 

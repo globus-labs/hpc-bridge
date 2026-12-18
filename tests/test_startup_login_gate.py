@@ -58,14 +58,17 @@ def sdk_login(monkeypatch, tmp_path):
     monkeypatch.setattr(requests.Session, "send", trap("an HTTP request"))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", trap("a subprocess"))
     monkeypatch.setattr(subprocess, "Popen", trap("a subprocess"))
-    monkeypatch.setattr(login, "_default_app_factory", lambda manager: _StoredApp(required=True))
+    monkeypatch.setattr(login, "_default_app_factory", lambda manager, **_kw: _StoredApp(required=True))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     return reached
 
 
-def _no_login_flow():
-    """The server's login flow on a machine with no stored login (paste mode: no browser is opened)."""
-    return _flow(_StoredApp(required=True))
+def _no_login_flow(*, exchange: bool = False):
+    """The server's login flow on a machine with no stored login (paste mode: no browser is opened) — and, with
+    `exchange`, the stewards' optional consent's flow the server also builds."""
+    flow = _flow(_StoredApp(required=True))
+    flow.exchange = exchange
+    return flow
 
 
 def _start(monkeypatch, route: str):
@@ -450,7 +453,7 @@ def test_with_a_stored_login_the_client_is_built_as_before(sdk_login, monkeypatc
         def __init__(self, *a, **k):
             built.append(("Executor", a, k))
 
-    monkeypatch.setattr(login, "_default_app_factory", lambda manager: _StoredApp())
+    monkeypatch.setattr(login, "_default_app_factory", lambda manager, **_kw: _StoredApp())
     monkeypatch.setattr(globus_compute_sdk, "Client", _Client)
     monkeypatch.setattr(globus_compute_sdk, "Executor", _Executor)
     _builders()[name]()

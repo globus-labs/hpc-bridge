@@ -2432,8 +2432,9 @@ def _steward_world(tmp_path, on: bool):
 
 def test_with_the_flag_as_this_run_sets_it_a_job_and_its_status_reach_no_network(tmp_path, monkeypatch):
     # R4 made meaningful: submit_job and status through the real server with stewards as config.stewards() says. On,
-    # with no exchange token (this run's scratch Globus store holds no login), placement falls back to `consent`: the
-    # job's script and its answers are the flag-off ones, nothing reaches the exchange, and no socket is opened.
+    # with no exchange token (this run's scratch Globus store holds no login), placement falls back to
+    # `no_exchange_consent`: the job's script and its answers are the flag-off ones (a world with no consent flow asks
+    # nothing), nothing reaches the exchange, and no socket is opened.
     import asyncio
     import socket
     from pathlib import Path
@@ -2465,7 +2466,7 @@ def test_with_the_flag_as_this_run_sets_it_a_job_and_its_status_reach_no_network
     assert out.phase == "queued" and st.phase == "running", (out.notice, st.notice)
     box = batch.ledger_of(w.app).steward_box("job", out.job.job_id)
     if on:
-        assert box is not None and (box["mailbox"], box["why_none"]) == (None, "consent"), box
+        assert box is not None and (box["mailbox"], box["why_none"]) == (None, "no_exchange_consent"), box
     else:
         assert box is None
     script = (Path(w.app.scratch_root) / "jobs" / out.job.job_id / "job.sh").read_text()

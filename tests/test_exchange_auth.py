@@ -222,7 +222,7 @@ async def test_with_no_token_the_server_s_reads_try_nothing_and_never_log_in(tmp
                                  "host": "c001", "job": "1001", "scheduler": "slurm"}, now - 20)
     assert await stewards.read(app, "job", ref) is False
     box = app.ledger.steward_box("job", ref)
-    assert box["read_at"] is None and box["read_error"] == "not read: no exchange token here (consent)"
+    assert box["read_at"] is None and box["read_error"] == "not read: no exchange token here (no_exchange_consent)"
     assert await stewards.ask(app, "job", ref) == {}
     assert await telemetry.read_once(app) == 0
     app.ledger.update_job(ref, state="done")

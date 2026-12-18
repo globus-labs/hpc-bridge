@@ -402,15 +402,14 @@ def main(argv: list[str] | None = None) -> int:
         # Facility metadata needs an identity: the curator's own Globus login. Never let a missing/expired login (or a
         # web-service hiccup building the client) kill the run — the other checks still matter, and say why.
         try:
-            from functools import partial
-
             from globus_compute_sdk import Client
 
-            from ..login import LoginFlow, _default_app_factory
+            from ..login import LoginFlow
 
-            # the Compute and Auth scopes alone, which `globus-compute-endpoint login` gives and the facility checks
-            # need — never the stewards' exchange scope (the review of #390): the remedy below then fixes what it says
-            if LoginFlow(app_factory=partial(_default_app_factory, stewards=False)).login_required():
+            # the Compute and Auth scopes alone (hpc-bridge's own login: never the stewards' optional exchange scope),
+            # which `globus-compute-endpoint login` gives and the facility checks need: the remedy below fixes what it
+            # says (the review of #390)
+            if LoginFlow().login_required():
                 pre.append(Finding("*", "facility", "fail",
                                    "login: no valid Globus login in the SDK's store — facility endpoints not checked; "
                                    "run `globus-compute-endpoint login` (or any hpc-bridge login) interactively"))

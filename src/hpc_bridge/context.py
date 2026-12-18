@@ -733,6 +733,15 @@ class AppCtx:
     # What a Globus login that landed while a call waited for it (login_gate._login_for) says — who it landed as — on
     # that call's answer (login_gate.take_landed; "" once said).
     login_landed: str = ""
+    # The OPTIONAL consent for the stewards' exchange (vault `Planned/Stewards.md` §8, B): a second login of its own
+    # (LoginFlow(exchange=True)), never part of `login_flow`'s. Asked once per server, by the first placement that found
+    # no exchange token (login_gate.ask_exchange_consent: `exchange_asked`), or by authenticate(stewards=True); what
+    # that ask says rides the answer of the call that placed (`exchange_note`, login_gate.take_consent_note; "" once
+    # said).
+    # None ⇒ never asked (hermetic tests); lifespan installs the real one.
+    exchange_flow: LoginFlow | None = None
+    exchange_asked: bool = False
+    exchange_note: str = ""
     # The SSH target a connect_facility just refused with needs_preauth (facility id, target): what
     # complete_preauth(code) opens the shared connection for. Cleared once opened.
     pending_preauth: tuple[str, Any] | None = None

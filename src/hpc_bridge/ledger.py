@@ -751,8 +751,9 @@ create index if not exists node_sample_by_at on node_sample (at);
 # evidence never writes a job, block, campaign or envelope row.
 # - steward_box: one per record a steward was considered for — `kind` job | block | campaign, `ref` job.id |
 #   '<block.endpoint_id>/<block.request>' | campaign.id. `mailbox`: the record's on the exchange (null: no steward,
-#   and `why_none` says why: unreachable | small | consent | token_short | installing | install_failed | mailbox |
-#   not_rendered | small_install; `array`, before step 6, when an array job got none). `exchange`: the URL it lives
+#   and `why_none` says why: unreachable | small | no_exchange_consent | token_short | installing | install_failed |
+#   mailbox | not_rendered | small_install; `array`, before step 6, when an array job got none; `consent` before
+#   2026-12-17, for no_exchange_consent). `exchange`: the URL it lives
 #   on. `read_at`: our last read of it that succeeded (our clock); `read_error`: why the last read failed, cleared by a
 #   success.
 #   `closed_at`: it and its stewards' mailboxes terminated.

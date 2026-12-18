@@ -77,7 +77,7 @@ sys.addaudithook(_gc_audit)
 # their mailboxes — and the unit tier reaches neither the hosted Academy exchange (exchange.DEFAULT_URL) nor Globus (its
 # Auth refreshes the exchange's token; Compute; Search), for them or for anything else. PREVENTED: a name lookup of one
 # of them in this process is refused by the audit hook below with the resolver's own error (socket.gaierror), which
-# every client reads as no network: a placement then answers "no steward" (`consent`, `mailbox`), the path vault
+# every client reads as no network: a placement then answers "no steward" (`no_exchange_consent`, `mailbox`), the path vault
 # `Planned/Stewards.md` R2 makes first-class. DETECTED: each refused lookup is recorded with its test, and the session
 # fails at its end (`_never_the_hosted_services`). A test that needs an exchange serves Academy's own on 127.0.0.1
 # (tests/test_steward_exchange.py), which is never refused.

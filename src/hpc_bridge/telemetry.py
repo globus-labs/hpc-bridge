@@ -968,7 +968,7 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
 # why a record has no steward (steward_box.why_none), in the page's words
 _NO_STEWARD = {"unreachable": "its facility's compute nodes cannot reach the exchange",
                "small": "too small to carry one (the footprint rule)",
-               "consent": "no exchange token here (the login holds no consent for it)",
+               "no_exchange_consent": "no exchange token here (the optional consent for it was not given)",
                "token_short": "the exchange token would not last its walltime",
                "installing": "the node program was still being installed", "install_failed": "the install failed",
                "mailbox": "its mailbox could not be made", "not_rendered": "its facility's template cannot carry one",

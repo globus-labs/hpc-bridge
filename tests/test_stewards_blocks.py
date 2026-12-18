@@ -564,10 +564,10 @@ async def test_no_steward_is_first_class_the_config_is_the_flag_off_one(monkeypa
     off = await _confirmed(monkeypatch, _SlurmWire(), on=False, hub=hub)
     off_uec, off_built = dict(_uec(off)), _built(off)
     Ledger.open()._con.execute("delete from block")
-    on = await _confirmed(monkeypatch, _SlurmWire(), on=True, hub=hub, token=False)   # no exchange token: consent
+    on = await _confirmed(monkeypatch, _SlurmWire(), on=True, hub=hub, token=False)   # no exchange token
     on_uec = _uec(on)
     n = on_uec["hpcb_block"]
-    assert Ledger.open().steward_box("block", f"{EID}/{n}")["why_none"] == "consent"
+    assert Ledger.open().steward_box("block", f"{EID}/{n}")["why_none"] == "no_exchange_consent"
     assert stewards.KEY not in on_uec
     same = {k: v for k, v in on_uec.items() if k != "hpcb_block"}
     assert same == {k: v for k, v in off_uec.items() if k != "hpcb_block"}
