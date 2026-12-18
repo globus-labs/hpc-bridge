@@ -185,11 +185,14 @@ what turns them on; it is the watch, and it stays.
   the same way. Node telemetry rides the stewards at its default (on) unless your shell sets `HPC_BRIDGE_TELEMETRY=0`.
   With stewards on, a steward is placed only once the Academy exchange's consent is given: optional in hpc-bridge, a
   second login of its own, apart from hpc-bridge's (vault `Planned/Stewards.md` §8, B).
-- **The consent.** A sweep with stewards on runs nothing while your token store lacks hpc-bridge's login or that
-  consent: without it no steward is placed, so none would be heard. The dry run says whether it does, and gives the
-  one command to run in your own terminal: `python -m live.run --globus-login`. That is hpc-bridge's own login, then
-  the exchange's consent, each only when missing, and a browser opens Globus's consent page
-  (`authenticate(stewards=True)` in a session asks the consent too).
+- **The consent, current.** Before any sweep the runner checks that hpc-bridge's login and, with stewards on, that
+  consent are each CURRENT, by a real refresh of their tokens, never only that a token is stored (the maintainer's
+  decision, 2026-12-17; `run.globus_state`). One that is missing, or that Globus refuses to refresh (revoked, or
+  expired unused), and the sweep runs nothing: without the consent no steward is placed, so none would be heard. The
+  dry run says where each stands, and gives the one command to run in your own terminal:
+  `python -m live.run --globus-login`. It asks again only what is not current — hpc-bridge's own login, the
+  exchange's consent, or both — and a browser opens Globus's consent page (`authenticate(stewards=True)` in a session
+  asks the consent too).
 - **The bill.** Each block's dry-run line says what the stewards do to it: nothing, but a one-core block's partition
   block memory where hpc-bridge's rate rule shows it billed the same (`steward_checks.bill_words`). The caps and the
   month's ledger read hpc-bridge's own terms, which include it.

@@ -1395,7 +1395,7 @@ def sweep_world(tmp_path, monkeypatch):
         monkeypatch.setattr(server, name, _guard(violations, name, getattr(server, name)))
     monkeypatch.setattr(swarm, "open_swarm", _guard(violations, "open_swarm", swarm.open_swarm))
     monkeypatch.setattr(pool, "open_campaign", _guard(violations, "open_campaign", pool.open_campaign))
-    monkeypatch.setattr(run, "globus_login_required", lambda: False)
+    monkeypatch.setattr(run, "globus_state", lambda: {"login": ("works", None)})   # never the real token store
     monkeypatch.setattr(run, "keep_awake", lambda: False)   # no real caffeinate from a test
     # each facility's worker runs here, where the fakes are (a worker process would reach the real hpc-bridge);
     # tests/live_fake_worker.py starts real worker processes with fakes of their own
@@ -1573,9 +1573,10 @@ def test_only_and_levels_beyond_runs_are_checked(sweep_world, capsys):
 @SWEEP
 def test_no_globus_login_stops_before_anything(sweep_world, monkeypatch, capsys):
     w = sweep_world
-    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    monkeypatch.setattr(run, "globus_state", lambda: {"login": ("missing", None)})
     assert run.main(w["args"], ask=lambda p: "", clock=lambda: NOW) == 2
-    assert "Globus" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Globus" in out and "--globus-login" in out
     assert not w["hpcb"].calls and not (w["tmp"] / "results").exists()
 
 

@@ -6,7 +6,8 @@ With `--stewards` the runner sets HPC_BRIDGE_STEWARDS=1 for every hpc-bridge cal
 product's default: on, unless `--no-stewards`), the way the product reads it: once, at server start
 (`server.STEWARDS`; the runner's session, `HpcBridge.new_app`, reads `config.stewards`); the exchange's consent,
 optional and asked apart from the login (`LoginFlow(exchange=True)`, Stewards.md §8, B), is what lets them be heard
-(`run.globus_login_required`). Each route that passes `runs` is then also watched (`Witness`):
+(`run.globus_state`: each checked current by a real refresh). Each route that passes `runs` is then also watched
+(`Witness`):
 
 1. **The block's steward** (`watch_block`, once the block ran its command): its placement as the ledger records it
    (`steward_box`: a mailbox, or why none — `small`, `unreachable`, `not_rendered`, `installing` …); where placed, its

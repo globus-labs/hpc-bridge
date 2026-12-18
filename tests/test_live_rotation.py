@@ -30,6 +30,9 @@ T0 = 1_797_000_000.0      # the test's wall clock at the start
 NATIVE = "77654500"
 AGENT = "0b1f3a2e-0000-4000-8000-00000000a6e8"
 H = 3600.0
+# stand-ins for run.globus_state (each part checked current by a real refresh; tests/test_train_c_live_consents.py)
+CURRENT = {"login": ("works", None), "consent": ("works", None)}
+STALE_CONSENT = {"login": ("works", None), "consent": ("expired", None)}
 
 
 def _job_terms(**over: Any) -> Any:
@@ -310,7 +313,7 @@ def cli(tmp_path, monkeypatch):
               *run.OVERRIDES):
         monkeypatch.setenv(k, "")
     monkeypatch.setattr(server, "STEWARDS", True)   # as a fresh process reads it after the check set it
-    monkeypatch.setattr(run, "globus_login_required", lambda: False)
+    monkeypatch.setattr(run, "globus_state", lambda: dict(CURRENT))   # never the real token store
     monkeypatch.setattr(run, "ssh_view", lambda host: (set(), set()))
     args = ["--manifest", str(tmp_path / "facilities.yaml"), "--local", str(tmp_path / "facilities.local.yaml"),
             "--root", str(tmp_path / "root"), "--ssh-control-dir", str(tmp_path / "cm")]
@@ -318,7 +321,7 @@ def cli(tmp_path, monkeypatch):
 
 
 def test_the_dry_run_says_the_job_the_cap_the_month_and_the_consent(cli, capsys, monkeypatch):
-    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    monkeypatch.setattr(run, "globus_state", lambda: dict(STALE_CONSENT))
     assert rotation.main([*cli["args"], "--dry-run"]) == rotation.EXIT_OK
     out = capsys.readouterr().out
     assert "shared, 1 core, 23:00:00, account c********" in out and "cis999111" not in out
@@ -330,7 +333,7 @@ def test_the_dry_run_says_the_job_the_cap_the_month_and_the_consent(cli, capsys,
 def test_it_runs_nothing_without_the_consent_or_with_its_stewards_off(cli, capsys, monkeypatch):
     from hpc_bridge import server
 
-    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    monkeypatch.setattr(run, "globus_state", lambda: dict(STALE_CONSENT))
     assert rotation.main([*cli["args"], "--yes"], spawn_awake=lambda: False) == rotation.EXIT_REFUSED
     assert "Nothing was run." in capsys.readouterr().out
     monkeypatch.setattr(server, "STEWARDS", False)

@@ -474,11 +474,12 @@ def main(argv: list[str] | None = None, *, clock: Callable[[], dt.datetime] = la
           f"{held + worst:g} SU"
           + (f" — past the runner's {runs.MONTHLY_CAP:g} a month: a runs sweep's {FACILITY} blocks this month are "
              "refused once it is booked (run them first)" if held + worst > runs.MONTHLY_CAP else ""))
-    print(run.consent_line(root))
+    gstate = run.globus_state()   # the login and the exchange's consent, each checked current by a real refresh
+    print(run.consent_line(root, gstate))
     if a.dry_run:
         print("--dry-run: nothing remote was touched.")
         return EXIT_OK
-    if run.globus_login_required():
+    if run.not_current(gstate):
         print("Nothing was run.")
         return EXIT_REFUSED
     lock = _take_lock(root)

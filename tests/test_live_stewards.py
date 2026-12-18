@@ -29,6 +29,15 @@ if str(REPO) not in sys.path:   # `live` is a top-level folder of the checkout, 
 
 from live import connects, manifest, run, runs, steward_checks, workers  # noqa: E402
 
+
+def _globus(*, login: str = "works", consent: str = "works") -> Any:
+    """A stand-in for `run.globus_state` (never the real token store): each part's verdict, the consent only with
+    stewards on, as the runner reads it (tests/test_train_c_live_consents.py drives the real one over fake flows)."""
+    def state() -> dict[str, tuple[str, str | None]]:
+        return {"login": (login, None), **({"consent": (consent, None)} if run.stewards_on() else {})}
+    return state
+
+
 JOB = "77654321"          # the block's job
 TINY = "77654400"         # the stewards sweep's job
 AGENT = "0b1f3a2e-0000-4000-8000-00000000a6e7"
@@ -743,7 +752,7 @@ def cli(tmp_path, monkeypatch):
               *run.OVERRIDES):
         monkeypatch.setenv(k, "")
     monkeypatch.setattr(run, "keep_awake", lambda: False)
-    monkeypatch.setattr(run, "globus_login_required", lambda: False)
+    monkeypatch.setattr(run, "globus_state", _globus())
     monkeypatch.setattr(workers, "START", workers.InThisProcess)
 
     def refused(*a: Any, **kw: Any) -> None:
@@ -791,7 +800,7 @@ def test_stewards_needs_the_runs_level_and_keeps_its_results_local(cli, capsys):
 
 
 def test_a_stewards_dry_run_says_each_block_its_job_the_spend_and_the_consent(cli, capsys, monkeypatch):
-    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    monkeypatch.setattr(run, "globus_state", _globus(consent="missing"))
     assert run.main([*cli["args"], "--stewards", "--dry-run"], ask=lambda p: "") == run.EXIT_OK
     out = capsys.readouterr().out
     assert "hpc-bridge's stewards ON (--stewards: each route watched through them)" in out
@@ -809,7 +818,7 @@ def test_a_plain_dry_run_has_the_products_stewards_on_and_says_what_they_do_to_e
     """The runner tests what ships: stewards on unless --no-stewards (the maintainer's shell does not decide it). With
     them on, each runs block says its steward and its bill — the stewards add nothing to it but a partition's block
     memory at the same rate — and the consent the exchange's scope needs; no job is run without --stewards."""
-    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    monkeypatch.setattr(run, "globus_state", _globus(consent="missing"))
     monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "0")   # dropped: the runner's default is the product's
     assert run.main([*cli["args"], "--dry-run"], ask=lambda p: "") == run.EXIT_OK
     out = capsys.readouterr().out
@@ -823,7 +832,7 @@ def test_a_plain_dry_run_has_the_products_stewards_on_and_says_what_they_do_to_e
 
 
 def test_no_stewards_turns_them_off_and_cannot_be_asked_with_stewards(cli, capsys, monkeypatch):
-    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    monkeypatch.setattr(run, "globus_state", _globus(consent="missing"))
     assert run.main([*cli["args"], "--no-stewards", "--dry-run"], ask=lambda p: "") == run.EXIT_OK
     out = capsys.readouterr().out
     assert "hpc-bridge's stewards OFF (--no-stewards)" in out
@@ -835,7 +844,7 @@ def test_no_stewards_turns_them_off_and_cannot_be_asked_with_stewards(cli, capsy
 
 
 def test_a_stewards_sweep_without_the_consent_runs_nothing(cli, capsys, monkeypatch):
-    monkeypatch.setattr(run, "globus_login_required", lambda: True)
+    monkeypatch.setattr(run, "globus_state", _globus(consent="missing"))
     assert run.main([*cli["args"], "--stewards"], ask=lambda p: "") == run.EXIT_REFUSED
     out = capsys.readouterr().out
     assert "--globus-login" in out and "Nothing was run." in out and out.count("Consent once") == 1
@@ -885,11 +894,17 @@ def test_a_workers_outcome_carries_its_steward_evidence_back_as_json(tmp_path):
 
 def test_globus_login_is_hpc_bridges_own_and_only_ever_the_maintainers_to_run():
     class Flow:
+        app_factory = object()   # a test's flow: no real identity read (login_gate.consent_state)
+
         def __init__(self, required: list[bool], mode: str = "browser", state: str = "done") -> None:
             self.required, self.mode, self.state, self.error = required, mode, state, None
 
         def login_required(self) -> bool:
             return self.required.pop(0)
+
+        def check_stored_login(self, *, force_refresh: bool = False) -> tuple[str, None]:
+            assert force_refresh   # current, by a real refresh (tests/test_train_c_live_consents.py)
+            return "works", None
 
         def start(self) -> Any:
             return types.SimpleNamespace(mode=self.mode, login_url="https://auth.globus.org/x")
@@ -905,7 +920,7 @@ def test_globus_login_is_hpc_bridges_own_and_only_ever_the_maintainers_to_run():
 
     said: list[str] = []
     assert run.globus_sign_in(stewards=True, flow=Flow([False]), consent=Flow([False]), out=said.append) == run.EXIT_OK
-    assert said == ["Your Globus login already holds everything this sweep needs: nothing to do."]
+    assert said == ["Your Globus login and consents are current, everything this sweep needs: nothing to do."]
     assert run.globus_sign_in(stewards=True, flow=Flow([True, False]), consent=Flow([True, False]),
                               out=said.append) == run.EXIT_OK
     assert any("Academy exchange" in s for s in said)
@@ -923,27 +938,3 @@ def test_globus_login_is_hpc_bridges_own_and_only_ever_the_maintainers_to_run():
     tree = ast.parse((LIVE / "run.py").read_text())
     callers = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "globus_sign_in"]
     assert len(callers) == 1
-
-
-def test_the_sweeps_globus_check_reads_the_exchange_consent_apart_and_only_with_stewards_on(monkeypatch):
-    """The exchange's consent is a login of its own since #399 (vault Planned/Stewards.md §8, B), never in hpc-bridge's
-    login: a sweep with stewards on reads both stores, one with them off the login's alone. Fakes only: no store read."""
-    from hpc_bridge import login
-
-    held = {False: True, True: False}   # the login stored; the exchange's consent not
-
-    class Flow:
-        def __init__(self, exchange: bool = False) -> None:
-            self.exchange = exchange
-
-        def login_required(self) -> bool:
-            return not held[self.exchange]
-
-    monkeypatch.setattr(login, "LoginFlow", Flow)
-    monkeypatch.setattr(run, "stewards_on", lambda: True)
-    assert run.globus_login_required() is True
-    monkeypatch.setattr(run, "stewards_on", lambda: False)
-    assert run.globus_login_required() is False
-    held[True] = True
-    monkeypatch.setattr(run, "stewards_on", lambda: True)
-    assert run.globus_login_required() is False
