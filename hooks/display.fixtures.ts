@@ -73,7 +73,7 @@ export const ANSWERS = {
       "content": [
         {
           "type": "text",
-          "text": "{\n  \"summary\": \"polaris · compute block provisioning — allocating on debug · at most 0.17 NH\",\n  \"status\": \"provisioning\",\n  \"block_state\": \"provisioning\",\n  \"session_spend\": 0.0,\n  \"session_spend_unit\": \"node-hours\",\n  \"endpoint_id\": null,\n  \"partition\": \"debug\",\n  \"account\": null,\n  \"block_job_id\": null,\n  \"spend_stopped\": null,\n  \"block\": {\n    \"facility\": \"polaris\",\n    \"queue\": \"debug\",\n    \"queue_source\": \"registry\",\n    \"account\": \"proj\",\n    \"account_source\": \"this_call\",\n    \"account_required\": false,\n    \"account_hint\": null,\n    \"nodes\": 1,\n    \"walltime\": \"00:10:00\",\n    \"walltime_source\": null,\n    \"max_node_hours\": 0.17,\n    \"compute_only\": false,\n    \"whole_node\": null,\n    \"cores_per_node\": null,\n    \"memory_gb\": null,\n    \"memory_default\": false,\n    \"gpus_per_node\": null,\n    \"usable_cpus\": null,\n    \"cores_asked\": null,\n    \"memory_share_mb\": null,\n    \"memory_share_known\": false,\n    \"size_source\": null,\n    \"size_why\": null,\n    \"max_charge\": null,\n    \"charge_basis\": null,\n    \"derived_from\": null,\n    \"charge_unit\": null,\n    \"env\": null,\n    \"quick_partition\": null\n  },\n  \"notice\": \"Provisioning a compute block on debug.\",\n  \"preauth_command\": null,\n  \"jobs\": [],\n  \"handoffs\": [],\n  \"swarms\": [],\n  \"measured\": null,\n  \"env\": null,\n  \"env_failed\": null\n}"
+          "text": "{\n  \"summary\": \"polaris · compute block provisioning — allocating on debug · at most 0.17 NH\",\n  \"status\": \"provisioning\",\n  \"block_state\": \"provisioning\",\n  \"session_spend\": 0.0,\n  \"session_spend_unit\": \"node-hours\",\n  \"endpoint_id\": null,\n  \"partition\": \"debug\",\n  \"account\": null,\n  \"block_job_id\": null,\n  \"spend_stopped\": null,\n  \"block\": {\n    \"facility\": \"polaris\",\n    \"queue\": \"debug\",\n    \"queue_source\": \"registry\",\n    \"account\": \"proj\",\n    \"account_source\": \"this_call\",\n    \"account_required\": false,\n    \"account_hint\": null,\n    \"nodes\": 1,\n    \"walltime\": \"00:10:00\",\n    \"walltime_source\": null,\n    \"max_node_hours\": 0.17,\n    \"compute_only\": false,\n    \"whole_node\": null,\n    \"cores_per_node\": null,\n    \"memory_gb\": null,\n    \"memory_default\": false,\n    \"gpus_per_node\": null,\n    \"usable_cpus\": null,\n    \"cores_asked\": null,\n    \"memory_share_mb\": null,\n    \"memory_share_known\": false,\n    \"size_source\": null,\n    \"size_why\": null,\n    \"max_charge\": null,\n    \"charge_basis\": null,\n    \"derived_from\": null,\n    \"charge_unit\": null,\n    \"env\": null,\n    \"quick_partition\": null\n  },\n  \"notice\": \"Provisioning a compute block on debug.\",\n  \"preauth_command\": null,\n  \"jobs\": [],\n  \"jobs_elsewhere\": [],\n  \"handoffs\": [],\n  \"swarms\": [],\n  \"measured\": null,\n  \"env\": null,\n  \"env_failed\": null\n}"
         }
       ],
       "structuredContent": {
@@ -121,6 +121,7 @@ export const ANSWERS = {
         "notice": "Provisioning a compute block on debug.",
         "preauth_command": null,
         "jobs": [],
+        "jobs_elsewhere": [],
         "handoffs": [],
         "swarms": [],
         "measured": null,
@@ -137,7 +138,7 @@ export const ANSWERS = {
       "content": [
         {
           "type": "text",
-          "text": "{\n  \"summary\": \"polaris · compute block up on debug · job 1.pbsserver · session 0.42 NH\",\n  \"status\": \"up\",\n  \"block_state\": \"warm\",\n  \"session_spend\": 0.42,\n  \"session_spend_unit\": \"node-hours\",\n  \"endpoint_id\": null,\n  \"partition\": \"debug\",\n  \"account\": null,\n  \"block_job_id\": \"1.pbsserver\",\n  \"spend_stopped\": null,\n  \"block\": null,\n  \"notice\": \"The block is warm.\",\n  \"preauth_command\": null,\n  \"jobs\": [],\n  \"handoffs\": [],\n  \"swarms\": [],\n  \"measured\": null,\n  \"env\": null,\n  \"env_failed\": null\n}"
+          "text": "{\n  \"summary\": \"polaris · compute block up on debug · job 1.pbsserver · session 0.42 NH\",\n  \"status\": \"up\",\n  \"block_state\": \"warm\",\n  \"session_spend\": 0.42,\n  \"session_spend_unit\": \"node-hours\",\n  \"endpoint_id\": null,\n  \"partition\": \"debug\",\n  \"account\": null,\n  \"block_job_id\": \"1.pbsserver\",\n  \"spend_stopped\": null,\n  \"block\": null,\n  \"notice\": \"The block is warm.\",\n  \"preauth_command\": null,\n  \"jobs\": [],\n  \"jobs_elsewhere\": [],\n  \"handoffs\": [],\n  \"swarms\": [],\n  \"measured\": null,\n  \"env\": null,\n  \"env_failed\": null\n}"
         }
       ],
       "structuredContent": {
@@ -155,6 +156,7 @@ export const ANSWERS = {
         "notice": "The block is warm.",
         "preauth_command": null,
         "jobs": [],
+        "jobs_elsewhere": [],
         "handoffs": [],
         "swarms": [],
         "measured": null,
@@ -237,7 +239,7 @@ export const ANSWERS = {
       "content": [
         {
           "type": "text",
-          "text": "{\n  \"summary\": \"polaris · stopped — spend stopped · session 0.42 NH\",\n  \"status\": \"down\",\n  \"block_state\": \"cold\",\n  \"session_spend\": 0.42,\n  \"session_spend_unit\": \"node-hours\",\n  \"endpoint_id\": null,\n  \"partition\": null,\n  \"account\": null,\n  \"block_job_id\": null,\n  \"spend_stopped\": true,\n  \"block\": null,\n  \"notice\": \"Stopped; spend stopped.\",\n  \"preauth_command\": null,\n  \"jobs\": [],\n  \"handoffs\": [],\n  \"swarms\": [],\n  \"measured\": null,\n  \"env\": null,\n  \"env_failed\": null\n}"
+          "text": "{\n  \"summary\": \"polaris · stopped — spend stopped · session 0.42 NH\",\n  \"status\": \"down\",\n  \"block_state\": \"cold\",\n  \"session_spend\": 0.42,\n  \"session_spend_unit\": \"node-hours\",\n  \"endpoint_id\": null,\n  \"partition\": null,\n  \"account\": null,\n  \"block_job_id\": null,\n  \"spend_stopped\": true,\n  \"block\": null,\n  \"notice\": \"Stopped; spend stopped.\",\n  \"preauth_command\": null,\n  \"jobs\": [],\n  \"jobs_elsewhere\": [],\n  \"handoffs\": [],\n  \"swarms\": [],\n  \"measured\": null,\n  \"env\": null,\n  \"env_failed\": null\n}"
         }
       ],
       "structuredContent": {
@@ -255,6 +257,7 @@ export const ANSWERS = {
         "notice": "Stopped; spend stopped.",
         "preauth_command": null,
         "jobs": [],
+        "jobs_elsewhere": [],
         "handoffs": [],
         "swarms": [],
         "measured": null,

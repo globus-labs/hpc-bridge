@@ -842,7 +842,12 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   "job": [("cancel_requested", "integer default 0"), ("unheld", "integer default 0"),
                           ("hand", "text"),
                           ("env", "text"),   # block environments: the env its job.sh activates (as a batch's)
-                          ("blocks", "integer")],   # batch phase 3a: a campaign's reservation, its pool's max_blocks
+                          ("blocks", "integer"),   # batch phase 3a: a campaign's reservation, its pool's max_blocks
+                          # the walltime bound (jobs.ran_out_at, #368 review round 1): when any reading last saw it
+                          # running, the scheduler's own time limit as last read, whether its script asked no requeue,
+                          # and when squeue's listing revived a job the bound had ended (cleared by a sacct/qstat read)
+                          ("live_seen_at", "real"), ("limit_s", "real"), ("no_requeue", "integer default 0"),
+                          ("revived_at", "real")],
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
                   # last call, the job's start (stime), and where a

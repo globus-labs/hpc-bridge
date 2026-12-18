@@ -486,7 +486,8 @@ class JobInfo(BaseModel):
     times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
     its walltime), unlisted (a job its cancel found the scheduler lists no more, with nothing in the accounting yet:
     state ENDED — whether the cancel or the job itself ended it is not known —, held as last read, or at its worst case
-    when never read), none (not read yet)."""
+    when never read), walltime (a job submitted no-requeue, last seen running, whose time limit has run out since, with
+    no reading to say how it ended: state ENDED, unconfirmed, held as last read — #368), none (not read yet)."""
 
     job_id: str
     native_id: str | None = None
@@ -832,7 +833,8 @@ class EndpointStatus(_OmitsNullReason):
     # endpoint, the block left running (the notice names the command that ends it). None: unknown, or no block.
     block_job_id: str | None = None
     # stop_endpoint / teardown_endpoint: is the spend stopped? True ONLY when an SSH stop's cancel was confirmed
-    # (`down`). False: a block may still bill — a facility endpoint left one running or a check of ours queued there
+    # (`down`) — on the facility stopped: another facility's jobs of ours are `jobs_elsewhere`, still counted (#368).
+    # False: a block may still bill — a facility endpoint left one running or a check of ours queued there
     # (never True on a facility endpoint: nothing here can cancel its block), the stop was refused, a command of
     # ours is still out on an endpoint that reads offline (`draining`, nothing released: it may still run on a block
     # already submitted), or a check or command of ours is still pending on an endpoint that reads offline (its state
@@ -854,6 +856,11 @@ class EndpointStatus(_OmitsNullReason):
     # scheduler id, state and what it can still bill. needs_confirmation asks jobs="cancel"|"keep"; a stop or a teardown
     # that kept them, or whose cancel is not confirmed, names them here (draining, never down).
     jobs: list[JobInfo] = Field(default_factory=list)
+    # stop_endpoint: Jobs-mode jobs of ours on ANOTHER facility than the one stopped, which no call here can end (#368)
+    # — each with how it ends (connect_facility to its facility, then cancel), still counted, never said stopped. A
+    # stop's `status`, `spend_stopped` and `jobs` speak for its own facility alone: `down` with this list non-empty
+    # means nothing of ours bills THERE, never that all spending stopped.
+    jobs_elsewhere: list[JobInfo] = Field(default_factory=list)
     # stop_endpoint / teardown_endpoint while an endpoint handoff (export_handoff, batch phase 2b) of this endpoint is
     # unexpired, or its canary is still out: each one. On an endpoint hpc-bridge stood up, needs_confirmation asks
     # handoffs="cancel"|"keep"; a stop that kept one names it (draining). On a facility endpoint it is only named.

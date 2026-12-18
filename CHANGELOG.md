@@ -5,6 +5,62 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Changed
+- **Every Jobs-mode job.sh asks no rerun: `#SBATCH --no-requeue`, `#PBS -r n`** (#393 review round 1, 2026-12-16;
+  vault `Modules/jobs.md`). Slurm's `JobRequeue` defaults to 1 and PBS's `Rerunable` to y, so a node failure or a
+  preemption reran a submit_job job under the same id, billing a second walltime past the worst case its terms and
+  envelope hold (an understatement, logged 2026-12-15). Now such a job ends there, as a swarm's already did, and the
+  worst case holds; a user who wants a rerun submits again. The ledger records it per job (`no_requeue`), which the
+  walltime bound below reads. **A PBS array stays rerunnable** (no `-r n`, `no_requeue` 0): OpenPBS and PBS Pro's
+  qsub refuse a non-rerunable array ("qsub:  cannot submit non-rerunable Array Job"), so with `-r n` every PBS array
+  was refused (#393 review round 2; `jobs.asks_no_requeue`; the fake PBS now refuses the pair as qsub does). Its
+  rerun may still bill past its worst case (vault Follow-ups). The ledger's job table gains `live_seen_at`, `limit_s`,
+  `no_requeue` and `revived_at` (added on open).
+
+### Fixed
+- **A job seen running past its time limit reads ended or past its walltime; a stop on one facility is no longer
+  held from `down` by another facility's jobs** (#368's last comment, 2026-12-16; #367 and the rest of #368 were fixed
+  in 0.1.36; vault `Modules/jobs.md`, `meter.md`, `models.md`, `display.md`, `earlier.md`; skill
+  `driving-hpc`; proof `tests/test_issues_368_367.py`).
+  Old → new:
+  - Crux jobs with 6 h and 8 h walltimes, last read `RUNNING` on 11 December, still read `RUNNING`, "up to 8–33
+    node-hours more", on the 16th → a job seen running cannot run past one time limit after it was last seen so —
+    counted from the latest sighting by ANY reading (sacct, qstat or squeue: `live_seen_at`), the larger of the
+    walltime asked and the scheduler's own limit as last read (`limit_s`, an extension), plus the scheduler's kill
+    grace (120 s, the rule a block's record closes by), with no scheduler read (`jobs.ran_out_at`, `end_ran_out`). A
+    job whose job.sh asked no requeue (below) is then `ended` (unconfirmed; `meter_source` `walltime`): "has ended
+    (unconfirmed): it was last read 5 d 0 h ago as running, and its time limit has run out since, so it bills nothing
+    more; up to 32 node-hours is held until the accounting lists it", and a stop no longer counts it. A job that may
+    rerun (submitted before this) is never ended on the bound: it reads "past its walltime, unconfirmed: not read
+    since 2026-12-11T…Z", never "more", and stays live and counted — a stop on its facility asks for it with that
+    reason, offers its cancel and stays `draining` until a reading confirms. Either keeps its full walltime held until
+    a reading settles it (the envelope's room never grows on the bound). A squeue listing a job the bound ended
+    revives it (queued when squeue says PENDING) and keeps the bound off until a sacct/qstat reading. Only a
+    submit_job job of one task last read `RUNNING`: a queued, held or suspended job, an array and an adopted job have
+    no such bound. A suspension, or a site's OverTimeLimit past the grace, would run past it (vault Follow-ups).
+    (#393 review round 1: the bound had counted from the last sacct/qstat reading alone, so after squeue listed the
+    job RUNNING, one squeue timeout ended it and a stop answered `down`, `spend_stopped` true, with no scancel; a
+    revive on a PENDING listing read phase running; a job that may rerun was ended on the bound.)
+  - a squeue that did not answer (`HPCB_SQUEUE_RC` non-zero) read as "lists nothing" → unread (`meter.SchedView.
+    live_read`): a job sacct does not list stays live in the reading, and the jobs hpc-bridge did not start are
+    counted from sacct's rows AND their last count (`jobs._with_last`: a job both list at the larger, never below
+    either source) (#393 review round 1; round 2: the tick had kept the last count alone and dropped every job sacct
+    had just listed, so a new envelope's first reading counted none of the user's jobs — cap 330, the user's own
+    320-unit job: a 16-unit submit_job was queued at 16.67 held where it must be refused at 336.67; proof
+    `tests/test_issues_368_367_r2.py`).
+  - `stop_endpoint` on Anvil cancelled its block but answered `draining`, `spend_stopped: false`, naming 14 jobs on
+    Polaris and Crux that it cannot cancel — so a stop on any facility could never reach `down` while another
+    facility's meter was unread → a stop's `status`, `spend_stopped` and `jobs` speak for its own facility; another
+    facility's jobs of ours come back in the new `EndpointStatus.jobs_elsewhere`, each with how it ends
+    (`connect_facility` to it, then `cancel`), said as still counted, never as stopped ("Elsewhere, not this stop's to
+    end: N Jobs-mode job(s) of ours on another facility or route (alcf-crux) … This answer's status and spend_stopped
+    are for <facility> alone": a facility's other route has a key of its own, so it is named), and the tool call's
+    headline reads "anvil · stopped — spend stopped here · 8 jobs elsewhere still counted" (`display._stopped`; the
+    display mod's recorded answers carry the new field); a stop with nothing bound, which reaches several endpoints
+    and answers once, keeps each part's list (`earlier._combined`). A job of the stop's own facility that no cancel
+    reaches (a facility endpoint's) still keeps it from `down`. A teardown keeps its old answer for them (`draining`,
+    named in `jobs`; vault Follow-ups).
+
 ## 0.1.36 — 2026-12-17 — stewards and node telemetry on by default; tool calls a person can read; Perlmutter, Aurora, Sophia and DeltaAI join the registry; terms in the allocation's own unit
 
 **Upgrading: stewards and node telemetry are now on by default.** Your first Globus login after upgrading shows ONE

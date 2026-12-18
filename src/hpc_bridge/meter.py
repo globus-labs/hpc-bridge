@@ -259,6 +259,9 @@ class SchedView:
     # the read's times are SHOWN to read true against `clock`: Slurm's always (epochs, no zone); PBS's only where a
     # running job shows it on this read (`_trust_clock`). `window` needs it
     verified: bool = False
+    # what the scheduler lists as live was read: squeue answered (HPCB_SQUEUE_RC 0) — PBS's qstat lists it itself. A
+    # squeue that did not answer is UNREAD, never "it lists nothing" (#368 review round 1)
+    live_read: bool = True
 
 
 def tres(spec: str, key: str) -> float | None:
@@ -352,6 +355,8 @@ def parse_slurm(out: str) -> SchedView:
                 # an epoch (SLURM_TIME_FORMAT=%s); `Unknown` (still live), or any other form, is no end
                 ended_at=_epoch(d.get("End")) if state in _ENDED else None))
     sq = _between(out, SQUEUE_MARK, "HPCB_SQUEUE_RC=") or ""
+    sq_rc = re.search(r"HPCB_SQUEUE_RC=(\d+)", out)
+    v.live_read = sq_rc is not None and sq_rc.group(1) == "0"
     for line in sq.splitlines():
         cols = line.split("|")
         if len(cols) < 2 or not cols[0][:1].isdigit() or cols[1] not in _LIVE_SQUEUE:
@@ -547,6 +552,9 @@ class Reading:
     reason: str | None = None
     counts: dict[str, int] = field(default_factory=dict)
     live: bool = True
+    # the scheduler's own time limit for the job as this read lists it (sacct's TimelimitRaw, qstat's
+    # Resource_List.walltime, squeue's %l) — an extension shows here first; None when it did not say
+    limit_s: float | None = None
 
 
 def _phase_state(states: list[str]) -> str:
@@ -589,13 +597,16 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
     rows = view.rows.get(native) if native else None
     listed = view.live.get(native) if native else None
     if not view.ok or not rows:
-        # sacct (or qstat) did not list it: its full walltime is held — squeue says only whether it is still live
+        # sacct (or qstat) did not list it: its full walltime is held — squeue says only whether it is still live (a
+        # squeue that did not answer says nothing: unread, never "not listed")
         prior = float(job.get("charged") or 0.0)
-        live = listed is not None or (not view.ok and job.get("state") in ("reserved", "submit_unknown", "held",
-                                                                           "queued", "running"))
+        live = listed is not None or ((not view.ok or not view.live_read)
+                                      and job.get("state") in ("reserved", "submit_unknown", "held", "queued",
+                                                               "running"))
+        sq_limit = view.queued.get(native, (None, None))[0] if listed and native else None
         return Reading(prior, max(0.0, worst - prior), listed or (job.get("sched_state") or "UNKNOWN"),
                        "squeue" if listed else "missing", reason=view.reasons.get(native) if native else None,
-                       live=live)
+                       live=live, limit_s=sq_limit)
     charged = committed = 0.0
     counts: dict[str, int] = {}
     states: list[str] = []
@@ -647,7 +658,9 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
     if listed and state not in ("RUNNING", "PENDING"):
         state = "COMPLETING" if listed in ("COMPLETING", "RUNNING") else listed   # cancelled, still on its way out
     live = bool(listed) or state in ("RUNNING", "PENDING", "COMPLETING")
-    return Reading(round(charged, 6), round(committed, 6), state, view.source, exit_code, reason, counts, live)
+    limits = [r.limit_s for r in rows if r.limit_s is not None]
+    return Reading(round(charged, 6), round(committed, 6), state, view.source, exit_code, reason, counts, live,
+                   limit_s=max(limits) if limits else None)
 
 
 def _cpus(r: Row) -> tuple[float, str]:

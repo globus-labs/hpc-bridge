@@ -361,7 +361,10 @@ async def test_red_c_another_facilitys_job_is_named_with_its_way_out_and_never_l
     assert first.status != "needs_confirmation", first                            # nothing here can cancel it
     assert Ledger.open().envelope("env-feedfacefeed")["state"] == "open"          # not this stop's to close
     for st in (first, await server._stop_endpoint(app, jobs="cancel")):
-        assert st.status == "draining" and st.spend_stopped is False and [j.job_id for j in st.jobs] == [jid], st
+        # #368: another facility's job is not this stop's — named in `jobs_elsewhere`, still counted; the stop's own
+        # answer is its facility's (it had been `draining`, spend_stopped false, for as long as that job was listed)
+        assert st.status == "down" and st.spend_stopped is True and st.jobs == [], st
+        assert [j.job_id for j in st.jobs_elsewhere] == [jid] and "still counted" in st.notice, st
         assert "connect_facility to elsewhere" in st.notice and "until it says down" not in st.notice, st.notice
         assert "not in this stop's question" not in st.notice, st.notice
 
@@ -374,8 +377,9 @@ async def test_red_c2_the_stops_question_offers_cancel_only_for_what_it_can_canc
     assert q.status == "needs_confirmation" and 'jobs="cancel"' in q.notice, q
     assert f"Nothing here can cancel {other}" in q.notice, q.notice
     st = await server._stop_endpoint(app, jobs="cancel")
-    assert _cancelled(world, native) and [j.job_id for j in st.jobs] == [other], st
-    assert st.spend_stopped is False and "until it says down" not in st.notice, st.notice
+    # #368: the other facility's job is named apart (`jobs_elsewhere`), still counted; this facility's was cancelled
+    assert _cancelled(world, native) and st.jobs == [] and [j.job_id for j in st.jobs_elsewhere] == [other], st
+    assert "still counted" in st.notice and "until it says down" not in st.notice, st.notice
 
 
 async def test_red_c3_a_stop_whose_cancel_was_refused_says_why_and_spend_is_not_stopped(world, monkeypatch):  # noqa: F811
