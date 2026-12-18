@@ -10,7 +10,9 @@
 2. **A swarm's counterpart samples its node**, as a steward does: at counterpart.json's period, under the same
    opt-out (an install that leaves `telemetry_s` out stops it within a tick), into the swarm's mailbox, once, never
    resent — each sample in a steward's sample's shape plus the swarm and the node's index (`Node.sample_event`,
-   `counterpart.swarm_samples`), every GPU of the node the job's (a swarm holds its nodes whole).
+   `counterpart.swarm_samples`), every GPU of the node the job's (a swarm holds its nodes whole). The sampler runs on
+   the counterpart's event loop and never takes the Node's RLock there (review round 1 of #403, C2: an action holding
+   it froze the whole loop).
 
 Only the standard library and the node program are imported (and tests/test_telemetry_node.py's world), so the file
 also runs in the fake node container (`--noconftest`), as the gate's Linux run does. /sys is a tree under tmp; no
@@ -19,9 +21,12 @@ command is put on any PATH (nvidia-smi is a callable handed in).
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import os
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -280,6 +285,82 @@ async def test_a_sampler_that_raises_is_never_the_counterpart_s_end(tmp_path, fa
     monkeypatch.setattr(s, "sample", broken)
     got = await _loop(n, s, path, until=lambda p: len(p) >= 2)
     assert got and all(e["unknown"] == ["sample"] for e in got)
+
+
+class _Quick:
+    """A stand-in sampler that answers at once: what is measured is the event loop, never the sample."""
+
+    def sample(self, pid, period, whole_node=False):
+        return {"period_s": period, "unknown": []}
+
+
+async def test_a_held_node_lock_never_freezes_the_counterpart_s_event_loop(tmp_path, monkeypatch):
+    """Review round 1 of #403 (C2): the sample's `seq` was taken under the Node's RLock ON THE EVENT LOOP — the lock an
+    action holds while it writes the shared filesystem and starts a command (`run`), kills and waits on commands
+    (`reset`, `_stop`: up to 5 s each), or scans /proc (`renew`, `status`: `running` → `_marked`, which a process in
+    uninterruptible sleep can hang). While one held it, the whole loop froze — Academy's listener and heartbeat, the
+    clock, every answer —, on the lead counterpart too, whose exit ends the job. The sampler now never takes that lock:
+    a loop beside it keeps its beat, and samples keep coming."""
+    monkeypatch.setattr(cp, "until_tick", lambda period, now=None: 0.05)
+    path = _config(tmp_path, 60.0)
+    n = _node(tmp_path, node=0, lead=True)
+    n.telemetry_s = 60.0
+    hold_s = 2.0
+    held = threading.Event()
+
+    def an_action_holding_the_lock() -> None:   # e.g. reset() waiting on a command stuck in D state
+        with n._lock:
+            held.set()
+            time.sleep(hold_s)
+
+    beats: list[float] = []
+    shutdown = asyncio.Event()
+
+    async def heartbeat() -> None:   # stands for Academy's listener, heartbeat and the clock loop, on the same loop
+        while not shutdown.is_set():
+            beats.append(time.monotonic())
+            await asyncio.sleep(0.02)
+
+    pushed: list[dict] = []
+
+    async def push(ev: dict) -> bool:
+        pushed.append(ev)
+        return True
+
+    hb = asyncio.ensure_future(heartbeat())
+    threading.Thread(target=an_action_holding_the_lock, daemon=True).start()
+    assert held.wait(5.0)
+    task = asyncio.ensure_future(cp.swarm_samples(n, push, shutdown, sampler=_Quick(), path=str(path)))
+    await asyncio.sleep(hold_s + 0.5)
+    shutdown.set()
+    await asyncio.wait_for(task, 10.0)
+    await hb
+    gaps = [b - a for a, b in itertools.pairwise(beats)]
+    assert len(pushed) >= 2, pushed                       # sampling went on while the action held the lock
+    assert max(gaps) < 0.5, f"the event loop froze for {max(gaps):.2f} s while an action held the node's lock"
+    assert [e["seq"] for e in pushed] == list(range(2, 2 + len(pushed)))   # one seq each, still
+
+
+def test_the_sample_s_seq_is_never_taken_under_the_node_s_lock(tmp_path):
+    """The same rule without a clock: with the Node's RLock held by another thread, `sample_event` answers at once."""
+    n = _node(tmp_path)
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with n._lock:
+            held.set()
+            release.wait(10.0)
+
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    assert held.wait(5.0)
+    try:
+        t0 = time.monotonic()
+        ev = n.sample_event(BODY)
+        assert ev is not None and time.monotonic() - t0 < 0.5
+    finally:
+        release.set()
+        t.join(5.0)
 
 
 # ---- Linux: the real thing -------------------------------------------------------------------------------------------

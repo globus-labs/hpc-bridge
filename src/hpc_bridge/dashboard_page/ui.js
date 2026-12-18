@@ -192,17 +192,21 @@ function visible(win) {
 }
 /* What bills now, over the live holders only (a job past its walltime since its last reading is in none of it): the
    nodes they hold — reporting, not reporting, not sampled — and their rates, idle time and its accrual, each unit
-   apart (never added across units; a rate not known here is said, never 0). */
+   apart (never added across units; a rate not known here is said, never 0). And what is held against the caps for
+   what bills nothing now: the jobs counted in nothing now (`capUnconfirmed`) and the queued swarms (`capQueued`). */
 function fleetTotals(sums) {
   const t = {live: 0, held: 0, reporting: 0, quiet: 0, notSampled: 0, bill: {}, waste: {}, acc: {}, rateUnknown: 0,
-             unread: 0, capHeld: {}};
+             unread: 0, capHeld: {}, capUnconfirmed: 0, capQueued: 0};
   const add = (o, u, v) => { o[u] = (o[u] || 0) + v; };
   for (const s of sums) {
     const h = s.h;
     if (h.phase === "unread") t.unread++;   // never read: unknown, said apart, in nothing of now
     // the second number: what the spend meter still holds against the caps for the jobs counted in nothing now,
     // until the scheduler confirms how they ended — each in its envelope's own unit
-    if (NOT_NOW.includes(h.phase) && h.capHeld > 0) add(t.capHeld, h.unit, h.capHeld);
+    if (NOT_NOW.includes(h.phase) && h.capHeld > 0) { add(t.capHeld, h.unit, h.capHeld); t.capUnconfirmed++; }
+    // …and a queued swarm's worst case: money held while its job waits, billing nothing yet (the maintainer's
+    // decision, review round 1 of #403) — once: queued is neither live nor counted in nothing now
+    else if (h.swarm && h.phase === "queued" && !h.live && h.capHeld > 0) { add(t.capHeld, h.unit, h.capHeld); t.capQueued++; }
     if (!h.live) continue;
     t.live++;
     const on = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent).length;

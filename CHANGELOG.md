@@ -21,9 +21,13 @@ installed plugin only when that version changes); git tags mark releases.
   its node by the node's confirmed counterpart (a sample from any other agent is never shown) and shows the swarm: its
   row "Aurora · capacity · swarm swm-…", "3 of 4 reporting", its rate; "queued: 4 nodes requested" while its job
   waits; its page a node table (host, the worker holding it, held / free / busy, CPU and memory now, GPU now, flag),
-  a chart row per node, and the flags per node. Billed now and held against your caps are its job's, as for any job.
+  a chart row per node, and the flags per node. Billed now is its job's, as for any job; while its job waits, its
+  worst case counts in the summary line's "held against your caps" ("…, a queued swarm's worst case"), once. The
+  sampler never takes the counterpart's own lock on its event loop: an action holding it (a command's start, a
+  reset's kills, a /proc scan) cannot freeze the counterpart's listener, heartbeat and answers.
 - **`status()` with no id lists each swarm itself** (`kind: swarm`: active while open or closing, its nodes counted by
-  state, its job and envelope named), not just its job and envelope.
+  state, its job and envelope named), not just its job and envelope. Reach's note of open work (reach off) names
+  each swarm once, and says `status()` lists swarms.
 
 ### Fixed
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node

@@ -44,9 +44,13 @@ function summaryLine(tot, win) {
     if (idle && unknown) parts.push(sep(), el("span", {class: "muted"}, icon("unknown"), " idle unknown: " + unknown));
     if (Object.keys(tot.acc).length) parts.push(sep(), el("span", null, "idle while billed in the last " + win.label.replace(" (all)", "") + " ", ...perUnit(tot.acc)));
   }
-  // the second number: what the meter still holds against the caps for the jobs counted in nothing now
+  // the second number: what the meter still holds against the caps for the jobs counted in nothing now — and a queued
+  // swarm's worst case, said so
   if (Object.keys(tot.capHeld).length) {
-    parts.push(sep(), el("span", null, "held against your caps: ", ...perUnit(tot.capHeld), " until the scheduler confirms"));
+    const queued = tot.capQueued === 1 ? "a queued swarm's worst case" : tot.capQueued + " queued swarms' worst cases";
+    parts.push(sep(), el("span", null, "held against your caps: ", ...perUnit(tot.capHeld),
+      tot.capQueued ? (tot.capUnconfirmed ? " until the scheduler confirms, " + queued + " included" : ", " + queued)
+        : " until the scheduler confirms"));
   }
   if (tot.unread) parts.push(sep(), el("span", null, el("b", {text: plural(tot.unread, "job")}), " never read: unknown"));
   return el("section", {class: "fleetline", "aria-label": "Now"}, ...parts);

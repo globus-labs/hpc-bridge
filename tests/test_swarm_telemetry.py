@@ -132,6 +132,26 @@ async def test_with_telemetry_off_no_sample_is_kept_by_either_read(tmp_path, mon
     assert _ledger().samples_since(0) == []
 
 
+async def test_with_telemetry_off_the_tick_s_read_keeps_its_starts_and_no_sample(tmp_path, monkeypatch):
+    """The tick's read for "started" (`_hear_started`) with telemetry off: the starts it takes are kept (the leases
+    depend on them), the samples beside them are dropped, as a steward's are."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _on_telemetry(w, False)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    out = await _open(w, g)
+    nodes = w.exchange.start(w, hosts=HOSTS[: out.terms.nodes_per_job])
+    for n in nodes:
+        _post(w, n, BUSY)
+    await swarm_nodes.tick(w.app)
+    led = _ledger()
+    assert all(r["counterpart"] for r in led.swarm_nodes(out.swarm.swarm_id))
+    assert led.samples_since(0) == [] and not any(w.exchange.boxes.values())   # read, and dropped
+
+
 async def test_a_message_of_another_swarm_or_record_is_never_kept(tmp_path, monkeypatch):
     w, _sid = await _swarm(tmp_path, monkeypatch)
     n = next(iter(w.exchange.nodes.values()))
@@ -288,6 +308,34 @@ async def test_a_queued_swarm_is_on_the_page_as_queued_billing_nothing_yet(tmp_p
 
 
 @pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+async def test_a_queued_swarm_s_worst_case_is_in_the_summary_s_held_against_your_caps_once(tmp_path, monkeypatch):
+    """The maintainer's decision (review round 1 of #403): a queued swarm's worst case is money held against the caps,
+    so the summary line's "held against your caps" counts it — once; once its job runs, "billed now" speaks for it and
+    the hold leaves that figure."""
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _on_telemetry(w)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    out = await _open(w, g)
+    sid = out.swarm.swarm_id
+    held = _ledger().job(_job_of(sid))["worst_case"]
+    probe = """
+        const win = windowOf("1h"), tot = fleetTotals(DATA.holders.map((x) => holderSummary(x, win)));
+        return {capHeld: tot.capHeld, line: summaryLine(tot, win).textContent};"""
+    queued = _page_js(telemetry.timeline(_ledger(), w.clock.t), probe)
+    assert queued["capHeld"] == {"billing units": held}, queued            # once: its job's hold, never doubled
+    assert f"held against your caps: {held:g} billing units, a queued swarm's worst case" in queued["line"], queued
+    w.exchange.start(w, hosts=HOSTS[: out.terms.nodes_per_job])
+    from hpc_bridge import swarm_nodes
+
+    await swarm_nodes.tick(w.app)                                         # it runs: billed now, not held apart
+    running = _page_js(telemetry.timeline(_ledger(), w.clock.t), probe)
+    assert running["capHeld"] == {} and "held against your caps" not in running["line"], running
+    assert "billed now 4 billing units/h" in running["line"], running
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
 async def test_with_no_node_sampled_the_summary_says_idle_unknown_never_nothing_idle(tmp_path, monkeypatch):
     w, sid = await _swarm(tmp_path, monkeypatch)                          # running, no sample yet
     p = telemetry.timeline(_ledger(), w.clock.t)
@@ -330,6 +378,25 @@ async def test_status_with_no_id_lists_the_swarm_itself(tmp_path, monkeypatch):
     assert sw.counts == {"assigned": 1, "free": 3}
     assert _job_of(sid) in (sw.command or "") and "4 agent(s)" in (sw.command or "")
     assert {e.kind for e in got.entries} >= {"swarm", "job", "envelope"}
+
+
+async def test_reach_s_open_work_names_an_open_swarm_once(tmp_path, monkeypatch):
+    """Review round 1 of #403 (C1): with the listing naming each swarm, reach's open-work list (its note, with reach
+    off) also appended the live swarms — one swarm named twice and counted twice. Each record once: the swarm, its job
+    and its envelope, each its own."""
+    from hpc_bridge import reach
+
+    w, sid = await _swarm(tmp_path, monkeypatch)
+    names, total = reach.open_work(w.app)
+    assert [n for n in names if n.startswith(sid + " ")] == [f"{sid} (aurora-small, open)"], names
+    assert total == len(names) == len(set(names)), (total, names)
+    led = _ledger()
+    assert any(n.startswith(_job_of(sid) + " ") for n in names)
+    assert any(n.startswith(str(led.swarm(sid)["envelope_id"]) + " ") for n in names)
+    w.app.reach = False
+    note = reach.open_work_note(w.app)
+    assert note.count(sid) == 1, note
+    assert "status() lists the batches, jobs, envelopes, campaigns and swarms" in note, note
 
 
 # ---- gap 1's backstop on the server: GPUs its partition says it has, none sampled ----------------------------------

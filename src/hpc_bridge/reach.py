@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import sys
 
-from . import batch, handoff, swarm_sched
+from . import batch, handoff
 from .context import AppCtx
 from .ledger import LedgerError, NetworkFilesystemError
 from .models import EndpointStatus
@@ -23,19 +23,18 @@ _SHOWN = 6   # pieces of work named in full; the rest are counted
 
 
 def open_work(app: AppCtx) -> tuple[list[str], int]:
-    """The reach work still open, each as `<id> (<facility>, <state>)`: the ledger's active batches, jobs, envelopes and
-    campaigns (any facility, as status() lists them), the swarms whose job can bill (any facility), and the handoffs of
-    the bound endpoint. Returns the first page of names and how many there are in all. Raises LedgerError."""
+    """The reach work still open, each as `<id> (<facility>, <state>)`: the ledger's active batches, jobs, envelopes,
+    campaigns and swarms (any facility, as status() lists them: a swarm open or closing is active there, so each is
+    named once — review round 1 of #403, when the swarms were also appended here), and the handoffs of the bound
+    endpoint. Returns the first page of names and how many there are in all. Raises LedgerError."""
     batch.ledger_of(app)   # opening it is what raises: NetworkFilesystemError where no ledger can be kept
     listed = batch.listing(app, active_only=True, limit=batch.LIST_MAX)
     if listed.phase == "refused":
         raise LedgerError(listed.notice or listed.reason or "the ledger could not be read")
     names = [f"{e.id} ({e.facility or 'facility not recorded'}, {e.state})" for e in listed.entries]
-    swarms = [f"{r['id']} ({r.get('facility') or 'facility not recorded'}, {r['state']})"
-              for r in swarm_sched.live(app)]
     handoffs = [f"handoff {it.ref.handoff_id} ({it.ref.state})" for it in handoff.live(app)]
-    total = (listed.total if listed.total is not None else len(names)) + len(swarms) + len(handoffs)
-    return names + swarms + handoffs, total
+    total = (listed.total if listed.total is not None else len(names)) + len(handoffs)
+    return names + handoffs, total
 
 
 def open_work_note(app: AppCtx) -> str:
@@ -57,7 +56,7 @@ def open_work_note(app: AppCtx) -> str:
         return ""
     shown = "; ".join(names[:_SHOWN]) + (f"; and {total - _SHOWN} more" if total > _SHOWN else "")
     return (f"Reach work another session left is still open and may bill: {shown}. Tell the user. status() lists the "
-            "batches, jobs, envelopes and campaigns; status(id) reads one of those or a swarm, and cancel(id) ends "
+            "batches, jobs, envelopes, campaigns and swarms; status(id) reads one of those, and cancel(id) ends "
             "one. A handoff takes no id there: stop_endpoint asks about it, and its handoffs=\"cancel\" ends it on an "
             "endpoint hpc-bridge stood up. stop_endpoint asks about all that can still bill (its jobs=, handoffs=, "
             "campaigns= and swarms= answers). This server was started without HPC_BRIDGE_REACH=1, which is needed "

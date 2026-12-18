@@ -176,6 +176,7 @@ class Node:
         # `--exclusive`), so every GPU of its node is the job's own (#395)
         self.telemetry_s: float | None = None
         self.seq = 1
+        self._seq_lock = threading.Lock()   # the samples' seq only: never held across anything that can block
         self.parent: int | None = os.getpid()
         self.whole_node = True
 
@@ -197,15 +198,22 @@ class Node:
         """A `sample` of its node (the telemetry role: `NodeSampler.sample`'s numbers, only SAMPLE_FIELDS), in a
         steward's sample's shape (v1; `record` hpc-bridge's job id, `job` the scheduler's) plus the swarm and its node
         index, with the next `seq` — so hpc-bridge keeps it as a steward's (telemetry.clean_sample), keyed to the
-        swarm's job record and this node. None once it is stopping or stopped: nothing is sampled past its wind-down."""
-        with self._lock:
-            if self.stopped or self.winding is not None:
-                return None
+        swarm's job record and this node. None once it is stopping or stopped: nothing is sampled past its wind-down.
+
+        It runs ON THE EVENT LOOP (`swarm_samples`), so it never takes the Node's RLock (review round 1 of #403): an
+        action holds that lock while it writes the shared filesystem and starts a command, kills and waits on commands
+        (`_reset`, `_stop`) or scans /proc (`running`), and the whole loop — Academy's listener and heartbeat, the
+        clock, every answer — would wait behind it. `stopped` and `winding` are read as they are (one attribute each;
+        a wind-down that lands meanwhile stops the next sample), and the seq has a lock of its own, held for the
+        increment alone."""
+        if self.stopped or self.winding is not None:
+            return None
+        with self._seq_lock:
             self.seq += 1
-            return {"v": 1, "kind": "sample", "agent": self.id, "seq": self.seq, "t": self.clock(),
-                    "record": self.job_id, "scheduler": self.scheduler, "job": self.native, "task": None,
-                    "host": self.host, "swarm": self.swarm_id, "node": self.node,
-                    **{k: v for k, v in body.items() if k in SAMPLE_FIELDS}}
+            seq = self.seq
+        return {"v": 1, "kind": "sample", "agent": self.id, "seq": seq, "t": self.clock(), "record": self.job_id,
+                "scheduler": self.scheduler, "job": self.native, "task": None, "host": self.host,
+                "swarm": self.swarm_id, "node": self.node, **{k: v for k, v in body.items() if k in SAMPLE_FIELDS}}
 
     def _record(self) -> None:
         """This counterpart's id in the job's directory (counterparts/node<i>.json): how hpc-bridge learns it."""
