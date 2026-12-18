@@ -61,8 +61,82 @@ installed plugin only when that version changes); git tags mark releases.
   was refused (#393 review round 2; `jobs.asks_no_requeue`; the fake PBS now refuses the pair as qsub does). Its
   rerun may still bill past its worst case (vault Follow-ups). The ledger's job table gains `live_seen_at`, `limit_s`,
   `no_requeue` and `revived_at` (added on open).
+- **`hpc-bridge dashboard` reads plainly** (the maintainer's first look at a real session, 2026-12-17: "it comes
+  across very busy. Legibility is really important"; vault `Modules/dashboard.md`, `Planned/Node telemetry.md` §4;
+  user page `docs/user/stewards.md`, "The node-health page"; proof `tests/test_dashboard_legible.py`). Old → new:
+  - the timeline wall (a full-width canvas per holder, five filter controls, a nine-symbol legend, three lines of
+    instructions, a paragraph of fine print) → one summary line ("3 running · 8 nodes held: 2 reporting, 6 not
+    sampled · billed now 8 node-hours/h") and one table row per job: where (facility · queue), nodes ("1 of 5
+    reporting"), state in plain words, since (the reader's local time, its zone named), rate, CPU now, GPU now, memory
+    peak, flag, and a small strip of the window only where samples exist. The window and facility controls stay; kind
+    and flag only where the data has more than one kind, or a flag. The fine print is one line, a link to the user's
+    page, and the opt-out words one disclosure away.
+  - a job's drawer (a min / median / max chart above a per-node strip, two time axes, a node table repeating the
+    strip, "job job-…" twice, "running · RUNNING", UTC timestamps, "session <name>") → a job's page: one sentence
+    ("Polaris · debug-scaling · 5 nodes, 1 reporting · running since 12:34 CST · 5 node-hours an hour"), a note for
+    what matters (ended but not confirmed, last read long ago, nodes not sampled, each flag), ONE chart on one time axis
+    (a row per node; the min / median / max line only where two nodes or more report), a legend of only what is on
+    screen, a node's own charts on a click, and the ids behind a disclosure. "session <name>" was the agent's
+    run_shell session name for the job (`job.session_id`): now "agent's shell session", among the ids.
+  - Payload (`telemetry.timeline`) format changes, no compatibility kept: a holder's one "not reporting" placeholder
+    node (`placeholder`, `count`) is gone — `heard` and `notSampled` / `notSampledWhy` say it; new `phase` (running,
+    queued, ended, `unconfirmed`, `unread`), `outcome`, `lastRead`, `ranOut`, `mayRerun`, `adopted`, `walltime`,
+    `since` / `sinceWhat` (started, submitted, adopted, up), `native`, `envelope`, `shell`; `title` and
+    `session` dropped; the payload gains `at` (its moment) and the page `docs` (its one link). The billing and rate
+    words no longer carry a UTC time (`lastRead`, said in local time, does).
+- **A whole-node job's GPUs are all of its node's** (#395, option 2; vault `Planned/Node telemetry.md` §1a, §3). A
+  job that holds its nodes alone (whole nodes: PBS `place=…:excl`, Slurm `--exclusive`) sets `HPCB_WHOLE_NODE=1` in its
+  steward's attach (`jobs.steward_lines`; an environment word, never a flag, so a node program installed by an older
+  hpc-bridge ignores it), and its sampler then counts every GPU nvidia-smi lists as the job's (`counterpart.
+  NodeSampler.sample(whole_node=)`), whatever the scheduler named: Polaris's `select=5:ncpus=32` with
+  `place=scatter:excl` names no `ngpus`, so its 4 GPUs a node read unknown. The ledger's job table gains `whole_node`
+  (added on open; written at submit), and such a job whose node lists GPUs bills GPUs, so "GPU idle while billed" can
+  fire there (`telemetry.view`). `config.TELEMETRY_SAMPLE_WORDS` (the page, `--help`, the user page) says so.
 
 ### Fixed
+- **The node telemetry page no longer draws dead jobs as live, nor a multi-node job as one node** (the maintainer's
+  ledger, 2026-12-17: five of six rows were jobs that had ended, counted in "32 nodes shown, 1 reporting" and in 31 of
+  "billed now 36 node-hours/h"; #395). Old → new:
+  - a job last read RUNNING whose walltime has run out since was live, in every figure of now, and drew a full window
+    of hatched "no report" → "ended, not confirmed": not live, in no figure of now (nodes held, billed now, idle now),
+    in a collapsed group that says when each was last read running — unless its steward still samples (then it runs).
+    The page's bound (`telemetry.page_ran_out_at`) is #368's — one time limit plus the kill grace after the latest
+    sighting (`jobs._seen_at`) — over every single-task job read running, ADOPTED ones and ones that may rerun
+    included: the meter's own (`jobs.ran_out_at`, unchanged) skips those on purpose, as a stop must still ask for them,
+    but none can be running now unless the scheduler ran it again, so the page says "may have re-run: not confirmed"
+    (round 2: adopted jobs read RUNNING by qstat days before, far past their walltime, had still read "4 running · 21
+    nodes held · billed now 21 node-hours/h"). A job still within its walltime but last read more than 15 minutes ago
+    says "last read 5 h ago".
+  - a job the ledger says runs that no reading ever read (adopted, never read since) read "running · not read yet"
+    and counted → "never read": in no figure of now, in the same collapsed group ("not read since it was adopted 5
+    days ago"), and the summary line says "1 job never read: unknown" — never running, never idle. One whose steward
+    said it started is first-hand evidence: it runs.
+  - a multi-node job that had just ended lost its "1 of 5 sampled" and its rows not sampled → it keeps them ("1 of 5
+    sampled", "4 of its 5 nodes were not sampled").
+  - (#397 review, round 3) a job adopted while RUNNING read "never read" and out of billed now until the next tick
+    (`jobs._adopt_row` ledgers it from its own read, after the call's tick) → the adoption's read is a sighting
+    (`telemetry.page_seen_at`: the row's `created_at`), so it counts now, and its walltime bound counts from it — an
+    adopted job whose only reading failed (`missing`, `UNKNOWN`, no sighting time) no longer reads running forever.
+    "Never read" is keyed on no sighting time at all. A hand-adopted job with no time limit of its own (`unheld` 0:
+    its `walltime_s` is the envelope's horizon) is never bounded. A fresh steward sample beats the bound — the
+    meter's too (a row `jobs.end_ran_out` ended) — live, counted, and said ("Seen running by its steward"). A cgroup
+    read with no memory limit reads the job's own memory as a share of the node's ("no limit set"; never "could not
+    be read", never "near its limit"). A URL hash naming a prototype key (`m=__proto__`) no longer breaks the page,
+    and the page's listeners are attached before its first render. Payload: new `seenBy`, `sampledPastBound`,
+    `sampledNeverRead`; a node's `memLimit` is null where its job sets none.
+  - (round 4, the maintainer's call) the page and the spend meter disagreed in states: the page called a job ended
+    while the meter still held it → two numbers, both said plainly: "billed now" (unchanged) and "held against your
+    caps: 48 node-hours until the scheduler confirms" — each job counted in nothing now's hold as its envelope counts
+    it (`ledger.job_hold`, the figure `status` reads; payload `held`), per unit, never across units — with "still
+    held: 48 node-hours" on each row of the group and one line on how it clears (the next connect to that facility
+    reads it, or a stop). A job the meter's own bound ended (`jobs.end_ran_out`) that it still holds is in the group,
+    steward or not.
+  - a 5-node job with one steward (it runs on the job script's node) drew as one node ("1 node heard") → "1 of 5
+    reporting" and 4 rows "not sampled", with why ("its steward samples only the node its job script runs on") —
+    apart from "no report" (a steward heard that went quiet) and never read as idle. A record with no steward heard
+    is all its nodes not sampled (it was one row of hatched "no report").
+  - its node-wide CPU (no cgroup read) was labelled "% of the job's CPUs" → "Node CPU, % of the node (the job's own
+    cgroup could not be read)", and "node" beside the overview's figure; memory likewise.
 - **A job seen running past its time limit reads ended or past its walltime; a stop on one facility is no longer
   held from `down` by another facility's jobs** (#368's last comment, 2026-12-16; #367 and the rest of #368 were fixed
   in 0.1.36; vault `Modules/jobs.md`, `meter.md`, `models.md`, `display.md`, `earlier.md`; skill

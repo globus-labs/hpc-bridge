@@ -1,24 +1,27 @@
 """The node telemetry page: `hpc-bridge dashboard` (vault `Planned/Node telemetry.md`, `Modules/dashboard.md`). A
 prototype.
 
-What it is: one self-contained HTML file — no network, nothing fetched; its styles, its script and its data inline —
-laid out as the "timeline wall" (the design survey's direction C, picked by the user): one row per holder (a job, block
-or campaign a steward witnesses), ordered by waste so far, each expanding to one row per node; one cell per minute
-across the window, now at the right; a collapsed holder row shows, minute by minute, the share of its nodes idle while
-billed (magenta, ◐), at memory risk (amber, ▲), not reporting (grey hatch, ?), an OOM kill (red ✕); flags on the left,
-idle-while-billed accrued on the right; one crosshair through every row; a holder's node × time heatmap and a node's
-small multiples (one axis each, one shared time axis) in a drawer; one time-window control and one filter row
-(facility, holder kind, flag). The health data is the stewards' samples (hpc_bridge.telemetry.timeline: per-minute
-series per node, a gap kept a gap); what holds each node and what it bills is the ledger's, as `telemetry.view` joins
-it — never understated. It reaches no facility and no exchange. Its writes to the ledger are two: opening it
-(`Ledger.open` adds any table or column an earlier build's file lacks) and the samples' prune (`telemetry.prune`:
-none older than 7 days); it writes no other row. The page and `--help` say how to turn telemetry off
-(config.TELEMETRY_OFF_WORDS), and what a sample holds (config.TELEMETRY_SAMPLE_WORDS).
+What it is: one self-contained HTML file — no network, nothing fetched; its styles, its script and its data inline.
+The overview is one line of what bills now and one table row per job (or block, or campaign): where it runs, its nodes
+and how many report ("1 of 5 reporting"; a node no steward samples is "not sampled", never idle), its state in plain
+words, since when (the reader's local time), its rate, CPU and GPU now, memory peak, flag, and a small strip of the
+window where it has samples. A job past its walltime since it was last read running (telemetry.page_ran_out_at:
+#368's bound, adopted jobs too) is "ended, not confirmed", and one never read is "never read": both collapsed in a
+group of their own, in no figure of now. A row opens the job's page: one plain
+sentence, its notes, ONE chart on one time axis (a row per node, a cell per minute; the min / median / max line only
+where two nodes or more report), a legend of what is on screen, a node's own charts on a click, the ids behind a
+disclosure. The health data is the stewards' samples (hpc_bridge.telemetry.timeline: per-minute series per node, a
+gap kept a gap); what holds each node and what it bills is the ledger's, as `telemetry.view` joins it — never
+understated. It reaches no facility and no exchange. Its writes to the ledger are two: opening it (`Ledger.open` adds
+any table or column an earlier build's file lacks) and the samples' prune (`telemetry.prune`: none older than 7
+days); it writes no other row. The page (one disclosure away) and `--help` say how to turn telemetry off
+(config.TELEMETRY_OFF_WORDS), and what a sample holds (config.TELEMETRY_SAMPLE_WORDS); its one link is to the user's
+page on it (DOCS_URL: a link the reader may follow, never fetched).
 
-The page's code is in `dashboard_page/` (ported from the design mockup: `data.js` reads the embedded data, `ui.js`,
-`wall.js`, `page.js`, `core.css`); this module embeds it with the data. `hpc-bridge dashboard [--state-dir DIR] [--out
-FILE] [--hours H]` writes the file (default: the state dir's dashboard.html); `--serve [--port N]` serves it on
-127.0.0.1 only, rebuilt at each load, the page reloading itself every minute.
+The page's code is in `dashboard_page/` (`data.js` reads the embedded data, `ui.js`, `overview.js`, `job.js`,
+`page.js`, `core.css`); this module embeds it with the data. `hpc-bridge dashboard [--state-dir DIR] [--out FILE]
+[--hours H]` writes the file (default: the state dir's dashboard.html); `--serve [--port N]` serves it on 127.0.0.1
+only, rebuilt at each load, the page reloading itself every minute.
 """
 from __future__ import annotations
 
@@ -36,7 +39,9 @@ REFRESH_S = 60       # a served page reloads itself this often (the stewards sam
 DEFAULT_PORT = 8765
 DEFAULT_HOURS = 3.0  # the window's history: 15 min, 1 h and 3 h views
 PAGE_DIR = Path(__file__).with_name("dashboard_page")
-PAGE_JS = ("data.js", "ui.js", "wall.js", "page.js")   # in this order: data, then the UI, the wall, the page
+PAGE_JS = ("data.js", "ui.js", "overview.js", "job.js", "page.js")   # data, the UI, the overview, a job's page
+# what the page shows and what a sample holds, for a person: the page's one link (followed by the reader, never fetched)
+DOCS_URL = "https://github.com/globus-labs/hpc-bridge/blob/main/docs/user/stewards.md#the-node-health-page"
 
 
 def _asset(name: str) -> str:
@@ -61,7 +66,8 @@ def render(payload: dict[str, Any], *, note: str | None = None, source: str = ""
     ledger's path, the home directory written `~`). `refresh_s`: the page reloads itself (served)."""
     from .config import TELEMETRY_OFF_WORDS, TELEMETRY_SAMPLE_WORDS
 
-    data = dict(payload, note=note, source=source, optOut=TELEMETRY_OFF_WORDS, sampleWords=TELEMETRY_SAMPLE_WORDS)
+    data = dict(payload, note=note, source=source, optOut=TELEMETRY_OFF_WORDS, sampleWords=TELEMETRY_SAMPLE_WORDS,
+                docs=DOCS_URL)
     js = "\n".join(f"/* ---- {name} ---- */\n" + _asset(name) for name in PAGE_JS)
     refresh = f'<meta http-equiv="refresh" content="{int(refresh_s)}">' if refresh_s else ""
     return ("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"

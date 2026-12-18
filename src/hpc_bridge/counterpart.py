@@ -639,9 +639,10 @@ class Steward:
                  clock: Callable[[], float] = time.time, t_proc: float = T_PROC,
                  later: Callable[[float, Callable[[], None]], None] = _timer,
                  early: list[tuple[str, float]] | None = None, batch: int | None = None,
-                 batch_start: str | None = None, exclude: int | None = None) -> None:
+                 batch_start: str | None = None, exclude: int | None = None, whole_node: bool = False) -> None:
         self.id = ""                  # its Academy agent id, once registered
         self.mailbox, self.record, self.dir = mailbox, record, dir
+        self.whole_node = bool(whole_node)   # its job holds its node alone: every GPU there is its own (#395)
         self.walltime_s, self.payload, self.hb_s = float(walltime_s), bool(payload), float(hb_s)
         self.host = host
         self.batch, self.batch_start, self.exclude = batch, batch_start, exclude
@@ -1127,6 +1128,12 @@ def node_spool(hostname: str | None = None, home: str | None = None) -> str | No
     return d
 
 
+# job.sh sets this ("1") in its attach's environment when its job holds its nodes alone (whole nodes: PBS place=excl,
+# Slurm --exclusive): its sampler then counts every GPU on the node as the job's (#395; `NodeSampler.sample`). A word
+# in the environment, never a flag: an older node program ignores it (an unknown flag would stop its steward).
+WHOLE_NODE_VAR = "HPCB_WHOLE_NODE"
+
+
 def request_key(cancel_id: str) -> str:
     """A request's file name: the job's own cancel id (an array task's `<array>_<task>`, a PBS subjob's id), plain."""
     return re.sub(r"[^A-Za-z0-9._-]", "_", cancel_id)[:120]
@@ -1135,14 +1142,16 @@ def request_key(cancel_id: str) -> str:
 def make_request(kw: Mapping[str, Any], env: Mapping[str, str], *, keeper: int) -> dict[str, Any] | None:
     """What a job's attach hands its node's process: the steward's settings (ids and paths, never a secret), its job's
     identity as the environment says it (the node's process runs in another job's), the job script it watches (`batch`,
-    and its start time) and its keeper (the attach's parent: job.sh's background subshell). None with no job."""
+    and its start time), its keeper (the attach's parent: job.sh's background subshell), and whether its job holds its
+    node alone (`WHOLE_NODE_VAR` in the attach's environment, set by job.sh). None with no job."""
     ident = job_identity(env)
     if ident is None or not kw.get("batch"):
         return None
     return {"v": 1, "key": request_key(str(ident["cancel_id"])), "mailbox": kw["mailbox"], "record": kw["record"],
             "dir": kw["dir"], "walltime_s": kw["walltime_s"], "payload": bool(kw.get("payload")), "t0": kw.get("t0"),
             "hb_s": kw.get("hb_s", HB_S), "batch": int(kw["batch"]), "batch_start": proc_start(int(kw["batch"])),
-            "keeper": keeper, "env": {k: env[k] for k in IDENTITY_VARS if env.get(k)}}
+            "keeper": keeper, "env": {k: env[k] for k in IDENTITY_VARS if env.get(k)},
+            "whole_node": env.get(WHOLE_NODE_VAR) == "1"}
 
 
 def write_request(spool: str, req: Mapping[str, Any]) -> str:
@@ -1270,7 +1279,8 @@ def steward_of(req: Mapping[str, Any], *, host: str, clock: Callable[[], float] 
                    t0=_number(str(req["t0"])) if req.get("t0") is not None else None,
                    hb_s=float(req.get("hb_s") or HB_S), env=dict(req.get("env") or {}), host=host, clock=clock,
                    later=later, batch=int(req["batch"]), batch_start=req.get("batch_start"),
-                   exclude=int(req["keeper"]) if isinstance(req.get("keeper"), int) else None)
+                   exclude=int(req["keeper"]) if isinstance(req.get("keeper"), int) else None,
+                   whole_node=req.get("whole_node") is True)
 
 
 # ---- the telemetry role: what a steward samples of its node and its job (vault `Planned/Node telemetry.md`) --------
@@ -1590,14 +1600,16 @@ class NodeSampler:
         return rows, False
 
     # ---- one sample --------------------------------------------------------------------------------------------
-    def sample(self, pid: int | None, period: float) -> dict[str, Any]:
+    def sample(self, pid: int | None, period: float, whole_node: bool = False) -> dict[str, Any]:
         """One sample's numbers for the job whose script is `pid`: the node's (shared for half a period across this
         process's agents), the job's cgroup, and its GPUs — the GPUs nvidia-smi lists are those THIS process's
         cgroup may see, so they are the job's only when the job's cgroup is this process's own (a node's shared
-        process serving another job's steward sees the job's that carries it: `gpu` is then unknown). `unknown`
-        names what could not be read (`node`, `cgroup`, `gpu`). The node's own use (NODE_WIDE: on a shared node,
-        other users' work too) goes only where the job's cgroup could not be read — node-wide numbers in its place,
-        said by `cgroup` in `unknown`. Never raises."""
+        process serving another job's steward sees the job's that carries it: `gpu` is then unknown) — or, with
+        `whole_node` (its job holds the node alone: no other job's process runs there, #395), every GPU nvidia-smi
+        lists, whatever its cgroup and whatever the scheduler named. `unknown` names what could not be read (`node`,
+        `cgroup`, `gpu`). The node's own use (NODE_WIDE: on a shared node, other users' work too) goes only where the
+        job's cgroup could not be read — node-wide numbers in its place, said by `cgroup` in `unknown`. Never
+        raises."""
         unknown: list[str] = []
         try:
             node = self.node(period / 2)
@@ -1616,7 +1628,9 @@ class NodeSampler:
         gpus: list[dict[str, Any]] | None = None
         try:
             mine, theirs = self.job_cgroup(self.me), self.job_cgroup(pid)
-            if mine is not None and mine == theirs:
+            if whole_node:   # the node is the job's alone: what nvidia-smi lists is its own (none listed: none)
+                gpus, gpu_unknown = self.gpus(period / 2)
+            elif mine is not None and mine == theirs:
                 listed, gpu_unknown = self.gpus(period / 2)
                 if listed is not None and not gpu_unknown:
                     gpus, gpu_unknown = self.job_gpus(listed)
@@ -1731,7 +1745,7 @@ class SampleRounds:
                 with self._lock:
                     self._fresh[me] = time.monotonic() + SAMPLE_S
                 try:
-                    got = self.sampler.sample(st.parent, period)
+                    got = self.sampler.sample(st.parent, period, getattr(st, "whole_node", False) is True)
                 except BaseException:  # noqa: BLE001 - telemetry never ends a steward
                     got = {"period_s": period, "unknown": ["sample"]}
                 try:

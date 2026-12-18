@@ -74,9 +74,12 @@ def test_the_page_is_self_contained_and_no_text_can_break_out_of_it(tmp_path):
     data = re.search(r'<script type="application/json" id="hpcb-data">(.*?)</script>', page, re.S).group(1)
     got = json.loads(data)                                                            # the escaped text reads back
     assert got["note"] == EVIL and got["holders"][0]["nodes"][0]["host"] == EVIL
-    for banned in (" src=", "<link", "@import", "fetch(", "XMLHttpRequest", "import(", "innerHTML", "https://"):
+    for banned in (" src=", "<link", "@import", "fetch(", "XMLHttpRequest", "import(", "innerHTML"):
         assert banned not in page, banned
     assert re.findall(r"http://[^\"' )]+", page) == ["http://www.w3.org/2000/svg"]     # a namespace, never fetched
+    # its one https URL: the user's page on it, a link the reader may follow (an <a href>, never fetched)
+    assert re.findall(r"https://[^\"' )]+", page) == [dashboard.DOCS_URL]
+    assert dashboard.DOCS_URL.startswith("https://github.com/globus-labs/hpc-bridge/blob/main/docs/user/stewards.md#")
     assert re.findall(r"url\(([^)]*)\)", page) == ["#hatchpat"]                       # an in-page pattern only
     assert "prefers-color-scheme: dark" in page and ':root[data-theme="dark"]' in page
 
@@ -150,11 +153,11 @@ def test_an_oom_kill_is_the_minute_the_cgroup_s_count_rose(tmp_path):
 # ---- the page's own script, under node ------------------------------------------------------------------------------
 
 def _run_page_js(payload: dict, probe: str) -> dict:
-    """The page's data.js, ui.js and wall.js run under node with a stub document holding `payload`; `probe` is
+    """The page's scripts but its boot (page.js) run under node with a stub document holding `payload`; `probe` is
     JavaScript whose last expression is printed as JSON."""
     stub = ("globalThis.document = {getElementById: () => ({textContent: " + json.dumps(json.dumps(payload)) + "})};"
             "globalThis.matchMedia = () => ({matches: false, addEventListener() {}});")
-    code = stub + "\n" + "\n".join(dashboard._asset(n) for n in ("data.js", "ui.js", "wall.js")) + \
+    code = stub + "\n" + "\n".join(dashboard._asset(n) for n in dashboard.PAGE_JS if n != "page.js") + \
         "\nprocess.stdout.write(JSON.stringify((() => { " + probe + " })()));"
     p = subprocess.run([NODE, "-"], input=code, capture_output=True, text=True, timeout=120)   # the script on stdin
     assert p.returncode == 0, p.stderr[-3000:]

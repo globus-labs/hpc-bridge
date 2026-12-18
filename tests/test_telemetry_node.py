@@ -691,3 +691,54 @@ def test_the_job_s_gpu_past_the_first_sixteen_listed_is_found(tmp_path):
     _w(job / "cpuset.cpus.effective", "2-3\n")
     got = s.sample(JOB_PID, 60)
     assert [g["util"] for g in got["gpus"]] == [20.0]
+
+
+# ---- #395: a whole-node job's GPUs are every GPU of its node -----------------------------------------------------------
+
+PBS_NO_CGROUP = "0::/user.slice/user-1000.slice/session-4.scope\n"   # a PBS site without its cgroup hook: none of the job's
+
+
+def test_a_whole_node_job_counts_every_gpu_of_its_node_as_its_own(tmp_path):
+    """#395: Polaris's `select=5:ncpus=32` with `place=scatter:excl` names no `ngpus`, so PBS names no GPU for the job,
+    and its cgroup cannot be read: the scheduler-named rule sends none (`gpu` unknown). The job holds the node alone,
+    so every GPU nvidia-smi lists is its own."""
+    s, _, _, _, calls = _world(tmp_path, me_line=PBS_NO_CGROUP, job_line=PBS_NO_CGROUP, gpus=FOUR,
+                               env={"PBS_JOBID": "4242001.pbs01"})
+    got = s.sample(JOB_PID, 60)
+    assert got["gpus"] is None and "gpu" in got["unknown"] and calls == []         # a slice's rule: none
+    whole = s.sample(JOB_PID, 60, whole_node=True)
+    assert [g["util"] for g in whole["gpus"]] == [10.0, 20.0, 30.0, 40.0] and "gpu" not in whole["unknown"]
+    assert all(set(g) == {"util", "mem", "total"} for g in whole["gpus"])          # its index and UUID never sent
+    assert "cgroup" in whole["unknown"] and "load1" in whole                       # node-wide numbers, said so
+
+
+def test_a_whole_node_job_on_a_node_with_no_gpu_sends_none_and_a_failing_smi_is_unknown(tmp_path):
+    s, *_ = _world(tmp_path, me_line=PBS_NO_CGROUP, job_line=PBS_NO_CGROUP)        # no nvidia-smi: a CPU node
+    got = s.sample(JOB_PID, 60, whole_node=True)
+    assert got["gpus"] is None and "gpu" not in got["unknown"]
+    s, *_ = _world(tmp_path / "b", me_line=PBS_NO_CGROUP, job_line=PBS_NO_CGROUP, gpu_rc=9)
+    got = s.sample(JOB_PID, 60, whole_node=True)
+    assert got["gpus"] is None and "gpu" in got["unknown"]
+
+
+def test_the_whole_node_word_rides_the_attach_s_request_to_the_node_s_steward(tmp_path):
+    """job.sh sets WHOLE_NODE_VAR in its attach's environment (jobs.steward_lines); the request carries it to the
+    node's shared process, whose agent samples with it. An environment word, so a node program from before it ignores
+    it; and no word, no whole node."""
+    kw = {"mailbox": MAILBOX, "record": "job-0123456789ab", "dir": str(tmp_path), "walltime_s": 600.0, "payload": True,
+          "t0": None, "batch": os.getpid()}
+    env = {"PBS_JOBID": "4242001.pbs01"}
+    for word, want in ((None, False), ("1", True), ("0", False)):
+        req = cp.make_request(kw, {**env, **({cp.WHOLE_NODE_VAR: word} if word else {})}, keeper=1)
+        assert req is not None and req["whole_node"] is want
+        assert cp.steward_of(json.loads(json.dumps(req)), host="x1001c0s0b0n0").whole_node is want
+    assert _steward(tmp_path).whole_node is False                                  # a block's own steward: never
+
+
+async def test_a_round_samples_a_whole_node_steward_s_gpus(tmp_path):
+    _no_sample_threads()
+    s, *_ = _world(tmp_path, me_line=PBS_NO_CGROUP, job_line=PBS_NO_CGROUP, gpus=FOUR)
+    st = _steward(tmp_path)
+    st.whole_node = True
+    got = await cp.sampled(s, st, 60.0)
+    assert len(got["gpus"]) == 4 and "gpu" not in got["unknown"]
