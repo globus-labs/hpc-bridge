@@ -47,7 +47,7 @@ from . import (
 )
 from . import jobs as jobmode
 from . import pool as poolmode
-from .agents import IMPLICIT, Agent, take_stamp
+from .agents import IMPLICIT, Agent, take_stamp, yes_covers
 from .agents import resolve as resolve_agent
 from .agents import stamped as agent_stamped
 from .binding import (  # noqa: F401 - re-exported for imports; PATCH binding.<name>, not server.<name>
@@ -676,26 +676,27 @@ async def _ensure_endpoint_up(
     envelope's admission), and only once the endpoint exists (S8: a build is never sent to no endpoint; one asked for
     before the endpoint stood up waits for the next call, which says so). A pending env whose build was lost is sent
     again on this ask, env omitted included (R2-S3); the install warning is marked said only with this answer
-    (R2-S10). `agent` (swarm phase 2): the caller — a block another agent's yes covers is a spend question for it
-    (nothing set or started) unless this call carries its own yes, which is then recorded as its.
+    (R2-S10). `agent` (swarm phase 2): the caller — a block whose yes does not cover it (another conversation's:
+    `agents.yes_covers`) is a spend question for it (nothing set or started) unless this call carries its own yes,
+    which is then recorded under its conversation (`Agent.consent`).
 
     When this agent's block admission met a re-bind to another facility (jobs._changed_block: the yes it carried was
     for the facility it started on), the facility bound now gets a fresh proposal: until its terms have been stated to
     that agent — by a call without a yes, or by this one in its place — a yes of theirs for a billed block there is
-    answered with those terms instead (`AppCtx.ask_again_on`, keyed by the agent; the follow-up PR's review rounds 2–3,
-    item 5). Once stated, the user's yes starts the block."""
+    answered with those terms instead (`AppCtx.ask_again_on`, keyed by its conversation: `Agent.consent`; the follow-up
+    PR's review rounds 2–3, item 5). Once stated, the user's yes starts the block."""
     start_key = facility_key(app)
-    if (shape != "login" and (was := app.yes_for.pop(agent.id, None)) is not None
+    if (shape != "login" and (was := app.yes_for.pop(agent.consent, None)) is not None
             and was != (start_key, _has_login_shape(app))):   # another facility, or its other route
-        app.ask_again_on[agent.id] = start_key   # its yes was for `was`, held off while a re-bind moved the session
+        app.ask_again_on[agent.consent] = start_key   # its yes was for `was`, held off while a re-bind moved it
     afresh = ""
-    if confirm_spend and shape != "login" and app.ask_again_on.get(agent.id) == start_key:
+    if confirm_spend and shape != "login" and app.ask_again_on.get(agent.consent) == start_key:
         confirm_spend = False
         afresh = (f"Not started: the last yes came under a block admission that was for another facility, and this is "
                   f"{start_key}'s block — ask the user about these terms, then call again with confirm_spend=True. ")
     if shape == DEFAULT_SHAPE and not confirm_spend and (other := _agent_not_covered(app, shape, agent)) is not None:
-        if app.ask_again_on.get(agent.id) == start_key:   # this answer states the block's terms: the proposal owed is
-            del app.ask_again_on[agent.id]                # made — the user's next yes counts (review round 4, 1)
+        if app.ask_again_on.get(agent.consent) == start_key:   # this answer states the block's terms: the proposal
+            del app.ask_again_on[agent.consent]   # owed is made — the user's next yes counts (review round 4, 1)
         out = _another_agents_yes_status(app, other)
         if afresh:
             out.notice = f"{afresh}{out.notice or ''}"
@@ -749,10 +750,10 @@ async def _ensure_endpoint_up(
     rt1 = app.shapes.get(shape)
     if (confirm_spend and shape == DEFAULT_SHAPE and rt1 is not None and rt1.spend_confirmed
             and (before is None or before != (rt1, True, rt1.block_epoch))):
-        rt1.confirmed_by = {agent.id}          # a new yes: it covers the agent that gave it (swarm phase 2)
+        rt1.confirmed_by = {agent.consent}     # a new yes: it covers the conversation it was given in
         await envs.recheck(app, since=since)   # a block newly confirmed: the session's built env checked again (quiet)
     elif confirm_spend and shape == DEFAULT_SHAPE and rt1 is not None and rt1.spend_confirmed:
-        rt1.confirmed_by.add(agent.id)         # another agent's own yes to the block already confirmed
+        rt1.confirmed_by.add(agent.consent)    # another conversation's own yes to the block already confirmed
     if st.status == "up" and shape == DEFAULT_SHAPE and st.measured is None:
         rt = app.shapes.get(shape)
         c = rt.last_canary if rt is not None else None
@@ -788,12 +789,12 @@ async def _ensure_endpoint_up(
     envs.mark_said(app, st.notice)
     now_key = facility_key(app)
     if st.reason == jobmode.CALL_IN_FLIGHT and confirm_spend:
-        app.yes_for[agent.id] = (start_key, _has_login_shape(app))   # a re-bind held this yes off: one on another
+        app.yes_for[agent.consent] = (start_key, _has_login_shape(app))   # a re-bind held this yes off: one on another
         # facility or route is asked again first
     if st.reason == "endpoint_changed" and now_key != start_key and app.state.endpoint_id is not None:
-        app.ask_again_on[agent.id] = now_key   # the yes was for start_key: now_key's terms are stated before one counts
-    elif app.ask_again_on.get(agent.id) == now_key and st.status == "needs_confirmation" and st.block is not None:
-        del app.ask_again_on[agent.id]         # its terms stated to this agent: the user's yes to them now starts it
+        app.ask_again_on[agent.consent] = now_key   # the yes was for start_key: now_key's terms said before one counts
+    elif app.ask_again_on.get(agent.consent) == now_key and st.status == "needs_confirmation" and st.block is not None:
+        del app.ask_again_on[agent.consent]   # its terms stated to this conversation: the user's yes now starts it
     if afresh:
         st.notice = f"{afresh}{st.notice or ''}"
     return st
@@ -2216,7 +2217,7 @@ async def _connect_facility(
         res = await connect._connect_facility(app, facility, ssh_host, details, route=route,
                                               run_login=_login_runner(app))
         if getattr(res, "block", None) is not None:   # it states the facility's block terms to this agent: a yes
-            app.yes_for.pop(agent.id, None)   # it held off for the last one is not asked again (round 2 of #380, F3)
+            app.yes_for.pop(agent.consent, None)   # held off for the last one: not asked again (round 2 of #380, F3)
         swarm_nodes.ensure_loop(app)
         if getattr(res, "phase", None) in ("needs_account", "provisioning"):   # bound, its login shape up or coming up
             jobmode.ensure_catch_up(app)   # every open job of this ledger here read once, in the background
@@ -2497,14 +2498,14 @@ def _agent_session(agent: Agent, session_id: str) -> str:
 
 
 def _agent_not_covered(app: AppCtx, shape: str, agent: Agent) -> ShapeRuntime | None:
-    """The billed block whose spend yes is ANOTHER agent's — so it does not cover `agent`'s call — else None (no
-    block, a free shape, no yes at all: those answer as before). A yes covers the agents that gave it
-    (`ShapeRuntime.confirmed_by`); with none recorded, the implicit agent's."""
+    """The billed block whose spend yes does not cover `agent`'s call — another conversation's, or another agent's
+    with none — else None (no block, a free shape, no yes at all: those answer as before). A yes covers every agent of
+    the conversations it was given in (`ShapeRuntime.confirmed_by`, `agents.yes_covers`); the implicit agent's, or none
+    recorded, every agent."""
     rt = app.shapes.get(shape)
     if rt is None or not _billable(rt) or not rt.spend_confirmed:
         return None
-    covered = agent.id in rt.confirmed_by or (agent.implicit and not rt.confirmed_by)
-    return None if covered else rt
+    return None if yes_covers(rt.confirmed_by, agent.consent) else rt
 
 
 _FOREIGN_SESSION = ("That session_id is another agent's own session (ag-…): a call that names no agent cannot reach "
@@ -2515,9 +2516,9 @@ def _foreign_session_outcome(app: AppCtx, shape: str) -> ShellOutcome:
     return ShellOutcome(phase="failed", block_state=_block_word(app, shape), notice=_FOREIGN_SESSION)
 
 
-_ANOTHER_AGENTS_YES = ("This block's spend was confirmed by another agent's yes, which covers that agent's calls only. "
-                       "Nothing was started or run for this call: ask your user, then call ensure_endpoint_up with "
-                       "confirm_spend=True. ")
+_ANOTHER_AGENTS_YES = ("This block's spend was confirmed by a yes given in another conversation (or by another agent "
+                       "outside any), which does not cover this call. Nothing was started or run for this call: ask "
+                       "your user, then call ensure_endpoint_up with confirm_spend=True. ")
 
 
 def _block_word(app: AppCtx, shape: str) -> Literal["warm", "cold"]:
@@ -2572,8 +2573,8 @@ def _another_agents_yes_status(app: AppCtx, rt: ShapeRuntime) -> EndpointStatus:
 
 
 def _another_agents_yes_outcome(app: AppCtx, shape: str, rt: ShapeRuntime, agent: Agent) -> ShellOutcome:
-    """A named agent's command on a block another agent's yes covers: a worker of an open swarm is refused by role;
-    any other agent is asked for its own yes. Nothing is sent."""
+    """A command on a block whose yes does not cover the caller (another conversation's): a worker of an open swarm
+    is refused by role; any other caller is asked for its own yes. Nothing is sent."""
     if (why := swarm.worker_refusal(app, agent)) is not None:
         return _refused_shell(app, shape, why)
     out = _needs_confirmation_outcome(app, rt)
@@ -4996,7 +4997,7 @@ async def _ready_locked(
             refused = ShellOutcome(phase="failed", block_state=_standing_block(app, shape), notice=jobmode.NOT_SENT)
             refused._endpoint_changed = True
             return refused
-        if (other := _agent_not_covered(app, shape, agent)) is not None:   # another agent's yes (swarm phase 2)
+        if (other := _agent_not_covered(app, shape, agent)) is not None:   # another conversation's yes
             return _another_agents_yes_outcome(app, shape, other, agent)
         if read is not None:   # an internal read (`_login_reader`): it never provisions
             if (why := _not_up_for_read(app, shape, read)) is not None:
@@ -5892,7 +5893,7 @@ async def _run_batch(
                                 task_walltime_s=task_walltime_s, results_dir=results_dir, session_id=session_id,
                                 shape=shape, idempotent=idempotent, confirm_spend=confirm_spend, batch_id=batch_id,
                                 cores=cores, memory_gb=memory_gb, gpus=gpus, concurrency=concurrency, pin=pin,
-                                pilot=pilot, env=env, campaign_id=campaign_id, agent_id=agent.id)
+                                pilot=pilot, env=env, campaign_id=campaign_id, agent_id=agent.consent)
     _say_env(app, out)
     envs.mark_said(app, out.notice)   # the install warning: said once, by the answer that carries it (R2-S10)
     return out
@@ -5954,7 +5955,7 @@ async def _submit_job(
         app, command=command, session_id=session_id, account=account, partition=partition, nodes=nodes, cores=cores,
         memory_gb=memory_gb, gpus=gpus, whole_node=whole_node, walltime=walltime, array=array,
         depends_on=depends_on, adopt=adopt, envelope=envelope, confirm_spend=confirm_spend,
-        exclude_jobs=exclude_jobs, env=env, agent_id=agent.id)
+        exclude_jobs=exclude_jobs, env=env, agent_id=agent.consent)
     _say_env(app, out)
     envs.mark_said(app, out.notice)   # the install warning: said once, by the answer that carries it (R2-S10)
     return out
@@ -6205,7 +6206,7 @@ async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, co
     if app.state.endpoint_id is not None and _has_login_shape(app):   # an earlier server's blocks: read before
         await earlier.refresh(app, app.state.endpoint_id, _login_runner(app))
     out = await poolmode.open_campaign(app, pool=pool, envelope=envelope, confirm_spend=confirm_spend,
-                                      campaign_id=campaign_id, agent_id=agent.id, exclude_jobs=exclude_jobs)
+                                      campaign_id=campaign_id, agent_id=agent.consent, exclude_jobs=exclude_jobs)
     if out.phase == "needs_confirmation" and (beside := earlier.handoff_note(app)):
         out.notice = beside + (out.notice or "")
     if asked := login_gate.take_consent_note(app):   # its pool's placement asked the stewards' optional consent

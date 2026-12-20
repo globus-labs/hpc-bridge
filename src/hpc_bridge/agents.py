@@ -2,9 +2,11 @@
 
 What it is: hpc-bridge serves one agent, and a client that says nothing of its agents is that one agent (the IMPLICIT
 agent: everything behaves as it always has). When a harness runs several agents through one hpc-bridge process, each
-call says which agent makes it, and the server keys each agent's state on that — its shell session, its busy guard,
-its spend yes — so two agents never share a shell and one agent's yes never covers another's call. No tool's schema
-has an argument for this.
+call says which agent makes it. The server keys each agent's own work on its id — its shell session and its busy
+guard — so two agents never share a shell and a hang stays in its own agent; and the spend yes on the CONVERSATION
+(`Agent.consent`, `yes_covers`): consent is the user's, so a yes any agent of a conversation relays covers every agent
+of it, and an agent of another conversation, or the implicit agent, still needs its own. No tool's schema has an
+argument for this.
 
 `resolve` reads, in order:
 1. the request's own MCP `_meta`, which the harness sets and the model cannot write (`META_SOURCES`): a per-agent key
@@ -19,16 +21,16 @@ has an argument for this.
 The harnesses' key names live here and in `hooks/agent_stamp.py`, and nowhere else.
 
 A harness's MAIN agent — the one its hook stamps with an empty agent and the root (Claude Code's main thread: its
-subagents carry an id, it has none) — stays the implicit agent for its own state: the same shell, the same spend yes,
-whatever its hook did, so a one-agent session is unchanged and a call its hook missed changes nothing there. It has a
-NAME (`Agent.name`, from its root), so it may coordinate a swarm whose workers are the agents of its root. A swarm's
-roles — its coordinator, a node handle's holder — are keyed on `name`; an agent's own state on `id`.
+subagents carry an id, it has none) — stays the implicit agent for its shell: the same session whatever its hook did,
+so a one-agent session is unchanged. Its yes is its conversation's, which its subagents share. It has a NAME
+(`Agent.name`, from its root), so it may coordinate a swarm whose workers are the agents of its root. A swarm's roles —
+its coordinator, a node handle's holder — are keyed on `name`; an agent's shell on `id`; a spend yes on `consent`.
 """
 from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -45,6 +47,7 @@ META_SOURCES: tuple[tuple[str, str, str | None], ...] = (
 STAMP_AGENT, STAMP_ROOT = "_hpcb_agent", "_hpcb_root"
 STAMP_KEYS: tuple[str, ...] = (STAMP_AGENT, STAMP_ROOT)
 MAIN_PREFIX = "main:"   # the main agent's name: this, then its root
+ROOT_PREFIX = "root:"   # a spend yes given in a conversation: held under this, then its root (Agent.consent)
 _MAX_ID = 256           # a longer id is not one a harness gives
 _MAX_SESSION = 64   # session_shell's limit on a session id
 NAMED_SESSION = re.compile(r"^ag-[0-9a-f]{10}-")   # a named agent's own session (Agent.session)
@@ -63,6 +66,13 @@ class Agent:
     @property
     def implicit(self) -> bool:
         return not self.id
+
+    @property
+    def consent(self) -> str:
+        """The key a spend yes of this agent is held under (a block's, a budget envelope's): its conversation's,
+        `root:` and its root, so one yes covers every agent of that conversation; with no root, its own id — "" for
+        the implicit agent."""
+        return f"{ROOT_PREFIX}{self.root}" if self.root else self.id
 
     @property
     def name(self) -> str:
@@ -96,6 +106,15 @@ def _text(v: Any) -> str | None:
     if isinstance(v, str) and v.strip() and len(v.strip()) <= _MAX_ID:
         return v.strip()
     return None
+
+
+def yes_covers(keys: Collection[str], consent: str) -> bool:
+    """Does a spend yes held under `keys` (the consent keys of the calls that gave it) cover a call whose key is
+    `consent`? It covers every agent of a conversation one was given in. The implicit agent's yes ("", or none
+    recorded: a yes set directly) covers every agent of this server: a stdio server has one client, and in Claude
+    Code's auto mode the hook leaves the main thread's own calls unstamped (hooks/agent_stamp.py). A yes given in a
+    conversation never covers the implicit agent, nor an agent of another conversation: each needs its own."""
+    return consent in keys or "" in keys or not keys
 
 
 def _first(extra: dict[str, Any], keys: tuple[str, ...]) -> str | None:

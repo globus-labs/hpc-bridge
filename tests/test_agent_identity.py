@@ -5,8 +5,9 @@ What it is: `agents.resolve` reads, in order, a harness's own MCP `_meta` (Antig
 `sessionId`, only beside its `x-codex-turn-metadata`), else the STAMP a harness hook writes into the arguments
 (`_hpcb_agent`, `_hpcb_root`), else the implicit agent. The server takes the stamp off in its outermost tool-call
 wrapper, so no tool, journal line or headline sees it. The main agent (a stamp with an empty agent and a root: Claude
-Code's main thread) keeps the implicit agent's shell and spend yes, and has a name (`main:<root>`), so it may coordinate
-a swarm of the agents of its root. The plugin's hook (`hooks/agent_stamp.py`, run by `hooks/agent-stamp.sh`) always
+Code's main thread) keeps the implicit agent's shell, and has a name (`main:<root>`), so it may coordinate a swarm of
+the agents of its root. Each agent has its own shell and busy guard; the spend yes is the conversation's (the user's
+ruling of 2026-12-20): one any agent of a root relays covers every agent of it. The plugin's hook (`hooks/agent_stamp.py`, run by `hooks/agent-stamp.sh`) always
 writes both keys for hpc-bridge's tools, touches no other tool, and fails open.
 
 All ids are synthetic.
@@ -167,36 +168,77 @@ def test_the_stamp_wrapper_is_the_servers_outermost():
     assert server.mcp._tool_manager.call_tool.__qualname__.startswith("_install_agent_stamp.")
 
 
-async def _call(app, tool: str, caller: str | None = None, **args):
+async def _call(app, tool: str, caller: str | None = None, *, root: str = SESSION, **args):
     """One call through the real server's tool manager, stamped as the plugin's hook stamps it (`caller` "": the main
-    agent; an id: a subagent; None: no stamp at all)."""
+    agent; an id: a subagent; None: no stamp at all), in conversation `root` (the harness's session)."""
     from hpc_bridge import server
 
     if caller is not None:
-        args = {**args, **_stamp(caller)}
+        args = {**args, **_stamp(caller, root)}
     return await server.mcp._tool_manager.call_tool(tool, args, context=_Ctx(app, None))
 
 
-async def test_the_main_agent_keeps_the_one_agent_shell_and_yes_whether_stamped_or_not():
-    app, made = _warm(confirmed=False)
-    assert (await _call(app, "ensure_endpoint_up", "", confirm_spend=True)).status == "up"   # the main agent's yes
+async def test_the_main_agent_keeps_the_one_agent_shell_whether_stamped_or_not():
+    app, made = _warm()
     assert (await _call(app, "run_shell", None, command="pwd", shape="login")).phase == "complete"
     assert (await _call(app, "run_shell", "", command="pwd", shape="login")).phase == "complete"
-    assert (await _call(app, "run_shell", None, command="echo hi")).phase == "complete"      # the same yes covers
-    assert (await _call(app, "run_shell", "", command="echo hi")).phase == "complete"
-    assert set(_sessions(made)) == {"default"}                    # one shell: a missed stamp changes nothing
+    assert (await _call(app, "run_shell", "", command="pwd", shape="login", session_id="build")).phase == "complete"
+    assert _sessions(made) == ["default", "default", "build"]   # one shell: a missed stamp changes nothing there
 
 
-async def test_subagents_get_their_own_shells_and_their_own_yes():
+async def test_a_subagent_uses_the_main_threads_confirmed_block_with_no_question():
+    """The yes is the conversation's (the user's ruling of 2026-12-20): the main thread's covers its subagents; an
+    agent of another conversation, and a call that names none, are still asked. The shells stay per agent."""
     app, made = _warm(confirmed=False)
-    assert (await _call(app, "ensure_endpoint_up", "", confirm_spend=True)).status == "up"
+    assert (await _call(app, "ensure_endpoint_up", "", confirm_spend=True)).status == "up"   # the main thread's yes
     for caller in (SUB1, SUB2):
-        out = await _call(app, "run_shell", caller, command="pwd", shape="login")
-        assert out.phase == "complete", out
+        out = await _call(app, "run_shell", caller, command="echo hi")
+        assert out.phase == "complete", out                        # no needs_confirmation
+        assert (await _call(app, "ensure_endpoint_up", caller)).status == "up"
     dirs = _sessions(made)
     assert len(dirs) == 2 and "default" not in dirs and dirs[0] != dirs[1], dirs
-    ask = await _call(app, "run_shell", SUB1, command="echo hi")  # the main agent's yes is not the subagent's
-    assert ask.phase == "needs_confirmation", ask
+    sent = sum(len(r.commands) for r in made)
+    other = await _call(app, "run_shell", SUB1, root="sess-1111-other-conversation", command="echo hi")
+    assert other.phase == "needs_confirmation", other              # another conversation: its own yes
+    nameless = await _call(app, "run_shell", None, command="echo hi")
+    assert nameless.phase == "needs_confirmation", nameless        # no stamp, no root: its own yes
+    assert sum(len(r.commands) for r in made) == sent
+
+
+async def test_a_yes_from_a_call_that_names_no_agent_covers_the_subagents():
+    """Claude Code's auto mode leaves the main thread's own calls unstamped (hooks/agent_stamp.py): its yes is the
+    implicit agent's, which covers every agent of the server (a stdio server has one client)."""
+    app, made = _warm(confirmed=False)
+    assert (await _call(app, "ensure_endpoint_up", None, confirm_spend=True)).status == "up"
+    assert (await _call(app, "run_shell", SUB1, command="echo hi")).phase == "complete"
+    assert (await _call(app, "run_shell", None, command="echo hi")).phase == "complete"
+    assert set(_sessions(made)) == {"default", agents.Agent(id=SUB1).session("default")}
+
+
+async def test_each_agent_keeps_its_own_busy_guard():
+    app, _made = _warm(pending=True)
+    first = await _call(app, "run_shell", SUB1, command="sleep 600", shape="login")
+    assert first.phase == "running", first
+    for caller in (SUB2, ""):
+        other = await _call(app, "run_shell", caller, command="hostname", shape="login")
+        assert other.phase == "running" and other.task_id != first.task_id, other   # sent, not refused as busy
+    again = await _call(app, "run_shell", SUB1, command="hostname", shape="login")
+    assert again.phase == "failed" and "still has a task running" in (again.notice or ""), again
+
+
+async def test_an_envelopes_yes_is_shared_within_the_conversation(tmp_path, monkeypatch):
+    from tests.test_swarm_phase2 import _world
+
+    _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    a = await _call(w.app, "submit_job", "", command="echo a", walltime="00:10:00",
+                    envelope={"deadline_hours": 2, "cap": 100}, confirm_spend=True)
+    assert a.phase not in ("needs_confirmation", "refused"), a
+    sub = await _call(w.app, "submit_job", SUB1, command="echo s", walltime="00:10:00")
+    assert sub.phase not in ("needs_confirmation", "refused"), sub    # the main thread's envelope yes covers it
+    other = await _call(w.app, "submit_job", SUB2, root="sess-1111-other-conversation", command="echo o",
+                        walltime="00:10:00")
+    assert other.phase == "needs_confirmation" and other.reason == "envelope_other_agent", other
 
 
 async def test_a_model_typed_stamp_never_reaches_a_tool_through_the_real_server(tmp_path, monkeypatch):
@@ -258,6 +300,8 @@ async def test_a_swarm_with_stamped_ids_opens_assigns_and_keeps_its_refusals(tmp
 
     spend = await _call(w.app, "ensure_endpoint_up", SUB1, confirm_spend=True)
     assert spend.status == "refused" and spend.reason == "swarm_worker", spend
+    block = await _call(w.app, "run_shell", SUB1, command="echo x")      # the session's block: a shared yes or not
+    assert block.phase == "refused" and block.reason == "swarm_worker", block
     again = await _call(w.app, "open_swarm", SUB2, **SHARED)
     assert again.phase == "refused" and again.reason == "swarm_worker", again
     coord_spend = await _call(w.app, "ensure_endpoint_up", "", confirm_spend=True)

@@ -22,9 +22,12 @@ import pytest
 from tests.test_swarm_phase2 import (
     COORD,
     OTHER,
+    OTHER_ROOT,
+    ROOT,
     USER,
     W1,
     W2,
+    W3_OTHER,
     _ask,
     _call,
     _fake_globus,
@@ -171,57 +174,67 @@ async def test_the_confirmation_keeps_the_token_for_the_swarms_life(tmp_path, mo
     assert row["id_token"] in g.signed
 
 
-# ---- 3. one agent's envelope never admits another agent's spend --------------------------------------------------------
+# ---- 3. an envelope's yes covers its conversation, never another's (the user's ruling of 2026-12-20) ---------------
 
-async def test_one_agents_envelope_never_admits_another_agents_job(tmp_path, monkeypatch):
+async def test_an_envelopes_yes_covers_its_conversation_and_never_another_conversations_job(tmp_path, monkeypatch):
     _fake_globus(monkeypatch)
     w = _world(tmp_path)
     a = await _call(w.app, "submit_job", agent=W1, command="echo a", walltime="00:10:00",
                     envelope={"deadline_hours": 2, "cap": 100}, confirm_spend=True)
     assert a.phase not in ("needs_confirmation", "refused"), a
+    same = await _call(w.app, "submit_job", agent=W2, command="echo s", walltime="00:10:00")   # W1's conversation
+    assert same.phase not in ("needs_confirmation", "refused"), same
     held = len(_rows("job"))
-    b = await _call(w.app, "submit_job", agent=W2, command="echo b", walltime="00:10:00")   # no yes of W2's
+    b = await _call(w.app, "submit_job", agent=W3_OTHER, root=OTHER_ROOT, command="echo b", walltime="00:10:00")
     assert b.phase == "needs_confirmation" and b.reason == "envelope_other_agent", b
-    assert len(_rows("job")) == held                                    # nothing of W2's was reserved
-    c = await _call(w.app, "submit_job", agent=W2, command="echo b", walltime="00:10:00", confirm_spend=True)
-    assert c.phase not in ("needs_confirmation", "refused"), c          # W2's own yes: admitted
-    d = await _call(w.app, "submit_job", agent=W2, command="echo c", walltime="00:10:00")
-    assert d.phase not in ("needs_confirmation", "refused"), d          # ...and covers W2 from then on
+    nameless = await _call(w.app, "submit_job", command="echo n", walltime="00:10:00")   # the implicit agent
+    assert nameless.phase == "needs_confirmation" and nameless.reason == "envelope_other_agent", nameless
+    assert len(_rows("job")) == held                                    # nothing of theirs was reserved
+    c = await _call(w.app, "submit_job", agent=W3_OTHER, root=OTHER_ROOT, command="echo b", walltime="00:10:00",
+                    confirm_spend=True)
+    assert c.phase not in ("needs_confirmation", "refused"), c          # its own conversation's yes: admitted
+    d = await _call(w.app, "submit_job", agent=W2, root=OTHER_ROOT, command="echo c", walltime="00:10:00")
+    assert d.phase not in ("needs_confirmation", "refused"), d          # ...and covers that conversation from then on
 
 
 POOL = {"max_blocks": 1, "walltime": "01:00:00", "task_walltime_s": 300, "partition": "main", "whole_node": True,
         "workers_per_node": 4}
 
 
-async def _campaign(w, agent, pool=None):
+async def _campaign(w, agent, pool=None, root=ROOT):
     kw = {"pool": dict(pool or POOL), "envelope": {"deadline_hours": 24, "cap": 1000}}
-    first = await _call(w.app, "open_campaign", agent=agent, **kw)
+    first = await _call(w.app, "open_campaign", agent=agent, root=root, **kw)
     if first.phase == "open":
         return first
-    return await _call(w.app, "open_campaign", agent=agent, confirm_spend=True, **kw)
+    return await _call(w.app, "open_campaign", agent=agent, root=root, confirm_spend=True, **kw)
 
 
-async def test_one_agents_envelope_never_opens_another_agents_campaign(tmp_path, monkeypatch):
+async def test_an_envelope_never_opens_another_conversations_campaign(tmp_path, monkeypatch):
     _fake_globus(monkeypatch)
     w = _world(tmp_path)
     a = await _campaign(w, W1)
     assert a.phase == "open", a
-    b = await _call(w.app, "open_campaign", agent=W2, pool=dict(POOL, max_blocks=2),
+    b = await _call(w.app, "open_campaign", agent=W3_OTHER, root=OTHER_ROOT, pool=dict(POOL, max_blocks=2),
                     envelope={"deadline_hours": 24, "cap": 1000})
     assert b.phase == "needs_confirmation" and b.reason == "envelope_other_agent", b
     assert len(_rows("campaign")) == 1
 
 
-async def test_another_agents_rows_need_its_own_yes_to_enter_a_campaign(tmp_path, monkeypatch):
+async def test_rows_enter_a_campaign_on_their_conversations_yes_and_another_needs_its_own(tmp_path, monkeypatch):
     _fake_globus(monkeypatch)
     w = _world(tmp_path)
     cid = (await _campaign(w, W1)).campaign.campaign_id
     rows = [{"x": 1}, {"x": 2}]
-    b = await _call(w.app, "run_batch", agent=W2, command="echo {x}", rows=rows, task_walltime_s=60, campaign_id=cid)
+    mine = await _call(w.app, "run_batch", agent=W2, command="echo {x}", rows=rows, task_walltime_s=60,
+                       campaign_id=cid)                                 # W1's conversation: no question
+    assert mine.batch_id and mine.phase not in ("needs_confirmation", "refused"), mine
+    held = len(_rows("batch"))
+    b = await _call(w.app, "run_batch", agent=W3_OTHER, root=OTHER_ROOT, command="echo {x}", rows=rows,
+                    task_walltime_s=60, campaign_id=cid)
     assert b.phase == "needs_confirmation" and b.reason == "envelope_other_agent", b
-    assert _rows("batch") == []
-    c = await _call(w.app, "run_batch", agent=W2, command="echo {x}", rows=rows, task_walltime_s=60, campaign_id=cid,
-                    confirm_spend=True)
+    assert len(_rows("batch")) == held
+    c = await _call(w.app, "run_batch", agent=W3_OTHER, root=OTHER_ROOT, command="echo {x}", rows=rows,
+                    task_walltime_s=60, campaign_id=cid, confirm_spend=True)
     assert c.batch_id and c.phase not in ("needs_confirmation", "refused"), c
 
 
