@@ -119,7 +119,7 @@ def _node_info(n: dict[str, Any]) -> SwarmNode:
 # ---- roles: who is calling -------------------------------------------------------------------------------------------
 
 def touch(app: AppCtx, agent: Agent, row: dict[str, Any]) -> None:
-    if agent.id and agent.id == _coordinator(row):
+    if agent.name and agent.name == _coordinator(row):
         _led(app).update_swarm(row["id"], coordinator_call=_now())
 
 
@@ -144,7 +144,7 @@ async def assign(app: AppCtx, agent: Agent, swarm_id: str, worker: str) -> NodeR
     row = led.swarm(swarm_id) if isinstance(swarm_id, str) else None
     if row is None:
         return _node_refusal("unknown_swarm", f"No swarm {swarm_id!r} in the ledger: open one with open_swarm.")
-    if _coordinator(row) != agent.id or agent.implicit:
+    if _coordinator(row) != agent.name or not agent.name:
         return _node_refusal("swarm_worker", f"Refused: only the coordinator of {swarm_id} (the agent that asked for "
                                              "it) gives its nodes out. Ask the coordinator.", swarm_id)
     touch(app, agent, row)
@@ -201,11 +201,11 @@ def _check_handle(app: AppCtx, agent: Agent, handle: str
                                               "commands.")
     if h.get("released_at") is not None:
         return _retired(h)
-    if agent.implicit:
+    if not agent.name:
         return _shell_refusal("not_your_node", f"Node handle {handle} is a named agent's: this call names none. Ask "
                                                 "the coordinator.")
     t = _terms(row)
-    bound = led.bind_handle(handle, agent.id, per_agent=t.nodes_per_agent)
+    bound = led.bind_handle(handle, agent.name, per_agent=t.nodes_per_agent)
     if bound == "other":
         return _shell_refusal("not_your_node", f"Node handle {handle} is another agent's. Ask the coordinator for a "
                                                 "node of your own (assign_node).")
@@ -454,7 +454,7 @@ def _sent_while_closing(led: Ledger, agent: Agent, handle: str, ticket: str
     row = led.swarm(str(h["swarm_id"])) if h else None
     req = led.request_by_ticket(handle, ticket) if h else None
     if (h is None or row is None or row["state"] != "closing" or req is None or req.get("returned")
-            or agent.implicit or not agent.id or h.get("agent_id") != agent.id):
+            or not agent.name or h.get("agent_id") != agent.name):
         return None
     return h, row, next((n for n in led.swarm_nodes(row["id"]) if n["idx"] == h["idx"]), {})
 
@@ -502,8 +502,8 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
         return CancelResult(id=str(handle), status="refused", notice=(
             f"{handle!r} is not a node handle (hnd- and 12 hex digits; a task id hnd-….n is not one)."))
     row = led.swarm(h["swarm_id"]) or {}
-    mine = agent.id and (h.get("agent_id") in (None, agent.id))
-    if agent.id != _coordinator(row) and not mine:
+    mine = agent.name and (h.get("agent_id") in (None, agent.name))
+    if agent.name != _coordinator(row) and not mine:
         return CancelResult(id=handle, status="refused", notice=(
             f"Refused: node handle {handle} is another agent's; only its holder or the coordinator gives it back."))
     m: Literal["drain", "abort"] = "abort" if mode == "abort" else "drain"
@@ -513,7 +513,7 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
     accrue(led, h["swarm_id"], _now())
     node = next((n for n in led.swarm_nodes(h["swarm_id"]) if n["idx"] == h["idx"]), {})
     draining, unsent = await _end_its_commands(app, led, h, node, m)
-    by = "the coordinator" if agent.id == _coordinator(row) and h.get("agent_id") != agent.id else "its worker"
+    by = "the coordinator" if agent.name == _coordinator(row) and h.get("agent_id") != agent.name else "its worker"
     if unsent or not led.release_swarm_handle(handle, why=f"given back by {by}", now=_now(),
                                               node_state="draining" if draining else "free",
                                               running=1 if draining else 0):
@@ -599,7 +599,7 @@ async def cancel_swarm(app: AppCtx, agent: Agent, swarm_id: str, mode: str) -> C
     row = led.swarm(swarm_id) if swarm_mod.SWARM_ID.match(swarm_id or "") else None
     if row is None:
         return CancelResult(id=str(swarm_id), status="refused", notice=f"No swarm {swarm_id!r} in the ledger.")
-    if _coordinator(row) != agent.id:
+    if _coordinator(row) != agent.name:
         return CancelResult(id=swarm_id, status="refused", notice=(
             f"Refused: only the coordinator of {swarm_id} (the agent that asked for it) ends it with cancel. The user "
             f"can, with `hpc-bridge close {swarm_id}` in their own terminal."))
@@ -664,17 +664,17 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
     accrue(led, swarm_id, _now())
     row = led.swarm(swarm_id) or row
     t = _terms(row)
-    coord = agent.id == _coordinator(row)
+    coord = agent.name == _coordinator(row)
     nodes = led.swarm_nodes(swarm_id)
     handles = led.swarm_handles(swarm_id)
     if not coord:
-        mine = {h["handle"] for h in handles if h.get("agent_id") == agent.id and agent.id}
+        mine = {h["handle"] for h in handles if h.get("agent_id") == agent.name and agent.name}
         nodes = [n for n in nodes if n.get("handle") in mine]
     job = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
     billed = _billed_node_hours(row, job, len(led.swarm_nodes(swarm_id)))
     workers: dict[str, SwarmWorker] = {}
     for h in handles:
-        if not coord and h.get("agent_id") != agent.id:
+        if not coord and h.get("agent_id") != agent.name:
             continue
         w = workers.setdefault(h["worker"], SwarmWorker(worker=h["worker"]))
         if h.get("released_at") is None:

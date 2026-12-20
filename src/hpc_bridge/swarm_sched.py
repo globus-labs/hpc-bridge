@@ -1267,9 +1267,10 @@ def live(app: AppCtx) -> list[dict[str, Any]]:
 
 
 def callers(agent: Agent, row: dict[str, Any]) -> bool:
-    """Is swarm `row` the caller's: it coordinates it, or it is an agent of the same harness conversation (its `_meta`
+    """Is swarm `row` the caller's: it coordinates it (by name), or it is an agent of the same harness conversation (its
     root)? Never by which process looks after it: any process's loop takes over a dead owner's swarm."""
-    return bool(agent.id) and (agent.id == _coordinator(row) or bool(agent.root and agent.root == row.get("root_id")))
+    return bool(agent.name) and (agent.name == _coordinator(row)
+                                 or bool(agent.root and agent.root == row.get("root_id")))
 
 
 def for_stop(app: AppCtx, agent: Agent) -> list[dict[str, Any]]:

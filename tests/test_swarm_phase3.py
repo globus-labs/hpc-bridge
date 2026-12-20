@@ -340,7 +340,7 @@ async def test_a_dead_man_time_can_be_set_to_outlast_a_night_and_is_bounded(tmp_
 async def test_a_client_that_names_no_agent_cannot_ask_for_a_swarm(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
-    got = await _ask(w, caller=None)                                           # Claude Code: one implicit agent
+    got = await _ask(w, caller=None)                                           # no _meta, no stamp: one agent
     assert got.phase == "refused" and got.reason == "one_agent", got
     assert _rows("swarm") == [] and g.sign_ins == []
     assert "ensure_endpoint_up" in (got.notice or "") or "submit_job" in (got.notice or "")

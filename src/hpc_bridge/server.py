@@ -47,8 +47,9 @@ from . import (
 )
 from . import jobs as jobmode
 from . import pool as poolmode
-from .agents import IMPLICIT, Agent
+from .agents import IMPLICIT, Agent, take_stamp
 from .agents import resolve as resolve_agent
+from .agents import stamped as agent_stamped
 from .binding import (  # noqa: F401 - re-exported for imports; PATCH binding.<name>, not server.<name>
     SESSION_KEY,
     _catalog_facility,
@@ -458,6 +459,9 @@ def _install_journal(server: FastMCP) -> None:
         # finish out of order); `ts` also orders rows from several server processes sharing one journal
         record: dict[str, Any] = {"t": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "ts": round(time.time(), 6),
                                   "seq": next(_JOURNAL_SEQ), "pid": os.getpid(), "tool": name, "args": safe}
+        who = resolve_agent(kwargs.get("context", args[0] if args else None))
+        if who != IMPLICIT:   # a call that named its agent (hpc_bridge.agents): which one, as the server took it
+            record["agent"] = {"id": who.id, "root": who.root, "name": who.name}
         try:
             res = await inner(name, arguments, *args, **kwargs)
         except BaseException as exc:
@@ -532,6 +536,22 @@ def _install_recent(server: FastMCP) -> None:
             raise
         issue_report.remember(_app_of((context,), {}), name, out, ours=_TOOL_TITLES)
         return out
+
+    tm.call_tool = call_tool  # type: ignore[method-assign]
+
+
+def _install_agent_stamp(server: FastMCP) -> None:
+    """The reserved keys a harness's hook stamps into a call's arguments to say which agent calls (`_hpcb_agent`,
+    `_hpcb_root`: hpc_bridge.agents) are taken off here, outermost — installed last, so the journal, a headline, the
+    refusals and FastMCP's argument validation never see them, and no tool receives them (FastMCP would drop them
+    unsaid: no schema has them) — and carried to `agents.resolve` for the call. A call without them runs as before."""
+    tm = server._tool_manager
+    inner = tm.call_tool
+
+    async def call_tool(name: str, arguments: dict, *args: Any, **kwargs: Any) -> Any:
+        clean, stamp = take_stamp(arguments)
+        with agent_stamped(stamp):
+            return await inner(name, clean, *args, **kwargs)
 
     tm.call_tool = call_tool  # type: ignore[method-assign]
 
@@ -2660,7 +2680,7 @@ def _swarm_question(app: AppCtx, rows: list[dict], op: str, agent: Agent) -> End
     keep = ("keeps it running to its deadline (draining, never down)" if op == "stop" else
             "tears the endpoint down and leaves the swarm's job running with no lifecycle channel from here: only its "
             "counterparts' end() and their dead-man switch end it, at the latest its walltime")
-    mine = [r["id"] for r in rows if agent.id and swarm_sched._coordinator(r) == agent.id]   # cancel_swarm's own gate
+    mine = [r["id"] for r in rows if agent.name and swarm_sched._coordinator(r) == agent.name]   # cancel_swarm's gate
     st = EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                         swarms=[swarm_sched.info_of(r) for r in rows], notice=(
         f"{op}_endpoint needs the user's choice first: a swarm's job can still bill — {named}. Ask the user, then call "
@@ -2724,7 +2744,7 @@ async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str, agent: Agen
 
 def _short_swarms(rows: list[dict], agent: Agent, why: str) -> str:
     """The words for swarms a stop or teardown did not end (`why`), each with how it ends."""
-    ends = [f'cancel("{r["id"]}")' for r in rows if agent.id and swarm_sched._coordinator(r) == agent.id]
+    ends = [f'cancel("{r["id"]}")' for r in rows if agent.name and swarm_sched._coordinator(r) == agent.name]
     return (f"Not ended: swarm(s) {', '.join(r['id'] for r in rows)} — {why}; each can still bill: "
             + (f"{' or '.join(ends)} (as its coordinator) or " if ends else "")
             + 'stop_endpoint(swarms="cancel") ends it.')
@@ -4135,7 +4155,7 @@ def _teardown_unbound(app: AppCtx, st: EndpointStatus, agent: Agent) -> Endpoint
         st.swarms = [swarm_sched.info_of(r) for r in rows]
         named = ", ".join(f"{r['id']} (job {_swarm_native(app, r) or 'being submitted'} on {r.get('facility')})"
                           for r in rows)
-        ends = [f'cancel("{r["id"]}")' for r in rows if agent.id and swarm_sched._coordinator(r) == agent.id]
+        ends = [f'cancel("{r["id"]}")' for r in rows if agent.name and swarm_sched._coordinator(r) == agent.name]
         words.append(f"A swarm of yours can still bill: {named}. A teardown with nothing bound ends none: "
                      + (f"{' or '.join(ends)} ends it, or " if ends else "") + 'stop_endpoint(swarms="cancel").')
     if blocks:
@@ -6443,6 +6463,7 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
 
 _register_tools(mcp, reach=REACH)
 _install_journal(mcp)   # after the refusals: a refused call is journalled too
+_install_agent_stamp(mcp)   # outermost: the stamp is off before the journal, a headline or a tool sees the arguments
 
 
 def main() -> None:

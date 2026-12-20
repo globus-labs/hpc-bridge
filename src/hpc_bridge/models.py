@@ -1554,7 +1554,7 @@ class SwarmTerms(BaseModel):
 
     facility: str | None = None
     scheduler: str = "slurm"
-    coordinator: str = ""   # the agent that asked (its `_meta` id; "" the implicit agent): signed with the rest
+    coordinator: str = ""   # the agent that asked (its name, agents.Agent.name): signed with the rest
     agents: int
     nodes_per_agent: int = 1
     jobs: int
