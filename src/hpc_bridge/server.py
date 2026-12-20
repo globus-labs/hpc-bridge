@@ -47,7 +47,7 @@ from . import (
 )
 from . import jobs as jobmode
 from . import pool as poolmode
-from .agents import IMPLICIT, Agent, take_stamp, yes_covers
+from .agents import IMPLICIT, Agent, stamped_root, take_stamp, yes_covers
 from .agents import resolve as resolve_agent
 from .agents import stamped as agent_stamped
 from .binding import (  # noqa: F401 - re-exported for imports; PATCH binding.<name>, not server.<name>
@@ -551,9 +551,40 @@ def _install_agent_stamp(server: FastMCP) -> None:
     async def call_tool(name: str, arguments: dict, *args: Any, **kwargs: Any) -> Any:
         clean, stamp = take_stamp(arguments)
         with agent_stamped(stamp):
+            context = kwargs.get("context", args[0] if args else None)
+            if stamp is not None and (root := stamped_root(context)) is not None \
+                    and (app := _app_of((context,), {})) is not None:
+                _learn_conversation(app, root)
             return await inner(name, clean, *args, **kwargs)
 
     tm.call_tool = call_tool  # type: ignore[method-assign]
+
+
+def _learn_conversation(app: AppCtx, root: str) -> None:
+    """A hook-stamped call named conversation `root`: this server serves it (`AppCtx.conversation`), so a call with no
+    stamp is from now on its main agent (agents.resolve). The first time, the yeses the implicit agent gave were that
+    main agent's (one client per server), so they are re-keyed to the conversation — a block's (`confirmed_by`), the
+    re-bind guard's (`yes_for`, `ask_again_on`) and this session's envelopes' — and its subagents ride them. A later
+    stamp that names another conversation (a /clear'd session) moves the server to it; nothing is carried over."""
+    if app.conversation == root:
+        return
+    first, app.conversation = app.conversation is None, root
+    if not first:
+        return
+    key = Agent(root=root, main=True).consent
+    for rt in app.shapes.values():
+        if "" in rt.confirmed_by:
+            rt.confirmed_by = (rt.confirmed_by - {""}) | {key}
+    if "" in app.yes_for:
+        app.yes_for.setdefault(key, app.yes_for.pop(""))
+    if "" in app.ask_again_on:
+        app.ask_again_on.setdefault(key, app.ask_again_on.pop(""))
+    if (led := batch.ledger_if_any(app)) is None:
+        return
+    for e in led.envelopes(states=jobmode.ENVELOPE_ADMITTING):
+        keys = json.loads(e.get("agents") or "[]")
+        if e.get("approved_by") == app.session_token and "" in keys:
+            led.update_envelope(e["id"], agents=json.dumps([k for k in keys if k != ""] + [key]))
 
 
 def _call_of(name: str, tool: Any, arguments: dict, context: Any, elapsed_s: float) -> display.Call:
@@ -2498,10 +2529,9 @@ def _agent_session(agent: Agent, session_id: str) -> str:
 
 
 def _agent_not_covered(app: AppCtx, shape: str, agent: Agent) -> ShapeRuntime | None:
-    """The billed block whose spend yes does not cover `agent`'s call — another conversation's, or another agent's
-    with none — else None (no block, a free shape, no yes at all: those answer as before). A yes covers every agent of
-    the conversations it was given in (`ShapeRuntime.confirmed_by`, `agents.yes_covers`); the implicit agent's, or none
-    recorded, every agent."""
+    """The billed block whose spend yes does not cover `agent`'s call — given outside its conversation — else None (no
+    block, a free shape, no yes at all: those answer as before). A yes covers every agent of the conversations it was
+    given in (`ShapeRuntime.confirmed_by`, `agents.yes_covers`); none recorded, the implicit agent."""
     rt = app.shapes.get(shape)
     if rt is None or not _billable(rt) or not rt.spend_confirmed:
         return None
@@ -2516,9 +2546,9 @@ def _foreign_session_outcome(app: AppCtx, shape: str) -> ShellOutcome:
     return ShellOutcome(phase="failed", block_state=_block_word(app, shape), notice=_FOREIGN_SESSION)
 
 
-_ANOTHER_AGENTS_YES = ("This block's spend was confirmed by a yes given in another conversation (or by another agent "
-                       "outside any), which does not cover this call. Nothing was started or run for this call: ask "
-                       "your user, then call ensure_endpoint_up with confirm_spend=True. ")
+_ANOTHER_AGENTS_YES = ("This block's yes was given before this conversation began, or outside it, so it does not cover "
+                       "this call. Nothing was started or run for this call: ask your user, then call "
+                       "ensure_endpoint_up with confirm_spend=True. ")
 
 
 def _block_word(app: AppCtx, shape: str) -> Literal["warm", "cold"]:

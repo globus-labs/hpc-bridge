@@ -8,7 +8,7 @@
         ]
       },
       {
-        "matcher": "mcp__plugin_hpc-bridge_endpoint__.*|mcp__endpoint__.*",
+        "matcher": "mcp__plugin_hpc-bridge_endpoint__.*",
         "hooks": [
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-stamp.sh\" claude-code", "timeout": 10 }
         ]

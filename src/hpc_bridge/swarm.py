@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from . import batch, jobs, resources
-from .agents import Agent
+from .agents import MAIN_PREFIX, Agent
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound
 from .ledger import SWARM_MAX_HOURS, Ledger
@@ -386,14 +386,19 @@ def _member(app: AppCtx, agent: Agent, row: dict[str, Any]) -> bool:
 
 
 def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
-    """This agent's role in an open swarm: ("swarm_open", the swarm it coordinates), ("swarm_worker", the swarm it is a
-    worker of — in this process every agent but its coordinator (phase 2), in any process an agent of its conversation
-    or bound to one of its nodes), or None."""
+    """This agent's role in an open swarm: ("swarm_open", the swarm it coordinates), ("swarm_main", a swarm a
+    harness's main agent coordinates, for a call that names nothing — no stamp, no `_meta`, before this server learnt
+    the conversation it serves: it may be that main agent, so it is held to the coordinator's rule —), ("swarm_worker",
+    the swarm it is a worker of — in this process every agent but its coordinator (phase 2), in any process an agent of
+    its conversation or bound to one of its nodes), or None. Read from the ledger, so a restarted server holds them."""
     live = _held(app)
     rows = _open_rows(app)
     for r in rows:
         if agent.name and _coordinator(r) == agent.name:
             return "swarm_open", r["id"]
+    main = next((r["id"] for r in rows if str(_coordinator(r) or "").startswith(MAIN_PREFIX)), None)
+    if main is not None and not agent.name and not agent.root:
+        return "swarm_main", main
     worker_of = next(iter(live), None) if live and not any(s["coordinator"] == agent.name for s in live.values()) \
         else next((r["id"] for r in rows if _coordinator(r) != agent.name and _member(app, agent, r)), None)
     return None if worker_of is None else ("swarm_worker", worker_of)
@@ -422,6 +427,11 @@ def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
         return reason, (
             f"Refused, nothing was started: your swarm {sid} is open, and its budget is the one the user confirmed — a "
             f"yes in this chat proves nothing about the user. {_way_on(app, sid)} Free login-shape commands still run.")
+    if reason == "swarm_main":
+        return "swarm_open", (
+            f"Refused, nothing was started: a swarm of this user's ({sid}) is open, and while it is open its "
+            "coordinator's other billed paths are refused — its budget is the one the user confirmed, and this call, "
+            f"which names no agent, is held to that. {_way_on(app, sid)} Free login-shape commands still run.")
     return reason, (
         f"Refused, nothing was started: swarm {sid} is open, and while it is open only its coordinator — the agent "
         "that asked for it — may start spend (a billed block, a job, a batch, a campaign, a handoff, another swarm). "
@@ -448,8 +458,8 @@ def submit_refusal(app: AppCtx, agent: Agent, submit: str | None, *, unread: str
         why = (f"Refused, nothing ran: hpc-bridge could not read the command to check it for a scheduler job "
                f"submitted by hand ({unread}). While swarm {sid} is open a command is run only once it is read: a job "
                f"submitted from it would bill outside the swarm's budget, the one the user confirmed. {advice}")
-    if reason == "swarm_open":
-        return reason, f"{why} {_way_on(app, sid)} Free login-shape commands still run."
+    if reason in ("swarm_open", "swarm_main"):
+        return "swarm_open", f"{why} {_way_on(app, sid)} Free login-shape commands still run."
     nodes = ("Put the work on a node of the swarm: run_shell(node=…) on your own node, which the coordinator gives "
              "with assign_node." if app.reach else
              "Its nodes take work through a server started with HPC_BRIDGE_REACH=1, which this one was started "

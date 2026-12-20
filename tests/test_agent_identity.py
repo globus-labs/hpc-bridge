@@ -67,6 +67,16 @@ def test_codex_keys_are_read_only_beside_its_turn_metadata():
     assert (root_only.id, root_only.root, root_only.name) == ("", "session-0001", "")
 
 
+def test_codexs_root_thread_is_the_main_agent():
+    """Codex's root thread's sessionId is its own threadId (codex-rs core session.rs): it is the main agent — the
+    implicit agent's shell, its conversation's yes —, so a one-agent Codex session keeps `sessions/default`."""
+    root = _resolve({"threadId": "thread-root-0001", "sessionId": "thread-root-0001", "x-codex-turn-metadata": {}})
+    assert (root.id, root.root, root.main, root.name) == ("", "thread-root-0001", True, "main:thread-root-0001")
+    assert root.session("default") == "default"
+    child = _resolve({"threadId": "thread-child-0002", "sessionId": "thread-root-0001", "x-codex-turn-metadata": {}})
+    assert (child.id, child.root, child.main) == ("thread-child-0002", "thread-root-0001", False)
+
+
 def test_a_stamp_names_a_subagent_and_the_main_agent():
     sub = _resolve(stamp=_stamp(SUB1))
     assert (sub.id, sub.root, sub.implicit, sub.name) == (SUB1, SESSION, False, SUB1)
@@ -80,13 +90,17 @@ def test_a_stamp_names_a_subagent_and_the_main_agent():
 def test_a_meta_root_alone_still_names_no_agent_and_a_stamp_then_decides():
     a = _resolve({AG_ROOT: "root-0001"})
     assert (a.id, a.root, a.name) == ("", "root-0001", "")        # as before: implicit, no name
-    assert _resolve({AG_ROOT: "root-0001"}, _stamp(SUB2)).id == SUB2
+    stamped = _resolve({AG_ROOT: "root-0001"}, _stamp(SUB2))
+    assert (stamped.id, stamped.root) == (SUB2, "root-0001")      # the harness's root wins over the stamped one
+    codex = _resolve({"sessionId": "session-0001", "x-codex-turn-metadata": {}}, _stamp(""))
+    assert (codex.id, codex.root, codex.main) == ("", "session-0001", True)
 
 
 @pytest.mark.parametrize("stamp", [
     {}, {"_hpcb_root": SESSION}, {"_hpcb_agent": ""}, {"_hpcb_agent": 7, "_hpcb_root": SESSION},
     {"_hpcb_agent": "", "_hpcb_root": ""}, {"_hpcb_agent": None, "_hpcb_root": SESSION},
     {"_hpcb_agent": "x" * 300, "_hpcb_root": SESSION}, {"_hpcb_agent": "", "_hpcb_root": ["a"]},
+    {"_hpcb_agent": f"main:{SESSION}", "_hpcb_root": SESSION},   # reserved: the server derives main names
 ])
 def test_a_malformed_stamp_is_the_implicit_agent(stamp):
     assert _resolve(stamp=stamp) == agents.IMPLICIT
@@ -96,6 +110,19 @@ def test_nothing_at_all_is_the_implicit_agent_with_no_name():
     for ctx in (_Ctx(object()), _Ctx(object(), with_meta=False), _Ctx(object(), {"progressToken": 3}), object()):
         a = agents.resolve(ctx)
         assert a == agents.IMPLICIT and a.name == "" and a.implicit
+
+
+def test_a_learnt_conversation_makes_an_unstamped_call_its_main_agent():
+    from types import SimpleNamespace
+
+    app = SimpleNamespace(conversation=SESSION)
+    a = agents.resolve(_Ctx(app))
+    assert (a.id, a.root, a.main, a.name, a.consent) == ("", SESSION, True, f"main:{SESSION}", f"root:{SESSION}")
+    assert a.session("default") == "default"
+    with agents.stamped(_stamp(SUB1)):
+        assert agents.resolve(_Ctx(app)).id == SUB1               # a stamp still decides
+    assert agents.resolve(_Ctx(app, {AG_ROOT: "root-0001"})).root == "root-0001"   # so does a harness's root
+    assert agents.resolve(_Ctx(SimpleNamespace(conversation=None))) == agents.IMPLICIT
 
 
 def test_the_stamp_holds_only_while_its_call_runs():
@@ -205,14 +232,28 @@ async def test_a_subagent_uses_the_main_threads_confirmed_block_with_no_question
     assert sum(len(r.commands) for r in made) == sent
 
 
-async def test_a_yes_from_a_call_that_names_no_agent_covers_the_subagents():
-    """Claude Code's auto mode leaves the main thread's own calls unstamped (hooks/agent_stamp.py): its yes is the
-    implicit agent's, which covers every agent of the server (a stdio server has one client)."""
+async def test_the_main_threads_unstamped_yes_covers_its_subagents_once_the_conversation_is_learnt():
+    """Claude Code's auto mode leaves the main thread's own calls unstamped (hooks/agent_stamp.py). Its yes, given
+    before any stamped call, is the implicit agent's; the first stamped call teaches the server its conversation, and
+    that yes becomes the conversation's: the subagent rides it, and the main thread stays one shell."""
     app, made = _warm(confirmed=False)
     assert (await _call(app, "ensure_endpoint_up", None, confirm_spend=True)).status == "up"
+    assert app.conversation is None
     assert (await _call(app, "run_shell", SUB1, command="echo hi")).phase == "complete"
+    assert app.conversation == SESSION
     assert (await _call(app, "run_shell", None, command="echo hi")).phase == "complete"
+    other = await _call(app, "run_shell", SUB2, root="sess-1111-other-conversation", command="echo hi")
+    assert other.phase == "needs_confirmation", other              # a later conversation (a /clear): asked
+    assert app.conversation == "sess-1111-other-conversation"      # the newest, never merged
     assert set(_sessions(made)) == {"default", agents.Agent(id=SUB1).session("default")}
+
+
+async def test_before_any_stamp_a_yes_is_the_implicit_agents_alone():
+    app, _made = _warm(confirmed=False)
+    assert (await _call(app, "ensure_endpoint_up", None, confirm_spend=True)).status == "up"
+    with agents.stamped(None):
+        assert agents.resolve(_Ctx(app)) == agents.IMPLICIT        # nothing learnt: a one-agent session as today
+    assert (await _call(app, "run_shell", None, command="echo hi")).phase == "complete"
 
 
 async def test_each_agent_keeps_its_own_busy_guard():
@@ -239,6 +280,25 @@ async def test_an_envelopes_yes_is_shared_within_the_conversation(tmp_path, monk
     other = await _call(w.app, "submit_job", SUB2, root="sess-1111-other-conversation", command="echo o",
                         walltime="00:10:00")
     assert other.phase == "needs_confirmation" and other.reason == "envelope_other_agent", other
+
+
+async def test_a_one_agent_codex_session_keeps_the_default_shell_and_its_own_yes():
+    """Review round 1: Codex names its root thread in `_meta` (threadId = sessionId); that thread is the main agent,
+    so a one-agent Codex session runs in `sessions/default` and its yes covers its own calls, as before."""
+    from hpc_bridge import server
+
+    root = "thread-root-0001"
+    meta = {"threadId": root, "sessionId": root, "x-codex-turn-metadata": {"turn": 1}}
+    app, made = _warm(confirmed=False)
+
+    async def call(tool, **args):
+        return await server.mcp._tool_manager.call_tool(tool, args, context=_Ctx(app, meta))
+
+    assert (await call("run_shell", command="pwd", shape="login")).phase == "complete"
+    assert (await call("run_shell", command="echo hi")).phase == "needs_confirmation"
+    assert (await call("ensure_endpoint_up", confirm_spend=True)).status == "up"
+    assert (await call("run_shell", command="echo hi")).phase == "complete"
+    assert set(_sessions(made)) == {"default"}
 
 
 async def test_a_model_typed_stamp_never_reaches_a_tool_through_the_real_server(tmp_path, monkeypatch):
@@ -306,8 +366,8 @@ async def test_a_swarm_with_stamped_ids_opens_assigns_and_keeps_its_refusals(tmp
     assert again.phase == "refused" and again.reason == "swarm_worker", again
     coord_spend = await _call(w.app, "ensure_endpoint_up", "", confirm_spend=True)
     assert coord_spend.status == "refused" and coord_spend.reason == "swarm_open", coord_spend
-    unstamped = await _call(w.app, "ensure_endpoint_up", None, confirm_spend=True)   # a call the hook missed
-    assert unstamped.status == "refused", unstamped                                  # fails closed
+    unstamped = await _call(w.app, "ensure_endpoint_up", None, confirm_spend=True)   # the main thread, unstamped
+    assert unstamped.status == "refused" and unstamped.reason == "swarm_open", unstamped   # (auto mode): never a worker
 
     seen_by_coord = await _call(w.app, "status", "", id=sid)
     assert len(seen_by_coord.swarm.nodes) == 2, seen_by_coord
@@ -317,6 +377,81 @@ async def test_a_swarm_with_stamped_ids_opens_assigns_and_keeps_its_refusals(tmp
     assert not_theirs.status == "refused", not_theirs
     ended = await _call(w.app, "cancel", "", id=sid, mode="abort")
     assert ended.status != "refused", ended
+
+
+async def _main_threads_swarm(tmp_path, monkeypatch):
+    """A swarm the main thread opened (its swarm calls stamped, as the hook stamps them in auto mode), running."""
+    from hpc_bridge import swarm_nodes
+    from tests.test_swarm_phase3 import _clocked, _node_env
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _call(w.app, "open_swarm", "", **SHARED)).swarm.swarm_id
+    assert _user_confirms(g, sid).ok
+    opened = await _call(w.app, "open_swarm", "", swarm_id=sid)
+    assert opened.phase == "open", opened
+    w.exchange.start(w, hosts=HOSTS[: opened.terms.nodes_per_job])
+    await swarm_nodes.tick(w.app)
+    return w, sid
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize("restart", [False, True])
+async def test_the_main_threads_unstamped_spend_is_its_coordinators_refusal(tmp_path, monkeypatch, restart):
+    """Auto mode (review round 1, the reviewer's repro): the main thread's swarm calls are stamped `main:<S>`, its
+    other calls arrive unstamped. They are the coordinator's — refused `swarm_open`, never `swarm_worker`, never let
+    through — in the process that opened the swarm, and after a restart, before this server has learnt S (the ledger
+    holds the swarm; `app.swarms` and the learnt conversation are gone)."""
+    from hpc_bridge import swarm
+    from hpc_bridge.agents import IMPLICIT
+
+    w, sid = await _main_threads_swarm(tmp_path, monkeypatch)
+    if restart:
+        w.app.swarms.clear()
+        w.app.conversation = None
+    who = agents.resolve(_Ctx(w.app))
+    assert who == (IMPLICIT if restart else agents.Agent(root=SESSION, main=True))
+    got = swarm.spend_refusal(w.app, who)
+    assert got is not None and got[0] == "swarm_open" and sid in got[1], got
+    for tool, args in (("ensure_endpoint_up", {"confirm_spend": True}),
+                       ("submit_job", {"command": "echo x", "walltime": "00:10:00", "confirm_spend": True}),
+                       ("run_batch", {"command": "echo {x}", "rows": [{"x": 1}], "task_walltime_s": 60,
+                                      "confirm_spend": True})):
+        out = await _call(w.app, tool, None, **args)
+        state = getattr(out, "phase", None) or getattr(out, "status", None)
+        assert state == "refused" and out.reason == "swarm_open", (tool, out)
+    hand = await _call(w.app, "run_shell", None, command="qsub job.sh", shape="login")
+    assert hand.phase == "refused" and hand.reason == "swarm_open", hand
+    sub = swarm.spend_refusal(w.app, agents.Agent(id=SUB1, root=SESSION))
+    assert sub is not None and sub[0] == "swarm_worker", sub
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+async def test_the_coordinators_unstamped_node_command_runs_on_its_own_node(tmp_path, monkeypatch):
+    w, sid = await _main_threads_swarm(tmp_path, monkeypatch)
+    h = (await _call(w.app, "assign_node", "", swarm_id=sid, worker="main")).handle
+    mine = await _call(w.app, "run_shell", None, command="echo coord", node=h)    # unstamped: the main thread
+    assert mine.phase == "complete" and "coord" in mine.stdout, mine
+    assert _rows("swarm_handle", handle=h)[0]["agent_id"] == f"main:{SESSION}"
+    theirs = await _call(w.app, "run_shell", SUB1, command="hostname", node=h)
+    assert theirs.phase == "refused" and theirs.reason == "not_your_node", theirs
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+async def test_a_teardown_with_nothing_bound_warns_of_the_main_threads_swarm_after_a_restart(tmp_path, monkeypatch):
+    from hpc_bridge import server
+    from hpc_bridge.agents import IMPLICIT
+    from hpc_bridge.models import EndpointStatus
+
+    w, sid = await _main_threads_swarm(tmp_path, monkeypatch)
+    w.app.swarms.clear()
+    w.app.conversation = None
+    w.app.state.endpoint_id = None                                  # nothing bound
+    st = server._teardown_unbound(w.app, EndpointStatus(status="down", block_state="cold"), IMPLICIT)
+    assert st.status == "draining" and [x.swarm_id for x in st.swarms] == [sid], st
+    assert sid in (st.notice or "")
 
 
 # ================================================================================================================
@@ -376,13 +511,16 @@ def test_a_value_the_model_typed_never_survives():
 
 def test_no_other_tool_is_touched():
     for tool in ("Bash", "mcp__other__run_shell", "mcp__plugin_other_endpoint__run_shell", "mcp__endpoint__not_ours",
-                 "mcp__plugin_hpc-bridge_endpoint__", "mcp__plugin_hpc-bridge_other__status", "mcp_x_status"):
+                 "mcp__plugin_hpc-bridge_endpoint__", "mcp__plugin_hpc-bridge_other__status", "mcp_x_status",
+                 "mcp__hpc-bridge__status"):
         assert _run_hook(_cc(tool, {"command": "ls"}, agent=SUB1)) is None, tool
 
 
-def test_the_bare_server_name_is_stamped_for_hpc_bridges_own_tools():
-    out = _run_hook(_cc("mcp__endpoint__run_shell", {"command": "ls"}, agent=SUB1))   # .mcp.json, not as a plugin
-    assert out["hookSpecificOutput"]["updatedInput"]["_hpcb_agent"] == SUB1
+def test_a_server_merely_called_endpoint_is_never_stamped_nor_allowed():
+    """Only the plugin's own tools: an unrelated `endpoint` server's tool (or the repo's .mcp.json run as a project
+    server) keeps its arguments and its permission path."""
+    for mode in ("default", "auto"):
+        assert _run_hook(_cc("mcp__endpoint__run_shell", {"command": "ls"}, agent=SUB1, mode=mode)) is None
 
 
 @pytest.mark.parametrize("raw", ["", "not json", "[1, 2]", "null", json.dumps({"tool_name": 3}),
@@ -429,7 +567,9 @@ def test_the_other_harnesses_adapters():
     he = hook.hermes({"tool_name": "mcp_hpc-bridge_status", "args": {"id": "x"}, "task_id": "task-0001",
                       "session_id": "hs-0001"})
     assert he == {"action": "modify", "args": {"id": "x", "_hpcb_agent": "task-0001", "_hpcb_root": "hs-0001"}}
-    assert hook.codex is hook.claude_code
+    cx = hook.codex(_cc("mcp__hpc-bridge__status", {}, agent=SUB1))
+    assert cx["hookSpecificOutput"]["updatedInput"] == _stamp(SUB1)   # Claude Code's shape, Codex's server name
+    assert hook.codex(_cc(PLUGIN_TOOL.format("status"), {}, agent=SUB1)) is None
     assert _run_hook(json.dumps(ag), "antigravity")["overwrite"]["_hpcb_agent"] == "conv-0001"
 
 
@@ -482,6 +622,6 @@ def test_hooks_json_wires_the_stamp_beside_the_credential_guard():
     matcher = re.compile(stamp_entry["matcher"])
     for tool in _hook_module().TOOLS:
         assert matcher.fullmatch(f"mcp__plugin_{name}_{key}__{tool}"), tool    # as a plugin
-        assert matcher.fullmatch(f"mcp__{key}__{tool}"), tool                  # from .mcp.json
+        assert not matcher.fullmatch(f"mcp__{key}__{tool}"), tool              # a bare `endpoint`: anyone's
         assert not matcher.fullmatch(f"mcp__plugin_other_{key}__{tool}"), tool
     assert not matcher.fullmatch("Bash")

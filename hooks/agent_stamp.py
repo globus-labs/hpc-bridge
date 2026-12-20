@@ -12,8 +12,10 @@ The standard library only, and no import of hpc_bridge: it runs on every hpc-bri
 Python (hooks/agent-stamp.sh finds it). One adapter per harness — where it finds the ids, and how it answers:
 
 - `claude-code` (wired in hooks/hooks.json): stdin has `tool_name`, `tool_input`, `session_id` and, in a subagent
-  only, `agent_id`; the answer's `updatedInput` replaces the arguments whole.
-- `codex`: as Claude Code. (Codex also names its agents in `_meta`, which the server reads first.) Not wired.
+  only, `agent_id`; the answer's `updatedInput` replaces the arguments whole. The plugin's own tools only
+  (`mcp__plugin_hpc-bridge_endpoint__…`): the repo's `.mcp.json` run as a project server is not stamped.
+- `codex`: as Claude Code, for the server name the docs give it. (Codex also names its agents in `_meta`, which the
+  server reads first.) Not wired.
 - `antigravity`: stdin has `conversationId`, `rootConversationId` and `toolCall` {id, name, args}; the answer's
   `overwrite` is a shallow merge into the arguments, which on the lazy `call_mcp_tool` path sit under `Arguments`
   (a dict, or a JSON string kept a string). Not wired: Antigravity names its agents in `_meta`.
@@ -36,9 +38,11 @@ TOOLS = frozenset({
     "stop_endpoint", "teardown_endpoint", "login_shell", "run_shell", "poll_task", "reset_session", "status", "cancel",
     "report_issue", "run_batch", "submit_job", "export_handoff", "open_campaign", "open_swarm", "assign_node",
 })
-# hpc-bridge's server as each harness spells it: the plugin's (`plugin_<plugin>_<server>` in Claude Code,
-# `<plugin>_<server>` in Antigravity), the `.mcp.json` key alone, and the name the docs give other hosts
-SERVERS = frozenset({"plugin_hpc-bridge_endpoint", "hpc-bridge_endpoint", "endpoint", "hpc-bridge", "hpc_bridge"})
+# hpc-bridge's server as each harness spells it: Claude Code's plugin server (`plugin_<plugin>_<server>`) only — never
+# the bare `.mcp.json` key `endpoint`, which an unrelated server may also be called —, Antigravity's plugin form
+# (`<plugin>_<server>`), and the name the docs give other hosts
+CLAUDE_CODE_SERVER = "plugin_hpc-bridge_endpoint"
+SERVERS = frozenset({CLAUDE_CODE_SERVER, "hpc-bridge_endpoint", "hpc-bridge", "hpc_bridge"})
 _DOUBLE = re.compile(r"^mcp__(.+)__([a-z][a-z_]*)$")   # mcp__<server>__<tool>: a tool's name has no "__"
 _PREFIX = "mcp_"                                       # mcp_<server>_<tool>: Antigravity's eager tools, Hermes'
 
@@ -79,8 +83,10 @@ def _swarm_call(tool: str | None, args: dict[str, Any]) -> bool:
     return tool in ("status", "cancel") and str(args.get("id") or "").startswith(("swm-", "hnd-"))
 
 
-def claude_code(event: dict[str, Any]) -> dict[str, Any] | None:
-    """Claude Code's permission path decides what the answer carries (the live probe of 2026-12-20, 2.1.352):
+def claude_code(event: dict[str, Any], servers: frozenset[str] = frozenset({CLAUDE_CODE_SERVER})
+                ) -> dict[str, Any] | None:
+    """Claude Code's own tool names only (`servers`: the plugin's server). Its permission path decides what the answer
+    carries (the live probe of 2026-12-20, 2.1.352):
 
     - In every mode but auto, no permissionDecision: the rewrite applies, and the user's own rules and prompts decide
       the call as before.
@@ -91,8 +97,9 @@ def claude_code(event: dict[str, Any]) -> dict[str, Any] | None:
       left alone in auto mode — unstamped it is the same implicit agent, and the auto-mode review still sees them —
       so a one-agent session's permission path does not change in any mode. One such call that carries a reserved key
       the model typed is refused, as no stamp overwrites it there."""
-    tool, args = tool_of(event.get("tool_name")), event.get("tool_input")
-    if tool is None or not isinstance(args, dict):
+    name = event.get("tool_name")
+    tool, args = tool_of(name), event.get("tool_input")
+    if tool is None or not isinstance(args, dict) or not any(str(name).startswith(f"mcp__{s}__") for s in servers):
         return None
     agent = _id(event.get("agent_id"))
     auto = event.get("permission_mode") == "auto"
@@ -110,7 +117,9 @@ def claude_code(event: dict[str, Any]) -> dict[str, Any] | None:
     return {"hookSpecificOutput": out}
 
 
-codex = claude_code
+def codex(event: dict[str, Any]) -> dict[str, Any] | None:
+    """As Claude Code, for the server name the docs give Codex (`codex mcp add hpc-bridge`)."""
+    return claude_code(event, frozenset({"hpc-bridge", "hpc_bridge"}))
 
 
 def antigravity(event: dict[str, Any]) -> dict[str, Any] | None:

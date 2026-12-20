@@ -2672,8 +2672,8 @@ def _owner_alive(app: AppCtx, e: dict[str, Any]) -> bool:
 def covers(e: dict[str, Any], agent_id: str) -> bool:
     """Swarm phase 2: does this envelope's yes cover a call whose consent key is `agent_id` (`Agent.consent`: its
     conversation's, else the agent's id; "" the implicit agent)? It covers every agent of the conversations whose yes
-    approved it (`envelope.agents`); the implicit agent's yes, or none recorded (an envelope from before agents were
-    told apart), every agent (agents.yes_covers). Another conversation's use needs its own yes."""
+    approved it (`envelope.agents`); none recorded (an envelope from before agents were told apart), the implicit
+    agent (agents.yes_covers). Another conversation's use needs its own yes."""
     return yes_covers(json.loads(e.get("agents") or "[]"), agent_id)
 
 
@@ -2685,10 +2685,9 @@ def add_agent(app: AppCtx, e: dict[str, Any], agent_id: str, *, only: bool = Fal
 
 
 def another_agents_envelope(e: dict[str, Any], what: str) -> str:
-    return (f"This session's budget envelope {e['id']} was approved by a yes given in another conversation (or by "
-            f"another agent outside any), which covers that conversation's {what} only. Nothing was started for this "
-            "call: ask your user, then call again with confirm_spend=True (their yes then covers this call's "
-            "conversation too).")
+    return (f"This session's budget envelope {e['id']} was approved by a yes given before this conversation began, "
+            f"or outside it, which covers that conversation's {what} only. Nothing was started for this call: ask your "
+            "user, then call again with confirm_spend=True (their yes then covers this conversation too).")
 
 
 def find_envelope(app: AppCtx, account: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:

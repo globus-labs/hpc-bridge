@@ -242,7 +242,7 @@ class ShapeRuntime:
     # else the agent's id; "" the implicit agent) whose confirm_spend covers this block, reset by the confirmation that
     # follows a cleared `spend_confirmed`. A yes covers every agent of its conversation, never another conversation's
     # (server._agent_not_covered, agents.yes_covers). Empty with `spend_confirmed` set: the implicit agent's (a yes set
-    # directly, as before agents were told apart), which covers every agent.
+    # directly, as before agents were told apart).
     confirmed_by: set[str] = field(default_factory=set)
     # The current block: its age, job, last proof of life and stopped spend clock (`Block`).
     block: Block = field(default_factory=Block)
@@ -933,6 +933,11 @@ class AppCtx:
     # was for another facility (server._ensure_endpoint_up). Cleared once those terms are stated to that agent, and by a
     # re-bind or a teardown (warmth._drop_all_shapes)
     ask_again_on: dict[str, str] = field(default_factory=dict)
+    # The conversation this server serves, as the first hook-stamped call named it (its `_hpcb_root`; the newest when a
+    # later stamp names another — a /clear'd session —, never merged): from then on a call with no stamp is that
+    # conversation's main agent (hpc_bridge.agents.resolve; server._learn_conversation). None: nothing learnt — a
+    # one-agent session, or no stamped call yet. In memory only: a restarted server learns it again.
+    conversation: str | None = None
     # The re-bind guard (jobs.rebind_guard): every bound tool call in flight and the re-bind under way (jobs.InFlight,
     # by an entry's own key) — connect_facility and teardown_endpoint answer busy while one runs, and a bound call that
     # starts during a re-bind does too. Shared by every agent of this server: they share the session's binding.
