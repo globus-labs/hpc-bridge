@@ -16,8 +16,14 @@ installed plugin only when that version changes); git tags mark releases.
   `_hpcb_root`), else the implicit agent. The server takes the stamp off in its outermost tool-call wrapper, so no
   tool's schema changes and no tool, journal line or headline sees it; the journal records the agent a call named.
   The plugin ships the hook (`hooks/agent-stamp.sh` → `hooks/agent_stamp.py`, the standard library under the
-  plugin's own Python, failing open): on every hpc-bridge call it writes the subagent's `agent_id` (`""` on the main
-  thread) and the session, overwriting anything the model typed. Claude Code's main thread stays the implicit agent
+  plugin's own Python, failing open): on every call of the plugin's own tools (never a server merely called
+  `endpoint`) it writes the subagent's `agent_id` (`""` on the main thread) and the session, overwriting anything the
+  model typed; a stamped `main:…` agent is refused, and a harness's `_meta` root wins over a stamped one. The first
+  stamped call teaches the server the conversation it serves, and an unstamped call is then its main thread (Claude
+  Code's auto mode stamps the main thread's swarm calls only), one identity: the coordinator for roles and refusals,
+  the holder of its nodes. Before that, while a swarm a main thread coordinates is open in the ledger, a call that
+  names nothing is refused billed starts (`swarm_open`) and a teardown names that swarm. Codex's root thread (its
+  `threadId` is its `sessionId`) is the main agent too, so a one-agent Codex session keeps `sessions/default`. Claude Code's main thread stays the implicit agent
   (its shell unchanged) with a name, `main:<session>`, so it may coordinate a swarm of its subagents; roles go by that
   name. Each subagent now has its own shell and busy guard, side by side. No `permissionDecision` except in auto mode,
   which refuses a call a hook changed after its review: there `allow`, only on a subagent's calls and the main
@@ -55,9 +61,10 @@ installed plugin only when that version changes); git tags mark releases.
   `tests/test_swarm_phase2_r1.py`). Old → new: one agent's yes on a block or a budget envelope never covered another
   agent, even of the same conversation → a yes any agent of a conversation relays covers every agent of it (Claude
   Code's session, Antigravity's `root_conversation_id`, Codex's `sessionId`: `Agent.consent`, `agents.yes_covers`),
-  so a subagent uses a block the main thread confirmed with no question. An agent of another conversation, and the
-  implicit agent, still need their own yes; the implicit agent's yes covers every agent of the server (a stdio server
-  has one client; Claude Code's main thread is unstamped in auto mode). Shells and busy guards stay per agent. A
+  so a subagent uses a block the main thread confirmed with no question. An agent of another conversation (a /clear'd
+  session's included: "given before this conversation began"), and the implicit agent, still need their own yes; the
+  implicit agent's yeses given before the server learnt its conversation become that conversation's. Shells and busy
+  guards stay per agent. A
   swarm's spend still comes only from the user's signed `hpc-bridge confirm`, a worker's spend is still refused, and a
   one-agent session is unchanged.
 
