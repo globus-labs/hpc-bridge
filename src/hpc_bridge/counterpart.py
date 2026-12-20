@@ -27,7 +27,8 @@ steward whose credential the exchange refuses waits for a newer one and runs aga
 
 The telemetry role (vault `Planned/Node telemetry.md`) rides the steward's own process: where counterpart.json names a
 period (`telemetry_s`), each steward also pushes a bounded `sample` of its node and its job's cgroup (and the GPUs
-nvidia-smi lists) once a period (`NodeSampler`, `JobSteward.take_samples`). Absent, nothing is sampled.
+nvidia-smi lists) once a period (`NodeSampler`, `JobSteward.take_samples`). The swarm role samples its node the same
+way, into the swarm's mailbox (`swarm_samples`, `Node.sample_event`). Absent, nothing is sampled.
 
 This file is shipped as it is to the facility (hpc_bridge.node_install) and run with its own venv's Python: the
 standard library only at import, Academy (the exchange client) only in the functions that run on the node. `Node` is
@@ -35,7 +36,8 @@ the whole of the swarm role's behaviour, `Steward` the steward role's, and they 
 only wires them to the exchange (JSON only:
 a pickled call is refused before it is read). Each call runs off the event loop (`serve`), so a long poll never holds
 up a renewal. It answers calls, and pushes ONE message: at its start, its id, to the swarm's mailbox on the exchange
-(`started`), so its lease is renewed without the login shape.
+(`started`), so its lease is renewed without the login shape — and, where counterpart.json names a period, a `sample`
+of its node once a period (the telemetry role's, never resent).
 
 Commands run under bash, as run_shell's do. On a node the job reached over ssh (a login's environment), a command
 still sees the job's own scheduler variables ($PBS_JOBID, $PBS_NODEFILE; Slurm's), from the job's `job.env`, so the
@@ -60,8 +62,8 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, Protocol
 
 T_PROC = time.time()     # the interpreter is up (a steward's `started` timings)
 
@@ -121,6 +123,11 @@ GPU_BACKOFF_S = 300.0      # an nvidia-smi that failed or ran past its bound is 
 GPUS_MAX = 16              # a sample names at most this many GPUs
 GPUS_LISTED = 64           # nvidia-smi's rows read, at most (the job's own picked from them: `job_gpus`)
 READ_MAX = 65536           # a /proc or cgroup file is read this far, at most
+# a GPU with no nvidia-smi to read it (Aurora's Intel GPUs: gap 1 of the Aurora scale scenarios): its DRM device's PCI
+# vendor under /sys/class/drm — Intel, AMD, NVIDIA. A node that has one reads its GPUs `unknown`, never "none"
+GPU_VENDORS = {0x8086: "intel", 0x1002: "amd", 0x10DE: "nvidia"}
+DRM_ENTRIES_MAX = 64       # /sys/class/drm entries looked at, at most
+_DRM_DEVICE = re.compile(r"^(card|renderD)[0-9]+$")   # a DRM device node (not a connector: card0-HDMI-A-1)
 log = logging.getLogger("hpc_bridge.steward")
 
 
@@ -163,6 +170,15 @@ class Node:
         self.requests: dict[str, str] = {}
         self.n = 0
         self._lock = threading.RLock()   # calls run in threads (serve), the timer too: one at a time on the state
+        # the telemetry role (`swarm_samples`): its period (counterpart.json's: `telemetry_period`), or none; its
+        # messages' seq (its `started` is 1); whose cgroup is its job's — its own process's (the lead runs in job.sh's
+        # foreground, the others under the launcher); and a swarm's job holds its nodes whole (`-l place=scatter:excl`,
+        # `--exclusive`), so every GPU of its node is the job's own (#395)
+        self.telemetry_s: float | None = None
+        self.seq = 1
+        self._seq_lock = threading.Lock()   # the samples' seq only: never held across anything that can block
+        self.parent: int | None = os.getpid()
+        self.whole_node = True
 
     # ---- its start ------------------------------------------------------------------------------------------------
     def announce(self) -> None:
@@ -177,6 +193,27 @@ class Node:
         the shape of an earlier build's `started` event, so an earlier server's collector reads it too."""
         return {"kind": "started", "swarm": self.swarm_id, "job": self.job_id, "node": self.node, "host": self.host,
                 "counterpart": self.id, "lead": self.lead, "seq": 1, "began": self.began}
+
+    def sample_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
+        """A `sample` of its node (the telemetry role: `NodeSampler.sample`'s numbers, only SAMPLE_FIELDS), in a
+        steward's sample's shape (v1; `record` hpc-bridge's job id, `job` the scheduler's) plus the swarm and its node
+        index, with the next `seq` — so hpc-bridge keeps it as a steward's (telemetry.clean_sample), keyed to the
+        swarm's job record and this node. None once it is stopping or stopped: nothing is sampled past its wind-down.
+
+        It runs ON THE EVENT LOOP (`swarm_samples`), so it never takes the Node's RLock (review round 1 of #403): an
+        action holds that lock while it writes the shared filesystem and starts a command, kills and waits on commands
+        (`_reset`, `_stop`) or scans /proc (`running`), and the whole loop — Academy's listener and heartbeat, the
+        clock, every answer — would wait behind it. `stopped` and `winding` are read as they are (one attribute each;
+        a wind-down that lands meanwhile stops the next sample), and the seq has a lock of its own, held for the
+        increment alone."""
+        if self.stopped or self.winding is not None:
+            return None
+        with self._seq_lock:
+            self.seq += 1
+            seq = self.seq
+        return {"v": 1, "kind": "sample", "agent": self.id, "seq": seq, "t": self.clock(), "record": self.job_id,
+                "scheduler": self.scheduler, "job": self.native, "task": None, "host": self.host,
+                "swarm": self.swarm_id, "node": self.node, **{k: v for k, v in body.items() if k in SAMPLE_FIELDS}}
 
     def _record(self) -> None:
         """This counterpart's id in the job's directory (counterparts/node<i>.json): how hpc-bridge learns it."""
@@ -1378,13 +1415,16 @@ class NodeSampler:
     """The telemetry role's sampler: standard library only, every read bounded (files at most READ_MAX; nvidia-smi
     under SAMPLE_CMD_S, and not run again for GPU_BACKOFF_S after it failed). The node's own numbers are taken once per
     half period for every agent of this process (one monitor per node); a job's CPU use is the change in its cgroup's
-    CPU time since its last sample. Paths and commands are the tests' seams."""
+    CPU time since its last sample. Paths and commands are the tests' seams (`sys`: /sys, where a node's GPU devices
+    are found with no nvidia-smi: `gpu_devices`)."""
 
     def __init__(self, *, proc: str = "/proc", cgroup: str = "/sys/fs/cgroup",
                  popen: Callable[..., Any] = subprocess.Popen, which: Callable[[str], str | None] = shutil.which,
                  clock: Callable[[], float] = time.monotonic, me: int | None = None,
-                 env: Mapping[str, str] | None = None) -> None:
+                 env: Mapping[str, str] | None = None, sys: str = "/sys") -> None:
         self.proc, self.cgroup, self.popen, self.which, self.clock = proc, cgroup, popen, which, clock
+        self.sys = sys
+        self._devices: bool | None = None   # the node has a GPU device (`gpu_devices`): read once, it never changes
         self.me = os.getpid() if me is None else me
         self.env: Mapping[str, str] = os.environ if env is None else env   # the job's devices (`job_gpus`)
         self._lock = threading.Lock()
@@ -1512,10 +1552,37 @@ class NodeSampler:
         return out, any(v is not None for v in (used, mem, oom, cpus))
 
     # ---- the GPUs ----------------------------------------------------------------------------------------------
+    def gpu_devices(self) -> bool:
+        """Does this node have a GPU, whatever reads it? A DRM device (`card<N>` or `renderD<N>` under
+        /sys/class/drm, at most DRM_ENTRIES_MAX looked at) whose PCI vendor is a GPU maker's (GPU_VENDORS: Intel,
+        AMD, NVIDIA) — a BMC's display (ASPEED, Matrox) is none. Read once (devices do not come and go under a job);
+        False when /sys cannot be read (nothing seen, nothing said)."""
+        if self._devices is not None:
+            return self._devices
+        found = False
+        base = os.path.join(self.sys, "class", "drm")
+        try:
+            names = sorted(n for n in os.listdir(base) if _DRM_DEVICE.match(n))[:DRM_ENTRIES_MAX]
+        except OSError:
+            names = []
+        for name in names:
+            text = (_text(os.path.join(base, name, "device", "vendor")) or "").strip()
+            try:
+                vendor = int(text, 16)
+            except ValueError:
+                continue
+            if vendor in GPU_VENDORS:
+                found = True
+                break
+        self._devices = found
+        return found
+
     def gpus(self, max_age: float) -> tuple[list[dict[str, Any]] | None, bool]:
         """(the GPUs nvidia-smi lists — utilisation %, memory used and total MB, each None when it says N/A — or None
         where there is no nvidia-smi, and whether that read is unknown: nvidia-smi failed, ran past SAMPLE_CMD_S, or
-        is in its GPU_BACKOFF_S after that, or another sample's nvidia-smi is still running).
+        is in its GPU_BACKOFF_S after that, or another sample's nvidia-smi is still running — or there is no
+        nvidia-smi on a node that has GPUs all the same (`gpu_devices`: Aurora's Intel GPUs), which is unknown, never
+        "no GPUs").
 
         The lock is never waited on: a probe still running (an nvidia-smi on a wedged GPU, in uninterruptible sleep,
         can outlive every bound) makes every later read `unknown` at once, so no sample piles up behind it."""
@@ -1528,7 +1595,7 @@ class NodeSampler:
             exe = self.which("nvidia-smi")
             got: tuple[list[dict[str, Any]] | None, bool]
             if exe is None:
-                got = (None, False)
+                got = (None, self.gpu_devices())
             elif now < self._gpu_off_until or self._still_running():
                 got = (None, True)
             else:
@@ -1607,9 +1674,9 @@ class NodeSampler:
         process serving another job's steward sees the job's that carries it: `gpu` is then unknown) — or, with
         `whole_node` (its job holds the node alone: no other job's process runs there, #395), every GPU nvidia-smi
         lists, whatever its cgroup and whatever the scheduler named. `unknown` names what could not be read (`node`,
-        `cgroup`, `gpu`). The node's own use (NODE_WIDE: on a shared node, other users' work too) goes only where the
-        job's cgroup could not be read — node-wide numbers in its place, said by `cgroup` in `unknown`. Never
-        raises."""
+        `cgroup`, `gpu` — a node with GPUs that nvidia-smi does not read, `gpu_devices`, included). The node's own use
+        (NODE_WIDE: on a shared node, other users' work too) goes only where the job's cgroup could not be read —
+        node-wide numbers in its place, said by `cgroup` in `unknown`. Never raises."""
         unknown: list[str] = []
         try:
             node = self.node(period / 2)
@@ -1634,8 +1701,8 @@ class NodeSampler:
                 listed, gpu_unknown = self.gpus(period / 2)
                 if listed is not None and not gpu_unknown:
                     gpus, gpu_unknown = self.job_gpus(listed)
-            else:
-                gpu_unknown = self.which("nvidia-smi") is not None
+            else:   # another job's view of the GPUs: unknown wherever the node may have some
+                gpu_unknown = self.which("nvidia-smi") is not None or self.gpu_devices()
         except Exception:  # noqa: BLE001
             gpus, gpu_unknown = None, True
         if gpu_unknown:
@@ -1687,6 +1754,17 @@ def node_sampler() -> NodeSampler:
         return _SAMPLER[0]
 
 
+class Sampled(Protocol):
+    """What a sampling round needs of whoever asks (a `Steward`, or a swarm's `Node`): whose cgroup is its job's
+    (`parent`), and whether its job holds its node whole (`whole_node`: every GPU there is its own)."""
+
+    @property
+    def parent(self) -> int | None: ...
+
+    @property
+    def whole_node(self) -> bool: ...
+
+
 class SampleRounds:
     """One sampling ROUND for every steward of this process that asks at once (the readiness review's L4: an array's
     tasks packed onto one node, each its own agent of the node's shared process, all waking on the same tick — two
@@ -1699,7 +1777,7 @@ class SampleRounds:
     def __init__(self, sampler: NodeSampler) -> None:
         self.sampler = sampler
         self._lock = threading.Lock()
-        self._pending: list[tuple[Steward, float, Callable[[dict[str, Any]], None]]] = []
+        self._pending: list[tuple[Sampled, float, Callable[[dict[str, Any]], None]]] = []
         self._fresh: dict[object, float] = {}   # each serving thread → until when its current read counts as live
 
     def serving(self) -> int:
@@ -1708,7 +1786,7 @@ class SampleRounds:
         with self._lock:
             return len(self._fresh)
 
-    def ask(self, st: Steward, period: float, deliver: Callable[[dict[str, Any]], None]) -> bool:
+    def ask(self, st: Sampled, period: float, deliver: Callable[[dict[str, Any]], None]) -> bool:
         """`st`'s sample joins the round being taken, or starts one; `deliver` gets it (on that thread). False — no
         thread could take it (every slot held by a stuck one): unknown at once."""
         entry = (st, period, deliver)
@@ -1767,7 +1845,7 @@ def rounds_of(sampler: NodeSampler) -> SampleRounds:
         return got
 
 
-async def sampled(sampler: NodeSampler, st: Steward, period: float) -> dict[str, Any]:
+async def sampled(sampler: NodeSampler, st: Sampled, period: float) -> dict[str, Any]:
     """One sample for steward `st`'s job, bounded by SAMPLE_S: one that failed or ran past it says `unknown`
     (`sample`), never the steward's end. It is taken in its sampler's round (`SampleRounds`: every steward of the
     process asking at once, one thread, the node read once) on a DAEMON thread, never the event loop's default
@@ -1852,6 +1930,49 @@ def telemetry_switch(period: float | None, path: str | None = None) -> Telemetry
         if where not in _SWITCHES:
             _SWITCHES[where] = TelemetrySwitch(where, period)
         return _SWITCHES[where]
+
+
+async def swarm_samples(node: Node, push: Callable[[dict[str, Any]], Awaitable[bool]], shutdown: asyncio.Event, *,
+                        sampler: NodeSampler | None = None, path: str | None = None) -> None:
+    """The swarm role's telemetry — the steward's `take_samples`, for one node of a swarm's job: counterpart.json's
+    `telemetry_s` (`path`: the facility home's; read again whenever the file changes, `TelemetrySwitch` — so the
+    stewards' opt-out, an install that leaves it out, stops it within a tick; none: no samples, and it looks again
+    every TELEMETRY_LOOK_S), at each of the process's ticks (`until_tick`) one bounded sample of its node and its job's
+    cgroup where it can be read (`sampled`, in the process's one round; every GPU of the node is the job's: a swarm
+    holds its nodes whole), its `seq` taken (`Node.sample_event`) and pushed to the swarm's mailbox ONCE (`push`, which
+    the caller bounds), never resent: the next one supersedes it. Nothing is sampled past its wind-down; nothing here
+    holds the counterpart up (the loop ends with `shutdown`), and a sample that fails is said `unknown` or logged,
+    never raised."""
+    switch = telemetry_switch(node.telemetry_s, path)
+    sampler = sampler or node_sampler()
+    primed = False
+    while not shutdown.is_set() and not node.stopped:
+        period = switch.period()
+        if period is None:   # telemetry off (or turned off since): no sample; look at the file again later
+            primed = False
+            try:
+                await asyncio.wait_for(shutdown.wait(), TELEMETRY_LOOK_S)
+                return
+            except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
+                continue
+        if not primed:   # primes its job's CPU time: the first sample sent has its use
+            await sampled(sampler, node, period)
+            primed = True
+        try:
+            await asyncio.wait_for(shutdown.wait(), until_tick(period))
+            return
+        except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
+            pass
+        if switch.period() is None:
+            continue
+        try:
+            ev = node.sample_event(await sampled(sampler, node, period))
+            if ev is None:
+                return   # it is winding down
+            if not await push(ev):
+                log.info("its sample (seq %s) did not reach the exchange", ev["seq"])
+        except Exception as exc:  # noqa: BLE001 - telemetry is never the counterpart's end (the lead's is its job's)
+            log.warning("a sample: %s", why(exc))
 
 
 # ================================================================================================================
@@ -2270,13 +2391,24 @@ def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1,
 def swarm_agent(node: Node) -> Any:   # pragma: no cover
     """The swarm role's Academy agent class: every call goes to `node` (`serve`); its clock takes the agent's id,
     announces it, pushes its one `started` message to the swarm's mailbox, then ticks every second (in a thread) until
-    the node stops."""
+    the node stops; `take_samples` is the telemetry role's (`swarm_samples`: where counterpart.json names a period, a
+    `sample` of its node into the same mailbox once a period, never resent)."""
     from academy.agent import Agent, action, loop
 
     class Counterpart(Agent):
         @action
         async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
             return await serve(node, name, args)
+
+        @loop
+        async def take_samples(self, shutdown: asyncio.Event) -> None:
+            if not node.mailbox:
+                return
+            box = node.mailbox
+            try:
+                await swarm_samples(node, lambda ev: push_event(self, box, ev, timeout=CALL_S), shutdown)
+            except Exception as exc:  # noqa: BLE001 - a loop that raises shuts its agent down: the lead's end is the job's
+                log.warning("the telemetry role stops: %s", why(exc))
 
         @loop
         async def clock(self, shutdown: asyncio.Event) -> None:
@@ -2304,6 +2436,7 @@ def run_swarm(argv: list[str]) -> None:   # pragma: no cover
     factory, added = connect(cfg)
     node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"))
     node.own_env_keys = added
+    node.telemetry_s = telemetry_period(cfg)   # the telemetry role's period (none: no samples, looked at again)
     run_agent(factory, swarm_agent(node), f"hpcb-{kw['swarm_id']}-{kw['node']}")
 
 

@@ -597,10 +597,13 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         led.exclude_jobs(env_id, baseline)
     try:
         # the terms' own figures (in the terms' unit: node-hours on a PBS queue with no charge weights)
+        # its request asks no rerun (`-r n`, `--no-requeue`: swarm._request_line) and whole nodes (scatter:excl,
+        # --exclusive), every GPU of them its own: the node telemetry page reads it as such (never "may have re-run")
         led.reserve_job(env_id, job_id, session=sid, worst_case=float(t.worst_case) / t.jobs, nodes=t.nodes_per_job,
                         account=t.account, partition=t.queue, source="swarm", state="reserved", scheduler=sched,
                         walltime_s=spec.walltime_s, rate=float(t.rate) * t.nodes_per_job,
-                        min_charge_h=spec.min_charge_h, deadline=deadline_at)
+                        min_charge_h=spec.min_charge_h, deadline=deadline_at, no_requeue=1, whole_node=1,
+                        node_gpus=jobs.node_gpus(spec))
     except EnvelopeError as exc:
         _fail_submit(led, sid, None, env_id, str(exc))
         return SubmitResult(None, "submit_failed", f"Nothing was submitted: {exc}. The swarm is closed.")

@@ -6077,8 +6077,9 @@ async def status_tool(ctx: Context, id: str | None = None, detail: str = "summar
     ledger (`owner` names the server that runs the batch). A `job-…` id (submit_job) answers kind="job" with `job`
     (state, exit code, charged and still committed, the scheduler's reason) and its `envelope`; an `env-…` id answers
     kind="envelope": what it holds, what remains, what still bills — each read with one scheduler call. With NO id it
-    lists the ledger (kind="list", `entries`): every batch, job and envelope, active first then newest, a page at a
-    time (`offset`/`limit`), optionally only `facility`'s or only active ones (`active_only`); a pure read that starts
+    lists the ledger (kind="list", `entries`): every batch, job, envelope, campaign and swarm (its nodes by state),
+    active first then newest, a page at a time (`offset`/`limit`), optionally only `facility`'s or only active ones
+    (`active_only`); a pure read that starts
     nothing, and names any active record that looks abandoned (`stale`). A `camp-…` id (open_campaign) answers
     kind="campaign" with `campaign` (its state, window, chunk, blocks seen, rows by state) and its `envelope`; phase
     open | needs_confirmation (paused: `reason`) | draining (aborting) | closed. A `swm-…` id (open_swarm) answers

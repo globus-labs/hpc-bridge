@@ -63,8 +63,9 @@ the job has ended.
 - **With node telemetry, about once a minute,** a `sample` of numbers only (about 0.5 KB, plus about 50 bytes a GPU).
   In the words the node-health page and `hpc-bridge dashboard --help` use:
 
-> Each steward samples once a minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup);
-> the node's CPU count and memory size; and the utilisation and memory of the job's own GPUs, never another job's
+> Each steward, and each node of a swarm, samples once a minute: its job's CPU use, CPUs, memory use, memory limit
+> and OOM kills (its cgroup); the node's CPU count and memory size; and the utilisation and memory of the job's own
+> GPUs, never another job's
 > (every GPU of a node the job holds whole; elsewhere none the scheduler does not name). The node's own CPU, load
 > and memory use go only where the job's cgroup cannot be read. Numbers only: no path, user name, process name or
 > command.
@@ -76,11 +77,16 @@ the job has ended.
 | `job_cpu_used`, `job_cpus` | the CPU cores your job kept busy since the last sample; the cores it has |
 | `job_mem_mb`, `job_mem_limit_mb` | your job's memory in use; its limit |
 | `job_oom_kills` | how many times the job's memory limit killed a process (out-of-memory kills) |
-| `gpus` | for each of your job's own GPUs (at most 16): `util` (utilisation, %), `mem` and `total` (memory used and total, MB). On a node your job holds whole (no other job can run there), every GPU of the node is its own; elsewhere `null`, with `gpu` in `unknown`, where the scheduler does not name the job's GPUs (so another job's are never sent) |
+| `gpus` | for each of your job's own GPUs (at most 16): `util` (utilisation, %), `mem` and `total` (memory used and total, MB). On a node your job holds whole (no other job can run there), every GPU of the node is its own; elsewhere `null`, with `gpu` in `unknown`, where the scheduler does not name the job's GPUs (so another job's are never sent). GPUs are read with `nvidia-smi`; on a node that has GPUs it cannot read (Intel's, on Aurora), `null` with `gpu` in `unknown` — never "no GPUs". To tell, the steward looks at the GPU makers' device ids under `/sys/class/drm` (numbers only; none is sent) |
 | `ncpu`, `mem_total_mb` | the node's size: how many CPUs and how much memory it has |
 | `node_cpu_pct`, `load1`, `mem_used_mb` | the whole node's CPU use (%), 1-minute load average and memory in use: sent only when your job's own figures cannot be read, and then `unknown` lists `cgroup` (on a shared node they include other users' work) |
 | `unknown` | which parts could not be read: `node`, `cgroup`, `gpu`, `sample` |
 | `period_s` | how often it samples, in seconds |
+
+**A swarm's nodes** (with `HPC_BRIDGE_REACH=1`, a swarm runs a small program on every node of its job, the node's
+shell for the agent that holds it): with node telemetry it sends the same `sample` of its node once a minute, into the
+swarm's own mailbox on the exchange, with two keys more — `swarm` (the swarm's id) and `node` (the node's index in the
+job) —; its id is that program's own, and its job label the swarm's job. It is turned off the same way (below).
 
 **This is new:** with telemetry on, the exchange carries a per-minute record of how each of your jobs used its CPUs,
 memory and GPUs, linked there to your Globus identity. hpc-bridge reads it into its own state on your machine to draw
@@ -106,7 +112,10 @@ state on your machine only: it reaches no facility, and changes nothing.
   matters, one chart (a row per node, a cell per minute), and the ids behind "Ids and the ledger's words".
 - **Not sampled** (an empty outlined row): no steward samples that node. A job's steward runs on the node its job
   script starts on, so a 5-node job has one node sampled and four not. Not sampled is not idle: nothing is known of
-  those nodes.
+  those nodes, and the summary line says so ("idle unknown: 4 nodes not sampled") rather than "nothing idle".
+- **A swarm** is one row named by its swarm ("Aurora · capacity · swarm swm-…"), "queued: 4 nodes requested" while its
+  job waits. Its page lists every node of its job: its host, the worker holding it, its state (held, free, busy), its
+  CPU and memory now and its flag; each node sampled has its own row in the chart.
 - **No report** (grey hatch): a steward was heard there and has sent nothing for 3 minutes. Unknown, not idle; the
   job still bills.
 - **Ended, not confirmed** (a collapsed group): a job last seen running (by a reading of the scheduler, or when you
@@ -123,7 +132,8 @@ state on your machine only: it reaches no facility, and changes nothing.
 - **On a node your job holds whole** (whole nodes: PBS `place=excl`, Slurm `--exclusive`), every GPU of the node is the
   job's, so its GPUs are sampled and counted as billed.
 - **Flags:** ◐ GPU (or CPU) idle while billed — every GPU under 10 % (or the job's CPUs under 5 %, its GPUs quiet) for
-  5 samples in a row; ▲ memory at or above 90 % of the job's limit; ✕ an OOM kill.
+  5 samples in a row; ▲ memory at or above 90 % of the job's limit; ✕ an OOM kill. GPUs that cannot be read (Intel's,
+  on Aurora) are unknown, shown "?", so a job feeding them from a few CPU cores is never called CPU idle.
 
 ## Facilities with no outbound network
 

@@ -2315,6 +2315,15 @@ def asks_no_requeue(sched: str, spec: Spec) -> bool:
     return not (sched == "pbs" and spec.array)
 
 
+def node_gpus(spec: Spec) -> int | None:
+    """The GPUs each node of a job that holds its nodes whole has, by its partition's registry entry (the ledger's
+    `job.node_gpus`): the node telemetry page reads a whole node that sampled none of them as GPUs unknown, never
+    "none" (Aurora's Intel GPUs, which no nvidia-smi reads). None for a slice, or where the entry does not say."""
+    if not spec.whole_node or spec.shape is None or spec.shape.gpus is None:
+        return None
+    return int(spec.shape.gpus)
+
+
 def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadline: float,
                steward: str | None = None, steward_host: bool = True) -> str:
     """The job's frozen script: the facility's own directives (`facility_directives`), the header from the terms (every
@@ -3425,7 +3434,8 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
                         env=json.dumps(spec.env_rec) if spec.env_rec else None,
                         # its job.sh asks no rerun (`job_script`): the walltime bound may end it
                         no_requeue=int(asks_no_requeue(scheduler_of(app), spec)),
-                        whole_node=1 if spec.whole_node else 0)   # it holds its nodes alone: their GPUs are its own
+                        whole_node=1 if spec.whole_node else 0,   # it holds its nodes alone: their GPUs are its own
+                        node_gpus=node_gpus(spec))                # …as many as its partition's entry says a node has
     except EnvelopeExhausted as exc:
         if not read.ok and math.isfinite(exc.held) and _fits_at_last_charge(led, e, spec.worst_case):
             # refused ONLY because jobs this call could not read are held at their worst case (#368): busy, the yes
