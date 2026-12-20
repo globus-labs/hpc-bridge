@@ -333,3 +333,24 @@ def test_reach_md_has_a_swarm_section_of_domain_facts():
                  "**The dead-man switch:** if hpc-bridge goes quiet"):
         assert fact in section, fact
     assert not re.search(r"\bevery \d+ ?(s|sec|seconds|min|minutes)\b", section), "a cadence, not a domain fact"
+
+
+def test_the_server_imports_where_posix_only_signals_do_not_exist():
+    """Windows has no SIGUSR1/SIGUSR2/SIGHUP/SIGKILL/SIGCONT. The node program (counterpart.py) names them in its signal
+    table, so the server must never import it at start: an import of it from swarm_nodes crashed the server's boot on
+    Windows (CI, PR #405: "module 'signal' has no attribute 'SIGUSR1'", then "Connection closed"). Run in a subprocess
+    with those names taken out of `signal`, as on Windows."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    probe = ("import signal, sys\n"
+             "for n in ('SIGUSR1', 'SIGUSR2', 'SIGHUP', 'SIGKILL', 'SIGCONT'):\n"
+             "    hasattr(signal, n) and delattr(signal, n)\n"
+             "import hpc_bridge.server\n"
+             "assert 'hpc_bridge.counterpart' not in sys.modules, 'the server imported the node program'\n")
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    env = {**os.environ, "PYTHONPATH": src + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    done = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr[-2000:]

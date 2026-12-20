@@ -27,7 +27,6 @@ from typing import Any, Literal, NamedTuple
 from . import batch, jobs, meter, scheduler_ops
 from .agents import Agent
 from .context import AppCtx
-from .counterpart import POLL_MAX_S
 from .exchange import exchange_of
 from .ledger import Ledger
 from .models import (
@@ -77,8 +76,10 @@ LOOP_S = RENEW_S                  # the owner's loop ticks this often (real time
 COORDINATOR_LAPSE_S = 900.0       # D14: the coordinator is gone after this long with no call…
 ACTIVE_GRACE_S = 900.0            # …and a worker is active (D20) with a call this recent, or a command running
 NODE_WAIT_S = 20.0                # a node command's sync-wait, well below a harness's 180 s per call
-NODE_POLL_MAX_S = POLL_MAX_S      # one poll_task of a node's command waits at most this (the counterpart's own cap,
-#                                   60 s): a longer wait is cut, and the answer says so (poll_task's description too)
+NODE_POLL_MAX_S = 60.0            # one poll_task of a node's command waits at most this (counterpart.POLL_MAX_S, the
+#                                   node's own cap; a test keeps them equal): a longer wait is cut, and the answer says
+#                                   so. Not imported from counterpart: the node program stays out of the server's
+#                                   imports (its signal table names SIGUSR1, which Windows lacks).
 SILENT_S = 3 * RENEW_S            # 3 missed renewals: a counterpart silent this long is `lost` (never `down`)
 STALE_S = 3 * RENEW_S             # an owner whose heartbeat is this old, and whose process is gone, is taken over
 HANDLE = re.compile(r"^hnd-[0-9a-f]{12}$")
