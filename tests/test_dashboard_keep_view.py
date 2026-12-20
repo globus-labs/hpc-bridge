@@ -21,6 +21,7 @@ import json
 import re
 import subprocess
 import threading
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -105,3 +106,24 @@ def test_the_written_page_sets_no_reload_timer(tmp_path):
     _small(tmp_path)
     out = _probe(tmp_path, dashboard.page(tmp_path, hours=3.0), "", None)
     assert out["reloadDelayMs"] is None and not out["drawerOpen"], out
+
+
+def test_the_error_page_keeps_refreshing_so_a_passing_ledger_error_clears(tmp_path, monkeypatch):
+    """A ledger that cannot be read gets the 500 page; it carries the same refresh, so a passing lock or error clears at
+    the next reload instead of stopping the page until a hand reload."""
+    def broken(*_a, **_k):
+        raise OSError("the ledger is locked")
+
+    monkeypatch.setattr(dashboard, "page", broken)
+    httpd = dashboard.serve(tmp_path, port=0, hours=3.0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as got:
+            urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/", timeout=10)
+        body = got.value.read().decode()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert got.value.code == 500
+    assert "The ledger could not be read: OSError" in body
+    assert _data(body)["refresh"] == dashboard.REFRESH_S

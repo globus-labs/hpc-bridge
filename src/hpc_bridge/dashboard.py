@@ -143,7 +143,8 @@ def serve(state_dir: Path, *, port: int, hours: float, note: str | None = None) 
             except Exception as exc:  # noqa: BLE001 - said on the page, never a traceback
                 empty = {"v": 1, "now": time.time() // 60 * 60, "T": round(hours * 60), "facilities": [], "kinds": [],
                          "holders": [], "rules": telemetry.timeline_rules()}
-                body = render(empty, note=f"The ledger could not be read: {type(exc).__name__}").encode()
+                body = render(empty, note=f"The ledger could not be read: {type(exc).__name__}",
+                              refresh_s=REFRESH_S).encode()   # it keeps trying: a passing lock or error clears
                 code = 500
             self.send_response(code)
             self.send_header("Content-Type", "text/html; charset=utf-8")
