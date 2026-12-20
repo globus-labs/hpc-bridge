@@ -45,6 +45,13 @@ installed plugin only when that version changes); git tags mark releases.
   idles.
 - **A swarm's job row is marked as asking no rerun** (`no_requeue`, as its `-r n` / `--no-requeue` asks) and as holding
   its nodes whole, so the page never says "may have re-run" for it.
+- **The served dashboard keeps its view when it refreshes** (the maintainer's report: "when it updates, it closes the
+  open view for a job"; vault `Modules/dashboard.md`; proof `tests/test_dashboard_keep_view.py`). Old → new: the
+  page's `<meta>` refresh reloaded the URL first loaded, dropping the hash that holds the job open, its node and
+  metric, the window and the filters, so every minute the job's page closed → the page's script reloads it, which
+  keeps the hash, and puts back the scroll of the page and of the job's page and any disclosure open
+  (sessionStorage); it waits until you have been still for 3 s, never mid-click. A job gone from the page opens
+  nothing; with JavaScript off a `<noscript>` refresh reloads as before; the written file never reloads.
 
 Ledger: `job` gains `node_gpus`, `swarm` gains `read_at` (added on open; nothing migrates).
 

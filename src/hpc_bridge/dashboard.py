@@ -21,7 +21,8 @@ page on it (DOCS_URL: a link the reader may follow, never fetched).
 The page's code is in `dashboard_page/` (`data.js` reads the embedded data, `ui.js`, `overview.js`, `job.js`,
 `page.js`, `core.css`); this module embeds it with the data. `hpc-bridge dashboard [--state-dir DIR] [--out FILE]
 [--hours H]` writes the file (default: the state dir's dashboard.html); `--serve [--port N]` serves it on 127.0.0.1
-only, rebuilt at each load, the page reloading itself every minute.
+only, rebuilt at each load, the page reloading itself every minute with its view kept (the job open, the options
+picked, where it was scrolled).
 """
 from __future__ import annotations
 
@@ -63,13 +64,16 @@ def render(payload: dict[str, Any], *, note: str | None = None, source: str = ""
     """The whole page from `telemetry.timeline`'s payload: one self-contained HTML document. Every text the page shows
     goes in by textContent (its script's own rule), and the data rides inside one JSON script element (`script_json`).
     `note`: a line in the top bar (the demo's: its samples are simulated). `source`: where the data came from (the
-    ledger's path, the home directory written `~`). `refresh_s`: the page reloads itself (served)."""
+    ledger's path, the home directory written `~`). `refresh_s`: the page reloads itself (served) — its script does it
+    (`refresh` in the data; ui.js `reloadEvery`), keeping the view: the open job, the options picked, the scroll. A
+    `<meta>` refresh does it only where scripting is off: it reloads the URL the page was first loaded at, so the hash
+    holding the open job would be lost and the job's page closed at every refresh."""
     from .config import TELEMETRY_OFF_WORDS, TELEMETRY_SAMPLE_WORDS
 
     data = dict(payload, note=note, source=source, optOut=TELEMETRY_OFF_WORDS, sampleWords=TELEMETRY_SAMPLE_WORDS,
-                docs=DOCS_URL)
+                docs=DOCS_URL, refresh=int(refresh_s) if refresh_s else None)
     js = "\n".join(f"/* ---- {name} ---- */\n" + _asset(name) for name in PAGE_JS)
-    refresh = f'<meta http-equiv="refresh" content="{int(refresh_s)}">' if refresh_s else ""
+    refresh = f'<noscript><meta http-equiv="refresh" content="{int(refresh_s)}"></noscript>' if refresh_s else ""
     return ("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f"{refresh}<title>hpc-bridge · node telemetry</title><style>\n{_asset('core.css')}\n</style></head>\n"
