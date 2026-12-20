@@ -21,11 +21,13 @@ import posixpath
 import re
 import secrets
 import shlex
-from typing import Any, Literal
+import time
+from typing import Any, Literal, NamedTuple
 
 from . import batch, jobs, meter, scheduler_ops
 from .agents import Agent
 from .context import AppCtx
+from .counterpart import POLL_MAX_S
 from .exchange import exchange_of
 from .ledger import Ledger
 from .models import (
@@ -41,6 +43,7 @@ from .models import (
 )
 from .swarm_sched import (
     CALL_TIMEOUT_S,
+    START_UP_WORDS,
     _coordinator,
     _drain,
     _drain_step,
@@ -74,6 +77,8 @@ LOOP_S = RENEW_S                  # the owner's loop ticks this often (real time
 COORDINATOR_LAPSE_S = 900.0       # D14: the coordinator is gone after this long with no call…
 ACTIVE_GRACE_S = 900.0            # …and a worker is active (D20) with a call this recent, or a command running
 NODE_WAIT_S = 20.0                # a node command's sync-wait, well below a harness's 180 s per call
+NODE_POLL_MAX_S = POLL_MAX_S      # one poll_task of a node's command waits at most this (the counterpart's own cap,
+#                                   60 s): a longer wait is cut, and the answer says so (poll_task's description too)
 SILENT_S = 3 * RENEW_S            # 3 missed renewals: a counterpart silent this long is `lost` (never `down`)
 STALE_S = 3 * RENEW_S             # an owner whose heartbeat is this old, and whose process is gone, is taken over
 HANDLE = re.compile(r"^hnd-[0-9a-f]{12}$")
@@ -161,12 +166,14 @@ async def assign(app: AppCtx, agent: Agent, swarm_id: str, worker: str) -> NodeR
     handle = f"hnd-{secrets.token_hex(6)}"
     got, data = led.assign_swarm_node(swarm_id, worker.strip(), handle, per_agent=t.nodes_per_agent,
                                       agents=t.agents, now=_now())
-    if got == "per_agent_max":
+    if got == "per_agent_max":   # every handle it holds, named (S2, 2026-12-18: with two a worker, it named one)
+        held = list(data.get("held") or [data])
         n = next((x for x in led.swarm_nodes(swarm_id) if x["idx"] == data["idx"]), None)
         return NodeResult(phase="refused", reason="per_agent_max", swarm_id=swarm_id, handle=data["handle"],
-                          node=_node_info(n) if n else None,
+                          handles=[str(h["handle"]) for h in held], node=_node_info(n) if n else None,
                           notice=(f"{worker} already holds its {t.nodes_per_agent} node(s) (the per-agent max): "
-                                  f"{data['handle']} (node {data['idx']}). Nothing changed."))
+                                  + ", ".join(f"{h['handle']} (node {h['idx']})" for h in held)
+                                  + ". Nothing changed."))
     if got == "swarm_full":
         return NodeResult(phase="refused", reason="swarm_full", swarm_id=swarm_id, notice=(
             f"No node of {swarm_id} can be given to {worker} now ({t.agents} worker(s) at most, "
@@ -177,7 +184,7 @@ async def assign(app: AppCtx, agent: Agent, swarm_id: str, worker: str) -> NodeR
     return NodeResult(phase="assigned", swarm_id=swarm_id, handle=handle, node=_node_info(data), notice=(
         f"Node {data['idx']} of {swarm_id} is {worker}'s: give {worker} its handle {handle}. It runs commands there "
         f"with run_shell(node=\"{handle}\", command=…) and gives it back with cancel(\"{handle}\")."
-        + (" The swarm's job is not running yet: its commands answer cold_start until it does."
+        + (f" The swarm's job is not running yet: its commands answer cold_start until it does, and {START_UP_WORDS}."
            if data["state"] == "starting" else "")))
 
 
@@ -234,8 +241,8 @@ def _cold(row: dict[str, Any], led: Ledger) -> ShellOutcome:
     t = _terms(row)
     return ShellOutcome(phase="cold_start", block_state="cold", notice=(
         f"Nothing was sent: the swarm's job {(j or {}).get('native_id') or '(being submitted)'} is not running yet "
-        f"(queue {t.queue}), or this node's counterpart is not up. Call again shortly; status(\"{row['id']}\") shows "
-        "its nodes."))
+        f"(queue {t.queue}), or this node's counterpart is not up: {START_UP_WORDS}. Call again shortly; "
+        f"status(\"{row['id']}\") shows its nodes."))
 
 
 def _outcome(got: dict[str, Any], handle: str) -> ShellOutcome:
@@ -407,7 +414,9 @@ def _note_running(led: Ledger, row: dict[str, Any], node: dict[str, Any], got: d
 
 
 async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOutcome:
-    """poll_task("hnd-….n"): a node command's outcome."""
+    """poll_task("hnd-….n"): a node command's outcome, waiting at most NODE_POLL_MAX_S (the counterpart's own cap): a
+    longer wait is cut, and a `running` answer says so (S0 and S1 of the Aurora scale scenarios: asked 90, back at
+    60.2, unsaid)."""
     ensure_loop(app)
     m = TASK.match(task_id or "")
     if m is None:
@@ -424,11 +433,11 @@ async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOut
     led = _led(app)
     # bounded as poll_task's own wait is: at most 600 s, NaN 0 (`max(0, min(nan, …))` is 0) — never a NaN or infinite
     # timeout for the exchange call (review round 1 of 2816d9c)
-    waited = max(0.0, min(float(wait or 0), 600.0))
+    asked = max(0.0, min(float(wait or 0), 600.0))
+    waited = min(asked, NODE_POLL_MAX_S)
     bound = waited + CALL_TIMEOUT_S
     try:
-        got = await exchange_of(app).call(str(node["counterpart"]), "poll",
-                                          {"ticket": ticket, "wait_s": min(waited, 60.0)},
+        got = await exchange_of(app).call(str(node["counterpart"]), "poll", {"ticket": ticket, "wait_s": waited},
                                           timeout=bound)
     except Exception as exc:  # noqa: BLE001 - no answer, whatever the reason
         return _no_answer(led, row, node, handle, bound, exc, ticket=ticket)
@@ -436,6 +445,9 @@ async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOut
         return _shell_refusal("unknown_node", f"The node does not know task {task_id}: {got['refused']}")
     accrue(led, row["id"], _now())
     out = _outcome(got, handle)
+    if out.phase == "running" and asked > waited:
+        out.notice = (f"Your wait of {asked:g} s was cut to {waited:g} s, the most one poll of a swarm node's command "
+                      f"waits. {out.notice}")
     if out.phase == "complete" and (req := led.request_by_ticket(handle, ticket)) is not None:
         led.update_request(req["request"], returned=1)
     _note_running(led, row, node, got, out)
@@ -523,11 +535,13 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
                           f"waited, and it may be another worker's now. {out.notice}")
         return out
     left = _left(led, row)
-    return CancelResult(id=handle, status="draining" if draining else "down", mode=m, blocks_left=left, notice=(
-        f"Node {h['idx']} is given back: its handle {handle} is retired"
-        + (", and its commands got TERM: they are killed after the grace" if draining else "")
-        + f". The node is free in swarm {h['swarm_id']} — {_still_billed(left)} — and can be given again with "
-          "assign_node."))
+    # worded as a node given back, never as the swarm `down` (S0–S2, 2026-12-18): the status is the handle's
+    return CancelResult(id=handle, status="draining" if draining else "down", mode=m, blocks_left=left,
+                        node=int(h["idx"]), swarm_id=str(h["swarm_id"]), swarm_state="open", notice=(
+        f"Node {h['idx']} given back ({handle}): free in swarm {h['swarm_id']}, {_still_billed(left)}"
+        + (f"; its commands got TERM and are killed after the grace ({int(_grace())} s)" if draining else "")
+        + f". It can be given again with assign_node. `{'draining' if draining else 'down'}` is this node's handle, "
+          "never the swarm: the swarm stays open."))
 
 
 async def _end_its_commands(app: AppCtx, led: Ledger, h: dict[str, Any], node: dict[str, Any],
@@ -562,7 +576,7 @@ def _holds(led: Ledger, h: dict[str, Any]) -> bool:
 
 
 def _still_billed(left: list[BlockLeft]) -> str:
-    return f"still billed as part of its job{f' {left[0].job_id}' if left else ''} until the swarm ends"
+    return f"still billed with its job{f' {left[0].job_id}' if left else ''} until the swarm ends"
 
 
 def _retired_answer(led: Ledger, handle: str, mode: Literal["drain", "abort"]) -> CancelResult:
@@ -576,15 +590,17 @@ def _retired_answer(led: Ledger, handle: str, mode: Literal["drain", "abort"]) -
     row = led.swarm(str(h.get("swarm_id") or "")) or {}
     sid, state, why = row.get("id") or "?", row.get("state") or "closed", h.get("released_why") or "retired"
     reason = row.get("close_reason") or "ending"
+    which: dict[str, Any] = {"node": int(h["idx"]) if h.get("idx") is not None else None,
+                             "swarm_id": row.get("id"), "swarm_state": state if state != "requested" else None}
     if state == "closed":
-        return CancelResult(id=handle, status="down", mode=mode, notice=(
+        return CancelResult(id=handle, status="down", mode=mode, **which, notice=(
             f"Node handle {handle} is retired ({why}): swarm {sid} is closed ({reason}), and nothing of it bills."))
     left = _left(led, row)
     if state == "open":
-        return CancelResult(id=handle, status="down", mode=mode, blocks_left=left, notice=(
-            f"Node handle {handle} was already given back ({why}). Its node stays in swarm {sid}, "
-            f"{_still_billed(left)}."))
-    return CancelResult(id=handle, status="draining", mode=mode, blocks_left=left, notice=(
+        return CancelResult(id=handle, status="down", mode=mode, blocks_left=left, **which, notice=(
+            f"Node {h.get('idx')} was already given back ({handle}: {why}): free in swarm {sid}, "
+            f"{_still_billed(left)}. `down` is this node's handle, never the swarm: the swarm stays open."))
+    return CancelResult(id=handle, status="draining", mode=mode, blocks_left=left, **which, notice=(
         f"Node handle {handle} is retired ({why}): swarm {sid} is {state} ({reason}), and its job is being ended; "
         f"status(\"{sid}\") shows it."))
 
@@ -671,7 +687,8 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
         mine = {h["handle"] for h in handles if h.get("agent_id") == agent.id and agent.id}
         nodes = [n for n in nodes if n.get("handle") in mine]
     job = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
-    billed = _billed_node_hours(row, job, len(led.swarm_nodes(swarm_id)))
+    bill = _bill(row, job, len(led.swarm_nodes(swarm_id)))
+    billed = bill.total
     workers: dict[str, SwarmWorker] = {}
     for h in handles:
         if not coord and h.get("agent_id") != agent.id:
@@ -682,46 +699,123 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
         w.busy_node_hours = round(w.busy_node_hours + _hours(h.get("busy_s")), 6)
         w.held_node_hours = round(w.held_node_hours + _hours(h.get("held_s")), 6)
     env = led.envelope(row["envelope_id"]) if row.get("envelope_id") else None
+    deadline = deadline_of(led, row)
     sw = SwarmStatus(swarm_id=swarm_id, state=row["state"], job=_job_info(led, row),
                      nodes=[_node_info(n) for n in nodes], workers=list(workers.values()),
                      billed_node_hours=(round(billed, 6) if billed is not None else None) if coord else round(sum(
                          _node_info(n).busy_node_hours + _node_info(n).held_node_hours for n in nodes), 6),
-                     dead_man_minutes=t.dead_man_minutes, deadline_at=deadline_of(led, row))
+                     clock_node_hours=_r6(bill.clock) if coord else None,
+                     accounting_node_hours=_r6(bill.reading) if coord else None,
+                     accounting_read_at=bill.read_at if coord else None,
+                     dead_man_minutes=t.dead_man_minutes, deadline_at=deadline)
     phase = {"requested": "waiting", "open": "open", "closing": "draining", "closed": "closed"}[row["state"]]
+    queued = _queued_words(row, job, t, deadline)
     return BatchStatus(kind="swarm", phase=phase, swarm=sw,  # type: ignore[arg-type]
                        envelope=jobs.envelope_info(app, env) if env else None, notice=(
                            f"Swarm {swarm_id}: {row['state']}; {len(nodes)} node(s) shown, "
-                           + (f"{billed:.3g} node-hours billed since its job started." if billed is not None else
-                              f"node-hours billed: not known yet ({_unknown_why(job)}).")
+                           + _bill_words(bill, job, env)
+                           + queued
                            + (f" Closed: {row.get('close_reason')}." if row["state"] == "closed" else "")
                            + (f" Its mailbox on the exchange ({row['mailbox']}) is not removed yet: it holds nothing "
                               "that bills." if row["state"] == "closed" and row.get("mailbox") else "")
                            + _unheard_words(row, led.swarm_nodes(swarm_id), t) if coord else
-                           f"Swarm {swarm_id}: your node(s) only."))
+                           f"Swarm {swarm_id}: your node(s) only.{queued}"))
 
 
-def _billed_node_hours(row: dict[str, Any], job: dict[str, Any] | None, nodes: int) -> float | None:
+def _r6(v: float | None) -> float | None:
+    return round(v, 6) if v is not None else None
+
+
+class Bill(NamedTuple):
+    """What a swarm's job has billed, in node-hours (`_bill`): `total` (never below what it has run; None: not known
+    yet), and the two figures it comes from, each with its source — `clock` (its nodes × the time since the
+    scheduler's start, to its walltime, at least the queue's minimum: None before a start was read, or once it ended)
+    and `reading` (the scheduler's accounting as the meter last read it, `read_at`: None before it was read)."""
+
+    total: float | None
+    clock: float | None = None
+    reading: float | None = None
+    read_at: float | None = None
+
+
+def _bill(row: dict[str, Any], job: dict[str, Any] | None, nodes: int) -> Bill:
     """What the swarm's job has billed, in node-hours, never below what it has run. Ended: its meter's reading (its
     charge at its rate, per node). Live: the larger of the meter's last reading (`_meter`, each of the loop's looks: a
     look behind, and PBS's own count lags) and its nodes × the time since its start — to its walltime (it is never
     requeued), at least the queue's minimum (`meter.billed_s`). 0 while nothing of it can have run. None ("not known
-    yet", never 0) when it may have run and nothing says how long (`_unknown_why`)."""
+    yet", never 0) when it may have run and nothing says how long (`_unknown_why`). Both figures are kept, so the
+    answer can name each with its source (S2 of the Aurora scale scenarios: 0.371 by the clock beside the envelope's
+    0.1489, unexplained)."""
     from .config import _parse_hhmmss
 
     if job is None:
-        return 0.0
+        return Bill(0.0)
     rate = float(job.get("rate") or 0.0)
     reading = (nodes * float(job.get("charged") or 0.0) / rate
                if (job.get("meter_source") or "none") in ("qstat", "sacct") and rate > 0 else None)
+    read_at = float(job["metered_at"]) if reading is not None and job.get("metered_at") else None
     if job.get("ended_at"):   # its end read (nothing more committed), or not known
-        return reading if reading is not None and float(job.get("committed") or 0.0) <= 1e-9 else None
+        done = reading is not None and float(job.get("committed") or 0.0) <= 1e-9
+        return Bill(reading if done else None, None, reading, read_at)
     start, now = row.get("started_at"), _now()
     if start is not None and now >= float(start):
         ran = now - float(start)
         if limit := _parse_hhmmss(_terms(row).walltime):
             ran = min(ran, float(limit))
-        return max(nodes * meter.billed_s(ran, job.get("min_charge_h")) / 3600.0, reading or 0.0)
-    return reading if reading is not None else (None if start is not None else 0.0)
+        clock = nodes * meter.billed_s(ran, job.get("min_charge_h")) / 3600.0
+        return Bill(max(clock, reading or 0.0), clock, reading, read_at)
+    return Bill(reading if reading is not None else (None if start is not None else 0.0), None, reading, read_at)
+
+
+def _clock_time(t: float) -> str:
+    return time.strftime("%H:%M", time.localtime(t))
+
+
+def _bill_words(bill: Bill, job: dict[str, Any] | None, env: dict[str, Any] | None) -> str:
+    """The bill as the notice says it: one figure and its source, or both with theirs — never two unexplained
+    numbers. The scheduler's accounting is the figure the envelope's `spent` shows (in its own unit)."""
+    if bill.total is None:
+        return f"node-hours billed: not known yet ({_unknown_why(job)})."
+    unit = str((env or {}).get("unit") or jobs.NODE_HOURS)
+    spent = "its envelope's `spent`" + ("" if unit == jobs.NODE_HOURS else
+                                         f": {jobs.fig(float((job or {}).get('charged') or 0.0))} {unit}")
+    at = _clock_time(bill.read_at) if bill.read_at is not None else None
+    when = f", read {at}," if at else ""
+    if bill.clock is None:
+        if bill.reading is None:
+            return "nothing billed yet: its job has not started."
+        return (f"{bill.reading:.3g} node-hours billed, by the scheduler's accounting ({f'read {at}: ' if at else ''}"
+                f"{spent}).")
+    clock = (f"{bill.clock:.3g} node-hours billed by its own clock since the job started (its nodes × the time since "
+             "the scheduler's start)")
+    if bill.reading is None:
+        return f"{clock}; the scheduler's accounting has not read it yet."
+    if abs(bill.clock - bill.reading) < 0.0005:
+        return f"{clock}; the scheduler's accounting{when} says the same ({spent})."
+    return (f"{clock}; the scheduler's accounting{when} says {bill.reading:.3g} so far ({spent}): it updates later, "
+            "the two agree once the job ends, and the billed figure is the larger.")
+
+
+def _queued_words(row: dict[str, Any], job: dict[str, Any] | None, t: SwarmTerms, deadline: float | None) -> str:
+    """While the swarm's job is still queued: once the time left to its deadline is below its walltime, what the job
+    would get if it started now (S2 of the Aurora scale scenarios, 2026-12-18: a 16-minute wait left 2.5 of 20 minutes,
+    unsaid). The deadline counts from the user's sign-in, queue wait included."""
+    from .config import _parse_hhmmss
+    from .swarm import span
+
+    if (row["state"] != "open" or row.get("started_at") or job is None or job.get("ended_at") or deadline is None
+            or job.get("state") not in ("queued", "reserved")):
+        return ""
+    wall = float(_parse_hhmmss(t.walltime))
+    left = deadline - _now()
+    if left >= wall:
+        return ""
+    if left <= 0:
+        return (" Its deadline has passed with its job still queued: hpc-bridge ends the swarm and its job on its next "
+                "look.")
+    return (f" Its job is still queued and its deadline is {_clock_time(deadline)} (it counts from the user's sign-in, "
+            f"queue wait included): if it starts now it gets {span(left)} of its {t.walltime} walltime, less its "
+            "counterparts' start-up.")
 
 
 def _unknown_why(job: dict[str, Any] | None) -> str:

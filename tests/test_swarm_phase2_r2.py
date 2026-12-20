@@ -56,15 +56,15 @@ def _ends(sid: str, notice: str | None) -> bool:
 async def test_the_deadline_counts_from_the_users_sign_in_never_a_column(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
-    sid = (await _opened(w, g)).swarm.swarm_id                  # deadline_hours 2 (the walltime)
+    sid = (await _opened(w, g)).swarm.swarm_id                  # deadline_hours 4 (the walltime + 2 h for the queue)
     (conf,) = _rows("swarm_confirm", swarm_id=sid)
     signed_in = g.verify(conf["id_token"])["iat"]
     _try_sql("update swarm set deadline_at = ? where id = ?", time.time() + 1000 * 3600, sid)
     w.app.swarms.clear()                                         # a restarted server
     out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
     assert out.phase == "open", out
-    assert out.swarm.deadline_at == pytest.approx(signed_in + 2 * 3600, abs=1), out.swarm
-    assert w.app.swarms[sid]["deadline_at"] == pytest.approx(signed_in + 2 * 3600, abs=1)
+    assert out.swarm.deadline_at == pytest.approx(signed_in + 4 * 3600, abs=1), out.swarm
+    assert w.app.swarms[sid]["deadline_at"] == pytest.approx(signed_in + 4 * 3600, abs=1)
 
 
 async def test_reopening_a_swarm_never_gives_it_a_fresh_window(tmp_path, monkeypatch):
@@ -88,7 +88,7 @@ async def test_an_expired_swarm_is_closed_and_its_token_deleted_when_the_same_te
     # (stage B round 1: a one-minute swarm whose time is then made up — a one-second one cannot be reserved before
     # its deadline passes on a loaded machine, now that collecting it submits its job)
     sid = (await _opened(w, g, walltime="00:01:00")).swarm.swarm_id
-    _sql("update swarm_confirm set iat = iat - 3600 where swarm_id = ?", sid)   # its time is up
+    _sql("update swarm_confirm set iat = iat - 3 * 3600 where swarm_id = ?", sid)   # its time (2.02 h) is up
     w.app.swarms.clear()                                         # no server holds it
     again = await _ask(w, walltime="00:01:00")
     assert again.phase == "needs_confirmation" and again.swarm.swarm_id != sid, again

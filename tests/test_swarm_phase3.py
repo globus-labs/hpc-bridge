@@ -1124,7 +1124,7 @@ async def test_a_job_still_queued_at_the_deadline_ends_as_soon_as_it_starts(tmp_
     _clocked(w, monkeypatch)
     _node_env(w, monkeypatch)
     await _open(w, g)
-    w.clock.advance(2 * 3600 + 1)                                             # the laptop is gone; PBS has no deadline
+    w.clock.advance(4 * 3600 + 1)                                             # the laptop is gone; PBS has no deadline
     nodes = w.exchange.start(w)
     w.exchange.tick()
     lead = next(n for n in nodes if n.lead)
@@ -1492,7 +1492,7 @@ async def test_at_its_deadline_the_swarm_drains_and_its_job_ends(tmp_path, monke
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
-    w.clock.advance(2 * 3600 + 1)                                              # deadline_hours: the walltime, 2 h
+    w.clock.advance(4 * 3600 + 1)                                              # deadline_hours: 2 h + 2 h for the queue
     await swarm_nodes.tick(w.app)
     w.clock.advance(counterpart.GRACE_S + 1)
     await swarm_nodes.tick(w.app)
@@ -1583,7 +1583,7 @@ async def test_reconcile_cancels_an_expired_swarms_job_by_its_id_only(tmp_path, 
     out = await _running(w, g, monkeypatch)
     other = w.sched.add_job(state="RUNNING")
     w.exchange.dead.add(w.exchange.by_node(0).id)                              # its lead no longer answers
-    w.clock.advance(2 * 3600 + counterpart.GRACE_S + 1)                        # past its deadline, no owner ticking
+    w.clock.advance(4 * 3600 + counterpart.GRACE_S + 1)                        # past its deadline, no owner ticking
     w2 = new_server(w)
     _loop(w2.app, monkeypatch)
     try:
@@ -1723,7 +1723,7 @@ async def test_the_ledgers_sweep_of_lapsed_swarms_ends_their_jobs(tmp_path, monk
     w = pbs_world(tmp_path)
     out = await _running(w, g, monkeypatch)
     con = sqlite3.connect(_ledger().path)
-    con.execute("update swarm_confirm set iat = iat - 3 * 3600 where swarm_id = ?", (out.swarm.swarm_id,))
+    con.execute("update swarm_confirm set iat = iat - 5 * 3600 where swarm_id = ?", (out.swarm.swarm_id,))   # 4 h
     con.commit()
     con.close()
     await _ask(w, agents=2)                                                    # any ask sweeps the lapsed ones

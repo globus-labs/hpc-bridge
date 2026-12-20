@@ -1111,7 +1111,12 @@ class BlockLeft(BaseModel):
 
 class CancelResult(ToolAnswer):
     """cancel's answer. status: `down` — nothing of the batch is in flight (the session's block may still bill: see
-    `blocks_left`); `draining` — tasks are still in flight (an abort ends them; a drain lets them finish); `refused`."""
+    `blocks_left`); `draining` — tasks are still in flight (an abort ends them; a drain lets them finish); `refused`.
+
+    A swarm node given back (`cancel("hnd-…")`): `status` is the node's handle's — `down` once nothing of the worker
+    runs there, `draining` while its commands end — never the swarm's. `node`, `swarm_id` and `swarm_state` say which
+    node of which swarm, and whether that swarm is still open (its node then free, still billed with its job, which
+    `blocks_left` names, until the swarm ends)."""
 
     status: Literal["down", "draining", "refused"]
     mode: Literal["drain", "abort"] = "drain"
@@ -1119,12 +1124,27 @@ class CancelResult(ToolAnswer):
     id: str   # (after the fields a person reads first: ToolAnswer)
     backlog_dropped: int = 0
     blocks_left: list[BlockLeft] = Field(default_factory=list)
+    node: int | None = None             # (a node give-back's alone: left out of every other cancel's answer)
+    swarm_id: str | None = None
+    swarm_state: Literal["open", "closing", "closed"] | None = None
     notice: str | None = None
     # Internal, never serialized: what became of this campaign cancel's end, in the three states (pool.Ended.went):
     # "sent" (its end marker came back, or a steward accepted it), "maybe" (it may have run: no answer came back),
     # "none" (positive evidence it was never sent). An envelope's cancel says its campaigns "were sent their abort"
     # only on "sent" (jobs.cancel; the follow-up PR's review rounds 4–6)
     _went: str = PrivateAttr(default="none")
+
+    @model_serializer(mode="wrap")
+    def _omit_null_node(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """A node give-back's fields are left out of every other cancel's answer (as `_OmitsNullReason` leaves out a
+        `reason`): the JSON schema is unchanged."""
+        out = handler(self)
+        if isinstance(out, dict):
+            out = {k: v for k, v in out.items() if not (k in _NODE_GIVE_BACK and v is None)}
+        return cast("dict[str, Any]", out)
+
+
+_NODE_GIVE_BACK = frozenset({"node", "swarm_id", "swarm_state"})
 
 
 # ---- batch phase 3a: campaign pools (vault `Planned/Batch and swarm execution.md` §7, §10 "Phase 3") -----------------
@@ -1548,9 +1568,12 @@ class SwarmTerms(BaseModel):
     nodes_per_agent nodes the agents share, never requeued), how many agents and nodes, the walltime, the queue and
     account, and the most it can cost. `hours_per_agent`: the node-hours one agent may hold (its nodes × the walltime).
     `worst_case` = jobs (1) × nodes_per_job × the walltime (at least the queue's minimum charge) × `rate` (per
-    node-hour); `cap` defaults to it. `deadline_hours` counts from the user's sign-in. `dead_man_minutes` (swarm phase
-    3, D19): how long the job runs on with no word from hpc-bridge before its counterparts end it. `binds`: what the
-    swarm's budget can and cannot bind. The user confirms exactly these terms (their digest)."""
+    node-hour); `cap` defaults to it. `deadline_hours` counts from the user's sign-in, queue wait included (by default
+    the walltime plus 2 h: `swarm.QUEUE_ALLOWANCE_H`); `deadline_counts` says so in plain words, with the queue wait
+    past which the job gets less than its walltime. `start_up`: the billed time each node's counterpart takes after
+    the job starts before it takes commands. `dead_man_minutes` (swarm phase 3, D19): how long the job runs on with no
+    word from hpc-bridge before its counterparts end it. `binds`: what the swarm's budget can and cannot bind. The user
+    confirms exactly these terms (their digest)."""
 
     facility: str | None = None
     scheduler: str = "slurm"
@@ -1572,6 +1595,8 @@ class SwarmTerms(BaseModel):
     basis: str = ""
     binds: str = ""
     dead_man_minutes: int = 60
+    deadline_counts: str = ""
+    start_up: str = ""
 
 
 class SwarmInfo(BaseModel):
@@ -1638,7 +1663,14 @@ class SwarmWorker(BaseModel):
 class SwarmStatus(BaseModel):
     """status("swm-…"): the swarm, its job (as the scheduler reads it), its nodes and workers (a worker sees only its
     own node), and the node-hours billed since the job started (the scheduler's start time; once it ended, the
-    scheduler's own reading). `billed_node_hours` None: not known yet (it ran, but no start was read) — never 0."""
+    scheduler's own reading). `billed_node_hours` None: not known yet (it ran, but no start was read) — never 0.
+
+    The coordinator's status also names the two figures it comes from, each with its source, as its notice does: they
+    differ while the job runs, and agree once it ended. `clock_node_hours`: the swarm's own clock — its nodes × the
+    time since the scheduler's start (to its walltime, at least the queue's minimum charge); None before a start was
+    read, or once the job ended. `accounting_node_hours`: the scheduler's accounting as last read
+    (`accounting_read_at`, epoch seconds), the figure its envelope's `spent` shows; it updates later than the clock
+    (PBS's own count lags). None before it was read. `billed_node_hours` is the larger while the job runs."""
 
     swarm_id: str
     state: Literal["requested", "open", "closing", "closed"]
@@ -1646,19 +1678,24 @@ class SwarmStatus(BaseModel):
     nodes: list[SwarmNode] = Field(default_factory=list)
     workers: list[SwarmWorker] = Field(default_factory=list)
     billed_node_hours: float | None = 0.0
+    clock_node_hours: float | None = None
+    accounting_node_hours: float | None = None
+    accounting_read_at: float | None = None
     dead_man_minutes: int = 60
     deadline_at: float | None = None
 
 
 class NodeResult(_OmitsNullReason):
     """assign_node's answer. phase assigned (`handle`, the `node` given) | refused (`reason`: swarm_worker,
-    unknown_swarm, closed, per_agent_max — with the worker's current `handle` —, swarm_full)."""
+    unknown_swarm, closed, per_agent_max — with the worker's latest `handle`, and every handle it holds in `handles` —,
+    swarm_full)."""
 
     phase: Literal["assigned", "refused"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
     handle: str | None = None
     node: SwarmNode | None = None
     swarm_id: str | None = None   # (after the fields a person reads first: ToolAnswer)
+    handles: list[str] = Field(default_factory=list)   # per_agent_max: every handle the worker holds, oldest first
     notice: str | None = None
 
 

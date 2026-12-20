@@ -16,7 +16,8 @@ from hpc_bridge import config, server
 _REACH_SECTIONS = ("## Many independent runs: `run_batch`",
                    "## Scheduler jobs and the budget envelope: `submit_job` (SSH facilities)",
                    "## Many rows over several blocks: `open_campaign`",
-                   "## The endpoint handoff: `export_handoff`")
+                   "## The endpoint handoff: `export_handoff`",
+                   "## Several agents on one job: `open_swarm`")   # the Aurora scale scenarios (2026-12-18)
 
 
 def _flat(text: str) -> str:

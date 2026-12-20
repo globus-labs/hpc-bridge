@@ -63,7 +63,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 T_PROC = time.time()     # the interpreter is up (a steward's `started` timings)
 
@@ -72,6 +72,8 @@ SOCK_READ_S = 60.0       # an exchange stream silent this long is dead (the host
 # ---- the swarm role's ----
 GRACE_S = 120.0           # between the TERM of a wind-down and the kill
 TAIL_CHARS = 8000         # a command's output is returned cut to its last this many characters
+POLL_MAX_S = 60.0         # one poll's wait, at most
+SCAN_S = 3.0              # one /proc scan, at most: an environ read can block behind a process in D state (Aurora S1)
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
 SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a session id: a plain name (run_shell's own rule)
 _OWN_VARS = ("HPCB_COUNTERPART_",)   # the counterpart's own settings: never a command's
@@ -143,6 +145,21 @@ class _Command:
         self.gone = False     # its process group was seen gone: never probed or signalled again (a pid is reused)
 
 
+class Scan(NamedTuple):
+    pids: list[int]   # carrying the marker, outside the live groups
+    unread: int       # this user's processes not read in time: unknown
+
+
+def read_environ(path: str) -> bytes:
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _pgrp(proc: str, pid: int) -> int:
+    with open(f"{proc}/{pid}/stat") as fh:
+        return int(fh.read().rsplit(")", 1)[1].split()[2])
+
+
 class Node:
     """One node's counterpart. `act(action, args)` is every call the exchange delivers (JSON in, JSON out);
     `tick()` is its own timer (the deadline, the dead-man switch)."""
@@ -170,6 +187,11 @@ class Node:
         self.requests: dict[str, str] = {}
         self.n = 0
         self._lock = threading.RLock()   # calls run in threads (serve), the timer too: one at a time on the state
+        # the marker's scan (`_marked`): where it reads, the read that can block, the pids still blocked
+        self.proc = "/proc"
+        self.read_environ: Callable[[str], bytes] = read_environ
+        self._stuck: set[int] = set()
+        self._stuck_lock = threading.Lock()
         # the telemetry role (`swarm_samples`): its period (counterpart.json's: `telemetry_period`), or none; its
         # messages' seq (its `started` is 1); whose cgroup is its job's — its own process's (the lead runs in job.sh's
         # foreground, the others under the launcher); and a swarm's job holds its nodes whole (`-l place=scatter:excl`,
@@ -186,7 +208,9 @@ class Node:
         self._record()
         if self.started_late:
             with self._lock:
-                self._stop()
+                sig = self._stop()
+            if sig is not None:
+                self._signal_marked(sig)
 
     def started(self) -> dict[str, Any]:
         """Its one message to the swarm's mailbox: who it is, so hpc-bridge renews its lease with no login shape. In
@@ -201,8 +225,8 @@ class Node:
         swarm's job record and this node. None once it is stopping or stopped: nothing is sampled past its wind-down.
 
         It runs ON THE EVENT LOOP (`swarm_samples`), so it never takes the Node's RLock (review round 1 of #403): an
-        action holds that lock while it writes the shared filesystem and starts a command, kills and waits on commands
-        (`_reset`, `_stop`) or scans /proc (`running`), and the whole loop — Academy's listener and heartbeat, the
+        action holds that lock while it writes the shared filesystem and starts a command, or kills and waits on
+        commands (`_reset`, `_stop`), and the whole loop — Academy's listener and heartbeat, the
         clock, every answer — would wait behind it. `stopped` and `winding` are read as they are (one attribute each;
         a wind-down that lands meanwhile stops the next sample), and the seq has a lock of its own, held for the
         increment alone."""
@@ -300,23 +324,22 @@ class Node:
         return data.decode("utf-8", "replace"), size > TAIL_CHARS
 
     def _poll(self, ticket: str, wait_s: float) -> dict[str, Any]:
-        """A command's state, waiting up to `wait_s` for its exit — the wait OUTSIDE the lock, so a renewal or the
-        timer is never held up by it."""
+        """A command's state, waiting up to `wait_s` for its exit — the wait, read and count OUTSIDE the lock."""
         with self._lock:
             c = self.commands.get(str(ticket))
         if c is None:
             return {"refused": f"no command {ticket!r} on this node"}
         try:
-            c.proc.wait(timeout=max(0.0, min(float(wait_s or 0), 60.0)))
+            c.proc.wait(timeout=max(0.0, min(float(wait_s or 0), POLL_MAX_S)))
         except subprocess.TimeoutExpired:
             pass
         with self._lock:
             rc = c.proc.poll()
-            tail, cut = self._tail(c)
             state = "running" if rc is None else ("killed" if c.killed else "exited")
-            running = self.running()   # the node's own count (every session's): never this one command's end
+        tail, cut = self._tail(c)
+        running, unread = self.work()   # the node's own count (every session's)
         return {"ticket": c.ticket, "session": c.session, "request": c.request, "state": state, "rc": rc,
-                "tail": tail, "truncated": cut, "running": running}
+                "tail": tail, "truncated": cut, "running": running, "unread": unread}
 
     # ---- the node's work: its commands' process groups, and what they detached (Linux: by the marker) ------------
     def _groups(self, session: str | None = None) -> list[_Command]:
@@ -335,31 +358,81 @@ class Node:
             live.append(c)
         return live
 
-    def _marked(self, session: str | None = None) -> list[int]:
+    def _marked(self, session: str | None = None, groups: set[int] | None = None) -> Scan:
         """The processes carrying this counterpart's marker (of `session`) outside its commands' live groups: what a
-        command detached with setsid. Read through /proc (Linux); none elsewhere. Never anything by uid alone."""
+        command detached. Read through /proc (Linux); none elsewhere. Never anything by uid alone. Never called with
+        the lock held: only this user's processes outside the live groups are read, in a thread bounded by SCAN_S
+        (`_scan`)."""
         prefix = f"{WORK_MARKER}={self.id}/".encode()
         exact = f"{WORK_MARKER}={self.id}/{session}".encode() if session is not None else None
-        groups = {c.proc.pid for c in self._groups()}
+        if groups is None:
+            with self._lock:
+                groups = {c.proc.pid for c in self._groups()}
         try:
-            pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+            pids = sorted(int(p) for p in os.listdir(self.proc) if p.isdigit())
         except OSError:
-            return []
-        found = []
-        for pid in pids:
-            if pid == os.getpid():
-                continue
-            try:
-                with open(f"/proc/{pid}/environ", "rb") as fh:
-                    env = fh.read().split(b"\0")
-                pgid = os.getpgid(pid)
-            except OSError:
-                continue
-            if any((e == exact) if exact is not None else e.startswith(prefix) for e in env) and pgid not in groups:
-                found.append(pid)
-        return found
+            return Scan([], 0)
+        with self._stuck_lock:
+            stuck = {p for p in pids if p in self._stuck}
+        me = os.getpid()
+        todo = [p for p in pids if p != me and p not in stuck]
+
+        def carries(e: bytes) -> bool:
+            return e == exact if exact is not None else e.startswith(prefix)
+
+        return self._scan(todo, groups, carries, len(stuck))
+
+    def _carries(self, pid: int, uid: int, groups: set[int], carries: Callable[[bytes], bool]) -> bool:
+        try:
+            if os.stat(f"{self.proc}/{pid}").st_uid != uid or _pgrp(self.proc, pid) in groups:
+                return False
+            return any(carries(e) for e in self.read_environ(f"{self.proc}/{pid}/environ").split(b"\0"))
+        except (OSError, ValueError, IndexError):
+            return False
+
+    def _scan(self, todo: list[int], groups: set[int], carries: Callable[[bytes], bool], skipped: int) -> Scan:
+        """`todo` read in a daemon thread, waited on SCAN_S at most; the rest, and `skipped`, are unread. A read still
+        blocked is skipped by later scans until it returns (`_stuck`)."""
+        uid = os.getuid()
+        found: list[int] = []
+        done = [0]
+        at: list[int | None] = [None]       # the pid being read
+        blocked: list[int | None] = [None]  # the pid left blocked
+        over = threading.Event()
+        guard = threading.Lock()
+
+        def run() -> None:
+            for pid in todo:
+                if over.is_set():
+                    return
+                with guard:
+                    at[0] = pid
+                hit = False
+                try:
+                    hit = self._carries(pid, uid, groups, carries)
+                finally:
+                    with guard:
+                        at[0] = None
+                        done[0] += 1
+                        if hit:
+                            found.append(pid)
+                        if blocked[0] == pid:
+                            with self._stuck_lock:
+                                self._stuck.discard(pid)
+
+        t = threading.Thread(target=run, name="hpcb-marker-scan", daemon=True)
+        t.start()
+        t.join(SCAN_S)
+        over.set()
+        with guard:
+            if at[0] is not None:
+                blocked[0] = at[0]
+                with self._stuck_lock:
+                    self._stuck.add(at[0])
+            return Scan(list(found), len(todo) - done[0] + skipped)
 
     def _signal(self, sig: int, session: str | None = None) -> int:
+        """The live groups signalled, under the lock (what they detached: `_signal_marked`)."""
         n = 0
         for c in self._groups(session):
             try:
@@ -369,12 +442,24 @@ class Node:
                 pass
             if sig == signal.SIGKILL:
                 c.killed = c.killed or c.proc.poll() is None
-        for pid in self._marked(session):
-            try:
-                os.kill(pid, sig)
-                n += 1
-            except OSError:
-                pass
+        return n
+
+    def _signal_marked(self, sig: int, session: str | None = None) -> int:
+        """What the commands detached: found with no lock held, signalled under it, each group read again there (a
+        command started meanwhile is never hit). Never called with the lock held."""
+        scan = self._marked(session)
+        n = 0
+        if scan.pids:
+            with self._lock:
+                groups = {c.proc.pid for c in self._groups()}
+                for pid in scan.pids:
+                    try:
+                        if os.getpgid(pid) in groups:
+                            continue
+                        os.kill(pid, sig)
+                        n += 1
+                    except OSError:
+                        pass
         return n
 
     def _reset(self, session: str | None) -> dict[str, Any]:
@@ -397,40 +482,53 @@ class Node:
         return {"reset": sorted(sessions), "killed": killed}
 
     def running(self) -> int:
-        return len(self._groups()) + len(self._marked())
+        return self.work()[0]
+
+    def work(self) -> tuple[int, int]:
+        """(live groups + what they detached, the processes not read in time: unknown). Never with the lock held."""
+        with self._lock:
+            groups = {c.proc.pid for c in self._groups()}
+        scan = self._marked(None, groups)
+        return len(groups) + len(scan.pids), scan.unread
 
     # ---- the lease, the deadline, the dead-man switch -------------------------------------------------------------
-    def _wind_down(self, why: str, now: float) -> None:
+    def _wind_down(self, why: str, now: float) -> int | None:
         if self.winding is None:
             self.winding = (why, now)
             self._signal(signal.SIGTERM)
-        elif now - self.winding[1] >= self.grace_s:
-            self._stop()
+            return signal.SIGTERM
+        if now - self.winding[1] >= self.grace_s:
+            return self._stop()
+        return None
 
-    def _stop(self) -> None:
-        """Its commands killed, and it stops (`main()` exits; the lead's exit ends the job)."""
+    def _stop(self) -> int | None:
+        """Its commands killed, and it stops (`main()` exits; the lead's exit ends the job). SIGKILL for what they
+        detached (the caller's, lock released), or None."""
         if self.stopped:
-            return
+            return None
         self._reset(None)
         self.stopped = True
+        return signal.SIGKILL
 
     def tick(self, now: float | None = None) -> None:
         with self._lock:
-            self._tick(now)
+            sig = self._tick(now)
+        if sig is not None:
+            self._signal_marked(sig)
 
-    def _tick(self, now: float | None) -> None:
+    def _tick(self, now: float | None) -> int | None:
         if self.stopped:
-            return
+            return None
         t = self.clock() if now is None else now
         if self.started_late:
-            self._stop()
-            return
+            return self._stop()
         if self.winding is not None:
-            self._wind_down(self.winding[0], t)
-        elif t >= self.deadline:
-            self._wind_down("deadline", t)
-        elif t - self.last_heard >= self.dead_man_s:
-            self._wind_down("dead_man", t)
+            return self._wind_down(self.winding[0], t)
+        if t >= self.deadline:
+            return self._wind_down("deadline", t)
+        if t - self.last_heard >= self.dead_man_s:
+            return self._wind_down("dead_man", t)
+        return None
 
     # ---- the actions --------------------------------------------------------------------------------------------
     def status(self) -> dict[str, Any]:
@@ -441,21 +539,42 @@ class Node:
             if c.proc.poll() is None:
                 s["running"].append(c.ticket)
         return {"node": self.node, "host": self.host, "lead": self.lead, "swarm": self.swarm_id,
-                "lease_left_s": round(self.last_heard + self.dead_man_s - now, 3), "running": self.running(),
+                "lease_left_s": round(self.last_heard + self.dead_man_s - now, 3),
                 "sessions": sessions, "stopped": self.stopped, "winding": self.winding[0] if self.winding else None}
 
     def act(self, action: Any, args: Any) -> dict[str, Any]:
         """Every call the exchange delivers: JSON in, JSON out. An unknown action, or arguments that are not an
-        object, are refused."""
+        object, are refused. Its /proc reads run after its locked part, with the lock released (`_unlocked`)."""
         if not isinstance(args, dict):
             return {"refused": "arguments must be a JSON object"}
         try:
             if action == "poll":       # waits outside the lock (_poll)
                 return self._poll(str(args.get("ticket")), float(args.get("wait_s") or 0))
             with self._lock:
-                return self._act(str(action), args)
+                got = self._act(str(action), args)
+            return self._unlocked(str(action), args, got)
         except (TypeError, ValueError, KeyError) as exc:
             return {"refused": f"{type(exc).__name__}: {exc}"[:300]}
+
+    def _unlocked(self, action: str, a: dict[str, Any], got: dict[str, Any]) -> dict[str, Any]:
+        """The count for status and renew (`running`, `unread`); what the commands detached, for signal, reset, end."""
+        if "refused" in got:
+            return got
+        if action in ("status", "renew"):
+            got["running"], got["unread"] = self.work()
+        elif action == "signal":
+            sig = self._sig_of(a)
+            if sig is not None:
+                got["signalled"] = int(got.get("signalled") or 0) + self._signal_marked(sig, self._session_of(a))
+        elif action == "reset":
+            got["killed"] = int(got.get("killed") or 0) + self._signal_marked(signal.SIGKILL, self._session_of(a))
+        elif action == "end":
+            self._signal_marked(signal.SIGKILL)
+        return got
+
+    @staticmethod
+    def _sig_of(a: dict[str, Any]) -> int | None:
+        return _SIGNALS.get(str(a.get("sig") or "TERM").upper().removeprefix("SIG"))
 
     @staticmethod
     def _session_of(a: dict[str, Any]) -> str | None:
@@ -474,7 +593,7 @@ class Node:
             if self.stopped or self.winding is not None:
                 return {"refused": "this counterpart is stopping", "stopped": self.stopped}
             self.last_heard = self.clock()          # its own clock: never the caller's times
-            return {"lease_until": self.last_heard + self.dead_man_s, "running": self.running()}
+            return {"lease_until": self.last_heard + self.dead_man_s}   # its count: `_unlocked`, with the lock released
         if action == "run":
             if self.stopped or self.winding is not None:
                 return {"refused": "this counterpart is stopping: no new command"}
@@ -484,7 +603,7 @@ class Node:
             request = a.get("request")
             return self._run(session, command, str(request) if request else None)
         if action == "signal":
-            sig = _SIGNALS.get(str(a.get("sig") or "TERM").upper().removeprefix("SIG"))
+            sig = self._sig_of(a)
             if sig is None:
                 return {"refused": f"signal {a.get('sig')!r} is not one of {sorted(_SIGNALS)}"}
             return {"signalled": self._signal(sig, self._session_of(a))}
