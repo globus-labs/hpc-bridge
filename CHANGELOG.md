@@ -59,23 +59,29 @@ installed plugin only when that version changes); git tags mark releases.
     read (the envelope's `spent`, which lags); `SwarmStatus` gains `clock_node_hours`, `accounting_node_hours` and
     `accounting_read_at` (the coordinator's).
   - **Giving a node back read "cancel (drain): down · 1 block may still bill"** while the swarm stayed open → "node 3
-    given back · free in swm-…, still billed with its job until the swarm ends", in the headline and the notice; the
-    answer's `status` keeps its meaning (the handle's), and `CancelResult` gains `node`, `swarm_id`, `swarm_state` for
-    a node give-back (left out of every other cancel's answer).
+    given back · still billed with its job in swm-… until the swarm ends" (or "— draining"), in the headline; the
+    notice says the node is free and can be given again only when it is (a draining node is free once nothing of it
+    runs; one given back earlier may since be another worker's). The answer's `status` keeps its meaning (the
+    handle's), and `CancelResult` gains `node`, `swarm_id`, `swarm_state` for a node give-back (left out of every
+    other cancel's answer).
   - **`per_agent_max` named one of the worker's handles** → every one (`NodeResult.handles`, and the notice).
   - **poll_task's wait on a node's command stopped at 60 s, unsaid** → the tool's description says so, and a running
     answer whose wait was cut says so (the cap is unchanged).
   - **A counterpart went unanswered for 100 s** while a GPU-driver call ran on its node: it read every process's
     `/proc/<pid>/environ` holding its lock, and such a read can block behind a process in D state → it reads only this
-    user's processes outside its commands' live groups, outside the lock, in a thread bounded by `SCAN_S` (3 s); a
-    process not read in time is `unread` (unknown, never counted ours or not), and a read still blocked is skipped by
-    later scans. Node code: its tests run in the fake node image too.
+    user's processes outside its commands' live groups and its own group, outside the lock, in a thread bounded by
+    `SCAN_S` (3 s); a process not read in time is `unread` (unknown, never counted ours or not, never signalled), and
+    a read still blocked is skipped by later scans. hpc-bridge counts `running + unread` as what may run on a node:
+    a give-back, a renewal, the drained-node look, the coordinator-gone rule and a swarm's drain never call such a
+    node idle, reset it in place of a TERM, free it or end the job at once (review round 1); a reset answers what is
+    left, and a node whose work could not be read stays draining until it can be, or until the swarm ends. Node
+    code: its tests run in the fake node image too.
   - **The counterparts' billed start-up was unsaid** (95–120 s a node, from the job's start to the first command) →
     the terms, assign_node's notice and cold_start's say "each node's counterpart takes about 1–2 minutes after the job
     starts before it takes commands (billed)" (`swarm_sched.START_UP_WORDS`).
   - **A bare `HPC_BRIDGE_ENVELOPE_MAX` refused node-hours with the fix in the abstract** → the refusal says a bare
-    number counts billing units, never guesses the unit, and names what to write for that figure
-    (`HPC_BRIDGE_ENVELOPE_MAX="3 node-hours"`).
+    number counts billing units, never guesses the unit, and names what to write for that figure, as the operator
+    wrote it (`HPC_BRIDGE_ENVELOPE_MAX="3 node-hours"`; never `1.23457e+06`).
   - **The driving-hpc skill's reach.md had no swarm guidance** → a section of domain facts: one job of N nodes the
     agents share, `assign_node`, `run_shell(node=…)`, `cancel("hnd-…")`, a released node bills until the swarm ends,
     the user's own confirmation, the deadline from that sign-in with the queue wait, the dead-man switch, other billed

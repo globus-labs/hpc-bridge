@@ -163,21 +163,72 @@ def test_only_this_users_processes_outside_the_live_groups_are_read(tmp_path, qu
     root = tmp_path / "proc"
     in_group = _proc(root, FAKE, pgrp=FAKE + 50, env={cp.WORK_MARKER: f"{n.id}/a"})
     theirs = _proc(root, FAKE + 1, pgrp=FAKE + 1, env={cp.WORK_MARKER: f"{n.id}/a"})
+    _others(monkeypatch, {theirs.parent})
+    n.proc, n.read_environ = str(root), Hangs({str(in_group), str(theirs)})
+    scan = n._marked(None, {FAKE + 50})
+    assert scan == cp.Scan([], 0) and n.read_environ.blocked == 0, scan
 
-    class _Os:   # the node program's `os`, but FAKE + 1's /proc directory is another user's
+
+def _others(monkeypatch, dirs: set[Path]) -> None:
+    """The node program's `os`, but the /proc directories `dirs` are another user's."""
+    names = {str(d) for d in dirs}
+
+    class _Os:
         def __getattr__(self, name):
             return getattr(os, name)
 
         def stat(self, path, *a, **kw):
             st = os.stat(path, *a, **kw)
-            if str(path) == str(theirs.parent):
+            if str(path) in names:
                 return os.stat_result((*tuple(st)[:4], os.getuid() + 1, *tuple(st)[5:10]))
             return st
 
     monkeypatch.setattr(cp, "os", _Os())
-    n.proc, n.read_environ = str(root), Hangs({str(in_group), str(theirs)})
-    scan = n._marked(None, {FAKE + 50})
-    assert scan == cp.Scan([], 0) and n.read_environ.blocked == 0, scan
+
+
+# ---- review round 1 of #405: what was not read is never called idle, never killed blind -----------------------------
+
+def test_a_reset_never_kills_what_it_could_not_read_and_says_what_is_left(tmp_path, quick):
+    """A detached process behind a hung /proc read: a reset cannot prove it is the swarm's, so it never signals it —
+    and its answer says what is left (`running`, `unread`), so hpc-bridge keeps the node draining instead of freeing
+    it. Once the read returns, the next reset reads it and kills it."""
+    n = _node(tmp_path)
+    root = tmp_path / "proc"
+    hung = _proc(root, FAKE, pgrp=FAKE, env={cp.WORK_MARKER: f"{n.id}/a"})
+    n.proc, n.read_environ = str(root), Hangs({str(hung)})
+    try:
+        got = n.act("reset", {})
+        assert got["killed"] == 0 and (got["running"], got["unread"]) == (0, 1), got
+    finally:
+        n.read_environ.release.set()
+
+
+def test_the_counterpart_s_own_group_is_never_read(tmp_path, quick):
+    """Its own children — the sampler's nvidia-smi, which can be the call stuck in a GPU driver — share its process
+    group, and no command's work does (each command starts a session of its own): never read, never unread."""
+    n = _node(tmp_path)
+    root = tmp_path / "proc"
+    own = _proc(root, FAKE, pgrp=os.getpgrp(), env={cp.WORK_MARKER: f"{n.id}/a"})
+    n.proc, n.read_environ = str(root), Hangs({str(own)})
+    try:
+        assert n._marked(None, set()) == cp.Scan([], 0) and n.read_environ.blocked == 0
+    finally:
+        n.read_environ.release.set()
+
+
+def test_unread_counts_only_this_users_processes(tmp_path, quick, monkeypatch):
+    """A scan cut short by a hung read leaves other users' processes unread too; they are never ours, so `unread`
+    never counts them (it said 4 here: the node then read as busy with other users' work)."""
+    n = _node(tmp_path)
+    root = tmp_path / "proc"
+    hung = _proc(root, FAKE, pgrp=FAKE, env={cp.WORK_MARKER: f"{n.id}/a"})
+    theirs = {_proc(root, FAKE + i, pgrp=FAKE + i, env={"HOME": "/home/other"}).parent for i in (1, 2, 3)}
+    _others(monkeypatch, theirs)
+    n.proc, n.read_environ = str(root), Hangs({str(hung)})
+    try:
+        assert n._marked(None, set()) == cp.Scan([], 1)
+    finally:
+        n.read_environ.release.set()
 
 
 # ---- Linux: the real /proc; the read that hangs is the module's own `open` of one process's environ ------------------

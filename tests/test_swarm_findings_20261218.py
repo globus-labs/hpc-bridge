@@ -10,7 +10,8 @@ node program's bounded /proc scan (finding 6) is tests/test_counterpart_scan.py.
 2. Two spend figures disagreed mid-run, unexplained (0.371 node-hours by the swarm's clock beside the envelope's
    0.1489): the status names both, each with its source, and its fields carry both.
 3. Giving a node back read "cancel (drain): down · 1 block may still bill" while the swarm stayed open: its headline
-   and notice say the node was given back, free in the swarm, still billed with its job until the swarm ends.
+   and notice say the node was given back, still billed with its job until the swarm ends — and "free" only where it
+   is (review round 1 of #405: never for a node draining, or given back earlier and since another worker's).
 4. `per_agent_max` named one of the worker's two handles: it names every one.
 5. poll_task's wait on a node's command is capped at 60 s (asked 90, back at 60.2), unsaid: the tool's description
    says so, and a running answer whose wait was cut says so.
@@ -24,12 +25,14 @@ from __future__ import annotations
 
 import inspect
 import re
+import shutil
+import threading
 import time
 
 import pytest
 
 from tests.swarm_world import pbs_world
-from tests.test_swarm_phase2 import COORD, W1, _fake_globus, _ledger, _user_confirms
+from tests.test_swarm_phase2 import COORD, W1, W2, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import _as, _ask, _assign, _clocked, _on, _open, _running
 from tests.test_swarm_phase3 import pytestmark as _phase3_marks
 from tests.test_swarm_pilot import _reset_all
@@ -178,20 +181,26 @@ async def test_a_node_given_back_is_said_as_given_back_never_as_the_swarm_down(t
         assert res.status == "down" and [b.job_id for b in res.blocks_left] == [native], res   # the fields' meaning
         assert (res.node, res.swarm_id, res.swarm_state) == (idx, sid, "open"), res
         line = display.headline(res, display.Call(tool="cancel"))
-        assert line == f"{h} · node {idx} given back · free in {sid}, still billed with its job until the swarm ends"
-        assert "down" not in line and "may still bill" not in line, line
-        assert res.notice.startswith(f"Node {idx} given back ({h}): free in swarm {sid}, still billed with its job "
-                                     f"{native} until the swarm ends."), res.notice
+        assert line == f"{h} · node {idx} given back · still billed with its job in {sid} until the swarm ends"
+        assert "down" not in line and "may still bill" not in line and "free" not in line, line
+        assert res.notice.startswith(f"Node {idx} given back ({h}): free in swarm {sid}, and it can be given again "
+                                     f"with assign_node. It is still billed with its job {native} until the swarm "
+                                     "ends."), res.notice
         assert "`down` is this node's handle, never the swarm: the swarm stays open" in res.notice, res.notice
-        again = await _as(w.app, W1, "cancel", id=h)                          # given back already: the same words
-        assert display.headline(again, display.Call(tool="cancel")).startswith(f"{h} · node {idx} given back · free")
-        b = await _assign(w, sid, "w1")
-        assert (await _on(w, W1, b.handle, "sleep 600")).phase == "running"
-        draining = await _as(w.app, W1, "cancel", id=b.handle)                # its command gets TERM
+        b = await _assign(w, sid, "w2")
+        assert b.node.node == idx, b                                          # the node, given again
+        again = await _as(w.app, W1, "cancel", id=h)                          # given back already: never "free" now
+        assert display.headline(again, display.Call(tool="cancel")).startswith(f"{h} · node {idx} given back · still")
+        assert "free" not in again.notice and "already given back" in again.notice, again.notice   # (it is W2's)
+        assert (await _on(w, W2, b.handle, "sleep 600")).phase == "running"
+        draining = await _as(w.app, W2, "cancel", id=b.handle)                # its command gets TERM
         assert draining.status == "draining", draining
         assert display.headline(draining, display.Call(tool="cancel")) == (
-            f"{b.handle} · node {b.node.node} given back — its commands get TERM · free in {sid}, still billed with "
-            "its job until the swarm ends")
+            f"{b.handle} · node {b.node.node} given back — draining · still billed with its job in {sid} until the "
+            "swarm ends")
+        said = _flat(draining.notice)
+        assert "can be given again with" not in said and "free in swarm" not in said, said   # assign_node gives
+        assert "free to be given again once nothing of it runs" in said, said                 # only a free node
         assert not {"node", "swarm_id", "swarm_state"} & set(CancelResult(id="batch-0123456789ab", status="down")
                                                               .model_dump()), "a batch's cancel carries none of them"
     finally:
@@ -305,6 +314,10 @@ async def test_a_bare_ceiling_s_refusal_of_node_hours_names_what_to_write(tmp_pa
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "3 node-hours")            # as the refusal says
     again = await _ask(w, queue="debug", agents=2, walltime="01:00:00")
     assert again.phase == "needs_confirmation", again
+    for given in ("1234567", "2.5", "0.00001"):                               # the operator's figure, exactly
+        monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", given)                   # (review round 1: never 1.23457e+06)
+        said = _flat((await _ask(w, queue="debug", agents=2, walltime="01:00:00")).notice)
+        assert f'HPC_BRIDGE_ENVELOPE_MAX="{given} node-hours"' in said, said
 
 
 # ================================================================================================================
@@ -333,6 +346,116 @@ def test_reach_md_has_a_swarm_section_of_domain_facts():
                  "**The dead-man switch:** if hpc-bridge goes quiet"):
         assert fact in section, fact
     assert not re.search(r"\bevery \d+ ?(s|sec|seconds|min|minutes)\b", section), "a cadence, not a domain fact"
+
+
+# ================================================================================================================
+# Review round 1 of #405: a node whose work could not be read is never freed, reset in place of a TERM, or ended at once
+# ================================================================================================================
+
+FAKE_PID = 4_100_001   # a made-up pid in a /proc tree under tmp: read, never signalled (its directory goes first)
+
+
+def _hung_work(tmp_path, n, monkeypatch, session: str = "default"):
+    """On node `n` (a real counterpart of the world), a process its command detached (`setsid python train.py &`) that
+    sits in a GPU-driver call: a /proc tree under tmp whose environ read blocks until released. (its directory, the
+    gate)."""
+    from hpc_bridge import counterpart as cp
+
+    monkeypatch.setattr(cp, "SCAN_S", 0.3)
+    d = tmp_path / f"proc{n.node}" / str(FAKE_PID)
+    d.mkdir(parents=True)
+    (d / "stat").write_text(f"{FAKE_PID} (python) S 1 {FAKE_PID} {FAKE_PID} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n")
+    (d / "environ").write_bytes(f"{cp.WORK_MARKER}={n.id}/{session}".encode() + b"\0")
+    gate = threading.Event()
+
+    def read(path: str) -> bytes:
+        if path == str(d / "environ"):
+            gate.wait(60.0)
+        return cp.read_environ(path)
+
+    n.proc, n.read_environ = str(d.parent), read
+    return d, gate
+
+
+def _patient(monkeypatch) -> None:
+    """A call's real bound (the world's 0.5 s is shorter than a scan's)."""
+    from hpc_bridge import swarm_nodes, swarm_sched
+
+    for mod in (swarm_sched, swarm_nodes):
+        monkeypatch.setattr(mod, "CALL_TIMEOUT_S", 10.0)
+
+
+async def test_a_give_back_never_frees_a_node_whose_work_could_not_be_read(tmp_path, monkeypatch):
+    """The reviewer's scenario: a worker's detached `train.py` is stuck in a GPU-driver call. The give-back's node read
+    answered running 0, unread 1; hpc-bridge read 0, sent a reset (which kills nothing it cannot read), freed the node,
+    and gave it to the next worker while train.py ran. Now unread work takes the TERM path: the node drains, a renewal
+    or the drained-node look never frees it while the work may run, and it is free once that work is gone."""
+    from hpc_bridge import counterpart, swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    gate = threading.Event()
+    try:
+        sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+        _patient(monkeypatch)
+        a = await _assign(w, sid, "w1")
+        assert (await _on(w, W1, a.handle, "echo hi")).phase == "complete"
+        idx = a.node.node
+        d, gate = _hung_work(tmp_path, w.exchange.by_node(idx), monkeypatch)
+
+        def node() -> dict:
+            return next(x for x in _ledger().swarm_nodes(sid) if x["idx"] == idx)
+
+        out = await _as(w.app, W1, "cancel", id=a.handle)
+        assert out.status == "draining", out                                  # never `down` with work that may run
+        assert node()["state"] == "draining" and node()["running"] >= 1, node()
+        given = [(await _assign(w, sid, f"w{i}")).node.node for i in (2, 3, 4)]
+        assert idx not in given, given                                        # never given to the next worker
+        await swarm_nodes.tick(w.app)                                         # its renewal: unread, still draining
+        w.clock.advance(counterpart.GRACE_S + 1)
+        await swarm_nodes.tick(w.app)                                         # past the grace: reset, still unread
+        assert node()["state"] == "draining", node()
+        shutil.rmtree(d)                                                      # the process leaves D state and ends
+        gate.set()
+        assert _settle(lambda: not w.exchange.by_node(idx)._stuck)
+        await swarm_nodes.tick(w.app)
+        assert node()["state"] == "free" and node()["running"] == 0, node()
+    finally:
+        gate.set()
+        _reset_all(w)
+
+
+async def test_a_swarm_s_drain_never_ends_its_job_at_once_while_a_node_s_work_could_not_be_read(tmp_path,
+                                                                                                monkeypatch):
+    """A drain with nothing running ends the job at once (nothing to checkpoint). A node whose work could not be read
+    may be running: its drain takes the TERM and the grace, never the qdel at once."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    gate = threading.Event()
+    try:
+        sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+        _patient(monkeypatch)
+        d, gate = _hung_work(tmp_path, w.exchange.by_node(0), monkeypatch)
+        await swarm_nodes.tick(w.app)                                         # the renewals read it: node 0 unread
+        assert next(x for x in _ledger().swarm_nodes(sid) if x["idx"] == 0)["running"] >= 1
+        out = await _as(w.app, COORD, "cancel", id=sid, mode="drain")
+        assert out.status == "draining" and _ledger().swarm(sid)["stop"] == "draining", (out, _ledger().swarm(sid))
+        assert w.sched.calls("qdel") == [], w.sched.calls("qdel")
+        shutil.rmtree(d)
+    finally:
+        gate.set()
+        _reset_all(w)
+
+
+def _settle(pred, s: float = 10.0) -> bool:
+    end = time.time() + s
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return pred()
 
 
 def test_the_server_imports_where_posix_only_signals_do_not_exist():

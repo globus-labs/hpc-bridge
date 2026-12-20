@@ -186,7 +186,8 @@ def deadline_words(deadline_h: float, walltime: str) -> str:
                 "the job ends.")
     return (f"The deadline counts from your sign-in, queue wait included: if the job waits more than {span(room)} in "
             f"the queue, it gets less than its walltime ({walltime}). At the deadline its commands get TERM, then the "
-            "job ends.")
+            "job ends. A job that starts within that wait reaches its walltime first: the scheduler ends it there, "
+            "with no drain grace.")
 
 
 def _request_line(scheduler: str, nodes: int, walltime: str, queue: str | None, account: str | None,

@@ -411,7 +411,15 @@ def _note_running(led: Ledger, row: dict[str, Any], node: dict[str, Any], got: d
     (`Ledger.note_swarm_running`)."""
     n = got.get("running", 1 if out.phase == "running" else None)
     if isinstance(n, int):
-        led.note_swarm_running(row["id"], int(node["idx"]), n)
+        led.note_swarm_running(row["id"], int(node["idx"]), n + int(got.get("unread") or 0))
+
+
+def _work(got: dict[str, Any]) -> int:
+    """What may run on a node, by its counterpart's answer: its `running` count plus its `unread` — processes it could
+    not read in time (counterpart.SCAN_S). Either may be the node's work, so a node with any is never called idle,
+    reset in place of a TERM, freed or ended at once (review round 1 of #405: a give-back whose only work was a
+    detached process behind a hung /proc read freed its node while that work still ran)."""
+    return int(got.get("running") or 0) + int(got.get("unread") or 0)
 
 
 async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOutcome:
@@ -537,12 +545,15 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
         return out
     left = _left(led, row)
     # worded as a node given back, never as the swarm `down` (S0–S2, 2026-12-18): the status is the handle's
+    # a draining node is never said free: assign_node gives only a free node (review round 1 of #405)
+    now = (f"draining in swarm {h['swarm_id']}: what runs there is being ended (TERM, then a kill after the grace, "
+           f"{int(_grace())} s; work it could not read keeps it draining), and it is free to be given again once "
+           "nothing of it runs" if draining else
+           f"free in swarm {h['swarm_id']}, and it can be given again with assign_node")
     return CancelResult(id=handle, status="draining" if draining else "down", mode=m, blocks_left=left,
                         node=int(h["idx"]), swarm_id=str(h["swarm_id"]), swarm_state="open", notice=(
-        f"Node {h['idx']} given back ({handle}): free in swarm {h['swarm_id']}, {_still_billed(left)}"
-        + (f"; its commands got TERM and are killed after the grace ({int(_grace())} s)" if draining else "")
-        + f". It can be given again with assign_node. `{'draining' if draining else 'down'}` is this node's handle, "
-          "never the swarm: the swarm stays open."))
+        f"Node {h['idx']} given back ({handle}): {now}. It is {_still_billed(left)}. "
+        f"`{'draining' if draining else 'down'}` is this node's handle, never the swarm: the swarm stays open."))
 
 
 async def _end_its_commands(app: AppCtx, led: Ledger, h: dict[str, Any], node: dict[str, Any],
@@ -552,20 +563,19 @@ async def _end_its_commands(app: AppCtx, led: Ledger, h: dict[str, Any], node: d
     once it holds the handle no more — another give-back took it off, and the node may be the next worker's (the
     reviews of 2026-12-08). A narrow window remains, from that read to the signal's arrival at the node; the full fix
     is the node's: it checks a signal's handle itself (a follow-up). (draining: its commands may still run — TERM
-    sent, or no answer; unsent: the node left this give-back meanwhile, and nothing was sent to it.)"""
+    sent, no answer, or work the node could not read in time, which a reset never kills blind: `_work`; unsent: the
+    node left this give-back meanwhile, and nothing was sent to it.)"""
     if not node.get("counterpart") or node.get("state") in ("starting", "ended"):
         return False, False
     ex, cp = exchange_of(app), str(node["counterpart"])
     try:
-        running = 0 if mode == "abort" else int((await ex.call(cp, "status", {}, timeout=CALL_TIMEOUT_S)).get(
-            "running") or 0)
+        running = 0 if mode == "abort" else _work(await ex.call(cp, "status", {}, timeout=CALL_TIMEOUT_S))
         if not _holds(led, h):
             return False, True
         if running > 0:
             await ex.call(cp, "signal", {"sig": "TERM"}, timeout=CALL_TIMEOUT_S)
             return True, False
-        await ex.call(cp, "reset", {}, timeout=CALL_TIMEOUT_S)
-        return False, False
+        return _work(await ex.call(cp, "reset", {}, timeout=CALL_TIMEOUT_S)) > 0, False
     except Exception:  # noqa: BLE001 - no answer, whatever the reason
         return True, False
 
@@ -598,9 +608,11 @@ def _retired_answer(led: Ledger, handle: str, mode: Literal["drain", "abort"]) -
             f"Node handle {handle} is retired ({why}): swarm {sid} is closed ({reason}), and nothing of it bills."))
     left = _left(led, row)
     if state == "open":
+        # never "free": since, the node may be draining or another worker's (review round 1 of #405)
         return CancelResult(id=handle, status="down", mode=mode, blocks_left=left, **which, notice=(
-            f"Node {h.get('idx')} was already given back ({handle}: {why}): free in swarm {sid}, "
-            f"{_still_billed(left)}. `down` is this node's handle, never the swarm: the swarm stays open."))
+            f"Node {h.get('idx')} was already given back ({handle}: {why}). It stays in swarm {sid}, "
+            f"{_still_billed(left)}; status(\"{sid}\") shows what it is doing now. `down` is this node's handle, "
+            "never the swarm: the swarm stays open."))
     return CancelResult(id=handle, status="draining", mode=mode, blocks_left=left, **which, notice=(
         f"Node handle {handle} is retired ({why}): swarm {sid} is {state} ({reason}), and its job is being ended; "
         f"status(\"{sid}\") shows it."))
@@ -886,7 +898,7 @@ async def _renew(app: AppCtx, row: dict[str, Any], now: float) -> None:
 
     for n, got in await asyncio.gather(*(one(n) for n in nodes)):
         if isinstance(got, dict) and "lease_until" in got:
-            fields: dict[str, Any] = {"last_seen": now, "running": int(got.get("running") or 0)}
+            fields: dict[str, Any] = {"last_seen": now, "running": _work(got)}   # what may run: never freed with it
             if n["state"] == "lost":
                 fields["state"] = "assigned" if n.get("handle") else "free"
             if n["state"] == "draining" and not fields["running"]:
@@ -1172,7 +1184,9 @@ async def _adopt(app: AppCtx, row: dict[str, Any], said: list[Any], now: float) 
 async def _drained_nodes(app: AppCtx, row: dict[str, Any], now: float) -> None:
     """A node given back with its commands running (TERM sent): after the grace, its commands killed, the node
     free — only while it is still draining (`Ledger.free_drained_node`: a close that ended it while it was reset
-    stands)."""
+    stands), and only once the reset's own count says nothing may run there (`_work`). Work it could not read in time
+    keeps the node draining, reset again each look: once its read returns the reset kills it — never a kill blind
+    (review round 1 of #405) — and the swarm's end ends it at the latest."""
     led = _led(app)
     for n in led.swarm_nodes(row["id"]):
         if n["state"] != "draining" or not n.get("counterpart"):
@@ -1180,10 +1194,13 @@ async def _drained_nodes(app: AppCtx, row: dict[str, Any], now: float) -> None:
         gone = [h for h in led.swarm_handles(row["id"]) if h["idx"] == n["idx"] and h.get("released_at")]
         if gone and now - float(gone[-1]["released_at"]) >= _grace():
             try:
-                await exchange_of(app).call(str(n["counterpart"]), "reset", {}, timeout=CALL_TIMEOUT_S)
-                led.free_drained_node(row["id"], int(n["idx"]))
+                left = _work(await exchange_of(app).call(str(n["counterpart"]), "reset", {}, timeout=CALL_TIMEOUT_S))
             except Exception:  # noqa: BLE001 - the next tick tries again
-                pass
+                continue
+            if left:
+                led.note_swarm_running(row["id"], int(n["idx"]), left)
+            else:
+                led.free_drained_node(row["id"], int(n["idx"]))
 
 
 async def reconcile(app: AppCtx) -> None:

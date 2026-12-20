@@ -395,13 +395,14 @@ def _submitted(st: JobStatus, call: Call) -> str:
 
 def _given_back(res: CancelResult, rid: str | None) -> str:
     """A swarm node given back (`cancel("hnd-…")`): said as the node given back, never as the swarm `down` (the Aurora
-    scale scenarios, 2026-12-18: "cancel (drain): down · 1 block may still bill" while the swarm stayed open)."""
+    scale scenarios, 2026-12-18: "cancel (drain): down · 1 block may still bill" while the swarm stayed open). Never
+    "free": a node given back earlier may since be draining or another worker's (review round 1 of #405)."""
     node = f"node {res.node}" if isinstance(res.node, int) else "node"
     sid = _our_id(res.swarm_id)
     if res.swarm_state == "open":
-        head = f"{node} given back" + (" — its commands get TERM" if res.status == "draining" else "")
-        return _join(rid, head, f"free in {sid}, still billed with its job until the swarm ends" if sid else
-                     "free, still billed with its job until the swarm ends")
+        head = f"{node} given back" + (" — draining" if res.status == "draining" else "")
+        return _join(rid, head, f"still billed with its job in {sid} until the swarm ends" if sid else
+                     "still billed with its job until the swarm ends")
     if res.swarm_state == "closing":
         return _join(rid, f"{node} retired", f"{sid or 'swarm'} closing — its job is being ended")
     return _join(rid, f"{node} retired", f"{sid or 'swarm'} closed — nothing of it bills")

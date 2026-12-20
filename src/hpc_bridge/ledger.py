@@ -31,6 +31,7 @@ import sys
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +141,13 @@ def envelope_accounts(e: dict[str, Any]) -> list[str]:
     return got or [e.get("account") or ""]
 
 
+def _exact(x: float) -> str:
+    """The operator's figure as written: the shortest form that reads back as it (`repr`), never in exponent notation
+    (`:g` had written 1234567 as 1.23457e+06: review round 1 of #405)."""
+    d = Decimal(repr(float(x)))
+    return str(int(d)) if d == d.to_integral_value() else format(d.normalize(), "f")
+
+
 def unit_clash(envs: Iterable[dict[str, Any]], *, accounts: Iterable[str], unit: str, ceiling_unit: str | None,
                except_id: str | None = None, ceiling: float | None = None) -> str | None:
     """Why a cap in `unit` cannot be added to the ceiling's sum, or None: the ceiling counts another unit, or an
@@ -148,7 +156,7 @@ def unit_clash(envs: Iterable[dict[str, Any]], *, accounts: Iterable[str], unit:
     envelope opened before that change count billing units. The unit is never guessed: the refusal names what to write
     for the ceiling's own figure (`ceiling`) in this envelope's unit (S1 of the Aurora scale scenarios, 2026-12-18)."""
     if ceiling_unit is not None and unit != ceiling_unit:
-        figure = f"{ceiling:g}" if ceiling is not None and math.isfinite(ceiling) else "N"
+        figure = _exact(ceiling) if ceiling is not None and math.isfinite(ceiling) else "N"
         bare = " (a bare number counts billing units)" if ceiling_unit == "billing units" else ""
         return (f"this envelope counts {unit}, and HPC_BRIDGE_ENVELOPE_MAX counts {ceiling_unit}{bare}: caps in "
                 "different units are never added, and hpc-bridge never guesses which unit was meant. If the ceiling "

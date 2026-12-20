@@ -374,17 +374,24 @@ class Node:
             return Scan([], 0)
         with self._stuck_lock:
             stuck = {p for p in pids if p in self._stuck}
-        me = os.getpid()
-        todo = [p for p in pids if p != me and p not in stuck]
+        me, uid = os.getpid(), os.getuid()
+        todo = [p for p in pids if p != me and p not in stuck and self._mine(p, uid)]
+        groups = groups | {os.getpgrp()}   # its own group too: its children (the sampler's nvidia-smi) are never read
 
         def carries(e: bytes) -> bool:
             return e == exact if exact is not None else e.startswith(prefix)
 
         return self._scan(todo, groups, carries, len(stuck))
 
-    def _carries(self, pid: int, uid: int, groups: set[int], carries: Callable[[bytes], bool]) -> bool:
+    def _mine(self, pid: int, uid: int) -> bool:
         try:
-            if os.stat(f"{self.proc}/{pid}").st_uid != uid or _pgrp(self.proc, pid) in groups:
+            return os.stat(f"{self.proc}/{pid}").st_uid == uid
+        except OSError:
+            return False
+
+    def _carries(self, pid: int, groups: set[int], carries: Callable[[bytes], bool]) -> bool:
+        try:
+            if _pgrp(self.proc, pid) in groups:
                 return False
             return any(carries(e) for e in self.read_environ(f"{self.proc}/{pid}/environ").split(b"\0"))
         except (OSError, ValueError, IndexError):
@@ -393,7 +400,6 @@ class Node:
     def _scan(self, todo: list[int], groups: set[int], carries: Callable[[bytes], bool], skipped: int) -> Scan:
         """`todo` read in a daemon thread, waited on SCAN_S at most; the rest, and `skipped`, are unread. A read still
         blocked is skipped by later scans until it returns (`_stuck`)."""
-        uid = os.getuid()
         found: list[int] = []
         done = [0]
         at: list[int | None] = [None]       # the pid being read
@@ -409,7 +415,7 @@ class Node:
                     at[0] = pid
                 hit = False
                 try:
-                    hit = self._carries(pid, uid, groups, carries)
+                    hit = self._carries(pid, groups, carries)
                 finally:
                     with guard:
                         at[0] = None
@@ -566,8 +572,9 @@ class Node:
             sig = self._sig_of(a)
             if sig is not None:
                 got["signalled"] = int(got.get("signalled") or 0) + self._signal_marked(sig, self._session_of(a))
-        elif action == "reset":
+        elif action == "reset":   # and what is left: a process not read in time is never killed blind
             got["killed"] = int(got.get("killed") or 0) + self._signal_marked(signal.SIGKILL, self._session_of(a))
+            got["running"], got["unread"] = self.work()
         elif action == "end":
             self._signal_marked(signal.SIGKILL)
         return got
