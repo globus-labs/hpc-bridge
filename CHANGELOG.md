@@ -18,11 +18,14 @@ installed plugin only when that version changes); git tags mark releases.
   The plugin ships the hook (`hooks/agent-stamp.sh` → `hooks/agent_stamp.py`, the standard library under the
   plugin's own Python, failing open): on every hpc-bridge call it writes the subagent's `agent_id` (`""` on the main
   thread) and the session, overwriting anything the model typed. Claude Code's main thread stays the implicit agent
-  (its shell and spend yes unchanged) with a name, `main:<session>`, so it may coordinate a swarm of its subagents;
-  roles go by that name, an agent's own state by its id. Each subagent now has its own shell and its own spend yes.
-  No `permissionDecision` except in auto mode, which refuses a call a hook changed after its review: there `allow`,
-  only on a subagent's calls and the main thread's swarm calls. The display mod never shows the two keys in a tool
-  row. Adapters for Codex, Antigravity and Hermes are in the script, not wired.
+  (its shell unchanged) with a name, `main:<session>`, so it may coordinate a swarm of its subagents; roles go by that
+  name. Each subagent now has its own shell and busy guard, side by side. No `permissionDecision` except in auto mode,
+  which refuses a call a hook changed after its review: there `allow`, only on a subagent's calls and the main
+  thread's swarm calls. In auto mode, Claude Code's own review of each tool call is skipped for every subagent's
+  hpc-bridge call and for the main thread's swarm calls; hpc-bridge's own spend consent still applies to them. The
+  display mod never shows the two keys in a tool row. Adapters for Codex, Antigravity and Hermes are in the script,
+  not wired.
+
 - **A swarm's nodes are sampled, and the node telemetry page shows a swarm as a swarm** (gap 2 of the Aurora scale
   scenarios, the maintainer's approval of 2026-12-18; vault `Planned/Node telemetry.md` §1b, §4, `Planned/Agent
   swarms.md` §13, `Modules/counterpart.md`, `telemetry.md`, `dashboard.md`, `swarm_nodes.md`; proof
@@ -45,6 +48,18 @@ installed plugin only when that version changes); git tags mark releases.
 - **`status()` with no id lists each swarm itself** (`kind: swarm`: active while open or closing, its nodes counted by
   state, its job and envelope named), not just its job and envelope. Reach's note of open work (reach off) names
   each swarm once, and says `status()` lists swarms.
+
+### Changed
+- **The spend yes is the conversation's, for every harness** (the user's ruling of 2026-12-20; vault `Planned/Agent
+  swarms.md` §5, `Modules/agents.md`, `jobs.md`; proof `tests/test_agent_identity.py`, `tests/test_swarm_phase2.py`,
+  `tests/test_swarm_phase2_r1.py`). Old → new: one agent's yes on a block or a budget envelope never covered another
+  agent, even of the same conversation → a yes any agent of a conversation relays covers every agent of it (Claude
+  Code's session, Antigravity's `root_conversation_id`, Codex's `sessionId`: `Agent.consent`, `agents.yes_covers`),
+  so a subagent uses a block the main thread confirmed with no question. An agent of another conversation, and the
+  implicit agent, still need their own yes; the implicit agent's yes covers every agent of the server (a stdio server
+  has one client; Claude Code's main thread is unstamped in auto mode). Shells and busy guards stay per agent. A
+  swarm's spend still comes only from the user's signed `hpc-bridge confirm`, a worker's spend is still refused, and a
+  one-agent session is unchanged.
 
 ### Fixed
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node

@@ -55,7 +55,7 @@
 
 ## Swarms (swarm phase 2: [[swarm]], [[agents]], [[confirm]]) — reach
 
-What it is: when a harness runs several agents through one hpc-bridge server, each is told apart by its request's own `_meta` (no argument), with its own shell and its own spend yes; a client that sends none is one agent, as before. A swarm's budget is asked for once and confirmed by the USER in their own terminal, never by a yes the agent relays.
+What it is: when a harness runs several agents through one hpc-bridge server, each is told apart by its request's own `_meta`, or by the plugin hook's stamp (no argument), with its own shell; the spend yes is its conversation's (one relayed by any agent of a root covers every agent of it, [[agents]]); a client that names none is one agent, as before. A swarm's budget is asked for once and confirmed by the USER in their own terminal, never by a yes the agent relays.
 
 | Tool | Returns | What it does |
 |---|---|---|
