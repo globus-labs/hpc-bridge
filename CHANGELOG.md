@@ -6,6 +6,23 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Added
+- **One way to say which agent calls, across harnesses: swarms from Claude Code** (vault `Planned/Agent swarms.md`
+  §5, `Modules/agents.md`, `display-mod.md`, `Reference/Plugin packaging.md`; proof `tests/test_agent_identity.py`,
+  the display mod's tests; a live headless probe through the plugin, 2026-12-20). Old → new: only Antigravity's
+  `_meta` named an agent, so Claude Code's subagents, which share one server and send no per-agent `_meta`, were one
+  implicit agent — one shell, one spend yes — and `open_swarm` refused Claude Code (`one_agent`) → `agents.resolve`
+  reads, in order, a harness's own `_meta` (Antigravity's keys; Codex's `threadId` / `sessionId`, only beside its
+  `x-codex-turn-metadata`), else a **stamp** of two reserved argument keys a hook writes (`_hpcb_agent`,
+  `_hpcb_root`), else the implicit agent. The server takes the stamp off in its outermost tool-call wrapper, so no
+  tool's schema changes and no tool, journal line or headline sees it; the journal records the agent a call named.
+  The plugin ships the hook (`hooks/agent-stamp.sh` → `hooks/agent_stamp.py`, the standard library under the
+  plugin's own Python, failing open): on every hpc-bridge call it writes the subagent's `agent_id` (`""` on the main
+  thread) and the session, overwriting anything the model typed. Claude Code's main thread stays the implicit agent
+  (its shell and spend yes unchanged) with a name, `main:<session>`, so it may coordinate a swarm of its subagents;
+  roles go by that name, an agent's own state by its id. Each subagent now has its own shell and its own spend yes.
+  No `permissionDecision` except in auto mode, which refuses a call a hook changed after its review: there `allow`,
+  only on a subagent's calls and the main thread's swarm calls. The display mod never shows the two keys in a tool
+  row. Adapters for Codex, Antigravity and Hermes are in the script, not wired.
 - **A swarm's nodes are sampled, and the node telemetry page shows a swarm as a swarm** (gap 2 of the Aurora scale
   scenarios, the maintainer's approval of 2026-12-18; vault `Planned/Node telemetry.md` §1b, §4, `Planned/Agent
   swarms.md` §13, `Modules/counterpart.md`, `telemetry.md`, `dashboard.md`, `swarm_nodes.md`; proof

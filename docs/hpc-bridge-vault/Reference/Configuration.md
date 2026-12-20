@@ -65,7 +65,7 @@
 | Var | Effect |
 |---|---|
 | `HPC_BRIDGE_TEST_GUARD` | **Test-only.** `1` makes reaching the default state dir an error: with it set and `HPC_BRIDGE_STATE_DIR` unset, [[state]] `_state_dir` raises instead of using `~/.hpc-bridge`. `tests/conftest.py` and `agentic/harness/conftest.py` set it; an explicit flag, never "running under pytest" (see `HPC_BRIDGE_STATE_DIR`). |
-| `HPC_BRIDGE_JOURNAL` | **Harness use.** A file path: when set, the server appends one JSON line per tool call (its arguments, with one-time codes and the credentials in an env's URLs redacted, its result and its time) and the batch and job event rows, to a file created `0600`. The agentic harness grades runs from it. Unset (the default): no journal. |
+| `HPC_BRIDGE_JOURNAL` | **Harness use.** A file path: when set, the server appends one JSON line per tool call (its arguments, with one-time codes and the credentials in an env's URLs redacted and the agent stamp's keys taken off, the agent it named — `agent`, only when it named one, [[agents]] —, its result and its time) and the batch and job event rows, to a file created `0600`. The agentic harness grades runs from it. Unset (the default): no journal. |
 | `HPCB_COUNTERPART_CRED` | **Test seam.** The credential file a swarm node's counterpart reads (default `<its home>/credential`); a test points it elsewhere ([[counterpart]]). |
 | `UV` | Read by the registry health check's lock comparison (`catalog/health.py`): the `uv` to run, else the one on `PATH`. `uv run` sets it. |
 
