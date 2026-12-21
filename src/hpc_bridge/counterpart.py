@@ -3,10 +3,10 @@
 
 Roles: a launch may name one on its command line (`--role`); none named reads as `swarm` (a swarm's job script names
 none), and a role this build does not have refuses to start (`role_of`). The role is never in counterpart.json: that
-file is one per facility home, shared by every job there. There are two roles, `swarm` and `steward`. The shared core
-is every role's: the exchange client (its credential, its proxy, its bounded and guarded listen stream: `connect`,
-`client_timeout`, `guard_listen`), one agent registered and run under a JSON-only Runtime (`register`, `run_agent`),
-each call off the event loop (`serve`), and a message pushed to a mailbox (`push_event`).
+file is one per facility home, shared by every job there. There are three roles, `swarm`, `steward` and `sampler`.
+The shared core is every role's: the exchange client (its credential, its proxy, its bounded and guarded listen stream:
+`connect`, `client_timeout`, `guard_listen`), one agent registered and run under a JSON-only Runtime (`register`,
+`run_agent`), each call off the event loop (`serve`), and a message pushed to a mailbox (`push_event`).
 
 The swarm role (swarm phase 3): the swarm's job script starts one counterpart on each of its nodes (the first one, the
 lead, in the script's foreground). It is the node's shell for the agent that holds the node: it runs the agent's
@@ -29,6 +29,10 @@ The telemetry role (vault `Planned/Node telemetry.md`) rides the steward's own p
 period (`telemetry_s`), each steward also pushes a bounded `sample` of its node and its job's cgroup (and the GPUs
 nvidia-smi lists) once a period (`NodeSampler`, `JobSteward.take_samples`). The swarm role samples its node the same
 way, into the swarm's mailbox (`swarm_samples`, `Node.sample_event`). Absent, nothing is sampled.
+
+The sampler role (#395): a multi-node job's script starts one on every node, by its scheduler's own launcher, so the
+scheduler ends it with the job; each samples its node as the steward samples its own, into the job's mailbox, naming
+the steward it stands beside (`JobNode`, `JobEnd`, `run_sampler`). The one on the steward's own node idles.
 
 This file is shipped as it is to the facility (hpc_bridge.node_install) and run with its own venv's Python: the
 standard library only at import, Academy (the exchange client) only in the functions that run on the node. `Node` is
@@ -1140,13 +1144,14 @@ class Steward:
                 self.by_end = False
 
 
-def die_with_parent() -> bool:
+def die_with_parent(*, orphan_exits: bool = True) -> bool:
     """PR_SET_PDEATHSIG: the kernel sends this process SIGUSR2 when its parent — the job script — exits. Without it a
     steward still connecting outlived its job by 13 s (A2: reparented to init, the scheduler's process tracking lost
     it). The steward role's only, never the shared core's: a swarm's counterparts started over ssh would die with their
     ssh. Until its agent is up a SIGUSR2 with the parent gone just ends it (one while the parent lives is someone
-    else's, and changes nothing). Exits at once when the parent is already init. Linux only, through ctypes; elsewhere,
-    or with no prctl, it does nothing and answers False."""
+    else's, and changes nothing). Exits at once when the parent is already init — unless `orphan_exits` is False (the
+    sampler role: a launcher may start its task as init's child, and its other ends then still hold). Linux only,
+    through ctypes; elsewhere, or with no prctl, it does nothing and answers False."""
     if not sys.platform.startswith("linux"):
         return False
     parent = os.getppid()
@@ -1163,7 +1168,7 @@ def die_with_parent() -> bool:
             return False
     except (OSError, AttributeError):
         return False
-    if os.getppid() == 1:   # the job script was gone before the call
+    if os.getppid() == 1 and orphan_exits:   # the job script was gone before the call
         os._exit(0)
     return True
 
@@ -2058,9 +2063,11 @@ def telemetry_switch(period: float | None, path: str | None = None) -> Telemetry
         return _SWITCHES[where]
 
 
-async def swarm_samples(node: Node, push: Callable[[dict[str, Any]], Awaitable[bool]], shutdown: asyncio.Event, *,
-                        sampler: NodeSampler | None = None, path: str | None = None) -> None:
-    """The swarm role's telemetry — the steward's `take_samples`, for one node of a swarm's job: counterpart.json's
+async def swarm_samples(node: Node | JobNode, push: Callable[[dict[str, Any]], Awaitable[bool]],
+                        shutdown: asyncio.Event, *, sampler: NodeSampler | None = None,
+                        path: str | None = None) -> None:
+    """The swarm role's telemetry — the steward's `take_samples`, for one node of a swarm's job (and the sampler
+    role's, for one other node of a multi-node job: `JobNode`, whole only where its job is): counterpart.json's
     `telemetry_s` (`path`: the facility home's; read again whenever the file changes, `TelemetrySwitch` — so the
     stewards' opt-out, an install that leaves it out, stops it within a tick; none: no samples, and it looks again
     every TELEMETRY_LOOK_S), at each of the process's ticks (`until_tick`) one bounded sample of its node and its job's
@@ -2105,7 +2112,7 @@ async def swarm_samples(node: Node, push: Callable[[dict[str, Any]], Awaitable[b
 # The shared core: every role's
 # ================================================================================================================
 
-async def serve(node: Node | Steward, action: Any, args: Any) -> dict[str, Any]:
+async def serve(node: Node | Steward | JobNode, action: Any, args: Any) -> dict[str, Any]:
     """One call the exchange delivered, run in a thread off the event loop: a poll that waits 20 s never holds up a
     renewal or the timer (the node's state is under its lock). Each role's actions are behind the one `call` action."""
     return await asyncio.to_thread(node.act, action, args)
@@ -3110,9 +3117,254 @@ def run_steward(argv: list[str]) -> int:   # pragma: no cover
     return 0
 
 
+# ================================================================================================================
+# The sampler role: a multi-node job's other nodes (#395; vault `Planned/Node telemetry.md` §1c)
+# ================================================================================================================
+# job.sh starts one on EVERY node of a multi-node job by its scheduler's own launcher (hpc_bridge.jobs.sampler_lines),
+# so the scheduler ends it with the job. It samples its node as a steward does (`swarm_samples` over a `JobNode`) into
+# the job's mailbox, naming the steward it stands beside (`lead`, from steward.state). The one on the steward's node,
+# and a second one on any node, idles. Its other ends (`JobEnd`): its launcher's death (PDEATHSIG), the payload's exit
+# code, the steward's report or silence, the walltime. Otherwise it idles, never gone early (a launcher may end a step
+# when one task exits).
+
+LEAD_SILENT_S = 300.0     # its job's steward silent this long (steward.state unchanged), by this node's clock: it ends
+SAMPLER_LOOK_S = 5.0      # how often it looks at its job's end
+SAMPLER_SLACK_S = 120.0   # this long past its job's walltime (from the job script's start), it ends
+_TASK = re.compile(r"^[A-Za-z0-9_-]{0,64}$")   # an array task's index
+
+
+def parse_sampler_args(argv: list[str]) -> dict[str, Any]:
+    """The sampler role's settings, as job.sh passes them: ids and paths only."""
+    p = argparse.ArgumentParser(prog="counterpart.py --role sampler", allow_abbrev=False)
+    p.add_argument("--mailbox", required=True, type=_uuid)   # the job's (its steward's)
+    p.add_argument("--record", required=True)
+    p.add_argument("--dir", required=True)                   # beside job.sh
+    p.add_argument("--lead", required=True)                  # the node its job script runs on (`uname -n` there)
+    p.add_argument("--walltime-s", required=True, type=_positive)
+    p.add_argument("--t0", type=_lenient_time)
+    p.add_argument("--task", default="")
+    p.add_argument("--whole-node", action="store_true")
+    a = p.parse_args(argv)
+    if not _TASK.match(a.task):
+        p.error(f"--task {a.task!r} is not an array task's index")
+    return {"mailbox": a.mailbox, "record": a.record, "dir": a.dir, "lead": a.lead, "walltime_s": a.walltime_s,
+            "t0": a.t0, "task": a.task, "whole_node": a.whole_node}
+
+
+class JobEnd:
+    """What a sampler's node can tell of its job's end (`why()`, None while it runs; never raises): the markers beside
+    job.sh (an earlier run's exit code is not this run's until rewritten), its steward's silence (steward.state's
+    signature unchanged, timed by this node's monotonic clock), the walltime. `lead`: the steward's agent id."""
+
+    def __init__(self, dir: str, task: str = "", *, t0: float | None, walltime_s: float,  # noqa: A002
+                 clock: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic,
+                 silent_s: float = LEAD_SILENT_S) -> None:
+        s = f".{task}" if task else ""
+        self.exit_path, self.done_path, self.state_path = (os.path.join(dir, n + s) for n in (
+            "exit_code", "steward.done", "steward.state"))
+        self.clock, self.mono, self.silent_s = clock, mono, float(silent_s)
+        self._exit0 = Steward._signature(self.exit_path)
+        self._done0 = Steward._signature(self.done_path)
+        self._state = Steward._signature(self.state_path)
+        self._since = mono()   # the steward's last word, or this sampler's start
+        self.end_at = (t0 if t0 is not None else clock()) + float(walltime_s) + SAMPLER_SLACK_S
+        self.lead: str | None = None
+        if self._state is not None:
+            self.lead = self._lead()
+        self.ended: str | None = None
+
+    def _lead(self) -> str | None:
+        try:
+            with open(self.state_path) as fh:
+                return str(uuid.UUID(str(json.loads(fh.read(READ_MAX))["agent"])))
+        except (OSError, ValueError, TypeError, KeyError):
+            return self.lead
+
+    def why(self) -> str | None:
+        for path, before, words in ((self.exit_path, self._exit0, "its command exited"),
+                                    (self.done_path, self._done0, "its steward reported its end")):
+            sig = Steward._signature(path)
+            if sig is not None and sig != before:
+                return words
+        sig, now = Steward._signature(self.state_path), self.mono()
+        if sig != self._state:
+            self._state, self._since = sig, now
+            if sig is not None:
+                self.lead = self._lead()
+        elif now - self._since >= self.silent_s:
+            return f"its steward has said nothing for {int(self.silent_s)} s"
+        if self.clock() >= self.end_at:
+            return "its walltime has passed"
+        return None
+
+
+def idle(end: JobEnd, why_idle: str, sleep: Callable[[float], None] = time.sleep) -> int:
+    """Sample nothing until the job ends (`JobEnd.why`); never gone early."""
+    log.info("this sampler idles (%s) until its job ends", why_idle)
+    while (w := end.why()) is None:
+        sleep(SAMPLER_LOOK_S)
+    end.ended = w
+    log.info("its job is ending (%s): the sampler ends", w)
+    return 0
+
+
+def take_node(dir: str, host: str, task: str = "") -> int | None:  # noqa: A002
+    """This node's one sampler for its job: `sampler.<host>[.<task>].lock` beside job.sh (flock, never waited on, held
+    for life). None: another holds it (pbsdsh on a job whose chunks share a node). NO_LOCK (no lock to take): sample."""
+    import errno
+    import fcntl
+
+    try:
+        fd = os.open(os.path.join(dir, f"sampler.{host}{'.' + task if task else ''}.lock"), os.O_RDWR | os.O_CREAT,
+                     0o600)
+    except OSError:
+        return NO_LOCK
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        return None if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES) else NO_LOCK
+    return fd
+
+
+class JobNode:
+    """One other node of a multi-node job, as `swarm_samples` samples it (its own process's cgroup is its job's there),
+    and the one action it answers (`status`)."""
+
+    def __init__(self, *, mailbox: str, record: str, host: str, lead: str | None, task: str = "",
+                 whole_node: bool = False, env: Mapping[str, str] | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.id = ""
+        self.mailbox, self.record, self.host, self.lead = mailbox, record, host, lead
+        self.whole_node = bool(whole_node)
+        self.parent: int | None = os.getpid()
+        self.telemetry_s: float | None = None
+        self.stopped = False
+        ident = job_identity(os.environ if env is None else env) or {}
+        self.scheduler: str | None = ident.get("scheduler")
+        self.job: str | None = ident.get("job")
+        self.task: str | None = task or ident.get("task")
+        self.cancel_id: str | None = ident.get("cancel_id")
+        self.clock = clock
+        self.seq = 0
+        self._seq_lock = threading.Lock()
+
+    def sample_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
+        """A steward's sample's shape plus `lead`; None before it is registered or knows its steward, or once ending."""
+        if self.stopped or not self.id or not self.lead:
+            return None
+        with self._seq_lock:
+            self.seq += 1
+            seq = self.seq
+        return {"v": 1, "kind": "sample", "agent": self.id, "seq": seq, "t": self.clock(), "record": self.record,
+                "scheduler": self.scheduler, "job": self.job, "task": self.task, "host": self.host, "lead": self.lead,
+                **{k: v for k, v in body.items() if k in SAMPLE_FIELDS}}
+
+    def act(self, action: Any, args: Any) -> dict[str, Any]:
+        if action == "status":
+            return {"agent": self.id, "record": self.record, "host": self.host, "lead": self.lead, "job": self.job,
+                    "task": self.task, "seq": self.seq, "t": self.clock()}
+        return {"refused": f"no action {action!r}: a node sampler answers status only"}
+
+
+def sampler_agent(jn: JobNode, end: JobEnd, watch: CredentialWatch) -> Any:   # pragma: no cover
+    """Its Academy agent: `take_samples` (`swarm_samples` into the job's mailbox) and `watch_end` (`JobEnd.why` off the
+    event loop, and the credential read again when rewritten, every SAMPLER_LOOK_S; its job ending shuts it down)."""
+    from academy.agent import Agent, action, loop
+
+    class JobNodeSampler(Agent):
+        @action
+        async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+            return await serve(jn, name, args)
+
+        @loop
+        async def take_samples(self, shutdown: asyncio.Event) -> None:
+            jn.id = str(self.agent_id.uid)
+            try:
+                await swarm_samples(jn, lambda ev: push_event(self, jn.mailbox, ev, timeout=CALL_S), shutdown)
+            except Exception as exc:  # noqa: BLE001 - never its end
+                log.warning("its samples stop: %s", why(exc))
+
+        @loop
+        async def watch_end(self, shutdown: asyncio.Event) -> None:
+            while not shutdown.is_set():
+                ending = None
+                try:
+                    watch.check()
+                    ending = await asyncio.to_thread(end.why)   # stats on the shared filesystem
+                except Exception as exc:  # noqa: BLE001 - looked at again
+                    log.warning("its job's end could not be read: %s", why(exc))
+                jn.lead = end.lead or jn.lead
+                if ending is not None:
+                    jn.stopped, end.ended = True, ending
+                    log.info("its job is ending (%s): the sampler ends", ending)
+                    self.agent_shutdown()
+                    return
+                try:
+                    await asyncio.wait_for(shutdown.wait(), SAMPLER_LOOK_S)
+                except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
+                    pass
+
+    JobNodeSampler.__module__ = "hpcb_sampler"
+    return JobNodeSampler
+
+
+def run_sampler(argv: list[str]) -> int:   # pragma: no cover - runs on the facility, with academy installed
+    """The sampler role: PDEATHSIG first, its log beside job.sh (`sampler.<host>[.<task>].log`); idle on its steward's
+    node or as a second one; gone at once with telemetry off; else it waits for its steward's id (and a usable
+    credential on the hosted exchange) and runs as `hpcb-sampler-<job>-<host>` until its job ends, idling if it
+    cannot. Returns 0."""
+    die_with_parent(orphan_exits=False)
+    kw = parse_sampler_args(argv)
+    host, task = node_name(), kw["task"]
+    fmt = "%(asctime)s %(levelname)s %(name)s %(message)s"
+    try:
+        logging.basicConfig(level=logging.INFO, format=fmt,
+                            filename=os.path.join(kw["dir"], f"sampler.{host}{'.' + task if task else ''}.log"))
+    except OSError:
+        logging.basicConfig(level=logging.INFO, format=fmt)
+    redact_logs()
+    logging.getLogger("academy").setLevel(logging.WARNING)
+    logging.getLogger("academy.exchange.cloud.client").addFilter(quiet_cancelled)   # hpc-bridge#347
+    end = JobEnd(kw["dir"], task, t0=kw["t0"], walltime_s=kw["walltime_s"])
+    if host == kw["lead"]:
+        return idle(end, "its job's steward samples this node: its job script runs here")
+    if take_node(kw["dir"], host, task) is None:
+        return idle(end, "another sampler of this job samples this node")
+    try:
+        cfg = read_config()
+        period = telemetry_period(cfg)
+    except (OSError, ValueError) as exc:
+        return idle(end, f"counterpart.json could not be read ({type(exc).__name__})")
+    if period is None:
+        log.info("telemetry is off (counterpart.json names no period): nothing to sample, the sampler ends")
+        return 0
+    try:
+        from academy.exchange.cloud.client import DEFAULT_EXCHANGE_URL
+
+        headers: dict[str, str] = {}
+        watch = CredentialWatch(credential_path(), headers)
+        hosted = cfg.get("exchange") == DEFAULT_EXCHANGE_URL
+        while end.lead is None or (hosted and usable_credential(watch.path) is None):
+            if (w := end.why()) is not None:
+                log.info("its job is ending (%s) before it could sample: the sampler ends", w)
+                return 0
+            time.sleep(SAMPLER_LOOK_S)
+            watch.check()
+        jn = JobNode(mailbox=kw["mailbox"], record=kw["record"], host=host, lead=end.lead, task=task,
+                     whole_node=kw["whole_node"])
+        jn.telemetry_s = period
+        log.info("this sampler samples its node beside its job's steward (agent %s)", end.lead)
+        run_agent(steward_factory(cfg, headers), sampler_agent(jn, end, watch),
+                  f"hpcb-sampler-{jn.cancel_id or kw['record']}-{host}", tries=REGISTER_TRIES)
+    except Exception as exc:  # noqa: BLE001 - one line; then it idles until its job ends
+        log.warning("this sampler stopped sampling: %s", why(exc))
+    return idle(end, "it could not go on sampling") if end.ended is None else 0
+
+
 # ---- the role, and main --------------------------------------------------------------------------------------------
 
-ROLES = {"swarm": run_swarm, "steward": run_steward}   # each role this build has, and how it starts
+ROLES = {"swarm": run_swarm, "steward": run_steward, "sampler": run_sampler}   # each role this build has
 
 
 def role_of(argv: list[str]) -> tuple[str, list[str]]:

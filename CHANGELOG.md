@@ -6,6 +6,24 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Added
+- **A sampler on every node of a multi-node job, ended by the scheduler with the job** (#395, the user's direction of
+  2026-12-20: the baseline, by default, at every size; vault `Planned/Node telemetry.md` §1c, §7, `Modules/counterpart.md`,
+  `jobs.md`, `telemetry.md`, `docs/user/stewards.md`; proof `tests/test_node_samplers.py`,
+  `tests/test_node_samplers_node.py`, and on the fake cluster's Slurm and OpenPBS
+  `agentic/fakecluster/bin/node_samplers_cell.py`). Old → new: a 5-node job's steward sampled only the node its job
+  script runs on — "1 of 5 reporting", four rows "not sampled" for the job's whole life → its job.sh starts one
+  `counterpart.py --role sampler` on every node with the scheduler's own launcher, inside the job — Slurm's
+  `srun --overlap --ntasks-per-node=1` (a step that shares every resource, so the user's own `srun` starts at once),
+  PBS's `mpiexec --ppn 1` where it is Cray PALS's, else `pbsdsh` — never ssh or nohup. Each samples its node as the
+  steward does and pushes the same `sample` into the job's mailbox, its own agent per node, naming the steward it
+  stands beside (`lead`); the page counts it as that run's node ("5 of 5 reporting", each node's own flags). The one on
+  the job script's own node idles. The launcher is fixed per scheduler (the registry models no launcher). Its lifetime,
+  in layers: the scheduler's reaping; its launcher's death (PDEATHSIG); the payload's exit code, the steward's report,
+  the steward silent 5 minutes, or the walltime passed; otherwise idle, never gone early. For every multi-node job with
+  a steward placed that may carry a node process (the footprint rule); none with telemetry off (they end at once). The
+  ledger's `job` table gains `node_samplers` (added on open). The node program grew: `node_install.MAX_CMD_BYTES`
+  72 → 80 KiB (the install command with a proxy ~77.5 KB, ~111 KB wrapped, under Linux's 128 KiB argument). Campaign
+  pool blocks are one node each and swarms sample every node already; a session's multi-node block is a follow-up.
 - **One way to say which agent calls, across harnesses: swarms from Claude Code** (vault `Planned/Agent swarms.md`
   §5, `Modules/agents.md`, `display-mod.md`, `Reference/Plugin packaging.md`; proof `tests/test_agent_identity.py`,
   the display mod's tests; a live headless probe through the plugin, 2026-12-20). Old → new: only Antigravity's

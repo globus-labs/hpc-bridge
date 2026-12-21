@@ -2398,6 +2398,9 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         lines.append(f'{row_engine.FIELD_VAR}index="$__hpcb_task"; export {row_engine.FIELD_VAR}index')
     if sw is not None:
         lines += sw[1]   # the steward started, before the scrub, the cwd and the session's env
+    if samples_every_node(spec, steward, steward_host):   # a sampler on each of its nodes (#395), beside the steward
+        lines += sampler_lines(job_id, str(steward), spec.walltime_s, sched=sched, nodes=spec.nodes, gpus=spec.gpus,
+                               whole_node=bool(spec.whole_node))
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     lines += [
         "# hpc-bridge's own endpoint venv is never the job's (session_shell.ENDPOINT_VENV_SCRUB)",
@@ -2523,6 +2526,67 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
              head, keep, start],
             ["# a steward that registered reports the exit code (steward.done): wait for it, never more than 15 s; "
              "then a signal held back ends this script as it would have", wait])
+
+
+def samples_every_node(spec: Spec, steward: str | None, steward_host: bool) -> bool:
+    """Does the job's script start a sampler on each of its nodes (#395; the ledger's `job.node_samplers`)? Every job
+    of several nodes whose steward was placed (stewards on, its facility's nodes may reach the exchange) and which may
+    carry a node process (the footprint rule, `stewards.footprint_ok`: a sampler is one, ~80 MB on each node — the
+    rule that lets its first node carry the steward's). The baseline at every size: no limit on how many nodes."""
+    return steward is not None and steward_host and spec.nodes > 1
+
+
+def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, nodes: int, gpus: int | None = None,
+                  whole_node: bool = False) -> list[str]:
+    """The job.sh lines that start a sampler on every node of a multi-node job (#395; vault `Planned/Node telemetry.md`
+    §7): `counterpart.py --role sampler` (its process, its lifetime and what it sends: hpc_bridge.counterpart's sampler
+    role), one per node, started INSIDE the job by its scheduler's own launcher — never ssh, never nohup — so the
+    scheduler ends them with the job, normally, cancelled or at its walltime, as it ends the job's own processes:
+
+    - Slurm: one job step, `srun --overlap --ntasks-per-node=1` over the job's nodes. `--overlap`: the step shares
+      every resource with the job's other steps, so the user's own `srun` starts at once and is never slowed or queued
+      behind it (`--cpus-per-task=1`; its node's GPUs where the job asked some, `--gres`, shared too, so nvidia-smi
+      sees them under device constraints).
+    - PBS: `mpiexec -n <its hosts> --ppn 1` where `mpiexec` is Cray PALS's (ALCF's Polaris, Aurora, Crux: its path
+      under a `pals` directory, or PALS's `palstat` beside it) — PALS ends a launch's ranks with its job; else `pbsdsh`
+      (on every vnode of the job: TM tasks, which the mom kills with the job). OpenPBS's own `mpiexec` wrapper is not
+      PALS's and is not used. Neither present: no sampler, said in `samplers.log`.
+
+    Fixed per scheduler, never a registry field: the registry models a facility's scheduler, not its launchers (a
+    swarm's launcher is not in it either), and the one choice within PBS is read from the node itself.
+
+    The launch starts one on EVERY node, the job script's own included: the one there idles (the steward samples that
+    node), so no launcher's rule for a task that exits early (Slurm's WaitTime, an MPI launcher's abort) touches the
+    others. The launcher's own words go to `samplers[.<task>].log` beside job.sh, each sampler's to its own
+    `sampler.<host>[.<task>].log`. Ids and paths only, never a value; started only where the job's keeper started (the
+    node program is installed: `__hpcb_sw`), in the background, never waited on."""
+    if not JOB_ID.match(job_id):
+        raise JobRefusal(f"invalid job id {job_id!r}")
+    box = str(uuid.UUID(mailbox))
+    cmd = ('"$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" --role sampler '
+           f'--mailbox {box} --record {job_id} --dir "$__hpcb_dir" --lead "$(uname -n)" '
+           f'--walltime-s {int(walltime_s)} --t0 "$__hpcb_t0" ${{__hpcb_task:+--task "$__hpcb_task"}}'
+           + (" --whole-node" if whole_node else ""))
+    out = '</dev/null >>"$__hpcb_dir/samplers$__hpcb_s.log" 2>&1 &'
+    if sched == "pbs":
+        launch = [
+            '  __hpcb_nn=$(( $(sort -u "$PBS_NODEFILE" | wc -l) )); __hpcb_px=',
+            '  __hpcb_mx=$(command -v mpiexec 2>/dev/null)',
+            '  case "$__hpcb_mx" in */pals/*) __hpcb_px=1;; ?*) [ -x "${__hpcb_mx%/*}/palstat" ] && __hpcb_px=1;; esac',
+            '  if [ -n "$__hpcb_px" ]; then',
+            f'    mpiexec -n "$__hpcb_nn" --ppn 1 {cmd} {out}',
+            "  elif command -v pbsdsh >/dev/null 2>&1; then",
+            f"    pbsdsh -- {cmd} {out}",
+            '  else echo "no launcher (neither PALS mpiexec nor pbsdsh): no sampler on its other nodes" '
+            '>>"$__hpcb_dir/samplers$__hpcb_s.log"; fi',
+        ]
+    else:
+        gres = f" --gres=gpu:{int(gpus)}" if gpus else ""
+        launch = [f"  srun --overlap --nodes={int(nodes)} --ntasks={int(nodes)} --ntasks-per-node=1 --cpus-per-task=1"
+                  f"{gres} --kill-on-bad-exit=0 --input=none --output=/dev/null --job-name=hpcb-samplers {cmd} {out}"]
+    return ["# a sampler on every node of this job (#395), started by its scheduler's own launcher as part of the job, "
+            "so the scheduler ends them with it; never resources the job's own steps need; the one on this node idles",
+            'if [ -n "$__hpcb_sw" ]; then', *launch, "fi"]
 
 
 _LOCAL_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
@@ -3503,6 +3567,8 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
                                                                      shape=spec.shape))
     text = job_script(app, job_id=job_id, envelope_id=e["id"], spec=spec, deadline=deadline, steward=placed.mailbox,
                       steward_host=placed.may_host)
+    if samples_every_node(spec, placed.mailbox, placed.may_host):   # its script starts a sampler on each node (#395)
+        led.update_job(job_id, node_samplers=1)
     if (held := await _login_free(app, LOGIN_BUSY_WAIT_S)) is not None:   # a reading that outlived its wait: busy
         led.update_job(job_id, state="refused", reason="not submitted: hpc-bridge's login channel was busy")
         return JobStatus(phase="busy", reason="login_channel_busy", terms=terms,

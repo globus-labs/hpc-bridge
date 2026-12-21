@@ -1,0 +1,448 @@
+"""A sampler on every node of a multi-node job, hpc-bridge's side (#395; vault `Planned/Node telemetry.md` §7). Written
+failing first: on main (bfab500a) a multi-node job's steward sampled only the node its job script runs on, and the
+page said "1 of 5 reporting", "its steward samples only the node its job script runs on".
+
+What is pinned here (the node's side is tests/test_node_samplers_node.py; the lifetime on a real Slurm and a real
+OpenPBS is agentic/fakecluster/bin/node_samplers_cell.py):
+1. **job.sh starts them, with the scheduler's own launcher** (`jobs.sampler_lines`), for every job of several nodes
+   whose steward was placed and which may carry a node process (the footprint rule) — at every size: Slurm's
+   `srun --overlap --ntasks-per-node=1` (a step of the job, sharing every resource with the user's own steps); PBS's
+   `mpiexec --ppn 1` where `mpiexec` is Cray PALS's, else `pbsdsh` — never OpenPBS's own mpiexec wrapper, never ssh
+   or nohup. One job, one node, a job with no steward, a slice under the footprint rule: the script as before.
+2. **The ledger says so** (`job.node_samplers`), and the page's words for nodes not sampled yet follow it.
+3. **The page counts each node sampler as its run's node** (`telemetry.view`): one row per node, "k of N" with k the
+   steward and its samplers, each node's own flags; a sampler of an earlier run is not current; an array's samplers
+   belong to their task (the rate's floor counts tasks, not nodes).
+4. **The shipped sampler against a real exchange** (Academy's own server on 127.0.0.1): it registers, pushes samples
+   naming its steward into the job's mailbox — each one hpc-bridge keeps (`clean_sample`) and the page counts —, and
+   ends with its job (its exit code, its steward's silence); with telemetry off it ends at once, sending nothing.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+from hpc_bridge import jobs, login, stewards, telemetry
+from hpc_bridge.ledger import Ledger, Owner
+from tests.test_exchange_cut import _until
+from tests.test_steward_exchange import TapExchange, _close, _events, _gather, _home
+from tests.test_stewards import HOUR, TOKEN, _script, _submit, _world
+
+BASH = shutil.which("bash")
+pytestmark = [pytest.mark.skipif(BASH is None, reason="needs bash")]
+JOB = "job-0123456789ab"
+BOX = str(uuid.uuid4())
+
+
+def _spec(app, **kw):
+    base = {"command": "srun -N3 hostname", "session_id": "default", "account": None, "partition": "main",
+            "nodes": 3, "cores": None, "memory_gb": None, "gpus": None, "whole_node": None, "walltime": "01:00:00",
+            "array": None, "depends_on": None}
+    return jobs.spec_of(app, **{**base, **kw})
+
+
+@pytest.fixture
+def on(tmp_path, monkeypatch):
+    """tests/test_stewards.py's world, stewards on, a token handed in (nothing reaches a network)."""
+    monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: None)
+    w = _world(tmp_path, on=True)
+    monkeypatch.setattr(stewards, "_now", w.clock)
+    stewards.hand_token(w.app, TOKEN, w.clock.t + 48 * HOUR)
+    return w
+
+
+# ---- 1. job.sh starts a sampler on every node, by the scheduler's own launcher ---------------------------------------
+
+def test_a_multi_node_job_s_script_starts_its_samplers_after_its_steward_and_before_its_payload(on):
+    spec = _spec(on.app)
+    text = jobs.job_script(on.app, job_id=JOB, envelope_id="env-0123456789ab", spec=spec, deadline=time.time(),
+                           steward=BOX)
+    lines = text.split("\n")
+    added = jobs.sampler_lines(JOB, BOX, spec.walltime_s, sched="slurm", nodes=3, whole_node=True)
+    start = lines.index(added[0])
+    assert lines[start:start + len(added)] == added
+    keeper = next(i for i, ln in enumerate(lines) if ln.startswith("__hpcb_keep()"))
+    scrub = next(i for i, ln in enumerate(lines) if "ENDPOINT_VENV_SCRUB" in ln)
+    assert keeper < start < scrub                                    # beside the steward, before the session's env
+    [srun] = [ln.strip() for ln in added if "srun" in ln]
+    assert srun.startswith("srun --overlap --nodes=3 --ntasks=3 --ntasks-per-node=1 --cpus-per-task=1 ")
+    assert "--role sampler" in srun and f"--mailbox {BOX} --record {JOB}" in srun and "--whole-node" in srun
+    assert '--lead "$(uname -n)"' in srun and srun.endswith("&")      # in the background: never waited on
+    assert "ssh" not in "\n".join(added) and "nohup" not in "\n".join(added)
+    assert added[1] == 'if [ -n "$__hpcb_sw" ]; then'                 # only where the node program is installed
+    p = subprocess.run([BASH, "-n"], input=text, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+
+
+@pytest.mark.parametrize("case", ["one_node", "no_steward", "may_not_carry"])
+def test_no_sampler_where_the_job_has_one_node_no_steward_or_may_not_carry_a_node_process(on, case):
+    spec = _spec(on.app, nodes=1) if case == "one_node" else _spec(on.app)
+    steward = None if case == "no_steward" else BOX
+    text = jobs.job_script(on.app, job_id=JOB, envelope_id="env-0123456789ab", spec=spec, deadline=time.time(),
+                           steward=steward, steward_host=case != "may_not_carry")
+    assert "--role sampler" not in text and "srun --overlap" not in text
+    assert not jobs.samples_every_node(spec, steward, case != "may_not_carry")
+
+
+def test_a_gpu_job_s_samplers_share_its_gpus_and_an_array_task_s_carry_its_index():
+    gpu = jobs.sampler_lines(JOB, BOX, 3600, sched="slurm", nodes=2, gpus=4)
+    assert " --gres=gpu:4 " in gpu[2] and "--whole-node" not in gpu[2]
+    assert '${__hpcb_task:+--task "$__hpcb_task"}' in gpu[2]
+
+
+def _fake(bin_: Path, name: str, record: Path) -> None:
+    """A fake command: a wrapper script in tmp that records its arguments, one per line (never a link to anything)."""
+    bin_.mkdir(parents=True, exist_ok=True)
+    (bin_ / name).write_text(f'#!/bin/sh\nprintf "%s\\n" "{name}" "$@" > "{record}"\n')
+    (bin_ / name).chmod(0o755)
+
+
+def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile: str = "c1\nc1\nc2\nc3\n") -> str:
+    """The sampler lines run under bash as job.sh runs them (the steward's variables set), with only `path` on PATH
+    beside the system's; returns what the launcher was called with (or samplers.log, where none was)."""
+    d = tmp / "job"
+    d.mkdir(exist_ok=True)
+    (tmp / "nodefile").write_text(nodefile)
+    lines = jobs.sampler_lines(JOB, BOX, 3600, sched=sched, nodes=3)
+    script = "\n".join([f'__hpcb_sw=1; __hpcb_nh="{tmp}/nh"; __hpcb_dir="{d}"; __hpcb_t0=1700000000.5',
+                        f'__hpcb_task="{task}"; __hpcb_s="${{__hpcb_task:+.$__hpcb_task}}"',
+                        f'PBS_NODEFILE="{tmp}/nodefile"', *lines, "wait"]) + "\n"
+    env = {"PATH": os.pathsep.join([*map(str, path), "/usr/bin", "/bin"]), "HOME": str(tmp)}
+    p = subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    rec = tmp / "called"
+    return rec.read_text() if rec.exists() else (d / f"samplers{'.' + task if task else ''}.log").read_text()
+
+
+def _cmd(tmp: Path, task: str = "") -> list[str]:
+    return [f"{tmp}/nh/venv/bin/python", f"{tmp}/nh/counterpart.py", "--role", "sampler", "--mailbox", BOX,
+            "--record", JOB, "--dir", f"{tmp}/job", "--lead", os.uname().nodename, "--walltime-s", "3600", "--t0",
+            "1700000000.5", *(["--task", task] if task else [])]
+
+
+def test_slurm_s_launch_is_one_overlapping_step_one_task_a_node(tmp_path):
+    _fake(tmp_path / "bin", "srun", tmp_path / "called")
+    got = _launch(tmp_path, "slurm", [tmp_path / "bin"], task="3").split("\n")[:-1]
+    assert got == ["srun", "--overlap", "--nodes=3", "--ntasks=3", "--ntasks-per-node=1", "--cpus-per-task=1",
+                   "--kill-on-bad-exit=0", "--input=none", "--output=/dev/null", "--job-name=hpcb-samplers",
+                   *_cmd(tmp_path, "3")]
+
+
+def test_pbs_launches_with_cray_pals_mpiexec_one_rank_on_each_of_its_hosts(tmp_path):
+    pals = tmp_path / "opt" / "cray" / "pals" / "1.4" / "bin"
+    _fake(pals, "mpiexec", tmp_path / "called")
+    _fake(tmp_path / "pbs", "pbsdsh", tmp_path / "wrong")
+    got = _launch(tmp_path, "pbs", [pals, tmp_path / "pbs"]).split("\n")[:-1]
+    assert got == ["mpiexec", "-n", "3", "--ppn", "1", *_cmd(tmp_path)]   # its 3 hosts (c1 had two chunks)
+    assert not (tmp_path / "wrong").exists()
+
+
+def test_pals_is_known_by_its_palstat_beside_mpiexec_too(tmp_path):
+    other = tmp_path / "opt" / "launcher" / "bin"
+    _fake(other, "mpiexec", tmp_path / "called")
+    _fake(other, "palstat", tmp_path / "palstat-ran")
+    got = _launch(tmp_path, "pbs", [other]).split("\n")[:-1]
+    assert got[:5] == ["mpiexec", "-n", "3", "--ppn", "1"]
+
+
+def test_pbs_without_pals_launches_with_pbsdsh_never_openpbs_s_own_mpiexec(tmp_path):
+    pbs = tmp_path / "opt" / "pbs" / "bin"   # OpenPBS ships an `mpiexec` wrapper of its own: not PALS's
+    _fake(pbs, "mpiexec", tmp_path / "wrong")
+    _fake(pbs, "pbsdsh", tmp_path / "called")
+    got = _launch(tmp_path, "pbs", [pbs]).split("\n")[:-1]
+    assert got == ["pbsdsh", "--", *_cmd(tmp_path)]                      # every vnode; the node's one sampler idles
+    assert not (tmp_path / "wrong").exists()
+
+
+def test_a_pbs_node_with_no_launcher_starts_none_and_says_so(tmp_path):
+    said = _launch(tmp_path, "pbs", [])
+    assert "no launcher" in said and "no sampler on its other nodes" in said
+
+
+# ---- 2. the ledger says so ----------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("nodes", [2, 1])
+async def test_a_submitted_multi_node_job_records_its_samplers_and_its_script_parses(on, nodes):
+    from hpc_bridge import batch
+
+    out = await _submit(on.app, nodes=nodes, command="srun hostname")
+    text = _script(on, out.job.job_id)
+    assert batch.ledger_of(on.app).job(out.job.job_id)["node_samplers"] == (nodes > 1)
+    assert ("--role sampler" in text) == (nodes > 1) and TOKEN not in text
+    p = subprocess.run([BASH, "-n"], input=text, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+
+
+async def test_a_multi_node_slice_too_small_to_carry_a_node_process_starts_no_sampler(on):
+    out = await _submit(on.app, partition="shared", nodes=2, cores=1, memory_gb=0.5)
+    from hpc_bridge import batch
+
+    assert batch.ledger_of(on.app).job(out.job.job_id)["node_samplers"] == 0
+    assert "--role sampler" not in _script(on, out.job.job_id)
+
+
+# ---- 3. the page counts each node sampler as its run's node --------------------------------------------------------
+
+def _sample(agent: str, seq: int, t: float, host: str, lead: str | None = None, **body) -> dict:
+    ev = {"v": 1, "kind": "sample", "agent": agent, "seq": seq, "t": t, "host": host, "period_s": 60.0,
+          "ncpu": 64, "mem_total_mb": 515_000.0, "unknown": [], **body}
+    if lead is not None:
+        ev["lead"] = lead
+    return telemetry.clean_sample(ev)
+
+
+def _job(led: Ledger, ref: str, now: float, *, nodes: int, samplers: bool = True, array: int = 1,
+         throttle: int | None = None) -> None:
+    led.reserve_job("env-aaaaaaaaaaa1", ref, session="s1", worst_case=float(nodes * array), nodes=nodes, rate=float(
+                    nodes), state="running", native_id="4242", partition="main", walltime_s=HOUR, whole_node=1,
+                    no_requeue=1, tasks=array, throttle=throttle, now=now - 50 * 60)
+    led.update_job(ref, sched_state="RUNNING", meter_source="sacct", metered_at=now - 60, live_seen_at=now - 60,
+                   node_samplers=1 if samplers else 0)
+    led.add_steward_box("job", ref, mailbox=str(uuid.uuid4()), why_none=None,
+                        exchange="https://exchange.example.invalid/v1", now=now - 50 * 60)
+
+
+def _steward(led: Ledger, ref: str, now: float, host: str, native: str, *, started: float, task: str | None = None,
+             minutes: int = 20, gpu_util: float = 80.0) -> str:
+    agent = str(uuid.uuid4())
+    led.hear("job", ref, {"v": 1, "kind": "started", "agent": agent, "seq": 1, "t": started, "host": host,
+                          "job": native, "task": task, "scheduler": "slurm"}, started + 1)
+    gpus = [{"util": gpu_util, "mem": 1000.0, "total": 40960.0}]
+    led.add_samples("job", ref, [(_sample(agent, 2 + i, now - (minutes - i) * 60, host, gpus=gpus),
+                                  now - (minutes - i) * 60 + 1) for i in range(minutes)])
+    return agent
+
+
+def _sampler(led: Ledger, ref: str, now: float, host: str, lead: str, *, minutes: int = 20, gpu_util: float = 80.0,
+             until: float = 0.0) -> str:
+    agent = str(uuid.uuid4())
+    gpus = [{"util": gpu_util, "mem": 1000.0, "total": 40960.0}]
+    led.add_samples("job", ref, [(_sample(agent, 1 + i, now - until - (minutes - i) * 60, host, lead, gpus=gpus),
+                                  now - until - (minutes - i) * 60 + 1) for i in range(minutes)])
+    return agent
+
+
+@pytest.fixture
+def led(tmp_path):
+    led = Ledger.open(tmp_path / "state")
+    led.add_envelope("env-aaaaaaaaaaa1", facility="fakeslurm", account=None, unit="node-hours", cap=1e4,
+                     deadline=time.time() + 30 * 86400.0, approved_by="s1", owner=Owner.here(),
+                     now=time.time() - 86400.0)
+    try:
+        yield led
+    finally:
+        led.close()
+
+
+def test_clean_sample_keeps_the_steward_a_node_sampler_names_and_nothing_that_is_not_one():
+    a = str(uuid.uuid4())
+    assert _sample(a, 1, 1.0, "c2", lead=a.upper())["lead"] == a           # (its canonical form)
+    assert "lead" not in _sample(a, 1, 1.0, "c2", lead="c1; rm -rf ~")
+    assert "lead" not in _sample(a, 1, 1.0, "c2")
+
+
+def test_a_three_node_job_s_steward_and_two_samplers_are_three_of_three_each_its_own_row(led):
+    now = time.time()
+    _job(led, "job-aaaaaaaaaaa1", now, nodes=3)
+    lead = _steward(led, "job-aaaaaaaaaaa1", now, "c1", "4242", started=now - 25 * 60)
+    _sampler(led, "job-aaaaaaaaaaa1", now, "c2", lead)
+    _sampler(led, "job-aaaaaaaaaaa1", now, "c3", lead, gpu_util=0.0)       # its GPU idle: only its row says so
+    led.read_result("job", "job-aaaaaaaaaaa1", ok=True, now=now - 5)
+    hs = [h for h in telemetry.view(led, now) if h.ref == "job-aaaaaaaaaaa1"]
+    assert sorted(h.host for h in hs) == ["c1", "c2", "c3"] and all(h.current and h.live for h in hs)
+    assert all(h.native == "4242" for h in hs)                             # each its run's task
+    by = {h.host: h for h in hs}
+    assert by["c2"].steward == "its node sampler, beside its steward on c1"
+    assert "gpu_idle_billed" in [f.key for f in by["c3"].flags]
+    assert "gpu_idle_billed" not in [f.key for f in by["c2"].flags] + [f.key for f in by["c1"].flags]
+    [hd] = [x for x in telemetry.timeline(led, now)["holders"] if x["ref"] == "job-aaaaaaaaaaa1"]
+    assert (hd["nodesHeld"], hd["heard"], hd["notSampled"]) == (3, 3, 0) and len(hd["nodes"]) == 3
+    assert hd["rate"] == pytest.approx(3.0)                                # one task: its rate, not a node's each
+
+
+def test_nodes_whose_samplers_have_not_sampled_yet_say_so(led):
+    now = time.time()
+    _job(led, "job-aaaaaaaaaaa1", now, nodes=4)
+    _steward(led, "job-aaaaaaaaaaa1", now, "c1", "4242", started=now - 25 * 60)
+    _job(led, "job-bbbbbbbbbbb2", now, nodes=4, samplers=False)            # (one whose script starts none)
+    _steward(led, "job-bbbbbbbbbbb2", now, "c5", "4243", started=now - 25 * 60)
+    holders = {x["ref"]: x for x in telemetry.timeline(led, now)["holders"]}
+    a, b = holders["job-aaaaaaaaaaa1"], holders["job-bbbbbbbbbbb2"]
+    assert (a["heard"], a["notSampled"], a["notSampledWhy"]) == (1, 3, "no sample from their node samplers yet")
+    assert b["notSampledWhy"] == "its steward samples only the node its job script runs on"
+
+
+def test_an_earlier_run_s_samplers_are_not_counted_in_the_current_run(led):
+    """A requeued run (the same scheduler job, a new steward): the earlier run's node samplers name the earlier
+    steward, so they are not current — never counted in "k of N" now."""
+    now = time.time()
+    _job(led, "job-aaaaaaaaaaa1", now, nodes=2)
+    old = _steward(led, "job-aaaaaaaaaaa1", now, "c1", "4242", started=now - 50 * 60, minutes=5)
+    _sampler(led, "job-aaaaaaaaaaa1", now, "c2", old, minutes=5, until=25 * 60)
+    new = _steward(led, "job-aaaaaaaaaaa1", now, "c3", "4242", started=now - 20 * 60, minutes=15)
+    _sampler(led, "job-aaaaaaaaaaa1", now, "c4", new, minutes=15)
+    hs = {h.host: h for h in telemetry.view(led, now) if h.ref == "job-aaaaaaaaaaa1"}
+    assert (hs["c3"].current, hs["c4"].current) == (True, True)
+    assert (hs["c1"].current, hs["c2"].current) == (False, False)
+    assert hs["c2"].steward.startswith("an earlier run's; its node sampler")
+    [hd] = [x for x in telemetry.timeline(led, now)["holders"] if x["ref"] == "job-aaaaaaaaaaa1"]
+    assert (hd["heard"], hd["notSampled"]) == (2, 0)
+
+
+def test_an_array_s_samplers_belong_to_their_task_and_the_rate_counts_tasks_not_nodes(led):
+    """An array of 4 two-node tasks, at most 1 at once by its throttle, yet two tasks heard sampling (the rate's floor:
+    tasks heard sampling now): each task's sampler is its steward's task, so the floor is 2 tasks — never 4 agents."""
+    now = time.time()
+    _job(led, "job-aaaaaaaaaaa1", now, nodes=2, array=4, throttle=1)
+    for i, (a, b) in enumerate((("c1", "c2"), ("c3", "c4"))):
+        lead = _steward(led, "job-aaaaaaaaaaa1", now, a, "4242", task=str(i), started=now - 25 * 60)
+        _sampler(led, "job-aaaaaaaaaaa1", now, b, lead)
+    hs = [h for h in telemetry.view(led, now) if h.ref == "job-aaaaaaaaaaa1"]
+    assert sorted(h.native for h in hs) == ["4242_0", "4242_0", "4242_1", "4242_1"]
+    [hd] = [x for x in telemetry.timeline(led, now)["holders"] if x["ref"] == "job-aaaaaaaaaaa1"]
+    assert hd["heard"] == 4
+    assert hd["rate"] == pytest.approx(2.0 * 2)        # 2 tasks sampling, 2.0 an hour each: never 4 agents' worth
+
+
+# ---- 4. the shipped sampler against a real exchange ----------------------------------------------------------------
+
+FAST = {"TELEMETRY_MIN_S = 30.0": "TELEMETRY_MIN_S = 0.2", "\nSAMPLER_LOOK_S = 5.0 ": "\nSAMPLER_LOOK_S = 0.2 "}
+LEAD = str(uuid.uuid4())
+
+
+def _start(tmp_path: Path, home: Path, job: Path, box: str, *, lead_host: str = "c1-made-up",
+           env: dict | None = None) -> subprocess.Popen[bytes]:
+    """The sampler, started as the launcher starts it on another node of the job (the shipped file, its venv's
+    Python: here this one)."""
+    argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"), "--role", "sampler",
+            "--mailbox", box, "--record", JOB, "--dir", str(job), "--lead", lead_host, "--walltime-s", "600",
+            "--t0", f"{time.time():.3f}", "--whole-node"]
+    return subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                                       "SLURM_JOB_ID": "4242", **(env or {})},
+                            stdin=subprocess.DEVNULL, stdout=(tmp_path / "launcher.log").open("w"),
+                            stderr=subprocess.STDOUT, cwd=str(job))
+
+
+def _speak(job: Path, seq: int) -> None:
+    """The steward's state beside job.sh, as the node's steward process rewrites it at each event."""
+    (job / "steward.state.new").write_text(json.dumps({"agent": LEAD, "seq": seq, "started": True}) + "\n")
+    os.replace(job / "steward.state.new", job / "steward.state")
+
+
+def _log(job: Path) -> str:
+    p = job / f"sampler.{os.uname().nodename}.log"
+    return p.read_text() if p.exists() else ""
+
+
+async def test_the_shipped_sampler_samples_beside_its_steward_and_ends_with_its_job(tmp_path):
+    ex = TapExchange()
+    url = await ex.start()
+    from hpc_bridge.exchange import AcademyExchange
+
+    maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _home(tmp_path, url, FAST, cfg={"telemetry_s": 0.4})
+    proc, stop = None, asyncio.Event()
+
+    async def steward() -> None:   # the job's steward, alive: its state rewritten at each of its events
+        n = 1
+        while not stop.is_set():
+            _speak(job, n)
+            n += 1
+            await asyncio.sleep(0.3)
+
+    beat = asyncio.ensure_future(steward())
+    try:
+        box = await maker.new_mailbox("job")
+        proc = _start(tmp_path, home, job, box)
+        got: list[dict] = []
+        await _gather(ex, reader, box, got, lambda g: sum(e.get("kind") == "sample" for e in g) >= 3, s=60,
+                      what="no three samples")
+        assert proc.poll() is None
+        (job / "exit_code").write_text("0\n")                               # its command exited
+        await _until(lambda: proc.poll() is not None, s=20, what="it outlived its job's exit")
+        assert proc.returncode == 0
+        samples = [e for e in got if e.get("kind") == "sample"]
+        assert all(e["lead"] == LEAD and e["host"] == os.uname().nodename and e["record"] == JOB for e in samples)
+        seqs = [e["seq"] for e in samples]
+        assert seqs == sorted(set(seqs))                                    # one seq each, never resent
+        kept = [telemetry.clean_sample(e) for e in samples]
+        assert all(k is not None and k["lead"] == LEAD for k in kept)
+        # what hpc-bridge's own reader makes of them: the steward's node and this one, 2 of 2 reporting
+        led = Ledger.open(tmp_path / "state")
+        try:
+            now = time.time()
+            led.add_envelope("env-aaaaaaaaaaa1", facility="fakeslurm", account=None, unit="node-hours", cap=1e4,
+                             deadline=now + 86400.0, approved_by="s1", owner=Owner.here(), now=now - 3600)
+            _job(led, JOB, now, nodes=2)
+            led.hear("job", JOB, {"v": 1, "kind": "started", "agent": LEAD, "seq": 1, "t": now - 60, "host": "c1",
+                                  "job": "4242", "task": None, "scheduler": "slurm"}, now - 59)
+            led.add_samples("job", JOB, [(k, now) for k in kept])
+            led.read_result("job", JOB, ok=True, now=now)
+            [hd] = [x for x in telemetry.timeline(led, now)["holders"] if x["ref"] == JOB]
+            assert (hd["nodesHeld"], hd["heard"], hd["notSampled"]) == (2, 2, 0)
+            assert sorted(n["host"] for n in hd["nodes"]) == sorted(["c1", os.uname().nodename])
+            assert all(n["current"] for n in hd["nodes"])
+        finally:
+            led.close()
+        log = _log(job)
+        assert "beside its job's steward" in log and "its command exited" in log, log[-3000:]
+        assert "Traceback" not in log and "ERROR" not in log, log[-3000:]
+    finally:
+        stop.set()
+        await asyncio.gather(beat, return_exceptions=True)
+        await _close(proc, (maker, reader), ex)
+
+
+async def test_the_shipped_sampler_ends_once_its_steward_has_been_silent(tmp_path):
+    ex = TapExchange()
+    url = await ex.start()
+    from hpc_bridge.exchange import AcademyExchange
+
+    maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _home(tmp_path, url, {**FAST, "\nLEAD_SILENT_S = 300.0 ": "\nLEAD_SILENT_S = 4.0 "},
+                      cfg={"telemetry_s": 0.4})
+    proc = None
+    try:
+        box = await maker.new_mailbox("job")
+        _speak(job, 1)                                                      # its steward spoke once, then nothing
+        proc = _start(tmp_path, home, job, box)
+        t0 = time.monotonic()
+        await _until(lambda: proc.poll() is not None, s=40, what="it outlived its silent steward")
+        assert proc.returncode == 0 and time.monotonic() - t0 >= 3.5
+        assert "its steward has said nothing for 4 s" in _log(job), _log(job)[-3000:]
+    finally:
+        await _close(proc, (maker, reader), ex)
+
+
+@pytest.mark.parametrize("case", ["telemetry_off", "ends_before_its_steward_speaks"])
+async def test_the_shipped_sampler_sends_nothing_with_telemetry_off_or_before_its_steward_speaks(tmp_path, case):
+    ex = TapExchange()
+    url = await ex.start()
+    from hpc_bridge.exchange import AcademyExchange
+
+    maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _home(tmp_path, url, FAST, cfg={} if case == "telemetry_off" else {"telemetry_s": 0.4})
+    proc = None
+    try:
+        box = await maker.new_mailbox("job")
+        proc = _start(tmp_path, home, job, box)
+        if case == "ends_before_its_steward_speaks":
+            await asyncio.sleep(1.5)
+            assert proc.poll() is None                                      # waiting for its steward
+            (job / "exit_code").write_text("0\n")
+        await _until(lambda: proc.poll() is not None, s=20, what="it did not end")
+        assert proc.returncode == 0
+        assert [e for e in await _events(ex, reader, box) if e.get("kind") == "sample"] == []
+        said = _log(job)
+        assert ("telemetry is off" if case == "telemetry_off" else "before it could sample") in said, said
+    finally:
+        await _close(proc, (maker, reader), ex)

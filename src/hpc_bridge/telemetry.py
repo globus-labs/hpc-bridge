@@ -110,6 +110,12 @@ def clean_sample(ev: Any) -> dict[str, Any] | None:
     node = ev.get("node")   # a swarm counterpart's: its node's index in the swarm's job (the page joins by its agent)
     if isinstance(node, int) and not isinstance(node, bool) and 0 <= node <= NODES_MAX:
         out["node"] = node
+    lead = ev.get("lead")   # a node sampler's (#395): the steward it stands beside, whose run its node is counted in
+    if isinstance(lead, str):
+        try:
+            out["lead"] = str(uuid.UUID(lead))
+        except ValueError:
+            pass
     return out
 
 
@@ -685,6 +691,7 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
                 "native": j.get("native_id"), "envelope": j.get("envelope_id"), "shell": j.get("session_id"),
                 "whole_node": bool(j.get("whole_node")), "tasks": max(1, int(j.get("tasks") or 1)),
                 "node_gpus": int(j["node_gpus"]) if isinstance(j.get("node_gpus"), int) else None,
+                "node_samplers": bool(j.get("node_samplers")),
                 "swarm": _swarm_facts(led, ref) if j.get("source") == "swarm" else None}
     if kind == "block":
         k = led.block_record(ref) or {}
@@ -760,27 +767,35 @@ def view(led: Ledger, now: float, *, hours: float = 6.0) -> list[Holding]:
                                    if (k, r) == (kind, ref) for s in got)
         agents = [str(r["agent"]) for r in rows]
         agents += sorted({a for (k, r, a) in by_agent if (k, r) == (kind, ref) and a not in agents})
+        # a node sampler (#395: a multi-node job's other nodes) is no steward: each of its samples names the steward
+        # it stands beside (`lead`), and it is that steward's run's node — current, its task's, ending with it
+        lead_of = {a: str(got[-1]["body"]["lead"]) for (k, r, a), got in by_agent.items()
+                   if (k, r) == (kind, ref) and not any(x["agent"] == a for x in rows)
+                   and isinstance((got[-1].get("body") or {}).get("lead"), str)}
         open_live = bool(rec["live"]) and box.get("closed_at") is None
         # a steward with samples in the window; and the current one of a live record even with none (unknown)
         shown: list[str | None] = [a for a in agents if (kind, ref, a) in by_agent or (a in current and open_live)]
         if not shown and not open_live:
             continue
         for agent in (shown or [None]):   # (none heard yet: one row saying so)
+            lead = lead_of.get(agent) if agent else None
             st = next((r for r in rows if r["agent"] == agent), {})
+            run = st or next((r for r in rows if lead is not None and r["agent"] == lead), {})   # whose run it is
             samples = by_agent.get((kind, ref, agent), []) if agent else []
             pts = [point(float(s["at"]), s.get("t"), s.get("body") or {}) for s in samples]
-            up = st.get("state", "up") == "up"
+            up = run.get("state", "up") == "up"
             h = Holding(kind=kind, ref=ref, agent=agent, holder=str(rec["holder"]), session=rec["session"],
                         facility=rec["facility"], partition=rec["partition"],
                         host=st.get("host") or next((s.get("host") for s in reversed(samples) if s.get("host")), None),
-                        native=st.get("native"), live=bool(rec["live"]) and up,
-                        current=agent is None or agent in current, state=str(rec["state"]),
+                        native=run.get("native"), live=bool(rec["live"]) and up,
+                        current=agent is None or agent in current or lead in current, state=str(rec["state"]),
                         billing=str(rec["billing"]), bills_gpu=bool(rec["bills_gpu"]),
-                        steward=_steward_words(st, agent, current), read_at=box.get("read_at"), points=pts,
+                        steward=(_steward_words(st, agent, current) if lead is None else
+                                 _sampler_words(run, lead, current)), read_at=box.get("read_at"), points=pts,
                         unit=str(rec["unit"]), per_node=rec["per_node"], rate=rec["rate"],
                         per_task=rec["per_task"], rate_words=str(rec["rate_words"]), nodes=rec["nodes"],
                         began=st.get("t_started") or st.get("started_at"),
-                        ended=min([float(x) for x in (st.get("t_ended") or st.get("ended_at"), rec["ended_at"])
+                        ended=min([float(x) for x in (run.get("t_ended") or run.get("ended_at"), rec["ended_at"])
                                    if isinstance(x, int | float)], default=None), facts=rec,
                         gpus_expected=bool(rec.get("node_gpus")))
             if pts and isinstance(pts[-1].raw.get("period_s"), int | float) and pts[-1].raw["period_s"] > 0:
@@ -793,7 +808,7 @@ def view(led: Ledger, now: float, *, hours: float = 6.0) -> list[Holding]:
                     and now - pts[-1].at <= SILENT_PERIODS * h.period_s):
                 h.live = True
                 if rec.get("phase") in NOT_NOW:   # its end was the bound's guess, never the scheduler's word
-                    own = st.get("t_ended") or st.get("ended_at")
+                    own = run.get("t_ended") or run.get("ended_at")
                     h.ended = float(own) if isinstance(own, int | float) else None
                 h.state += (" · " if h.state else "") + ("its steward is sampling on its node: counted as running and "
                                                          "billing until the scheduler says otherwise")
@@ -866,6 +881,13 @@ def _steward_words(st: Mapping[str, Any], agent: str | None, current: set[str]) 
         return f"{run}its steward reported it ending ({st.get('reason')})"
     heard = st.get("last_heard")
     return f"{run}its steward last heard {_when(heard)}" if heard else f"{run}its steward has samples only"
+
+
+def _sampler_words(lead_st: Mapping[str, Any], lead: str, current: set[str]) -> str:
+    """A node sampler's words (#395): the node it samples is one of its job's others, beside the steward `lead`."""
+    run = "" if lead in current else "an earlier run's; "
+    where = f" on {lead_st['host']}" if lead_st.get("host") else ""
+    return f"{run}its node sampler, beside its steward{where}"
 
 
 def summary(holdings: Iterable[Holding]) -> dict[str, int]:
@@ -1007,9 +1029,10 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
     thresholds, passed here). Reads the ledger only.
 
     Each holder also says (#395, and the maintainer's first look at a real ledger, 2026-12-17): `heard` — its current
-    stewards heard (k) — and `notSampled`, the nodes it holds by the ledger that no steward sampled (N − k: a steward
-    runs on the one node its job script starts on; none placed or heard: all N), with `notSampledWhy` — never read as
-    idle, and apart from a steward heard that went silent; and `phase`, `lastRead`, `ranOut` (`_record`): a job past
+    stewards and node samplers heard (k) — and `notSampled`, the nodes it holds by the ledger that none sampled (N − k:
+    a steward runs on the node its job script starts on, and a multi-node job's script starts a node sampler on each of
+    the others, `nodeSamplers`; none placed or heard: all N), with `notSampledWhy` — never read as idle, and apart
+    from a steward heard that went silent; and `phase`, `lastRead`, `ranOut` (`_record`): a job past
     the walltime bound is `unconfirmed`, not live, in no figure of now — unless its steward still samples (it runs).
     A swarm's job carries `swarm` (`_swarm_payload`: its id, queue, nodes asked, and each node's host, worker, state
     and whether it is sampled), its node series their `idx`, `worker` and `nodeState`, and stays on the page while
@@ -1034,6 +1057,7 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
                 "envelope": f.get("envelope"), "shell": f.get("shell"), "tasks": f.get("tasks") or 1,
                 "heard": 0, "notSampled": 0, "notSampledWhy": "", "seenBy": f.get("seen_by") or "",
                 "held": f.get("held"), "sampledPastBound": False, "sampledNeverRead": False,
+                "nodeSamplers": bool(f.get("node_samplers")),
                 "swarm": _swarm_payload(f.get("swarm"))}
 
     sampling: dict[tuple[str, str], set[str]] = {}   # each record's tasks heard sampling now (an array's floor)
@@ -1107,7 +1131,8 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
             hd["notSampled"] = max(0, held - hd["heard"]) if held is not None else (0 if hd["heard"] else 1)
             if hd["notSampled"]:
                 hd["notSampledWhy"] = hd["why"] or (
-                    "no steward heard from them yet" if int(hd["tasks"]) > 1 or hd["kind"] == "campaign"
+                    "no sample from their node samplers yet" if hd["nodeSamplers"]
+                    else "no steward heard from them yet" if int(hd["tasks"]) > 1 or hd["kind"] == "campaign"
                     else "its steward samples only the node its job script runs on")
         heard_now = len(sampling.get((hd["kind"], hd["ref"]), ()))
         if hd["live"] and hd["perTask"] is not None:   # an array's tasks heard sampling bill, whatever was counted

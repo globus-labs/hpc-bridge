@@ -867,7 +867,10 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # the GPUs each of its nodes has by its partition's registry entry, for a job that holds its
                           # nodes whole (null: not known, or a slice): a node that sampled none of them reads its GPUs
                           # unknown on the node telemetry page, never "none" (telemetry.view; Aurora's Intel GPUs)
-                          ("node_gpus", "integer")],
+                          ("node_gpus", "integer"),
+                          # its job.sh starts a sampler on each of its nodes (#395, jobs.samples_every_node): the page
+                          # says its nodes not sampled yet wait for those, not that only one node is ever sampled
+                          ("node_samplers", "integer default 0")],
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
                   # last call, the job's start (stime), and where a
