@@ -1210,7 +1210,9 @@ def _answering_block_since(app: AppCtx, rt: ShapeRuntime, job: str | None, now: 
     No job outlives its walltime: one that answers past it plus _REQUEUE_GRACE_S, counted from its first proof, was
     requeued under the same id (a preemption, a node failure, a PBS rerun) and runs a fresh walltime from that answer.
     `now` is when the block answered (a check's answer may be up to the runner's freshness window old), not the call's
-    clock."""
+    clock. "Latest possible end" is when it can still RUN — its walltime's end at most —, never `Presumed.until`'s
+    charge allowance past it (the latest it can BILL to, `_bill_end`): a block answering in those 3 min is a new one
+    (review round 2 of the charge allowance)."""
     old, old_job, until = rt.presumed.since, rt.presumed.job, rt.presumed.until
     if job is not None and (old is None or old_job is not None):  # by job: the earliest proof of it
         ages = [app.job_seen_since.get((app.state.endpoint_id, job), now)]
@@ -1223,6 +1225,9 @@ def _answering_block_since(app: AppCtx, rt: ShapeRuntime, job: str | None, now: 
             app.job_seen_since[(app.state.endpoint_id, job)] = now
             return now
         return min(ages)
+    wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
+    if old is not None and until is not None and wall:   # it can RUN no later than its walltime's end
+        until = min(until, old + wall)
     return old if old is not None and until is not None and now < until else now
 
 def _template_reads(app: AppCtx) -> None:

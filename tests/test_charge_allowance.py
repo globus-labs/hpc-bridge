@@ -348,3 +348,46 @@ def test_the_live_runners_job_price_counts_the_allowance():
                whole_node=False, gpus_per_node=0)
     price = steward_checks.job_price(terms, "node-hours", NS(partitions=None, allocation_units=None))
     assert price is not None and price.worst == pytest.approx(0.1) and price.node_hours == pytest.approx(0.1), price
+
+
+# ---- review round 2 (C1): "can it still RUN?" keeps the walltime alone -------------------------------------------------
+# `Presumed.until` is the latest the presumed block can BILL to (its walltime's end and the allowance); whether a block
+# that answers is that one reads when it can still RUN. The reviewer's probes, made tests (red on 8e285e28 and
+# d935fa77, green on origin/main and here).
+
+def _presumed_past_its_walltime(app, rt):
+    """The block's walltime (30 min) ended 10 s ago; its idle bound (last activity + idle window + 65 s) is 45 s ahead
+    — so its `Presumed.until` reaches past the walltime's end, into the allowance."""
+    rt.user_endpoint_config["walltime"] = "00:30:00"
+    now = time.monotonic()
+    rt.block.since = now - 1800 - 10
+    rt.block.warm_confirmed_at = now - (app.profile.max_idletime_s + 20)
+    return now
+
+
+@pytest.mark.parametrize(("old", "new"), [(None, None), (None, "202")], ids=["no-ids", "old-id-unknown"])
+async def test_a_block_answering_after_the_presumed_ones_walltime_is_a_new_block(old, new):
+    from hpc_bridge.server import _ensure_endpoint_up, _run_shell
+    from tests.test_reap_reask import _job, _warm_app
+
+    app, rt, runner = await _warm_app(job=old)
+    now = _presumed_past_its_walltime(app, rt)
+    assert (await _run_shell(app, "true")).phase == "needs_confirmation"
+    runner._canary = _job(new)
+    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
+    assert rt.block.since > now - 1, (now - rt.block.since)        # dated from its answer, never the old block's age
+    out = await _run_shell(app, "true")
+    assert out.phase == "complete", out.notice
+
+
+async def test_a_fresh_block_after_a_yes_is_never_refused_for_a_walltime_it_has_not_reached():
+    from hpc_bridge.server import _ensure_endpoint_up, _run_shell
+    from tests.test_reap_reask import _job, _warm_app
+
+    app, rt, runner = await _warm_app(job=None)
+    _presumed_past_its_walltime(app, rt)
+    assert (await _run_shell(app, "true")).phase == "needs_confirmation"
+    runner._canary = _job(None)
+    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
+    out = await _run_shell(app, "true")
+    assert out.phase == "complete" and "reached its walltime" not in (out.notice or ""), out.notice

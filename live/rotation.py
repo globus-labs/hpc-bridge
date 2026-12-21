@@ -83,7 +83,6 @@ def _billed_h() -> float:
     return resources.billed_hours(runs._secs(WALLTIME) or 0)
 
 
-
 def parse_exp(stdout: str) -> float | None:
     """credential.exp's epoch seconds, from EXP_CMD's output; None when there is none or it is not a number."""
     for line in (stdout or "").splitlines():
