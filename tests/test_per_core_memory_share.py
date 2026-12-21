@@ -43,7 +43,7 @@ async def test_r1_anvils_8_cores_and_15_5_gb_ask_for_and_bill_9_cores():
     assert res.status == "needs_confirmation" and app.built == []
     assert (b.cores_per_node, b.memory_gb, b.whole_node) == (9, 15.5, False), b
     assert getattr(b, "cores_asked", None) == 8, b
-    assert b.max_charge == 2.25 and b.charge_basis.startswith("9 cores × 0.25 h"), (b.max_charge, b.charge_basis)
+    assert b.max_charge == 2.7 and b.charge_basis.startswith("9 cores × 0.3 h"), (b.max_charge, b.charge_basis)
     assert "1 node × 9 cores, 15.5 GB" in res.notice, res.notice
     assert "15.5 GB needs 9 cores' memory share on partition 'shared' (1896 MB each)" in res.notice, res.notice
     assert "9 cores are billed" in res.notice, res.notice
@@ -70,7 +70,7 @@ async def test_r1_the_default_proposal_never_exceeds_its_cores_share():
     assert echo.block.cores_per_node == 8 and getattr(echo.block, "cores_asked", None) is None, echo.block
     # the old words said back ("15 GB": --mem=15g is 15360 MB, over 8 × 1896): 9 cores, asked and billed
     r15 = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15)
-    assert r15.block.cores_per_node == 9 and r15.block.max_charge == 4.5, r15.block
+    assert r15.block.cores_per_node == 9 and r15.block.max_charge == 4.95, r15.block
     await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15, confirm_spend=True)
     assert app.built[-1]["cores_per_node"] == 9 and app.built[-1]["mem_per_node"] == 15, app.built[-1]
 
@@ -103,7 +103,7 @@ async def test_r1_n_nodes_raise_each_nodes_cores():
     app = _app()
     res = await _ensure_endpoint_up(app, shape="compute", nodes=2, cores=8, memory_gb=15.5)
     b = res.block
-    assert (b.nodes, b.cores_per_node, b.max_charge) == (2, 9, 9.0), b       # 2 nodes × 9 cores × 0.5 h
+    assert (b.nodes, b.cores_per_node, b.max_charge) == (2, 9, 9.9), b       # 2 nodes × 9 cores × 0.55 h
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert app.built[-1]["cores_per_node"] == 9 and app.built[-1]["nodes_per_block"] == 2
 
@@ -146,7 +146,7 @@ async def test_r1_a_batchs_derived_block_over_the_share_asks_for_and_bills_the_r
     out = await _run(app, n=8, cores=1, memory_gb=4.0, concurrency=4)
     assert out.phase == "needs_confirmation", (out.phase, out.notice)
     b = out.block
-    assert b.cores_per_node == 10 and b.derived_from and b.max_charge == 5.0, b      # 10 cores × 0.5 h
+    assert b.cores_per_node == 10 and b.derived_from and b.max_charge == 5.5, b      # 10 cores × 0.55 h
     assert "17 GB needs 10 cores' memory share" in out.notice, out.notice
     yes = await _run(app, n=8, cores=1, memory_gb=4.0, concurrency=4, confirm_spend=True)
     assert app.built, (yes.phase, yes.notice)
@@ -439,7 +439,7 @@ async def test_round2_a_max_equal_to_def_raises_as_on_anvils_shared():
     shared = _discovered()["shared"].model_copy(update={"cores": 128, "memory_gb": 251.4})
     app = _app(partitions=(shared,), walltime="00:15:00")
     r = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15.5)
-    assert (r.block.cores_per_node, r.block.cores_asked, r.block.max_charge) == (9, 8, 2.25), r.block
+    assert (r.block.cores_per_node, r.block.cores_asked, r.block.max_charge) == (9, 8, 2.7), r.block
     assert "15.5 GB needs 9 cores' memory share on partition 'shared' (1896 MB each)" in r.notice, r.notice
 
 
@@ -448,7 +448,7 @@ async def test_round2_a_def_only_partition_never_raises_cores_nor_bills_them():
     app = _app(partitions=(gpu,), partition="gpu", walltime="00:15:00")
     # 60 GB is over 8 × 3750 MB, but Slurm adds no CPUs for memory without a MaxMemPerCPU
     r = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=60)
-    assert (r.block.cores_per_node, r.block.cores_asked, r.block.max_charge) == (8, None, 2.0), r.block
+    assert (r.block.cores_per_node, r.block.cores_asked, r.block.max_charge) == (8, None, 2.4), r.block
     assert "memory share" not in r.notice and "more cores than asked" not in r.notice, r.notice   # (b): no line
     assert "may bill too" not in r.notice, r.notice
     assert resources.cores_for_memory(8, 60, gpu) == 8
@@ -477,7 +477,7 @@ async def test_round2_an_unknown_share_raises_nothing_and_says_so_once():
     assert (r.block.cores_per_node, r.block.cores_asked) == (8, None), r.block
     said = r.notice.count("more cores than asked") + r.notice.count("may bill too")
     assert said == 1, r.notice
-    assert "8 cores × 0.5 h" in (r.block.charge_basis or ""), r.block.charge_basis
+    assert "8 cores × 0.55 h" in (r.block.charge_basis or ""), r.block.charge_basis
 
 
 async def test_round2_anvils_registry_entry_states_shareds_cap_and_leaves_debug_unknown(monkeypatch):

@@ -185,13 +185,14 @@ async def test_a_longer_walltime_in_the_facilitys_own_options_is_the_terms_wallt
     app = _anvil_app(scheduler_options="#SBATCH --time=04:00:00")
     b = (await _ensure_endpoint_up(app, shape="compute")).block
     assert app.shapes["compute"].user_endpoint_config["walltime"] == "00:30:00"
-    assert (b.walltime, b.walltime_source, b.max_node_hours, b.max_charge) == ("04:00:00", "default", 4.0, 32.0)
+    # 4 h + the 3 min a facility may bill past it
+    assert (b.walltime, b.walltime_source, b.max_node_hours, b.max_charge) == ("04:00:00", "default", 4.05, 32.4)
 
 
 async def test_the_same_walltime_in_the_facilitys_own_options_keeps_the_one_this_call_named():
     app = _anvil_app(scheduler_options="#SBATCH --time=02:00:00")
     b = (await _ensure_endpoint_up(app, shape="compute", walltime="02:00:00")).block
-    assert (b.walltime, b.walltime_source, b.max_node_hours) == ("02:00:00", "this_call", 2.0)
+    assert (b.walltime, b.walltime_source, b.max_node_hours) == ("02:00:00", "this_call", 2.05)
 
 
 async def test_a_block_with_no_walltime_sent_has_no_worst_case_rather_than_0():

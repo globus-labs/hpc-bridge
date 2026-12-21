@@ -219,8 +219,9 @@ async def test_the_terms_say_the_quick_start_queue_on_a_facility_endpoint(monkey
     on = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT, partition="gpuA40x4-interactive")
     assert on.block.quick_partition is None and "For a short test" not in on.notice, on.notice
     # the block on the lane is priced: a slice of 1 core and its GPU bills its GPU at the lane's weight (MAX_TRES), 250
-    # billing units, quoted in Delta's allocation unit (2026-12-13): 0.25 GPU-hours
-    assert (on.block.max_charge, on.block.charge_unit) == (0.25, "GPU-hours"), on.block
+    # billing units an hour's quarter, quoted in Delta's allocation unit (2026-12-13) — over its 15 min walltime and the
+    # 3 min a facility may bill past it: 0.3 GPU-hours
+    assert (on.block.max_charge, on.block.charge_unit) == (0.3, "GPU-hours"), on.block
     assert "1 GPU × 1000" in (on.block.charge_basis or ""), on.block
 
 

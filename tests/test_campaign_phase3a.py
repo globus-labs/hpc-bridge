@@ -324,18 +324,21 @@ def test_drain_period_leaves_every_task_its_whole_bound_before_the_walltime():
 
 def test_the_worst_case_never_understates():
     """Blocks back to back to the deadline, each charged at least the queue's minimum, plus one started just before it
-    (the handoff's rule, §3; a server's deadline is soft under stdio and PBS has no --deadline)."""
+    (the handoff's rule, §3; a server's deadline is soft under stdio and PBS has no --deadline). Each block may bill 3
+    min past its end (the charge allowance, 2026-12-20): a block that idles out after 120 s bills up to 300 s, so the
+    horizon bills at most 2.5× its hours, and the last block its walltime and 3 min."""
     from hpc_bridge import pool
 
     day = 24 * 3600
     assert pool.worst_case(max_blocks=2, rate=4.0, walltime_s=3600, idle_s=120, min_charge_h=None,
-                           horizon_s=day) == pytest.approx(2 * 4 * (24 + 1))
+                           horizon_s=day) == pytest.approx(2 * 4 * (24 * 2.5 + 1.05))
     # a 2 h minimum charge on 1 h blocks: each block bills 2 h for 1 h of the horizon
     assert pool.worst_case(max_blocks=2, rate=4.0, walltime_s=3600, idle_s=7200, min_charge_h=2.0,
                            horizon_s=day) == pytest.approx(2 * 4 * (24 * 2 + 2))
-    # an idle release shorter than the minimum charge pays it again on every new block
+    # an idle release shorter than the minimum charge pays it again on every new block (the last: its 2 h walltime and
+    # 3 min, over the minimum)
     assert pool.worst_case(max_blocks=1, rate=4.0, walltime_s=7200, idle_s=600, min_charge_h=2.0,
-                           horizon_s=day) == pytest.approx(1 * 4 * (24 * (2 / (600 / 3600)) + 2))
+                           horizon_s=day) == pytest.approx(1 * 4 * (24 * (2 / (600 / 3600)) + 2.05))
 
 
 # ---- 3. the template: what a pool needs rendered, and the marker for it --------------------------------------------------
@@ -416,7 +419,8 @@ async def test_the_first_call_states_the_terms_and_records_and_starts_nothing(wo
     assert out.phase == "needs_confirmation" and out.reason == "envelope_needed", out
     t = out.terms
     assert t is not None and (t.init_blocks, t.min_blocks, t.max_blocks, t.nodes_per_block) == (0, 0, 2, 1), t
-    assert t.worst_case == pytest.approx(200.0, abs=0.05) and t.unit and t.rate == pytest.approx(4.0), t
+    # 2 blocks × 4/h × (24 h × 2.5 + 1.05 h): a block may idle out after 120 s and bill 3 min more
+    assert t.worst_case == pytest.approx(488.4, abs=0.05) and t.unit and t.rate == pytest.approx(4.0), t
     assert t.deadline and "binds what hpc-bridge starts" in t.binds and t.site_backstop == "none", t
     assert out.envelope is not None and out.envelope.state == "proposed" and out.envelope.cap >= t.worst_case - 0.05
     assert out.campaign is None
@@ -452,9 +456,10 @@ async def test_a_queue_minimum_charge_raises_the_pools_idle_release_and_is_count
     assert out.terms.max_idletime_s == pytest.approx(7200.0) and out.terms.min_charge_h == pytest.approx(2.0)
     # review round 1: each slot's blocks drain at 6705 s (walltime 7200 − 375 − 120) and restart, each billed the 2 h
     # minimum: 13 of them start in a day (the last straddles the deadline), not 24 h + one block. The bound (the
-    # 2026-12 merge's one formula): the day × 2 h ÷ 6705 s, plus the straddling block's 2 h — a slot, at 4 an hour
+    # 2026-12 merge's one formula): the day × 2 h ÷ 6705 s, plus the straddling block's 2 h and the 3 min a facility
+    # may bill past it — a slot, at 4 an hour
     assert out.terms.worst_case >= 2 * 4 * 13 * 2, out.terms
-    assert out.terms.worst_case == pytest.approx(2 * 4 * (24 * 2 / (6705 / 3600) + 2), abs=0.05), out.terms
+    assert out.terms.worst_case == pytest.approx(2 * 4 * (24 * 2 / (6705 / 3600) + 2.05), abs=0.05), out.terms
 
 
 @pytest.mark.parametrize("partition,walltime", [("main", "01:00:00"), ("preempt", "01:00:00"), ("preempt", "03:00:00")])
@@ -479,9 +484,10 @@ async def test_the_terms_never_understate_a_pool(tmp_path, partition, walltime):
 
 async def test_a_second_campaign_inside_this_sessions_envelope_is_admitted_or_asked_by_what_is_left(world):
     """Inside an open envelope of this session a campaign that fits is opened on its first call (the envelope is the
-    approval, as for a job); one that does not fit asks (envelope_exhausted) and records nothing. Of 320: the first
-    pool holds 200 (2 blocks × 4/h × 25 h), a 1-block 30-min pool 98, and a second 2-block pool 200 no longer fits."""
-    first = await _opened(world.app, envelope={"deadline_hours": 24, "cap": 320})
+    approval, as for a job); one that does not fit asks (envelope_exhausted) and records nothing. Of 800: the first
+    pool holds 488.4 (2 blocks × 4/h × (24 h × 2.5 + 1.05 h): a block may idle out after 120 s and bill 3 min more), a
+    1-block 30-min pool 242.2, and a second 2-block pool 488.4 no longer fits."""
+    first = await _opened(world.app, envelope={"deadline_hours": 24, "cap": 800})
     small = await _open(world.app, {**POOL, "max_blocks": 1, "walltime": "00:30:00"})
     assert small.phase == "open" and small.campaign.envelope_id == first.campaign.envelope_id, small
     big = await _open(world.app, {**POOL, "max_blocks": 2})

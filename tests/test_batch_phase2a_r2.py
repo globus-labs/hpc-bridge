@@ -96,11 +96,11 @@ async def test_r2_2_the_proposal_is_made_after_a_meter_reading_and_covers_what_i
 
 async def test_r2_2_a_yes_after_what_is_held_grew_re_proposes_and_never_refuses_itself(world):
     ask = await _submit(world.app, command="sleep 60")
-    assert ask.phase == "needs_confirmation" and ask.envelope.cap == pytest.approx(4.0), ask.envelope
+    assert ask.phase == "needs_confirmation" and ask.envelope.cap == pytest.approx(4.2), ask.envelope
     grew = world.sched.add_job(name="leftover", state="RUNNING", elapsed=0, timelimit_min=60, billing=2)
     yes = await _submit(world.app, command="sleep 60", confirm_spend=True)
     assert yes.phase == "needs_confirmation" and yes.reason == "envelope_needed", yes   # re-proposed, not exhausted
-    assert yes.envelope.cap >= 6.0 - 1e-9 and grew in (yes.notice or ""), (yes.envelope, yes.notice)
+    assert yes.envelope.cap >= 6.3 - 1e-9 and grew in (yes.notice or ""), (yes.envelope, yes.notice)
     assert world.sched.calls("sbatch") == []
     again = await _submit(world.app, command="sleep 60", confirm_spend=True)
     assert again.phase == "queued" and again.envelope.cap == pytest.approx(yes.envelope.cap), again
@@ -146,7 +146,7 @@ async def test_r2_3_a_hand_submit_longer_than_the_envelopes_deadline_runs_and_sa
     hand = [j for j in world.sched.submitted() if j["id"] != first.job.native_id]
     assert len(hand) == 1 and hand[0]["deadline_epoch"] is None, hand
     assert "no envelope deadline" in (out.notice or "").lower(), out.notice
-    assert out.jobs and out.jobs[0].worst_case == pytest.approx(20.0), out.jobs       # 4 × 5 h
+    assert out.jobs and out.jobs[0].worst_case == pytest.approx(20.2), out.jobs       # 4 × 5.05 h
     assert world.sched.calls("scancel") == []
 
 

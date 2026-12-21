@@ -159,16 +159,18 @@ def test_the_reservation_checks_max_concurrent_blocks_in_its_transaction(tmp_pat
 
 def _simulated(lives_s: list[float], *, horizon_s: float, min_charge_h: float, rate: float, extra: int) -> float:
     """One slot of the pool: blocks back to back, each living the next life of `lives_s` (cycled), each billed
-    max(its life, the minimum charge); every block that starts before the horizon counts (the last one runs past it),
-    and `extra` more after it (on PBS, which has no --deadline, one can start after it for rows already out)."""
+    max(its life + the 3 min a facility may bill past its end, the minimum charge); every block that starts before the
+    horizon counts (the last one runs past it), and `extra` more after it (on PBS, which has no --deadline, one can
+    start after it for rows already out)."""
+    allow_h = 3 / 60   # the charge allowance (resources.CHARGE_ALLOWANCE_S)
     t, total, k = 0.0, 0.0, 0
     while t < horizon_s:
         life = lives_s[k % len(lives_s)]
-        total += rate * max(life / 3600, min_charge_h)
+        total += rate * max(life / 3600 + allow_h, min_charge_h)
         t += life
         k += 1
     for j in range(extra):
-        total += rate * max(lives_s[(k + j) % len(lives_s)] / 3600, min_charge_h)
+        total += rate * max(lives_s[(k + j) % len(lives_s)] / 3600 + allow_h, min_charge_h)
     return total
 
 
@@ -197,8 +199,9 @@ def test_the_worst_case_bounds_a_simulated_block_cycle(wall, tw, idle, mc, sched
     if (wall, tw, mc) == (7200, 3000, 2.0):
         # the review's case: blocks of at least 4005 s, each billed the 2 h minimum at 4 an hour — 22 start before the
         # deadline (176); the bound is 24 h × 2 ÷ (4005 s) + one block of 2 h: 180.58 (the 2026-12 merge: one formula,
-        # the handoff's own; this floor was 181, set above that count by hand)
-        assert bound >= 4 * 2 * 22 and bound == pytest.approx(4 * (24 * 2 / (4005 / 3600) + 2))
+        # the handoff's own; this floor was 181, set above that count by hand) — the last block 2.05 h since the charge
+        # allowance (its 2 h walltime and the 3 min a facility may bill past it, over the minimum)
+        assert bound >= 4 * 2 * 22 and bound == pytest.approx(4 * (24 * 2 / (4005 / 3600) + 2.05))
 
 
 async def test_the_terms_count_the_drain_cycle(tmp_path):

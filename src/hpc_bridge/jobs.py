@@ -2285,9 +2285,9 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
                          "cores= (a slice) or pick a partition whose node size is known")
     rate, unit, per_hour = got
     min_h = shape.min_charge_h if shape is not None else None
-    per_task = rate * max(wall / 3600, min_h or 0.0)
-    hours = f"{fig(wall / 3600)} h" + (f" (at least the queue's minimum charge of {fig(min_h)} h)"
-                                     if min_h and min_h * 3600 > wall else "")
+    # each task bills its walltime and the charge allowance past it, never below the queue's minimum charge
+    per_task = rate * resources.billed_hours(wall, min_h)
+    hours = resources.hours_words(wall, min_h)
     basis = (f"{tasks} task{'s' if tasks > 1 else ''} × " if tasks > 1 else "") + f"{rate:g}/h ({per_hour}) × {hours}"
     cmd = command
     if array is not None:
@@ -3687,8 +3687,9 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
             note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
                      f"{_last_read(row.get('metered_at'), _now())}.)")
         if info.meter_source in ("missing", "squeue"):
-            note += (f" {tool} did not list it: it is counted at its full walltime until {tool} does." if t.ok else
-                     f" Until {tool} lists it, it is counted at its full walltime.")
+            held = f"its full walltime and the {resources.ALLOWANCE_WORDS}"
+            note += (f" {tool} did not list it: it is counted at {held} until {tool} does." if t.ok else
+                     f" Until {tool} lists it, it is counted at {held}.")
         said = await _steward_words(app, row)
         if aborted := app.deadline_aborts.pop(str(row["envelope_id"]), None):   # (said once: the tick's abort)
             note = f"{aborted} {note}"
@@ -3951,11 +3952,17 @@ def _said_by_id(ids: list[str], lines: list[str], rc: str | None) -> dict[str, s
     return out
 
 
+def job_bill_until(deadline: Any) -> str | None:
+    """A job's BlockLeft.bill_until: the latest it can bill to — its deadline (no job of ours runs past it) and the
+    charge allowance a facility may bill past its end (resources.CHARGE_ALLOWANCE_S); None with no deadline."""
+    return iso_utc(float(deadline) + resources.CHARGE_ALLOWANCE_S) if deadline is not None else None
+
+
 def _left(rows: list[dict[str, Any]]) -> list[BlockLeft]:
     out = []
     for j in rows:
         info = job_info(j)
-        out.append(BlockLeft(job_id=j.get("native_id"), bill_until=iso_utc(j.get("deadline")),
+        out.append(BlockLeft(job_id=j.get("native_id"), bill_until=job_bill_until(j.get("deadline")),
                              how_to_end=f"cancel('{j['id']}', 'abort') (scancel/qdel {j.get('native_id')}); it can "
                                         f"still bill up to {fig_up(info.committed)} {info.unit}"))
     return out
@@ -4541,12 +4548,13 @@ def _request_rate(app: AppCtx, r: _Request) -> tuple[float, str]:
 
 
 def _worst(app: AppCtx, r: _Request, rate: float, *, horizon_s: float = 0.0) -> tuple[float, float | None]:
-    """(a request's worst case — every task, at `rate`, for its walltime and never below the queue's minimum charge
-    (review B4); one with no walltime (UNLIMITED, a PBS job without one) for `horizon_s` —, that minimum)."""
+    """(a request's worst case — every task, at `rate`, for its walltime and the charge allowance past it, never below
+    the queue's minimum charge (review B4; resources.billed_hours); one with no walltime (UNLIMITED, a PBS job without
+    one) for `horizon_s` and the allowance —, that minimum)."""
     shape = resources.shape_of(getattr(app.facility, "partitions", None), r.partition)
     min_h = shape.min_charge_h if shape is not None else None
     wall = r.walltime_s if r.walltime_s > 0 else horizon_s
-    return r.tasks * rate * max(wall / 3600, min_h or 0.0), min_h
+    return r.tasks * rate * resources.billed_hours(wall, min_h), min_h
 
 
 def _adopt_horizon(e: dict[str, Any], r: _Request) -> float:
@@ -5102,7 +5110,7 @@ async def _admit_block(app: AppCtx, shape: str, e: dict[str, Any], uec: dict[str
 @dataclass(frozen=True)
 class _Price:
     """What a block is reserved at: its size, rate an hour and unit (resources.rate_of), the queue's minimum charge, and
-    its worst case — the rate × max(walltime, that minimum)."""
+    its worst case — the rate × max(walltime + the charge allowance, that minimum) (resources.billed_hours)."""
 
     size: resources.Size
     rate: float
@@ -5122,7 +5130,7 @@ def _priced(app: AppCtx, uec: dict[str, Any], wall: float) -> _Price | None:
         return None
     rate, unit, _per = got
     min_h = sh.min_charge_h if sh is not None else None
-    return _Price(size, rate, unit, min_h, rate * max(wall / 3600, min_h or 0.0))
+    return _Price(size, rate, unit, min_h, rate * resources.billed_hours(wall, min_h))
 
 
 def _cheaper_blocks(app: AppCtx, e: dict[str, Any], uec: dict[str, Any], p: _Price, wall: float, *,

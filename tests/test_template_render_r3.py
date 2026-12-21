@@ -226,7 +226,7 @@ async def test_n10_before_an_account_the_size_says_it_is_read_once_one_is_set(mo
         "extra": {"cores_per_node": 1, "exclusive": False}, "partitions": [SHARED.model_dump(), WHOLE.model_dump()]})
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Templated(_ANVIL, ANVIL_TEMPLATE, version="4.16.0"))
     app, res = await _mep_app(monkeypatch, entry)
-    assert res.block.max_charge == 32.0 and "account" in (res.block.size_why or ""), res.block
+    assert res.block.max_charge == 38.4 and "account" in (res.block.size_why or ""), res.block
     assert "own default" not in (res.block.size_why or ""), res.block.size_why
     r = await _ensure_endpoint_up(app, shape="compute", account="abc123456")
-    assert (r.block.whole_node, r.block.max_charge) == (False, 0.25), r.block
+    assert (r.block.whole_node, r.block.max_charge) == (False, 0.3), r.block

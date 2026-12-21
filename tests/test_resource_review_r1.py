@@ -65,7 +65,7 @@ async def test_1_a_facility_endpoints_whole_node_partition_is_a_whole_node_and_a
     app, _res = await _mep_app(monkeypatch, _anvil_mep_entry())
     r = await _ensure_endpoint_up(app, shape="compute", account="abc123456", partition="wholenode")
     b = r.block
-    assert (b.whole_node, b.cores_per_node, b.size_source, b.max_charge) == (True, 128, "partition", 32.0)
+    assert (b.whole_node, b.cores_per_node, b.size_source, b.max_charge) == (True, 128, "partition", 38.4)
     assert "1 whole node (128 cores)" in r.notice and "1 core" not in r.notice     # it read "1 core … 0.25 SU"
     r2 = await _ensure_endpoint_up(app, shape="compute", cores=8)
     assert "hands out whole nodes only" in r2.notice and "2 SU" not in r2.notice   # it was accepted at "2 SU"
@@ -76,21 +76,21 @@ async def test_1_a_facility_endpoints_whole_node_partition_is_a_whole_node_and_a
 async def test_1_a_facility_endpoint_claims_a_slice_only_when_exclusive_false_reaches_it(monkeypatch):
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Meta(_ANVIL))
     _app0, res = await _mep_app(monkeypatch, _anvil_mep_entry())
-    assert res.block.whole_node is None and res.block.max_charge == 32.0           # costed as a whole node
+    assert res.block.whole_node is None and res.block.max_charge == 38.4           # costed as a whole node
     assert "parsl's is the whole node" in res.block.size_why
     entry = fake_mep_entry(id="anvil", account_required=True, defaults={
         "partition": "shared", "walltime": "00:15:00", "init_blocks": 1,
         "extra": {"cores_per_node": 1, "exclusive": False}, "partitions": [SHARED.model_dump(), WHOLE.model_dump()]})
     _app2, res2 = await _mep_app(monkeypatch, entry)                                # the entry sends exclusive: false
     # …to a template not read: nothing shows it renders it, so still the whole node (review round 2)
-    assert (res2.block.whole_node, res2.block.cores_per_node, res2.block.max_charge) == (None, 1, 32.0)
+    assert (res2.block.whole_node, res2.block.cores_per_node, res2.block.max_charge) == (None, 1, 38.4)
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Templated(_ANVIL, ANVIL_TEMPLATE))
     app3, res3 = await _mep_app(monkeypatch, entry)                                 # …to one that renders it
     # with no account yet the template does not render (`account: {{ account }}`, as its endpoint would refuse it):
     # the whole node until the account is set (jinja review round 2: the slice is read from the render)
-    assert (res3.block.whole_node, res3.block.cores_per_node, res3.block.max_charge) == (None, 1, 32.0)
+    assert (res3.block.whole_node, res3.block.cores_per_node, res3.block.max_charge) == (None, 1, 38.4)
     res4 = await _ensure_endpoint_up(app3, shape="compute", account="abc123456")
-    assert (res4.block.whole_node, res4.block.cores_per_node, res4.block.max_charge) == (False, 1, 0.25)
+    assert (res4.block.whole_node, res4.block.cores_per_node, res4.block.max_charge) == (False, 1, 0.3)
 
 
 # ---- 2. size directives in scheduler_options ----------------------------------------------------------------------------
@@ -145,7 +145,7 @@ def test_2_a_registry_ssh_entry_loses_a_size_line_and_a_facility_endpoint_keeps_
 async def test_2_probe_a_an_exclusive_in_the_facilitys_options_is_a_whole_node():
     app, _real = _ssh(scheduler_options="#SBATCH --exclusive\n#SBATCH --mem=0")
     r = await _ensure_endpoint_up(app, shape="compute")
-    assert r.block.whole_node is True and r.block.max_charge == 64.0                # it read "8 cores … 4 SU"
+    assert r.block.whole_node is True and r.block.max_charge == 70.4                # it read "8 cores … 4 SU"
     assert "the facility's own scheduler_options ask for it" in r.notice
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert app.built[-1].get("exclusive") is not False and "cores_per_node" not in app.built[-1]
@@ -154,7 +154,7 @@ async def test_2_probe_a_an_exclusive_in_the_facilitys_options_is_a_whole_node()
 async def test_2_probe_b_a_gpu_in_the_facilitys_options_is_counted_and_gpus_is_not_asked_twice():
     app, _real = _ssh(partitions=(GPU,), partition="gpu", scheduler_options="#SBATCH --gres=gpu:1")
     r = await _ensure_endpoint_up(app, shape="compute")
-    assert r.block.gpus_per_node == 1 and r.block.max_charge == 20.0                 # it read 4 SU
+    assert r.block.gpus_per_node == 1 and r.block.max_charge == 22.0                 # it read 4 SU
     g = await _ensure_endpoint_up(app, shape="compute", gpus=2, confirm_spend=True)
     assert "already ask for GPUs ('#SBATCH --gres=gpu:1')" in g.notice and app.built == []
 
@@ -224,7 +224,7 @@ async def test_3_the_size_the_question_named_is_the_one_a_later_confirm_covers(e
 async def test_4_memory_past_the_per_core_share_bills_as_cores():
     app, _real = _ssh()
     r = await _ensure_endpoint_up(app, shape="compute", cores=1, memory_gb=200)
-    assert r.block.max_charge == 54.5                                                  # it read 0.5 SU
+    assert r.block.max_charge == 59.95                                                  # it read 0.5 SU
     # …and since the Anvil live test of 2026-11-10 the block ASKS for them (Slurm raises the job's CPUs anyway)
     assert r.block.cores_per_node == 109 and r.block.cores_asked == 1, r.block
     assert "200 GB needs 109 cores' memory share on partition 'shared' (1896 MB each)" in r.notice
@@ -282,7 +282,7 @@ async def test_7_an_unknown_kind_partition_is_parsls_whole_node_with_its_cost():
     unknown = PartitionShape(name="shared", cores=128, memory_gb=251.4, billing={"cpu": 1.0})
     app, _real = _ssh(partitions=(unknown,))
     r = await _ensure_endpoint_up(app, shape="compute")
-    assert r.block.whole_node is True and r.block.max_charge == 64.0
+    assert r.block.whole_node is True and r.block.max_charge == 70.4
     assert "1 whole node (parsl's default: exclusive; 128 cores)" in r.notice
 
 
@@ -319,7 +319,7 @@ async def test_nit_back_after_a_nodes_only_change_says_size_and_the_stop_keeps_t
 async def test_nit_a_whole_gpu_node_counts_its_gpus_and_the_unit_is_the_sites():
     app, _real = _ssh(partitions=(GPU,), partition="gpu")
     w = await _ensure_endpoint_up(app, shape="compute", whole_node=True)
-    assert w.block.max_charge == 128.0 and "4 GPUs × 32" in w.block.charge_basis   # (128 + 4 × 32) × 0.5 h
+    assert w.block.max_charge == 140.8 and "4 GPUs × 32" in w.block.charge_basis   # (128 + 4 × 32) × 0.55 h
     assert w.block.charge_unit == "billing units"
     app.charge_unit = "SU"
     w2 = await _ensure_endpoint_up(app, shape="compute")

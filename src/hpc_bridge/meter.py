@@ -18,11 +18,12 @@ The rules (`job_reading`): **charged** = the job's `billing` TRES (AllocTRES, el
 partition weights) × elapsed; where the scheduler reports no billing, the rate the terms reserved at (the slice's billed
 cores × the weights, never a whole node for a slice). Never below the queue's minimum charge (`min_charge_h`, a catalog
 fact) once the job started. **committed** = a running job's remaining walltime, a queued one's full walltime (and every
-pending array task's). **A ledger job sacct does not list** holds its full walltime: squeue says only whether it is
-still live. **Unledgered** jobs — every other job of the user in the same output that may have run while the envelope
-was open (one the scheduler says ended before its `window` charges it nothing) — count, and are named, until the user
-says they are not theirs (`exclude_jobs`); one with no time limit (UNLIMITED) is held to the envelope's deadline. Ids
-meet by their base (`base_id`), however each was written.
+pending array task's) — each with the charge allowance past it (`resources.CHARGE_ALLOWANCE_S`: a facility may bill a
+job past its walltime), never below the queue's minimum charge. **A ledger job sacct does not list** holds its worst
+case: squeue says only whether it is still live. **Unledgered** jobs — every other job of the user in the same output
+that may have run while the envelope was open (one the scheduler says ended before its `window` charges it nothing) —
+count, and are named, until the user says they are not theirs (`exclude_jobs`); one with no time limit (UNLIMITED) is
+held to the envelope's deadline. Ids meet by their base (`base_id`), however each was written.
 """
 from __future__ import annotations
 
@@ -35,7 +36,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .resources import BILLING_UNITS
+from .resources import BILLING_UNITS, CHARGE_ALLOWANCE_S
 from .runner import SNIPPET_LINES
 
 SACCT_FIELDS = ("JobID", "JobName", "State", "ElapsedRaw", "TimelimitRaw", "AllocTRES", "ReqTRES", "Partition",
@@ -641,7 +642,7 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
         if r.pending_tasks:
             n = r.pending_tasks
             counts["PENDING"] = counts.get("PENDING", 0) + n
-            committed += n * r_rate * max(r_limit, min_s) / 3600
+            committed += n * r_rate * max(r_limit + CHARGE_ALLOWANCE_S, min_s) / 3600
             accounted += n
             states.append("PENDING")
             reason = reason or r.reason
@@ -656,9 +657,9 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
         if state in _ENDED:
             pass
         elif state == "PENDING":
-            committed += r_rate * max(r_limit, min_s) / 3600
-        else:
-            committed += r_rate * max(0.0, max(r_limit, min_s) - billed) / 3600
+            committed += r_rate * max(r_limit + CHARGE_ALLOWANCE_S, min_s) / 3600
+        else:   # what it can still bill: to its walltime and the allowance past it (its minimum), less what it has
+            committed += r_rate * max(0.0, max(r_limit + CHARGE_ALLOWANCE_S, min_s) - billed) / 3600
         if len(finals) == 1 and r.state in _EXIT_CODED:
             exit_code = r.exit_code
         reason = reason or (r.reason if state == "PENDING" else None)
@@ -668,7 +669,7 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
         states.append("PENDING")
     missing = max(0, tasks - accounted)   # tasks the accounting did not list (pending ones, or not seen at all)
     if missing:
-        committed += missing * rate * max(limit_s, min_s) / 3600
+        committed += missing * rate * max(limit_s + CHARGE_ALLOWANCE_S, min_s) / 3600
     if (rest := tasks - sum(counts.values())) > 0:
         # a task neither sacct -X nor squeue's pending ranges list (one between the two: the demo of 2026-11-03 read 8
         # COMPLETED + 1 RUNNING of 10) is held at its full walltime above, and counted PENDING: the counts sum to tasks
@@ -694,9 +695,11 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
     """Every job in the tick that is not a ledger job's and not one the user excluded (both matched by base id, however
     the id was written: `base_id`), on one of the envelope's accounts when the row says one: what it charged and can
     still charge per hour, and in what `unit` — its own billing where the scheduler states one, else `rate_of`
-    (jobs.held_rate: the one rate rule; PBS states none). A job with no time limit (UNLIMITED) holds the whole time left
-    to `horizon_s` (the envelope's deadline), never nothing; an array's pending tasks — in squeue only — count too, and
-    an array no task of which has started (no sacct row at all) is counted from squeue's limit and CPUs (review r2).
+    (jobs.held_rate: the one rate rule; PBS states none). What it can still charge runs to its time limit and the charge
+    allowance past it (`resources.CHARGE_ALLOWANCE_S`), as a ledger job's does. A job with no time limit (UNLIMITED)
+    holds the whole time left to `horizon_s` (the envelope's deadline), and the allowance, never nothing; an array's
+    pending tasks — in squeue only — count too, and an array no task of which has started (no sacct row at all) is
+    counted from squeue's limit and CPUs (review r2).
 
     `since`: the envelope's open on the scheduler's clock, less a margin (`window`; None: no window). Only what
     may have run while it was open counts: a run (a job, a task, a requeued run) the scheduler says ended before
@@ -731,7 +734,7 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
             # charged + committed is then the same whenever it is read, so a proposal does not grow with the clock
             no_limit = r.limit_s is None or (r.state not in _ENDED and r.state != "PENDING"
                                              and r.elapsed_s >= r.limit_s)
-            limit = r.elapsed_s + horizon_s if no_limit else float(r.limit_s or 0.0)
+            limit = (r.elapsed_s + horizon_s if no_limit else float(r.limit_s or 0.0)) + CHARGE_ALLOWANCE_S
             if r.pending_tasks or r.state == "PENDING":
                 co += n * rate * limit / 3600
                 continue
@@ -741,7 +744,8 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
         first = rows[0]
         rate0, unit = (first.billing, BILLING_UNITS) if first.billing is not None else rate_of(first)
         pend = view.pending.get(base, 0) if not any(r.pending_tasks for r in rows) else 0
-        limit = first.limit_s if first.limit_s is not None else (view.queued.get(base, (None, None))[0] or horizon_s)
+        limit = (first.limit_s if first.limit_s is not None else (view.queued.get(base, (None, None))[0] or horizon_s)
+                 ) + CHARGE_ALLOWANCE_S
         if pend:   # sacct has no row for an array's pending tasks (probe 3b): squeue's count
             co += pend * rate0 * limit / 3600
             states.append("PENDING")
@@ -758,7 +762,7 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
         x = view.extra.get(base) or {}
         limit_s, cpus = view.queued.get(base, (None, None))
         raw_limit = x.get("limit_s") or limit_s
-        sq_limit = float(raw_limit) if raw_limit else horizon_s
+        sq_limit = (float(raw_limit) if raw_limit else horizon_s) + CHARGE_ALLOWANCE_S
         rate = float(x.get("rate") or cpus or 1.0)
         n = view.pending.get(base, 0) + view.units.get(base, 0)
         state = view.live.get(base, "PENDING")

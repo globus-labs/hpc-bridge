@@ -26,7 +26,10 @@ comes at the first command.
 A block is a scheduler job sized to the work, held for as long as you are active plus the facility's idle timeout
 (the agent quotes it when the facility publishes it, and says so when it does not). Its walltime is the facility's
 default unless you ask for another (as `HH:MM:SS`, within the queue's limit: the scheduler refuses a longer one; a
-facility-run endpoint whose template fixes the walltime refuses the request).
+facility-run endpoint whose template fixes the walltime refuses the request). The most a block can bill counts its
+walltime and 3 minutes more: a facility may bill a job past its walltime (ALCF bills a job from its start to its end),
+so every worst case hpc-bridge states or holds against a budget — a block's, a job's, a campaign's, a swarm's — adds
+those 3 minutes to each job, at every facility. What a job has used is read as it ran, with nothing added.
 
 - **On a partition that shares nodes** (billed per core), the spend question proposes a slice of one node: 8 cores,
   never more than half a node or a per-job cap allows, with the partition's default memory per core. Confirm it, or
@@ -81,14 +84,14 @@ which has its own walltime and outlives the session.
 ## Jobs and their budget
 
 A job the agent submits for you costs allocation like a block, and runs under a budget you approve once. The first
-job proposes it, with nothing submitted yet: the job's worst case (every array task × its size × its walltime, never
-below the queue's minimum charge), a cap in the facility's billing units, and a deadline (24 hours unless you say
-otherwise, at most 7 days). Jobs of yours already in the queue that hpc-bridge did not start count against the cap
+job proposes it, with nothing submitted yet: the job's worst case (every array task × its size × its walltime and 3
+minutes, never below the queue's minimum charge), a cap in the facility's billing units, and a deadline (24 hours
+unless you say otherwise, at most 7 days). Jobs of yours already in the queue that hpc-bridge did not start count against the cap
 and are named, so you can leave out one that isn't yours to count. Inside the budget, a job that fits starts at once;
 one that does not asks again, and the agent never splits or shrinks work to slip under it.
 
 hpc-bridge reads what its jobs have used from the scheduler's accounting (`sacct` on Slurm, `qstat` on PBS), and
-counts what a running job may still use (its remaining walltime) as held. Every Slurm job carries the deadline
+counts what a running job may still use (its remaining walltime, and 3 minutes) as held. Every Slurm job carries the deadline
 (`--deadline`), so none runs past it; on PBS the deadline is the server's to enforce. At the deadline the budget
 admits nothing more and, by default, lets what is still running finish (it *drains*). Ask for it to *abort* instead
 and hpc-bridge cancels what is still running the first time it looks at the budget after the deadline: the next

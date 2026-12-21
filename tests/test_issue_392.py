@@ -49,8 +49,9 @@ async def test_anvil_another_sessions_hpcb_job_is_named_so_counted_and_never_off
                         walltime="24:00:00", envelope={"cap": 960})
     assert out.reason == "envelope_exhausted", out
     notice = out.notice or ""
-    assert "23 billing units" in notice, notice
-    assert f"({OTHER_JOB}, RUNNING, an hpc-bridge job from another session, not in this ledger: 23)" in notice, notice
+    # its 23 h limit and the 3 min a facility may bill past it: 23.05
+    assert "23.05 billing units" in notice, notice
+    assert f"({OTHER_JOB}, RUNNING, an hpc-bridge job from another session, not in this ledger: 23.05)" in notice, notice
     _no_exclude_offer(notice)
 
 

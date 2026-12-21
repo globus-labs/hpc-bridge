@@ -425,7 +425,7 @@ async def test_r5_a_whole_node_under_max_cpus_per_node_sends_the_cap_and_bills_t
     sent = app.built[-1]
     assert sent["exclusive"] is True and sent["cores_per_node"] == 64, sent
     b = up.block
-    assert (b.whole_node, b.cores_per_node, b.usable_cpus, b.max_charge) == (True, 128, 64, 32.0)
+    assert (b.whole_node, b.cores_per_node, b.usable_cpus, b.max_charge) == (True, 128, 64, 38.4)
 
 
 async def test_r6_a_whole_node_of_unknown_size_says_how_to_get_more(monkeypatch):

@@ -55,7 +55,9 @@ async def test_walltime_is_the_ssh_blocks_walltime_in_its_terms_its_provider_con
     ask = await _ensure_endpoint_up(app, shape="compute", walltime="02:00:00")
     assert ask.status == "needs_confirmation" and app.built == []          # a term: nothing started by naming it
     assert (ask.block.walltime, ask.block.walltime_source) == ("02:00:00", "this_call")
-    assert "for up to 02:00:00 (set by this call; at most 2 node-hours" in ask.notice
+    # the worst case counts the walltime and the 3 min a facility may bill past it (the charge allowance)
+    assert ("for up to 02:00:00 (set by this call; at most 2.05 node-hours: the walltime and 3 min a facility may bill "
+            "past it" in ask.notice)
     up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert up.status == "up" and (up.block.walltime, up.block.walltime_source) == ("02:00:00", "earlier_call")
     sent = app.built[-1]
@@ -68,9 +70,9 @@ async def test_walltime_is_the_ssh_blocks_walltime_in_its_terms_its_provider_con
 
 
 @pytest.mark.parametrize(("walltime", "node_hours", "charge", "basis"), [
-    (None, 0.5, 4.0, "8 cores × 0.5 h"),                 # the route's default, 00:30:00
-    ("02:00:00", 2.0, 16.0, "8 cores × 2 h"),
-    ("48:00:00", 48.0, 384.0, "8 cores × 48 h"),         # hours past 24
+    (None, 0.55, 4.4, "8 cores × 0.55 h"),               # the route's default, 00:30:00, + the 3 min allowance
+    ("02:00:00", 2.05, 16.4, "8 cores × 2.05 h"),
+    ("48:00:00", 48.05, 384.4, "8 cores × 48.05 h"),     # hours past 24
 ])
 async def test_the_worst_case_counts_the_chosen_walltime(walltime, node_hours, charge, basis):
     app = _app()
@@ -220,7 +222,7 @@ async def test_a_facility_endpoint_takes_the_walltime_under_its_templates_name(m
     assert connected.block.walltime == "00:15:00"
     res = await _ensure_endpoint_up(app, shape="compute", account="nesi00001", walltime="01:30:00", confirm_spend=True)
     assert res.status == "up" and (res.block.walltime, res.block.walltime_source) == ("01:30:00", "this_call")
-    assert res.block.max_node_hours == 1.5
+    assert res.block.max_node_hours == 1.55   # 1.5 h + the 3 min a facility may bill past it
     assert app.built[-1]["WALL_TIME"] == "01:30:00" and "walltime" not in app.built[-1]
 
 

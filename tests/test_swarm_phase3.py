@@ -854,7 +854,7 @@ async def test_collecting_the_users_confirmation_submits_one_job_and_reserves_it
     sid = out.swarm.swarm_id
     assert len(_qsubs(w)) == 1 and w.compute == []                           # one qsub; never a parsl block
     assert out.job is not None and out.job.native_id and out.job.native_id.endswith(".pbsserver"), out
-    assert out.job.source == "swarm" and out.job.worst_case == pytest.approx(8.0)   # 4 nodes × 2 h × 1/node-hour
+    assert out.job.source == "swarm" and out.job.worst_case == pytest.approx(8.2)   # 4 nodes × 2.05 h × 1/node-hour
     led = _ledger()
     s = led.swarm(sid)
     job = led.job(s["job_id"])

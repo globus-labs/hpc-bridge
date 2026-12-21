@@ -300,9 +300,11 @@ def test_the_worst_case_takes_the_tighter_sound_bound():
                          drain_s=d)
     n = math.ceil(day / 7200) + 1
     # the 2026-12 merge: one formula, the handoff's own — blocks of at least the 2 h minimum bill their runs (24 h),
-    # plus the straddling one's 12 h: 36, under round 2's tighter bound (62) and never under the simulation below
-    assert wc == pytest.approx(24 * max(1, 2.0 / 2.0) + 12.0) == pytest.approx(36.0)
-    assert wc <= min(n * 12.0, 24 + 12 + n * 2.0)
+    # plus the straddling one's 12 h: 36, under round 2's tighter bound (62) and never under the simulation below.
+    # Since the charge allowance each block may bill 3 min past its end: a 2 h block 2.05 h (24 h × 1.025), the
+    # straddling one 12.05 h — 36.65, under round 2's bound with each block's allowance
+    assert wc == pytest.approx(24 * (2.05 / 2.0) + 12.05) == pytest.approx(36.65)
+    assert wc <= min(n * 12.05, 24 + 12 + n * 2.05)
     rng = random.Random(11)
     cases = [[7200.0], [wall], [7200.0, wall]] + [[rng.uniform(7200, wall) for _ in range(9)] for _ in range(30)]
     assert wc >= max(_simulated(lives, horizon_s=day, min_charge_h=2.0, rate=1.0, extra=0) for lives in cases)

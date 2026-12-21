@@ -84,10 +84,14 @@ so no job, no sacct and nothing to tear down; the facility runs the endpoint.
    terminal; judged as block 2's read is), its pool
    block's steward heard, then cancel(<campaign>, 'abort') — through its stewards: `draining`, then, once drained (its
    row done and SEND_GRACE_S after the abort), its steward's `end()` accepted; never `down`. Its worst case (one block
-   back to back to its deadline plus two walltimes past it: 0.73 SU at 3 cores) fits the 1 SU bound beside one session
-   block, not two: so it is a run of its own.
+   back to back to its deadline plus two walltimes past it: 0.73 SU at 3 cores) fitted the 1 SU bound beside one
+   session block, not two: so it was a run of its own. Since the charge allowance (2026-12-20: each block may bill 3
+   min past its end) it is 1.40 SU alone, over the bound, and the personal route's default (2 jobs and the block,
+   0.40 SU each) is 1.20 SU: both are refused until the bound is the user's to raise, or the plan is cut
+   (--no-cancel-test, a shorter --walltime).
 Safety, hard-coded: at most 2 session blocks and 1 pool block, each at most 4 cores and 00:05:00, on a per-core CPU
-partition (never a GPU partition); the spend bound — the blocks at cores × walltime × the partition's CPU weight, the
+partition (never a GPU partition); the spend bound — the blocks at cores × (walltime + 3 min) × the partition's CPU
+weight (the product's worst case: resources.billed_hours), the
 pool at the product's own worst case (one block back to back to its deadline plus two walltimes past it) — at most 1.0
 SU in all, refused otherwise, and hpc-bridge's own terms checked against it before each yes.
 """
@@ -433,7 +437,8 @@ def plan_of(a: argparse.Namespace, state_dir: Path | None) -> tuple[Plan | None,
     else:
         weight = float((shape.billing or {})["cpu"])
     jobs = 0 if facility else 2 if a.cancel_test else 1
-    su_job = a.cores * (weight if weight is not None else 1.0) * wall_s / 3600
+    # the product's worst case for it: its walltime and the 3 min a facility may bill past it (resources.billed_hours)
+    su_job = a.cores * (weight if weight is not None else 1.0) * resources.billed_hours(wall_s)
     su_block = su_job if (a.block_test or facility) else 0.0   # a block: the same cores, walltime and partition
     blocks = (FAC_BLOCKS if a.second_block else 1) if facility else 1
     pool_s, su_pool = _secs(a.pool_walltime) or 0, 0.0
@@ -448,8 +453,9 @@ def plan_of(a: argparse.Namespace, state_dir: Path | None) -> tuple[Plan | None,
     total = (blocks * su_block + su_pool) if facility else jobs * su_job + su_block
     if total > MAX_SU + 1e-9:
         why = (" — the pool fits beside one session block only: --no-second-block, or leave the pool out"
-               if facility and su_pool and blocks > 1 else
-               " — shorten --walltime, --pool-walltime or --pool-deadline-min" if facility and su_pool else "")
+               if facility and su_pool and blocks > 1 and su_block + su_pool <= MAX_SU + 1e-9 else
+               " — shorten --walltime, --pool-walltime or --pool-deadline-min" if facility and su_pool else
+               " — leave a step out (--no-cancel-test, --no-block-test) or shorten --walltime" if not facility else "")
         no.append(f"spend: at most {total:.2f} SU, over the check's {MAX_SU:.1f} SU{why}")
     mem = resources._slice_memory(max(1, a.cores), shape)[0] if shape is not None else None
     # every run has a block leg, whose steward is a process of its own: a block's floor (a job's is lower, for carrying
@@ -481,9 +487,10 @@ def plan_of(a: argparse.Namespace, state_dir: Path | None) -> tuple[Plan | None,
 
 def _pool_bound(rate: float, walltime_s: int, horizon_s: float, min_charge_h: float | None) -> float:
     """The pool's worst case, by the product's own rule for a facility endpoint's pool (pool.worst_case, `after` 2: no
-    --deadline reaches its blocks): one block back to back until the deadline, plus two walltimes past it. Its idle
-    release is taken as the engine's default (the shortest life only matters with a minimum charge, which debug and
-    shared have none of). Rounded up to the hundredth as the product's terms round it (jobs._up)."""
+    --deadline reaches its blocks): one block back to back until the deadline, plus two walltimes past it, each block
+    billed the 3 min a facility may bill past its end. Its idle release is taken as the engine's default, the shortest
+    life a block can have (the allowance weighs most on the shortest block). Rounded up to the hundredth as the
+    product's terms round it (jobs._up)."""
     from hpc_bridge import jobs, pool
 
     return float(jobs._up(pool.worst_case(max_blocks=1, rate=rate, walltime_s=walltime_s, idle_s=pool.ENGINE_IDLE_S,
@@ -501,8 +508,10 @@ def _footprint_line(p: Plan) -> str:
 
 
 def plan_lines(p: Plan) -> list[str]:
+    from hpc_bridge import resources
+
     weight = f"CPU={p.cpu_weight:g}" if p.cpu_weight is not None else "billing not known"
-    hours = p.walltime_s / 3600
+    hours = resources.billed_hours(p.walltime_s)   # the walltime and the 3 min a facility may bill past it
     used = p.state_dir is not None and p.state_dir.is_dir() and any(p.state_dir.iterdir())
     if p.route == FACILITY_ROUTE:
         return _facility_plan_lines(p, weight, hours, used)
@@ -527,7 +536,8 @@ def plan_lines(p: Plan) -> list[str]:
     if p.mem_gb is not None:
         lines.append(_footprint_line(p))
     what = f"{p.jobs} job{'s' if p.jobs > 1 else ''}" + (" and the block" if p.block else "")
-    lines.append(f"  spend        at most {p.cores} cores × {hours:.4f} h × {p.cpu_weight or 1:g} = {p.su_job:.2f} SU a job"
+    lines.append(f"  spend        at most {p.cores} cores × {hours:.4f} h (the walltime + 3 min) × {p.cpu_weight or 1:g} = "
+                 f"{p.su_job:.2f} SU a job"
                  + (" or the block" if p.block else "") + f"; {p.su_total:.2f} SU in all ({what}; the check's cap: "
                  f"{MAX_SU:.1f} SU); at most {MAX_JOBS} jobs and 1 block")
     return lines
@@ -560,8 +570,8 @@ def _facility_plan_lines(p: Plan, weight: str, hours: float, used: bool) -> list
                      "accepted once drained, never down")
     if p.mem_gb is not None:
         lines.append(_footprint_line(p))
-    lines.append(f"  spend        at most {p.cores} cores × {hours:.4f} h × {p.cpu_weight or 1:g} = {p.su_block:.2f} SU a "
-                 f"block × {p.blocks}" + (f" + the pool's worst case {p.su_pool:.2f} SU (one block back to back to its "
+    lines.append(f"  spend        at most {p.cores} cores × {hours:.4f} h (the walltime + 3 min) × {p.cpu_weight or 1:g} = "
+                 f"{p.su_block:.2f} SU a block × {p.blocks}" + (f" + the pool's worst case {p.su_pool:.2f} SU (one block back to back to its "
                                           "deadline, plus two walltimes past it)" if p.pool else "")
                  + f"; {p.su_total:.2f} SU in all (the check's cap: {MAX_SU:.1f} SU); at most {p.blocks} session "
                  f"block{'s' if p.blocks > 1 else ''}{' and 1 pool block' if p.pool else ''}; the envelope's max_jobs "

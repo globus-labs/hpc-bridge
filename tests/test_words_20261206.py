@@ -87,7 +87,9 @@ async def test_a_jobs_mode_job_still_names_the_cap_raise_its_own_call_does(world
 
 async def test_a_campaign_that_does_not_fit_names_no_cap_raise_and_its_named_way_out_is_real(camp_world):  # noqa: F811
     """open_campaign has no cap raise (spike E1): the refusal says so, and names a smaller pool, which fits."""
-    first = await _opened(camp_world.app, envelope={"deadline_hours": 24, "cap": 320})   # 200 of 320 held
+    # 488.4 of 800 held: 2 blocks × 4/h × (24 h × 2.5 + 1.05 h) — a block may idle out after 120 s, each may bill 3
+    # min past its end
+    first = await _opened(camp_world.app, envelope={"deadline_hours": 24, "cap": 800})
     eid = first.campaign.envelope_id
     big = await _open(camp_world.app, {**POOL, "max_blocks": 2})
     assert big.phase == "needs_confirmation" and big.reason == "envelope_exhausted", big
@@ -97,7 +99,7 @@ async def test_a_campaign_that_does_not_fit_names_no_cap_raise_and_its_named_way
     yes = await _open(camp_world.app, {**POOL, "max_blocks": 2}, envelope={"deadline_hours": 24, "cap": 2000},
                       confirm_spend=True)
     assert yes.phase == "needs_confirmation" and yes.reason == "envelope_exhausted", yes   # the limit, as documented
-    assert float(Ledger.open().envelope(eid)["cap"]) == 320.0
+    assert float(Ledger.open().envelope(eid)["cap"]) == 800.0
     smaller = await _open(camp_world.app, {**POOL, "max_blocks": 1})   # the way out it names: 100 more fits in 320
     assert smaller.phase == "open" and smaller.campaign.envelope_id == eid, smaller
 
@@ -303,7 +305,7 @@ def test_a_reuse_of_an_earlier_endpoint_is_not_committed_as_proven_by_the_facili
 # ---- 4, 5, 6. ways out named only where the call has them -------------------------------------------------------------
 
 async def test_a_campaign_of_one_block_that_does_not_fit_names_no_smaller_pool(camp_world):  # noqa: F811
-    await _opened(camp_world.app, {**POOL, "max_blocks": 1}, envelope={"deadline_hours": 24, "cap": 150})
+    await _opened(camp_world.app, {**POOL, "max_blocks": 1}, envelope={"deadline_hours": 24, "cap": 350})   # 244.2
     big = await _open(camp_world.app, {**POOL, "max_blocks": 1})
     assert big.phase == "needs_confirmation" and big.reason == "envelope_exhausted", big
     assert "max_blocks" not in (big.notice or "").split("open_campaign cannot")[-1], big.notice
@@ -364,27 +366,27 @@ async def test_a_one_node_whole_block_that_does_not_fit_names_a_slice_not_fewer_
     from tests.test_batch_phase2a_r1 import _capture_provision
 
     w = _sliced_world(tmp_path)
-    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 5.5})        # 4 of 5.5 held
-    st = await _block(w.app)                                                    # 1 whole node: 4
+    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 5.5})        # 4.2 of 5.5 held (1 h + 3 min)
+    st = await _block(w.app)                                                    # 1 whole node: 4.2
     assert st.status == "needs_confirmation" and "does not fit envelope" in (st.notice or ""), st
     assert "fewer nodes" not in (st.notice or "") and "smaller block" not in (st.notice or ""), st.notice
     assert "a slice on per-core partition 'shared'" in (st.notice or ""), st.notice
     assert "wait for the envelope's jobs to end" in (st.notice or "") and not _names_a_raise(st.notice), st.notice
     seen = await _capture_provision(monkeypatch, w.app)
-    await _block(w.app, partition="shared", cores=1, whole_node=False)          # the way out it names: 1
-    assert seen.get("pool") == [1.0], seen
+    await _block(w.app, partition="shared", cores=1, whole_node=False)          # the way out it names: 1.05
+    assert seen.get("pool") == [1.05], seen
 
 
 async def test_a_block_of_several_nodes_that_does_not_fit_names_fewer_nodes(tmp_path, monkeypatch):
     from tests.test_batch_phase2a_r1 import _capture_provision
 
     w = _sliced_world(tmp_path)
-    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 8.5})        # 4 of 8.5 held
-    st = await _block(w.app, nodes=2)                                           # 8
+    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 8.5})        # 4.2 of 8.5 held
+    st = await _block(w.app, nodes=2)                                           # 8.4
     assert st.status == "needs_confirmation" and "fewer nodes" in (st.notice or ""), st.notice
     seen = await _capture_provision(monkeypatch, w.app)
-    await _block(w.app, nodes=1)                                                # the way out it names: 4
-    assert seen.get("pool") == [4.0], seen
+    await _block(w.app, nodes=1)                                                # the way out it names: 4.2
+    assert seen.get("pool") == [4.2], seen
 
 
 async def test_a_block_with_no_cheaper_shape_names_only_waiting(pbs):  # noqa: F811
@@ -405,9 +407,10 @@ def test_a_swarm_cap_is_checked_against_the_reserved_worst_case_and_the_named_ca
 
     w = pbs_world(tmp_path)
     t = swarm.terms_for(w.app, agents=1, walltime="00:20:00", queue="capacity")
-    assert t.worst_case == 0.3334, t                    # what the swarm's envelope reserves (jobs._up, 4 decimals)
+    # what the swarm's envelope reserves (jobs._up, 4 decimals): 20 min and the 3 a facility may bill past them
+    assert t.worst_case == 0.3834, t
     try:
-        swarm.terms_for(w.app, agents=1, walltime="00:20:00", queue="capacity", cap=0.33334)
+        swarm.terms_for(w.app, agents=1, walltime="00:20:00", queue="capacity", cap=0.38334)
     except swarm.SwarmRefusal as exc:
         m = re.search(r"ask for a cap of at least ([0-9.]+)", exc.notice)
         assert m is not None, exc.notice
@@ -439,13 +442,13 @@ async def test_fewer_nodes_is_not_named_when_one_node_does_not_fit_but_a_slice_t
     from tests.test_batch_phase2a_r1 import _capture_provision
 
     w = _sliced_world(tmp_path)
-    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 5.5})        # 1.5 left
-    st = await _block(w.app, nodes=2)                                           # 8; one node 4; a 1-core slice 1
+    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 5.5})        # 1.3 left
+    st = await _block(w.app, nodes=2)                                     # 8.4; one node 4.2; a 1-core slice 1.05
     assert "fewer nodes" not in (st.notice or ""), st.notice
     assert "a slice on per-core partition 'shared'" in (st.notice or ""), st.notice
     seen = await _capture_provision(monkeypatch, w.app)
     await _block(w.app, partition="shared", cores=1, whole_node=False)          # the way out it names
-    assert seen.get("pool") == [1.0], seen
+    assert seen.get("pool") == [1.05], seen
 
 
 def _pbs_node_hours(tmp_path):
@@ -467,12 +470,12 @@ async def test_a_slice_billed_as_a_whole_node_hour_is_not_named(tmp_path, monkey
 
     w = _pbs_node_hours(tmp_path)
     monkeypatch.setattr(terms, "size_refusal", lambda *_a, **_k: None)   # the price alone decides here
-    await _confirmed(w.app, command="sleep 3600", partition="workq", envelope={"cap": 1.5})   # 1 node-hour: 0.5 left
-    st = await _block(w.app, partition="workq")                                 # 1 node-hour
+    await _confirmed(w.app, command="sleep 3600", partition="workq", envelope={"cap": 1.5})   # 1.05: 0.45 left
+    st = await _block(w.app, partition="workq")                                 # 1.05 node-hours
     assert st.status == "needs_confirmation" and "does not fit envelope" in (st.notice or ""), st
     assert "slice" not in (st.notice or ""), st.notice
     one = {"compute": True, "partition": "shared", resources.CORES: 1, resources.WHOLE: False}
-    assert jobs._priced(w.app, one, 3600.0).worst == 1.0                      # why: a slice bills a node-hour too
+    assert jobs._priced(w.app, one, 3600.0).worst == 1.05                     # why: a slice bills a node-hour too
 
 
 # ---- B. a config is proven only on the endpoint THIS facility id bootstrapped -----------------------------------------

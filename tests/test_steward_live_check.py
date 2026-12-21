@@ -50,27 +50,33 @@ def _run(short: Path, *args: str, state: bool = True, home: Path | None = None) 
 
 
 def test_the_dry_run_prints_the_plan_and_its_spend_and_touches_nothing(short):
-    rc, out = _run(short, "--dry-run")
+    # a 3-minute walltime: the default 5 (0.40 SU a job with the 3 min a facility may bill past it) is over the cap
+    rc, out = _run(short, "--dry-run", "--walltime", "00:03:00")
     assert rc == 0, out
     assert "REFUSED" not in out and "dry run: nothing connected or submitted, no network" in out, out
     assert "partition debug (per core; CPU=1)" in out and "hpc-bridge-steward-check-anvil-personal" in out
-    assert "3 cores, 00:05:00: `sleep 60; exit 3`" in out and "`sleep 240`" in out
+    assert "3 cores, 00:03:00: `sleep 60; exit 3`" in out and "`sleep 240`" in out
     assert "5.5 GB a node: a steward is placed" in out
-    assert ("block        3 cores, 00:05:00 on debug, through ensure_endpoint_up — expect its steward placed" in out
+    assert ("block        3 cores, 00:03:00 on debug, through ensure_endpoint_up — expect its steward placed" in out
             and "end() answered `cancelling <its job>`, down, CANCELLED, its mailbox closed" in out), out
-    assert ("0.25 SU a job or the block; 0.75 SU in all (2 jobs and the block; the check's cap: 1.0 SU); at most 2 "
-            "jobs and 1 block") in out, out
+    assert ("3 cores × 0.1000 h (the walltime + 3 min) × 1 = 0.30 SU a job or the block; 0.90 SU in all (2 jobs and "
+            "the block; the check's cap: 1.0 SU); at most 2 jobs and 1 block") in out, out
     assert ACCOUNT not in out and "<account>" in out                     # the account is never shown
     assert not (short / "state").exists()                                # nothing made, nothing reached
 
 
 def test_the_largest_plan_allowed_stays_at_the_cap_and_each_step_left_out_takes_its_share_off(short):
-    rc, out = _run(short, "--dry-run", "--cores", "4")
+    # since the charge allowance (2026-12-20) every job and the block count their walltime and 3 min: the default plan,
+    # 2 jobs and the block of 3 cores for 5 min, is 1.20 SU — over the check's 1.0 SU cap, refused, saying how to fit
+    rc, out = _run(short, "--dry-run")
+    assert rc == 2 and ("REFUSED: spend: at most 1.20 SU, over the check's 1.0 SU — leave a step out (--no-cancel-test, "
+                        "--no-block-test) or shorten --walltime") in out, out
+    rc, out = _run(short, "--dry-run", "--cores", "4", "--walltime", "00:02:00")
     assert rc == 0 and "0.33 SU a job or the block; 1.00 SU in all (2 jobs and the block" in out, out
     rc, out = _run(short, "--dry-run", "--no-cancel-test")
-    assert rc == 0 and "0.50 SU in all (1 job and the block" in out and "job 2 cancel" not in out, out
+    assert rc == 0 and "0.80 SU in all (1 job and the block" in out and "job 2 cancel" not in out, out
     rc, out = _run(short, "--dry-run", "--no-block-test")
-    assert rc == 0 and "0.25 SU a job; 0.50 SU in all (2 jobs;" in out and "  block " not in out, out
+    assert rc == 0 and "0.40 SU a job; 0.80 SU in all (2 jobs;" in out and "  block " not in out, out
 
 
 @pytest.mark.parametrize(("args", "why"), [
@@ -83,7 +89,7 @@ def test_the_largest_plan_allowed_stays_at_the_cap_and_each_step_left_out_takes_
     (["--walltime", "01:00:00"], "--walltime 01:00:00: at most 00:05:00 a job"),
     (["--walltime", "5 min"], "--walltime '5 min': HH:MM:SS"),
     (["--partition", "wholenode"], "--partition wholenode: it hands out whole nodes"),
-    (["--partition", "highmem"], "spend: at most 3.00 SU, over the check's 1.0 SU"),    # CPU=4.0 a core-hour
+    (["--partition", "highmem"], "spend: at most 4.80 SU, over the check's 1.0 SU"),    # CPU=4.0 a core-hour
     (["--partition", "nosuch"], "--partition nosuch: not a partition the registry knows on Anvil"),
     (["--ssh-host=-oProxyCommand=x"], "--ssh-host '-oProxyCommand=x': a host name or an ssh alias"),
 ])
@@ -119,7 +125,7 @@ def test_an_academy_home_with_no_sign_in_is_refused(short):
 
 
 def test_without_yes_nothing_is_submitted_or_reached(short):
-    rc, out = _run(short)
+    rc, out = _run(short, "--no-cancel-test")   # a plan within the cap: only --yes is missing
     assert rc == 2, out
     assert "REFUSED: --yes is required to submit" in out and "Nothing was submitted." in out, out
     assert "exchange token" not in out.split("REFUSED")[-1] and not (short / "state").exists()
@@ -229,7 +235,7 @@ def _sim(tmp_path, monkeypatch, *, fail_first_status: bool = False):
     secrets.mask(ACCOUNT, "<account>")
     state = Path(os.environ["HPC_BRIDGE_STATE_DIR"])
     plan = mod.Plan(entry=SimpleNamespace(id="anvil-personal"), ssh_host="login", partition="debug", cores=3,
-                    walltime="00:05:00", walltime_s=300, jobs=2, su_job=0.25, su_total=0.5, cpu_weight=1.0, mem_gb=5.5,
+                    walltime="00:05:00", walltime_s=300, jobs=2, su_job=0.4, su_total=0.8, cpu_weight=1.0, mem_gb=5.5,
                     steward_ok=True, state_dir=state, academy_home=tmp_path / "academy", out=tmp_path / "report.json",
                     account=ACCOUNT)
     check = mod.Check(plan, mod.parse([]), secrets)
@@ -378,9 +384,9 @@ def _sim_block(tmp_path, monkeypatch, *, fail_run_shell: bool = False, small: bo
     secrets.mask(ACCOUNT, "<account>")
     state = Path(os.environ["HPC_BRIDGE_STATE_DIR"])
     plan = mod.Plan(entry=SimpleNamespace(id="anvil-personal"), ssh_host="login", partition="debug", cores=3,
-                    walltime="00:05:00", walltime_s=300, jobs=1, su_job=0.25, su_total=0.5, cpu_weight=1.0, mem_gb=5.5,
+                    walltime="00:05:00", walltime_s=300, jobs=1, su_job=0.4, su_total=0.8, cpu_weight=1.0, mem_gb=5.5,
                     steward_ok=True, state_dir=state, academy_home=tmp_path / "academy", out=tmp_path / "report.json",
-                    account=ACCOUNT, block=True, su_block=0.25)
+                    account=ACCOUNT, block=True, su_block=0.4)
     check = mod.Check(plan, mod.parse([]), secrets)
     code = asyncio.run(mod.run(check, (TOKEN, time.time() + 48 * 3600)))
     return world, check, code, mod.finish(check, code)
@@ -405,9 +411,9 @@ def test_the_jobs_envelope_leaves_room_for_the_block(tmp_path, monkeypatch, bloc
 
     monkeypatch.setattr(server, "_submit_job", submit_job)
     plan = mod.Plan(entry=SimpleNamespace(id="anvil-personal"), ssh_host="login", partition="debug", cores=3,
-                    walltime="00:05:00", walltime_s=300, jobs=2, su_job=0.25, su_total=0.75, cpu_weight=1.0,
+                    walltime="00:05:00", walltime_s=300, jobs=2, su_job=0.4, su_total=1.2, cpu_weight=1.0,
                     mem_gb=5.5, steward_ok=True, state_dir=tmp_path, academy_home=tmp_path / "academy",
-                    out=tmp_path / "report.json", account=ACCOUNT, block=block, su_block=0.25 if block else 0.0)
+                    out=tmp_path / "report.json", account=ACCOUNT, block=block, su_block=0.4 if block else 0.0)
     check = mod.Check(plan, mod.parse([]), mod.Secrets())
     with pytest.raises(RuntimeError, match="captured"):
         asyncio.run(check.submit("exit", "true"))
@@ -428,7 +434,7 @@ def test_the_block_path_runs_against_the_unit_tiers_world_and_passes(tmp_path, m
                                         "block.steward_up_on_its_job", "block.started_heard",
                                         "block.running_from_a_live_status_answer", "block.end_accepted",
                                         "block.stop_down", "block.sacct_cancelled", "block.mailbox_closed"}
-    assert b["terms_problem"] is None and b["terms"]["max_charge"] == 0.25 and b["job"] == "40"
+    assert b["terms_problem"] is None and b["terms"]["max_charge"] == 0.4 and b["job"] == "40"
     assert b["placement"]["key"] and b["placement"]["mailbox"] and b["ref"].startswith("fake-eid/")
     assert b["run_shell"]["hostname"] == "c001" and b["run_shell"]["steward_up"]["agent"] == w.steward.agent
     assert [e["answer"]["cancelling"] for e in b["end_answers"]] == ["40"]
@@ -477,20 +483,23 @@ def test_the_facility_dry_run_prints_its_plan_bound_and_envelope_count(short):
     assert "block 2      the same terms in the same session, once block 1's ending grace has passed" in out
     assert "expect the SAME steward key and config" in out and "block 1's job CANCELLED in the scheduler's" in out
     assert "with its End within 30 s of its steward's end() answer" in out
-    assert ("0.25 SU a block × 2; 0.50 SU in all (the check's cap: 1.0 SU); at most 2 session blocks; the envelope's "
+    assert ("0.40 SU a block × 2; 0.80 SU in all (the check's cap: 1.0 SU); at most 2 session blocks; the envelope's "
             "max_jobs counts every block (2)") in out, out
     assert "  pool " not in out and ACCOUNT not in out and not (short / "state").exists()
-    # the pool: a run of its own, beside one session block (its worst case alone is 0.73 SU at 3 cores)
+    # the pool: a run of its own, beside one session block — its worst case alone was 0.73 SU at 3 cores; since the
+    # charge allowance each of its blocks (as short as the engine's 120 s idle release) may bill 3 min more: 1.40 SU,
+    # over the cap beside a block, refused
     rc, out = _run(short, "--route", "facility", "--dry-run", "--no-second-block", "--pool-test")
-    assert rc == 0 and "block 2 " not in out and "pool         1 block of 3 cores, 00:04:45, deadline 5 min" in out, out
-    assert ("0.25 SU a block × 1 + the pool's worst case 0.73 SU (one block back to back to its deadline, plus two "
-            "walltimes past it); 0.98 SU in all") in out and "max_jobs counts every block (2)" in out, out
+    assert rc == 2 and "block 2 " not in out and "pool         1 block of 3 cores, 00:04:45, deadline 5 min" in out, out
+    assert ("0.40 SU a block × 1 + the pool's worst case 1.40 SU (one block back to back to its deadline, plus two "
+            "walltimes past it); 1.80 SU in all") in out and "max_jobs counts every block (2)" in out, out
+    assert "REFUSED: spend: at most 1.80 SU, over the check's 1.0 SU — shorten" in out, out
 
 
 @pytest.mark.parametrize(("args", "why"), [
-    (["--pool-test"], "spend: at most 1.23 SU, over the check's 1.0 SU — the pool fits beside one session block only: "
-                      "--no-second-block, or leave the pool out"),
-    (["--no-second-block", "--pool-test", "--cores", "4"], "spend: at most 1.30 SU, over the check's 1.0 SU — shorten"),
+    (["--pool-test"], "spend: at most 2.20 SU, over the check's 1.0 SU — shorten --walltime, --pool-walltime or "
+                      "--pool-deadline-min"),
+    (["--no-second-block", "--pool-test", "--cores", "4"], "spend: at most 2.40 SU, over the check's 1.0 SU — shorten"),
     (["--no-second-block", "--pool-test", "--pool-walltime", "00:06:00"],
      "--pool-walltime '00:06:00': HH:MM:SS, at most 00:05:00"),
     (["--no-second-block", "--pool-test", "--pool-deadline-min", "0"],
@@ -604,8 +613,8 @@ async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_
                    "--account", ACCOUNT])
     plan, no = mod.plan_of(a, None)   # (both at once is over the bound: the live runs split them; the steps are the same)
     assert plan is not None and plan.blocks == 2 and plan.pool and [r for r in no if "academy" not in r] == [
-        "spend: at most 1.23 SU, over the check's 1.0 SU — the pool fits beside one session block only: "
-        "--no-second-block, or leave the pool out"], no
+        "spend: at most 2.20 SU, over the check's 1.0 SU — shorten --walltime, --pool-walltime or "
+        "--pool-deadline-min"], no
     hub = FakeExchange(FakeClock())
     monkeypatch.setattr("hpc_bridge.login.exchange_token", lambda app_factory=None: None)
     app = await _mep(monkeypatch, hub, on=True, footprint=False, template=ANVIL_TEMPLATE, schema=ANVIL_SCHEMA,

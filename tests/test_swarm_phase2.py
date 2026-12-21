@@ -511,14 +511,15 @@ async def test_the_terms_are_the_scheduler_request_a_user_would_write(tmp_path, 
     # deadline: the walltime plus the queue allowance (2 h: it counts from the user's sign-in, queue wait included)
     assert (t.walltime, t.queue, t.deadline_hours) == ("02:00:00", "main", 4.0)
     assert "sbatch" in t.request and "--nodes=2" in t.request and "02:00:00" in t.request and "main" in t.request
-    assert t.hours_per_agent == 2.0                        # node-hours: its nodes × the walltime
+    # node-hours: its nodes × (the walltime + the 3 min a facility may bill past it)
+    assert t.hours_per_agent == pytest.approx(2.05)
     assert t.rate > 0 and t.unit
-    assert t.worst_case == pytest.approx(t.jobs * t.nodes_per_job * 2.0 * t.rate)
+    assert t.worst_case == pytest.approx(t.jobs * t.nodes_per_job * 2.05 * t.rate)
     assert t.cap == pytest.approx(t.worst_case)            # no cap named: the worst case
     assert "hpc-bridge" in t.binds and "start" in t.binds
     one = (await _ask(w, agents=3, walltime="01:00:00")).terms                # ONE job the agents share
     assert (one.jobs, one.nodes_per_job) == (1, 3) and "--nodes=3" in one.request
-    assert one.worst_case == pytest.approx(3 * 1.0 * one.rate)
+    assert one.worst_case == pytest.approx(3 * 1.05 * one.rate)
 
 
 @pytest.mark.parametrize("over,word", [

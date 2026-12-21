@@ -1065,10 +1065,11 @@ async def test_the_deltaai_seed_offers_a_personal_route_proven_live_on_2026_12_1
     app = AppCtx(facility=_Sized(real), profile=Profile())
     _runners(app)
     b = (await server._ensure_endpoint_up(app, shape="compute", account="abcd-dtai-gh")).block
-    # 590.9 billing units (summed), quoted in DeltaAI's allocation unit since 2026-12-13: GH200 GPU-hours, ÷ 1000
+    # 649.99 billing units (summed: 590.9 for its 30 min walltime, and the 3 min a facility may bill past it), quoted in
+    # DeltaAI's allocation unit since 2026-12-13: GH200 GPU-hours, ÷ 1000
     assert (b.queue, b.whole_node, b.cores_per_node, b.gpus_per_node, b.max_charge, b.charge_unit) == (
-        "ghx4", False, 8, 1, 0.6, "GPU-hours"), b
-    assert (b.charge_basis or "").endswith(" = 590.9 billing units, 1000 per GPU-hour"), b.charge_basis
+        "ghx4", False, 8, 1, 0.65, "GPU-hours"), b
+    assert (b.charge_basis or "").endswith(" = 649.99 billing units, 1000 per GPU-hour"), b.charge_basis
     await server._ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert "#SBATCH --gpus-per-node=1" in (app.built[-1].get("scheduler_options") or ""), app.built[-1]
 

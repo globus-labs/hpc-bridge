@@ -10,9 +10,10 @@ The rules this module keeps:
 - **Terms first.** The canary bills, so the first call states the terms and sends nothing; `confirm_spend=True` (the
   user's yes) sends ONE canary, and later calls with the same config collect it — never a second.
 - **The terms never understate.** `worst_case` is what the consumer's pool can bill from the yes until the record
-  expires: the campaign pool's own bound (`pool.worst_case`: max_blocks slots of blocks back to back, each charged at
-  least the queue's minimum and living at least min(idle release, drain_period, walltime), plus one started just
-  before the record expires), in the facility's unit where its billing weights are known, else node-hours.
+  expires: the campaign pool's own bound (`pool.worst_case`: max_blocks slots of blocks back to back, each charged its
+  run and the charge allowance a facility may bill past it — at least the queue's minimum — and living at least
+  min(idle release, drain_period, walltime), plus one started just before the record expires), in the facility's unit
+  where its billing weights are known, else node-hours.
 - **`enforced_by: "uec-bounds-only"`.** Once the consumer holds the record, hpc-bridge does not police the endpoint.
 - **Consumer-neutral.** The record names no consumer: a consumer maps its fields (the endpoint id, the wire-ready
   config, the nodes, the facility) to its own settings itself.
@@ -986,7 +987,6 @@ def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
         unit = getattr(app, "charge_unit", None) or unit
     m = shape.min_charge_h if shape is not None else None
     idle = f["max_idletime_s"]
-    wall_h = wall_s / 3600
     if m and not idle:
         raise HandoffRefusal("unbounded", (
             f"Refused, nothing was sent: this queue charges every block at least {m:g} h, and the template's idle "
@@ -1008,35 +1008,38 @@ def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
 
     worst_pool = pool.worst_case(max_blocks=max_blocks, rate=rate, walltime_s=wall_s, idle_s=float(idle or wall_s),
                                  min_charge_h=m, horizon_s=hours * 3600, drain_s=drain_s, after=1)
-    last = max(wall_h, m or 0.0)
-    # D6, lifted where proven (`uep_exit`): min_blocks blocks are held while work moves — within max_blocks at once
-    # over the window — and after the last result each stays until the user endpoint exits. That exit is the USUAL end
-    # (about 6 min on Polaris), never a sure one: globus-compute-endpoint's interchange counts tasks and results in
-    # LOCALS of `_main_loop`, which `start()` re-enters after any quiesce (one failed heartbeat publish sets it), and
-    # after that the soft count never runs — only idle_heartbeats_hard ends the user endpoint (Polaris: 5760 × 30 s =
-    # 48 h). Parsl's strategy never starts a block to keep min_blocks without work (case 1a: "no active tasks and
-    # minimum blocks. Taking no action"); it only refuses to scale in below it. So a held block ends at the latest at
-    # its own walltime and is not replaced without work: each is counted a full block after the last result (`last`:
-    # its walltime, or the queue's minimum charge if that is more). The canary's blocks — max(1, init_blocks,
-    # min_blocks), this very config — are each counted a full block already. Never on SSH (min_blocks 0 there).
+    # a whole block: its walltime and the charge allowance a facility may bill past it, or the queue's minimum if more
+    last = resources.billed_hours(wall_s, m)
+    # D6, lifted where proven (`uep_exit`): min_blocks blocks are held while work moves — within max_blocks at once over
+    # the window — and after the last result each stays until the user endpoint exits. That exit is the USUAL end (about
+    # 6 min on Polaris), never a sure one: globus-compute-endpoint's interchange counts tasks and results in LOCALS of
+    # `_main_loop`, which `start()` re-enters after any quiesce (one failed heartbeat publish sets it), and after that
+    # the soft count never runs — only idle_heartbeats_hard ends the user endpoint (Polaris: 5760 × 30 s = 48 h).
+    # Parsl's strategy never starts a block to keep min_blocks without work (case 1a: "no active tasks and minimum
+    # blocks. Taking no action"); it only refuses to scale in below it. So a held block ends at the latest at its own
+    # walltime and is not replaced without work: each is counted a full block after the last result (`last`: its
+    # walltime and the charge allowance, or the queue's minimum charge if that is more). The canary's blocks — max(1,
+    # init_blocks, min_blocks), this very config — are each counted a full block already. Never on SSH (min_blocks 0
+    # there).
     kept = int(f["min_blocks"]) if f["uep_exit"] is not None else 0
     worst = worst_pool + kept * rate * last
     canary = max(1, int(f["init_blocks"]), kept) * rate * last
-    if m:
-        life_s = pool.shortest_life_s(float(idle or wall_s), drain_s, wall_s)
-        ends = "its idle release" + (", its drain_period" if drain_s else "") + ", or its walltime with work queued"
-        basis = (f"{max_blocks} block slot{'s' if max_blocks > 1 else ''} × {rate:g} {unit}/h ({per}), each slot's "
-                 f"blocks back to back: a block may last only {life_s / 60:.4g} min ({ends}) and is charged at least "
-                 f"the queue's {m:g} h minimum, so the {hours:g} h until the record expires bill at most "
-                 f"{max(1.0, m * 3600 / life_s):.4g}× their hours, plus one block started just before it expires, "
-                 f"charged max(its {wall} walltime, the {m:g} h minimum)")
-    else:
-        basis = (f"{max_blocks} block{'s' if max_blocks > 1 else ''} at once × {rate:g} {unit}/h ({per}) × "
-                 f"({hours:g} h until the record expires + {last:g} h for a block started just before it expires)")
+    # each block is charged its run and the charge allowance past it (or the queue's minimum), so the hours until the
+    # record expires bill at most pool.slot_factor× — said for every handoff, as the campaign's terms say it
+    life_s = pool.shortest_life_s(float(idle or wall_s), drain_s, wall_s)
+    ends = [*(["its idle release"] if idle else []), *(["its drain_period"] if drain_s else [])]
+    ends_said = ", ".join(ends) + ", or its walltime with work queued" if ends else "its walltime"
+    charged, after = pool.slot_words(life_s, m, wall)
+    basis = (f"{max_blocks} block slot{'s' if max_blocks > 1 else ''} × {rate:g} {unit}/h ({per}), each slot's "
+             f"blocks back to back: a block may last only {life_s / 60:.4g} min ({ends_said}) and is charged "
+             f"{charged}, so the {hours:g} h until the record expires bill at most "
+             f"{pool.slot_factor(life_s, m):.4g}× their hours, plus one block started just before it expires, "
+             f"charged {after}")
     if kept >= 1:
         soft, beat, usual = f["uep_exit"]
         it, s = ("them", "") if kept > 1 else ("it", "s")
-        whole = f"its walltime ({wall})" if last == wall_h else f"the queue's minimum charge ({m:g} h)"
+        whole = (f"the queue's minimum charge ({m:g} h)" if m and m * 3600 > resources.bill_bound_s(wall_s) else
+                 f"its walltime ({wall}) and {resources.ALLOWANCE_WORDS}")
         basis += (f" + {kept} held block{'s' if kept > 1 else ''} × {last:g} h after the last result: min_blocks "
                   f"{kept} keeps {it} while work moves, and after the last result {it} usually end{s} about "
                   f"{usual / 60:g} min later, when the user endpoint exits (the template's idle_heartbeats_soft {soft} "

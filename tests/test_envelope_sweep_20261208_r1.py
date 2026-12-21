@@ -76,7 +76,8 @@ def test_a_requeued_job_whose_sacct_runs_all_ended_before_the_open_still_holds_i
                   f"{int(OPEN - 3600)}"], ["9|PENDING|0:00|1:00:00|4|main|BeginTime|theirs"], clock=OPEN + 600)
     rows = meter.unledgered(meter.parse_slurm(raw), set(), set(), horizon_s=3600, since=OPEN - meter.WINDOW_MARGIN_S)
     assert [u["native_id"] for u in rows] == ["9"], rows
-    assert rows[0]["charged"] == pytest.approx(0.0) and rows[0]["committed"] == pytest.approx(4.0), rows   # an hour × 4
+    # an hour and the 3 min a facility may bill past it, × 4
+    assert rows[0]["charged"] == pytest.approx(0.0) and rows[0]["committed"] == pytest.approx(4.2), rows
     assert rows[0]["state"] == "PENDING", rows
 
 
@@ -88,7 +89,7 @@ def test_a_requeued_jobs_next_run_is_committed():
     raw = _slurm([f"9|theirs|REQUEUED|1800|60|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1|main|hpcb|0:0|None|"
                   f"{int(OPEN + 1800)}"], ["9|PENDING|0:00|1:00:00|4|main|BeginTime|theirs"], clock=OPEN + 2400)
     rows = meter.unledgered(meter.parse_slurm(raw), set(), set(), horizon_s=3600, since=OPEN - meter.WINDOW_MARGIN_S)
-    assert rows[0]["charged"] == pytest.approx(2.0) and rows[0]["committed"] == pytest.approx(4.0), rows
+    assert rows[0]["charged"] == pytest.approx(2.0) and rows[0]["committed"] == pytest.approx(4.2), rows
 
 
 # ---- 2. the two clocks ------------------------------------------------------------------------------------------------

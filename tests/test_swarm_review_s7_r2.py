@@ -146,7 +146,7 @@ async def test_between_two_looks_the_live_bill_counts_to_now(tmp_path, monkeypat
     st = await _as(w.app, COORD, "status", id=sid)
     true_nh = 4 * (1800 + 59) / 3600                                          # (stime is whole seconds: up to 1 s more)
     assert true_nh <= st.swarm.billed_node_hours <= true_nh + 4 * 1.0 / 3600 + 1e-6, st.swarm
-    assert st.envelope.spent + st.envelope.committed == pytest.approx(8.0), st.envelope   # the worst case stays held
+    assert st.envelope.spent + st.envelope.committed == pytest.approx(8.2), st.envelope   # the worst case stays held
 
 
 # ---- 3. (S2) C1 through the whole collect ------------------------------------------------------------------------------

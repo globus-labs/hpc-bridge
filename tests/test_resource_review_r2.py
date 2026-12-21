@@ -87,10 +87,10 @@ async def test_n1_anvils_seed_claims_no_slice_on_a_partition_it_does_not_describ
 async def test_n1_a_slice_of_anvils_per_core_partition_is_claimed_where_the_template_renders_it(monkeypatch):
     app, res = await _anvil(monkeypatch)
     # nothing asked: no exclusive is sent, and the template's own default may be parsl's whole node — costed as one
-    assert (res.block.queue, res.block.whole_node, res.block.max_charge) == ("shared", None, 32.0)
+    assert (res.block.queue, res.block.whole_node, res.block.max_charge) == ("shared", None, 38.4)
     ok = await _ensure_endpoint_up(app, shape="compute", account="abc123456", cores=8, memory_gb=16)
     # 16 GB is over 8 cores' share: the block asks for — and bills — 9 (the Anvil live test of 2026-11-10)
-    assert (ok.block.whole_node, ok.block.cores_per_node, ok.block.max_charge) == (False, 9, 2.25)
+    assert (ok.block.whole_node, ok.block.cores_per_node, ok.block.max_charge) == (False, 9, 2.7)
     assert "16 GB needs 9 cores' memory share" in ok.notice
 
 
@@ -120,8 +120,8 @@ async def test_n1_a_slice_asked_on_a_partition_not_known_to_share_is_costed_as_t
     app = AppCtx(facility=_Sized(real), profile=Profile())
     _runners(app)
     r = await _ensure_endpoint_up(app, shape="compute", cores=8)
-    assert (r.block.whole_node, r.block.cores_per_node, r.block.max_charge) == (None, 8, 64.0)   # it said 4.0
-    assert "a whole node's worth, the most it can be: 128 cores × 0.5 h" in r.notice
+    assert (r.block.whole_node, r.block.cores_per_node, r.block.max_charge) == (None, 8, 70.4)   # it said 4.0
+    assert "a whole node's worth, the most it can be: 128 cores × 0.55 h" in r.notice
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert (app.built[-1]["cores_per_node"], app.built[-1]["exclusive"]) == (8, False)   # the wire still asks it
 
@@ -135,7 +135,7 @@ def test_n2_anvils_seed_sends_no_exclusive():
 async def test_n2_a_schema_listing_exclusive_is_no_slice_without_its_template(monkeypatch):
     app, _res = await _anvil(monkeypatch, template=None)
     ok = await _ensure_endpoint_up(app, shape="compute", account="abc123456", cores=8)
-    assert (ok.block.whole_node, ok.block.max_charge) == (None, 32.0)          # it read a slice at 2 SU
+    assert (ok.block.whole_node, ok.block.max_charge) == (None, 38.4)          # it read a slice at 2 SU
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert (app.built[-1]["cores_per_node"], app.built[-1]["exclusive"]) == (8, False)   # asked all the same
 
@@ -145,7 +145,7 @@ async def test_n2_a_template_that_renders_no_exclusive_is_never_sent_one(monkeyp
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Templated(ANVIL, tmpl, version="4.16.0"))
     app, _res = await _mep_app(monkeypatch, _seed("anvil.yaml", "anvil"))
     c = await _ensure_endpoint_up(app, shape="compute", account="abc123456", cores=8)
-    assert c.block.whole_node is None and c.block.max_charge == 32.0
+    assert c.block.whole_node is None and c.block.max_charge == 38.4
     assert "no `exclusive` setting" in (await _ensure_endpoint_up(app, shape="compute", whole_node=True)).notice
     assert "no `mem_per_node` setting" in (await _ensure_endpoint_up(app, shape="compute", memory_gb=8)).notice
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
