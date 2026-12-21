@@ -963,9 +963,11 @@ async def test_a_submit_that_fails_closes_the_swarm_and_leaves_the_coordinator_f
     assert out.phase == "refused" and out.reason == "submit_failed", out
     assert "qsub" in (out.notice or "")
     s = _ledger().swarm(sid)
-    assert s["state"] == "closed", s                                          # honest: nothing of it can bill
+    assert s["state"] == "closed", s
     env = _ledger().envelope(s["envelope_id"]) if s.get("envelope_id") else None
-    assert env is None or env["state"] == "closed"
+    # refused: nothing of it can bill, its envelope closed. No id and no job of its name listed: it may yet appear, so
+    # its worst case stays held — the envelope draining, admitting nothing — until the sweep decides (RV4 F2, B8)
+    assert env is None or env["state"] == ("closed" if knob == "refuse" else "draining"), env
     after = await _as(w.app, COORD, "ensure_endpoint_up", shape="compute", confirm_spend=True)
     assert getattr(after, "reason", None) not in ("swarm_open", "swarm_worker"), after
 

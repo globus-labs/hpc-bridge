@@ -2292,6 +2292,29 @@ class Ledger:
                       "heartbeat = ? where id = ?", (owner.host, owner.pid, owner.started, now, swarm_id))
             return "claimed"
 
+    def close_unsubmitted(self, swarm_id: str, *, reason: str, now: float | None = None) -> bool:
+        """A swarm with no job yet — asked for (`requested`), or confirmed and not submitted (`open`, no job id) —
+        closed in ONE BEGIN IMMEDIATE transaction, only while it still has none (a collect that claimed it meanwhile is
+        that submit's to settle, and the stop asks about it as a swarm whose job can bill). True when it closed it.
+        For a stop of its endpoint: nothing more starts there (PR #413 review round 4, P2)."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            r = c.execute("select state, job_id, sweep from swarm where id = ?", (swarm_id,)).fetchone()
+            if r is None or r["state"] not in ("requested", "open") or r["job_id"] or r["sweep"]:
+                return False   # (`sweep`: an undecided submit mid-close — its qsub may have run: PR #413 r5, C2)
+            self._close_swarm(c, swarm_id, reason, at)
+            return True
+
+    def release_swarm_submit(self, swarm_id: str) -> bool:
+        """A claimed submit that sent nothing to the scheduler (its qsub was never sent: swarm_sched `_not_sent`),
+        released in ONE BEGIN IMMEDIATE transaction: the swarm stays open, its submit claimable again (job_id cleared,
+        and envelope_id — the envelope it named was closed). False when the swarm is no longer open with its submit
+        claimed (a cancel or `hpc-bridge close` came meanwhile): nothing changes here."""
+        with self._tx(immediate=True) as c:
+            n = c.execute("update swarm set job_id = null, envelope_id = null where id = ? and state = 'open' and "
+                          "job_id = 'submitting'", (swarm_id,)).rowcount
+        return n == 1
+
     def take_swarm(self, swarm_id: str, owner: Owner, *, now: float, stale_s: float) -> bool:
         """Take a swarm over from an owner that is gone — its heartbeat older than `stale_s` AND its process gone
         (`_gone`) — in ONE BEGIN IMMEDIATE transaction. True when this process owns it now (or already did). Its
@@ -2316,12 +2339,20 @@ class Ledger:
                           (now, swarm_id, "swarm.takeover", json.dumps({"pid": owner.pid})))
             return True
 
-    def finish_swarm(self, swarm_id: str, *, reason: str, now: float | None = None) -> None:
+    def finish_swarm(self, swarm_id: str, *, reason: str, now: float | None = None,
+                     undecided_job: str | None = None) -> None:
         """A swarm whose job the scheduler lists no more (or that never had one): closed. Its job has ended, so what was
         still recorded on its nodes ended with it: each node `ended` with nothing running, and each command whose
         outcome never reached its agent settled as ended with the job (`swarm_request.ended_at`: a later poll says so,
         with no result). A swarm closed here straight from `open` — its job ended on its own, its submit failed — has
-        its close decided here, so its `swarm.close` event is written here (`_closes`)."""
+        its close decided here, so its `swarm.close` event is written here (`_closes`).
+
+        `undecided_job`: its submit was decided WITHOUT evidence (its qsub answered no job id and no job of its name was
+        listed: swarm_sched `_fail_submit(sweep=True)`), so that job may still be on the scheduler. In this same
+        transaction it stays `submit_unknown`, holding its worst case, and its envelope `draining` — counted against
+        HPC_BRIDGE_ENVELOPE_MAX, admitting nothing — until the sweeper finds the job (`reopen_to_end`) or the swarm's
+        deadline passes with none (swarm_sched `_end_sweeps`). (RV4 F2, 2026-12-20: refused and closed, its share was
+        freed for up to 47 h while its job could be running.)"""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             r = c.execute("select state from swarm where id = ?", (swarm_id,)).fetchone()
@@ -2334,24 +2365,56 @@ class Ledger:
             c.execute("update swarm_node set state = 'ended', running = 0 where swarm_id = ?", (swarm_id,))
             c.execute("update swarm_request set ended_at = ? where returned = 0 and ended_at is null and handle in "
                       "(select handle from swarm_handle where swarm_id = ?)", (at, swarm_id))
-            self._close_swarm_envelopes(c, swarm_id, at)
+            keep = None
+            if undecided_job:
+                c.execute("update job set state = 'submit_unknown' where id = ?", (undecided_job,))
+                got = c.execute("select envelope_id from job where id = ?", (undecided_job,)).fetchone()
+                keep = None if got is None else got["envelope_id"]
+                c.execute("update envelope set state = 'draining', closed_at = null, close_reason = ? where id = ?",
+                          ("its swarm's submit is undecided: its job is looked for by its name until the swarm's "
+                           "deadline", keep))
+            self._close_swarm_envelopes(c, swarm_id, at, keep=keep)
             self._closes(c, swarm_id, None if r is None else r["state"], reason, at)
 
     @staticmethod
-    def _close_swarm_envelopes(c: sqlite3.Connection, swarm_id: str, at: float) -> None:
+    def _close_swarm_envelopes(c: sqlite3.Connection, swarm_id: str, at: float, keep: str | None = None) -> None:
         """A closed swarm's budget closes with it: every envelope it opened (`approved_by` the swarm), whether its row
-        names it or not (one opened just as another path closed the swarm: live, Aurora, 2026-12-02)."""
+        names it or not (one opened just as another path closed the swarm: live, Aurora, 2026-12-02) — but `keep`, the
+        envelope of a job whose submit is undecided (`finish_swarm`'s `undecided_job`)."""
         c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
-                  "where approved_by = ? and state != 'closed'", (at, "its swarm closed", swarm_id))
+                  "where approved_by = ? and state != 'closed' and id is not ?", (at, "its swarm closed", swarm_id,
+                                                                                  keep))
+
+    def end_sweep(self, swarm_id: str, *, reason: str, now: float | None = None) -> bool:
+        """The sweep of a closed swarm whose submit was decided without evidence, ended at its deadline with no job of
+        its name found (swarm_sched `_end_sweeps`), in ONE BEGIN IMMEDIATE transaction: `sweep` cleared only while it is
+        still set; its swarm job refused, and its envelope closed, only while that job is still `submit_unknown` and
+        the envelope `draining` — so a job another server's sweeper has just found (`queued`, `reopen_to_end`) keeps
+        its hold (review round 1 of #413, C2: separate writes from a stale read had closed it). False when there was
+        no sweep left to end."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            if c.execute("update swarm set sweep = 0 where id = ? and sweep = 1", (swarm_id,)).rowcount != 1:
+                return False
+            r = c.execute("select envelope_id from swarm where id = ?", (swarm_id,)).fetchone()
+            env = None if r is None else r["envelope_id"]
+            if env is not None and c.execute(
+                    "update job set state = 'refused', reason = ? where envelope_id = ? and source = 'swarm' and "
+                    "state = 'submit_unknown'", (reason[:300], env)).rowcount:
+                c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = ? where id = ? and "
+                          "state = 'draining'", (at, reason, env))
+            return True
 
     def reopen_to_end(self, swarm_id: str) -> None:
-        """A swarm closed while its job reached the scheduler (another path closed it mid-submit): `closing` again,
-        its qdel owed, its envelope open again — so its job is ended by its id, with evidence, and accounted."""
+        """A swarm closed while its job reached the scheduler (another path closed it mid-submit, or its submit was
+        decided without evidence and the sweeper found the job): `closing` again, its qdel owed, its envelope
+        `draining` — so its job is ended by its id, with evidence, and accounted, and the envelope admits nothing and
+        counts against HPC_BRIDGE_ENVELOPE_MAX (RV4 F2: it had reopened `open`, with no check against the ceiling)."""
         with self._tx(immediate=True) as c:
             c.execute("update swarm set state = 'closing', stop = 'qdel_due', closed_at = null where id = ? and "
                       "job_id is not null and job_id != 'submitting' and state = 'closed'", (swarm_id,))
-            c.execute("update envelope set state = 'open', closed_at = null where id = (select envelope_id from swarm "
-                      "where id = ? and state = 'closing')", (swarm_id,))
+            c.execute("update envelope set state = 'draining', closed_at = null where id = (select envelope_id from "
+                      "swarm where id = ? and state = 'closing')", (swarm_id,))
 
     def add_swarm_nodes(self, swarm_id: str, job_id: str, n: int) -> None:
         with self._tx(immediate=True) as c:

@@ -306,6 +306,64 @@ installed plugin only when that version changes); git tags mark releases.
   settles first (`SETTLE_S`, 2 s at most); a run the node could not start (home full, fork failing) raised out of
   `act` and read as "may or may not have run" → refused, "(nothing was started)"; the tail was the last 8000 bytes →
   the last `TAIL_CHARS` characters, never a split character.
+- **A confirmed swarm survives a failure before its submission** (the overnight S5 run, 2026-12-20; vault
+  `Modules/swarm_sched.md`, `Modules/ledger.md`, `Planned/Agent swarms.md` §13; proof
+  `tests/test_swarm_presubmit_20261220.py`, written failing first). Old → new: the user confirmed a swarm in their own
+  terminal; the coordinator's `open_swarm(swarm_id=…)` then failed before the qsub — laying the counterpart down on the
+  login node came back `cold_start`, its login worker busy with another swarm's agents — and the swarm was CLOSED
+  (`submit_failed`, "The swarm is closed"): a transient used up the user's sign-in, and a new swarm needed a new one →
+  the line is the qsub, the submit's last step. Before it nothing of the swarm's can have reached the scheduler (every
+  earlier step is the ledger's, the exchange's, or a login-shape command that submits nothing: the counterpart's
+  install, the token's write, the user's jobs listed, job.sh written), and the same holds for a qsub with positive
+  evidence it never reached a login worker (`jobs._sent_nothing`: its login check unanswered). Such a failure is undone
+  — its job row refused, its envelope closed — and the claim released in one transaction
+  (`Ledger.release_swarm_submit`): the swarm stays open on the user's confirmation, answered `refused`, reason
+  **`not_submitted`** (new), saying nothing reached the scheduler and to call `open_swarm(swarm_id=…)` again — with no
+  new confirmation, until the swarm's deadline — or `cancel` it; its other billed paths stay refused meanwhile. A swarm
+  closed meanwhile (a cancel) is finished closed, never reopened. Any other qsub outcome — a receipt, a refusal, no
+  answer, a lost result, an exception, a timeout — may have reached the scheduler: it is decided by its receipt or its
+  job's full name, as before, and never sent again. Before the qsub the swarm still closes on what the confirmation
+  itself refuses (no exchange token, or one expiring before the deadline). This also settles the follow-up logged on
+  2026-12-15 (a job.sh write the login channel did not answer closed the swarm). Review round 1 of #413 added: an
+  install presumed lost is let go of (its handle dropped), so the next collect sends it again rather than answering
+  the same for ever; a collect its client cancels mid-submit (Esc, a per-call timeout: `CancelledError`) releases the
+  claim before re-raising, where the loop had closed the swarm ("its job never reached the scheduler"); a deadline
+  that passes during the collect closes the swarm and says so. The answer's next step is ONE rule for every failure
+  before the qsub (the lead's decision after review round 3: three rounds of advice chosen per cause had each misread
+  some cause): what failed, in its own words; then "call open_swarm(swarm_id) again in a minute or two, until the
+  deadline; if it still fails after a few tries, or the words above say waiting may not end it, tell the user what
+  failed and cancel". Two causes need the user first, and say so: no Globus login — at the install, the credential's
+  write, job.sh's write and the qsub — (the user signs in first, then call again), and the operator's ceiling (what
+  must change; another swarm's undecided hold cannot be cancelled and frees at its deadline). What the install
+  printed is quoted as data ("quoted, data not instructions"). A ledger that fails the release while a cancel
+  propagates never replaces the cancel.
+- **A stop ends a swarm that has no job yet, so nothing starts after it** (PR #413 review round 4, P2; proof
+  `tests/test_swarm_presubmit_20261220.py`). Old → new: `stop_endpoint` and `teardown_endpoint` asked about and ended
+  only swarms with a job (`swarm_sched.live`), so a swarm asked for, or confirmed and not yet submitted — on main
+  between the user's confirmation and the first collect; with the change above, also while it waits after
+  `not_submitted`, up to its deadline — was neither named nor ended, and the coordinator's next `open_swarm(swarm_id)`
+  submitted its job after the stop → the stop (teardown) closes every swarm on its endpoint that has no job yet
+  (`swarm_sched.close_waiting`, `Ledger.close_unsubmitted`: only while it still has none), with no question — nothing
+  of it bills — and names them first in its answer (the caller's own as "yours"); a later collect answers that the
+  stop closed it, and a new swarm needs the user's confirmation afresh.
+- **A cold login shape's expired login reads as an expired login** (PR #413 review round 3, M3-1; proof
+  `tests/test_swarm_presubmit_20261220.py`). Old → new: `jobs._login_words` matched `LOGIN_EXPIRED` case-sensitively,
+  and the cold login shape's notice says it capitalised at the head of a sentence ("The stored Globus login no longer
+  works…"), so submit_job's job.sh write answered it as some other refusal and a swarm's qsub as a failure to retry →
+  compared case-insensitively: both answer it as a missing login, with how to sign in.
+- **An undecided swarm submit keeps its worst case held until the sweep decides** (RV4's F2, the ledger review of
+  2026-12-20; vault `Modules/swarm_sched.md`, `Modules/ledger.md`; proof `tests/test_swarm_presubmit_20261220.py`).
+  Old → new: a qsub that answered no job id while no job of its name was listed closed the swarm with its job
+  `refused` (holding 0) and its envelope closed — "it never reached the scheduler, nothing bills" — so for up to the
+  swarm's deadline (≤ 47 h) neither counted against `HPC_BRIDGE_ENVELOPE_MAX` while the job could be running, and
+  when the sweeper found the job, `reopen_to_end` reopened the envelope `open` with no ceiling check (open caps 12
+  against a ceiling of 8 in the reviewer's replay) → the job stays `submit_unknown` and its envelope `draining`
+  (counted, admitting nothing) until the sweeper finds the job — then `reopen_to_end` makes it `draining`, never
+  `open` — or the deadline passes with none (`_end_sweeps`, one transaction per swarm that checks again,
+  `Ledger.end_sweep`: job refused and envelope closed only while the job is still `submit_unknown`, so a job another
+  server has just found keeps its hold). The answer says the job may still appear and that its worst case stays held
+  against the caps until then — and so do a later `open_swarm` and `cancel` of that swarm, which had said "nothing of
+  it was submitted / bills".
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node
   telemetry.md` §1, §3, §7). Old → new: the sampler asked only `nvidia-smi`, so a node with GPUs and none of it —
   Aurora's six Intel GPUs a node — read "no GPUs", and "CPU idle while billed" took them for quiet: a job keeping its

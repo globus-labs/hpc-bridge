@@ -167,7 +167,7 @@ async def test_an_install_with_no_result_past_its_ceiling_fails_the_submit_namin
     for h in w.app.tasks.values():                                             # its ceiling passes, no result
         h.submitted_at -= h.ceiling_s + warmth._LOST_TASK_GRACE_S + 1
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
-    assert out.phase == "refused" and out.reason == "submit_failed", out
+    assert out.phase == "refused" and out.reason == "not_submitted", out      # (B8: the swarm stays open)
     assert "ceiling" in (out.notice or ""), out.notice
     assert _installs(w) == 1 and w.sched.calls("qsub") == []
 

@@ -9,6 +9,8 @@ What it pins (each written failing first: (a)-(c) against e6be57f, (d) as revise
 (a) an install that never ran is sent once more at once (it is idempotent), and the swarm opens;
 (b) two that never ran fail the submit, in the outcome's own words (its notice), never "no answer";
 (c) a real install failure (HPCB_CP_FAILED: the venv build) is not retried, and fails with its reason;
+    (since B8, 2026-12-20, (b) and (c) leave the swarm open, `not_submitted` — nothing reached the scheduler — for the
+    next collect to send the install again: tests/test_swarm_presubmit_20261220.py)
 (d) an install still running past the sync-wait leaves the swarm open and its submit claimable (retryable: a collect
     stays within one sync-wait, under a harness's 180 s per call); the next collect of this server reads that same
     task, never a second copy beside it — it answered, and the job is submitted; or it still runs, and the answer is
@@ -107,11 +109,11 @@ async def test_two_installs_that_never_ran_fail_the_submit_in_the_outcomes_own_w
     sid = await _confirmed(w, g)
     sends = _install_never_runs(monkeypatch, 2, notice="Dispatch error: the endpoint went quiet")
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
-    assert out.phase == "refused" and out.reason == "submit_failed", out
-    assert "Dispatch error: the endpoint went quiet" in (out.notice or ""), out.notice
-    assert "failed" in (out.notice or ""), out.notice
-    assert sends == ["failed", "failed"] and _installs(w) == 0, sends          # only one retry
-    assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "closed"
+    assert out.phase == "refused" and out.reason == "not_submitted", out      # (B8: nothing reached the scheduler:
+    assert "Dispatch error: the endpoint went quiet" in (out.notice or ""), out.notice   # the swarm stays open for
+    assert "failed" in (out.notice or ""), out.notice                          # the next collect)
+    assert sends == ["failed", "failed"] and _installs(w) == 0, sends          # only one retry within the call
+    assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "open"
 
 
 # ---- (c): a real install failure ---------------------------------------------------------------------------------------
@@ -122,10 +124,10 @@ async def test_a_failed_venv_build_is_not_retried_and_fails_with_its_reason(tmp_
     (w.home / ".pypi_needs_proxy").write_text("")                              # …and no direct route to PyPI
     sid = await _confirmed(w, g)
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
-    assert out.phase == "refused" and out.reason == "submit_failed", out
+    assert out.phase == "refused" and out.reason == "not_submitted", out      # (B8: the swarm stays open)
     assert "the counterpart venv" in (out.notice or ""), out.notice            # HPCB_CP_FAILED's own reason
-    assert _installs(w) == 1                                                   # never sent again
-    assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "closed"
+    assert _installs(w) == 1                                                   # never sent again within the call
+    assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "open"
 
 
 # ---- (d): an install still running past the sync-wait -----------------------------------------------------------------

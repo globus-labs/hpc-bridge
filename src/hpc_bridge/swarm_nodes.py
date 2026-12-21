@@ -69,6 +69,7 @@ from .swarm_sched import (
     run_stops,
     settle_claim,
     sweep,
+    undecided_words,
 )
 
 RENEW_S = 60.0                    # the owner renews every counterpart's lease this often (its tick)
@@ -648,9 +649,9 @@ async def cancel_swarm(app: AppCtx, agent: Agent, swarm_id: str, mode: str) -> C
     touch(app, agent, row)
     app.swarms.pop(swarm_id, None)
     m: Literal["drain", "abort"] = "abort" if mode == "abort" else "drain"
-    if row["state"] == "closed":
-        return CancelResult(id=swarm_id, status="down", mode=m, notice=f"Swarm {swarm_id} is closed: nothing of it "
-                                                                       "bills.")
+    if row["state"] == "closed":   # (one whose submit is undecided: its job may be out there, its worst case held)
+        tail = undecided_words(led, row) or "nothing of it bills"
+        return CancelResult(id=swarm_id, status="down", mode=m, notice=f"Swarm {swarm_id} is closed; {tail}.")
     if not row.get("job_id"):
         led.close_swarm(swarm_id, reason="closed by its coordinator (cancel)")
         return CancelResult(id=swarm_id, status="down", mode=m, notice=(

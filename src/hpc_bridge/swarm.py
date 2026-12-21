@@ -633,9 +633,11 @@ def _bound_elsewhere(app: AppCtx, row: dict[str, Any], terms: SwarmTerms) -> str
             f"afresh). {_ends(sid)}")
 
 
-def _closed(row: dict[str, Any], why: str) -> SwarmResult:
+def _closed(led: Ledger, row: dict[str, Any], why: str) -> SwarmResult:
+    from .swarm_sched import undecided_words
+
     sid = row["id"]
-    tail = ("nothing of it was submitted" if not row.get("job_id") else
+    tail = (undecided_words(led, row) or "nothing of it was submitted" if not row.get("job_id") else
             "its job is ended (it stays `closing` until the scheduler lists it no more)")
     return SwarmResult(phase="refused", reason="closed", swarm=_info(row), notice=(
         f"Swarm {sid} is {row.get('state') if row.get('state') == 'closing' else 'closed'} ({why}): {tail}. Ask for a "
@@ -652,7 +654,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     sid = row["id"]
     if row["state"] in ("closed", "closing"):
         app.swarms.pop(sid, None)
-        return _closed(row, row.get("close_reason") or "ended")
+        return _closed(led, row, row.get("close_reason") or "ended")
     if row["state"] == "requested" and not collect:
         return _question(row)
     verdict, why, claims = _consent(app, led, row)
@@ -664,7 +666,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
         app.swarms.pop(sid, None)
         if row["state"] == "open":   # an open swarm whose confirmation no longer verifies is closed — its job ended
             led.close_swarm(sid, reason="its confirmation no longer verifies")    # by the loop (run_stops)
-            return _closed(led.swarm(sid) or row, f"its confirmation no longer verifies: {why}")
+            return _closed(led, led.swarm(sid) or row, f"its confirmation no longer verifies: {why}")
         return _question(row, reason="out_of_band" if verdict == "none" else "confirmation_invalid",
                          why=why + ("" if verdict == "none" else " Ask the user to run the command again (a fresh "
                                                                  "sign-in)."))
@@ -672,7 +674,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     if deadline <= time.time():
         app.swarms.pop(sid, None)
         led.close_swarm(sid, reason="its deadline passed", drain_at=deadline)   # D15: a drain, never a qdel at once
-        return _closed(led.swarm(sid) or row, "its deadline passed")
+        return _closed(led, led.swarm(sid) or row, "its deadline passed")
     terms = SwarmTerms.model_validate(json.loads(row["terms"]))
     if not row.get("job_id") and (other := _bound_elsewhere(app, row, terms)) is not None:   # a submit would go there
         return SwarmResult(phase="refused", reason="other_facility",
@@ -692,6 +694,8 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     got = await swarm_sched.ensure_job(app, row, deadline)
     swarm_nodes.ensure_loop(app)
     row = led.swarm(sid) or row
+    if got.reason == "not_submitted":   # a step before its qsub failed: nothing reached the scheduler, the swarm stays
+        return SwarmResult(phase="refused", reason=got.reason, swarm=_info(row), notice=got.notice)   # open (its roles)
     if got.reason in ("submit_failed", "no_exchange", "envelope_ceiling", "submit_unknown", "other_facility"):
         app.swarms.pop(sid, None)
         return SwarmResult(phase="refused", reason=got.reason, swarm=_info(row), notice=got.notice)

@@ -427,11 +427,13 @@ def _no_answer_words(out: Any) -> str:
 def _login_words(out: Any = None, *, exc: BaseException | None = None) -> str | None:
     """The words of a login-shape command's answer that says no Globus login works — none is stored (NO_LOGIN, a
     LoginNeededError), or Globus will not renew the stored one (LOGIN_EXPIRED, `login_expired`) — which say how to sign
-    in; None when it says anything else. One rule for the meter's reads and the job's write (review round 2)."""
+    in; None when it says anything else. One rule for the meter's reads and the job's write (review round 2). Compared
+    case-insensitively: the cold login shape says LOGIN_EXPIRED at the head of a sentence, capitalised
+    (`notices.block._login_expired_notice`), and had read as some other failure (PR #413 review round 3, M3-1)."""
     if exc is not None:
         return _hpc_bridge_error(exc) if isinstance(exc, LoginNeededError) or login_expired(exc) else None
-    notice = str(getattr(out, "notice", None) or "")
-    return _outcome_words(out) if NO_LOGIN in notice or LOGIN_EXPIRED in notice else None
+    notice = str(getattr(out, "notice", None) or "").lower()
+    return _outcome_words(out) if NO_LOGIN.lower() in notice or LOGIN_EXPIRED.lower() in notice else None
 
 
 def login_refusal_words(e: dict[str, Any] | None, why: str, *, call: str, nothing: str) -> str:

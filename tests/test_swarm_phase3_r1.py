@@ -176,7 +176,10 @@ async def test_the_token_writer_runs_on_an_endpoint_where_hpc_bridge_is_not_inst
     assert tok not in p.stdout                                                 # it answers where, never the text
 
 
-async def test_any_failure_while_submitting_closes_the_swarm_and_frees_the_coordinator(tmp_path, monkeypatch):
+async def test_any_failure_before_the_qsub_never_leaves_the_swarm_submitting_or_the_coordinator_locked_out(
+        tmp_path, monkeypatch):
+    # (B8, 2026-12-20: a failure before the qsub no longer closes the swarm — nothing reached the scheduler, so it stays
+    # open on the user's confirmation, its submit claimable; the coordinator is free once it cancels)
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _ask(w)).swarm.swarm_id
@@ -187,10 +190,11 @@ async def test_any_failure_while_submitting_closes_the_swarm_and_frees_the_coord
 
     w.login.submit_function = gone
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
-    assert out.phase == "refused" and out.reason == "submit_failed", out
+    assert out.phase == "refused" and out.reason == "not_submitted", out
     row = _ledger().swarm(sid)
-    assert row["state"] == "closed" and row["job_id"] is None, row             # never left 'submitting'
+    assert row["state"] == "open" and row["job_id"] is None, row               # never left 'submitting'
     assert w.sched.calls("qsub") == []
+    assert (await _as(w.app, COORD, "cancel", id=sid)).status == "down"
     again = await _as(w.app, COORD, "submit_job", command="echo hi", walltime="00:10:00", partition="capacity",
                       confirm_spend=True, envelope={"deadline_hours": 1, "cap": 10})
     assert getattr(again, "reason", None) != "swarm_open", again               # the coordinator is not locked out
