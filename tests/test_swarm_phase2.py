@@ -16,12 +16,15 @@ ruling), so its forged-row test, with signed tokens, lives there.
 
 The surface these tests are written against (the stage-A checkpoint fixes it):
 
-- `hpc_bridge.agents`: `AGENT_META_KEYS` = ("antigravity.google/conversation_id",), `SWARM_META_KEYS` =
-  ("antigravity.google/root_conversation_id",) — the only place a harness's key is named. `resolve(ctx) -> Agent`: the
-  request's `_meta` (ctx.request_context.meta, the SDK's RequestParams.Meta; extra keys in `model_extra`), else the one
-  implicit agent. `Agent(id, implicit, root)`, `.session(session_id) -> str`: the implicit agent's is the session_id as
-  given (unchanged); a named agent's is its own, never another agent's. NO tool gains an argument for this.
-- The spend floor and the busy guard are per agent: one agent's yes never covers another agent's call.
+- `hpc_bridge.agents`: its `META_SOURCES` are the only place a harness's key is named (Antigravity's
+  "antigravity.google/conversation_id" and "…/root_conversation_id" here). `resolve(ctx) -> Agent`: the request's
+  `_meta` (ctx.request_context.meta, the SDK's RequestParams.Meta; extra keys in `model_extra`), else a hook's stamp,
+  else the one implicit agent. `Agent(id, root, main)`, `.session(session_id) -> str`: the implicit agent's is the
+  session_id as given (unchanged); a named agent's is its own, never another agent's. NO tool gains an argument for
+  this.
+- The busy guard is per agent; the spend yes is per conversation (`Agent.consent`, the user's ruling of 2026-12-20:
+  one relayed by any agent of a root covers every agent of it; another root's agent, or the implicit agent, needs its
+  own).
 - MCP tool 19, `open_swarm` (flat arguments, HPC vocabulary): agents (required), walltime ("HH:MM:SS", required),
   nodes_per_agent (1; ONE job of agents × nodes_per_agent nodes, the agents share it — the code review's slice 7
   removed the unbuilt job-per-agent mode), queue (the facility's default), account (the session's), cap (the worst

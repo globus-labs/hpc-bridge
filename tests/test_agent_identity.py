@@ -431,7 +431,8 @@ async def test_the_main_thread_stamped_in_auto_mode_is_the_coordinator_on_every_
 async def test_a_main_call_the_hook_missed_is_refused_billed_starts_and_owns_nothing(tmp_path, monkeypatch, restart):
     """The one safety net (refusal only): a call that names no agent, while a swarm a `main:` name coordinates is
     open in the ledger, is refused billed starts (`swarm_open`) — the reviewer's round-1 repro, with and without a
-    restart. It owns nothing: its swarm calls fail closed, as on main."""
+    restart. It is never counted as the swarm's coordinator or member: its swarm calls fail closed, as on main, and
+    its refusal tells it only who starts spend and how the user ends the swarm."""
     from hpc_bridge import swarm, swarm_sched
     from hpc_bridge.agents import IMPLICIT
 
@@ -440,6 +441,10 @@ async def test_a_main_call_the_hook_missed_is_refused_billed_starts_and_owns_not
         w.app.swarms.clear()
     got = swarm.spend_refusal(w.app, IMPLICIT)
     assert got is not None and got[0] == "swarm_open" and sid in got[1], got
+    for reach in (False, True):                                     # its own way on, reach on or off
+        w.app.reach = reach
+        got = swarm.spend_refusal(w.app, IMPLICIT)
+        assert f"hpc-bridge close {sid}" in got[1] and "assign_node" not in got[1] and "cancel(" not in got[1], got
     await _refused_billed(w.app, None)
     h = (await _call(w.app, "assign_node", "", swarm_id=sid, worker="main")).handle
     node = await _call(w.app, "run_shell", None, command="hostname", node=h)

@@ -4,9 +4,11 @@ A harness that runs several agents through one hpc-bridge server (a swarm) must 
 comes from. Where the harness names none in the request's MCP `_meta`, this hook writes two reserved keys into the
 call's arguments: `_hpcb_agent` (the calling agent's own id; "" for the harness's main agent, which has none) and
 `_hpcb_root` (the conversation the agents belong to). The server takes them off before anything reads the arguments
-(hpc_bridge.agents: no tool's schema has them, no tool receives them). The hook ALWAYS writes both, so a value the
-model typed never survives; it keeps every other argument; it touches no other tool. On anything unexpected it writes
-nothing and exits 0: the call goes on unstamped, as the one implicit agent.
+(hpc_bridge.agents: no tool's schema has them, no tool receives them). The hook ALWAYS writes both, so while it runs
+a value the model typed never survives; it keeps every other argument; it touches no other tool. On anything
+unexpected it writes nothing and exits 0: the call goes on as the model wrote it — unstamped, the one implicit agent,
+or, where the model typed the keys itself, with those keys, which the server then trusts (as it does on a host with no
+hook). The roles are guard rails, not security (the swarm design's D13).
 
 The standard library only, and no import of hpc_bridge: it runs on every hpc-bridge call, under the plugin's own
 Python (hooks/agent-stamp.sh finds it). One adapter per harness — where it finds the ids, and how it answers:

@@ -389,8 +389,9 @@ def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     """This agent's role in an open swarm: ("swarm_open", the swarm it coordinates), ("swarm_main", a swarm a
     harness's main agent coordinates, for a call that names nothing — no stamp, no `_meta`: in hooked Claude Code a
     main-thread call whose stamp the hook missed. A safety net for spend refusals only (`spend_refusal`,
-    `submit_refusal`: such a call is held to the coordinator's rule); it gives the call no ownership — never a stop's,
-    a teardown's or a node's (swarm_sched.callers is by name) —), ("swarm_worker", the swarm it is a worker of — in
+    `submit_refusal`: such a call is held to the coordinator's rule); it never makes the call a coordinator or member
+    (roles and swarm_sched.callers go by name; a stop on the swarm's own endpoint lists the swarm by endpoint, as
+    before) —), ("swarm_worker", the swarm it is a worker of — in
     this process every agent but its coordinator (phase 2), in any process an agent of its conversation or bound to one
     of its nodes), or None. Read from the ledger, so a restarted server holds them."""
     live = _held(app)
@@ -416,6 +417,13 @@ def _way_on(app: AppCtx, sid: str) -> str:
             "own terminal; putting work on its nodes needs HPC_BRIDGE_REACH=1, which this server was started without.")
 
 
+def _unnamed_way_on(sid: str) -> str:
+    """The way on for a call that names no agent (`swarm_main`): it may be another session's, and it can neither give
+    nodes out nor end the swarm, so it is told only who starts spend and how the user ends the swarm."""
+    return (f"The swarm's coordinator starts its spend; the user can end the swarm with `hpc-bridge close {sid}` in "
+            "their own terminal.")
+
+
 def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     """Whether this call may start spend while a swarm is open: ("swarm_open", why) — this agent coordinates an open
     swarm, whose budget is the only one the user confirmed (the user's ruling, 2026-12-02: its other billed paths are
@@ -433,7 +441,7 @@ def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
         return "swarm_open", (
             f"Refused, nothing was started: a swarm of this user's ({sid}) is open, and while it is open its "
             "coordinator's other billed paths are refused — its budget is the one the user confirmed, and this call, "
-            f"which names no agent, is held to that. {_way_on(app, sid)} Free login-shape commands still run.")
+            f"which names no agent, is held to that. {_unnamed_way_on(sid)} Free login-shape commands still run.")
     return reason, (
         f"Refused, nothing was started: swarm {sid} is open, and while it is open only its coordinator — the agent "
         "that asked for it — may start spend (a billed block, a job, a batch, a campaign, a handoff, another swarm). "
@@ -461,7 +469,8 @@ def submit_refusal(app: AppCtx, agent: Agent, submit: str | None, *, unread: str
                f"submitted by hand ({unread}). While swarm {sid} is open a command is run only once it is read: a job "
                f"submitted from it would bill outside the swarm's budget, the one the user confirmed. {advice}")
     if reason in ("swarm_open", "swarm_main"):
-        return "swarm_open", f"{why} {_way_on(app, sid)} Free login-shape commands still run."
+        way = _way_on(app, sid) if reason == "swarm_open" else _unnamed_way_on(sid)
+        return "swarm_open", f"{why} {way} Free login-shape commands still run."
     nodes = ("Put the work on a node of the swarm: run_shell(node=…) on your own node, which the coordinator gives "
              "with assign_node." if app.reach else
              "Its nodes take work through a server started with HPC_BRIDGE_REACH=1, which this one was started "

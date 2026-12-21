@@ -18,12 +18,15 @@ installed plugin only when that version changes); git tags mark releases.
   The plugin ships the hook (`hooks/agent-stamp.sh` → `hooks/agent_stamp.py`, the standard library under the
   plugin's own Python, failing open): on every call of the plugin's own tools (never a server merely called
   `endpoint`), the main thread's included, in every permission mode, it writes the subagent's `agent_id` (`""` on
-  the main thread) and the session, overwriting anything the model typed; a stamped `main:…` agent is refused, and a harness's `_meta` root wins over a stamped one. Claude Code's main thread stays the implicit agent
+  the main thread) and the session, overwriting anything the model typed (where the hook fails, times out or is
+  absent, a stamp the model typed is trusted: guard rails, not security, D13); a stamped `main:…` agent is refused,
+  and a harness's `_meta` root wins over a stamped one. Claude Code's main thread stays the implicit agent
   (its shell unchanged) with a name, `main:<session>`, on all its calls, so it may coordinate a swarm of its subagents;
   roles go by that name. Codex's root thread (its `threadId` is its `sessionId`) is the main agent too, so a one-agent
   Codex session keeps `sessions/default`. Each subagent now has its own shell and busy guard, side by side. A call
-  whose stamp was missed (the hook failed) is the implicit agent and fails closed: it owns, asks about and ends no
-  swarm; while a swarm a main thread coordinates is open, it is refused billed starts (`swarm_open`). No
+  whose stamp was missed (the hook failed) is the implicit agent and fails closed: it is never counted as a swarm's
+  coordinator or member (a stop on the swarm's own endpoint still lists it, as before), and while a swarm a main
+  thread coordinates is open, it is refused billed starts (`swarm_open`). No
   `permissionDecision` except in auto mode, which refuses a call a hook changed after its review: there `allow` on
   every stamped call. In auto mode, when the plugin's hook runs, Claude Code's own review is skipped for all
   hpc-bridge calls; hpc-bridge's own spend consent and a swarm's confirmation in the user's terminal still apply. The
