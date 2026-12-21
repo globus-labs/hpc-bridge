@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.39 — 2026-12-21 — the swarm, ledger and counterpart review fixes; Intel GPUs via xpu-smi; a sampler on every node; venv_dir; a flat 3 min charge allowance; commands past 128 KiB; a safer issue report
+
 Format change: `ShellOutcome.phase` gains `no_answer` (a swarm node's missed answer, `failed` before).
 
 ### Added
