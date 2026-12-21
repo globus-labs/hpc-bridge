@@ -55,6 +55,19 @@ Review round 2 of #413 (17–20 written failing first against 01a9725b, round 1'
 19. The words are by cause: a login-channel failure at job.sh's write is never blamed on the facility; the install's
     own failure quotes what it said, never "the venv must build" for every cause.
 20. The ceiling's words say another swarm's undecided hold cannot be cancelled and frees at its deadline.
+
+Review round 3 of #413, and the lead's decision on it: the per-cause advice is replaced by ONE next step for every
+failure before the qsub — call again in a minute or two, until the deadline; if it still fails after a few tries, or the
+words above say waiting will not end it, tell the user and cancel — with two causes that need the user first: no Globus
+login (sign in first) and the operator's ceiling (its change). 1, 2, 16, 17 and 19 now pin those words; 21–25 written
+failing first against ffa39f21, round 2's commit:
+21. A login endpoint that takes no work (its check out 15 min: "Waiting may not end it") is never told it clears by
+    itself; the words point it at cancel.
+22. An exchange that answers 503 twice gets the one next step, and the third collect submits once.
+23. A dispatch error at job.sh's write (the real failure_outcome path) is never blamed on the facility.
+24. No Globus login, at the install as at the qsub: the user signs in first, then call again.
+25. M3-1 (on main): a cold, login-expired outcome — its notice capitalised — reads as no login (`jobs._login_words`,
+    case-insensitive), at the qsub too, with the sign-in words whole.
 """
 from __future__ import annotations
 
@@ -91,8 +104,8 @@ def _held(sid: str) -> tuple[list[dict], list[dict]]:
 
 def _left_open(out, sid: str) -> None:
     """A failure before the qsub: refused `not_submitted`, the swarm open and claimable, nothing held, and the answer
-    says so — nothing reached the scheduler, call open_swarm(swarm_id) again, no new confirmation. (Whether it says to
-    cancel depends on the cause: `_said_busy`, and test 16.)"""
+    says so — nothing reached the scheduler, call open_swarm(swarm_id) again, no new confirmation. (Its next step:
+    `_said_again`, or one of the two causes that need the user first.)"""
     assert out.phase == "refused" and out.reason == "not_submitted", out
     assert out.swarm is not None and out.swarm.state == "open", out
     words = " ".join((out.notice or "").split())
@@ -105,13 +118,21 @@ def _left_open(out, sid: str) -> None:
     assert _held(sid) == ([], []), _held(sid)
 
 
-def _said_busy(out, sid: str) -> None:
-    """No answer came (the login check unanswered, a timeout, a lost task): the login node was busy, call again in a
-    minute or two — never that a retry will not fix it, nor to cancel (review round 2 of #413, N1)."""
+UNIFORM = ("in a minute or two, with no new confirmation", "If it still fails after a few tries, or the words above say "
+           "waiting will not end it, tell the user what failed and cancel(")
+
+
+def _said_again(out, sid: str) -> None:
+    """The one next step for every failure before the qsub (the lead's decision after review round 3 of #413): call
+    again in a minute or two, until the deadline; if it still fails after a few tries, or the words above say waiting
+    will not end it, tell the user and cancel. Never a cause's own guess: "clears by itself", "a retry will not fix
+    it", "a retry alone will not change this"."""
     words = " ".join((out.notice or "").split())
-    assert "busy or still coming up" in words and "in a minute or two" in words, words
-    assert "will not fix it" not in words and "will not change this" not in words, words
-    assert f'cancel("{sid}")' not in words, words
+    for said in UNIFORM:
+        assert said in words, (said, words)
+    assert f'cancel("{sid}")' in words, words
+    for never in ("clears by itself", "will not fix it", "will not change this", "busy or still coming up"):
+        assert never not in words, (never, words)
 
 
 async def _submits_once(w, sid: str, signed: int, g) -> None:
@@ -151,7 +172,7 @@ async def test_the_install_coming_back_cold_start_keeps_the_confirmed_swarm_and_
     _left_open(out, sid)
     assert "the counterpart could not be laid down on the login node" in (out.notice or "")
     assert "cold_start" in (out.notice or "") and "21 s" in (out.notice or ""), out.notice   # the outcome's words
-    _said_busy(out, sid)
+    _said_again(out, sid)
     assert _qsubs(w) == []
     assert any(r["id_token"] for r in _rows("swarm_confirm", swarm_id=sid))   # the confirmation is kept
     await _submits_once(w, sid, signed, g)
@@ -225,13 +246,7 @@ async def test_a_failure_before_the_qsub_leaves_the_swarm_open_and_the_retry_sub
     _fail_once(step, w, monkeypatch)
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     _left_open(out, sid)
-    words = " ".join((out.notice or "").split())
-    if step in ("job_sh_unanswered", "qsub_check_unanswered"):   # no answer: busy, call again in a minute or two
-        _said_busy(out, sid)
-    elif step == "venv_build":                                   # the install's own failure: what must change first
-        assert "A retry alone will not change this" in words and f'cancel("{sid}")' in words, words
-    else:                                                        # may clear, may not: again, then tell and cancel
-        assert "If it fails the same way again" in words and f'cancel("{sid}")' in words, words
+    _said_again(out, sid)                                       # one next step, whatever the cause
     assert _qsubs(w) == [], _qsubs(w)
     await _submits_once(w, sid, signed, g)
 
@@ -616,7 +631,8 @@ async def test_a_deadline_that_passes_during_a_collect_closes_the_swarm_and_says
     assert _ledger().swarm(sid)["state"] == "closed" and _qsubs(w) == []
 
 
-async def test_a_failure_a_retry_cannot_fix_says_what_must_change_first(tmp_path, monkeypatch):
+async def test_every_failure_before_the_qsub_gets_one_next_step_but_the_ceiling_names_its_change(tmp_path,
+                                                                                                   monkeypatch):
     import time
 
     from hpc_bridge.ledger import Owner
@@ -624,33 +640,34 @@ async def test_a_failure_a_retry_cannot_fix_says_what_must_change_first(tmp_path
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = await _confirmed(w, g)
-    _fail_once("credential_write", w, monkeypatch)                             # may clear: call again
+    _fail_once("credential_write", w, monkeypatch)                             # an exception: the one next step
     first = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     _left_open(first, sid)
-    assert "If it fails the same way again" in _words(first), first.notice
+    _said_again(first, sid)
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "10")                        # the ceiling: 8 + 5 > 10
     _ledger().add_envelope("env-0000000000ac", facility="aurora-small", account=None, unit="billing units", cap=5.0,
                            deadline=time.time() + 3600, approved_by="another-session", owner=Owner.here())
     ceiling = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     _left_open(ceiling, sid)
     words = _words(ceiling)
-    assert "A retry alone will not change this" in words and "close" in words and "cancel(" in words, words
+    assert "This needs a change first" in words and "close" in words and "cancel(" in words, words
     assert "undecided hold cannot be cancelled" in words, words                # 20: another swarm's F2 hold
+    assert "in a minute or two" not in words, words                            # waiting alone changes nothing
     monkeypatch.delenv("HPC_BRIDGE_ENVELOPE_MAX")
     (w.home / ".pypi_needs_proxy").write_text("")                              # the venv build fails
     import shutil
     shutil.rmtree(w.home / ".hpc-bridge" / "counterpart", ignore_errors=True)
     venv = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     _left_open(venv, sid)
-    assert "A retry alone will not change this" in _words(venv) and "the install must succeed" in _words(venv), \
-        venv.notice
+    assert "the counterpart venv" in _words(venv), venv.notice                 # its own words, quoted…
+    _said_again(venv, sid)                                                     # …and the one next step
     assert _qsubs(w) == []
 
 
 # ---- 17.–20. review round 2 of #413 ----------------------------------------------------------------------------------
 
-async def test_two_cold_starts_in_a_row_are_told_to_wait_never_to_cancel_and_the_third_collect_submits(tmp_path,
-                                                                                                       monkeypatch):
+async def test_two_cold_starts_in_a_row_are_told_to_call_again_in_a_minute_and_the_third_collect_submits(tmp_path,
+                                                                                                          monkeypatch):
     from hpc_bridge import swarm_sched
 
     g = _fake_globus(monkeypatch)
@@ -670,7 +687,7 @@ async def test_two_cold_starts_in_a_row_are_told_to_wait_never_to_cancel_and_the
     for _ in range(2):
         out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
         _left_open(out, sid)
-        _said_busy(out, sid)
+        _said_again(out, sid)                                                  # a wait first, never "will not fix it"
     await _submits_once(w, sid, signed, g)                                     # and the retry did fix it
 
 
@@ -722,7 +739,7 @@ async def test_a_login_channel_failure_at_the_write_is_never_blamed_on_the_facil
     words = _words(out)
     assert "login channel failed" in words, words
     assert "full disk" not in words and "on the facility" not in words, words   # not the facility's
-    assert "If it fails the same way again" in words, words
+    _said_again(out, sid)
 
 
 async def test_an_install_that_cannot_create_its_directory_quotes_that_never_a_venv_build(tmp_path, monkeypatch):
@@ -736,5 +753,179 @@ async def test_an_install_that_cannot_create_its_directory_quotes_that_never_a_v
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     _left_open(out, sid)
     words = _words(out)
-    assert "cannot create" in words and "the install must succeed on the login node first" in words, words
-    assert "venv must build" not in words, words
+    assert "cannot create" in words and "venv must build" not in words, words  # its own words, never a guess
+    _said_again(out, sid)
+
+
+# ---- 21.–25. review round 3 of #413: one next step, two causes that need the user ------------------------------------
+
+def _stuck_login(out_s: float):
+    """What server._cold_answer hands an internal login call while the login endpoint takes no work: a cold_start whose
+    notice is the login check's look-up (`_login_check_notice`, its task pending at the service; synthetic task id)."""
+    from hpc_bridge.models import ShellOutcome
+    from hpc_bridge.notices.block import _login_check_notice
+    from hpc_bridge.runner import CanaryResult
+
+    words = _login_check_notice(CanaryResult(ok=False, service="pending", out_s=out_s,
+                                             task_id="00000000-0000-4000-8000-000000000099"))
+    assert words is not None
+    return ShellOutcome(phase="cold_start", block_state="cold", est_wait_s=60, notice=words)
+
+
+async def test_a_login_endpoint_that_takes_no_work_is_pointed_at_cancel_never_told_it_clears(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_sched
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+
+    async def stuck(app, cmd, session):   # every send: the check out 15 min, unanswered
+        if INSTALL in cmd:
+            return _stuck_login(900.0)
+        raise AssertionError("nothing else reaches the login node before the install")
+
+    monkeypatch.setattr(swarm_sched, "_login_shell", stuck)
+    for _ in range(3):
+        out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+        _left_open(out, sid)
+        assert "Waiting may not end it" in _words(out), out.notice             # its own words, quoted…
+        _said_again(out, sid)                                                  # …and the way out they point to
+    assert _qsubs(w) == []
+
+
+async def test_an_exchange_that_answers_503_twice_gets_the_one_next_step_and_the_third_collect_submits(tmp_path,
+                                                                                                         monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    signed = len(g.sign_ins)
+    w.exchange.mailbox_fails = "the exchange answered 503 Service Unavailable"   # synthetic
+    for _ in range(2):
+        out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+        _left_open(out, sid)
+        assert "503" in _words(out), out.notice
+        _said_again(out, sid)
+    w.exchange.mailbox_fails = None                                            # the exchange is back
+    await _submits_once(w, sid, signed, g)
+
+
+async def test_a_dispatch_error_at_the_write_is_never_blamed_on_the_facility(tmp_path, monkeypatch):
+    import base64
+    import re
+
+    from tests.test_server import _DoneFuture
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    signed = len(g.sign_ins)
+    real_submit = w.login.submit
+    left = [1]
+
+    def decoded(command: str) -> str:
+        return "\n".join([command, *(base64.b64decode(m).decode("utf-8", "replace") for m in
+                                     re.findall(r"printf %s '?([A-Za-z0-9+/=]{8,})'? \| base64", command))])
+
+    def blip(command):   # the write's task: the result stream broke on this machine's side (a network blip)
+        if left and "HPCB_JOB_SH" in decoded(command):
+            left.pop()
+            fut = _DoneFuture(exc=ConnectionError("('Connection aborted.', RemoteDisconnected('closed'))"))
+            w.login.futures.append(fut)
+            return fut
+        return real_submit(command)
+
+    w.login.submit = blip
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    _left_open(out, sid)
+    words = _words(out)
+    assert "Dispatch error: ConnectionError" in words, words
+    assert "full disk" not in words and "on the facility" not in words, words
+    _said_again(out, sid)
+    await _submits_once(w, sid, signed, g)                                     # the very next collect submits
+
+
+def _refused(notice: str):
+    """server._ready_session's answer to an internal call that cannot be sent (nothing handed to a worker)."""
+    from hpc_bridge.models import ShellOutcome
+
+    out = ShellOutcome(phase="failed", block_state="warm", notice=notice)
+    out._sent_nothing = True
+    return out
+
+
+def _said_sign_in(out, sid: str) -> None:
+    words = _words(out)
+    assert "hpc-bridge holds no Globus login that works" in words, words
+    assert "The user must sign in first (" in words and f'then call open_swarm(swarm_id="{sid}") again' in words, words
+    assert "in a minute or two" not in words and "will not fix it" not in words, words
+
+
+async def test_no_globus_login_at_the_install_or_the_qsub_says_the_user_signs_in_first(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_sched
+    from hpc_bridge.login import NO_LOGIN
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    signed = len(g.sign_ins)
+    real, real_qsub = swarm_sched._login_shell, swarm_sched._qsub
+    at_install, at_qsub = [1, 1], [1]                                          # (the install's one resend too)
+
+    async def no_login(app, cmd, session):
+        if INSTALL in cmd and at_install:
+            at_install.pop()
+            return _refused(NO_LOGIN)
+        return await real(app, cmd, session)
+
+    async def qsub_no_login(*a, **kw):
+        if at_qsub:
+            at_qsub.pop()
+            return _refused(NO_LOGIN)
+        return await real_qsub(*a, **kw)
+
+    monkeypatch.setattr(swarm_sched, "_login_shell", no_login)
+    monkeypatch.setattr(swarm_sched, "_qsub", qsub_no_login)
+    first = await _as(w.app, COORD, "open_swarm", swarm_id=sid)               # at the install
+    _left_open(first, sid)
+    _said_sign_in(first, sid)
+    assert "authenticate" in _words(first), first.notice                       # how, in the login's own words
+    second = await _as(w.app, COORD, "open_swarm", swarm_id=sid)              # at the qsub
+    _left_open(second, sid)
+    _said_sign_in(second, sid)
+    assert _qsubs(w) == []
+    await _submits_once(w, sid, signed, g)                                     # signed in: the next collect submits
+
+
+def test_a_cold_login_expired_notice_reads_as_no_login():
+    from hpc_bridge import jobs
+    from hpc_bridge.notices.outcomes import _cold_outcome
+    from hpc_bridge.runner import CanaryResult
+
+    out = _cold_outcome("cold", CanaryResult(ok=False, login_expired=True, error="AuthAPIError (synthetic)"))
+    assert jobs._login_words(out) is not None, out.notice                      # "The stored Globus login…" (capital)
+
+
+async def test_a_cold_login_expired_qsub_says_the_user_signs_in_first_in_whole_words(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_sched
+    from hpc_bridge.notices.outcomes import _cold_outcome
+    from hpc_bridge.runner import CanaryResult
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    real_qsub = swarm_sched._qsub
+    once = [1]
+
+    async def expired(*a, **kw):   # server._cold_answer's outcome after a check Globus Auth refused
+        if once:
+            once.pop()
+            out = _cold_outcome("cold", CanaryResult(ok=False, login_expired=True, error="AuthAPIError (synthetic)"))
+            out._sent_nothing = True
+            return out
+        return await real_qsub(*a, **kw)
+
+    monkeypatch.setattr(swarm_sched, "_qsub", expired)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    _left_open(out, sid)
+    _said_sign_in(out, sid)
+    assert "authenticate(force=True), give the user its link, then retry" in _words(out), out.notice   # whole

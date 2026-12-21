@@ -91,12 +91,19 @@ installed plugin only when that version changes); git tags mark releases.
   install presumed lost is let go of (its handle dropped), so the next collect sends it again rather than answering
   the same for ever; a collect its client cancels mid-submit (Esc, a per-call timeout: `CancelledError`) releases the
   claim before re-raising, where the loop had closed the swarm ("its job never reached the scheduler"); a deadline
-  that passes during the collect closes the swarm and says so. The answer's next step is by cause (review round 2):
-  no answer (the login check unanswered, a timeout, a lost worker or task) — the login node was busy or still coming
-  up, call again in a minute or two, never "cancel"; a failure a retry cannot fix (the ceiling — another swarm's
-  undecided hold frees only at its deadline —, the install's own failure, quoted, a write the facility refused, no
-  Globus login) — what must change first, or cancel; anything else — call again, and if it fails the same way, tell
-  the user and cancel. A ledger that fails the release while a cancel propagates never replaces the cancel.
+  that passes during the collect closes the swarm and says so. The answer's next step is ONE rule for every failure
+  before the qsub (the lead's decision after review round 3: three rounds of advice chosen per cause had each misread
+  some cause): what failed, in its own words; then "call open_swarm(swarm_id) again in a minute or two, until the
+  deadline; if it still fails after a few tries, or the words above say waiting will not end it, tell the user what
+  failed and cancel". Two causes need the user first, and say so: no Globus login, at any step (the user signs in
+  first, then call again), and the operator's ceiling (what must change; another swarm's undecided hold cannot be
+  cancelled and frees at its deadline). A ledger that fails the release while a cancel propagates never replaces the
+  cancel.
+- **A cold login shape's expired login reads as an expired login** (PR #413 review round 3, M3-1; proof
+  `tests/test_swarm_presubmit_20261220.py`). Old → new: `jobs._login_words` matched `LOGIN_EXPIRED` case-sensitively,
+  and the cold login shape's notice says it capitalised at the head of a sentence ("The stored Globus login no longer
+  works…"), so submit_job's job.sh write answered it as some other refusal and a swarm's qsub as a failure to retry →
+  compared case-insensitively: both answer it as a missing login, with how to sign in.
 - **An undecided swarm submit keeps its worst case held until the sweep decides** (RV4's F2, the ledger review of
   2026-12-20; vault `Modules/swarm_sched.md`, `Modules/ledger.md`; proof `tests/test_swarm_presubmit_20261220.py`).
   Old → new: a qsub that answered no job id while no job of its name was listed closed the swarm with its job
