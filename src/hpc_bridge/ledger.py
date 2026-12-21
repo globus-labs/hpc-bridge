@@ -2232,6 +2232,19 @@ class Ledger:
                       "heartbeat = ? where id = ?", (owner.host, owner.pid, owner.started, now, swarm_id))
             return "claimed"
 
+    def close_unsubmitted(self, swarm_id: str, *, reason: str, now: float | None = None) -> bool:
+        """A swarm with no job yet — asked for (`requested`), or confirmed and not submitted (`open`, no job id) —
+        closed in ONE BEGIN IMMEDIATE transaction, only while it still has none (a collect that claimed it meanwhile is
+        that submit's to settle, and the stop asks about it as a swarm whose job can bill). True when it closed it.
+        For a stop of its endpoint: nothing more starts there (PR #413 review round 4, P2)."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            r = c.execute("select state, job_id from swarm where id = ?", (swarm_id,)).fetchone()
+            if r is None or r["state"] not in ("requested", "open") or r["job_id"]:
+                return False
+            self._close_swarm(c, swarm_id, reason, at)
+            return True
+
     def release_swarm_submit(self, swarm_id: str) -> bool:
         """A claimed submit that sent nothing to the scheduler (its qsub was never sent: swarm_sched `_not_sent`),
         released in ONE BEGIN IMMEDIATE transaction: the swarm stays open, its submit claimable again (job_id cleared,

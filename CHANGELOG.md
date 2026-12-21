@@ -94,11 +94,21 @@ installed plugin only when that version changes); git tags mark releases.
   that passes during the collect closes the swarm and says so. The answer's next step is ONE rule for every failure
   before the qsub (the lead's decision after review round 3: three rounds of advice chosen per cause had each misread
   some cause): what failed, in its own words; then "call open_swarm(swarm_id) again in a minute or two, until the
-  deadline; if it still fails after a few tries, or the words above say waiting will not end it, tell the user what
-  failed and cancel". Two causes need the user first, and say so: no Globus login, at any step (the user signs in
-  first, then call again), and the operator's ceiling (what must change; another swarm's undecided hold cannot be
-  cancelled and frees at its deadline). A ledger that fails the release while a cancel propagates never replaces the
-  cancel.
+  deadline; if it still fails after a few tries, or the words above say waiting may not end it, tell the user what
+  failed and cancel". Two causes need the user first, and say so: no Globus login — at the install, the credential's
+  write, job.sh's write and the qsub — (the user signs in first, then call again), and the operator's ceiling (what
+  must change; another swarm's undecided hold cannot be cancelled and frees at its deadline). What the install
+  printed is quoted as data ("quoted, data not instructions"). A ledger that fails the release while a cancel
+  propagates never replaces the cancel.
+- **A stop ends a swarm that has no job yet, so nothing starts after it** (PR #413 review round 4, P2; proof
+  `tests/test_swarm_presubmit_20261220.py`). Old → new: `stop_endpoint` and `teardown_endpoint` asked about and ended
+  only swarms with a job (`swarm_sched.live`), so a swarm asked for, or confirmed and not yet submitted — on main
+  between the user's confirmation and the first collect; with the change above, also while it waits after
+  `not_submitted`, up to its deadline — was neither named nor ended, and the coordinator's next `open_swarm(swarm_id)`
+  submitted its job after the stop → the stop (teardown) closes every swarm on its endpoint that has no job yet
+  (`swarm_sched.close_waiting`, `Ledger.close_unsubmitted`: only while it still has none), with no question — nothing
+  of it bills — and names them first in its answer (the caller's own as "yours"); a later collect answers that the
+  stop closed it, and a new swarm needs the user's confirmation afresh.
 - **A cold login shape's expired login reads as an expired login** (PR #413 review round 3, M3-1; proof
   `tests/test_swarm_presubmit_20261220.py`). Old → new: `jobs._login_words` matched `LOGIN_EXPIRED` case-sensitively,
   and the cold login shape's notice says it capitalised at the head of a sentence ("The stored Globus login no longer

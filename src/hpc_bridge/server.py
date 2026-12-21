@@ -2784,6 +2784,17 @@ def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: 
     return st
 
 
+def _after_waiting(st: EndpointStatus, rows: list[dict], agent: Agent, op: str) -> EndpointStatus:
+    """The stop's or teardown's answer with the swarms it closed that had no job yet (`swarm_sched.close_waiting`):
+    named first — the caller's own as its own — and listed in `swarms`. Nothing of them billed, so the status stands."""
+    if not rows:
+        return st
+    ids = {r["id"] for r in rows}
+    st.swarms = [swarm_sched.info_of(r) for r in rows] + [s for s in (st.swarms or []) if s.swarm_id not in ids]
+    st.notice = f"{swarm_sched.closed_waiting_words(rows, agent, op)} {st.notice or ''}".strip()
+    return st
+
+
 # The kinds of billing work a stop and a teardown ask about, in the tools' argument order, and what each answer can be:
 # THE one list of them (every reader of a kind goes through `_stop_question`). A teardown ends a handoff's pool and a
 # campaign's with the endpoint, so it takes only "cancel" for those (it asks again on anything else; stop_endpoint is
@@ -3041,6 +3052,8 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
                     return q
                 if kept or cancelled or short:
                     cold = _after_swarms(app, cold, kept, cancelled, short, agent)
+                cold = _after_waiting(cold, swarm_sched.close_waiting(app, earlier.stop_endpoints(app), "stop"), agent,
+                                      "stop")
             # the session's own detached blocks, too — but never while the answer only ASKS: that stop pauses batches
             # (review round 2: a question had changed state)
             if (cold.status != "needs_confirmation" and not _has_login_shape(app) and warmth._prune_left(app)):
@@ -3058,8 +3071,10 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
             return q
         if (moved := _stop_moved(app)) is not None:
             return moved
+        waiting = swarm_sched.close_waiting(app, {eid} if eid else set(), "stop")   # nothing more starts there
         st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
-        return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
+        st = _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
+        return _after_waiting(st, waiting, agent, "stop")
 
 
 def _in_flight_status(app: AppCtx, exc: jobmode.CallInFlight | jobmode.InFlight, done: str) -> EndpointStatus:
@@ -4079,8 +4094,10 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | N
     if q is not None:
         return q   # a swarm that turned up since the ask: nothing has been done yet
     act.settled = {r["id"] for r in kept + cancelled}
+    waiting = swarm_sched.close_waiting(app, {act.eid}, "teardown")   # nothing more starts there
     st = await _teardown_endpoint_rest(app, jobs, handoffs, campaigns, act=act)
-    return _after_swarms(app, st, kept, cancelled) if (kept or cancelled) else st
+    st = _after_swarms(app, st, kept, cancelled) if (kept or cancelled) else st
+    return _after_waiting(st, waiting, agent, "teardown")
 
 
 TEARDOWN_ACT_S = 180.0   # what a teardown does before it claims its endpoint (its cancels and their waits), at most:
