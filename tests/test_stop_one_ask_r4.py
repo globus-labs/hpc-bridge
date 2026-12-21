@@ -81,7 +81,6 @@ def _releases(monkeypatch, *, main: str = _FAILED, scoped: str | None = None) ->
 
 # ---- A. a kept campaign never makes the release refuse, and a release that did not go spares nothing --------------
 
-@pytest.mark.slow
 async def test_red_a_a_hung_swarm_end_never_leaves_the_sessions_block_billing(world, monkeypatch):  # noqa: F811
     app = world.app
     sess_job, sproc = _session_block(world)
@@ -116,7 +115,6 @@ async def test_red_a_a_keep_scope_that_finds_no_user_endpoint_spares_nothing(wor
         sproc.kill()
 
 
-@pytest.mark.slow
 async def test_pin_a_a_kept_campaigns_pool_is_spared_whether_or_not_it_was_read(world, monkeypatch):  # noqa: F811
     """Holds on f0e2deb (its read times out, and the block request keeps the pool); fails if a campaign not read
     spared nothing — the reviewer's first remedy, which would cancel a running pool the user kept."""
@@ -139,7 +137,6 @@ async def test_pin_a_a_kept_campaigns_pool_is_spared_whether_or_not_it_was_read(
         sproc.kill()
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("kind", ["campaigns", "handoffs"])
 async def test_red_a_a_release_that_did_not_go_never_says_what_it_kept_was_spared_by_it(world, monkeypatch,  # noqa: F811
                                                                                         kind):
@@ -234,7 +231,6 @@ async def test_red_c_a_cold_stops_budget_starts_after_its_setup(monkeypatch):
     assert took < 6.0 + budget + 2.0, f"the stop took {took:.1f} s"
 
 
-@pytest.mark.slow
 async def test_red_c_a_cold_stops_setup_is_bounded_and_what_it_did_not_reach_is_named(monkeypatch):
     monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 1.0, raising=False)
     s2, sent = await _cold(monkeypatch, setup_s=30.0)
@@ -247,7 +243,6 @@ async def test_red_c_a_cold_stops_setup_is_bounded_and_what_it_did_not_reach_is_
     assert not any("scancel" in c for c in sent), sent
 
 
-@pytest.mark.slow
 async def test_red_c_a_cold_stop_waits_for_the_sessions_lock_only_within_its_setup(monkeypatch):
     monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 1.0, raising=False)
     s2, sent = await _cold(monkeypatch, setup_s=0.0)
@@ -277,7 +272,6 @@ def test_red_c_the_cold_setup_and_the_budget_fit_one_client_tool_call():
 
 # ---- D. a cancel cut short names every job of ours that can still bill ------------------------------------------
 
-@pytest.mark.slow
 async def test_red_d_a_cancel_cut_short_names_the_jobs_no_cancel_here_reaches(world, monkeypatch):  # noqa: F811
     app = world.app
     _running(world)
@@ -329,7 +323,6 @@ def test_pin_e_of_several_records_a_refusal_names_the_latest_whatever_their_orde
 
 # ---- F. a refused stop says what it did to each campaign ----------------------------------------------------------
 
-@pytest.mark.slow
 async def test_red_f_a_refused_stop_never_says_it_paused_a_campaign_already_aborting(world, monkeypatch):  # noqa: F811
     c, _b = await _with_rows(world, 2)
     Ledger.open().update_campaign(c.campaign_id, state="aborting")

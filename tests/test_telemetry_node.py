@@ -313,7 +313,6 @@ def test_while_an_abandoned_nvidia_smi_lives_no_other_starts_however_many_back_o
     assert len(calls) == 2
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(sys.platform == "win32", reason="a POSIX child")
 def test_a_real_child_that_a_kill_does_not_end_is_launched_once(tmp_path, monkeypatch):
     """F1 with a REAL child process (this interpreter, sleeping) whose kill is made to do nothing, as for a process
@@ -404,7 +403,6 @@ async def test_with_every_sample_thread_stuck_the_next_sample_is_unknown_at_once
         _no_sample_threads()
 
 
-@pytest.mark.slow
 async def test_an_nvidia_smi_that_never_returns_holds_up_nothing_else(tmp_path, monkeypatch):
     """A wedged GPU: nvidia-smi never returns, past every bound (the stub's `forever`: worse than a real Popen). The
     one thread running it is lost; every later sample says `gpu` unknown at once instead of queueing behind it; no

@@ -129,7 +129,6 @@ def test_two_installs_of_other_builds_at_once_never_leave_venv_without_its_pytho
 
 # ---- 2. a build out of use is kept KEEP_BUILD_DAYS ----------------------------------------------------------------------
 
-@pytest.mark.slow
 def test_a_third_build_keeps_a_build_a_running_steward_may_be_pinned_to(tmp_path, monkeypatch):
     """The reviewer's R1: X, then Y, then Z. A steward (or the node's shared process) started under X runs on, pinned
     to venv-X: X stays until it has been out of use KEEP_BUILD_DAYS."""
@@ -144,7 +143,6 @@ def test_a_third_build_keeps_a_build_a_running_steward_may_be_pinned_to(tmp_path
     assert set(builds) <= set(_builds(d)) and (d / "venv-0").exists()   # nothing out of use for a week yet
 
 
-@pytest.mark.slow
 def test_a_build_out_of_use_for_a_week_is_pruned_by_a_later_switch(tmp_path, monkeypatch):
     home, env = _home(tmp_path)
     d = _as_0_1_36_left_it(home)
@@ -160,7 +158,6 @@ def test_a_build_out_of_use_for_a_week_is_pruned_by_a_later_switch(tmp_path, mon
     assert _builds(d) == sorted([builds[1], builds[2], node_install.venv_dir()])
 
 
-@pytest.mark.slow
 def test_the_switch_marks_when_the_build_before_went_out_of_use(tmp_path, monkeypatch):
     """A build's age is counted from when the link left it, not from when it was built: a build in use for a month,
     replaced today, is kept another KEEP_BUILD_DAYS."""
@@ -195,7 +192,6 @@ exec /bin/rm "$@"
 """
 
 
-@pytest.mark.slow
 def test_a_prune_cut_short_never_leaves_a_build_marked_whole(tmp_path, monkeypatch):
     home, env = _home(tmp_path)
     d = _as_0_1_36_left_it(home)

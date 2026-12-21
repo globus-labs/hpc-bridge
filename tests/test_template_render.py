@@ -266,7 +266,6 @@ def test_a_template_that_does_not_render_for_its_config_is_refused_naming_why(te
     assert e.value.reason == want and cause in e.value.notice, e.value.notice
 
 
-@pytest.mark.slow
 def test_a_value_built_from_what_only_the_endpoint_knows_is_unread_and_elsewhere_ignored():
     """A walltime from the endpoint's environment cannot be told here (the terms refuse it as unbounded); a worker_init
     built from the client's SDK version (Anvil's template does that) leaves every figure readable."""
@@ -290,7 +289,6 @@ def test_a_key_is_read_where_parsl_reads_it():
     assert facts_of(_tmpl(top="max_blocks: 10\n"), {**WIRE, "max_blocks": 2})["max_blocks"] == 2
 
 
-@pytest.mark.slow
 async def test_a_campaign_pool_counts_the_drain_period_its_template_renders(tmp_path, monkeypatch):
     """A facility template that fixes its own drain_period (a literal it does not take from the config) drains every
     busy block that long after it starts: the pool's terms count it — on a queue with a minimum charge a shorter life

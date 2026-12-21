@@ -89,7 +89,6 @@ async def test_the_terms_say_the_deadline_counts_from_the_sign_in_queue_wait_inc
     assert "no room past the walltime: any queue wait cuts the job short" in _flat(tight.notice), tight.notice
 
 
-@pytest.mark.slow
 async def test_while_queued_status_says_what_the_job_would_get_once_its_deadline_is_within_its_walltime(
         tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
@@ -115,7 +114,6 @@ async def test_while_queued_status_says_what_the_job_would_get_once_its_deadline
 # 2. Two spend figures: each named, with its source
 # ================================================================================================================
 
-@pytest.mark.slow
 async def test_the_status_names_both_spend_figures_each_with_its_source(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -167,7 +165,6 @@ def test_the_bill_s_words_never_give_two_unexplained_numbers():
 # 3. A node given back: said as given back, never as the swarm `down`
 # ================================================================================================================
 
-@pytest.mark.slow
 async def test_a_node_given_back_is_said_as_given_back_never_as_the_swarm_down(tmp_path, monkeypatch):
     from hpc_bridge import display
     from hpc_bridge.models import CancelResult
@@ -228,7 +225,6 @@ def test_a_retired_node_s_headline_follows_its_swarm():
 # 4. per_agent_max names every handle the worker holds
 # ================================================================================================================
 
-@pytest.mark.slow
 async def test_per_agent_max_names_every_handle_the_worker_holds(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -245,7 +241,6 @@ async def test_per_agent_max_names_every_handle_the_worker_holds(tmp_path, monke
 # 5. poll_task's wait on a node's command: capped, and said
 # ================================================================================================================
 
-@pytest.mark.slow
 async def test_a_node_poll_s_wait_is_cut_at_the_node_s_cap_and_the_answer_says_so(tmp_path, monkeypatch):
     from hpc_bridge import counterpart, server, swarm_nodes
 
@@ -277,7 +272,6 @@ async def test_a_node_poll_s_wait_is_cut_at_the_node_s_cap_and_the_answer_says_s
 # 7. The counterparts' billed start-up, said
 # ================================================================================================================
 
-@pytest.mark.slow
 async def test_the_counterparts_start_up_is_said_in_the_terms_assign_node_and_cold_start(tmp_path, monkeypatch):
     from hpc_bridge import swarm_sched
 
@@ -391,7 +385,6 @@ def _patient(monkeypatch) -> None:
         monkeypatch.setattr(mod, "CALL_TIMEOUT_S", 10.0)
 
 
-@pytest.mark.slow
 async def test_a_give_back_never_frees_a_node_whose_work_could_not_be_read(tmp_path, monkeypatch):
     """The reviewer's scenario: a worker's detached `train.py` is stuck in a GPU-driver call. The give-back's node read
     answered running 0, unread 1; hpc-bridge read 0, sent a reset (which kills nothing it cannot read), freed the node,
@@ -432,7 +425,6 @@ async def test_a_give_back_never_frees_a_node_whose_work_could_not_be_read(tmp_p
         _reset_all(w)
 
 
-@pytest.mark.slow
 async def test_a_swarm_s_drain_never_ends_its_job_at_once_while_a_node_s_work_could_not_be_read(tmp_path,
                                                                                                 monkeypatch):
     """A drain with nothing running ends the job at once (nothing to checkpoint). A node whose work could not be read
@@ -457,7 +449,6 @@ async def test_a_swarm_s_drain_never_ends_its_job_at_once_while_a_node_s_work_co
         _reset_all(w)
 
 
-@pytest.mark.slow
 async def test_a_draining_give_back_says_what_was_actually_sent(tmp_path, monkeypatch):
     """Review round 2 of #405: the draining answer said "TERM, then a kill after the grace" for every draining
     give-back — an abort sends no TERM, nor does a drain whose node read nothing running but whose reset left work it
@@ -485,7 +476,6 @@ async def test_a_draining_give_back_says_what_was_actually_sent(tmp_path, monkey
         _reset_all(w)
 
 
-@pytest.mark.slow
 async def test_a_lost_node_heard_again_is_free_only_with_nothing_of_it_running(tmp_path, monkeypatch):
     """Review round 2 of #405 (pre-existing): a draining node — its holder gone, its command ignoring TERM — went
     silent (`lost`), and when its counterpart answered again the renewal made it `free` (no holder), whatever ran
@@ -531,7 +521,6 @@ def _settle(pred, s: float = 10.0) -> bool:
     return pred()
 
 
-@pytest.mark.slow
 def test_the_server_imports_where_posix_only_signals_do_not_exist():
     """Windows has no SIGUSR1/SIGUSR2/SIGHUP/SIGKILL/SIGCONT. The node program (counterpart.py) names them in its signal
     table, so the server must never import it at start: an import of it from swarm_nodes crashed the server's boot on

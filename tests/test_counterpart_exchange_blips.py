@@ -250,7 +250,6 @@ async def test_a_lead_that_starts_during_an_exchange_outage_waits_it_out_past_it
             await runner.cleanup()
 
 
-@pytest.mark.slow
 async def test_a_lead_whose_exchange_stays_unreachable_gives_up_at_its_dead_man_time(tmp_path):
     """The bound: an exchange unreachable for the whole dead-man time (3 s here) ends the lead at about that time, as
     its dead-man switch would — never sooner, never much later."""
@@ -293,7 +292,6 @@ async def test_a_node_started_past_its_deadline_never_waits_out_an_outage(tmp_pa
         await run.close()
 
 
-@pytest.mark.slow
 async def test_a_node_whose_deadline_passes_during_a_start_up_outage_ends_near_its_deadline(tmp_path):
     """C1 too: the deadline 3 s away and the dead-man 25 s, it gave up at 26.3 s; it ends near its deadline."""
     run = Run(tmp_path, _refusing_url(), dead_man_s=25, deadline=time.time() + 3,
@@ -426,7 +424,6 @@ async def test_an_outage_beginning_at_the_runtimes_start_never_ends_the_lead(tmp
 
 # ---- (2) an unplanned end kills the node's commands -----------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_counterpart_whose_runtime_ends_unplanned_leaves_no_command_running(tmp_path):
     """A NON-lead (node 1) whose Runtime ends unplanned — here the exchange answers its listen with 404, the mailbox
     gone; a credential refused or a loop that raises end it the same way — exited without its wind-down: the command it
@@ -489,7 +486,6 @@ async def test_its_own_end_while_the_exchange_is_down_still_ends_the_lead_prompt
 
 # ---- (4) a node reached over ssh starts its commands with the default dispositions ---------------------------------
 
-@pytest.mark.slow
 async def test_a_counterpart_started_by_the_ssh_launch_line_starts_commands_with_hangups_at_their_defaults(tmp_path):
     """PBS's launcher (swarm_sched.LAUNCHERS "ssh") runs `sh -c 'nohup <counterpart> … &'` on each other node: HUP, INT
     and QUIT ignored, and every command there started so. Run through that remote part (its log kept for the test): a

@@ -53,7 +53,6 @@ EID_B = "0b0b0b0b-1111-4222-8333-444455556666"
 
 # ---- 1. (S5) a job that never started bills nothing ----------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_swarm_cancelled_while_queued_on_a_minimum_charge_queue_bills_nothing(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from hpc_bridge.ledger import Ledger
@@ -113,7 +112,6 @@ def test_the_meter_bills_a_pbs_job_that_started_its_minimum_and_one_that_never_d
 
 # ---- 2. (B1) the live bill is never below the time run -----------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_the_first_status_after_a_laptops_sleep_counts_the_hours_slept(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from tests.swarm_world import new_server
@@ -133,7 +131,6 @@ async def test_the_first_status_after_a_laptops_sleep_counts_the_hours_slept(tmp
     assert st.swarm.billed_node_hours == pytest.approx(2 * 5.5, abs=0.01), st.swarm   # 2 nodes × 5.5 h, never 1
 
 
-@pytest.mark.slow
 async def test_between_two_looks_the_live_bill_counts_to_now(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from tests.test_swarm_phase3 import _running
@@ -154,7 +151,6 @@ async def test_between_two_looks_the_live_bill_counts_to_now(tmp_path, monkeypat
 
 # ---- 3. (S2) C1 through the whole collect ------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_rebind_while_the_counterpart_installs_sends_nothing_anywhere(tmp_path, monkeypatch):
     from hpc_bridge import swarm_sched
     from hpc_bridge.ledger import Ledger
@@ -192,7 +188,6 @@ async def test_a_rebind_while_the_counterpart_installs_sends_nothing_anywhere(tm
 
 # ---- 4. (S3) a stop's own swarms are its caller's ------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_single_agent_whose_loop_took_a_swarm_over_neither_asks_about_it_nor_ends_it(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
     from hpc_bridge.ledger import Ledger
@@ -218,7 +213,6 @@ async def test_a_single_agent_whose_loop_took_a_swarm_over_neither_asks_about_it
 
 # ---- 5. (S4) Jobs mode's cancel: only its own, where it is -------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_swarms_job_is_never_cancelled_through_jobs_mode(tmp_path, monkeypatch):
     from hpc_bridge.ledger import Ledger
     from tests.test_swarm_phase2 import W1
@@ -279,7 +273,6 @@ async def _twenty_minutes(w, app, sid) -> list:
     return [c for c in w.exchange.calls if c[1] == "renew"]
 
 
-@pytest.mark.slow
 async def test_a_login_outage_from_before_the_start_never_lets_the_dead_man_end_the_job(tmp_path, monkeypatch):
     from tests.swarm_world import HOSTS
 
@@ -295,7 +288,6 @@ async def test_a_login_outage_from_before_the_start_never_lets_the_dead_man_end_
     assert swarm_job(w)["state"] == "RUNNING"
 
 
-@pytest.mark.slow
 async def test_a_new_process_hears_the_started_messages_its_dead_predecessor_never_read(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from tests.swarm_world import HOSTS, new_server
@@ -318,7 +310,6 @@ async def test_a_new_process_hears_the_started_messages_its_dead_predecessor_nev
 REQUIRED_0128 = ("--swarm", "--job", "--node", "--dir", "--dead-man-s", "--deadline", "--mailbox", "--native")
 
 
-@pytest.mark.slow
 async def test_the_job_script_and_the_counterpart_work_with_an_earlier_build_both_ways(tmp_path, monkeypatch):
     import re
     import shlex
@@ -343,7 +334,6 @@ async def test_the_job_script_and_the_counterpart_work_with_an_earlier_build_bot
 
 # ---- 7. (M1) a re-ask through a new endpoint is a new swarm -------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_the_same_request_through_a_new_endpoint_on_the_same_facility_is_a_new_swarm(tmp_path, monkeypatch):
     from tests.test_swarm_phase2 import _user_confirms
     from tests.test_swarm_phase3 import SHARED
@@ -362,7 +352,6 @@ async def test_the_same_request_through_a_new_endpoint_on_the_same_facility_is_a
 
 # ---- 8. (M2) a submit through a substitution or a function --------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_node_refuses_a_submit_through_a_substitution_or_a_function(tmp_path, monkeypatch):
     from tests.test_swarm_phase2 import W1
     from tests.test_swarm_phase3 import _assign, _on, _running
@@ -420,7 +409,6 @@ async def test_the_confirm_command_carries_the_servers_exchange_settings(tmp_pat
 
 # ---- 10. coverage --------------------------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_status_bills_a_job_listed_ended_with_no_used_walltime_its_start_to_end(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from tests.test_swarm_phase3 import _running
@@ -450,7 +438,6 @@ async def test_on_a_network_filesystem_with_a_ledger_already_there_the_stop_stil
     assert st.status in ("down", "draining"), st
 
 
-@pytest.mark.slow
 async def test_jobs_modes_tick_reads_the_facilitys_other_jobs_and_leaves_the_swarms(tmp_path, monkeypatch):
     from hpc_bridge import batch, jobs
     from hpc_bridge.ledger import Ledger

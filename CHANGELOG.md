@@ -8,11 +8,12 @@ installed plugin only when that version changes); git tags mark releases.
 ### Changed
 
 - **A fast unit-test loop: `python -m pytest -m "not slow" -q -n auto`** (consolidation Stage 1, PR 0.0; vault
-  `Planned/Consolidation blueprint 2026-12.md`). A `slow` marker (pyproject's `markers`) is on the 1,393 test functions
-  (1,673 of 9,342 items) that took 0.5 s or more in a full `-n auto` run: real bash, subprocesses, real waits. Measured
-  on an 18-core Mac: the full run 257–285 s; the fast loop about 45 s with 82% of the tests (the time is spread across
-  the fake-world tests, each a few dozen real bash and Python processes, so no small set of tests makes it faster:
-  marking those of 2 s or more gives 148 s, of 1 s or more 86 s). CI runs both halves (`-m "not slow"`, then
+  `Planned/Consolidation blueprint 2026-12.md`). A `slow` marker (pyproject's `markers`) is on the 143 test functions
+  (161 of 9,342 items) that took 3 s or more in a full `-n auto` run and still 1 s or more with 4 workers: real bash,
+  subprocesses, multi-second waits. The fast loop keeps 98.3% of the tests. Measured on an 18-core Mac: the full run
+  257–285 s, the fast loop 203 s, the slow tests 149 s. The rest of the time is spread across the fake-world tests (each
+  a few dozen real bash and Python processes): leaving out every test of 1 s or more gave 86 s, of 0.5 s or more about
+  45 s. CI runs both halves (`-m "not slow"`, then
   `-m slow`, which runs even when the first failed), so it runs every test as before; the stewards-off and
   telemetry-off legs still run the whole tier. The two tests of job.sh's 15 s wait for a steward that never reports
   bound it at 2 s for the test (`jobs.STEWARD_WAIT_S`, written into the script when it is rendered: 18 s and 16 s → 3 s

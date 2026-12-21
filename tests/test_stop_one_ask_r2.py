@@ -80,7 +80,6 @@ def _live_handoffs(app) -> list[str]:
 
 # ---- N1. a handoff is ended only by a teardown that goes, or named as ended ---------------------------------------------
 
-@pytest.mark.slow
 async def test_red_n1_a_teardown_not_done_never_ends_the_handoff(world, monkeypatch):  # noqa: F811
     app = world.app
     _running(world)
@@ -115,7 +114,6 @@ async def test_red_n1b_a_rebind_at_the_lock_names_the_handoff_it_ended(world, mo
 
 # ---- N2. a re-bind while the teardown acts: nothing of the endpoint bound now is touched ----------------------------
 
-@pytest.mark.slow
 async def test_red_n2_a_rebind_during_the_cancel_aborts_nothing_of_the_new_endpoint(world, monkeypatch):  # noqa: F811
     app = world.app
     c, _b = await _with_rows(world, 4)                        # a campaign on CAMP_EID
@@ -371,7 +369,6 @@ async def test_red_c_another_facilitys_job_is_named_with_its_way_out_and_never_l
         assert "not in this stop's question" not in st.notice, st.notice
 
 
-@pytest.mark.slow
 async def test_red_c2_the_stops_question_offers_cancel_only_for_what_it_can_cancel(world):  # noqa: F811
     app = world.app
     native = _running(world)
@@ -385,7 +382,6 @@ async def test_red_c2_the_stops_question_offers_cancel_only_for_what_it_can_canc
     assert "still counted" in st.notice and "until it says down" not in st.notice, st.notice
 
 
-@pytest.mark.slow
 async def test_red_c3_a_stop_whose_cancel_was_refused_says_why_and_spend_is_not_stopped(world, monkeypatch):  # noqa: F811
     app = world.app
     a = _running(world)
@@ -403,7 +399,6 @@ def test_red_budget_a_stop_fits_one_client_tool_call():
     assert server.STOP_PRE_S + config.STOP_CALL_BUDGET_S + server.STOP_AFTER_S <= server.STOP_BUDGET_S < 300.0
 
 
-@pytest.mark.slow
 async def test_red_budget_the_stops_ask_reads_within_its_one_budget(world, monkeypatch):  # noqa: F811
     _running(world)
     monkeypatch.setattr(server, "STOP_PRE_S", 1.0, raising=False)

@@ -93,7 +93,6 @@ async def test_a_token_that_cannot_reach_the_next_rotation_is_still_token_short(
     assert short.mailbox is not None   # (it covers a short job, as before)
 
 
-@pytest.mark.slow
 async def test_the_ssh_rotation_rewrites_the_credential_while_a_record_is_open_and_stops_when_none_is(ssh,
                                                                                                     monkeypatch):
     n = [0]
@@ -125,7 +124,6 @@ async def test_the_ssh_rotation_rewrites_the_credential_while_a_record_is_open_a
     assert await stewards.rotate(ssh.app) == "none"                        # nothing open: the loop ends
 
 
-@pytest.mark.slow
 async def test_a_restarted_server_rotates_at_its_first_look(ssh, monkeypatch):
     """This process wrote nothing on that home yet (a restart: an earlier process's records still open): due."""
     out = await _submit(ssh.app)
@@ -196,7 +194,6 @@ async def test_a_facility_session_block_outliving_the_token_gets_a_steward_but_a
     assert pool == stewards.Placement(None, "token_short")
 
 
-@pytest.mark.slow
 async def test_a_facility_rotation_rides_right_behind_the_blocks_answer_to_a_command(monkeypatch, hub, no_login):
     from hpc_bridge.server import _run_shell
 
@@ -228,7 +225,6 @@ async def test_a_facility_rotation_rides_right_behind_the_blocks_answer_to_a_com
     assert stewards.lay_down_done(app, eid, str(rt.block.job))
 
 
-@pytest.mark.slow
 async def test_a_facility_rotation_never_goes_later_than_its_ride_nor_onto_a_busy_block(monkeypatch, hub, no_login):
     from hpc_bridge.server import _run_shell
 
@@ -673,7 +669,6 @@ def test_an_attach_imports_no_academy_before_it_carries_the_node_process(tmp_pat
         batch.kill()
 
 
-@pytest.mark.slow
 async def test_a_facility_block_outliving_the_token_is_laid_down_by_the_rotations_cover(monkeypatch, hub, no_login):
     """Review round 1, #2: a 50 h facility session block got its mailbox (`_cover`) but its lay-down — the only writer
     of its credential and its job's `laid` marker — still asked walltime + 1 h: token_short, so its steward waited
@@ -692,7 +687,6 @@ async def test_a_facility_block_outliving_the_token_is_laid_down_by_the_rotation
     assert fn is counterpart.lay_down and args[5] == stewards.LAID          # the marker its steward waits for
 
 
-@pytest.mark.slow
 async def test_a_rides_deadline_is_counted_from_the_blocks_answer_and_a_cut_refresh_lands_for_the_next(monkeypatch,
                                                                                                     hub):
     """Review round 1, #3: the ride's 10 s were counted after the token's refresh (up to 30 s), so a rotation could
@@ -1028,7 +1022,6 @@ def test_a_steward_whose_agent_is_not_up_ends_at_once_when_its_job_script_is_gon
     assert got == ["USR2"]
 
 
-@pytest.mark.slow
 async def test_an_agent_is_in_its_slot_only_once_its_report_loop_runs(tmp_path, monkeypatch):
     """Up = its `report` loop started (where the signal handlers went before step 6): built, or registered and its
     Runtime still starting, it is not in the slot, so a job script gone meanwhile ends the steward at once."""

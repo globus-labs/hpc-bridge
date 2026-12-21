@@ -198,7 +198,6 @@ def test_a_failed_commit_rolls_back_and_the_ledger_goes_on(tmp_path):
 # --- #22: env tunables ---------------------------------------------------------------------------------------------
 
 
-@pytest.mark.slow
 def test_invalid_tunables_never_crash_the_server_import():
     """Slice 3 C5(a): the import failed, so the user saw "no hpc-bridge tools"."""
     bad = {k: "thirty" for k in ("HPC_BRIDGE_LEASE_STALE_S", "HPC_BRIDGE_BATCH_MARGIN_S",

@@ -154,7 +154,6 @@ def test_a_reset_never_counts_what_it_just_killed_as_work_left(tmp_path):
     assert n.work() == (0, 0)
 
 
-@pytest.mark.slow
 def test_a_reset_with_work_left_still_counts_it_after_settling(tmp_path, monkeypatch):
     """The settle is bounded: a reset of one session leaves another session's command running, and its answer still
     counts it — after SETTLE_S at most."""

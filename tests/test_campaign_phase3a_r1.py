@@ -80,7 +80,6 @@ async def test_an_envelope_abort_aborts_its_campaigns_and_never_says_nothing_can
         proc.kill()
 
 
-@pytest.mark.slow
 async def test_an_envelope_drain_pauses_its_campaigns(world):
     from hpc_bridge import server
 
@@ -127,7 +126,6 @@ async def test_a_yes_after_what_is_held_grew_is_proposed_again(world, monkeypatc
     assert again.phase == "open" and again.envelope.cap == pytest.approx(yes.envelope.cap), again
 
 
-@pytest.mark.slow
 async def test_a_yes_with_no_proposal_before_it_asks(world):
     yes = await _open(world.app, confirm_spend=True)
     assert yes.phase == "needs_confirmation" and yes.reason == "envelope_needed" and yes.campaign is None, yes
@@ -138,7 +136,6 @@ async def test_a_yes_with_no_proposal_before_it_asks(world):
 
 # ---- 3. max_concurrent_blocks is the envelope's ----------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_call_cannot_raise_max_concurrent_blocks_without_a_yes(world):
     a = await _opened(world.app, envelope={"deadline_hours": 24, "cap": 1000, "max_concurrent_blocks": 2})
     out = await _open(world.app, {**POOL, "max_blocks": 2}, envelope={"deadline_hours": 24, "max_concurrent_blocks": 64})
@@ -227,7 +224,6 @@ async def test_the_terms_count_the_drain_cycle(tmp_path):
 
 # ---- 5. keep never leaves the session's block billing --------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_keep_still_stops_the_sessions_block_when_a_campaign_has_no_user_endpoint(world):
     from hpc_bridge import server, warmth
 
@@ -247,7 +243,6 @@ async def test_keep_still_stops_the_sessions_block_when_a_campaign_has_no_user_e
 
 # ---- 6. a resume runs only on the campaign's own endpoint ------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_resume_bound_to_another_endpoint_is_refused_and_sends_nothing(world):
     from hpc_bridge import server
 
@@ -340,7 +335,6 @@ def _late(world):
     return world
 
 
-@pytest.mark.slow
 async def test_task_ids_set_late_are_recorded(world):
     from hpc_bridge import server
 
@@ -354,7 +348,6 @@ async def test_task_ids_set_late_are_recorded(world):
     assert all(t.get("task_id") for t in led.campaign_holding(c.campaign_id))
 
 
-@pytest.mark.slow
 async def test_a_resume_after_a_restart_reconciles_the_dead_servers_chunks_and_admits(world):
     from hpc_bridge import server
 
@@ -373,7 +366,6 @@ async def test_a_resume_after_a_restart_reconciles_the_dead_servers_chunks_and_a
     assert st.counts.done == 2 and _sent(world) > sent, st
 
 
-@pytest.mark.slow
 async def test_a_dead_servers_chunk_whose_id_was_never_recorded_is_found_in_its_task_group(world):
     from hpc_bridge import server
 
@@ -390,7 +382,6 @@ async def test_a_dead_servers_chunk_whose_id_was_never_recorded_is_found_in_its_
     assert st.counts.done == 2 and _sent(world) > sent, st
 
 
-@pytest.mark.slow
 async def test_a_drain_reaches_down_after_a_restart(world):
     from hpc_bridge import server
 
@@ -426,7 +417,6 @@ def _later(monkeypatch, seconds: float) -> None:
     monkeypatch.setattr(pool, "_now", lambda: real() + seconds)
 
 
-@pytest.mark.slow
 async def test_an_idled_out_user_endpoint_and_a_send_just_now_is_not_down(world):
     from hpc_bridge import server
 
@@ -440,7 +430,6 @@ async def test_an_idled_out_user_endpoint_and_a_send_just_now_is_not_down(world)
     assert res.status == "draining", res
 
 
-@pytest.mark.slow
 async def test_the_exit_logged_and_the_last_send_old_is_down(world, monkeypatch):
     from hpc_bridge import server
 
@@ -457,7 +446,6 @@ async def test_the_exit_logged_and_the_last_send_old_is_down(world, monkeypatch)
     assert again.status == "down", again
 
 
-@pytest.mark.slow
 async def test_a_gone_process_without_its_exit_in_the_managers_log_is_not_down(world, monkeypatch):
     from hpc_bridge import server
 
@@ -473,7 +461,6 @@ async def test_a_gone_process_without_its_exit_in_the_managers_log_is_not_down(w
     assert again.status == "draining", again
 
 
-@pytest.mark.slow
 async def test_no_user_endpoint_ever_is_down_only_after_the_grace(world, monkeypatch):
     from hpc_bridge import server
 
@@ -489,7 +476,6 @@ async def test_no_user_endpoint_ever_is_down_only_after_the_grace(world, monkeyp
 
 # ---- nits -----------------------------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_resume_never_takes_a_live_sessions_envelope(world):
     from hpc_bridge import server
 
@@ -502,7 +488,6 @@ async def test_a_resume_never_takes_a_live_sessions_envelope(world):
     assert w2.app.ledger.envelope(c.envelope_id)["approved_by"] == world.app.session_token
 
 
-@pytest.mark.slow
 async def test_a_duplicate_result_holds_its_slot_as_submit_unknown(world):
     from hpc_bridge import server
 
@@ -517,7 +502,6 @@ async def test_a_duplicate_result_holds_its_slot_as_submit_unknown(world):
     assert row["state"] == "submit_unknown", row
 
 
-@pytest.mark.slow
 async def test_at_deadline_abort_acts_from_the_background_loop(world, monkeypatch):
     from hpc_bridge import pool
 

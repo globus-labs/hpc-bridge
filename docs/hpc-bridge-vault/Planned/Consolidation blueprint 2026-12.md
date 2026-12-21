@@ -1,11 +1,10 @@
 # `hpc-bridge` Consolidation Blueprint & Stage-by-Stage Developer Handoff
 
 > [!note] Status at v0.1.39 (2026-12-21)
-> The plan below is copied unchanged; its critique is [[Consolidation critique 2026-12]]. Since it was written: Gate A's file route landed in [#417](https://github.com/globus-labs/hpc-bridge/pull/417); part of Gate B (the swarm role's retries, the listen reopen) landed in [#420](https://github.com/globus-labs/hpc-bridge/pull/420), not #413; the install command is now 83 KiB, about 2.6 KB under the hard bound in `tests/test_node_roles.py`.
+> The plan below is copied as written (less its note on copying it here); its critique is [[Consolidation critique 2026-12]]. Since it was written: Gate A's file route landed in [#417](https://github.com/globus-labs/hpc-bridge/pull/417); part of Gate B (the swarm role's retries, the listen reopen) landed in [#420](https://github.com/globus-labs/hpc-bridge/pull/420), not #413; the install command is now 83 KiB, about 2.6 KB under the hard bound in `tests/test_node_roles.py`.
 
 > **Execution Baseline:** `globus-labs/hpc-bridge` `main` @ `f0cd5430` (`v0.1.39`, 72,154 LOC across `src/hpc_bridge/`). Audited at `bfab500a` (`v0.1.37`, 70,010 LOC) across 2 adversarial review rounds (5 independent critics).
 > **Core Goal:** Simplify and consolidate `hpc-bridge` around its foundational function — **managing HPC slices and providing them as governed resources for pools of agents (or one agent)** — while preserving zero-SSH Facility MEPs, spend/stop honesty, and public MCP wire compatibility.
-> **Note if copying into the repo vault:** Save as `docs/hpc-bridge-vault/Planned/Consolidation blueprint 2026-12.md`, copy `fig1`–`fig4` PNGs into `docs/hpc-bridge-vault/assets/`, and update the image paths below to `../assets/fig*.png`.
 
 ---
 

@@ -300,7 +300,6 @@ async def _open_the_breaker(w, monkeypatch) -> list[str]:
     return calls
 
 
-@pytest.mark.slow
 async def test_the_breaker_opens_after_3_exchange_failures_and_skips_placements_at_once(on, monkeypatch):
     assert stewards.BREAKER_FAILURES == 3 and stewards.BREAKER_COOL_S == 600.0
     assert "exchange_unavailable" in stewards.WHY_NONE
@@ -313,7 +312,6 @@ async def test_the_breaker_opens_after_3_exchange_failures_and_skips_placements_
     assert _box(on, "job-0123456789ab")["why_none"] == "exchange_unavailable"     # the record says why
 
 
-@pytest.mark.slow
 async def test_while_it_is_open_a_job_is_submitted_at_once_with_no_steward(on, monkeypatch):
     calls = await _open_the_breaker(on, monkeypatch)
     t0 = time.monotonic()
@@ -323,7 +321,6 @@ async def test_while_it_is_open_a_job_is_submitted_at_once_with_no_steward(on, m
     assert not any(m in _script(on, out.job.job_id) for m in STEWARD_MARKS)   # the script as with no steward
 
 
-@pytest.mark.slow
 async def test_after_the_cool_down_placements_are_tried_again_and_a_mailbox_closes_it(on, monkeypatch):
     calls = await _open_the_breaker(on, monkeypatch)
     on.clock.advance(stewards.BREAKER_COOL_S - 1)
@@ -339,7 +336,6 @@ async def test_after_the_cool_down_placements_are_tried_again_and_a_mailbox_clos
     assert (await _place(on, "job-0000000000c1")).mailbox is not None
 
 
-@pytest.mark.slow
 async def test_a_failure_right_after_the_cool_down_opens_it_again_at_once(on, monkeypatch):
     """While the exchange stays down, ONE placement tries it in each cool-down, not three."""
     calls = await _open_the_breaker(on, monkeypatch)
@@ -349,7 +345,6 @@ async def test_a_failure_right_after_the_cool_down_opens_it_again_at_once(on, mo
     assert (await _place(on, "job-0000000000a2")).why_none == "exchange_unavailable" and len(calls) == 4
 
 
-@pytest.mark.slow
 async def test_only_the_exchange_failing_counts(on, monkeypatch):
     """A placement that never reached the exchange — here a credential not written — counts nothing toward it."""
     async def refused(app, tok, expires_at=None):
@@ -363,7 +358,6 @@ async def test_only_the_exchange_failing_counts(on, monkeypatch):
     assert (await _place(on, "job-0000000000a1")).mailbox is not None
 
 
-@pytest.mark.slow
 async def test_while_it_is_open_a_facility_block_goes_ahead_with_no_steward(monkeypatch, hub, no_login):
     """A block's placement (here a facility endpoint's) takes the same breaker: the block comes up, its config with no
     steward key, its record saying why."""

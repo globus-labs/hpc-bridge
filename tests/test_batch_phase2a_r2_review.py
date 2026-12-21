@@ -35,7 +35,6 @@ def _w(coro):
 
 
 # ---- item 1 (P5): a submit_job admitted while a stop that found nothing live is releasing the blocks ------------------
-@pytest.mark.slow
 async def test_stop_not_down_while_an_admission_during_it_submits(world, monkeypatch):
     from hpc_bridge import server
 
@@ -91,7 +90,6 @@ async def test_control_pbs_first_admission_counts_the_bypass_job_when_the_server
 
 
 # ---- item 6 (P4): the 10-minute housekeeping refuses a confirmed block's reservation ----------------------------------
-@pytest.mark.slow
 async def test_stale_housekeeping_does_not_free_a_block_reservation(world):
     from hpc_bridge import batch, jobs
 
@@ -137,7 +135,6 @@ def test_unlimited_running_job_is_held_for_the_whole_horizon():
 
 
 # ---- item 4 (P3): the wrapper's variables and PATH -------------------------------------------------------------------
-@pytest.mark.slow
 async def test_absolute_path_submit_does_not_carry_the_wrapper_into_the_job(world):
     from hpc_bridge import server
 
@@ -153,7 +150,6 @@ async def test_absolute_path_submit_does_not_carry_the_wrapper_into_the_job(worl
     await _w(body())
 
 
-@pytest.mark.slow
 async def test_wrapper_keeps_the_commands_own_path_for_the_job(world):
     from hpc_bridge import server
 
@@ -169,7 +165,6 @@ async def test_wrapper_keeps_the_commands_own_path_for_the_job(world):
     await _w(body())
 
 
-@pytest.mark.slow
 async def test_a_leaked_jobs_own_sbatch_is_not_left_held_forever(world):
     """The job submitted by absolute path inherits the command's PATH (the wrapper on it); its own `sbatch` later (a
     pipeline step) must fall through to the real one once the hand is closed — never held into a closed hand."""
@@ -197,7 +192,6 @@ async def test_a_leaked_jobs_own_sbatch_is_not_left_held_forever(world):
 
 # ---- item 3 (P2), converted in round 3: with no wrapper there is no hold to drop — a script argument that looks like
 # sbatch's own is passed through as the command wrote it, and the job is adopted, never cancelled
-@pytest.mark.slow
 @pytest.mark.parametrize("arg", ["-W", "--wait", "-H"])
 async def test_a_script_argument_is_passed_through_and_the_job_adopted(world, arg):
     """`sbatch job.sh -W` — `-W` is job.sh's argument (sbatch stops at the script)."""
@@ -216,7 +210,6 @@ async def test_a_script_argument_is_passed_through_and_the_job_adopted(world, ar
 
 
 # ---- item 5 (P1): a hand cancelled before its command ran is closed --------------------------------------------------
-@pytest.mark.slow
 async def test_a_cancelled_hand_that_never_ran_does_not_sweep_in_later_jobs(world, monkeypatch):
     """The client cancels the gated run_shell while the session warms (_ready_session): the hand must not stay open
     and sweep every later job of the user's in as this command's."""

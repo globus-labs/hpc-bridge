@@ -493,7 +493,6 @@ class _Vantage(ast.NodeVisitor):
                         self._say(n, f"`{n.id}` from the login node's own report used outside {_SANCTIONED}")
 
 
-@pytest.mark.slow
 def test_vantage_rule_facility_side_hosts_reach_ssh_only_through_routable_pin():
     found: list[str] = []
     for path in sorted(SRC.rglob("*.py")):

@@ -88,7 +88,6 @@ async def _in_flight(coro, sent: asyncio.Event) -> asyncio.Task:
 
 # ---- connect during an in-flight submit_job; teardown during an in-flight cancel ---------------------------------------
 
-@pytest.mark.slow
 async def test_connect_during_an_in_flight_submit_job_answers_busy_and_changes_nothing(slurm, monkeypatch, connects):  # noqa: F811
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     before = _binding(slurm.app)
@@ -107,7 +106,6 @@ async def test_connect_during_an_in_flight_submit_job_answers_busy_and_changes_n
     assert again.phase == "needs_account" and connects.calls == ["otherhpc"], again
 
 
-@pytest.mark.slow
 async def test_teardown_during_an_in_flight_cancel_answers_busy_and_changes_nothing(slurm, monkeypatch):  # noqa: F811
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     reached: list[int] = []
@@ -147,7 +145,6 @@ async def test_nested_entries_of_one_call_count_once_and_never_block_it(slurm): 
     assert app.calls_in_flight == {}
 
 
-@pytest.mark.slow
 async def test_a_real_call_in_flight_counts_once_whatever_it_enters_inside(slurm, monkeypatch):  # noqa: F811
     """submit_job's first reading binds a tick inside it: still ONE call in flight."""
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
@@ -158,7 +155,6 @@ async def test_a_real_call_in_flight_counts_once_whatever_it_enters_inside(slurm
     await job
 
 
-@pytest.mark.slow
 async def test_the_teardowns_own_cancel_is_not_refused_by_its_own_rebind(slurm, monkeypatch):  # noqa: F811
     """A bound tool entry the re-bind tool's own call reaches (here a cancel) runs: the teardown is not "another call"."""
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
@@ -174,7 +170,6 @@ async def test_the_teardowns_own_cancel_is_not_refused_by_its_own_rebind(slurm, 
     assert got and got[0].status != "refused" and slurm.sched.calls("scancel"), got
 
 
-@pytest.mark.slow
 async def test_background_loops_do_not_block_a_connect(slurm, monkeypatch, connects):  # noqa: F811
     """A background task's bound entries (batch, campaign and swarm loops, a teardown's ops: `detached_context`) are
     not counted: they are long-lived and would block a connect for good."""
@@ -192,7 +187,6 @@ async def test_background_loops_do_not_block_a_connect(slurm, monkeypatch, conne
 
 # ---- the race: a call that starts while connect is deciding ---------------------------------------------------------------
 
-@pytest.mark.slow
 @pytest.mark.parametrize("tool", ["submit_job", "status", "cancel", "stop_endpoint"])
 async def test_a_call_starting_while_connect_is_deciding_is_refused_and_sends_nothing(slurm, monkeypatch, connects,  # noqa: F811
                                                                                      tool):
@@ -252,7 +246,6 @@ async def test_two_rebinds_are_left_to_their_own_ordering(slurm, monkeypatch, co
 
 # ---- a stuck call --------------------------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_stuck_call_stops_blocking_after_the_bound(slurm, monkeypatch, connects):  # noqa: F811
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     sent, go = _hold(monkeypatch, "HPCB_JOB_SH")
@@ -266,7 +259,6 @@ async def test_a_stuck_call_stops_blocking_after_the_bound(slurm, monkeypatch, c
     await job
 
 
-@pytest.mark.slow
 async def test_a_stuck_rebind_stops_refusing_calls_after_the_bound(slurm, monkeypatch, connects):  # noqa: F811
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     connects.hold = True
@@ -282,7 +274,6 @@ async def test_a_stuck_rebind_stops_refusing_calls_after_the_bound(slurm, monkey
 
 # ---- several agents share one server, and one binding ---------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_one_agents_call_in_flight_blocks_another_agents_connect(slurm, monkeypatch, connects):  # noqa: F811
     x, y = Agent("ag-x"), Agent("ag-y")
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20}, agent=x)
@@ -317,7 +308,6 @@ def _rebind_entry(app, tool="connect_facility", target="otherhpc", **kw):
 
 # ---- 1. a call held off by a connect to another facility is not simply repeated there ------------------------------------
 
-@pytest.mark.slow
 async def test_a_block_yes_held_off_by_a_connect_to_another_facility_is_asked_again_there(slurm, monkeypatch, connects):  # noqa: F811
     """BEFORE: "call again when it ends" — the agent's yes, given for A's block, started B's block on the retry. The
     backstop's rule holds here too: B's terms are stated before a yes counts there (`ask_again_on`, via `yes_for`)."""
@@ -342,7 +332,6 @@ async def test_a_block_yes_held_off_by_a_connect_to_another_facility_is_asked_ag
     assert slurm.app.yes_for == {}
 
 
-@pytest.mark.slow
 async def test_a_block_yes_held_off_by_a_reconnect_to_the_same_facility_counts(slurm, monkeypatch, connects):  # noqa: F811
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
     connects.hold = True
@@ -358,7 +347,6 @@ async def test_a_block_yes_held_off_by_a_reconnect_to_the_same_facility_counts(s
     assert "for another facility" not in (again.notice or "") and slurm.app.ask_again_on == {}, again
 
 
-@pytest.mark.slow
 async def test_a_submit_held_off_by_a_teardown_says_connect_first(slurm, monkeypatch):  # noqa: F811
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     _rebind_entry(slurm.app, tool="teardown_endpoint", target="")
@@ -371,7 +359,6 @@ async def test_a_submit_held_off_by_a_teardown_says_connect_first(slurm, monkeyp
 
 # ---- 2. two busy answers that said what was not so -------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_teardowns_confirmation_awaits_it_and_is_never_busy(slurm, monkeypatch):  # noqa: F811
     """BEFORE: the second teardown_endpoint — the "call again to confirm down" — was refused for a status in flight,
     though it only awaits the teardown under way and starts nothing."""
@@ -407,7 +394,6 @@ async def test_a_teardowns_confirmation_awaits_it_and_is_never_busy(slurm, monke
     await call
 
 
-@pytest.mark.slow
 async def test_a_held_off_admission_says_the_block_as_it_stands(slurm, monkeypatch):  # noqa: F811
     """BEFORE: block_state "cold" for a warm block, and a warm block's poll was refused though it sends nothing."""
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
@@ -423,7 +409,6 @@ async def test_a_held_off_admission_says_the_block_as_it_stands(slurm, monkeypat
 
 # ---- the busy answers no other test reaches ------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_open_campaign_cancel_campaign_and_a_blocks_admission_answer_busy(slurm, monkeypatch):  # noqa: F811
     app = slurm.app
     await _confirmed(app, command="sleep 3600", envelope={"cap": 400})
@@ -442,7 +427,6 @@ async def test_open_campaign_cancel_campaign_and_a_blocks_admission_answer_busy(
 
 # ---- 3. a tool call's prologue counts --------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 @pytest.mark.parametrize("tool", ["submit_job", "open_campaign"])
 async def test_a_connect_during_a_tool_calls_prologue_answers_busy(slurm, monkeypatch, connects, tool):  # noqa: F811
     """BEFORE: the earlier-blocks read before submit_job's (or open_campaign's) bound entry was not counted, and a
@@ -475,7 +459,6 @@ async def test_a_connect_during_a_tool_calls_prologue_answers_busy(slurm, monkey
 
 # ---- 4. a re-bind is not starved by overlapping calls ----------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_refused_rebind_holds_new_calls_off_until_it_runs(slurm, monkeypatch, connects):  # noqa: F811
     """BEFORE: two agents' overlapping calls could keep a connect out for ever — each new call started before the last
     ended. Now a refused re-bind holds NEW counted calls off (REBIND_WAIT_S); the calls already running finish."""
@@ -495,7 +478,6 @@ async def test_a_refused_rebind_holds_new_calls_off_until_it_runs(slurm, monkeyp
     assert res.phase == "needs_account" and slurm.app.rebind_waiting is None, res
 
 
-@pytest.mark.slow
 async def test_a_waiting_rebind_stops_holding_calls_off_after_its_wait(slurm, monkeypatch, connects):  # noqa: F811
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     sent, go = _hold(monkeypatch, "HPCB_JOB_SH")
@@ -511,7 +493,6 @@ async def test_a_waiting_rebind_stops_holding_calls_off_after_its_wait(slurm, mo
 
 # ---- 5. a re-bind holding app.lock is never presumed stuck -----------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_rebind_holding_app_lock_is_bounded_by_its_bring_up(slurm, monkeypatch):  # noqa: F811
     """BEFORE: a first SSH bootstrap (steps of up to 900 s under app.lock) outlived IN_FLIGHT_MAX_S, and calls started
     under it. Bounded by its bring-up while at the lock (no call could send meanwhile), the words with a figure (round
@@ -561,7 +542,6 @@ async def test_real_connects_keep_their_order_and_the_lock_holder_still_blocks(m
 
 # ---- leaks: a cancel or an exception leaves nothing behind -----------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_cancelled_call_leaves_no_entry(slurm, monkeypatch):  # noqa: F811
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     sent, _go = _hold(monkeypatch, "HPCB_JOB_SH")
@@ -584,7 +564,6 @@ async def test_a_cancelled_connect_leaves_no_entry(slurm, monkeypatch, connects)
     assert slurm.app.calls_in_flight == {} and jobs.REBINDING.get() is None
 
 
-@pytest.mark.slow
 async def test_a_raising_call_or_connect_leaves_no_entry(slurm, monkeypatch, connects):  # noqa: F811
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
 
@@ -605,7 +584,6 @@ async def test_a_raising_call_or_connect_leaves_no_entry(slurm, monkeypatch, con
 
 # ==== review round 2 of #380 =================================================================================================
 
-@pytest.mark.slow
 @pytest.mark.parametrize("case", ["a typo", "two routes, none named"])
 async def test_a_connect_that_would_never_rebind_holds_nothing_off(slurm, monkeypatch, case):  # noqa: F811
     """P1. BEFORE: connect_facility("no-such-facility") refused for a call in flight left the marker, and the stop was
@@ -627,7 +605,6 @@ async def test_a_connect_that_would_never_rebind_holds_nothing_off(slurm, monkey
     assert out.reason != "call_in_flight", out
 
 
-@pytest.mark.slow
 async def test_a_waiting_rebind_never_holds_a_stop_or_a_cancel_off(slurm, monkeypatch, connects):  # noqa: F811
     """F1: the calls that only reduce spend never wait behind a connect that may not happen; they still respect one
     under way."""
@@ -647,7 +624,6 @@ async def test_a_waiting_rebind_never_holds_a_stop_or_a_cancel_off(slurm, monkey
     assert (await server._stop_endpoint(slurm.app, jobs="keep")).reason == "call_in_flight"
 
 
-@pytest.mark.slow
 async def test_a_rebind_waiting_for_app_lock_is_not_presumed_stuck(slurm, monkeypatch):  # noqa: F811
     """P3. BEFORE: a re-bind waiting FOR app.lock (behind an uncounted holder: run_shell's bootstrap) was presumed stuck
     after IN_FLIGHT_MAX_S, a counted call got in, and the re-bind landed under it."""
@@ -682,7 +658,6 @@ async def test_a_rebind_waiting_for_app_lock_is_not_presumed_stuck(slurm, monkey
     assert app.calls_in_flight == {}
 
 
-@pytest.mark.slow
 async def test_a_submit_bound_at_its_entry_sends_nothing_after_a_move_in_its_prologue(slurm, monkeypatch):  # noqa: F811
     """F2: the call is bound from the server's entry, so a move that lands during its prologue (a re-bind past its
     bound) is caught by the backstop — it had snapshotted the endpoint only after the prologue, on B."""
@@ -702,7 +677,6 @@ async def test_a_submit_bound_at_its_entry_sends_nothing_after_a_move_in_its_pro
     assert [r["id"] for r in rows if r.get("state") != "refused"] == [first.job.job_id], rows
 
 
-@pytest.mark.slow
 async def test_a_yes_held_off_then_terms_stated_by_the_connect_counts_on_b(slurm, monkeypatch, connects):  # noqa: F811
     """F3. BEFORE: the connect's own answer stated B's block terms to the agent, and its yes to them was asked again
     ("the last yes came under a block admission that was for another facility")."""
@@ -725,7 +699,6 @@ async def test_a_yes_held_off_then_terms_stated_by_the_connect_counts_on_b(slurm
     assert "for another facility" not in (yes.notice or ""), yes
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("same_route", [True, False])
 async def test_a_held_off_yes_is_asked_again_on_the_facilitys_other_route(slurm, monkeypatch, same_route):  # noqa: F811
     """F3: the route is part of the comparison, as #376's same_facility: the yes counts on the facility and route it
@@ -741,7 +714,6 @@ async def test_a_held_off_yes_is_asked_again_on_the_facilitys_other_route(slurm,
     assert app.yes_for == {}
 
 
-@pytest.mark.slow
 async def test_a_stop_held_off_by_a_teardown_is_told_to_call_again(slurm, monkeypatch):  # noqa: F811
     """F4. BEFORE: "this call needs connect_facility to fakehpc first" — for a stop, with nothing left to stop."""
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
@@ -778,7 +750,6 @@ class _CountingCatalog:
             await self.gate.wait()
 
 
-@pytest.mark.slow
 async def test_a_busy_connect_reads_local_data_only(slurm, monkeypatch, connects):  # noqa: F811
     """A (P1). BEFORE: would_rebind read the live registry (a Globus Search get_subject, a post_search on a 404 — 11–22 s
     of SDK retries in an outage — and catalog-cache writes) inside a busy answer."""
@@ -799,7 +770,6 @@ async def test_a_busy_connect_reads_local_data_only(slurm, monkeypatch, connects
     await job
 
 
-@pytest.mark.slow
 async def test_no_stale_marker_after_another_rebind_went_ahead(slurm, monkeypatch, connects):  # noqa: F811
     """B (P2). BEFORE: the marker was set AFTER would_rebind's await; a re-bind that went ahead meanwhile was followed
     by a marker for a connect that would never come, and calls were held off for it."""
@@ -822,7 +792,6 @@ async def test_no_stale_marker_after_another_rebind_went_ahead(slurm, monkeypatc
     assert out.reason != "call_in_flight", out
 
 
-@pytest.mark.slow
 async def test_an_env_repair_in_the_prologue_is_the_same_request(slurm, monkeypatch):  # noqa: F811
     """D (P4). BEFORE (round 2): the binding taken at the server entry made a submit whose prologue met an env repair
     (same facility and route, a new endpoint id) answer busy/endpoint_changed once, where it had queued."""
@@ -842,7 +811,6 @@ async def test_an_env_repair_in_the_prologue_is_the_same_request(slurm, monkeypa
     assert out.phase == "queued", out
 
 
-@pytest.mark.slow
 async def test_the_at_lock_bound_counts_from_when_the_lock_is_held(slurm, monkeypatch):  # noqa: F811
     """E. BEFORE: the 65-min budget counted from the re-bind's start, its login gate and its wait behind another lock
     holder included. Now: kept while it waits for the lock, bounded from when it holds it."""

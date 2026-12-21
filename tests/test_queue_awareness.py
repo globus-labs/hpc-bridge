@@ -207,7 +207,6 @@ def test_a_personal_route_that_replaces_its_partitions_is_checked_with_the_mappi
     assert quick_partition_raw_problems({**delta, "personal": {**delta["personal"], "defaults": keeps}}) == []
 
 
-@pytest.mark.slow
 async def test_the_terms_say_the_quick_start_queue_on_a_facility_endpoint(monkeypatch):
     """Delta's facility route: its published template takes a partition, so the spend question names the interactive
     lane beside gpuA40x4 — and not once the block is on it."""
@@ -614,7 +613,6 @@ async def test_the_provisioning_answer_says_when_the_queued_pilot_is_planned_to_
     assert out.block_job_id == "4242"
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 async def test_a_queued_jobs_status_says_when_the_scheduler_plans_to_start_it(tmp_path):
     """Jobs mode (the fake Slurm of batch phase 2a, under real bash): a PENDING job's status carries squeue's planned

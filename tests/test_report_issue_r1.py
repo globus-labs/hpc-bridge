@@ -294,7 +294,6 @@ async def test_bad_arguments_in_a_validation_error_never_reach_the_record_or_the
 _TOKEN = "Q" + "w3rTy" * 8   # 41 characters: a bare token, caught only whole
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("field,limit", [("facility", 80), ("title", report.TITLE_MAX), ("doing", report.FIELD_MAX),
                                           ("expected", report.FIELD_MAX), ("happened", report.FIELD_MAX)])
 async def test_no_field_is_cut_before_it_is_scrubbed(fake_machine, field, limit):

@@ -141,7 +141,6 @@ class _SourceOnlyExecutor:
         raise AssertionError("the function's code would be pickled (DillCode): dill cannot, on Python 3.14")
 
 
-@pytest.mark.slow
 async def test_the_token_writer_runs_on_an_endpoint_where_hpc_bridge_is_not_installed(tmp_path, monkeypatch):
     # (PR #266, CI on Python 3.14: dill cannot pickle a function's code there, so the writer goes as its SOURCE —
     # Globus Compute's register_source_code, PureSourceTextInspect — which the endpoint execs by the payload's header)
@@ -177,7 +176,6 @@ async def test_the_token_writer_runs_on_an_endpoint_where_hpc_bridge_is_not_inst
     assert tok not in p.stdout                                                 # it answers where, never the text
 
 
-@pytest.mark.slow
 async def test_any_failure_before_the_qsub_never_leaves_the_swarm_submitting_or_the_coordinator_locked_out(
         tmp_path, monkeypatch):
     # (B8, 2026-12-20: a failure before the qsub no longer closes the swarm — nothing reached the scheduler, so it stays
@@ -202,7 +200,6 @@ async def test_any_failure_before_the_qsub_never_leaves_the_swarm_submitting_or_
     assert getattr(again, "reason", None) != "swarm_open", again               # the coordinator is not locked out
 
 
-@pytest.mark.slow
 async def test_a_failure_after_the_qsub_finds_the_job_by_its_name_and_goes_on(tmp_path, monkeypatch):
     # stage B round 4: a qsub whose answer was lost is decided by its job's full name — found, the swarm goes on
     from hpc_bridge import swarm_sched
@@ -229,7 +226,6 @@ async def test_a_failure_after_the_qsub_finds_the_job_by_its_name_and_goes_on(tm
 _RAN = re.compile(r"`(qdel|scancel) \S+` ran\b|\bRan `")
 
 
-@pytest.mark.slow
 async def test_a_qdel_with_no_listing_back_is_owed_again_and_never_said_to_have_run(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 
@@ -257,7 +253,6 @@ async def test_a_qdel_with_no_listing_back_is_owed_again_and_never_said_to_have_
     assert "sent" in (second.notice or "") and not _RAN.search(second.notice or ""), second
 
 
-@pytest.mark.slow
 async def test_close_with_no_listing_back_says_the_qdel_could_not_be_sent_yet(tmp_path, monkeypatch):
     from hpc_bridge import confirm, swarm_nodes
 
@@ -277,7 +272,6 @@ async def test_close_with_no_listing_back_says_the_qdel_could_not_be_sent_yet(tm
 
 # ---- 3 and 4. a new owner finds the counterparts; the loop, on any call and at bind, on any facility --------------------
 
-@pytest.mark.slow
 async def test_a_job_that_starts_after_a_restart_is_found_by_its_new_owner(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -308,7 +302,6 @@ async def test_a_job_that_starts_after_a_restart_is_found_by_its_new_owner(tmp_p
         _reset_all(w)
 
 
-@pytest.mark.slow
 async def test_connecting_a_facility_starts_the_loop_which_adopts_a_live_swarm(tmp_path, monkeypatch):
     from hpc_bridge import connect, server, swarm_nodes
     from hpc_bridge.models import ConnectFacilityResult
@@ -337,7 +330,6 @@ async def test_connecting_a_facility_starts_the_loop_which_adopts_a_live_swarm(t
         _reset_all(w)
 
 
-@pytest.mark.slow
 async def test_bound_to_another_facility_the_loop_keeps_its_swarm_and_a_stop_names_it(tmp_path, monkeypatch):
     from hpc_bridge import server, swarm_nodes
     from tests.swarm_world import EID, LoginRunner
@@ -376,7 +368,6 @@ async def test_bound_to_another_facility_the_loop_keeps_its_swarm_and_a_stop_nam
 
 # ---- 5. at most 47 hours: the token minted at the submit lives 48 ------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_swarm_lasts_at_most_47_hours_the_life_of_the_token_minted_at_its_submit(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -414,7 +405,6 @@ async def test_a_renewal_is_answered_while_a_long_poll_waits(tmp_path):
 
 # ---- 7. at the deadline: a drain, never a qdel at once ----------------------------------------------------------------
 
-@pytest.mark.slow
 @pytest.mark.parametrize("path", ["in_process", "ledger_sweep"])
 async def test_at_its_deadline_a_running_swarm_drains_and_never_qdels_at_once(tmp_path, monkeypatch, path):
     from hpc_bridge import counterpart, swarm_nodes
@@ -461,7 +451,6 @@ def test_a_node_command_runs_under_bash_as_run_shell_does(tmp_path):
     assert "DOUBLE" in got["tail"] and "SOURCED" in got["tail"] and "POSIX" not in got["tail"], got
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(shutil.which("csh") is None, reason="needs csh")
 async def test_the_counterparts_start_under_a_csh_login_shell(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
@@ -475,7 +464,6 @@ async def test_the_counterparts_start_under_a_csh_login_shell(tmp_path, monkeypa
     _reset_all(w)
 
 
-@pytest.mark.slow
 async def test_a_command_on_a_non_lead_node_sees_the_jobs_scheduler_variables(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -546,7 +534,6 @@ def test_each_schedulers_job_script_parses_and_slurms_starts_its_counterparts_wi
 
 # ---- 9, 10, 11 -----------------------------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_session_id_that_is_not_a_plain_name_is_refused(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -578,7 +565,6 @@ def test_a_command_group_seen_gone_is_never_signalled_again(tmp_path, monkeypatc
     assert not [s for s in sent if s[0] == pid], sent
 
 
-@pytest.mark.slow
 async def test_a_deduplicated_retry_says_it_is_the_earlier_runs_outcome(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -596,7 +582,6 @@ async def test_a_deduplicated_retry_says_it_is_the_earlier_runs_outcome(tmp_path
 
 # ---- 12. status after the end; the exchange checked at ask ---------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_status_stops_counting_once_the_job_has_ended(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)

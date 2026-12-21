@@ -539,7 +539,6 @@ def _slot(**kw):
     return row_engine.Slot(**base)
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_the_wrapper_pins_the_claimed_cpus_with_taskset(tmp_path):
     log = tmp_path / "taskset.log"
@@ -550,7 +549,6 @@ def test_the_wrapper_pins_the_claimed_cpus_with_taskset(tmp_path):
     assert "2,3" in log.read_text()
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_pin_false_runs_no_taskset_but_keeps_the_env(tmp_path):
     log = tmp_path / "taskset.log"
@@ -561,7 +559,6 @@ def test_pin_false_runs_no_taskset_but_keeps_the_env(tmp_path):
     assert rep.rc == 0 and rep.tail.strip() == "2" and not log.exists()
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_the_row_env_sizes_its_libraries_and_overrides_the_session(tmp_path):
     from hpc_bridge import session_shell
@@ -578,7 +575,6 @@ def test_the_row_env_sizes_its_libraries_and_overrides_the_session(tmp_path):
     assert rep.tail.split() == ["3"] * 7 + ["1"], rep.tail
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize(("kind", "var"), [("cuda", "CUDA_VISIBLE_DEVICES"), ("rocm", "ROCR_VISIBLE_DEVICES"),
                                            ("ze", "ZE_AFFINITY_MASK")])
@@ -590,7 +586,6 @@ def test_each_gpu_row_gets_its_own_devices(tmp_path, kind, var):
     assert got == ["0", "1"]
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_a_cpu_row_on_a_gpu_block_sees_no_gpu(tmp_path):
     _fake_tool(tmp_path, "taskset", "true")
@@ -654,7 +649,6 @@ def test_the_memory_kill_ends_the_row_at_its_limit_and_spares_its_neighbour(tmp_
     assert r1.rc == 0 and r1.tail.strip() == "fine" and r1.why in ("", None)
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_every_result_reports_peak_rss_cpu_seconds_wall_and_nproc(tmp_path):
     _fake_tool(tmp_path, "taskset", "true")
@@ -948,7 +942,6 @@ def test_a_whole_node_of_unknown_cores_runs_up_to_the_worker_ceiling():
     assert derived["max_workers_per_node"] == 5 and "hpcb_workers" not in derived
 
 
-@pytest.mark.slow
 async def test_a_facility_endpoint_gets_the_derived_workers_only_where_its_template_renders_them(monkeypatch):
     """Ruling 5: derive only the keys the template renders — the workers too; where it fixes its own, they stand."""
     from tests.test_mep_server import DELTA_SCHEMA, _Templated

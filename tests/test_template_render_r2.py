@@ -154,7 +154,6 @@ def test_a_the_idle_exit_the_notices_read_comes_from_delta_anvil_and_the_stock_t
     assert handoff.uep_exit_of(_live(name), {}, runtime=_rt(), endpoint_version=VERSION[name]) == (10, 30.0, 360)
 
 
-@pytest.mark.slow
 async def test_a_a_facility_session_reads_delta_s_idle_exit(tmp_path, monkeypatch):
     from hpc_bridge.notices.phrases import _uep_exit_s
     from tests.test_handoff_phase2b import MEP_UUID, _mep_app
@@ -165,7 +164,6 @@ async def test_a_a_facility_session_reads_delta_s_idle_exit(tmp_path, monkeypatc
     assert _uep_exit_s(app) == 360
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("name, phase, reason", [
     ("ncsa-delta", "refused", "not_rendered"), ("anvil", "needs_confirmation", "envelope_needed"),
     ("stock-4.18", "refused", "not_rendered")])
@@ -234,7 +232,6 @@ def test_a_with_the_runtime_given_every_other_endpoint_name_is_as_strict_as_befo
     assert f"`{name}`" in str(e.value) and "line" in str(e.value), e.value
 
 
-@pytest.mark.slow
 def test_a_with_the_runtime_given_the_template_may_decide_on_it_and_the_rest_stays_marked():
     """Red on 0ff4260: each was refused."""
     major = _rt()["python"]["version_tuple"][0]
@@ -247,7 +244,6 @@ def test_a_with_the_runtime_given_the_template_may_decide_on_it_and_the_rest_sta
     assert handoff.read(template_render.render(printed, WIRE, runtime=_rt()), "max_blocks", 1) is handoff._UNSET
 
 
-@pytest.mark.slow
 async def test_a_what_the_session_reads_ahead_is_what_it_reads_later(tmp_path, monkeypatch):
     """Red on 0ff4260: the question's notice read the idle window on the event loop, a render the warm-up had not made.
     Now connect and the bring-up render ahead, off the loop, exactly what the terms and the meter read afterwards."""
@@ -262,7 +258,6 @@ async def test_a_what_the_session_reads_ahead_is_what_it_reads_later(tmp_path, m
     assert seen and not any(seen), seen
 
 
-@pytest.mark.slow
 async def test_a_the_clients_host_name_is_never_quoted(tmp_path, monkeypatch):
     """A campaign's refusal quotes the value a template fixes; one printed from the runtime would carry this machine's
     name (the runtime is never put in a notice or a record)."""
@@ -284,7 +279,6 @@ _BLOCK = ("# {% block b %}{{ _GC.env.N }}{% endblock %}\n"
           + _tmpl().replace("{{ max_blocks | default(1) }}", "{{ [self.b() | int, 1] | max }}"))
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("given", [False, True], ids=["handoff", "session"])
 def test_b1_a_block_read_back_through_self_is_refused(given):
     """Red on 0ff4260 (probe P1, "block+self"): the block's print became a marker, `self.b()` read it back and the
@@ -322,7 +316,6 @@ def test_b2_a_template_that_names_exclusive_but_renders_the_whole_node_is_costed
     assert _sized(fixes, _SLICE).whole_node is True
 
 
-@pytest.mark.slow
 def test_b2_the_slice_and_its_cores_are_the_ones_the_template_renders():
     takes = _SLURM_HEAD + "    cores_per_node: {{ cores_per_node }}\n    exclusive: {{ exclusive }}\n"
     got = _sized(takes, _SLICE)
@@ -334,7 +327,6 @@ def test_b2_the_slice_and_its_cores_are_the_ones_the_template_renders():
         assert _sized(unread, _SLICE).whole_node is not False, unread
 
 
-@pytest.mark.slow
 async def test_b2_a_handoffs_block_size_is_read_with_no_client_runtime_and_off_the_loop(tmp_path, monkeypatch):
     """Red before this fix (the block size now renders): the handoff's terms read the block's size with hpc-bridge's
     own client runtime — the consumer submits from its own — and on the event loop's thread."""
@@ -473,7 +465,6 @@ def test_n8_a_literal_python_will_not_read_is_unread_never_an_internal_error():
     assert _refusal(big).reason == "template_unknown"
 
 
-@pytest.mark.slow
 async def test_n9_listing_a_canary_kept_by_an_earlier_version_renders_nothing(tmp_path, monkeypatch):
     """Red on 0ff4260 (probe P3): `live()`, which a stop and status call on the event loop, rendered an earlier
     version's pending canary to list it."""
@@ -511,7 +502,6 @@ def test_n10_a_process_that_could_not_be_started_is_never_kept(monkeypatch):
     assert handoff.read(template_render.render(text, WIRE), "max_blocks", 1) == 1
 
 
-@pytest.mark.slow
 def test_n10_a_render_stopped_by_its_bound_is_tried_again_after_a_while(monkeypatch):
     """Red on 0ff4260 (probe P2b c): a slow moment kept the template refused for the server's life."""
     text = _tmpl(top="# n10 slow\n")
@@ -532,7 +522,6 @@ def test_n10_a_render_stopped_by_its_bound_is_tried_again_after_a_while(monkeypa
     assert handoff.read(template_render.render(text, WIRE), "max_blocks", 1) == 1
 
 
-@pytest.mark.slow
 async def test_n12_facility_values_quoted_in_the_build_refusals_are_capped(tmp_path, monkeypatch):
     """Red on 0ff4260 (probe P5): the min_blocks refusal quoted the template's whole value."""
     from tests.test_batch_demo_findings import FACILITY_TEMPLATE

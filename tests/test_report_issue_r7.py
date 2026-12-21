@@ -981,7 +981,6 @@ def test_sanity_no_input_stalls_the_backstop(fake_machine, field):
     assert time.perf_counter() - t0 < 5.0
 
 
-@pytest.mark.slow
 def test_sanity_a_split_value_never_shows_in_the_pages_text_or_attributes(fake_machine):
     splits = ["qz**mira**", "qz<b>m</b>ira", "qz~~mira~~", "qz[mira](x)", "qz`mira`", "**qz**mira", "qz_mira_",
               "![qz[mira](y)](x)", "qz~mira~"]

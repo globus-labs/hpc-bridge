@@ -93,7 +93,6 @@ def test_a_node_count_list_or_range_counts_its_largest(line, want):
     assert _block(line).nodes == want
 
 
-@pytest.mark.slow
 def test_a_refusal_for_a_name_an_older_endpoint_does_not_pass_says_what_is_known():
     """Red on a0a2b4a: "…runs 4.13, so it refuses this config" — not so for `_GC is defined` (100 renders there)."""
     with pytest.raises(template_render.TemplateUnread) as e:

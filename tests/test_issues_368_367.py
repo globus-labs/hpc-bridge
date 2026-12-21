@@ -207,7 +207,6 @@ def polaris(tmp_path):
                            app=_app(tmp_path, sched, scheduler="pbs", partitions=[DEBUG_SCALING]))
 
 
-@pytest.mark.slow
 async def test_7_every_job_sh_asks_no_requeue_and_the_ledger_records_it(polaris, tmp_path):
     """PBS's Rerunable and Slurm's JobRequeue both default to a rerun under the same id on a node failure or a
     preemption: a rerun bills a second walltime past the worst case the user confirmed. Every job.sh now asks none
@@ -227,7 +226,6 @@ async def test_7_every_job_sh_asks_no_requeue_and_the_ledger_records_it(polaris,
     assert jobmode._ledger(app).job(s_out.job.job_id)["no_requeue"] == 1
 
 
-@pytest.mark.slow
 async def test_7_polaris_debug_scaling_job_the_meter_cannot_read_ends_one_walltime_after_its_reading(polaris):
     """#368's first job, submitted as hpc-bridge submits one now (no-requeue): 10 nodes, 1 h, read RUNNING 25 s into
     its run (charged 0.07 of 10 node-hours), then every read failed. 49 minutes after that reading (15:50) it may still
@@ -269,7 +267,6 @@ async def test_7_polaris_debug_scaling_job_the_meter_cannot_read_ends_one_wallti
     assert st.job.charged == pytest.approx(10 * (41 * 60 + 46) / H, abs=0.005) and st.job.committed == 0, st.job
 
 
-@pytest.mark.slow
 async def test_7_the_bound_counts_from_the_schedulers_own_time_limit_an_extension_included(polaris):
     """A 1-hour job the site extended to 2 h (qalter): qstat's Resource_List.walltime says 02:00:00. Read RUNNING, then
     no read: 1 h 30 m on it may still run — RUNNING; past 2 h and the grace it has ended (review round 1, 3)."""
@@ -287,7 +284,6 @@ async def test_7_the_bound_counts_from_the_schedulers_own_time_limit_an_extensio
     assert (await jobmode.status(app, job)).phase == "ended"
 
 
-@pytest.mark.slow
 async def test_7_a_read_that_finds_it_running_again_brings_it_back(polaris):
     """Its scheduler's word wins over the bound: a job read ended (unconfirmed) that a later reading lists RUNNING —
     requeued, say — is running again, held at what it can still bill."""
@@ -317,7 +313,6 @@ async def _slurm_running(tmp_path):
     return sched, app, job, native
 
 
-@pytest.mark.slow
 async def test_7_on_slurm_a_job_squeue_alone_lists_running_again_is_running_again(tmp_path, monkeypatch):
     """The same on Slurm, where slurmdbd can lag: a job the bound ended that squeue lists RUNNING again (sacct not yet)
     is running again — its end cleared — and the bound does not end it again on squeue's word."""
@@ -335,7 +330,6 @@ async def test_7_on_slurm_a_job_squeue_alone_lists_running_again_is_running_agai
     assert (await jobmode.status(app, job)).phase == "running"     # and stays so
 
 
-@pytest.mark.slow
 async def test_r1_p1_a_job_squeue_revived_is_never_ended_again_by_one_squeue_timeout(tmp_path, monkeypatch):
     """Review round 1, P1: the bound ended it, squeue then listed it RUNNING (so it ran past the bound: a suspension,
     an OverTimeLimit), and ONE read whose squeue timed out ended it again from the same old sighting — while the
@@ -359,7 +353,6 @@ async def test_r1_p1_a_job_squeue_revived_is_never_ended_again_by_one_squeue_tim
     assert jobmode._ledger(app).job(job)["revived_at"] is None
 
 
-@pytest.mark.slow
 async def test_r1_p1b_squeues_later_running_moves_the_bound(tmp_path, monkeypatch):
     """Review round 1, P1b: sacct read it RUNNING a day ago and has lagged since; squeue has listed it RUNNING on every
     read. One squeue timeout ended it, from the day-old sacct reading. The bound counts from the latest sighting by any
@@ -374,7 +367,6 @@ async def test_r1_p1b_squeues_later_running_moves_the_bound(tmp_path, monkeypatc
     assert st.phase == "running", (st.phase, st.job.meter_source, st.notice)
 
 
-@pytest.mark.slow
 async def test_r1_p1c_then_the_stop_asks_first_never_down(tmp_path, monkeypatch):
     """Review round 1, P1c: P1b's job, then stop_endpoint() with squeue timing out — the stop had dropped the job and
     answered down, spend_stopped true, with no scancel. It asks first, naming the job, as main does."""
@@ -389,7 +381,6 @@ async def test_r1_p1c_then_the_stop_asks_first_never_down(tmp_path, monkeypatch)
     assert sched.calls("scancel") == []                              # asked; nothing done yet
 
 
-@pytest.mark.slow
 async def test_r1_p3_a_revive_on_a_pending_listing_is_queued_never_running(tmp_path, monkeypatch):
     """Review round 1, P3: a job the bound ended that squeue lists PENDING (requeued: queued again) read phase running
     beside state PENDING. Running only while squeue says it runs."""
@@ -418,7 +409,6 @@ def test_r1_a_squeue_that_did_not_answer_is_unread_never_lists_nothing():
     assert r.source == "missing" and r.live is True                  # not listed by an unread squeue: still live
 
 
-@pytest.mark.slow
 async def test_7_an_old_job_of_this_facility_past_its_walltime_keeps_the_stop_draining_and_offers_its_cancel(
         polaris, monkeypatch):
     """A Polaris job submitted before no-requeue (it may have rerun), read RUNNING a day ago, the meter unread since:
@@ -509,7 +499,6 @@ async def test_8_the_anvil_stop_with_14_jobs_on_polaris_and_crux_is_down_for_anv
     assert jobmode.envelope_info(app, pol).remaining == pytest.approx(91.0 - 20.0 - 62.5), pol
 
 
-@pytest.mark.slow
 async def test_8_a_job_of_this_facility_still_keeps_the_stop_from_down(world):  # noqa: F811
     """The honest-stop rule holds for the facility stopped: a job of ours kept running here keeps it `draining`, its
     spend not stopped, whatever is elsewhere (a pin — it holds on main too)."""

@@ -258,7 +258,6 @@ def test_every_path_the_issue_names_reaches_the_worker_whole(dry_linux, monkeypa
 
 # ---- a stoppable command sent as a file is still stopped by its call -------------------------------------------------
 
-@pytest.mark.slow
 @pytest.mark.parametrize("kills", [False, True], ids=["free-shape", "billed-shape-ceiling"])
 def test_a_stoppable_login_command_over_the_limit_runs_and_its_call_still_stops_it(linux, tmp_path, kills):
     """An agent's login-node command stops with its call (Esc): the stop proves its wrapper by the results dir its
@@ -291,7 +290,6 @@ def test_a_stoppable_login_command_over_the_limit_runs_and_its_call_still_stops_
 
 # ---- a campaign's chunks are sized by bytes too --------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_one_admission_pass_sends_at_most_its_bytes_and_the_rest_waits(tmp_path, monkeypatch):
     """Sent whole now, a campaign's chunks can be megabytes (64 rows of an 8 KB command: 1.3–3.4 MB), and the SDK
     sends the tasks of one admission pass as ONE submission, which Globus Compute refuses past 10 MB. So a pass sends
@@ -338,7 +336,6 @@ _ENDPOINT = textwrap.dedent('''
 ''')
 
 
-@pytest.mark.slow
 def test_run_file_runs_on_an_endpoint_where_hpc_bridge_is_not_installed(tmp_path):
     """run_file goes as its source and is exec'd on the endpoint, which has the SDK and not hpc_bridge: it must be
     self-contained — no module global, no annotation the endpoint cannot evaluate."""
@@ -391,7 +388,6 @@ def _endpoint_worker(tmp_path: Path, task: str, tmp: Path) -> subprocess.Popen:
                                                              "TMPDIR": str(tmp)})
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL], ids=["SIGTERM", "SIGKILL"])
 def test_a_worker_killed_mid_command_leaves_no_file_and_the_task_runs_again(tmp_path, sig):
     """Review round 1, C1: the file was removed only after the command, in run_file's `finally`, which a killed worker

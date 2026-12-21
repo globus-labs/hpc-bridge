@@ -71,7 +71,6 @@ def _exit_step(rel) -> str:
 
 # ---- lifted: the bound, modelled ---------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 @pytest.mark.parametrize("held", [1, 2])
 async def test_the_terms_cover_each_held_block_billing_to_its_walltime_after_the_last_result(tmp_path, monkeypatch,
                                                                                             held):
@@ -112,7 +111,6 @@ async def test_a_held_block_after_the_last_result_is_charged_at_least_the_queues
 
 # ---- lifted: reading the idle exit -------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_the_templates_own_heartbeat_moves_the_usual_end_not_the_bound(tmp_path, monkeypatch):
     app30 = await _polaris(tmp_path / "a", monkeypatch)
     at30 = await _export(app30, {**LOAM_UEC, "min_blocks": 1})
@@ -124,7 +122,6 @@ async def test_the_templates_own_heartbeat_moves_the_usual_end_not_the_bound(tmp
     assert "12 min" in at60.terms.basis and "6 min" in at30.terms.basis, (at60.terms.basis, at30.terms.basis)
 
 
-@pytest.mark.slow
 async def test_the_endpoint_heartbeat_has_the_engines_5_s_floor(tmp_path, monkeypatch):
     app = await _polaris(tmp_path, monkeypatch,
                          template=REAL_TEMPLATE.replace(SOFT_LINE, SOFT_LINE + "heartbeat_period: 1\n"))
@@ -135,7 +132,6 @@ async def test_the_endpoint_heartbeat_has_the_engines_5_s_floor(tmp_path, monkey
     assert "about 1 min" in _exit_step(rel), rel.steps        # (10 + 2) × 5 s
 
 
-@pytest.mark.slow
 async def test_an_indented_heartbeat_period_is_the_executors_not_the_endpoints(tmp_path, monkeypatch):
     """`heartbeat_period: 5` under `engine:` is HTEX's own; the user endpoint keeps its 30 s."""
     app = await _polaris(tmp_path, monkeypatch,
@@ -146,7 +142,6 @@ async def test_an_indented_heartbeat_period_is_the_executors_not_the_endpoints(t
     assert rel.uep_idle_exit_s == 300 and "about 6 min" in _exit_step(rel), rel
 
 
-@pytest.mark.slow
 async def test_an_idle_key_in_a_branch_the_config_is_known_to_take_is_read(tmp_path, monkeypatch):
     template = REAL_TEMPLATE.replace(SOFT_LINE, "{% if account is defined %}\n" + SOFT_LINE + "{% endif %}\n")
     app = await _polaris(tmp_path, monkeypatch, template=template)
@@ -154,7 +149,6 @@ async def test_an_idle_key_in_a_branch_the_config_is_known_to_take_is_read(tmp_p
     assert out.phase == "needs_confirmation" and "6 min" in out.terms.basis, out
 
 
-@pytest.mark.slow
 async def test_a_rendered_idle_soft_is_read_from_the_config_and_a_0_is_refused(tmp_path, monkeypatch):
     template = REAL_TEMPLATE.replace(SOFT_LINE, "idle_heartbeats_soft: {{ IDLE_SOFT | default(10) }}\n")
     app = await _polaris(tmp_path, monkeypatch, template=template)
@@ -182,7 +176,6 @@ async def test_d6_lifted_refuses_min_blocks_above_max_blocks(tmp_path, monkeypat
 
 # ---- lifted: the record and its release -------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_d6_lifted_exports_a_release_that_names_the_usual_and_the_sure_end_never_daemon_pid(tmp_path,
                                                                                                  monkeypatch):
     app = await _polaris(tmp_path, monkeypatch)
@@ -223,7 +216,6 @@ _NOT_PROVEN = {
 }
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("case", [*_NOT_PROVEN, "fake_pbs_mep"])
 async def test_d6_is_still_refused_where_the_template_fixes_no_idle_exit(tmp_path, monkeypatch, case):
     if case == "fake_pbs_mep":   # the fake facility endpoint's template sets no idle exit at all
@@ -247,7 +239,6 @@ async def test_d6_is_still_refused_where_the_template_fixes_no_idle_exit(tmp_pat
     assert app.runners.built == []
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("case, template, usual", [
     ("soft_with_a_boolean_default",
      REAL_TEMPLATE.replace(SOFT_LINE, "idle_heartbeats_soft: {{ IDLE_SOFT | default(10, true) }}\n"), "about 6 min"),
@@ -266,7 +257,6 @@ async def test_d6_reads_an_idle_exit_the_template_computes_as_it_renders(tmp_pat
     assert "usually" in out.terms.basis and usual in out.terms.basis, out.terms.basis
 
 
-@pytest.mark.slow
 async def test_d6_counts_a_min_blocks_the_template_computes_as_it_renders(tmp_path, monkeypatch):
     """`default(1, true)` turns the 0 hpc-bridge sends into 1: Polaris's idle exit is fixed, so the pool is allowed — its
     held block counted a full walltime after the last result, as a min_blocks the caller sends is."""

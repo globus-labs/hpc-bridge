@@ -123,7 +123,6 @@ def test_an_invalid_flag_falls_back_to_off_and_says_so(monkeypatch, capsys, valu
     assert "HPC_BRIDGE_REACH" in err and repr(value) in err and "off" in err, err
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize(("value", "count", "said"), [(None, 15, False), ("1", 21, False), ("maybe", 15, True)])
 def test_the_server_reads_the_flag_once_when_it_starts(value, count, said):
     """The real start: a fresh interpreter imports the server, as `hpc-bridge` does, and lists its tools."""
@@ -186,7 +185,6 @@ def _released(w) -> bool:
     return any("-O" in c for c in w.sched.calls("squeue"))
 
 
-@pytest.mark.slow
 async def test_reach_off_stop_keeps_another_facilitys_job_and_releases_this_sessions_block(world):  # noqa: F811
     """The review's wedge: a stop with a job it can never end from here. It asks nothing about it — there is nothing to
     choose (the stop-path branch's review round 2: it had offered jobs="cancel", which no call here can send) — and
@@ -206,7 +204,6 @@ async def test_reach_off_stop_keeps_another_facilitys_job_and_releases_this_sess
         assert jid in st["notice"] and "connect_facility to polaris" in st["notice"], st
 
 
-@pytest.mark.slow
 async def test_reach_off_stop_names_open_reach_work_with_the_tools_that_manage_it(world):  # noqa: F811
     out = await _confirmed(world.app, command="sleep 3600")
     world.sched.set(out.job.native_id, state="RUNNING", elapsed=60)
@@ -219,7 +216,6 @@ async def test_reach_off_stop_names_open_reach_work_with_the_tools_that_manage_i
     assert "only to start" in notice and _FLAG in notice, notice                # a restart: only to START new work
 
 
-@pytest.mark.slow
 async def test_reach_on_stop_answers_as_before(world):  # noqa: F811
     out = await _confirmed(world.app, command="sleep 3600")
     world.sched.set(out.job.native_id, state="RUNNING", elapsed=60)
@@ -236,7 +232,6 @@ async def test_reach_off_stop_with_no_reach_work_says_nothing_of_reach(world):  
     assert "REACH" not in (st.notice or ""), st.notice
 
 
-@pytest.mark.slow
 async def test_reach_off_teardown_names_open_reach_work_too(world, monkeypatch):  # noqa: F811
     await _confirmed(world.app, command="sleep 3600")
     later = _new_session(world)

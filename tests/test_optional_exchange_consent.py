@@ -166,7 +166,6 @@ async def test_a_login_holding_only_hpc_bridges_own_scopes_is_complete_and_store
 
 # ---- 2. no consent: the job submits, with no steward and one plain line -------------------------------------------
 
-@pytest.mark.slow
 async def test_with_stewards_on_and_no_exchange_consent_a_job_submits_with_none_and_one_plain_line(tmp_path,
                                                                                                     monkeypatch, store):
     """Red on main: the login held only hpc-bridge's own scopes, so the job was refused for want of a login."""
@@ -196,7 +195,6 @@ async def test_with_stewards_on_and_no_exchange_consent_a_job_submits_with_none_
 
 # ---- 3. a consent given later turns stewards on, with no restart ---------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_consent_given_later_turns_stewards_on_without_a_restart(tmp_path, monkeypatch, store, refresh):
     from hpc_bridge import login_flow_manager
 
@@ -220,7 +218,6 @@ async def test_a_consent_given_later_turns_stewards_on_without_a_restart(tmp_pat
     # (a held consent is checked by a refresh before it is called held: tests/test_optional_exchange_consent_r1.py)
 
 
-@pytest.mark.slow
 async def test_authenticate_with_stewards_asks_the_consent_alone_and_a_decline_changes_nothing_else(
         tmp_path, monkeypatch, store, refresh):
     store.hold(core=True)
@@ -252,7 +249,6 @@ async def test_authenticate_with_stewards_asks_the_consent_alone_and_a_decline_c
 
 # ---- 4. both consents held: no prompt -----------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_user_who_gave_both_consents_sees_no_prompt(tmp_path, monkeypatch, store, refresh):
     """Green on main as well (one login asked both then): pinned so the split never asks such a user anything."""
     store.hold(core=True, exchange=True)
@@ -267,7 +263,6 @@ async def test_a_user_who_gave_both_consents_sees_no_prompt(tmp_path, monkeypatc
 
 # ---- 5. stewards off: the exchange is never asked -----------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_with_stewards_off_the_exchange_is_never_asked(tmp_path, monkeypatch, store):
     from hpc_bridge.login_flow_manager import paste_flow_url
 

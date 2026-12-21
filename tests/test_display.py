@@ -499,7 +499,6 @@ def _returning(answer: BaseModel):
     return fn
 
 
-@pytest.mark.slow
 async def test_every_tool_answer_carries_its_headline_as_its_summary_and_nothing_else_changes():
     """Through the server, for every tool: the structured answer's first field is `summary`, the headline (once: the
     content is one block, the answer's JSON, which is the structured answer); it validates against the tool's output

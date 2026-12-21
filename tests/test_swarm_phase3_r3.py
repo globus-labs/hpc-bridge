@@ -90,7 +90,6 @@ def test_node_proxy_is_a_facility_details_field_that_reaches_the_machine_profile
                             node_proxy=bad)
 
 
-@pytest.mark.slow
 async def test_the_proxy_reaches_the_counterpart_alone_never_job_sh_nor_a_command(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path, node_proxy=PROXY)
@@ -103,7 +102,6 @@ async def test_the_proxy_reaches_the_counterpart_alone_never_job_sh_nor_a_comman
     _reset_all(w)
 
 
-@pytest.mark.slow
 async def test_the_login_nodes_venv_build_reaches_pypi_through_the_proxy_when_it_must(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path, node_proxy=PROXY)
@@ -154,7 +152,6 @@ def test_the_confirm_sign_in_asks_for_the_exchanges_scope_and_keeps_its_token(mo
     assert (got.id_token, got.exchange_token, got.exchange_expires_at) == ("idt-1", "xch-1", 1_900_000_000)
 
 
-@pytest.mark.slow
 async def test_the_confirmations_exchange_token_is_the_swarms_for_its_life(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     g.exchange_tokens = True                                                   # the sign-in gave one (consented)

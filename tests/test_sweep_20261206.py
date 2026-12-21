@@ -56,7 +56,6 @@ async def _probe(world, jid):  # noqa: F811
     assert rt.block.job is None   # still provisioning: the gap was exactly this
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_p1_the_pilot_the_probe_names_is_a_session_block_never_offered_for_exclusion(world, monkeypatch):  # noqa: F811
     """Red on 80057b6: job 95's proposal said "not started by hpc-bridge" and invited exclude_jobs."""
@@ -78,7 +77,6 @@ async def test_p1_the_pilot_the_probe_names_is_a_session_block_never_offered_for
     assert env.envelope.spent + env.envelope.committed >= 4.0 + 4.0 - 1e-6, env.envelope   # still counted
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_p1_exclude_jobs_refuses_the_sessions_own_block_and_names_why(world, monkeypatch):  # noqa: F811
     """Red on 80057b6: exclude_jobs checked only the id's form, so the user's yes stopped counting the session's block."""
@@ -253,7 +251,6 @@ def _starting_block(world) -> None:  # noqa: F811
     assert rt.block.job is None and not world.app.session_pilots
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r1_s1_a_pilot_no_probe_named_yet_is_taken_for_the_starting_block(world):  # noqa: F811
     """Red on 15c645a (review probe test_b): job 1001 (parsl…block-0, PENDING) was "not started by hpc-bridge", offered
@@ -338,7 +335,6 @@ def test_r1_s2_a_pilot_the_earlier_read_found_is_an_earlier_sessions_block(world
     assert f"job 41 {_ANOTHER_OWN}" in (jobs.own_block_refusal(world.app, ["41"]) or "")
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r1_s3_a_block_confirmed_inside_an_envelope_is_its_reservation_counted_once(world, monkeypatch):  # noqa: F811
     """Red on 15c645a (review probe test_c): the probed pilot of a block confirmed inside the envelope was counted twice
@@ -419,7 +415,6 @@ async def _confirmed_in_envelope(world, monkeypatch):  # noqa: F811
     return out.envelope.envelope_id, rt
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r2_b1_a_pilot_the_probe_only_guessed_is_never_linked(world, monkeypatch):  # noqa: F811
     """Red on 5eafe04 (review probe test_link_block_to_a_wrong_subject_understates): where the probe cannot tell this
@@ -442,7 +437,6 @@ async def test_r2_b1_a_pilot_the_probe_only_guessed_is_never_linked(world, monke
     assert e.spent + e.committed >= 4 + 16 + 4 - 1e-6, (e.spent, e.committed)
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r2_b1_a_pilot_told_by_its_user_endpoint_is_linked_and_stays_linked(world, monkeypatch):  # noqa: F811
     """A probe that told the pilot by its user endpoint links it while the block starts (counted once). A worker that
@@ -519,7 +513,6 @@ async def test_r2_sa_a_block_up_without_a_known_job_says_so_and_a_later_check_na
     assert not row.get("session_block") and not row.get("taken_for_block"), row   # no longer a guess
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r2_fs1_an_exclusion_no_reading_listed_is_refused_while_the_blocks_job_is_unknown(world):  # noqa: F811
     """Red on 5eafe04 (review probe test_exclusion_inside_an_envelope_while_starting): inside an open envelope, while
@@ -571,7 +564,6 @@ def test_r2_fs2_a_live_sessions_block_is_another_sessions_never_an_earlier_ones(
 # R3-S1: the way out of the unread-exclusion refusal ended only when a reading listed the job.
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r3_b1_a_closed_envelopes_reservation_never_hides_a_later_block(world, monkeypatch):  # noqa: F811
     """Red on 0333b2a (review probe test_relink_to_a_closed_envelopes_reservation_hides_the_block): E1's block (its
@@ -599,7 +591,6 @@ async def test_r3_b1_a_closed_envelopes_reservation_never_hides_a_later_block(wo
     assert any(u.native_id == j2 and u.session_block for u in st.envelope.unledgered), st.envelope.unledgered
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("linked", [True, False], ids=["linked", "never-linked"])
 async def test_r3_b1_a_reservation_never_stands_for_a_block_it_was_not_made_for(world, monkeypatch, linked):  # noqa: F811
@@ -628,7 +619,6 @@ async def test_r3_b1_a_reservation_never_stands_for_a_block_it_was_not_made_for(
     assert e.spent + e.committed >= 4 + 16 - 1e-6, (e.spent, e.committed)   # the job, block 2 (and R1 or block 1)
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r3_s1_an_exclusion_no_reading_will_list_has_a_way_out(world):  # noqa: F811
     """Red on 0333b2a (review probe test_exclusion_refusal_loop_for_a_job_no_reading_lists): a job no reading of the

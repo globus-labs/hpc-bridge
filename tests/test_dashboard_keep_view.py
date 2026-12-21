@@ -38,7 +38,6 @@ def _data(page: str) -> dict:
     return json.loads(re.search(r'id="hpcb-data">(.*?)</script>', page, re.S).group(1))
 
 
-@pytest.mark.slow
 def test_the_served_page_reloads_by_its_script_keeping_its_view(tmp_path):
     _small(tmp_path)
     httpd = dashboard.serve(tmp_path, port=0, hours=3.0)
@@ -109,7 +108,6 @@ def test_the_written_page_sets_no_reload_timer(tmp_path):
     assert out["reloadDelayMs"] is None and not out["drawerOpen"], out
 
 
-@pytest.mark.slow
 def test_the_error_page_keeps_refreshing_so_a_passing_ledger_error_clears(tmp_path, monkeypatch):
     """A ledger that cannot be read gets the 500 page; it carries the same refresh, so a passing lock or error clears at
     the next reload instead of stopping the page until a hand reload."""

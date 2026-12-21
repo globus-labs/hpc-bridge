@@ -61,7 +61,6 @@ def polaris(tmp_path):
     return SimpleNamespace(sched=sched, app=_app(tmp_path, sched, scheduler="pbs", partitions=[SCALING, PREEMPTABLE]))
 
 
-@pytest.mark.slow
 @needs_bash
 @pytest.mark.parametrize(("nodes", "partition", "array"), [(10, "debug-scaling", None), (2, "preemptable", None),
                                                            (10, "debug-scaling", "0-3")])
@@ -318,7 +317,6 @@ async def test_379_a_reconnect_to_the_same_loaded_login_node_keeps_the_wait_its_
     assert again.phase == "needs_account", again
 
 
-@pytest.mark.slow
 async def test_379_connect_then_the_offered_wait_then_connect_again_comes_through(monkeypatch):
     """What a provisioning connect tells the agent: "ensure_endpoint_up(shape='login', wait_s=60) waits for it in one
     call; then call connect_facility again". On main, on this node, that loop never ended: each connect's fresh

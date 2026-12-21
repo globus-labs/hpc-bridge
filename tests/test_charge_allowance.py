@@ -131,7 +131,6 @@ def test_a_block_admitted_against_an_envelope_reserves_its_walltime_and_the_allo
 
 # ---- submit_job: the terms, the proposal, an array, an adopted job --------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_jobs_terms_and_the_envelope_it_proposes_count_the_allowance(world):
     out = await _submit(world.app, command="sleep 60")
     assert out.phase == "needs_confirmation" and out.terms.worst_case == pytest.approx(4.2), out.terms
@@ -141,7 +140,6 @@ async def test_a_jobs_terms_and_the_envelope_it_proposes_count_the_allowance(wor
     assert arr.terms.worst_case == pytest.approx(84.0), arr.terms      # every task: 20 × 4 × 1.05 h
 
 
-@pytest.mark.slow
 async def test_an_adopted_job_is_held_at_its_limit_and_the_allowance(world):
     await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
     native = world.sched.add_job(name="mine", state="PENDING", timelimit_min=120, billing=4)
@@ -151,7 +149,6 @@ async def test_an_adopted_job_is_held_at_its_limit_and_the_allowance(world):
 
 # ---- the meter's committed ----------------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_the_meter_commits_a_running_jobs_rest_and_the_allowance_and_charges_what_ran(world):
     from hpc_bridge import server
 
@@ -182,7 +179,6 @@ async def test_the_ceiling_refuses_a_job_whose_worst_case_with_the_allowance_pas
     assert out.phase == "refused" and out.reason == "envelope_ceiling", out
 
 
-@pytest.mark.slow
 async def test_status_and_the_dashboard_hold_a_reserved_job_at_its_worst_case_with_the_allowance(world):
     from hpc_bridge import batch, server, telemetry
 
@@ -224,7 +220,6 @@ async def test_a_campaigns_terms_say_what_each_block_is_charged(tmp_path):
 
 # ---- an export_handoff ---------------------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_handoffs_canary_and_pool_count_the_allowance(tmp_path, monkeypatch):
     from tests.test_handoff_phase2b import LOAM_UEC, _export, _mep_app
 

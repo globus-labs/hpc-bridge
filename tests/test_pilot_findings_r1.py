@@ -238,7 +238,6 @@ if pytest is not None:
         finally:
             runner.settle()
 
-    @pytest.mark.slow
     async def test_a_stop_that_never_answers_holds_the_claim_no_longer_than_its_own_bound(monkeypatch):
         s = _server()
         monkeypatch.setattr(s.server, "STOP_WAIT_S", 1.5)

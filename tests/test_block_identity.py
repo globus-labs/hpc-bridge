@@ -780,7 +780,6 @@ async def test_while_the_clock_runs_behind_earlier_work_each_answer_says_why_and
         runner.settle()
 
 
-@pytest.mark.slow
 async def test_a_block_left_while_its_clock_runs_behind_earlier_work_is_counted_on():
     # N9 (R4D): a re-bind left the block — its check still queued behind the earlier task there, so it may still bill —
     # and, nothing having answered on it, its clock was banked at the re-bind with no tail. It keeps counting on its
@@ -1274,7 +1273,6 @@ async def test_a_command_a_rebind_dropped_holds_the_stop_once_the_endpoint_is_bo
     assert not log
 
 
-@pytest.mark.slow
 async def test_an_unconfirmed_teardown_banks_a_block_with_a_lost_command_as_one_with_it_running(monkeypatch):
     # F1 (R7E): the same block with the same work on it — the command running, or its result lost while the service
     # says it is pending — was banked to its walltime's end (7200 s) in the one case and to the failure + its idle
@@ -1332,7 +1330,6 @@ async def test_a_lost_command_holds_off_the_idle_presumption_until_its_ceiling(m
     assert after >= at - 100, (at, after)
 
 
-@pytest.mark.slow
 async def test_a_lost_command_a_stops_lookup_found_ended_is_counted_nowhere_after(monkeypatch):
     # N1 (R7A): the stop's lookup found the command ran (`AppCtx.resolved_checks`) and the stop said `down`; yet the
     # count of what the endpoint may still hold said 1, and a later poll kept the command again as lost. A poll after

@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import re
 
-import pytest
-
 from hpc_bridge import binding
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.profile import Profile
@@ -76,7 +74,6 @@ async def test_connecting_twice_in_one_session_answers_reused_false_and_the_same
 
 # ---- decision #7: a refusal names only the ways out its own call has --------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_jobs_mode_job_still_names_the_cap_raise_its_own_call_does(world):  # noqa: F811
     """submit_job's own yes raises the cap (`_submit_spec`, `set_cap`): its words keep that way out, and it is real."""
     first = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 4.5})   # 4 of 4.5 held
@@ -88,7 +85,6 @@ async def test_a_jobs_mode_job_still_names_the_cap_raise_its_own_call_does(world
     assert float(Ledger.open().envelope(first.envelope.envelope_id)["cap"]) == 10.0
 
 
-@pytest.mark.slow
 async def test_a_campaign_that_does_not_fit_names_no_cap_raise_and_its_named_way_out_is_real(camp_world):  # noqa: F811
     """open_campaign has no cap raise (spike E1): the refusal says so, and names a smaller pool, which fits."""
     # 488.4 of 800 held: 2 blocks × 4/h × (24 h × 2.5 + 1.05 h) — a block may idle out after 120 s, each may bill 3
@@ -108,7 +104,6 @@ async def test_a_campaign_that_does_not_fit_names_no_cap_raise_and_its_named_way
     assert smaller.phase == "open" and smaller.campaign.envelope_id == eid, smaller
 
 
-@pytest.mark.slow
 async def test_a_block_that_does_not_fit_the_envelope_names_no_cap_raise(world):  # noqa: F811
     """A compute block's confirmation (ensure_endpoint_up, run_batch) takes no cap: its refusal names none."""
     from hpc_bridge import server
@@ -123,7 +118,6 @@ async def test_a_block_that_does_not_fit_the_envelope_names_no_cap_raise(world):
     assert "wait for the envelope's jobs to end" in (st.notice or ""), st.notice
 
 
-@pytest.mark.slow
 async def test_an_adoption_that_does_not_fit_names_no_cap_raise(world):  # noqa: F811
     """submit_job(adopt=…) never reads envelope.cap, so its refusal names none: cancel it, or adopt it later."""
     first = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 4.5})   # 4 of 4.5 held
@@ -187,7 +181,6 @@ def _admitted(app) -> list[float]:
 
 # ---- 1. a limit is not exhaustion: its own answer, its own way out ----------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_block_on_a_partition_the_envelope_does_not_allow_names_the_partitions_it_does(tmp_path, monkeypatch):
     from tests.test_batch_phase2a_r1 import _capture_provision
 
@@ -202,7 +195,6 @@ async def test_a_block_on_a_partition_the_envelope_does_not_allow_names_the_part
     assert seen.get("pool") and _admitted(w.app), seen
 
 
-@pytest.mark.slow
 async def test_a_block_over_max_nodes_per_block_names_how_many_nodes_it_allows(tmp_path, monkeypatch):
     from tests.test_batch_phase2a_r1 import _capture_provision
 
@@ -217,7 +209,6 @@ async def test_a_block_over_max_nodes_per_block_names_how_many_nodes_it_allows(t
     assert seen.get("pool") and _admitted(w.app), seen
 
 
-@pytest.mark.slow
 async def test_an_adoption_on_a_partition_the_envelope_does_not_allow_is_a_limit_not_exhaustion(world):  # noqa: F811
     await _confirmed(world.app, command="sleep 60", envelope={"cap": 100, "partitions": ["main"]})
     hand = world.sched.add_job(name="hand", state="RUNNING", elapsed=60, timelimit_min=60, billing=1,
@@ -230,7 +221,6 @@ async def test_an_adoption_on_a_partition_the_envelope_does_not_allow_is_a_limit
 
 # ---- 2. a refused adoption is still counted by the meter --------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_refused_adoption_says_the_meter_still_counts_the_job(world):  # noqa: F811
     from hpc_bridge import server
 
@@ -314,7 +304,6 @@ def test_a_reuse_of_an_earlier_endpoint_is_not_committed_as_proven_by_the_facili
 
 # ---- 4, 5, 6. ways out named only where the call has them -------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_campaign_of_one_block_that_does_not_fit_names_no_smaller_pool(camp_world):  # noqa: F811
     await _opened(camp_world.app, {**POOL, "max_blocks": 1}, envelope={"deadline_hours": 24, "cap": 350})   # 244.2
     big = await _open(camp_world.app, {**POOL, "max_blocks": 1})
@@ -324,7 +313,6 @@ async def test_a_campaign_of_one_block_that_does_not_fit_names_no_smaller_pool(c
     assert not _names_a_raise(big.notice), big.notice
 
 
-@pytest.mark.slow
 async def test_a_campaign_over_max_concurrent_blocks_names_a_smaller_pool_not_a_larger_limit(camp_world):  # noqa: F811
     await _opened(camp_world.app, {**POOL, "max_blocks": 2},
                   envelope={"deadline_hours": 24, "cap": 1000, "max_concurrent_blocks": 3})
@@ -338,7 +326,6 @@ async def test_a_campaign_over_max_concurrent_blocks_names_a_smaller_pool_not_a_
     assert one.phase == "open", one
 
 
-@pytest.mark.slow
 async def test_a_full_max_concurrent_blocks_names_waiting_not_a_smaller_pool(camp_world):  # noqa: F811
     await _opened(camp_world.app, {**POOL, "max_blocks": 2},
                   envelope={"deadline_hours": 24, "cap": 1000, "max_concurrent_blocks": 2})
@@ -358,7 +345,6 @@ async def test_the_opening_proposal_still_names_a_larger_max_concurrent_blocks(c
     assert yes.phase == "needs_confirmation" and yes.reason == "envelope_needed", yes
 
 
-@pytest.mark.slow
 async def test_an_array_over_the_envelopes_max_jobs_names_fewer_tasks_not_a_larger_limit(world):  # noqa: F811
     await _confirmed(world.app, command="sleep 60", envelope={"cap": 100, "max_jobs": 3})   # 1 of 3 tasks
     out = await _submit(world.app, command="sleep 1", array="0-4")
@@ -376,7 +362,6 @@ async def test_the_opening_proposal_still_names_a_larger_max_jobs(world):  # noq
     assert out.reason == "envelope_limit" and "a larger max_jobs" in (out.notice or ""), out.notice
 
 
-@pytest.mark.slow
 async def test_a_one_node_whole_block_that_does_not_fit_names_a_slice_not_fewer_nodes(tmp_path, monkeypatch):
     from tests.test_batch_phase2a_r1 import _capture_provision
 
@@ -392,7 +377,6 @@ async def test_a_one_node_whole_block_that_does_not_fit_names_a_slice_not_fewer_
     assert seen.get("pool") == [1.05], seen
 
 
-@pytest.mark.slow
 async def test_a_block_of_several_nodes_that_does_not_fit_names_fewer_nodes(tmp_path, monkeypatch):
     from tests.test_batch_phase2a_r1 import _capture_provision
 
@@ -405,7 +389,6 @@ async def test_a_block_of_several_nodes_that_does_not_fit_names_fewer_nodes(tmp_
     assert seen.get("pool") == [4.2], seen
 
 
-@pytest.mark.slow
 async def test_a_block_with_no_cheaper_shape_names_only_waiting(pbs):  # noqa: F811
     """PBS, one whole-node queue: neither fewer nodes nor a per-core partition exists."""
     await _confirmed(pbs.app, command="sleep 3600", partition="workq", envelope={"cap": 5.5})
@@ -443,7 +426,6 @@ def test_a_swarm_cap_is_checked_against_the_reserved_worst_case_and_the_named_ca
 
 # ---- A. a smaller block is named only when it fits what is left -------------------------------------------------------
 
-@pytest.mark.slow
 async def test_no_smaller_block_is_named_when_none_fits_what_is_left(tmp_path):
     w = _sliced_world(tmp_path)
     await _confirmed(w.app, command="sleep 3600", envelope={"cap": 4.5})        # 4 of 4.5 held: 0.5 left
@@ -456,7 +438,6 @@ async def test_no_smaller_block_is_named_when_none_fits_what_is_left(tmp_path):
     assert "does not fit envelope" in (one.notice or "") and "does not fit envelope" in (sl.notice or "")
 
 
-@pytest.mark.slow
 async def test_fewer_nodes_is_not_named_when_one_node_does_not_fit_but_a_slice_that_fits_is(tmp_path, monkeypatch):
     from tests.test_batch_phase2a_r1 import _capture_provision
 
@@ -484,7 +465,6 @@ def _pbs_node_hours(tmp_path):
     return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched, scheduler="pbs", partitions=queues))
 
 
-@pytest.mark.slow
 async def test_a_slice_billed_as_a_whole_node_hour_is_not_named(tmp_path, monkeypatch):
     from hpc_bridge import jobs, resources, terms
 
@@ -528,7 +508,6 @@ def test_another_facility_ids_untried_config_on_this_sessions_endpoint_is_not_pr
 
 # ---- C. a limit the call narrows itself is the call's, not the envelope's ---------------------------------------------
 
-@pytest.mark.slow
 async def test_a_calls_own_max_concurrent_blocks_is_named_as_the_calls(camp_world):  # noqa: F811
     await _opened(camp_world.app, {**POOL, "max_blocks": 2})                   # the envelope sets no block limit
     out = await _open(camp_world.app, {**POOL, "max_blocks": 1},
@@ -545,7 +524,6 @@ async def test_a_calls_own_max_concurrent_blocks_is_named_as_the_calls(camp_worl
 
 # ---- D. a block the envelope admits no more names how to go on --------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_block_over_the_envelopes_max_jobs_names_how_to_close_it(tmp_path, monkeypatch):
     from hpc_bridge import server
     from tests.test_batch_phase2a_r1 import _capture_provision
@@ -563,7 +541,6 @@ async def test_a_block_over_the_envelopes_max_jobs_names_how_to_close_it(tmp_pat
     assert seen.get("confirm") is True, seen
 
 
-@pytest.mark.slow
 async def test_a_block_past_the_envelopes_deadline_names_how_to_go_on(tmp_path, monkeypatch):
     import time
 

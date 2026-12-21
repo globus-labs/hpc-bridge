@@ -30,7 +30,6 @@ FALSE_PROMISE = "Once a job of the user's is running, a reading counts only what
 
 # ---- 1. a running job whose times disagree keeps the 26 h cut ---------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_zone_site_keeps_the_26h_cut_once_the_envelopes_own_job_runs(pbs):  # noqa: F811
     """The reviewer's scenario: qstat prints US Central whatever TZ says; history holds a job of 3 days before and one
     of 10 h before, nothing running. The proposal holds the 10 h one only and caps at 8. Once the envelope's own job

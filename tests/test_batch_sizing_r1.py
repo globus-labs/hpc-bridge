@@ -76,7 +76,6 @@ def _ensure():
 
 # ==== the node side ===================================================================================================
 
-@pytest.mark.slow
 @needs_bash
 def test_w1_oom_kills_is_the_oom_delta_not_the_stdout_dropped_count(tmp_path):
     """The oom delta's variable was reused for stdout's dropped bytes: a row printing past the cap reported hundreds of
@@ -91,7 +90,6 @@ def test_w1_oom_kills_is_the_oom_delta_not_the_stdout_dropped_count(tmp_path):
     assert rep.oom_kills in (None, 0), f"oom_kills={rep.oom_kills} (stdout dropped 490 bytes)"
 
 
-@pytest.mark.slow
 @needs_bash
 def test_w2_a_lock_dir_another_user_could_have_made_is_refused(tmp_path):
     """SECURITY: the slot lock directory sits in a shared /tmp, and job ids are sequential. It carries the uid, is made
@@ -116,7 +114,6 @@ def test_w2_a_lock_dir_another_user_could_have_made_is_refused(tmp_path):
     assert rep.rc == row_engine.LOCK_DIR_RC and not side.exists(), rep
 
 
-@pytest.mark.slow
 @needs_bash
 def test_w2_a_planted_symlink_never_truncates_the_users_files(tmp_path):
     """`exec N>"$dir/cpu-0.lock"` followed a symlink planted there and TRUNCATED its target. The lock files are opened
@@ -265,7 +262,6 @@ def test_w6_the_pools_idle_memory_is_taken_off_when_the_limit_is_the_schedulers_
     assert bare.idle_mb == sizing.pool_mb(5) and bare.avail_mb == 4000 - sizing.pool_mb(5)
 
 
-@pytest.mark.slow
 @needs_bash
 def test_w7_gpu_rows_on_a_block_whose_gpu_kind_is_unknown_are_still_isolated(tmp_path):
     """GPU ids from SLURM_JOB_GPUS / GPU_DEVICE_ORDINAL with no kind: fit() counted them, the claim handed each row its
@@ -285,7 +281,6 @@ def test_w7_gpu_rows_on_a_block_whose_gpu_kind_is_unknown_are_still_isolated(tmp
     assert seen == ["0|0|0|0|0", "1|1|1|1|1"], seen
 
 
-@pytest.mark.slow
 @needs_bash
 def test_w7_rocm_rows_get_hip_too_and_cpu_rows_hide_only_where_it_is_documented(tmp_path):
     """On ROCm both ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES pick a row's GPU. A 0-GPU row is hidden only where an
@@ -366,7 +361,6 @@ def test_w10_the_memory_watch_does_not_kill_a_forked_pool_for_pages_it_shares(tm
     assert rep.why != "memory" and rep.tail.strip() == "fine", f"killed at 400 MB: peak_rss_kb={rep.peak_rss_kb}"
 
 
-@pytest.mark.slow
 @needs_bash
 def test_w11_a_row_that_execs_its_program_still_reports_its_cpu_seconds(tmp_path):
     """cpu_s came only from the command shell's EXIT trap: an `exec` (or the row's own trap) lost it, and the pilot read

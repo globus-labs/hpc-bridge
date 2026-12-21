@@ -104,7 +104,6 @@ def quick(monkeypatch):
 
 # ---- any OS: a /proc tree under tmp, the read that hangs is `Node.read_environ` -------------------------------------
 
-@pytest.mark.slow
 def test_a_read_that_hangs_is_bounded_said_unread_and_never_holds_the_node_s_lock(tmp_path, quick):
     n = _node(tmp_path)
     mark = {cp.WORK_MARKER: f"{n.id}/a"}
@@ -132,7 +131,6 @@ def test_a_read_that_hangs_is_bounded_said_unread_and_never_holds_the_node_s_loc
     assert {k: n.act("status", {})[k] for k in ("running", "unread")} == {"running": 2, "unread": 0}
 
 
-@pytest.mark.slow
 def test_a_renewal_and_a_poll_answer_within_their_bound_while_a_read_hangs(tmp_path, quick):
     """The request path (S1: a poll of node 3, 100 s): a renewal from hpc-bridge and a worker's poll each answer within
     the scan's bound while a /proc read hangs; neither waits on the other's scan, nor on the lock."""
@@ -190,7 +188,6 @@ def _others(monkeypatch, dirs: set[Path]) -> None:
 
 # ---- review round 1 of #405: what was not read is never called idle, never killed blind -----------------------------
 
-@pytest.mark.slow
 def test_a_reset_never_kills_what_it_could_not_read_and_says_what_is_left(tmp_path, quick):
     """A detached process behind a hung /proc read: a reset cannot prove it is the swarm's, so it never signals it —
     and its answer says what is left (`running`, `unread`), so hpc-bridge keeps the node draining instead of freeing
@@ -219,7 +216,6 @@ def test_the_counterpart_s_own_group_is_never_read(tmp_path, quick):
         n.read_environ.release.set()
 
 
-@pytest.mark.slow
 def test_unread_counts_only_this_users_processes(tmp_path, quick, monkeypatch):
     """A scan cut short by a hung read leaves other users' processes unread too; they are never ours, so `unread`
     never counts them (it said 4 here: the node then read as busy with other users' work)."""

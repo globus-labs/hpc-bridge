@@ -331,7 +331,6 @@ async def test_a_background_loop_whose_cancel_was_swallowed_ends_instead_of_wait
     assert done == loops                                # never asleep for its next tick
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize(("value", "want"), [(None, "True"), ("", "True"), ("1", "True"), ("0", "False"),
                                              ("off", "False")])
 def test_the_server_reads_the_flag_once_when_it_starts(value, want):
@@ -350,7 +349,6 @@ def test_the_server_reads_the_flag_once_when_it_starts(value, want):
     assert p.stdout.strip().splitlines()[-1] == f"{want} {want}", p.stdout
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize(("set_", "want"), [
     ({}, "True True True False True"),                                                # the default: both on
     ({"HPC_BRIDGE_STEWARDS": "0"}, "False True False False True"),                    # turns both off
@@ -532,7 +530,6 @@ async def test_an_exchange_with_no_auth_needs_no_token(tmp_path, monkeypatch, no
     assert got.mailbox is not None and w.login.functions == [] and no_login == []
 
 
-@pytest.mark.slow
 async def test_an_install_still_running_is_installing_and_the_next_placement_waits_on_the_same_call(on, monkeypatch):
     calls, gate = [], asyncio.Event()
 
@@ -625,7 +622,6 @@ def test_the_footprint_rule_for_carrying_a_nodes_shared_process(kw, ok):
 
 # ---- the job.sh lines (§7) -----------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_with_stewards_off_job_sh_has_no_steward_line_and_no_row(tmp_path, monkeypatch, no_login):
     w = _world(tmp_path, on=False)
     out = await _submit(w.app)
@@ -672,7 +668,6 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
     assert jobs.WHOLE_NODE_VAR not in "\n".join(sliced[1])
 
 
-@pytest.mark.slow
 async def test_a_submitted_job_sh_with_a_steward_parses_and_holds_no_token(on):
     out = await _submit(on.app, command="sleep 30; exit 3", walltime="00:05:00")
     text = _script(on, out.job.job_id)
@@ -685,7 +680,6 @@ async def test_a_submitted_job_sh_with_a_steward_parses_and_holds_no_token(on):
     assert all(TOKEN not in c for c in on.login.commands)                # nor any command sent
 
 
-@pytest.mark.slow
 async def test_a_job_with_no_steward_placed_has_the_flag_off_script(tmp_path, monkeypatch, no_login):
     """A none (here `unreachable`) writes its row, and the job's script is exactly as with stewards off."""
     w = _world(tmp_path, on=True, node_exchange="none")
@@ -695,7 +689,6 @@ async def test_a_job_with_no_steward_placed_has_the_flag_off_script(tmp_path, mo
     assert not any(m in _script(w, out.job.job_id) for m in STEWARD_MARKS)
 
 
-@pytest.mark.slow
 async def test_a_small_jobs_script_attaches_its_steward_and_never_carries_the_nodes_process(tmp_path, monkeypatch,
                                                                                            no_login):
     """Step 6: a slice under the footprint rule (0.5 GB) gets its steward as an agent of its node's shared process:
@@ -779,7 +772,6 @@ async def test_job_sh_waits_for_a_registered_steward_to_report_the_exit(on):
     assert "--role steward" in argv and "--payload" in argv and f"--dir {d}" in argv and "--t0 " in argv
 
 
-@pytest.mark.slow
 async def test_job_sh_runs_the_payload_when_the_steward_fails_and_never_waits(on):
     path, _ = await _frozen(on, "echo payload-ran; exit 0")
     p, took = _run(on, path, "fail")
@@ -787,7 +779,6 @@ async def test_job_sh_runs_the_payload_when_the_steward_fails_and_never_waits(on
     assert not (path.parent / "steward.up").exists()
 
 
-@pytest.mark.slow
 async def test_job_sh_runs_the_payload_where_the_node_program_is_not_installed(on):
     path, _ = await _frozen(on, "echo payload-ran; exit 5")
     p, took = _run(on, path, "up", installed=False)
@@ -841,7 +832,6 @@ def _cancelled(on, path: Path, mode: str, *, installed: bool = True, sig: int = 
     return p, time.monotonic() - t0
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize(("sig", "rc"), [(15, 143), (2, 130)], ids=["TERM", "INT"])
 async def test_a_cancel_waits_for_the_stewards_report_then_job_sh_dies_of_the_signal(on, sig, rc):
     """Live on Anvil (proctrack/cgroup): job.sh died at the scancel's SIGTERM, its step ended, and slurmstepd killed
@@ -872,7 +862,6 @@ async def test_a_cancel_waits_at_most_15_s_for_a_steward_that_never_reports(on, 
             subprocess.run(["kill", pid.read_text().strip()], check=False)
 
 
-@pytest.mark.slow
 async def test_with_no_steward_started_a_cancel_ends_job_sh_at_once(on):
     """The trap is set only once the steward started: where the node program is not installed, job.sh dies of the
     SIGTERM as it always did (and with stewards off, its script holds no trap at all)."""
@@ -882,14 +871,12 @@ async def test_with_no_steward_started_a_cancel_ends_job_sh_at_once(on):
     assert not (path.parent / "exit_code").exists()
 
 
-@pytest.mark.slow
 async def test_flag_off_job_sh_holds_no_trap(tmp_path, monkeypatch, no_login):
     w = _world(tmp_path, on=False)
     out = await _submit(w.app)
     assert "trap" not in _script(w, out.job.job_id)
 
 
-@pytest.mark.slow
 async def test_job_sh_never_waits_on_an_earlier_runs_marker(on):
     """A requeued job runs the same script in the same directory: an earlier run's steward.up is removed before this
     run's steward starts, so a steward that never registers this run costs nothing."""
@@ -1081,7 +1068,6 @@ async def test_a_status_call_that_hangs_is_cut_at_3_s(on):
     assert [e.value for e in _ev(on, answers=answers)] == ["reported"]
 
 
-@pytest.mark.slow
 async def test_only_up_stewards_heard_start_are_asked(on):
     box = await _placed(on)
     gone = on.exchange.steward(box)
@@ -1092,7 +1078,6 @@ async def test_only_up_stewards_heard_start_are_asked(on):
     assert await stewards.ask(on.app, "job", "job-0000000000ff") == {}           # no box: nothing asked
 
 
-@pytest.mark.slow
 async def test_silence_counts_only_after_a_read_that_succeeded(on):
     box = await _placed(on)
     on.exchange.steward(box, host="a017").started()
@@ -1112,7 +1097,6 @@ async def test_silence_counts_only_after_a_read_that_succeeded(on):
     assert not re.search(r"\b(down|lost|ended|dead|gone|running)\b", said, re.I), said
 
 
-@pytest.mark.slow
 async def test_a_read_older_than_silent_s_is_unread(on):
     box = await _placed(on)
     on.exchange.steward(box).started()
@@ -1121,7 +1105,6 @@ async def test_a_read_older_than_silent_s_is_unread(on):
     assert [e.value for e in _ev(on)] == ["unread"]
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize(("send", "value", "ended_as", "code", "tied", "neutral"), [
     (lambda sw: sw.exit(3), "exited", "FAILED", 3, "exited 3", "exited 3"),
     (lambda sw: sw.exit(0), "exited", "COMPLETED", 0, "exited 0", "exited 0"),
@@ -1160,7 +1143,6 @@ async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, s
 
 # ---- status (§6: what an answer may say) -------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_job_the_scheduler_lists_running_is_asked_while_the_ledger_still_says_queued(on, monkeypatch):
     """Live on Anvil (2026-12-14): a reading only squeue gave — the accounting lagging ~4 min — moved `sched_state` to
     RUNNING and left the ledger's state `queued` (jobs._state_of), so no `status()` was asked and no answer said the
@@ -1181,7 +1163,6 @@ async def test_a_job_the_scheduler_lists_running_is_asked_while_the_ledger_still
     assert "running on" not in said and sw.asked == [], said
 
 
-@pytest.mark.slow
 async def test_status_states_the_stewards_evidence_and_never_moves_a_state_on_it(w, monkeypatch):
     monkeypatch.setattr(stewards, "ASK_S", 0.3)
     out = await _submit(w.app, command="sleep 60")
@@ -1208,7 +1189,6 @@ async def test_status_states_the_stewards_evidence_and_never_moves_a_state_on_it
         assert "last reported at" in st.notice and "nothing since" in st.notice and "the scheduler" in st.notice
 
 
-@pytest.mark.slow
 async def test_status_quotes_the_exit_and_the_scheduler_decides_the_state(on):
     out = await _submit(on.app, command="sleep 30; exit 3")
     jid, native = out.job.job_id, out.job.native_id
@@ -1224,7 +1204,6 @@ async def test_status_quotes_the_exit_and_the_scheduler_decides_the_state(on):
     assert st.phase == "failed" and "exited 3" in st.notice and "the scheduler's accounting follows" in st.notice
 
 
-@pytest.mark.slow
 async def test_one_run_that_ended_while_the_reading_still_says_pending_is_no_earlier_run(on):
     """A short job ran and exited between two looks; the scheduler's reading still says PENDING (sacct lags): there was
     ONE run, said neutrally (the reviewer's round-2 shape)."""
@@ -1239,7 +1218,6 @@ async def test_one_run_that_ended_while_the_reading_still_says_pending_is_no_ear
     assert "the scheduler's state above is the record" in st.notice
 
 
-@pytest.mark.slow
 async def test_a_requeued_job_whose_later_run_had_no_steward_never_reads_cancelled_when_it_completed(on):
     """Run 1 preempted (its steward's ending: a SIGTERM before its time limit); run 2 had no steward and COMPLETED:
     run 1's ending is not tied to the run that ended (the reviewer's round-2 shape)."""
@@ -1254,7 +1232,6 @@ async def test_a_requeued_job_whose_later_run_had_no_steward_never_reads_cancell
     assert "a SIGTERM before its time limit" in st.notice and "the scheduler's state above is the record" in st.notice
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize(("reason", "state", "said"), [("signal", "CANCELLED", "cancelled (a SIGTERM"),
                                                        ("walltime", "TIMEOUT", "walltime (the SIGTERM")])
 async def test_an_ending_tied_to_the_end_the_scheduler_says_is_the_jobs_end(on, reason, state, said):
@@ -1268,7 +1245,6 @@ async def test_an_ending_tied_to_the_end_the_scheduler_says_is_the_jobs_end(on, 
     assert said in st.notice and "the scheduler's accounting follows" in st.notice, st.notice
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize(("send", "state", "exit_"), [(lambda sw, t: sw.ending("signal", t=t), "CANCELLED", "0:15"),
                                                       (lambda sw, t: sw.exit(0, t=t), "COMPLETED", "0:0")])
 async def test_an_earlier_runs_end_hours_before_the_job_ended_never_ties(on, send, state, exit_):
@@ -1306,7 +1282,6 @@ async def test_an_end_first_read_long_after_it_happened_reads_neutrally(on):
     assert "cancelled" not in stewards.words([e], sched="ended", ended_as="CANCELLED", ended_at=e.at - 600)
 
 
-@pytest.mark.slow
 async def test_an_exit_143_beside_a_cancelled_reads_neutrally(on):
     """A scancel's SIGTERM killed the payload; the steward's `exit` (rc 143) came before its `ending`, or alone: the
     scheduler says CANCELLED and states no exit code, so the exit is never worded as the job's end."""
@@ -1321,7 +1296,6 @@ async def test_an_exit_143_beside_a_cancelled_reads_neutrally(on):
     assert "the scheduler's accounting follows" not in st.notice
 
 
-@pytest.mark.slow
 async def test_with_no_steward_status_says_what_it_said_before(tmp_path, monkeypatch, no_login):
     """The same job and the same scheduler readings, stewards off and on with no steward heard: the same answer."""
     answers = []
@@ -1339,7 +1313,6 @@ async def test_with_no_steward_status_says_what_it_said_before(tmp_path, monkeyp
 
 # ---- a requeue: the evidence is the current run's ------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_requeued_job_running_again_reads_its_current_run_and_names_the_earlier_one(on):
     """The first run's steward got the SIGTERM (a preemption, a node's loss); the scheduler runs the job again and the
     second run's steward answers: never "cancelled" for a running job."""
@@ -1360,7 +1333,6 @@ async def test_a_requeued_job_running_again_reads_its_current_run_and_names_the_
     assert first.asked == [] and second.asked == [("status", {})]       # only the current run's steward is asked
 
 
-@pytest.mark.slow
 async def test_a_requeued_job_pending_again_never_reads_as_ended(on):
     """Requeued and PENDING, no new steward yet: the terminal event cannot be tied to a run, and no newer run's
     steward proves a requeue — said neutrally, never "cancelled", never ended."""
@@ -1383,7 +1355,6 @@ async def test_a_requeued_job_pending_again_never_reads_as_ended(on):
 
 # ---- what a live answer says --------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 @pytest.mark.parametrize(("answer", "value", "said"), [
     ({"host": "a017", "rc": 3, "ending": "walltime", "remaining_s": -2.0}, "exited",
      "Its steward answered just now: its command exited 3 on a017"),
@@ -1472,7 +1443,6 @@ async def test_status_with_a_hanging_exchange_stays_within_the_stewards_budget(o
     assert _box(on, jid)["read_error"]                                   # the cut read failed: no evidence of silence
 
 
-@pytest.mark.slow
 async def test_a_stop_spends_at_most_its_close_budget_on_stewards(on, monkeypatch):
     from tests.swarm_world import _ProcessClient
 
@@ -1505,7 +1475,6 @@ _JOB_COLS = ("state", "sched_state", "exit_code", "charged", "committed", "meter
 _ENV_COLS = ("state", "spent", "committed", "cap", "unledgered_hold")
 
 
-@pytest.mark.slow
 async def test_the_same_meter_readings_give_the_same_job_and_envelope_rows_with_and_without_steward_events(
         tmp_path, monkeypatch, no_login):
     got = []
@@ -1540,7 +1509,6 @@ async def test_the_same_meter_readings_give_the_same_job_and_envelope_rows_with_
 
 # ---- closing (§4) ----------------------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_close_ended_closes_a_records_mailboxes_once_the_scheduler_says_it_ended(on):
     out = await _submit(on.app, command="sleep 30")
     jid, native = out.job.job_id, out.job.native_id
@@ -1558,7 +1526,6 @@ async def test_close_ended_closes_a_records_mailboxes_once_the_scheduler_says_it
     assert len(on.exchange.ended) == 2
 
 
-@pytest.mark.slow
 async def test_a_close_cut_off_after_the_records_mailbox_was_terminated_finishes_next_time(on):
     """A close cut at its deadline after the record's mailbox was terminated and before `closed_at`: the next sweep's
     last read finds the mailbox terminated (Academy's AgentTerminatedError), counts it as read, terminates the
@@ -1578,7 +1545,6 @@ async def test_a_close_cut_off_after_the_records_mailbox_was_terminated_finishes
     assert await stewards.close_ended(on.app) == 0
 
 
-@pytest.mark.slow
 async def test_close_ended_waits_while_the_exchange_cannot_be_read(on):
     out = await _submit(on.app, command="sleep 30")
     jid = out.job.job_id
@@ -1589,7 +1555,6 @@ async def test_close_ended_waits_while_the_exchange_cannot_be_read(on):
     assert await stewards.close_ended(on.app) == 1
 
 
-@pytest.mark.slow
 async def test_close_ended_after_a_restart_closes_what_a_gone_server_left(on, tmp_path):
     out = await _submit(on.app, command="sleep 30")
     jid = out.job.job_id
@@ -1605,7 +1570,6 @@ async def test_close_ended_after_a_restart_closes_what_a_gone_server_left(on, tm
     assert await stewards.close_ended(w2.app) == 1 and box in on.exchange.ended
 
 
-@pytest.mark.slow
 async def test_a_stop_that_cancels_the_job_closes_its_mailbox(on):
     out = await _submit(on.app, command="sleep 60")
     jid, native = out.job.job_id, out.job.native_id
@@ -1621,7 +1585,6 @@ async def test_a_stop_that_cancels_the_job_closes_its_mailbox(on):
     assert box in on.exchange.ended
 
 
-@pytest.mark.slow
 async def test_a_connect_closes_what_an_earlier_process_left(on, monkeypatch):
     from hpc_bridge import connect, swarm_nodes
 
@@ -1637,7 +1600,6 @@ async def test_a_connect_closes_what_an_earlier_process_left(on, monkeypatch):
     assert _box(on, out.job.job_id)["closed_at"] is not None
 
 
-@pytest.mark.slow
 async def test_a_refused_job_closes_the_mailbox_its_placement_made(on):
     on.sched.knob(refuse=True)
     out = await server._submit_job(on.app, command="echo x", partition="main", walltime="01:00:00")

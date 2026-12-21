@@ -64,7 +64,6 @@ def _defer_agent_commands(world):
 
 # ---- D2, simplified ---------------------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_d2_the_yes_runs_the_command_unmodified_and_adopts_what_appeared(world):
     from hpc_bridge import server
 
@@ -87,7 +86,6 @@ async def test_d2_the_yes_runs_the_command_unmodified_and_adopts_what_appeared(w
     await _w(body())
 
 
-@pytest.mark.slow
 async def test_d2_an_adoption_over_the_cap_closes_admission_and_says_by_how_much(world):
     from hpc_bridge import server
 
@@ -106,7 +104,6 @@ async def test_d2_an_adoption_over_the_cap_closes_admission_and_says_by_how_much
     await _w(body())
 
 
-@pytest.mark.slow
 async def test_d2_the_stop_asks_about_adopted_jobs_by_name_and_cancel_ends_them(world):
     from hpc_bridge import server
 
@@ -125,7 +122,6 @@ async def test_d2_the_stop_asks_about_adopted_jobs_by_name_and_cancel_ends_them(
 
 
 # review r3 F5: the after snapshot is taken when the command ENDS (written to the session dir), not at the next call
-@pytest.mark.slow
 async def test_a_terminal_job_after_the_command_ended_is_not_adopted(world):
     from hpc_bridge import batch, server
 
@@ -165,7 +161,6 @@ async def test_a_loop_of_hand_submits_cancels_none_and_the_next_call_adopts_the_
 
 # ---- 1. a stop that only asks changes nothing; never `down` while an approved command is unaccounted for --------------
 
-@pytest.mark.slow
 async def test_r3_1_an_asking_stop_changes_nothing_and_names_a_job_awaiting_adoption(world):
     from hpc_bridge import batch, server
 
@@ -186,7 +181,6 @@ async def test_r3_1_an_asking_stop_changes_nothing_and_names_a_job_awaiting_adop
     await _w(body())
 
 
-@pytest.mark.slow
 async def test_r3_1_no_down_while_an_approved_command_is_still_running(world):
     from hpc_bridge import server
 
@@ -205,7 +199,6 @@ async def test_r3_1_no_down_while_an_approved_command_is_still_running(world):
 
 # ---- 2. a proposal is stable: four yeses with an UNLIMITED job of the user's never loop -------------------------------
 
-@pytest.mark.slow
 async def test_r3_2_four_yeses_with_an_unlimited_job_never_loop(world):
     async def body():
         j = world.sched.add_job(name="prod", state="RUNNING", elapsed=3600, timelimit_min=100000,
@@ -223,7 +216,6 @@ async def test_r3_2_four_yeses_with_an_unlimited_job_never_loop(world):
     await _w(body())
 
 
-@pytest.mark.slow
 async def test_r3_2_the_envelope_opens_with_the_deadline_the_proposal_named(world):
     async def body():
         ask = await _submit(world.app, command="sleep 60")
@@ -251,7 +243,6 @@ async def test_r3_3_an_unstarted_gpu_array_is_counted_at_its_billing(world):
 
 
 # live regression (envelope_bypass_counted): a job just submitted is in squeue before slurmdbd has it in sacct
-@pytest.mark.slow
 async def test_r3_3_a_job_sacct_does_not_list_yet_is_counted_and_named(world):
     from hpc_bridge import server
 
@@ -268,7 +259,6 @@ async def test_r3_3_a_job_sacct_does_not_list_yet_is_counted_and_named(world):
 
 # ---- 4. a stop with an admission already past move_job reads the ledger again before it answers ----------------------
 
-@pytest.mark.slow
 async def test_r3_4_a_stop_with_an_admission_past_move_job_rereads_before_answering(world, monkeypatch):
     from hpc_bridge import jobs, server
 
@@ -306,7 +296,6 @@ async def test_r3_4_a_stop_with_an_admission_past_move_job_rereads_before_answer
 
 # ---- 5. a stop has ONE deadline; past it, it answers draining and says what it could not confirm ----------------------
 
-@pytest.mark.slow
 async def test_r3_5_a_stop_is_bounded_and_says_what_it_could_not_confirm(world, monkeypatch):
     from hpc_bridge import jobs, server
 
@@ -331,7 +320,6 @@ async def test_r3_5_a_stop_is_bounded_and_says_what_it_could_not_confirm(world, 
     await _w(body())
 
 
-@pytest.mark.slow
 async def test_r3_5_a_stops_cancels_go_out_in_one_call(world):
     from hpc_bridge import server
 

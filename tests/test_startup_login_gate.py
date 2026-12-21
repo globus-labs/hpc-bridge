@@ -582,7 +582,6 @@ async def test_the_background_batch_loop_never_arms_a_login(monkeypatch):
     assert b["state"] == "needs_confirmation" and "authenticate()" in b["pause_reason"], b
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("login", ["stored", "lands-in-the-wait", "never"])
 async def test_a_block_confirmed_in_an_envelope_is_reserved_once(world, monkeypatch, login):  # noqa: F811
     from hpc_bridge import login_gate

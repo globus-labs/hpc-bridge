@@ -44,7 +44,6 @@ _NEEDS_BASH = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bas
 
 # ---- (a) the stop's cancel reaches `down` once the scheduler lists none of its jobs -----------------------------------
 
-@pytest.mark.slow
 async def test_a_stops_cancel_of_a_job_pbs_lists_no_more_is_down_and_the_job_keeps_its_hold(pbs):  # noqa: F811
     """BEFORE: the qdel went, the job vanished (no history), every reading found it `missing` and kept it queued — the
     stop answered `draining`, "call stop_endpoint(jobs="cancel") again until it says down", on every call."""
@@ -64,7 +63,6 @@ async def test_a_stops_cancel_of_a_job_pbs_lists_no_more_is_down_and_the_job_kee
     assert before > 0 and job_hold(row) == pytest.approx(before), (before, job_hold(row))   # its hold is kept
 
 
-@pytest.mark.slow
 async def test_a_stops_cancel_of_a_job_still_listed_stays_draining(pbs):  # noqa: F811
     """The listing ends only what it no longer lists: a job still exiting after the qdel is not ended."""
     from hpc_bridge import server
@@ -77,7 +75,6 @@ async def test_a_stops_cancel_of_a_job_still_listed_stays_draining(pbs):  # noqa
     assert jobs._ledger(pbs.app).job(job)["state"] in ("running", "queued"), jobs._ledger(pbs.app).job(job)
 
 
-@pytest.mark.slow
 async def test_a_stops_cancel_whose_listing_failed_ends_nothing(pbs):  # noqa: F811
     from hpc_bridge import server
 
@@ -90,7 +87,6 @@ async def test_a_stops_cancel_whose_listing_failed_ends_nothing(pbs):  # noqa: F
 
 # ---- (d) a job.sh write a cold login worker never answered: plain words ------------------------------------------------
 
-@pytest.mark.slow
 async def test_d_a_write_the_cold_login_worker_never_answered_never_says_allocating_nodes(pbs, monkeypatch):  # noqa: F811
     """BEFORE: "hpc-bridge's login channel did not answer (it came back cold_start: allocating nodes…)" — it read as a
     compute block being allocated."""
@@ -254,7 +250,6 @@ def _untouched(world, sched_b, theirs, eid, before):
         {k: before[k] for k in ("state", "metered_at", "unledgered", "spent")}, (before, after)   # nothing written
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_c_a_rebind_during_the_ticks_read_sends_and_writes_nothing_for_the_facility_read(slurm, monkeypatch):  # noqa: F811
     """BEFORE: the read came back, the session was on B, and the tick went on: B's marks and rates into A's envelope,
@@ -277,7 +272,6 @@ async def test_c_a_rebind_during_the_ticks_read_sends_and_writes_nothing_for_the
     assert slurm.sched.calls("scancel") == []                                   # nor on A's: the next tick on A acts
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_c_a_rebind_while_the_aborts_scancel_waits_for_the_lock_sends_it_nowhere(slurm, monkeypatch):  # noqa: F811
     """connect_facility holds app.lock; a tick does not. BEFORE: the abort's scancel waited for the lock, and went out
@@ -312,7 +306,6 @@ async def test_c_a_rebind_while_the_aborts_scancel_waits_for_the_lock_sends_it_n
     assert not t.ok and "endpoint changed meanwhile" in t.error, t
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_c_without_a_rebind_the_aborts_scancel_goes_on_the_endpoint_read(slurm):  # noqa: F811
     eid, native, _before = await _past_deadline_abort(slurm)
@@ -324,7 +317,6 @@ async def test_c_without_a_rebind_the_aborts_scancel_goes_on_the_endpoint_read(s
     assert jobs._ledger(slurm.app).envelope(eid)["state"] == "closed"
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_c_a_rebind_while_it_waits_its_turn_reads_nothing(slurm, monkeypatch):  # noqa: F811
     eid, _native, before = await _past_deadline_abort(slurm)
@@ -391,7 +383,6 @@ async def _plain_envelope(world, **kw):
     return eid, led.envelope(eid)
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r1_c1_a_rebind_during_a_pbs_read_writes_nothing(pbs, monkeypatch):  # noqa: F811
     """C1: the check after the read, on its own (PBS: no squeue-only read, no abort after it to mask it)."""
@@ -404,7 +395,6 @@ async def test_r1_c1_a_rebind_during_a_pbs_read_writes_nothing(pbs, monkeypatch)
     assert not t.ok and t.rebound and "endpoint changed meanwhile" in t.error, t
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r1_c1_a_rebind_while_the_squeue_only_read_waits_writes_nothing(slurm, monkeypatch):  # noqa: F811
     """C1: the check after `_fill_squeue_only`, on its own: its read waits for the lock a connect_facility holds."""
@@ -446,7 +436,6 @@ async def test_r1_c1_a_rebind_while_the_squeue_only_read_waits_writes_nothing(sl
     assert not t.ok and t.rebound and "endpoint changed meanwhile" in t.error, t
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r1_c2_a_submit_whose_first_reading_met_a_rebind_submits_nothing_anywhere(slurm, monkeypatch):  # noqa: F811
     """C2 (older than the PR): the admission's first reading met a re-bind and read as a stale view; the reservation
@@ -463,7 +452,6 @@ async def test_r1_c2_a_submit_whose_first_reading_met_a_rebind_submits_nothing_a
     assert [j["id"] for j in jobs._ledger(slurm.app).jobs(envelope_id=eid)] == [first.job.job_id]   # nothing reserved
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r1_c4_an_envelope_never_read_whose_reading_met_a_rebind_is_busy_never_the_accounting_down(
         slurm, monkeypatch):  # noqa: F811
@@ -478,7 +466,6 @@ async def test_r1_c4_an_envelope_never_read_whose_reading_met_a_rebind_is_busy_n
     assert "accounting is down" not in words and "tell the user" not in words, words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r1_c2_an_adoption_whose_tick_met_a_rebind_adopts_nothing(slurm, monkeypatch):  # noqa: F811
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
@@ -490,7 +477,6 @@ async def test_r1_c2_an_adoption_whose_tick_met_a_rebind_adopts_nothing(slurm, m
     assert not [j for j in jobs._ledger(slurm.app).jobs() if j.get("native_id") == nid]   # nothing adopted
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r1_c2_a_blocks_admission_whose_tick_met_a_rebind_reserves_nothing(slurm, monkeypatch):  # noqa: F811
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
@@ -504,7 +490,6 @@ async def test_r1_c2_a_blocks_admission_whose_tick_met_a_rebind_reserves_nothing
     assert not [j for j in jobs._ledger(slurm.app).jobs(envelope_id=eid) if j.get("source") == "pool_block"]
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r1_a1_the_teardowns_wait_reads_the_listing_again_and_ends_a_job_it_lists_no_more(pbs, monkeypatch):  # noqa: F811
     """A1: a PBS job still exiting (E) at the cancel is listed by the cancel's own read; on a server without history it
@@ -630,7 +615,6 @@ def _env_rows(world, eid):
     return [(j["id"], j.get("native_id"), j["state"]) for j in jobs._ledger(world.app).jobs(envelope_id=eid)]
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_1_a_rebind_during_a_read_that_comes_back_unanswered_submits_nothing_anywhere(slurm, monkeypatch):  # noqa: F811
     """Item 1 (the reviewer's probe): the read went to B's cold login shape and came back cold_start; the envelope had
@@ -645,7 +629,6 @@ async def test_r2_1_a_rebind_during_a_read_that_comes_back_unanswered_submits_no
     assert [r[0] for r in _env_rows(slurm, eid)] == [first.job.job_id]
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_1_a_blocks_admission_whose_unanswered_read_met_a_rebind_reserves_nothing(slurm, monkeypatch):  # noqa: F811
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
@@ -658,7 +641,6 @@ async def test_r2_1_a_blocks_admission_whose_unanswered_read_met_a_rebind_reserv
     assert not [j for j in jobs._ledger(slurm.app).jobs(envelope_id=eid) if j.get("source") == "pool_block"]
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_1_a_rebind_during_a_read_whose_login_call_raised_submits_nothing(slurm, monkeypatch):  # noqa: F811
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
@@ -669,7 +651,6 @@ async def test_r2_1_a_rebind_during_a_read_whose_login_call_raised_submits_nothi
     assert [r[0] for r in _env_rows(slurm, first.envelope.envelope_id)] == [first.job.job_id]
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_1_a_ride_refused_for_a_rebind_marks_the_tick_rebound(slurm, monkeypatch):  # noqa: F811
     from tests.test_loaded_login_node import _UsersSsh
@@ -686,7 +667,6 @@ async def test_r2_1_a_ride_refused_for_a_rebind_marks_the_tick_rebound(slurm, mo
     assert {k: after[k] for k in _KEYS} == {k: before[k] for k in _KEYS}
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 @pytest.mark.parametrize("at", ["write", "qsub"])
 async def test_r2_2_a_write_or_a_qsub_after_a_rebind_never_reaches_b_and_the_reservation_goes(slurm, monkeypatch,  # noqa: F811
@@ -717,7 +697,6 @@ async def test_r2_2_a_write_or_a_qsub_after_a_rebind_never_reaches_b_and_the_res
     assert [r for r in rows if r[0] != first.job.job_id and r[2] != "refused"] == [], rows   # its reservation went
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_2_an_open_campaign_whose_deadline_read_met_a_rebind_opens_nothing(tmp_path, monkeypatch):
     """Item 2 for open_campaign: after its first reading, the deadline's read, the steward and the record."""
@@ -740,7 +719,6 @@ async def test_r2_2_an_open_campaign_whose_deadline_read_met_a_rebind_opens_noth
     assert len(led.jobs(envelope_id=eid)) == rows and len(led.campaigns()) == camps
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_3_the_cancel_tools_scancel_after_a_rebind_never_reaches_b(slurm, monkeypatch):  # noqa: F811
     """Item 3 (the reviewer's probe, older than the PR): B ran `scancel 1001` — B's unrelated job 1001 — B's listing then
@@ -758,7 +736,6 @@ async def test_r2_3_the_cancel_tools_scancel_after_a_rebind_never_reaches_b(slur
     assert "the session moved to otherhpc" in words and "connect_facility to fakehpc first" in words, words   # round 6
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_3_a_scancel_waiting_for_the_lock_while_a_rebind_lands_never_reaches_b(slurm, monkeypatch):  # noqa: F811
     """The server's own check, under app.lock where the command is dispatched: the call's check before the send passed
@@ -791,7 +768,6 @@ async def test_r2_3_a_scancel_waiting_for_the_lock_while_a_rebind_lands_never_re
     assert slurm.sched.calls("scancel") == [] and "Certainly not sent" in (res.notice or ""), res
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_3_the_stops_cancel_after_a_rebind_never_reaches_b(slurm, monkeypatch):  # noqa: F811
     from hpc_bridge import server
@@ -808,7 +784,6 @@ async def test_r2_3_the_stops_cancel_after_a_rebind_never_reaches_b(slurm, monke
 
 # ---- item 4: what the answer says depends on what changed --------------------------------------------------------------
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_4_another_facility_says_the_yes_was_for_the_first_and_never_call_again(slurm, monkeypatch):  # noqa: F811
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
@@ -822,7 +797,6 @@ async def test_r2_4_another_facility_says_the_yes_was_for_the_first_and_never_ca
     assert "again with the same arguments" not in words, words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_4_a_rebuild_on_the_same_facility_is_the_same_call_again(slurm, monkeypatch):  # noqa: F811
     from dataclasses import replace
@@ -841,7 +815,6 @@ async def test_r2_4_a_rebuild_on_the_same_facility_is_the_same_call_again(slurm,
     assert f"Envelope {first.envelope.envelope_id} stays open" in words, words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_4_after_a_teardown_no_envelope_is_said_to_stay_open(slurm, monkeypatch):  # noqa: F811
     from hpc_bridge import warmth
@@ -861,7 +834,6 @@ async def test_r2_4_after_a_teardown_no_envelope_is_said_to_stay_open(slurm, mon
     assert "stays open" not in words and "connect_facility to fakehpc first" in words, words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_4_an_adoption_on_another_facility_is_never_offered_again_there(slurm, monkeypatch):  # noqa: F811
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
@@ -876,7 +848,6 @@ async def test_r2_4_an_adoption_on_another_facility_is_never_offered_again_there
 
 # ---- item 5: a block's yes for A never starts B's block ------------------------------------------------------------------
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_5_a_blocks_yes_given_for_a_asks_bs_terms_before_any_block_on_b(slurm, monkeypatch):  # noqa: F811
     from hpc_bridge import server
@@ -896,7 +867,6 @@ async def test_r2_5_a_blocks_yes_given_for_a_asks_bs_terms_before_any_block_on_b
 
 # ---- item 6: the adoption checks the endpoint before reading a failure as a verdict -------------------------------------
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r2_6_an_adoption_whose_read_failed_on_the_next_endpoint_is_busy_never_refused(slurm, monkeypatch):  # noqa: F811
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
@@ -938,7 +908,6 @@ def test_r2_7_the_cancels_cold_and_timeout_words_name_the_channel_once():
 
 # ==== review round 3 of the follow-up PR ====================================================================================
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r3_3_the_fresh_proposal_after_a_rebind_is_asked_once_then_the_users_yes_starts_the_block(slurm,  # noqa: F811
                                                                                                          monkeypatch):
@@ -972,7 +941,6 @@ def test_r3_3_a_rebind_or_a_teardown_drops_an_owed_proposal(tmp_path):
     assert app.ask_again_on == {}
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r3_4_a_campaign_abort_not_sent_says_nothing_was_ended(tmp_path, monkeypatch):
     """Round 2's channel swallowed EndpointChanged: the answer said "its user endpoint sent SIGTERM and its jobs
@@ -999,7 +967,6 @@ async def test_r3_4_a_campaign_abort_not_sent_says_nothing_was_ended(tmp_path, m
     assert res.status == "draining" and "Call cancel" not in words and "connect_facility to fakehpc first" in words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r3_4_an_envelopes_cancel_whose_campaign_abort_was_not_sent_says_so(tmp_path, monkeypatch):
     from hpc_bridge import server
@@ -1019,7 +986,6 @@ async def test_r3_4_an_envelopes_cancel_whose_campaign_abort_was_not_sent_says_s
     assert res.status == "draining" and "Certainly not sent" in words and "sent SIGTERM" not in words, words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r3_1_a_stop_binds_where_it_starts_and_a_rebind_after_its_question_cancels_nothing_on_b(slurm,  # noqa: F811
                                                                                                     monkeypatch):
@@ -1090,7 +1056,6 @@ def test_r3_a_nested_entry_keeps_the_outer_calls_endpoint(tmp_path):
 
 # ==== review round 4 of the follow-up PR =====================================================================================
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r4_1_an_owed_proposal_is_made_when_another_agents_yes_covers_the_block(slurm, monkeypatch):  # noqa: F811
     """X's admission met a re-bind to B; Y then confirmed B's block. X's terms call came back through the other agent's
@@ -1116,7 +1081,6 @@ async def test_r4_1_an_owed_proposal_is_made_when_another_agents_yes_covers_the_
     assert "ag-x" in app.shapes["compute"].confirmed_by, (app.ask_again_on, yes)
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_never_says_nothing_was_cancelled(
         slurm, monkeypatch):  # noqa: F811
@@ -1152,7 +1116,6 @@ async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_nev
     assert "connect_facility to fakehpc first" in words and "call cancel" not in words.lower(), words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r4_2_an_envelopes_cancel_whose_campaign_abort_landed_never_says_nothing_was_cancelled(tmp_path,
                                                                                                     monkeypatch):
@@ -1176,7 +1139,6 @@ async def test_r4_2_an_envelopes_cancel_whose_campaign_abort_landed_never_says_n
     assert "nothing was cancelled" not in words and "Sent: camp-" in words and "'s abort" in words, words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r4_4_a_rebind_during_the_stops_login_check_stops_nothing_anywhere(slurm, monkeypatch):  # noqa: F811
     """The stop's snapshot is taken as it starts: a re-bind during its login check (before its question) is met by
@@ -1208,7 +1170,6 @@ async def test_r4_4_a_rebind_during_the_stops_login_check_stops_nothing_anywhere
     assert jobs._ledger(app).envelope(b.envelope.envelope_id)["state"] == "open"
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r4_a_stop_after_a_same_facility_rebuild_states_its_block_and_asks_again(slurm, monkeypatch):  # noqa: F811
     from dataclasses import replace
@@ -1239,7 +1200,6 @@ def _rebind_of(app):
     return rebind
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r5_f1_a_campaign_cancel_that_sent_nothing_is_never_said_sent(tmp_path):
     """No re-bind: the campaign's own cancel is refused (drain-only here), nothing sent — round 4 had counted "not
@@ -1255,7 +1215,6 @@ async def test_r5_f1_a_campaign_cancel_that_sent_nothing_is_never_said_sent(tmp_
     assert "were sent their abort" not in words and "nothing was cancelled" in words, words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r5_f2_after_a_rebind_an_envelope_cancel_that_sent_nothing_says_so_with_each_campaigns_words(tmp_path,
                                                                                                          monkeypatch):
@@ -1282,7 +1241,6 @@ async def test_r5_f2_after_a_rebind_an_envelope_cancel_that_sent_nothing_says_so
     assert "sent SIGTERM" not in words, words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r5_f3_after_a_move_the_admitted_block_is_said_to_bill_on(tmp_path, monkeypatch):
     """The scancel went; the re-bind landed in its sync-wait. A's admitted compute block runs on (a re-bind drops the
@@ -1346,7 +1304,6 @@ def _repair_of(app):
     return repair
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r6_p1_an_abort_whose_runner_closed_before_it_was_sent_is_certainly_not_sent(tmp_path, monkeypatch):
     """`_never_sent_outcome` (the SDK cancelled the task before sending it) had counted as sent."""
@@ -1362,7 +1319,6 @@ async def test_r6_p1_an_abort_whose_runner_closed_before_it_was_sent_is_certainl
     assert f"Certainly not sent: {cid}'s abort" in (res.notice or ""), res.notice
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r6_p2_an_abort_past_its_sync_wait_may_have_run_and_one_instruction_follows(tmp_path, monkeypatch):
     """It was handed on and outlived its sync-wait; the session moved to another facility then: it may have run —
@@ -1380,7 +1336,6 @@ async def test_r6_p2_an_abort_past_its_sync_wait_may_have_run_and_one_instructio
     assert "Call cancel" not in words and f"connect_facility to fakehpc first, then check status('{cid}')" in words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r6_p2b_after_a_repair_an_abort_that_may_have_run_says_call_it_again(tmp_path, monkeypatch):
     from hpc_bridge import server
@@ -1396,7 +1351,6 @@ async def test_r6_p2b_after_a_repair_an_abort_that_may_have_run_says_call_it_aga
     assert words.endswith(f"Call cancel('{cid}', 'abort') again.") and "connect_facility" not in words, words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r6_p3_a_scancel_past_its_sync_wait_may_have_run(slurm, monkeypatch):  # noqa: F811
     """It had answered "nothing was cancelled" after a move."""
@@ -1411,7 +1365,6 @@ async def test_r6_p3_a_scancel_past_its_sync_wait_may_have_run(slurm, monkeypatc
     assert "nothing was cancelled" not in words and "Certainly not sent" not in words, words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r6_p4_a_reconnect_to_the_same_endpoint_mid_cancel_is_no_move(slurm, monkeypatch):  # noqa: F811
     """A reconnect to the same facility, route and endpoint id (a new facility object) is the same endpoint: the
@@ -1434,7 +1387,6 @@ async def test_r6_p4_a_reconnect_to_the_same_endpoint_mid_cancel_is_no_move(slur
     assert "moved" not in words and "connect_facility" not in words and f"cancelled: {a.job.native_id}" in words, words
 
 
-@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r6_the_normal_path_answers_as_before(slurm, tmp_path):  # noqa: F811
     """No re-bind: the answers are ec918788's, but for round 4's "no submitted job of it to cancel; its campaign(s)

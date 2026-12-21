@@ -223,7 +223,6 @@ def _laid_by(tmp_path, monkeypatch, *, cmd: str, sha: str, env: dict[str, str]) 
     return got, nh
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 @pytest.mark.parametrize("var", ["SLURM_JOB_ID", "PBS_JOBID"])
 def test_the_lay_down_marks_its_own_job_and_the_home_only_after_ready_with_the_shipped_file(tmp_path, monkeypatch, var):
@@ -435,7 +434,6 @@ async def test_flag_off_a_facility_block_is_byte_identical_and_nothing_is_writte
     assert Ledger.open().open_blocks(app.state.endpoint_id)[0]["uec_hash"] == earlier.wire_hash(app, uec)
 
 
-@pytest.mark.slow
 async def test_a_template_that_cannot_carry_it_gets_not_rendered_and_the_flag_off_config(monkeypatch, hub, no_login):
     """`not_rendered` is first-class: the template that would drop its own init (Anvil's, with no env_setup sent)."""
     entry = _seed("anvil")
@@ -453,7 +451,6 @@ async def test_a_template_that_cannot_carry_it_gets_not_rendered_and_the_flag_of
 
 # ---- the key: one per session and terms -------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_one_sessions_successive_blocks_on_the_same_terms_keep_its_key_and_user_endpoint(monkeypatch, hub,
                                                                                               no_login):
     app = await _mep(monkeypatch, hub, on=True)
@@ -469,7 +466,6 @@ async def test_one_sessions_successive_blocks_on_the_same_terms_keep_its_key_and
     assert blocks[0] == first["mailbox"] and hub.ended == blocks[1:]          # each later placement discarded
 
 
-@pytest.mark.slow
 async def test_other_terms_in_one_session_get_their_own_key(monkeypatch, hub, no_login):
     app = await _mep(monkeypatch, hub, on=True)
     await _yes(app)
@@ -480,7 +476,6 @@ async def test_other_terms_in_one_session_get_their_own_key(monkeypatch, hub, no
     assert _uec(app)[stewards.KEY]["mailbox"] != first["mailbox"]
 
 
-@pytest.mark.slow
 async def test_concurrent_sessions_on_the_same_terms_get_different_keys_and_blocks(monkeypatch, hub, no_login):
     s1 = await _mep(monkeypatch, hub, on=True)
     await _yes(s1)
@@ -739,7 +734,6 @@ async def test_flag_off_or_no_key_lays_nothing_down(monkeypatch, hub, no_login):
     assert off.lay.functions == [] and stewards.local(off).laid == {}
 
 
-@pytest.mark.slow
 async def test_a_run_shells_check_never_sends_the_lay_down_ahead_of_its_command_it_waits_for_idle(monkeypatch, hub,
                                                                                                    no_login):
     """Review round 1, fix 2: the lay-down is scheduled by a run_shell's provisioning check, but sent only at an idle
@@ -781,7 +775,6 @@ async def test_a_run_shells_check_never_sends_the_lay_down_ahead_of_its_command_
     assert events.index("command") < events.index(events[-1])
 
 
-@pytest.mark.slow
 async def test_a_confirm_while_a_stop_ends_the_block_is_never_answered_by_that_block(monkeypatch, hub, no_login):
     """Review round 1, fix 3 (the probe's ordering): a stop marks the block's record "ending" under the lock before
     it lets go; a confirm that runs while its `end()` is out never reuses that record's key — so it is never answered
@@ -945,7 +938,6 @@ async def test_a_facility_stop_drains_then_ends_the_block_through_its_steward(mo
     assert "'draining' is final" in st.notice
 
 
-@pytest.mark.slow
 async def test_a_facility_stop_with_no_drain_or_no_steward_answers_as_today(monkeypatch, hub, no_login):
     off = await _mep(monkeypatch, hub, on=False)
     await _yes(off)

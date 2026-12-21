@@ -181,7 +181,6 @@ async def test_a_batch_derived_block_keeps_the_sessions_walltime():
     assert app.built and app.built[-1]["walltime"] == "02:00:00" and app.built[-1]["cores_per_node"] == 9
 
 
-@pytest.mark.slow
 async def test_a_block_confirmed_inside_an_envelope_is_reserved_for_the_walltime_this_call_names(world, monkeypatch):  # noqa: F811 - the fixture
     await _confirmed(world.app, command="sleep 60", envelope={"cap": 100})
     rt = server._shape_runtime(world.app, "compute")

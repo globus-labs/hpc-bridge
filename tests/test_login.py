@@ -303,7 +303,6 @@ def test_needs_login_is_a_known_phase():
     assert r.login_mode == "paste"
 
 
-@pytest.mark.slow
 def test_loopback_handler_never_logs_the_request_line():
     # L4 showed the SDK's RedirectHandler logging "GET /?code=<one-time code>&state=…" to stderr — in the
     # real server that lands in logs/transcripts. Our manager installs a quiet handler and keeps the

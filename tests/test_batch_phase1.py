@@ -315,7 +315,6 @@ def _fake_tool(tmp: Path, name: str, body: str) -> Path:
     return p
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_attempt_dir_first_writer_wins(tmp_path):
     """A retried batch_run POST can run a task twice (S4). The wrapper claims `<results_dir>/tasks/<i>/attempt-<n>/`
@@ -334,7 +333,6 @@ def test_attempt_dir_first_writer_wins(tmp_path):
     assert (rd / "tasks" / "4" / "attempt-1" / "rc").read_text().strip() == "0"
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_remaining_walltime_end_time_cached(tmp_path):
     """The block's remaining walltime from inside it (S8): Slurm's SLURM_JOB_END_TIME − now, exact and with no RPC,
@@ -699,7 +697,6 @@ def test_ledger_schema_is_sqlite_wal(tmp_path, monkeypatch):
 
 # ---- the stage-A review's corrections (2026-10-31) ------------------------------------------------------------------
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_the_wrapper_ends_its_command_on_the_cancel_marker(tmp_path):
     """An abort ends what is in flight (design §5): the wrapper watches the CANCELLED marker while its command runs,
@@ -745,7 +742,6 @@ def _local_login(tmp: Path):
     return runner_for
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_cancel_abort_ends_what_is_in_flight(tmp_path, monkeypatch):
     """cancel(abort), end to end: the backlog is cancelled at once, the marker is written in the batch's results
@@ -1264,7 +1260,6 @@ async def test_reap_release_never_cancels_the_new_confirmed_block_on_the_same_us
         f"the release scancels the user endpoint the user's yes just asked a block of ({res.phase})")
 
 
-@pytest.mark.slow
 async def test_the_reaped_user_endpoint_is_released_without_a_status_call(monkeypatch):
     """S5. Between the reap and the user's yes (when the relaunched, unconfirmed pilot bills), the background loop
     keeps releasing the reaped user endpoint's pilots for its window — no status or cancel call needed."""
@@ -1444,7 +1439,6 @@ def _bash(script, tmp, timeout=60):
     return subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=env, timeout=timeout)
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_a_second_batch_into_the_same_results_dir_runs_its_rows(tmp_path):
     """L1. The attempt claim is scoped by the batch id: a second batch in the same results_dir runs its rows (it was
@@ -1468,7 +1462,6 @@ async def test_a_second_batch_into_the_same_results_dir_runs_its_rows(tmp_path):
     assert b.results_dir == f"{rd}/{b.batch_id}"
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_an_old_cancel_marker_does_not_cancel_a_new_batch_in_the_same_dir(tmp_path):
     """L1. An aborted batch's CANCELLED marker is its own: a later batch in the same results_dir runs."""
@@ -1548,7 +1541,6 @@ async def test_the_sdk_result_watcher_quitting_keeps_the_rows_in_flight(monkeypa
     assert len(runner.futures) == 3                                    # the freed slot, refilled once, on a result
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("value", ["$(touch {m})", "a;touch {m}", "`touch {m}`", "a\ntouch {m}",
                                    "$'\\x41'; touch {m}", "\" ; touch {m} ; \"", "' ; touch {m} ; '", "{y}"])
@@ -1712,7 +1704,6 @@ async def test_the_next_block_waits_for_an_unknown_submit():
     assert app.shapes["compute"] is rt, "switched blocks under a submit of unknown fate"
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_a_backgrounded_child_does_not_hold_the_task_past_its_walltime(tmp_path):
     """L6. A command that leaves a background child holding its stdout: the task still ends with its command (the
@@ -1725,7 +1716,6 @@ def test_a_backgrounded_child_does_not_hold_the_task_past_its_walltime(tmp_path)
     assert r is not None and r.rc == 0 and r.tail == "started\n" and time.monotonic() - t0 < 12, time.monotonic() - t0
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_the_stderr_tail_is_the_streams_real_end_past_the_cap(tmp_path):
     """L6. stderr's tail past the cap is the stream's real end, as stdout's is — not the head's last kilobyte."""
@@ -1803,7 +1793,6 @@ async def test_wait_s_waits_when_nothing_changes():
     assert took >= 3.5, f"status(wait_s=4) returned after {took:.1f} s with nothing settled"
 
 
-@pytest.mark.slow
 async def test_wait_s_returns_when_a_row_fails():
     """A row that FAILS ends the wait (since the 2026-11-03 demo, a row that completes does not:
     tests/test_batch_demo_findings.py, B)."""
@@ -2122,7 +2111,6 @@ async def test_status_never_calls_a_live_heartbeating_server_gone():
 
 # 4. A tool call never waits past its budget for the loop's pass, and never starts a switch.
 
-@pytest.mark.slow
 async def test_a_status_call_is_bounded_while_the_background_pass_is_in_a_long_step(monkeypatch):
     import asyncio
 

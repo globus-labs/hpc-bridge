@@ -370,7 +370,6 @@ def test_r2f_the_mkdir_fallbacks_release_never_deletes_a_claim_another_row_took_
         f"{rb.tail.strip()!r}/{rc_.tail.strip()!r}")
 
 
-@pytest.mark.slow
 @needs_bash
 def test_r2_5_a_claim_whose_wrapper_and_command_are_both_gone_is_taken_over(tmp_path):
     """Stale only when BOTH pids it names are dead: a claim left by a killed row (both gone) is taken over."""
@@ -428,7 +427,6 @@ def test_r2g_a_row_killed_at_its_memory_still_reports_the_cpu_its_processes_used
     assert proposal.cores is None
 
 
-@pytest.mark.slow
 @needs_bash
 def test_r2_6_a_row_killed_at_its_timeout_reports_no_cpu_seconds(tmp_path):
     _fake_tool(tmp_path, "taskset", "true")

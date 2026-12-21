@@ -84,7 +84,6 @@ async def test_r1_3_a_yes_alone_after_a_restart_first_shows_the_block_it_would_s
 # R1-4 — env_failed reaches the agent whichever call is first
 # =====================================================================================================================
 
-@pytest.mark.slow
 async def test_r1_4_run_batch_first_after_a_pending_envs_failure_carries_it(tmp_path):
     from tests.test_anvil_live_findings import _pending_that_fails
 
@@ -97,7 +96,6 @@ async def test_r1_4_run_batch_first_after_a_pending_envs_failure_carries_it(tmp_
     assert st.env_failed is None                                     # said once
 
 
-@pytest.mark.slow
 async def test_r1_4_submit_job_first_after_a_pending_envs_failure_carries_it(tmp_path):
     from tests.test_anvil_live_findings import _pending_that_fails
 

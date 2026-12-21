@@ -34,8 +34,6 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 from hpc_bridge import binding, earlier, server
 from hpc_bridge.context import AppCtx
 from hpc_bridge.ledger import Ledger
@@ -152,7 +150,6 @@ async def _cold_with_handoff(tmp_path, monkeypatch):
     return cold, sched, mine, loam, out
 
 
-@pytest.mark.slow
 async def test_1_a_cold_stop_asks_about_a_live_handoff_and_cancels_nothing(tmp_path, monkeypatch):
     cold, sched, mine, loam, out = await _cold_with_handoff(tmp_path, monkeypatch)
     st = await _stop_endpoint(cold)
@@ -162,7 +159,6 @@ async def test_1_a_cold_stop_asks_about_a_live_handoff_and_cancels_nothing(tmp_p
     assert "cancels the consumer's blocks" in st.notice
 
 
-@pytest.mark.slow
 async def test_1_a_cold_stop_with_keep_spares_the_consumers_pool(tmp_path, monkeypatch):
     cold, sched, mine, loam, out = await _cold_with_handoff(tmp_path, monkeypatch)
     st = await _stop_endpoint(cold, handoffs="keep")
@@ -173,7 +169,6 @@ async def test_1_a_cold_stop_with_keep_spares_the_consumers_pool(tmp_path, monke
     assert scheduler_ops.RELEASE_KEEP.get() is None
 
 
-@pytest.mark.slow
 async def test_1_a_cold_stop_with_cancel_ends_the_handoff_and_its_pool(tmp_path, monkeypatch):
     cold, sched, mine, loam, _out = await _cold_with_handoff(tmp_path, monkeypatch)
     st = await _stop_endpoint(cold, handoffs="cancel")

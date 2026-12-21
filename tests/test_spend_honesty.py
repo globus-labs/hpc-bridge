@@ -131,7 +131,6 @@ def _unlimited(monkeypatch):
     monkeypatch.setattr(jobs, "_req_cmd", cmd)
 
 
-@pytest.mark.slow
 async def test_2_adopting_a_job_with_no_time_limit_never_frees_envelope_room(world, monkeypatch):
     """Round 1 held it to the envelope's deadline; round 2 (item 1) refuses it — either way the room it holds as a job
     hpc-bridge did not start is never given back."""
@@ -150,7 +149,6 @@ async def test_2_adopting_a_job_with_no_time_limit_never_frees_envelope_room(wor
     assert after.envelope.remaining <= before.envelope.remaining + 0.01, (before.envelope, after.envelope)
 
 
-@pytest.mark.slow
 async def test_6_an_adopted_job_carries_no_envelope_deadline_and_is_never_cancelled_by_it(world, monkeypatch):
     from hpc_bridge import jobs
 
@@ -270,7 +268,6 @@ def pbs(tmp_path):
     return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched, scheduler="pbs", partitions=[WORKQ]))
 
 
-@pytest.mark.slow
 async def test_4_pbs_drain_leaves_a_running_job_running(pbs):
     from hpc_bridge import server
 
@@ -282,7 +279,6 @@ async def test_4_pbs_drain_leaves_a_running_job_running(pbs):
     assert res.status == "draining" and "abort" in (res.notice or ""), res
 
 
-@pytest.mark.slow
 async def test_4_pbs_drain_cancels_a_queued_job(pbs):
     from hpc_bridge import server
 
@@ -292,7 +288,6 @@ async def test_4_pbs_drain_cancels_a_queued_job(pbs):
     assert pbs.sched.job(nid)["state"] == "CANCELLED", (pbs.sched.calls("qdel"), res.notice)
 
 
-@pytest.mark.slow
 async def test_4_pbs_drain_of_an_array_cancels_its_queued_subjobs_only(pbs):
     from hpc_bridge import server
 
@@ -309,7 +304,6 @@ async def test_4_pbs_drain_of_an_array_cancels_its_queued_subjobs_only(pbs):
 
 # ---- #5: a campaign's yes on a dead session's envelope is held to the operator's ceiling ----------------------------
 
-@pytest.mark.slow
 async def test_5_a_campaign_rebinding_a_dead_sessions_envelope_respects_the_ceiling(tmp_path, monkeypatch):
     from tests.test_campaign_phase3a import _new_app, _open, _opened, _world
 
@@ -324,7 +318,6 @@ async def test_5_a_campaign_rebinding_a_dead_sessions_envelope_respects_the_ceil
     assert w2.app.ledger.envelope(eid)["cap"] == 1000.0
 
 
-@pytest.mark.slow
 async def test_5_the_jobs_path_refuses_the_same_yes(world, monkeypatch):
     from hpc_bridge import server
 
@@ -467,7 +460,6 @@ def test_9_a_hung_qstat_cannot_hold_the_canary(tmp_path):
 
 # ---- item 1: a job with no time limit is not adopted (the envelope cannot bound it) ----------------------------------
 
-@pytest.mark.slow
 async def test_r2_1_a_job_with_no_time_limit_is_refused_and_the_answer_says_how_to_bound_it(world, monkeypatch):
     from hpc_bridge import jobs
 
@@ -487,7 +479,6 @@ async def test_r2_1_a_job_with_no_time_limit_is_refused_and_the_answer_says_how_
     assert world.sched.job(nid)["state"] == "RUNNING"
 
 
-@pytest.mark.slow
 async def test_r2_1_on_pbs_the_answer_names_qalter(pbs, monkeypatch):
     from hpc_bridge import jobs
 
@@ -535,7 +526,6 @@ def test_r2_2_a_slow_but_healthy_qstat_still_gives_the_time_left(tmp_path):
     assert left and 2985 <= int(left) <= 3001, (left, p.stderr)
 
 
-@pytest.mark.slow
 def test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime(tmp_path):
     from hpc_bridge import runner
     from tests.test_remaining_walltime_portable import _gnu_like_date
@@ -642,7 +632,6 @@ async def _unknown_fate(app, sched, *, partition: str, running: bool = True):
     return out.job.job_id, nid
 
 
-@pytest.mark.slow
 async def test_r2_7_a_drain_never_cancels_a_running_job_of_unknown_fate_on_slurm(world):
     from hpc_bridge import server
 
@@ -651,7 +640,6 @@ async def test_r2_7_a_drain_never_cancels_a_running_job_of_unknown_fate_on_slurm
     assert world.sched.job(nid)["state"] == "RUNNING", world.sched.calls("scancel")
 
 
-@pytest.mark.slow
 async def test_r2_7_a_drain_never_cancels_a_running_job_of_unknown_fate_on_pbs(pbs):
     from hpc_bridge import server
 
@@ -660,7 +648,6 @@ async def test_r2_7_a_drain_never_cancels_a_running_job_of_unknown_fate_on_pbs(p
     assert pbs.sched.job(nid)["state"] == "RUNNING", pbs.sched.calls("qdel")
 
 
-@pytest.mark.slow
 async def test_r2_7_a_drain_still_cancels_a_queued_job_of_unknown_fate(world):
     from hpc_bridge import server
 
@@ -736,7 +723,6 @@ def _capture_runner(tmp_path, monkeypatch, **kw):
 
 # ---- item 1: the facility says a command was cut, and every path that hands back a result says so -------------------
 
-@pytest.mark.slow
 @pytest.mark.skipif(not _HAS_TIMEOUT, reason="needs coreutils timeout (the worker's kill)")
 def test_r3_1_the_worker_marks_a_command_it_cut_and_the_result_says_so(tmp_path, monkeypatch):
     from hpc_bridge import dispatch
@@ -841,7 +827,6 @@ def _pbs_canary(tmp_path: Path, bin_: Path) -> tuple[float, str]:
     return time.monotonic() - started, p.stdout
 
 
-@pytest.mark.slow
 def test_r3_2_the_canary_reads_qstat_once_and_keeps_every_fact_of_a_slow_one(tmp_path):
     from hpc_bridge import runner
 
@@ -904,7 +889,6 @@ def test_r3_4_a_reader_that_ignores_term_is_killed_not_orphaned(tmp_path):
     assert not alive, "the TERM-ignoring reader outlived its cut"
 
 
-@pytest.mark.slow
 def test_r3_5_a_cut_read_gives_nothing_and_is_never_cached(tmp_path):
     from hpc_bridge import session_shell
     from tests.test_remaining_walltime_portable import _gnu_like_date
@@ -941,7 +925,6 @@ def test_r3_6_an_env_build_is_still_killed_at_its_walltime(tmp_path, monkeypatch
 
 # ---- item 7: a hand-submitted job with no time limit keeps the envelope's deadline ----------------------------------
 
-@pytest.mark.slow
 async def test_r3_7_a_hand_submitted_job_with_no_time_limit_is_bounded_by_the_envelopes_deadline(world, monkeypatch):
     from hpc_bridge import jobs, server
     from tests.test_batch_phase2a import _hand_script

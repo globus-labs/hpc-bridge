@@ -76,7 +76,6 @@ def errbrowser(monkeypatch, auth):
 
 # ---- 1. a declined re-ask with a working consent stored: stewards stay on, and the words say so ----------------------
 
-@pytest.mark.slow
 async def test_a_declined_forced_re_ask_keeps_the_earlier_consent_and_says_stewards_stay_on(
         tmp_path, monkeypatch, stores, auth, browser):
     """The maintainer's steps. Red on the train's head before this commit: the headline said "Globus login failed"
@@ -101,7 +100,6 @@ async def test_a_declined_forced_re_ask_keeps_the_earlier_consent_and_says_stewa
     assert _head(held) == "stewards consent: held"
 
 
-@pytest.mark.slow
 async def test_a_declined_first_ask_says_stewards_stay_off_and_the_login_is_unaffected(
         tmp_path, monkeypatch, stores, auth, browser):
     stores.hold(stores.core, stores.core_scopes)

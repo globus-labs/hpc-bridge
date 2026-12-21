@@ -136,7 +136,6 @@ def _other_build(monkeypatch, n: int) -> None:
     monkeypatch.setattr(node_install, "constraints", lambda: text)
 
 
-@pytest.mark.slow
 def test_a_further_build_prunes_all_but_the_current_one_and_the_one_before(tmp_path, monkeypatch):
     """…of the builds out of use for KEEP_BUILD_DAYS (review round 2: tests/test_steward_hardening_r2.py)."""
     home, env = _home(tmp_path)
@@ -154,7 +153,6 @@ def test_a_further_build_prunes_all_but_the_current_one_and_the_one_before(tmp_p
     assert sorted(p.name for p in d.glob("venv-*")) == sorted([first, second])
 
 
-@pytest.mark.slow
 def test_two_builds_taking_turns_on_one_home_switch_and_build_nothing(tmp_path, monkeypatch):
     """Two server versions sharing a facility home (the reviewer's P6): each install switches the link to its own
     build, which is still there, and builds nothing — neither deletes the other's venv."""

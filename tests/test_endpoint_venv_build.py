@@ -762,7 +762,6 @@ def _relocatable(v: Path) -> bool:
     return "relocatable = true" in (v / "pyvenv.cfg").read_text()
 
 
-@pytest.mark.slow
 async def test_real_a_first_build(box):
     res = await _real(box)
     assert res.built and vs.version_of(box["key"]) == PIN and _relocatable(box["key"])
@@ -775,7 +774,6 @@ async def test_real_a_first_build(box):
     assert _leftovers(box) == [] and (box["home"] / "keep.txt").read_text() == "not yours"
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("shell", ["tcsh", "csh", "bsd-csh", "sh"])
 async def test_real_a_first_build_over_ssh_whatever_the_login_shell(box, shell, monkeypatch):
     # code review 2026-12 #10: sshd hands every step to the user's login shell; tcsh/csh refused the multi-line claim,
@@ -805,7 +803,6 @@ async def test_real_a_prepared_unkeyed_venv_is_used(box):
     assert res.path == str(u) and not res.built and vs.calls(box) == [] and not box["key"].exists()
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("old", [{"broken": True}, {"version": "4.13.0"}], ids=["broken", "stale"])
 async def test_real_a_repair_builds_beside_and_moves_the_old_one_aside(box, old):
     v = vs.venv(box, box["key"], old.get("version", PIN), broken=old.get("broken", False))
@@ -816,7 +813,6 @@ async def test_real_a_repair_builds_beside_and_moves_the_old_one_aside(box, old)
     assert not [n for n in _leftovers(box) if ".build." in n or ".failed." in n]
 
 
-@pytest.mark.slow
 async def test_real_a_node_without_uv_installs_it_with_curl(box):
     (box["stub"] / "uv").unlink()
     res = await _real(box)
@@ -824,7 +820,6 @@ async def test_real_a_node_without_uv_installs_it_with_curl(box):
     assert len(box["curl"].read_text().splitlines()) == 1 and (box["home"] / ".local/bin/uv").exists()
 
 
-@pytest.mark.slow
 async def test_real_a_node_where_the_astral_installer_fails_installs_uv_with_pip(box):
     (box["stub"] / "uv").unlink()
     # a curl that cannot connect (a site proxying PyPI but not GitHub) — a stub, so no test ever reaches the network
@@ -872,7 +867,6 @@ _UV_FAILS = {
 }
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("why", list(_UV_FAILS))
 async def test_real_a_build_the_network_failed_is_not_the_configs_and_one_the_config_failed_is(box, why):
     # review round 3, item 3: a venv build that could not reach PyPI failed for the node's DNS or route — the same
@@ -928,7 +922,6 @@ async def test_real_a_directory_that_is_not_a_venv_is_never_replaced(box):
     assert (box["key"] / "precious").read_text() == "mine" and vs.calls(box) == [] and _leftovers(box) == []
 
 
-@pytest.mark.slow
 async def test_real_a_failed_build_is_kept_and_the_old_venv_stays(box):
     v = vs.venv(box, box["key"], PIN, broken=True)
     with pytest.raises(EndpointVenvError) as e:
@@ -939,7 +932,6 @@ async def test_real_a_failed_build_is_kept_and_the_old_venv_stays(box):
     assert len(left) == 1 and ".failed." in left[0]
 
 
-@pytest.mark.slow
 async def test_real_two_concurrent_builds_one_claims_the_other_discards(box):
     box["env"]["HPCB_TEST_SLOW"] = "1"
     a, b = await asyncio.gather(_real(box), _real(box))
@@ -948,7 +940,6 @@ async def test_real_two_concurrent_builds_one_claims_the_other_discards(box):
     assert vs.version_of(box["key"]) == PIN and _leftovers(box) == []  # the loser removed its own build
 
 
-@pytest.mark.slow
 async def test_real_a_venv_put_there_by_another_bring_up_wins_the_claim(box):
     # between our check and our claim, another bring-up renames its build into place: ours is discarded
     other = box["tmp"] / "other"
@@ -962,7 +953,6 @@ async def test_real_a_venv_put_there_by_another_bring_up_wins_the_claim(box):
     assert _leftovers(box) == []
 
 
-@pytest.mark.slow
 async def test_real_a_broken_venv_replaced_meanwhile_is_not_moved_aside(box):
     # we saw a broken venv; before our claim another bring-up repaired it: the inode differs, so ours never moves theirs
     vs.venv(box, box["key"], PIN, broken=True)
@@ -978,7 +968,6 @@ async def test_real_a_broken_venv_replaced_meanwhile_is_not_moved_aside(box):
     assert [n for n in _leftovers(box)] == [f"{box['key'].name}.broken.someone-else"]
 
 
-@pytest.mark.slow
 async def test_real_a_cancel_mid_build_stops_it_and_a_retry_builds(box):
     box["env"]["HPCB_TEST_SLOW"] = "30"
     task = asyncio.ensure_future(_real(box))
@@ -1000,7 +989,6 @@ async def test_real_a_cancel_mid_build_stops_it_and_a_retry_builds(box):
     assert res.built and vs.version_of(box["key"]) == PIN
 
 
-@pytest.mark.slow
 async def test_real_the_teardown_search(box):
     run = _shell(box)
     assert await ev.find_working(run, box["mv"]) == (0, None, False, "")
@@ -1027,7 +1015,6 @@ async def test_real_a_slow_login_profile_does_not_eat_the_search(box):
     assert (await ev.find_working(_shell(box), box["mv"])).cli == str(box["key"])
 
 
-@pytest.mark.slow
 async def test_real_candidates_the_deadline_left_untried_are_unknown_not_broken(box, monkeypatch, tmp_path):
     monkeypatch.setattr(ev, "_FIND_DEADLINE_S", 1)
     vs.venv(box, box["key"], PIN)
@@ -1043,7 +1030,6 @@ async def test_real_an_old_uv_is_named(box):
     assert vs.calls(box) == [] and _leftovers(box) == []
 
 
-@pytest.mark.slow
 async def test_real_old_builds_of_ours_are_swept_and_nothing_else(box):
     parent = box["venv"].parent
     parent.mkdir(parents=True)
@@ -1524,7 +1510,6 @@ def _list(v: Path, home: Path, endpoint: str = "hpc-bridge-login") -> subprocess
                           env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, check=False)
 
 
-@pytest.mark.slow
 async def test_real_a_venv_built_now_runs_list(box):
     res = await _real(box)
     assert res.built
@@ -1535,7 +1520,6 @@ async def test_real_a_venv_built_now_runs_list(box):
     assert r.returncode == 0 and "hpc-bridge-login" in r.stdout, r.stderr
 
 
-@pytest.mark.slow
 async def test_real_a_venv_whose_texttable_breaks_list_is_rebuilt(box):
     v = vs.venv(box, box["key"], PIN, texttable="1.7.2")  # built 2026-10-18 on: `version` runs, `list` does not
     assert _ATTR in _list(v, box["home"]).stderr
@@ -1546,7 +1530,6 @@ async def test_real_a_venv_whose_texttable_breaks_list_is_rebuilt(box):
     assert (box["key"] / ".hpcb-arch").read_text().strip() == os.uname().machine
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("texttable", ["1.7.1", None], ids=["texttable-1.7.1", "no-texttable"])
 async def test_real_a_venv_whose_texttable_serves_list_or_that_has_none_is_left_alone(box, texttable):
     v = vs.venv(box, box["key"], PIN, texttable=texttable)
@@ -1554,7 +1537,6 @@ async def test_real_a_venv_whose_texttable_serves_list_or_that_has_none_is_left_
     assert not res.built and vs.calls(box) == [] and (v / "sentinel").exists()
 
 
-@pytest.mark.slow
 async def test_real_an_unkeyed_venv_whose_texttable_breaks_list_is_never_changed(box):
     u = vs.venv(box, box["venv"], PIN, texttable="1.7.2")  # the user's own, perhaps
     theirs = next((u / "lib").rglob("texttable.py"))

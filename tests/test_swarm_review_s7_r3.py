@@ -65,7 +65,6 @@ async def _look(w, app=None) -> None:
 
 # ---- 1. (S1) nothing read is lost ------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_started_message_whose_confirm_answer_is_lost_is_kept_and_confirmed_later(tmp_path, monkeypatch):
     from hpc_bridge.ledger import Ledger
 
@@ -90,7 +89,6 @@ async def test_a_started_message_whose_confirm_answer_is_lost_is_kept_and_confir
     assert swarm_job(w)["state"] == "RUNNING"
 
 
-@pytest.mark.slow
 async def test_a_read_cut_short_by_its_timeout_keeps_what_it_had_read(tmp_path, monkeypatch):
     from hpc_bridge import swarm_sched
 
@@ -113,7 +111,6 @@ async def test_a_read_cut_short_by_its_timeout_keeps_what_it_had_read(tmp_path, 
     assert sorted(n["counterpart"] for n in _nodes(sid)) == sorted(n.id for n in made)
 
 
-@pytest.mark.slow
 async def test_a_restarted_server_confirms_what_the_last_one_read(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from hpc_bridge.ledger import Ledger
@@ -135,7 +132,6 @@ async def test_a_restarted_server_confirms_what_the_last_one_read(tmp_path, monk
     assert sorted(n["counterpart"] for n in _nodes(sid)) == sorted(n.id for n in made)
 
 
-@pytest.mark.slow
 async def test_a_candidate_its_counterpart_disowns_is_dropped_and_the_real_one_taken(tmp_path, monkeypatch):
     from hpc_bridge.ledger import Ledger
 
@@ -157,7 +153,6 @@ async def test_a_candidate_its_counterpart_disowns_is_dropped_and_the_real_one_t
 
 # ---- 2. (B1 × S1) a swarm heard only through the exchange bills from its start ------------------------------------------
 
-@pytest.mark.slow
 async def test_a_swarm_heard_only_through_the_exchange_bills_from_its_counterparts_start(tmp_path, monkeypatch):
     from hpc_bridge.ledger import Ledger
 
@@ -180,7 +175,6 @@ async def test_a_swarm_heard_only_through_the_exchange_bills_from_its_counterpar
     assert st.swarm.billed_node_hours >= 4 * 1.5 - 0.01, st.swarm.billed_node_hours
 
 
-@pytest.mark.slow
 async def test_the_schedulers_earlier_start_replaces_the_counterparts_and_a_later_one_never_does(tmp_path,
                                                                                                   monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
@@ -266,7 +260,6 @@ def test_a_submit_named_by_a_variable_is_not_seen_and_the_docs_say_so():
     assert "named by a variable" in doc and "command position" in doc, doc
 
 
-@pytest.mark.slow
 async def test_a_function_with_a_parameter_expansion_never_submits_from_the_node(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from tests.test_swarm_phase2 import W1
@@ -334,7 +327,6 @@ async def test_another_endpoints_job_is_refused_and_its_envelopes_drain_sends_no
 
 # ---- 6. the swarm's mailbox ends with the swarm -------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_refused_submit_removes_the_mailbox_it_made(tmp_path, monkeypatch):
     from hpc_bridge.ledger import Ledger
     from tests.test_swarm_phase3 import _ask, _user_confirms
@@ -351,7 +343,6 @@ async def test_a_refused_submit_removes_the_mailbox_it_made(tmp_path, monkeypatc
     assert Ledger.open().swarm(ask.swarm.swarm_id)["mailbox"] is None
 
 
-@pytest.mark.slow
 async def test_a_closed_swarms_mailbox_is_removed_and_one_that_cannot_be_is_named(tmp_path, monkeypatch):
     from hpc_bridge import swarm_sched
     from hpc_bridge.ledger import Ledger
@@ -374,7 +365,6 @@ async def test_a_closed_swarms_mailbox_is_removed_and_one_that_cannot_be_is_name
     assert Ledger.open().swarm(sid)["mailbox"] is None and w.exchange.ended == [box]
 
 
-@pytest.mark.slow
 async def test_a_submit_moved_elsewhere_mid_collect_keeps_its_one_mailbox(tmp_path, monkeypatch):
     from hpc_bridge import swarm as swarm_mod
     from hpc_bridge.ledger import Ledger
@@ -404,7 +394,6 @@ async def test_a_submit_moved_elsewhere_mid_collect_keeps_its_one_mailbox(tmp_pa
 
 # ---- 7. never requeued: in the request the user confirms AND in the script's directives ----------------------------------
 
-@pytest.mark.slow
 async def test_the_confirmed_request_and_the_job_script_both_say_never_requeue(tmp_path, monkeypatch):
     from pathlib import Path
 

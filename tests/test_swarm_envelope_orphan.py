@@ -13,8 +13,6 @@ from __future__ import annotations
 import os
 import time
 
-import pytest
-
 from hpc_bridge import jobs
 from hpc_bridge.ledger import Ledger, Owner
 from tests.test_batch_phase2a import _submit, world  # noqa: F401 - the fixture, by name
@@ -47,7 +45,6 @@ def _swarm_envelope(app, *, approved_by: str = SID) -> tuple[Ledger, Owner]:
     return led, gone
 
 
-@pytest.mark.slow
 async def test_a_later_sessions_job_is_never_offered_a_swarms_envelope(world):  # noqa: F811
     led, _gone = _swarm_envelope(world.app)
     ask = await _submit(world.app, command="sleep 60")

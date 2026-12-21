@@ -183,7 +183,6 @@ def _says_walltime_only(text: str) -> None:
 
 # ---- 1. the MEP gate, on the REAL Polaris template ----------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_polaris_campaign_is_proposed_with_its_bounds_and_starts_nothing(tmp_path, monkeypatch):
     """Red on main: a facility endpoint is refused (`mep`). The first call states the terms in the facility's unit
     (Polaris has no billing weights in its entry: node-hours, 1 per one-node block-hour; the proposed envelope in the
@@ -225,7 +224,6 @@ async def test_the_yes_opens_a_polaris_pool_whose_config_renders_its_bounds(tmp_
     assert out.envelope is not None and out.envelope.unit == out.terms.unit == "node-hours", out.envelope
 
 
-@pytest.mark.slow
 async def test_a_pinned_polaris_pool_gets_one_worker_per_gpu_and_the_window_counts_them(tmp_path, monkeypatch):
     """Red on main (refused `mep`). `gpus` on a facility endpoint is the node's GPUs to pin (Polaris: 4 A100s), sent as
     available_accelerators with max_workers_per_node to match — rendered by Polaris's template into one worker per GPU
@@ -265,7 +263,6 @@ async def test_pinning_needs_both_keys_rendered_or_is_refused_by_name(tmp_path, 
     assert _ledger_ids(app) == [] and _sent(app) == 0
 
 
-@pytest.mark.slow
 async def test_a_pinned_pool_runs_one_worker_per_gpu(tmp_path, monkeypatch):
     """Red on main (refused `mep`, not `invalid`). workers_per_node on a pinned pool other than its GPUs is refused by
     name: parsl gives each worker one accelerator, so fewer workers leave GPUs idle and more get none."""
@@ -276,7 +273,6 @@ async def test_a_pinned_pool_runs_one_worker_per_gpu(tmp_path, monkeypatch):
     assert ok.phase == "needs_confirmation", ok
 
 
-@pytest.mark.slow
 async def test_scale_out_only_where_max_blocks_renders(tmp_path, monkeypatch):
     """Red on main (refused `mep`). A template that fixes max_blocks (Delta's one fixed block, S7) takes a pool of
     that many blocks, drain-only; more is refused by name, naming the fixed value."""
@@ -308,7 +304,6 @@ async def test_a_bound_the_template_fixes_otherwise_is_refused_by_name(tmp_path,
     assert _ledger_ids(app) == [] and _sent(app) == 0
 
 
-@pytest.mark.slow
 async def test_a_bound_the_template_computes_is_read_as_it_renders(tmp_path, monkeypatch):
     """A max_blocks the template computes from the pool's own renders twice it: refused by name, the rendered value
     said (the regex reader could not read it and refused `unbounded`). One built from what only the facility's
@@ -348,7 +343,6 @@ async def test_a_pool_max_idletime_is_sent_only_where_rendered_and_as_whole_seco
     assert out.terms.max_idletime_s == 90 == out.campaign.max_idletime_s
 
 
-@pytest.mark.slow
 async def test_drain_period_is_optional_and_each_row_then_checks_its_blocks_walltime(tmp_path, monkeypatch):
     """Red on main (refused `mep`). Where the template renders no drain_period (Delta, Anvil) the pool opens without
     one, and the admission check moves into the block: no row starts unless its block has task_walltime_s plus the
@@ -406,7 +400,6 @@ async def test_the_servers_own_keys_are_refused_by_name_on_a_facility_endpoint(t
     assert _ledger_ids(app) == []
 
 
-@pytest.mark.slow
 async def test_min_blocks_is_refused_even_where_d6_is_lifted_for_handoffs(tmp_path, monkeypatch):
     """Red on main (refused `mep`, not `invalid`). Since #258 a handoff on Polaris may hold blocks (its template fixes
     the user endpoint's idle exit); a campaign never does — its pool keeps min_blocks 0 on every facility, so the
@@ -442,7 +435,6 @@ async def test_no_account_on_an_account_floor_facility_asks_for_one(tmp_path, mo
     assert _ledger_ids(app) == []
 
 
-@pytest.mark.slow
 async def test_two_campaigns_get_two_user_endpoints_never_the_sessions(tmp_path, monkeypatch):
     """Red on main (refused `mep`). Each campaign's config differs from the other's and from the session's compute
     config by its token alone being its own (S3a): two pools, two user endpoints."""
@@ -557,7 +549,6 @@ async def test_drain_is_draining_never_down_and_names_each_block_seen(tmp_path, 
     assert time.time() - before < 30
 
 
-@pytest.mark.slow
 async def test_nothing_is_admitted_after_a_drain_on_a_facility_endpoint(tmp_path, monkeypatch):
     """Red on main (the campaign cannot be opened there). A drained campaign sends nothing more: a batch into it asks
     again (the resume is the user's yes), and nothing is submitted."""
@@ -617,7 +608,6 @@ async def test_a_drained_facility_campaign_holds_its_reservation_until_its_deadl
     assert again.status == "draining", again                                     # never `down` there
 
 
-@pytest.mark.slow
 async def test_the_ask_shows_the_template_keys_it_would_send(tmp_path, monkeypatch):
     """The checkpoint's ruling 6 (interpretable): before the yes, the ask shows the resolved request as the facility
     will receive it — the template keys, in its own names — and says the pool's own number comes with the yes."""
@@ -646,7 +636,6 @@ async def test_the_ask_shows_the_keys_on_hpc_bridges_own_ssh_endpoint_too(tmp_pa
 
 # ---- 4. a strict schema: the fake pbs_mep facility (Anvil's contract) ----------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_strict_schema_carries_the_token_in_worker_init_and_sends_only_its_keys(tmp_path, monkeypatch):
     """Red on main (refused `mep`). On a strict schema an unrendered key would be refused by the manager: the token
     rides `worker_init` (listed and rendered; prefixed to the facility's own), and every key sent is one the schema
@@ -667,7 +656,6 @@ async def test_a_strict_schema_carries_the_token_in_worker_init_and_sends_only_i
     assert c.max_idletime_s == 240 and out.terms.max_idletime_s == 240
 
 
-@pytest.mark.slow
 async def test_a_strict_schema_carries_the_token_in_worker_init_even_where_endpoint_setup_renders(tmp_path,
                                                                                                   monkeypatch):
     """Red on main (refused `mep`). One place for the token on a strict schema — worker_init — even where the schema
@@ -707,7 +695,6 @@ async def test_the_strict_schemas_bounds_are_refused_by_name(tmp_path, monkeypat
 
 # ---- 5. the texts: a block's idle release is not its sure end (S6) ------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_handoff_release_on_polaris_says_the_idle_release_or_the_user_endpoints_exit(tmp_path, monkeypatch):
     """Red on main: the min_blocks-0 release step says "idle-release after 240 s, and the user endpoint itself exits
     after 300 s idle" — S6 saw a relaunched block held past max_idletime to its user endpoint's exit."""
@@ -719,7 +706,6 @@ async def test_a_handoff_release_on_polaris_says_the_idle_release_or_the_user_en
     _says_uep_exit(step, 6)
 
 
-@pytest.mark.slow
 async def test_a_handoff_release_with_no_user_endpoint_exit_names_the_walltime(tmp_path, monkeypatch):
     """Red on main: on a template that fixes no idle exit for its user endpoints (the fake pbs_mep), the step said only
     "idle-release after 240 s; … which bills nothing once its blocks are gone" — a block held past its idle release
@@ -836,7 +822,6 @@ async def test_the_ssh_stop_backstop_names_the_user_endpoints_exit(monkeypatch):
     _says_uep_exit(res.notice, 11)
 
 
-@pytest.mark.slow
 async def test_an_ssh_campaigns_terms_and_drain_name_the_user_endpoints_exit(tmp_path):
     """Red on main: 3a's open and drain notices say a pool's blocks are "released after 120 s idle" / "idle-release
     after 120 s" — a pool's user endpoint is hpc-bridge's own template's (20 heartbeats: about 11 min)."""

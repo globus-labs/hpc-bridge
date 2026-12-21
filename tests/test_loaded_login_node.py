@@ -87,7 +87,6 @@ def _age(r: GlobusRunner, seconds: float) -> None:
 
 # ---- the runner: the login shape learns its wait -----------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_login_check_answered_after_its_wait_makes_the_next_one_wait_longer():
     made: list = []
     r = _runner([SLOW], _LOGIN_UEC, made)
@@ -106,7 +105,6 @@ async def test_a_login_check_answered_after_its_wait_makes_the_next_one_wait_lon
     assert list(r._shell_fns) == [2.0]
 
 
-@pytest.mark.slow
 async def test_a_billed_shape_keeps_its_fixed_wait():
     made: list = []
     r = _runner([SLOW], _BILLED_UEC, made)
@@ -137,7 +135,6 @@ def test_the_learnt_wait_is_capped_and_eases_back_down_when_answers_are_fast_aga
     assert r.check_wait(8.0) == 8.0
 
 
-@pytest.mark.slow
 async def test_a_late_answer_within_the_freshness_window_is_warm_for_the_next_call():
     made: list = []
     r = _runner([SLOW], _LOGIN_UEC, made)
@@ -165,7 +162,6 @@ async def test_an_answer_that_lands_while_the_call_looks_it_up_is_that_calls_ans
 
 # ---- the incident, end to end: a slow login node is warm from the second call --------------------------------------
 
-@pytest.mark.slow
 async def test_a_slow_login_node_is_warm_from_the_third_call(monkeypatch):
     monkeypatch.setattr(warmth, "canary_timeout_s", lambda: BASE)
     made: list = []
@@ -315,7 +311,6 @@ async def test_a_pbs_job_the_server_lists_no_more_after_the_qdel_has_ended(pbs):
     assert row["state"] == "ended" and row["meter_source"] == "unlisted", row   # how it ended: not known (r1, I)
 
 
-@pytest.mark.slow
 async def test_on_slurm_a_job_squeue_lists_no_more_after_the_scancel_has_ended(slurm):
     out = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     slurm.sched.knob(hide_sacct=[out.job.native_id])          # slurmdbd has not recorded the cancel yet
@@ -323,7 +318,6 @@ async def test_on_slurm_a_job_squeue_lists_no_more_after_the_scancel_has_ended(s
     assert res.status == "down" and "lists it no more" in (res.notice or ""), res
 
 
-@pytest.mark.slow
 async def test_a_job_still_exiting_after_the_qdel_is_said_listed_and_one_unread_is_never_said_listed(pbs):
     job, native = await _queued_pbs(pbs)
     pbs.sched.set(native.split(".")[0], state="RUNNING", elapsed=60, start_time=time.time() - 60)
@@ -417,7 +411,6 @@ async def test_a_job_that_would_not_fit_even_then_is_envelope_exhausted(pbs, mon
     assert out.phase == "needs_confirmation" and out.reason == "envelope_exhausted", (out.phase, out.reason)
 
 
-@pytest.mark.slow
 async def test_a_job_refused_while_the_meter_reads_fine_is_envelope_exhausted(pbs):
     first = await _confirmed(pbs.app, command="sleep 3600", partition="workq", walltime="02:00:00",
                              envelope={"cap": 10})
@@ -716,7 +709,6 @@ async def test_the_meters_read_goes_over_the_open_connection_and_says_so(pbs, mo
     assert "The scheduler was read over an SSH connection already open to polaris.alcf.anl.gov" in words, words
 
 
-@pytest.mark.slow
 async def test_nothing_else_ever_goes_over_it(pbs, monkeypatch):
     """A cold login shape with the user's connection open: submit_job's write and qsub never go over it — only the
     meter's reads do; and an agent's run_shell on the login shape answers cold as before."""
@@ -770,7 +762,6 @@ async def test_r1_h_a_job_the_cancel_finds_gone_keeps_what_it_could_bill_never_d
     assert before > 0 and job_hold(row) == pytest.approx(before), (before, job_hold(row), row)
 
 
-@pytest.mark.slow
 async def test_r1_i_a_job_that_ended_by_itself_is_never_called_cancelled(slurm):
     """It completed on its own just before the cancel; slurmdbd has not recorded it, squeue lists it no more. Nothing
     says the cancel ended it: it has ended, how is not known — never CANCELLED, which could have an agent run finished
@@ -789,7 +780,6 @@ async def test_r1_i_a_job_that_ended_by_itself_is_never_called_cancelled(slurm):
     assert st.phase == "ended" and st.job.state == "ENDED", (st.phase, st.job.state)
 
 
-@pytest.mark.slow
 async def test_r1_j_the_first_answer_after_a_start_is_not_learnt():
     """The first check a runner sends waits out the login worker's start (a connect, an idle release, a restart): what
     it took measures that, not the node. It is not learnt."""
@@ -818,7 +808,6 @@ async def test_r1_j_nor_the_first_answer_after_a_renewed_stream_or_a_long_idle()
     assert r.check_wait(BASE) == pytest.approx(learnt)
 
 
-@pytest.mark.slow
 async def test_r2_r1_a_check_unanswered_at_a_learnt_wait_halves_it_toward_the_base():
     r = _runner([999.0], _LOGIN_UEC)
     r._wait_learnt = 0.9                                   # learnt from earlier slow answers
@@ -881,7 +870,6 @@ def test_r1_g_a_ride_without_a_socket_is_refused_never_a_plain_ssh():
         SshTarget(host=_ALIAS, user="u").mux_argv("", "true")
 
 
-@pytest.mark.slow
 async def test_r1_f_the_checks_and_the_run_share_one_bound(monkeypatch):
     def slow_path(self, timeout=10.0):
         time.sleep(min(0.4, timeout))
@@ -1003,7 +991,6 @@ def test_r2_s1_a_ride_goes_only_on_positive_evidence_that_nothing_was_sent():
     assert not any(jobs._sent_nothing(o) for o in may)
 
 
-@pytest.mark.slow
 async def test_r2_s1_a_cancel_whose_login_task_ran_before_its_stream_broke_is_never_sent_again(pbs, monkeypatch):
     job, native = await _queued_pbs(pbs)
     ssh = _users_ssh(pbs)
@@ -1027,7 +1014,6 @@ class _RanThenExpired(_UsersSsh):
         raise TimeoutError()                                         # …and the client's bound ran out
 
 
-@pytest.mark.slow
 async def test_r2_s2_a_cancel_by_name_whose_ride_expired_says_it_may_have_reached_the_scheduler(pbs, monkeypatch):
     out = await _confirmed(pbs.app, command="sleep 60", partition="workq", envelope={"cap": 20})
     jobs._ledger(pbs.app).update_job(out.job.job_id, native_id=None, state="submit_unknown")
@@ -1150,7 +1136,6 @@ def _later(r, seconds):
     r._last_proof -= seconds
 
 
-@pytest.mark.slow
 async def test_r2_r1_a_human_paced_session_learns():
     """Calls six minutes apart (the worker still inside its 600 s idle window): the second answer is learnt, the third
     call is warm — the round-1 rule (a gap between CHECKS of at most 300 s) never learnt here: cold all day again."""
@@ -1164,7 +1149,6 @@ async def test_r2_r1_a_human_paced_session_learns():
     assert errors == ["timeout", "timeout", "ok"], errors
 
 
-@pytest.mark.slow
 async def test_r2_r1_a_worker_kept_warm_by_commands_is_proof_enough():
     """No check for a while — the commands' results kept the worker warm: the first check's late answer is learnt."""
     made: list = []
@@ -1176,7 +1160,6 @@ async def test_r2_r1_a_worker_kept_warm_by_commands_is_proof_enough():
     assert r.check_wait(BASE) >= 1.4 * SLOW
 
 
-@pytest.mark.slow
 async def test_r2_r1_a_worker_idle_past_its_window_is_no_proof():
     r = _runner([SLOW], _LOGIN_UEC)
     r.idle_window_s = 0.01                                  # (its idle window: shorter than the gap below)
@@ -1222,7 +1205,6 @@ async def test_r2_r2_an_ended_job_waiting_for_a_reading_counts_at_its_last_charg
     assert jobs._fits_at_last_charge(led, led.envelope(e["id"]), need)
 
 
-@pytest.mark.slow
 async def test_r2_r3_an_ended_job_is_never_said_to_be_still_billing(slurm):
     out = await _confirmed(slurm.app, command="sleep 60", envelope={"cap": 20})
     slurm.sched.set(out.job.native_id.split(".")[0], state="COMPLETED", elapsed=60, start_time=time.time() - 70,
@@ -1239,7 +1221,6 @@ async def test_r2_r3_an_ended_job_is_never_said_to_be_still_billing(slurm):
         js.notice
 
 
-@pytest.mark.slow
 async def test_r2_r3_a_submit_its_ended_jobs_block_says_to_wait_for_a_reading(slurm):
     out = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 6})   # 4 of 6
     slurm.sched.set(out.job.native_id.split(".")[0], state="COMPLETED", elapsed=60, start_time=time.time() - 70,

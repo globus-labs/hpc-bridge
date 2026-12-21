@@ -414,7 +414,6 @@ def test_d_the_stop_the_teardown_and_their_tools_take_one_answer_per_kind():
     assert {v for t in server._TAKES.values() for vs in t.values() for v in vs} == set(server._ANSWERS)
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_d_every_list_of_the_kinds_covers_all_four(world, monkeypatch):  # noqa: F811 - the fixture
     app = world.app
@@ -480,7 +479,6 @@ async def _worded(call, op: str = "stop") -> tuple[list[dict[str, str]], Endpoin
     raise AssertionError(f"still asked after the calls {sent}: the words never named every answer at once")
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_e_a_bound_stop_with_one_of_each_kind_ends_for_an_agent_that_does_as_worded(world, monkeypatch):  # noqa: F811
     app = world.app
@@ -558,7 +556,6 @@ async def test_f2_a_cold_stop_that_reaches_no_endpoint_still_asks_about_the_call
     assert st.status == "draining" and "another hpc-bridge session" in st.notice, st   # the held block, still named
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_f3_a_teardown_whole_call_names_only_what_a_teardown_takes(world, monkeypatch):  # noqa: F811
     """An agent that picks "keep" wherever it is offered: a teardown takes no campaigns="keep" (it ends them), so the

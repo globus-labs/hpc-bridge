@@ -33,7 +33,6 @@ pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
 
 # ---- 1. a job held by a site limit says so ----------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_r2_1_a_job_pending_under_a_site_limit_carries_the_schedulers_reason_and_says_so(world):
     from hpc_bridge import server
 
@@ -45,7 +44,6 @@ async def test_r2_1_a_job_pending_under_a_site_limit_carries_the_schedulers_reas
     assert "assocgrpcpuminuteslimit" in words and "site limit" in words and "will not start" in words, st.notice
 
 
-@pytest.mark.slow
 async def test_r2_1_an_ordinary_pending_reason_is_not_called_a_site_limit(world):
     from hpc_bridge import server
 
@@ -68,7 +66,6 @@ def test_r2_1_the_pending_reason_is_read_from_squeue_not_sacct():
     assert r.state == "PENDING" and r.reason == "AssocGrpCPUMinutesLimit", r
 
 
-@pytest.mark.slow
 async def test_r2_1_a_pbs_job_held_by_a_server_limit_says_so(pbs):
     from hpc_bridge import server
 
@@ -82,7 +79,6 @@ async def test_r2_1_a_pbs_job_held_by_a_server_limit_says_so(pbs):
 
 # ---- 2. the proposal covers what is already held; a yes never refuses itself -------------------------------------------
 
-@pytest.mark.slow
 async def test_r2_2_the_proposal_is_made_after_a_meter_reading_and_covers_what_is_already_held(world):
     left = world.sched.add_job(name="leftover", state="RUNNING", elapsed=0, timelimit_min=60, billing=4)
     before = len(world.sched.calls("sacct"))
@@ -98,7 +94,6 @@ async def test_r2_2_the_proposal_is_made_after_a_meter_reading_and_covers_what_i
     assert yes.envelope.cap == pytest.approx(ask.envelope.cap), (yes.envelope.cap, ask.envelope.cap)
 
 
-@pytest.mark.slow
 async def test_r2_2_a_yes_after_what_is_held_grew_re_proposes_and_never_refuses_itself(world):
     ask = await _submit(world.app, command="sleep 60")
     assert ask.phase == "needs_confirmation" and ask.envelope.cap == pytest.approx(4.2), ask.envelope
@@ -140,7 +135,6 @@ def test_r2_3_a_stepped_throttled_array_reads_back_as_every_task():
     assert r is not None and r.tasks == 50, r
 
 
-@pytest.mark.slow
 async def test_r2_3_a_hand_submit_longer_than_the_envelopes_deadline_runs_and_says_no_deadline_applies(world):
     """Converted in round 3 (D2 simplified): no wrapper adds the envelope's `--deadline`, so sbatch takes the job as
     the command wrote it; it is adopted, counted to its own walltime, and the answer says no envelope deadline applies."""
@@ -156,7 +150,6 @@ async def test_r2_3_a_hand_submit_longer_than_the_envelopes_deadline_runs_and_sa
     assert world.sched.calls("scancel") == []
 
 
-@pytest.mark.slow
 async def test_r2_3_cancelled_is_decided_by_the_jobs_state_not_scancels_rc(world):
     """scancel of an ended job is rc 0 and silent (probe r1): a job that had already ended is never "cancelled"."""
     from hpc_bridge import server

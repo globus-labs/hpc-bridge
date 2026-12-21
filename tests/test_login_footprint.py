@@ -100,7 +100,6 @@ def _wait(pred, timeout=10.0) -> None:
         time.sleep(0.05)
 
 
-@pytest.mark.slow
 def test_the_read_counts_the_endpoint_by_role_and_never_itself(tmp_path):
     eid = str(uuid.uuid4())
     mgr, lsh, ready = _endpoint_tree(tmp_path / "node", eid)
@@ -127,7 +126,6 @@ def test_the_read_counts_the_endpoint_by_role_and_never_itself(tmp_path):
         _kill_tree(mgr, lsh)
 
 
-@pytest.mark.slow
 def test_another_endpoints_processes_are_not_counted(tmp_path):
     mgr, lsh, ready = _endpoint_tree(tmp_path / "node", str(uuid.uuid4()))
     try:
@@ -263,7 +261,6 @@ def test_the_skill_says_to_repeat_it():
     assert "login_footprint" in text
 
 
-@pytest.mark.slow
 async def test_a_dropped_or_slow_read_says_nothing(monkeypatch):
     app, _runner = _app()
     await _warm(app)

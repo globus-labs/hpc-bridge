@@ -81,7 +81,6 @@ async def _swarm(tmp_path, monkeypatch, **over):
 
 # ---- the samples reach the ledger, keyed to the job record and the node -------------------------------------------
 
-@pytest.mark.slow
 async def test_the_telemetry_pass_keeps_each_counterpart_s_samples_per_node(tmp_path, monkeypatch):
     w, sid = await _swarm(tmp_path, monkeypatch)
     job = _job_of(sid)
@@ -101,7 +100,6 @@ async def test_the_telemetry_pass_keeps_each_counterpart_s_samples_per_node(tmp_
     assert await telemetry.read_once(w.app) >= 1 and len(led.samples_since(0)) == 3 * len(nodes)   # none twice
 
 
-@pytest.mark.slow
 async def test_the_tick_s_read_for_started_messages_keeps_the_samples_it_takes(tmp_path, monkeypatch):
     """A sample can wait in the mailbox beside a "started" the tick has not read yet (the counterparts sample from
     their start): the tick's read takes both, and keeps both — never a sample lost to it."""
@@ -122,7 +120,6 @@ async def test_the_tick_s_read_for_started_messages_keeps_the_samples_it_takes(t
     assert {r["agent"] for r in led.samples_since(0)} == {n.id for n in nodes}
 
 
-@pytest.mark.slow
 async def test_with_telemetry_off_no_sample_is_kept_by_either_read(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -135,7 +132,6 @@ async def test_with_telemetry_off_no_sample_is_kept_by_either_read(tmp_path, mon
     assert _ledger().samples_since(0) == []
 
 
-@pytest.mark.slow
 async def test_with_telemetry_off_the_tick_s_read_keeps_its_starts_and_no_sample(tmp_path, monkeypatch):
     """The tick's read for "started" (`_hear_started`) with telemetry off: the starts it takes are kept (the leases
     depend on them), the samples beside them are dropped, as a steward's are."""
@@ -156,7 +152,6 @@ async def test_with_telemetry_off_the_tick_s_read_keeps_its_starts_and_no_sample
     assert led.samples_since(0) == [] and not any(w.exchange.boxes.values())   # read, and dropped
 
 
-@pytest.mark.slow
 async def test_a_message_of_another_swarm_or_record_is_never_kept(tmp_path, monkeypatch):
     w, _sid = await _swarm(tmp_path, monkeypatch)
     n = next(iter(w.exchange.nodes.values()))
@@ -167,7 +162,6 @@ async def test_a_message_of_another_swarm_or_record_is_never_kept(tmp_path, monk
     assert _ledger().samples_since(0) == []
 
 
-@pytest.mark.slow
 async def test_a_swarm_another_process_owns_is_left_to_it(tmp_path, monkeypatch):
     w, sid = await _swarm(tmp_path, monkeypatch)
     _ledger().update_swarm(sid, owner_pid=999_999_999)
@@ -200,7 +194,6 @@ async def _sampled_swarm(tmp_path, monkeypatch, *, skip_sampling: tuple[int, ...
     return w, sid
 
 
-@pytest.mark.slow
 async def test_the_page_data_names_the_swarm_and_each_node_s_host_worker_and_state(tmp_path, monkeypatch):
     w, sid = await _sampled_swarm(tmp_path, monkeypatch, skip_sampling=(3,))
     p = telemetry.timeline(_ledger(), w.clock.t)
@@ -219,7 +212,6 @@ async def test_the_page_data_names_the_swarm_and_each_node_s_host_worker_and_sta
     assert all(n["agent"] not in json.dumps(sw) for n in h["nodes"])       # (the swarm's list carries no agent id)
 
 
-@pytest.mark.slow
 async def test_a_sample_from_an_agent_that_is_no_node_s_counterpart_is_never_shown(tmp_path, monkeypatch):
     import uuid
 
@@ -250,7 +242,6 @@ async def test_the_flags_apply_per_node(tmp_path, monkeypatch):
     assert not flags[0] & {"cpu_idle_billed", "gpu_idle_billed"} and not flags[2] & {"cpu_idle_billed"}
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
 async def test_the_page_shows_the_swarm_its_nodes_and_their_workers(tmp_path, monkeypatch):
     w, sid = await _sampled_swarm(tmp_path, monkeypatch, skip_sampling=(3,))
@@ -271,7 +262,6 @@ async def test_the_page_shows_the_swarm_its_nodes_and_their_workers(tmp_path, mo
     assert "nothing idle while billed now" not in got["line"]
 
 
-@pytest.mark.slow
 async def test_the_whole_page_with_a_swarm_runs_in_jsdom(tmp_path, monkeypatch):
     """THE PAGE ITSELF (tests/dashboard_dom.js), where jsdom is on this machine (HPCB_JSDOM; nothing downloaded): its
     row names the swarm, its page opens with the node table and a chart row per node — unsampled ones by index."""
@@ -294,7 +284,6 @@ async def test_the_whole_page_with_a_swarm_runs_in_jsdom(tmp_path, monkeypatch):
 
 # ---- queued, and unsampled --------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_queued_swarm_is_on_the_page_as_queued_billing_nothing_yet(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -320,7 +309,6 @@ async def test_a_queued_swarm_is_on_the_page_as_queued_billing_nothing_yet(tmp_p
     assert got["line"].startswith("0 running")
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
 async def test_a_queued_swarm_s_worst_case_is_in_the_summary_s_held_against_your_caps_once(tmp_path, monkeypatch):
     """The maintainer's decision (review round 1 of #403): a queued swarm's worst case is money held against the caps,
@@ -349,7 +337,6 @@ async def test_a_queued_swarm_s_worst_case_is_in_the_summary_s_held_against_your
     assert "billed now 4 billing units/h" in running["line"], running
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
 async def test_with_no_node_sampled_the_summary_says_idle_unknown_never_nothing_idle(tmp_path, monkeypatch):
     w, sid = await _swarm(tmp_path, monkeypatch)                          # running, no sample yet
@@ -374,7 +361,6 @@ def test_the_idle_words_say_what_is_unknown():
 
 # ---- the swarm's job row, and status() with no id -------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_the_swarm_s_job_row_asks_no_rerun_and_holds_its_nodes_whole(tmp_path, monkeypatch):
     gpu_q = PartitionShape(name="capacity", kind="whole_node", cores=4, memory_gb=16.0, gpus=6, billing={"cpu": 0.25})
     g = _fake_globus(monkeypatch)
@@ -385,7 +371,6 @@ async def test_the_swarm_s_job_row_asks_no_rerun_and_holds_its_nodes_whole(tmp_p
     assert (j["no_requeue"], j["whole_node"], j["node_gpus"]) == (1, 1, 6)
 
 
-@pytest.mark.slow
 async def test_status_with_no_id_lists_the_swarm_itself(tmp_path, monkeypatch):
     w, sid = await _swarm(tmp_path, monkeypatch)
     await _assign(w, sid, "alice")
@@ -397,7 +382,6 @@ async def test_status_with_no_id_lists_the_swarm_itself(tmp_path, monkeypatch):
     assert {e.kind for e in got.entries} >= {"swarm", "job", "envelope"}
 
 
-@pytest.mark.slow
 async def test_reach_s_open_work_names_an_open_swarm_once(tmp_path, monkeypatch):
     """Review round 1 of #403 (C1): with the listing naming each swarm, reach's open-work list (its note, with reach
     off) also appended the live swarms — one swarm named twice and counted twice. Each record once: the swarm, its job

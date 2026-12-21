@@ -259,7 +259,6 @@ def test_the_page_writes_the_home_directory_as_a_tilde(tmp_path, monkeypatch):
     assert str(tmp_path) not in page and f"ledger ~/{tmp_path.name}/ledger.sqlite3" in page
 
 
-@pytest.mark.slow
 def test_serve_binds_loopback_only_checks_the_host_name_and_rebuilds_the_page(tmp_path):
     _small(tmp_path)
     httpd = dashboard.serve(tmp_path, port=0, hours=3.0)

@@ -323,7 +323,6 @@ def _alive(pid: int) -> bool:
         return False
 
 
-@pytest.mark.slow
 def test_on_its_steward_s_node_it_idles_and_ends_with_its_job_s_exit_code(tmp_path):
     """The shipped file, started as the launcher starts it on the job script's own node (`--lead` this node): it never
     registers or samples, idles, and ends within a look once job.sh writes the exit code."""

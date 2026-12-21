@@ -125,7 +125,6 @@ def test_a_job_the_page_ends_without_the_scheduler_s_word_still_holds(tmp_path):
 pytestmark_swarm = pytest.mark.skipif(BASH is None, reason="needs bash")
 
 
-@pytest.mark.slow
 @pytestmark_swarm
 async def test_the_listing_shows_a_swarm_envelope_s_figures_as_status_of_it_does(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
@@ -165,7 +164,6 @@ def jobs_listing(w):
 
 # ---- 3. a missed answer is no_answer, never failed --------------------------------------------------------------------
 
-@pytest.mark.slow
 @pytestmark_swarm
 async def test_a_poll_whose_answer_is_missed_is_no_answer_and_the_next_poll_finds_the_command(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
@@ -194,7 +192,6 @@ async def test_a_poll_whose_answer_is_missed_is_no_answer_and_the_next_poll_find
     assert again.phase == "complete" and "fine" in again.stdout, again                  # the command was fine
 
 
-@pytest.mark.slow
 @pytestmark_swarm
 async def test_a_send_whose_answer_is_missed_is_no_answer(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes

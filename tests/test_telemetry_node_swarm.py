@@ -294,7 +294,6 @@ class _Quick:
         return {"period_s": period, "unknown": []}
 
 
-@pytest.mark.slow
 async def test_a_held_node_lock_never_freezes_the_counterpart_s_event_loop(tmp_path, monkeypatch):
     """Review round 1 of #403 (C2): the sample's `seq` was taken under the Node's RLock ON THE EVENT LOOP — the lock an
     action holds while it writes the shared filesystem and starts a command (`run`), kills and waits on commands

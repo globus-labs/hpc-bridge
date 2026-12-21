@@ -66,7 +66,6 @@ def test_a_qstat_that_says_nothing_is_an_unknown_end_not_this_morning(tmp_path):
     assert _remaining(tmp_path) == "[]"
 
 
-@pytest.mark.slow
 def test_a_stime_without_a_walltime_is_an_unknown_end(tmp_path):
     _gnu_like_date(tmp_path / "bin", stime_epoch=int(time.time()) - 60)
     _qstat(tmp_path / "bin", "    stime = Wed Dec  2 10:00:00 2026")
@@ -80,7 +79,6 @@ def test_a_pbs_stime_and_walltime_give_the_time_left(tmp_path):
     assert 1730 <= left <= 1740, left
 
 
-@pytest.mark.slow
 async def test_a_campaign_row_on_a_gnu_block_whose_end_is_unknown_runs(tmp_path, monkeypatch):
     """CI's failure, on any host: a PBS block with no readable end and GNU's date — the row runs and is done (it had
     been sent back unrun, every pass)."""

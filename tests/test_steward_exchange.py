@@ -298,7 +298,6 @@ async def test_with_telemetry_its_samples_go_into_the_same_mailbox_between_its_e
         await _close(proc, (maker, reader), ex)
 
 
-@pytest.mark.slow
 async def test_the_steward_still_answers_after_its_listen_stream_is_cut(tmp_path):
     """`guard_listen` (academy#421), the steward's too. (Apart from the test above: a cut can leave aiohttp's "Unclosed
     connection" at ERROR in the log, whose normal end that test reads.)"""
@@ -323,7 +322,6 @@ async def test_the_steward_still_answers_after_its_listen_stream_is_cut(tmp_path
 
 # ---- (2) a loose credential --------------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_credential_others_can_read_is_refused_never_sent(tmp_path):
     """Refused: never sent, so no registration — and (step 6) the steward does not end on the exchange's 403: it waits,
     silent, for a credential it may use, and registers once one is in place."""
@@ -437,7 +435,6 @@ async def test_a_refused_credential_waits_for_a_newer_one_then_goes_on_as_the_sa
 
 # ---- (4) Academy's heartbeat task, started again (#343) ----------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_academys_heartbeat_task_is_started_again_after_an_outage(tmp_path):
     from hpc_bridge.exchange import AcademyExchange
 
@@ -563,7 +560,6 @@ async def test_a_5xx_once_up_never_puts_the_credential_in_the_stewards_log(tmp_p
         await _close(proc, (maker,), ex)
 
 
-@pytest.mark.slow
 async def test_a_5xx_never_puts_the_credential_in_a_swarm_counterparts_log(tmp_path):
     runner, url = await _bad_gateway()
     proc = None

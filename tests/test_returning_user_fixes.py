@@ -734,7 +734,6 @@ async def test_a_busy_manager_is_asked_again_only_after_a_growing_back_off(monke
     assert "eid-online" in app.ghost_endpoints
 
 
-@pytest.mark.slow
 async def test_the_reattach_wait_yields_to_the_event_loop_while_it_waits(monkeypatch):
     # a check that comes back at once (a fake, a fast failure) never starves the heartbeat: every pass sleeps. Real time,
     # a 1 s wait: the loop as it runs
@@ -755,7 +754,6 @@ async def test_the_reattach_wait_yields_to_the_event_loop_while_it_waits(monkeyp
     assert len(ticks) - before >= 5 and w.runners[0].checks <= 4
 
 
-@pytest.mark.slow
 async def test_the_whole_reattach_is_bounded_and_says_so(monkeypatch):
     w = _NewLaptop(monkeypatch)
     app = w.app()

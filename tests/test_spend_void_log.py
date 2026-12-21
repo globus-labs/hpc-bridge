@@ -129,7 +129,6 @@ def _still_as_before(app, res, log, runner):
 
 # --- the void, where every condition holds ------------------------------------------------------------------------
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_a_refusal_of_the_current_life_under_the_stops_conditions_voids_once_and_every_answer_agrees(
         monkeypatch, tmp_path):
@@ -165,7 +164,6 @@ async def test_a_refusal_of_the_current_life_under_the_stops_conditions_voids_on
     assert _reads_the_log(log) == [] and "evidence" not in _kinds(log) and len(runner.checks) == 1
 
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_a_block_after_the_void_is_a_new_request_and_never_answered_with_the_old_refusal(monkeypatch, tmp_path):
     # the trap a void could leave: the old check's answer still on the runtime, so a re-confirm that sends no check (the
@@ -188,7 +186,6 @@ async def test_a_block_after_the_void_is_a_new_request_and_never_answered_with_t
     assert [r["request"] for r in Ledger.open().open_blocks(EID)] == [str(new)]
 
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_a_restarted_server_finds_the_voided_check_settled_and_its_request_closed(monkeypatch, tmp_path):
     app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
@@ -208,7 +205,6 @@ async def test_a_restarted_server_finds_the_voided_check_settled_and_its_request
 
 # --- short of the conditions: as before -----------------------------------------------------------------------------
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_a_new_life_starting_between_the_probe_and_the_void_keeps_the_confirmation(monkeypatch, tmp_path):
     # the blocker of the first attempt: the probe read an earlier life's refusal while a new life was submitting. The
@@ -246,7 +242,6 @@ async def test_a_check_under_35_s_old_is_never_voided_on_its_log(monkeypatch, tm
     _still_as_before(app, res, log, runner)
 
 
-@pytest.mark.slow
 @needs_posix_shell
 @pytest.mark.parametrize("alive", ["process", "pid_file"])
 async def test_a_user_endpoint_still_running_or_refreshing_its_pid_file_is_never_voided(monkeypatch, tmp_path, alive):
@@ -267,7 +262,6 @@ async def test_a_user_endpoint_still_running_or_refreshing_its_pid_file_is_never
     _still_as_before(app, res, log, runner)
 
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_two_samples_that_disagree_never_void(monkeypatch, tmp_path):
     # a process of that user endpoint showed up between the samples: it changed while hpc-bridge looked
@@ -294,7 +288,6 @@ async def test_a_record_on_disk_that_cannot_be_read_never_voids(monkeypatch, tmp
     _still_as_before(app, res, log, runner)
 
 
-@pytest.mark.slow
 @needs_posix_shell
 @pytest.mark.parametrize("taken_ago", [10.0, 120.0], ids=["too_recent", "settled"])
 async def test_another_processs_check_on_the_record_for_the_same_request_is_judged_too(monkeypatch, tmp_path,
@@ -337,7 +330,6 @@ def _odd_row(request: int, fields: dict) -> dict:
             "what": "check", "ceiling_at": None, "block": request, "taken_at": time.time() - 300, **fields}
 
 
-@pytest.mark.slow
 @needs_posix_shell
 @pytest.mark.parametrize("whose, fields, voided", [
     ("another_request", {"sent_at": "soon"}, True),    # never read
@@ -551,7 +543,6 @@ def _without_refusal(text: str) -> str:
                      if "Failed to start block" not in ln and not ln.startswith("sbatch: error:")) + "\n"
 
 
-@pytest.mark.slow
 @needs_posix_shell
 def test_the_refusal_read_between_the_samples_names_the_life_the_evidence_judged(tmp_path):
     root = tmp_path / "gc"
@@ -576,7 +567,6 @@ def test_the_refusal_read_between_the_samples_names_the_life_the_evidence_judged
     assert scheduler_ops._life_refusal(out, EID, ev._replace(lost=False)) is None
 
 
-@pytest.mark.slow
 @needs_posix_shell
 def test_an_earlier_lifes_refusal_is_never_the_judged_lifes(tmp_path):
     # its first life refused; its current life went into bad state for another reason, shut down, and stopped for good:
@@ -593,7 +583,6 @@ def test_an_earlier_lifes_refusal_is_never_the_judged_lifes(tmp_path):
     assert scheduler_ops._life_refusal(out, EID, ev) is None
 
 
-@pytest.mark.slow
 @needs_posix_shell
 @pytest.mark.parametrize("answer", [
     "recode=0, stdout=, stderr=sbatch: error: AssocMaxSubmitJobLimit",
@@ -669,7 +658,6 @@ def _yes_kept(app):
     assert len(Ledger.open().open_blocks(EID)) == 1
 
 
-@pytest.mark.slow
 @needs_posix_shell
 @pytest.mark.parametrize("call", ["run_shell", "reset_session"])
 async def test_a_poll_alone_voids_a_qualifying_refusal_once_and_every_answer_after_agrees(monkeypatch, tmp_path, call):
@@ -702,7 +690,6 @@ async def test_a_poll_alone_voids_a_qualifying_refusal_once_and_every_answer_aft
     assert _reads_the_log(log) == [] and len(runner.checks) == 1
 
 
-@pytest.mark.slow
 @needs_posix_shell
 @pytest.mark.parametrize("first", ["run_shell", "ensure_endpoint_up"])
 async def test_a_probe_gets_one_look_and_a_probe_after_the_window_gets_its_own(monkeypatch, tmp_path, first):
@@ -733,7 +720,6 @@ async def test_a_probe_gets_one_look_and_a_probe_after_the_window_gets_its_own(m
     assert app.resolved_checks["check-1"] == "lost" and rt.spend_confirmed is False
 
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_a_look_is_skipped_while_the_login_shape_is_busy_as_it_would_start(monkeypatch, tmp_path):
     # its one worker runs the agent's command: a probe or a look sent then waits behind it. Busy before the probe: no
@@ -767,7 +753,6 @@ async def test_a_look_is_skipped_while_the_login_shape_is_busy_as_it_would_start
     assert app.resolved_checks["check-1"] == "lost"
 
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_a_poll_on_a_check_under_35_s_old_never_looks_and_keeps_the_look_owed(monkeypatch, tmp_path):
     # a cheap condition touches no login node, so it spends nothing (review round 2 — RED on 4abae26: the look was
@@ -783,7 +768,6 @@ async def test_a_poll_on_a_check_under_35_s_old_never_looks_and_keeps_the_look_o
     assert out.phase == "failed" and _kinds(log) == ["probe", "evidence"], (out.phase, out.notice)
 
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_a_poll_cancelled_mid_look_leaves_the_look_owed(monkeypatch, tmp_path):
     # review round 2 (R3) — RED on 4abae26: the look was marked taken before it ran, so a poll the client cancelled
@@ -815,7 +799,6 @@ async def test_a_poll_cancelled_mid_look_leaves_the_look_owed(monkeypatch, tmp_p
     assert _kinds(log) == ["evidence"] and app.resolved_checks["check-1"] == "lost"
 
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_a_look_cut_off_behind_a_login_command_is_spent_and_the_next_probe_looks_again(monkeypatch, tmp_path):
     # the agent's login command started between the busy re-read and the look (the record's flush and read take up to
@@ -857,7 +840,6 @@ async def test_a_look_cut_off_behind_a_login_command_is_spent_and_the_next_probe
     assert out.phase == "failed" and _kinds(log) == ["probe", "probe", "evidence"], (out.phase, out.notice)
 
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_polls_on_a_login_worker_that_never_answers_send_one_look_per_probe(monkeypatch, tmp_path):
     # review round 3 (R7) — RED on 8c444b2: a look cut off at _EVIDENCE_TIMEOUT_S cancels the internal dispatch, whose
@@ -894,7 +876,6 @@ async def test_polls_on_a_login_worker_that_never_answers_send_one_look_per_prob
     _yes_kept(app)
 
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_ensure_endpoint_up_looks_on_its_own_refused_probe_whatever_a_concurrent_poll_does(monkeypatch,
                                                                                                 tmp_path):
@@ -978,7 +959,6 @@ async def test_a_slow_look_is_cut_off_and_the_poll_answers_the_cold_start(monkey
     _yes_kept(app)
 
 
-@pytest.mark.slow
 @needs_posix_shell
 async def test_ensure_endpoint_up_and_a_poll_racing_void_once(monkeypatch, tmp_path):
     # Concurrent calls may each look: two probes in flight at once (a poll that found no recent probe to reuse, and

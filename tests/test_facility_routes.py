@@ -701,7 +701,6 @@ async def _routes_mep_world(tmp, monkeypatch):
     return app
 
 
-@pytest.mark.slow
 async def test_a_facility_campaigns_terms_name_the_personal_route(tmp_path, monkeypatch):
     from tests.test_campaign_phase3b import _open
 
@@ -1442,7 +1441,6 @@ async def test_a_pass_with_no_login_of_its_own_reads_a_failed_registry_no_more(m
     assert cat.reads == 0, cat.reads
 
 
-@pytest.mark.slow
 async def test_an_abort_refusal_points_only_at_the_campaigns_own_facility(tmp_path, monkeypatch):
     """Nit 5: a facility campaign on polaris, then a connect of anvil's facility route: the refusal says the campaign
     stays drain-only and never points at anvil's personal route — which cannot reach polaris' campaign."""
@@ -1501,7 +1499,6 @@ async def test_a_refused_personal_route_names_the_registry_id_whatever_was_typed
     assert "under a name other than 'globus1'" in notice and "globus:globus1'" not in notice, notice
 
 
-@pytest.mark.slow
 @pytest.mark.skipif(__import__("shutil").which("bash") is None, reason="needs bash")
 async def test_an_ssh_campaigns_abort_refusal_off_its_endpoint_says_nothing_of_facility_campaigns(tmp_path):
     """Guard (kills A1): an SSH campaign refused an abort because another endpoint is bound is no facility campaign —

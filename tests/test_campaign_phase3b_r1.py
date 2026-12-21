@@ -65,7 +65,6 @@ async def _with_block_seen(tmp_path, monkeypatch, **kw):
 
 # ---- 1. teardown on a facility endpoint ----------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_a_teardown_on_a_facility_endpoint_drains_its_campaigns_and_names_their_blocks(tmp_path, monkeypatch):
     """Red on 924ec2a: the detach answered `down` ("No block of ours is known to be running there") and left the
     campaign open. Now: the campaign is drained first, the answer is `draining`, and it names the block job the rows
@@ -132,7 +131,6 @@ def _ends_in(app, seconds: int) -> None:
     block.env = lambda: {**full(), "SLURM_JOB_END_TIME": str(int(time.time()) + seconds)}
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("left,again_at", [(50, 51), (100, 95)], ids=["walltime-first", "idle-release-first"])
 async def test_a_block_too_near_its_end_gets_nothing_until_it_ends_or_idle_releases(tmp_path, monkeypatch, left,
                                                                                     again_at):
@@ -174,7 +172,6 @@ async def test_an_unknown_end_runs_the_row_and_says_so(tmp_path, monkeypatch):
     assert "12.fakepbs" in (st.notice or "") and "end is not known" in (st.notice or ""), st.notice
 
 
-@pytest.mark.slow
 async def test_a_block_that_sent_rows_back_is_named_in_status_and_the_drain_on_pbs(tmp_path, monkeypatch):
     """Red on 924ec2a: a block that sent every row back reported nothing — blocks_seen stayed empty and the drain named
     no block. Now its job is seen, status says it was too near its end and when the pool sends again, and the drain
@@ -206,7 +203,6 @@ def _worst_floor(*, slots: int, rate: float, horizon_s: float, life_s: float, mi
     return slots * rate * blocks * max(min_charge_h, life_s / 3600)
 
 
-@pytest.mark.slow
 async def test_an_inline_idle_release_is_read_and_the_bound_counts_it(tmp_path, monkeypatch):
     """Red on 924ec2a: `job_status_kwargs: {max_idletime: 30, …}` (inline) read as no idle release, so 120 s, and the
     worst case on a 1 h minimum-charge queue counted 4× too few blocks. Now it is read (30 s) — by the same template
@@ -225,7 +221,6 @@ async def test_an_inline_idle_release_is_read_and_the_bound_counts_it(tmp_path, 
 
 # ---- 5. the qdel advice ---------------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_the_qdel_advice_carries_its_caveat_and_the_campaigns_own_scheduler(tmp_path, monkeypatch):
     """Red on 924ec2a: "`qdel <job>` on the facility ends it now", unconditionally, in whatever scheduler the bound
     session has. Now: only once nothing is queued or running (a cancel while work is queued gets a replacement block),
@@ -243,7 +238,6 @@ async def test_the_qdel_advice_carries_its_caveat_and_the_campaigns_own_schedule
 
 # ---- 6. the stop's answer -------------------------------------------------------------------------------------------
 
-@pytest.mark.slow
 async def test_the_stop_names_the_campaign_as_paused_and_its_block(tmp_path, monkeypatch):
     """Red on 924ec2a: the stop named the campaign "(open, …)" — read before the pause — and no block."""
     from hpc_bridge import server

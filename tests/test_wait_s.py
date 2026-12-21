@@ -239,7 +239,6 @@ async def test_a_look_under_a_watch_that_no_longer_holds_does_nothing():
     assert app.facility.provisioned is False and app.shapes == {}
 
 
-@pytest.mark.slow
 async def test_a_look_that_cannot_be_made_in_time_answers_within_the_margin(monkeypatch):
     """Review round 1 (3): the call answers within the limit plus `_WAIT_MARGIN_S`, however long the look would take."""
     app, built = _cold_app()

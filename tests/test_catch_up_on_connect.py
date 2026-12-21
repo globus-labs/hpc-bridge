@@ -173,7 +173,6 @@ async def _crux(w) -> SimpleNamespace:
 
 # ==== the case: an earlier session's envelope, read again at the next bind ==========================================
 
-@pytest.mark.slow
 async def test_a_bind_reads_an_earlier_sessions_adopted_jobs_and_drops_every_hold_they_no_longer_need(pbs, binds):
     """Three adopted jobs last read RUNNING six days ago and one adopted while queued that nothing ever read; PBS's
     history has all four ended (F). A later session binds the facility: once its catch-up has run, each reads ended as
@@ -205,7 +204,6 @@ async def test_a_bind_reads_an_earlier_sessions_adopted_jobs_and_drops_every_hol
     assert st.phase == "failed" and st.job.state == "FAILED", (st.phase, st.job)
 
 
-@pytest.mark.slow
 async def test_on_slurm_an_earlier_sessions_jobs_read_running_days_ago_read_as_sacct_ended_them(slurm, binds):
     """The same on Slurm: an earlier session's two jobs (6 h, 8 h), read RUNNING six days ago; sacct has one COMPLETED
     after 5 h and one FAILED after 2 h. The bind's catch-up reads them so, holding nothing more."""
@@ -240,7 +238,6 @@ async def test_on_slurm_an_earlier_sessions_jobs_read_running_days_ago_read_as_s
 
 # ==== every rule of a reading holds ===================================================================================
 
-@pytest.mark.slow
 async def test_a_failed_read_is_unread_and_drops_nothing(pbs, binds):
     """The bind's catch-up whose scheduler read fails (qselect cannot reach the server): unread. No job's state moves,
     no hold drops — each adopted job still held at what it was — and a stop still asks about all four."""
@@ -279,7 +276,6 @@ async def _past_history(w) -> tuple[str, str]:
     return a.job.job_id, b.job.job_id
 
 
-@pytest.mark.slow
 async def test_past_pbs_history_and_its_walltime_a_job_reads_ended_whatever_its_requeue_its_hold_kept(pbs, binds):
     """The catch-up's read works and its live listing lists neither job (the maintainer's decision 1, 2026-12-17: a
     rerun job would be listed queued or running). Past its walltime bound, each reads ended (unconfirmed) — the one
@@ -298,7 +294,6 @@ async def test_past_pbs_history_and_its_walltime_a_job_reads_ended_whatever_its_
     assert await jobmode.billing_jobs(app, fresh=False) == []
 
 
-@pytest.mark.slow
 async def test_past_pbs_history_with_the_listing_failed_a_job_that_may_rerun_keeps_its_worst_case(pbs, binds):
     """The same, the read failing (qselect cannot reach the server): unread, so #393's rule stands — the job that may
     rerun stays live, past its walltime, unconfirmed, its 8 node-hours held; the no-requeue one reads ended on the
@@ -369,7 +364,6 @@ async def _still_open(w) -> tuple[str, list[str]]:
     return a.envelope.envelope_id, [a.job.job_id, b.job.job_id]
 
 
-@pytest.mark.slow
 async def test_the_catch_up_never_sends_while_a_cancel_is_in_flight(pbs, binds, monkeypatch):
     """A cancel in flight (its qdel not yet answered) keeps the catch-up from sending, the login shape idle or not; the
     cancel runs to its end first, and the catch-up then finds the envelope the cancel's own reading just read, and
@@ -452,7 +446,6 @@ def _hold_catch_up(monkeypatch, app, *, after: bool = False):
     return real, held, go
 
 
-@pytest.mark.slow
 async def test_a_job_cancelled_while_the_read_is_out_is_never_reopened_by_the_older_snapshot(pbs, binds, monkeypatch):
     """The reviewer's case: the catch-up's tick has its rows (the job `running`); a cancel ends the job; PBS keeps no
     history, so the read does not list it. The job had come back `running`, `missing`, its 48 node-hours held — and
@@ -479,7 +472,6 @@ async def test_a_job_cancelled_while_the_read_is_out_is_never_reopened_by_the_ol
     assert a not in [j["id"] for j in await jobmode.billing_jobs(app, fresh=False)]
 
 
-@pytest.mark.slow
 async def test_a_reading_that_came_back_before_another_servers_cancel_never_reopens_it(pbs, binds, monkeypatch):
     """The scheduler answered the catch-up's read while the job still ran (it lists it RUNNING); before the tick wrote
     it, another server on the same ledger cancelled the job and recorded its end. That reading is older than the end:
@@ -505,7 +497,6 @@ async def test_a_reading_that_came_back_before_another_servers_cancel_never_reop
     assert led.job(a)["state"] not in jobmode.JOB_LIVE, led.job(a)
 
 
-@pytest.mark.slow
 async def test_a_later_reading_that_lists_an_ended_job_running_still_revives_it(pbs, binds, monkeypatch):
     """The other side of the rule (#393): a job the walltime bound ended BEFORE the read went out, that the read lists
     RUNNING (requeued, say), is running again — the scheduler's later word wins."""
@@ -548,7 +539,6 @@ async def test_a_facility_is_caught_up_at_most_once_in_a_while_by_any_server(pbs
     assert again is not c and _reads(pbs) == before + 2, again
 
 
-@pytest.mark.slow
 async def test_over_the_cap_the_stalest_envelopes_are_read_and_the_rest_named_unread(pbs, binds, monkeypatch):
     """More stale envelopes than CATCH_UP_MAX_ENVELOPES: the stalest are read, in one read; the rest are named
     (`skipped`, journaled) and keep their last view — never read as anything."""
@@ -601,7 +591,6 @@ async def _adopted_running(w, *, read_ago_s: float) -> tuple[str, str, dict]:
     return env, job, record
 
 
-@pytest.mark.slow
 async def test_decision_1_an_adopted_job_past_history_and_its_bound_reads_ended_its_hold_kept(pbs, binds):
     _env, job, _nid = await _adopted_running(pbs, read_ago_s=6 * DAY)
     app = _later_session(pbs)
@@ -618,7 +607,6 @@ async def test_decision_1_an_adopted_job_past_history_and_its_bound_reads_ended_
     assert st.phase == "ended" and "has ended (unconfirmed)" in (st.notice or ""), st
 
 
-@pytest.mark.slow
 async def test_decision_1_with_the_live_listing_failed_nothing_changes(pbs, binds):
     _env, job, _nid = await _adopted_running(pbs, read_ago_s=6 * DAY)
     app = _later_session(pbs)
@@ -631,7 +619,6 @@ async def test_decision_1_with_the_live_listing_failed_nothing_changes(pbs, bind
     assert [j["id"] for j in await jobmode.billing_jobs(app, fresh=False)] == [job]
 
 
-@pytest.mark.slow
 async def test_decision_1_within_its_bound_nothing_changes(pbs, binds):
     _env, job, _nid = await _adopted_running(pbs, read_ago_s=H)          # read an hour ago; a 6 h limit
     app = _later_session(pbs)
@@ -641,7 +628,6 @@ async def test_decision_1_within_its_bound_nothing_changes(pbs, binds):
     assert led.job(job)["state"] == "running", led.job(job)
 
 
-@pytest.mark.slow
 async def test_decision_1_a_later_sighting_revives_it(pbs, binds):
     _env, job, record = await _adopted_running(pbs, read_ago_s=6 * DAY)
     app = _later_session(pbs)
@@ -657,7 +643,6 @@ async def test_decision_1_a_later_sighting_revives_it(pbs, binds):
     assert s.phase == "running" and row["state"] == "running" and row["ended_at"] is None, (s.phase, row)
 
 
-@pytest.mark.slow
 async def test_decision_1_on_slurm_unlisted_by_sacct_and_an_answering_squeue_reads_ended(slurm, binds, monkeypatch):
     """On Slurm the live listing is squeue: a job sacct and an answering squeue both list no more, past its bound,
     reads ended; with squeue timed out it is unread and stays as it was."""
@@ -714,7 +699,6 @@ async def _abort_envelope(w) -> tuple[str, str, str, str, str]:
     return env, a.job.job_id, a.job.native_id, b.job.job_id, b.job.native_id
 
 
-@pytest.mark.slow
 async def test_decision_2_a_background_abort_cancels_only_the_job_the_reading_lists_live_and_says_it_once(pbs,
                                                                                                           binds):
     env, ja, na, jb, nb = await _abort_envelope(pbs)
@@ -732,7 +716,6 @@ async def test_decision_2_a_background_abort_cancels_only_the_job_the_reading_li
     assert "set to abort" not in (again.notice or ""), again.notice   # said once
 
 
-@pytest.mark.slow
 async def test_decision_2_with_the_live_listing_unread_nothing_is_cancelled_and_the_abort_waits(pbs, binds):
     env, ja, na, _jb, _nb = await _abort_envelope(pbs)
     app = _later_session(pbs)
@@ -750,7 +733,6 @@ async def test_decision_2_with_the_live_listing_unread_nothing_is_cancelled_and_
 
 # ==== review round 2 of #398 ===========================================================================================
 
-@pytest.mark.slow
 async def test_r2_c1_a_job_that_finished_on_its_own_is_never_said_cancelled_by_hpc_bridge(pbs, binds, monkeypatch):
     """C1: the abort's note said "hpc-bridge cancelled job-…" from the qdel's exit status alone; a job listed RUNNING
     that completed on its own before the qdel reached it was said cancelled, while its status then read done. The note
@@ -778,7 +760,6 @@ async def test_r2_c1_a_job_that_finished_on_its_own_is_never_said_cancelled_by_h
     assert job.phase == "done", job                                  # the scheduler: it completed by itself
 
 
-@pytest.mark.slow
 async def test_r2_c1_on_slurm_a_job_squeue_lists_completing_is_never_sent_the_abort(slurm, binds):
     """C1: a Slurm job that finished on its own and is still on its way out (squeue lists it COMPLETING) is in the live
     listing, but not queued or running: the abort leaves it alone, and the note never names it."""
@@ -802,7 +783,6 @@ async def test_r2_c1_on_slurm_a_job_squeue_lists_completing_is_never_sent_the_ab
     assert a.job.job_id in note and b.job.job_id not in note, note
 
 
-@pytest.mark.slow
 async def test_r2_c1_on_slurm_with_squeue_timed_out_and_sacct_ok_the_abort_waits(slurm, binds, monkeypatch):
     """The live listing is squeue: with it timed out (sacct answering), nothing is cancelled and the envelope waits —
     said once by its status — for a reading whose squeue answers, which aborts it."""
@@ -834,7 +814,6 @@ async def test_r2_c1_on_slurm_with_squeue_timed_out_and_sacct_ok_the_abort_waits
     assert f"sent the cancel of {a.job.job_id}" in _abort_note(st.notice, env), st.notice
 
 
-@pytest.mark.slow
 async def test_r2_c2_a_job_that_ended_once_and_ran_again_is_never_reopened_by_an_older_reading(pbs, binds, monkeypatch):
     """C2: `ended_at` was stamped only when empty, so a job that ended once (failed) and was read running again
     (rerun) kept its OLD end time; another server's cancel then recorded its end with it, and a reading that went out
@@ -870,7 +849,6 @@ async def test_r2_c2_a_job_that_ended_once_and_ran_again_is_never_reopened_by_an
     assert led.job(jid)["state"] == before["state"], (before["state"], led.job(jid)["state"])
 
 
-@pytest.mark.slow
 async def test_r2_c3_a_rebind_while_the_deadline_cancel_is_out_keeps_its_note_and_moves_the_envelope(pbs, binds,
                                                                                                      monkeypatch):
     """C3: the tick returned at `_rebound` right after its qdel — before the note was recorded and the envelope moved

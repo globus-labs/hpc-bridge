@@ -14,8 +14,6 @@ import sys
 import textwrap
 from pathlib import Path
 
-import pytest
-
 SRC = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge"
 
 # A stand-in for the server process: its stdin is a pipe (the MCP channel). It runs ssh_exec with a stand-in "ssh"
@@ -113,7 +111,6 @@ def _may_be_none(v: ast.expr) -> bool:
     return False
 
 
-@pytest.mark.slow
 def test_every_subprocess_the_package_starts_sets_its_stdin():
     """Every subprocess call in src/hpc_bridge names its stdin (or passes input=, which is a pipe), never None in any
     branch, which inherits the MCP channel; and nothing starts a child through os.system/popen/spawn*, which can't."""

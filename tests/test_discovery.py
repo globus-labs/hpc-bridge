@@ -404,7 +404,6 @@ _PBS_NODE = """{n}
 _QSTAT_Q = 'case "$1" in -Q) printf "Queue Max\\n----- ---\\nprod 0\\n" ;; esac'
 
 
-@pytest.mark.slow
 def test_the_pbs_probe_counts_every_node_of_a_large_cluster(tmp_path):
     # code review 2026-12 #13: `pbsnodes -a | head -4000` kept ~170 of 560 nodes, so a 200-node block was refused
     (tmp_path / "nodes.txt").write_text("".join(_PBS_NODE.format(n=f"x{3000 + i}c0s1b0n0") for i in range(560)))
@@ -416,7 +415,6 @@ def test_the_pbs_probe_counts_every_node_of_a_large_cluster(tmp_path):
     assert resources.refusal({resources.NODES: 200}, prod, named=["nodes_per_block"], word="queue") is None
 
 
-@pytest.mark.slow
 def test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus(tmp_path):
     # The live Polaris probe of 2026-12-08: every queue came back gpus=3, max_gpus_per_node=7 on 4-GPU nodes — the
     # smallest and the largest ngpus of ANY node serving it — and a request was checked against 7. The queue's node is
@@ -447,7 +445,6 @@ def test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus(tmp_path):
     assert not any("`pbsnodes -a`" in n for n in notes), notes   # some nodes out is the usual day: no note
 
 
-@pytest.mark.slow
 def test_a_pbs_listing_with_every_node_down_shapes_no_queue(tmp_path):
     # An outage or a maintenance window: no node PBS lists can run a job. No queue takes a shape or a size from them,
     # nothing is refused against a node that isn't there, and the proposal says why. Each state the probe leaves out,
