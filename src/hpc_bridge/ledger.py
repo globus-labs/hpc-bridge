@@ -2312,6 +2312,26 @@ class Ledger:
                   "where approved_by = ? and state != 'closed' and id is not ?", (at, "its swarm closed", swarm_id,
                                                                                   keep))
 
+    def end_sweep(self, swarm_id: str, *, reason: str, now: float | None = None) -> bool:
+        """The sweep of a closed swarm whose submit was decided without evidence, ended at its deadline with no job of
+        its name found (swarm_sched `_end_sweeps`), in ONE BEGIN IMMEDIATE transaction: `sweep` cleared only while it is
+        still set; its swarm job refused, and its envelope closed, only while that job is still `submit_unknown` and
+        the envelope `draining` — so a job another server's sweeper has just found (`queued`, `reopen_to_end`) keeps
+        its hold (review round 1 of #413, C2: separate writes from a stale read had closed it). False when there was
+        no sweep left to end."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            if c.execute("update swarm set sweep = 0 where id = ? and sweep = 1", (swarm_id,)).rowcount != 1:
+                return False
+            r = c.execute("select envelope_id from swarm where id = ?", (swarm_id,)).fetchone()
+            env = None if r is None else r["envelope_id"]
+            if env is not None and c.execute(
+                    "update job set state = 'refused', reason = ? where envelope_id = ? and source = 'swarm' and "
+                    "state = 'submit_unknown'", (reason[:300], env)).rowcount:
+                c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = ? where id = ? and "
+                          "state = 'draining'", (at, reason, env))
+            return True
+
     def reopen_to_end(self, swarm_id: str) -> None:
         """A swarm closed while its job reached the scheduler (another path closed it mid-submit, or its submit was
         decided without evidence and the sweeper found the job): `closing` again, its qdel owed, its envelope

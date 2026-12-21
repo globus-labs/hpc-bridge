@@ -207,7 +207,8 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
     """The node program's install (node_install.install_cmd) on the facility home, over the login shape in login
     session `session` (a swarm's own; the stewards' own). None when ready; else (what, why): "running" — it still runs
     on the login node past the sync-wait (retryable: nothing is decided, the next call reads that same task); "failed" —
-    why not, in the outcome's own words (`_install_why`).
+    why not, in the outcome's own words (`_install_why`); "broken" — the install ran and said HPCB_CP_FAILED (its venv
+    build), with its reason: a call made before that is fixed only builds it again.
 
     A call reads the install an earlier call left in that session (`_session_task`, at once: a call spends at most one
     sync-wait) instead of sending a second copy beside it — within this process (a restart loses the task; the
@@ -215,14 +216,18 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
     behind other login work, and is still being set up, as `_poll_task` says of any task; past the ceiling and the grace
     for a lost task (`warmth._overdue`, the same rule) it has failed. The install is idempotent, so one that did not
     run (`failed` with no marker: never sent, or lost on its way) is sent once more at once. An HPCB_CP_FAILED is a real
-    failure (the venv build): never retried."""
+    failure (the venv build): never retried. A task presumed lost is let go of (its handle dropped from `app.tasks`):
+    the next call sends the install afresh — its flock keeps it from racing a lost one that still runs — and the
+    session it held is free for the qsub (review round 1 of #413, C1: kept, it failed every later call the same way)."""
     from . import server, warmth
 
     cmd = node_install.install_cmd(node_install.node_config(app, exchange_url))
     earlier = _session_task(app, session)
     if earlier is not None and warmth._overdue(earlier[1]):
+        app.tasks.pop(earlier[0], None)   # let go of: the next call sends the install afresh
         return "failed", (f"its install, task {earlier[0]}, has had no result past its ~{int(earlier[1].ceiling_s)} s "
-                          f"ceiling and {int(warmth._LOST_TASK_GRACE_S)} s more: presumed lost")
+                          f"ceiling and {int(warmth._LOST_TASK_GRACE_S)} s more: presumed lost (the next call sends "
+                          "it again)")
     out = await server._poll_task(app, earlier[0]) if earlier else await _login_shell(app, cmd, session)
     if out.phase == "failed" and "HPCB_CP_" not in jobs._text(out):
         out = await _login_shell(app, cmd, session)
@@ -231,7 +236,7 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
     text = jobs._text(out)
     if "HPCB_CP_READY" not in text:
         m = re.search(r"HPCB_CP_FAILED (.*)", text)
-        return "failed", m.group(1) if m else _install_why(out)
+        return ("broken", m.group(1)) if m else ("failed", _install_why(out))
     return None
 
 
@@ -533,11 +538,13 @@ def _fail_submit(led: Ledger, sid: str, job_id: str | None, env_id: str | None, 
 # when it was closed meanwhile (a cancel), or on what the confirmation itself refuses (no exchange token, or one that
 # expires before the deadline: `_token_for`) — a retry could not change either.
 
-def _not_sent(led: Ledger, row: dict[str, Any], ids: _Ids, why: str, answer: SubmitResult) -> SubmitResult:
+def _not_sent(led: Ledger, row: dict[str, Any], ids: _Ids, why: str, answer: SubmitResult, *,
+              deadline_at: float | None = None) -> SubmitResult:
     """A step before the qsub failed (`why`): nothing reached the scheduler. What the submit made is undone — its job
     row refused, its envelope closed — and its claim released in one transaction (`Ledger.release_swarm_submit`), so
     the swarm stays open, its submit claimable again; `answer` is the answer. A swarm closed meanwhile (a cancel,
-    `hpc-bridge close`) is finished closed instead, as the check just before the qsub does."""
+    `hpc-bridge close`) is finished closed instead, as the check just before the qsub does; one whose `deadline_at`
+    passed during the call is closed, said so — never "call again until" a time gone (review round 1 of #413)."""
     if ids.sent:   # never: from the qsub on, its job may be on the scheduler (`_decide`)
         raise AssertionError(f"swarm {row['id']}: a submit whose qsub was sent is never released")
     sid = row["id"]
@@ -546,7 +553,14 @@ def _not_sent(led: Ledger, row: dict[str, Any], ids: _Ids, why: str, answer: Sub
     if ids.env_made:
         led.update_envelope(ids.env, state="closed", closed_at=_now(), close_reason="nothing was submitted")
     if led.release_swarm_submit(sid):
-        return answer
+        if deadline_at is None or deadline_at > _now():
+            return answer
+        led.close_swarm(sid, reason="its deadline passed", now=_now())   # no job: closed at once
+        word = "qsub" if _terms(row).scheduler == "pbs" else "sbatch"
+        return SubmitResult(None, "closed", (
+            f"Nothing was submitted: {why}. Its {word} was not sent, so nothing reached the scheduler and nothing "
+            f"bills. Swarm {sid}'s deadline, {_when(deadline_at)}, has passed meanwhile, so it is closed: ask for a "
+            "new swarm if you still need one (the user confirms it afresh)."))
     now_row = led.swarm(sid) or row
     closed = now_row.get("close_reason") or "closed before its submit"
     _fail_submit(led, sid, None, None, closed)
@@ -554,17 +568,31 @@ def _not_sent(led: Ledger, row: dict[str, Any], ids: _Ids, why: str, answer: Sub
                                          "nothing was submitted, nothing bills."))
 
 
-def _again(row: dict[str, Any], deadline_at: float, what: str) -> SubmitResult:
+def _again(row: dict[str, Any], deadline_at: float, what: str, *, fix: str | None = None) -> SubmitResult:
     """The answer to a submit that failed before its qsub (`_not_sent`): what failed, that nothing reached the
-    scheduler, and that the swarm stays open on the user's confirmation for the next collect, until its deadline."""
+    scheduler, that the swarm stays open on the user's confirmation until its deadline, and what next. `fix`: what must
+    change first where a retry alone cannot change the outcome (the ceiling, the venv build, a write the facility
+    refused) — calling again before only repeats it; else call again, and if it fails the same way, tell the user and
+    cancel (review round 1 of #413: the same "call again" for every failure)."""
     sid = row["id"]
     word = "qsub" if _terms(row).scheduler == "pbs" else "sbatch"
+    until = f"until {_when(deadline_at)} (its deadline, counted from the user's sign-in)"
+    if fix:
+        nxt = (f"A retry alone will not change this: {fix}. Then call open_swarm(swarm_id=\"{sid}\") again, with no "
+               f"new confirmation, {until}; or cancel(\"{sid}\") and tell the user what failed.")
+    else:
+        nxt = (f"Call open_swarm(swarm_id=\"{sid}\") again to submit it, with no new confirmation, {until}. If it "
+               f"fails the same way again, a retry will not fix it: tell the user what failed, and cancel(\"{sid}\").")
     return SubmitResult(None, "not_submitted", (
         f"Nothing was submitted: {what}. Its {word} — the submit's last step — was not sent, so nothing reached the "
-        f"scheduler and nothing bills. Swarm {sid} stays open on the user's confirmation: call "
-        f"open_swarm(swarm_id=\"{sid}\") again to submit it, with no new confirmation, until {_when(deadline_at)} (its "
-        f"deadline, counted from the user's sign-in). Meanwhile your other billed paths stay refused; to give the "
-        f"swarm up, cancel(\"{sid}\")."))
+        f"scheduler and nothing bills. Swarm {sid} stays open on the user's confirmation. {nxt} Meanwhile your other "
+        "billed paths stay refused."))
+
+
+def _retry(led: Ledger, row: dict[str, Any], ids: _Ids, deadline_at: float, what: str, *,
+           fix: str | None = None) -> SubmitResult:
+    """A failure before the qsub, undone and answered: `_not_sent` with `_again`'s words."""
+    return _not_sent(led, row, ids, what, _again(row, deadline_at, what, fix=fix), deadline_at=deadline_at)
 
 
 async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float) -> SubmitResult:
@@ -593,6 +621,14 @@ async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float) -> Su
         got = await _submit(app, led, row, deadline_at, ids)
     except Exception as exc:  # noqa: BLE001 - whatever failed, the swarm is settled, never left 'submitting'
         got = await _submit_failed(app, led, row, ids, f"{type(exc).__name__}: {exc}"[:300], deadline_at)
+    except BaseException:
+        # the call itself cancelled (a client's Esc, a harness's per-call timeout: CancelledError) — before its qsub,
+        # nothing reached the scheduler: released at once (`_not_sent` never awaits), so the next collect submits it,
+        # never `settle_claim`'s close of a claim with no job (review round 1 of #413, M1). From the qsub on the claim
+        # stays: its job by its full name decides (`settle_claim`).
+        if not ids.sent:
+            _not_sent(led, row, ids, "the call was cancelled before its qsub", SubmitResult(None))
+        raise
     finally:
         SUBMITTING.discard(sid)
     if (left := await end_mailbox(app, sid)) is not None:   # a submit refused after its mailbox was made
@@ -631,8 +667,10 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
                 "second copy beside it")))
         # (a login check unanswered — the install came back cold_start —, a dispatch lost twice, a lost task, the
         # venv build's HPCB_CP_FAILED: none of them is the scheduler's; the next collect sends the install again)
-        what = f"the counterpart could not be laid down on the login node ({why})"
-        return _not_sent(led, row, ids, what, _again(row, deadline_at, what))
+        fix = ("the counterpart's venv must build on the login node first (a retry only runs that build again, "
+               "the same way)" if what == "broken" else None)
+        return _retry(led, row, ids, deadline_at, f"the counterpart could not be laid down on the login node ({why})",
+                      fix=fix)
     if (moved := _rebound(app, led, row, t, ids)) is not None:   # the install took minutes: still there?
         return moved
     spec = jobs.spec_of(app, command="true", session_id="default", account=t.account, partition=t.queue,
@@ -644,7 +682,11 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
                          cap=float(t.cap), deadline=deadline_at, approved_by=sid, owner=batch.owner_of(app),
                          endpoint_id=row.get("endpoint_id"), ceiling=jobs.ceiling(), ceiling_unit=jobs.ceiling_unit())
     except (EnvelopeCeiling, jobs.CeilingUnreadable) as exc:   # unreadable: `swarm._settle` refuses before the claim
-        return _not_sent(led, row, ids, str(exc), _again(row, deadline_at, str(exc)))   # (and again, till a restart)
+        fix = ("HPC_BRIDGE_ENVELOPE_MAX must be made readable and the server restarted"
+               if isinstance(exc, jobs.CeilingUnreadable) else
+               "the swarm's cap must fit under HPC_BRIDGE_ENVELOPE_MAX first — another budget on this facility and "
+               "account closed (cancel its env-… id), or the operator's ceiling raised and the server restarted")
+        return _retry(led, row, ids, deadline_at, str(exc), fix=fix)
     ids.env_made = True
     if baseline:
         led.exclude_jobs(env_id, baseline)
@@ -658,7 +700,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
                         min_charge_h=spec.min_charge_h, deadline=deadline_at, no_requeue=1, whole_node=1,
                         node_gpus=jobs.node_gpus(spec))
     except EnvelopeError as exc:
-        return _not_sent(led, row, ids, str(exc), _again(row, deadline_at, str(exc)))
+        return _retry(led, row, ids, deadline_at, str(exc))
     ids.reserved = True
     # the swarm's own mailbox on the exchange (each counterpart's "started" message): made once, on its row at once —
     # a collect undone mid-way keeps it for the next; it is terminated when the swarm closes (`end_mailbox`)
@@ -667,8 +709,13 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     text = job_script(app, row, job_id=job_id, envelope_id=env_id, mailbox=mailbox, deadline_at=deadline_at)
     try:
         path, sha = await jobs.write_job_script(app, job_id, text)
-    except jobs.JobRefusal as exc:   # (its login channel unanswered, LoginUnanswered, among them)
-        return _not_sent(led, row, ids, str(exc), _again(row, deadline_at, str(exc)))
+    except jobs.JobRefusal as exc:   # (its login channel unanswered, LoginUnanswered, among them: a retry's matter)
+        fix = (None if isinstance(exc, jobs.LoginUnanswered) else
+               "hpc-bridge's Globus login must work again first (sign in as said above)"
+               if isinstance(exc, jobs.LoginRefusal) else
+               "what job.sh's write met on the facility home must be fixed there first (a full disk or quota, a "
+               "permission: its words above)")
+        return _retry(led, row, ids, deadline_at, str(exc), fix=fix)
     led.update_job(job_id, script_path=path, script_hash=sha)
     led.update_swarm(sid, envelope_id=env_id)
     now_row = led.swarm(sid) or row
@@ -683,8 +730,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     out = await _qsub(app, sid, job_id, path, spec)
     if jobs._sent_nothing(out):   # …but for POSITIVE evidence its qsub never reached a login worker (the login check
         ids.sent = False          # unanswered — cold_start —, its session held): nothing reached the scheduler
-        what = jobs._no_answer_words(out)
-        return _not_sent(led, row, ids, what, _again(row, deadline_at, what))
+        return _retry(led, row, ids, deadline_at, jobs._no_answer_words(out))
     task = getattr(out, "globus_task_id", None) or getattr(out, "task_id", None)
     if getattr(out, "phase", None) == "running" and task:
         # its task still runs (Globus Compute's rate limit can hold it, live on Aurora): the claim keeps its task id,
@@ -774,7 +820,7 @@ async def _submit_failed(app: AppCtx, led: Ledger, row: dict[str, Any], ids: _Id
     full name decides (`_decide`), and it is never sent again."""
     if ids.sent:
         return await _decide(app, led, row, ids.job, ids.env if ids.env_made else None, "")
-    return _not_sent(led, row, ids, why, _again(row, deadline_at, why))
+    return _retry(led, row, ids, deadline_at, why)
 
 
 def _record_task_id(app: AppCtx, row: dict[str, Any]) -> dict[str, Any]:
@@ -1173,23 +1219,31 @@ def _swept(led: Ledger, now: float) -> list[dict[str, Any]]:
     return out
 
 
+def undecided_words(led: Ledger, row: dict[str, Any]) -> str | None:
+    """A closed swarm whose submit is still undecided (`sweep`: its qsub answered no job id, and no job of its name was
+    listed yet): its job may be on the scheduler and its worst case is held — said so wherever its close is said
+    afterwards (a later open_swarm, cancel), never "nothing of it was submitted / bills" (review round 1 of #413). None
+    for any other swarm."""
+    if row.get("state") != "closed" or not row.get("sweep"):
+        return None
+    dl = deadline_of(led, row)
+    until = f" ({_when(dl)})" if dl is not None else ""
+    return (f"its job may still be on the scheduler, so until its deadline{until} hpc-bridge looks for a job of its "
+            "name and ends one that appears; its worst case stays held against your caps until one is found or the "
+            "deadline passes")
+
+
 def _end_sweeps(led: Ledger, now: float) -> None:
     """A swarm whose submit was decided without evidence (`sweep`) whose deadline has passed with no job of its name
     found: the hold kept since (`_fail_submit(sweep=True)`) ends — its job row `refused`, its envelope closed — and its
     sweep with it. Past the deadline a job of its name stops at once (its counterparts read the deadline), so the
-    sweeper reads its name no more (`_swept`)."""
+    sweeper reads its name no more (`_swept`). Each in one transaction that checks again what it ends
+    (`Ledger.end_sweep`): this read only picks the candidates."""
     for r in led.swarms(states=("closed",)):
         dl = deadline_of(led, r)
         if not r.get("sweep") or (dl is not None and now < dl):
             continue
-        why = "no job of its swarm's name appeared by the swarm's deadline"
-        jid = _claim_job(led, r)
-        if jid is not None and (led.job(jid) or {}).get("state") == "submit_unknown":
-            led.update_job(jid, state="refused", reason=why)
-        e = led.envelope(r["envelope_id"]) if r.get("envelope_id") else None
-        if e is not None and e["state"] == "draining":
-            led.update_envelope(e["id"], state="closed", closed_at=now, close_reason=why)
-        led.update_swarm(r["id"], sweep=0)
+        led.end_sweep(r["id"], reason="no job of its swarm's name appeared by the swarm's deadline", now=now)
 
 
 def _sweeping(app: AppCtx) -> bool:
