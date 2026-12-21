@@ -2286,8 +2286,9 @@ def _left(app: AppCtx, jobs_: Iterable[str]) -> list[BlockLeft]:
 
 def _left_facility(app: AppCtx, camp: dict[str, Any]) -> list[BlockLeft]:
     """A facility endpoint's pool blocks, as its rows reported them: nothing here can read or end them. Each bills at
-    the latest until its walltime from its first row's start (the block started before it), and the user's own
-    qdel/scancel on the facility ends it sooner."""
+    the latest until its walltime from its first row's start (the block started before it) and the charge allowance a
+    facility may bill past it (resources.bill_bound_s), and the user's own qdel/scancel on the facility ends it
+    sooner."""
     led = _led(app)
     wall = float(camp.get("walltime_s") or 0.0)
     first: dict[str, float] = {}
@@ -2299,7 +2300,7 @@ def _left_facility(app: AppCtx, camp: dict[str, Any]) -> list[BlockLeft]:
     cancel = "qdel" if str(camp.get("scheduler") or "") == "pbs" else "scancel"   # the campaign's own facility's
     out = []
     for j in json.loads(camp.get("blocks_seen") or "[]"):
-        until = first[str(j)] + wall if str(j) in first else _now() + wall
+        until = (first[str(j)] if str(j) in first else _now()) + resources.bill_bound_s(wall)
         out.append(BlockLeft(job_id=str(j), bill_until=iso_utc(until), how_to_end=(
             f"`{cancel} {shlex.quote(str(j))}` on the facility ends it — once nothing of the campaign is queued or "
             "running: a cancel while work is queued gets a replacement block (S6); nothing here can cancel it. Else it "

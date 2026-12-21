@@ -111,7 +111,7 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   `whole_node: false` (review round 2: that one had been said in the pool's basis and not in the session's terms).
 - **The stop:** no channel (`channel_for` → None). `cancel(…, "abort")` is refused by name; `cancel(…, "drain")`
   (`_drained_facility`) pauses admission and answers `draining`, never `down`, with `blocks_left` from the rows' own
-  reports (`_left_facility`: each job's latest end is its first row's start + the walltime; the user's own
+  reports (`_left_facility`: each job's latest end is its first row's start + the walltime and the 3 min a facility may bill past it, [[resources]] `bill_bound_s`; the user's own
   qdel/scancel — only once nothing is queued or running, in the campaign's own scheduler's words; a block still
   pending cannot be named) and "draining — reservation held until <deadline>". `_refresh` closes such a campaign at its deadline,
   by the clock, once nothing of it is out. `stop_endpoint` and `teardown_endpoint` there drain every live campaign

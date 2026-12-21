@@ -251,3 +251,100 @@ async def test_a_swarms_terms_cap_check_and_confirm_screen_count_the_allowance(t
     screen = _flat(re.sub(r"[│╭╮╰╯─]", " ", confirm._plain(confirm._terms_screen(row["id"], row, t.model_dump(
         mode="json")))))
     assert f"1 h walltime + {ALLOW}" in screen, screen
+
+
+# ---- review round 1 (C1): every "the latest it can bill to" counts the allowance -------------------------------------
+# BlockLeft.bill_until is "the latest it can bill to": the reviewer's probes, made tests (red on d935fa77).
+
+def _epoch(iso: str) -> float:
+    import calendar
+
+    return float(calendar.timegm(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ")))
+
+
+async def test_a_facility_campaigns_block_bills_until_its_walltime_and_the_allowance(tmp_path, monkeypatch):
+    from hpc_bridge import batch, resources, server
+    from tests.test_campaign_phase3b import JOB, _opened, _polaris, _rows, _until_done
+
+    app = await _polaris(tmp_path, monkeypatch)
+    _ask, out = await _opened(app)
+    cid = out.campaign.campaign_id
+    b = await _rows(app, cid, n=3)
+    assert (await _until_done(app, b.batch_id)).phase == "done"
+    r = await server._cancel(app, cid, "drain")
+    left = next(x for x in r.blocks_left if x.job_id == JOB)
+    led = batch.ledger_of(app)
+    wall = float(led.campaign(cid)["walltime_s"])
+    first = min(float(t["started_at"]) for bb in led.campaign_batches(cid) for t in led.tasks(bb["id"])
+                if t.get("job_id") == JOB and t.get("started_at"))
+    assert abs(_epoch(left.bill_until) - (first + wall + resources.CHARGE_ALLOWANCE_S)) <= 1.0, left
+
+
+async def test_a_batchs_confirmed_block_bills_until_its_end_and_the_allowance():
+    from hpc_bridge import batch, resources
+    from tests.test_batch_phase1 import _batch_app, _start
+
+    app, _rt, _runner = await _batch_app()
+    out = await _start(app, n=2)
+    run = app.batches[out.batch_id]
+    run.block_end_at = end = batch._now() + 600
+    mine = next(b for b in batch._blocks_left(app, run) if "stop_endpoint() releases it" in b.how_to_end)
+    assert abs(_epoch(mine.bill_until) - (end + resources.CHARGE_ALLOWANCE_S)) <= 1.0, mine
+
+
+async def test_the_block_a_batchs_switch_left_is_named_until_its_rest_and_the_allowance():
+    from hpc_bridge import batch
+    from tests.test_batch_phase1 import _at_next_block, _batch_app, _ok_report
+
+    app, _rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
+    out, run, runner = await _at_next_block(app)
+    runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
+    before = batch._now()
+    await batch.tick(app, out.batch_id)
+    (_job, end), = run.switched_left
+    assert end >= before + 60 + 180 - 1, (end - before)      # its ~70 s left and the 3 min, as the bank counts it
+
+
+def test_a_job_and_a_swarms_job_bill_until_their_deadline_and_the_allowance(tmp_path):
+    from hpc_bridge import jobs, swarm_nodes
+    from hpc_bridge.ledger import Ledger, Owner
+
+    deadline = 1_800_000_000.0
+    assert jobs.job_bill_until(deadline) == jobs.iso_utc(deadline + 180) and jobs.job_bill_until(None) is None
+    (row,) = jobs._left([{"id": "job-aaaaaaaaaaaa", "native_id": "77", "deadline": deadline, "state": "running",
+                          "worst_case": 1.0, "unit": "node-hours"}])
+    assert row.bill_until == jobs.iso_utc(deadline + 180), row
+    led = Ledger.open(tmp_path)
+    led.add_envelope("env-0123456789ab", facility="f", account=None, unit="node-hours", cap=50.0,
+                     deadline=deadline, approved_by="s1", owner=Owner.here())
+    led.reserve_job("env-0123456789ab", "job-bbbbbbbbbbbb", session="s1", worst_case=1.0, native_id="88",
+                    deadline=deadline, source="swarm")
+    (sw,) = swarm_nodes._left(led, {"id": "swm-0123456789ab", "job_id": "job-bbbbbbbbbbbb"})
+    assert sw.bill_until == jobs.iso_utc(deadline + 180), sw
+
+
+def test_an_earlier_sessions_block_is_named_billing_until_its_walltime_and_the_allowance():
+    from hpc_bridge import earlier
+    from hpc_bridge.context import EarlierBlock
+    from hpc_bridge.notices.stop import _UNTIL_WHY
+
+    b = EarlierBlock(endpoint_id="e1", request="1", facility="f", partition="debug", account=None, uec_hash=None,
+                     scheduler="slurm", job="99", up_at=time.time() - 600, confirmed_at=time.time() - 600,
+                     walltime_s=1800.0, mep=True)
+    left = earlier._left(b)
+    assert left.until - left.ends_by == pytest.approx(180.0), left    # it can no longer run at ends_by; bills to until
+    assert ALLOW in _UNTIL_WHY["earlier"], _UNTIL_WHY
+
+
+def test_the_live_runners_job_price_counts_the_allowance():
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace as NS
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # `live` is a top-level folder, beside src/
+    from live import steward_checks
+
+    terms = NS(walltime="00:03:00", nodes=1, partition=None, worst_case=0.1, unit="node-hours", cores_per_node=1,
+               whole_node=False, gpus_per_node=0)
+    price = steward_checks.job_price(terms, "node-hours", NS(partitions=None, allocation_units=None))
+    assert price is not None and price.worst == pytest.approx(0.1) and price.node_hours == pytest.approx(0.1), price

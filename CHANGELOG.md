@@ -72,10 +72,16 @@ installed plugin only when that version changes); git tags mark releases.
   max(life + 3 min, minimum) ÷ life of them — **on SSH, where a pool block may idle out after 120 s, a campaign's worst
   case is about 2.4× what it was**: 488.4 for 2 blocks at 4 an hour over a day, where it read 200); a swarm's terms, its
   cap check and the confirm screen; the session spend's walltime bounds (a block a facility stop leaves busy, or with no
-  idle window known, is banked to its walltime and 3 min; a batch's switch banks the old block's rest and 3 min). What
-  a job has billed — the meter's charged, the session's running clock — is the time it ran, unchanged. The steward live
+  idle window known, is banked to its walltime and 3 min; a batch's switch banks the old block's rest and 3 min); and
+  every "the latest it can bill to" an answer names (`BlockLeft.bill_until`, the stop notice's "until … at the
+  latest"): a session's, a batch's switched and a facility campaign's block, a job's and a swarm's deadline, an earlier
+  session's block — each its end and 3 min. What a job has billed — the meter's charged, the session's running clock —
+  is the time it ran, unchanged. The steward live
   check (`agentic/steward_live_check.py`) prices its plan the same way and keeps its 1.0 SU cap, so its default
-  personal plan (1.20 SU) and any pool test (1.40 SU alone) are refused until the cap is raised or the plan cut.
+  personal plan (1.20 SU) and any pool test (1.40 SU alone) are refused until the cap is raised or the plan cut. The
+  live runner's job price counts it too (`live/steward_checks.job_price`), and the example config's Anvil job cap is
+  0.1 SU (1 core × 6 min); a local runner cap set at an old figure skips its route (Polaris personal: 0.14 node-hours,
+  was 0.09).
 - **The spend yes is the conversation's, for every harness** (the user's ruling of 2026-12-20; vault `Planned/Agent
   swarms.md` §5, `Modules/agents.md`, `jobs.md`; proof `tests/test_agent_identity.py`, `tests/test_swarm_phase2.py`,
   `tests/test_swarm_phase2_r1.py`). Old → new: one agent's yes on a block or a budget envelope never covered another

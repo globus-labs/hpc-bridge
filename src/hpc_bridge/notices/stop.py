@@ -172,13 +172,13 @@ def _stop_down_notice(app: AppCtx, detail: str, *, rejected: Rejection | None,
     return out + "." + _STOP_ONLINE
 
 
-# (a walltime bound of ours counts the charge allowance a facility may bill past it: warmth._bill_end; an earlier
-# session's block is named from its record, its walltime's end alone)
+# (a walltime bound counts the charge allowance a facility may bill past it: warmth._bill_end, and an earlier session's
+# block named from its record alike, earlier._left)
 _UNTIL_WHY = {
     "idle": "",
     "walltime": f" (its walltime and the {ALLOWANCE_WORDS}: the facility's idle window is unknown here)",
     "busy": f" (its walltime and the {ALLOWANCE_WORDS}: work of ours may still be running on it)",
-    "earlier": " (its walltime: when the earlier session last used it is unknown here)",
+    "earlier": f" (its walltime and the {ALLOWANCE_WORDS}: when the earlier session last used it is unknown here)",
 }
 
 # At most this many earlier queued checks are named one by one (most recent first); the rest are counted.

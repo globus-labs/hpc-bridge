@@ -3927,11 +3927,17 @@ def _said_by_id(ids: list[str], lines: list[str], rc: str | None) -> dict[str, s
     return out
 
 
+def job_bill_until(deadline: Any) -> str | None:
+    """A job's BlockLeft.bill_until: the latest it can bill to — its deadline (no job of ours runs past it) and the
+    charge allowance a facility may bill past its end (resources.CHARGE_ALLOWANCE_S); None with no deadline."""
+    return iso_utc(float(deadline) + resources.CHARGE_ALLOWANCE_S) if deadline is not None else None
+
+
 def _left(rows: list[dict[str, Any]]) -> list[BlockLeft]:
     out = []
     for j in rows:
         info = job_info(j)
-        out.append(BlockLeft(job_id=j.get("native_id"), bill_until=iso_utc(j.get("deadline")),
+        out.append(BlockLeft(job_id=j.get("native_id"), bill_until=job_bill_until(j.get("deadline")),
                              how_to_end=f"cancel('{j['id']}', 'abort') (scancel/qdel {j.get('native_id')}); it can "
                                         f"still bill up to {fig_up(info.committed)} {info.unit}"))
     return out

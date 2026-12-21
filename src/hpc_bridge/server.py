@@ -3586,7 +3586,8 @@ _UNCONFIRMED: dict[str, str] = {
     # a command of ours still out on an endpoint that reads offline: nothing was released (`_offline_with_commands`)
     "offline_commands": ("Spend is NOT confirmed stopped, and nothing was released: the login endpoint reads OFFLINE, "
                          "so no cancel can be dispatched through it, and {what} may still be running on a block "
-                         "already submitted, which bills until {it} {ends} — at the latest at the block's walltime."
+                         "already submitted, which bills until {it} {ends} — at the latest at the block's walltime "
+                         "and the 3 min a facility may bill past it."
                          "{cancel} Do not call stop_endpoint again while it is offline: once it is back online, a stop "
                          "asks the service about {them} again. connect_facility stands the endpoint up afresh."),
     # the release could not be sent (the endpoint reads offline: ORPHANED), and a task of ours may still be queued there

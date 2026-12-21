@@ -4,6 +4,7 @@ goes to a recorded endpoint."""
 from __future__ import annotations
 
 from ..context import AppCtx, EarlierBlock
+from ..resources import ALLOWANCE_WORDS
 from ..terms import queue_word
 from .phrases import _idle_window_text, _partition_account, _scheduler_cmds, _skipped_end, _wall_clock
 
@@ -93,8 +94,8 @@ def _earlier_mep_note(b: EarlierBlock, scheduler: str | None) -> str:
     clock, so it is named until its block cannot still run) —, with the user's own commands."""
     cancel, check, _by_user = _scheduler_cmds(scheduler)
     end = b.walltime_end
-    until = (f", at the latest until its walltime ends at {_wall_clock(end)}" if end is not None else
-             " (its walltime's end is unknown here)")
+    until = (f", at the latest until its walltime ends at {_wall_clock(end)} and the {ALLOWANCE_WORDS}"
+             if end is not None else " (its walltime's end is unknown here)")
     where = f", partition {b.partition!r}" if b.partition else ""
     if b.held:   # #212: its check failed on a submit that may have queued its job
         return (f"An earlier hpc-bridge session's block request on this facility endpoint (asked for at "

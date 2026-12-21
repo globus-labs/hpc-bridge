@@ -1502,12 +1502,19 @@ def _iso(wall: float | None) -> str | None:
     return None if wall is None else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wall))
 
 
+def _bill_end(wall: float | None) -> float | None:
+    """The latest a block whose run ends at `wall` (wall clock) can bill to: that end and the charge allowance a
+    facility may bill past it (resources.CHARGE_ALLOWANCE_S) — every BlockLeft.bill_until here reads it."""
+    return None if wall is None else wall + resources.CHARGE_ALLOWANCE_S
+
+
 def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
     """Every block of ours that can still bill: the session's confirmed block; the ones a stop, detach, reconnect or
     switch left draining on this endpoint (`app.left_blocks`, a facility endpoint's); the one the batch's next-block
     switch left to run out its last minutes; a block the facility started for a task of ours after the confirmed one
     went; and, for a while after a reap, the reaped block's user endpoint, which may start a pilot for the task that
-    was out on it."""
+    was out on it. Each `bill_until` is the latest it can bill to: its end and the charge allowance (`_bill_end`; a
+    left block's `until` carries it already, warmth._bill_end)."""
     out: list[BlockLeft] = []
     named: set[str] = set()
     ssh = _has_login_shape(app)
@@ -1517,7 +1524,7 @@ def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
         how = ("stop_endpoint() releases it" if ssh else
                "the facility idle-releases it once no work is sent (nothing here can cancel it); the user's own "
                f"scancel {job} ends it now" if job else "the facility idle-releases it once no work is sent")
-        out.append(BlockLeft(job_id=job, bill_until=_iso(run.block_end_at), how_to_end=how))
+        out.append(BlockLeft(job_id=job, bill_until=_iso(_bill_end(run.block_end_at)), how_to_end=how))
         if job:
             named.add(str(job))
     now_m, now_w = time.monotonic(), _now()
@@ -1548,7 +1555,7 @@ def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
                                                         f"; the user's own scancel {job} ends it now"))))
             named.add(job)
     if run.old_uep and now_w < run.old_uep_until:
-        out.append(BlockLeft(job_id=None, bill_until=_iso(run.old_uep_until), how_to_end=(
+        out.append(BlockLeft(job_id=None, bill_until=_iso(_bill_end(run.old_uep_until)), how_to_end=(
             f"the reaped block's user endpoint ({run.old_uep}) may start a pilot for the task that was out on it: "
             f"hpc-bridge cancels its pilots by that marker until {_iso(run.old_uep_until)}")))
     return out
@@ -2035,11 +2042,12 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
         if app.shapes.get("compute") is not rt or led.batch(run.batch_id)["state"] != "admitting":
             return None
         # the block in front runs out its last minutes on its own: banked to its end and the charge allowance a facility
-        # may bill past it (resources.bill_bound_s), and named while it can run
+        # may bill past it (resources.bill_bound_s), and named until then — while it can bill
         warmth._bank_warm_interval(rt, app)
-        if (billed := resources.bill_bound_s(rem)) > 0:
+        billed = resources.bill_bound_s(rem)
+        if billed > 0:
             rt.spend_accrued += warmth.node_hours(billed, warmth._block_nodes(rt, app))
-        run.switched_left.append((old_job, _now() + max(0.0, rem)))
+        run.switched_left.append((old_job, _now() + max(0.0, billed)))
         warmth._drop_compute_shape_locked(app)
         run.switching = True
     try:

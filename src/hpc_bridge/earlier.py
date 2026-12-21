@@ -42,7 +42,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from . import binding, config, scheduler_ops
+from . import binding, config, resources, scheduler_ops
 from .catalog.entry import CatalogEntry
 from .context import (
     AppCtx,
@@ -803,9 +803,13 @@ def released_note(app: AppCtx, eid: str, detail: str) -> str:
 
 
 def _left(b: EarlierBlock) -> LeftBlock:
-    """An earlier server's facility-endpoint block as a block a stop left (`app.left_blocks`): named, never billed."""
+    """An earlier server's facility-endpoint block as a block a stop left (`app.left_blocks`): named, never billed. Its
+    `until` — the latest it can bill to — is its walltime's end and the charge allowance a facility may bill past it
+    (resources.CHARGE_ALLOWANCE_S), as for the session's own blocks (warmth._bill_end); `ends_by`, when it can no
+    longer run, its walltime's end."""
     end = b.walltime_end
-    return LeftBlock(endpoint_id=b.endpoint_id, job=b.job, until=_mono(end) if end is not None else None,
+    until = end + resources.CHARGE_ALLOWANCE_S if end is not None else None
+    return LeftBlock(endpoint_id=b.endpoint_id, job=b.job, until=_mono(until) if until is not None else None,
                      left_at=_mono(float(b.up_at or b.confirmed_at)), how="session",
                      kind="block" if b.job else "check", bound="earlier" if end is not None else None,
                      ends_by=_mono(end) if end is not None else None, verified=bool(b.job),

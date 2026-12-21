@@ -69,8 +69,9 @@ def _job_terms(**over: Any) -> Any:
     from hpc_bridge.models import JobTerms
 
     base = {"facility": "anvil-personal", "account": "cis999111", "partition": "shared", "nodes": 1,
-            "cores_per_node": 1, "walltime": "00:03:00", "rate": 1.0, "unit": "billing units", "worst_case": 0.05,
-            "basis": "1/h × 0.05 h", "deadline": "2026-12-11T10:30:00Z", "binds": "the cap"}
+            "cores_per_node": 1, "walltime": "00:03:00", "rate": 1.0, "unit": "billing units", "worst_case": 0.1,
+            "basis": "1/h × (3 min walltime + 3 min a facility may bill past it)", "deadline": "2026-12-11T10:30:00Z",
+            "binds": "the cap"}
     base.update(over)
     return JobTerms(**base)
 
@@ -303,7 +304,7 @@ def _target(kind: str = "personal") -> connects.Target:
 
 
 def _ask(kind: str = "personal", cfg: manifest.RunsConfig | None = None) -> runs.Ask:
-    return runs.Ask(account="cis999111", cfg=cfg or _cfg(job=manifest.JobConfig(cap=manifest.Cap(0.06, "SU"))),
+    return runs.Ask(account="cis999111", cfg=cfg or _cfg(job=manifest.JobConfig(cap=manifest.Cap(0.1, "SU"))),
                     partition="shared", send_walltime=False, gpu_ok=False, later=kind == "facility")
 
 
@@ -372,7 +373,7 @@ def test_a_personal_route_reads_the_block_steward_its_end_and_the_jobs_steward(t
                             "job_why": s["verdict"]["job_why"], "egress": "direct egress"}
     # the job booked in the month as a block is, then settled at the scheduler's figure
     jobs = [e for e in ctx.ledger.entries() if e["route"] == "personal-job"]
-    assert len(jobs) == 1 and jobs[0]["spend"] == pytest.approx(0.03) and jobs[0]["worst"] == pytest.approx(0.05)
+    assert len(jobs) == 1 and jobs[0]["spend"] == pytest.approx(0.03) and jobs[0]["worst"] == pytest.approx(0.1)
     assert runs.approved(api, job=True) is None and runs.approved(api) is None
     # its job id said the moment it is known, with the command that ends it by that id
     assert any(f"is {TINY} (to end it by hand: `scancel {TINY}`)" in line for line in said)
@@ -480,7 +481,7 @@ def test_a_job_on_a_whole_node_partition_asks_the_node_not_cores():
     t = connects.Target("polaris", "personal", "personal", connect_as="polaris-personal", entry=polaris,
                         scheduler="pbs")
     cfg = manifest.RunsConfig(cap=manifest.Cap(0.09, "node-hours"), nodes=1,
-                              job=manifest.JobConfig(cap=manifest.Cap(0.06, "node-hours")))
+                              job=manifest.JobConfig(cap=manifest.Cap(0.1, "node-hours")))
     ask = runs.Ask(account="p", cfg=cfg, partition="debug", send_walltime=False, gpu_ok=True)
     kw = steward_checks.Witness(t, ask)._job_kwargs(cfg.the_job())
     assert kw["whole_node"] is True and "cores" not in kw and "memory_gb" not in kw
@@ -507,7 +508,7 @@ def test_the_jobs_yes_is_refused_at_run_time_without_its_own_budget_check(monkey
     assert reached == []
     asyncio.run(billed.job_terms(app, command="x"))                           # the terms: never a spend confirmation
     assert reached == [{"confirm_spend": False, "command": "x"}]
-    runs.approve_job(app, runs.Approval("anvil", "personal-job", "SU", 0.05, 0.06))
+    runs.approve_job(app, runs.Approval("anvil", "personal-job", "SU", 0.1, 0.1))
     asyncio.run(billed.submit_job_yes(app, command="x"))
     assert reached[-1] == {"confirm_spend": True, "command": "x"}
     runs.revoke(app)
@@ -570,15 +571,16 @@ def test_the_schedulers_end_is_read_by_job_id_on_both_schedulers():
 def test_the_jobs_price_never_understates_it_in_any_unit():
     t = _job_terms()
     fac = types.SimpleNamespace(partitions=None, allocation_units=None)
-    assert steward_checks.job_price(t, "SU", fac).worst == pytest.approx(0.05)
-    assert steward_checks.job_price(_job_terms(worst_case=0.09), "SU", fac).worst == pytest.approx(0.09)
+    # 1 core × (3 min + the 3 min a facility may bill past it), the product's worst case counts it alike
+    assert steward_checks.job_price(t, "SU", fac).worst == pytest.approx(0.1)
+    assert steward_checks.job_price(_job_terms(worst_case=0.15), "SU", fac).worst == pytest.approx(0.15)
     nh = steward_checks.job_price(_job_terms(unit="node-hours", whole_node=True, cores_per_node=32), "node-hours", fac)
-    assert nh.worst == pytest.approx(0.05)
+    assert nh.worst == pytest.approx(0.1) and nh.node_hours == pytest.approx(0.1)
     units = types.SimpleNamespace(billing_per_unit=1000)
     gpu = _job_terms(gpus_per_node=1, cores_per_node=2, worst_case=50.0)
     assert steward_checks.job_price(gpu, "GPU-hours", types.SimpleNamespace(partitions=None,
                                                                             allocation_units=units)).worst == \
-        pytest.approx(0.05)
+        pytest.approx(0.1)
     assert steward_checks.job_price(t, "GPU-hours", fac) is None   # no GPU held: a GPU-hours cap cannot price it
 
 
@@ -637,11 +639,11 @@ def test_the_dry_runs_expectations_come_from_the_registry():
     assert p.block_footprint is True and p.node_exchange == "proxy" and p.node_proxy
     assert "through the facility's proxy" in steward_checks.expect_words(p, ssh=True)
     assert steward_checks.estimate(anvil, "SU", partition="shared", nodes=None, cores=3, gpus=None, whole=None,
-                                   walltime="00:05:00") == pytest.approx(0.25)
+                                   walltime="00:05:00") == pytest.approx(0.4)   # 3 cores × (5 + 3 min)
     assert steward_checks.estimate(delta, "GPU-hours", partition="gpuA40x4-interactive", nodes=None, cores=5, gpus=1,
-                                   whole=None, walltime="00:05:00") == pytest.approx(0.0833, abs=1e-3)
+                                   whole=None, walltime="00:05:00") == pytest.approx(0.1333, abs=1e-3)
     assert steward_checks.estimate(polaris, "node-hours", partition="debug", nodes=1, cores=None, gpus=None,
-                                   whole=None, walltime="00:03:00") == pytest.approx(0.05)
+                                   whole=None, walltime="00:03:00") == pytest.approx(0.1)
 
 
 def test_the_sweeps_total_is_summed_per_unit_and_never_across_units():
@@ -738,7 +740,7 @@ facilities:
     accounts: {facility: cis999111, personal: cis999111}
     runs:
       facility: {partition: shared, cores: 3, cap: 0.5 SU}
-      personal: {partition: shared, cores: 3, cap: 0.5 SU, job: {cores: 1, cap: 0.06 SU}}
+      personal: {partition: shared, cores: 3, cap: 0.5 SU, job: {cores: 1, cap: 0.1 SU}}
 """
 
 
@@ -804,11 +806,11 @@ def test_a_stewards_dry_run_says_each_block_its_job_the_spend_and_the_consent(cl
     assert run.main([*cli["args"], "--stewards", "--dry-run"], ask=lambda p: "") == run.EXIT_OK
     out = capsys.readouterr().out
     assert "hpc-bridge's stewards ON (--stewards: each route watched through them)" in out
-    assert "+ one job: shared, 1 core, 00:03:00, cap 0.06 SU: `sleep 60; hostname`" in out
+    assert "+ one job: shared, 1 core, 00:03:00, cap 0.1 SU: `sleep 60; hostname`" in out
     assert "a steward never changes a job's request" in out
     assert "expected: block steward: one expected; the exchange: direct" in out
     assert "bill: no memory added by the stewards (the block holds 5688 MB): the bill as without them" in out
-    assert "total SU: at most 1.06 (the caps), about 0.55 (the estimates)" in out
+    assert "total SU: at most 1.1 (the caps), about 0.9 (the estimates)" in out   # each estimate + 3 min
     assert "--globus-login" in out and "Consent once, in your own terminal" in out
     assert "cis999111" not in out and "c********" in out
     assert not cli["fakes"]   # nothing remote
@@ -857,7 +859,7 @@ def test_a_stewards_sweep_past_the_budget_stops_before_anything(cli, capsys):
     (cli["tmp"] / "facilities.local.yaml").write_text(text)
     assert run.main([*cli["args"], "--stewards"], ask=lambda p: "") == run.EXIT_REFUSED
     out = capsys.readouterr().out
-    assert "STOP: the caps sum past 2 in a unit (2.06 SU" in out and "Nothing was run." in out
+    assert "STOP: the caps sum past 2 in a unit (2.1 SU" in out and "Nothing was run." in out
     assert not cli["fakes"]
     assert run.main([*cli["args"], "--stewards", "--dry-run"], ask=lambda p: "") == run.EXIT_OK
     assert "Nothing would run." in capsys.readouterr().out
