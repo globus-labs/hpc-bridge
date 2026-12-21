@@ -2757,21 +2757,25 @@ def _qdel_owed(row: dict, native: str) -> str:
     q = f"`{'qdel' if swarm_sched._terms(row).scheduler == 'pbs' else 'scancel'} {native}`"
     said = swarm_sched.QDEL_SAID.get(row["id"]) or (f"{q} was not taken by the scheduler (it failed, or no answer of "
                                                    "it came back)")
-    return (f"Not ended: swarm {row['id']} — {said}, so its job can still bill. hpc-bridge sends it again on its next "
-            f"look while its endpoint can be reached; else run {q} on the facility. ")
+    return (f"Not ended: swarm {row['id']} — {said}, so its job can still bill. hpc-bridge sends it on its next look "
+            f"while its endpoint can be reached; else run {q} on the facility. ")
 
 
 def _submit_undecided(row: dict) -> str:
-    """The words for a swarm a stop or teardown asked to end whose submit is undecided (its qsub's answer was lost:
-    `job_id` "submitting"): no qdel can go without its job's id; the sweeper finds a job of its name and ends it by
-    its id (`swarm_sched.sweep`; PR #414's review round 2: it had said a qdel "was not taken" when none was sent)."""
+    """The words for a swarm a stop or teardown asked to end whose submit is not decided yet (`job_id` "submitting":
+    no job id has come back from its qsub — its task still on its way, held by Globus Compute's rate limit, or its
+    answer lost): no qdel can go without its job's id; the loop reads its qsub's answer when it comes
+    (`swarm_sched.settle_claim`), or finds a job of its name (`sweep`), and ends it by its id (PR #414's review round
+    2: it had said a qdel "was not taken" when none was sent; round 3: never "its answer was lost" of a task on its
+    way)."""
     name = f"hpcb-{row['id']}"
     pbs = swarm_sched._terms(row).scheduler == "pbs"
     look = f"`qselect -N {name}`" if pbs else f"`squeue -h -n {name} -o %i`"
-    return (f"Not ended: swarm {row['id']} — its submit is undecided (its qsub's answer was lost), so a job of it may "
-            f"be queued or running, billing; no qdel can be sent without its id. hpc-bridge looks for a job named "
-            f"`{name}` on each look and ends it by its id while its endpoint can be reached; else look that name up "
-            f"on the facility ({look}) and `{'qdel' if pbs else 'scancel'}` what it lists. ")
+    return (f"Not ended: swarm {row['id']} — its submit is not decided yet (no job id has come back from its qsub: "
+            "still on its way, or lost), so a job of it may be queued or running, billing; no qdel can be sent without "
+            f"its id. hpc-bridge reads its qsub's answer, or looks for a job named `{name}`, on each look and ends it "
+            f"by its id while its endpoint can be reached; else look that name up on the facility ({look}) and "
+            f"`{'qdel' if pbs else 'scancel'}` what it lists. ")
 
 
 def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: list[dict],

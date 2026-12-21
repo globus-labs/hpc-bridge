@@ -565,8 +565,8 @@ async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float) -> Su
 
 
 SUBMITTING: set[str] = set()   # the swarms whose submit THIS process is making (its tick never settles their claim)
-# What this process's last try of each swarm's qdel said, while the scheduler has not taken it (`end_job`): a stop's
-# answer says it in the scheduler's own words (server._qdel_owed)
+# What this process's last try of each swarm's qdel said, while the scheduler has not taken it (`end_job`: cleared
+# as each try starts, so a try that raises leaves none): a stop's answer, `server._qdel_owed`, quotes it
 QDEL_SAID: dict[str, str] = {}
 
 
@@ -825,7 +825,7 @@ def _qdel_answer(out: str) -> tuple[int | None, str]:
     m = re.search(r"HPCB_QDEL_BEGIN\n(.*?)HPCB_QDEL_RC=(\d+)", out, re.S)
     if m is None:
         return None, ""
-    return int(m.group(2)), " ".join(ln.strip() for ln in m.group(1).splitlines() if ln.strip())[-200:]
+    return int(m.group(2)), "; ".join(ln.strip() for ln in m.group(1).splitlines() if ln.strip())[-200:]
 
 
 def begin_end(led: Ledger, sid: str, why: str) -> tuple[str | None, str | None, bool]:
@@ -891,8 +891,9 @@ def end_words(word: str, native: str, sent: bool, gone: bool | None, out: str = 
     or failed (`qdel_failed`), and sent again on the next look; never that it ran."""
     if not sent:
         return ""
-    if owed:
-        return f"{qdel_failed(word, native, out)}; hpc-bridge sends it again on its next look"
+    if owed:   # "again" only after a qdel that ran: one that could not be sent yet is sent, not sent again
+        again = "" if _qdel_answer(out)[0] is None else " again"
+        return f"{qdel_failed(word, native, out)}; hpc-bridge sends it{again} on its next look"
     return f"`{word} {native}` sent" + ("; the scheduler's listing after it could not be read yet" if gone is None
                                         else "")
 
@@ -986,6 +987,7 @@ async def end_job(app: AppCtx, sid: str, why: str) -> str:
     cmd, native, sent = begin_end(led, sid, why)
     if cmd is None:
         return ""
+    QDEL_SAID.pop(sid, None)   # a try that raises or is cancelled leaves no words: never an earlier try's (#414 r3)
     out = await _login_run(app, cmd, row)
     gone = after_end(led, sid, out, sent=sent)
     owed = (led.swarm(sid) or {}).get("stop") == "qdel_due"

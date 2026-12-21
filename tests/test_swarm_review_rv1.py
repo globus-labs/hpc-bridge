@@ -34,6 +34,16 @@ from tests.test_swarm_phase3 import pytestmark as _phase3_marks
 
 pytestmark = _phase3_marks
 
+
+@pytest.fixture(autouse=True)
+def _no_qdel_words_between_tests(monkeypatch):
+    """`swarm_sched.QDEL_SAID` is process-local: every test's "server" starts with none (review round 3 of the PR).
+    (`raising=False`: the same file runs red on a build without it.)"""
+    from hpc_bridge import swarm_sched
+
+    monkeypatch.setattr(swarm_sched, "QDEL_SAID", {}, raising=False)
+
+
 PBS_DOWN = "cannot connect to server pbsserver (errno=15010)"
 SLURM_DOWN = "slurm_load_jobs error: Unable to contact slurm controller (connect failure)"
 
@@ -429,8 +439,8 @@ async def test_a_stop_of_a_swarm_whose_submit_is_undecided_names_its_job_by_name
     assert w.sched.calls("qdel") == []                       # nothing was sent: there is no id
     assert st.status != "down" and "ended (qdel of the job)" not in notice, (st.status, notice)
     assert "was not taken" not in notice and "<its" not in notice, notice
-    assert f"Not ended: swarm {sid} — its submit is undecided" in notice, notice
-    assert f"looks for a job named `hpcb-{sid}` on each look and ends it by its id" in notice, notice
+    assert f"Not ended: swarm {sid} — its submit is not decided yet (no job id has come back from its qsub" in notice
+    assert f"or looks for a job named `hpcb-{sid}`, on each look and ends it by its id" in notice, notice
     assert f"(`qselect -N hpcb-{sid}`) and `qdel` what it lists" in notice, notice
 
 
@@ -446,13 +456,114 @@ def test_a_qdel_taken_with_its_listing_unread_counts_as_sent():
     assert words.startswith("`qdel 7` sent") and "could not be read" in words, words
 
 
+async def test_a_stop_of_a_swarm_whose_qsub_is_still_on_its_way_never_says_its_answer_was_lost(tmp_path, monkeypatch):
+    """Review round 3 of the PR (S2): `job_id` "submitting" is also a qsub whose task Globus Compute still holds (its
+    rate limit, live on Aurora): nothing was lost. The stop says the submit is not decided yet; once the task answers,
+    the loop decides it from the qsub's own receipt and ends the job by its id."""
+    from hpc_bridge import swarm_nodes
+    from tests.test_swarm_phase3 import _clocked
+    from tests.test_swarm_phase3_r5 import _collect_held
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    sid, late = await _collect_held(w, g)
+    row = _ledger().swarm(sid)
+    assert row["job_id"] == "submitting" and row["submit_task"], row      # its qsub's task: still running
+    st = await _as(w.app, COORD, "stop_endpoint", swarms="cancel")
+    notice = st.notice or ""
+    assert w.sched.calls("qdel") == [] and st.status != "down", (st.status, notice)
+    assert "answer was lost" not in notice, notice
+    assert "not decided yet (no job id has come back from its qsub: still on its way, or lost)" in notice, notice
+    late[0].release()
+    await swarm_nodes.tick(w.app)
+    assert len(w.sched.calls("qdel")) == 1                    # decided from its own receipt, ended by its id
+
+
+async def test_a_teardown_whose_tries_never_reach_the_login_node_quotes_no_earlier_words(tmp_path, monkeypatch):
+    """Review round 3 of the PR (S1): the abort met "qdel: Server busy"; later every try of a teardown's wait fails
+    before the login node answers. Its answer had quoted the abort's words as the qdel's state now — each try clears
+    them as it starts, so the plain words are said."""
+    from hpc_bridge import server, swarm_sched
+    from hpc_bridge.models import EndpointStatus
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    out = await _running(w, g, monkeypatch)
+    sid, native = out.swarm.swarm_id, out.job.native_id
+    _outage(w, "qdel", words="qdel: Server busy").write_text("")
+    first = await _as(w.app, COORD, "cancel", id=sid, mode="abort")
+    assert "failed (qdel: Server busy)" in (first.notice or ""), first.notice
+    monkeypatch.setattr(swarm_sched, "GONE_WAIT_S", 0.3)
+    monkeypatch.setattr(swarm_sched, "GONE_POLL_S", 0.01)
+    tries: list[str] = []
+
+    async def unreachable(app, cmd, row=None):
+        tries.append(cmd)
+        raise RuntimeError("the login task failed: endpoint not answering")
+
+    monkeypatch.setattr(swarm_sched, "_login_run", unreachable)
+
+    async def delete(app, jobs=None, handoffs=None, campaigns=None, **kw):
+        return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
+
+    monkeypatch.setattr(server, "_teardown_endpoint_rest", delete)
+    st = await server._teardown_endpoint(w.app, swarms="cancel")
+    notice = st.notice or ""
+    assert tries and _ledger().swarm(sid)["stop"] == "qdel_due"
+    assert "Server busy" not in notice, notice
+    assert f"Not ended: swarm {sid} — `qdel {native}` was not taken by the scheduler" in notice, notice
+
+
+async def test_a_stop_on_a_mix_of_swarms_names_each_as_it_is(tmp_path, monkeypatch):
+    """Review round 3 of the PR: one answer for A ended (closed), B's qdel taken but still listed, C's qdel refused
+    (this process has its words), D's qdel owed with no word of it here, E's submit not decided yet."""
+    from hpc_bridge import batch, server, swarm_sched
+    from hpc_bridge.models import EndpointStatus
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    out = await _running(w, g, monkeypatch)
+    sid, native = out.swarm.swarm_id, out.job.native_id
+    _outage(w, "qdel", words="qdel: Server busy").write_text("")
+    await _as(w.app, COORD, "cancel", id=sid, mode="abort")
+    real = batch.ledger_of(w.app).swarm(sid)
+    assert real["stop"] == "qdel_due" and swarm_sched.QDEL_SAID.get(sid), real
+    a = dict(real, id="swm-aaaaaaaaaaaa", state="closed", stop="qdel_sent")
+    b = dict(real, id="swm-bbbbbbbbbbbb", state="closing", stop="qdel_sent")
+    d = dict(real, id="swm-dddddddddddd", state="closing", stop="qdel_due")
+    e = dict(real, id="swm-eeeeeeeeeeee", state="closing", stop="qdel_due", job_id="submitting")
+    st = server._after_swarms(w.app, EndpointStatus(status="down", block_state="cold"), [], [a, b, real, d, e])
+    notice = st.notice or ""
+    assert st.status == "draining", st.status
+    head = notice.partition("Not ended")[0]
+    assert head == ("Swarm(s) swm-aaaaaaaaaaaa, swm-bbbbbbbbbbbb ended (qdel of the job); still listed: "
+                    "swm-bbbbbbbbbbbb — call again to confirm. "), head
+    assert f"Not ended: swarm {sid} — `qdel {native}` failed (qdel: Server busy), so its job can still bill." in notice
+    assert (f"Not ended: swarm swm-dddddddddddd — `qdel {native}` was not taken by the scheduler (it failed, or no "
+            "answer of it came back), so its job can still bill.") in notice, notice
+    assert "Not ended: swarm swm-eeeeeeeeeeee — its submit is not decided yet" in notice, notice
+    assert notice.count("Not ended:") == 3 and "sends it again" not in notice, notice
+
+
+def test_a_qdel_that_could_not_be_sent_is_sent_not_sent_again():
+    """Review round 3 of the PR: "could not be sent yet" is followed by "sends it on its next look", never "again"."""
+    from hpc_bridge import swarm_sched
+
+    words = swarm_sched.end_words("qdel", "7", True, None, "", owed=True)
+    assert words == "`qdel 7` could not be sent yet (the login node gave no answer); hpc-bridge sends it on its next look"
+    ran = swarm_sched.end_words("qdel", "7", True, False, "HPCB_QDEL_BEGIN\nqdel: Server busy\nHPCB_QDEL_RC=15\n",
+                                owed=True)
+    assert ran == "`qdel 7` failed (qdel: Server busy); hpc-bridge sends it again on its next look", ran
+
+
 def test_a_qdel_answer_keeps_the_schedulers_words_beside_a_wrappers_lines():
     """Review round 2 of the PR: every line between the markers, joined (the last 200 characters) — a site wrapper's
     line after PBS's error never hides the error."""
     from hpc_bridge import swarm_sched
 
     out = "HPCB_QDEL_BEGIN\nsite: qdel wrapper v2\nqdel: Server busy\nsite: retry later\nHPCB_QDEL_RC=15\n"
-    assert swarm_sched._qdel_answer(out) == (15, "site: qdel wrapper v2 qdel: Server busy site: retry later")
+    assert swarm_sched._qdel_answer(out) == (15, "site: qdel wrapper v2; qdel: Server busy; site: retry later")
     assert len(swarm_sched._qdel_answer("HPCB_QDEL_BEGIN\n" + "x" * 500 + "\nHPCB_QDEL_RC=1\n")[1]) == 200
 
 
