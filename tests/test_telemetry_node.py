@@ -133,7 +133,8 @@ def _world(tmp: Path, *, me_line: str | None = None, job_line: str = V2_LINE, gp
     s = cp.NodeSampler(proc=str(proc), cgroup=str(cg), popen=fake,
                        which=lambda name: "/opt/fake/bin/nvidia-smi" if gpus is not None or gpu_rc or gpu_raises
                        or smi is not None else None, clock=clock, me=ME, env={} if env is None else env,
-                       sys=str(tmp / "sys"))   # no GPU device: tests/test_telemetry_node_swarm.py writes some
+                       sys=str(tmp / "sys"),   # no GPU device: tests/test_telemetry_node_swarm.py writes some
+                       xpu_paths=(str(tmp / "opt" / "*" / "bin" / "xpu-smi"),))   # nor xpu-smi past the PATH
     s.smi = fake
     return s, proc, job, clock, fake.calls
 

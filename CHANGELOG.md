@@ -55,6 +55,28 @@ installed plugin only when that version changes); git tags mark releases.
 - **`status()` with no id lists each swarm itself** (`kind: swarm`: active while open or closing, its nodes counted by
   state, its job and envelope named), not just its job and envelope. Reach's note of open work (reach off) names
   each swarm once, and says `status()` lists swarms.
+- **Aurora's Intel GPUs are sampled with xpu-smi, and GPUs that cannot be read are "can't tell" on the page**
+  (stream C of the Aurora scale scenarios; vault `Planned/Node telemetry.md` §1, §1a, §4, §7, `Modules/counterpart.md`,
+  `telemetry.md`, `dashboard.md`; proof `tests/test_telemetry_node_xpu.py`, `tests/test_telemetry_gpus_unread.py`).
+  Old → new: on Aurora every node's six GPUs read `unknown` (right since #403), so the page could never judge whether
+  they idled, and its summary line still said "nothing idle while billed now" beside them → where a node's only
+  GPU devices are Intel's and there is no nvidia-smi, the node program finds `xpu-smi` (on the PATH, else the newest under Aurora's
+  software tree, where it is an environment module, never loaded; found once a process) and reads every device with
+  one `xpu-smi dump -d -1 -m 0,18 -n 1`: GPU utilisation % and memory used MiB a device (no memory size: the node's page
+  says "6 GPUs" and draws no GPU memory chart). A dump takes about 6 s, so it is never waited on: a sample starts one
+  and a later sample reads it (the GPUs lag the rest of a sample by about a period); one past 30 s is killed, and one
+  that fails or reads a utilisation N/A is `unknown` and backed off 5 minutes. The readings count only where the job
+  holds its node whole (Aurora's jobs and swarms do), so "GPU idle while billed" fires there as it does for NVIDIA's;
+  a job sharing an Intel node starts no dump and reads its GPUs unknown, whatever its environment names (review round
+  1: CUDA's `CUDA_VISIBLE_DEVICES` "" had read as "holds none"); a node with another maker's GPUs beside Intel's
+  reads them all unknown, and a dump listing fewer GPUs than the node's Intel cards is no reading (round 2: the rest
+  had been sent as the node's GPUs, a busy one absent).
+  Where GPUs stay unread (no xpu-smi, another job's view of a node, a whole GPU node whose samples list none) the
+  summary line says "idle while billed now: can't tell (GPUs unread on 4 nodes)", or names them among the unknowns ("idle
+  unknown: 1 node not sampled, GPUs unread on 2 nodes"), never "nothing idle while billed now". The dump's format is
+  checked against Intel's docs and source (xpu-smi 1.2.44, 1.3.8, 2.4.1), not yet on a real node. The node program's
+  install command for the login shape grows to ~74.8 KB, so its spare-room cap `node_install.MAX_CMD_BYTES` goes
+  72 → 76 KiB (vault `Modules/node_install.md`); Linux's 128 KiB argument limit is still checked, about 11 KiB to spare.
 
 ### Changed
 - **The spend yes is the conversation's, for every harness** (the user's ruling of 2026-12-20; vault `Planned/Agent

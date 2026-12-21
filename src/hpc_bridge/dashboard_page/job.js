@@ -317,7 +317,9 @@ function nodeDetail(nd, win) {
     el("span", null, el("b", {text: nd.ncpu == null ? "?" : String(nd.ncpu)}), nd.cpuSrc === "job" ? " CPUs (its job's)" : " CPUs (the node's)"),
     el("span", null, el("b", {text: gb(nd.memTotal) + " GB"}), " memory" + (nd.memSrc !== "job" ? ""
       : nd.memLimit == null ? ", job limit none set" : ", job limit " + gb(nd.memLimit) + " GB")),
-    nd.g ? el("span", null, el("b", {text: nd.g + " GPUs"}), " × " + gb(nd.gpuTotal) + " GB") : el("span", {class: "muted", text: "no GPUs seen"}),
+    // (Intel's GPUs, read by xpu-smi, come with no memory size: their count alone)
+    nd.g ? el("span", null, el("b", {text: nd.g + " GPUs"}), nd.gpuTotal == null ? "" : " × " + gb(nd.gpuTotal) + " GB")
+      : el("span", {class: "muted", text: "no GPUs seen"}),
     nd.oomKills ? el("span", null, "OOM kills ", el("b", {text: String(nd.oomKills)})) : null));
   // node-wide numbers (other users' work too, on a shared node) are sent only where the job's own cgroup cannot be
   // read: then its charts are the node's, said so
@@ -331,7 +333,8 @@ function nodeDetail(nd, win) {
      get: (t) => nd.mem[t], lim: nd.memSrc === "job" && nd.memLimit == null ? null : MEM_NEAR},
   ];
   for (let k = 0; k < nd.g; k++) charts.push({short: `GPU ${k}`, cap: `GPU ${k} · utilisation %`, get: (t) => (nd.fl[t] & B_GUNK ? NA : nd.pg[k * T + t])});
-  for (let k = 0; k < nd.g; k++) charts.push({short: `GPU ${k} memory`, cap: `GPU ${k} · memory, % of ${gb(nd.gpuTotal)} GB`, get: (t) => (nd.fl[t] & B_GUNK ? NA : nd.pm[k * T + t])});
+  // a GPU's memory as a share of its size: only where its size is known (xpu-smi's readings carry none)
+  if (nd.gpuTotal != null) for (let k = 0; k < nd.g; k++) charts.push({short: `GPU ${k} memory`, cap: `GPU ${k} · memory, % of ${gb(nd.gpuTotal)} GB`, get: (t) => (nd.fl[t] & B_GUNK ? NA : nd.pm[k * T + t])});
   const grid = el("div", {class: "smalls"});
   const figs = charts.map((c) => small(nd, c, win));
   figs.forEach((f) => grid.append(f.fig));

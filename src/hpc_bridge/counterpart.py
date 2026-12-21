@@ -49,6 +49,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import glob
+import itertools
 import json
 import logging
 import os
@@ -130,6 +133,11 @@ READ_MAX = 65536           # a /proc or cgroup file is read this far, at most
 GPU_VENDORS = {0x8086: "intel", 0x1002: "amd", 0x10DE: "nvidia"}
 DRM_ENTRIES_MAX = 64       # /sys/class/drm entries looked at, at most
 _DRM_DEVICE = re.compile(r"^(card|renderD)[0-9]+$")   # a DRM device node (not a connector: card0-HDMI-A-1)
+# Intel's GPUs: xpu-smi, on the PATH or else the newest these match (Aurora's: a module, never loaded)
+XPU_SMI_PATHS = ("/opt/aurora/*/spack/unified/*/install/linux-x86_64/xpu-smi-*/bin/xpu-smi",)
+XPU_SMI_FOUND_MAX = 32     # paths a pattern yields, at most
+XPU_SMI_ARGS = ("dump", "-d", "-1", "-m", "0,18", "-n", "1")   # every device once: utilisation %, memory used MiB
+XPU_SMI_S = 30.0           # a dump, at most (~6 s on Aurora: never waited on, `NodeSampler._xpu`)
 log = logging.getLogger("hpc_bridge.steward")
 
 
@@ -1537,20 +1545,46 @@ def _r(v: float | None, nd: int = 1) -> float | None:
     return None if v is None else round(v, nd)
 
 
+def _num_key(path: str) -> list[Any]:   # numbers compared as numbers: 1.2.10 after 1.2.9
+    return [int(x) if i % 2 else x for i, x in enumerate(re.split(r"([0-9]+)", path))]
+
+
+def xpu_rows(out: str) -> list[dict[str, Any]] | None:
+    """`XPU_SMI_ARGS`' output as {util, mem, total: None} a device, or None where it is not one (Intel's docs, 1.2-2.4:
+    a `Timestamp, DeviceId, …` header, then `time, id, util, MiB` a device; `N/A` none). Read by place, not name."""
+    lines = [[c.strip().strip('"') for c in ln.split(",")] for ln in str(out or "").splitlines() if ln.strip()]
+    start = next((i for i, c in enumerate(lines) if c[:2] == ["Timestamp", "DeviceId"]), None)
+    if start is None:
+        return None
+    rows, seen = [], set()
+    for c in lines[start + 1:start + 1 + GPUS_LISTED]:
+        if len(c) != 4 or not c[1].isdigit() or c[1] in seen:
+            return None
+        seen.add(c[1])
+        vals = [float(v) if re.fullmatch(r"[0-9]+(\.[0-9]+)?", v) else None for v in c[2:]]
+        rows.append({"util": vals[0], "mem": vals[1], "total": None})
+    return rows or None
+
+
 class NodeSampler:
     """The telemetry role's sampler: standard library only, every read bounded (files at most READ_MAX; nvidia-smi
     under SAMPLE_CMD_S, and not run again for GPU_BACKOFF_S after it failed). The node's own numbers are taken once per
     half period for every agent of this process (one monitor per node); a job's CPU use is the change in its cgroup's
     CPU time since its last sample. Paths and commands are the tests' seams (`sys`: /sys, where a node's GPU devices
-    are found with no nvidia-smi: `gpu_devices`)."""
+    are found with no nvidia-smi: `gpu_makers`; `xpu_paths`)."""
 
     def __init__(self, *, proc: str = "/proc", cgroup: str = "/sys/fs/cgroup",
                  popen: Callable[..., Any] = subprocess.Popen, which: Callable[[str], str | None] = shutil.which,
                  clock: Callable[[], float] = time.monotonic, me: int | None = None,
-                 env: Mapping[str, str] | None = None, sys: str = "/sys") -> None:
+                 env: Mapping[str, str] | None = None, sys: str = "/sys",
+                 xpu_paths: tuple[str, ...] = XPU_SMI_PATHS) -> None:
         self.proc, self.cgroup, self.popen, self.which, self.clock = proc, cgroup, popen, which, clock
-        self.sys = sys
-        self._devices: bool | None = None   # the node has a GPU device (`gpu_devices`): read once, it never changes
+        self.sys, self.xpu_paths = sys, xpu_paths
+        self._makers: frozenset[str] | None = None   # `gpu_makers`: read once
+        self._intel_cards = 0                        # ... and its Intel `card<N>` entries: a dump lists them all
+        self._xpu_exe: str | None = None             # `xpu_smi`: found once ("" none)
+        self._xpu_proc: tuple[Any, float, bool] | None = None   # a dump not yet read: (process, started, killed)
+        self._xpu_read: tuple[float, list[dict[str, Any]] | None] | None = None   # the last read: (started, rows)
         self.me = os.getpid() if me is None else me
         self.env: Mapping[str, str] = os.environ if env is None else env   # the job's devices (`job_gpus`)
         self._lock = threading.Lock()
@@ -1678,14 +1712,15 @@ class NodeSampler:
         return out, any(v is not None for v in (used, mem, oom, cpus))
 
     # ---- the GPUs ----------------------------------------------------------------------------------------------
-    def gpu_devices(self) -> bool:
-        """Does this node have a GPU, whatever reads it? A DRM device (`card<N>` or `renderD<N>` under
-        /sys/class/drm, at most DRM_ENTRIES_MAX looked at) whose PCI vendor is a GPU maker's (GPU_VENDORS: Intel,
-        AMD, NVIDIA) — a BMC's display (ASPEED, Matrox) is none. Read once (devices do not come and go under a job);
-        False when /sys cannot be read (nothing seen, nothing said)."""
-        if self._devices is not None:
-            return self._devices
-        found = False
+    def gpu_makers(self) -> frozenset[str]:
+        """This node's GPU makers, whatever reads them: of each DRM device (`card<N>` or `renderD<N>` under
+        /sys/class/drm, at most DRM_ENTRIES_MAX looked at) whose PCI vendor is a GPU maker's (GPU_VENDORS) — a BMC's
+        display (ASPEED, Matrox) is none. Read once (devices do not come and go under a job); none when /sys cannot be
+        read (nothing seen, nothing said)."""
+        if self._makers is not None:
+            return self._makers
+        found: set[str] = set()
+        cards = 0
         base = os.path.join(self.sys, "class", "drm")
         try:
             names = sorted(n for n in os.listdir(base) if _DRM_DEVICE.match(n))[:DRM_ENTRIES_MAX]
@@ -1698,17 +1733,72 @@ class NodeSampler:
             except ValueError:
                 continue
             if vendor in GPU_VENDORS:
-                found = True
-                break
-        self._devices = found
-        return found
+                found.add(GPU_VENDORS[vendor])
+                if GPU_VENDORS[vendor] == "intel" and name.startswith("card"):
+                    cards += 1
+        self._makers, self._intel_cards = frozenset(found), cards
+        return self._makers
+
+    def gpu_devices(self) -> bool:
+        return bool(self.gpu_makers())
+
+    def xpu_smi(self) -> str | None:
+        """xpu-smi: the PATH's, else the newest executable `xpu_paths` match; found once a process."""
+        if self._xpu_exe is None:
+            exe = self.which("xpu-smi") or max(
+                (p for pat in self.xpu_paths for p in itertools.islice(glob.iglob(pat), XPU_SMI_FOUND_MAX)
+                 if os.access(p, os.X_OK)), key=_num_key, default="")
+            self._xpu_exe = exe
+        return self._xpu_exe or None
+
+    def _xpu(self, exe: str, now: float, fresh_s: float) -> tuple[list[dict[str, Any]] | None, bool]:
+        """Intel's GPUs by a dump never waited on (it takes ~6 s): each read starts one where none runs, and reads the
+        one a read before started once it has ended, counted `fresh_s` from its start. One that fails, lists fewer
+        GPUs than the node's Intel cards, reads a GPU's utilisation N/A, or runs past XPU_SMI_S (killed, then kept
+        while it lives: none other starts) is unknown, and none starts for GPU_BACKOFF_S. Its rows have no index:
+        `sample` asks it only with `whole_node`; `gpus`, only where Intel is the node's one GPU maker."""
+        if self._xpu_proc is not None:
+            p, started, killed = self._xpu_proc
+            try:
+                rc = p.poll()
+            except (OSError, ValueError):
+                rc = None
+            rows, settled = None, rc is not None   # settled: it ended, or is killed now
+            if rc is None and not killed and now - started > XPU_SMI_S:
+                try:
+                    p.kill()
+                except (OSError, ValueError):
+                    pass
+                self._xpu_proc, settled = (p, started, True), True
+            elif rc is not None:
+                self._xpu_proc = None
+                try:   # it has exited: all it wrote is in its pipe (a killed one's is never read)
+                    rows = xpu_rows(p.communicate(timeout=1.0)[0]) if rc == 0 and not killed else None
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+                with contextlib.suppress(OSError, ValueError, AttributeError):
+                    p.stdout.close()
+            if settled:
+                ok = rows is not None and len(rows) >= self._intel_cards and all(r["util"] is not None for r in rows)
+                self._xpu_read = (started, rows if ok else None)
+                if not ok:
+                    self._gpu_off_until = now + GPU_BACKOFF_S
+        if self._xpu_proc is None and now >= self._gpu_off_until:
+            env = {k: v for k, v in os.environ.items() if k != "ZE_AFFINITY_MASK"}   # a rank's view: not ours
+            try:
+                self._xpu_proc = (self.popen([exe, *XPU_SMI_ARGS], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                             stderr=subprocess.DEVNULL, text=True, env=env), now, False)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self._gpu_off_until = now + GPU_BACKOFF_S
+        got = self._xpu_read
+        return (got[1], False) if got and got[1] is not None and now - got[0] <= fresh_s else (None, True)
 
     def gpus(self, max_age: float) -> tuple[list[dict[str, Any]] | None, bool]:
         """(the GPUs nvidia-smi lists — utilisation %, memory used and total MB, each None when it says N/A — or None
         where there is no nvidia-smi, and whether that read is unknown: nvidia-smi failed, ran past SAMPLE_CMD_S, or
         is in its GPU_BACKOFF_S after that, or another sample's nvidia-smi is still running — or there is no
-        nvidia-smi on a node that has GPUs all the same (`gpu_devices`: Aurora's Intel GPUs), which is unknown, never
-        "no GPUs").
+        nvidia-smi on a node that has GPUs all the same (`gpu_devices`), which is unknown, never "no GPUs" — Intel's
+        read by xpu-smi where found (`_xpu`, fresh for two periods: `max_age` is half of one).
 
         The lock is never waited on: a probe still running (an nvidia-smi on a wedged GPU, in uninterruptible sleep,
         can outlive every bound) makes every later read `unknown` at once, so no sample piles up behind it."""
@@ -1721,7 +1811,8 @@ class NodeSampler:
             exe = self.which("nvidia-smi")
             got: tuple[list[dict[str, Any]] | None, bool]
             if exe is None:
-                got = (None, self.gpu_devices())
+                xpu = self.xpu_smi() if self.gpu_makers() == {"intel"} else None   # another maker's: unread
+                got = self._xpu(xpu, now, 4.0 * max_age) if xpu else (None, self.gpu_devices())
             elif now < self._gpu_off_until or self._still_running():
                 got = (None, True)
             else:
@@ -1823,12 +1914,12 @@ class NodeSampler:
             mine, theirs = self.job_cgroup(self.me), self.job_cgroup(pid)
             if whole_node:   # the node is the job's alone: what nvidia-smi lists is its own (none listed: none)
                 gpus, gpu_unknown = self.gpus(period / 2)
-            elif mine is not None and mine == theirs:
+            elif mine is not None and mine == theirs and self.which("nvidia-smi") is not None:
                 listed, gpu_unknown = self.gpus(period / 2)
                 if listed is not None and not gpu_unknown:
                     gpus, gpu_unknown = self.job_gpus(listed)
-            else:   # another job's view of the GPUs: unknown wherever the node may have some
-                gpu_unknown = self.which("nvidia-smi") is not None or self.gpu_devices()
+            else:   # another job's view, or GPUs no scheduler's list names (xpu-smi's own ids: no dump started):
+                gpu_unknown = self.which("nvidia-smi") is not None or self.gpu_devices()   # unknown, if any
         except Exception:  # noqa: BLE001
             gpus, gpu_unknown = None, True
         if gpu_unknown:

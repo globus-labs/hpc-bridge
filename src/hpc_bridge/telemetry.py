@@ -3,9 +3,10 @@ telemetry role). A prototype.
 
 What it is: with telemetry on (AppCtx.telemetry — it rides the stewards, AppCtx.stewards), every steward also pushes a
 `sample` of its node and its job into its record's mailbox once a minute: the node's CPU, memory and load (/proc), its
-job's cgroup (CPU and memory use, the memory limit, OOM kills) and the GPUs nvidia-smi lists. The health data is the
-stewards' own; hpc-bridge's ledger adds only what holds each node or slice (the job, block or campaign the steward
-witnesses, its session and envelope) and what it bills (the meter's charged and committed; a block's time held).
+job's cgroup (CPU and memory use, the memory limit, OOM kills) and its GPUs (nvidia-smi's; Intel's by xpu-smi, no
+memory size). The health data is the stewards' own; hpc-bridge's ledger adds only what holds each node or slice (the
+job, block or campaign the steward witnesses, its session and envelope) and what it bills (the meter's charged and
+committed; a block's time held).
 
 This module:
 - `clean_sample`: a sample as the ledger keeps it, or None — every value typed and bounded; nothing from a node is
