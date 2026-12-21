@@ -2539,14 +2539,16 @@ def samples_every_node(spec: Spec, steward: str | None, steward_host: bool) -> b
 def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, nodes: int, gpus: int | None = None,
                   whole_node: bool = False) -> list[str]:
     """The job.sh lines that start a sampler on every node of a multi-node job (#395; vault `Planned/Node telemetry.md`
-    §7): `counterpart.py --role sampler` (its process, its lifetime and what it sends: hpc_bridge.counterpart's sampler
+    §1c): `counterpart.py --role sampler` (its process, its lifetime and what it sends: hpc_bridge.counterpart's sampler
     role), one per node, started INSIDE the job by its scheduler's own launcher — never ssh, never nohup — so the
     scheduler ends them with the job, normally, cancelled or at its walltime, as it ends the job's own processes:
 
-    - Slurm: one job step, `srun --overlap --ntasks-per-node=1` over the job's nodes. `--overlap`: the step shares
-      every resource with the job's other steps, so the user's own `srun` starts at once and is never slowed or queued
-      behind it (`--cpus-per-task=1`; its node's GPUs where the job asked some, `--gres`, shared too, so nvidia-smi
-      sees them under device constraints).
+    - Slurm 22.05 or later (`srun --version`): one job step, `srun --overlap --ntasks-per-node=1` over the job's nodes.
+      `--overlap` there shares every resource with the job's other steps, so the user's own `srun` starts at once and is
+      never queued behind it (`--cpus-per-task=1`; its node's GPUs where the job asked some, `--gres`, shared too, so
+      nvidia-smi sees them under device constraints). Before 22.05 `--overlap` overlapped only steps that asked for it
+      too, so a user's step over every core could wait for the job's whole walltime: there, no sampler (said in
+      `samplers.log`), and its other nodes stay "not sampled".
     - PBS: `mpiexec -n <its hosts> --ppn 1` where `mpiexec` is Cray PALS's (ALCF's Polaris, Aurora, Crux: its path
       under a `pals` directory, or PALS's `palstat` beside it) — PALS ends a launch's ranks with its job; else `pbsdsh`
       (on every vnode of the job: TM tasks, which the mom kills with the job). OpenPBS's own `mpiexec` wrapper is not
@@ -2555,11 +2557,16 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
     Fixed per scheduler, never a registry field: the registry models a facility's scheduler, not its launchers (a
     swarm's launcher is not in it either), and the one choice within PBS is read from the node itself.
 
-    The launch starts one on EVERY node, the job script's own included: the one there idles (the steward samples that
-    node), so no launcher's rule for a task that exits early (Slurm's WaitTime, an MPI launcher's abort) touches the
-    others. The launcher's own words go to `samplers[.<task>].log` beside job.sh, each sampler's to its own
-    `sampler.<host>[.<task>].log`. Ids and paths only, never a value; started only where the job's keeper started (the
-    node program is installed: `__hpcb_sw`), in the background, never waited on."""
+    Only where the job's keeper started (the node program is installed: `__hpcb_sw`) and counterpart.json names a
+    sampling period (telemetry on: the switch is the facility home's, as the stewards' is). An earlier run's exit code
+    and launcher pid are removed first, so any exit code a sampler finds is this run's. The launch starts one on EVERY
+    node, the job script's own included: the one there idles (the steward samples that node), so no launcher's rule
+    for a task that exits early (Slurm's WaitTime, an MPI launcher's abort) touches the others. The launcher runs in
+    the background,
+    never waited on, `disown`ed (no job-status line in the user's stderr), and its pid goes beside job.sh
+    (`samplers[.<task>].pid`): a steward's checkpoint signals the payload, never the launcher
+    (counterpart.payload_targets). The launcher's own words go to `samplers[.<task>].log`, each sampler's to its own
+    `sampler.<host>[.<task>].log`. Ids and paths only, never a value."""
     if not JOB_ID.match(job_id):
         raise JobRefusal(f"invalid job id {job_id!r}")
     box = str(uuid.UUID(mailbox))
@@ -2567,7 +2574,8 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
            f'--mailbox {box} --record {job_id} --dir "$__hpcb_dir" --lead "$(uname -n)" '
            f'--walltime-s {int(walltime_s)} --t0 "$__hpcb_t0" ${{__hpcb_task:+--task "$__hpcb_task"}}'
            + (" --whole-node" if whole_node else ""))
-    out = '</dev/null >>"$__hpcb_dir/samplers$__hpcb_s.log" 2>&1 &'
+    log = '"$__hpcb_dir/samplers$__hpcb_s.log"'
+    out = f"</dev/null >>{log} 2>&1 & __hpcb_lp=$!"
     if sched == "pbs":
         launch = [
             '  __hpcb_nn=$(( $(sort -u "$PBS_NODEFILE" | wc -l) )); __hpcb_px=',
@@ -2577,16 +2585,29 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
             f'    mpiexec -n "$__hpcb_nn" --ppn 1 {cmd} {out}',
             "  elif command -v pbsdsh >/dev/null 2>&1; then",
             f"    pbsdsh -- {cmd} {out}",
-            '  else echo "no launcher (neither PALS mpiexec nor pbsdsh): no sampler on its other nodes" '
-            '>>"$__hpcb_dir/samplers$__hpcb_s.log"; fi',
+            f'  else echo "no launcher (neither PALS mpiexec nor pbsdsh): no sampler on its other nodes" >>{log}; fi',
         ]
     else:
         gres = f" --gres=gpu:{int(gpus)}" if gpus else ""
-        launch = [f"  srun --overlap --nodes={int(nodes)} --ntasks={int(nodes)} --ntasks-per-node=1 --cpus-per-task=1"
-                  f"{gres} --kill-on-bad-exit=0 --input=none --output=/dev/null --job-name=hpcb-samplers {cmd} {out}"]
+        launch = [
+            # its Slurm's version: `srun --version` says `slurm 23.11.4` (or `slurm-wlm …`): major and minor
+            "  __hpcb_sv=$(srun --version 2>/dev/null | sed -n 's/^[^0-9]*\\([0-9][0-9]*\\)\\.\\([0-9][0-9]*\\).*/\\1 "
+            "\\2/p' | head -n 1); __hpcb_sa=${__hpcb_sv% *}; __hpcb_sb=${__hpcb_sv#* }",
+            '  if [ -n "$__hpcb_sv" ] && { [ "$__hpcb_sa" -gt 22 ] || { [ "$__hpcb_sa" -eq 22 ] && '
+            '[ "$__hpcb_sb" -ge 5 ]; }; }; then',
+            f"    srun --overlap --nodes={int(nodes)} --ntasks={int(nodes)} --ntasks-per-node=1 --cpus-per-task=1{gres}"
+            f" --kill-on-bad-exit=0 --input=none --output=/dev/null --job-name=hpcb-samplers {cmd} {out}",
+            '  else echo "Slurm ${__hpcb_sv:-of unknown version} is older than 22.05, whose --overlap overlaps only '
+            "steps that ask for it too (a sampler step could hold the job's own srun): no sampler on its other nodes"
+            f'" >>{log}; fi',
+        ]
     return ["# a sampler on every node of this job (#395), started by its scheduler's own launcher as part of the job, "
             "so the scheduler ends them with it; never resources the job's own steps need; the one on this node idles",
-            'if [ -n "$__hpcb_sw" ]; then', *launch, "fi"]
+            'rm -f "$__hpcb_dir/exit_code$__hpcb_s" "$__hpcb_dir/samplers$__hpcb_s.pid"; __hpcb_lp=',
+            'if [ -n "$__hpcb_sw" ] && grep -q \'"telemetry_s"\' "$__hpcb_nh/counterpart.json" 2>/dev/null; then',
+            *launch, "fi",
+            'if [ -n "$__hpcb_lp" ]; then echo "$__hpcb_lp" >"$__hpcb_dir/samplers$__hpcb_s.pid"; '
+            'disown "$__hpcb_lp" 2>/dev/null; fi']
 
 
 _LOCAL_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")

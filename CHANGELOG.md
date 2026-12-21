@@ -20,7 +20,9 @@ installed plugin only when that version changes); git tags mark releases.
   the job script's own node idles. The launcher is fixed per scheduler (the registry models no launcher). Its lifetime,
   in layers: the scheduler's reaping; its launcher's death (PDEATHSIG); the payload's exit code, the steward's report,
   the steward silent 5 minutes, or the walltime passed; otherwise idle, never gone early. For every multi-node job with
-  a steward placed that may carry a node process (the footprint rule); none with telemetry off (they end at once). The
+  a steward placed that may carry a node process (the footprint rule); none with telemetry off, none on a Slurm older
+  than 22.05 (whose `--overlap` could hold the user's own srun: said in `samplers.log`). A steward's checkpoint never
+  signals the launcher (its pid beside job.sh), and a sampler writes only to its own log, never the job's output. The
   ledger's `job` table gains `node_samplers` (added on open). The node program grew: `node_install.MAX_CMD_BYTES`
   72 → 80 KiB (the install command with a proxy ~77.5 KB, ~111 KB wrapped, under Linux's 128 KiB argument). Campaign
   pool blocks are one node each and swarms sample every node already; a session's multi-node block is a follow-up.

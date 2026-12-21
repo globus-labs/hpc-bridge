@@ -73,12 +73,14 @@ def test_a_multi_node_job_s_script_starts_its_samplers_after_its_steward_and_bef
     keeper = next(i for i, ln in enumerate(lines) if ln.startswith("__hpcb_keep()"))
     scrub = next(i for i, ln in enumerate(lines) if "ENDPOINT_VENV_SCRUB" in ln)
     assert keeper < start < scrub                                    # beside the steward, before the session's env
-    [srun] = [ln.strip() for ln in added if "srun" in ln]
+    [srun] = [ln.strip() for ln in added if ln.strip().startswith("srun --overlap")]
     assert srun.startswith("srun --overlap --nodes=3 --ntasks=3 --ntasks-per-node=1 --cpus-per-task=1 ")
     assert "--role sampler" in srun and f"--mailbox {BOX} --record {JOB}" in srun and "--whole-node" in srun
-    assert '--lead "$(uname -n)"' in srun and srun.endswith("&")      # in the background: never waited on
+    assert '--lead "$(uname -n)"' in srun and srun.endswith("& __hpcb_lp=$!")   # in the background, its pid kept
     assert "ssh" not in "\n".join(added) and "nohup" not in "\n".join(added)
-    assert added[1] == 'if [ -n "$__hpcb_sw" ]; then'                 # only where the node program is installed
+    # only where the node program is installed and counterpart.json names a sampling period (telemetry on)
+    assert added[2] == ('if [ -n "$__hpcb_sw" ] && grep -q \'"telemetry_s"\' "$__hpcb_nh/counterpart.json" '
+                        '2>/dev/null; then')
     p = subprocess.run([BASH, "-n"], input=text, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
 
@@ -95,32 +97,43 @@ def test_no_sampler_where_the_job_has_one_node_no_steward_or_may_not_carry_a_nod
 
 def test_a_gpu_job_s_samplers_share_its_gpus_and_an_array_task_s_carry_its_index():
     gpu = jobs.sampler_lines(JOB, BOX, 3600, sched="slurm", nodes=2, gpus=4)
-    assert " --gres=gpu:4 " in gpu[2] and "--whole-node" not in gpu[2]
-    assert '${__hpcb_task:+--task "$__hpcb_task"}' in gpu[2]
+    [line] = [ln for ln in gpu if ln.strip().startswith("srun --overlap")]
+    assert " --gres=gpu:4 " in line and "--whole-node" not in line
+    assert '${__hpcb_task:+--task "$__hpcb_task"}' in line
 
 
-def _fake(bin_: Path, name: str, record: Path) -> None:
-    """A fake command: a wrapper script in tmp that records its arguments, one per line (never a link to anything)."""
+def _fake(bin_: Path, name: str, record: Path, version: str = "slurm 23.11.4") -> None:
+    """A fake command: a wrapper script in tmp that records its arguments, one per line (never a link to anything);
+    `--version` answers `version`, as srun's does."""
     bin_.mkdir(parents=True, exist_ok=True)
-    (bin_ / name).write_text(f'#!/bin/sh\nprintf "%s\\n" "{name}" "$@" > "{record}"\n')
+    (bin_ / name).write_text(f'#!/bin/sh\nif [ "$1" = --version ]; then echo "{version}"; exit 0; fi\n'
+                             f'printf "%s\\n" "{name}" "$@" > "{record}"\n')
     (bin_ / name).chmod(0o755)
 
 
-def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile: str = "c1\nc1\nc2\nc3\n") -> str:
-    """The sampler lines run under bash as job.sh runs them (the steward's variables set), with only `path` on PATH
-    beside the system's; returns what the launcher was called with (or samplers.log, where none was)."""
+def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile: str = "c1\nc1\nc2\nc3\n",
+            telemetry: bool = True, before: str = "") -> str:
+    """The sampler lines run under bash as job.sh runs them (the steward's variables set; counterpart.json naming a
+    period unless `telemetry` is False), with only `path` on PATH beside the system's; returns what the launcher was
+    called with (or samplers.log, where none was). `before`: shell run first (an earlier run's files)."""
     d = tmp / "job"
     d.mkdir(exist_ok=True)
+    (tmp / "nh").mkdir(exist_ok=True)
+    (tmp / "nh" / "counterpart.json").write_text(json.dumps({"exchange": "https://exchange.example.invalid",
+                                                             **({"telemetry_s": 60} if telemetry else {})},
+                                                            sort_keys=True))
     (tmp / "nodefile").write_text(nodefile)
     lines = jobs.sampler_lines(JOB, BOX, 3600, sched=sched, nodes=3)
     script = "\n".join([f'__hpcb_sw=1; __hpcb_nh="{tmp}/nh"; __hpcb_dir="{d}"; __hpcb_t0=1700000000.5',
                         f'__hpcb_task="{task}"; __hpcb_s="${{__hpcb_task:+.$__hpcb_task}}"',
-                        f'PBS_NODEFILE="{tmp}/nodefile"', *lines, "wait"]) + "\n"
+                        f'PBS_NODEFILE="{tmp}/nodefile"', before, *lines, "jobs > \"$__hpcb_dir/jobs.left\"",
+                        "sleep 0.5"]) + "\n"
     env = {"PATH": os.pathsep.join([*map(str, path), "/usr/bin", "/bin"]), "HOME": str(tmp)}
     p = subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True, timeout=30)
-    assert p.returncode == 0, p.stderr
+    assert p.returncode == 0 and p.stderr == "", p.stderr      # nothing of the launch in the job's own stderr
     rec = tmp / "called"
-    return rec.read_text() if rec.exists() else (d / f"samplers{'.' + task if task else ''}.log").read_text()
+    log = d / f"samplers{'.' + task if task else ''}.log"
+    return rec.read_text() if rec.exists() else (log.read_text() if log.exists() else "")
 
 
 def _cmd(tmp: Path, task: str = "") -> list[str]:
@@ -166,6 +179,69 @@ def test_pbs_without_pals_launches_with_pbsdsh_never_openpbs_s_own_mpiexec(tmp_p
 def test_a_pbs_node_with_no_launcher_starts_none_and_says_so(tmp_path):
     said = _launch(tmp_path, "pbs", [])
     assert "no launcher" in said and "no sampler on its other nodes" in said
+
+
+@pytest.mark.parametrize(("version", "launches"), [("slurm 22.05.0", True), ("slurm-wlm 23.11.4", True),
+                                                   ("slurm 24.11.1", True), ("slurm 21.08.8", False),
+                                                   ("slurm 20.11.9", False), ("no version here", False)])
+def test_slurm_older_than_22_05_starts_no_sampler_and_says_why(tmp_path, version, launches):
+    """Before Slurm 22.05 `--overlap` overlapped only steps that asked for it too: a sampler step there could hold a
+    user's `srun` over every core until the walltime. So the launch asks `srun --version` first (review round 1, P1)."""
+    _fake(tmp_path / "bin", "srun", tmp_path / "called", version)
+    said = _launch(tmp_path, "slurm", [tmp_path / "bin"])
+    if launches:
+        assert said.startswith("srun\n--overlap\n"), said
+    else:
+        assert not (tmp_path / "called").exists()
+        assert "older than 22.05" in said and "no sampler on its other nodes" in said, said
+        assert not (tmp_path / "job" / "samplers.pid").exists()
+
+
+@pytest.mark.parametrize("sched", ["slurm", "pbs"])
+def test_with_telemetry_off_job_sh_starts_no_sampler_at_all(tmp_path, sched):
+    """counterpart.json names no period (telemetry off): no launcher, no step, no process (review round 1, C2)."""
+    _fake(tmp_path / "bin", "srun", tmp_path / "called")
+    _fake(tmp_path / "bin", "pbsdsh", tmp_path / "called")
+    assert _launch(tmp_path, sched, [tmp_path / "bin"], telemetry=False) == ""
+    assert not (tmp_path / "called").exists() and not (tmp_path / "job" / "samplers.pid").exists()
+
+
+@pytest.mark.parametrize("sched", ["slurm", "pbs"])
+def test_the_launcher_s_pid_goes_beside_job_sh_disowned_and_an_earlier_run_s_files_go_first(tmp_path, sched):
+    """Its pid beside job.sh (`samplers.pid`: a checkpoint never signals it, review round 1, C1), the launcher out of
+    the job table (`disown`: no job-status line in the user's stderr, whatever ends it), and an earlier run's exit code
+    and pid removed before the launch (any exit code a sampler finds is this run's, C3)."""
+    _fake(tmp_path / "bin", "srun", tmp_path / "called")
+    _fake(tmp_path / "bin", "pbsdsh", tmp_path / "called")
+    old = 'echo 137 > "$__hpcb_dir/exit_code.4"; echo 99999 > "$__hpcb_dir/samplers.4.pid"'
+    assert _launch(tmp_path, sched, [tmp_path / "bin"], task="4", before=old)
+    d = tmp_path / "job"
+    assert not (d / "exit_code.4").exists()
+    assert (d / "samplers.4.pid").read_text().strip().isdigit() and (d / "samplers.4.pid").read_text() != "99999\n"
+    assert (d / "jobs.left").read_text() == ""                   # disowned: not in the job script's job table
+
+
+def test_a_checkpoint_never_signals_hpc_bridge_s_own_sampler_launcher(tmp_path):
+    """Review round 1, C1 (its probe, as `ps` showed job.sh's tree on the fake Slurm): the job script, its keeper (the
+    steward's `exclude`), the payload's subshell and its command, and the launcher with a child of its own — the
+    checkpoint reaches the payload only. The steward reads the launcher's pid beside job.sh (`Steward.launcher`)."""
+    import signal
+
+    from hpc_bridge.counterpart import Steward, payload_targets
+
+    script, keeper, payload_sh, payload, srun, srun_child = 1776, 1779, 1781, 1782, 1780, 1790
+    tree = {script: [keeper, srun, payload_sh], payload_sh: [payload], srun: [srun_child]}
+    (tmp_path / "samplers.2.pid").write_text(f"{srun}\n")
+    st = Steward(mailbox=BOX, record=JOB, dir=str(tmp_path), walltime_s=600, payload=True,
+                 env={"SLURM_JOB_ID": "4242", "SLURM_ARRAY_JOB_ID": "4240", "SLURM_ARRAY_TASK_ID": "2"})
+    assert st.launcher() == (srun,)
+    got = payload_targets(script, int(signal.SIGUSR1), keeper, tree, handles=lambda _pid, _sig: False,
+                          skip=st.launcher())
+    assert set(got) == {payload}, got
+    assert set(payload_targets(script, int(signal.SIGUSR1), keeper, tree, handles=lambda _p, _s: False)) == {
+        payload, srun_child}                                        # (what it reached before: the launcher's child)
+    (tmp_path / "samplers.2.pid").unlink()
+    assert st.launcher() == ()                                      # a job with no samplers: nothing more skipped
 
 
 # ---- 2. the ledger says so ----------------------------------------------------------------------------------------
@@ -277,7 +353,8 @@ def test_nodes_whose_samplers_have_not_sampled_yet_say_so(led):
     _steward(led, "job-bbbbbbbbbbb2", now, "c5", "4243", started=now - 25 * 60)
     holders = {x["ref"]: x for x in telemetry.timeline(led, now)["holders"]}
     a, b = holders["job-aaaaaaaaaaa1"], holders["job-bbbbbbbbbbb2"]
-    assert (a["heard"], a["notSampled"], a["notSampledWhy"]) == (1, 3, "no sample from their node samplers yet")
+    assert (a["heard"], a["notSampled"], a["notSampledWhy"]) == (1, 3, telemetry.SAMPLERS_SILENT)
+    assert telemetry.SAMPLERS_SILENT.startswith("no sample from their node samplers (none yet, or none can run there")
     assert b["notSampledWhy"] == "its steward samples only the node its job script runs on"
 
 
@@ -396,6 +473,7 @@ async def test_the_shipped_sampler_samples_beside_its_steward_and_ends_with_its_
         log = _log(job)
         assert "beside its job's steward" in log and "its command exited" in log, log[-3000:]
         assert "Traceback" not in log and "ERROR" not in log, log[-3000:]
+        assert (tmp_path / "launcher.log").read_text() == ""               # nothing on its own stdout or stderr
     finally:
         stop.set()
         await asyncio.gather(beat, return_exceptions=True)

@@ -45,11 +45,13 @@ login or any other credential.
   own. A block with less than 4 GB of memory gets none. The free login shape never has one.
 - **On a job of several nodes, one node sampler on every node** — about 80 MB on each of its other nodes; the one on
   the node its script runs on only waits, as the steward samples that node —, started by the job's own script with the
-  scheduler's own launcher (Slurm's `srun --overlap`, which never takes resources your own steps
-  need; PBS's `mpiexec` on Cray PALS systems, else `pbsdsh`), so the scheduler ends them with the job. Each samples its
-  node as the steward samples its own and sends the same `sample` (with telemetry on), naming the job's steward; it
-  answers its status and nothing else. A job too small to carry the steward's process gets none. With telemetry off
-  they start and end at once.
+  scheduler's own launcher (Slurm's `srun --overlap`, from Slurm 22.05, which never takes resources your own steps
+  need — on an older Slurm none starts; PBS's `mpiexec` on Cray PALS systems, else `pbsdsh`), so the scheduler ends them
+  with the job. Each samples its node as the steward samples its own and sends the same `sample`, naming the job's
+  steward; it answers its status and nothing else, and writes only to its own log beside the job's script, never to
+  your job's output. A checkpoint signal reaches your command, never them. A job too small to carry the steward's
+  process gets none, and with telemetry off none starts. On Slurm they are a step of your job (`sacct` lists it as
+  `hpcb-samplers`, step 0). Each ends with your job, at the latest two minutes past its walltime.
 - It ends when its job ends, at the latest at the walltime. It never starts, holds or extends a job or a block.
 - It has no shell and runs nothing of yours. hpc-bridge can ask it three things: its status, to send its job a
   checkpoint signal, and to cancel its own job (what a stop already does through the scheduler).

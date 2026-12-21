@@ -723,7 +723,7 @@ def catches(pid: int, signum: int) -> bool:
 
 
 def payload_targets(parent: int, signum: int, me: int, tree: Mapping[int, list[int]],
-                    handles: Callable[[int, int], bool] = catches) -> list[int]:
+                    handles: Callable[[int, int], bool] = catches, *, skip: tuple[int, ...] = ()) -> list[int]:
     """Who a checkpoint signal goes to: every one of the payload's own processes — as a terminal's Ctrl-C reaches a
     whole foreground job, or Slurm's signal a whole step — and never the job script (`parent`), nor this steward (`me`)
     or what it runs.
@@ -733,10 +733,11 @@ def payload_targets(parent: int, signum: int, me: int, tree: Mapping[int, list[i
     or USR2 at once, record a false exit code and end the job under its payload. It gets the signal only when it
     handles it itself (`handles`: a trap in the payload's own shell code; bash's own SIGINT handler while it waits,
     which waits for the payload and then does what the payload did), or has no children (it is the payload: shell
-    code running, or a command that replaced it)."""
+    code running, or a command that replaced it). `skip`: more of the job script's children that are hpc-bridge's own,
+    never the payload (job.sh's sampler launcher), with all they run."""
     out: list[int] = []
     for top in tree.get(parent, []):
-        if top == me:
+        if top == me or top in skip:
             continue
         below, todo = [], list(tree.get(top, []))
         while todo:
@@ -1082,15 +1083,25 @@ class Steward:
             return {"refused": f"checkpoint's signal {sig!r} is not one of {', '.join(CHECKPOINT_SIGNALS)}"}
         signum = int(getattr(signal, "SIG" + name))
         sent = []
-        # never this steward or what it runs: its own process, or (the node's shared process) its job's keeper's tree
+        # never this steward or what it runs: its own process, or (the node's shared process) its job's keeper's tree;
+        # nor job.sh's sampler launcher (#395: its pid beside job.sh, `samplers[.<task>].pid`) and what it runs
         me = self.exclude if self.exclude is not None else os.getpid()
-        for pid in payload_targets(self.parent, signum, me, process_tree()):
+        for pid in payload_targets(self.parent, signum, me, process_tree(), skip=self.launcher()):
             try:
                 os.kill(pid, signum)
                 sent.append(pid)
             except OSError as exc:
                 log.warning("checkpoint: %s to %d: %s", name, pid, exc)
         return {"signal": name, "signalled": sent, "t": self.clock()}
+
+    def launcher(self) -> tuple[int, ...]:
+        """job.sh's sampler launcher (srun, mpiexec or pbsdsh: a direct child of the job script, #395), by the pid
+        job.sh wrote beside itself; none when there is no such file."""
+        try:
+            with open(os.path.join(self.dir, "samplers" + (f".{self.task}" if self.task else "") + ".pid")) as fh:
+                return (int(fh.read(64).split()[0]),)
+        except (OSError, ValueError, IndexError):
+            return ()
 
     def end_command(self) -> list[str] | None:
         """Its own job's cancel, and only its own: `scancel <its cancel id>` (an array task's own `<array>_<task>`) or
@@ -3122,10 +3133,10 @@ def run_steward(argv: list[str]) -> int:   # pragma: no cover
 # ================================================================================================================
 # job.sh starts one on EVERY node of a multi-node job by its scheduler's own launcher (hpc_bridge.jobs.sampler_lines),
 # so the scheduler ends it with the job. It samples its node as a steward does (`swarm_samples` over a `JobNode`) into
-# the job's mailbox, naming the steward it stands beside (`lead`, from steward.state). The one on the steward's node,
-# and a second one on any node, idles. Its other ends (`JobEnd`): its launcher's death (PDEATHSIG), the payload's exit
-# code, the steward's report or silence, the walltime. Otherwise it idles, never gone early (a launcher may end a step
-# when one task exits).
+# the job's mailbox, naming the steward it stands beside (`lead`, from steward.state). With telemetry off it ends at
+# once. The one on the steward's node, and a second one on any node, idles. Its other ends (`JobEnd`): its launcher's
+# death (PDEATHSIG), the payload's exit code, the steward's report or silence, the walltime. Otherwise it idles, never
+# gone early (a launcher may end a step when one task exits).
 
 LEAD_SILENT_S = 300.0     # its job's steward silent this long (steward.state unchanged), by this node's clock: it ends
 SAMPLER_LOOK_S = 5.0      # how often it looks at its job's end
@@ -3153,8 +3164,9 @@ def parse_sampler_args(argv: list[str]) -> dict[str, Any]:
 
 class JobEnd:
     """What a sampler's node can tell of its job's end (`why()`, None while it runs; never raises): the markers beside
-    job.sh (an earlier run's exit code is not this run's until rewritten), its steward's silence (steward.state's
-    signature unchanged, timed by this node's monotonic clock), the walltime. `lead`: the steward's agent id."""
+    job.sh — any there at all, as job.sh removes an earlier run's before it launches the samplers (so a payload that
+    ends before a sampler starts still ends it) —, its steward's silence (steward.state's signature unchanged, timed by
+    this node's monotonic clock), the walltime. `lead`: the steward's agent id."""
 
     def __init__(self, dir: str, task: str = "", *, t0: float | None, walltime_s: float,  # noqa: A002
                  clock: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic,
@@ -3163,8 +3175,6 @@ class JobEnd:
         self.exit_path, self.done_path, self.state_path = (os.path.join(dir, n + s) for n in (
             "exit_code", "steward.done", "steward.state"))
         self.clock, self.mono, self.silent_s = clock, mono, float(silent_s)
-        self._exit0 = Steward._signature(self.exit_path)
-        self._done0 = Steward._signature(self.done_path)
         self._state = Steward._signature(self.state_path)
         self._since = mono()   # the steward's last word, or this sampler's start
         self.end_at = (t0 if t0 is not None else clock()) + float(walltime_s) + SAMPLER_SLACK_S
@@ -3181,10 +3191,8 @@ class JobEnd:
             return self.lead
 
     def why(self) -> str | None:
-        for path, before, words in ((self.exit_path, self._exit0, "its command exited"),
-                                    (self.done_path, self._done0, "its steward reported its end")):
-            sig = Steward._signature(path)
-            if sig is not None and sig != before:
+        for path, words in ((self.exit_path, "its command exited"), (self.done_path, "its steward reported its end")):
+            if Steward._signature(path) is not None:
                 return words
         sig, now = Steward._signature(self.state_path), self.mono()
         if sig != self._state:
@@ -3309,36 +3317,60 @@ def sampler_agent(jn: JobNode, end: JobEnd, watch: CredentialWatch) -> Any:   # 
     return JobNodeSampler
 
 
+def own_output(argv: list[str]) -> None:
+    """Its stdout and stderr onto its own log beside job.sh (`sampler.<host>[.<task>].log`, by its `--dir` and `--task`
+    as given), else /dev/null — never its job's own output files (a TM task's, pbsdsh's, go to the user's .o and .e):
+    an argparse error, a traceback or a warning lands in its log."""
+    def opt(name: str) -> str:
+        try:
+            return argv[argv.index(name) + 1]
+        except (ValueError, IndexError):
+            return ""
+
+    task = opt("--task") if _TASK.match(opt("--task")) else ""
+    path = os.path.join(opt("--dir"), f"sampler.{node_name()}{'.' + task if task else ''}.log") if opt("--dir") else ""
+    try:
+        fd = os.open(path or os.devnull, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    except OSError:
+        fd = os.open(os.devnull, os.O_WRONLY)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    if fd > 2:
+        os.close(fd)
+
+
 def run_sampler(argv: list[str]) -> int:   # pragma: no cover - runs on the facility, with academy installed
-    """The sampler role: PDEATHSIG first, its log beside job.sh (`sampler.<host>[.<task>].log`); idle on its steward's
-    node or as a second one; gone at once with telemetry off; else it waits for its steward's id (and a usable
-    credential on the hosted exchange) and runs as `hpcb-sampler-<job>-<host>` until its job ends, idling if it
-    cannot. Returns 0."""
+    """The sampler role: PDEATHSIG first, its output onto its own log beside job.sh (`own_output`); telemetry off
+    (counterpart.json names no period, or none can be read): gone at once, on every node; idle on its steward's node or
+    as a second one; else it waits for its steward's id (and a usable credential on the hosted exchange) and runs as
+    `hpcb-sampler-<job>-<host>` until its job ends, idling if it cannot. Returns 0 (main()'s 1 if anything escapes)."""
     die_with_parent(orphan_exits=False)
+    own_output(argv)
     kw = parse_sampler_args(argv)
     host, task = node_name(), kw["task"]
-    fmt = "%(asctime)s %(levelname)s %(name)s %(message)s"
-    try:
-        logging.basicConfig(level=logging.INFO, format=fmt,
-                            filename=os.path.join(kw["dir"], f"sampler.{host}{'.' + task if task else ''}.log"))
-    except OSError:
-        logging.basicConfig(level=logging.INFO, format=fmt)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     redact_logs()
     logging.getLogger("academy").setLevel(logging.WARNING)
     logging.getLogger("academy.exchange.cloud.client").addFilter(quiet_cancelled)   # hpc-bridge#347
+    try:
+        cfg = read_config()
+        period = telemetry_period(cfg)
+    except (OSError, ValueError) as exc:
+        log.info("counterpart.json could not be read (%s): nothing to sample, the sampler ends", type(exc).__name__)
+        return 0
+    if period is None:
+        log.info("telemetry is off (counterpart.json names no period): nothing to sample, the sampler ends")
+        return 0
     end = JobEnd(kw["dir"], task, t0=kw["t0"], walltime_s=kw["walltime_s"])
     if host == kw["lead"]:
         return idle(end, "its job's steward samples this node: its job script runs here")
     if take_node(kw["dir"], host, task) is None:
         return idle(end, "another sampler of this job samples this node")
-    try:
-        cfg = read_config()
-        period = telemetry_period(cfg)
-    except (OSError, ValueError) as exc:
-        return idle(end, f"counterpart.json could not be read ({type(exc).__name__})")
-    if period is None:
-        log.info("telemetry is off (counterpart.json names no period): nothing to sample, the sampler ends")
-        return 0
     try:
         from academy.exchange.cloud.client import DEFAULT_EXCHANGE_URL
 

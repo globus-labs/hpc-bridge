@@ -1131,7 +1131,7 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
             hd["notSampled"] = max(0, held - hd["heard"]) if held is not None else (0 if hd["heard"] else 1)
             if hd["notSampled"]:
                 hd["notSampledWhy"] = hd["why"] or (
-                    "no sample from their node samplers yet" if hd["nodeSamplers"]
+                    SAMPLERS_SILENT if hd["nodeSamplers"]
                     else "no steward heard from them yet" if int(hd["tasks"]) > 1 or hd["kind"] == "campaign"
                     else "its steward samples only the node its job script runs on")
         heard_now = len(sampling.get((hd["kind"], hd["ref"]), ()))
@@ -1148,6 +1148,9 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
             "holders": out}
 
 
+# a multi-node job whose script starts node samplers (#395), nodes none sampled: none yet, or none could start or run
+SAMPLERS_SILENT = ("no sample from their node samplers (none yet, or none can run there: samplers.log beside job.sh "
+                   "says why)")
 # why a record has no steward (steward_box.why_none), in the page's words
 _NO_STEWARD = {"unreachable": "its facility's compute nodes cannot reach the exchange",
                "small": "too small to carry one (the footprint rule)",

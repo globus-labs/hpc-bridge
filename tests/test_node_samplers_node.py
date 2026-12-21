@@ -115,13 +115,17 @@ def test_its_job_ends_when_its_command_exits(tmp_path):
     assert end.why() == "its command exited"
 
 
-def test_an_earlier_run_s_exit_code_is_not_this_run_s_until_it_is_written_again(tmp_path):
-    _say(tmp_path, "exit_code", "137\n", 1)      # a requeued job: the same directory, its earlier run's file
-    _state(tmp_path, 2)
-    end, *_ = _end(tmp_path)
-    assert end.why() is None
-    _say(tmp_path, "exit_code", "0\n", 9)
+def test_any_marker_there_at_its_start_ends_it_a_quick_payload_s_too(tmp_path):
+    """job.sh removes an earlier run's exit code (and the steward's markers) before it launches the samplers, so any
+    marker a sampler finds is this run's: a payload that ended before the sampler on another node had started (a
+    launch and Python's start take a second) still ends it through the files (review round 1, C3, its probe)."""
+    t0 = time.time()
+    (tmp_path / "exit_code").write_text("0\n")          # the payload (`true`) exited at once
+    (tmp_path / "steward.done").write_text(f"{t0}\n")   # and its steward reported it
+    end = cp.JobEnd(str(tmp_path), "", t0=t0 - 1.0, walltime_s=3600.0)
     assert end.why() == "its command exited"
+    (tmp_path / "exit_code").unlink()
+    assert end.why() == "its steward reported its end"
 
 
 def test_its_job_ends_when_its_steward_reports_its_end(tmp_path):
@@ -296,13 +300,18 @@ async def test_its_samples_go_through_the_swarm_node_s_loop_with_its_steward_nam
 
 # ---- 5. it dies with its launcher's process, even idle (Linux: PR_SET_PDEATHSIG) -----------------------------------
 
-def _shipped(tmp_path: Path) -> Path:
-    """The shipped file, its look every 0.2 s (its process is not this one)."""
+def _shipped(tmp_path: Path, telemetry_s: float | None = 60.0) -> Path:
+    """The shipped file, its look every 0.2 s (its process is not this one), and a facility home under tmp_path (its
+    HOME) whose counterpart.json names `telemetry_s` (None: telemetry off)."""
     text = Path(cp.__file__).read_text()
     old = "\nSAMPLER_LOOK_S = 5.0 "
     assert text.count(old) == 1
     p = tmp_path / "counterpart.py"
     p.write_text(text.replace(old, "\nSAMPLER_LOOK_S = 0.2 "))
+    home = tmp_path / ".hpc-bridge" / "counterpart"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "counterpart.json").write_text(json.dumps({"exchange": "http://127.0.0.1:9",
+                                                       **({"telemetry_s": telemetry_s} if telemetry_s else {})}))
     return p
 
 
@@ -324,18 +333,60 @@ def test_on_its_steward_s_node_it_idles_and_ends_with_its_job_s_exit_code(tmp_pa
     argv[argv.index("--lead") + 1] = os.uname().nodename
     argv[argv.index("--t0") + 1] = f"{time.time():.3f}"
     proc = subprocess.Popen(argv, env={"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         time.sleep(1.0)
         assert proc.poll() is None                                             # idle, never gone early
         (job / "exit_code").write_text("0\n")
-        proc.wait(timeout=10)
+        out, err = proc.communicate(timeout=10)
         assert proc.returncode == 0
+        assert out == err == b""                                               # its own log only (review r1, P2)
         log = (job / f"sampler.{os.uname().nodename}.log").read_text()
         assert "idles" in log and "its command exited" in log and "Traceback" not in log, log
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+@pytest.mark.parametrize("where", ["its steward's node", "a second sampler on a node", "another node"])
+def test_with_telemetry_off_every_sampler_ends_at_once(tmp_path, where):
+    """counterpart.json names no period: every sampler ends at once, the one on its steward's node and a node's
+    second one too — it reads the period before anything else (review round 1, C2, its probes)."""
+    import fcntl
+
+    job = tmp_path / "job"
+    job.mkdir()
+    _state(job, 1)
+    argv = [sys.executable, "-I", str(_shipped(tmp_path, telemetry_s=None)), "--role", "sampler", *ARGS]
+    argv[argv.index("--dir") + 1] = str(job)
+    if where == "its steward's node":
+        argv[argv.index("--lead") + 1] = os.uname().nodename
+    fd = None
+    if where == "a second sampler on a node":   # the first sampler on this node holds the node's lock
+        fd = os.open(job / f"sampler.{os.uname().nodename}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        p = subprocess.run(argv, env={"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        assert p.returncode == 0 and p.stdout == p.stderr == b""
+        log = (job / f"sampler.{os.uname().nodename}.log").read_text()
+        assert "telemetry is off" in log and "idles" not in log, log
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def test_its_own_errors_go_to_its_own_log_never_the_job_s_output(tmp_path):
+    """Under pbsdsh a TM task's stdout and stderr are the user's .o and .e files: the sampler puts its own onto its
+    log first thing (`own_output`), so even a settings error lands there (review round 1, P2)."""
+    job = tmp_path / "job"
+    job.mkdir()
+    argv = [sys.executable, "-I", str(_shipped(tmp_path)), "--role", "sampler", *ARGS, "--bogus"]
+    argv[argv.index("--dir") + 1] = str(job)
+    p = subprocess.run(argv, env={"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+    assert p.returncode == 2 and p.stdout == p.stderr == b""
+    assert "unrecognized arguments: --bogus" in (job / f"sampler.{os.uname().nodename}.log").read_text()
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux's")
