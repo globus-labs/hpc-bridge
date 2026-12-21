@@ -2536,6 +2536,11 @@ def samples_every_node(spec: Spec, steward: str | None, steward_host: bool) -> b
     return steward is not None and steward_host and spec.nodes > 1
 
 
+# what job.sh greps the facility home's counterpart.py for before it launches a sampler: the role's entry in its ROLES
+# (an older node program has none, and its refusal would land in the user's .e under pbsdsh: review round 2, N1)
+SAMPLER_ROLE_MARK = '"sampler": run_sampler'
+
+
 def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, nodes: int, gpus: int | None = None,
                   whole_node: bool = False) -> list[str]:
     """The job.sh lines that start a sampler on every node of a multi-node job (#395; vault `Planned/Node telemetry.md`
@@ -2557,14 +2562,15 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
     Fixed per scheduler, never a registry field: the registry models a facility's scheduler, not its launchers (a
     swarm's launcher is not in it either), and the one choice within PBS is read from the node itself.
 
-    Only where the job's keeper started (the node program is installed: `__hpcb_sw`) and counterpart.json names a
-    sampling period (telemetry on: the switch is the facility home's, as the stewards' is). An earlier run's exit code
-    and launcher pid are removed first, so any exit code a sampler finds is this run's. The launch starts one on EVERY
-    node, the job script's own included: the one there idles (the steward samples that node), so no launcher's rule
-    for a task that exits early (Slurm's WaitTime, an MPI launcher's abort) touches the others. The launcher runs in
-    the background,
-    never waited on, `disown`ed (no job-status line in the user's stderr), and its pid goes beside job.sh
-    (`samplers[.<task>].pid`): a steward's checkpoint signals the payload, never the launcher
+    Only where the job's keeper started (the node program is installed: `__hpcb_sw`), counterpart.json names a
+    sampling period (telemetry on: the switch is the facility home's, as the stewards' is) and the installed
+    counterpart.py has the sampler role (SAMPLER_ROLE_MARK: an older one would refuse it); otherwise `samplers.log`
+    says which, as the page's words for its nodes not sampled promise (telemetry.SAMPLERS_SILENT). An earlier run's
+    exit code and launcher pid are removed first, so any exit code a sampler finds is this run's. The launch starts
+    one on EVERY node, the job script's own included: the one there idles (the steward samples that node), so no
+    launcher's rule for a task that exits early (Slurm's WaitTime, an MPI launcher's abort) touches the others. The
+    launcher runs in the background, never waited on, `disown`ed (no job-status line in the user's stderr), and its
+    pid goes beside job.sh (`samplers[.<task>].pid`): a steward's checkpoint signals the payload, never the launcher
     (counterpart.payload_targets). The launcher's own words go to `samplers[.<task>].log`, each sampler's to its own
     `sampler.<host>[.<task>].log`. Ids and paths only, never a value."""
     if not JOB_ID.match(job_id):
@@ -2603,8 +2609,13 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
         ]
     return ["# a sampler on every node of this job (#395), started by its scheduler's own launcher as part of the job, "
             "so the scheduler ends them with it; never resources the job's own steps need; the one on this node idles",
-            'rm -f "$__hpcb_dir/exit_code$__hpcb_s" "$__hpcb_dir/samplers$__hpcb_s.pid"; __hpcb_lp=',
-            'if [ -n "$__hpcb_sw" ] && grep -q \'"telemetry_s"\' "$__hpcb_nh/counterpart.json" 2>/dev/null; then',
+            'rm -f "$__hpcb_dir/exit_code$__hpcb_s" "$__hpcb_dir/samplers$__hpcb_s.pid"; __hpcb_lp=; __hpcb_why=',
+            'if [ -z "$__hpcb_sw" ]; then __hpcb_why="the node program is not installed here"',
+            'elif ! grep -q \'"telemetry_s"\' "$__hpcb_nh/counterpart.json" 2>/dev/null; then '
+            '__hpcb_why="telemetry is off (counterpart.json names no sampling period)"',
+            f"elif ! grep -q '{SAMPLER_ROLE_MARK}' \"$__hpcb_nh/counterpart.py\" 2>/dev/null; then "
+            '__hpcb_why="the node program installed here is an older one, with no sampler role"; fi',
+            f'if [ -n "$__hpcb_why" ]; then echo "no sampler on its other nodes: $__hpcb_why" >>{log}; else',
             *launch, "fi",
             'if [ -n "$__hpcb_lp" ]; then echo "$__hpcb_lp" >"$__hpcb_dir/samplers$__hpcb_s.pid"; '
             'disown "$__hpcb_lp" 2>/dev/null; fi']
