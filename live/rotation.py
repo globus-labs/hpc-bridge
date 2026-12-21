@@ -52,7 +52,7 @@ from live.connects import NoAnswer, Target, _within
 FACILITY, ROUTE = "anvil", "personal"
 PARTITION = "shared"
 CORES = 1
-WALLTIME = "23:00:00"            # past the cancel (22.5 h); its worst case, 23 SU, under the hard cap
+WALLTIME = "23:00:00"            # past the cancel (22.5 h); its worst case, 23.05 SU (+ 3 min), under the hard cap
 PAYLOAD = "sleep 86400"          # outlasts the walltime: the cancel, or the walltime, ends it
 CAP_SU = 25.0                    # the hard cap (the user, 2026-12-16)
 CANCEL_AT_S = 22.5 * 3600        # from when the job is first listed running
@@ -73,6 +73,15 @@ FIRST_HAND = "Its steward answered just now: running"
 EXP_CMD = 'cat "$HOME/.hpc-bridge/counterpart/credential.exp" 2>/dev/null; echo; echo "HPCB_EXP_RC=$?"'
 _ENDED = ("done", "failed", "cancelled")
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_INTERRUPTED = 0, 1, 2, 130
+
+
+def _billed_h() -> float:
+    """The job's hours as its worst case counts them: WALLTIME and the 3 min a facility may bill past it
+    (hpc_bridge.resources.billed_hours)."""
+    from hpc_bridge import resources
+
+    return resources.billed_hours(runs._secs(WALLTIME) or 0)
+
 
 
 def parse_exp(stdout: str) -> float | None:
@@ -392,7 +401,7 @@ async def _confirm(api: Any, app: Any, t: Target, r: Rotation, sleep: Callable[[
                 r.end = got
                 break
             await sleep(END_POLL_S)
-        price = runs.Price("SU", r.worst or CAP_SU, (runs._secs(WALLTIME) or 0) / 3600, 1)
+        price = runs.Price("SU", r.worst or CAP_SU, _billed_h(), 1)
         blk = runs.Block(t.facility, t.route, t.scheduler, r.native, price)
         acct, why = await runs.read_accounting(api, app, blk, {}, sleep, clock, wait_s=END_WAIT_S)
         r.bill = {"scheduler": runs.charge(acct, "SU") if acct is not None else None, "why": why or None,
@@ -464,7 +473,7 @@ def main(argv: list[str] | None = None, *, clock: Callable[[], dt.datetime] = la
     now = clock().astimezone(dt.UTC)
     month = now.strftime("%Y-%m")
     held = ledger.month_total(FACILITY, month, "SU")
-    worst = CORES * (runs._secs(WALLTIME) or 0) / 3600
+    worst = CORES * _billed_h()
     print(f"Stewards rotation check (one rotation): {FACILITY} ({ROUTE}), {PARTITION}, {CORES} core, {WALLTIME}, "
           f"account {runs.mask(account)}, `{PAYLOAD}`; worst case {worst:g} SU, hard cap {CAP_SU:g} SU.")
     print(f"  status every {STATUS_EVERY_S / 60:g} min; credential.exp every {EXP_EVERY_S / 60:g} min, every "
