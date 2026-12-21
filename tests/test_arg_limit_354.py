@@ -5,8 +5,8 @@ hands its whole script to `/bin/bash -c` as ONE argument, and Linux takes at mos
 closing NUL counted). A longer script failed at exec, before any of it ran, and came back as a bare failure: a campaign
 chunk of 8 rows of an 8 KB command, a submit_job command near MAX_COMMAND (its job.sh write), a run_batch row at
 MAX_COMMAND with a long field, a run_shell command over ~94 KB. Now a script that long goes as a function task's
-ARGUMENT, written to a file on the worker (`runner.run_file`), and a short line runs that file; every script under the
-limit goes exactly as before.
+ARGUMENT, written to a file of the worker's own choosing (`runner.run_file`), and a short line sources that file in the
+task's shell; the file's first command removes it. Every script under the limit goes exactly as before.
 
 The worker here runs each task as the endpoint does — a ShellFunction called with its script; a function registered by
 its source, rebuilt from that source by the SDK's own serializer and called with its arguments — with Linux's limit kept
@@ -23,8 +23,10 @@ import os
 import random
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -40,7 +42,7 @@ pytest.importorskip("globus_compute_sdk")
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the worker is a POSIX shell")
 
 LIMIT = 128 * 1024            # MAX_ARG_STRLEN: one argument of an exec, its closing NUL included
-_FILE = re.compile(r"hpcb-[0-9a-f]{16}\.sh")
+_FILE = re.compile(r"/\S*/hpcb-[a-z0-9_]+\.sh")
 
 
 def _noise(n: int, seed: int = 354) -> str:
@@ -86,11 +88,13 @@ class _Worker:
 
 @pytest.fixture
 def worker_env(tmp_path, monkeypatch):
-    """The worker's process: its own temporary directory ($TMPDIR) and working directory (the SDK writes each task's
-    output files there; monkeypatch restores the cwd)."""
+    """The worker's process: its own temporary directory (what `tempfile` names: $TMPDIR, read once a process — so the
+    test sets both) and working directory (the SDK writes each task's output files there; monkeypatch restores the
+    cwd)."""
     tmp = tmp_path / "worker-tmp"
     tmp.mkdir()
     monkeypatch.setenv("TMPDIR", str(tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp))
     monkeypatch.delenv("GC_TASK_SANDBOX_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
     return tmp
@@ -124,8 +128,8 @@ def dry_linux(monkeypatch, worker_env):
             if any(_too_long(x) for x in argv):
                 raise OSError(errno.E2BIG, os.strerror(errno.E2BIG))
             seen["argv"].append(argv)
-            for name in _FILE.findall(" ".join(map(str, argv))):
-                seen["files"].append(Path(os.environ.get("TMPDIR") or "/tmp", name).read_bytes())
+            for path in _FILE.findall(" ".join(map(str, argv))):
+                seen["files"].append(Path(path).read_bytes())
             self.returncode = 0
 
         def wait(self, timeout=None):
@@ -155,7 +159,7 @@ def test_a_command_just_over_one_argument_runs_whole(linux, kills):
     assert res.returncode == 0, res.stderr[-500:]
     assert res.stdout == f"len={len(pad)}\nit's whole\n"
     assert not _too_long(res.cmd)                                   # what bash was handed: the short line
-    assert list(linux.iterdir()) == []                              # the file went with the command
+    assert list(linux.iterdir()) == []                              # the file went as the command started
 
 
 def test_a_script_of_exactly_the_limit_goes_as_a_file_one_byte_less_as_before(linux):
@@ -246,23 +250,27 @@ def test_every_path_the_issue_names_reaches_the_worker_whole(dry_linux, monkeypa
     w = _Worker()
     res = _runner(w).submit(script).result(timeout=60)
     assert res.returncode == 0
-    assert dry_linux["files"] == [os.fsencode(script)]
+    [file] = dry_linux["files"]
+    first, rest = file.split(b"; ", 1)
+    assert first.startswith(b"rm -f -- /") and rest == os.fsencode(script)   # the script whole, after its own removal
     assert all(not _too_long(a) for argv in dry_linux["argv"] for a in argv)
 
 
 # ---- a stoppable command sent as a file is still stopped by its call -------------------------------------------------
 
-def test_a_stoppable_login_command_over_the_limit_runs_and_its_call_still_stops_it(linux, tmp_path):
+@pytest.mark.parametrize("kills", [False, True], ids=["free-shape", "billed-shape-ceiling"])
+def test_a_stoppable_login_command_over_the_limit_runs_and_its_call_still_stops_it(linux, tmp_path, kills):
     """An agent's login-node command stops with its call (Esc): the stop proves its wrapper by the results dir its
-    command line names. Sent as a file, its command line names the file — so it takes that results dir as its process
-    name (`session_shell.process_name`), and the stop still finds, and stops, exactly it."""
+    command line names. Sent as a file, the line names the file — so it carries that results dir as a comment
+    (`session_shell.stop_label`), and the stop still finds, and stops, exactly it. The file is gone once the command
+    has started."""
     sess = session_shell.Session("s1", str(tmp_path / "scratch"))
     key = "0123456789abcdef"
     started = tmp_path / "started"
     cmd = f": {_noise(LIMIT)}\ntouch {shlex.quote(str(started))}\nsleep 60\n"
     wrapped = session_shell.wrap(cmd, sess, result_key=key, stoppable=True)
     w = _Worker()
-    fut = _runner(w).submit(wrapped)
+    fut = _runner(w, kills=kills).submit(wrapped)
     t0 = time.monotonic()
     while not started.exists():
         if fut.done():
@@ -270,13 +278,14 @@ def test_a_stoppable_login_command_over_the_limit_runs_and_its_call_still_stops_
             pytest.fail("the command ended before it started")
         assert time.monotonic() - t0 < 20, "the command never started"
         time.sleep(0.05)
+    assert list(linux.iterdir()) == []                                 # no path left while it runs
     out = subprocess.run(["/bin/bash", "-c", session_shell.stop_command(sess, key)], capture_output=True, text=True,
                          timeout=60)
     verdict = session_shell.stop_verdict(out.stdout)
     assert verdict is not None and verdict[0] == "done", out.stdout + out.stderr
     assert fut.result(timeout=30).returncode != 0
-    assert session_shell.process_name(wrapped) == f"/results/{key}/"
-    assert session_shell.process_name(session_shell.wrap(cmd, sess, result_key=key)) is None   # not stoppable
+    assert session_shell.stop_label(wrapped) == f"/results/{key}/"
+    assert session_shell.stop_label(session_shell.wrap(cmd, sess, result_key=key)) is None   # not stoppable
 
 
 # ---- a campaign's chunks are sized by bytes too --------------------------------------------------------------------
@@ -339,8 +348,7 @@ def test_run_file_runs_on_an_endpoint_where_hpc_bridge_is_not_installed(tmp_path
     source = textwrap.dedent(inspect.getsource(runner.run_file))
     payload = f"{PureSourceTextInspect.identifier}run_file{PureSourceTextInspect._separator}{source}"
     pad = _noise(LIMIT)
-    args = (f"v='{pad}'; echo ${{#v}}", "hpcb-00000000000000ab.sh", 'exec /bin/bash "${TMPDIR:-/tmp}"/hpcb-00000000000000ab.sh',
-            30.0, 100)
+    args = (f"v='{pad}'; echo ${{#v}}", f". {runner.FILE_MARK}", 30.0, 100)
     task = json.dumps({"fn": payload, "args": ComputeSerializer().serialize(args)})
     tmp = tmp_path / "tmp"
     tmp.mkdir()
@@ -351,6 +359,86 @@ def test_run_file_runs_on_an_endpoint_where_hpc_bridge_is_not_installed(tmp_path
     assert p.returncode == 0, p.stderr[-800:]
     assert json.loads(p.stdout.splitlines()[-1]) == [0, f"{len(pad)}\n"]
     assert list(tmp.iterdir()) == []
+
+
+# ---- whatever ends the worker, no file is left, and the same task runs again ----------------------------------------
+
+def _endpoint_task(script: str, command: str) -> str:
+    """The task as the endpoint receives it: run_file's source (PureSourceTextInspect) and its arguments, serialized."""
+    import inspect
+
+    from globus_compute_sdk.serialize import ComputeSerializer
+    from globus_compute_sdk.serialize.concretes import PureSourceTextInspect
+
+    source = textwrap.dedent(inspect.getsource(runner.run_file))
+    payload = f"{PureSourceTextInspect.identifier}run_file{PureSourceTextInspect._separator}{source}"
+    return json.dumps({"fn": payload, "args": ComputeSerializer().serialize((script, command, 120.0, 100))})
+
+
+def _endpoint_worker(tmp_path: Path, task: str, tmp: Path) -> subprocess.Popen:
+    """A worker process of the endpoint's, in a process group of its own (as a block's job is), running `task`."""
+    import globus_compute_sdk
+
+    site = str(Path(globus_compute_sdk.__file__).resolve().parents[1])
+    (tmp_path / "task.json").write_text(task)
+    with open(tmp_path / "task.json") as stdin:
+        return subprocess.Popen([sys.executable, "-I", "-S", "-c", _ENDPOINT, site], stdin=stdin,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=tmp_path,
+                                start_new_session=True, env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin",
+                                                             "TMPDIR": str(tmp)})
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL], ids=["SIGTERM", "SIGKILL"])
+def test_a_worker_killed_mid_command_leaves_no_file_and_the_task_runs_again(tmp_path, sig):
+    """Review round 1, C1: the file was removed only after the command, in run_file's `finally`, which a killed worker
+    never reaches (a block's end TERMs then KILLs its job; a lost worker; a stop). The user's whole script stayed in
+    the shared /tmp, under a name chosen client-side, so the same task run again on that node failed with EEXIST. Now
+    the worker chooses a fresh name, and the file is gone as soon as the command starts."""
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    started, again = tmp_path / "started", tmp_path / "again"
+    script = (f": {_noise(LIMIT)}\ntouch {shlex.quote(str(started))}\n"
+              f"[ -e {shlex.quote(str(again))} ] || sleep 60\necho done\n")
+    task = _endpoint_task(script, f". {runner.FILE_MARK}")
+    p = _endpoint_worker(tmp_path, task, tmp)
+    try:
+        t0 = time.monotonic()
+        while not started.exists():
+            assert p.poll() is None, p.stderr.read()[-800:] if p.stderr else p.returncode
+            assert time.monotonic() - t0 < 30, "the command never started"
+            time.sleep(0.05)
+        assert list(tmp.iterdir()) == []                                # gone once the command started
+        os.killpg(p.pid, sig)                                           # the worker's whole group: its job's end
+        p.wait(timeout=30)
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    assert list(tmp.iterdir()) == []
+    again.touch()
+    q = _endpoint_worker(tmp_path, task, tmp)                           # the same task, on the same node
+    out, err = q.communicate(timeout=60)
+    assert q.returncode == 0, err[-800:]
+    assert json.loads(out.splitlines()[-1]) == [0, "done\n"]
+    assert list(tmp.iterdir()) == []
+
+
+def test_a_bash_env_that_moves_tmpdir_changes_nothing_and_it_runs_once(linux, tmp_path, monkeypatch):
+    """Review round 1, P1 and P2: the line re-derived the file's path from `${TMPDIR:-/tmp}` after the shell had read
+    $BASH_ENV, so a BASH_ENV that exports TMPDIR sent bash elsewhere (rc 127); and it started one more bash, which read
+    $BASH_ENV once more and named the file as `$0`. Now the line carries the path the worker wrote, sourced in the
+    task's own shell: $BASH_ENV is read once and `$0` is bash, as inline."""
+    env = tmp_path / "bash_env"
+    env.write_text(f"export TMPDIR={shlex.quote(str(tmp_path / 'elsewhere'))}\necho bash_env >&2\n")
+    monkeypatch.setenv("BASH_ENV", str(env))
+    w = _Worker()
+    r = _runner(w)
+    small = r.submit('echo "$0"').result(timeout=60)
+    big = r.submit(f": {_noise(LIMIT)}\necho \"$0\"").result(timeout=60)
+    assert len(w.shell_tasks) == 1 and len(w.function_tasks) == 1
+    assert (big.returncode, big.stdout) == (small.returncode, small.stdout) == (0, "/bin/bash\n"), big.stderr[-500:]
+    assert big.stderr.count("bash_env") == small.stderr.count("bash_env") == 1
 
 
 # ---- a real Linux kernel ----------------------------------------------------------------------------------------------

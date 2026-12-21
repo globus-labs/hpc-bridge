@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import math
 import re
-import secrets
 import shlex
 import threading
 import time
@@ -13,7 +12,7 @@ from typing import Any, NamedTuple
 from . import shapes
 from .config import CANARY_TIMEOUT_MAX_S
 from .login import LoginNeededError, login_expired
-from .session_shell import JOB_ID_EXPR, REMAINING_SH, process_name
+from .session_shell import JOB_ID_EXPR, REMAINING_SH, stop_label
 from .sizing import MEASURE_SH, BlockMeasure, parse_measure
 
 
@@ -407,27 +406,37 @@ def _under_ceiling(command: str, ceiling_s: float) -> str:
 # submit_job command over ~50K characters, a run_batch row near MAX_COMMAND, a long run_shell). A script that long goes
 # as a FILE instead (`run_file`); every script under it goes as before.
 ARG_MAX_BYTES = 128 * 1024
+# Where the file route's line names the file: `run_file` puts the file's path there on the worker.
+FILE_MARK = "@@FILE@@"
 
 
-def run_file(script: str, name: str, command: str, walltime: float, snippet_lines: int) -> object:
-    """On the worker, a script too long for one argument (`GlobusRunner.submit`): `script` written to `name` in the
-    worker's temporary directory ($TMPDIR, else /tmp — the same the shell's `${TMPDIR:-/tmp}` names), readable by this
-    user alone, then `command` (which runs that file) run as ShellFunction runs any task's script — the same walltime,
-    output and result. The file is removed once the command is done. It goes as its SOURCE (`submit_function`), so it is
-    self-contained: its imports in its body."""
+def run_file(script: str, command: str, walltime: float, snippet_lines: int) -> object:
+    """On the worker, a script too long for one argument (`GlobusRunner.submit`): `script` written to a file of its own
+    — a fresh name in the worker's temporary directory (mkstemp, readable by this user alone; /tmp where that
+    directory's path would need quoting) — then `command`, with that file's path for FILE_MARK, run as ShellFunction
+    runs any task's script: the same walltime, output and result. `command` sources the file, and bash reads a sourced
+    file whole before it runs it, so the file's first command removes it: once the command starts, no path is left on
+    disk, whatever ends the worker after (a block's end, a lost worker, a stop). Self-contained — its imports in its
+    body — because it goes as its SOURCE (`submit_function`)."""
     import os
+    import re
+    import tempfile
 
     from globus_compute_sdk import ShellFunction
 
-    path = os.path.join(os.environ.get("TMPDIR") or "/tmp", name)  # noqa: S108 - created anew (O_EXCL), 0600
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    tmp = tempfile.gettempdir()
+    fd, path = tempfile.mkstemp(prefix="hpcb-", suffix=".sh",
+                                dir=tmp if re.fullmatch(r"[A-Za-z0-9_./-]+", tmp) else "/tmp")  # noqa: S108
+    mine = os.fstat(fd)
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(os.fsencode(script))   # the bytes `bash -c` would have been handed
-        return ShellFunction("{script}", walltime=walltime, snippet_lines=snippet_lines)(script=command)
-    finally:
+        with os.fdopen(fd, "wb") as f:   # the bytes `bash -c` would have been handed, after the removal (one line)
+            f.write(os.fsencode(f"rm -f -- {path}; {script}"))
+        return ShellFunction("{script}", walltime=walltime, snippet_lines=snippet_lines)(
+            script=command.replace("@@FILE@@", path))
+    finally:   # the command never reached its first line (bash never started): removed here, while it is still ours
         try:
-            os.unlink(path)
+            if os.path.samestat(os.lstat(path), mine):
+                os.unlink(path)
         except OSError:
             pass
 
@@ -1065,14 +1074,13 @@ class GlobusRunner:
         if len(script.encode("utf-8", "surrogatepass")) < ARG_MAX_BYTES:
             return self._tag(self.executor().submit(self._shell(wait), script=script))
         # too long for one argument (#354): the command goes as the task's argument, written to a file on the worker
-        # (`run_file`), and a short line runs that file — under the ceiling where the shape kills at it. A stoppable
-        # command's process still names its results dir (`process_name`), which a stop proves its wrapper by.
-        name = f"hpcb-{secrets.token_hex(8)}.sh"
-        run = f'/bin/bash "${{TMPDIR:-/tmp}}/{name}"'
-        run = f"exec -a {shlex.quote(label)} {run}" if (label := process_name(command)) is not None else f"exec {run}"
+        # (`run_file`), and a short line sources that file in the task's own shell — under the ceiling where the shape
+        # kills at it. A stoppable command's line still names its results dir (`stop_label`, a comment), which a stop
+        # proves its wrapper by.
+        run = f". {FILE_MARK}" + (f"  # {label}" if (label := stop_label(command)) is not None else "")
         if self.kills_at_ceiling:
             run = _under_ceiling(run, self.walltime)
-        return self.submit_function(run_file, command, name, run, float(max(1, math.ceil(wait))), SNIPPET_LINES)
+        return self.submit_function(run_file, command, run, float(max(1, math.ceil(wait))), SNIPPET_LINES)
 
     def _shell(self, walltime: float) -> Any:
         """This runner's shell function for tasks that run up to `walltime`, built once: the SDK's Executor registers a

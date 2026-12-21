@@ -400,10 +400,11 @@ _STOP_HEAD = ("printf '%s\\n' \"$$\" >| @@SD@@/results/@@KEY@@/pid 2>/dev/null\n
 _STOP_KEY_LINE = re.compile(r"^export __hb_stopkey=([A-Za-z0-9_-]{1,64})$", re.M)
 
 
-def process_name(command: str) -> str | None:
-    """The name the process that runs `command` takes when the command is too long to be its own command line (sent as
-    a file, runner.submit: its command line names the file): for a stoppable command, its results dir as its command
-    line would have named it (`/results/<key>/`), by which `stop_command` proves its wrapper; None for any other."""
+def stop_label(command: str) -> str | None:
+    """What the command line of the shell that runs `command` must still carry when the command is too long to be on it
+    (sent as a file, runner.submit: the line names the file, and carries this as a comment): for a stoppable command,
+    its results dir as its own text would have named it (`/results/<key>/`), by which `stop_command` proves its
+    wrapper; None for any other."""
     m = _STOP_KEY_LINE.search(command)
     return f"/results/{m.group(1)}/" if m else None
 

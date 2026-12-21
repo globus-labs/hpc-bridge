@@ -76,11 +76,13 @@ installed plugin only when that version changes); git tags mark releases.
   exec, before any of it ran, with a bare "Argument list too long": a campaign chunk of 8 rows of an 8 KB command, a
   submit_job command over ~50K characters ("job.sh could not be written", though `MAX_COMMAND` allows 65,536), a
   run_batch row at `MAX_COMMAND` with a long field, a run_shell command over ~94 KB → a script of 128 KiB or more goes
-  as the task's argument instead, written on the worker to a file of its own in `$TMPDIR` (else `/tmp`; 0600, removed
-  once the command is done), and a short line runs that file — under the ceiling's `timeout` on a billed shape, as
-  before. The output, exit code and walltime are ShellFunction's own. Every script under 128 KiB goes exactly as
-  before. An agent's login-node command sent this way still stops with its call: its process takes its results dir as
-  its name (`exec -a`), which the stop proves its wrapper by. No cap changed (`MAX_COMMAND`, `CHUNK_MAX`,
+  as the task's argument instead. On the worker it is written to a file of the worker's own choosing (a fresh 0600
+  name in its temporary directory), and a short line sources that file in the task's own shell — under the ceiling's
+  `timeout` on a billed shape, as before. The file's first command removes it (bash reads a sourced file whole first),
+  so once the command starts no path is left on disk, whatever ends the worker after, and a task run again meets no
+  old file. The output, exit code, walltime, `$0` and `$BASH_ENV` are as inline. Every script under 128 KiB goes
+  exactly as before. An agent's login-node command sent this way still stops with its call: its line carries its
+  results dir as a comment, which the stop proves its wrapper by. No cap changed (`MAX_COMMAND`, `CHUNK_MAX`,
   `MAX_REQUIREMENTS` all fit now). Campaign chunks are sized by bytes too: the SDK sends one admission pass's tasks as
   one submission, which Globus Compute refuses past 10 MB, and chunks can now be megabytes, so a pass sends at most
   2 MiB of scripts (`pool.PASS_MAX_BYTES`). A chunk over what is left gives its last rows back to the backlog, and the
