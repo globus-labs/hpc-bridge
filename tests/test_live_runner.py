@@ -2733,14 +2733,16 @@ async def _facility_block(monkeypatch, clock: list[float], walltime: str):
     return app
 
 
-@pytest.mark.parametrize(("unit", "worst", "walltime"), [("SU", 0.25, "00:15:00"),       # Anvil, 1 core: 13x
-                                                         ("GPU-hours", 0.09, "00:05:00")])  # Delta, 1 GPU: 4.3x
+# the worst cases count the 3 min a facility may bill past each walltime (the charge allowance)
+@pytest.mark.parametrize(("unit", "worst", "walltime"), [("SU", 0.3, "00:15:00"),        # Anvil, 1 core: 13x
+                                                         ("GPU-hours", 0.14, "00:05:00")])  # Delta, 1 GPU: 4.3x
 async def test_a_facility_blocks_meter_counts_the_time_its_stop_left_once(monkeypatch, unit, worst, walltime):
     """Red on f0d38fd: the meter of a facility route read twice the block's walltime less the 11.5 s it had run —
     0.4968 SU on Anvil (bill 0.0383, worst case 0.25) and 0.1635 GPU-hours on Delta (bill 0.0378, worst case 0.09).
     The stop's session_spend already counts the block to the latest end the stop named (warmth._leave_block banks it),
-    and the runner added that tail (its `left_bound_h`) a second time. Counted once, the figure is the block's walltime: an
-    upper bound (the facility's idle window is unknown), never under the bill and never over the worst case."""
+    and the runner added that tail (its `left_bound_h`) a second time. Counted once, the figure is the block's walltime
+    and the 3 min a facility may bill past it: an upper bound (the facility's idle window is unknown), never under the
+    bill and never over the worst case."""
     from hpc_bridge import server
 
     clock = [100000.0]
@@ -2750,7 +2752,7 @@ async def test_a_facility_blocks_meter_counts_the_time_its_stop_left_once(monkey
     st = await server._stop_endpoint(app)
     assert st.status == "draining" and st.block_job_id == "22000001"
     r = _runs()
-    wall_h = int(walltime[3:5]) / 60
+    wall_h = (int(walltime[3:5]) + 3) / 60               # its walltime and the charge allowance
     price = r.Price(unit=unit, worst=worst, node_hours=worst, nodes=1)   # 1 node × 1 core (or GPU): 1 unit an hour
     blk = r.Block(facility="anvil", route="facility", scheduler="slurm", job="22000001", price=price)
     meter = r._hpcb(r.Billed(), app, st, blk, True)

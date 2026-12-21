@@ -57,6 +57,25 @@ installed plugin only when that version changes); git tags mark releases.
   each swarm once, and says `status()` lists swarms.
 
 ### Changed
+- **Every worst case counts each billed job 3 minutes past its walltime: a facility may bill past it** (the user's
+  decision of 2026-12-20: flat, at every facility, never a registry field; vault `Modules/resources.md`, `terms.md`,
+  `jobs.md`, `meter.md`, `pool.md`, `handoff.md`, `swarm.md`, `warmth.md`, `batch.md`, `models.md`,
+  `Concepts/Cost control.md`; proof `tests/test_charge_allowance.py`, one test per path, and the figures pinned across
+  the unit tier). ALCF bills a job from its start to its end, and an observed 20-minute job was charged 21 min 13 s: the
+  terms' "nodes × walltime" understated it. Old → new: every worst case was its walltime (or the queue's minimum) →
+  its walltime and 3 min (`resources.CHARGE_ALLOWANCE_MIN`, `billed_hours`), never below the minimum, in every figure
+  and every check against one — a compute block's terms (`max_node_hours`, `max_charge`: "at most 1.05 node-hours: the
+  walltime and 3 min a facility may bill past it", said once), a block's admission into an envelope, submit_job's terms
+  and every array task, an adopted job, the meter's committed (a ledger job's and every job hpc-bridge did not start),
+  so the envelope proposal, `HPC_BRIDGE_ENVELOPE_MAX`, `status()` and the dashboard's "held against your caps"; a
+  campaign's and an export_handoff's pool (each block may bill 3 min past its end, so a slot's hours bill at most
+  max(life + 3 min, minimum) ÷ life of them — **on SSH, where a pool block may idle out after 120 s, a campaign's worst
+  case is about 2.4× what it was**: 488.4 for 2 blocks at 4 an hour over a day, where it read 200); a swarm's terms, its
+  cap check and the confirm screen; the session spend's walltime bounds (a block a facility stop leaves busy, or with no
+  idle window known, is banked to its walltime and 3 min; a batch's switch banks the old block's rest and 3 min). What
+  a job has billed — the meter's charged, the session's running clock — is the time it ran, unchanged. The steward live
+  check (`agentic/steward_live_check.py`) prices its plan the same way and keeps its 1.0 SU cap, so its default
+  personal plan (1.20 SU) and any pool test (1.40 SU alone) are refused until the cap is raised or the plan cut.
 - **The spend yes is the conversation's, for every harness** (the user's ruling of 2026-12-20; vault `Planned/Agent
   swarms.md` §5, `Modules/agents.md`, `jobs.md`; proof `tests/test_agent_identity.py`, `tests/test_swarm_phase2.py`,
   `tests/test_swarm_phase2_r1.py`). Old → new: one agent's yes on a block or a budget envelope never covered another

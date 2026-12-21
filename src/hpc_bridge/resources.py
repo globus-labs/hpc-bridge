@@ -825,6 +825,46 @@ def pbs_wire(uec: Mapping[str, Any], size: Size, shape: PartitionShape | None) -
 
 # ---- the terms and the cost ------------------------------------------------------------------------------------------
 
+# A facility may bill a job past its walltime: ALCF bills a job from its start to its end, and the end can come after
+# the walltime (an observed 20-minute job charged 21 min 13 s). So every worst case hpc-bridge states or enforces counts
+# each billed job this much past its walltime — flat, at every facility, on every scheduler (the user's decision of
+# 2026-12-20). What a job has billed (the meter's charged, the session's clock) is the time it ran, and does not change.
+CHARGE_ALLOWANCE_MIN = 3
+CHARGE_ALLOWANCE_S = CHARGE_ALLOWANCE_MIN * 60.0
+ALLOWANCE_WORDS = f"{CHARGE_ALLOWANCE_MIN} min a facility may bill past it"
+
+
+def bill_bound_s(walltime_s: float) -> float:
+    """The most one job with `walltime_s` seconds of walltime can bill, in seconds: the walltime plus
+    CHARGE_ALLOWANCE_S."""
+    return float(walltime_s) + CHARGE_ALLOWANCE_S
+
+
+def billed_hours(walltime_s: float, min_charge_h: float | None = None) -> float:
+    """The most one job with `walltime_s` seconds of walltime can be charged for, in hours: its walltime plus the charge
+    allowance (`bill_bound_s`), never below the queue's minimum charge."""
+    return max(bill_bound_s(walltime_s) / 3600, float(min_charge_h or 0.0))
+
+
+def span(seconds: float) -> str:
+    """A duration as the terms say it: `1 h`, `1 h 30 min`, `20 min`, `45 s`."""
+    s = max(0, round(float(seconds)))
+    h, rest = divmod(s, 3600)
+    m, sec = divmod(rest, 60)
+    out = [f"{h} h"] * bool(h) + [f"{m} min"] * bool(m) + [f"{sec} s"] * bool(sec)
+    return " ".join(out) or "0 s"
+
+
+def hours_words(walltime_s: float, min_charge_h: float | None = None) -> str:
+    """How `billed_hours` is reached, as a basis says it: "(1 h walltime + 3 min a facility may bill past it)" — or,
+    where the queue's minimum charge is more, "2 h (the queue's minimum charge, more than 1 h walltime + 3 min a
+    facility may bill past it)"."""
+    said = f"{span(walltime_s)} walltime + {ALLOWANCE_WORDS}"
+    if min_charge_h and float(min_charge_h) * 3600 > bill_bound_s(walltime_s):
+        return f"{span(float(min_charge_h) * 3600)} (the queue's minimum charge, more than {said})"
+    return f"({said})"
+
+
 def _hours(walltime_s: float) -> str:
     h = walltime_s / 3600
     return f"{h:.2f}".rstrip("0").rstrip(".") + " h"

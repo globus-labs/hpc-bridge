@@ -207,4 +207,4 @@ async def test_a_pbs_queue_with_no_charge_weights_is_counted_in_node_hours(tmp_p
     w = pbs_world(tmp_path, partitions=(debug,))
     t = (await _ask(w, agents=2, walltime="00:20:00", queue="debug")).terms
     assert (t.unit, t.rate) == ("node-hours", 1.0), t                          # not 208 "billing units" a node-hour
-    assert abs(t.worst_case - 2 * 20 / 60) < 1e-3 and "1 per node-hour" in t.basis, t
+    assert abs(t.worst_case - 2 * 23 / 60) < 1e-3 and "1 per node-hour" in t.basis, t   # 20 min + 3

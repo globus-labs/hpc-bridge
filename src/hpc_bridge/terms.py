@@ -125,7 +125,9 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         secs = size.walltime_s
         walltime = _hhmmss(secs) if secs else None
         walltime_source = "default" if secs else None   # the facility's own line (walltime= is refused over it)
-    cost = resources.charge(size, shape, secs) if nodes is not None else None
+    # the most it can bill runs past the walltime by the charge allowance (a facility may bill a job past it)
+    billed = resources.bill_bound_s(secs) if secs > 0 else 0
+    cost = resources.charge(size, shape, billed) if nodes is not None else None
     # the cost in the allocation's own unit where the registry states one for this partition's kind (Delta's GPU-hours,
     # billing ÷ 1000); else billing units — or, on a facility stating no allocation units, the allocation listing's
     # unit (Anvil's SU, which a billing unit is there). So a registry unit's name on a charge always means the terms
@@ -152,8 +154,9 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         account_required=bool(getattr(app.facility, "account_required", False)),
         account_hint=origin.account_hint if origin is not None else None,
         nodes=nodes, walltime=walltime, walltime_source=walltime_source,
-        # node-hours (the session spend's unit) up to the cent, never under the hours a block can hold
-        max_node_hours=resources.cents_up(nodes * secs / 3600) if nodes is not None and secs > 0 else None,
+        # node-hours (the session spend's unit) up to the cent, never under the hours a block can bill: its walltime
+        # and the charge allowance past it
+        max_node_hours=resources.cents_up(nodes * billed / 3600) if nodes is not None and secs > 0 else None,
         compute_only=not _has_login_shape(app),
         whole_node=size.whole_node, cores_per_node=size.cores, memory_gb=size.memory_gb,
         memory_default=size.memory_default,

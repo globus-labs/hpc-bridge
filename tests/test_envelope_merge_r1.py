@@ -80,12 +80,13 @@ async def test_the_ceiling_counts_a_hand_submits_jobs_before_any_later_tick(worl
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "60")
     first = await _confirmed(world.app, command="sleep 60", partition="main", envelope={"cap": 10})
     eid = first.envelope.envelope_id
-    script = _hand_script(world, "#!/bin/bash\n#SBATCH -t 10:00:00\n#SBATCH -p main\nsleep 300\n")   # 10 h × 4 = 40
+    # 10 h × 4 = 40, and 4 × the 3 min a facility may bill past the walltime: 40.2
+    script = _hand_script(world, "#!/bin/bash\n#SBATCH -t 10:00:00\n#SBATCH -p main\nsleep 300\n")
     await server._run_shell(world.app, f"sbatch {script}", shape="login", agent_call=True, confirm_spend=True)
     held = jobs.envelope_info(world.app, world.app.ledger.envelope(eid))
-    assert held.committed + held.spent == pytest.approx(44.0), held
-    assert jobs._over_ceiling(world.app, [""], "billing units", 20.0) is not None    # 44 + 20 > 60
-    assert jobs._over_ceiling(world.app, [""], "billing units", 16.0) is None        # 44 + 16 = 60
+    assert held.committed + held.spent == pytest.approx(44.4), held                  # 4.2 + 40.2
+    assert jobs._over_ceiling(world.app, [""], "billing units", 20.0) is not None    # 44.4 + 20 > 60
+    assert jobs._over_ceiling(world.app, [""], "billing units", 15.6) is None        # 44.4 + 15.6 = 60
     with pytest.raises(EnvelopeCeiling):   # the transaction's own check: the same count
         world.app.ledger.add_envelope("env-0000000000aa", facility=jobs.facility_key(world.app), account=None,
                                       unit="billing units", cap=20.0, deadline=time.time() + 3600,
@@ -164,7 +165,7 @@ async def test_a_held_job_in_another_unit_is_never_added_to_a_proposal(mixed):
     assert "exclude_jobs" in notice, notice
     assert mixed.sched.calls("qsub") == []
     out = await _submit(mixed.app, command="sleep 60", partition="workq", exclude_jobs=[native])
-    assert out.phase == "needs_confirmation" and out.envelope.cap == pytest.approx(64.0), out
+    assert out.phase == "needs_confirmation" and out.envelope.cap == pytest.approx(67.2), out   # 64 × 1.05 h
 
 
 async def test_a_job_in_another_unit_found_after_the_envelope_opened_admits_nothing(mixed):
@@ -192,8 +193,8 @@ async def test_a_hand_qsub_on_a_queue_with_no_weights_is_adopted_in_node_hours(n
     out = await server._run_shell(nh.app, f"qsub {_qsub_script(nh, '1:ncpus=64')}", shape="login", agent_call=True,
                                   confirm_spend=True)
     row = next(j for j in nh.app.ledger.jobs(envelope_id=eid) if j.get("source") == "adopt")
-    assert row["worst_case"] == pytest.approx(1.0) and row["rate"] == pytest.approx(1.0), row
-    assert "at most 1 node-hours" in (out.notice or "") and "billing units" not in (out.notice or ""), out.notice
+    assert row["worst_case"] == pytest.approx(1.05) and row["rate"] == pytest.approx(1.0), row   # 1 h + 3 min
+    assert "at most 1.05 node-hours" in (out.notice or "") and "billing units" not in (out.notice or ""), out.notice
     assert (nh.app.ledger.envelope(eid) or {})["state"] == "open"
 
 
@@ -201,10 +202,10 @@ async def test_submit_job_adopt_on_a_queue_with_no_weights_counts_node_hours(nh)
     await _confirmed(nh.app, command="sleep 60", partition="workq", envelope={"cap": 10})
     native = nh.sched.add_job(name="mine", state="PENDING", timelimit_min=60, queue="workq", ncpus=64, nodes=2)
     ask = await _submit(nh.app, adopt=native)
-    assert ask.phase == "needs_confirmation" and "at most 2 node-hours" in (ask.notice or ""), ask
+    assert ask.phase == "needs_confirmation" and "at most 2.1 node-hours" in (ask.notice or ""), ask
     out = await _submit(nh.app, adopt=native, confirm_spend=True)
-    assert out.phase == "queued" and out.job.worst_case == pytest.approx(2.0), out
-    assert "at most 2 node-hours" in (out.notice or ""), out.notice
+    assert out.phase == "queued" and out.job.worst_case == pytest.approx(2.1), out
+    assert "at most 2.1 node-hours" in (out.notice or ""), out.notice
 
 
 async def test_a_hand_job_in_another_unit_is_not_adopted_and_admits_nothing_more(mixed):

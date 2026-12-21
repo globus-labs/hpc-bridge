@@ -1294,7 +1294,7 @@ async def test_an_unconfirmed_teardown_banks_a_block_with_a_lost_command_as_one_
         assert warmth._work_on_block(app, "compute", rt)
         assert (await server._teardown_endpoint(app)).status == "down"
         banked[lost] = cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app)
-    assert banked[False] == pytest.approx(7200, abs=2), banked       # to its walltime's end: "busy"
+    assert banked[False] == pytest.approx(7380, abs=2), banked       # to its walltime's end + 3 min: "busy"
     assert banked[True] == pytest.approx(banked[False], abs=2), banked
 
 

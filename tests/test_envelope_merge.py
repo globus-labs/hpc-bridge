@@ -20,6 +20,9 @@ from tests.test_batch_phase2a import PREEMPT, SLICED, WHOLE, _app, _confirmed, _
 _BASH = shutil.which("bash")
 pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
 
+# the charge allowance, in hours: a facility may bill each job 3 min past its end (resources.CHARGE_ALLOWANCE_S)
+_ALLOW_H = 3 / 60
+
 PLAIN = PartitionShape(name="plain", kind="whole_node", cores=4)                             # no charge weights
 THIRDS = PartitionShape(name="thirds", kind="whole_node", cores=4, billing={"cpu": 0.333})   # 1.332 an hour
 PLAINQ = PartitionShape(name="plainq", kind="whole_node", cores=4)                           # a PBS queue, no weights
@@ -58,11 +61,12 @@ def _bypass(sched, **kw):
 async def test_jobs_first_call_proposes_the_job_alone_and_the_yes_opens_at_that_cap(world):
     out = await _submit(world.app, command="sleep 60")
     assert out.phase == "needs_confirmation" and out.reason == "envelope_needed", out
-    assert out.envelope.state == "proposed" and out.envelope.cap == pytest.approx(4.0), out.envelope
+    # 4 an hour × (1 h + the 3 min a facility may bill past it)
+    assert out.envelope.state == "proposed" and out.envelope.cap == pytest.approx(4.2), out.envelope
     assert "needs the user's yes" in (out.notice or ""), out.notice
     assert world.sched.calls("sbatch") == []
     yes = await _submit(world.app, command="sleep 60", confirm_spend=True)
-    assert yes.phase in ("queued", "running") and yes.envelope.cap == pytest.approx(4.0), yes
+    assert yes.phase in ("queued", "running") and yes.envelope.cap == pytest.approx(4.2), yes
 
 
 async def test_campaign_first_call_proposes_the_pool_alone_and_the_yes_opens_at_that_cap(camp):
@@ -77,8 +81,9 @@ async def test_campaign_first_call_proposes_the_pool_alone_and_the_yes_opens_at_
 async def test_jobs_proposal_counts_what_is_held_and_a_minute_of_its_running(world):
     _bypass(world.sched)
     out = await _submit(world.app, command="sleep 60")
-    # held 4 (its hour) + the job's 4 + a minute of the running job's billing (4 × 60 ÷ 3600), rounded up
-    assert out.envelope.cap == pytest.approx(8.07), out.envelope
+    # held 4.2 (its hour and the 3 min allowance) + the job's 4.2 + a minute of the running job's billing (4 × 60 ÷
+    # 3600), rounded up
+    assert out.envelope.cap == pytest.approx(8.47), out.envelope
     assert "Already held on this facility and account" in (out.notice or ""), out.notice
     assert "exclude_jobs" in (out.notice or ""), out.notice
 
@@ -89,7 +94,7 @@ async def test_campaign_proposal_counts_what_is_held_and_a_minute_of_its_running
     the yes's). Higher by 0.07 here, never lower."""
     _bypass(camp.sched)
     out = await _camp(camp.app)
-    assert out.envelope.cap == pytest.approx(out.terms.worst_case + 4 + 0.07, abs=0.011), (out.envelope, out.terms)
+    assert out.envelope.cap == pytest.approx(out.terms.worst_case + 4.2 + 0.07, abs=0.011), (out.envelope, out.terms)
     assert "Already held on this facility and account" in (out.notice or ""), out.notice
     assert "pass exclude_jobs" in (out.notice or ""), out.notice    # open_campaign takes it too (review round 2)
 
@@ -196,7 +201,7 @@ async def test_jobs_a_dead_sessions_envelope_is_offered_again_and_the_yes_rebind
     asked = await _submit(app2, command="sleep 61")
     assert asked.phase == "needs_confirmation" and asked.reason == "envelope_new_session", asked
     assert "approved in an earlier session" in (asked.notice or ""), asked.notice
-    assert "6 of 10 billing units left" in (asked.notice or ""), asked.notice
+    assert "5.8 of 10 billing units left" in (asked.notice or ""), asked.notice
     yes = await _submit(app2, command="sleep 61", confirm_spend=True)
     assert yes.phase in ("queued", "running") and yes.envelope.owned, yes
     assert app2.ledger.envelope(out.envelope.envelope_id)["approved_by"] == app2.session_token
@@ -227,24 +232,26 @@ def test_the_pools_worst_case_on_the_slices_cases():
     on probe p5, 248 (62 h a slot) without its drain_period; AFTER, the handoff's own bound, drain-aware: 11,568 (1,440
     blocks of 60 s each billed the 2 h minimum, and the one straddling the deadline its 12 h) and 144 (36 h a slot:
     blocks of at least 2 h bill their runs, 24 h of them, plus the last one's 12 h). Never below the simulated cycle
-    (`test_one_worst_case_never_below_the_cycle`)."""
+    (`test_one_worst_case_never_below_the_cycle`). With the charge allowance (3 min a facility may bill each block past
+    its end, 2026-12-20): 11,568.2 (the straddling block 12.05 h) and 146.6 (a 2 h block bills at most 2.05 h: 24 h ×
+    1.025, plus 12.05)."""
     from hpc_bridge import pool
 
     # probe p5: 1 block of 12 h, a 2 h idle release, drain_period 60, a 2 h minimum, 24 h, 4 an hour
     p5 = pool.worst_case(max_blocks=1, rate=4.0, walltime_s=12 * 3600, idle_s=7200, min_charge_h=2.0,
                          horizon_s=24 * 3600, drain_s=60, after=1)
-    assert p5 == pytest.approx(11_568.0)
+    assert p5 == pytest.approx(11_568.2)
     # the same with no drain_period (review round 2's example)
     nodrain = pool.worst_case(max_blocks=1, rate=4.0, walltime_s=12 * 3600, idle_s=7200, min_charge_h=2.0,
                               horizon_s=24 * 3600, after=1)
-    assert nodrain == pytest.approx(144.0)
+    assert nodrain == pytest.approx(146.6)
 
 
 def test_the_handoffs_worst_case_on_the_slices_case(tmp_path):
     from tests.test_spend_honesty import _WIRE, _handoff_terms
 
     t = _handoff_terms(tmp_path, {**_WIRE, "drain_period": 60})
-    assert t.worst_case == pytest.approx(11_568.0), (t.worst_case, t.basis)
+    assert t.worst_case == pytest.approx(11_568.2), (t.worst_case, t.basis)
     assert "drain_period" in t.basis and "120×" in t.basis, t.basis
 
 
@@ -256,19 +263,21 @@ def _cycle_max(*, life_s: int, wall_s: int, step_s: int, horizon_s: int, min_cha
     assert life_s % step_s == 0 and wall_s % step_s == 0 and horizon_s % step_s == 0
     lives = [k // step_s for k in range(life_s, wall_s + 1, step_s)]
     slots = horizon_s // step_s
-    tail = (after - 1) * max(wall_s / 3600, min_charge_h)
+    tail = (after - 1) * max(wall_s / 3600 + _ALLOW_H, min_charge_h)
     best = [0.0] * slots                    # best[t]: the most a slot bills from a block starting at step t
-    for t in range(slots - 1, -1, -1):
-        best[t] = max(max(n * step_s / 3600, min_charge_h) + (best[t + n] if t + n < slots else tail) for n in lives)
+    for t in range(slots - 1, -1, -1):      # each block bills its life and the allowance past its end, or the minimum
+        best[t] = max(max(n * step_s / 3600 + _ALLOW_H, min_charge_h) + (best[t + n] if t + n < slots else tail)
+                      for n in lives)
     return best[0]
 
 
 def _handoffs_own(*, walltime_s, idle_s, drain_s, min_charge_h, horizon_s, after) -> float:
     """The handoff's bound before PR A, `hours × max(1, minimum ÷ life) + max(walltime, minimum)` a slot, with
-    drain_period counted in the life (review 2026-12 #3) and `after` blocks at the end."""
+    drain_period counted in the life (review 2026-12 #3) and `after` blocks at the end — and, since 2026-12-20, the
+    charge allowance on every block: `hours × max(life + A, minimum) ÷ life + after × max(walltime + A, minimum)`."""
     life_h = min(idle_s, drain_s or walltime_s, walltime_s) / 3600
-    factor = max(1.0, min_charge_h / life_h) if min_charge_h else 1.0
-    return horizon_s / 3600 * factor + after * max(walltime_s / 3600, min_charge_h)
+    factor = max(life_h + _ALLOW_H, min_charge_h) / life_h
+    return horizon_s / 3600 * factor + after * max(walltime_s / 3600 + _ALLOW_H, min_charge_h)
 
 
 @pytest.mark.parametrize("wall,idle,drain,mc,horizon,after,step", [
@@ -296,8 +305,9 @@ def test_one_worst_case_never_below_the_cycle(wall, idle, drain, mc, horizon, af
     truth = _cycle_max(life_s=life, wall_s=wall, step_s=step, horizon_s=horizon, min_charge_h=mc, after=after)
     assert got >= truth - 1e-9, (got, truth)
     n = math.ceil(horizon / life) + after
-    round2 = (min(n * max(mc, wall / 3600), horizon / 3600 + after * wall / 3600 + n * mc) if mc
-              else horizon / 3600 + after * wall / 3600)
+    # round 2's bound with each block's allowance: n × max(minimum, walltime + A), or every run, the last `after`
+    # walltimes and n × (minimum + A)
+    round2 = min(n * max(mc, wall / 3600 + _ALLOW_H), horizon / 3600 + after * wall / 3600 + n * (mc + _ALLOW_H))
     assert got <= round2 + 1e-9, (got, round2)
 
 
@@ -438,9 +448,9 @@ async def test_an_envelope_held_past_its_cap_counts_what_it_holds_against_the_ce
     and the excess was room another session could open; AFTER an envelope counts its cap or what it holds, if more."""
     from hpc_bridge import jobs
 
-    out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})   # holds 4
+    out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})   # holds 4.2 (1 h + 3 min)
     eid = out.envelope.envelope_id
-    world.app.ledger.reserve_job(eid, "job-0000000000ad", session="s", worst_case=26.0, source="adopt",
+    world.app.ledger.reserve_job(eid, "job-0000000000ad", session="s", worst_case=25.8, source="adopt",
                                  ignore_owner=True)                       # held past its cap of 10: 30
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "35")
     assert jobs._over_ceiling(world.app, [""], "billing units", 10.0) is not None   # 30 + 10 > 35 (caps alone: 20)

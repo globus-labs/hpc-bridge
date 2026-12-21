@@ -8,6 +8,7 @@ import time
 from collections.abc import Collection
 
 from ..context import AppCtx, LeftBlock, Rejection, SentCheck, _left_state
+from ..resources import ALLOWANCE_WORDS
 from ..terms import queue_word
 from .phrases import _PARSL_NAME_NOTE, _clock_time, _partition_account, _scheduler_cmds, _skipped_end, _wall_clock
 
@@ -171,10 +172,12 @@ def _stop_down_notice(app: AppCtx, detail: str, *, rejected: Rejection | None,
     return out + "." + _STOP_ONLINE
 
 
+# (a walltime bound of ours counts the charge allowance a facility may bill past it: warmth._bill_end; an earlier
+# session's block is named from its record, its walltime's end alone)
 _UNTIL_WHY = {
     "idle": "",
-    "walltime": " (its walltime: the facility's idle window is unknown here)",
-    "busy": " (its walltime: work of ours may still be running on it)",
+    "walltime": f" (its walltime and the {ALLOWANCE_WORDS}: the facility's idle window is unknown here)",
+    "busy": f" (its walltime and the {ALLOWANCE_WORDS}: work of ours may still be running on it)",
     "earlier": " (its walltime: when the earlier session last used it is unknown here)",
 }
 

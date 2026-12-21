@@ -281,5 +281,7 @@ async def test_an_ssh_handoff_is_unchanged(tmp_path):
     out = await _export(app, {"partition": "main", "walltime": "00:10:00", "max_blocks": 2})
     assert out.phase == "needs_confirmation" and out.terms.min_blocks == 0, out
     t = out.terms
-    assert t.worst_case == pytest.approx(2 * t.rate * (24 + 10 / 60), abs=1e-4), t
+    # each block may bill 3 min past its end: one that idles out after its 10 min bills 13, so the day bills at most
+    # 1.3× its hours, and the last block its 10 min and 3
+    assert t.worst_case == pytest.approx(2 * t.rate * (24 * 1.3 + 13 / 60), abs=1e-4), t
     assert "last result" not in t.basis, t.basis

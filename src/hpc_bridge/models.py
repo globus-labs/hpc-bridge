@@ -406,7 +406,9 @@ class BlockTerms(BaseModel):
     nodes: int | None = 1                   # None: not sent — the facility's own default size
     walltime: str | None = None             # HH:MM:SS (Slurm's D-HH:MM:SS too); None: the facility's own default
     walltime_source: WalltimeSource | None = None   # where it came from; None with no walltime sent
-    max_node_hours: float | None = None     # nodes × walltime in hours: what this one block can bill at most
+    # nodes × (walltime + the charge allowance a facility may bill past it: resources.CHARGE_ALLOWANCE_MIN), in hours:
+    # what this one block can bill at most
+    max_node_hours: float | None = None
     compute_only: bool = False              # a facility endpoint: no free login shape, every command bills
     # The block's slice of each node (hpc_bridge.resources): whole nodes (True), a slice (False), or not known (None:
     # the facility's own default); cores, memory and GPUs per node where they are known; and where the size came from.
@@ -436,8 +438,9 @@ class BlockTerms(BaseModel):
     # The most this block can be charged, where the partition's billing weights are known (Slurm TRESBillingWeights):
     # `max_charge` in `charge_unit` — the allocation's own unit where the registry states one for the partition's kind
     # (AllocationUnits: Delta's GPU-hours, billing ÷ 1000, the billing said in the basis), else the facility's
-    # allocation listing's units (e.g. SU), else "billing units" — and how it is reached ("8 cores × 0.5 h"). A size
-    # the facility decides is costed as a whole node: never understated.
+    # allocation listing's units (e.g. SU), else "billing units" — and how it is reached ("8 cores × 0.55 h": the
+    # walltime and the charge allowance, as `max_node_hours`). A size the facility decides is costed as a whole node:
+    # never understated.
     max_charge: float | None = None
     charge_basis: str | None = None
     # batch row sizing: the block was derived from a batch's rows ("4 rows at once × (2 CPUs, 1.5 GB) + 1 CPU for
@@ -488,8 +491,9 @@ class JobInfo(BaseModel):
     """One job of an envelope, as the ledger and the latest meter reading have it. `state`: the scheduler's own word
     (PENDING, RUNNING, COMPLETED, FAILED, CANCELLED, TIMEOUT, …; HELD for a hand submit held for its adoption).
     `charged`: what it has billed (billing TRES × elapsed, never below the queue's minimum), `committed`: the most it
-    can still bill (a running job's remaining walltime, a queued one's full walltime), both in `unit`. `meter_source`:
-    sacct | qstat (read), squeue (sacct did not list it: held at its full walltime), missing (neither did: the same),
+    can still bill (a running job's remaining walltime, a queued one's full walltime, each with the charge allowance a
+    facility may bill past it), both in `unit`. `meter_source`: sacct | qstat (read), squeue (sacct did not list it:
+    held at its worst case), missing (neither did: the same),
     times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
     its walltime), unlisted (a job its cancel found the scheduler lists no more, with nothing in the accounting yet:
     state ENDED — whether the cancel or the job itself ended it is not known —, held as last read, or at its worst case
@@ -527,9 +531,10 @@ class JobInfo(BaseModel):
 
 class JobTerms(BaseModel):
     """What a job (or an array) will receive and can bill — the spend question's terms, and the receipt of the call that
-    submitted it. `worst_case` = tasks × rate × max(walltime, the queue's minimum charge): every task of an array, never
-    the throttle's few. `binds`: the honest limit — what the envelope can and cannot bind. `site_backstop`: "none"
-    unless the user named one (an sbank suballocation, a Slurm GrpTRESMins)."""
+    submitted it. `worst_case` = tasks × rate × max(walltime + the charge allowance, the queue's minimum charge)
+    (resources.billed_hours): every task of an array, never the throttle's few. `binds`: the honest limit — what the
+    envelope can and cannot bind. `site_backstop`: "none" unless the user named one (an sbank suballocation, a Slurm
+    GrpTRESMins)."""
 
     facility: str | None = None
     scheduler: str = "slurm"
@@ -1175,10 +1180,11 @@ class CampaignPool(BaseModel):
 
 class CampaignTerms(BaseModel):
     """What a campaign's pool may start and bill: the spend question's terms, and the receipt of the yes.
-    `worst_case` = max_blocks × rate × (hours to the deadline × max(1, min_charge ÷ min(idle, drain_period,
-    walltime)) + after × max(walltime, min_charge)): blocks back to back until the deadline, each charged at least the
-    queue's minimum, plus the one straddling it (`after` 1; 2 on PBS and facility endpoints, which no --deadline
-    reaches). `binds`: what the envelope can and cannot bind."""
+    `worst_case` = max_blocks × rate × (hours to the deadline × max(life + A, min_charge) ÷ life + after ×
+    max(walltime + A, min_charge)), life = min(idle, drain_period, walltime) and A the charge allowance a facility may
+    bill each block past its end (resources.CHARGE_ALLOWANCE_MIN): blocks back to back until the deadline, each charged
+    at least the queue's minimum, plus the one straddling it (`after` 1; 2 on PBS and facility endpoints, which no
+    --deadline reaches) — `pool.worst_case`. `binds`: what the envelope can and cannot bind."""
 
     facility: str | None = None
     scheduler: str = "slurm"
@@ -1566,13 +1572,14 @@ class SwarmTerms(BaseModel):
     """What a swarm may start and bill, in the scheduler's own words: on which facility (`facility`: its job is
     submitted there and nowhere else), the job it would submit (`request`, as a user writes it: ONE job of agents ×
     nodes_per_agent nodes the agents share, never requeued), how many agents and nodes, the walltime, the queue and
-    account, and the most it can cost. `hours_per_agent`: the node-hours one agent may hold (its nodes × the walltime).
-    `worst_case` = jobs (1) × nodes_per_job × the walltime (at least the queue's minimum charge) × `rate` (per
+    account, and the most it can cost. `hours_per_agent`: the node-hours one agent may bill (its nodes × the walltime
+    and the charge allowance past it, at least the queue's minimum charge: resources.billed_hours). `worst_case` = jobs
+    (1) × nodes_per_job × (the walltime + the charge allowance, at least the queue's minimum charge) × `rate` (per
     node-hour); `cap` defaults to it. `deadline_hours` counts from the user's sign-in, queue wait included (by default
     the walltime plus 2 h: `swarm.QUEUE_ALLOWANCE_H`); `deadline_counts` says so in plain words, with the queue wait
-    past which the job gets less than its walltime. `start_up`: the billed time each node's counterpart takes after
-    the job starts before it takes commands. `dead_man_minutes` (swarm phase 3, D19): how long the job runs on with no
-    word from hpc-bridge before its counterparts end it. `binds`: what the swarm's budget can and cannot bind. The user
+    past which the job gets less than its walltime. `start_up`: the billed time each node's counterpart takes after the
+    job starts before it takes commands. `dead_man_minutes` (swarm phase 3, D19): how long the job runs on with no word
+    from hpc-bridge before its counterparts end it. `binds`: what the swarm's budget can and cannot bind. The user
     confirms exactly these terms (their digest)."""
 
     facility: str | None = None

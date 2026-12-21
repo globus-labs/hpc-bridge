@@ -231,7 +231,7 @@ async def test_an_unread_end_holds_its_whole_worst_case_and_reads_not_known(tmp_
     st = await _as(w.app, COORD, "status", id=sid)
     assert st.swarm.billed_node_hours is None and "not known" in (st.notice or ""), st   # never 0, never a guess
     assert st.envelope is not None, st                                         # its whole worst case stays held
-    assert st.envelope.spent + st.envelope.committed == pytest.approx(nodes * 1.0, abs=0.01), st.envelope
+    assert st.envelope.spent + st.envelope.committed == pytest.approx(nodes * 1.05, abs=0.01), st.envelope   # + 3 min
 
 
 # ---- 5. a queued install is still running; past the grace for a lost task it has failed --------------------------------

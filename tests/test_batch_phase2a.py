@@ -173,8 +173,9 @@ async def test_a_first_submit_job_asks_and_submits_nothing(world):
     until the user's yes comes back as confirm_spend=True."""
     out = await _submit(world.app, command="sleep 60")
     assert out.phase == "needs_confirmation" and out.reason == "envelope_needed", out
-    assert out.terms is not None and out.terms.worst_case == pytest.approx(4.0) and out.terms.unit, out.terms
-    assert out.envelope is not None and out.envelope.state == "proposed" and out.envelope.cap >= 4.0, out.envelope
+    # 4 an hour × (1 h + the 3 min a facility may bill past it)
+    assert out.terms is not None and out.terms.worst_case == pytest.approx(4.2) and out.terms.unit, out.terms
+    assert out.envelope is not None and out.envelope.state == "proposed" and out.envelope.cap >= 4.2, out.envelope
     assert world.sched.calls("sbatch") == [] and world.sched.submitted() == []
     assert not list((world.tmp / "scratch").glob("jobs/*/job.sh"))
 
@@ -211,7 +212,7 @@ async def test_a_refused_submission_holds_nothing_against_the_envelope(world):
     refused = await _submit(world.app, command="sleep 61", confirm_spend=True)
     assert refused.phase == "refused"
     env = await server._status(world.app, out.envelope.envelope_id)
-    assert env.envelope.spent + env.envelope.committed == pytest.approx(4.0), env.envelope   # only the first job
+    assert env.envelope.spent + env.envelope.committed == pytest.approx(4.2), env.envelope   # only the first job
 
 
 # ---- D2 (c): a recognised hand sbatch / qsub while an envelope is open — gate, then adopt ----------------------------
@@ -246,7 +247,7 @@ async def test_a_confirmed_hand_sbatch_runs_unmodified_and_its_job_is_adopted(wo
     native = out.jobs[0].native_id
     job = world.sched.job(native)
     assert job["held_at_submit"] is False and job["deadline_epoch"] is None, job     # submitted as the command said
-    assert out.jobs[0].worst_case == pytest.approx(4.0) and out.jobs[0].unheld, out.jobs   # 4 × 1 h, from scontrol
+    assert out.jobs[0].worst_case == pytest.approx(4.2) and out.jobs[0].unheld, out.jobs   # 4 × 1.05 h, from scontrol
     env = await server._status(world.app, first.envelope.envelope_id)
     assert out.jobs[0].job_id in env.envelope.job_ids
 
@@ -295,7 +296,7 @@ async def test_the_meter_charges_billing_tres_times_elapsed(world):
     world.sched.set(out.job.native_id, state="RUNNING", elapsed=1800, billing=4)
     st = await server._status(world.app, out.job.job_id)
     assert st.job.meter_source == "sacct" and st.job.charged == pytest.approx(2.0), st.job      # 4 × 0.5 h
-    assert st.job.committed == pytest.approx(2.0)                                               # its 0.5 h left
+    assert st.job.committed == pytest.approx(2.2)                       # its 0.5 h left, and the 3 min allowance
 
 
 async def test_the_meter_never_charges_below_the_queues_minimum(world):
@@ -304,10 +305,11 @@ async def test_the_meter_never_charges_below_the_queues_minimum(world):
 
     out = await _confirmed(world.app, command="sleep 30", partition="preempt", walltime="03:00:00",
                            envelope={"cap": 50})
-    assert out.terms.min_charge_h == pytest.approx(2.0) and out.terms.worst_case == pytest.approx(12.0), out.terms
+    assert out.terms.min_charge_h == pytest.approx(2.0) and out.terms.worst_case == pytest.approx(12.2), out.terms
     world.sched.set(out.job.native_id, state="RUNNING", elapsed=600, billing=4)
     st = await server._status(world.app, out.job.job_id)
-    assert st.job.charged == pytest.approx(8.0) and st.job.committed == pytest.approx(4.0), st.job
+    # charged its 2 h minimum; it can still bill to its 3 h walltime and the 3 min a facility may bill past it
+    assert st.job.charged == pytest.approx(8.0) and st.job.committed == pytest.approx(4.2), st.job
     world.sched.set(out.job.native_id, state="COMPLETED", elapsed=600)
     st = await server._status(world.app, out.job.job_id)
     assert st.job.charged == pytest.approx(8.0) and st.job.committed == pytest.approx(0.0), st.job
@@ -326,10 +328,11 @@ async def test_committed_is_a_running_jobs_remaining_walltime_and_a_queued_jobs_
     world.sched.set(a.job.native_id, state="RUNNING", elapsed=900, billing=4)
     st_a = await server._status(world.app, a.job.job_id)
     st_b = await server._status(world.app, b.job.job_id)
-    assert st_a.job.committed == pytest.approx(3.0) and st_b.job.committed == pytest.approx(4.0), (st_a.job, st_b.job)
+    # each with the 3 min a facility may bill past its walltime: 4 × (1.05 h − 0.25 h), and 4 × 1.05 h
+    assert st_a.job.committed == pytest.approx(3.2) and st_b.job.committed == pytest.approx(4.2), (st_a.job, st_b.job)
     env = await server._status(world.app, a.envelope.envelope_id)
-    assert env.envelope.spent == pytest.approx(1.0) and env.envelope.committed == pytest.approx(7.0), env.envelope
-    assert env.envelope.remaining == pytest.approx(12.0)
+    assert env.envelope.spent == pytest.approx(1.0) and env.envelope.committed == pytest.approx(7.4), env.envelope
+    assert env.envelope.remaining == pytest.approx(11.6)
 
 
 @pytest.mark.parametrize("world_says", ["squeue_only", "neither", "sacct_down"])
@@ -348,7 +351,7 @@ async def test_a_ledger_job_missing_from_sacct_counts_at_its_full_walltime(world
         world.sched.set(jid, state="COMPLETED", elapsed=600)
         world.sched.knob(sacct_down=True)
     st = await server._status(world.app, out.job.job_id)
-    assert st.job.charged + st.job.committed == pytest.approx(4.0), st.job       # its full hour, never its 10 minutes
+    assert st.job.charged + st.job.committed == pytest.approx(4.2), st.job       # its worst case, never its 10 minutes
     assert st.job.meter_source == ("squeue" if world_says == "squeue_only" else "missing"), st.job
     assert "full walltime" in (st.notice or ""), st.notice
 
@@ -375,7 +378,7 @@ async def test_the_meter_counts_every_array_task(world):
     world.sched.set(jid, tasks=job["tasks"], billing=4)
     st = await server._status(world.app, out.job.job_id)
     assert st.job.charged == pytest.approx(4 * 4 * 600 / 3600, abs=0.01), st.job
-    assert st.job.charged + st.job.committed == pytest.approx(80.0, abs=0.01), st.job          # 20 tasks × 4 × 1 h
+    assert st.job.charged + st.job.committed == pytest.approx(84.0, abs=0.01), st.job          # 20 tasks × 4 × 1.05 h
     assert st.job.array_counts.get("RUNNING") == 4 and st.job.array_counts.get("PENDING") == 16, st.job
 
 
@@ -420,7 +423,7 @@ async def test_unledgered_jobs_count_and_are_named(world):
     stray = world.sched.add_job(name="bypass", state="RUNNING", elapsed=600, timelimit_min=60, billing=4)
     env = await server._status(world.app, out.envelope.envelope_id)
     assert [u.native_id for u in env.envelope.unledgered] == [stray], env.envelope
-    assert env.envelope.spent + env.envelope.committed == pytest.approx(4.0 + 4.0), env.envelope
+    assert env.envelope.spent + env.envelope.committed == pytest.approx(4.2 + 4.2), env.envelope
     assert stray in (env.notice or "")
 
 
@@ -437,7 +440,7 @@ async def test_jobs_the_user_says_are_not_theirs_are_never_counted_again(world):
     yes = await _submit(world.app, command="sleep 61", confirm_spend=True, exclude_jobs=[stray])
     assert yes.phase in ("queued", "running"), yes
     env = await server._status(world.app, out.envelope.envelope_id)
-    assert env.envelope.unledgered == [] and env.envelope.spent + env.envelope.committed == pytest.approx(8.0), env
+    assert env.envelope.unledgered == [] and env.envelope.spent + env.envelope.committed == pytest.approx(8.4), env
     assert stray in batch.ledger_of(world.app).excluded_jobs(out.envelope.envelope_id)
 
 
@@ -462,7 +465,7 @@ async def test_the_pbs_meter_reads_qstat_x_f_json(pbs):
     pbs.sched.set(native, state="RUNNING", elapsed=1800)
     st = await server._status(pbs.app, out.job.job_id)
     assert st.job.meter_source == "qstat" and st.job.charged == pytest.approx(2.0), st.job
-    assert st.job.committed == pytest.approx(2.0)
+    assert st.job.committed == pytest.approx(2.2)
     assert any("-x" in c and "-f" in c and "json" in c for c in pbs.sched.calls("qstat")), pbs.sched.calls("qstat")
 
 
@@ -473,8 +476,8 @@ async def test_a_new_session_is_asked_again_naming_what_remains(world):
     app2 = _new_session(world)
     asked = await _submit(app2, command="sleep 61")
     assert asked.phase == "needs_confirmation" and asked.reason == "envelope_new_session", asked
-    assert asked.envelope.envelope_id == out.envelope.envelope_id and asked.envelope.remaining == pytest.approx(6.0)
-    assert "6" in (asked.notice or "") and len(world.sched.calls("sbatch")) == 1, asked.notice
+    assert asked.envelope.envelope_id == out.envelope.envelope_id and asked.envelope.remaining == pytest.approx(5.8)
+    assert "5.8" in (asked.notice or "") and len(world.sched.calls("sbatch")) == 1, asked.notice
     yes = await _submit(app2, command="sleep 61", confirm_spend=True)
     assert yes.phase in ("queued", "running") and yes.envelope.owned is True, yes
     assert len(world.sched.calls("sbatch")) == 2
@@ -498,13 +501,14 @@ async def test_the_deadline_defaults_within_24_hours_and_every_job_carries_it(wo
 
 
 async def test_the_operator_ceiling_bounds_the_sum_of_open_envelopes(world, monkeypatch):
-    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "10")
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "10.5")
     await _confirmed(world.app, command="sleep 60", account="hpcb", envelope={"cap": 6})
     app2 = _new_session(world, owner_gone=False)                       # another live chat on the same facility
     over = await _submit(app2, command="sleep 61", account="hpcb", envelope={"cap": 6}, confirm_spend=True)
     assert over.phase == "refused" and over.reason == "envelope_ceiling", over
     assert "HPC_BRIDGE_ENVELOPE_MAX" in (over.notice or "") and "4" in (over.notice or ""), over.notice
-    fits = await _submit(app2, command="sleep 61", account="hpcb", envelope={"cap": 4}, confirm_spend=True)
+    # 4.5 left: a job's worst case, 4.2 (1 h and the 3 min a facility may bill past it), fits it
+    fits = await _submit(app2, command="sleep 61", account="hpcb", envelope={"cap": 4.5}, confirm_spend=True)
     assert fits.phase in ("queued", "running"), fits
     other = await _submit(app2, command="sleep 62", account="other", envelope={"cap": 6}, confirm_spend=True)
     assert other.phase in ("queued", "running"), other                  # per facility AND account
@@ -760,8 +764,8 @@ async def test_promotion_carries_the_sessions_cwd_and_env(world):
 async def test_an_arrays_worst_case_is_every_task_not_the_throttle(world):
     out = await _submit(world.app, command="sleep 60", array="0-19%4")
     assert out.terms.tasks == 20 and out.terms.throttle == 4, out.terms
-    assert out.terms.worst_case == pytest.approx(80.0), out.terms        # 20 × 4 units × 1 h, not 4 × …
-    assert "20" in (out.terms.basis or "") and out.envelope.cap >= 80.0
+    assert out.terms.worst_case == pytest.approx(84.0), out.terms        # 20 × 4 units × 1.05 h, not 4 × …
+    assert "20" in (out.terms.basis or "") and out.envelope.cap >= 84.0
     capped = await _submit(world.app, command="sleep 60", array="0-19%4", envelope={"cap": 100, "max_jobs": 10},
                            confirm_spend=True)
     assert capped.phase in ("needs_confirmation", "refused") and "max_jobs" in (capped.notice or ""), capped
@@ -774,7 +778,7 @@ async def test_an_exhausted_envelope_asks_and_submits_nothing(world):
     out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 5})
     again = await _submit(world.app, command="sleep 3600", confirm_spend=True)
     assert again.phase == "needs_confirmation" and again.reason == "envelope_exhausted", again
-    assert again.envelope.remaining == pytest.approx(1.0) and "4" in (again.notice or ""), again
+    assert again.envelope.remaining == pytest.approx(0.8) and "4.2" in (again.notice or ""), again
     assert len(world.sched.calls("sbatch")) == 1
     raised = await _submit(world.app, command="sleep 3600", envelope={"cap": 9}, confirm_spend=True)
     assert raised.phase in ("queued", "running") and raised.envelope.cap == pytest.approx(9.0), raised

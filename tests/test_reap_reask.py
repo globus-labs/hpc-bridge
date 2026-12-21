@@ -358,10 +358,10 @@ async def test_the_release_bound_counts_an_unpolled_tasks_end_and_bills_up_to_th
     # the block ran that task until 100 s ago: bill to its end + the idle window + the slowest release (two 30 s passes
     # and their work)...
     assert _release_bound(app, "compute", rt) == now - 100 + app.profile.max_idletime_s + 65.0
-    # ...but never past its walltime's end
+    # ...but never past its walltime's end and the 3 min a facility may bill past it (the charge allowance)
     rt.user_endpoint_config["walltime"] = "00:30:00"
     rt.block.since = now - 1500
-    assert _release_bound(app, "compute", rt) == now - 1500 + 1800
+    assert _release_bound(app, "compute", rt) == now - 1500 + 1800 + 180
 
 
 async def test_the_reason_says_or_is_about_to_be_only_while_the_block_may_still_be_up():

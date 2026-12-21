@@ -1,5 +1,6 @@
 """The block's terms and the spend question: the one line that states a block's terms (queue and account with where
-each came from, its size, walltime and most it can bill), connect_facility's question, ensure_endpoint_up's and
+each came from, its size, walltime and most it can bill — the walltime and the charge allowance past it, said once:
+resources.CHARGE_ALLOWANCE_MIN), connect_facility's question, ensure_endpoint_up's and
 run_shell's "not confirmed" and account floor, why spend is asked again, what a partition, account, size or walltime
 switch does to the block it moved away from, a term the facility would drop, and a preset not used here."""
 from __future__ import annotations
@@ -88,8 +89,10 @@ def _terms_line(app: AppCtx, t: BlockTerms, *, compute_note: bool = True, lead: 
                if t.max_charge is not None and t.charge_basis else "")
     if t.walltime:
         nh = t.max_node_hours
+        # the charge allowance said once, with the node-hours: the cost's basis counts the same hours
         said = [w for w in (_WALLTIME_FROM.get(t.walltime_source or ""),
-                            f"at most {nh:g} node-hour{'' if nh == 1 else 's'}{charged}" if nh else None) if w]
+                            f"at most {nh:g} node-hour{'' if nh == 1 else 's'}: the walltime and "
+                            f"{resources.ALLOWANCE_WORDS}{charged}" if nh else None) if w]
         size += f" for up to {t.walltime}" + (f" ({'; '.join(said)})" if said else "")
     else:
         size += " for the facility's default walltime"

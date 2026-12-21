@@ -105,7 +105,7 @@ async def test_a_jobs_proposal_on_pbs_counts_none_of_the_users_history(pbs):  # 
     out = await _submit(pbs.app, command="sleep 60", partition="workq")
     assert out.phase == "needs_confirmation" and out.reason == "envelope_needed", out
     assert running in (out.notice or "") and old not in (out.notice or ""), out.notice
-    assert out.envelope.cap == pytest.approx(out.terms.worst_case + 4 + 0.07, abs=0.011), (out.envelope, out.terms)
+    assert out.envelope.cap == pytest.approx(out.terms.worst_case + 4.2 + 0.07, abs=0.011), (out.envelope, out.terms)
 
 
 async def test_on_slurm_a_later_envelope_is_not_charged_for_a_job_that_ended_before_it_opened(world):  # noqa: F811
@@ -159,8 +159,9 @@ def test_the_window_counts_whole_what_may_have_run_since_the_open():
         meter.parse_pbs(out), set(), set(), horizon_s=3600.0, since=opened - meter.WINDOW_MARGIN_S,
         rate_of=lambda r: (1.0, "node-hours"))}
     assert sorted(rows) == ["2", "3", "4", "5"], rows
-    # across the open: whole — the hour before the open is charged, and the two hours left are committed
-    assert rows["2"]["charged"] == pytest.approx(1.0) and rows["2"]["committed"] == pytest.approx(2.0), rows["2"]
+    # across the open: whole — the hour before the open is charged, and the two hours left (and the 3 min a facility
+    # may bill past the walltime) are committed
+    assert rows["2"]["charged"] == pytest.approx(1.0) and rows["2"]["committed"] == pytest.approx(2.05), rows["2"]
 
 
 # ---- B. excluded and known ids meet the scheduler's by their base ids ----------------------------------------------------

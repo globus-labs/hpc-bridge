@@ -1,0 +1,253 @@
+"""The charge allowance (the user's decision of 2026-12-20): a facility may bill a job past its walltime — ALCF bills a
+job from its start to its end, and an observed 20-minute job was charged 21 min 13 s — so every worst case hpc-bridge
+states or enforces counts each billed job 3 minutes past its walltime, FLAT: at every facility, on every scheduler,
+never a registry field. What a job has billed (the meter's charged, the session's running clock) is the time it ran and
+does not change.
+
+One test per path a worst case is figured on or checked against, each red on origin/main (bfab500a): the constant and
+its words; a REPL compute block's terms; the session spend's walltime bounds (a presumed block, a block a facility stop
+leaves, a batch's switch to the next block); a block admitted against an envelope; submit_job's terms and envelope
+proposal, an array, an adopted job; the meter's committed (a ledger job's, a job hpc-bridge did not start); the
+operator's ceiling (HPC_BRIDGE_ENVELOPE_MAX); a campaign pool's worst case and its words (hpc-bridge's own endpoint and a
+facility's); an export_handoff's canary and pool; a swarm's terms, its cap check and the confirm screen; status() and
+the dashboard's hold."""
+from __future__ import annotations
+
+import re
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from tests.fake_sched import FakeSched
+from tests.test_batch_phase2a import _app as _jobs_app
+from tests.test_batch_phase2a import _confirmed, _submit
+from tests.test_mep_stop_names_block import clock  # noqa: F401 - a pytest fixture, by name
+
+ALLOW = "3 min a facility may bill past it"
+
+
+@pytest.fixture
+def world(tmp_path):
+    sched = FakeSched(tmp_path / "sched", user="u")
+    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_jobs_app(tmp_path, sched))
+
+
+def _flat(text: str | None) -> str:
+    return " ".join((text or "").split())
+
+
+# ---- the one constant -----------------------------------------------------------------------------------------------
+
+def test_the_allowance_is_three_minutes_flat_on_every_walltime_and_never_below_a_minimum():
+    from hpc_bridge import resources
+
+    assert resources.CHARGE_ALLOWANCE_MIN == 3 and resources.CHARGE_ALLOWANCE_S == 180.0
+    assert resources.bill_bound_s(3600) == 3780.0
+    assert resources.billed_hours(3600) == pytest.approx(1.05)
+    assert resources.billed_hours(1200) == pytest.approx(23 / 60)
+    assert resources.billed_hours(600, 2.0) == 2.0                    # a queue's minimum charge still stands over it
+    assert resources.billed_hours(7200, 2.0) == pytest.approx(2.05)   # …and the allowance over the minimum
+    assert resources.hours_words(3600) == f"(1 h walltime + {ALLOW})"
+    assert resources.hours_words(5400) == f"(1 h 30 min walltime + {ALLOW})"
+    assert resources.hours_words(1200, 2.0) == f"2 h (the queue's minimum charge, more than 20 min walltime + {ALLOW})"
+
+
+# ---- a REPL compute block's terms --------------------------------------------------------------------------------------
+
+async def test_a_compute_blocks_terms_count_the_walltime_and_the_allowance_said_once():
+    from hpc_bridge.server import _ensure_endpoint_up
+    from tests.test_resource_requests import _app
+
+    res = await _ensure_endpoint_up(_app(), shape="compute", walltime="01:00:00")
+    b = res.block
+    assert (b.walltime, b.max_node_hours, b.max_charge, b.charge_basis) == ("01:00:00", 1.05, 8.4, "8 cores × 1.05 h")
+    said = f"at most 1.05 node-hours: the walltime and {ALLOW}; at most 8.4 billing units: 8 cores × 1.05 h"
+    assert said in res.notice and res.notice.count(ALLOW) == 1, res.notice
+
+
+# ---- the session spend: where a walltime bounds a bill ------------------------------------------------------------------
+
+async def test_a_blocks_release_bound_and_its_walltime_presumption_bill_to_the_walltime_and_the_allowance():
+    from hpc_bridge import warmth
+    from tests.test_reap_reask import _warm_app
+
+    app, rt, _runner = await _warm_app()
+    now = time.monotonic()
+    rt.user_endpoint_config["walltime"] = "00:30:00"
+    rt.block.since = now - 1500
+    rt.block.warm_confirmed_at = now - 50                             # its idle bound lies past its walltime's end
+    assert warmth._release_bound(app, "compute", rt) == pytest.approx(now - 1500 + 1800 + 180)
+    rt.block.since = rt.block.warm_confirmed_at = now - 1900          # past its walltime: presumed gone
+    why, billed_until = warmth._presumed_past_walltime(app, "compute", rt)
+    assert "reached its walltime" in why and billed_until == pytest.approx(now - 1900 + 1800 + 180)
+
+
+async def test_a_facility_stop_banks_a_busy_block_to_its_walltime_and_the_allowance_and_says_so(monkeypatch, clock):  # noqa: F811
+    """(The stop's own words — "until … at the latest (its walltime and the 3 min a facility may bill past it: work of
+    ours may still be running on it)" — are pinned in tests/test_mep_stop_names_block.py.)"""
+    from hpc_bridge.server import _ensure_endpoint_up, _run_shell
+    from tests.test_mep_stop_names_block import _attached, _billed_s, _now_ok, _reconnect
+
+    app, runner = await _attached(monkeypatch, canary=_now_ok(clock))
+    app.charge_factor = 1.0
+    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    runner.pending = True
+    assert (await _run_shell(app, "sleep 3000")).phase == "running"
+    since = app.shapes["compute"].block.since
+    await _reconnect(app)
+    left = app.left_blocks[-1]
+    assert left.bound == "busy" and left.until == pytest.approx(since + 7200 + 180)
+    assert left.ends_by == pytest.approx(since + 7200)                # when it can no longer RUN: its walltime alone
+    assert _billed_s(app) == pytest.approx(7380, abs=0.01)
+
+
+async def test_a_batch_switching_to_its_next_block_banks_the_old_ones_rest_and_the_allowance():
+    """The block in front runs out its last minutes on its own after the switch: banked to its end (its ~70 s left) and
+    the 3 min a facility may bill past it — on origin/main, to its end alone."""
+    from hpc_bridge import batch
+    from tests.test_batch_phase1 import _at_next_block, _batch_app, _ok_report
+
+    app, rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
+    app.charge_factor = 1.0
+    out, _run, runner = await _at_next_block(app)
+    before = app.released_spend
+    runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
+    await batch.tick(app, out.batch_id)
+    assert app.shapes["compute"] is not rt                             # switched
+    assert app.released_spend - before >= (60 + 180) / 3600, (before, app.released_spend)
+
+
+# ---- a block admitted against an envelope --------------------------------------------------------------------------------
+
+def test_a_block_admitted_against_an_envelope_reserves_its_walltime_and_the_allowance(world):
+    from hpc_bridge import jobs
+
+    p = jobs._priced(world.app, {"compute": True, "partition": "main"}, 3600.0)
+    assert p is not None and p.worst == pytest.approx(4.2)            # 4 an hour × 1.05 h
+    pre = jobs._priced(world.app, {"compute": True, "partition": "preempt"}, 3600.0)
+    assert pre is not None and pre.worst == pytest.approx(8.0)        # its 2 h minimum stands over 1.05 h
+
+
+# ---- submit_job: the terms, the proposal, an array, an adopted job --------------------------------------------------------
+
+async def test_a_jobs_terms_and_the_envelope_it_proposes_count_the_allowance(world):
+    out = await _submit(world.app, command="sleep 60")
+    assert out.phase == "needs_confirmation" and out.terms.worst_case == pytest.approx(4.2), out.terms
+    assert f"× (1 h walltime + {ALLOW})" in out.terms.basis, out.terms.basis
+    assert out.envelope.cap == pytest.approx(4.2), out.envelope
+    arr = await _submit(world.app, command="sleep 60", array="0-19%4")
+    assert arr.terms.worst_case == pytest.approx(84.0), arr.terms      # every task: 20 × 4 × 1.05 h
+
+
+async def test_an_adopted_job_is_held_at_its_limit_and_the_allowance(world):
+    await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
+    native = world.sched.add_job(name="mine", state="PENDING", timelimit_min=120, billing=4)
+    out = await _submit(world.app, adopt=native, confirm_spend=True)
+    assert out.phase == "queued" and out.job.worst_case == pytest.approx(4 * 2.05), out
+
+
+# ---- the meter's committed ----------------------------------------------------------------------------------------------
+
+async def test_the_meter_commits_a_running_jobs_rest_and_the_allowance_and_charges_what_ran(world):
+    from hpc_bridge import server
+
+    out = await _confirmed(world.app, command="sleep 3600")
+    world.sched.set(out.job.native_id, state="RUNNING", elapsed=1800, billing=4)
+    st = await server._status(world.app, out.job.job_id)
+    assert st.job.charged == pytest.approx(2.0), st.job               # what ran: unchanged
+    assert st.job.committed == pytest.approx(4 * (1800 + 180) / 3600), st.job
+
+
+def test_a_job_hpc_bridge_did_not_start_is_committed_to_its_limit_and_the_allowance():
+    from hpc_bridge import meter
+    from tests.test_envelope_sweep_20261208_r1 import _slurm
+
+    tres = "billing=4,cpu=4,node=1"
+    raw = _slurm([f"9|theirs|RUNNING|600|60|{tres}|{tres}|main|hpcb|0:0|None|Unknown"],
+                 ["9|RUNNING|10:00|1:00:00|4|main|None|theirs"])
+    (row,) = meter.unledgered(meter.parse_slurm(raw), set(), set(), horizon_s=3600.0)
+    assert row["charged"] == pytest.approx(4 * 600 / 3600)            # what ran: unchanged
+    assert row["committed"] == pytest.approx(4 * (3600 + 180 - 600) / 3600)
+
+
+# ---- the operator's ceiling and status() ---------------------------------------------------------------------------------
+
+async def test_the_ceiling_refuses_a_job_whose_worst_case_with_the_allowance_passes_it(world, monkeypatch):
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "4.1")              # the bare hour (4) would fit; 4.2 does not
+    out = await _submit(world.app, command="sleep 60")
+    assert out.phase == "refused" and out.reason == "envelope_ceiling", out
+
+
+async def test_status_and_the_dashboard_hold_a_reserved_job_at_its_worst_case_with_the_allowance(world):
+    from hpc_bridge import batch, server, telemetry
+
+    out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 10})
+    world.sched.knob(sacct_down=True)                                 # nothing read: the reservation holds
+    env = await server._status(world.app, out.envelope.envelope_id)
+    assert env.envelope.spent + env.envelope.committed == pytest.approx(4.2), env.envelope
+    led = batch.ledger_of(world.app)
+    rec = telemetry._record(led, "job", out.job.job_id, time.time())
+    assert re.match(r"holds 4\.2 billing units", rec["billing"]), rec["billing"]
+
+
+# ---- a campaign pool -----------------------------------------------------------------------------------------------------
+
+def test_a_pools_worst_case_bills_each_block_the_allowance_past_its_end():
+    from hpc_bridge import pool
+
+    day = 24 * 3600
+    # blocks as short as a 120 s idle release, each billing up to 300 s: 2.5× the horizon, and the last 1 h + 3 min
+    assert pool.worst_case(max_blocks=1, rate=1.0, walltime_s=3600, idle_s=120, min_charge_h=None,
+                           horizon_s=day) == pytest.approx(24 * 2.5 + 1.05)
+    # a facility's pool (two blocks after the deadline), a 2 h minimum over 1 h blocks: the minimum decides
+    assert pool.worst_case(max_blocks=1, rate=1.0, walltime_s=3600, idle_s=7200, min_charge_h=2.0, horizon_s=day,
+                           after=2) == pytest.approx(24 * 2 + 2 * 2)
+    assert pool.slot_factor(600, None) == pytest.approx(1.3)
+    assert pool.slot_words(120, None, "01:00:00") == (f"its run + {ALLOW}", "01:00:00 walltime + 3 min")
+
+
+async def test_a_campaigns_terms_say_what_each_block_is_charged(tmp_path):
+    from tests.test_campaign_phase3a import _open, _world
+
+    w = _world(tmp_path)
+    out = await _open(w.app)
+    t = out.terms
+    assert t.worst_case == pytest.approx(2 * 4 * (24 * 2.5 + 1.05), abs=0.05), t
+    assert f"is charged its run + {ALLOW}, so the" in t.basis and "2.5× their hours" in t.basis, t.basis
+    assert "each charged 01:00:00 walltime + 3 min" in t.basis, t.basis
+
+
+# ---- an export_handoff ---------------------------------------------------------------------------------------------------
+
+async def test_a_handoffs_canary_and_pool_count_the_allowance(tmp_path, monkeypatch):
+    from tests.test_handoff_phase2b import LOAM_UEC, _export, _mep_app
+
+    app = await _mep_app(tmp_path, monkeypatch)
+    t = (await _export(app, LOAM_UEC)).terms
+    assert t.canary_worst_case == pytest.approx(0.3), t               # 15 min + 3, one node-hour an hour
+    # 2 slots, blocks as short as its 240 s idle release billing 3 min more: 1.75× the 24 h, and the last 0.3 h
+    assert t.worst_case == pytest.approx(2 * (24 * 1.75 + 0.3)), t
+    assert f"charged its run + {ALLOW}" in t.basis and "00:15:00 walltime + 3 min" in t.basis, t.basis
+
+
+# ---- a swarm ---------------------------------------------------------------------------------------------------------------
+
+async def test_a_swarms_terms_cap_check_and_confirm_screen_count_the_allowance(tmp_path, monkeypatch):
+    from hpc_bridge import confirm, swarm
+    from tests.swarm_world import pbs_world
+    from tests.test_swarm_phase2 import _fake_globus, _ledger
+    from tests.test_swarm_phase3 import _ask
+
+    _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    ask = await _ask(w, agents=2, walltime="01:00:00")
+    t = ask.terms
+    assert t.worst_case == pytest.approx(2 * 1.05 * t.rate) and t.hours_per_agent == pytest.approx(1.05), t
+    assert f"× (1 h walltime + {ALLOW})" in t.basis, t.basis
+    with pytest.raises(swarm.SwarmRefusal, match="below one job's worst case"):
+        swarm.terms_for(w.app, agents=2, walltime="01:00:00", cap=2 * t.rate)   # the bare walltime's figure
+    row = _ledger().swarm(ask.swarm.swarm_id)
+    screen = _flat(re.sub(r"[│╭╮╰╯─]", " ", confirm._plain(confirm._terms_screen(row["id"], row, t.model_dump(
+        mode="json")))))
+    assert f"1 h walltime + {ALLOW}" in screen, screen

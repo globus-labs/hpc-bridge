@@ -55,7 +55,7 @@ async def test_a_node_hours_envelope_is_refused_under_a_ceiling_in_billing_units
     ok = await _as(w.app, None, "submit_job", command="hostname", partition="debug", nodes=2, walltime="00:30:00",
                    whole_node=True, confirm_spend=False, envelope={"deadline_hours": 2})
     assert ok.phase == "needs_confirmation", ok
-    assert "a cap of 1 node-hours" in ok.notice and "billing units" not in ok.notice, ok.notice   # the yes's words
+    assert "a cap of 1.1 node-hours" in ok.notice and "billing units" not in ok.notice, ok.notice   # the yes's words
 
 
 async def test_an_envelope_left_open_in_billing_units_is_never_summed_with_node_hours(tmp_path, monkeypatch):

@@ -349,9 +349,9 @@ async def test_the_first_call_states_the_terms_and_sends_nothing(tmp_path, monke
         "hpcb", "debug", "00:15:00", 1, 0, 2), t
     # the facility's unit: no billing weights are known here, so node-hours — never a bare number
     assert t.unit == "node-hours" and t.approved_at is None, t
-    # the canary: one block for its walltime; loam's pool: max_blocks × nodes, until the record expires, plus the
-    # walltime of a block started just before it does
-    assert t.canary_worst_case == pytest.approx(0.25), t
+    # the canary: one block for its walltime and the 3 min a facility may bill past it; loam's pool: max_blocks ×
+    # nodes, until the record expires, plus the walltime of a block started just before it does
+    assert t.canary_worst_case == pytest.approx(0.3), t
     assert t.worst_case >= 2 * 1 * (24 + 0.25) - 1e-9, t
     assert t.worst_case >= t.canary_worst_case
     # the honest limit is said in the terms themselves, and the user's question names the number and its unit

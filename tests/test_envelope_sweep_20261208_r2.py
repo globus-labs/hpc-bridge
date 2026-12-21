@@ -184,4 +184,4 @@ def test_a_completing_task_is_not_held_as_a_run_squeue_shows():
                  ["30_1|COMPLETING|10:00|1:00:00|4|main|None|arr", "30_2|RUNNING|1:00|1:00:00|4|main|None|arr"],
                  clock=READ)
     rows = meter.unledgered(meter.parse_slurm(raw), set(), set(), horizon_s=3600, since=OPEN)
-    assert rows[0]["committed"] == pytest.approx(4.0), rows
+    assert rows[0]["committed"] == pytest.approx(4.2), rows   # task 2: its hour and the 3 min allowance, × 4

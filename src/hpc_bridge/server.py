@@ -6053,7 +6053,8 @@ async def submit_job(
     envelope.
 
     Spend: every job runs under a budget ENVELOPE the user approves once — the first call answers
-    phase="needs_confirmation" with `terms` (the job's worst case: EVERY array task × its size × walltime) and the
+    phase="needs_confirmation" with `terms` (the job's worst case: EVERY array task × its size × (walltime + the 3
+    min a facility may bill past it)) and the
     `envelope` it would open (cap, deadline ≤ 24 h by default, site backstop "none" unless the user names one).
     Nothing is submitted until the user's yes comes back as confirm_spend=True (with `envelope={cap, deadline_hours,
     max_jobs, site_backstop, …}` when the user set them). Later jobs that fit are admitted at once; one that does not
@@ -6245,7 +6246,8 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     max_concurrent_blocks.
 
     Spend: the first call answers phase="needs_confirmation" with `terms` — the pool's worst case to the deadline (every
-    block back to back, each at least a queue's minimum charge, plus one more), in the facility's unit — and the
+    block back to back, each its run and the 3 min a facility may bill past it, at least a queue's minimum charge, plus
+    one more), in the facility's unit — and the
     `envelope` it would open, and `user_endpoint_config`, the template keys it would send; nothing is opened or
     started. Ask the user; on their yes call again with the same
     arguments and confirm_spend=True. Inside this session's open envelope a campaign that fits opens on its first call
