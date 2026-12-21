@@ -293,6 +293,7 @@ def _run_probe(env: dict) -> str:
     return r.stdout
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_7a_the_probe_proposes_terms_the_sites_submit_filter_takes(monkeypatch, tmp_path):
     from hpc_bridge import discovery

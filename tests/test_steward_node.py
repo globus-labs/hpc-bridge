@@ -224,6 +224,7 @@ def test_an_exit_code_already_there_at_its_start_is_a_requeued_runs_not_its_payl
 
 # ---- (f) checkpoint ----------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 def test_checkpoint_takes_only_the_fixed_signal_set(tmp_path):
     st = _steward(tmp_path)                                           # a parent with no children: nothing signalled
     for sig in ("USR1", "USR2", "TERM", "INT", "CONT", "STOP", "SIGUSR1", "usr2"):
@@ -657,6 +658,7 @@ def _agent(tmp_path: Path, monkeypatch, answers: list[bool]):
     return agent, st, pushes
 
 
+@pytest.mark.slow
 async def test_started_and_exit_go_twice_with_one_seq_and_heartbeats_once(tmp_path, monkeypatch):
     """A read of the mailbox cut mid-stream loses at most one message: the events that matter go twice, the same
     event (one seq) TWICE_GAP_S apart; hpc-bridge drops a seq it has read."""
@@ -676,6 +678,7 @@ async def test_started_and_exit_go_twice_with_one_seq_and_heartbeats_once(tmp_pa
     assert len(pushes) == 5                                             # none after its exit
 
 
+@pytest.mark.slow
 async def test_an_exit_never_waits_behind_a_heartbeat_in_flight(tmp_path, monkeypatch):
     """Review round 2: a heartbeat push held the send lock up to CALL_S, which could hold the exit past job.sh's 15 s
     wait. A heartbeat takes its seq under the lock and is pushed outside it; one that lands late is dropped by seq."""
@@ -701,6 +704,7 @@ async def test_an_exit_never_waits_behind_a_heartbeat_in_flight(tmp_path, monkey
     await beat
 
 
+@pytest.mark.slow
 async def test_the_copy_follows_only_a_sent_event_its_failure_changes_nothing_and_it_stays_in_the_window(
         tmp_path, monkeypatch):
     from hpc_bridge import counterpart

@@ -151,6 +151,7 @@ async def _cut_and_wait(ex: CuttingExchange, *boxes: str) -> None:
 
 # ---- (1) the guard itself ----------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_guarded_listen_survives_a_cut_and_delivers_the_next_message(unguarded):
     from academy.exchange.cloud.client import HttpExchangeTransport, _HttpConnectionInfo
     from academy.message import Message, PingRequest
@@ -205,6 +206,7 @@ def _counterpart_home(tmp_path: Path, url: str, *, sock_read_s: float | None = N
     return home, job
 
 
+@pytest.mark.slow
 async def test_the_counterparts_runtime_keeps_running_across_a_cut(tmp_path, unguarded):
     from academy.exchange.cloud.client import HttpExchangeFactory
     from academy.handle import Handle
@@ -249,6 +251,7 @@ async def test_the_counterparts_runtime_keeps_running_across_a_cut(tmp_path, ung
 
 # ---- (3) hpc-bridge's own exchange client ------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_hpc_bridges_exchange_client_keeps_receiving_replies_across_a_cut(unguarded):
     from academy.agent import Agent, action
     from academy.exchange.cloud.client import HttpExchangeFactory
@@ -296,6 +299,7 @@ async def _stall_and_wait(ex: CuttingExchange, box: str) -> None:
     await _until(lambda: box not in ex.stalls and ex.streams(box) == 1, what="the client never reopened its stream")
 
 
+@pytest.mark.slow
 async def test_the_guarded_listen_survives_a_stalled_stream_and_delivers_the_next_message(unguarded, fast_pings):
     import aiohttp
     from academy.exchange.cloud.client import HttpExchangeTransport, _HttpConnectionInfo
@@ -333,6 +337,7 @@ async def test_the_guarded_listen_survives_a_stalled_stream_and_delivers_the_nex
         await ex.stop()
 
 
+@pytest.mark.slow
 async def test_the_counterparts_runtime_keeps_answering_across_a_stalled_stream(tmp_path, unguarded, fast_pings):
     from academy.exchange.cloud.client import HttpExchangeFactory
     from academy.handle import Handle
@@ -374,6 +379,7 @@ async def test_the_counterparts_runtime_keeps_answering_across_a_stalled_stream(
         await ex.stop()
 
 
+@pytest.mark.slow
 async def test_hpc_bridges_exchange_client_keeps_receiving_replies_across_a_stalled_stream(unguarded, fast_pings,
                                                                                         monkeypatch):
     from academy.agent import Agent, action
@@ -415,6 +421,7 @@ async def test_hpc_bridges_exchange_client_keeps_receiving_replies_across_a_stal
 
 # ---- (7) the one "started" message, through a swarm's mailbox that outlives its maker ------------------------------
 
+@pytest.mark.slow
 async def test_a_counterparts_started_message_waits_in_the_swarms_mailbox_for_any_later_client(tmp_path):
     from hpc_bridge.exchange import AcademyExchange
 
@@ -465,6 +472,7 @@ async def test_a_counterparts_started_message_waits_in_the_swarms_mailbox_for_an
 
 # ---- (8) the read takes the message while hpc-bridge's own listener is stalled ---------------------------------------
 
+@pytest.mark.slow
 async def test_a_mailbox_read_takes_the_message_while_the_clients_listener_is_stalled(tmp_path):
     from hpc_bridge.exchange import AcademyExchange
 

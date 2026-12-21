@@ -283,6 +283,7 @@ async def test_the_ssh_ride_still_finds_the_alias_master_for_a_scheduler_command
     assert fake_ssh("denied") == []
 
 
+@pytest.mark.slow
 async def test_the_footprint_after_a_teardown_rides_only_a_master_on_the_node(tmp_path, fake_ssh, monkeypatch):
     # review round 1, F3: the teardown's read never signs in (a one-time-code host counts a failed one; fail2ban too)
     # and never reads another node's processes as this one's

@@ -70,6 +70,7 @@ _ASKED_THEN_REFUSED = [
 ]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
 @pytest.mark.parametrize("tool,args", _ASKED_THEN_REFUSED, ids=["run_shell", "reset_session", "hand_submit"])
 async def test_a_billed_call_in_an_open_swarm_is_refused_at_once_never_asked(tmp_path, monkeypatch, agent, tool, args):
@@ -94,6 +95,7 @@ _ALREADY_AT_ONCE = [
 ]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
 @pytest.mark.parametrize("tool,args", _ALREADY_AT_ONCE, ids=[t for t, _ in _ALREADY_AT_ONCE])
 async def test_the_other_billed_tools_refuse_at_once_too(tmp_path, monkeypatch, agent, tool, args):
@@ -106,6 +108,7 @@ async def test_the_other_billed_tools_refuse_at_once_too(tmp_path, monkeypatch, 
     assert phase == "refused" and out.reason == ("swarm_open" if agent == COORD else "swarm_worker"), out
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
 async def test_a_free_login_shape_command_still_runs_in_an_open_swarm(tmp_path, monkeypatch, agent):
     g = _fake_globus(monkeypatch)
@@ -197,6 +200,7 @@ _CLOSE_PATHS = {"d14": _closed_by_d14, "on_its_own": _closed_on_its_own, "abort"
                 "drain_then_user_close": _drained_then_closed_by_the_user}
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("path", list(_CLOSE_PATHS))
 async def test_a_swarm_logs_its_close_exactly_once_on_every_path(tmp_path, monkeypatch, path):
     g = _fake_globus(monkeypatch)
@@ -212,6 +216,7 @@ async def test_a_swarm_logs_its_close_exactly_once_on_every_path(tmp_path, monke
 # 3. The release event: a handle retired is logged, whoever retired it
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_a_node_given_back_and_given_again_reads_as_assign_release_assign(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -228,6 +233,7 @@ async def test_a_node_given_back_and_given_again_reads_as_assign_release_assign(
     assert len(_releases(sid)) == 1, _releases(sid)
 
 
+@pytest.mark.slow
 async def test_a_node_the_coordinator_gives_back_is_logged_as_the_coordinators(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -237,6 +243,7 @@ async def test_a_node_the_coordinator_gives_back_is_logged_as_the_coordinators(t
     assert _releases(sid) == [{"handle": h, "node": 0, "worker": "w2", "why": "given back by the coordinator"}]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("path,why", [("abort", "ended with the swarm"), ("d14", "drained with the swarm"),
                                       ("on_its_own", "ended with the swarm's job")])
 async def test_a_close_logs_a_release_for_every_handle_it_retires(tmp_path, monkeypatch, path, why):
@@ -255,6 +262,7 @@ async def test_a_close_logs_a_release_for_every_handle_it_retires(tmp_path, monk
 # 4. A command still recorded when the swarm's job ends is settled with the job
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_a_command_running_when_the_dead_man_ended_the_job_is_settled_with_it(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -268,6 +276,7 @@ async def test_a_command_running_when_the_dead_man_ended_the_job_is_settled_with
         _reset_all(w)
 
 
+@pytest.mark.slow
 async def test_a_poll_of_a_command_that_ended_with_its_swarms_job_says_so_with_no_result(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -287,6 +296,7 @@ async def test_a_poll_of_a_command_that_ended_with_its_swarms_job_says_so_with_n
 # 5. Wording: a retired handle says what retired it
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_a_handle_its_worker_gave_back_says_so(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -316,6 +326,7 @@ def _login_exec(w) -> list[str]:
     return ran
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
 async def test_a_hand_submit_inside_a_function_is_refused_at_the_login_door(tmp_path, monkeypatch, agent):
     """The login door reads a command as the node guard does: the bodies of the functions it defines too."""
@@ -329,6 +340,7 @@ async def test_a_hand_submit_inside_a_function_is_refused_at_the_login_door(tmp_
     assert len(w.login.commands) == sent
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("command", ["sbatch job.sh", "f(){ sbatch job.sh; }; f"], ids=["direct", "in_a_function"])
 @pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
 async def test_a_hand_submit_over_login_shell_is_refused_while_a_swarm_is_open(tmp_path, monkeypatch, agent, command):
@@ -362,6 +374,7 @@ async def test_with_no_swarm_open_run_shells_hand_submit_keeps_its_advisory(tmp_
         assert "`sbatch` here submitted a scheduler job" in (out.notice or ""), out.notice
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
 async def test_a_free_login_command_that_names_a_submit_command_runs_in_a_swarm(tmp_path, monkeypatch, agent):
     """A guard (green before and after): a name in an argument is not a submit."""
@@ -384,6 +397,7 @@ async def test_the_coordinators_hand_submit_refusal_names_it_and_the_way_on(tmp_
     assert "assign_node" in notice and f'cancel("{sid}")' in notice, notice
 
 
+@pytest.mark.slow
 async def test_a_workers_hand_submit_refusal_never_sends_it_to_the_coordinator(tmp_path, monkeypatch):
     """The coordinator is refused the same submit: the refusal says so, and that work goes on a node of the swarm."""
     g = _fake_globus(monkeypatch)
@@ -396,6 +410,7 @@ async def test_a_workers_hand_submit_refusal_never_sends_it_to_the_coordinator(t
     assert "Ask the coordinator" not in notice and "coordinator" in notice and "node" in notice, notice
 
 
+@pytest.mark.slow
 async def test_a_give_back_in_flight_as_the_job_ends_leaves_nothing_running(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -423,6 +438,7 @@ async def test_a_give_back_in_flight_as_the_job_ends_leaves_nothing_running(tmp_
         _reset_all(w)
 
 
+@pytest.mark.slow
 async def test_a_result_delivered_as_the_job_ended_is_never_reported_lost(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -454,6 +470,7 @@ async def test_a_result_delivered_as_the_job_ended_is_never_reported_lost(tmp_pa
 # Review round 2 (of 912e155), each written failing first against it — but the guard marked so
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_a_second_give_back_in_an_open_swarm_says_it_was_already_given_back(tmp_path, monkeypatch):
     """W1 and the coordinator give the same node back at once: W1's, waiting on its counterpart, finds the handle
     retired by the coordinator's — the swarm still open, the node free. Never "its job is being ended"."""
@@ -488,6 +505,7 @@ async def test_a_second_give_back_in_an_open_swarm_says_it_was_already_given_bac
     _reset_all(w)
 
 
+@pytest.mark.slow
 async def test_a_draining_give_back_sets_the_nodes_count_with_the_handles_retirement(tmp_path, monkeypatch):
     """No gap for another process's close: the node's `running` is written in the give-back's own transaction, so a
     finish_swarm that runs right after it leaves the ended node with nothing running."""
@@ -531,6 +549,7 @@ def _unreadable(monkeypatch) -> None:
     monkeypatch.setattr(swarm_nodes, "_node_submit", fails)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
 async def test_a_login_command_the_swarm_door_cannot_read_is_refused_never_run(tmp_path, monkeypatch, agent):
     g = _fake_globus(monkeypatch)
@@ -546,6 +565,7 @@ async def test_a_login_command_the_swarm_door_cannot_read_is_refused_never_run(t
     assert over_ssh.exit_code != 0 and "could not read" in (over_ssh.notice or "") and ran == [], (over_ssh, ran)
 
 
+@pytest.mark.slow
 async def test_a_node_command_the_guard_cannot_read_is_refused_never_sent(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)

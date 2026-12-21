@@ -2064,6 +2064,7 @@ def test_a_check_with_no_task_id_counts_for_a_bounded_time_then_is_dropped_with_
     assert warmth._local_state(SentCheck(future=submitting, sent_at=now), now) == "pending"
 
 
+@pytest.mark.slow
 async def test_the_whole_stop_call_is_bounded(monkeypatch):
     # Review: the call must end well inside a client's 300 s tool timeout, a slow release and slow lookups included
     import asyncio
@@ -2219,6 +2220,7 @@ def _restarted_app(monkeypatch, eid, client):
     return app
 
 
+@pytest.mark.slow
 async def test_a_lookup_round_that_runs_out_of_time_keeps_what_it_read_and_never_asks_it_again(monkeypatch):
     # Review r2, R1: asyncio.wait_for(gather) threw every answer of the round away when it outlived its timeout, so past
     # ~40-100 failed rows (asked one by one, serialised by the SDK) every stop answered `draining` "could not be read"
@@ -2409,6 +2411,7 @@ async def test_an_id_less_check_is_never_dropped_on_an_endpoint_of_an_earlier_pl
     assert warmth._local_state(old, now, drop_no_id=True) == "unsent"
 
 
+@pytest.mark.slow
 async def test_the_budget_covers_a_lock_another_operation_holds(monkeypatch):
     # Review r2, item 5: the two lock waits and the liveness check were outside the 180 s budget
     import asyncio
@@ -2464,6 +2467,7 @@ def test_every_unconfirmed_notice_call_passes_exactly_its_templates_words():
     assert {c.args[0].value for c in calls} == set(server._UNCONFIRMED)
 
 
+@pytest.mark.slow
 async def test_the_budget_covers_the_liveness_check(monkeypatch):
     import asyncio
 
@@ -2603,6 +2607,7 @@ async def test_a_record_lock_held_elsewhere_fails_closed_and_the_stop_still_rele
         os.close(fd)
 
 
+@pytest.mark.slow
 async def test_the_records_io_runs_off_the_event_loop(monkeypatch):
     # a record on a home directory that hangs must not freeze the server (its heartbeats included)
     import asyncio
@@ -2878,6 +2883,7 @@ async def test_a_failed_record_write_is_tried_again_by_itself(monkeypatch):
     assert calls["n"] >= 3 and [r["task_id"] for r in SentCheckStore().load("fake-eid")] == ["check-1"]
 
 
+@pytest.mark.slow
 async def test_a_command_in_its_sync_wait_refuses_the_stop_whatever_the_record_thread_is_doing(monkeypatch):
     # Review r5, the flake (test_a_rebind_under_a_waiting_call[True]): the stop flushed and read the record BEFORE its
     # busy check, on the one record thread — a job left on it (an earlier test's, or a slow home directory) let the
@@ -3013,6 +3019,7 @@ def _bash(cmd, env):
     return subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=30).stdout
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("scheduler,query,cancel", [("slurm", "squeue", "scancel"), ("pbs", "qstat", "qdel")])
 def test_the_release_says_a_failed_scheduler_command_never_released_none(tmp_path, scheduler, query, cancel):
     # `squeue … 2>/dev/null | …` turned an unreachable scheduler into an empty listing, i.e. "released none": a
@@ -3045,6 +3052,7 @@ def test_the_release_says_a_failed_scheduler_command_never_released_none(tmp_pat
     assert _bash(cmd, env).strip() == f"release failed: {cancel} refused {first}; cancelled: {second}"
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
 def test_the_pilot_probe_says_a_failed_scheduler_query_and_when_each_finished_pilot_was_submitted(tmp_path, scheduler):
     from hpc_bridge.scheduler_ops import _pilot_status_cmd
@@ -3352,6 +3360,7 @@ def test_the_teardown_wait_seam_only_shortens_the_wait_within_bounds(monkeypatch
     assert capsys.readouterr().err == ""   # said once, not at every teardown call
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("raw", "want"), [(None, 60.0), ("1", 1.0), ("0.05", 0.05)])
 async def test_one_teardown_call_waits_as_long_as_the_seam_says(monkeypatch, raw, want):
     # what the wait IS: the bound on asyncio.wait over the server-side teardown task, read at each call

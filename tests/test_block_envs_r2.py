@@ -128,6 +128,7 @@ async def test_r2_s1_a_partition_change_a_running_task_holds_never_sets_the_env(
     assert app.env_spec is None and "env was not looked at" in (st.notice or ""), (app.env_spec, st.notice)
 
 
+@pytest.mark.slow
 async def test_r2_s1_the_envelopes_block_refusal_never_sets_the_env(tmp_path, monkeypatch):
     from tests.fake_sched import FakeSched
     from tests.test_batch_phase2a import _app, _confirmed
@@ -204,6 +205,7 @@ async def test_r2_s2_the_yes_a_failed_mark_pause_asks_for_sends_the_build(tmp_pa
                        "refuses them")
 
 
+@pytest.mark.slow
 async def test_r2_s7_a_retry_that_worked_does_not_make_the_next_failure_final(tmp_path):
     """`retried` outlived the retry that worked: the next first failure was said final at once. Cleared once the env is
     ready again. (Adapted: four builds are sent — the first, the purge's rebuild, the yes's retry, the second purge's
@@ -232,6 +234,7 @@ async def test_r2_s7_a_retry_that_worked_does_not_make_the_next_failure_final(tm
     assert sum(envs.BUILD_TAG in c for c in runner.commands) == 4
 
 
+@pytest.mark.slow
 async def test_ss3_the_rows_sent_once_the_env_is_built_carry_the_arch_it_was_built_for(tmp_path):
     """`_admit_locked` wrote the record as it stands once the env was built (its path, its arch), then sent the rows
     from the dict it had read before: the activation never knew the arch (review N7's `gone` vs `arch`)."""
@@ -280,6 +283,7 @@ async def test_r2_s3_a_pending_env_whose_build_is_lost_is_sent_again_when_the_ag
     assert app.env_pending is None and st.env.state == "ready", stuck              # and it took over
 
 
+@pytest.mark.slow
 async def test_r2_s3_a_pending_env_whose_future_a_dropped_runner_cancelled_is_sent_again(tmp_path):
     from hpc_bridge import warmth
 
@@ -293,6 +297,7 @@ async def test_r2_s3_a_pending_env_whose_future_a_dropped_runner_cancelled_is_se
     assert len(_builds(app)) == 2 and st.env is not None and st.env.state == "ready", (len(_builds(app)), st.env)
 
 
+@pytest.mark.slow
 async def test_r2_s5_a_failed_request_after_a_pending_one_leaves_the_sessions_env_as_it_was(tmp_path):
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"activate": "export HPCB_TAG=old"})
@@ -307,6 +312,7 @@ async def test_r2_s5_a_failed_request_after_a_pending_one_leaves_the_sessions_en
     assert out.phase == "complete" and "T=old" in out.stdout, (out.stdout, out.notice)
 
 
+@pytest.mark.slow
 async def test_r2_s6_an_env_call_still_waiting_on_its_build_never_overrides_a_later_call(tmp_path, monkeypatch):
     from hpc_bridge import envs
 
@@ -332,6 +338,7 @@ async def test_r2_s6_an_env_call_still_waiting_on_its_build_never_overrides_a_la
     assert "not applied" in (first_st.notice or ""), first_st.notice
 
 
+@pytest.mark.slow
 async def test_r2_s11_a_batch_started_after_the_pending_env_is_ready_runs_in_it(tmp_path):
     from hpc_bridge import batch
 
@@ -346,6 +353,7 @@ async def test_r2_s11_a_batch_started_after_the_pending_env_is_ready_runs_in_it(
     assert rec is not None and rec.get("key") == _key(), (rec, app.env_spec)
 
 
+@pytest.mark.slow
 async def test_r2_s11_a_job_submitted_after_the_pending_env_is_ready_runs_in_it(tmp_path):
     from hpc_bridge import envs
     from tests.fake_sched import FakeSched
@@ -399,6 +407,7 @@ async def test_r2_s4_a_runner_failure_is_never_said_as_the_existing_envs_line_fa
     assert "could not be checked" in notice, notice
 
 
+@pytest.mark.slow
 async def test_r2_s10_the_install_warning_is_said_once_not_spent_on_an_answer_that_never_says_it(tmp_path):
     app = await _ssh(tmp_path)
     first = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=100000,
@@ -436,6 +445,7 @@ def test_r2_s8_an_activate_lines_credentials_are_redacted_in_the_journal_too():
     assert "tok@" not in json.dumps(args) and args["shape"] == "compute"
 
 
+@pytest.mark.slow
 async def test_r2_s9_a_restarted_server_collects_a_handoff_with_the_same_built_env(tmp_path, monkeypatch):
     from hpc_bridge import envs
 
@@ -456,6 +466,7 @@ async def test_r2_s9_a_restarted_server_collects_a_handoff_with_the_same_built_e
 
 # ---- SS2: a job its env refused ---------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_ss2_a_job_its_env_refused_says_so_and_its_resubmit_checks_the_env_first(tmp_path):
     from hpc_bridge import batch, envs
     from tests.fake_sched import FakeSched
@@ -483,6 +494,7 @@ async def test_ss2_a_job_its_env_refused_says_so_and_its_resubmit_checks_the_env
     assert len([c for c in app.test_runner.commands if envs.BUILD_TAG in c]) > builds   # checked (rebuilt) first
 
 
+@pytest.mark.slow
 async def test_ss2_a_jobs_mark_without_its_nonce_is_never_believed(tmp_path):
     from hpc_bridge import batch, envs
     from tests.fake_sched import FakeSched
@@ -503,6 +515,7 @@ async def test_ss2_a_jobs_mark_without_its_nonce_is_never_believed(tmp_path):
 
 # ---- SS4 / SS5 / SS6 / SS7 ---------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_ss4_a_refusal_for_an_env_the_session_has_left_says_so_and_rebuilds_nothing(tmp_path, monkeypatch):
     from hpc_bridge import envs
 
@@ -695,6 +708,7 @@ def test_r2n9_in_a_job_script(tmp_path, form):
 
 # ---- R2-N1: a csv-quoted RECORD entry ---------------------------------------------------------------------------------
 
+@pytest.mark.slow
 def test_r2n1_a_record_entry_quoted_for_a_comma_makes_a_whole_env_partial(tmp_path):
     from hpc_bridge import envs
 
@@ -714,6 +728,7 @@ def test_r2n1_a_record_entry_quoted_for_a_comma_makes_a_whole_env_partial(tmp_pa
     assert check is not None and check.state == "partial" and check.missing == 1, check
 
 
+@pytest.mark.slow
 @needs_uv
 def test_r2n1_with_the_real_uv_a_package_whose_record_quotes_a_path_builds(tmp_path):
     wh = tmp_path / "wheelhouse"
@@ -771,6 +786,7 @@ def test_r2n2_with_the_real_uv_such_a_line_never_installs_from_the_login_nodes_d
 
 # ---- R2-N3: the requirements text, credentials and all, the user's alone ------------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.parametrize("node_umask", ["077", "022", "002"])
 def test_r2n3_index_credentials_in_the_text_are_never_left_readable_by_other_users(tmp_path, node_umask):
     from hpc_bridge import envs
@@ -818,6 +834,7 @@ def test_ns5_the_uv_config_files_that_apply_are_named(tmp_path):
         assert str(f) in said, (f, said)
 
 
+@pytest.mark.slow
 def test_r2n4_uv_never_runs_in_the_env_root_nor_under_it(tmp_path):
     """uv reads a project's uv.toml from its cwd and every parent: it runs from a fresh, empty directory of the user's
     own (the reproduction with the real uv is the next test)."""
@@ -969,6 +986,7 @@ def test_r2n7_a_line_that_works_passes_the_check_and_says_what_it_printed(tmp_pa
 
 # ---- R2-N8: of two builds at once, the later one never displaces the earlier's READY env -----------------------------------
 
+@pytest.mark.slow
 def test_r2n8_a_second_build_never_moves_aside_the_ready_env_the_first_just_claimed(tmp_path):
     """(Adapted: the reproduction relied on a node with no `flock`; on Linux flock exists. A `flock` that fails —
     a node without it, or its wait ran out — makes it deterministic on both.)"""
@@ -1008,6 +1026,7 @@ def test_r2n8_a_second_box_never_rewrites_the_uv_stub_a_running_build_executes(t
 
 # ---- NS2/NS3 / NS4 / NS9 -------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 def test_ns2_an_unsafe_refusal_names_the_owner_and_mode_it_saw_and_what_can_cause_it(tmp_path):
     from hpc_bridge import envs
 
@@ -1035,6 +1054,7 @@ class _Bare:
         self.env_spec = None
 
 
+@pytest.mark.slow
 def test_ns4_an_env_absent_for_an_instant_is_looked_at_again_before_it_is_refused(tmp_path, monkeypatch):
     from hpc_bridge import envs, session_shell
 
@@ -1059,6 +1079,7 @@ def test_ns4_an_env_absent_for_an_instant_is_looked_at_again_before_it_is_refuse
     assert envs.refusal(p.returncode, p.stderr, NONCE).why == "gone"
 
 
+@pytest.mark.slow
 def test_ns9_uv_never_holds_the_builds_lock(tmp_path):
     """uv (and the installer that fetches it) runs with the lock's descriptor closed: a child left running never holds
     the lock. (A `flock` that takes it, on both platforms.)"""

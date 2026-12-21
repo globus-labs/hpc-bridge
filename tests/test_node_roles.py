@@ -267,6 +267,7 @@ def test_counterpart_json_holds_the_exchange_and_the_facilitys_node_proxy():
 
 # ---- (f): the swarm's job script -------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_swarms_job_script_starts_the_counterpart_from_the_same_place_and_names_no_role(tmp_path,
                                                                                                     monkeypatch):
     from hpc_bridge import node_install, telemetry

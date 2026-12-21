@@ -62,6 +62,7 @@ def _at_the_stop(kw) -> bool:
 
 # ---- R1: the close of admission never swallows a busy ledger ------------------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r1_a_stop_on_a_busy_ledger_is_not_down_while_its_envelope_still_admits(world, monkeypatch):
     from hpc_bridge import batch, server
@@ -86,6 +87,7 @@ async def test_r1_a_stop_on_a_busy_ledger_is_not_down_while_its_envelope_still_a
     await asyncio.wait_for(body(), T)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r1_a_teardown_on_a_busy_ledger_says_its_admission_was_not_closed(world, monkeypatch):
     from hpc_bridge import batch, server

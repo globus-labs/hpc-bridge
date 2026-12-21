@@ -58,6 +58,7 @@ def _bypass(sched, **kw):
 
 # ---- 1. the proposal: what is held, the need, the proposal's cap or the question again, the ceiling ------------------
 
+@pytest.mark.slow
 async def test_jobs_first_call_proposes_the_job_alone_and_the_yes_opens_at_that_cap(world):
     out = await _submit(world.app, command="sleep 60")
     assert out.phase == "needs_confirmation" and out.reason == "envelope_needed", out
@@ -69,6 +70,7 @@ async def test_jobs_first_call_proposes_the_job_alone_and_the_yes_opens_at_that_
     assert yes.phase in ("queued", "running") and yes.envelope.cap == pytest.approx(4.2), yes
 
 
+@pytest.mark.slow
 async def test_campaign_first_call_proposes_the_pool_alone_and_the_yes_opens_at_that_cap(camp):
     out = await _camp(camp.app)
     assert out.phase == "needs_confirmation" and out.reason == "envelope_needed", out
@@ -155,6 +157,7 @@ async def test_campaign_the_operator_ceiling_refuses_the_proposal(camp, monkeypa
     assert "HPC_BRIDGE_ENVELOPE_MAX" in (out.notice or ""), out.notice
 
 
+@pytest.mark.slow
 async def test_jobs_an_unread_yes_keeps_the_yes_and_is_never_a_new_spend_question(world):
     """E1, decided once for both paths: the yes opens the envelope at the proposal's cap, and its first admission
     waits for one reading — `busy`, the yes kept. Merge item 2: BEFORE, a job answered phase `refused` (reason
@@ -172,6 +175,7 @@ async def test_jobs_an_unread_yes_keeps_the_yes_and_is_never_a_new_spend_questio
     assert again.phase in ("queued", "running"), again
 
 
+@pytest.mark.slow
 async def test_campaign_an_unread_yes_keeps_the_yes_and_is_never_a_new_spend_question(camp):
     """E1 (slice 6): BEFORE, a transient unread turned a campaign's yes into the same spend question again
     (needs_confirmation, envelope_needed), and again, until a read worked. AFTER, as a job's: the yes opens the
@@ -195,6 +199,7 @@ async def test_campaign_an_unread_yes_keeps_the_yes_and_is_never_a_new_spend_que
 
 # ---- 2. the offer again: an envelope another (dead) session approved ---------------------------------------------------
 
+@pytest.mark.slow
 async def test_jobs_a_dead_sessions_envelope_is_offered_again_and_the_yes_rebinds_it(world):
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})
     app2 = _new_session(world)
@@ -207,6 +212,7 @@ async def test_jobs_a_dead_sessions_envelope_is_offered_again_and_the_yes_rebind
     assert app2.ledger.envelope(out.envelope.envelope_id)["approved_by"] == app2.session_token
 
 
+@pytest.mark.slow
 async def test_campaign_a_dead_sessions_envelope_is_offered_again_and_the_yes_rebinds_it(camp):
     from tests.test_campaign_phase3a import _new_app, _opened
 
@@ -369,6 +375,7 @@ def test_one_rate_rule():
     assert resources.rate_of(resources._whole(1, unknown, None), unknown, "slurm") is None
 
 
+@pytest.mark.slow
 async def test_a_job_counted_in_another_unit_than_its_envelope_is_never_added_to_it(tmp_path):
     """Merge item 5: node-hours and billing units are not one count. BEFORE, a job on a PBS queue with no charge
     weights (node-hours: 1 an hour) was admitted into an envelope opened in billing units (a weighted queue's), where
@@ -408,6 +415,7 @@ async def _hand_unlimited(world, monkeypatch, at_deadline: str):
     return eid, row, out
 
 
+@pytest.mark.slow
 async def test_a_hand_submitted_job_with_no_limit_stays_listed_on_another_facility(world, monkeypatch):
     """Merge item 6: BEFORE, such a job carried the envelope's deadline, and a stop bound to another facility dropped it
     from what can still bill once that deadline and its held walltime had passed — as if Slurm had enforced a deadline
@@ -424,6 +432,7 @@ async def test_a_hand_submitted_job_with_no_limit_stays_listed_on_another_facili
     _ = time
 
 
+@pytest.mark.slow
 async def test_under_drain_a_hand_submitted_job_with_no_limit_is_never_called_bounded(world, monkeypatch):
     """Merge item 6: with at_deadline "drain" nothing ends such a job, so no answer calls its figure "at most": the
     adoption says it is counted only to the envelope's deadline and is no bound past it, and the stop's question names
@@ -442,6 +451,7 @@ async def test_under_drain_a_hand_submitted_job_with_no_limit_is_never_called_bo
     assert world.sched.job(row["native_id"])["state"] != "CANCELLED", world.sched.calls("scancel")
 
 
+@pytest.mark.slow
 async def test_an_envelope_held_past_its_cap_counts_what_it_holds_against_the_ceiling(world, monkeypatch):
     """Merge item 6: a hand submit's jobs are reserved even past the cap (and one with no time limit bills on past a
     drain's deadline), so an envelope can hold more than its cap. BEFORE, HPC_BRIDGE_ENVELOPE_MAX summed caps alone,
@@ -457,6 +467,7 @@ async def test_an_envelope_held_past_its_cap_counts_what_it_holds_against_the_ce
     assert jobs._over_ceiling(world.app, [""], "billing units", 5.0) is None
 
 
+@pytest.mark.slow
 async def test_under_abort_a_hand_submitted_job_with_no_limit_is_ended_at_the_deadline(world, monkeypatch):
     from hpc_bridge import jobs
 

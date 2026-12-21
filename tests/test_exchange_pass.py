@@ -67,6 +67,7 @@ async def _post(url: str, box: str, events: list[dict]) -> None:
         await client.close()
 
 
+@pytest.mark.slow
 async def test_a_pass_s_reads_share_one_session_and_close_it_at_the_end(local, sessions, monkeypatch):
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
     _server, url = local
@@ -90,6 +91,7 @@ async def test_a_pass_s_reads_share_one_session_and_close_it_at_the_end(local, s
     await exchange._close_client(ex._client)
 
 
+@pytest.mark.slow
 async def test_read_once_reads_every_live_mailbox_over_one_session(local, sessions, tmp_path, monkeypatch):
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
     monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://own.exchange.invalid/v1")   # no scope: no token needed

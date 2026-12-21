@@ -95,6 +95,7 @@ def _many_ueps(tmp_path: Path, n: int) -> None:
         (d / "endpoint.log").write_text(f"\nrunning endpoint_setup command: true hpcb_block={1000 + i}\n")
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("n", [300, 2100])
 async def test_thousands_of_user_endpoint_directories_never_read_as_a_rejection(tmp_path, n):
     # review r4 #2 (many_ueps.py): 2,100 directories → "rejected | None" through the real command and the cut

@@ -93,6 +93,7 @@ async def test_a_token_that_cannot_reach_the_next_rotation_is_still_token_short(
     assert short.mailbox is not None   # (it covers a short job, as before)
 
 
+@pytest.mark.slow
 async def test_the_ssh_rotation_rewrites_the_credential_while_a_record_is_open_and_stops_when_none_is(ssh,
                                                                                                     monkeypatch):
     n = [0]
@@ -124,6 +125,7 @@ async def test_the_ssh_rotation_rewrites_the_credential_while_a_record_is_open_a
     assert await stewards.rotate(ssh.app) == "none"                        # nothing open: the loop ends
 
 
+@pytest.mark.slow
 async def test_a_restarted_server_rotates_at_its_first_look(ssh, monkeypatch):
     """This process wrote nothing on that home yet (a restart: an earlier process's records still open): due."""
     out = await _submit(ssh.app)
@@ -194,6 +196,7 @@ async def test_a_facility_session_block_outliving_the_token_gets_a_steward_but_a
     assert pool == stewards.Placement(None, "token_short")
 
 
+@pytest.mark.slow
 async def test_a_facility_rotation_rides_right_behind_the_blocks_answer_to_a_command(monkeypatch, hub, no_login):
     from hpc_bridge.server import _run_shell
 
@@ -225,6 +228,7 @@ async def test_a_facility_rotation_rides_right_behind_the_blocks_answer_to_a_com
     assert stewards.lay_down_done(app, eid, str(rt.block.job))
 
 
+@pytest.mark.slow
 async def test_a_facility_rotation_never_goes_later_than_its_ride_nor_onto_a_busy_block(monkeypatch, hub, no_login):
     from hpc_bridge.server import _run_shell
 
@@ -598,6 +602,7 @@ def _keeper(tmp_path: Path, monkeypatch, *, stub: str, hostname: str | None, run
     return [(float(t) - t_start, int(pid)) for t, pid in (ln.split() for ln in lines if ln.strip())]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("hostname", [None, "login04.example.org"])
 def test_the_keeper_names_its_node_as_the_node_program_does_never_by_an_inherited_hostname(tmp_path, monkeypatch,
                                                                                            hostname):
@@ -607,12 +612,14 @@ def test_the_keeper_names_its_node_as_the_node_program_does_never_by_an_inherite
     assert counterpart.node_name() == os.uname().nodename
 
 
+@pytest.mark.slow
 def test_a_keeper_backs_off_while_its_attaches_leave_no_node_process_it_can_see(tmp_path, monkeypatch):
     """None appears (a lost race every time, a spool it cannot read): its looks double, 1, 2, 4 … s, not every 1 s."""
     n = len(_keeper(tmp_path, monkeypatch, stub="exit 0", hostname=None, live_host=False))
     assert 2 <= n <= 4, n                                                     # every look (1 s) would be ~7
 
 
+@pytest.mark.slow
 def test_an_attach_that_says_none_can_run_here_ends_the_keepers_looks(tmp_path, monkeypatch):
     stop = counterpart.ATTACH_STOP
     assert stop == jobs.ATTACH_STOP
@@ -666,6 +673,7 @@ def test_an_attach_imports_no_academy_before_it_carries_the_node_process(tmp_pat
         batch.kill()
 
 
+@pytest.mark.slow
 async def test_a_facility_block_outliving_the_token_is_laid_down_by_the_rotations_cover(monkeypatch, hub, no_login):
     """Review round 1, #2: a 50 h facility session block got its mailbox (`_cover`) but its lay-down — the only writer
     of its credential and its job's `laid` marker — still asked walltime + 1 h: token_short, so its steward waited
@@ -684,6 +692,7 @@ async def test_a_facility_block_outliving_the_token_is_laid_down_by_the_rotation
     assert fn is counterpart.lay_down and args[5] == stewards.LAID          # the marker its steward waits for
 
 
+@pytest.mark.slow
 async def test_a_rides_deadline_is_counted_from_the_blocks_answer_and_a_cut_refresh_lands_for_the_next(monkeypatch,
                                                                                                     hub):
     """Review round 1, #3: the ride's 10 s were counted after the token's refresh (up to 30 s), so a rotation could
@@ -890,6 +899,7 @@ def test_an_attach_that_fails_this_time_leaves_its_keeper_looking_and_only_a_hom
     assert attach() == counterpart.ATTACH_STOP
 
 
+@pytest.mark.slow
 def test_a_backed_off_keeper_ends_within_one_slice_of_its_job_and_never_waits_past_the_cap(tmp_path, monkeypatch):
     """Review round 2, #2: the keeper looked whether its job script lived only between sleeps, and its back-off went
     one doubling past STEWARD_KEEP_MAX_S (160 s to 320 s with the defaults): TERM ignored, it outlived its job by
@@ -1018,6 +1028,7 @@ def test_a_steward_whose_agent_is_not_up_ends_at_once_when_its_job_script_is_gon
     assert got == ["USR2"]
 
 
+@pytest.mark.slow
 async def test_an_agent_is_in_its_slot_only_once_its_report_loop_runs(tmp_path, monkeypatch):
     """Up = its `report` loop started (where the signal handlers went before step 6): built, or registered and its
     Runtime still starting, it is not in the slot, so a job script gone meanwhile ends the steward at once."""

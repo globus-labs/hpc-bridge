@@ -48,6 +48,7 @@ def _whose(app) -> set[str]:
 
 # ---- A. one endpoint's slow setup never takes another's time --------------------------------------------------------
 
+@pytest.mark.slow
 async def test_red_a_one_slow_endpoints_setup_never_leaves_anothers_block_billing(monkeypatch):
     monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 1.5, raising=False)
     fac = _Slurm()
@@ -131,6 +132,7 @@ def _named_as_held(st, kind: str) -> None:
     assert ("`scancel 40`" in st.notice) is (kind == "elsewhere"), st.notice   # another machine's: the user's cancel
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("kind", ["live", "elsewhere"])
 async def test_red_b_the_lock_held_past_the_setup_names_another_servers_block_as_that_servers(monkeypatch, kind):
     monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 1.0, raising=False)
@@ -155,6 +157,7 @@ async def test_red_b_the_lock_held_past_the_setup_names_another_servers_block_as
     assert not any("squeue" in c or "scancel" in c for c in sent), sent
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("kind", ["live", "elsewhere"])
 async def test_red_b_a_slow_setup_names_another_servers_block_as_that_servers(monkeypatch, kind):
     monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 1.5, raising=False)

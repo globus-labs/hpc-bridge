@@ -114,6 +114,7 @@ async def test_a_swarm_is_collected_only_on_the_facility_and_endpoint_the_user_c
 
 # ---- 3. (C4) one command at a time in a node's session ---------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_node_session_runs_one_command_at_a_time(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -150,6 +151,7 @@ async def test_a_node_session_runs_one_command_at_a_time(tmp_path, monkeypatch):
 
 # ---- 4. (C5) a node's `running` is its counterpart's own count -------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_one_sessions_quick_look_never_reads_its_node_as_idle_and_a_drain_terms(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from hpc_bridge.ledger import Ledger
@@ -177,6 +179,7 @@ async def test_one_sessions_quick_look_never_reads_its_node_as_idle_and_a_drain_
 
 # ---- 5. (C6) never requeued ----------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_swarms_job_is_never_requeued_past_its_confirmed_worst_case(tmp_path, monkeypatch):
     from hpc_bridge import swarm
     from tests.swarm_world import swarm_job
@@ -193,6 +196,7 @@ async def test_the_swarms_job_is_never_requeued_past_its_confirmed_worst_case(tm
 
 # ---- 6. (C7) a submit by its command word ------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_node_refuses_a_submit_by_its_command_word_never_a_mention(tmp_path, monkeypatch):
     import shutil
 
@@ -232,6 +236,7 @@ async def test_a_swarm_is_refused_at_ask_where_there_is_no_login_shape(tmp_path,
 
 # ---- 8. (C9) an exchange with no auth needs no token ------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_an_exchange_of_the_users_own_with_no_auth_needs_no_token(tmp_path, monkeypatch):
     import time
 
@@ -256,6 +261,7 @@ async def test_an_exchange_of_the_users_own_with_no_auth_needs_no_token(tmp_path
 
 # ---- 9. (C8) a stop's swarms are its endpoint's --------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_stop_asks_about_and_cancels_only_its_own_endpoints_swarms(tmp_path, monkeypatch):
     from hpc_bridge import server
     from hpc_bridge.ledger import Ledger
@@ -299,6 +305,7 @@ async def _minutes(w, sid, n: int) -> float:
     return st.swarm.billed_node_hours
 
 
+@pytest.mark.slow
 async def test_the_live_bill_counts_on_after_jobs_mode_reads_the_swarms_job(tmp_path, monkeypatch):
     from hpc_bridge.ledger import Ledger
     from tests.swarm_world import swarm_job
@@ -314,6 +321,7 @@ async def test_the_live_bill_counts_on_after_jobs_mode_reads_the_swarms_job(tmp_
     assert swarm_job(w)["state"] == "RUNNING"
 
 
+@pytest.mark.slow
 async def test_jobs_mode_leaves_the_swarms_job_to_its_own_look_which_meters_it(tmp_path, monkeypatch):
     from hpc_bridge import jobs, swarm_nodes
     from hpc_bridge.ledger import Ledger

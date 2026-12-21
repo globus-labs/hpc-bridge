@@ -709,6 +709,7 @@ _SPEND = [
 ]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("tool,args", _SPEND, ids=[t for t, _ in _SPEND])
 async def test_a_workers_spend_call_is_refused_and_starts_nothing(tmp_path, monkeypatch, tool, args):
     g = _fake_globus(monkeypatch)
@@ -738,6 +739,7 @@ async def test_a_call_with_no_meta_is_a_workers_while_a_swarm_is_open(tmp_path, 
 # 6. A repeated request is the same swarm, never a second (no key to manage)
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_the_same_request_again_is_the_same_swarm_never_a_second(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)

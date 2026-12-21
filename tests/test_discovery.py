@@ -404,6 +404,7 @@ _PBS_NODE = """{n}
 _QSTAT_Q = 'case "$1" in -Q) printf "Queue Max\\n----- ---\\nprod 0\\n" ;; esac'
 
 
+@pytest.mark.slow
 def test_the_pbs_probe_counts_every_node_of_a_large_cluster(tmp_path):
     # code review 2026-12 #13: `pbsnodes -a | head -4000` kept ~170 of 560 nodes, so a 200-node block was refused
     (tmp_path / "nodes.txt").write_text("".join(_PBS_NODE.format(n=f"x{3000 + i}c0s1b0n0") for i in range(560)))
@@ -415,6 +416,7 @@ def test_the_pbs_probe_counts_every_node_of_a_large_cluster(tmp_path):
     assert resources.refusal({resources.NODES: 200}, prod, named=["nodes_per_block"], word="queue") is None
 
 
+@pytest.mark.slow
 def test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus(tmp_path):
     # The live Polaris probe of 2026-12-08: every queue came back gpus=3, max_gpus_per_node=7 on 4-GPU nodes — the
     # smallest and the largest ngpus of ANY node serving it — and a request was checked against 7. The queue's node is
@@ -445,6 +447,7 @@ def test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus(tmp_path):
     assert not any("`pbsnodes -a`" in n for n in notes), notes   # some nodes out is the usual day: no note
 
 
+@pytest.mark.slow
 def test_a_pbs_listing_with_every_node_down_shapes_no_queue(tmp_path):
     # An outage or a maintenance window: no node PBS lists can run a job. No queue takes a shape or a size from them,
     # nothing is refused against a node that isn't there, and the proposal says why. Each state the probe leaves out,
@@ -491,6 +494,7 @@ def test_a_decorated_module_name_is_proposed_as_one_bash_can_load(listing, loads
     assert subprocess.run(["bash", "-n", "-c", draft.env_setup], capture_output=True).returncode == 0
 
 
+@pytest.mark.slow
 def test_the_probe_stops_starting_capped_steps_inside_its_ssh_bound(tmp_path, monkeypatch):
     # code review 2026-12, slice 4 E1: the capped steps alone could outlast the probe's ssh bound, which then lost
     # every fact. Past its deadline no capped step starts; on Slurm no PBS command runs (slurm-torque wrappers).
@@ -504,6 +508,7 @@ def test_the_probe_stops_starting_capped_steps_inside_its_ssh_bound(tmp_path, mo
     assert "SCHED=slurm" in out and "SKIPPED=sbatch --test-only" in out.splitlines()
 
 
+@pytest.mark.slow
 def test_a_slow_site_says_which_facts_the_probe_ran_out_of_time_for(tmp_path, monkeypatch):
     # review round 2: past the deadline every capped step returned 124 with no output. A slow `module -t avail` lost
     # SELECT_TYPE, PDETAIL and QOS without a word, and the one note blamed `sbatch --test-only`, which never ran.

@@ -562,6 +562,7 @@ def test_open_swarms_open_answer_says_the_cap_the_screen_says(worst, cap, shown)
     assert f"cap {shown} node-hours" in notice and "e+" not in notice, notice
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("worst,canary,shown_worst,shown_canary", [(1234563.2001, 133.3334, "1234563.21", "133.34")])
 async def test_a_handoffs_question_says_its_costs_rounded_up(tmp_path, monkeypatch, worst, canary, shown_worst,
                                                               shown_canary):
@@ -752,6 +753,7 @@ def _infinite_cap(app, eid: str, **more) -> None:
     batch.ledger_of(app).update_envelope(eid, cap=math.inf, **more)   # as main's cap-raise yes stored it
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("ceiling", [None, "1000"])
 async def test_an_envelope_left_with_an_infinite_cap_admits_nothing_and_says_how_to_close_it(jobs_world, monkeypatch,
                                                                                               ceiling):
@@ -775,6 +777,7 @@ async def test_an_envelope_left_with_an_infinite_cap_admits_nothing_and_says_how
     assert len(jobs_world.sched.calls("sbatch")) == 1 and len(batch.ledger_of(jobs_world.app).jobs()) == 1
 
 
+@pytest.mark.slow
 async def test_a_ceiling_summed_with_an_envelope_of_infinite_cap_refuses_in_words(jobs_world, monkeypatch):
     """Another session's envelope at cap inf counts inf against HPC_BRIDGE_ENVELOPE_MAX: a new proposal here is refused
     in words, naming how to close it. Red on 2816d9c (`fig(inf)` raised)."""
@@ -789,6 +792,7 @@ async def test_a_ceiling_summed_with_an_envelope_of_infinite_cap_refuses_in_word
     assert len(jobs_world.sched.calls("sbatch")) == 1
 
 
+@pytest.mark.slow
 async def test_an_envelope_of_infinite_cap_offered_again_is_never_taken_at_it(jobs_world):
     """An earlier session's envelope at cap inf, met by a new session: its question says the cap is not a finite
     number, a yes at its own cap is refused with how to close it, and a yes naming a cap takes it over at that cap.
@@ -811,6 +815,7 @@ async def test_an_envelope_of_infinite_cap_offered_again_is_never_taken_at_it(jo
     assert batch.ledger_of(app2).envelope(eid)["cap"] == 50.0
 
 
+@pytest.mark.slow
 async def test_the_question_for_an_envelope_offered_again_rounds_its_cap_up(jobs_world):
     """`offer_again` said `fig(info.cap)`, rounded to the nearest: 133.3349 read 133.33. Red on 2816d9c."""
     from tests.test_batch_phase2a import _confirmed, _new_session, _submit
@@ -831,6 +836,7 @@ def _unreadable_hold(monkeypatch) -> None:
     monkeypatch.setattr(ledger, "envelope_hold", lambda c, eid: (math.inf, real(c, eid)[1]))
 
 
+@pytest.mark.slow
 async def test_a_hold_the_ledger_cannot_read_answers_envelope_exhausted_in_words(jobs_world, monkeypatch):
     """The ledger fails closed (EnvelopeExhausted, held inf), and the answer says so in words — never a raise from
     `fig_up(inf)`. Red on 2816d9c (OverflowError)."""
@@ -844,6 +850,7 @@ async def test_a_hold_the_ledger_cannot_read_answers_envelope_exhausted_in_words
     assert "Nothing was submitted" in out.notice and len(jobs_world.sched.calls("sbatch")) == 1
 
 
+@pytest.mark.slow
 async def test_a_block_against_a_hold_the_ledger_cannot_read_is_answered_in_words(jobs_world, monkeypatch):
     """Block admission's answer: it had said "inf of 10 is held". Red on 2816d9c (the words)."""
     from hpc_bridge import server
@@ -857,6 +864,7 @@ async def test_a_block_against_a_hold_the_ledger_cannot_read_is_answered_in_word
     assert "inf of" not in st.notice
 
 
+@pytest.mark.slow
 async def test_a_campaign_against_a_hold_the_ledger_cannot_read_is_answered_in_words(tmp_path, monkeypatch):
     """open_campaign's answer: it had said "inf of 1000 is held". Red on 2816d9c (the words)."""
     from tests.test_campaign_phase3a import _open, _opened, _world

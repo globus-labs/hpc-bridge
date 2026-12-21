@@ -136,6 +136,7 @@ async def test_a_failed_squeue_is_not_read_as_the_job_gone(monkeypatch):
     assert await swarm_sched._read_job(SimpleNamespace(), "slurm", "4242") is None
 
 
+@pytest.mark.slow
 async def test_one_failed_qstat_does_not_close_an_open_swarm_whose_job_still_runs(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -160,6 +161,7 @@ async def test_one_failed_qstat_does_not_close_an_open_swarm_whose_job_still_run
     assert _ledger().swarm(sid)["state"] == "open"
 
 
+@pytest.mark.slow
 async def test_a_job_pbs_no_longer_knows_still_closes_its_swarm(tmp_path, monkeypatch):
     """The other side of C1: PBS's own word that it does not know the job (purged from its history) is the job gone."""
     from hpc_bridge import swarm_nodes
@@ -177,6 +179,7 @@ async def test_a_job_pbs_no_longer_knows_still_closes_its_swarm(tmp_path, monkey
     assert row["state"] == "closed" and row["close_reason"] == "its job ended", row
 
 
+@pytest.mark.slow
 async def test_an_abort_during_a_pbs_outage_never_says_down(tmp_path, monkeypatch):
     """PBS's server down: the qdel and the listing both fail. The answer says the qdel failed and is sent again — never
     "down … Nothing of it bills" — and once PBS answers, the loop's next look sends it."""
@@ -251,6 +254,7 @@ def test_the_sweepers_pbs_read_survives_another_job_finishing_between_qselect_an
     assert got is not None and got.get(f"{jid}.pbsserver") == ("hpcb-swm-0123456789ab", "R"), (got, out)
 
 
+@pytest.mark.slow
 async def test_the_sweeper_never_closes_an_undecided_submit_on_a_failed_listing(tmp_path, monkeypatch):
     """A swarm whose qsub landed but never answered (its receipt lost) reaches its deadline undecided while PBS's
     qselect fails: the sweeper's listing is not read, so nothing is decided — on bfab500a it read "no job of its name"
@@ -282,6 +286,7 @@ async def test_the_sweeper_never_closes_an_undecided_submit_on_a_failed_listing(
 
 # ---- C2: a qdel the scheduler did not take is sent again -------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_qdel_that_failed_is_sent_again_by_the_loop(tmp_path, monkeypatch):
     """The qdel ran but PBS refused it for the moment; the listing after it came back and lists the job running. The
     stop stays owed, the answer says the qdel failed (never "sent"), and the loop's next look sends it again."""
@@ -305,6 +310,7 @@ async def test_a_qdel_that_failed_is_sent_again_by_the_loop(tmp_path, monkeypatc
     assert _ledger().swarm(sid)["stop"] == "qdel_sent" or _ledger().swarm(sid)["state"] == "closed"
 
 
+@pytest.mark.slow
 async def test_a_qdel_that_failed_is_sent_again_by_the_next_cancel(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -320,6 +326,7 @@ async def test_a_qdel_that_failed_is_sent_again_by_the_next_cancel(tmp_path, mon
     assert "failed" not in again.notice, again.notice
 
 
+@pytest.mark.slow
 async def test_the_users_close_after_a_failed_qdel_says_so_and_the_loop_sends_it(tmp_path, monkeypatch):
     from hpc_bridge import confirm, swarm_nodes
 
@@ -342,6 +349,7 @@ async def test_the_users_close_after_a_failed_qdel_says_so_and_the_loop_sends_it
     assert swarm_job(w)["state"] != "RUNNING"
 
 
+@pytest.mark.slow
 async def test_a_refused_qdel_of_a_job_already_ending_is_not_sent_again(tmp_path, monkeypatch):
     """The scheduler took an earlier end (PBS lists the job E, exiting) and refuses the qdel for that state: the listing
     shows it on its way out, so the stop counts as done — no qdel sent again on every look."""
@@ -365,6 +373,7 @@ async def test_a_refused_qdel_of_a_job_already_ending_is_not_sent_again(tmp_path
     assert w.sched.calls("qdel") == [["qdel", native]]    # never sent again
 
 
+@pytest.mark.slow
 async def test_a_stop_whose_qdel_failed_never_says_the_swarm_ended(tmp_path, monkeypatch):
     """Review round 1 of the PR (R1, on main): `stop_endpoint(swarms="cancel")` dropped end_job's words and said
     "Swarm(s) … ended (qdel of the job)" for a qdel PBS refused, the job still RUNNING. It names the swarm as not ended,
@@ -384,6 +393,7 @@ async def test_a_stop_whose_qdel_failed_never_says_the_swarm_ended(tmp_path, mon
     assert f"run `qdel {native}` on the facility" in notice, notice
 
 
+@pytest.mark.slow
 async def test_a_teardown_whose_qdel_failed_never_says_the_swarm_ended(tmp_path, monkeypatch):
     from hpc_bridge import server, swarm_sched
     from hpc_bridge.models import EndpointStatus
@@ -419,6 +429,7 @@ def test_a_stop_with_no_word_of_the_qdel_says_it_was_not_taken(monkeypatch):
                             "(it failed, or no answer of it came back), so its job can still bill."), words
 
 
+@pytest.mark.slow
 async def test_a_stop_of_a_swarm_whose_submit_is_undecided_names_its_job_by_name(tmp_path, monkeypatch):
     """Review round 2 of the PR (N1): a swarm whose qsub landed but never answered (`job_id` "submitting") has no id to
     qdel. Its stop had said "`qdel <its job id>` was not taken … run `qdel <its job id>`", with nothing sent; it says
@@ -456,6 +467,7 @@ def test_a_qdel_taken_with_its_listing_unread_counts_as_sent():
     assert words.startswith("`qdel 7` sent") and "could not be read" in words, words
 
 
+@pytest.mark.slow
 async def test_a_stop_of_a_swarm_whose_qsub_is_still_on_its_way_never_says_its_answer_was_lost(tmp_path, monkeypatch):
     """Review round 3 of the PR (S2): `job_id` "submitting" is also a qsub whose task Globus Compute still holds (its
     rate limit, live on Aurora): nothing was lost. The stop says the submit is not decided yet; once the task answers,
@@ -480,6 +492,7 @@ async def test_a_stop_of_a_swarm_whose_qsub_is_still_on_its_way_never_says_its_a
     assert len(w.sched.calls("qdel")) == 1                    # decided from its own receipt, ended by its id
 
 
+@pytest.mark.slow
 async def test_a_teardown_whose_tries_never_reach_the_login_node_quotes_no_earlier_words(tmp_path, monkeypatch):
     """Review round 3 of the PR (S1): the abort met "qdel: Server busy"; later every try of a teardown's wait fails
     before the login node answers. Its answer had quoted the abort's words as the qdel's state now — each try clears
@@ -515,6 +528,7 @@ async def test_a_teardown_whose_tries_never_reach_the_login_node_quotes_no_earli
     assert f"Not ended: swarm {sid} — `qdel {native}` was not taken by the scheduler" in notice, notice
 
 
+@pytest.mark.slow
 async def test_a_stop_on_a_mix_of_swarms_names_each_as_it_is(tmp_path, monkeypatch):
     """Review round 3 of the PR: one answer for A ended (closed), B's qdel taken but still listed, C's qdel refused
     (this process has its words), D's qdel owed with no word of it here, E's submit not decided yet."""
@@ -626,6 +640,7 @@ def test_an_undecided_slurm_submit_is_worded_in_slurms_own_commands():
     assert not any(w in words for w in ("qsub", "qdel", "qselect")), words
 
 
+@pytest.mark.slow
 async def test_a_stop_whose_qdel_was_taken_with_its_listing_unread_never_says_still_listed(tmp_path, monkeypatch):
     """W2: the qdel exits 0 (taken), then the listing after it fails (qstat's server busy). The stop counts the qdel as
     sent and says the job may be still listed or not read yet — never "still listed", a listing it did not read."""

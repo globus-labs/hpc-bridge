@@ -46,6 +46,7 @@ pytestmark = _phase3_marks
 
 # ---- 1. a late read bills to the job's end -----------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_job_read_long_after_its_end_bills_to_its_end_not_to_the_read(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -74,6 +75,7 @@ def test_with_no_obittime_a_late_read_is_capped_at_its_walltime():
 
 # ---- 2. _finished is idempotent ----------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_cancel_during_a_ticks_read_is_never_overwritten_by_its_stale_row(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 
@@ -199,6 +201,7 @@ def test_squeues_expected_start_for_a_pending_job_is_not_a_start(tmp_path):
     assert listing().start == pytest.approx(started, abs=1.0)
 
 
+@pytest.mark.slow
 async def test_an_unread_end_holds_its_whole_worst_case_and_reads_not_known(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 
@@ -256,6 +259,7 @@ async def _confirmed(w, g) -> str:
     return sid
 
 
+@pytest.mark.slow
 async def test_an_install_queued_past_its_ceiling_is_still_being_set_up(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -302,6 +306,7 @@ async def _ended(w, g, monkeypatch, *, exit_status: int, ended: float, stop_at: 
     return led.job(row["job_id"])
 
 
+@pytest.mark.slow
 async def test_a_jobs_own_kill_before_the_stop_keeps_its_own_reading(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -309,6 +314,7 @@ async def test_a_jobs_own_kill_before_the_stop_keeps_its_own_reading(tmp_path, m
     assert j["sched_state"] == "FAILED" and j["exit_code"] == 137, j
 
 
+@pytest.mark.slow
 async def test_a_job_ended_after_the_stop_reads_cancelled(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -316,6 +322,7 @@ async def test_a_job_ended_after_the_stop_reads_cancelled(tmp_path, monkeypatch)
     assert j["sched_state"] == "CANCELLED" and j["exit_code"] == 143, j
 
 
+@pytest.mark.slow
 async def test_an_abort_records_its_stops_time_so_its_143_reads_cancelled(tmp_path, monkeypatch):
     # (written failing against 5994db3: an abort set no stop_at, so its job's 143 kept its own reading, FAILED)
     from hpc_bridge import swarm_sched
@@ -361,6 +368,7 @@ async def test_a_failed_installs_login_session_is_reset(tmp_path, monkeypatch):
 
 # ---- 8. no answer on a closing swarm ----------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_no_answer_on_a_closing_swarm_says_nothing_more_runs_there(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -396,6 +404,7 @@ async def test_the_guard_lets_a_connect_timeout_through(monkeypatch):
         await asyncio.wait_for(HttpExchangeTransport.listen(me).__anext__(), 2)  # type: ignore[arg-type]
 
 
+@pytest.mark.slow
 async def test_the_install_waits_for_another_installs_lock_at_most_its_ceiling(tmp_path, monkeypatch):
     from hpc_bridge.config import _task_ceiling_s
     from hpc_bridge.shapes import shape_config

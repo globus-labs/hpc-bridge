@@ -149,6 +149,7 @@ def _cmd(tmp: Path, task: str = "") -> list[str]:
             "1700000000.5", *(["--task", task] if task else [])]
 
 
+@pytest.mark.slow
 def test_slurm_s_launch_is_one_overlapping_step_one_task_a_node(tmp_path):
     _fake(tmp_path / "bin", "srun", tmp_path / "called")
     got = _launch(tmp_path, "slurm", [tmp_path / "bin"], task="3").split("\n")[:-1]
@@ -157,6 +158,7 @@ def test_slurm_s_launch_is_one_overlapping_step_one_task_a_node(tmp_path):
                    *_cmd(tmp_path, "3")]
 
 
+@pytest.mark.slow
 def test_pbs_launches_with_cray_pals_mpiexec_one_rank_on_each_of_its_hosts(tmp_path):
     pals = tmp_path / "opt" / "cray" / "pals" / "1.4" / "bin"
     _fake(pals, "mpiexec", tmp_path / "called")
@@ -166,6 +168,7 @@ def test_pbs_launches_with_cray_pals_mpiexec_one_rank_on_each_of_its_hosts(tmp_p
     assert not (tmp_path / "wrong").exists()
 
 
+@pytest.mark.slow
 def test_pals_is_known_by_its_palstat_beside_mpiexec_too(tmp_path):
     other = tmp_path / "opt" / "launcher" / "bin"
     _fake(other, "mpiexec", tmp_path / "called")
@@ -174,6 +177,7 @@ def test_pals_is_known_by_its_palstat_beside_mpiexec_too(tmp_path):
     assert got[:5] == ["mpiexec", "-n", "3", "--ppn", "1"]
 
 
+@pytest.mark.slow
 def test_pbs_without_pals_launches_with_pbsdsh_never_openpbs_s_own_mpiexec(tmp_path):
     pbs = tmp_path / "opt" / "pbs" / "bin"   # OpenPBS ships an `mpiexec` wrapper of its own: not PALS's
     _fake(pbs, "mpiexec", tmp_path / "wrong")
@@ -183,11 +187,13 @@ def test_pbs_without_pals_launches_with_pbsdsh_never_openpbs_s_own_mpiexec(tmp_p
     assert not (tmp_path / "wrong").exists()
 
 
+@pytest.mark.slow
 def test_a_pbs_node_with_no_launcher_starts_none_and_says_so(tmp_path):
     said = _launch(tmp_path, "pbs", [])
     assert "no launcher" in said and "no sampler on its other nodes" in said
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("version", "launches"), [("slurm 22.05.0", True), ("slurm-wlm 23.11.4", True),
                                                    ("slurm 24.11.1", True), ("slurm 21.08.8", False),
                                                    ("slurm 20.11.9", False), ("no version here", False)])
@@ -204,6 +210,7 @@ def test_slurm_older_than_22_05_starts_no_sampler_and_says_why(tmp_path, version
         assert not (tmp_path / "job" / "samplers.pid").exists()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("sched", ["slurm", "pbs"])
 @pytest.mark.parametrize(("case", "why"), [
     ("telemetry_off", "telemetry is off (counterpart.json names no sampling period)"),
@@ -233,6 +240,7 @@ def test_the_shipped_node_program_carries_the_mark_job_sh_greps_for():
     assert "sampler" in counterpart.ROLES and counterpart.ROLES["sampler"] is counterpart.run_sampler
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("sched", ["slurm", "pbs"])
 def test_the_launcher_s_pid_goes_beside_job_sh_disowned_and_an_earlier_run_s_files_go_first(tmp_path, sched):
     """Its pid beside job.sh (`samplers.pid`: a checkpoint never signals it, review round 1, C1), the launcher out of
@@ -273,6 +281,7 @@ def test_a_checkpoint_never_signals_hpc_bridge_s_own_sampler_launcher(tmp_path):
 
 # ---- 2. the ledger says so ----------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.parametrize("nodes", [2, 1])
 async def test_a_submitted_multi_node_job_records_its_samplers_and_its_script_parses(on, nodes):
     from hpc_bridge import batch
@@ -285,6 +294,7 @@ async def test_a_submitted_multi_node_job_records_its_samplers_and_its_script_pa
     assert p.returncode == 0, p.stderr
 
 
+@pytest.mark.slow
 async def test_a_multi_node_slice_too_small_to_carry_a_node_process_starts_no_sampler(on):
     out = await _submit(on.app, partition="shared", nodes=2, cores=1, memory_gb=0.5)
     from hpc_bridge import batch
@@ -447,6 +457,7 @@ def _log(job: Path) -> str:
     return p.read_text() if p.exists() else ""
 
 
+@pytest.mark.slow
 async def test_the_shipped_sampler_samples_beside_its_steward_and_ends_with_its_job(tmp_path):
     ex = TapExchange()
     url = await ex.start()
@@ -507,6 +518,7 @@ async def test_the_shipped_sampler_samples_beside_its_steward_and_ends_with_its_
         await _close(proc, (maker, reader), ex)
 
 
+@pytest.mark.slow
 async def test_the_shipped_sampler_ends_once_its_steward_has_been_silent(tmp_path):
     ex = TapExchange()
     url = await ex.start()
@@ -528,6 +540,7 @@ async def test_the_shipped_sampler_ends_once_its_steward_has_been_silent(tmp_pat
         await _close(proc, (maker, reader), ex)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("case", ["telemetry_off", "ends_before_its_steward_speaks"])
 async def test_the_shipped_sampler_sends_nothing_with_telemetry_off_or_before_its_steward_speaks(tmp_path, case):
     ex = TapExchange()

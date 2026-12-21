@@ -271,6 +271,7 @@ def test_the_page_names_a_job_s_memory_with_no_limit_and_flags_no_limit_it_has_n
 
 # ---- (logged as a test gap) `_admit` records whether a job holds its nodes whole -------------------------------------
 
+@pytest.mark.slow
 async def test_admit_writes_whether_the_job_holds_its_nodes_whole(tmp_path, monkeypatch):
     from hpc_bridge import login, stewards
     from tests.test_stewards import SLICED, TOKEN, _led, _submit, _world

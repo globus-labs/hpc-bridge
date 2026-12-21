@@ -82,6 +82,7 @@ def test_a_valid_ceiling_still_reads(monkeypatch, value, figure, unit):
     assert jobs.ceiling() == figure and jobs.ceiling_unit() == unit
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("value", [None, "", "   "])
 async def test_unset_or_empty_is_no_ceiling(world, monkeypatch, value):
     from hpc_bridge import jobs
@@ -95,6 +96,7 @@ async def test_unset_or_empty_is_no_ceiling(world, monkeypatch, value):
     assert out.envelope.cap == 10_000
 
 
+@pytest.mark.slow
 async def test_a_valid_ceiling_still_bounds_the_proposal(world, monkeypatch):
     monkeypatch.setenv(VAR, "10")
     assert (await _submit(world.app, command="sleep 60")).phase == "needs_confirmation"      # 4 fits under 10
@@ -122,6 +124,7 @@ async def test_jobs_an_unreadable_ceiling_refuses_the_yes(world, monkeypatch):
     assert world.sched.calls("sbatch") == [] and _envelopes(world.app) == []
 
 
+@pytest.mark.slow
 async def test_jobs_an_unreadable_ceiling_refuses_a_new_cap_and_admits_within_the_open_envelope(world, monkeypatch):
     first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})    # opened with no ceiling set
     eid = first.envelope.envelope_id
@@ -135,6 +138,7 @@ async def test_jobs_an_unreadable_ceiling_refuses_a_new_cap_and_admits_within_th
     assert len(world.sched.calls("sbatch")) == 2
 
 
+@pytest.mark.slow
 async def test_jobs_an_unreadable_ceiling_refuses_a_rebind_at_a_new_cap_not_at_its_own(world, monkeypatch):
     from hpc_bridge import server
 
@@ -154,6 +158,7 @@ async def test_jobs_an_unreadable_ceiling_refuses_a_rebind_at_a_new_cap_not_at_i
     assert app2.ledger.envelope(eid)["approved_by"] == app2.session_token
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("value", ["100 SU", "5"])     # unreadable; and a valid ceiling below the envelope's own cap
 async def test_jobs_a_rebind_naming_its_own_cap_is_its_own_cap(world, monkeypatch, value):
     """A yes that names the envelope's own figure is a rebind at its own cap, as one that names none: the sum the
@@ -172,6 +177,7 @@ async def test_jobs_a_rebind_naming_its_own_cap_is_its_own_cap(world, monkeypatc
     assert row["approved_by"] == app2.session_token and row["cap"] == 10.0, row
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("value", ["100 SU", "20"])    # unreadable; and a valid ceiling the new cap would pass
 async def test_jobs_a_refused_cap_change_records_nothing(world, monkeypatch, value):
     """The ceiling's refusal of a new cap comes before anything is written: neither the yes's exclude_jobs nor another
@@ -253,6 +259,7 @@ async def test_campaign_an_unreadable_ceiling_refuses_the_proposal_and_the_yes(t
     assert _envelopes(w.app) == [] and batch.ledger_of(w.app).campaigns() == [] and w.compute == []
 
 
+@pytest.mark.slow
 async def test_campaign_an_unreadable_ceiling_refuses_a_rebind_at_a_new_cap(tmp_path, monkeypatch):
     from tests.test_campaign_phase3a import _new_app, _open, _opened, _world
 
@@ -297,6 +304,7 @@ async def test_swarm_an_unreadable_ceiling_refuses_the_collect(tmp_path, monkeyp
     assert _qsubs(w) == []
 
 
+@pytest.mark.slow
 async def test_swarm_an_unreadable_ceiling_refuses_the_submit_of_a_swarm_already_open(tmp_path, monkeypatch):
     """Its submit retried after its counterpart's install outlived the first collect: the envelope is opened then, in
     the ledger's own transaction, where an unreadable ceiling had been read as none."""
@@ -327,6 +335,7 @@ async def test_swarm_an_unreadable_ceiling_refuses_the_submit_of_a_swarm_already
     assert len(w.sched.calls("qsub")) == 1
 
 
+@pytest.mark.slow
 async def test_swarm_an_unreadable_ceiling_lays_nothing_down_before_it_refuses(tmp_path, monkeypatch):
     """An open swarm whose submit has not begun (the collect that opened it ended there): the unreadable value is
     refused before the submit is claimed — nothing laid down on the login node, nothing submitted — and the swarm

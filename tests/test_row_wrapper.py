@@ -73,6 +73,7 @@ def test_a_sized_gpu_row_gets_its_slot_its_thread_counts_its_gpu_and_a_srun_that
     assert seen["F"] == _VALUE, seen   # the row's value is data: every character as given
 
 
+@pytest.mark.slow
 @needs_bash
 def test_a_cpu_row_on_a_cuda_block_sees_no_gpu_and_on_a_rocm_block_is_not_restricted(tmp_path):
     _rep, cuda = _row(tmp_path / "c", slot=_gpu_slot(cores=1, gpus=0))
@@ -151,6 +152,7 @@ except RuntimeError as exc:
 """
 
 
+@pytest.mark.slow
 def test_a_missing_wrapper_leaves_the_server_importable_and_the_first_row_names_the_cause(tmp_path):
     """An incomplete install (the file gone) must not take the server's other tools down: it is read on first use."""
     shutil.copytree(_FILE.parent, tmp_path / "hpc_bridge",

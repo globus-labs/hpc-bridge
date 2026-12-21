@@ -74,6 +74,7 @@ def test_1_a_template_that_decides_on_what_only_its_endpoint_knows_is_refused_na
     assert "same way" not in r.notice, r.notice
 
 
+@pytest.mark.slow
 def test_1_printing_what_only_the_endpoint_knows_as_it_is_still_reads_every_other_figure():
     """A worker_init built from the endpoint's environment or the client's SDK version (Anvil's slices it) changes no
     figure: the template is read; a figure printed from it is unread."""
@@ -85,6 +86,7 @@ def test_1_printing_what_only_the_endpoint_knows_as_it_is_still_reads_every_othe
                     WIRE)["max_blocks"] == "unread"
 
 
+@pytest.mark.slow
 async def test_1_export_handoff_refuses_a_branch_on_the_endpoints_environment(tmp_path, monkeypatch):
     """Red on 8c61399 (probe p3 A): `_GC.env.TESTBED is defined` read 1 node per block; an endpoint without TESTBED
     renders 8, eight times the worst case the user was asked to approve."""
@@ -99,6 +101,7 @@ async def test_1_export_handoff_refuses_a_branch_on_the_endpoints_environment(tm
 
 # ---- 2. a printed value that stands for a mapping, or a key, is unread -----------------------------------------------
 
+@pytest.mark.slow
 def test_2_a_mapping_or_a_key_only_the_endpoint_knows_leaves_its_figures_unread():
     """Red on 8c61399 (probe p5 a): `provider: {{ _GC.env.PROVIDER }}` read parsl's defaults (1 block of 1 node for
     20 min) where the endpoint's variable can hold a provider of 50 blocks of 10 nodes; a key printed from it could be
@@ -130,6 +133,7 @@ def _in_thread(fn, *args, wait: float = 30.0):
     return got[0]
 
 
+@pytest.mark.slow
 def test_3_a_render_that_runs_too_long_is_refused_naming_the_bound(monkeypatch):
     """Red on 8c61399 (probe p2): nested range() loops rendered on, unbounded (still running after 15 s)."""
     monkeypatch.setattr(template_render, "RENDER_TIMEOUT_S", 1.0)
@@ -140,6 +144,7 @@ def test_3_a_render_that_runs_too_long_is_refused_naming_the_bound(monkeypatch):
     assert time.monotonic() - t0 < 10
 
 
+@pytest.mark.slow
 def test_3_a_render_that_takes_too_much_memory_is_refused_naming_the_bound():
     """Red on 8c61399 (probe p2): `'a' * 400000000` rendered 400 MB in hpc-bridge's own process."""
     got = _in_thread(template_render.render, "{% set s = 'a' * 400000000 %}x: 1\n", {})
@@ -147,6 +152,7 @@ def test_3_a_render_that_takes_too_much_memory_is_refused_naming_the_bound():
     assert f"more than {template_render.RENDER_MEMORY_MB} MB" in str(got), got
 
 
+@pytest.mark.slow
 def test_3_a_config_too_large_to_be_a_real_one_is_refused():
     got = _in_thread(template_render.render, "x: {{ 'a' * 2000000 }}\n", {})
     assert isinstance(got, template_render.TemplateUnread) and "KB of config" in str(got), got
@@ -170,6 +176,7 @@ def test_3_the_same_template_and_config_are_rendered_once(monkeypatch):
     assert len(started) == 1, started
 
 
+@pytest.mark.slow
 async def test_3_export_handoff_and_open_campaign_render_off_the_event_loop(tmp_path, monkeypatch):
     """Red on 8c61399: the render ran on the event loop's thread, holding every other call while it ran. (A render the
     cache already holds starts no process; one that starts a process does it off the loop.)"""
@@ -196,6 +203,7 @@ async def test_3_export_handoff_and_open_campaign_render_off_the_event_loop(tmp_
 
 # ---- 4. an empty min_blocks is refused, never a crash ----------------------------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.parametrize("value", ["", " ~", " null"], ids=["empty", "tilde", "null"])
 async def test_4_a_min_blocks_the_template_leaves_empty_is_refused(tmp_path, monkeypatch, value):
     """Red on 8c61399 (probe p3 C): `min_blocks:` with no value passed the build's checks, then int(None) crashed the
@@ -211,6 +219,7 @@ async def test_4_a_min_blocks_the_template_leaves_empty_is_refused(tmp_path, mon
 
 # ---- 5. a pending canary on disk is listed and collected with the figures approved -----------------------------------
 
+@pytest.mark.slow
 async def test_5_a_restarted_server_lists_and_collects_a_canary_whose_template_no_longer_renders(tmp_path):
     """Red on 8c61399: the restarted server re-read the figures from the template; where it no longer rendered the
     canary (out, and able to start a billed block) dropped out of the listing and the collect fell through to a new
@@ -258,6 +267,7 @@ _BY_QUEUE = ("engine:\n  type: GlobusComputeEngine\n  job_status_kwargs:\n"
              "  provider:\n    type: PBSProProvider\n    queue: {{ queue }}\n")
 
 
+@pytest.mark.slow
 async def test_7_the_session_meters_idle_window_is_what_the_template_renders_for_the_config_sent():
     """Red on 8c61399 (probe p6): the window was the template's first `max_idletime:` line — 60 s — where it renders
     900 s for the queue sent: the meter presumed the block released 14 minutes early."""
@@ -296,6 +306,7 @@ def test_7_the_size_keys_a_facility_takes_are_the_names_its_template_looks_up():
 
 # ---- 8. a literal scheduler directive that sets the walltime or node count -------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.parametrize("options, scheduler", [
     ("#PBS -l walltime=24:00:00", "pbs"), ("#PBS -l select=8:ncpus=64", "pbs"), ("#SBATCH --nodes=8", "slurm"),
     ("#SBATCH -t 2-00:00:00", "slurm")], ids=["pbs_walltime", "pbs_select", "slurm_nodes", "slurm_t"])
@@ -307,6 +318,7 @@ def test_8_a_scheduler_directive_that_sets_the_walltime_or_node_count_is_refused
     assert facts_of(_tmpl(provider='    scheduler_options: "#PBS -l filesystems=home"\n'), WIRE)["max_blocks"] == 1
 
 
+@pytest.mark.slow
 async def test_8_a_campaign_pool_refuses_a_template_directive_that_sets_the_walltime(tmp_path, monkeypatch):
     from tests.test_campaign_phase3b import REAL_TEMPLATE, _open, _polaris
 

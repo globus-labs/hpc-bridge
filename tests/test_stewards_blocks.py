@@ -364,6 +364,7 @@ def _up(b: _Block, within: float = 10.0) -> int:
     return b.pid("worker.pid")
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 def test_a_term_with_a_grace_lets_the_steward_send_its_ending_before_the_job_is_reaped(block):
     """The walltime's SIGTERM (or a preemption's, or PBS's qdel): the shell holds it until its launcher has ended,
@@ -382,6 +383,7 @@ def test_a_term_with_a_grace_lets_the_steward_send_its_ending_before_the_job_is_
         os.kill(worker, 0)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 def test_a_plain_scancel_kills_at_once_so_the_steward_reports_nothing_and_nothing_waits(block):
     """Slurm's plain scancel (an idle release, a stop's release, a steward's own end()) gives no TERM first: the step's
@@ -408,6 +410,7 @@ def test_without_the_traps_a_term_with_a_grace_loses_the_ending(block):
     assert b.events() == ""
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 def test_the_wait_is_bounded_when_the_steward_never_ends(block, monkeypatch):
     monkeypatch.setattr(stewards, "BLOCK_WAIT_S", 2)
@@ -421,6 +424,7 @@ def test_the_wait_is_bounded_when_the_steward_never_ends(block, monkeypatch):
     b.reap()
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 def test_a_normal_end_and_an_unregistered_steward_wait_for_nothing(block, monkeypatch):
     monkeypatch.setattr(stewards, "BLOCK_WAIT_S", 12)
@@ -799,6 +803,7 @@ def test_drained_reads_every_check_and_the_batch_record(monkeypatch):
         loop.close()
 
 
+@pytest.mark.slow
 async def test_end_blocks_reaches_only_this_endpoints_session_blocks_within_its_budget(monkeypatch, hub, no_login):
     from hpc_bridge.context import AppCtx
     from tests.fakes import FakeFacility
@@ -903,6 +908,7 @@ def _campaign_world(tmp_path):
     return _world(tmp_path)
 
 
+@pytest.mark.slow
 async def test_a_campaigns_pool_blocks_carry_its_steward_and_flag_off_its_config_as_before(tmp_path, monkeypatch,
                                                                                            hub, no_login):
     from tests.test_campaign_phase3a import _opened
@@ -934,6 +940,7 @@ async def test_a_campaigns_pool_blocks_carry_its_steward_and_flag_off_its_config
     assert strip(wires[True]) == strip(wires[False])                  # A3: only worker_init differs
 
 
+@pytest.mark.slow
 async def test_a_campaign_not_recorded_discards_its_stewards_mailbox(tmp_path, monkeypatch, hub, no_login):
     from hpc_bridge.ledger import EnvelopeError
     from tests.test_campaign_phase3a import _open
@@ -1048,6 +1055,7 @@ class _RealTimingRead:
             await asyncio.sleep(1.0)
 
 
+@pytest.mark.slow
 async def test_a_campaigns_periodic_read_succeeds_on_an_empty_mailbox_within_its_bound(monkeypatch, hub, tmp_path,
                                                                                      no_login):
     w = _campaign_world(tmp_path)

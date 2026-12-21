@@ -263,6 +263,7 @@ async def test_a_build_that_failed_otherwise_still_says_fix_that():
     assert "venv_dir" not in str(got.value)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("words", "says"), [
     ("Disk quota exceeded", "has no room for it"),          # #324's first bring-up: the home at its file quota
     ("Read-only file system", "is on a read-only filesystem"),

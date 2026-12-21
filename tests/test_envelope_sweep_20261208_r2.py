@@ -111,6 +111,7 @@ async def _ours_ten_minutes_ago(pbs, *, recorded_before_s: float = 5.0):  # noqa
     return out.envelope.envelope_id, led, real - 600
 
 
+@pytest.mark.slow
 async def test_a_job_of_ours_does_not_prove_the_zone_with_nothing_running_nothing_is_cut(pbs):  # noqa: F811
     """A qstat printing US Central, hpc-bridge's own job in the read, nothing running: nothing shows the zone, and
     nothing is cut. Red on d973b68 (the job that ran after the open was cut)."""
@@ -125,6 +126,7 @@ async def test_a_job_of_ours_does_not_prove_the_zone_with_nothing_running_nothin
     assert quick in [u["native_id"] for u in json.loads(led.envelope(eid)["unledgered"])]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("recorded_before_s", [6 * 3600, 40 * 86400], ids=["late_qsub", "recycled_id"])
 async def test_a_job_of_ours_with_a_late_or_recycled_ctime_proves_nothing(pbs, recorded_before_s):  # noqa: F811
     """The reviewer's R3-P3 and R3-P4: hpc-bridge's own job whose qsub ran 6 h after its ledger record (a submit of

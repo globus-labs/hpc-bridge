@@ -64,6 +64,7 @@ def _counted(led, env: str) -> tuple[set[str], float]:
 # ==== 1. a squeue that did not answer never drops what sacct lists ==================================================
 
 
+@pytest.mark.slow
 async def test_r2_a_squeue_timeout_never_drops_a_job_sacct_lists_from_the_envelope(world, monkeypatch):  # noqa: F811
     app, sched = world.app, world.sched
     out = await _confirmed(app, command="sleep 60", walltime="00:10:00", envelope={"cap": 1000})
@@ -79,6 +80,7 @@ async def test_r2_a_squeue_timeout_never_drops_a_job_sacct_lists_from_the_envelo
     assert _counted(led, env) == ({first, second}, pytest.approx(2 * USERS_JOB))
 
 
+@pytest.mark.slow
 async def test_r2_a_new_envelopes_first_reading_with_squeue_timed_out_counts_what_sacct_lists(world,  # noqa: F811
                                                                                              monkeypatch):
     """The first reading of an envelope (the one a first admission waits for, review B3) with squeue timing out."""
@@ -89,6 +91,7 @@ async def test_r2_a_new_envelopes_first_reading_with_squeue_timed_out_counts_wha
     assert _counted(batch.ledger_of(app), out.envelope.envelope_id) == ({mine}, pytest.approx(USERS_JOB))
 
 
+@pytest.mark.slow
 async def test_r2_so_a_later_job_that_does_not_fit_beside_the_users_job_is_refused(world, monkeypatch):  # noqa: F811
     """Cap 330; ours holds 0.67; the user starts their own job (320). The next submit_job (worst case 16) reads with
     squeue timing out: 0.67 + 320 + 16 = 336.67 > 330, so it is refused and nothing is submitted (the branch queued it
@@ -109,6 +112,7 @@ async def test_r2_so_a_later_job_that_does_not_fit_beside_the_users_job_is_refus
     assert envelope_hold(led._con, env)[0] == pytest.approx(4 * 13 / 60 + USERS_JOB, abs=1e-3)
 
 
+@pytest.mark.slow
 async def test_r2_what_only_squeue_listed_stays_counted_beside_what_sacct_lists_now(world, monkeypatch):  # noqa: F811
     """Review round 1's point holds: a job only squeue listed (slurmdbd has not recorded it) is unread when squeue
     does not answer, never gone — counted from the last reading, beside the job sacct lists for the first time."""
@@ -127,6 +131,7 @@ async def test_r2_what_only_squeue_listed_stays_counted_beside_what_sacct_lists_
     assert _counted(led, env) == ({unrecorded, second}, pytest.approx(held + USERS_JOB))
 
 
+@pytest.mark.slow
 async def test_r2_a_job_both_list_never_counts_below_its_last_reading_until_squeue_answers(world,  # noqa: F811
                                                                                           monkeypatch):
     """A job sacct now says ended while squeue could not be read may have a next run only squeue lists (a requeue):
@@ -157,6 +162,7 @@ def pbs(tmp_path):
     return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched, scheduler="pbs", partitions=[WORKQ]))
 
 
+@pytest.mark.slow
 async def test_r2_a_pbs_array_is_submitted_rerunnable_and_recorded_so(pbs):
     out = await _confirmed(pbs.app, command="echo seed {index}", partition=WORKQ.name, array="0-3",
                            walltime="00:10:00", envelope={"cap": 100})
@@ -168,6 +174,7 @@ async def test_r2_a_pbs_array_is_submitted_rerunnable_and_recorded_so(pbs):
     assert jobmode._ledger(pbs.app).job(out.job.job_id)["no_requeue"] == 0   # it may rerun: the bound says so
 
 
+@pytest.mark.slow
 async def test_r2_a_pbs_job_of_one_task_still_asks_r_n(pbs):
     out = await _confirmed(pbs.app, command="sleep 60", partition=WORKQ.name, walltime="00:10:00",
                            envelope={"cap": 100})

@@ -185,6 +185,7 @@ def test_the_unit_is_named_by_the_partitions_kind():
     assert gpu_only.unit_for(gpu) == "GPU-hours" and gpu_only.unit_for(cpu) is None
 
 
+@pytest.mark.slow
 def test_a_factor_or_name_that_cannot_be_used_is_refused_at_ingest_and_dropped_when_read():
     """The curator's check refuses what the client's lenient read would drop (the entry published as not meant); read
     leniently, an unusable block is dropped — billing units, as before — never the entry."""
@@ -261,6 +262,7 @@ async def test_delta_cpu_bills_its_cpu_allocation_in_core_hours():
     assert (b.charge_basis or "").endswith(" = 4200 billing units, 1000 per core-hour"), b.charge_basis
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("stewards_env", "gb"), [("0", "0.9"), ("1", "2")])
 async def test_delta_facility_routes_default_block_reads_in_gpu_hours_rounded_up(monkeypatch, stewards_env, gb):
     """Red on 6b385c5 (125 billing units). The facility endpoint's default block — 1 core and 1 A40 GPU for 15 minutes,
@@ -301,6 +303,7 @@ async def test_a_large_billing_figure_beside_it_is_written_out_in_full():
 
 # ---- 3. a facility with no allocation units: exactly as before ---------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_facility_with_no_allocation_units_keeps_billing_units_or_its_listings_unit(monkeypatch):
     """Anvil states none: its terms read Slurm's billing units (on Anvil, its SU), or the allocation listing's unit
     where one was read — as before this change."""
@@ -460,6 +463,7 @@ async def test_the_billed_sweeps_personal_routes_still_reconcile(eid, route, uni
     assert r_.covered(price.worst, bill, price.rate_s)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("eid", "template", "schema", "version", "unit", "block", "worst", "sacct", "published"), [
     ("anvil", ANVIL_TEMPLATE, ANVIL_SCHEMA, "4.16.0", "SU", {"account": ANVIL_ACCOUNT, "walltime": "00:15:00"}, 0.3,
      _sacct(138, "billing=1,cpu=1,mem=1896M,node=1"), 0.0384),                                   # 2026-12-12

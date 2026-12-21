@@ -54,6 +54,7 @@ def _others(world, first):
 
 # A1 (CRITICAL): any digits-only stdout line was a receipt; a job that did not fit was scancel'd — a listing of the user's
 # own jobs cancelled our ledgered job and the user's unrelated RUNNING one.
+@pytest.mark.slow
 async def test_A1_squeue_after_a_hand_sbatch_does_not_cancel_an_unrelated_job(world):
     from hpc_bridge import server
 
@@ -83,6 +84,7 @@ def test_A1_a_receipt_is_read_only_from_the_submit_calls_own_output_and_never_a_
 
 
 # A2: a receipt captured by $(…): the job is adopted all the same (by the snapshot diff, never by the receipt)
+@pytest.mark.slow
 async def test_A2_a_captured_parsable_receipt_is_adopted(world):
     from hpc_bridge import server
 
@@ -96,6 +98,7 @@ async def test_A2_a_captured_parsable_receipt_is_adopted(world):
 
 # A2: whatever the command's outcome, what it submitted ends up on the ledger — a command still running past the
 # sync-wait has its after-snapshot written when it ENDS, and the next call adopts
+@pytest.mark.slow
 async def test_A2_a_job_whose_command_outlived_the_sync_wait_is_adopted_by_the_next_call(world):
     from hpc_bridge import batch, server
     from tests.test_server import _PendingFuture
@@ -120,6 +123,7 @@ async def test_A2_a_job_whose_command_outlived_the_sync_wait_is_adopted_by_the_n
 
 
 # A3: the gate recognises these forms; the yes runs them as they are, and the job that appeared is adopted
+@pytest.mark.slow
 @pytest.mark.parametrize("wrap", ["command sbatch", "timeout 60 sbatch", "nohup sbatch", "env sbatch", "nice sbatch",
                                   "exec sbatch"])
 async def test_A3_a_gated_wrapped_sbatch_is_adopted(world, wrap):
@@ -136,6 +140,7 @@ async def test_A3_a_gated_wrapped_sbatch_is_adopted(world, wrap):
 
 
 # A3: nothing of hpc-bridge's reaches the job's own environment (sbatch --export=ALL): the command runs unmodified
+@pytest.mark.slow
 async def test_A3_nothing_leaks_into_the_submitted_jobs_environment(world):
     from hpc_bridge import server
 
@@ -148,6 +153,7 @@ async def test_A3_nothing_leaks_into_the_submitted_jobs_environment(world):
 
 
 # A3 (and A6): a submit by absolute path is adopted like any other: metered, named, no deadline, never cancelled
+@pytest.mark.slow
 async def test_A3_a_submit_by_absolute_path_is_adopted_named_and_never_cancelled(world):
     from hpc_bridge import batch, server
 
@@ -164,6 +170,7 @@ async def test_A3_a_submit_by_absolute_path_is_adopted_named_and_never_cancelled
 
 
 # A4: a line's first submit call named the Submission — `srun …; sbatch x` was not gated at all
+@pytest.mark.slow
 async def test_A4_srun_then_sbatch_on_the_login_shape_is_gated(world):
     from hpc_bridge import server
 
@@ -175,6 +182,7 @@ async def test_A4_srun_then_sbatch_on_the_login_shape_is_gated(world):
     assert len(world.sched.calls("sbatch")) == before
 
 
+@pytest.mark.slow
 async def test_A6_login_shell_refuses_a_hand_submit_while_an_envelope_is_open(world):
     from hpc_bridge import server
 
@@ -200,6 +208,7 @@ async def test_A6_a_run_batch_template_that_submits_jobs_is_refused(world):
 
 # A4 (converted, round 3): no envelope deadline is applied to an adopted job, and none is ever set after submit — a job
 # whose walltime runs past the envelope's deadline is adopted, counted to its own walltime, and never cancelled
+@pytest.mark.slow
 async def test_A4_an_adopted_job_gets_no_deadline_and_a_long_one_is_never_cancelled(pbs):
     from hpc_bridge import server
 
@@ -214,6 +223,7 @@ async def test_A4_an_adopted_job_gets_no_deadline_and_a_long_one_is_never_cancel
 
 
 # A5: adoption understated the worst case
+@pytest.mark.slow
 async def test_A5_a_hand_pbs_array_is_reserved_for_every_task(pbs):
     from hpc_bridge import server
 
@@ -244,6 +254,7 @@ def test_A5_slurm_23_req_tres_billing_is_read():
 
 
 # A7: the "frozen" job.sh read the session's cwd/env when it RUNS, not as they were when it was submitted
+@pytest.mark.slow
 async def test_A7_a_queued_job_runs_with_the_env_it_was_submitted_with(world):
     sd = Path(world.app.scratch_root) / "sessions" / "dev"
     sd.mkdir(parents=True)
@@ -256,6 +267,7 @@ async def test_A7_a_queued_job_runs_with_the_env_it_was_submitted_with(world):
 
 
 # A8: a 0-exit sbatch with no receipt is a submit of unknown fate (found by its name), never "refused"
+@pytest.mark.slow
 async def test_A8_a_zero_exit_sbatch_with_no_receipt_is_submit_unknown_and_found_by_its_name(world):
     from hpc_bridge import server
 
@@ -267,6 +279,7 @@ async def test_A8_a_zero_exit_sbatch_with_no_receipt_is_submit_unknown_and_found
     assert st.job.native_id and st.job.native_id != first.job.native_id, st.job       # the sweep found it by name
 
 
+@pytest.mark.slow
 async def test_A8_a_stop_cancels_a_submit_of_unknown_fate_by_its_name(world):
     from hpc_bridge import batch, server
 
@@ -282,6 +295,7 @@ async def test_A8_a_stop_cancels_a_submit_of_unknown_fate_by_its_name(world):
 
 
 # A8: per-command round trips: a hand submit of several jobs is read and released in a bounded number of login calls
+@pytest.mark.slow
 async def test_A8_adopting_several_hand_jobs_takes_a_bounded_number_of_login_calls(world):
     from hpc_bridge import server
 
@@ -320,6 +334,7 @@ async def _capture_provision(monkeypatch, app):
     return seen
 
 
+@pytest.mark.slow
 async def test_B1_block_reserved_at_the_nodes_the_call_confirms(world, monkeypatch):
     from hpc_bridge import server
 
@@ -332,6 +347,7 @@ async def test_B1_block_reserved_at_the_nodes_the_call_confirms(world, monkeypat
     assert seen["pool"] and max(seen["pool"]) >= 16.0 - 1e-6, seen
 
 
+@pytest.mark.slow
 async def test_B1_block_on_a_min_charge_queue_reserved_at_least_the_minimum(world, monkeypatch):
     from hpc_bridge import server
 
@@ -343,6 +359,7 @@ async def test_B1_block_on_a_min_charge_queue_reserved_at_least_the_minimum(worl
     assert seen["pool"] and max(seen["pool"]) >= 8.0 - 1e-6, seen
 
 
+@pytest.mark.slow
 async def test_B1_a_resize_of_a_confirmed_block_is_reserved(world, monkeypatch):
     from hpc_bridge import server
 
@@ -356,6 +373,7 @@ async def test_B1_a_resize_of_a_confirmed_block_is_reserved(world, monkeypatch):
     assert seen.get("pool") and max(seen["pool"]) >= 16.0 - 1e-6, seen
 
 
+@pytest.mark.slow
 async def test_B1_a_pool_reservation_does_not_hide_every_parsl_job_from_the_sweep(world, monkeypatch):
     """A block reservation stands for one block: parsl pilots beyond what it holds still count."""
     from hpc_bridge import server
@@ -371,6 +389,7 @@ async def test_B1_a_pool_reservation_does_not_hide_every_parsl_job_from_the_swee
     assert env.envelope.spent + env.envelope.committed >= 4 + 12 - 1e-6, env.envelope
 
 
+@pytest.mark.slow
 async def test_B3_a_sacct_outage_keeps_counting_unledgered_jobs(world):
     from hpc_bridge import server
 
@@ -406,6 +425,7 @@ def test_B4_scontrol_23_11_billing_is_read():
     assert r is not None and r.rate == pytest.approx(8.0), r
 
 
+@pytest.mark.slow
 async def test_B4_adopt_reserves_at_least_the_queues_minimum(world):
     await _confirmed(world.app, command="sleep 60", envelope={"cap": 50})
     hand = world.sched.add_job(name="hand", state="RUNNING", elapsed=60, timelimit_min=30, billing=4,
@@ -414,6 +434,7 @@ async def test_B4_adopt_reserves_at_least_the_queues_minimum(world):
     assert out.job is not None and out.job.worst_case >= 8.0 - 1e-6, out
 
 
+@pytest.mark.slow
 async def test_B2_a_stop_is_not_down_while_a_job_it_raced_is_submitted(world, monkeypatch):
     from hpc_bridge import jobs, server
 
@@ -437,6 +458,7 @@ async def test_B2_a_stop_is_not_down_while_a_job_it_raced_is_submitted(world, mo
     assert len(live) == 0 or st.status != "down", (st.status, live)
 
 
+@pytest.mark.slow
 async def test_B6_an_array_still_listed_after_a_cancel_is_draining(world):
     from hpc_bridge import server
 
@@ -452,6 +474,7 @@ async def test_B6_an_array_still_listed_after_a_cancel_is_draining(world):
     assert first.status == "draining", first
 
 
+@pytest.mark.slow
 async def test_B6_a_stop_on_another_facility_is_not_down_while_our_jobs_bill(world):
     from hpc_bridge import server
 
@@ -463,6 +486,7 @@ async def test_B6_a_stop_on_another_facility_is_not_down_while_our_jobs_bill(wor
     assert st.status != "down" and out.job.native_id in (st.notice or ""), st
 
 
+@pytest.mark.slow
 async def test_B7_the_ceiling_counts_an_envelope_on_every_account_it_admits(world, monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "10")
     await _confirmed(world.app, command="sleep 60", account="a", envelope={"cap": 10, "accounts": ["a", "b"]})
@@ -483,6 +507,7 @@ def test_B7_the_ceiling_is_checked_inside_the_opening_transaction(tmp_path):
 
 
 # B8 (plausible) and the smaller ones
+@pytest.mark.slow
 async def test_B8_a_requeued_jobs_earlier_run_is_charged(world):
     from hpc_bridge import server
 
@@ -497,6 +522,7 @@ async def test_B8_a_requeued_jobs_earlier_run_is_charged(world):
     assert any("-D" in c or "--duplicates" in c for c in world.sched.calls("sacct"))
 
 
+@pytest.mark.slow
 async def test_B8_an_unlimited_time_limit_never_commits_nothing(world):
     from hpc_bridge import server
 
@@ -508,6 +534,7 @@ async def test_B8_an_unlimited_time_limit_never_commits_nothing(world):
     assert stray and stray[0].committed > 0, env.envelope.unledgered
 
 
+@pytest.mark.slow
 async def test_B8_a_pbs_array_is_metered_task_by_task(pbs):
     from hpc_bridge import server
 
@@ -523,6 +550,7 @@ async def test_B8_a_pbs_array_is_metered_task_by_task(pbs):
     assert any("-t" in c for c in pbs.sched.calls("qstat"))
 
 
+@pytest.mark.slow
 async def test_B8_cancelled_is_said_only_for_what_the_scheduler_cancelled(world):
     from hpc_bridge import server
 
@@ -551,6 +579,7 @@ async def test_B8_an_unreadable_ledger_never_makes_a_stop_down(world, monkeypatc
 # ======================================================================================================================
 
 # job_array_terms: "approve at least 3.33" for a worst case of 3.333…; the default cap rounded below the worst case
+@pytest.mark.slow
 async def test_live_a_proposed_cap_is_never_below_the_worst_case_and_every_at_least_rounds_up(world):
     world.app.facility.partitions = [PartitionShape(name="main", kind="per_core", cores=4)]
     ask = await _submit(world.app, command="sleep 20; echo {index}", array="0-19%4", cores=1, walltime="00:10:00")
@@ -572,6 +601,7 @@ async def test_live_a_proposed_cap_is_never_below_the_worst_case_and_every_at_le
 
 # meter_missing_from_sacct_full_walltime: with slurmdbd down sacct HANGS — the tick outlived the sync-wait, read nothing
 # (meter_source stayed `none`, no "full walltime"), and the hung call held the login channel for the next status
+@pytest.mark.slow
 async def test_live_a_hung_sacct_is_bounded_held_at_full_walltime_and_frees_the_channel(world, monkeypatch):
     from hpc_bridge import server
 

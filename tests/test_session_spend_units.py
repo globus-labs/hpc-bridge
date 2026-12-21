@@ -179,6 +179,7 @@ async def test_a_startup_pin_of_a_facility_endpoint_is_keyed_by_its_catalog_id_n
         assert context.facility_key(app) == "globus1"
 
 
+@pytest.mark.slow
 async def test_the_envelope_ceiling_holds_across_two_spellings_of_one_pin(world, monkeypatch):  # noqa: F811
     """Review round 3 (N6): HPC_BRIDGE_ENVELOPE_MAX caps the caps of every open envelope per facility. A server pinned by
     the machine's id holds one of 6 under a ceiling of 10; one pinned by its subject asked for 8 and got it (14 open),
@@ -318,6 +319,7 @@ def test_the_figure_in_words_names_its_unit_and_is_never_rounded_to_0():
     assert cost.spend_words(0.0, "node-hours") == "0 node-hours"
 
 
+@pytest.mark.slow
 async def test_every_early_answer_names_the_unit_beside_the_figure(monkeypatch, tmp_path):
     """Every answer that returns before (or instead of) any work says the session's figure with its unit."""
     wrong = []
@@ -590,6 +592,7 @@ async def test_a_batch_is_recorded_under_the_facilitys_catalog_id(monkeypatch, h
     assert batch.ledger_of(app).batch(out.batch_id)["facility"] == "anvil"
 
 
+@pytest.mark.slow
 async def test_a_campaigns_batch_is_recorded_under_the_facilitys_catalog_id(tmp_path):
     from hpc_bridge import batch
     from tests.fakes import fake_entry

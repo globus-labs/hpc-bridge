@@ -36,6 +36,7 @@ MACRO_GC = {
 }
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("version", ["4.18.0", "4.15.0", None], ids=["4.18", "4.15", "unknown"])
 @pytest.mark.parametrize("name", list(MACRO_GC))
 def test_b1_a_macro_named_GC_is_refused(name, version):
@@ -84,6 +85,7 @@ def test_b1_a_macro_named_user_runtime_reads_as_the_endpoint_reads_it():
 
 # ---- SF1 / N2. the versions: _GC from 4.14, _GC.env from 4.16 -------------------------------------------------------
 
+@pytest.mark.slow
 def test_sf1_from_4_14_the_bare_user_runtime_is_wrapped_and_GC_user_runtime_is_read():
     """Red on d834f1b: 4.14 was read as an endpoint before `_GC` — the bare name a mapping (1 where 4.14 renders 100)
     and `_GC.user_runtime` refused."""
@@ -106,6 +108,7 @@ def test_n2_GC_env_on_an_endpoint_that_does_not_pass_it_is_refused_naming_the_ve
     assert f"from {since}" in str(e.value) and version[:4] in str(e.value), e.value
 
 
+@pytest.mark.slow
 def test_n2_GC_env_printed_from_4_16_or_on_an_unknown_version_is_still_unread():
     """A pin: where the endpoint passes `_GC.env`, or its version is not known, a printed value is unread."""
     from hpc_bridge import handoff
@@ -116,6 +119,7 @@ def test_n2_GC_env_printed_from_4_16_or_on_an_unknown_version_is_still_unread():
         assert handoff.read(cfg, "worker_init", None) is handoff._UNSET and handoff.read(cfg, "max_blocks", 1) == 1
 
 
+@pytest.mark.slow
 def test_n1_the_wrapper_has_the_endpoints_warn():
     """Red on d834f1b: `user_runtime.warn` raised (KeyError) where 4.15–4.18's wrapper has the method (defined: 1)."""
     text = P + "    max_blocks: {{ 1 if user_runtime.warn is defined else 100 }}\n"
@@ -204,6 +208,7 @@ async def _anvil_terms(monkeypatch, line: str) -> Any:
     return (await _ensure_endpoint_up(app, shape="compute", account="abc123456")).block
 
 
+@pytest.mark.slow
 async def test_sf2_the_session_terms_count_a_longer_walltime_of_the_templates_own(monkeypatch):
     """Red on d834f1b: parsl writes `--time=00:15:00` before the template's `--time=48:00:00`, which stands — the terms
     charged 0.25 core-hours for a block that may run 48 h."""
@@ -211,12 +216,14 @@ async def test_sf2_the_session_terms_count_a_longer_walltime_of_the_templates_ow
     assert (t.max_charge, t.walltime) == (48.05, "48:00:00"), t   # + the 3 min allowance
 
 
+@pytest.mark.slow
 async def test_sf2_the_session_terms_count_a_node_count_of_the_templates_own(monkeypatch):
     """Red on d834f1b: the template's `--nodes=4` stands; the terms counted one node."""
     t = await _anvil_terms(monkeypatch, "#SBATCH --nodes=4")
     assert (t.max_charge, t.nodes) == (1.2, 4), t   # 4 nodes × 1 core × (15 min + 3)
 
 
+@pytest.mark.slow
 async def test_sf2_a_walltime_line_that_cannot_be_read_leaves_the_charge_not_known(monkeypatch):
     """Red on d834f1b: `--time=UNLIMITED` stands over the config's 15 minutes; the terms charged 0.25."""
     t = await _anvil_terms(monkeypatch, "#SBATCH --time=UNLIMITED")
@@ -275,6 +282,7 @@ async def _account_first_terms(monkeypatch) -> Any:
 
 # ---- N5 / N6. the handoff refusals' words ----------------------------------------------------------------------------
 
+@pytest.mark.slow
 def test_n5_a_directive_parsl_writes_after_the_templates_lines_may_take_over_the_configs():
     """Red on d834f1b: "sbatch takes `--account` over the config's own" — parsl writes its own `--account`,
     `--partition`, `--exclusive`, `--mem` and `--cpus-per-task` after the template's lines, so only where the config
@@ -290,6 +298,7 @@ def test_n5_a_directive_parsl_writes_after_the_templates_lines_may_take_over_the
     assert "cores or tasks" in ntasks.notice, ntasks.notice
 
 
+@pytest.mark.slow
 def test_n6_a_key_the_template_needs_is_refused_with_one_cause_and_the_way_on():
     """Red on d834f1b: "… for this config — 'qos' is undefined — its endpoint would refuse this config the same way —
     so …": three dashes, the cause in jinja's words, the way on hedged ("Where that names a key …")."""

@@ -91,6 +91,7 @@ def test_r1_1_the_watchers_cost_on_a_row_of_three_thousand_idle_threads_stays_sm
 
 # ---- R1-2: an older endpoint venv in a persisted PATH -------------------------------------------------------------------
 
+@pytest.mark.slow
 def test_r1_2_an_older_endpoint_venvs_bin_in_a_persisted_path_is_dropped_too(tmp_path):
     """A .env saved before the fix — or before an endpoint version or Python bump — still carries an OLDER keyed
     hpc-bridge venv's bin: its pip and python must not run either. A venv of the user's own stays."""
@@ -144,6 +145,7 @@ def test_r1_7_an_init_that_calls_exit_is_a_refusal_never_a_command_that_ran(tmp_
     assert envs.refusal(p.returncode, p.stderr, NONCE) is not None, p.stderr[-300:]
 
 
+@pytest.mark.slow
 def test_r1_7_an_init_that_calls_exit_in_a_batch_row_ran_nothing(tmp_path):
     from hpc_bridge import envs
 

@@ -108,6 +108,7 @@ def test_open_campaign_takes_exclude_jobs_as_submit_job_does():
     assert "exclude_jobs" in (server.open_campaign.__doc__ or "")
 
 
+@pytest.mark.slow
 async def test_a_campaigns_proposal_excludes_a_job_in_another_unit_on_the_users_yes(pbs_camp):
     """BEFORE: a campaign's first open offered only "wait or cancel", so the user's own unrelated job in the other unit
     wedged campaigns on that account for good. AFTER: the refusal names exclude_jobs, and the yes that carries it opens
@@ -124,6 +125,7 @@ async def test_a_campaigns_proposal_excludes_a_job_in_another_unit_on_the_users_
     assert native in e["excluded"], e["excluded"]
 
 
+@pytest.mark.slow
 async def test_a_campaign_in_an_open_envelope_excludes_with_the_yes(pbs_camp):
     """The refusal at the open (`_open_in`) names exclude_jobs on open_campaign — the call that takes it now — and
     how to close the envelope the yes opened; the next yes with it opens."""
@@ -147,6 +149,7 @@ async def test_open_campaign_refuses_a_malformed_exclude_list(pbs_camp):
     assert pbs_camp.app.ledger.envelopes() == []
 
 
+@pytest.mark.slow
 async def test_a_blocks_unit_refusal_names_only_what_is_true(mixed):
     """BEFORE: ensure_endpoint_up's refusal said "call again with exclude_jobs", which it does not take. AFTER: wait,
     cancel, or exclude it on the next submit_job / open_campaign yes; and how to close the envelope."""
@@ -163,6 +166,7 @@ async def test_a_blocks_unit_refusal_names_only_what_is_true(mixed):
     assert "cancel them" in words and f"cancel('{eid}', 'drain')" in words, words
 
 
+@pytest.mark.slow
 async def test_a_jobs_unit_refusal_names_exclude_jobs_and_how_to_close(mixed):
     first = await _confirmed(mixed.app, command="sleep 60", partition="workq", envelope={"cap": 500})
     eid = first.envelope.envelope_id
@@ -176,6 +180,7 @@ async def test_a_jobs_unit_refusal_names_exclude_jobs_and_how_to_close(mixed):
 
 # ---- S2. a refusal never rests on a job the same call excluded -------------------------------------------------------
 
+@pytest.mark.slow
 async def test_an_exclude_yes_during_a_busy_tick_never_refuses_on_the_job_it_excluded(mixed, monkeypatch):
     """BEFORE: the busy tick kept the last reading, which still listed the job, and `_other_unit` never read
     `excluded`: refused / envelope_unit naming the very job just excluded. AFTER: it is not judged; the write waits
@@ -208,6 +213,7 @@ def test_unit_refusal_skips_the_jobs_the_envelope_excludes():
 
 # ---- S3. abort acts at the first reading after the deadline, and the words say so ------------------------------------
 
+@pytest.mark.slow
 async def test_the_abort_words_say_it_acts_at_the_first_reading_after_the_deadline(monkeypatch, tmp_path):
     """BEFORE: "when hpc-bridge cancels it" — as if something watched the deadline. Only `jobs.tick` applies abort:
     at hpc-bridge's first reading of the envelope after its deadline (the next tool call that reads it, from any
@@ -247,6 +253,7 @@ def test_envelope_unit_is_in_the_answers_reason_lists():
         assert "envelope_unit" in (doc or ""), (doc or "")[:120]
 
 
+@pytest.mark.slow
 async def test_a_deadline_never_said_names_how_to_close_the_envelope(monkeypatch, tmp_path):
     from hpc_bridge import jobs
     from tests.test_campaign_phase3a import _open as open_

@@ -1683,6 +1683,7 @@ def test_the_sweep_keeps_a_mac_awake_for_as_long_as_it_runs():
     assert run.keep_awake("darwin", missing) is False
 
 
+@pytest.mark.slow
 def test_a_call_that_never_answers_fails_the_route_in_its_budget_and_still_tears_down(monkeypatch):
     """The first live sweep (2026-12-11): Midway3's probe hung over SSH for 16 minutes and the sweep with it — the
     15-minute wait was checked only BETWEEN calls, so a call that never returned was never timed. Every call into
@@ -2120,6 +2121,7 @@ def test_the_branch_is_prepared_before_any_connect(git_world, monkeypatch, capsy
     assert not w["hpcb"].calls
 
 
+@pytest.mark.slow
 @SWEEP
 def test_a_commit_that_fails_keeps_the_results_and_apply_publishes_them_later(git_world, monkeypatch, capsys):
     w = git_world
@@ -2167,6 +2169,7 @@ def test_apply_with_dry_run_prints_what_it_would_commit_and_touches_nothing(git_
     assert subprocess.run(["git", "rev-parse", "--verify", "--quiet", "facility-status"], cwd=w["repo"]).returncode
 
 
+@pytest.mark.slow
 @SWEEP
 def test_git_never_runs_inside_the_terminal_watcher_and_never_prompts(git_world, monkeypatch):
     """Review round 4, item 1: a credential, passphrase, host-key or pinentry prompt could never be answered while the
@@ -2215,6 +2218,7 @@ def test_a_push_that_needs_authentication_fails_fast_and_says_how_to_publish_lat
     assert f"python -m live.run --apply {saved} --push" in printed
 
 
+@pytest.mark.slow
 @SWEEP
 def test_retire_removes_a_route_or_a_facility_on_purpose_and_dry_run_says_what(git_world, tmp_path, capsys):
     """The one way a route or a facility leaves the branch (review round 3, item 2): its results and its document go,
@@ -2261,6 +2265,7 @@ def test_retire_removes_a_route_or_a_facility_on_purpose_and_dry_run_says_what(g
         assert run.main(w["args"] + ["--retire", unknown], ask=lambda p: "", clock=lambda: NOW) == 2, unknown
 
 
+@pytest.mark.slow
 @SWEEP
 def test_every_run_lists_the_saved_sweeps_origin_does_not_have_with_the_command_for_each(git_world, capsys):
     """Review round 3, item 6: a sweep set aside (run without --push) is easy to lose. Every run ends by listing each
@@ -2283,6 +2288,7 @@ def test_every_run_lists_the_saved_sweeps_origin_does_not_have_with_the_command_
     assert command in before and command not in after   # listed at the push's start; once applied, no longer
 
 
+@pytest.mark.slow
 @SWEEP
 def test_an_older_sweep_applied_after_a_newer_one_changes_nothing(git_world):
     w = git_world
@@ -2295,6 +2301,7 @@ def test_an_older_sweep_applied_after_a_newer_one_changes_nothing(git_world):
     assert pushed["routes"]["facility"]["connects"]["sweep"] == "2026-12-11T11:30:00Z"
 
 
+@pytest.mark.slow
 @SWEEP
 def test_a_sweep_commits_on_top_of_whatever_origin_has_and_never_forces(git_world, tmp_path, capsys):
     """Origin is the source of truth (round 2, item 3): the daily re-colour (or another sweep) pushed meanwhile, and
@@ -2340,6 +2347,7 @@ def test_a_sweep_commits_on_top_of_whatever_origin_has_and_never_forces(git_worl
     assert show("bee", "origin/facility-status")["routes"]["personal"]["connects"]["sweep"] == "2026-12-11T10:30:00Z"
 
 
+@pytest.mark.slow
 @SWEEP
 def test_a_result_removed_on_origin_stays_removed(git_world, tmp_path):
     """The maintainer clears a bogus red on origin by hand: the next sweep (of another facility) neither restores it
@@ -3903,6 +3911,7 @@ def _most_at_once(spans: dict[str, tuple[float, float]]) -> int:
     return max(sum(s <= t < e for s, e in spans.values()) for t, _e in spans.values())
 
 
+@pytest.mark.slow
 @SWEEP
 def test_each_facility_runs_in_a_worker_process_of_its_own_at_most_jobs_at_once(process_world, monkeypatch, capsys):
     from globus_compute_sdk.sdk.auth.token_storage import _get_storage_filepath
@@ -3937,6 +3946,7 @@ def test_each_facility_runs_in_a_worker_process_of_its_own_at_most_jobs_at_once(
     assert not (root / "work").exists() or not any((root / "work").iterdir())   # the hand-over files removed
 
 
+@pytest.mark.slow
 @SWEEP
 def test_jobs_1_runs_the_facilities_one_after_another(process_world, monkeypatch):
     w = process_world
@@ -3947,6 +3957,7 @@ def test_jobs_1_runs_the_facilities_one_after_another(process_world, monkeypatch
     assert sorted(spans, key=lambda f: spans[f][0]) == ["anvil", "crux", "polaris"]
 
 
+@pytest.mark.slow
 @SWEEP
 def test_ctrl_c_reaches_every_worker_whose_teardown_still_runs_and_the_parent_waits(process_world, monkeypatch,
                                                                                    capsys):
@@ -3982,6 +3993,7 @@ def test_ctrl_c_reaches_every_worker_whose_teardown_still_runs_and_the_parent_wa
     assert docs["polaris"]["routes"]["facility"] == {}
 
 
+@pytest.mark.slow
 @SWEEP
 def test_a_worker_that_hands_back_nothing_is_said_and_fails_the_sweep(process_world, monkeypatch, capsys):
     w = process_world
@@ -4074,6 +4086,7 @@ def test_the_parent_watches_every_worker_to_its_end_whatever_it_meets(tmp_path, 
     assert any("every worker is stopped as by Ctrl-C, and waited for" in s for s in said)
 
 
+@pytest.mark.slow
 @SWEEP
 def test_a_dead_terminal_never_stops_the_parent_watching_real_workers(process_world):
     """The runner's stdout a pipe whose reader is gone (`| tee`, killed by the same Ctrl-C): every line the parent
@@ -4097,6 +4110,7 @@ def test_a_dead_terminal_never_stops_the_parent_watching_real_workers(process_wo
     assert sorted(c["facility"] for c in w["calls"]() if c["call"] == "teardown") == ["anvil", "crux", "polaris"]
 
 
+@pytest.mark.slow
 @SWEEP
 def test_a_ctrl_c_as_a_worker_finishes_never_costs_what_it_finished(process_world, monkeypatch):
     """Review finding: Python's default Ctrl-C handler was live after a worker's sweep, so a Ctrl-C landing there
@@ -4111,6 +4125,7 @@ def test_a_ctrl_c_as_a_worker_finishes_never_costs_what_it_finished(process_worl
                                                                                          ("crux", "pass")]
 
 
+@pytest.mark.slow
 @SWEEP
 def test_a_ctrl_c_passed_on_the_instant_a_worker_starts_waits_for_its_handler(process_world, monkeypatch, capsys):
     """A Ctrl-C that reaches a worker before its own handler is in place (the parent passes it on the turn after it

@@ -10,6 +10,7 @@ import json
 import re
 from pathlib import Path
 
+import pytest
 from mcp.server.fastmcp import FastMCP
 
 from hpc_bridge import server
@@ -48,6 +49,7 @@ def test_the_mod_meets_this_plugins_tools_and_no_other_servers():
         assert not pattern.search(f"mcp__plugin_other_{key}__{tool.name}"), tool.name
 
 
+@pytest.mark.slow
 async def test_the_recorded_answers_are_what_the_server_answers_today():
     """hooks/display.fixtures.ts is what scripts/display_mod_fixtures.py records now: an answer whose shape or summary
     changed fails here until the fixtures are recorded again (and the mod's tests re-run on them)."""

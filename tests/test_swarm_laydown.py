@@ -18,6 +18,8 @@ What it pins (each written failing first: (a)-(c) against e6be57f, (d) as revise
 """
 from __future__ import annotations
 
+import pytest
+
 from tests.swarm_world import pbs_world
 from tests.test_server import _PendingFuture
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
@@ -132,6 +134,7 @@ async def test_a_failed_venv_build_is_not_retried_and_fails_with_its_reason(tmp_
 
 # ---- (d): an install still running past the sync-wait -----------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_an_install_still_running_leaves_the_swarm_open_and_the_next_collect_reads_that_task(tmp_path,
                                                                                                monkeypatch):
     g = _fake_globus(monkeypatch)

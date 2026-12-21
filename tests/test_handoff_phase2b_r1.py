@@ -176,6 +176,7 @@ async def test_f4_repeat_call_never_sends_a_second_canary_when_the_session_choic
     assert again.phase == "validating" and again.task_id == out.task_id, again
 
 
+@pytest.mark.slow
 async def test_a_restarted_server_collects_the_canary_by_its_task_id_and_never_resends(tmp_path):
     app = _ssh_app(tmp_path)
     app.runners.pending = True
@@ -206,6 +207,7 @@ async def test_a_client_side_failure_keeps_the_canary_and_collects_it_by_id(tmp_
 
 # ---- F5 (review item 4): a queued canary is seen by every later stop -------------------------------------------------
 
+@pytest.mark.slow
 async def test_f5_the_stop_after_cancel_is_not_down_while_the_canary_is_still_queued(tmp_path, monkeypatch):
     # the stop's wait for our queued checks, 1 s instead of 90: the canary is queued past either (the test holds it)
     monkeypatch.setenv("HPC_BRIDGE_STOP_CHECK_WAIT_S", "1")
@@ -224,6 +226,7 @@ async def test_f5_the_stop_after_cancel_is_not_down_while_the_canary_is_still_qu
     assert third.status == "down", (third.status, third.notice)
 
 
+@pytest.mark.slow
 async def test_keep_while_the_canary_is_queued_is_draining_and_the_next_stop_still_sees_it(tmp_path):
     app = _ssh_app(tmp_path)
     app.runners.pending = True
@@ -234,6 +237,7 @@ async def test_keep_while_the_canary_is_queued_is_draining_and_the_next_stop_sti
 
 # ---- F6 (review item 2): one stop's keep scope is its own ------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_f6_a_concurrent_stop_clears_anothers_keep_scope(tmp_path, monkeypatch):
     app, sched, _mine, loam, _out = await _ssh_with_handoff(tmp_path)
     real = server._stop_endpoint_jobs
@@ -257,6 +261,7 @@ async def test_f6_a_concurrent_stop_clears_anothers_keep_scope(tmp_path, monkeyp
 
 # ---- F7 (review item 7): the handoff's extra read is inside the stop's one budget --------------------------------------
 
+@pytest.mark.slow
 async def test_cancel_stays_within_the_stops_one_budget(tmp_path, monkeypatch):
     app, _sched, _mine, _loam, _out = await _ssh_with_handoff(tmp_path)
     monkeypatch.setattr(server, "STOP_BUDGET_S", 4.0)

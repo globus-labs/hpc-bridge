@@ -50,6 +50,7 @@ async def test_20_a_failed_campaign_pass_is_reported_on_stderr_never_stdout(tmp_
     assert "campaign camp-0123456789ab pass failed (RuntimeError: service unreachable)" in err, err
 
 
+@pytest.mark.slow
 def test_20_every_print_in_the_server_names_its_stream():
     """The other three (a chunk not sent, a REST pull, no client) and any later one: a `print` in a module the server
     runs says `file=`. The two command-line tools print their answer to stdout on purpose."""
@@ -642,6 +643,7 @@ def _left(tmp_path: Path) -> int:
     return int(_remaining(tmp_path).strip("[]"))
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(sys.platform == "win32", reason="a POSIX worker's TMPDIR")
 def test_a_block_end_planted_in_the_shared_tmpdir_is_never_believed(tmp_path):
     """REMAINING_SH cached the block's end at a predictable path in the node's shared TMPDIR (`hpcb-end-<job>`) and read

@@ -105,6 +105,7 @@ def _internal_command_still_running(app) -> _PendingFuture:
     return fut
 
 
+@pytest.mark.slow
 async def test_the_yes_waits_for_a_busy_login_channel_and_admits(world, monkeypatch):  # noqa: F811
     from hpc_bridge import jobs
     monkeypatch.setattr(jobs, "LOGIN_BUSY_WAIT_S", 10.0, raising=False)
@@ -117,6 +118,7 @@ async def test_the_yes_waits_for_a_busy_login_channel_and_admits(world, monkeypa
     assert len(world.sched.calls("sbatch")) == 1
 
 
+@pytest.mark.slow
 async def test_a_login_channel_still_busy_answers_busy_and_the_same_call_admits_later(world, monkeypatch):  # noqa: F811
     from hpc_bridge import jobs
     monkeypatch.setattr(jobs, "LOGIN_BUSY_WAIT_S", 0.3, raising=False)

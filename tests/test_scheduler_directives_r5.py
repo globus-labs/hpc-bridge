@@ -56,6 +56,7 @@ async def test_a_refused_request_is_never_read_as_an_earlier_requests_pilot(tmp_
     assert "pilot 57 (PENDING, reason 'Priority')" in p.suffix          # named after the verdict, as another's
 
 
+@pytest.mark.slow
 def test_the_refusal_reader_names_this_requests_user_endpoint_once_after_the_rows(tmp_path):
     env = _earlier_pilot_only(tmp_path, "nolog")
     gc = tmp_path / ".globus_compute"

@@ -54,6 +54,7 @@ def _refused_role(out) -> bool:
 
 # ---- 1. expiry ---------------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_swarm_past_its_deadline_is_closed_and_the_same_terms_can_be_asked_again(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -147,6 +148,7 @@ async def test_consent_comes_from_the_verified_token_never_the_columns(tmp_path,
     assert _ledger().swarm(sid)["state"] == "requested"
 
 
+@pytest.mark.slow
 async def test_re_collecting_an_open_swarm_verifies_its_token_again(tmp_path, monkeypatch):
     """After a restart the coordinator collects again: a verifiable token re-opens it in the new process; an open row
     whose token is gone is not open."""
@@ -176,6 +178,7 @@ async def test_the_confirmation_keeps_the_token_for_the_swarms_life(tmp_path, mo
 
 # ---- 3. an envelope's yes covers its conversation, never another's (the user's ruling of 2026-12-20) ---------------
 
+@pytest.mark.slow
 async def test_an_envelopes_yes_covers_its_conversation_and_never_another_conversations_job(tmp_path, monkeypatch):
     _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -220,6 +223,7 @@ async def test_an_envelope_never_opens_another_conversations_campaign(tmp_path, 
     assert len(_rows("campaign")) == 1
 
 
+@pytest.mark.slow
 async def test_rows_enter_a_campaign_on_their_conversations_yes_and_another_needs_its_own(tmp_path, monkeypatch):
     _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -253,6 +257,7 @@ async def test_the_sign_in_page_names_the_terms(tmp_path, monkeypatch):
 
 # ---- 5. a swarm can be closed --------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_coordinator_closes_its_swarm_with_cancel(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -269,6 +274,7 @@ async def test_the_coordinator_closes_its_swarm_with_cancel(tmp_path, monkeypatc
     assert not _refused_role(after), after
 
 
+@pytest.mark.slow
 async def test_the_user_closes_a_swarm_from_the_terminal(tmp_path, monkeypatch, capsys):
     from hpc_bridge import server
 
@@ -326,6 +332,7 @@ async def test_a_failed_sign_in_says_so_without_a_traceback(tmp_path, monkeypatc
     assert _rows("swarm_confirm") == []
 
 
+@pytest.mark.slow
 async def test_globus_clock_may_differ_by_the_stated_skew(tmp_path, monkeypatch):
     from hpc_bridge import swarm
 

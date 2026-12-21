@@ -267,6 +267,7 @@ def browser(monkeypatch, auth):
 
 # ---- 1. a consent Globus refuses to renew is asked again ------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_consent_globus_refuses_to_renew_is_asked_again_once_and_the_new_one_turns_stewards_on(
         tmp_path, monkeypatch, stores, auth):
     """Red on the PR's first head: the dead consent read as held — the placement asked nothing and said nothing."""
@@ -307,6 +308,7 @@ async def test_authenticate_stewards_checks_a_held_consent_and_force_asks_again(
 
 # ---- 2. a pasted code reaches its own flow, or is refused in words ---------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_consent_code_after_its_link_lapsed_is_told_so_and_never_reaches_the_login(tmp_path, monkeypatch,
                                                                                            stores, auth):
     """Red on the PR's first head: the code went to the login's flow, whose remedy then said "logged in"."""
@@ -324,6 +326,7 @@ async def test_a_consent_code_after_its_link_lapsed_is_told_so_and_never_reaches
     assert auth.posts == [] and w.app.login_flow.status() == "idle"   # nothing exchanged; the login's flow untouched
 
 
+@pytest.mark.slow
 async def test_with_both_links_waiting_a_code_is_never_guessed_and_a_consent_code_reaches_its_flow(
         tmp_path, monkeypatch, stores, auth):
     """Red on the PR's first head: a consent code went to the login's flow (its PKCE verifier: Globus refuses it)."""
@@ -346,6 +349,7 @@ async def test_with_both_links_waiting_a_code_is_never_guessed_and_a_consent_cod
 
 # ---- 3. a decline in the browser is not a browser failure ------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_browser_decline_keeps_the_browser_and_the_next_ask_can_be_allowed(tmp_path, monkeypatch, stores,
                                                                                    auth, browser):
     """The real loopback listener and Globus app; only the browser is a fake. Red on the PR's first head: the decline
@@ -370,6 +374,7 @@ async def test_a_browser_decline_keeps_the_browser_and_the_next_ask_can_be_allow
 
 # ---- the consent's own login: its scopes, its store, its identity ----------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_consent_is_a_login_of_its_own_that_never_reissues_the_logins_tokens(tmp_path, monkeypatch, stores,
                                                                                          auth):
     """The design point of the round: the consent asks `openid` and the exchange's scope alone, as the login's identity,
@@ -390,6 +395,7 @@ async def test_the_consent_is_a_login_of_its_own_that_never_reissues_the_logins_
     assert stores.consent.get_token_data(_x()[0]).identity_id == IDENT
 
 
+@pytest.mark.slow
 async def test_a_consent_given_as_another_identity_is_never_used_nor_kept(tmp_path, monkeypatch, stores, auth):
     """Red on the PR's first head: the shared store refused it with the SDK's error, unexplained."""
     stores.hold(stores.core, stores.core_scopes)
@@ -401,6 +407,7 @@ async def test_a_consent_given_as_another_identity_is_never_used_nor_kept(tmp_pa
     assert stores.consent.get_token_data_by_resource_server() == {} and login.exchange_token() is None
 
 
+@pytest.mark.slow
 async def test_a_consent_0136_stored_in_the_login_is_adopted_and_never_asked_again(tmp_path, monkeypatch, stores,
                                                                                    auth):
     """A user who gave both under 0.1.36 (one login, the login's namespace) keeps working with no prompt."""

@@ -266,6 +266,7 @@ async def test_each_agent_keeps_its_own_busy_guard():
     assert again.phase == "failed" and "still has a task running" in (again.notice or ""), again
 
 
+@pytest.mark.slow
 async def test_an_envelopes_yes_is_shared_within_the_conversation(tmp_path, monkeypatch):
     from tests.test_swarm_phase2 import _world
 
@@ -317,6 +318,7 @@ async def test_a_model_typed_stamp_never_reaches_a_tool_through_the_real_server(
 SHARED = {"agents": 2, "walltime": "02:00:00", "queue": "capacity"}
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 async def test_a_swarm_with_stamped_ids_opens_assigns_and_keeps_its_refusals(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
@@ -410,6 +412,7 @@ async def _refused_billed(app, caller: str | None) -> None:
     assert hand.phase == "refused" and hand.reason == "swarm_open", (caller, hand)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 async def test_the_main_thread_stamped_in_auto_mode_is_the_coordinator_on_every_call(tmp_path, monkeypatch):
     """Review round 2, the user's ruling: in auto mode the hook stamps every call, the main thread's included, so it
@@ -428,6 +431,7 @@ async def test_the_main_thread_stamped_in_auto_mode_is_the_coordinator_on_every_
     await _refused_billed(w.app, "")
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 @pytest.mark.parametrize("restart", [False, True])
 async def test_a_main_call_the_hook_missed_is_refused_billed_starts_and_owns_nothing(tmp_path, monkeypatch, restart):
@@ -461,6 +465,7 @@ async def test_a_main_call_the_hook_missed_is_refused_billed_starts_and_owns_not
     assert _rows("swarm", id=sid)[0]["state"] == "open"
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 async def test_an_implicit_stop_never_asks_about_nor_ends_another_sessions_swarm(tmp_path, monkeypatch):
     """Review round 2, finding 1 (the reviewer's repro): another session — implicit, bound to another endpoint —
@@ -490,6 +495,7 @@ async def test_an_implicit_stop_never_asks_about_nor_ends_another_sessions_swarm
     assert mine.status == "draining" and [x.swarm_id for x in mine.swarms] == [sid], mine   # its coordinator: warned
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 async def test_a_root_change_leaves_no_stale_identity(tmp_path, monkeypatch):
     """Review round 2, finding 2: a server that saw one conversation's stamped calls and then serves another (a

@@ -79,6 +79,7 @@ def _later(monkeypatch, seconds: float) -> None:
 
 # ---- 1. a paused or aborting campaign collects after a restart -------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_paused_campaign_collects_on_status_after_a_restart_and_sends_nothing(world):
     from hpc_bridge import server
 
@@ -95,6 +96,7 @@ async def test_a_paused_campaign_collects_on_status_after_a_restart_and_sends_no
     assert _sent(world) == sent
 
 
+@pytest.mark.slow
 async def test_a_drain_after_a_restart_collects_and_is_down(world):
     from hpc_bridge import server
 
@@ -109,6 +111,7 @@ async def test_a_drain_after_a_restart_collects_and_is_down(world):
     assert w2.app.ledger.campaign_counts(c.campaign_id).get("done") == 2
 
 
+@pytest.mark.slow
 async def test_an_abort_after_a_restart_settles_the_finished_chunks_from_their_results(world):
     from hpc_bridge import server
 
@@ -135,6 +138,7 @@ class _NoClientYet(_BlockRunner):
         return super().task_client() if (self.built or self.commands) else None
 
 
+@pytest.mark.slow
 async def test_a_pool_runner_that_sent_nothing_still_reads_the_service_after_a_restart(world):
     from hpc_bridge import server
 
@@ -162,6 +166,7 @@ async def test_a_pool_runner_that_sent_nothing_still_reads_the_service_after_a_r
 
 # ---- 2. a failed task in the group was sent -------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_failed_task_in_the_group_is_settled_from_its_failure_never_sent_again(world):
     from hpc_bridge import server
 
@@ -185,6 +190,7 @@ async def test_a_failed_task_in_the_group_is_settled_from_its_failure_never_sent
 
 # ---- 3. no resume on an envelope that admits nothing ------------------------------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.parametrize("state", ["draining", "closed"])
 async def test_a_campaign_whose_envelope_admits_nothing_is_not_resumed(world, state):
     from hpc_bridge import server
@@ -202,6 +208,7 @@ async def test_a_campaign_whose_envelope_admits_nothing_is_not_resumed(world, st
 
 # ---- 4. an envelope's drain closes what has nothing left ----------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_an_envelope_drain_closes_a_campaign_with_nothing_left_and_the_envelope_closes(world):
     from hpc_bridge import server
 
@@ -216,6 +223,7 @@ async def test_an_envelope_drain_closes_a_campaign_with_nothing_left_and_the_env
     assert led.envelope(c.envelope_id)["state"] == "closed"
 
 
+@pytest.mark.slow
 async def test_guard_a_campaigns_own_drain_with_its_envelope_open_stays_resumable(world):
     from hpc_bridge import server
 
@@ -257,6 +265,7 @@ async def _aborted_gone(world, monkeypatch):
     return c, uep, server
 
 
+@pytest.mark.slow
 async def test_two_manager_directories_naming_the_endpoint_settle_nothing(world, monkeypatch):
     c, uep, server = await _aborted_gone(world, monkeypatch)
     lines = [_START.format(eid=EID, uep=uep), _EXIT.format(eid=EID, uep=uep)]
@@ -268,6 +277,7 @@ async def test_two_manager_directories_naming_the_endpoint_settle_nothing(world,
     assert again.status == "draining", again
 
 
+@pytest.mark.slow
 async def test_an_exit_only_in_the_rotated_log_is_read(world, monkeypatch):
     c, uep, server = await _aborted_gone(world, monkeypatch)
     _manager_dir(world.home, "hpc-bridge-fakehpc", log=["2026-12-01 11:00:00 INFO an unrelated line"],
@@ -278,6 +288,7 @@ async def test_an_exit_only_in_the_rotated_log_is_read(world, monkeypatch):
     assert again.status == "down", again
 
 
+@pytest.mark.slow
 async def test_guard_a_start_after_the_rotated_exit_is_not_down(world, monkeypatch):
     c, uep, server = await _aborted_gone(world, monkeypatch)
     _manager_dir(world.home, "hpc-bridge-fakehpc", log=[_START.format(eid=EID, uep=uep)],

@@ -58,6 +58,7 @@ def _quick_gone_recheck(monkeypatch):
 
 # ---- the session env's lifecycle ------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_s4_a_build_that_fails_after_the_wait_leaves_the_sessions_env_as_it_was(tmp_path):
     """Ruling 9: "A failed build leaves the session's env as it was ('not changed')". `choose` made a still-building
     env the session's at once, so a build that failed AFTER the 20 s wait replaced the working env with a failed one.
@@ -79,6 +80,7 @@ async def test_s4_a_build_that_fails_after_the_wait_leaves_the_sessions_env_as_i
     assert out.phase == "complete" and "T=old" in out.stdout, (out.phase, out.notice)
 
 
+@pytest.mark.slow
 async def test_s4_a_pending_env_takes_over_once_ready_and_says_so_once(tmp_path):
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"activate": "export HPCB_TAG=old"})
@@ -142,6 +144,7 @@ async def test_s13_an_existing_envs_check_still_queued_is_not_said_to_have_faile
     assert "still queued" in notice, notice
 
 
+@pytest.mark.slow
 async def test_s6_a_failed_mark_a_command_finds_makes_the_next_ask_try_again(tmp_path):
     """A `.failed` mark another server's rebuild left: this server's commands are refused `failed`, and the next ask
     sends the build (the build script itself clears the mark) — never a 24 h cache hit saying `ready`."""
@@ -157,6 +160,7 @@ async def test_s6_a_failed_mark_a_command_finds_makes_the_next_ask_try_again(tmp
     assert again.phase == "complete" and "RAN" in again.stdout, (again.phase, again.notice)
 
 
+@pytest.mark.slow
 async def test_s8_an_env_chosen_before_the_endpoint_exists_is_never_sent_to_no_endpoint(tmp_path, monkeypatch):
     from hpc_bridge import envs
     from hpc_bridge.facility.base import EndpointHandle
@@ -226,6 +230,7 @@ async def _batch_with_a_purged_env(tmp_path):
     return app, runner, out.batch_id, finish_builds
 
 
+@pytest.mark.slow
 async def test_s1_a_batch_paused_by_one_failed_rebuild_resumes_on_the_users_yes(tmp_path):
     from hpc_bridge import batch, envs
 
@@ -240,6 +245,7 @@ async def test_s1_a_batch_paused_by_one_failed_rebuild_resumes_on_the_users_yes(
     assert sum(envs.BUILD_TAG in c for c in runner.commands) > builds, (out.phase, out.reason, out.notice)
 
 
+@pytest.mark.slow
 async def test_s1_a_second_failure_never_asks_for_a_yes_that_cannot_work(tmp_path):
     """If the yes's one rebuild fails too: paused with the installer's words quoted as data, and the agent told the
     user must change the env — never another yes."""
@@ -270,6 +276,7 @@ async def test_s11_a_batch_status_never_says_its_env_is_ready_while_it_is_being_
     assert st.env.state == "building"
 
 
+@pytest.mark.slow
 async def test_s11_a_jobs_env_says_its_state_as_this_server_knows_it(tmp_path):
     from hpc_bridge import batch, envs, jobs
 
@@ -286,6 +293,7 @@ async def test_s11_a_jobs_env_says_its_state_as_this_server_knows_it(tmp_path):
 
 # ---- what the answers say -------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_s9_a_refusal_collected_by_poll_task_is_not_a_completed_command(tmp_path, monkeypatch):
     from hpc_bridge import envs
 
@@ -304,6 +312,7 @@ async def test_s9_a_refusal_collected_by_poll_task_is_not_a_completed_command(tm
     assert len(_builds(app)) == 2, "the purged env was never rebuilt"
 
 
+@pytest.mark.slow
 async def test_s10_a_handoff_whose_env_failed_its_canary_says_so(tmp_path):
     from tests.test_handoff_phase2b import _yes
 
@@ -326,6 +335,7 @@ async def test_s15_a_size_refused_in_the_same_call_does_not_say_nothing_was_set_
     assert not changed and "env was not looked at" in (st.notice or ""), st.notice
 
 
+@pytest.mark.slow
 async def test_s16_an_env_refused_for_the_login_shape_on_a_facility_endpoint_builds_no_login_runtime(tmp_path,
                                                                                                       monkeypatch):
     app = await _mep(tmp_path, monkeypatch, template=FAKE_TEMPLATE, schema=FAKE_SCHEMA)
@@ -360,6 +370,7 @@ class _BrokenBuilder:
         self.closed = True
 
 
+@pytest.mark.slow
 async def test_s7_a_build_runner_the_sdk_shut_down_is_replaced_not_reused_forever(tmp_path):
     from hpc_bridge import envs
 
@@ -407,6 +418,7 @@ async def test_s7_a_submit_the_runner_refuses_is_a_failure_said_never_raised(tmp
     assert app.env_runner is None
 
 
+@pytest.mark.slow
 async def test_s7_a_new_globus_login_and_a_repaired_endpoint_drop_the_build_runner(tmp_path):
     from hpc_bridge import warmth
 
@@ -417,6 +429,7 @@ async def test_s7_a_new_globus_login_and_a_repaired_endpoint_drop_the_build_runn
     assert app.env_runner is None and app.env_runner_key is None
 
 
+@pytest.mark.slow
 async def test_s7_a_runner_made_for_another_config_is_closed_and_replaced(tmp_path):
     """The suspicion that a runner made before `adopt_endpoint` carries the wrong worker_init: the runner is keyed on
     its endpoint AND config, and one made for another is closed (U9) and replaced."""
@@ -435,6 +448,7 @@ async def test_s7_a_runner_made_for_another_config_is_closed_and_replaced(tmp_pa
 
 # ---- the record a batch keeps of its env, and what its answers say ----------------------------------------------------
 
+@pytest.mark.slow
 async def test_s3_a_restarted_server_on_another_python_rebuilds_the_env_its_rows_activate(tmp_path, monkeypatch):
     from hpc_bridge import batch, envs
     from tests.test_batch_sizing import _app_with, _measure, _report
@@ -480,6 +494,7 @@ def test_s3_a_record_whose_text_does_not_make_its_key_is_never_rebuilt_under_it(
     assert envs._known_of(app, rec) is None and envs.rebuild_record(app, rec) is False
 
 
+@pytest.mark.slow
 async def test_s14_a_batchs_own_built_env_says_what_choosing_it_would(tmp_path):
     app = await _ssh(tmp_path)
     reqs = "--extra-index-url https://download.pytorch.org/whl/cpu\nsix==1.17.0"
@@ -492,6 +507,7 @@ async def test_s14_a_batchs_own_built_env_says_what_choosing_it_would(tmp_path):
     assert out.env.warning and "home" in out.env.warning, out.env         # the default root is under home here
 
 
+@pytest.mark.slow
 async def test_s14_a_jobs_and_a_handoffs_own_built_env_say_it_too(tmp_path):
     from tests.fake_sched import FakeSched
     from tests.test_batch_phase2a import _app, _submit
@@ -542,6 +558,7 @@ async def test_s2_a_handoffs_collect_call_with_the_same_config_sends_nothing_mor
     assert len(_sent(app)) == n
 
 
+@pytest.mark.slow
 async def test_s17_the_low_space_warning_is_said_once_not_once_more_per_check(tmp_path, monkeypatch):
     from hpc_bridge import envs
 
@@ -578,6 +595,7 @@ def test_n1_an_activate_line_that_ends_the_shell_is_still_a_refusal_and_nothing_
     assert r is not None and r.why == "activate", (p.returncode, p.stderr[-300:])
 
 
+@pytest.mark.slow
 def test_n1_a_batch_row_whose_activate_line_ends_the_shell_ran_nothing(tmp_path):
     from hpc_bridge import envs
     from tests.test_batch_sizing import _result, _spawn, _wrapper_env
@@ -651,6 +669,7 @@ def test_n5_the_command_runs_with_the_shells_options_as_they_were(tmp_path):
     assert "ALIVE" in p.stdout and "OPTS=" in p.stdout and "e" not in p.stdout.split("OPTS=")[1].split()[0], p.stdout
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("how", ["activate", "built"])
 def test_n4_a_variable_the_activation_unsets_is_never_dropped_from_the_session(tmp_path, how):
     from hpc_bridge import envs
@@ -752,6 +771,7 @@ def test_n10_a_root_that_is_not_one_line_never_reaches_a_script(tmp_path):
         envs.activation_sh(envs.Activation(how="built", key="a" * 16, root="/x\n"), NONCE)
 
 
+@pytest.mark.slow
 def test_n3_an_install_into_the_activated_env_fails_loudly_and_changes_nothing(tmp_path):
     """The activation exports VIRTUAL_ENV, so `uv pip install x` in a command wrote INTO the shared, cached env, and
     its next full check called it `partial` — a rebuild then deleted it under the work running in it. The env is
@@ -771,6 +791,7 @@ def test_n3_an_install_into_the_activated_env_fails_loudly_and_changes_nothing(t
     assert "--compile-bytecode" in install
 
 
+@pytest.mark.slow
 def test_n3_a_rebuild_beside_never_deletes_the_env_under_running_work(tmp_path):
     """A partial env (a purge took a file) is rebuilt BESIDE it and swapped in: the old one is moved aside only once the
     new one is ready, and left to the sweep — a job running in it carries on."""
@@ -794,6 +815,7 @@ def test_n3_a_rebuild_beside_never_deletes_the_env_under_running_work(tmp_path):
     assert victim.is_file()                                               # the env at its path is whole again
 
 
+@pytest.mark.slow
 def test_n11_a_moved_aside_env_is_swept_once_old_even_one_rm_alone_could_not_remove(tmp_path):
     """A moved-aside env (`.broken.*`) was never swept, and `rm -rf` could not finish a read-only subtree (NFS's
     `.nfsXXXX` files, a 0500 dir): once older than the sweep's age it goes, made writable first. (The reviewer's test
@@ -830,6 +852,7 @@ def test_n11_a_moved_aside_env_is_swept_once_old_even_one_rm_alone_could_not_rem
             x.chmod(0o700)
 
 
+@pytest.mark.slow
 def test_n12_a_rows_command_cannot_forge_the_env_refused_mark(tmp_path):
     """The `.env_refused` mark sits in the row's own HPCB_TASK_DIR; a row that writes it itself ran. The mark carries
     the nonce, and the wrapper — and `refusal_mark(text, nonce)`, which takes the nonce now — believe only their own."""
@@ -862,6 +885,7 @@ def test_n12_the_batch_nonce_is_its_own_secrets_and_survives_a_restart():
     assert re.fullmatch(r"[0-9a-f]{16}", a)
 
 
+@pytest.mark.slow
 def test_n7_a_purged_env_beside_another_archs_build_is_gone_not_arch(tmp_path):
     """(The activation knows the architecture the env was built for now — `Activation.arch`, the login node's — which
     the reviewer's test did not pass.)"""
@@ -882,6 +906,7 @@ def test_n7_a_purged_env_beside_another_archs_build_is_gone_not_arch(tmp_path):
     assert r is not None and r.why == "arch" and other in r.detail and "fakearch" in r.detail, r
 
 
+@pytest.mark.slow
 def test_n8_an_activate_lines_banner_never_lands_in_a_rows_stdout(tmp_path):
     from hpc_bridge import envs
     from tests.test_batch_sizing import _result, _spawn, _wrapper_env
@@ -903,6 +928,7 @@ def test_n8_nor_in_a_session_commands_stdout(tmp_path):
     assert p.stdout == "T=act\n" and ":: banner" in p.stderr, (p.stdout, p.stderr)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("asked", ["~/", "$HOME/", "${HOME}/"])
 def test_n2_a_root_of_the_home_directory_itself_is_the_home_directory(tmp_path, asked):
     from hpc_bridge import envs
@@ -925,6 +951,7 @@ def test_n2_a_root_of_the_home_directory_itself_is_the_home_directory(tmp_path, 
 # The rulings on what was suspected (U1–U10)
 # =====================================================================================================================
 
+@pytest.mark.slow
 def test_u1_an_env_or_a_root_not_the_users_alone_is_never_built_into_or_used(tmp_path):
     from hpc_bridge import envs
 
@@ -954,6 +981,7 @@ def test_u1_an_env_or_a_root_not_the_users_alone_is_never_built_into_or_used(tmp
     assert "RAN" in p.stdout                                              # the user's own, read-only: used
 
 
+@pytest.mark.slow
 def test_u1_a_build_on_a_node_whose_umask_is_002_makes_a_root_of_the_users_alone(tmp_path):
     from hpc_bridge import envs
 
@@ -966,6 +994,7 @@ def test_u1_a_build_on_a_node_whose_umask_is_002_makes_a_root_of_the_users_alone
     assert root.stat().st_mode & 0o022 == 0, oct(root.stat().st_mode)
 
 
+@pytest.mark.slow
 async def test_u1_the_server_says_an_unsafe_env_by_name(tmp_path):
     app = await _ssh(tmp_path)
     e = (await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})).env
@@ -977,6 +1006,7 @@ async def test_u1_the_server_says_an_unsafe_env_by_name(tmp_path):
         Path(e.path).chmod(0o555)
 
 
+@pytest.mark.slow
 def test_u2_the_login_nodes_own_installer_settings_are_named_never_their_values(tmp_path):
     (tmp_path / "home" / ".config" / "uv").mkdir(parents=True)
     (tmp_path / "home" / ".config" / "uv" / "uv.toml").write_text('index-url = "https://u:secret@mirror/simple"\n')
@@ -988,6 +1018,7 @@ def test_u2_the_login_nodes_own_installer_settings_are_named_never_their_values(
     assert "UV_INDEX_URL" in said and "PIP_TRUSTED_HOST" in said and "uv.toml" in said, b.ambient
 
 
+@pytest.mark.slow
 async def test_u2_the_answer_says_which_ambient_settings_applied(tmp_path):
     app = await _ssh(tmp_path)
     app.runners.block.extra_env = {"UV_EXTRA_INDEX_URL": "https://mirror.example.org/simple"}
@@ -1002,6 +1033,7 @@ async def test_u2_the_answer_says_which_ambient_settings_applied(tmp_path):
     assert any("UV_EXTRA_INDEX_URL" in a for a in st.env.ambient), st.env
 
 
+@pytest.mark.slow
 async def test_u3_an_index_urls_credentials_are_never_said_back(tmp_path):
     import json
 
@@ -1052,6 +1084,7 @@ def test_u4_a_builds_walltime_is_capped_below_the_sweeps_age():
     assert envs.BUILD_S + envs.LOST_GRACE_S < envs.SWEEP_MIN * 60
 
 
+@pytest.mark.slow
 async def test_u5_a_recheck_never_blocks_commands(tmp_path):
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})
@@ -1065,6 +1098,7 @@ async def test_u5_a_recheck_never_blocks_commands(tmp_path):
     assert (await server._ensure_endpoint_up(app, "compute")).env.state == "ready"
 
 
+@pytest.mark.slow
 async def test_u5_only_a_failed_recheck_changes_the_envs_state(tmp_path):
     from hpc_bridge import envs
 
@@ -1087,6 +1121,7 @@ async def test_u6_a_handoff_whose_env_is_building_is_busy_never_refused(tmp_path
     assert out.phase == "env_building" and "call export_handoff again" in (out.notice or "").lower(), out
 
 
+@pytest.mark.slow
 async def test_u7_a_batch_resumed_with_an_env_is_refused_by_name(tmp_path):
     app = await _ssh(tmp_path)
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=60)
@@ -1094,6 +1129,7 @@ async def test_u7_a_batch_resumed_with_an_env_is_refused_by_name(tmp_path):
     assert again.phase == "refused" and "fixed when it starts" in f"{again.reason} {again.notice}", again
 
 
+@pytest.mark.slow
 async def test_u8_a_batchs_name_never_relabels_the_sessions_env(tmp_path):
     import json
 
@@ -1108,6 +1144,7 @@ async def test_u8_a_batchs_name_never_relabels_the_sessions_env(tmp_path):
     assert (await server._ensure_endpoint_up(app, "compute")).env.name == "mine"
 
 
+@pytest.mark.slow
 async def test_u9_a_runner_failure_is_never_said_to_be_the_installers(tmp_path):
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})
@@ -1117,6 +1154,7 @@ async def test_u9_a_runner_failure_is_never_said_to_be_the_installers(tmp_path):
     assert out.phase == "failed" and "installer" not in (out.notice or "") and "Executor" in (out.notice or ""), out
 
 
+@pytest.mark.slow
 def test_u10_the_session_wrapper_takes_no_process_per_variable(tmp_path):
     """U10: the wrapper with an env measured 1.16 s -> 2.24 s per `true` (125 exported variables, bash 3.2): each
     snapshot piped every value through base64 and the persist step grepped a file per variable. In the shell now:

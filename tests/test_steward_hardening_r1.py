@@ -136,6 +136,7 @@ def _other_build(monkeypatch, n: int) -> None:
     monkeypatch.setattr(node_install, "constraints", lambda: text)
 
 
+@pytest.mark.slow
 def test_a_further_build_prunes_all_but_the_current_one_and_the_one_before(tmp_path, monkeypatch):
     """…of the builds out of use for KEEP_BUILD_DAYS (review round 2: tests/test_steward_hardening_r2.py)."""
     home, env = _home(tmp_path)
@@ -153,6 +154,7 @@ def test_a_further_build_prunes_all_but_the_current_one_and_the_one_before(tmp_p
     assert sorted(p.name for p in d.glob("venv-*")) == sorted([first, second])
 
 
+@pytest.mark.slow
 def test_two_builds_taking_turns_on_one_home_switch_and_build_nothing(tmp_path, monkeypatch):
     """Two server versions sharing a facility home (the reviewer's P6): each install switches the link to its own
     build, which is still there, and builds nothing — neither deletes the other's venv."""
@@ -204,6 +206,7 @@ def test_a_running_steward_keeps_its_own_builds_files_after_a_switch(tmp_path):
 
 # ---- 2. the breaker counts only the exchange's own failure, in a row ---------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_mailbox_call_cut_short_by_the_placements_budget_counts_nothing(on, monkeypatch):  # noqa: F811
     """The reviewer's repro, turned around: a healthy exchange (0.8 s a mailbox), a slow login shape whose credential
     write takes 0.75 of the placement's budget, so the mailbox call gets what is left and times out. Those are the
@@ -230,6 +233,7 @@ async def test_a_mailbox_call_cut_short_by_the_placements_budget_counts_nothing(
     assert got.mailbox is not None and stewards.local(on.app).exchange_failures == 0, got
 
 
+@pytest.mark.slow
 async def test_a_placement_whose_own_budget_ends_at_the_mailbox_counts_nothing(on, monkeypatch):  # noqa: F811
     """An exchange that hangs, but a placement budget shorter than CALL_TIMEOUT_S: every mailbox call is cut by the
     placement's own time, never given its whole call — so nothing is counted, and every placement still tries."""

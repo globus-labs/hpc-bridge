@@ -73,6 +73,7 @@ async def test_1_a_facility_endpoints_whole_node_partition_is_a_whole_node_and_a
     assert "cores_per_node" not in app.compute_choice
 
 
+@pytest.mark.slow
 async def test_1_a_facility_endpoint_claims_a_slice_only_when_exclusive_false_reaches_it(monkeypatch):
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Meta(_ANVIL))
     _app0, res = await _mep_app(monkeypatch, _anvil_mep_entry())

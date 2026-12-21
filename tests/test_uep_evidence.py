@@ -173,6 +173,7 @@ def _verdict(out: str, cell: Cell, block: int, taken: float | datetime):
 
 # --- the command, run for real on the cells' logs ---------------------------------------------------------------------
 
+@pytest.mark.slow
 @needs_posix_shell
 @pytest.mark.parametrize("name", ["rejected", "worker_died", "live"])
 def test_the_command_finds_the_checks_user_endpoint_stopped_for_good(tmp_path, name):
@@ -199,6 +200,7 @@ def test_the_command_finds_the_checks_user_endpoint_stopped_for_good(tmp_path, n
     assert "too recent" in _verdict(out, cell, 207612534, 20.0).why
 
 
+@pytest.mark.slow
 @needs_posix_shell
 @pytest.mark.real_gap
 def test_a_revival_between_the_two_samples_is_no_evidence(tmp_path):
@@ -232,6 +234,7 @@ def test_a_revival_between_the_two_samples_is_no_evidence(tmp_path):
     assert not ev.lost and "changed while hpc-bridge looked" in ev.why
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_the_managers_own_log_must_show_the_stop_and_nothing_after_it(tmp_path):
     from hpc_bridge import scheduler_ops
@@ -275,6 +278,7 @@ def test_the_managers_own_log_must_show_the_stop_and_nothing_after_it(tmp_path):
     assert "own log on the login node could not be found" in verdict(base)
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_the_command_sees_a_process_of_that_user_endpoint_and_a_pid_file_still_refreshed(tmp_path):
     from hpc_bridge import scheduler_ops
@@ -302,6 +306,7 @@ def test_the_command_sees_a_process_of_that_user_endpoint_and_a_pid_file_still_r
     assert f"HPCB_PID 1 {cell.uuid} old" in out and _verdict(out, cell, 5, taken).lost
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_another_runs_stand_in_on_this_machine_is_not_counted_as_this_runs_user_endpoint(tmp_path):
     # (see `_own`) a stand-in for a live user endpoint that another run of these tests holds — named, as before this
@@ -324,6 +329,7 @@ def test_another_runs_stand_in_on_this_machine_is_not_counted_as_this_runs_user_
     assert _verdict(out, cell, 5, taken).lost
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_the_command_reads_no_evidence_from_a_log_that_is_not_settled(tmp_path):
     from hpc_bridge import scheduler_ops
@@ -352,6 +358,7 @@ def test_the_command_reads_no_evidence_from_a_log_that_is_not_settled(tmp_path):
     assert "names the check's block request yet" in verdict([ln.replace("hpcb_block=7", "hpcb_block=77") for ln in full])
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_a_bad_state_in_an_hour_a_clock_change_repeats_is_no_evidence(tmp_path):
     # the log has no zone offset: its local time is turned into epoch seconds on the login node, in its own zone — and
@@ -374,6 +381,7 @@ def test_a_bad_state_in_an_hour_a_clock_change_repeats_is_no_evidence(tmp_path):
     assert next(ln.split() for ln in out.splitlines() if ln.startswith("HPCB_UEP 1 "))[15] == "0"
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_a_bad_state_at_a_local_time_a_clock_change_skips_is_no_evidence(tmp_path):
     # a local time the spring-forward skips names no instant: GNU's date refuses it, but uutils coreutils' (Ubuntu
@@ -401,6 +409,7 @@ exec {real} "$@"
 """
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_a_log_with_no_bad_state_carries_no_time_whatever_date_makes_of_none(tmp_path):
     from hpc_bridge import scheduler_ops
@@ -423,6 +432,7 @@ def test_a_log_with_no_bad_state_carries_no_time_whatever_date_makes_of_none(tmp
     assert "no bad state since it last started" in _verdict(out, cell, 7, started - timedelta(seconds=1)).why
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_an_unreadable_log_voids_only_the_check_it_could_belong_to(tmp_path):
     from hpc_bridge import scheduler_ops
@@ -446,6 +456,7 @@ def test_an_unreadable_log_voids_only_the_check_it_could_belong_to(tmp_path):
     assert "could not be read" in _verdict(out, cell, 9, taken).why             # nothing read names 9: it may be there
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_two_user_endpoints_naming_one_block_request_are_no_evidence(tmp_path):
     from hpc_bridge import scheduler_ops
@@ -460,6 +471,7 @@ def test_two_user_endpoints_naming_one_block_request_are_no_evidence(tmp_path):
     assert "more than one user endpoint" in _verdict(out, REJECTED, 8, taken).why
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_the_command_survives_the_real_dispatch_path(tmp_path):
     # as the login shape runs it: the session wrapper (base64, eval in bash), as ShellFunction hands it to bash — every
@@ -509,6 +521,7 @@ def test_the_command_is_never_built_with_an_odd_gap(gap):
         scheduler_ops._uep_evidence_cmd(_EID, [1], gap_s=gap)
 
 
+@pytest.mark.slow
 @needs_posix_shell
 @pytest.mark.parametrize("name", ['x"; touch pwned; "', "$(touch pwned)", "`touch pwned`", "a b", "*",
                                   "11111111-2222-3333-4444-55555555555$(touch pwned)"])
@@ -705,6 +718,7 @@ def _two_minutes_ago() -> datetime:
     return datetime.now().replace(microsecond=0) - timedelta(seconds=119)   # a second after the check was taken
 
 
+@pytest.mark.slow
 @needs_posix_shell
 @pytest.mark.parametrize("name", ["rejected", "worker_died", "live"])
 @pytest.mark.parametrize("pbs", [False, True], ids=["slurm", "pbs"])
@@ -740,6 +754,7 @@ async def test_a_check_whose_user_endpoint_failed_it_and_stopped_for_good_is_dow
     assert again.status == "down" and _kinds(log) == ["release"]
 
 
+@pytest.mark.slow
 @needs_posix_shell
 async def test_a_rejected_submission_whose_check_was_lost_says_nothing_was_created_and_why_it_is_settled(
         monkeypatch, tmp_path):
@@ -761,6 +776,7 @@ async def test_a_rejected_submission_whose_check_was_lost_says_nothing_was_creat
                                "zero-SSH).")
 
 
+@pytest.mark.slow
 @needs_posix_shell
 async def test_a_check_whose_user_endpoint_is_alive_or_unsettled_keeps_the_stop_draining(monkeypatch, tmp_path):
     from hpc_bridge.server import _stop_endpoint
@@ -803,6 +819,7 @@ async def test_a_check_whose_user_endpoint_is_alive_or_unsettled_keeps_the_stop_
     assert res.status == "draining" and "no user endpoint there names the check's block request yet" in res.notice
 
 
+@pytest.mark.slow
 @needs_posix_shell
 async def test_a_check_too_recent_for_its_user_endpoints_fate_keeps_the_stop_draining(monkeypatch, tmp_path):
     # a short HPC_BRIDGE_STOP_CHECK_WAIT_S does not loosen it: the check's own age is what counts, past the manager's
@@ -930,6 +947,7 @@ async def test_a_lost_command_or_a_check_with_no_block_request_or_no_task_id_is_
     assert (await _stop_endpoint(app)).status == "draining" and "evidence" not in _kinds(log)
 
 
+@pytest.mark.slow
 @needs_posix_shell
 async def test_a_restarted_server_reads_the_block_request_back_and_settles_the_check(monkeypatch, tmp_path):
     # the record carries each check's block request and when its task id was seen, so a server restarted after the
@@ -1059,6 +1077,7 @@ async def test_provision_and_adopt_know_the_compute_init_blocks():
     assert fac.compute_init_blocks is None
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_a_rotated_manager_log_is_read_through_its_rotation(tmp_path):
     # globus-compute-endpoint rotates its log at 100 MB, keeping one copy: the current file then lacks `Core Endpoint
@@ -1087,6 +1106,7 @@ def test_a_rotated_manager_log_is_read_through_its_rotation(tmp_path):
         _run(scheduler_ops._uep_evidence_cmd(cell.eid, [42]), tmp_path), cell, 42, taken).why
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_an_unreadable_twin_naming_the_same_block_request_and_alive_is_no_evidence(tmp_path):
     # the reviewer's probe P2: a second user endpoint naming the same block request, its log unreadable, a process of
@@ -1135,6 +1155,7 @@ def test_an_unreadable_twin_naming_the_same_block_request_and_alive_is_no_eviden
     assert "may start again" in _verdict(out, cell, 42, taken).why
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_a_read_error_grep_meets_is_said_never_an_empty_match(tmp_path):
     # `[ -r ]` checks permissions only: an EIO or a stale NFS handle shows up as grep's own error (exit 2), which must
@@ -1157,6 +1178,7 @@ def test_a_read_error_grep_meets_is_said_never_an_empty_match(tmp_path):
     assert "could not be read" in _verdict(out, cell, 42, taken).why
 
 
+@pytest.mark.slow
 async def test_an_age_is_measured_on_the_monotonic_clock_so_a_wall_clock_step_cannot_stretch_it(monkeypatch, tmp_path):
     # the check was truly taken AFTER its user endpoint's bad state; then this machine's wall clock stepped forward an
     # hour. Measured on the wall clock its age would place it an hour earlier, before the bad state — a false `lost`.

@@ -143,6 +143,7 @@ async def test_canary_ok_parses_worker_versions():
     assert len(ex.submitted) == 1  # the canary went through the real Executor path
 
 
+@pytest.mark.slow
 async def test_canary_timeout_reports_not_ok():
     # No worker answered within the budget -> not warm (block still cold-starting), NOT an exception.
     pytest.importorskip("globus_compute_sdk")

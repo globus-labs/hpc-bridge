@@ -49,6 +49,7 @@ def _run(short: Path, *args: str, state: bool = True, home: Path | None = None) 
     return out.returncode, out.stdout + out.stderr
 
 
+@pytest.mark.slow
 def test_the_dry_run_prints_the_plan_and_its_spend_and_touches_nothing(short):
     # a 3-minute walltime: the default 5 (0.40 SU a job with the 3 min a facility may bill past it) is over the cap
     rc, out = _run(short, "--dry-run", "--walltime", "00:03:00")
@@ -65,6 +66,7 @@ def test_the_dry_run_prints_the_plan_and_its_spend_and_touches_nothing(short):
     assert not (short / "state").exists()                                # nothing made, nothing reached
 
 
+@pytest.mark.slow
 def test_the_largest_plan_allowed_stays_at_the_cap_and_each_step_left_out_takes_its_share_off(short):
     # since the charge allowance (2026-12-20) every job and the block count their walltime and 3 min: the default plan,
     # 2 jobs and the block of 3 cores for 5 min, is 1.20 SU — over the check's 1.0 SU cap, refused, saying how to fit
@@ -79,6 +81,7 @@ def test_the_largest_plan_allowed_stays_at_the_cap_and_each_step_left_out_takes_
     assert rc == 0 and "0.40 SU a job; 0.80 SU in all (2 jobs;" in out and "  block " not in out, out
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("args", "why"), [
     (["--partition", "gpu-debug"], "--partition gpu-debug: a GPU partition — CPU partitions only"),
     (["--partition", "gpu"], "--partition gpu: a GPU partition — CPU partitions only"),
@@ -100,11 +103,13 @@ def test_each_refusal_comes_before_anything_and_submits_nothing(short, args, why
     assert not (short / "state").exists()
 
 
+@pytest.mark.slow
 def test_no_state_dir_is_refused(short):
     rc, out = _run(short, "--dry-run", state=False)
     assert rc == 2 and "REFUSED: --state-dir is required" in out, out
 
 
+@pytest.mark.slow
 def test_a_state_dir_in_your_own_hpc_bridge_is_refused_and_left_alone(short):
     home = short / "home"
     home.mkdir()
@@ -113,17 +118,20 @@ def test_a_state_dir_in_your_own_hpc_bridge_is_refused_and_left_alone(short):
     assert not (home / ".hpc-bridge").exists()
 
 
+@pytest.mark.slow
 def test_a_state_dir_too_long_for_its_ssh_sockets_is_refused(short):
     rc, out = _run(short, "--dry-run", "--state-dir", str(short / ("x" * 60)))
     assert rc == 2 and "is too long: its SSH sockets go in <state-dir>/cm" in out, out
 
 
+@pytest.mark.slow
 def test_an_academy_home_with_no_sign_in_is_refused(short):
     (short / "academy" / "storage.db").unlink()
     rc, out = _run(short, "--dry-run")
     assert rc == 2 and "holds no storage.db: sign in first" in out, out
 
 
+@pytest.mark.slow
 def test_without_yes_nothing_is_submitted_or_reached(short):
     rc, out = _run(short, "--no-cancel-test")   # a plan within the cap: only --yes is missing
     assert rc == 2, out
@@ -243,6 +251,7 @@ def _sim(tmp_path, monkeypatch, *, fail_first_status: bool = False):
     return w, check, code, mod.finish(check, code)
 
 
+@pytest.mark.slow
 def test_the_live_path_runs_both_jobs_against_the_unit_tiers_world_and_passes(tmp_path, monkeypatch, capsys):
     """Every expectation passes, each cancel is job 2's own id, and the token is nowhere."""
     w, check, code, rc = _sim(tmp_path, monkeypatch)
@@ -258,6 +267,7 @@ def test_the_live_path_runs_both_jobs_against_the_unit_tiers_world_and_passes(tm
     assert len(natives) == 2 and cancels and all(c[-1] == natives[1] for c in cancels), cancels   # job 2, by its id
 
 
+@pytest.mark.slow
 def test_a_failure_after_a_submit_cancels_that_job_by_its_id_and_says_what_is_left(tmp_path, monkeypatch, capsys):
     w, check, code, rc = _sim(tmp_path, monkeypatch, fail_first_status=True)
     out = capsys.readouterr().out
@@ -476,6 +486,7 @@ def test_a_block_with_no_steward_placed_says_why_and_stops_the_endpoint(tmp_path
 
 # ---- the facility route (step 5): Anvil's facility endpoint, zero SSH -------------------------------------------------
 
+@pytest.mark.slow
 def test_the_facility_dry_run_prints_its_plan_bound_and_envelope_count(short):
     rc, out = _run(short, "--route", "facility", "--dry-run")
     assert rc == 0 and "REFUSED" not in out, out
@@ -496,6 +507,7 @@ def test_the_facility_dry_run_prints_its_plan_bound_and_envelope_count(short):
     assert "REFUSED: spend: at most 1.80 SU, over the check's 1.0 SU — shorten" in out, out
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("args", "why"), [
     (["--pool-test"], "spend: at most 2.20 SU, over the check's 1.0 SU — shorten --walltime, --pool-walltime or "
                       "--pool-deadline-min"),
@@ -592,6 +604,7 @@ def test_the_pool_rows_command_reads_the_earlier_job_within_its_task_walltime():
         assert subprocess.run([bash, "-n", "-c", cmd], capture_output=True).returncode == 0
 
 
+@pytest.mark.slow
 async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_tiers_world(monkeypatch):
     """Both session blocks and the pool through the check's own steps, against the unit tier's facility world (the
     REAL MEPFacility with Anvil's published template, a FakeExchange, a runner whose check answers from Slurm job 41

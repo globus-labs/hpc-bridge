@@ -297,6 +297,7 @@ def _sent(app: AppCtx) -> list[str]:
 
 # ---- 1. the record: schema, round trip, unknown fields ignored --------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_exported_record_is_written_0600_and_round_trips(tmp_path, monkeypatch):
     from hpc_bridge import handoff
 
@@ -319,6 +320,7 @@ async def test_the_exported_record_is_written_0600_and_round_trips(tmp_path, mon
         assert key in raw, key
 
 
+@pytest.mark.slow
 async def test_unknown_fields_are_ignored_at_every_level_and_another_version_is_refused(tmp_path, monkeypatch):
     from hpc_bridge import handoff
 
@@ -360,6 +362,7 @@ async def test_the_first_call_states_the_terms_and_sends_nothing(tmp_path, monke
     assert ask.user_endpoint_config == {**LOAM_UEC}, ask.user_endpoint_config   # what the canary would send
 
 
+@pytest.mark.slow
 async def test_the_yes_sends_one_canary_with_exactly_the_record_config(tmp_path, monkeypatch):
     app = await _mep_app(tmp_path, monkeypatch)
     ask, out = await _yes(app, LOAM_UEC)
@@ -376,6 +379,7 @@ async def test_the_yes_sends_one_canary_with_exactly_the_record_config(tmp_path,
     assert a == b
 
 
+@pytest.mark.slow
 async def test_a_queued_canary_is_waited_on_never_sent_again(tmp_path, monkeypatch):
     app = await _mep_app(tmp_path, monkeypatch)
     app.runners.pending = True
@@ -425,6 +429,7 @@ async def test_terms_never_understate_a_queue_minimum_charge(tmp_path):
     assert t.canary_worst_case >= per_block_h * 2.0 - 1e-9, t        # one block, charged at least 2 h
 
 
+@pytest.mark.slow
 async def test_a_minimum_charge_with_no_known_idle_window_is_refused_as_unbounded(tmp_path, monkeypatch):
     template = FAKE_TEMPLATE.replace("max_idletime: {{ max_idletime | default(240) }}", "strategy: simple")
     entry = _pbs_entry(defaults={"partition": "debug", "walltime": "00:15:00", "max_blocks": 1,
@@ -458,6 +463,7 @@ async def test_d6_min_blocks_on_a_facility_endpoint_is_refused_before_any_terms(
     assert not (Path(os.environ["HPC_BRIDGE_STATE_DIR"]) / "handoffs").exists()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("line", ["min_blocks: 1", "min_blocks: {{ min_blocks|default(1) }}"],
                          ids=["literal", "default"])
 async def test_d6_reads_the_templates_own_min_blocks(tmp_path, monkeypatch, line):
@@ -498,6 +504,7 @@ def _within(schema: dict, uec: dict) -> list[str]:
     return bad
 
 
+@pytest.mark.slow
 async def test_the_record_config_is_what_the_strict_fake_polaris_schema_takes(tmp_path, monkeypatch):
     app = await _mep_app(tmp_path, monkeypatch)
     # hpc-bridge's own name for the queue (partition) is renamed by the facility's key_map, as at every submit
@@ -527,6 +534,7 @@ async def test_a_key_the_strict_schema_lacks_or_out_of_its_bounds_is_refused_by_
     assert app.runners.built == []
 
 
+@pytest.mark.slow
 async def test_a_key_the_template_does_not_render_is_refused_never_dropped(tmp_path, monkeypatch):
     app = await _mep_app(tmp_path, monkeypatch, template=POLARIS_TEMPLATE, schema=POLARIS_SCHEMA)
     out = await _export(app, {**LOAM_UEC, "mem_per_node": 64}, confirm_spend=True)
@@ -569,6 +577,7 @@ V1_SECTIONS = {"schema", "version", "handoff_id", "created_at", "expires_at", "h
                "release", "env"}   # env: block environments, additive (null with no env; a v1 reader ignores it)
 
 
+@pytest.mark.slow
 async def test_the_record_names_no_consumer(tmp_path, monkeypatch):
     """Consumer-neutral (the user's decision before #241 merges): every section of the record is hpc-bridge's own v1
     contract; none is named for, or shaped like, one consumer's settings."""
@@ -580,6 +589,7 @@ async def test_the_record_names_no_consumer(tmp_path, monkeypatch):
     assert "loam" not in text and "hpc_globus_endpoint_id" not in text and "set_env" not in text, text[:300]
 
 
+@pytest.mark.slow
 async def test_a_consumers_environment_is_built_from_record_fields_and_written_safely(tmp_path, monkeypatch):
     """The worked example (vault Modules/handoff.md): loam, as one consumer, builds its four variables from the record's
     own fields, writes set_env.sh quoting each value (shlex, or printf %q), and its preflight checks the template's
@@ -616,6 +626,7 @@ async def test_a_consumers_environment_is_built_from_record_fields_and_written_s
 
 # ---- what the canary saw ---------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_validation_is_what_the_canary_reported_from_inside_the_block(tmp_path, monkeypatch):
     app = await _mep_app(tmp_path, monkeypatch)
     _ask, out = await _yes(app, LOAM_UEC)
@@ -635,6 +646,7 @@ async def test_the_validation_is_what_the_canary_reported_from_inside_the_block(
 
 # ---- 5. release names the end that really works, per facility type ---------------------------------------------------
 
+@pytest.mark.slow
 async def test_release_on_a_pbs_facility_endpoint_is_stop_submitting_then_idle_never_qdel_alone(tmp_path,
                                                                                                monkeypatch):
     app = await _mep_app(tmp_path, monkeypatch)
@@ -649,6 +661,7 @@ async def test_release_on_a_pbs_facility_endpoint_is_stop_submitting_then_idle_n
     assert "daemon.pid" not in " ".join(rel.steps)
 
 
+@pytest.mark.slow
 async def test_release_on_a_slurm_facility_endpoint_names_scancel(tmp_path, monkeypatch):
     entry = _pbs_entry(id="fake-mep", compute={"scheduler": "slurm", "interface": "eth0", "env_setup": "",
                                                "scratch_root": "$HOME/.hpc-bridge"},
@@ -664,6 +677,7 @@ async def test_release_on_a_slurm_facility_endpoint_names_scancel(tmp_path, monk
     assert out.record.release.cancel_block == "scancel 5150", out.record.release
 
 
+@pytest.mark.slow
 async def test_release_on_hpc_bridges_own_ssh_endpoint(tmp_path):
     app = _ssh_app(tmp_path)
     _ask, out = await _yes(app, {"partition": "main", "walltime": "00:10:00", "max_blocks": 1})
@@ -681,6 +695,7 @@ async def test_release_on_hpc_bridges_own_ssh_endpoint(tmp_path):
     assert "compute" not in wire and wire["partition"] == "main", wire
 
 
+@pytest.mark.slow
 async def test_a_hostile_job_id_from_the_block_never_reaches_a_command(tmp_path, monkeypatch):
     block = _Block(tmp_path, MEP_UUID, job="12;touch${IFS}/tmp/x")
     app = await _mep_app(tmp_path, monkeypatch, block=block)
@@ -741,6 +756,7 @@ async def _ssh_with_handoff(tmp: Path, *, lag: int = 0):
     return app, sched, mine, loam, out
 
 
+@pytest.mark.slow
 async def test_a_stop_with_an_unexpired_handoff_asks_first_and_changes_nothing(tmp_path):
     app, sched, mine, loam, out = await _ssh_with_handoff(tmp_path)
     st = await server._stop_endpoint(app)
@@ -753,6 +769,7 @@ async def test_a_stop_with_an_unexpired_handoff_asks_first_and_changes_nothing(t
     assert again.status == "needs_confirmation"
 
 
+@pytest.mark.slow
 async def test_keep_releases_only_the_sessions_block_and_names_the_running_handoff(tmp_path):
     app, sched, mine, loam, out = await _ssh_with_handoff(tmp_path)
     st = await server._stop_endpoint(app, handoffs="keep")
@@ -765,6 +782,7 @@ async def test_keep_releases_only_the_sessions_block_and_names_the_running_hando
     assert scheduler_ops.RELEASE_KEEP.get() is None                 # the scope lasts the one stop, in its own context
 
 
+@pytest.mark.slow
 async def test_cancel_ends_the_handoff_and_is_down_only_once_nothing_of_it_is_listed(tmp_path):
     app, sched, mine, loam, _out = await _ssh_with_handoff(tmp_path)
     st = await server._stop_endpoint(app, handoffs="cancel")
@@ -774,6 +792,7 @@ async def test_cancel_ends_the_handoff_and_is_down_only_once_nothing_of_it_is_li
     assert nxt.status == "down" and nxt.handoffs == [], nxt
 
 
+@pytest.mark.slow
 async def test_cancel_while_loams_job_is_still_listed_is_draining(tmp_path):
     app, sched, _mine, loam, _out = await _ssh_with_handoff(tmp_path, lag=5)   # a cancelled job listed COMPLETING
     st = await server._stop_endpoint(app, handoffs="cancel")
@@ -781,6 +800,7 @@ async def test_cancel_while_loams_job_is_still_listed_is_draining(tmp_path):
     assert sched.job(loam)["state"] == "CANCELLED"
 
 
+@pytest.mark.slow
 async def test_an_expired_handoff_is_not_asked_about(tmp_path):
     app, _sched, _mine, _loam, out = await _ssh_with_handoff(tmp_path)
     raw = json.loads(Path(out.path).read_text())
@@ -790,6 +810,7 @@ async def test_an_expired_handoff_is_not_asked_about(tmp_path):
     assert st.status != "needs_confirmation" and st.handoffs == [], st
 
 
+@pytest.mark.slow
 async def test_teardown_asks_the_same_way_and_keep_is_answered_with_the_stop(tmp_path, monkeypatch):
     app, sched, _mine, _loam, _out = await _ssh_with_handoff(tmp_path)
     torn: list[bool] = []
@@ -811,6 +832,7 @@ async def test_teardown_asks_the_same_way_and_keep_is_answered_with_the_stop(tmp
     assert handoff.live(app) == []
 
 
+@pytest.mark.slow
 async def test_on_a_facility_endpoint_the_stop_names_the_handoff_and_its_release_only(tmp_path, monkeypatch):
     app = await _mep_app(tmp_path, monkeypatch)
     _ask, out = await _yes(app, LOAM_UEC)

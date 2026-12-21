@@ -379,6 +379,7 @@ def _render(fac, wire: dict) -> dict:
     return yaml.safe_load(jinja2.Environment(undefined=jinja2.StrictUndefined).from_string(tmpl).render(**sanitized))
 
 
+@pytest.mark.slow
 async def test_the_pools_config_renders_its_bounds_through_hpc_bridges_template(world):
     """The UEC is fixed when the campaign opens, as rendered: no block at the start, none held, at most max_blocks, the
     manager drains in time for a whole task, the pool's own idle release, and the user endpoint's log names its token."""
@@ -397,6 +398,7 @@ async def test_the_pools_config_renders_its_bounds_through_hpc_bridges_template(
     assert "--deadline=" in (prov.get("scheduler_options") or "")      # every pool block carries the deadline (§3)
 
 
+@pytest.mark.slow
 async def test_each_campaign_gets_its_own_user_endpoint_never_the_sessions(world):
     from hpc_bridge import warmth
 
@@ -429,6 +431,7 @@ async def test_the_first_call_states_the_terms_and_records_and_starts_nothing(wo
     assert world.compute == [] and world.sched.calls("sbatch") == []
 
 
+@pytest.mark.slow
 async def test_the_yes_opens_the_campaign_with_no_block_and_reserves_its_worst_case(world):
     """`campaign_no_block_before_admission`: init_blocks 0 — the yes opens the envelope and records the campaign; no
     canary, no task, no block until a row is admitted. (Review round 1: the yes follows the ask — a yes with no
@@ -482,6 +485,7 @@ async def test_the_terms_never_understate_a_pool(tmp_path, partition, walltime):
         assert t.max_idletime_s >= shape.min_charge_h * 3600            # never re-paid on each new block
 
 
+@pytest.mark.slow
 async def test_a_second_campaign_inside_this_sessions_envelope_is_admitted_or_asked_by_what_is_left(world):
     """Inside an open envelope of this session a campaign that fits is opened on its first call (the envelope is the
     approval, as for a job); one that does not fit asks (envelope_exhausted) and records nothing. Of 800: the first
@@ -495,6 +499,7 @@ async def test_a_second_campaign_inside_this_sessions_envelope_is_admitted_or_as
     assert "do not split" in (big.notice or "").lower() or "ask the user" in (big.notice or "").lower()
 
 
+@pytest.mark.slow
 async def test_max_concurrent_blocks_bounds_the_sum_of_the_pools(world):
     a = await _opened(world.app, envelope={"deadline_hours": 24, "cap": 1000, "max_concurrent_blocks": 3})
     assert a.envelope.envelope_id
@@ -575,6 +580,7 @@ async def test_a_rate_that_cannot_be_read_is_unbounded(tmp_path):
 
 # ---- 6. admission: the pool's own runner, its window, its chunks -----------------------------------------------------------
 
+@pytest.mark.slow
 async def test_rows_go_to_the_pool_within_its_window_and_never_to_the_sessions_block(world):
     out = await _opened(world.app)
     c = out.campaign
@@ -586,6 +592,7 @@ async def test_rows_go_to_the_pool_within_its_window_and_never_to_the_sessions_b
     assert all(r in pools for r in world.compute if r.commands)          # nothing went to another config
 
 
+@pytest.mark.slow
 async def test_the_window_grows_to_the_workers_a_block_reports(world):
     from hpc_bridge import server
 
@@ -600,6 +607,7 @@ async def test_the_window_grows_to_the_workers_a_block_reports(world):
     assert 2 < out_now <= 8, out_now
 
 
+@pytest.mark.slow
 async def test_two_batches_share_the_campaigns_window(world):
     out = await _opened(world.app)
     c = out.campaign
@@ -609,6 +617,7 @@ async def test_two_batches_share_the_campaigns_window(world):
     assert sum(1 for f in runner.futures if not f.done()) <= 2
 
 
+@pytest.mark.slow
 async def test_a_row_longer_than_the_pool_allows_and_a_size_of_its_own_are_refused(world):
     out = await _opened(world.app)
     cid = out.campaign.campaign_id
@@ -624,6 +633,7 @@ async def test_an_unknown_campaign_is_refused(world):
     assert b.phase == "refused" and "camp-000000000000" in (b.notice or ""), b
 
 
+@pytest.mark.slow
 def test_a_chunk_starts_no_row_past_its_span_and_says_which_rows_it_never_started(tmp_path):
     """The wrapper of a chunk runs its rows in order, each under its own task_walltime_s, and starts the next only
     while the task is younger than its span: rows it never started are named, never run (safe to send again even for a
@@ -744,6 +754,7 @@ async def _with_rows(w, n=10):
     return c, b
 
 
+@pytest.mark.slow
 async def test_abort_drops_the_backlog_retires_the_config_and_is_draining_while_a_pool_job_is_listed(world):
     """`campaign_abort_with_backlog`: the backlog becomes cancelled, the config is retired before anything else (no
     later admission can revive the pool), and `down` waits for the scheduler to list nothing of the pool."""
@@ -767,6 +778,7 @@ async def test_abort_drops_the_backlog_retires_the_config_and_is_draining_while_
         proc.kill()
 
 
+@pytest.mark.slow
 async def test_a_campaigns_abort_leaves_another_campaign_and_the_session_block_running(world):
     from hpc_bridge import server, warmth
 
@@ -783,6 +795,7 @@ async def test_a_campaigns_abort_leaves_another_campaign_and_the_session_block_r
     assert more.phase in ("admitting", "waiting"), more
 
 
+@pytest.mark.slow
 async def test_drain_admits_nothing_more_and_keeps_what_is_in_flight(world):
     from hpc_bridge import server
 
@@ -797,6 +810,7 @@ async def test_drain_admits_nothing_more_and_keeps_what_is_in_flight(world):
     assert st.campaign.state == "paused" and st.reason == "drain", st
 
 
+@pytest.mark.slow
 async def test_a_stop_with_an_open_campaign_asks_first_and_changes_nothing(world):
     from hpc_bridge import server
 
@@ -807,6 +821,7 @@ async def test_a_stop_with_an_open_campaign_asks_first_and_changes_nothing(world
     assert (await server._status(world.app, c.campaign_id)).campaign.state == "open"
 
 
+@pytest.mark.slow
 async def test_a_stop_that_keeps_the_campaign_spares_its_pool(world):
     from hpc_bridge import server, warmth
 
@@ -827,6 +842,7 @@ async def test_a_stop_that_keeps_the_campaign_spares_its_pool(world):
         sproc.kill()
 
 
+@pytest.mark.slow
 async def test_a_stop_that_cancels_the_campaigns_aborts_each(world):
     from hpc_bridge import server
 
@@ -838,6 +854,7 @@ async def test_a_stop_that_cancels_the_campaigns_aborts_each(world):
 
 # ---- 8. restarts and sessions ----------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_new_server_reads_the_campaign_and_admits_nothing_until_the_user_says_yes_again(world):
     from hpc_bridge import server
 

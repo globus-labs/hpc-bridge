@@ -180,6 +180,7 @@ async def test_a_first_submit_job_asks_and_submits_nothing(world):
     assert not list((world.tmp / "scratch").glob("jobs/*/job.sh"))
 
 
+@pytest.mark.slow
 async def test_the_yes_submits_once_and_the_job_is_ledgered(world):
     out = await _confirmed(world.app, command="sleep 60")
     assert out.job is not None and out.job.job_id.startswith("job-") and out.job.source == "submit_job", out.job
@@ -187,6 +188,7 @@ async def test_the_yes_submits_once_and_the_job_is_ledgered(world):
     assert len(world.sched.calls("sbatch")) == 1
 
 
+@pytest.mark.slow
 async def test_a_restart_never_submits_again(world):
     """A new server reads the ledger: its status and cancel calls look and cancel, and never submit — not a job the old
     server submitted, nor one whose submission was refused."""
@@ -204,6 +206,7 @@ async def test_a_restart_never_submits_again(world):
     assert "compute" not in app2.shapes and "compute" not in world.app.shapes   # nothing was ever sent to a block
 
 
+@pytest.mark.slow
 async def test_a_refused_submission_holds_nothing_against_the_envelope(world):
     from hpc_bridge import server
 
@@ -223,6 +226,7 @@ def _hand_script(world, text: str = "#!/bin/bash\n#SBATCH -t 01:00:00\n#SBATCH -
     return p
 
 
+@pytest.mark.slow
 async def test_a_hand_sbatch_while_the_envelope_is_open_asks_first_and_runs_nothing(world):
     from hpc_bridge import server
 
@@ -235,6 +239,7 @@ async def test_a_hand_sbatch_while_the_envelope_is_open_asks_first_and_runs_noth
     assert len(world.sched.calls("sbatch")) == before                  # the command never ran
 
 
+@pytest.mark.slow
 async def test_a_confirmed_hand_sbatch_runs_unmodified_and_its_job_is_adopted(world):
     """D2 as the design says (round 3, the user's decision): the yes runs the command as it is; the job that appeared
     while it ran is adopted after the fact — ledgered, reserved at its full request — with no envelope deadline."""
@@ -252,6 +257,7 @@ async def test_a_confirmed_hand_sbatch_runs_unmodified_and_its_job_is_adopted(wo
     assert out.jobs[0].job_id in env.envelope.job_ids
 
 
+@pytest.mark.slow
 async def test_a_hand_sbatch_that_does_not_fit_is_adopted_over_the_cap_and_never_cancelled(world):
     from hpc_bridge import server
 
@@ -273,6 +279,7 @@ async def test_a_hand_sbatch_with_no_envelope_open_keeps_the_advisory(world):
     assert not out.jobs
 
 
+@pytest.mark.slow
 async def test_a_hand_qsub_is_gated_and_adopted_on_pbs(pbs):
     from hpc_bridge import server
 
@@ -289,6 +296,7 @@ async def test_a_hand_qsub_is_gated_and_adopted_on_pbs(pbs):
 
 # ---- rule 2: the meter never understates -------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_meter_charges_billing_tres_times_elapsed(world):
     from hpc_bridge import server
 
@@ -299,6 +307,7 @@ async def test_the_meter_charges_billing_tres_times_elapsed(world):
     assert st.job.committed == pytest.approx(2.2)                       # its 0.5 h left, and the 3 min allowance
 
 
+@pytest.mark.slow
 async def test_the_meter_never_charges_below_the_queues_minimum(world):
     """Perlmutter's `preempt` charges at least 2 h: a job that ran 10 minutes is charged 2 h of its billing."""
     from hpc_bridge import server
@@ -320,6 +329,7 @@ async def test_the_meter_never_charges_below_the_queues_minimum(world):
     assert st.job.charged == pytest.approx(4 * 600 / 3600, abs=0.01)
 
 
+@pytest.mark.slow
 async def test_committed_is_a_running_jobs_remaining_walltime_and_a_queued_jobs_full_one(world):
     from hpc_bridge import server
 
@@ -335,6 +345,7 @@ async def test_committed_is_a_running_jobs_remaining_walltime_and_a_queued_jobs_
     assert env.envelope.remaining == pytest.approx(11.6)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("world_says", ["squeue_only", "neither", "sacct_down"])
 async def test_a_ledger_job_missing_from_sacct_counts_at_its_full_walltime(world, world_says):
     from hpc_bridge import server
@@ -356,6 +367,7 @@ async def test_a_ledger_job_missing_from_sacct_counts_at_its_full_walltime(world
     assert "full walltime" in (st.notice or ""), st.notice
 
 
+@pytest.mark.slow
 async def test_with_no_billing_tres_a_slice_is_metered_at_its_own_rate_not_a_whole_nodes(world):
     from hpc_bridge import server
 
@@ -366,6 +378,7 @@ async def test_with_no_billing_tres_a_slice_is_metered_at_its_own_rate_not_a_who
     assert st.job.charged == pytest.approx(1.0), st.job                 # 2 cores × 0.5 h, never 4 × 0.5 h
 
 
+@pytest.mark.slow
 async def test_the_meter_counts_every_array_task(world):
     from hpc_bridge import server
 
@@ -414,6 +427,7 @@ def test_reserve_before_admit_is_atomic(tmp_path):
     assert got.count("ok") == 1 and got.count("full") == 7, got
 
 
+@pytest.mark.slow
 async def test_unledgered_jobs_count_and_are_named(world):
     """The sweep (`sacct -u $USER -S <opened>`) finds a job hpc-bridge did not start (a script's own sbatch, a
     subprocess): it counts against the envelope, and the answer names it so the user can say it is not theirs."""
@@ -427,6 +441,7 @@ async def test_unledgered_jobs_count_and_are_named(world):
     assert stray in (env.notice or "")
 
 
+@pytest.mark.slow
 async def test_jobs_the_user_says_are_not_theirs_are_never_counted_again(world):
     """One unrelated job of the user's must not exhaust an envelope: `exclude_jobs` on a confirming call records them
     as the user's own, and the meter never counts them again (the notice names what it does count)."""
@@ -444,6 +459,7 @@ async def test_jobs_the_user_says_are_not_theirs_are_never_counted_again(world):
     assert stray in batch.ledger_of(world.app).excluded_jobs(out.envelope.envelope_id)
 
 
+@pytest.mark.slow
 async def test_the_meter_is_one_sacct_call_per_tick(world):
     from hpc_bridge import server
 
@@ -457,6 +473,7 @@ async def test_the_meter_is_one_sacct_call_per_tick(world):
     assert len(world.sched.calls("sacct")) - before == 1
 
 
+@pytest.mark.slow
 async def test_the_pbs_meter_reads_qstat_x_f_json(pbs):
     from hpc_bridge import server
 
@@ -471,6 +488,7 @@ async def test_the_pbs_meter_reads_qstat_x_f_json(pbs):
 
 # ---- rule 3: the envelope belongs to its session; a deadline; the operator ceiling ------------------------------------
 
+@pytest.mark.slow
 async def test_a_new_session_is_asked_again_naming_what_remains(world):
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})
     app2 = _new_session(world)
@@ -483,6 +501,7 @@ async def test_a_new_session_is_asked_again_naming_what_remains(world):
     assert len(world.sched.calls("sbatch")) == 2
 
 
+@pytest.mark.slow
 async def test_the_deadline_defaults_within_24_hours_and_every_job_carries_it(world):
     now = time.time()
     out = await _confirmed(world.app, command="sleep 60")
@@ -500,6 +519,7 @@ async def test_the_deadline_defaults_within_24_hours_and_every_job_carries_it(wo
     assert len(world.sched.calls("sbatch")) == 1
 
 
+@pytest.mark.slow
 async def test_the_operator_ceiling_bounds_the_sum_of_open_envelopes(world, monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "10.5")
     await _confirmed(world.app, command="sleep 60", account="hpcb", envelope={"cap": 6})
@@ -517,6 +537,7 @@ async def test_the_operator_ceiling_bounds_the_sum_of_open_envelopes(world, monk
 
 # ---- rule 4: a stop or cancel is never `down` while something of ours can still bill; exhausted is not down -----------
 
+@pytest.mark.slow
 async def test_cancel_of_a_job_is_draining_until_the_scheduler_has_ended_it(world):
     from hpc_bridge import server
 
@@ -547,6 +568,7 @@ async def _two_billing_jobs(world):
     return job, ids
 
 
+@pytest.mark.slow
 async def test_a_stop_with_no_job_of_ours_billing_works_as_today(world):
     from hpc_bridge import server
 
@@ -557,6 +579,7 @@ async def test_a_stop_with_no_job_of_ours_billing_works_as_today(world):
     assert world.sched.calls("scancel") == []
 
 
+@pytest.mark.slow
 async def test_a_stop_while_our_jobs_can_bill_asks_first_and_changes_nothing(world):
     from hpc_bridge import server
 
@@ -570,6 +593,7 @@ async def test_a_stop_while_our_jobs_can_bill_asks_first_and_changes_nothing(wor
     assert not any("-O" in c for c in world.sched.calls("squeue"))             # … nor the blocks released
 
 
+@pytest.mark.slow
 async def test_stop_jobs_cancel_ends_them_closes_the_envelope_and_is_down_only_once_none_is_listed(world):
     from hpc_bridge import server
 
@@ -590,6 +614,7 @@ async def test_stop_jobs_cancel_ends_them_closes_the_envelope_and_is_down_only_o
     assert again.phase == "needs_confirmation" and again.envelope.envelope_id != job.envelope.envelope_id, again
 
 
+@pytest.mark.slow
 async def test_stop_jobs_keep_releases_the_blocks_leaves_the_jobs_and_is_never_down(world):
     from hpc_bridge import server
 
@@ -609,6 +634,7 @@ async def test_stop_jobs_keep_releases_the_blocks_leaves_the_jobs_and_is_never_d
     assert all(any(j in c for c in world.sched.calls("scancel")) for j in ids), ended
 
 
+@pytest.mark.slow
 async def test_a_later_sessions_stop_asks_about_an_earlier_servers_jobs(world):
     from hpc_bridge import server
 
@@ -628,6 +654,7 @@ async def test_a_later_sessions_stop_asks_about_an_earlier_servers_jobs(world):
     assert any(out.job.native_id in c for c in world.sched.calls("scancel")) and done.status in ("draining", "down")
 
 
+@pytest.mark.slow
 async def test_a_held_job_a_dead_server_never_released_is_ours_listed_and_cancelled(world):
     """D2: the server died between the hold and the release — the held job is ledgered (ours): a later session's stop
     lists it, and a cancel of it ends it."""
@@ -647,6 +674,7 @@ async def test_a_held_job_a_dead_server_never_released_is_ours_listed_and_cancel
     assert any(held in x for x in world.sched.calls("scancel")) and c.status in ("draining", "down"), c
 
 
+@pytest.mark.slow
 async def test_exhausted_is_not_down(world):
     from hpc_bridge import server
 
@@ -662,6 +690,7 @@ async def test_exhausted_is_not_down(world):
 
 # ---- rule 5: the terms state the honest limit --------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_terms_state_the_honest_limit_and_no_site_backstop_unless_named(world):
     out = await _submit(world.app, command="sleep 60")
     binds = (out.terms.binds or "").lower()
@@ -704,6 +733,7 @@ async def test_no_argument_value_becomes_shell_code(world, arg, value):
     assert not Path("/tmp/hpcb-pwned").exists()
 
 
+@pytest.mark.slow
 async def test_the_index_placeholder_follows_the_batch_template_rules(world):
     refused = await _submit(world.app, command='python3 run.py --seed "{index}"', array="0-3", confirm_spend=True)
     assert refused.phase == "refused" and "inside quotes" in (refused.notice or ""), refused
@@ -715,6 +745,7 @@ async def test_the_index_placeholder_follows_the_batch_template_rules(world):
     assert (Path(out.job.script_path).parent / "exit_code.2").read_text().strip() == "0"
 
 
+@pytest.mark.slow
 async def test_job_sh_is_written_once_and_its_hash_is_on_the_record(world):
     from hpc_bridge import batch
 
@@ -732,6 +763,7 @@ async def test_job_sh_is_written_once_and_its_hash_is_on_the_record(world):
     assert hashlib.sha256(path.read_bytes()).hexdigest() == out.job.script_hash   # written once: never replaced
 
 
+@pytest.mark.slow
 async def test_the_command_cannot_add_directives_to_the_header(world):
     out = await _confirmed(world.app, command="#SBATCH --account=evil\n#SBATCH -p other\necho hi")
     script = world.sched.job(out.job.native_id)["script"]
@@ -744,6 +776,7 @@ async def test_the_command_cannot_add_directives_to_the_header(world):
 
 # ---- promotion, arrays, exhaustion -------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_promotion_carries_the_sessions_cwd_and_env(world):
     """submit_job(command, session_id=s): the job cd's to the session's cwd, sources its env and writes its exit code
     (PSI/J's rule) — run here under bash as the scheduler would."""
@@ -772,6 +805,7 @@ async def test_an_arrays_worst_case_is_every_task_not_the_throttle(world):
     assert world.sched.calls("sbatch") == []
 
 
+@pytest.mark.slow
 async def test_an_exhausted_envelope_asks_and_submits_nothing(world):
     from hpc_bridge import server
 
@@ -786,6 +820,7 @@ async def test_an_exhausted_envelope_asks_and_submits_nothing(world):
     assert st.envelope.envelope_id == out.envelope.envelope_id      # the user's yes raised THIS envelope's cap
 
 
+@pytest.mark.slow
 async def test_a_block_confirmed_under_an_open_envelope_is_reserved_against_it(world):
     """The envelope binds everything hpc-bridge starts: a compute block confirmed while it is open is admitted against
     it (its worst case reserved) — refused when it does not fit, asked as for a job."""
@@ -799,6 +834,7 @@ async def test_a_block_confirmed_under_an_open_envelope_is_reserved_against_it(w
 
 # ---- the tool surface ----------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_status_and_cancel_read_job_and_envelope_ids_and_refuse_others(world):
     from hpc_bridge import server
 

@@ -250,6 +250,7 @@ def test_r2_a_quiet_failing_row_on_a_node_with_no_ps_carries_no_proc_noise(tmp_p
     assert "children" not in (rep.error or "") and "/proc/" not in (rep.error or ""), rep.error
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_r2_a_slot_busy_results_end_is_counted_from_when_its_time_left_was_read(tmp_path):
     """Probe p_wrapper.py (2), #17's other half: a row that gave way to a busy slot read the block's time left before
@@ -288,6 +289,7 @@ def test_e6_a_result_that_says_nothing_quotes_the_wrappers_own_stderr(tmp_path):
     assert rep.error and "tail: simulated failure" in rep.error, rep.error
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("command", ["exit 3", "sleep 1; exit 3"])
 def test_e6_a_quiet_failing_row_carries_no_wrapper_noise(tmp_path, command):
@@ -301,6 +303,7 @@ def test_e6_a_quiet_failing_row_carries_no_wrapper_noise(tmp_path, command):
     assert err.read_text() == "", err.read_text()
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_e6_bashs_own_words_at_the_launch_still_reach_the_result(tmp_path):
     """The launch's stderr is set aside for bash's job-control chatter (E6's noise, kept out), but bash's own words
@@ -363,6 +366,7 @@ def test_c2_the_result_line_carries_when_it_was_written():
     assert rep is not None and rep.ended == 1700000000.0
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_c2_every_result_the_wrapper_prints_says_when(tmp_path):
     """Early results too (a duplicate, no space, a failure before the command) carry `ended`: no result is fresh by
@@ -477,6 +481,7 @@ async def test_c4_an_idempotent_row_absent_from_every_group_is_still_sent_again(
     assert {r.index: r.state for r in st.results}[2] == "backlog"
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("idempotent", [False, True])
 async def test_c4_a_campaign_chunk_absent_from_every_recorded_group(tmp_path, idempotent):
@@ -521,6 +526,7 @@ def test_c5_a_built_env_uses_a_uv_managed_python_only(tmp_path):
     assert "--python-preference" in venv and venv[venv.index("--python-preference") + 1] == "only-managed", venv
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("var", ["UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON"])
 def test_r2_a_login_node_that_sets_uvs_managed_python_variable_still_builds(tmp_path, var):

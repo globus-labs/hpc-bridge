@@ -67,6 +67,7 @@ async def test_the_deadline_counts_from_the_users_sign_in_never_a_column(tmp_pat
     assert w.app.swarms[sid]["deadline_at"] == pytest.approx(signed_in + 4 * 3600, abs=1)
 
 
+@pytest.mark.slow
 async def test_reopening_a_swarm_never_gives_it_a_fresh_window(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -81,6 +82,7 @@ async def test_reopening_a_swarm_never_gives_it_a_fresh_window(tmp_path, monkeyp
 
 # ---- 3. an expired swarm's token goes, whoever holds it ------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_an_expired_swarm_is_closed_and_its_token_deleted_when_the_same_terms_are_asked_again(tmp_path,
                                                                                                     monkeypatch):
     g = _fake_globus(monkeypatch)
@@ -100,6 +102,7 @@ async def test_an_expired_swarm_is_closed_and_its_token_deleted_when_the_same_te
 
 # ---- 2. Globus unreachable vs. a confirmation that no longer verifies ------------------------------------------------------
 
+@pytest.mark.slow
 async def test_when_globus_cannot_be_reached_nothing_changes_and_the_answer_says_so(tmp_path, monkeypatch):
     from hpc_bridge import swarm
 
@@ -122,6 +125,7 @@ async def test_when_globus_cannot_be_reached_nothing_changes_and_the_answer_says
     assert (await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)).phase == "open"
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("why", ["signature", "identity"])
 async def test_an_open_swarm_whose_confirmation_no_longer_verifies_is_closed_and_can_be_asked_again(
         tmp_path, monkeypatch, why):

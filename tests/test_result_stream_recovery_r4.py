@@ -91,6 +91,7 @@ async def test_a_poll_whose_handle_another_call_settled_resolves_from_its_own_fu
     assert tid not in app.tasks
 
 
+@pytest.mark.slow
 async def test_a_poll_wait_follows_the_handle_s_current_future():
     svc, _made, app, rt, tid = _billed_block_running_a_command(unproven=True)
     h = app.tasks[tid]

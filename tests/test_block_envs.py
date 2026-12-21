@@ -553,6 +553,7 @@ def test_an_ssh_endpoint_builds_on_its_login_node_and_a_facility_endpoint_takes_
 
 # ---- 3. the build, its check, its marker (bash, the uv stub) ----------------------------------------------------------
 
+@pytest.mark.slow
 def test_two_login_builds_at_once_leave_one_env_and_nothing_else(tmp_path):
     """Two servers (or two calls) building one env at once: correctness is the rename (the endpoint venv's rule) — of
     two builds one claims the path and the other uses it; where the node has `flock` the second waits instead."""
@@ -574,6 +575,7 @@ def test_two_login_builds_at_once_leave_one_env_and_nothing_else(tmp_path):
         assert _venvs(tmp_path) == 1
 
 
+@pytest.mark.slow
 def test_a_build_never_moves_aside_the_env_another_build_claimed_after_its_check(tmp_path):
     """The race behind the flake above (2026-12-16; the code review 2026-12's logged one), made to happen every time:
     with no lock held (no `flock`, or its wait ran out: a `flock` that fails), build B re-checks the path (gone), then
@@ -611,6 +613,7 @@ def test_a_build_never_moves_aside_the_env_another_build_claimed_after_its_check
     assert built[1].cached is False and _venvs(tmp_path) == 2   # both built; B's own was the one discarded
 
 
+@pytest.mark.slow
 def test_a_build_cut_off_midway_leaves_no_half_claimed_env(tmp_path):
     """A build killed in the middle (a teardown stopping the endpoint, the login node's own reaper) leaves only its own
     hidden build directory beside the root — never a `<key>-<arch>` an activation would take for the env — and the
@@ -640,6 +643,7 @@ def test_a_build_cut_off_midway_leaves_no_half_claimed_env(tmp_path):
 
 
 
+@pytest.mark.slow
 def test_the_build_makes_a_relocatable_venv_keeps_its_lock_and_marks_its_arch(tmp_path):
     from hpc_bridge import envs
 
@@ -683,6 +687,7 @@ def test_a_failed_build_says_why_in_the_installers_words_and_claims_nothing(tmp_
     assert [x.name for x in root.iterdir() if ".build" in x.name] == []
 
 
+@pytest.mark.slow
 def test_the_check_tells_ready_partial_gone_failed_and_another_arch(tmp_path):
     from hpc_bridge import envs
 
@@ -719,6 +724,7 @@ def test_the_check_tells_ready_partial_gone_failed_and_another_arch(tmp_path):
 
 # ---- 4. the activation: per command, never persisted (bash, the session wrapper) ---------------------------------------
 
+@pytest.mark.slow
 def test_a_command_runs_in_the_env_and_the_session_keeps_nothing_of_it(tmp_path):
     from hpc_bridge import envs
 
@@ -744,6 +750,7 @@ def test_a_command_runs_in_the_env_and_the_session_keeps_nothing_of_it(tmp_path)
     assert "T=none" in p.stdout
 
 
+@pytest.mark.slow
 def test_a_purged_failed_or_foreign_arch_env_runs_nothing_and_says_why(tmp_path):
     from hpc_bridge import envs
 
@@ -770,6 +777,7 @@ def test_a_purged_failed_or_foreign_arch_env_runs_nothing_and_says_why(tmp_path)
     assert envs.refusal(envs.ENV_RC, f"noise\n{envs.REFUSED} {NONCE} gone {key} {ARCH}\nmore\n", NONCE).why == "gone"
 
 
+@pytest.mark.slow
 def test_a_batch_row_runs_in_its_env_and_its_slot_still_sizes_the_libraries(tmp_path):
     from hpc_bridge import envs
     from tests.test_batch_sizing import _fake_tool, _result, _slot, _spawn, _wrapper_env
@@ -870,6 +878,7 @@ async def test_ssh_a_failed_build_says_why_and_keeps_the_env_that_works(tmp_path
     assert "T=old" in out.stdout, out
 
 
+@pytest.mark.slow
 async def test_ssh_a_build_never_takes_the_login_shapes_worker_and_never_holds_the_internal_session(tmp_path):
     """Ruling 7 (a): the login shape's user endpoint has ONE worker (shapes.shape_config) — a build there would take it,
     and run_shell(shape="login") and a stop's scancel would wait behind it. A build goes to the login node's own user
@@ -929,6 +938,7 @@ async def test_ssh_a_stop_during_a_build_is_never_held_by_it_and_the_env_is_whol
     assert (_home_env(tmp_path, _key()) / envs.MARKER).is_file()
 
 
+@pytest.mark.slow
 async def test_ssh_a_purged_env_runs_nothing_and_is_rebuilt_on_the_login_node(tmp_path):
     app = await _ssh(tmp_path)
     e = (await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})).env
@@ -940,6 +950,7 @@ async def test_ssh_a_purged_env_runs_nothing_and_is_rebuilt_on_the_login_node(tm
     assert out.phase == "complete" and "RAN" in out.stdout and _venvs(tmp_path) == 2, out
 
 
+@pytest.mark.slow
 async def test_ssh_a_partly_purged_env_fails_its_check_and_is_rebuilt(tmp_path, monkeypatch):
     from hpc_bridge import envs
 
@@ -953,6 +964,7 @@ async def test_ssh_a_partly_purged_env_fails_its_check_and_is_rebuilt(tmp_path, 
     assert st.env.state == "ready" and st.env.cached is False and victim.is_file() and _venvs(tmp_path) == 2, st.env
 
 
+@pytest.mark.slow
 async def test_ssh_a_block_newly_confirmed_checks_the_sessions_env_again_and_a_confirmed_one_does_not(tmp_path):
     """Ruling 5's third time: the full check runs when the env is chosen, once VERIFY_EVERY_S has passed, and when a
     block is newly confirmed — a purge between one block and the next is a rebuild before the first command."""
@@ -969,6 +981,7 @@ async def test_ssh_a_block_newly_confirmed_checks_the_sessions_env_again_and_a_c
     assert st.env.state == "ready" and st.env.cached is False and victim.is_file(), st.env
 
 
+@pytest.mark.slow
 async def test_ssh_a_compute_node_of_another_arch_is_refused_by_name_and_nothing_is_built_there(tmp_path):
     """Ruling 10: the env is built on the login node, for its architecture; a node of another one finds no build of its
     own and refuses — naming both — never a build on the block (unreachable until per-architecture endpoint venvs: our
@@ -986,6 +999,7 @@ async def test_ssh_a_compute_node_of_another_arch_is_refused_by_name_and_nothing
     assert login.stdout.strip() == e.path                                 # the login node runs in it
 
 
+@pytest.mark.slow
 async def test_the_env_says_its_users_own_index_lines_its_root_and_installings_cost_once(tmp_path):
     app = await _ssh(tmp_path)
     first = await server._ensure_endpoint_up(
@@ -999,6 +1013,7 @@ async def test_the_env_says_its_users_own_index_lines_its_root_and_installings_c
     assert second.env.warning is None and "build code" not in (second.notice or "")   # said once a session
 
 
+@pytest.mark.slow
 async def test_run_batch_takes_its_own_env_without_a_new_block_records_and_shows_it(tmp_path):
     from hpc_bridge import batch
 
@@ -1067,6 +1082,7 @@ async def test_a_batch_row_whose_env_is_gone_ran_nothing_goes_back_and_the_env_i
 
 # ---- 7. Jobs mode ------------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_jobs_script_activates_its_env_after_the_sessions_and_runs_in_it(tmp_path):
     from hpc_bridge import envs
     from tests.fake_sched import FakeSched
@@ -1096,6 +1112,7 @@ async def test_a_jobs_script_activates_its_env_after_the_sessions_and_runs_in_it
 
 # ---- 8. the server on a facility's multi-user endpoint (its builds are PR 4's: tests/test_block_envs_mep.py) ---------
 
+@pytest.mark.slow
 async def test_mep_an_existing_env_is_activated_per_command_with_no_new_block(tmp_path, monkeypatch):
     app = await _mep(tmp_path, monkeypatch, template=FAKE_TEMPLATE, schema=FAKE_SCHEMA)
     rt = app.shapes["compute"]
@@ -1128,6 +1145,7 @@ async def test_mep_a_built_env_is_refused_by_name_and_changes_nothing(tmp_path, 
 
 # ---- 9. the handoff --------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_handoff_on_ssh_carries_the_env_it_was_validated_with(tmp_path):
     from tests.test_handoff_phase2b import _yes
 
@@ -1142,6 +1160,7 @@ async def test_a_handoff_on_ssh_carries_the_env_it_was_validated_with(tmp_path):
     assert rec.env.bin == f"{e.path}/bin"
 
 
+@pytest.mark.slow
 async def test_a_handoff_on_a_facility_endpoint_carries_an_existing_env_for_the_consumer(tmp_path, monkeypatch):
     from tests.test_handoff_phase2b import _yes
 

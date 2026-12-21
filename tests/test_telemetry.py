@@ -104,6 +104,7 @@ def test_an_app_carries_the_default_and_telemetry_rides_the_stewards(monkeypatch
     assert telemetry.on(AppCtx(facility=FakeFacility(), profile=Profile(), telemetry=True, stewards=True))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("value", "want"), [(None, "True True"), ("1", "True True"), ("0", "False False")])
 def test_the_server_reads_the_flag_once_when_it_starts(value, want):
     env = {k: v for k, v in os.environ.items() if k not in ("HPC_BRIDGE_TELEMETRY",)}
@@ -350,6 +351,7 @@ async def test_a_box_whose_reads_fail_waits_longer_and_a_gone_one_is_read_no_mor
     assert ("job", "job-aaaaaaaaaaaa") not in loc.read_backoff
 
 
+@pytest.mark.slow
 async def test_a_read_cut_short_by_the_pass_s_limit_writes_no_read_error(w, tflag, monkeypatch):
     """Review (L2): a read that runs out of what its pass had left (under stewards.READ_FAIR_S) proves nothing of the
     mailbox: no `read_error`. One that hangs past a fair budget is said."""

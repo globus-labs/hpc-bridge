@@ -77,6 +77,7 @@ async def _stop_ask(w):
 
 # ---- A. a job that ended before the envelope opened charges it nothing --------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_swarms_envelope_is_not_charged_for_the_users_pbs_history(tmp_path, monkeypatch):
     """Red on aa1782e: the three FAILED jobs of days before were counted as unledgered, with their charge."""
     g = _fake_globus(monkeypatch)
@@ -166,6 +167,7 @@ def test_the_window_counts_whole_what_may_have_run_since_the_open():
 
 # ---- B. excluded and known ids meet the scheduler's by their base ids ----------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_job_the_swarms_baseline_excluded_by_its_full_pbs_id_is_not_counted(tmp_path, monkeypatch):
     """Red on aa1782e: the held decoy, excluded as `<id>.pbsserver`, was counted by its row `<id>` (its whole walltime
     committed)."""
@@ -180,6 +182,7 @@ async def test_a_job_the_swarms_baseline_excluded_by_its_full_pbs_id_is_not_coun
     assert json.loads(e["unledgered"]) == [] and float(e["unledgered_hold"]) == 0.0, e["unledgered"]
 
 
+@pytest.mark.slow
 async def test_the_pilots_swarm_envelope_reads_the_same_with_or_without_a_meter_reading(tmp_path, monkeypatch):
     """The pilot's inconsistency (bug D): job 1's envelope, read once by a stop's ask, showed the history and the decoy;
     job 2's, never read, showed neither. With A and B fixed a reading changes nothing here. Red on aa1782e."""
@@ -196,6 +199,7 @@ async def test_the_pilots_swarm_envelope_reads_the_same_with_or_without_a_meter_
         before.spent, before.committed, before.remaining, before.unledgered), (before, after)
 
 
+@pytest.mark.slow
 async def test_exclude_jobs_takes_a_pbs_job_by_its_full_id(pbs):  # noqa: F811
     """Red on aa1782e: the user's yes excluded `<id>.pbsserver`, and the envelope still counted the job by `<id>`."""
     theirs = pbs.sched.add_job(name="theirs", state="PENDING", held=True, nodes=1, queue="workq", timelimit_min=60)
@@ -220,6 +224,7 @@ async def test_a_hand_submits_job_excluded_by_another_spelling_of_its_id_is_not_
     assert res.pending == [], res
 
 
+@pytest.mark.slow
 async def test_a_pbs_hand_submit_past_one_read_is_adopted_by_the_next(pbs, monkeypatch):  # noqa: F811
     """"What one call cannot read (READ_BATCH) the next call adopts": on PBS the login node's filter compared the
     ledger's base ids with qselect's full ones, so the next call read the same jobs again and never the rest. Red on

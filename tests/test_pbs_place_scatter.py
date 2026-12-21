@@ -53,6 +53,7 @@ def polaris(tmp_path):
 
 # ---- 1. whole nodes: one chunk per host ------------------------------------------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.parametrize("array", [None, "0-3"])
 async def test_a_whole_node_multi_node_pbs_job_asks_one_chunk_per_host_and_is_costed_by_its_nodes(polaris, array):
     """BEFORE: `#PBS -l select=10:ncpus=32` and `#PBS -l place=excl` — PBS packed two 32-CPU chunks on each 64-CPU host
@@ -92,6 +93,7 @@ async def test_a_single_whole_node_pbs_job_asks_the_same_placement():
     assert {"#PBS -l select=1:ncpus=128", "#PBS -l place=scatter:excl"} <= set(heads), heads
 
 
+@pytest.mark.slow
 async def test_a_pbs_slice_job_and_block_ask_what_they_asked_before(polaris):
     """Out of this fix (the coordinator's ruling, 2026-12-15): a slice's placement changes how shared nodes are used
     and billed, and needs a live check of its own (vault `Planned/Resource requests.md`). A job's slice asks no place,
@@ -280,6 +282,7 @@ def _silent_write(monkeypatch, answer):
     return real
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("silence", ["cold", "running", "timeout", "busy session", "raised timeout", "lost worker"])
 async def test_a_write_the_login_channel_did_not_answer_is_busy_and_the_same_call_submits_later(polaris, monkeypatch,
                                                                                                 silence):
@@ -314,6 +317,7 @@ async def test_a_write_the_login_channel_did_not_answer_is_busy_and_the_same_cal
     assert len(polaris.sched.calls("qsub")) == 1
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("failure", ["no login", "login expired", "403", "task failed", "raised", "raised expired",
                                      "traceback"])
 async def test_a_write_that_failed_for_good_is_a_refusal_in_its_own_words_never_busy(polaris, monkeypatch, failure):
@@ -335,6 +339,7 @@ async def test_a_write_that_failed_for_good_is_a_refusal_in_its_own_words_never_
     assert all(j["state"] != "reserved" for j in polaris.app.ledger.jobs())
 
 
+@pytest.mark.slow
 async def test_a_write_that_answers_why_it_failed_stays_a_refusal_said_once(polaris, monkeypatch):
     await _confirmed(polaris.app, command="hostname", partition="debug-scaling", envelope={"cap": 10})
     _silent_write(monkeypatch, ShellOutcome(phase="complete", block_state="warm", exit_code=0,
@@ -432,6 +437,7 @@ def _logins() -> dict:
             "expired": (dispatch.failure_outcome(_dead_refresh(), "warm"), "authenticate(force=True)")}
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("which", ["no login", "expired"])
 async def test_no_login_is_one_refusal_at_the_ask_the_yes_and_a_later_job(polaris, monkeypatch, which):
     """Review round 2: with no Globus login, an envelope's first job read the meter, the read failed on the login, and
@@ -483,6 +489,7 @@ def _login_down(monkeypatch):
     monkeypatch.setattr(jobs, "_login", login)
 
 
+@pytest.mark.slow
 async def test_a_stale_job_and_envelope_reading_says_how_old_the_ledgers_last_view_is(polaris, monkeypatch):
     from hpc_bridge import jobs, server
 
@@ -512,6 +519,7 @@ def test_the_age_is_said_in_plain_units():
     assert jobs._last_read(100.0, 100.0 + 2 * 86400 + 3 * 3600 + 59) == "last read 2 d 3 h ago"
 
 
+@pytest.mark.slow
 async def test_a_stale_reading_never_counts_the_envelopes_own_running_job_below_what_it_can_bill(polaris, monkeypatch):
     """The last view read one job RUNNING, half charged; then the login worker went down, and the job ended unread. Its
     hold stays charged + what it can still bill (its whole walltime's worth), so a second job that fits only if the

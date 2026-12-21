@@ -102,6 +102,7 @@ def test_sf2_before_4_14_there_is_no_GC():
     assert "`_GC`" in str(e.value) and "from 4.14" in str(e.value), e.value
 
 
+@pytest.mark.slow
 def test_sf2_where_the_endpoints_version_is_not_known_the_bare_name_is_only_printed():
     """Red on 1224641 (no version could be given): a test on the bare name is refused, naming why; a print of it is
     unread; `_GC.user_runtime` is read (it is the same mapping on every version that has `_GC`)."""
@@ -166,6 +167,7 @@ def test_n4_every_line_a_registry_entry_or_hpc_bridge_sends_is_counted_or_harmle
 
 # ---- N6/N7. the refusals' words and their next steps -----------------------------------------------------------------
 
+@pytest.mark.slow
 def test_n6_a_template_directive_refusal_says_what_it_moves_and_the_way_on():
     """Red on 1224641: an account line read "…over the provider's own walltime, node count, memory, GPUs or
     placement", with no next step; a value from the endpoint read "adds scheduler_options a value …"."""
@@ -212,6 +214,7 @@ def test_n8_no_piece_of_this_machines_python_build_or_platform_is_quoted(text):
 
 # ---- N10. a template that needs the account, before one is set -------------------------------------------------------
 
+@pytest.mark.slow
 async def test_n10_before_an_account_the_size_says_it_is_read_once_one_is_set(monkeypatch):
     """Red on 1224641: the connect terms said the size was "the facility template's own default"; it is the whole
     node because the template does not render without an account (the figure stays the whole node)."""

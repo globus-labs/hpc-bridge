@@ -201,6 +201,7 @@ COMMON = {"v", "kind", "agent", "seq", "t", "record", "scheduler", "job", "task"
 
 # ---- (1) its events, read once each ------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_shipped_steward_registers_and_sends_its_events_into_the_records_mailbox(tmp_path):
     from hpc_bridge.exchange import AcademyExchange
 
@@ -254,6 +255,7 @@ async def test_the_shipped_steward_registers_and_sends_its_events_into_the_recor
         await _close(proc, (maker, reader), ex)
 
 
+@pytest.mark.slow
 async def test_with_telemetry_its_samples_go_into_the_same_mailbox_between_its_events(tmp_path):
     """The telemetry role (vault `Planned/Node telemetry.md`): with counterpart.json's `telemetry_s` (its floor lowered
     in the copy), the shipped steward pushes a `sample` once a period into the record's mailbox — each taking the next
@@ -296,6 +298,7 @@ async def test_with_telemetry_its_samples_go_into_the_same_mailbox_between_its_e
         await _close(proc, (maker, reader), ex)
 
 
+@pytest.mark.slow
 async def test_the_steward_still_answers_after_its_listen_stream_is_cut(tmp_path):
     """`guard_listen` (academy#421), the steward's too. (Apart from the test above: a cut can leave aiohttp's "Unclosed
     connection" at ERROR in the log, whose normal end that test reads.)"""
@@ -320,6 +323,7 @@ async def test_the_steward_still_answers_after_its_listen_stream_is_cut(tmp_path
 
 # ---- (2) a loose credential --------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_credential_others_can_read_is_refused_never_sent(tmp_path):
     """Refused: never sent, so no registration — and (step 6) the steward does not end on the exchange's 403: it waits,
     silent, for a credential it may use, and registers once one is in place."""
@@ -351,6 +355,7 @@ async def test_a_credential_others_can_read_is_refused_never_sent(tmp_path):
 
 # ---- (3) a rewritten credential, after a 403 ---------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_rewritten_credential_is_used_after_a_403_with_no_restart(tmp_path):
     from hpc_bridge.exchange import AcademyExchange
 
@@ -385,6 +390,7 @@ async def test_a_rewritten_credential_is_used_after_a_403_with_no_restart(tmp_pa
 
 # ---- (3b) a 403 with no newer credential: it waits, then goes on as the same agent (step 6) ---------------------------
 
+@pytest.mark.slow
 async def test_a_refused_credential_waits_for_a_newer_one_then_goes_on_as_the_same_agent(tmp_path):
     """A7 ended the steward when its token was revoked with no new one in the file. Step 6: its Runtime ends on the
     403, it stays — silent, the job unharmed — until a newer credential is in place (present, 0600, not the refused
@@ -431,6 +437,7 @@ async def test_a_refused_credential_waits_for_a_newer_one_then_goes_on_as_the_sa
 
 # ---- (4) Academy's heartbeat task, started again (#343) ----------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_academys_heartbeat_task_is_started_again_after_an_outage(tmp_path):
     from hpc_bridge.exchange import AcademyExchange
 
@@ -457,6 +464,7 @@ async def test_academys_heartbeat_task_is_started_again_after_an_outage(tmp_path
 
 # ---- (5) end() runs its own job's cancel -------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_end_runs_its_own_jobs_cancel_and_the_sigterm_after_it_is_reported_as_end(tmp_path):
     from hpc_bridge.exchange import AcademyExchange
 
@@ -509,6 +517,7 @@ async def _bad_gateway() -> tuple[web.AppRunner, str]:
     return runner, f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"   # type: ignore[union-attr]
 
 
+@pytest.mark.slow
 async def test_a_5xx_at_registration_never_puts_the_credential_in_the_stewards_log(tmp_path):
     runner, url = await _bad_gateway()
     proc = None
@@ -527,6 +536,7 @@ async def test_a_5xx_at_registration_never_puts_the_credential_in_the_stewards_l
         await runner.cleanup()
 
 
+@pytest.mark.slow
 async def test_a_5xx_once_up_never_puts_the_credential_in_the_stewards_log(tmp_path):
     from hpc_bridge.exchange import AcademyExchange
 
@@ -553,6 +563,7 @@ async def test_a_5xx_once_up_never_puts_the_credential_in_the_stewards_log(tmp_p
         await _close(proc, (maker,), ex)
 
 
+@pytest.mark.slow
 async def test_a_5xx_never_puts_the_credential_in_a_swarm_counterparts_log(tmp_path):
     runner, url = await _bad_gateway()
     proc = None
@@ -608,6 +619,7 @@ def _attaches(home: Path) -> list[int]:
     return [int(ln.split()[0]) for ln in out.splitlines() if "--role steward --attach" in ln and me in ln]
 
 
+@pytest.mark.slow
 async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and_end_and_hands_over(tmp_path):
     """Two array tasks and a small job on one node: ONE steward process (the first task's, which may carry it) serves
     all three, each its own agent — the array's tasks into their job's one mailbox, `task` set — and each `end()`

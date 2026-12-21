@@ -97,6 +97,7 @@ def test_the_ledgers_own_check_never_adds_node_hours_to_billing_units(tmp_path):
 
 # ---- 2. the sweeper reads only for a close decided without evidence -----------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.parametrize("how", ["job_gone", "qsub_refused"])
 async def test_a_swarm_closed_with_evidence_is_not_swept(tmp_path, monkeypatch, how):
     from hpc_bridge import swarm_nodes, swarm_sched
@@ -121,6 +122,7 @@ async def test_a_swarm_closed_with_evidence_is_not_swept(tmp_path, monkeypatch, 
 
 # ---- 3. a submit that never answers, at its deadline ---------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_an_open_swarm_whose_submit_never_answers_closes_at_its_deadline_on_the_tick(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 
@@ -138,6 +140,7 @@ async def test_an_open_swarm_whose_submit_never_answers_closes_at_its_deadline_o
 
 # ---- 4. the swarm's own login session, reset when it ends -----------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_swarms_own_login_session_is_reset_on_the_login_node_when_it_ends(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 

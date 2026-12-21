@@ -196,6 +196,7 @@ def test_r1_a_jobs_request_asks_for_the_raised_cores_and_its_rate_counts_them():
 # R1 — a facility endpoint's template (Anvil's own multi-user endpoint)
 # =====================================================================================================================
 
+@pytest.mark.slow
 async def test_r1_anvils_facility_endpoint_sends_the_raised_cores_beside_its_whole_gb_memory(monkeypatch):
     from tests.test_resource_review_r2 import _anvil
 
@@ -480,6 +481,7 @@ async def test_round2_an_unknown_share_raises_nothing_and_says_so_once():
     assert "8 cores × 0.55 h" in (r.block.charge_basis or ""), r.block.charge_basis
 
 
+@pytest.mark.slow
 async def test_round2_anvils_registry_entry_states_shareds_cap_and_leaves_debug_unknown(monkeypatch):
     from tests.test_resource_review_r2 import _anvil, _seed
 
@@ -547,6 +549,7 @@ def test_review1_an_unlimited_partition_with_the_cluster_not_read_is_unknown():
     assert resources.share_unknown(p)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="no bash")
 def test_review1_the_probe_reads_the_clusters_cap_from_scontrol_show_config(tmp_path, monkeypatch):
     from hpc_bridge import discovery

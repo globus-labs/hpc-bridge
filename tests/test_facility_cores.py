@@ -25,6 +25,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from hpc_bridge import handoff, server, template_render
 from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import CatalogEntry
@@ -81,6 +83,7 @@ async def _session(monkeypatch, template: str = ANVIL_TEMPLATE, schema: dict | N
 
 # ---- 1. a whole node sends the node's cores: the session's block ------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_whole_node_partition_sends_the_nodes_cores_and_its_worker_gets_them(monkeypatch):
     """Red on 440fcd6: Anvil's `wholenode` was sent `exclusive: true` and no core count, so its template rendered
     `cores_per_node: 1` — every command and row on CPU 0 of a 128-core node billed whole."""
@@ -228,6 +231,7 @@ async def test_a_session_whole_node_of_unknown_cores_says_its_worker_gets_one_cp
     assert "can use 1 CPU" in (r.notice or ""), r.notice
 
 
+@pytest.mark.slow
 async def test_delta_a_whole_node_says_its_worker_gets_one_cpu(monkeypatch):
     """Red on 440fcd6. Delta's template renders `cores_per_node | default(1)` as Anvil's does, so on a partition its
     registry entry does not describe (then every one; now a synthetic one) hpc-bridge cannot send a node's cores: the
@@ -241,6 +245,7 @@ async def test_delta_a_whole_node_says_its_worker_gets_one_cpu(monkeypatch):
 
 # ---- 4. at run time: fewer workers or CPUs than the terms said ------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_block_with_fewer_workers_and_cpus_than_the_terms_is_named(tmp_path, monkeypatch):
     """Red on 440fcd6: the field report's block reported 1 worker and its rows `nproc` 1 against terms of 128 and 128;
     status said nothing, and a block was lost to it."""
@@ -264,6 +269,7 @@ async def test_a_block_with_fewer_workers_and_cpus_than_the_terms_is_named(tmp_p
         assert "22614993" in text and "1 CPU" in text, text
 
 
+@pytest.mark.slow
 async def test_rows_pinned_to_their_own_cpus_are_not_named(tmp_path, monkeypatch):
     """Green guard (new code only): a template that pins each worker to its own CPUs (Polaris's cpu_affinity) gives each
     row 1 CPU on a block of 128 workers — the block's rows reach all 128, as its terms said: nothing to name."""
@@ -362,6 +368,7 @@ async def _ran_one_row(app, pool):
     return cid, s
 
 
+@pytest.mark.slow
 async def test_r3_a_rows_share_of_cpus_under_block_affinity_is_no_shortfall(tmp_path, monkeypatch):
     """Red on 6f41d67 (green on 440fcd6, which named nothing): 3 workers pinned in blocks on 128 CPUs see ⌊128/3⌋ = 42
     each; nproc × workers (126 < 128) named a shortfall that is none."""
@@ -372,6 +379,7 @@ async def test_r3_a_rows_share_of_cpus_under_block_affinity_is_no_shortfall(tmp_
         assert "fewer CPUs" not in text, text
 
 
+@pytest.mark.slow
 async def test_r3_a_shortfall_beside_several_workers_is_named(tmp_path, monkeypatch):
     """Green on 6f41d67 and after (the rule moved, the case holds; 440fcd6 named nothing): 4 workers each seeing 1 CPU
     of the terms' 128 — a share of 32 — is named."""
@@ -381,6 +389,7 @@ async def test_r3_a_shortfall_beside_several_workers_is_named(tmp_path, monkeypa
     assert "fewer CPUs" in text and "22614993" in text, text
 
 
+@pytest.mark.slow
 async def test_r4_the_run_time_rule_reads_one_aggregate_never_the_rows(tmp_path, monkeypatch):
     """Red on 6f41d67: `_short_words` loaded every row of every batch (`select *`, tails included) on each status call.
     Now one aggregate per call (`Ledger.nproc_by_block`): the field report's shortfall is still named with
@@ -407,6 +416,7 @@ CAPPED = {"name": "capped", "kind": "per_core", "why": "MaxCPUsPerNode=64", "cor
           "max_cores_per_node": 64, "billing": {"cpu": 1.0}}
 
 
+@pytest.mark.slow
 async def test_r5_a_whole_node_under_max_cpus_per_node_sends_the_cap_and_bills_the_node(monkeypatch):
     """Red on 6f41d67: a whole node of a partition whose MaxCPUsPerNode (64) is below its cores (128) was sent
     cores_per_node 128 — a block that pends and never starts. Now the cap; the terms bill the whole node and say a row
@@ -428,6 +438,7 @@ async def test_r5_a_whole_node_under_max_cpus_per_node_sends_the_cap_and_bills_t
     assert (b.whole_node, b.cores_per_node, b.usable_cpus, b.max_charge) == (True, 128, 64, 38.4)
 
 
+@pytest.mark.slow
 async def test_r6_a_whole_node_of_unknown_size_says_how_to_get_more(monkeypatch):
     """Red on 6f41d67: the sentence said what a row can use, not how to get more. (CPU work is offered the sized
     partitions without GPUs: Anvil's `gpu` is sized since 2026-12-09.)"""
@@ -440,6 +451,7 @@ async def test_r6_a_whole_node_of_unknown_size_says_how_to_get_more(monkeypatch)
     assert more in text, text
 
 
+@pytest.mark.slow
 async def test_r6_a_default_block_of_unknown_size_says_what_a_row_can_use(monkeypatch):
     """Red on 6f41d67: Delta's default block (and Anvil's on `wide`) — then on partitions the registry did not
     describe; now a synthetic one — is sent 1 core and may bill the whole node, but usable 1 = cores 1, so the terms said
@@ -530,6 +542,7 @@ def test_s1_the_campaign_aggregate_searches_by_the_task_key(tmp_path):
     assert any(d.startswith("SEARCH t") and "INDEX" in d for d in plan), plan
 
 
+@pytest.mark.slow
 async def test_s2_a_block_named_short_stops_being_named_once_it_has_ended(tmp_path, monkeypatch):
     """Red on 735cfa4: the aggregate covers every row the campaign ever ran, so after one short block every later status
     repeated "Rows on block(s) X …" long after X had ended. Now named while it may still run (a row of it started less
@@ -548,6 +561,7 @@ async def test_s2_a_block_named_short_stops_being_named_once_it_has_ended(tmp_pa
         assert "Rows on block(s)" not in text and "22614993" not in text, text
 
 
+@pytest.mark.slow
 async def test_s3_a_pools_explicit_whole_node_false_says_nothing_more_as_the_sessions(tmp_path, monkeypatch):
     """Red on 735cfa4: on a partition the registry does not describe (then Anvil's `wide`), a pool's `whole_node:
     false` was told "a row's processes can use 1 CPU, though a block may hold — and bill — the whole node …", while
@@ -562,6 +576,7 @@ async def test_s3_a_pools_explicit_whole_node_false_says_nothing_more_as_the_ses
     assert "A command or row on this block can use" not in (r.notice or ""), r.notice
 
 
+@pytest.mark.slow
 async def test_s4_gpu_work_is_offered_only_sized_partitions_with_gpus(monkeypatch):
     """Red on 735cfa4: on a GPU partition the way to more CPUs offered "a partition the registry sizes (shared, debug,
     wholenode)" — none with a GPU. Now only sized partitions with GPUs, and no list where there are none."""

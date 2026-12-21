@@ -17,6 +17,8 @@ import base64
 import re
 import subprocess
 
+import pytest
+
 from tests.swarm_world import BASH, new_server, pbs_world
 from tests.test_server import _Res
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
@@ -69,6 +71,7 @@ async def _collect_held(w, g):
 
 # ---- 1. the sweeper ends only what this ledger knows ------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_sweeper_leaves_a_job_named_for_another_ledgers_swarm_alone(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -85,6 +88,7 @@ async def test_the_sweeper_leaves_a_job_named_for_another_ledgers_swarm_alone(tm
 
 # ---- 2. across a restart or a claimant's death ----------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_qsub_tasks_globus_id_is_recorded_on_the_claim_as_soon_as_it_exists(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -98,6 +102,7 @@ async def test_the_qsub_tasks_globus_id_is_recorded_on_the_claim_as_soon_as_it_e
     assert _ledger().itask(UUID) is not None                                   # …by the REST path (poll_task)
 
 
+@pytest.mark.slow
 async def test_another_process_decides_the_claim_by_polling_its_task_id(tmp_path, monkeypatch):
     from hpc_bridge import batch, swarm_nodes
 
@@ -126,6 +131,7 @@ async def test_another_process_decides_the_claim_by_polling_its_task_id(tmp_path
     assert len(w.sched.calls("qsub")) == 1 and w.sched.calls("qdel") == []
 
 
+@pytest.mark.slow
 async def test_a_job_that_lands_after_a_dead_claimants_swarm_closed_is_swept_and_recorded(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -148,6 +154,7 @@ async def test_a_job_that_lands_after_a_dead_claimants_swarm_closed_is_swept_and
     _scoped(w2.login.commands)
 
 
+@pytest.mark.slow
 async def test_a_closed_swarms_name_is_swept_until_its_deadline_not_for_an_hour(tmp_path, monkeypatch):
 
     g = _fake_globus(monkeypatch)
@@ -169,6 +176,7 @@ async def test_a_closed_swarms_name_is_swept_until_its_deadline_not_for_an_hour(
 
 # ---- 3. a claim whose task never answers ------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_closing_swarm_whose_claim_never_answers_has_its_job_adopted_and_ended(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -185,6 +193,7 @@ async def test_a_closing_swarm_whose_claim_never_answers_has_its_job_adopted_and
     assert "submit outcome unknown" in row["close_reason"] and str(job) in row["close_reason"], row
 
 
+@pytest.mark.slow
 async def test_a_closing_swarm_whose_claim_never_answers_and_no_job_appears_closes_at_its_deadline(tmp_path,
                                                                                                     monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched

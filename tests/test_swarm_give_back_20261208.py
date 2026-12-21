@@ -62,6 +62,7 @@ def _gated_status(w, monkeypatch) -> asyncio.Event:
 # 1. A give-back reads its node again before it signals it
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_a_slow_give_back_never_signals_the_next_workers_command(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -95,6 +96,7 @@ async def test_a_slow_give_back_never_signals_the_next_workers_command(tmp_path,
 # 2. A give-back of a retired handle answers by the swarm's state: closing is `draining`, never `down`
 # ================================================================================================================
 
+@pytest.mark.slow
 @pytest.mark.parametrize("when", ["before", "during"])   # "during": green on 379d9c8 too (a guard)
 async def test_a_give_back_while_the_swarm_drains_answers_draining_with_its_job(tmp_path, monkeypatch, when):
     g = _fake_globus(monkeypatch)
@@ -128,6 +130,7 @@ async def test_a_give_back_while_the_swarm_drains_answers_draining_with_its_job(
         _reset_all(w)
 
 
+@pytest.mark.slow
 async def test_a_give_back_after_the_swarm_closed_answers_down(tmp_path, monkeypatch):
     """A guard (green on 379d9c8 too): once the swarm is closed, nothing of it bills — `down`."""
     from hpc_bridge import swarm_nodes
@@ -155,6 +158,7 @@ async def test_a_give_back_after_the_swarm_closed_answers_down(tmp_path, monkeyp
 # 3. In an open swarm, a give-back of a retired handle says the node is still billed, as a fresh one does
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_a_second_give_back_in_an_open_swarm_says_the_node_is_still_billed(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -180,6 +184,7 @@ async def test_a_second_give_back_in_an_open_swarm_says_the_node_is_still_billed
 CHECKPOINTS = "trap 'echo checkpointed; exit 0' TERM; sleep 600 & wait"
 
 
+@pytest.mark.slow
 async def test_a_command_that_checkpoints_in_the_drains_grace_can_be_read(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -196,6 +201,7 @@ async def test_a_command_that_checkpoints_in_the_drains_grace_can_be_read(tmp_pa
         _reset_all(w)
 
 
+@pytest.mark.slow
 async def test_a_closing_swarm_still_refuses_a_new_command_and_anothers_poll(tmp_path, monkeypatch):
     """A guard (green on 379d9c8 too): a poll is no new command — but a new command is, and another agent's poll of a
     worker's command is not its own."""
@@ -218,6 +224,7 @@ async def test_a_closing_swarm_still_refuses_a_new_command_and_anothers_poll(tmp
         _reset_all(w)
 
 
+@pytest.mark.slow
 async def test_after_the_job_ends_a_poll_of_a_command_left_unread_says_it_ended_with_it(tmp_path, monkeypatch):
     """A guard (green on 379d9c8 too): once the swarm's job has ended, a command whose outcome never reached its agent
     answers as ended with the job, with no result — the closing swarm's reading never stands in for it."""
@@ -244,6 +251,7 @@ async def test_after_the_job_ends_a_poll_of_a_command_left_unread_says_it_ended_
 # 5. A command a swarm's door could not read: send it again, or write it more simply — never a script
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_a_node_command_that_could_not_be_read_is_told_to_write_it_more_simply(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -258,6 +266,7 @@ async def test_a_node_command_that_could_not_be_read_is_told_to_write_it_more_si
         _reset_all(w)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
 async def test_a_login_command_that_could_not_be_read_is_told_to_write_it_more_simply(tmp_path, monkeypatch, agent):
     g = _fake_globus(monkeypatch)
@@ -275,6 +284,7 @@ async def test_a_login_command_that_could_not_be_read_is_told_to_write_it_more_s
 # 6. A write that lands after another process's close never touches the `ended` node
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_a_drained_nodes_free_never_reopens_a_node_its_swarms_end_closed(tmp_path, monkeypatch):
     """A node given back with its command still running drains; after the grace the owner's loop resets it — and just
     then another process ends the swarm's job (finish_swarm). The loop's free leaves the node `ended`, never `free`."""
@@ -307,6 +317,7 @@ async def test_a_drained_nodes_free_never_reopens_a_node_its_swarms_end_closed(t
         _reset_all(w)
 
 
+@pytest.mark.slow
 async def test_a_closing_polls_answer_racing_the_jobs_end_never_leaves_an_ended_node_running(tmp_path, monkeypatch):
     """A poll a closing swarm admits (4) brings the command's state back just as another process ends the swarm's job
     (finish_swarm): the node stays `ended` with nothing running."""

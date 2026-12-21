@@ -165,6 +165,7 @@ async def _submits_once(w, sid: str, signed: int, g) -> None:
 
 # ---- 1. S5's case ----------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_install_coming_back_cold_start_keeps_the_confirmed_swarm_and_the_retry_submits_once(tmp_path,
                                                                                                      monkeypatch):
     from hpc_bridge import swarm_sched
@@ -250,6 +251,7 @@ def _fail_once(step: str, w, monkeypatch) -> None:
         raise AssertionError(step)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("step", ["install_lost_twice", "venv_build", "credential_write", "job_sh_unanswered",
                                   "qsub_check_unanswered"])
 async def test_a_failure_before_the_qsub_leaves_the_swarm_open_and_the_retry_submits_once(tmp_path, monkeypatch,
@@ -268,6 +270,7 @@ async def test_a_failure_before_the_qsub_leaves_the_swarm_open_and_the_retry_sub
 
 # ---- 3. still open: its roles hold; cancel ends it ---------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_while_it_stays_open_other_billed_paths_stay_refused_and_cancel_ends_it_with_nothing_submitted(
         tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
@@ -335,6 +338,7 @@ async def test_a_swarm_cancelled_while_its_counterpart_was_laid_down_is_closed_n
 
 # ---- 6. and 7. the qsub may have run: never sent again ----------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_qsub_whose_answer_was_lost_is_never_sent_again_while_its_job_is_looked_for(tmp_path, monkeypatch):
     from hpc_bridge import swarm_sched
 
@@ -364,6 +368,7 @@ async def test_a_qsub_whose_answer_was_lost_is_never_sent_again_while_its_job_is
     assert len(_qsubs(w)) == 1, _qsubs(w)                                     # one qsub, ever
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("how", ["exception", "timeout"])
 async def test_a_qsub_with_no_evidence_it_was_not_sent_is_decided_by_its_name_never_retried(tmp_path, monkeypatch,
                                                                                             how):
@@ -429,6 +434,7 @@ async def _undecided(tmp_path, monkeypatch):
     return w, sid, out
 
 
+@pytest.mark.slow
 async def test_an_undecided_submit_keeps_its_worst_case_held_against_the_ceiling(tmp_path, monkeypatch):
     from hpc_bridge.ledger import EnvelopeCeiling
 
@@ -445,6 +451,7 @@ async def test_an_undecided_submit_keeps_its_worst_case_held_against_the_ceiling
     assert len(_qsubs(w)) == 1                                                 # and never sent again
 
 
+@pytest.mark.slow
 async def test_a_job_the_sweeper_finds_reopens_its_envelope_draining_never_open(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from hpc_bridge.ledger import Ledger
@@ -493,6 +500,7 @@ def test_reopen_to_end_reopens_a_closed_swarms_envelope_draining(tmp_path):
     assert led.envelope("env-00000000000f")["state"] == "draining"            # never `open`: it admits nothing
 
 
+@pytest.mark.slow
 async def test_an_undecided_submits_hold_ends_at_the_swarms_deadline_with_no_job_found(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from hpc_bridge.ledger import EnvelopeCeiling
@@ -519,6 +527,7 @@ def _words(out) -> str:
     return " ".join((getattr(out, "notice", None) or "").split())
 
 
+@pytest.mark.slow
 async def test_a_lost_install_is_let_go_of_and_the_next_collect_sends_it_again_and_submits_once(tmp_path,
                                                                                                monkeypatch):
     from hpc_bridge import warmth
@@ -544,6 +553,7 @@ async def test_a_lost_install_is_let_go_of_and_the_next_collect_sends_it_again_a
     assert _installs(w) == 2, _installs(w)
 
 
+@pytest.mark.slow
 async def test_the_deadlines_end_of_a_sweep_keeps_the_hold_of_a_job_found_meanwhile(tmp_path, monkeypatch):
     from hpc_bridge import swarm_sched
     from hpc_bridge.ledger import Ledger
@@ -572,6 +582,7 @@ async def test_the_deadlines_end_of_a_sweep_keeps_the_hold_of_a_job_found_meanwh
     assert env2["state"] == "draining", env2                                   # still held: its qdel is owed
 
 
+@pytest.mark.slow
 async def test_the_deadlines_end_of_a_sweep_never_frees_a_job_recorded_queued(tmp_path, monkeypatch):
     from hpc_bridge import swarm_sched
 
@@ -584,6 +595,7 @@ async def test_the_deadlines_end_of_a_sweep_never_frees_a_job_recorded_queued(tm
     assert led.job(job["id"])["state"] == "queued" and led.envelope(env["id"])["state"] == "draining"
 
 
+@pytest.mark.slow
 async def test_a_collect_cancelled_mid_install_releases_the_claim_and_the_next_collect_submits_once(tmp_path,
                                                                                                    monkeypatch):
     import asyncio
@@ -614,6 +626,7 @@ async def test_a_collect_cancelled_mid_install_releases_the_claim_and_the_next_c
     await _submits_once(w, sid, signed, g)
 
 
+@pytest.mark.slow
 async def test_an_undecided_swarms_later_answers_say_its_worst_case_is_held(tmp_path, monkeypatch):
     w, sid, _out = await _undecided(tmp_path, monkeypatch)
     again = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
@@ -647,6 +660,7 @@ async def test_a_deadline_that_passes_during_a_collect_closes_the_swarm_and_says
     assert _ledger().swarm(sid)["state"] == "closed" and _qsubs(w) == []
 
 
+@pytest.mark.slow
 async def test_every_failure_before_the_qsub_gets_one_next_step_but_the_ceiling_names_its_change(tmp_path,
                                                                                                    monkeypatch):
     import time
@@ -682,6 +696,7 @@ async def test_every_failure_before_the_qsub_gets_one_next_step_but_the_ceiling_
 
 # ---- 17.–20. review round 2 of #413 ----------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_two_cold_starts_in_a_row_are_told_to_call_again_in_a_minute_and_the_third_collect_submits(tmp_path,
                                                                                                           monkeypatch):
     from hpc_bridge import swarm_sched
@@ -809,6 +824,7 @@ async def test_a_login_endpoint_that_takes_no_work_is_pointed_at_cancel_never_to
     assert _qsubs(w) == []
 
 
+@pytest.mark.slow
 async def test_an_exchange_that_answers_503_twice_gets_the_one_next_step_and_the_third_collect_submits(tmp_path,
                                                                                                          monkeypatch):
     g = _fake_globus(monkeypatch)
@@ -825,6 +841,7 @@ async def test_an_exchange_that_answers_503_twice_gets_the_one_next_step_and_the
     await _submits_once(w, sid, signed, g)
 
 
+@pytest.mark.slow
 async def test_a_dispatch_error_at_the_write_is_never_blamed_on_the_facility(tmp_path, monkeypatch):
     import base64
     import re
@@ -877,6 +894,7 @@ def _said_sign_in(out, sid: str) -> None:
     assert "in a minute or two" not in words and "will not fix it" not in words and ".." not in words, words
 
 
+@pytest.mark.slow
 async def test_no_globus_login_at_the_install_or_the_qsub_says_the_user_signs_in_first(tmp_path, monkeypatch):
     from hpc_bridge import swarm_sched
     from hpc_bridge.login import NO_LOGIN

@@ -39,6 +39,7 @@ async def _looping(app, out):
     await asyncio.sleep(0.05)
 
 
+@pytest.mark.slow
 async def test_B_wait_s_is_not_ended_by_rows_that_complete():
     """Red before: the first row that completed ended the wait (one agent turn per row)."""
     from hpc_bridge import server
@@ -59,6 +60,7 @@ async def test_B_wait_s_is_not_ended_by_rows_that_complete():
     assert st.counts.done == 2 and st.phase == "admitting", st.counts      # it still reports the progress
 
 
+@pytest.mark.slow
 async def test_B_wait_s_returns_when_a_row_fails():
     from hpc_bridge import server
 
@@ -77,6 +79,7 @@ async def test_B_wait_s_returns_when_a_row_fails():
     assert st.counts.failed == 1 and took < 5, (took, st.counts)
 
 
+@pytest.mark.slow
 async def test_B_wait_s_returns_when_the_batch_ends():
     from hpc_bridge import server
 
@@ -469,6 +472,7 @@ def test_r2_fairness_order_is_the_same_for_every_reader_and_two_waiters_never_de
     assert got_c + got_w > 0, "10 rounds, both batches backlogged with free slots in every view, nothing admitted"
 
 
+@pytest.mark.slow
 def test_r2_the_wrapper_holds_its_worker_no_longer_than_its_own_arithmetic_says(tmp_path):
     """The worker is free task_walltime_s + WRAPPER_TAIL_S after the task starts, by the wrapper's own arithmetic: the
     watcher's poll, the kill grace twice (the watcher's TERM->KILL wait, the cleanup's) and the reader grace twice. A
@@ -604,6 +608,7 @@ def _session_block(world, *, state: str = "RUNNING") -> str:
     return jid
 
 
+@pytest.mark.slow
 async def test_C_the_sessions_own_block_is_named_as_such_and_never_offered_for_exclusion(world):
     """Red before: the proposal and the envelope's status called the session's block "not started by hpc-bridge" and
     invited exclude_jobs for it. It is still counted (it bills the same allocation)."""
@@ -651,6 +656,7 @@ def test_D_the_meter_reads_an_exit_code_only_from_an_ended_job_that_carries_one(
     assert meter.job_reading(job, meter.parse_slurm(_sacct(row, squeue=live))).exit_code == want
 
 
+@pytest.mark.slow
 async def test_D_an_adopted_job_reports_no_exit_code_while_running_or_once_cancelled(world):
     """Red before: an adopted hand sbatch read exit_code 0 while RUNNING and after CANCELLED (sacct's 0:0)."""
     from hpc_bridge import server
@@ -715,6 +721,7 @@ def test_E_a_requeued_jobs_earlier_run_is_no_task_of_its_own():
 
 # ---- F: "What still bills" lists only what still can --------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_F_what_still_bills_leaves_out_ended_jobs_with_nothing_committed(world):
     """Red before: a CANCELLED job of the user's was listed under "What still bills" with "+ 0"."""
     from hpc_bridge import jobs, server
@@ -872,6 +879,7 @@ FACILITY_TEMPLATE = """engine:
 """
 
 
+@pytest.mark.slow
 async def test_r1_5_export_handoff_terms_never_understate_a_facility_template_branch(tmp_path, monkeypatch):
     """Through export_handoff on a facility MEP: the template renders 4 nodes per block for this config (Jinja's
     `default(true, true)` turns the config's false into true); the terms had said 1 — a quarter of the worst case."""
@@ -936,6 +944,7 @@ def test_r2_the_value_lines_it_reads_exactly_still_read(line, wire, want):
     assert handoff.read(template_render.render(_in_provider(line), wire), key, None) == want
 
 
+@pytest.mark.slow
 async def test_r2_export_handoff_refuses_d6_on_a_template_whose_min_blocks_cannot_be_read_as_0(tmp_path, monkeypatch):
     """Through export_handoff on a facility MEP: hpc-bridge sends min_blocks 0, and the template's boolean default
     renders it 1 — a pool parsl keeps at one block and replaces when cancelled. The template fixes no idle exit for its

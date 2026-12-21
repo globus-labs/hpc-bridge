@@ -100,6 +100,7 @@ def _wait(pred, timeout=10.0) -> None:
         time.sleep(0.05)
 
 
+@pytest.mark.slow
 def test_the_read_counts_the_endpoint_by_role_and_never_itself(tmp_path):
     eid = str(uuid.uuid4())
     mgr, lsh, ready = _endpoint_tree(tmp_path / "node", eid)
@@ -126,6 +127,7 @@ def test_the_read_counts_the_endpoint_by_role_and_never_itself(tmp_path):
         _kill_tree(mgr, lsh)
 
 
+@pytest.mark.slow
 def test_another_endpoints_processes_are_not_counted(tmp_path):
     mgr, lsh, ready = _endpoint_tree(tmp_path / "node", str(uuid.uuid4()))
     try:
@@ -261,6 +263,7 @@ def test_the_skill_says_to_repeat_it():
     assert "login_footprint" in text
 
 
+@pytest.mark.slow
 async def test_a_dropped_or_slow_read_says_nothing(monkeypatch):
     app, _runner = _app()
     await _warm(app)
@@ -364,6 +367,7 @@ async def test_a_held_read_says_its_age_and_is_never_what_a_stop_left(monkeypatc
     assert "What the stop leaves on the login node: not read" in st.notice
 
 
+@pytest.mark.slow
 def test_a_hung_process_table_says_nothing_rather_than_zero(tmp_path, monkeypatch):
     # review round 2, P1: the read's `ps` had no cap. It is capped now (READS_S), and a read that fails or is cut prints
     # no line at all — never "no process" on a node it could not read

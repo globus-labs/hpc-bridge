@@ -75,6 +75,7 @@ def test_an_ended_job_with_no_used_walltime_bills_its_start_to_end():
     assert r.charged == pytest.approx(4.0, abs=1e-6) and r.committed == 0.0, r
 
 
+@pytest.mark.slow
 async def test_an_ended_job_bills_at_least_its_queues_minimum_charge(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -94,6 +95,7 @@ async def test_an_ended_job_bills_at_least_its_queues_minimum_charge(tmp_path, m
 
 # ---- 3. a node that does not answer: what is known --------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_lost_node_whose_answer_is_lost_may_have_run_the_command(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 
@@ -115,6 +117,7 @@ async def test_a_lost_node_whose_answer_is_lost_may_have_run_the_command(tmp_pat
     assert "lost" in notice, notice
 
 
+@pytest.mark.slow
 async def test_a_command_with_a_ticket_started_and_is_polled_not_moved(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -172,6 +175,7 @@ async def test_an_install_with_no_result_past_its_ceiling_fails_the_submit_namin
     assert _installs(w) == 1 and w.sched.calls("qsub") == []
 
 
+@pytest.mark.slow
 async def test_one_swarms_unanswered_install_never_blocks_the_next_swarms(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -242,6 +246,7 @@ async def _deaf_for_an_hour(w, sid) -> list[int]:
     return renews
 
 
+@pytest.mark.slow
 async def test_a_listener_a_rebuild_revives_keeps_its_swarm(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 
@@ -257,6 +262,7 @@ async def test_a_listener_a_rebuild_revives_keeps_its_swarm(tmp_path, monkeypatc
     assert _ledger().swarm(out.swarm.swarm_id)["state"] == "open" and swarm_job(w)["state"] == "RUNNING"
 
 
+@pytest.mark.slow
 async def test_a_listener_a_rebuild_does_not_revive_gives_up_after_one_rebuild(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 
@@ -274,6 +280,7 @@ async def test_a_listener_a_rebuild_does_not_revive_gives_up_after_one_rebuild(t
 
 # ---- 9. wording --------------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_an_ended_job_names_its_cause_only_when_known(tmp_path, monkeypatch):
     from hpc_bridge import swarm_sched
 
@@ -289,6 +296,7 @@ async def test_an_ended_job_names_its_cause_only_when_known(tmp_path, monkeypatc
     assert "walltime" in why and "exit 271" in why and "lead counterpart" not in why, why
 
 
+@pytest.mark.slow
 async def test_a_bill_not_known_never_says_the_job_ran(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 

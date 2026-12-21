@@ -413,6 +413,7 @@ async def test_riding_the_alias_master_keeps_the_pin_for_the_rest_of_the_session
     assert fac.store.get(alias=ALIAS, name=NAME).login_host == PIN
 
 
+@pytest.mark.slow
 async def test_after_down_every_shared_connection_stays_open_and_the_notice_says_how_to_close_it(tmp_path, monkeypatch):
     # the user's masters stay as they were: their terminal, another session or a sweep may ride them (2026-12-11 —
     # a teardown had closed the master the user signed in with, and the next contact needed a fresh passcode)
@@ -443,6 +444,7 @@ async def test_node_over_master_never_logs_in_without_an_open_master(tmp_path, m
     assert any(ln.endswith(remote.remote_bash("uname -n")) for ln in log.read_text().splitlines())
 
 
+@pytest.mark.slow
 async def test_on_a_pool_with_no_master_each_step_checks_in_the_same_command(tmp_path, monkeypatch):
     # every ssh is a new connection, landing login36 then login12: a check sent as its own ssh would pass on login36
     # and let the step itself run on login12. Nothing may run on login12.

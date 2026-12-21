@@ -59,6 +59,7 @@ def _cost(uec: dict, shape: PartitionShape, hours: float = 1.0) -> tuple[float, 
 
 # ---- 1. Anvil -----------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.parametrize("partition", ["wide", "standard"])
 async def test_anvil_a_block_on_a_whole_node_partition_sends_its_128_cores(monkeypatch, partition):
     """Red on b02e142: `wide` and `standard` had no shape, so a block there was sent no core count — Anvil's template
@@ -162,6 +163,7 @@ def test_a_one_gpu_slice_on_delta_bills_its_gpu_as_one_a40_gpu_hour():
     assert _cost({"partition": "gpuA100x4", "cores_per_node": 8, "gpus_per_node": 1}, a100)[0] == 1000.0
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("stewards_env", "gb"), [("0", "0.9"), ("1", "2")])
 async def test_delta_facility_default_block_is_a_one_gpu_slice_costed_by_max_tres(monkeypatch, stewards_env, gb):
     """Red on b02e142: Delta's default block (the entry's `cores_per_node: 1` and `--gpus-per-node=1`, on `gpuA40x4`,
@@ -288,6 +290,7 @@ async def test_an_interactive_login_needs_a_second_factor_a_passcode_or_a_push()
 
 # ---- 4. the way to more CPUs: CPU work is not pointed at a GPU partition -------------------------------------------
 
+@pytest.mark.slow
 async def test_cpu_work_on_an_unsized_node_is_offered_sized_partitions_without_gpus(monkeypatch):
     """Red on b02e142: a whole node of a CPU partition the registry does not size was told "or a partition the
     registry sizes (…)" with a GPU partition among them — one that, on Anvil, bills GPUs only and takes no CPU-only
@@ -413,6 +416,7 @@ def test_r3_a_quote_rounds_up_to_the_cent_never_under_the_bill():
     assert resources.charge(third, flat, 1200)[0] == 0.34   # 1/3 h: 0.333… is quoted 0.34, not 0.33
 
 
+@pytest.mark.slow
 async def test_r4_delta_facility_route_refuses_a_partition_with_no_gpus_while_its_entry_asks_one(monkeypatch):
     """Red on the first cut (and on main, 9c33c7e): on Delta's facility route `partition='cpu'` kept the entry's `#SBATCH --gpus-per-node=1` (its
     template's own key, sent on every partition): the terms said 1 GPU on a partition with none, and sbatch would
@@ -588,6 +592,7 @@ def test_q3_every_cost_figure_rounds_up_to_the_cent():
     assert resources.charge(resources.Size(nodes=1, whole_node=False, cores=1), flat, 3 * 3600)[0] == 3.3
 
 
+@pytest.mark.slow
 async def test_q4_a_campaign_on_deltas_facility_route_refuses_a_partition_with_no_gpus(tmp_path, monkeypatch):
     """Red on round 1's fix (and on main, 9c33c7e): `_facility_plan` checked only the pool's own gpus=, so `partition: cpu` was taken with the
     entry's `#SBATCH --gpus-per-node=1` riding every block (sbatch would refuse it). Now refused up front, in the

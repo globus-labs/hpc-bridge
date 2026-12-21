@@ -417,6 +417,7 @@ async def _settled(app) -> None:
         await asyncio.wait_for(fut, 10)
 
 
+@pytest.mark.slow
 async def test_a_session_of_small_blocks_alone_reaches_ready_once_the_home_is_built(monkeypatch):
     """Round 2, F2. Anvil's facility route: its default block is one core of `shared` (1896 MB, under 4 GB), so each
     is placed `small_install` and builds nothing — but sends a CHECK-ONLY lay-down. While the facility home has no venv
@@ -515,6 +516,7 @@ FLIPS = pytest.mark.parametrize(("first", "second"), [(True, False), (False, Tru
 STARTS = pytest.mark.parametrize("start", ["question", "yes"])
 
 
+@pytest.mark.slow
 @STARTS
 @FLIPS
 async def test_a_facility_restart_with_the_flag_flipped_names_the_earlier_block_and_asks(monkeypatch, first, second,

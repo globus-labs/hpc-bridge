@@ -18,6 +18,8 @@ import time
 import types
 from pathlib import Path
 
+import pytest
+
 from tests.swarm_world import new_server, pbs_world, swarm_job
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import _as, _ask, _clocked, _node_env, _open, _running
@@ -51,6 +53,7 @@ def _offline(monkeypatch, *, hang_s: float = 0.0) -> None:
 
 # ---- 1. a teardown that cancels a swarm; a swarm whose endpoint is gone -------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_teardown_that_cancels_a_swarm_waits_for_its_job_to_be_gone_before_deleting(tmp_path, monkeypatch):
     from hpc_bridge import server, swarm_sched
     from hpc_bridge.models import EndpointStatus
@@ -73,6 +76,7 @@ async def test_a_teardown_that_cancels_a_swarm_waits_for_its_job_to_be_gone_befo
     _reset_all(w)
 
 
+@pytest.mark.slow
 async def test_a_swarm_whose_endpoint_is_gone_closes_unconfirmed_after_its_deadline_and_walltime(tmp_path,
                                                                                                  monkeypatch):
     from hpc_bridge import counterpart, server, swarm_nodes, swarm_sched
@@ -98,6 +102,7 @@ async def test_a_swarm_whose_endpoint_is_gone_closes_unconfirmed_after_its_deadl
 
 # ---- 2. a failed read never skips the renewals ---------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_failed_read_of_the_job_never_skips_the_renewals(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -114,6 +119,7 @@ async def test_a_failed_read_of_the_job_never_skips_the_renewals(tmp_path, monke
 
 # ---- 3. no spend call waits on a swarm's owed end ------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_no_spend_call_waits_on_a_swarms_owed_end(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -180,6 +186,7 @@ async def test_a_new_tokens_client_closes_the_old_ones_listener(monkeypatch):
 
 # ---- 5. a counterpart id from the job's directory is checked with the counterpart ------------------------------------
 
+@pytest.mark.slow
 async def test_a_counterpart_id_in_the_job_dir_is_taken_only_when_that_counterpart_says_so(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 

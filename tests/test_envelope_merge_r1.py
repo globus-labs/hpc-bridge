@@ -70,6 +70,7 @@ def _qsub_script(w, select: str, walltime: str = "01:00:00", queue: str | None =
 
 # ---- 1. the ceiling counts what an envelope holds now ----------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_ceiling_counts_a_hand_submits_jobs_before_any_later_tick(world, monkeypatch):
     """BEFORE: ledger.ceiling_share read the envelope row's spent / committed, written only by a tick; the hand submit's
     adoption ticks BEFORE it reserves, so an envelope of cap 10 holding 44 still counted 10 against a ceiling of 60,
@@ -95,6 +96,7 @@ async def test_the_ceiling_counts_a_hand_submits_jobs_before_any_later_tick(worl
 
 # ---- 2. a transient channel or read failure answers `busy`, never a refusal ------------------------------------------
 
+@pytest.mark.slow
 async def test_a_campaign_yes_while_the_login_channel_is_busy_answers_busy_and_keeps_the_yes(camp, monkeypatch):
     """BEFORE: the deadline's local-time read ran before the first reading and did not wait for the channel, so the
     yes answered refused / invalid ("could not say the deadline in its own local time"). AFTER: busy, naming the
@@ -115,6 +117,7 @@ async def test_a_campaign_yes_while_the_login_channel_is_busy_answers_busy_and_k
     assert again.phase == "open", again
 
 
+@pytest.mark.slow
 async def test_a_campaign_whose_deadline_the_login_node_did_not_say_answers_busy(camp, monkeypatch):
     """The local-time read failing with the channel free (the login node did not answer it just now) is transient
     too: busy, `deadline_unread`, the yes kept — the same call opens once it is said."""
@@ -132,6 +135,7 @@ async def test_a_campaign_whose_deadline_the_login_node_did_not_say_answers_busy
     assert again.phase == "open", again
 
 
+@pytest.mark.slow
 async def test_a_jobs_script_write_waits_for_a_busy_channel_and_answers_busy(world, monkeypatch):
     """A later job of a metered envelope: the reading may fail as busy (it has been read before, so it goes on), and
     the script's write then met the held channel — BEFORE refused ("job.sh could not be written"); AFTER busy, its
@@ -152,6 +156,7 @@ async def test_a_jobs_script_write_waits_for_a_busy_channel_and_answers_busy(wor
 
 # ---- 3a. a job hpc-bridge did not start, in another unit than the envelope --------------------------------------------
 
+@pytest.mark.slow
 async def test_a_held_job_in_another_unit_is_never_added_to_a_proposal(mixed):
     """BEFORE: a job of the user's on the node-hours queue was counted at its nodes (10 node-hours) and added to a
     proposal in billing units (64 + 10 = a cap of 74). AFTER: never added nor converted — refused by name, both units
@@ -168,6 +173,7 @@ async def test_a_held_job_in_another_unit_is_never_added_to_a_proposal(mixed):
     assert out.phase == "needs_confirmation" and out.envelope.cap == pytest.approx(67.2), out   # 64 × 1.05 h
 
 
+@pytest.mark.slow
 async def test_a_job_in_another_unit_found_after_the_envelope_opened_admits_nothing(mixed):
     first = await _confirmed(mixed.app, command="sleep 60", partition="workq", envelope={"cap": 200})
     native = mixed.sched.add_job(name="mine", state="RUNNING", elapsed=0, timelimit_min=600, queue="plainq",
@@ -182,6 +188,7 @@ async def test_a_job_in_another_unit_found_after_the_envelope_opened_admits_noth
 
 # ---- 3b. adoption: the one rate rule, in the envelope's unit ----------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_hand_qsub_on_a_queue_with_no_weights_is_adopted_in_node_hours(nh):
     """BEFORE: a 1-node, 1 h hand qsub was reserved at its 64 ncpus an hour, called "billing units", in a node-hours
     envelope of cap 10 — which went exhausted. AFTER: 1 node-hour, said in node-hours."""
@@ -198,6 +205,7 @@ async def test_a_hand_qsub_on_a_queue_with_no_weights_is_adopted_in_node_hours(n
     assert (nh.app.ledger.envelope(eid) or {})["state"] == "open"
 
 
+@pytest.mark.slow
 async def test_submit_job_adopt_on_a_queue_with_no_weights_counts_node_hours(nh):
     await _confirmed(nh.app, command="sleep 60", partition="workq", envelope={"cap": 10})
     native = nh.sched.add_job(name="mine", state="PENDING", timelimit_min=60, queue="workq", ncpus=64, nodes=2)
@@ -208,6 +216,7 @@ async def test_submit_job_adopt_on_a_queue_with_no_weights_counts_node_hours(nh)
     assert "at most 2.1 node-hours" in (out.notice or ""), out.notice
 
 
+@pytest.mark.slow
 async def test_a_hand_job_in_another_unit_is_not_adopted_and_admits_nothing_more(mixed):
     from hpc_bridge import server
 
@@ -224,6 +233,7 @@ async def test_a_hand_job_in_another_unit_is_not_adopted_and_admits_nothing_more
 
 # ---- nits ------------------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_job_in_another_unit_than_its_envelope_is_refused_not_asked(mixed):
     """A yes cannot add node-hours to billing units, so the answer is `refused` (an agent asking again would loop)."""
     await _confirmed(mixed.app, command="sleep 60", partition="workq", envelope={"cap": 500})

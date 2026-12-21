@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from tests.test_campaign_phase3b import PPOOL, REAL_TEMPLATE, _opened, _polaris, _polaris_entry, _rows, _sent
 from tests.test_campaign_phase3b_r1 import DRAIN_LINE, _clock, _ends_in, _with_block_seen
 
 
+@pytest.mark.slow
 async def test_a_near_end_block_holds_nothing_back_while_another_block_of_the_pool_is_healthy(tmp_path, monkeypatch):
     """Red on fd2a5ea: block 5151's bounce held every send for min(its 100 s left, 60 s idle + 30 s) — block 5150, with
     most of its walltime left, got nothing and idled out. Now the pool holds only while every block it knows of is near
@@ -55,6 +58,7 @@ def test_the_inline_reader_ignores_yaml_comments():
     assert handoff.read(template_render.render(inline, {}), "max_idletime", None) == 30
 
 
+@pytest.mark.slow
 async def test_the_stop_answer_is_composed_not_patched(tmp_path, monkeypatch):
     """Red on fd2a5ea: the stop's own sentence was rewritten with str.replace ("No block of the session's own …").
     Now the answer says the campaigns' part, then the session's own stop answer under its own heading, unaltered."""
@@ -67,6 +71,7 @@ async def test_the_stop_answer_is_composed_not_patched(tmp_path, monkeypatch):
     assert notice.index(cid) < notice.index("The session's own block: "), notice
 
 
+@pytest.mark.slow
 async def test_a_closed_facility_campaigns_cancel_reads_in_sentences(tmp_path, monkeypatch):
     """Red on fd2a5ea: "…closed at its deadline. its reservation ended at its deadline: …"."""
     from hpc_bridge import batch, pool, server

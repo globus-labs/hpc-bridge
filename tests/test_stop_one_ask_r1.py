@@ -113,6 +113,7 @@ async def test_red_1b_a_teardown_that_keeps_an_open_hand_submit_is_never_down(mo
 
 # ---- 2. a kind not in the stop's question: kept and named, never "Nothing was changed" after acting -----------------
 
+@pytest.mark.slow
 async def test_red_2_a_failed_ask_read_never_says_nothing_was_changed_after_an_abort(world, monkeypatch):  # noqa: F811
     cid, jid, native = await _campaign_and_job(world)
     _flaky(monkeypatch)
@@ -124,6 +125,7 @@ async def test_red_2_a_failed_ask_read_never_says_nothing_was_changed_after_an_a
     assert "not in this stop's question" in st.notice and f"cancel('{jid}', 'abort')" in st.notice, st.notice
 
 
+@pytest.mark.slow
 async def test_red_2b_a_job_that_lands_after_the_ask_is_kept_and_named(world, monkeypatch):  # noqa: F811
     from hpc_bridge import pool as poolmode
 
@@ -144,6 +146,7 @@ async def test_red_2b_a_job_that_lands_after_the_ask_is_kept_and_named(world, mo
     assert "Nothing was" not in st.notice and not _cancelled(world, landed[0]), st.notice
 
 
+@pytest.mark.slow
 async def test_red_2c_a_campaign_that_turns_up_after_the_ask_is_kept_never_aborted_unasked(world, monkeypatch):  # noqa: F811
     """Kills M10 (the campaign guard swapped for an unasked abort)."""
     c, _b = await _with_rows(world, 4)
@@ -154,6 +157,7 @@ async def test_red_2c_a_campaign_that_turns_up_after_the_ask_is_kept_never_abort
     assert "Nothing was" not in st.notice and "not in this stop's question" in st.notice, st.notice
 
 
+@pytest.mark.slow
 async def test_red_2d_a_teardown_that_ended_a_swarm_never_says_nothing_was_done(world, monkeypatch):  # noqa: F811
     from hpc_bridge import pool as poolmode
 
@@ -220,6 +224,7 @@ async def _mep_job(tmp_path, monkeypatch):
     return app
 
 
+@pytest.mark.slow
 async def test_red_3b_a_facility_endpoint_teardown_offers_no_cancel_it_cannot_send(tmp_path, monkeypatch):
     app = await _mep_job(tmp_path, monkeypatch)
     st = await server._teardown_endpoint(app)
@@ -276,6 +281,7 @@ async def test_red_3d2_another_facilitys_job_is_never_said_cancelled(world, monk
     assert "not cancelled" in st.notice, st.notice
 
 
+@pytest.mark.slow
 async def test_red_3e_a_lagging_cancel_names_no_other_facility(world, monkeypatch):  # noqa: F811
     app = world.app
     native = world.sched.add_job(state="RUNNING", name=f"hpcb-{JID}")
@@ -309,6 +315,7 @@ async def test_red_4_a_rebind_during_the_teardowns_cancel_claims_nothing(world, 
     assert "TEARDOWN NOT DONE" in st.notice and CAMP_EID in st.notice, st.notice
 
 
+@pytest.mark.slow
 async def test_red_5_the_teardowns_cancel_and_its_wait_share_one_deadline(world, monkeypatch):  # noqa: F811
     app = world.app
     native = world.sched.add_job(state="RUNNING", name=f"hpcb-{JID}")
@@ -383,6 +390,7 @@ async def test_pin_7_m1_a_stop_that_asks_leaves_the_envelope_admitting(world, mo
         assert Ledger.open().envelope(env)["state"] == "open", call   # nothing closed while it asks
 
 
+@pytest.mark.slow
 async def test_pin_7_m5_a_teardown_cancel_adopts_what_a_hand_submit_left_then_cancels_it(world, monkeypatch):  # noqa: F811
     app = world.app
     env = _an_envelope(app, CAMP_EID)
@@ -441,6 +449,7 @@ async def test_pin_7_p13_a_facility_endpoints_campaign_stays_open_while_the_stop
 _CALL = re.compile(r"(stop|teardown)_endpoint\(([^()]*)\)")
 
 
+@pytest.mark.slow
 async def test_red_9_an_agent_that_sends_the_first_call_named_ends_the_stop(world):  # noqa: F811
     await _campaign_and_job(world)
     sent: list[dict] = [{}]
@@ -458,6 +467,7 @@ async def test_red_9_an_agent_that_sends_the_first_call_named_ends_the_stop(worl
     assert st is not None and st.status != "needs_confirmation" and len(sent) <= 3, sent
 
 
+@pytest.mark.slow
 async def test_red_10_the_merged_question_lists_the_kinds_in_the_calls_order(world):  # noqa: F811
     await _campaign_and_job(world)
     st = await server._stop_endpoint(world.app)

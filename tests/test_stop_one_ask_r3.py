@@ -123,6 +123,7 @@ def _slow(monkeypatch, *, abort_s: float, login_s: float = 0.0) -> list[str]:
     return sent
 
 
+@pytest.mark.slow
 async def test_red_d_a_slow_campaign_abort_leaves_the_jobs_cancel_its_own_time(world, monkeypatch):  # noqa: F811
     await _with_rows(world, 2)
     native = _running(world)
@@ -141,6 +142,7 @@ def _small_budget(monkeypatch) -> float:
     return 8.0
 
 
+@pytest.mark.slow
 async def test_red_d2_campaigns_past_their_share_are_named_and_the_jobs_and_block_still_go(world, monkeypatch):  # noqa: F811
     c, _b = await _with_rows(world, 2)
     native = _running(world)
@@ -164,6 +166,7 @@ async def test_red_d2_campaigns_past_their_share_are_named_and_the_jobs_and_bloc
     assert "Not ended" in st.notice and f"Aborted, as asked: {c.campaign_id}" not in st.notice, st.notice
 
 
+@pytest.mark.slow
 async def test_red_d3_a_swarm_past_its_share_is_named_not_ended(world, monkeypatch):  # noqa: F811
     app = world.app
     sid = _a_swarm(app, CAMP_EID)
@@ -182,6 +185,7 @@ async def test_red_d3_a_swarm_past_its_share_is_named_not_ended(world, monkeypat
     assert "Not ended" in st.notice and f'cancel("{sid}")' in st.notice, st.notice
 
 
+@pytest.mark.slow
 async def test_red_d6_the_release_takes_only_what_is_left_of_the_stops_budget(world, monkeypatch):  # noqa: F811
     budget = _small_budget(monkeypatch)
     real = server._release_until_settled
@@ -198,6 +202,7 @@ async def test_red_d6_the_release_takes_only_what_is_left_of_the_stops_budget(wo
     assert st.status in ("down", "draining"), st
 
 
+@pytest.mark.slow
 async def test_red_d7_a_cancel_that_did_not_finish_in_its_share_is_named_and_never_stopped(world, monkeypatch):  # noqa: F811
     _running(world)
     monkeypatch.setattr(server, "STOP_PRE_S", 2.0)
@@ -219,6 +224,7 @@ def test_red_d4_the_shares_fit_one_client_tool_call():
     assert server.STOP_PRE_S + later < server.STOP_BUDGET_S < 300.0, later
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("answer, said", [("cancel", "Aborted, as asked: "), ("keep", "Paused first")])
 async def test_red_d5_a_stop_whose_release_refused_still_says_what_it_did_to_its_campaigns(world, monkeypatch,  # noqa: F811
                                                                                          answer, said):

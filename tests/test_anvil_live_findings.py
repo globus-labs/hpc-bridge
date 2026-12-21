@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import os
 
+import pytest
+
 from hpc_bridge import row_engine, server
 from tests.test_batch_sizing import _app_with, _canary, _measure, _report, _run, _sized_app, _yes
 
@@ -113,6 +115,7 @@ async def _pending_that_fails(tmp_path):
     return app
 
 
+@pytest.mark.slow
 async def test_g1_ensure_endpoint_up_says_a_pending_envs_failure_in_a_field_of_its_own(tmp_path):
     app = await _pending_that_fails(tmp_path)
     st = await server._ensure_endpoint_up(app, "compute")
@@ -124,6 +127,7 @@ async def test_g1_ensure_endpoint_up_says_a_pending_envs_failure_in_a_field_of_i
     assert again.env_failed is None                                            # on the answer that FIRST reports it
 
 
+@pytest.mark.slow
 async def test_g1_run_shell_carries_it_when_it_is_the_first_to_report_it(tmp_path):
     app = await _pending_that_fails(tmp_path)
     out = await server._run_shell(app, 'echo "T=$HPCB_TAG"', agent_call=True)

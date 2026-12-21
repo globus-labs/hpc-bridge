@@ -6,6 +6,8 @@ anything is submitted, saying why; the config a runner is built with carries the
 renders it. On a facility endpoint only its own template's keys size a block."""
 import dataclasses
 
+import pytest
+
 from hpc_bridge import connect, warmth
 from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.context import Rejection
@@ -324,6 +326,7 @@ async def test_a_facility_endpoint_takes_the_size_its_strict_schema_lists(monkey
     assert whole.block.whole_node is True and "cores_per_node" not in _compute(app)
 
 
+@pytest.mark.slow
 async def test_a_permissive_schema_takes_what_its_template_renders(monkeypatch):
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Templated(
         DELTA_SCHEMA, "provider:\n  mem_per_node: {{ mem_per_node | default(none) }}\n"))

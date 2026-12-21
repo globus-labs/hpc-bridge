@@ -145,6 +145,7 @@ async def _restart_keeping_mailboxes(ex: CuttingExchange, port: int, down_s: flo
 
 # ---- (1) an exchange blip never ends a swarm's lead --------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_few_seconds_of_503_at_a_listen_reopening_never_ends_the_lead(tmp_path):
     """Its stream ends (a cut, or its 60 s listen timeout) and reopens into five seconds of 503s: two were enough to
     end the lead (Academy's one retry)."""
@@ -167,6 +168,7 @@ async def test_a_few_seconds_of_503_at_a_listen_reopening_never_ends_the_lead(tm
         await ex.stop()
 
 
+@pytest.mark.slow
 async def test_an_outage_past_academys_own_retries_never_ends_the_lead_its_listen_reopens(tmp_path):
     """Past Academy's own retries (lowered here to one, so a few seconds outlast them): the guard opens the stream
     again (`guard_listen(reopen=True)`), with no count — an outage shorter than the dead-man time never ends a swarm."""
@@ -191,6 +193,7 @@ async def test_an_outage_past_academys_own_retries_never_ends_the_lead_its_liste
         await ex.stop()
 
 
+@pytest.mark.slow
 async def test_an_exchange_unreachable_a_while_never_ends_the_lead_and_it_answers_again(tmp_path):
     """The same at the TCP level: the exchange's port refuses connections for 8 s (a network blip, a restart), then
     the exchange is back with its mailboxes: the lead is up, and answers a call."""
@@ -215,6 +218,7 @@ async def test_an_exchange_unreachable_a_while_never_ends_the_lead_and_it_answer
             await runner.cleanup()
 
 
+@pytest.mark.slow
 async def test_a_lead_that_starts_during_an_exchange_outage_waits_it_out_past_its_registration_tries(tmp_path):
     """Its start: registration was one try (the steward's: REGISTER_TRIES), so a lead whose job started while the
     exchange was unreachable exited at once — its job ended, billed, the swarm's work never begun, after a queue wait.
@@ -246,6 +250,7 @@ async def test_a_lead_that_starts_during_an_exchange_outage_waits_it_out_past_it
             await runner.cleanup()
 
 
+@pytest.mark.slow
 async def test_a_lead_whose_exchange_stays_unreachable_gives_up_at_its_dead_man_time(tmp_path):
     """The bound: an exchange unreachable for the whole dead-man time (3 s here) ends the lead at about that time, as
     its dead-man switch would — never sooner, never much later."""
@@ -288,6 +293,7 @@ async def test_a_node_started_past_its_deadline_never_waits_out_an_outage(tmp_pa
         await run.close()
 
 
+@pytest.mark.slow
 async def test_a_node_whose_deadline_passes_during_a_start_up_outage_ends_near_its_deadline(tmp_path):
     """C1 too: the deadline 3 s away and the dead-man 25 s, it gave up at 26.3 s; it ends near its deadline."""
     run = Run(tmp_path, _refusing_url(), dead_man_s=25, deadline=time.time() + 3,
@@ -321,6 +327,7 @@ class StalledRegistration(CuttingExchange):
         return [mw], []
 
 
+@pytest.mark.slow
 async def test_no_registration_try_starts_past_the_deadline_the_floor_of_tries_included(tmp_path):
     """Review round 2, C1-r2: the floor of REGISTER_TRIES ran every remaining try after the deadline (each up to
     REGISTER_S: 3 tries x 60 s live), the node holding its job meanwhile. Past `until` no new try starts; the one under
@@ -397,6 +404,7 @@ class StartOutage(CuttingExchange):
         return [mw], []
 
 
+@pytest.mark.slow
 async def test_an_outage_beginning_at_the_runtimes_start_never_ends_the_lead(tmp_path):
     """Review round 1, C2: past the registration, the Runtime's start makes one exchange call (create_agent_client's
     heartbeat_status), outside both the registration's tries and the listen's reopening: two 503s there (Academy's
@@ -418,6 +426,7 @@ async def test_an_outage_beginning_at_the_runtimes_start_never_ends_the_lead(tmp
 
 # ---- (2) an unplanned end kills the node's commands -----------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_counterpart_whose_runtime_ends_unplanned_leaves_no_command_running(tmp_path):
     """A NON-lead (node 1) whose Runtime ends unplanned — here the exchange answers its listen with 404, the mailbox
     gone; a credential refused or a loop that raises end it the same way — exited without its wind-down: the command it
@@ -447,6 +456,7 @@ async def test_a_counterpart_whose_runtime_ends_unplanned_leaves_no_command_runn
         await ex.stop()
 
 
+@pytest.mark.slow
 async def test_its_own_end_while_the_exchange_is_down_still_ends_the_lead_promptly(tmp_path):
     """Its dead-man switch's end with the exchange down for good: its command killed, and the lead (the job) ends
     promptly. Before, the exchange going down ended the lead at once and left the command running (findings 1, 2);
@@ -479,6 +489,7 @@ async def test_its_own_end_while_the_exchange_is_down_still_ends_the_lead_prompt
 
 # ---- (4) a node reached over ssh starts its commands with the default dispositions ---------------------------------
 
+@pytest.mark.slow
 async def test_a_counterpart_started_by_the_ssh_launch_line_starts_commands_with_hangups_at_their_defaults(tmp_path):
     """PBS's launcher (swarm_sched.LAUNCHERS "ssh") runs `sh -c 'nohup <counterpart> … &'` on each other node: HUP, INT
     and QUIT ignored, and every command there started so. Run through that remote part (its log kept for the test): a

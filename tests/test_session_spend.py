@@ -254,6 +254,7 @@ _EARLY = [_reserved, _no_facility, _shape_not_served, _spend_not_confirmed, _col
           _teardown_nothing_up]
 
 
+@pytest.mark.slow
 async def test_every_early_answer_says_the_sessions_real_spend(monkeypatch, tmp_path):
     """run_shell's, reset_session's, poll_task's, ensure_endpoint_up's, status's, stop's and teardown's answers that
     return before (or instead of) any work: each says the session's real total — its node-hours with no charge
@@ -348,6 +349,7 @@ def test_the_by_hand_guard_sees_every_way_to_set_it():
     assert not any(_sets_session_spend(n) for n in ast.walk(ast.parse("x = out.session_spend")))   # a read
 
 
+@pytest.mark.slow
 def test_no_answer_carries_session_spend_by_hand():
     """The structural half of the guard: nothing in the product sets `session_spend` outside the boundary (and the two
     answers above), so a new answer cannot forget it, nor carry a figure of its own."""

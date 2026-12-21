@@ -85,12 +85,14 @@ async def _refused_at_every_door(w, handle: str, command: str, *words: str) -> N
 _TOO_DEEP_WORDS = ("could not read", "more than 6 levels deep", "Write it more simply")
 
 
+@pytest.mark.slow
 async def test_1_a_submit_nested_past_the_depth_limit_is_refused_at_every_door(tmp_path, monkeypatch):
     w, h = await _swarm(tmp_path, monkeypatch)
     for command in (_nested(7), _bash_c(7)):
         await _refused_at_every_door(w, h, command, *_TOO_DEEP_WORDS)
 
 
+@pytest.mark.slow
 async def test_2_a_submit_in_an_unquoted_here_document_body_is_refused_at_every_door(tmp_path, monkeypatch):
     w, h = await _swarm(tmp_path, monkeypatch)
     for command in ("cat <<EOF\n$(qsub a.sh)\nEOF", "cat > note <<-EOF\n\t`qsub a.sh`\n\tEOF",
@@ -98,12 +100,14 @@ async def test_2_a_submit_in_an_unquoted_here_document_body_is_refused_at_every_
         await _refused_at_every_door(w, h, command, "`qsub`")
 
 
+@pytest.mark.slow
 async def test_3_an_ansi_c_quoted_submit_is_refused_at_every_door(tmp_path, monkeypatch):
     w, h = await _swarm(tmp_path, monkeypatch)
     for command in ("$'qsub' a.sh", "$'\\x71sub' a.sh", "$'\\161sub' a.sh", '$"qsub" a.sh'):
         await _refused_at_every_door(w, h, command, "`qsub`")
 
 
+@pytest.mark.slow
 async def test_4_a_submit_run_as_a_coprocess_is_refused_at_every_door(tmp_path, monkeypatch):
     w, h = await _swarm(tmp_path, monkeypatch)
     for command in ("coproc qsub a.sh", "coproc SUB { qsub a.sh; }"):
@@ -114,6 +118,7 @@ async def test_4_a_submit_run_as_a_coprocess_is_refused_at_every_door(tmp_path, 
 # A command the reading cannot finish: refused at the doors, unchanged outside a swarm
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_a_command_too_deep_to_read_is_refused_at_the_doors_with_words_to_write_it_more_simply(tmp_path,
                                                                                                      monkeypatch):
     """Fail closed: nested past the limit, the command is not known to start no job — even one with no submit in it.
@@ -229,6 +234,7 @@ _HARMLESS = [
 ]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("inside_job", [False, True], ids=["login", "node"])
 async def test_harmless_commands_still_read_as_no_submit_at_the_doors(inside_job):
     """A guard: none of these is refused by a swarm's door (green before and after)."""
@@ -238,6 +244,7 @@ async def test_harmless_commands_still_read_as_no_submit_at_the_doors(inside_job
         assert await swarm_nodes.hand_submit(command, inside_job=inside_job) is None, repr(command)[:80]
 
 
+@pytest.mark.slow
 async def test_harmless_commands_that_mention_a_submit_still_run_at_the_login_door_in_a_swarm(tmp_path, monkeypatch):
     """A guard (green before and after), through the door: a mention, a quoted here-document's body and a `$'…'`
     argument run while a swarm is open."""
@@ -371,6 +378,7 @@ def test_r1_the_reading_agrees_with_bash(command, ran, reading):
         assert _reading(command, bodies) == reading, (command, bodies)
 
 
+@pytest.mark.slow
 async def test_r1_a_shell_fed_its_commands_is_refused_at_every_door(tmp_path, monkeypatch):
     """A here-document or here-string is read as the shell's commands; a pipe is not known here, so the command is
     refused as unreadable, with words to write it more simply — never "no submit"."""
@@ -482,6 +490,7 @@ def test_r3_the_reading_stays_linear_on_arithmetic_and_nested_double_parens():
         assert time.perf_counter() - t0 < 2.0, cmd[:40]
 
 
+@pytest.mark.slow
 async def test_r2_a_script_run_through_xargs_runs_at_the_login_door_in_a_swarm(tmp_path, monkeypatch):
     """`ls run_*.sh | xargs -n1 bash`: the piped lines are xargs's arguments; the shell reads a script file, never
     the pipe. Not refused (it was, as unreadable, on 9fd6d72)."""

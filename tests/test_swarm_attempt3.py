@@ -34,6 +34,7 @@ def _facility_tz(w, monkeypatch, tz: str = FACILITY_TZ) -> None:
 
 # ---- 1. spend honesty -------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_jobs_start_is_read_in_the_login_nodes_time_zone(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -43,6 +44,7 @@ async def test_the_jobs_start_is_read_in_the_login_nodes_time_zone(tmp_path, mon
     assert started == pytest.approx(float(swarm_job(w)["start_time"]), abs=1.0), started   # its stime, to the second
 
 
+@pytest.mark.slow
 async def test_a_job_that_ended_on_its_own_reads_what_it_billed_its_exit_and_why(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -69,6 +71,7 @@ async def test_a_job_that_ended_on_its_own_reads_what_it_billed_its_exit_and_why
     assert f"{job['name']}.o{job['id']}" in why, why                           # where its output (the cause) is
 
 
+@pytest.mark.slow
 async def test_a_job_that_ran_never_reads_0_billed_when_its_start_is_not_known(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -90,6 +93,7 @@ async def test_a_job_that_ran_never_reads_0_billed_when_its_start_is_not_known(t
 
 # ---- 2. a node that does not answer -----------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_node_that_does_not_answer_names_the_bound_and_what_is_known_of_it(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 
@@ -116,6 +120,7 @@ async def test_a_node_that_does_not_answer_names_the_bound_and_what_is_known_of_
 
 # ---- 3. a swarm hpc-bridge cannot hear --------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_swarm_hpc_bridge_cannot_hear_is_not_kept_alive_by_its_renewals(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 

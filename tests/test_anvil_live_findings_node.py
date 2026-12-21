@@ -111,6 +111,7 @@ def _fake_srun(tmp: Path) -> None:
         link.symlink_to(_BASH)
 
 
+@pytest.mark.slow
 def test_f3_a_rows_srun_runs_under_slurm_23s_environment(tmp_path):
     """Anvil: `srun -n1 bash -c …` in a 1-CPU row on a 7-CPU block died (SLURM_CPUS_PER_TASK=1 != SLURM_TRES_PER_TASK=
     cpu=7), and once that agreed, on the launcher step's mask_cpu binding. The row's env lets srun run."""
@@ -119,6 +120,7 @@ def test_f3_a_rows_srun_runs_under_slurm_23s_environment(tmp_path):
     assert rep.rc == 0 and "HPCB_STEP_OK" in rep.tail, (rep.rc, rep.tail, rep.stderr_tail)
 
 
+@pytest.mark.slow
 def test_f3_the_rows_tres_agrees_with_its_cpus_and_keeps_the_rest_and_no_binding_is_inherited(tmp_path):
     env = {**_ANVIL_STEP_ENV, "SLURM_TRES_PER_TASK": "cpu=7,gres/gpu=1"}
     cmd = ('printf "%s|%s|%s|%s|%s|%s\\n" "${SLURM_TRES_PER_TASK-unset}" "${SLURM_CPUS_PER_TASK-unset}" '
@@ -144,6 +146,7 @@ echo "Security violation: Requested utility \\`${{0##*/}}\\` does not match exec
 exit 1"""
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("sleep", ["host", "multicall"])
 def test_f3_the_result_says_when_a_row_ran_srun_steps(tmp_path, monkeypatch, sleep):
     """A row's srun step runs on CPUs Slurm picks within the block, not on the row's slot, and outside its memory
@@ -179,6 +182,7 @@ def _judged(rep, cores: int) -> list[str]:
 _BUSY = 'timeout {s} sh -c "while :; do :; done"'
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_PY3 is None or shutil.which("timeout") is None, reason="needs python3 and timeout")
 def test_f1_the_pilots_own_shape_is_not_over_its_cores(tmp_path):
     """Anvil: the pilot measured 2 cores, the user accepted, and the rows at 2 cores — 2 busy loops, a sleeping
@@ -218,6 +222,7 @@ def test_f2_a_row_growing_fast_is_killed_near_its_limit_not_a_second_later(tmp_p
     assert rep.peak_rss_kb < 200 * 1024, f"killed at {rep.peak_rss_kb // 1024} MB on a 100 MB slot"
 
 
+@pytest.mark.slow
 def test_f2_the_watchers_cost_stays_small(tmp_path):
     """The faster sampling of a young row costs a few samples more, once: over a 5 s row with a memory limit the whole
     wrapper — its watcher, the stream readers, the claim — stays a small share of one CPU (measured: the row itself
@@ -335,6 +340,7 @@ def test_f5_with_no_module_system_anywhere_the_refusal_says_so_and_names_the_ini
     assert "no module system" in notice and "/etc/profile.d/modules.sh" in notice, notice
 
 
+@pytest.mark.slow
 def test_f5_in_a_batch_row(tmp_path):
     from hpc_bridge import envs
 
@@ -402,6 +408,7 @@ def _installed_into(venv: Path) -> list[str]:
     return sorted(x.name for x in sp.iterdir()) if sp.is_dir() else []
 
 
+@pytest.mark.slow
 def test_f4_a_session_command_never_installs_into_the_endpoint_venv(tmp_path):
     venv = _endpoint_venv(tmp_path)
     p = _session(tmp_path, _INSTALL, None, **_worker_env(tmp_path, venv))
@@ -409,18 +416,21 @@ def test_f4_a_session_command_never_installs_into_the_endpoint_venv(tmp_path):
     assert "VE=[]" in p.stdout and str(venv / "bin") not in p.stdout, p.stdout
 
 
+@pytest.mark.slow
 def test_f4_a_batch_row_never_installs_into_the_endpoint_venv(tmp_path):
     venv = _endpoint_venv(tmp_path)
     rep = _row(tmp_path, _INSTALL, _slot(cores=1), **_worker_env(tmp_path, venv))
     assert _installed_into(venv) == [] and "VE=[]" in rep.tail and str(venv / "bin") not in rep.tail, rep.tail
 
 
+@pytest.mark.slow
 def test_f4_an_unsized_row_too(tmp_path):
     venv = _endpoint_venv(tmp_path)
     rep = _row(tmp_path, _INSTALL, None, **_worker_env(tmp_path, venv))
     assert _installed_into(venv) == [] and "VE=[]" in rep.tail, rep.tail
 
 
+@pytest.mark.slow
 def test_f4_a_job_script_never_installs_into_the_endpoint_venv(tmp_path):
     from hpc_bridge import jobs
     from hpc_bridge.context import AppCtx
@@ -468,6 +478,7 @@ def test_f4_a_users_own_venv_is_kept_across_commands(tmp_path):
     assert f"VE=[{mine}]" in byo.stdout, byo.stdout
 
 
+@pytest.mark.slow
 def test_f4_a_built_env_is_the_commands_venv(tmp_path):
     """The session's built env sets its own VIRTUAL_ENV and bin over the scrubbed ones."""
     from hpc_bridge import envs
@@ -481,6 +492,7 @@ def test_f4_a_built_env_is_the_commands_venv(tmp_path):
     assert f"VE=[{b.path}]" in p.stdout and str(venv / "bin") not in p.stdout, (p.stdout, p.stderr[-300:])
 
 
+@pytest.mark.slow
 def test_f4_the_wrappers_own_tools_never_came_from_the_venv(tmp_path):
     """Nothing of hpc-bridge's own in a command relies on the endpoint venv's bin: with it gone from PATH the session
     wrapper persists cwd and env, and a batch row reports its use, exactly as before."""

@@ -56,8 +56,16 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q tcsh csh
       # -n logical: pytest-xdist, one worker per logical CPU (tests/conftest.py gives each worker its own state dir).
       # Not `auto`: with psutil installed (a core dependency) it counts physical cores, which may be 2 on a 4-vCPU runner.
-      - name: unit tier (hermetic)
-        run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
+      # The unit tier in its two halves, together the whole of it: the fast loop (`-m "not slow"`, what a developer runs
+      # while working) and the tests marked `slow` (real bash, subprocesses, real waits: pyproject's `markers`). The
+      # slow half runs even when the fast half failed, so one run reports every failure, as the single step did.
+      # --durations: the fast half's slowest tests, to keep it fast (a test that takes seconds belongs in the slow half)
+      - name: unit tier, fast loop (hermetic)
+        id: fast
+        run: uv run python -m pytest -q -n logical -W error::DeprecationWarning -m "not slow" --durations=15
+      - name: unit tier, slow tests (hermetic)
+        if: success() || steps.fast.outcome == 'failure'
+        run: uv run python -m pytest -q -n logical -W error::DeprecationWarning -m slow
       # once more with stewards off (vault Planned/Stewards.md, R4): stewards and node telemetry are on by default since
       # 2026-12-16, so the step above is "on". Every app a test builds without `stewards=` reads the flag as the server
       # does (context.AppCtx: default_factory=config.stewards), so this leg runs them all off: a change that only breaks

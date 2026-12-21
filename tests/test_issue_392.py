@@ -55,6 +55,7 @@ async def test_anvil_another_sessions_hpcb_job_is_named_so_counted_and_never_off
     _no_exclude_offer(notice)
 
 
+@pytest.mark.slow
 async def test_anvil_the_open_envelopes_status_names_it_too(world):  # noqa: F811
     """After the yes, status('env-…') names it the same way: what still bills, never a job to exclude."""
     world.sched.add_job(name=OTHER_JOB, state="RUNNING", partition="shared", account="acct1", billing=1, cpus=1,
@@ -150,6 +151,7 @@ def _add_blocks(sched, opened: float) -> list[str]:
                           start_time=opened - n * DAY - 720, end_time=opened - n * DAY) for n in range(1, 13)]
 
 
+@pytest.mark.slow
 async def test_polaris_a_new_proposal_counts_only_the_block_inside_the_margin_named_and_said_why(pbs):  # noqa: F811
     """submit_job's terms in a new session: the one block inside the margin is counted, named as a Globus Compute
     endpoint's block, never offered for exclusion, and the notice says why a finished job counts. Red on main (all 12,
@@ -168,6 +170,7 @@ async def test_polaris_a_new_proposal_counts_only_the_block_inside_the_margin_na
     _no_exclude_offer(notice)
 
 
+@pytest.mark.slow
 async def test_polaris_an_open_envelopes_status_counts_only_the_block_inside_the_margin(pbs):  # noqa: F811
     """status('env-…') of an envelope whose own job is still queued (nothing running): the blocks of 2-12 days before
     it opened are cut, the 1-day one is counted, named, and said why. Red on main (all 12 counted and offered)."""

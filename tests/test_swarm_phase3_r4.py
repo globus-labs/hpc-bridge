@@ -25,6 +25,8 @@ import concurrent.futures
 import re
 import subprocess
 
+import pytest
+
 from tests.swarm_world import BASH, pbs_world, swarm_job
 from tests.test_server import _Res
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
@@ -43,6 +45,7 @@ def _envelopes_of(sid: str) -> list[dict]:
 
 # ---- 1. the loop never settles this process's own claim in flight ----------------------------------------------------
 
+@pytest.mark.slow
 async def test_the_owners_own_loop_never_settles_its_submit_in_flight(tmp_path, monkeypatch):
     from hpc_bridge import jobs
 
@@ -87,6 +90,7 @@ class _LateFuture(concurrent.futures.Future):
         return super().result(0)
 
 
+@pytest.mark.slow
 async def test_a_qsub_task_that_completes_after_a_lookup_found_nothing_is_decided_by_its_own_outcome(tmp_path,
                                                                                                       monkeypatch):
     # attempt 1's order: the qsub's task is still on its way while its job's name is listed nowhere yet — and then it
@@ -132,6 +136,7 @@ async def test_a_qsub_task_that_completes_after_a_lookup_found_nothing_is_decide
     assert _ledger().swarm(sid)["state"] == "open"
 
 
+@pytest.mark.slow
 async def test_the_sweeper_ends_a_job_named_for_a_closed_swarm_by_its_id_and_leaves_an_unknown_one(tmp_path,
                                                                                                      monkeypatch):
     # stage B round 5: a name no row of this ledger carries is another ledger's swarm — never touched
@@ -158,6 +163,7 @@ async def test_the_sweeper_ends_a_job_named_for_a_closed_swarm_by_its_id_and_lea
 
 # ---- 3. a job for a swarm no longer open is ended with evidence ------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_job_for_a_swarm_closed_meanwhile_is_ended_by_its_id_with_evidence(tmp_path, monkeypatch):
     from hpc_bridge.ledger import Ledger
 

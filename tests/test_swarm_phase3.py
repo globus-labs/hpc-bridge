@@ -323,6 +323,7 @@ async def test_the_terms_show_the_dead_man_time_and_the_pbs_line_asks_whole_scat
     assert t.request == "qsub -l select=4 -l place=scatter:excl -l walltime=02:00:00 -r n -q capacity", t.request
 
 
+@pytest.mark.slow
 async def test_a_dead_man_time_can_be_set_to_outlast_a_night_and_is_bounded(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -489,6 +490,7 @@ def test_a_session_keeps_its_cwd_and_env_and_two_sessions_are_apart(tmp_path):
     assert str(here) not in other["tail"] and "X=none" in other["tail"], other
 
 
+@pytest.mark.slow
 def test_a_command_is_a_ticket_polled_to_its_exit_and_its_tail_is_cut_to_the_end(tmp_path):
     from hpc_bridge import counterpart
 
@@ -736,6 +738,7 @@ def test_the_launchers_are_one_line_each_and_mpiexec_is_not_one():
         swarm_sched.launch_line("mpiexec")      # a nested mpiexec puts its runs on the first node (Aurora, live)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("launch", [None, "ssh"])
 async def test_the_job_starts_one_counterpart_per_node_the_first_the_lead(tmp_path, monkeypatch, launch):
     g = _fake_globus(monkeypatch)
@@ -757,6 +760,7 @@ async def test_the_job_starts_one_counterpart_per_node_the_first_the_lead(tmp_pa
         assert n.swarm_id == s["id"] and n.deadline == pytest.approx(out.swarm.deadline_at, abs=1)
 
 
+@pytest.mark.slow
 async def test_the_job_ends_when_its_lead_counterpart_exits(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -778,6 +782,7 @@ def _directives(text: str, prefix: str = "#PBS") -> list[str]:
     return [ln[len(prefix):].strip() for ln in text.splitlines() if ln.startswith(prefix + " ")]
 
 
+@pytest.mark.slow
 async def test_the_job_script_asks_exactly_what_the_user_confirmed(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path, scheduler_options="#PBS -l filesystems=home:flare")
@@ -797,6 +802,7 @@ async def test_the_job_script_asks_exactly_what_the_user_confirmed(tmp_path, mon
     assert row["script_hash"] == hashlib.sha256(Path(job["script_path"]).read_bytes()).hexdigest()
 
 
+@pytest.mark.slow
 async def test_the_facility_proxy_is_the_counterparts_alone(tmp_path, monkeypatch):
     """A8 (Aurora, live 2026-12-02): compute nodes reach PyPI and the exchange only through the facility's proxy. The
     counterpart gets it from the facility entry (counterpart.json); the job script never carries it."""
@@ -823,6 +829,7 @@ async def test_no_secret_is_in_any_shell_text_the_job_script_or_the_config(tmp_p
     assert [f[0] for f in w.login.functions] == ["write_secret"]             # a function task, as A9's put_token
 
 
+@pytest.mark.slow
 async def test_the_counterpart_is_laid_down_once_from_the_shipped_file(tmp_path, monkeypatch):
     from hpc_bridge import node_install, telemetry
 
@@ -847,6 +854,7 @@ async def test_the_counterpart_is_laid_down_once_from_the_shipped_file(tmp_path,
 # 4. Opening: the swarm's job, through Jobs mode, reserved at its whole worst case, submitted once
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_collecting_the_users_confirmation_submits_one_job_and_reserves_its_worst_case(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -867,6 +875,7 @@ async def test_collecting_the_users_confirmation_submits_one_job_and_reserves_it
     assert "assign_node" in (out.notice or "")
 
 
+@pytest.mark.slow
 async def test_the_reservation_counts_the_queues_minimum_charge(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -877,6 +886,7 @@ async def test_the_reservation_counts_the_queues_minimum_charge(tmp_path, monkey
     assert job["worst_case"] == pytest.approx(2 * 2.0 * 1.0)                  # never understated
 
 
+@pytest.mark.slow
 async def test_collecting_again_or_from_another_server_submits_nothing_more(tmp_path, monkeypatch):
     from tests.swarm_world import new_server
 
@@ -906,6 +916,7 @@ def _in_thread(coro_fn) -> tuple[threading.Thread, dict]:
     return t, box
 
 
+@pytest.mark.slow
 async def test_two_processes_collecting_at_once_submit_exactly_one_job(tmp_path, monkeypatch):
     from tests.swarm_world import new_server
 
@@ -951,6 +962,7 @@ async def test_a_cancel_while_the_job_is_being_submitted_is_never_down(tmp_path,
     assert _ledger().swarm(sid)["state"] == "closed"
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("knob", ["refuse", "lost_submit"])
 async def test_a_submit_that_fails_closes_the_swarm_and_leaves_the_coordinator_free(tmp_path, monkeypatch, knob):
     g = _fake_globus(monkeypatch)
@@ -979,6 +991,7 @@ def _lookalike(w, sid: str) -> str:
     return w.sched.add_job(name=twin, state="PENDING", nodes=4)
 
 
+@pytest.mark.slow
 async def test_a_submit_with_no_receipt_finds_its_job_by_its_full_name(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -993,6 +1006,7 @@ async def test_a_submit_with_no_receipt_finds_its_job_by_its_full_name(tmp_path,
     assert any(f"hpcb-{sid}" in c and "qselect" in c for c in w.login.commands)   # by the FULL name
 
 
+@pytest.mark.slow
 async def test_a_submit_with_no_receipt_whose_lookup_fails_decides_nothing_until_the_lookup_works(tmp_path,
                                                                                                     monkeypatch):
     # stage B round 4 (the coordinator's rule: nothing decided without evidence): the claim stays, the loop decides
@@ -1064,6 +1078,7 @@ async def test_a_dead_claimants_submit_is_settled_by_the_jobs_full_name(tmp_path
         assert getattr(after, "reason", None) not in ("swarm_open", "swarm_worker"), after
 
 
+@pytest.mark.slow
 async def test_a_dead_claimants_submit_whose_lookup_fails_decides_nothing(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from tests.swarm_world import new_server
@@ -1094,6 +1109,7 @@ async def test_a_dead_claimants_submit_whose_lookup_fails_decides_nothing(tmp_pa
     assert env["state"] == "closed" and str(late) in (env["close_reason"] or ""), env
 
 
+@pytest.mark.slow
 async def test_jobs_the_user_ran_before_the_open_are_never_counted_against_the_swarm(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1105,6 +1121,7 @@ async def test_jobs_the_user_ran_before_the_open_are_never_counted_against_the_s
     assert theirs in " ".join(led.excluded_jobs(env["id"])) or not float(env.get("unledgered_hold") or 0)
 
 
+@pytest.mark.slow
 async def test_a_queued_swarm_job_is_cancelled_by_its_id(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1120,6 +1137,7 @@ async def test_a_queued_swarm_job_is_cancelled_by_its_id(tmp_path, monkeypatch):
     assert final.status == "down" and _ledger().swarm(sid)["state"] == "closed", final
 
 
+@pytest.mark.slow
 async def test_a_job_still_queued_at_the_deadline_ends_as_soon_as_it_starts(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1138,6 +1156,7 @@ async def test_a_job_still_queued_at_the_deadline_ends_as_soon_as_it_starts(tmp_
 # 5. Assignment and handles
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_the_coordinator_assigns_a_free_node_and_gets_a_handle(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -1159,6 +1178,7 @@ async def test_the_coordinator_assigns_a_free_node_and_gets_a_handle(tmp_path, m
     assert sorted(n.state for n in st.swarm.nodes) == ["assigned", "free", "free", "free"]
 
 
+@pytest.mark.slow
 async def test_only_the_coordinator_assigns_and_only_in_an_open_swarm(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1173,6 +1193,7 @@ async def test_only_the_coordinator_assigns_and_only_in_an_open_swarm(tmp_path, 
     assert _rows("swarm_handle") == []
 
 
+@pytest.mark.slow
 async def test_an_assignment_past_the_per_agent_max_is_refused_by_name_with_the_handle_it_holds(tmp_path,
                                                                                                 monkeypatch):
     g = _fake_globus(monkeypatch)
@@ -1185,6 +1206,7 @@ async def test_an_assignment_past_the_per_agent_max_is_refused_by_name_with_the_
     assert len(_rows("swarm_handle", swarm_id=sid)) == 1
 
 
+@pytest.mark.slow
 async def test_the_per_agent_max_holds_for_the_agent_that_binds_not_the_label(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1199,6 +1221,7 @@ async def test_the_per_agent_max_holds_for_the_agent_that_binds_not_the_label(tm
     assert (await _on(w, W2, h2, "echo mine")).phase == "complete"            # h2 is still W2's to bind
 
 
+@pytest.mark.slow
 async def test_when_no_node_can_be_given_the_refusal_says_why_and_what_to_do(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1211,6 +1234,7 @@ async def test_when_no_node_can_be_given_the_refusal_says_why_and_what_to_do(tmp
     assert (await _assign(w, sid, "w2")).phase == "assigned"                  # w2's own second node: still fits
 
 
+@pytest.mark.slow
 async def test_a_handle_is_bound_to_the_first_agent_that_uses_it(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1227,6 +1251,7 @@ async def test_a_handle_is_bound_to_the_first_agent_that_uses_it(tmp_path, monke
     assert (await _on(w, W1, h, "echo again")).phase == "complete"
 
 
+@pytest.mark.slow
 async def test_a_ghost_never_reattaches_and_the_next_holder_starts_fresh(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1253,6 +1278,7 @@ async def test_a_ghost_never_reattaches_and_the_next_holder_starts_fresh(tmp_pat
     assert "HPCB_SEEN=none" in fresh.stdout and fresh.stdout.strip().splitlines()[-1] != "/tmp", fresh
 
 
+@pytest.mark.slow
 async def test_a_task_id_is_not_a_handle_to_release(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1269,6 +1295,7 @@ async def test_a_task_id_is_not_a_handle_to_release(tmp_path, monkeypatch):
 # 6. Using a node: run_shell(node=…)
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_a_node_command_goes_to_its_counterpart_never_through_compute(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1282,6 +1309,7 @@ async def test_a_node_command_goes_to_its_counterpart_never_through_compute(tmp_
     assert len(runs) == 1 and runs[0][0] == w.exchange.by_node(got.node.node).id and runs[0][2].get("request")
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("extra", [{"shape": "login"}, {"shape": "gpu"}, {"confirm_spend": True}])
 async def test_a_node_command_takes_no_shape_and_no_spend_yes(tmp_path, monkeypatch, extra):
     g = _fake_globus(monkeypatch)
@@ -1294,6 +1322,7 @@ async def test_a_node_command_takes_no_shape_and_no_spend_yes(tmp_path, monkeypa
     assert len(w.exchange.calls) == sent and len(w.login.commands) == login_sent
 
 
+@pytest.mark.slow
 async def test_a_nodes_session_persists_and_session_id_keeps_two_apart(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1308,6 +1337,7 @@ async def test_a_nodes_session_persists_and_session_id_keeps_two_apart(tmp_path,
     assert "HPCB_SEEN=none" in other.stdout, other
 
 
+@pytest.mark.slow
 async def test_a_long_command_is_polled_and_the_same_command_again_is_the_same_task(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -1326,6 +1356,7 @@ async def test_a_long_command_is_polled_and_the_same_command_again_is_the_same_t
     assert done.phase == "complete" and "simulated" in done.stdout, done
 
 
+@pytest.mark.slow
 async def test_a_command_whose_answer_was_lost_runs_once_when_retried(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1340,6 +1371,7 @@ async def test_a_command_whose_answer_was_lost_runs_once_when_retried(tmp_path, 
     assert _settle(lambda: m.exists()) and m.read_text().count("once") == 1   # the ledger's request id, deduped
 
 
+@pytest.mark.slow
 async def test_a_command_whose_outcome_was_returned_runs_again_when_sent_again(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1355,6 +1387,7 @@ async def test_a_command_whose_outcome_was_returned_runs_again_when_sent_again(t
     assert len(ids) == 2 and len(set(ids)) == 2 and all(ids), ids             # two requests, ids not from the text
 
 
+@pytest.mark.slow
 async def test_before_the_job_runs_a_node_command_is_a_cold_start_and_nothing_is_sent(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1365,6 +1398,7 @@ async def test_before_the_job_runs_a_node_command_is_a_cold_start_and_nothing_is
     assert w.exchange.calls == []
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("cmd", ["qsub job.sh", "cd /x && sbatch --wrap hostname", "env X=1 qsub -l select=2 j.sh"])
 async def test_a_scheduler_submit_on_a_node_is_refused_by_name(tmp_path, monkeypatch, cmd):
     g = _fake_globus(monkeypatch)
@@ -1377,6 +1411,7 @@ async def test_a_scheduler_submit_on_a_node_is_refused_by_name(tmp_path, monkeyp
     assert len(w.exchange.calls) == sent and len(_qsubs(w)) == 1
 
 
+@pytest.mark.slow
 async def test_a_silent_counterpart_is_a_bounded_failure_and_its_node_reads_lost_never_ended(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 
@@ -1402,6 +1437,7 @@ async def test_a_silent_counterpart_is_a_bounded_failure_and_its_node_reads_lost
 # 7. Leases, the dead-man switch, the coordinator-gone rule, takeover, reconcile, roles across processes
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_the_owner_renews_every_counterpart_and_none_fires_while_it_does(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -1421,6 +1457,7 @@ async def test_the_owner_renews_every_counterpart_and_none_fires_while_it_does(t
     assert swarm_job(w)["state"] == "RUNNING"
 
 
+@pytest.mark.slow
 async def test_with_the_host_gone_the_job_ends_within_t_plus_the_grace_with_no_call(tmp_path, monkeypatch):
     from hpc_bridge import counterpart
 
@@ -1435,6 +1472,7 @@ async def test_with_the_host_gone_the_job_ends_within_t_plus_the_grace_with_no_c
     assert w.sched.calls("qdel") == []
 
 
+@pytest.mark.slow
 async def test_a_swarm_outlives_a_laptop_asleep_overnight(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -1460,6 +1498,7 @@ async def _idle_workers(w, g, monkeypatch):
     return sid, hs
 
 
+@pytest.mark.slow
 async def test_the_coordinator_gone_and_no_worker_active_the_swarm_drains_and_ends(tmp_path, monkeypatch):
     from hpc_bridge import counterpart, swarm_nodes
 
@@ -1477,6 +1516,7 @@ async def test_the_coordinator_gone_and_no_worker_active_the_swarm_drains_and_en
     assert s["state"] == "closed" and "coordinator" in (s["close_reason"] or ""), s
 
 
+@pytest.mark.slow
 async def test_a_worker_waiting_on_a_running_simulation_keeps_the_swarm_running(tmp_path, monkeypatch):
     from hpc_bridge import counterpart, swarm_nodes
 
@@ -1495,6 +1535,7 @@ async def test_a_worker_waiting_on_a_running_simulation_keeps_the_swarm_running(
         n.act("reset", {})
 
 
+@pytest.mark.slow
 async def test_at_its_deadline_the_swarm_drains_and_its_job_ends(tmp_path, monkeypatch):
     from hpc_bridge import counterpart, swarm_nodes
 
@@ -1511,6 +1552,7 @@ async def test_at_its_deadline_the_swarm_drains_and_its_job_ends(tmp_path, monke
     assert _ledger().swarm(sid)["state"] == "closed"
 
 
+@pytest.mark.slow
 async def test_a_second_processs_open_leaves_the_counterparts_to_the_swarms_owner(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from tests.swarm_world import new_server
@@ -1533,6 +1575,7 @@ async def test_a_second_processs_open_leaves_the_counterparts_to_the_swarms_owne
     assert sorted(n.state for n in st.swarm.nodes) == ["free"] * 4, st.swarm.nodes
 
 
+@pytest.mark.slow
 async def test_when_the_owner_dies_mid_simulation_another_process_takes_over_on_its_loop(tmp_path, monkeypatch):
     # stage B round 1: the loop as production runs it (started by B's own swarm call), never a tick by hand; B never
     # sees A's mailbox (a process's own), so what it knows of the counterparts is the ledger's and the job dir's
@@ -1580,6 +1623,7 @@ async def _bind(app, monkeypatch) -> None:
     await server._connect_facility(app, "aurora-small")
 
 
+@pytest.mark.slow
 async def test_reconcile_cancels_an_expired_swarms_job_by_its_id_only(tmp_path, monkeypatch):
     # stage B round 1: reconcile runs on the loop a bind starts; past its deadline AND the grace (D15: the counterparts'
     # own wind-down is over) and its lead silent, the job is cancelled by its id
@@ -1606,6 +1650,7 @@ async def test_reconcile_cancels_an_expired_swarms_job_by_its_id_only(tmp_path, 
             n.act("reset", {})
 
 
+@pytest.mark.slow
 async def test_reconcile_adopts_a_live_swarm_asking_its_counterparts_at_once(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
     from tests.swarm_world import new_server
@@ -1669,6 +1714,7 @@ def _ended_by_id(w, native: str, sid: str) -> None:
     assert _ledger().swarm(sid)["state"] in ("closing", "closed")
 
 
+@pytest.mark.slow
 async def test_the_users_close_command_ends_the_job_and_prints_the_qdel_it_ran(tmp_path, monkeypatch):
     from hpc_bridge import confirm
 
@@ -1684,6 +1730,7 @@ async def test_the_users_close_command_ends_the_job_and_prints_the_qdel_it_ran(t
     _ended_by_id(w, out.job.native_id, out.swarm.swarm_id)
 
 
+@pytest.mark.slow
 async def test_when_close_cannot_reach_the_endpoint_the_swarm_stays_closing_and_says_what_to_run(tmp_path,
                                                                                                  monkeypatch):
     from hpc_bridge import confirm
@@ -1704,6 +1751,7 @@ async def test_when_close_cannot_reach_the_endpoint_the_swarm_stays_closing_and_
     assert swarm_job(w)["state"] == "RUNNING" and w.sched.calls("qdel") == []
 
 
+@pytest.mark.slow
 async def test_a_confirmation_that_no_longer_verifies_ends_the_job(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1716,6 +1764,7 @@ async def test_a_confirmation_that_no_longer_verifies_ends_the_job(tmp_path, mon
     _ended_by_id(w, out.job.native_id, out.swarm.swarm_id)
 
 
+@pytest.mark.slow
 async def test_the_in_process_deadline_ends_the_job(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1727,6 +1776,7 @@ async def test_the_in_process_deadline_ends_the_job(tmp_path, monkeypatch):
     _ended_by_id(w, out.job.native_id, out.swarm.swarm_id)
 
 
+@pytest.mark.slow
 async def test_the_ledgers_sweep_of_lapsed_swarms_ends_their_jobs(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1741,6 +1791,7 @@ async def test_the_ledgers_sweep_of_lapsed_swarms_ends_their_jobs(tmp_path, monk
     _ended_by_id(w, out.job.native_id, out.swarm.swarm_id)
 
 
+@pytest.mark.slow
 async def test_a_swarm_is_closing_until_the_scheduler_lists_its_job_no_more(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1761,6 +1812,7 @@ async def test_a_swarm_is_closing_until_the_scheduler_lists_its_job_no_more(tmp_
     assert w.sched.calls("qdel") == [["qdel", out.job.native_id]]            # one qdel, then reads
 
 
+@pytest.mark.slow
 async def test_a_released_node_is_free_still_billed_and_named(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1777,6 +1829,7 @@ async def test_a_released_node_is_free_still_billed_and_named(tmp_path, monkeypa
     assert swarm_job(w)["state"] == "RUNNING"
 
 
+@pytest.mark.slow
 async def test_a_worker_releases_only_its_own_node_and_never_ends_the_swarm(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1790,6 +1843,7 @@ async def test_a_worker_releases_only_its_own_node_and_never_ends_the_swarm(tmp_
     assert (await _as(w.app, COORD, "cancel", id=h2)).status == "down"        # the coordinator may release any
 
 
+@pytest.mark.slow
 async def test_abort_cancels_the_swarms_job_only_and_says_down_once_it_is_gone(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1808,6 +1862,7 @@ async def test_abort_cancels_the_swarms_job_only_and_says_down_once_it_is_gone(t
     assert late.phase == "refused" and late.reason in ("swarm_closed", "node_released"), late
 
 
+@pytest.mark.slow
 async def test_drain_checkpoints_every_command_admits_nothing_then_ends_the_job(tmp_path, monkeypatch):
     from hpc_bridge import counterpart, swarm_nodes
 
@@ -1830,6 +1885,7 @@ async def test_drain_checkpoints_every_command_admits_nothing_then_ends_the_job(
     assert final.status == "down", final
 
 
+@pytest.mark.slow
 async def test_a_stop_asks_first_names_the_swarm_and_changes_nothing(tmp_path, monkeypatch):
     from hpc_bridge import server
 
@@ -1849,6 +1905,7 @@ async def test_a_stop_asks_first_names_the_swarm_and_changes_nothing(tmp_path, m
     assert stop.status in ("down", "draining") and w.sched.calls("qdel") == [["qdel", out.job.native_id]], stop
 
 
+@pytest.mark.slow
 async def test_teardown_asks_too_and_says_keep_leaves_only_the_dead_man_switch(tmp_path, monkeypatch):
     from hpc_bridge import server
 
@@ -1865,6 +1922,7 @@ def _buckets(n) -> float:
     return n.busy_node_hours + n.held_node_hours + n.free_node_hours + n.starting_node_hours + n.lost_node_hours
 
 
+@pytest.mark.slow
 async def test_every_billed_node_hour_is_busy_held_or_free_per_node_and_per_worker(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -1895,6 +1953,7 @@ async def test_every_billed_node_hour_is_busy_held_or_free_per_node_and_per_work
         n.act("reset", {})
 
 
+@pytest.mark.slow
 async def test_a_node_whose_counterpart_never_came_up_or_went_silent_is_still_billed_in_full(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 
@@ -1923,6 +1982,7 @@ async def test_a_node_whose_counterpart_never_came_up_or_went_silent_is_still_bi
     assert sum(_buckets(n) for n in st.nodes) == pytest.approx(st.billed_node_hours, abs=0.05)
 
 
+@pytest.mark.slow
 async def test_a_worker_sees_only_its_own_node(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1934,6 +1994,7 @@ async def test_a_worker_sees_only_its_own_node(tmp_path, monkeypatch):
     assert [n.handle for n in mine.swarm.nodes] == [h1], mine.swarm.nodes
 
 
+@pytest.mark.slow
 async def test_the_swarms_envelope_holds_the_jobs_worst_case_while_it_can_bill(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1963,6 +2024,7 @@ _SPEND = [
 ]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("tool,args", _SPEND, ids=[t for t, _ in _SPEND])
 async def test_while_its_swarm_is_open_the_coordinators_relayed_yes_starts_nothing_else(tmp_path, monkeypatch, tool,
                                                                                        args):
@@ -1978,6 +2040,7 @@ async def test_while_its_swarm_is_open_the_coordinators_relayed_yes_starts_nothi
     assert len(w.login.commands) == sent
 
 
+@pytest.mark.slow
 async def test_while_its_swarm_is_open_the_coordinators_free_login_commands_still_run(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)

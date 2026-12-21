@@ -13,13 +13,16 @@ The vault holds the *why*; `HANDOFF.md` holds the *now*. Read both before making
 
 ```bash
 uv sync --extra dev                                    # the test tools, pytest-xdist (`-n`) among them
-python -m pytest -q -n auto                            # unit tier (hermetic, fast) — the default gate
+python -m pytest -m "not slow" -q -n auto             # the fast loop while you work (about 45 s; ~82% of the tests)
+python -m pytest -q -n auto                            # unit tier (hermetic), fast and slow together — the default gate
 python -m pytest agentic/harness/test_invariants.py -q # the agentic grading core (also hermetic)
 uv run ruff check .                                    # lint — CI-enforced
 uv run --with mypy python -m mypy                      # types — CI-enforced; strict on the leaf modules (see pyproject)
 ```
 
 `-n auto` runs the tests in parallel (pytest-xdist, one worker per core; each worker gets its own state dir). It is opt-in, not in `addopts`: to debug one file, run it serially — `python -m pytest tests/test_x.py` (or `-n 0`) — which is faster for a small file and lets `-s` and `--pdb` work.
+
+`slow` (pyproject's `markers`) marks the tests that run real bash, subprocesses or real waits — 0.5 s or more each in a full `-n auto` run. `-m "not slow"` leaves them out for a quick check while you iterate; `-m slow` runs only them. The full run (no `-m`) is still the gate before a commit, and CI runs both halves. A new test that takes seconds gets `@pytest.mark.slow`; CI's fast-loop step prints its slowest tests (`--durations`) to catch one that was missed. A test of a bound the product waits out (15 s, 30 s) shortens the bound for the test — `monkeypatch.setattr` on the module constant the code reads at run time — rather than waiting it out in real time.
 
 `agentic/` is a **separate live-agent regression tier**: it drives a headless agent against the real globus1 cluster in a container and **costs money** (bills the Claude subscription). It is NOT part of `pytest -q`. Do not launch a live agentic run unprompted — see `agentic/README.md`.
 

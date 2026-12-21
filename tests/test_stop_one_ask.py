@@ -50,6 +50,7 @@ async def _torn(app):
 
 # ---- the bound stop: two kinds, one question ------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_red_a_stop_with_a_campaign_and_a_job_asks_about_both_at_once_and_changes_nothing(world):  # noqa: F811
     cid, jid, native = await _campaign_and_job(world)
     st = await server._stop_endpoint(world.app)
@@ -60,6 +61,7 @@ async def test_red_a_stop_with_a_campaign_and_a_job_asks_about_both_at_once_and_
     assert Ledger.open().campaign(cid)["state"] == "open" and not _cancelled(world, native)
 
 
+@pytest.mark.slow
 async def test_red_a_partial_answer_changes_nothing_and_names_the_whole_call(world):  # noqa: F811
     """D7: the campaigns answer alone, with the job still unanswered — the campaign is NOT aborted, and the words that
     say nothing was changed are true."""
@@ -79,6 +81,7 @@ async def test_a_jobs_answer_alone_cancels_no_job_while_the_campaign_is_asked(wo
     assert 'stop_endpoint(jobs="cancel", campaigns=…)' in st.notice, st.notice
 
 
+@pytest.mark.slow
 async def test_every_answer_in_one_call_ends_every_kind_and_says_so(world):  # noqa: F811
     cid, _jid, native = await _campaign_and_job(world)
     st = await server._stop_endpoint(world.app, jobs="cancel", campaigns="cancel")
@@ -87,6 +90,7 @@ async def test_every_answer_in_one_call_ends_every_kind_and_says_so(world):  # n
     assert f"Aborted, as asked: {cid}" in st.notice, st.notice                    # the abort is said
 
 
+@pytest.mark.slow
 async def test_red_a_literal_agent_ends_a_stop_with_every_kind_in_two_calls(world, monkeypatch):  # noqa: F811
     """One question, then the call that acts — never one call per kind (the onion's four questions)."""
     app = world.app
@@ -100,6 +104,7 @@ async def test_red_a_literal_agent_ends_a_stop_with_every_kind_in_two_calls(worl
     assert [s.swarm_id for s in last.swarms] == [sid] and cid in last.notice, last
 
 
+@pytest.mark.slow
 async def test_a_stop_with_one_kind_asks_in_its_own_words_unchanged(world):  # noqa: F811
     """The simple path stays simple: one kind, its own question as it was — no lead, no whole call."""
     await _with_rows(world, 4)
@@ -174,6 +179,7 @@ async def test_red_teardown_jobs_cancel_unconfirmed_is_never_down(world, monkeyp
     assert "NOT confirmed stopped" in st.notice and "the cancel went to these" in st.notice, st.notice
 
 
+@pytest.mark.slow
 async def test_red_a_teardown_with_a_campaign_and_a_job_asks_about_both_at_once(world, monkeypatch):  # noqa: F811
     cid, jid, native = await _campaign_and_job(world)
     monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)

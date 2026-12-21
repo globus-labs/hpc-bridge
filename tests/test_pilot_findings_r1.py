@@ -117,6 +117,7 @@ def _fake_ps(tmp: Path, body: str) -> Path:
     return d
 
 
+@pytest.mark.slow
 def test_a_process_that_execs_in_its_term_handler_is_still_itself_and_ended(tmp_path: Path) -> None:
     # item 3: the grace tracked pid AND command line, so an exec in a TERM handler read as "gone" — never KILLed, and
     # the stop said DONE while it ran on (Linux too: its pid was there at t0, so the key sweep skipped it). Same pid,
@@ -237,6 +238,7 @@ if pytest is not None:
         finally:
             runner.settle()
 
+    @pytest.mark.slow
     async def test_a_stop_that_never_answers_holds_the_claim_no_longer_than_its_own_bound(monkeypatch):
         s = _server()
         monkeypatch.setattr(s.server, "STOP_WAIT_S", 1.5)
@@ -251,6 +253,7 @@ if pytest is not None:
         finally:
             runner.settle()
 
+    @pytest.mark.slow
     async def test_a_poll_with_a_wait_returns_the_verdict_with_the_result(tmp_path, monkeypatch):
         # the same with real processes: a scheduler client that ignores TERM, Esc, then the agent polls the task it was
         # told about with a wait — which the KILL used to end before the verdict came back

@@ -67,6 +67,7 @@ def _expanse():
 
 # ---- N1. exclusive: false is a slice only on a per-core partition ------------------------------------------------------
 
+@pytest.mark.slow
 async def test_n1_anvils_seed_claims_no_slice_on_a_partition_it_does_not_describe(monkeypatch):
     # then Anvil's `wide`, `standard`, `gpu` and `highmem`; the seed describes them since 2026-12-09
     # (tests/test_partition_shapes_delta_route.py), so a partition it does not describe stands in
@@ -140,6 +141,7 @@ async def test_n2_a_schema_listing_exclusive_is_no_slice_without_its_template(mo
     assert (app.built[-1]["cores_per_node"], app.built[-1]["exclusive"]) == (8, False)   # asked all the same
 
 
+@pytest.mark.slow
 async def test_n2_a_template_that_renders_no_exclusive_is_never_sent_one(monkeypatch):
     tmpl = "provider:\n  cores_per_node: {{ cores_per_node|default(1) }}\n  exclusive: true\n"
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Templated(ANVIL, tmpl, version="4.16.0"))
