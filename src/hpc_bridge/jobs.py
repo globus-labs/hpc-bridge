@@ -56,6 +56,7 @@ from typing import Any, Literal, cast
 
 from . import batch, earlier, meter, node_install, queues, resources, row_engine, session_shell, stewards
 from . import envs as env_mod  # block environments
+from .agents import yes_covers
 from .config import SYNC_WAIT_S, _parse_hhmmss
 from .context import AppCtx, _has_login_shape, facility_key, scheduler_of
 from .ledger import (
@@ -2669,11 +2670,11 @@ def _owner_alive(app: AppCtx, e: dict[str, Any]) -> bool:
 
 
 def covers(e: dict[str, Any], agent_id: str) -> bool:
-    """Swarm phase 2: does this envelope's yes cover the call of agent `agent_id` ("" the implicit one)? It covers the
-    agents whose own yes approved it (`envelope.agents`); one with none recorded, the implicit agent's (an envelope from
-    before agents were told apart). Another agent's use needs its own yes."""
-    agents = json.loads(e.get("agents") or "[]")
-    return agent_id in agents or (not agent_id and not agents)
+    """Swarm phase 2: does this envelope's yes cover a call whose consent key is `agent_id` (`Agent.consent`: its
+    conversation's, else the agent's id; "" the implicit agent)? It covers every agent of the conversations whose yes
+    approved it (`envelope.agents`); none recorded (an envelope from before agents were told apart), the implicit
+    agent (agents.yes_covers). Another conversation's use needs its own yes."""
+    return yes_covers(json.loads(e.get("agents") or "[]"), agent_id)
 
 
 def add_agent(app: AppCtx, e: dict[str, Any], agent_id: str, *, only: bool = False) -> None:
@@ -2684,9 +2685,9 @@ def add_agent(app: AppCtx, e: dict[str, Any], agent_id: str, *, only: bool = Fal
 
 
 def another_agents_envelope(e: dict[str, Any], what: str) -> str:
-    return (f"This session's budget envelope {e['id']} was approved by another agent's yes, which covers that agent's "
-            f"{what} only. Nothing was started for this call: ask your user, then call again with confirm_spend=True "
-            "(their yes then covers this agent too).")
+    return (f"This session's budget envelope {e['id']} was approved by a yes given before this conversation began, "
+            f"or outside it, which covers that conversation's {what} only. Nothing was started for this call: ask your "
+            "user, then call again with confirm_spend=True (their yes then covers this conversation too).")
 
 
 def find_envelope(app: AppCtx, account: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -2723,7 +2724,7 @@ def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str
     led = _ledger(app)
     envs = [e for e in led.envelopes(facility=facility_key(app), states=("open", "exhausted", "draining"))
             if e["id"] != except_id]
-    clash = unit_clash(envs, accounts=accounts or [""], unit=unit, ceiling_unit=ceiling_unit())
+    clash = unit_clash(envs, accounts=accounts or [""], unit=unit, ceiling_unit=ceiling_unit(), ceiling=top)
     return top, max((sum(led.ceiling_share(e) for e in envs if a in envelope_accounts(e)) for a in accounts or [""]),
                     default=0.0), clash
 

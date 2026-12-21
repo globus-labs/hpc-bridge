@@ -6,6 +6,12 @@
         "hooks": [
           { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/credential-guard.sh", "timeout": 10 }
         ]
+      },
+      {
+        "matcher": "mcp__plugin_hpc-bridge_endpoint__.*",
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-stamp.sh\" claude-code", "timeout": 10 }
+        ]
       }
     ]
   },

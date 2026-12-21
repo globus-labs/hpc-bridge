@@ -153,7 +153,7 @@ function unconfirmedGroup(gone) {
   const title = [ended ? plural(ended, "job") + " ended, not confirmed" : null, unread ? plural(unread, "job") + " never read" : null]
     .filter(Boolean).join(" · ");
   const held = gone.filter((s) => s.h.capHeld > 0);
-  return el("details", {class: "unconfirmed"},
+  return disclosure("unconfirmed", {class: "unconfirmed"},
     el("summary", null, el("b", {text: title}), el("span", {class: "muted", text: " · not counted in what bills now"
       + (held.length ? "; still held against your caps" : "")})),
     held.length ? el("p", {class: "clear muted", text: "Held against your caps until the scheduler confirms how they ended. "

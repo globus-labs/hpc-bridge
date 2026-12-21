@@ -420,7 +420,7 @@ async def test_at_its_deadline_a_running_swarm_drains_and_never_qdels_at_once(tm
             await _as(w.app, W1, "ensure_endpoint_up", shape="compute", confirm_spend=True)
         else:
             con = sqlite3.connect(_ledger().path)
-            con.execute("update swarm_confirm set iat = iat - 2 * 3600 - 1 where swarm_id = ?", (sid,))
+            con.execute("update swarm_confirm set iat = iat - 4 * 3600 - 1 where swarm_id = ?", (sid,))   # 2 h + 2 h
             con.commit()
             con.close()
             await _ask(w, agents=2)                                                # any ask sweeps the lapsed ones

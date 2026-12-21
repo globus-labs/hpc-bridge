@@ -85,7 +85,7 @@ async def test_a_swarm_whose_endpoint_is_gone_closes_unconfirmed_after_its_deadl
     _offline(monkeypatch)                                                      # …and its endpoint deleted
     await swarm_nodes.tick(w.app)
     assert _ledger().swarm(sid)["state"] == "closing"                          # before its time: still closing
-    w.clock.advance(2 * 3600 + 2 * 3600 + counterpart.GRACE_S + 1)             # past its deadline plus its walltime
+    w.clock.advance(4 * 3600 + 2 * 3600 + counterpart.GRACE_S + 1)             # past its deadline plus its walltime
     await swarm_nodes.tick(w.app)
     row = _ledger().swarm(sid)
     assert row["state"] == "closed", row

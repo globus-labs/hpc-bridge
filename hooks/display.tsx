@@ -7,6 +7,8 @@
 //   full view (ctrl+o, --verbose) are the engine's own. Every other surface draws the answer as before: none has a
 //   ctrl+o, and VS Code's table already leads with `summary` (Layer 1).
 // - ToolUse on a phone: the row as the engine draws it, and the summary as one quiet line under it (nothing hidden).
+//   On every surface the row's input is shown without the agent stamp's keys (`_hpcb_agent`, `_hpcb_root`: written by
+//   hooks/agent_stamp.py, taken off by the server); nothing else in it changes.
 // - ToolGroup on the terminal (the folded "Called plugin:hpc-bridge:endpoint 3 times"): the latest call's summary
 //   and the count of hpc-bridge's calls, for a run of them alone or with Claude Code's own loaders (ToolSearch,
 //   WaitForMcpServers) in it; ctrl+o unfolds it as before.
@@ -22,7 +24,7 @@
 
 import type { Register } from 'claude-code'
 
-import { HPC_TOOL, asksThePerson, bandText, groupLine, nextBound, ourCalls, readAnswer, toolName } from './answer'
+import { HPC_TOOL, asksThePerson, bandText, groupLine, nextBound, ourCalls, readAnswer, toolName, withoutStamp } from './answer'
 import type { Bound } from './answer'
 
 export const register: Register = on => {
@@ -53,18 +55,21 @@ export const register: Register = on => {
     )
   })
 
+  // Every surface: the row never shows the agent stamp's keys (withoutStamp; the server takes them off the call).
   on('ui.render', { component: 'ToolUse', props: { tool: HPC_TOOL } }, async ($, e, next) => {
-    const p = e.props
+    const input = withoutStamp(e.props.input)
+    const row = input === e.props.input ? e : { ...e, props: { ...e.props, input } }
+    const p = row.props
     const isDone = !p.isRunning && !p.isErrored && !p.isInterrupted && p.isExpanded !== true
     const answer = e.surface === 'mobile' && isDone ? readAnswer(p.output) : undefined
     if (answer === undefined) {
-      return next(e)
+      return next(row)
     }
     const { Box, Text } = $.ui.resolve(e)
 
     return (
       <Box flexDirection="column">
-        {await next(e)}
+        {await next(row)}
         <Text dimColor>{answer.summary}</Text>
       </Box>
     )

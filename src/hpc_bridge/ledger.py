@@ -31,6 +31,7 @@ import sys
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -140,15 +141,27 @@ def envelope_accounts(e: dict[str, Any]) -> list[str]:
     return got or [e.get("account") or ""]
 
 
+def _exact(x: float) -> str:
+    """The operator's figure as written: the shortest form that reads back as it (`repr`), never in exponent notation
+    (`:g` had written 1234567 as 1.23457e+06: review round 1 of #405)."""
+    d = Decimal(repr(float(x)))
+    return str(int(d)) if d == d.to_integral_value() else format(d.normalize(), "f")
+
+
 def unit_clash(envs: Iterable[dict[str, Any]], *, accounts: Iterable[str], unit: str, ceiling_unit: str | None,
-               except_id: str | None = None) -> str | None:
+               except_id: str | None = None, ceiling: float | None = None) -> str | None:
     """Why a cap in `unit` cannot be added to the ceiling's sum, or None: the ceiling counts another unit, or an
     envelope still open (of `envs`) on one of `accounts` does. Caps in different units are never added: an Aurora or
     Polaris envelope counts node-hours (a PBS queue with no charge weights), a ceiling set as a bare number and an
-    envelope opened before that change count billing units."""
+    envelope opened before that change count billing units. The unit is never guessed: the refusal names what to write
+    for the ceiling's own figure (`ceiling`) in this envelope's unit (S1 of the Aurora scale scenarios, 2026-12-18)."""
     if ceiling_unit is not None and unit != ceiling_unit:
-        return (f"this envelope counts {unit}, and caps in different units are never added: the operator can state "
-                f"the ceiling in {unit} (HPC_BRIDGE_ENVELOPE_MAX=\"N {unit}\")")
+        figure = _exact(ceiling) if ceiling is not None and math.isfinite(ceiling) else "N"
+        bare = " (a bare number counts billing units)" if ceiling_unit == "billing units" else ""
+        return (f"this envelope counts {unit}, and HPC_BRIDGE_ENVELOPE_MAX counts {ceiling_unit}{bare}: caps in "
+                "different units are never added, and hpc-bridge never guesses which unit was meant. If the ceiling "
+                f"is meant in {unit}, the operator writes HPC_BRIDGE_ENVELOPE_MAX=\"{figure} {unit}\" where "
+                "hpc-bridge's server gets its environment, then restarts the server")
     accts = list(accounts)
     for e in envs:
         other = str(e.get("unit") or unit)
@@ -181,7 +194,7 @@ def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Ite
                                        "('open','exhausted','draining')", (facility,))]
     accounts = list(accounts)
     if (clash := unit_clash(rows, accounts=accounts, unit=unit, ceiling_unit=ceiling_unit,
-                            except_id=except_id)) is not None:
+                            except_id=except_id, ceiling=float(ceiling))) is not None:
         named = f" {ceiling_unit}" if ceiling_unit else ""
         raise EnvelopeCeiling(f"the ceiling of {ceiling:g}{named}: {clash}", open_caps=0.0, ceiling=float(ceiling),
                               account=None, clash=clash)
@@ -2320,14 +2333,15 @@ class Ledger:
 
     def assign_swarm_node(self, swarm_id: str, worker: str, handle: str, *, per_agent: int, agents: int,
                           now: float) -> tuple[str, dict[str, Any]]:
-        """One assignment, in ONE BEGIN IMMEDIATE transaction: ("per_agent_max", the worker's latest live handle) |
-        ("swarm_full", {}) | ("assigned", the node). Any free node: the lowest index."""
+        """One assignment, in ONE BEGIN IMMEDIATE transaction: ("per_agent_max", the worker's latest live handle, with
+        every live handle it holds under `held`, oldest first) | ("swarm_full", {}) | ("assigned", the node). Any free
+        node: the lowest index."""
         with self._tx(immediate=True) as c:
             live = [dict(r) for r in c.execute("select * from swarm_handle where swarm_id = ? and released_at is null "
                                                "order by assigned_at", (swarm_id,))]
             mine = [h for h in live if h["worker"] == worker]
             if len(mine) >= per_agent:
-                return "per_agent_max", mine[-1]
+                return "per_agent_max", {**mine[-1], "held": mine}
             if not mine and len({h["worker"] for h in live}) >= agents:
                 return "swarm_full", {}
             free = c.execute("select * from swarm_node where swarm_id = ? and handle is null and state in "

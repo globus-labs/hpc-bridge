@@ -14,6 +14,21 @@ export function toolName(tool: string): string {
   return tool.slice(tool.lastIndexOf('__') + 2)
 }
 
+/** The keys hpc-bridge's agent stamp writes into a call's arguments (hooks/agent_stamp.py): the server's alone. */
+const STAMP_KEYS = ['_hpcb_agent', '_hpcb_root']
+
+/**
+ * A call's input as a tool row shows it: without the agent stamp's keys. The same input when it has none (or is not
+ * an object), so a row with nothing to hide is handed on as it came.
+ */
+export function withoutStamp(input: unknown): unknown {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)
+    || !STAMP_KEYS.some(key => Object.hasOwn(input, key))) {
+    return input
+  }
+  return Object.fromEntries(Object.entries(input).filter(([key]) => !STAMP_KEYS.includes(key)))
+}
+
 /** One answer as the mod shows it: the line, the facts, and the structured fields they came from. */
 export type Answer = {
   summary: string

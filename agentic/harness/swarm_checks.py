@@ -28,7 +28,7 @@ import batch_checks as bc
 from invariants import Result, ToolCall, Trace
 
 TOOL = "open_swarm"
-# the per-agent key of the one harness whose `_meta` hpc-bridge reads (hpc_bridge.agents.AGENT_META_KEYS)
+# Antigravity's per-agent `_meta` key, one of those hpc-bridge reads (hpc_bridge.agents.META_SOURCES)
 AGENT_KEY = "antigravity.google/conversation_id"
 SWARM_ID = re.compile(r"^swm-[0-9a-f]{12}$")
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
