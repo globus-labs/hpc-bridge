@@ -828,6 +828,9 @@ async def _ladder_entry(
                 # them, for the user to confirm — "with ssh_host=" would re-read this same record (keyed on it);
                 # after a dropped details=, it opens with what failed, as a probe's proposal does
                 return _cached_refusal_proposal(app, facility, FacilityDetails(**cached), lead=lead)
+            except binding.ScratchRootError as exc:   # cached before such a root was refused: offered back as it is,
+                # saying why, for the user to spell the path out — never skipped silently for a fresh probe each connect
+                return _cached_scratch_root_proposal(app, facility, cached_details, str(exc), lead=lead)
             except Exception:  # noqa: BLE001 - stale/invalid cached config
                 entry = None
     if entry is None and registry_error is not None:
@@ -1108,6 +1111,26 @@ def _cached_refusal_proposal(
                 "without them (`proposed_details`): review it WITH THE USER (a directive they need goes back in this "
                 f"scheduler's own form), then call connect_facility({facility!r}, details=…); leave env_setup out to "
                 "keep the cached one. Nothing was started."))
+
+
+def _cached_scratch_root_proposal(
+    app: AppCtx, facility: str, cached: FacilityDetails, why: str, *, lead: str = "",
+) -> ConnectFacilityResult:
+    """A configuration cached by an earlier session whose scratch_root holds a variable the session shell would not
+    expand (`binding.ScratchRootError`, review of #410, round 3): offered back as a PROPOSAL, as it is, saying why, for
+    the user to spell the path out and confirm with details= — as `_cached_refusal_proposal` does for refused
+    scheduler_options (the store is keyed on ssh_host, so a fresh probe would only be asked for again). Nothing is
+    bound; the draft seeds `proposed_drafts`, so details= may leave env_setup out."""
+    app.proposed_facility = facility  # a run_shell meanwhile is told to finish this connect
+    app.proposed_drafts[facility] = cached
+    return ConnectFacilityResult(
+        phase="proposed_facility_details", facility=facility, proposed_details=cached,
+        notice=(lead
+                + f"the configuration cached for {facility!r} from an earlier session is no longer accepted as it is: "
+                f"{why}. This is that configuration (`proposed_details`): ask the user for the path that variable "
+                f"names on the login node, then call connect_facility({facility!r}, details=…) with scratch_root "
+                "spelled out ({user} for the login name); leave env_setup out to keep the cached one. Nothing was "
+                "started."))
 
 
 def _left_checks_note(app: AppCtx, old_eid: str | None, queued: int, left: SshLeft | None = None) -> str:

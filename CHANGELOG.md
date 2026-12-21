@@ -77,9 +77,10 @@ installed plugin only when that version changes); git tags mark releases.
   route's scratch_root and env_setup was replaced by the login name, so `$USERNAME` became `aliceNAME` → only
   `{user}`, `${USER}` and a `$USER` no name character follows are the login name (`endpoint_venv.with_user`), so an
   env_setup's `$USERNAME` is left for the shell; an SSH route's scratch_root with any other `$VAR` (`$SCRATCH`,
-  `$USERNAME`), which the session shell quotes literal — a directory named after the variable — is refused when the
-  entry or details are read, as a facility endpoint's already was (a facilities.json record holding one is probed
-  afresh). Teardown's search split `find`'s output with globbing on, so a `*` in a base's directory
+  `$USERNAME`), which the session shell quotes literal — a directory named after the variable — is refused where a
+  configuration enters: details=, the ingest, and a facilities.json record, which is offered back for the user to spell
+  the root out (no probe). An entry read back from the ledger is not checked, so a stop still reaches a block an
+  older plugin recorded with such a root. Teardown's search split `find`'s output with globbing on, so a `*` in a base's directory
   (`HPC_BRIDGE_REMOTE_VENV`) could run another directory's CLI → it runs with `set -f` (a glob in that variable's
   last part, which `find -name` reads as a pattern, is unchanged).
 

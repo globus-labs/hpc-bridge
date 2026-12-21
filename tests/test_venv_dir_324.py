@@ -20,7 +20,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from hpc_bridge import binding, connect
+from hpc_bridge import binding, connect, earlier
+from hpc_bridge.catalog import entry as entry_mod
 from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import CatalogEntry, personal_raw_problems
 from hpc_bridge.context import AppCtx
@@ -309,16 +310,74 @@ def test_only_user_itself_is_the_login_name_everywhere_a_template_is_resolved():
 
 @pytest.mark.parametrize("scratch_root", ["/scratch/$USERNAME/.hpc-bridge", "$SCRATCH/.hpc-bridge",
                                           "$HOME/$WORK/.hpc-bridge", "/scratch/${PROJECT}/.hpc-bridge"])
-def test_a_scratch_root_with_another_variable_is_refused(scratch_root):
+def test_a_scratch_root_with_another_variable_is_refused_where_it_enters(scratch_root):
     # round 2: the session shell quotes anything but a leading $HOME literal, so `$USERNAME` (main: `aliceNAME`; round 1:
-    # a directory named `$USERNAME`) or `$SCRATCH` is a wrong directory; the login name and a leading $HOME still read
-    with pytest.raises(ValidationError, match=r"scratch_root .* would not expand"):
-        CatalogEntry.model_validate({**_ssh_raw(), "compute": {**_ssh_raw()["compute"], "scratch_root": scratch_root}})
-    for fine in ("$HOME/.hpc-bridge", "${HOME}/x", "~/x", "$HOME", "/scratch/$USER/x", "/scratch/{user}/x"):
-        CatalogEntry.model_validate({**_ssh_raw(), "compute": {**_ssh_raw()["compute"], "scratch_root": fine}})
+    # a directory named `$USERNAME`) or `$SCRATCH` is a wrong directory; the login name and a leading $HOME still read.
+    # Round 3: refused where a configuration ENTERS — details= (and the facilities.json rung, below), and the ingest —
+    # never on every read of an entry (the ledger's, below)
+    assert ev.venv_dir_problem("/x") is None and entry_mod.scratch_root_problem(scratch_root) is not None
+    for fine in ("$HOME/.hpc-bridge", "${HOME}/x", "~/x", "$HOME", "/scratch/$USER/x", "/scratch/{user}/x",
+                 "/scratch/${USER}/x"):
+        assert entry_mod.scratch_root_problem(fine) is None, fine
     got = connect._details_entry(AppCtx(facility=FakeFacility(), profile=Profile()), "mine",
                                  _details(scratch_root=scratch_root))
-    assert not isinstance(got, connect._Resolved) and "would not expand" in got.notice
+    assert not isinstance(got, connect._Resolved)
+    assert got.notice.startswith(f"invalid facility details: ScratchRootError: scratch_root {scratch_root!r} uses a")
+    with pytest.raises(binding.ScratchRootError):
+        binding._entry_from_details("mine", _details(scratch_root=scratch_root))
+    # a registry row, its own or its personal block's: refused at ingest
+    row = {**_ssh_raw(), "compute": {**_ssh_raw()["compute"], "scratch_root": scratch_root}}
+    assert [p for p in entry_mod.scratch_root_raw_problems(row) if p.startswith("compute.scratch_root")]
+    two = _two({"scratch_root": scratch_root})
+    assert [p for p in entry_mod.scratch_root_raw_problems(two) if p.startswith("personal.compute.scratch_root")]
+    assert entry_mod.scratch_root_raw_problems(_ssh_raw()) == entry_mod.scratch_root_raw_problems(_two()) == []
+
+
+# what bfab500a's `_entry_from_details` recorded in the ledger for a brought cluster whose details= scratch_root held
+# `$SCRATCH` (the review's probe, round 3; synthetic)
+_MAIN_BYO_ENTRY = (
+    '{"id":"mine","facility_key":"session","facility":"mine","description":"session-local facility (user-supplied, not '
+    'catalogued)","display_name":"hpc-bridge-login-example-edu","compute_mep_uuid":null,"transfer_endpoint_uuid":null,'
+    '"ssh_host":"login.example.edu","auth_method":"ssh-key","allocation":null,"account_required":false,"account_hint":'
+    'null,"compute":{"scheduler":"pbs","interface":"eth0","env_setup":"module load x","scratch_root":"$SCRATCH/'
+    '.hpc-bridge","endpoint_name":"hpc-bridge-login-example-edu","amqp_port":443,"worker_version":"manager",'
+    '"scheduler_options":null,"node_proxy":null,"node_exchange":null,"key_map":{},"worker_env":null},"defaults":'
+    '{"partition":"debug","walltime":"00:30:00","max_workers_per_node":2,"nodes_per_block":1,"cpus_per_node":null,'
+    '"select_options":null,"exclusive":null,"gpus_per_node":null,"init_blocks":0,"max_blocks":1,'
+    '"available_accelerators":null,"extra":null,"partitions":null,"quick_partition":null,"allocation_units":null},'
+    '"provenance":"session","last_validated":"2026-12-21","verification":null,"personal":null}')
+
+
+async def test_a_cold_stop_still_reaches_a_block_an_older_plugin_recorded_with_such_a_scratch_root(monkeypatch):
+    # round 3, R3-F1: the check ran on every read, so `earlier._facility` could not rebuild the facility from the
+    # ledger's record ("Spend is NOT confirmed stopped") and `_of_session` left the record out of the spend question
+    sentinel = object()
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: sentinel)
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    fac, entry, why = await earlier._facility(app, [{"entry": _MAIN_BYO_ENTRY, "facility": "mine"}])
+    assert fac is sentinel and why is None and entry.compute.scratch_root == "$SCRATCH/.hpc-bridge"
+    app.bound_entry = entry
+    assert earlier._of_session(app, {"entry": _MAIN_BYO_ENTRY}) is True
+
+
+async def test_a_cached_record_with_such_a_scratch_root_is_offered_back_not_probed_silently(monkeypatch):
+    # round 3, P-R3-1: the facilities.json rung skipped the record without a word and probed afresh on every connect;
+    # it is offered back, saying why, as a refused scheduler_options line is (`_cached_refusal_proposal`)
+    from hpc_bridge import server
+    from tests.test_failed_details import GOOD, HOST, World, _app
+
+    w, app = World(monkeypatch), _app()
+    store = binding._facility_store()
+    store.put(HOST, {**_details(ssh_host=HOST, env_setup=GOOD).model_dump(mode="json"),
+                     "scratch_root": "$SCRATCH/.hpc-bridge"})
+    offer = await server._connect_facility(app, "byo", ssh_host=HOST)
+    assert offer.phase == "proposed_facility_details" and w.probed == [] and w.brought_up == []
+    assert offer.proposed_details.scratch_root == "$SCRATCH/.hpc-bridge" and app.proposed_drafts["byo"] is not None
+    assert "no longer accepted as it is: scratch_root '$SCRATCH/.hpc-bridge' uses a variable" in offer.notice
+    assert "with scratch_root spelled out" in offer.notice and "Nothing was started." in offer.notice
+    fixed = offer.proposed_details.model_copy(update={"env_setup": None, "scratch_root": "/scratch/{user}/.hpc-bridge"})
+    up = await server._connect_facility(app, "byo", details=fixed)
+    assert up.phase == "needs_account" and w.brought_up == [GOOD]
 
 
 def test_a_colon_in_venv_dir_is_refused_it_would_split_the_lines_path(tmp_path):

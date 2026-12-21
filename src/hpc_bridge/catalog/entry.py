@@ -720,6 +720,35 @@ def worker_env_problems(compute: Compute, mep_uuid: str | None = None) -> list[s
     return problems
 
 
+def scratch_root_problem(scratch_root: str) -> str | None:
+    """Why an SSH route's `scratch_root` would not land where it reads, or None. The session shell expands only a
+    leading $HOME (or ${HOME}/, ~/), and the client puts the login name in for {user}/$USER/${USER}; any other `$VAR`
+    (`$SCRATCH`, `$USERNAME`) is quoted literal — a directory named after the variable (review of #410, round 2).
+    Checked where a configuration ENTERS (`binding._entry_from_written` for details= and the facilities.json rung;
+    `scratch_root_raw_problems` at ingest), never on every read: a block an older plugin recorded in the ledger with
+    such a root must stay reachable by a stop (round 3). A facility endpoint's top level is held to more
+    (`_reachable`)."""
+    rest = re.sub(r"^(?:\$HOME|\$\{HOME\}|~)(?=/|$)", "", with_user(scratch_root, "u"))
+    if "$" not in rest:
+        return None
+    return (f"scratch_root {scratch_root!r} uses a variable the session shell would not expand: only a leading $HOME "
+            "(or ${HOME}/, ~/) and the login name ({user}, $USER, ${USER}) are read — any other $VARIABLE would become "
+            "a directory of that literal name; spell the path out")
+
+
+def scratch_root_raw_problems(row: Any) -> list[str]:
+    """The curator's check of a seed row's scratch_roots — its own compute's and its `personal:` block's
+    (`scratch_root_problem`): a registry entry enters at ingest."""
+    if not isinstance(row, dict):
+        return []
+    blocks = [("compute", row.get("compute"))]
+    if isinstance(row.get("personal"), dict):
+        blocks.append(("personal.compute", row["personal"].get("compute")))
+    return [f"{where}.{why}" for where, block in blocks
+            if isinstance(block, dict) and isinstance(block.get("scratch_root"), str)
+            and (why := scratch_root_problem(block["scratch_root"]))]
+
+
 class Compute(BaseModel):
     """Machine-invariant facts the plugin PINS — the user/agent cannot override these.
 
@@ -737,19 +766,6 @@ class Compute(BaseModel):
     # templated, as scratch_root. None: `$HOME/hpc-bridge`. For a home too small for a venv (#324: TAMU ACES allows
     # 10,000 files in /home). HPC_BRIDGE_REMOTE_VENV still overrides it for a process.
     venv_dir: str | None = None
-
-    @field_validator("scratch_root")
-    @classmethod
-    def _scratch_root_reads_as_written(cls, v: str) -> str:
-        # The session shell expands only a leading $HOME (or ${HOME}/, ~/), and the client puts the login name in for
-        # {user}/$USER/${USER}; any other `$VAR` (`$SCRATCH`, `$USERNAME`) is quoted literal — a directory named after
-        # the variable (review of #410, round 2). A facility endpoint's top level is held to more (`_reachable`).
-        rest = re.sub(r"^(?:\$HOME|\$\{HOME\}|~)(?=/|$)", "", with_user(v, "u"))
-        if "$" in rest:
-            raise ValueError(f"scratch_root {v!r} uses a variable the session shell would not expand: only a leading "
-                             "$HOME (or ~/) and the login name ({user}, $USER) are read — any other $VARIABLE would "
-                             "become a directory of that literal name; spell the path out")
-        return v
 
     @field_validator("venv_dir")
     @classmethod
