@@ -100,6 +100,7 @@ _SLOW_UV = _UV.replace(
 )
 
 
+@pytest.mark.slow
 def test_two_installs_of_other_builds_at_once_never_leave_venv_without_its_python(tmp_path, monkeypatch):
     """The reviewer's R3: the lock gave way (`flock -w` timed out: the login shape never kills the first install), so
     install B runs while A still builds. B's prune must leave A's build in progress alone, and whichever finishes, the

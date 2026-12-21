@@ -372,6 +372,7 @@ def test_remaining_walltime_end_time_cached(tmp_path):
     assert r4 is not None and r4.remaining_s is None and calls.read_text() == before
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_wrapper_caps_output_and_times_out_itself(tmp_path):
     """(Phase-1 scope beyond §10's list: the output cap and the wrapper's own timeout.) Each stream is capped at the
@@ -1770,6 +1771,7 @@ def test_a_dead_holder_recorded_under_another_hostname_is_taken_over(tmp_path):
         live.wait()
 
 
+@pytest.mark.slow
 async def test_wait_s_waits_when_nothing_changes():
     """L8. status(wait_s) waits for something to change — a row settling, the phase — or until wait_s is up; a pass
     that changed nothing does not end it."""
@@ -1881,6 +1883,7 @@ _ADVERSARIAL_VALUES = ["$(touch {m})", "`touch {m}`", ";touch {m};", "a[$(touch 
                        "'); __import__('os').system('touch {m}'); ('", "x\ntouch {m}", "$'\\x41'"]
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("template", _ALLOWED_TEMPLATES)
 def test_a_template_it_allows_keeps_every_value_data(tmp_path, template):
@@ -2151,6 +2154,7 @@ async def test_a_tool_calls_pass_never_starts_the_next_block_switch():
 
 # 5. The wrapper's bounded wait keeps the tails.
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_the_result_keeps_the_output_tail_when_a_leftover_child_ignores_term(tmp_path):
     from hpc_bridge.row_engine import parse_result, task_script
@@ -2165,6 +2169,7 @@ def test_the_result_keeps_the_output_tail_when_a_leftover_child_ignores_term(tmp
     assert rep.tail == "started\n" and rep.stderr_tail == "oops\n", (rep.tail, rep.stderr_tail)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None or shutil.which("perl") is None, reason="needs bash and perl")
 def test_the_result_keeps_the_output_tail_when_a_setsid_child_holds_the_stream(tmp_path):
     """5. A child that left the command's process group (setsid) still holds stdout: the wrapper ends in bounded time,

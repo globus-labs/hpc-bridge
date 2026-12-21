@@ -175,6 +175,7 @@ async def test_pin_b_the_handoffs_own_release_confirmed_ends_it(world, monkeypat
     assert again.status != "needs_confirmation" and again.handoffs == [], again
 
 
+@pytest.mark.slow
 async def test_red_b_the_handoffs_step_keeps_its_share_of_the_budget(world, monkeypatch):  # noqa: F811
     app = world.app
     hid = _a_handoff(CAMP_EID)
@@ -218,6 +219,7 @@ async def _cold(monkeypatch, *, setup_s: float, slow_s: float = 0.0):
     return s2, sent
 
 
+@pytest.mark.slow
 async def test_red_c_a_cold_stops_budget_starts_after_its_setup(monkeypatch):
     budget = _small_budget(monkeypatch)
     monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 6.0, raising=False)

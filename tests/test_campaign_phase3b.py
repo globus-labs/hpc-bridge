@@ -518,6 +518,7 @@ async def test_abort_is_refused_by_name_and_changes_nothing(tmp_path, monkeypatc
     assert led.retired(str(app.state.endpoint_id), led.campaign(cid)["uec_hash"]) is None
 
 
+@pytest.mark.slow
 async def test_drain_is_draining_never_down_and_names_each_block_seen(tmp_path, monkeypatch):
     """Red on main (the campaign cannot be opened there). After its rows came back, a drain on a facility endpoint is
     `draining` — final: never `down` (nothing reads its scheduler), never "call cancel again" — and names each block

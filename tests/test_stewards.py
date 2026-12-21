@@ -761,6 +761,7 @@ def _run(on, path: Path, mode: str, *, installed: bool = True) -> tuple[subproce
     return p, time.monotonic() - t0
 
 
+@pytest.mark.slow
 async def test_job_sh_waits_for_a_registered_steward_to_report_the_exit(on):
     path, _ = await _frozen(on, "sleep 1; echo payload-ran > out.txt; exit 3")   # the steward is up by then
     p, took = _run(on, path, "up")
@@ -785,12 +786,25 @@ async def test_job_sh_runs_the_payload_where_the_node_program_is_not_installed(o
     assert not (on.home / "steward.argv").exists()
 
 
-async def test_job_sh_waits_at_most_15_s_for_a_steward_that_never_reports(on):
+WAIT_S = 2   # the tests' bound for job.sh's wait for a steward's report (the product's: jobs.STEWARD_WAIT_S, 15 s)
+
+
+def _short_wait(monkeypatch) -> None:
+    """job.sh's wait for a steward that never reports, bounded at WAIT_S instead of 15 s: the bound is written into the
+    script when it is rendered (jobs.steward_lines), so the script waits the same way, only shorter. It is read by
+    `date +%s`, whole seconds: the wait ends between WAIT_S - 1 and WAIT_S seconds after it began."""
+    assert jobs.STEWARD_WAIT_S == 15                                      # the product's own bound, unchanged
+    monkeypatch.setattr(jobs, "STEWARD_WAIT_S", WAIT_S)
+
+
+@pytest.mark.slow
+async def test_job_sh_waits_at_most_15_s_for_a_steward_that_never_reports(on, monkeypatch):
+    _short_wait(monkeypatch)
     path, _ = await _frozen(on, "sleep 1; exit 7")
     try:
         p, took = _run(on, path, "hang")
         waited = took - 1.0                                               # the payload's own second
-        assert p.returncode == 7 and 13.9 < waited < jobs.STEWARD_WAIT_S + 1.0, took   # the clock's bound
+        assert p.returncode == 7 and WAIT_S - 1.1 < waited < WAIT_S + 1.0, took   # the clock's bound
     finally:   # a real steward dies with its script (PDEATHSIG); the stand-in is ended here
         pid = path.parent / "steward.pid"
         if pid.exists():
@@ -834,12 +848,14 @@ async def test_a_cancel_waits_for_the_stewards_report_then_job_sh_dies_of_the_si
     assert (d / "steward.reported").exists() and 0.9 < took < 5, took    # …and job.sh outlived its report
 
 
-async def test_a_cancel_waits_at_most_15_s_for_a_steward_that_never_reports(on):
+@pytest.mark.slow
+async def test_a_cancel_waits_at_most_15_s_for_a_steward_that_never_reports(on, monkeypatch):
+    _short_wait(monkeypatch)
     path, _ = await _frozen(on, "echo $$ > payload.started; sleep 30")
     try:
         p, took = _cancelled(on, path, "termhang")
         assert p.returncode == -15 and (path.parent / "steward.term").exists()
-        assert 13.9 < took < jobs.STEWARD_WAIT_S + 1.5, took             # inside Slurm's KillWait (30 s by default)
+        assert WAIT_S - 1.1 < took < WAIT_S + 1.5, took                   # inside Slurm's KillWait (30 s by default)
     finally:
         pid = path.parent / "steward.pid"
         if pid.exists():
@@ -1037,6 +1053,7 @@ async def test_a_backlog_from_a_steward_that_does_not_answer_never_reads_as_runn
     assert not re.search(r"\b(down|lost|ended|dead|gone)\b", said, re.I), said
 
 
+@pytest.mark.slow
 async def test_a_status_call_that_hangs_is_cut_at_3_s(on):
     assert stewards.ASK_S == 3.0
     box = await _placed(on)
@@ -1365,6 +1382,7 @@ async def test_a_live_answer_that_says_the_payload_exited_or_is_ending_never_rea
 
 # ---- one budget per call ------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_close_ended_holds_its_budget_when_a_terminate_hangs(on, monkeypatch):
     from tests.swarm_world import _ProcessClient
 
@@ -1381,6 +1399,7 @@ async def test_close_ended_holds_its_budget_when_a_terminate_hangs(on, monkeypat
     assert _box(on, out.job.job_id)["closed_at"] is None                # left for the next sweep
 
 
+@pytest.mark.slow
 async def test_close_ended_holds_its_budget_with_a_slow_login_refresh(on, monkeypatch):
     from tests.swarm_world import _ProcessClient
 
@@ -1398,6 +1417,7 @@ async def test_close_ended_holds_its_budget_with_a_slow_login_refresh(on, monkey
     assert time.monotonic() - t0 < 2.5
 
 
+@pytest.mark.slow
 async def test_status_with_a_hanging_exchange_stays_within_the_stewards_budget(on, monkeypatch):
     """The read hangs and the steward's status() never answers: status spends STATUS_S (6 s) on its steward, at most."""
     from tests.swarm_world import _ProcessClient

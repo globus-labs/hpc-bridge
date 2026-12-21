@@ -199,6 +199,7 @@ def test_the_command_finds_the_checks_user_endpoint_stopped_for_good(tmp_path, n
     assert "too recent" in _verdict(out, cell, 207612534, 20.0).why
 
 
+@pytest.mark.slow
 @needs_posix_shell
 @pytest.mark.real_gap
 def test_a_revival_between_the_two_samples_is_no_evidence(tmp_path):
@@ -232,6 +233,7 @@ def test_a_revival_between_the_two_samples_is_no_evidence(tmp_path):
     assert not ev.lost and "changed while hpc-bridge looked" in ev.why
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_the_managers_own_log_must_show_the_stop_and_nothing_after_it(tmp_path):
     from hpc_bridge import scheduler_ops
@@ -324,6 +326,7 @@ def test_another_runs_stand_in_on_this_machine_is_not_counted_as_this_runs_user_
     assert _verdict(out, cell, 5, taken).lost
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_the_command_reads_no_evidence_from_a_log_that_is_not_settled(tmp_path):
     from hpc_bridge import scheduler_ops
@@ -761,6 +764,7 @@ async def test_a_rejected_submission_whose_check_was_lost_says_nothing_was_creat
                                "zero-SSH).")
 
 
+@pytest.mark.slow
 @needs_posix_shell
 async def test_a_check_whose_user_endpoint_is_alive_or_unsettled_keeps_the_stop_draining(monkeypatch, tmp_path):
     from hpc_bridge.server import _stop_endpoint
@@ -1059,6 +1063,7 @@ async def test_provision_and_adopt_know_the_compute_init_blocks():
     assert fac.compute_init_blocks is None
 
 
+@pytest.mark.slow
 @needs_posix_shell
 def test_a_rotated_manager_log_is_read_through_its_rotation(tmp_path):
     # globus-compute-endpoint rotates its log at 100 MB, keeping one copy: the current file then lacks `Core Endpoint

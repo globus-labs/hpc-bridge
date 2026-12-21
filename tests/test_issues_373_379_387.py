@@ -269,6 +269,7 @@ async def _settle(app) -> None:
     await asyncio.sleep(max(1.5 * BASE, 0.7))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("answer_s", [8.4, 9.6])
 async def test_379_a_login_node_answering_just_past_the_wait_is_warm_from_the_third_call_and_stays_warm(
         monkeypatch, answer_s):
@@ -288,6 +289,7 @@ async def test_379_a_login_node_answering_just_past_the_wait_is_warm_from_the_th
     assert len(app.checks) == 6, len(app.checks)          # one check a call: none waited on twice
 
 
+@pytest.mark.slow
 async def test_379_a_reconnect_to_the_same_loaded_login_node_keeps_the_wait_its_checks_learnt(monkeypatch):
     """The issue's agent called connect_facility again and again. Each connect re-binds and builds new runners, and
     on main the new login runner started from nothing: its check waited the base 8 s and missed on this node. That
@@ -410,6 +412,7 @@ def _next_workers_start_slowly(app, start_s: float) -> None:
     app.runner_factory = factory
 
 
+@pytest.mark.slow
 async def test_391_f1_a_repair_restart_carries_no_proof_from_before_it(monkeypatch):
     """F1 (a regression against main): `_repair_broken_env` restarts the endpoint's manager on the same endpoint id and
     marks every runner stale. The login runner rebuilt after it had been given the OLD runner's proof of life, so its
@@ -465,6 +468,7 @@ async def test_391_p1_a_fresh_start_is_stamped_before_anything_after_it_can_rais
     assert "fake-eid" not in app.check_learning
 
 
+@pytest.mark.slow
 async def test_391_f2_a_sleep_then_a_connect_carries_no_proof_of_before_the_sleep(monkeypatch):
     """F2: after a host sleep `note_wake` renews the login runner, so its next answer is not learnt (`_skip_gen`). A
     connect's re-bind then retired it and carried its pre-sleep proof — monotonic time does not count the sleep — into
@@ -502,6 +506,7 @@ def test_391_f2_note_wake_voids_every_kept_proof_and_keeps_the_waits(monkeypatch
     assert {k: _parts(t) for k, t in app.check_learning.items()} == {"a": (0.7, None), "b": (None, None)}
 
 
+@pytest.mark.slow
 async def test_391_f2_control_the_renewed_runner_itself_still_skips_its_first_answer(monkeypatch):
     """Control (passes on a6f7cbad too): with no re-bind, the renewed runner's first answer after the wake is not
     learnt — the guard F2's carry had bypassed."""
@@ -519,6 +524,7 @@ async def test_391_f2_control_the_renewed_runner_itself_still_skips_its_first_an
     assert old.check_wait(BASE) < 1.4 * START, old.check_wait(BASE)
 
 
+@pytest.mark.slow
 async def test_391_f3_a_rebind_with_another_login_config_carries_no_proof_of_the_other_worker(monkeypatch):
     """F3: details= (partition, interface, walltime, …) reach the login shape's config through the facility's
     template defaults. Another config is another user endpoint on the same endpoint id: a new worker, which must start.
@@ -544,6 +550,7 @@ async def test_391_f3_a_rebind_with_another_login_config_carries_no_proof_of_the
     assert new.check_wait(BASE) < 1.4 * START, new.check_wait(BASE)
 
 
+@pytest.mark.slow
 async def test_391_p2_a_teardown_forgets_the_endpoints_login_learning(monkeypatch):
     """P2: teardown deletes the endpoint and its user endpoints; what its login node's worker taught goes with it, as
     its checks and `ssh_left` do (server._finish_teardown) — even what the teardown's own drop of the shapes kept."""
@@ -566,6 +573,7 @@ async def test_391_p2_a_teardown_forgets_the_endpoints_login_learning(monkeypatc
 
 # ---- review round 2 of #391 ---------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_391_c1_a_repair_whose_caller_was_cancelled_then_a_rebind_carries_no_proof_from_before_it(monkeypatch):
     """C1: the repair runs in a task of its own. Its caller is cancelled (an MCP client's timeout) and the repair goes
     on to restart the manager. A connect then re-binds before any check reads the task: `_drop_all_shapes` ->

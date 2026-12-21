@@ -257,6 +257,7 @@ async def test_f6_a_concurrent_stop_clears_anothers_keep_scope(tmp_path, monkeyp
 
 # ---- F7 (review item 7): the handoff's extra read is inside the stop's one budget --------------------------------------
 
+@pytest.mark.slow
 async def test_cancel_stays_within_the_stops_one_budget(tmp_path, monkeypatch):
     app, _sched, _mine, _loam, _out = await _ssh_with_handoff(tmp_path)
     monkeypatch.setattr(server, "STOP_BUDGET_S", 4.0)

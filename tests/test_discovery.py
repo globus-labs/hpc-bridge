@@ -491,6 +491,7 @@ def test_a_decorated_module_name_is_proposed_as_one_bash_can_load(listing, loads
     assert subprocess.run(["bash", "-n", "-c", draft.env_setup], capture_output=True).returncode == 0
 
 
+@pytest.mark.slow
 def test_the_probe_stops_starting_capped_steps_inside_its_ssh_bound(tmp_path, monkeypatch):
     # code review 2026-12, slice 4 E1: the capped steps alone could outlast the probe's ssh bound, which then lost
     # every fact. Past its deadline no capped step starts; on Slurm no PBS command runs (slurm-torque wrappers).
@@ -504,6 +505,7 @@ def test_the_probe_stops_starting_capped_steps_inside_its_ssh_bound(tmp_path, mo
     assert "SCHED=slurm" in out and "SKIPPED=sbatch --test-only" in out.splitlines()
 
 
+@pytest.mark.slow
 def test_a_slow_site_says_which_facts_the_probe_ran_out_of_time_for(tmp_path, monkeypatch):
     # review round 2: past the deadline every capped step returned 124 with no output. A slow `module -t avail` lost
     # SELECT_TYPE, PDETAIL and QOS without a word, and the one note blamed `sbatch --test-only`, which never ran.

@@ -364,6 +364,7 @@ async def test_a_held_read_says_its_age_and_is_never_what_a_stop_left(monkeypatc
     assert "What the stop leaves on the login node: not read" in st.notice
 
 
+@pytest.mark.slow
 def test_a_hung_process_table_says_nothing_rather_than_zero(tmp_path, monkeypatch):
     # review round 2, P1: the read's `ps` had no cap. It is capped now (READS_S), and a read that fails or is cut prints
     # no line at all — never "no process" on a node it could not read

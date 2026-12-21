@@ -39,6 +39,7 @@ async def _looping(app, out):
     await asyncio.sleep(0.05)
 
 
+@pytest.mark.slow
 async def test_B_wait_s_is_not_ended_by_rows_that_complete():
     """Red before: the first row that completed ended the wait (one agent turn per row)."""
     from hpc_bridge import server
@@ -469,6 +470,7 @@ def test_r2_fairness_order_is_the_same_for_every_reader_and_two_waiters_never_de
     assert got_c + got_w > 0, "10 rounds, both batches backlogged with free slots in every view, nothing admitted"
 
 
+@pytest.mark.slow
 def test_r2_the_wrapper_holds_its_worker_no_longer_than_its_own_arithmetic_says(tmp_path):
     """The worker is free task_walltime_s + WRAPPER_TAIL_S after the task starts, by the wrapper's own arithmetic: the
     watcher's poll, the kill grace twice (the watcher's TERM->KILL wait, the cleanup's) and the reader grace twice. A
@@ -651,6 +653,7 @@ def test_D_the_meter_reads_an_exit_code_only_from_an_ended_job_that_carries_one(
     assert meter.job_reading(job, meter.parse_slurm(_sacct(row, squeue=live))).exit_code == want
 
 
+@pytest.mark.slow
 async def test_D_an_adopted_job_reports_no_exit_code_while_running_or_once_cancelled(world):
     """Red before: an adopted hand sbatch read exit_code 0 while RUNNING and after CANCELLED (sacct's 0:0)."""
     from hpc_bridge import server

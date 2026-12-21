@@ -2215,6 +2215,7 @@ def test_a_push_that_needs_authentication_fails_fast_and_says_how_to_publish_lat
     assert f"python -m live.run --apply {saved} --push" in printed
 
 
+@pytest.mark.slow
 @SWEEP
 def test_retire_removes_a_route_or_a_facility_on_purpose_and_dry_run_says_what(git_world, tmp_path, capsys):
     """The one way a route or a facility leaves the branch (review round 3, item 2): its results and its document go,
@@ -2261,6 +2262,7 @@ def test_retire_removes_a_route_or_a_facility_on_purpose_and_dry_run_says_what(g
         assert run.main(w["args"] + ["--retire", unknown], ask=lambda p: "", clock=lambda: NOW) == 2, unknown
 
 
+@pytest.mark.slow
 @SWEEP
 def test_every_run_lists_the_saved_sweeps_origin_does_not_have_with_the_command_for_each(git_world, capsys):
     """Review round 3, item 6: a sweep set aside (run without --push) is easy to lose. Every run ends by listing each
@@ -2295,6 +2297,7 @@ def test_an_older_sweep_applied_after_a_newer_one_changes_nothing(git_world):
     assert pushed["routes"]["facility"]["connects"]["sweep"] == "2026-12-11T11:30:00Z"
 
 
+@pytest.mark.slow
 @SWEEP
 def test_a_sweep_commits_on_top_of_whatever_origin_has_and_never_forces(git_world, tmp_path, capsys):
     """Origin is the source of truth (round 2, item 3): the daily re-colour (or another sweep) pushed meanwhile, and
@@ -3937,6 +3940,7 @@ def test_each_facility_runs_in_a_worker_process_of_its_own_at_most_jobs_at_once(
     assert not (root / "work").exists() or not any((root / "work").iterdir())   # the hand-over files removed
 
 
+@pytest.mark.slow
 @SWEEP
 def test_jobs_1_runs_the_facilities_one_after_another(process_world, monkeypatch):
     w = process_world

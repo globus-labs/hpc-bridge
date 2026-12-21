@@ -204,6 +204,7 @@ def test_a_running_steward_keeps_its_own_builds_files_after_a_switch(tmp_path):
 
 # ---- 2. the breaker counts only the exchange's own failure, in a row ---------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_mailbox_call_cut_short_by_the_placements_budget_counts_nothing(on, monkeypatch):  # noqa: F811
     """The reviewer's repro, turned around: a healthy exchange (0.8 s a mailbox), a slow login shape whose credential
     write takes 0.75 of the placement's budget, so the mailbox call gets what is left and times out. Those are the
@@ -230,6 +231,7 @@ async def test_a_mailbox_call_cut_short_by_the_placements_budget_counts_nothing(
     assert got.mailbox is not None and stewards.local(on.app).exchange_failures == 0, got
 
 
+@pytest.mark.slow
 async def test_a_placement_whose_own_budget_ends_at_the_mailbox_counts_nothing(on, monkeypatch):  # noqa: F811
     """An exchange that hangs, but a placement budget shorter than CALL_TIMEOUT_S: every mailbox call is cut by the
     placement's own time, never given its whole call — so nothing is counted, and every placement still tries."""

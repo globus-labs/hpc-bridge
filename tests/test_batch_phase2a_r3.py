@@ -141,6 +141,7 @@ async def test_a_terminal_job_after_the_command_ended_is_not_adopted(world):
 
 
 # review r3 F3: a loop of > 100 hand submits — none is ever cancelled; what one call cannot read the next call adopts
+@pytest.mark.slow
 async def test_a_loop_of_hand_submits_cancels_none_and_the_next_call_adopts_the_rest(world):
     from hpc_bridge import batch, server
 

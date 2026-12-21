@@ -447,6 +447,7 @@ def _log(job: Path) -> str:
     return p.read_text() if p.exists() else ""
 
 
+@pytest.mark.slow
 async def test_the_shipped_sampler_samples_beside_its_steward_and_ends_with_its_job(tmp_path):
     ex = TapExchange()
     url = await ex.start()
@@ -507,6 +508,7 @@ async def test_the_shipped_sampler_samples_beside_its_steward_and_ends_with_its_
         await _close(proc, (maker, reader), ex)
 
 
+@pytest.mark.slow
 async def test_the_shipped_sampler_ends_once_its_steward_has_been_silent(tmp_path):
     ex = TapExchange()
     url = await ex.start()

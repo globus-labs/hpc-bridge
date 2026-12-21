@@ -388,6 +388,7 @@ async def test_a_swarm_lasts_at_most_47_hours_the_life_of_the_token_minted_at_it
 
 # ---- 6. the counterpart's calls run off its event loop ----------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_renewal_is_answered_while_a_long_poll_waits(tmp_path):
     from hpc_bridge import counterpart
 

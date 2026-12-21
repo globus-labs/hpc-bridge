@@ -1402,6 +1402,7 @@ async def test_a_silent_counterpart_is_a_bounded_failure_and_its_node_reads_lost
 # 7. Leases, the dead-man switch, the coordinator-gone rule, takeover, reconcile, roles across processes
 # ================================================================================================================
 
+@pytest.mark.slow
 async def test_the_owner_renews_every_counterpart_and_none_fires_while_it_does(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
@@ -1533,6 +1534,7 @@ async def test_a_second_processs_open_leaves_the_counterparts_to_the_swarms_owne
     assert sorted(n.state for n in st.swarm.nodes) == ["free"] * 4, st.swarm.nodes
 
 
+@pytest.mark.slow
 async def test_when_the_owner_dies_mid_simulation_another_process_takes_over_on_its_loop(tmp_path, monkeypatch):
     # stage B round 1: the loop as production runs it (started by B's own swarm call), never a tick by hand; B never
     # sees A's mailbox (a process's own), so what it knows of the counterparts is the ledger's and the job dir's
@@ -1606,6 +1608,7 @@ async def test_reconcile_cancels_an_expired_swarms_job_by_its_id_only(tmp_path, 
             n.act("reset", {})
 
 
+@pytest.mark.slow
 async def test_reconcile_adopts_a_live_swarm_asking_its_counterparts_at_once(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
     from tests.swarm_world import new_server
@@ -1830,6 +1833,7 @@ async def test_drain_checkpoints_every_command_admits_nothing_then_ends_the_job(
     assert final.status == "down", final
 
 
+@pytest.mark.slow
 async def test_a_stop_asks_first_names_the_swarm_and_changes_nothing(tmp_path, monkeypatch):
     from hpc_bridge import server
 
@@ -1895,6 +1899,7 @@ async def test_every_billed_node_hour_is_busy_held_or_free_per_node_and_per_work
         n.act("reset", {})
 
 
+@pytest.mark.slow
 async def test_a_node_whose_counterpart_never_came_up_or_went_silent_is_still_billed_in_full(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes, swarm_sched
 

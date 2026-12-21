@@ -164,6 +164,7 @@ def _run_page_js(payload: dict, probe: str) -> dict:
     return json.loads(p.stdout)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
 def test_the_rows_are_ordered_by_waste_so_far(tmp_path):
     demo = _demo_module()
@@ -182,6 +183,7 @@ def test_the_rows_are_ordered_by_waste_so_far(tmp_path):
     assert {r["ref"] for r in got[4:8]} >= {refs["260"], refs["190"], refs["a3"]}   # OOM, memory, silent next
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
 def test_a_silent_node_reads_no_report_never_failed_and_a_gap_is_a_gap(tmp_path):
     demo = _demo_module()
@@ -210,6 +212,7 @@ def test_a_silent_node_reads_no_report_never_failed_and_a_gap_is_a_gap(tmp_path)
 
 # ---- scale ----------------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 def test_the_600_node_demo_page_builds_in_reasonable_time_and_size(tmp_path):
     demo = _demo_module()
     t0 = time.monotonic()

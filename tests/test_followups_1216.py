@@ -142,6 +142,7 @@ def test_b_the_fixture_is_past_the_cut(tmp_path):
     assert not any(p.is_symlink() for p in node.iterdir())
 
 
+@pytest.mark.slow
 @_NEEDS_BASH
 async def test_b_an_adoptions_read_of_many_pbs_jobs_comes_back_whole_through_the_cut(pbs, tmp_path, monkeypatch):  # noqa: F811
     """BEFORE: READ_BATCH pretty-printed `qstat -f -F json`, ~80 lines a job — past ~26 jobs the SDK's cut took the

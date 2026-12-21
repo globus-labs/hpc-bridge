@@ -144,6 +144,7 @@ echo "Security violation: Requested utility \\`${{0##*/}}\\` does not match exec
 exit 1"""
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("sleep", ["host", "multicall"])
 def test_f3_the_result_says_when_a_row_ran_srun_steps(tmp_path, monkeypatch, sleep):
     """A row's srun step runs on CPUs Slurm picks within the block, not on the row's slot, and outside its memory
@@ -179,6 +180,7 @@ def _judged(rep, cores: int) -> list[str]:
 _BUSY = 'timeout {s} sh -c "while :; do :; done"'
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_PY3 is None or shutil.which("timeout") is None, reason="needs python3 and timeout")
 def test_f1_the_pilots_own_shape_is_not_over_its_cores(tmp_path):
     """Anvil: the pilot measured 2 cores, the user accepted, and the rows at 2 cores — 2 busy loops, a sleeping
@@ -218,6 +220,7 @@ def test_f2_a_row_growing_fast_is_killed_near_its_limit_not_a_second_later(tmp_p
     assert rep.peak_rss_kb < 200 * 1024, f"killed at {rep.peak_rss_kb // 1024} MB on a 100 MB slot"
 
 
+@pytest.mark.slow
 def test_f2_the_watchers_cost_stays_small(tmp_path):
     """The faster sampling of a young row costs a few samples more, once: over a 5 s row with a memory limit the whole
     wrapper — its watcher, the stream readers, the claim — stays a small share of one CPU (measured: the row itself

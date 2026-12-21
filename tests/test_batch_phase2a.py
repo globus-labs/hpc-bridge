@@ -590,6 +590,7 @@ async def test_stop_jobs_cancel_ends_them_closes_the_envelope_and_is_down_only_o
     assert again.phase == "needs_confirmation" and again.envelope.envelope_id != job.envelope.envelope_id, again
 
 
+@pytest.mark.slow
 async def test_stop_jobs_keep_releases_the_blocks_leaves_the_jobs_and_is_never_down(world):
     from hpc_bridge import server
 

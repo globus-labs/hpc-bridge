@@ -301,6 +301,7 @@ def test_e6_a_quiet_failing_row_carries_no_wrapper_noise(tmp_path, command):
     assert err.read_text() == "", err.read_text()
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_e6_bashs_own_words_at_the_launch_still_reach_the_result(tmp_path):
     """The launch's stderr is set aside for bash's job-control chatter (E6's noise, kept out), but bash's own words

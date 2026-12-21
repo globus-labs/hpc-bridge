@@ -553,6 +553,7 @@ def test_an_ssh_endpoint_builds_on_its_login_node_and_a_facility_endpoint_takes_
 
 # ---- 3. the build, its check, its marker (bash, the uv stub) ----------------------------------------------------------
 
+@pytest.mark.slow
 def test_two_login_builds_at_once_leave_one_env_and_nothing_else(tmp_path):
     """Two servers (or two calls) building one env at once: correctness is the rename (the endpoint venv's rule) — of
     two builds one claims the path and the other uses it; where the node has `flock` the second waits instead."""

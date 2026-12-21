@@ -337,6 +337,7 @@ async def test_r2e_a_partition_switch_after_a_derived_block_does_not_carry_its_w
 
 # ==== 5. the mkdir fallback: a claim names the wrapper and the command; released only while it is this row's ==========
 
+@pytest.mark.slow
 @needs_bash
 def test_r2f_the_mkdir_fallbacks_release_never_deletes_a_claim_another_row_took_over(tmp_path):
     """Without flock a claim is `cpu-N.d/pid`, and `_CLAIMED` writes the COMMAND's pid there. Once the command exits the
@@ -393,6 +394,7 @@ def test_r2_5_a_claim_whose_wrapper_and_command_are_both_gone_is_taken_over(tmp_
 
 # ==== 6. a killed row's CPU time is no evidence: null, and its proposal asks for cores =================================
 
+@pytest.mark.slow
 @needs_py
 def test_r2g_a_row_killed_at_its_memory_still_reports_the_cpu_its_processes_used(tmp_path):
     """cpu_s is `times`' children line before/after the wrapper's wait: it counts only processes reaped up the chain

@@ -57,6 +57,7 @@ def world(tmp_path):
 
 # ---- 1. an envelope's cancel reaches its campaigns -------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_an_envelope_abort_aborts_its_campaigns_and_never_says_nothing_can_bill(world):
     from hpc_bridge import server
 
@@ -90,6 +91,7 @@ async def test_an_envelope_drain_pauses_its_campaigns(world):
     assert st.campaign.state == "paused", st
 
 
+@pytest.mark.slow
 async def test_admission_refuses_while_the_envelope_is_not_open(world):
     from hpc_bridge import server
 

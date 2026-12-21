@@ -969,6 +969,7 @@ def test_r2n7_a_line_that_works_passes_the_check_and_says_what_it_printed(tmp_pa
 
 # ---- R2-N8: of two builds at once, the later one never displaces the earlier's READY env -----------------------------------
 
+@pytest.mark.slow
 def test_r2n8_a_second_build_never_moves_aside_the_ready_env_the_first_just_claimed(tmp_path):
     """(Adapted: the reproduction relied on a node with no `flock`; on Linux flock exists. A `flock` that fails —
     a node without it, or its wait ran out — makes it deterministic on both.)"""

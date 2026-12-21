@@ -123,6 +123,7 @@ def _slow(monkeypatch, *, abort_s: float, login_s: float = 0.0) -> list[str]:
     return sent
 
 
+@pytest.mark.slow
 async def test_red_d_a_slow_campaign_abort_leaves_the_jobs_cancel_its_own_time(world, monkeypatch):  # noqa: F811
     await _with_rows(world, 2)
     native = _running(world)
@@ -182,6 +183,7 @@ async def test_red_d3_a_swarm_past_its_share_is_named_not_ended(world, monkeypat
     assert "Not ended" in st.notice and f'cancel("{sid}")' in st.notice, st.notice
 
 
+@pytest.mark.slow
 async def test_red_d6_the_release_takes_only_what_is_left_of_the_stops_budget(world, monkeypatch):  # noqa: F811
     budget = _small_budget(monkeypatch)
     real = server._release_until_settled

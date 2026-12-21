@@ -624,6 +624,7 @@ async def test_an_unknown_campaign_is_refused(world):
     assert b.phase == "refused" and "camp-000000000000" in (b.notice or ""), b
 
 
+@pytest.mark.slow
 def test_a_chunk_starts_no_row_past_its_span_and_says_which_rows_it_never_started(tmp_path):
     """The wrapper of a chunk runs its rows in order, each under its own task_walltime_s, and starts the next only
     while the task is younger than its span: rows it never started are named, never run (safe to send again even for a
@@ -827,6 +828,7 @@ async def test_a_stop_that_keeps_the_campaign_spares_its_pool(world):
         sproc.kill()
 
 
+@pytest.mark.slow
 async def test_a_stop_that_cancels_the_campaigns_aborts_each(world):
     from hpc_bridge import server
 

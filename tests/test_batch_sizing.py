@@ -595,6 +595,7 @@ def test_a_cpu_row_on_a_gpu_block_sees_no_gpu(tmp_path):
     assert rep.tail.strip() == "[]"
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_rows_claim_different_cpus_a_full_pool_is_reported_and_a_dead_row_releases_its_slot(tmp_path):
     """The node-local claim (flock where the node has it): two rows at once take different CPUs; a third finds none
@@ -619,6 +620,7 @@ def test_rows_claim_different_cpus_a_full_pool_is_reported_and_a_dead_row_releas
     assert _result(e).cpus == "0"
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None or _PY3 is None, reason="needs bash and python3")
 def test_the_memory_kill_ends_the_row_at_its_limit_and_spares_its_neighbour(tmp_path):
 
@@ -685,6 +687,7 @@ def test_on_linux_the_row_runs_on_exactly_its_cpus(tmp_path):
     assert (affinity, nproc, rep.nproc, rep.cpus) == ("2", "2", 2, f"{cpus[0]},{cpus[1]}"), rep.tail
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_a_slot_keeps_smt_siblings_together_and_a_one_cpu_row_takes_one_thread(tmp_path):
     """The block's CPUs in the measured order, siblings adjacent (0,4 | 1,5 on a 2-way SMT node): a 2-CPU row takes a

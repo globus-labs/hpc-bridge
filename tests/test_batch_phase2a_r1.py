@@ -572,6 +572,7 @@ async def test_live_a_proposed_cap_is_never_below_the_worst_case_and_every_at_le
 
 # meter_missing_from_sacct_full_walltime: with slurmdbd down sacct HANGS — the tick outlived the sync-wait, read nothing
 # (meter_source stayed `none`, no "full walltime"), and the hung call held the login channel for the next status
+@pytest.mark.slow
 async def test_live_a_hung_sacct_is_bounded_held_at_full_walltime_and_frees_the_channel(world, monkeypatch):
     from hpc_bridge import server
 

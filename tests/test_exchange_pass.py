@@ -67,6 +67,7 @@ async def _post(url: str, box: str, events: list[dict]) -> None:
         await client.close()
 
 
+@pytest.mark.slow
 async def test_a_pass_s_reads_share_one_session_and_close_it_at_the_end(local, sessions, monkeypatch):
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
     _server, url = local

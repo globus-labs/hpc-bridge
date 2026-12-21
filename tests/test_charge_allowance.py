@@ -262,6 +262,7 @@ def _epoch(iso: str) -> float:
     return float(calendar.timegm(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ")))
 
 
+@pytest.mark.slow
 async def test_a_facility_campaigns_block_bills_until_its_walltime_and_the_allowance(tmp_path, monkeypatch):
     from hpc_bridge import batch, resources, server
     from tests.test_campaign_phase3b import JOB, _opened, _polaris, _rows, _until_done

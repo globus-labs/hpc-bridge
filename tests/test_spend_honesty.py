@@ -333,6 +333,7 @@ async def test_5_the_jobs_path_refuses_the_same_yes(world, monkeypatch):
 
 # ---- #8: the per-task ceiling kills the command ----------------------------------------------------------------------
 
+@pytest.mark.slow
 def test_8_the_ceiling_kills_the_command_it_cuts(tmp_path, monkeypatch):
     pytest.importorskip("globus_compute_sdk")
     if shutil.which("timeout") is None:
@@ -432,6 +433,7 @@ def _canary_with_hung(tmp_path: Path, *names: str) -> tuple[float, str]:
     return took, out
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils timeout (the reads' cap)")
 def test_9_a_hung_nvidia_smi_cannot_hold_the_canary(tmp_path):
     from hpc_bridge import runner
@@ -442,6 +444,7 @@ def test_9_a_hung_nvidia_smi_cannot_hold_the_canary(tmp_path):
     assert took < runner.CANARY_READS_S + 2.5, took
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils timeout (the reads' cap)")
 def test_9_a_hung_qstat_cannot_hold_the_canary(tmp_path):
     from hpc_bridge import runner
@@ -508,6 +511,7 @@ def _path(bin_: Path) -> str:
     return ":".join([str(bin_)] + ([os.path.dirname(to)] if to else []) + ["/usr/bin", "/bin"])
 
 
+@pytest.mark.slow
 def test_r2_2_a_slow_but_healthy_qstat_still_gives_the_time_left(tmp_path):
     from hpc_bridge import session_shell
     from tests.test_remaining_walltime_portable import _gnu_like_date
@@ -542,6 +546,7 @@ def test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime(tmp_
 
 # ---- item 3: a reader that outlives its kill cannot hold the canary ---------------------------------------------------
 
+@pytest.mark.slow
 def test_r2_3_a_reader_whose_helper_keeps_its_output_open_cannot_hold_the_canary(tmp_path):
     """The review's probe: nvidia-smi's helper leaves the process group and keeps stdout open, so a kill of the group
     never closes it (as a reader stuck in the driver keeps it). What the hung reader adds to the canary's own time
@@ -560,6 +565,7 @@ def test_r2_3_a_reader_whose_helper_keeps_its_output_open_cannot_hold_the_canary
     assert took < runner.CANARY_READS_S + 2.5, took                       # was 15.3 s
 
 
+@pytest.mark.slow
 def test_r2_3_a_kill_that_never_returns_cannot_hold_the_canary(tmp_path):
     """A `timeout` that never returns: what it does while it waits on a reader stuck in the driver (D state), which
     even KILL cannot end. What it adds to the canary's own time is its reads' budget at most (about 4.8 s)."""
@@ -575,6 +581,7 @@ def test_r2_3_a_kill_that_never_returns_cannot_hold_the_canary(tmp_path):
 
 # ---- item 4: the free login shape is never killed at its ceiling ------------------------------------------------------
 
+@pytest.mark.slow
 def test_r2_4_the_login_shapes_ceiling_does_not_kill_its_command(tmp_path, monkeypatch):
     pytest.importorskip("globus_compute_sdk")
     from hpc_bridge.runner import GlobusRunner
@@ -728,6 +735,7 @@ def test_r3_1_the_worker_marks_a_command_it_cut_and_the_result_says_so(tmp_path,
     assert "Cut at its" in (out.notice or "") and "HPCB_CEILING_CUT" not in out.stderr_snippet, out
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not _HAS_TIMEOUT, reason="needs coreutils timeout (the worker's kill)")
 def test_r3_1_a_command_that_ignores_term_is_killed_and_marked(tmp_path, monkeypatch):
     runner, ex = _capture_runner(tmp_path, monkeypatch, walltime=1.0)
@@ -833,6 +841,7 @@ def test_r3_2_the_canary_reads_qstat_once_and_keeps_every_fact_of_a_slow_one(tmp
     assert "HPCB_M nvsmi 0" not in out, out                             # never a fabricated 0
 
 
+@pytest.mark.slow
 def test_r3_2_a_cut_nvidia_smi_reads_as_unknown_not_zero_gpus(tmp_path):
     _took, out = _pbs_canary(tmp_path, _gpu_pbs_bin(tmp_path, qstat_s=0, nvsmi="hung"))
     assert "HPCB_M nvsmi" not in out, out
@@ -864,6 +873,7 @@ def _capped(script: str, tmp_path: Path, bin_: Path | None = None) -> subprocess
                           timeout=60, env={"PATH": path, "TMPDIR": str(tmp_path), "HOME": str(tmp_path)})
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not _HAS_TIMEOUT, reason="needs coreutils timeout (its process group)")
 def test_r3_4_a_reader_that_ignores_term_is_killed_not_orphaned(tmp_path):
     pidf = tmp_path / "rpid"
@@ -898,6 +908,7 @@ def test_r3_5_a_cut_read_gives_nothing_and_is_never_cached(tmp_path):
 
 # ---- item 6: an env build keeps its kill at BUILD_S -------------------------------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.skipif(not _HAS_TIMEOUT, reason="needs coreutils timeout (the worker's kill)")
 def test_r3_6_an_env_build_is_still_killed_at_its_walltime(tmp_path, monkeypatch):
     from hpc_bridge.envs import BUILD_UEC_KEY

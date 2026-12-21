@@ -390,6 +390,7 @@ async def test_the_catch_up_never_sends_while_a_cancel_is_in_flight(pbs, binds, 
     assert _reads(pbs) == reads
 
 
+@pytest.mark.slow
 async def test_a_catch_up_read_in_flight_never_holds_a_cancel_or_a_stop(pbs, binds, monkeypatch):
     """The catch-up's read out (held here before it is answered): a cancel and a stop's question each run to their end
     meanwhile — it holds no lock and is no call in flight — and a second bind starts no second catch-up."""
@@ -512,6 +513,7 @@ async def test_a_later_reading_that_lists_an_ended_job_running_still_revives_it(
 
 # ==== bounded: one per facility, once in a while ======================================================================
 
+@pytest.mark.slow
 async def test_a_facility_is_caught_up_at_most_once_in_a_while_by_any_server(pbs, binds):
     """Two binds in a row read once. Another server on the same ledger binding the facility minutes later reads
     nothing (the envelopes were just read). Past CATCH_UP_EVERY_S, with the envelope not read since, a bind reads again."""

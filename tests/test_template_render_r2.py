@@ -393,6 +393,7 @@ def test_sf4_no_live_template_s_own_default_is_refused(name, wire, scheduler):
 
 # ---- SF5. an orphaned render child ends itself -----------------------------------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.skipif(sys.platform == "win32", reason="RLIMIT_CPU is POSIX's")
 def test_sf5_a_render_child_whose_server_died_ends_by_itself():
     """Red on 0ff4260 (probe P2a): the server SIGKILLed, its render child spun on past the bound, polled by no one."""

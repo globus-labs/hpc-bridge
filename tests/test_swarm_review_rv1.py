@@ -626,6 +626,7 @@ def test_an_undecided_slurm_submit_is_worded_in_slurms_own_commands():
     assert not any(w in words for w in ("qsub", "qdel", "qselect")), words
 
 
+@pytest.mark.slow
 async def test_a_stop_whose_qdel_was_taken_with_its_listing_unread_never_says_still_listed(tmp_path, monkeypatch):
     """W2: the qdel exits 0 (taken), then the listing after it fails (qstat's server busy). The stop counts the qdel as
     sent and says the job may be still listed or not read yet — never "still listed", a listing it did not read."""

@@ -83,6 +83,7 @@ async def test_a_teardown_on_a_facility_endpoint_drains_its_campaigns_and_names_
 
 # ---- 2. an envelope's cancel on a facility endpoint -------------------------------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.parametrize("mode", ["drain", "abort"])
 async def test_an_envelopes_cancel_on_a_facility_endpoint_is_final_and_pauses_the_campaign(tmp_path, monkeypatch,
                                                                                            mode):
@@ -157,6 +158,7 @@ async def test_a_block_too_near_its_end_gets_nothing_until_it_ends_or_idle_relea
     assert _sent(app) > sent, "sent again once that block ended or idle-released"
 
 
+@pytest.mark.slow
 async def test_an_unknown_end_runs_the_row_and_says_so(tmp_path, monkeypatch):
     """Red on 924ec2a: on PBS with no readable end time (qstat says nothing) every row was bounced, forever. Now the
     row runs, and status says plainly that the block's end is not known (a row may be cut at its walltime)."""

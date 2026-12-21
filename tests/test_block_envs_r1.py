@@ -771,6 +771,7 @@ def test_n3_an_install_into_the_activated_env_fails_loudly_and_changes_nothing(t
     assert "--compile-bytecode" in install
 
 
+@pytest.mark.slow
 def test_n3_a_rebuild_beside_never_deletes_the_env_under_running_work(tmp_path):
     """A partial env (a purge took a file) is rebuilt BESIDE it and swapped in: the old one is moved aside only once the
     new one is ready, and left to the sweep — a job running in it carries on."""

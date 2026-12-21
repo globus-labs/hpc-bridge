@@ -3352,6 +3352,7 @@ def test_the_teardown_wait_seam_only_shortens_the_wait_within_bounds(monkeypatch
     assert capsys.readouterr().err == ""   # said once, not at every teardown call
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("raw", "want"), [(None, 60.0), ("1", 1.0), ("0.05", 0.05)])
 async def test_one_teardown_call_waits_as_long_as_the_seam_says(monkeypatch, raw, want):
     # what the wait IS: the bound on asyncio.wait over the server-side teardown task, read at each call

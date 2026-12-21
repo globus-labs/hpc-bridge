@@ -131,6 +131,7 @@ _RAN_STUB = ('#!/bin/sh\nd="$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID"\n'
              'echo "$PPID $*" > "$d/ran.new" && mv "$d/ran.new" "$d/ran"\nsleep 60\n')
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 def test_the_facility_snippet_waits_for_its_own_blocks_lay_down_then_starts_the_steward_as_a_direct_child(tmp_path):
     """The first block on a facility home starts before its lay-down lands — and the home may already hold an OLDER
@@ -818,6 +819,7 @@ async def test_a_confirm_while_a_stop_ends_the_block_is_never_answered_by_that_b
     assert stewards.ending(app, ref)                                          # accepted: marked for the grace
 
 
+@pytest.mark.slow
 async def test_an_end_not_accepted_clears_the_ending_mark(monkeypatch, hub, no_login):
     app = await _mep(monkeypatch, hub, on=True)
     await _yes(app)
@@ -957,6 +959,7 @@ async def test_a_facility_stop_with_no_drain_or_no_steward_answers_as_today(monk
     assert st.notice.startswith("NO CANCEL WAS ISSUED") and YOURSELF in st.notice
 
 
+@pytest.mark.slow
 async def test_a_refused_end_changes_nothing_in_the_answer(monkeypatch, hub, no_login):
     app = await _mep(monkeypatch, hub, on=True)
     await _yes(app)

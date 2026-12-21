@@ -701,6 +701,7 @@ async def test_an_exit_never_waits_behind_a_heartbeat_in_flight(tmp_path, monkey
     await beat
 
 
+@pytest.mark.slow
 async def test_the_copy_follows_only_a_sent_event_its_failure_changes_nothing_and_it_stays_in_the_window(
         tmp_path, monkeypatch):
     from hpc_bridge import counterpart

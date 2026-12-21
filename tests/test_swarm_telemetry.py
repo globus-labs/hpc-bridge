@@ -224,6 +224,7 @@ async def test_a_sample_from_an_agent_that_is_no_node_s_counterpart_is_never_sho
     assert h["nodes"] == [] and h["notSampled"] == 4
 
 
+@pytest.mark.slow
 async def test_counterparts_sampling_now_are_a_running_job_whatever_the_meter_last_read(tmp_path, monkeypatch):
     """Its counterparts sample from their start, which can come before the meter reads the job running: sampling now
     is first-hand evidence that it runs and bills (as a steward's is), never "queued" beside a rate counted now."""
@@ -233,6 +234,7 @@ async def test_counterparts_sampling_now_are_a_running_job_whatever_the_meter_la
     assert (h["live"], h["phase"], h["rate"]) == (True, "running", 4.0)
 
 
+@pytest.mark.slow
 async def test_the_flags_apply_per_node(tmp_path, monkeypatch):
     w, _sid = await _sampled_swarm(tmp_path, monkeypatch)
     flags = {h.node["idx"]: {f.key for f in h.flags} for h in telemetry.view(_ledger(), w.clock.t) if h.node}

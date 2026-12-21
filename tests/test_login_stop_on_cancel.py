@@ -251,6 +251,7 @@ def _wait_file(path: Path, timeout: float = 10.0) -> None:
         time.sleep(0.05)
 
 
+@pytest.mark.slow
 def test_the_stop_takes_its_command_tree_and_nothing_else(tmp_path):
     root = tmp_path / "s"
     k1, k2, k3 = _keys(3)
@@ -343,6 +344,7 @@ def test_a_stop_before_the_command_starts_ends_it_having_run_nothing(tmp_path):
     assert (root / "sessions" / "watch" / "results" / k / "rc").read_text().strip() == "143"
 
 
+@pytest.mark.slow
 def test_the_stop_survives_a_term_ignoring_child(tmp_path):
     root = tmp_path / "s"
     k, = _keys(1)
@@ -366,6 +368,7 @@ def _big_env(root: Path, session_id: str, n: int) -> Path:
     return sd / ".env"
 
 
+@pytest.mark.slow
 def test_a_stop_while_the_wrapper_persists_never_wipes_the_session_env(tmp_path):
     # review round 1 of #386, K1 (the reviewer's persist_race.py): the command had ended and the wrapper was rewriting
     # a 20000-line .env through `>|` — truncated first — when the stop KILLed it: the .env read 0 lines. Now the
@@ -386,6 +389,7 @@ def test_a_stop_while_the_wrapper_persists_never_wipes_the_session_env(tmp_path)
         _reap(p)
 
 
+@pytest.mark.slow
 def test_a_wrapper_killed_mid_persist_leaves_the_env_whole(tmp_path):
     # whatever kills a wrapper while it persists (a ceiling, a node going down), the session's .env is the old one or
     # the new one, never cut: the new one is written beside it and renamed into place
@@ -460,6 +464,7 @@ def test_a_command_that_execs_itself_is_said_as_maybe_still_running(tmp_path):
     assert "marked process is gone" in words and "may still be running" in words
 
 
+@pytest.mark.slow
 def test_a_hung_process_table_never_holds_the_stop(tmp_path, monkeypatch):
     # review round 1, K3: a `ps` stuck in the kernel had no cap — the stop held the spare worker. Every read is capped
     # (`__hb_capped`, all of a stop's within STOP_READS_S); one that hangs kills nothing
@@ -594,6 +599,7 @@ def test_a_process_that_leaves_the_tree_while_frozen_is_resumed(tmp_path):
             pass
 
 
+@pytest.mark.slow
 def test_what_a_term_handler_starts_during_the_grace_is_ended_too(tmp_path):
     # review round 3, item 4 (test_probe_grace_fork.py): a process that traps TERM ran on during the grace and started
     # a child there; it was never tracked, so when its parent was KILLed it ran on behind a DONE. Now what appears under
@@ -637,6 +643,7 @@ def test_a_child_whose_parent_ends_during_the_grace_is_found_by_the_key(tmp_path
         _kill_all(*_pids_with(mark))
 
 
+@pytest.mark.slow
 def test_a_daemon_the_command_left_before_the_stop_is_left(tmp_path):
     # the key sweep takes only what started DURING the stop: a daemon the command detached earlier (it carries the key
     # too) is no longer the command's, and is left — as before
@@ -668,6 +675,7 @@ def _fake_scheduler_client(tmp_path: Path, *, ignores_term: bool) -> Path:
     return f
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("ignores_term, said", [(True, "sched-killed"), (False, "sched-termed")])
 def test_a_scheduler_client_gets_longer_and_a_kill_of_it_is_said(tmp_path, monkeypatch, ignores_term, said):
     # review round 1, K4: an `salloc` / `srun` on the login node gives its allocation back on TERM — it gets a longer

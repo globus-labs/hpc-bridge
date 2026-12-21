@@ -424,6 +424,7 @@ async def test_the_fakes_read_takes_the_messages_even_while_hpc_bridges_listener
     assert got == [{"kind": "started", "node": 0}] and ex.boxes[box] == []
 
 
+@pytest.mark.slow
 async def test_a_listener_deaf_from_before_the_start_is_rebuilt_and_its_job_lives(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)

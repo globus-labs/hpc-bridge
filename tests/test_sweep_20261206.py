@@ -676,6 +676,7 @@ async def _ended_with_its_block_up(world, monkeypatch, how: str, *, state: str =
     return e1, j, c
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("how", ["cancel", "deadline"])
 async def test_r4_a_block_left_running_after_its_envelope_ends_is_counted_by_the_next(world, monkeypatch, how):  # noqa: F811
@@ -705,6 +706,7 @@ async def test_r4_a_block_left_running_after_its_envelope_ends_is_counted_by_the
     assert (after["spent"], after["committed"]) == (before["spent"], before["committed"]), (before, after)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("state", ["RUNNING", "PENDING"])
 async def test_r4_a_starting_block_whose_envelope_ends_is_counted_by_the_next(world, monkeypatch, state):  # noqa: F811

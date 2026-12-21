@@ -139,6 +139,7 @@ def test_w2_a_planted_symlink_never_truncates_the_users_files(tmp_path):
     assert victim.read_text() == "the user's work\n", "the planted symlink's target was truncated by the claim"
 
 
+@pytest.mark.slow
 @needs_py
 def test_w3_the_memory_watch_sees_and_kills_a_child_that_left_the_rows_process_group(tmp_path):
     """A child that calls setpgid(0, 0) — coreutils `timeout` does — or setsid() was invisible to a watch over the
@@ -189,6 +190,7 @@ def _kill_pidfile(pidf: Path) -> None:
         pass
 
 
+@pytest.mark.slow
 @needs_bash
 def test_w4_a_row_waiting_for_its_slot_runs_nothing_after_the_cancel_marker(tmp_path):
     """The CANCELLED marker was checked only before the claim: a row that waited for its slot through cancel(abort)
@@ -211,6 +213,7 @@ def test_w4_a_row_waiting_for_its_slot_runs_nothing_after_the_cancel_marker(tmp_
     assert rep.cancelled and rep.rc == row_engine.CANCEL_RC
 
 
+@pytest.mark.slow
 @needs_bash
 def test_w5_the_mkdir_fallbacks_stale_takeover_never_gives_one_cpu_to_two_rows(tmp_path):
     """Two rows find cpu 0's claim left by a dead pid. The first moves it aside and claims afresh; the second's `mv`
@@ -319,6 +322,7 @@ async def test_w8_a_row_that_ran_unpinned_is_judged_and_said_as_unpinned():
     assert "NOT pinned" in st.notice
 
 
+@pytest.mark.slow
 @needs_bash
 def test_w9_a_pinned_single_threaded_row_is_not_flagged_over_its_cores(tmp_path):
     """The thread count summed the command's own bash subshell: `sleep 3` on 1 CPU read 2 threads and was flagged.
