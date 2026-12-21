@@ -749,8 +749,9 @@ class Leaky:
         return "RequestInfo(headers=<CIMultiDictProxy('Authorization': 'Bearer " + sys.argv[3] + "')>)"
 
 assert counterpart.read_credential(sys.argv[2]) == sys.argv[3]
-if sys.argv[4] == "steward":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+if sys.argv[4] in ("steward", "sampler"):   # the sampler logs to its own file beside job.sh (run_sampler)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s",
+                        **({"filename": sys.argv[5]} if sys.argv[4] == "sampler" else {}))
 counterpart.redact_logs()
 log = logging.getLogger("academy.exchange.cloud.client")
 log.warning("try failed (%r)", Leaky())                                        # an argument's repr
@@ -768,11 +769,14 @@ class BadStr:
         raise RuntimeError("no str")
 
 log.warning(BadStr())                                                           # it must not raise
+if sys.argv[4] == "sampler":
+    logging.shutdown()
+    sys.stderr.write(open(sys.argv[5]).read())
 print("done", file=sys.stderr)
 """
 
 
-@pytest.mark.parametrize("role", ["swarm", "steward"])
+@pytest.mark.parametrize("role", ["swarm", "steward", "sampler"])
 def test_no_log_line_of_either_role_holds_the_credential(tmp_path, role):
     value = "xchg-SECRET-value-0123456789abcdef"
     cred = tmp_path / "credential"
@@ -780,7 +784,8 @@ def test_no_log_line_of_either_role_holds_the_credential(tmp_path, role):
     cred.chmod(0o600)
     script = tmp_path / "last_line.py"
     script.write_text(_LAST_LINE)
-    proc = subprocess.run([sys.executable, "-I", str(script), str(SRC), str(cred), value, role],
+    proc = subprocess.run([sys.executable, "-I", str(script), str(SRC), str(cred), value, role,
+                           str(tmp_path / "sampler.c2.log")],
                           capture_output=True, text=True, timeout=60, cwd=str(tmp_path))
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0 and "done" in out, out
@@ -815,7 +820,7 @@ def test_the_shipped_steward_with_no_job_to_witness_exits_at_once_reading_nothin
 def test_steward_is_a_role_with_its_own_arguments():
     from hpc_bridge import counterpart
 
-    assert list(counterpart.ROLES) == ["swarm", "steward"]
+    assert list(counterpart.ROLES) == ["swarm", "steward", "sampler"]   # the sampler: tests/test_node_samplers_node.py
     argv = ["--role", "steward", "--mailbox", MAILBOX, "--record", "job-0123456789ab", "--payload",
             "--walltime-s", "300", "--t0", "1800000000.123456789", "--dir", "/x/jobs/job-0123456789ab"]
     role, rest = counterpart.role_of(argv)
