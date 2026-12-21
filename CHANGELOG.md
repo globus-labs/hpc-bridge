@@ -17,18 +17,16 @@ installed plugin only when that version changes); git tags mark releases.
   tool's schema changes and no tool, journal line or headline sees it; the journal records the agent a call named.
   The plugin ships the hook (`hooks/agent-stamp.sh` → `hooks/agent_stamp.py`, the standard library under the
   plugin's own Python, failing open): on every call of the plugin's own tools (never a server merely called
-  `endpoint`) it writes the subagent's `agent_id` (`""` on the main thread) and the session, overwriting anything the
-  model typed; a stamped `main:…` agent is refused, and a harness's `_meta` root wins over a stamped one. The first
-  stamped call teaches the server the conversation it serves, and an unstamped call is then its main thread (Claude
-  Code's auto mode stamps the main thread's swarm calls only), one identity: the coordinator for roles and refusals,
-  the holder of its nodes. Before that, while a swarm a main thread coordinates is open in the ledger, a call that
-  names nothing is refused billed starts (`swarm_open`) and a teardown names that swarm. Codex's root thread (its
-  `threadId` is its `sessionId`) is the main agent too, so a one-agent Codex session keeps `sessions/default`. Claude Code's main thread stays the implicit agent
-  (its shell unchanged) with a name, `main:<session>`, so it may coordinate a swarm of its subagents; roles go by that
-  name. Each subagent now has its own shell and busy guard, side by side. No `permissionDecision` except in auto mode,
-  which refuses a call a hook changed after its review: there `allow`, only on a subagent's calls and the main
-  thread's swarm calls. In auto mode, Claude Code's own review of each tool call is skipped for every subagent's
-  hpc-bridge call and for the main thread's swarm calls; hpc-bridge's own spend consent still applies to them. The
+  `endpoint`), the main thread's included, in every permission mode, it writes the subagent's `agent_id` (`""` on
+  the main thread) and the session, overwriting anything the model typed; a stamped `main:…` agent is refused, and a harness's `_meta` root wins over a stamped one. Claude Code's main thread stays the implicit agent
+  (its shell unchanged) with a name, `main:<session>`, on all its calls, so it may coordinate a swarm of its subagents;
+  roles go by that name. Codex's root thread (its `threadId` is its `sessionId`) is the main agent too, so a one-agent
+  Codex session keeps `sessions/default`. Each subagent now has its own shell and busy guard, side by side. A call
+  whose stamp was missed (the hook failed) is the implicit agent and fails closed: it owns, asks about and ends no
+  swarm; while a swarm a main thread coordinates is open, it is refused billed starts (`swarm_open`). No
+  `permissionDecision` except in auto mode, which refuses a call a hook changed after its review: there `allow` on
+  every stamped call. In auto mode, when the plugin's hook runs, Claude Code's own review is skipped for all
+  hpc-bridge calls; hpc-bridge's own spend consent and a swarm's confirmation in the user's terminal still apply. The
   display mod never shows the two keys in a tool row. Adapters for Codex, Antigravity and Hermes are in the script,
   not wired.
 
@@ -62,9 +60,8 @@ installed plugin only when that version changes); git tags mark releases.
   agent, even of the same conversation → a yes any agent of a conversation relays covers every agent of it (Claude
   Code's session, Antigravity's `root_conversation_id`, Codex's `sessionId`: `Agent.consent`, `agents.yes_covers`),
   so a subagent uses a block the main thread confirmed with no question. An agent of another conversation (a /clear'd
-  session's included: "given before this conversation began"), and the implicit agent, still need their own yes; the
-  implicit agent's yeses given before the server learnt its conversation become that conversation's. Shells and busy
-  guards stay per agent. A
+  session's included: "given before this conversation began"), and the implicit agent, still need their own yes.
+  Shells and busy guards stay per agent. A
   swarm's spend still comes only from the user's signed `hpc-bridge confirm`, a worker's spend is still refused, and a
   one-agent session is unchanged.
 
