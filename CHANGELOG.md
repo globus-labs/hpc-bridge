@@ -75,13 +75,14 @@ installed plugin only when that version changes); git tags mark releases.
   try), and its listen guard let every failure to open the stream through, so two 503s a second apart at one of the
   stream's reopenings (one a minute, ~2800 over a 47 h swarm) — or a few seconds of connections refused — ended the
   lead, and the billed job with it; a lead whose job started during such a blip exited at once → the steward's
-  tolerance (`RETRIES` 6, `REGISTER_TRIES` 3), registration that goes on while the failure may pass until the node's
-  dead-man time from its start, and a listen stream opened again after `REOPEN_S` (10 s), with no count, when
-  Academy's retries were spent on a reason that may pass (`transient`: a connection refused, lost or timed out, a 429
-  or a 5xx; `guard_listen(reopen=True)`, the swarm role's only). A credential refused (401, 403) or a mailbox gone
-  (404) still ends it; the steward and hpc-bridge's own client are unchanged. Once its dead-man switch (or deadline,
+  tolerance (`RETRIES` 6, `REGISTER_TRIES` 3), registration — and the Runtime's start, its one exchange call — that
+  goes on while the failure may pass until the node's dead-man time from its start, never past the swarm's deadline,
+  and a listen stream opened again after `REOPEN_S` (10 s), with no count, when Academy's retries were spent on a
+  reason that may pass (`transient`: a connection refused, lost or timed out, a 429 or a 5xx; `guard_listen(reopen=
+  True)`, the swarm role's only). A credential refused (401, 403), a certificate refused or a mailbox gone (404)
+  still ends it; the steward and hpc-bridge's own client are unchanged. Once its dead-man switch (or deadline,
   or `end`) has stopped it, the lead ends within `SHUTDOWN_S` (20 s) even with the exchange down. The node program
-  grew: the login install command's spare-room cap (`node_install.MAX_CMD_BYTES`) 72 → 76 KiB (~74.7 KB with a proxy;
+  grew: the login install command's spare-room cap (`node_install.MAX_CMD_BYTES`) 72 → 76 KiB (~75.1 KB with a proxy;
   one Linux argument still has ~11 KiB to spare).
 - **A swarm node's commands never outlive its counterpart** (finding 2; proof `tests/test_counterpart_exchange_blips.py`).
   Old → new: a Runtime that ended any way but its own stop (a refused credential, a mailbox gone, a loop that raised)

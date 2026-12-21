@@ -2377,9 +2377,13 @@ LISTEN_REOPENS = False   # `guard_listen(reopen=True)`: the swarm role's, for it
 
 def transient(exc: BaseException) -> bool:
     """An exchange failure that may pass: a connection refused, lost or timed out, a 429 or a 5xx (Academy's own
-    reading). Never a 401, 403 or 404."""
+    reading). Never a 401, 403 or 404, nor a certificate refused (refused again however long it waits)."""
+    import ssl
+
     import aiohttp
 
+    if isinstance(exc, aiohttp.ClientConnectorCertificateError | ssl.CertificateError):
+        return False
     if isinstance(exc, aiohttp.ClientResponseError):
         return exc.status in TRANSIENT_STATUS
     return isinstance(exc, aiohttp.ClientConnectionError | aiohttp.ClientPayloadError | OSError | asyncio.TimeoutError)
@@ -2544,10 +2548,13 @@ async def register(factory: Any, agent: Any, name: str, *, tries: int = 1,
                 except Exception:  # noqa: BLE001 - its user mailbox is left open on the exchange: harmless
                     pass
         except (OSError, asyncio.TimeoutError, aiohttp.ClientError) as exc:  # noqa: UP041 - the node's Python: 3.10
-            if n >= tries and (until is None or time.monotonic() >= until or not transient(exc)):
+            left = None if until is None else until - time.monotonic()
+            if n >= tries and (left is None or left <= 0 or not transient(exc)):
                 raise
-            log.warning("registration try %d did not reach the exchange (%s): trying again", n, why(exc))
-            await asyncio.sleep(min(2.0 * n, REOPEN_S))
+            log.warning("registration try %d%s did not reach the exchange (%s): trying again", n,
+                        f" of {tries}" if n < tries else f" ({left:.0f} s left)", why(exc))
+            wait = min(2.0 * n, REOPEN_S)
+            await asyncio.sleep(wait if left is None else max(0.0, min(wait, left)))
 
 
 def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1, until: float | None = None,
@@ -2556,7 +2563,8 @@ def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1, until: flo
     """Register `agent` (an Academy Agent class) on the exchange as `name` (`register`) and run it until it shuts
     down: JSON only (A1: a pickled call is refused before it is read), its listen stream guarded (`guard_listen`).
     `registered(reg)` runs once it is registered, before it runs (the steward's `steward.up`); `ended()` once its run
-    is over, however it ended, before the loop's threads are waited on."""
+    is over, however it ended, before the loop's threads are waited on. Given `until`, a Runtime whose start failed
+    (its one exchange call, before the agent ever came up) is started again while `transient`, until then."""
     from academy.runtime import Runtime, RuntimeConfig
     from academy.serialize import SerializationStrategy
 
@@ -2568,7 +2576,18 @@ def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1, until: flo
             if registered is not None:
                 registered(reg)
             cfg_rt = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON)
-            await Runtime(agent(), exchange_factory=factory, registration=reg, config=cfg_rt).run_until_complete()
+            while True:
+                rt = Runtime(agent(), exchange_factory=factory, registration=reg, config=cfg_rt)
+                try:
+                    await rt.run_until_complete()
+                    return
+                except Exception as exc:
+                    left = None if until is None else until - time.monotonic()
+                    if left is None or left <= 0 or rt._started_event.is_set() or not transient(exc):
+                        raise
+                    log.warning("its start did not reach the exchange (%s): trying again (%.0f s left)", why(exc),
+                                left)
+                    await asyncio.sleep(min(REOPEN_S, left))
         finally:
             if ended is not None:
                 ended()
@@ -2645,8 +2664,9 @@ def run_swarm(argv: list[str]) -> None:   # pragma: no cover
     node.own_env_keys = added
     node.telemetry_s = telemetry_period(cfg)   # the telemetry role's period (none: no samples, looked at again)
     guard_listen(reopen=True)
+    wait = max(0.0, min(node.dead_man_s, node.deadline - time.time()))   # an outage waited out: never past its deadline
     run_agent(factory, swarm_agent(node), f"hpcb-{kw['swarm_id']}-{kw['node']}", tries=REGISTER_TRIES,
-              until=time.monotonic() + node.dead_man_s, ended=node.stop_now)
+              until=time.monotonic() + wait, ended=node.stop_now)
 
 
 # ---- on the node: the steward role's agent --------------------------------------------------------------------------

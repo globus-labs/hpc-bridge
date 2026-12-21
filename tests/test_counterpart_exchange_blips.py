@@ -57,7 +57,8 @@ class Run:
     """One shipped counterpart, started as its job script starts it (`launch`: what goes before its command line)."""
 
     def __init__(self, tmp_path: Path, url: str, *, node: int = 0, dead_man_s: float = 900,
-                 lower: dict[str, str] | None = None, launch: list[str] | None = None) -> None:
+                 deadline: float | None = None, lower: dict[str, str] | None = None,
+                 launch: list[str] | None = None) -> None:
         self.tmp_path, self.node = tmp_path, node
         self.detached = launch is not None   # its launch line returns at once (`nohup … &`): only its record says up
         self.home, self.job = _counterpart_home(tmp_path, url)
@@ -68,7 +69,8 @@ class Run:
         p.write_text(text)
         self.log_path = tmp_path / f"counterpart{node}.log"
         argv = [sys.executable, "-I", str(p), "--swarm", SWARM, "--job", f"job-made-up-{node}", "--node", str(node),
-                "--dir", str(self.job), "--dead-man-s", str(dead_man_s), "--deadline", str(int(time.time()) + 3600),
+                "--dir", str(self.job), "--dead-man-s", str(dead_man_s),
+                "--deadline", str(int(time.time()) + 3600 if deadline is None else deadline),
                 "--native", "9000001.made-up"] + (["--lead"] if node == 0 else [])
         self.log = self.log_path.open("w")
         env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
@@ -260,6 +262,83 @@ async def test_a_lead_whose_exchange_stays_unreachable_gives_up_at_its_dead_man_
         await run.close()
 
 
+def _refusing_url() -> str:
+    """An exchange URL where nothing listens: connections refused."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return f"http://127.0.0.1:{port}"
+
+
+async def test_a_node_started_past_its_deadline_never_waits_out_an_outage(tmp_path):
+    """Review round 1, C1: waiting out an outage is bounded by the swarm's deadline too, not the dead-man time alone. A
+    node whose job starts past its deadline stops at once (`started_late`) — but registers first: with the exchange
+    unreachable it held its node for the whole dead-man time (21.9 s of 20 here; up to 24 h live)."""
+    run = Run(tmp_path, _refusing_url(), dead_man_s=20, deadline=time.time() - 60,
+              lower={"REOPEN_S = 10.0 ": "REOPEN_S = 0.5 "})
+    try:
+        t0 = time.monotonic()
+        await _until(lambda: run.proc.poll() is not None, s=60, what="the node never gave up")
+        took = time.monotonic() - t0
+        assert took < 10, f"a node past its deadline held its job {took:.1f} s waiting on the exchange: {run.tail()}"
+    finally:
+        await run.close()
+
+
+async def test_a_node_whose_deadline_passes_during_a_start_up_outage_ends_near_its_deadline(tmp_path):
+    """C1 too: the deadline 3 s away and the dead-man 25 s, it gave up at 26.3 s; it ends near its deadline."""
+    run = Run(tmp_path, _refusing_url(), dead_man_s=25, deadline=time.time() + 3,
+              lower={"REOPEN_S = 10.0 ": "REOPEN_S = 0.5 "})
+    try:
+        t0 = time.monotonic()
+        await _until(lambda: run.proc.poll() is not None, s=60, what="the node never gave up")
+        took = time.monotonic() - t0
+        assert 1.5 < took < 12, f"its deadline was 3 s away; it held its job {took:.1f} s waiting on the exchange"
+    finally:
+        await run.close()
+
+
+class StartOutage(CuttingExchange):
+    """Answers 503 to the Runtime's start (create_agent_client's one call: GET /mailbox/heartbeat) for `down_s` from
+    the first one: an outage that begins just after the registration went through."""
+
+    def __init__(self, down_s: float) -> None:
+        super().__init__()
+        self.down_s, self.first, self.refused = down_s, None, 0
+
+    def middlewares(self) -> tuple[list, list]:
+        @web.middleware
+        async def mw(request: web.Request, handler):
+            if request.path == "/mailbox/heartbeat" and request.method == "GET":
+                self.first = self.first or time.monotonic()
+                if time.monotonic() - self.first < self.down_s:
+                    self.refused += 1
+                    return web.Response(status=503, text="made-up refusal")
+            return await handler(request)
+
+        return [mw], []
+
+
+async def test_an_outage_beginning_at_the_runtimes_start_never_ends_the_lead(tmp_path):
+    """Review round 1, C2: past the registration, the Runtime's start makes one exchange call (create_agent_client's
+    heartbeat_status), outside both the registration's tries and the listen's reopening: two 503s there (Academy's
+    retries lowered to one) ended the lead before it was ever up. Its start is tried again, as a registration is."""
+    ex = StartOutage(down_s=6.0)
+    url = await ex.start()
+    run = Run(tmp_path, url, lower={"RETRIES = 6 ": "RETRIES = 1 ", "REOPEN_S = 10.0 ": "REOPEN_S = 0.5 "})
+    try:
+        await asyncio.sleep(8.0)
+        assert run.proc.poll() is None, f"the lead EXITED after a 6 s outage at its Runtime's start: {run.tail()}"
+        cp = await run.up()
+        h = await run.handle(url, cp)
+        assert (await _call(h, "status"))["node"] == 0
+        assert ex.refused >= 2 and "its start did not reach the exchange (ClientResponseError 503" in run.text()
+    finally:
+        await run.close()
+        await ex.stop()
+
+
 # ---- (2) an unplanned end kills the node's commands -----------------------------------------------------------------
 
 async def test_a_counterpart_whose_runtime_ends_unplanned_leaves_no_command_running(tmp_path):
@@ -421,6 +500,25 @@ async def test_the_guard_never_reopens_a_refused_credential_a_gone_mailbox_or_a_
     T = install([aiohttp.ConnectionTimeoutError("made-up")])
     with pytest.raises(aiohttp.ConnectionTimeoutError):   # the caller's own timeout: its listen is its own
         await asyncio.wait_for(T.listen(me, 30.0).__anext__(), 5)   # type: ignore[arg-type]
+
+
+def test_a_refused_certificate_never_passes_a_dropped_connection_may():
+    """Review round 1, P1: a failure no wait can fix is not waited out for the dead-man time on every node — a
+    certificate the node refuses (a proxy's, a wrong name) is refused again. A refused or reset connection may pass."""
+    import ssl
+    import types
+
+    import aiohttp
+
+    from hpc_bridge import counterpart
+
+    key = types.SimpleNamespace(ssl=None, host="h", port=1)
+    cert = aiohttp.ClientConnectorCertificateError(key, ssl.SSLCertVerificationError(1, "made-up: unable to verify"))
+    assert not counterpart.transient(cert)
+    assert not counterpart.transient(ssl.SSLCertVerificationError(1, "made-up"))
+    assert not counterpart.transient(_response_error(403)) and not counterpart.transient(_response_error(404))
+    assert counterpart.transient(aiohttp.ClientConnectorError(key, OSError(111, "refused")))
+    assert counterpart.transient(ConnectionResetError()) and counterpart.transient(_response_error(502))
 
 
 async def test_without_reopen_the_guard_still_lets_an_opening_failure_through(reopening):
