@@ -149,6 +149,29 @@ def test_intel_gpus_busy_are_not_idle(tmp_path):
     assert "nothing idle while billed now" in got["line"] and got["waste"] == [0], got
 
 
+def test_the_sample_of_a_node_mixing_intel_and_amd_gpus_never_reads_gpu_idle_while_billed(tmp_path):
+    """Review round 2 of #411, C1-r2, end to end: the node program's own sample of a whole node with two Intel GPUs at
+    rest and two AMD GPUs (busy, read by nothing) — kept for a whole-node job — flags no GPU idle while billed."""
+    from tests.test_telemetry_node_swarm import AMD, INTEL, _drm
+    from tests.test_telemetry_node_xpu import Popen, _world
+
+    s, *_rest, clock, _calls = _world(tmp_path / "node")
+    s.sys = _drm(tmp_path / "node", {"card0": INTEL, "card1": INTEL, "card2": AMD, "card3": AMD})
+    s.which = lambda name: "/opt/fake/bin/xpu-smi" if name == "xpu-smi" else None
+    s.popen = Popen()
+    s.sample(4242, 60.0, whole_node=True)
+    for d in s.popen.started:
+        d.end("Timestamp, DeviceId, GPU Utilization (%), GPU Memory Used (MiB)\n"
+              "06:14:46.000,    0, 0.00, 1.00\n06:14:46.000,    1, 0.00, 1.00\n")
+    clock.t += 60
+    s._gpus = None
+    sent = s.sample(4242, 60.0, whole_node=True)
+    led, now = _job(tmp_path, node_gpus=4)
+    _samples(led, now, gpus=sent["gpus"], unknown=sent["unknown"])
+    [h] = [x for x in telemetry.view(led, now) if x.ref == REF]
+    assert "gpu_idle_billed" not in {f.key for f in h.flags}, (sent, h.flags)
+
+
 def test_a_node_s_page_says_six_gpus_and_draws_no_memory_chart_it_has_no_size_for(tmp_path):
     led, now = _job(tmp_path)
     _samples(led, now, gpus=INTEL_BUSY)

@@ -39,7 +39,7 @@ import pytest
 
 from hpc_bridge import counterpart as cp
 from tests.test_telemetry_node import FOUR, JOB_PID, V2_LINE, _world
-from tests.test_telemetry_node_swarm import AMD, ASPEED, AURORA, NVIDIA, _drm
+from tests.test_telemetry_node_swarm import AMD, ASPEED, AURORA, INTEL, NVIDIA, _drm
 
 # ---- the dump's output, by Intel's docs and source (made-up numbers: six devices, as an Aurora node has) ----------
 # xpu-smi 1.x prints a header — "Timestamp, DeviceId, " then each metric's name in the order asked — then one row a
@@ -407,6 +407,45 @@ def test_an_nvidia_node_is_read_by_nvidia_smi_even_with_xpu_smi_there(tmp_path):
 def test_with_no_xpu_smi_intel_gpus_stay_unknown(tmp_path):
     s, po, _clock = _intel(tmp_path, which=lambda name: None)
     assert s.gpus(HALF) == (None, True) and po.started == []
+
+
+MIXED = {"intel+amd": {f"card{i}": INTEL for i in range(2)} | {f"card{2 + i}": AMD for i in range(2)},
+         "intel+nvidia-no-smi": {f"card{i}": INTEL for i in range(2)} | {f"card{2 + i}": NVIDIA for i in range(2)}}
+
+
+@pytest.mark.parametrize("cards", list(MIXED))
+def test_a_node_with_another_maker_s_gpus_beside_intel_s_reads_them_unknown(tmp_path, cards):
+    """Review round 2 of #411, C1-r2: xpu-smi reads Intel's GPUs only; beside another maker's (AMD's, or NVIDIA's with
+    no nvidia-smi to read them) its rows were sent as the node's GPUs — the others absent, nothing unknown — and a whole
+    node's job read "GPU idle while billed" while those were busy. xpu-smi is asked only where Intel is the node's one
+    GPU maker; elsewhere `gpu` unknown, as before, and no dump runs."""
+    s, po, clock = _intel(tmp_path, cards=MIXED[cards])
+    first = s.sample(JOB_PID, 60.0, whole_node=True)
+    for d in po.started:                                      # (were one started, its two Intel GPUs at rest)
+        d.end("Timestamp, DeviceId, GPU Utilization (%), GPU Memory Used (MiB)\n"
+              "06:14:46.000,    0, 0.00, 1.00\n06:14:46.000,    1, 0.00, 1.00\n")
+    clock.t += 60
+    s._gpus = None
+    got = s.sample(JOB_PID, 60.0, whole_node=True)
+    for g in (first, got):
+        assert g["gpus"] is None and "gpu" in g["unknown"], g
+    assert po.started == []
+
+
+@pytest.mark.parametrize(("rows", "known"), [(6, True), (12, True), (5, False)],
+                         ids=["one-a-card", "two-a-card-flat", "one-short"])
+def test_a_dump_listing_fewer_gpus_than_the_node_s_intel_cards_is_unknown(tmp_path, rows, known):
+    """Review round 2 of #411, P7: a dump that leaves a GPU out (a device Level Zero could not start, a narrower device
+    view) would send the rest as the node's GPUs, a busy one absent. Fewer rows than the node's Intel `card<N>` entries
+    (six on an Aurora-like node) is no reading: unknown, and backed off."""
+    s, po, clock = _intel(tmp_path)
+    s.gpus(HALF)
+    po.started[0].end("Timestamp, DeviceId, GPU Utilization (%), GPU Memory Used (MiB)\n"
+                      + "".join(f"06:14:46.000, {i:>4}, 50.00, 1.00\n" for i in range(rows)))
+    clock.t += 60
+    got = s.gpus(HALF)
+    assert (got[1] is False and len(got[0]) == rows) if known else got == (None, True), got
+    assert len(po.started) == (2 if known else 1)             # short: backed off, none started
 
 
 # ---- a real process: a wrapper script under tmp, through the real Popen ------------------------------------------------

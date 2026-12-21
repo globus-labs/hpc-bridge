@@ -1581,6 +1581,7 @@ class NodeSampler:
         self.proc, self.cgroup, self.popen, self.which, self.clock = proc, cgroup, popen, which, clock
         self.sys, self.xpu_paths = sys, xpu_paths
         self._makers: frozenset[str] | None = None   # `gpu_makers`: read once
+        self._intel_cards = 0                        # ... and its Intel `card<N>` entries: a dump lists them all
         self._xpu_exe: str | None = None             # `xpu_smi`: found once ("" none)
         self._xpu_proc: tuple[Any, float, bool] | None = None   # a dump not yet read: (process, started, killed)
         self._xpu_read: tuple[float, list[dict[str, Any]] | None] | None = None   # the last read: (started, rows)
@@ -1719,6 +1720,7 @@ class NodeSampler:
         if self._makers is not None:
             return self._makers
         found: set[str] = set()
+        cards = 0
         base = os.path.join(self.sys, "class", "drm")
         try:
             names = sorted(n for n in os.listdir(base) if _DRM_DEVICE.match(n))[:DRM_ENTRIES_MAX]
@@ -1732,7 +1734,9 @@ class NodeSampler:
                 continue
             if vendor in GPU_VENDORS:
                 found.add(GPU_VENDORS[vendor])
-        self._makers = frozenset(found)
+                if GPU_VENDORS[vendor] == "intel" and name.startswith("card"):
+                    cards += 1
+        self._makers, self._intel_cards = frozenset(found), cards
         return self._makers
 
     def gpu_devices(self) -> bool:
@@ -1749,9 +1753,10 @@ class NodeSampler:
 
     def _xpu(self, exe: str, now: float, fresh_s: float) -> tuple[list[dict[str, Any]] | None, bool]:
         """Intel's GPUs by a dump never waited on (it takes ~6 s): each read starts one where none runs, and reads the
-        one a read before started once it has ended, counted `fresh_s` from its start. One that fails, reads a GPU's
-        utilisation N/A, or runs past XPU_SMI_S (killed, then kept while it lives: none other starts) is unknown, and
-        none starts for GPU_BACKOFF_S. Its rows have no index: `sample` asks it only with `whole_node`."""
+        one a read before started once it has ended, counted `fresh_s` from its start. One that fails, lists fewer
+        GPUs than the node's Intel cards, reads a GPU's utilisation N/A, or runs past XPU_SMI_S (killed, then kept
+        while it lives: none other starts) is unknown, and none starts for GPU_BACKOFF_S. Its rows have no index:
+        `sample` asks it only with `whole_node`; `gpus`, only where Intel is the node's one GPU maker."""
         if self._xpu_proc is not None:
             p, started, killed = self._xpu_proc
             try:
@@ -1774,7 +1779,7 @@ class NodeSampler:
                 with contextlib.suppress(OSError, ValueError, AttributeError):
                     p.stdout.close()
             if settled:
-                ok = rows is not None and all(r["util"] is not None for r in rows)
+                ok = rows is not None and len(rows) >= self._intel_cards and all(r["util"] is not None for r in rows)
                 self._xpu_read = (started, rows if ok else None)
                 if not ok:
                     self._gpu_off_until = now + GPU_BACKOFF_S
@@ -1806,7 +1811,7 @@ class NodeSampler:
             exe = self.which("nvidia-smi")
             got: tuple[list[dict[str, Any]] | None, bool]
             if exe is None:
-                xpu = self.xpu_smi() if "intel" in self.gpu_makers() else None
+                xpu = self.xpu_smi() if self.gpu_makers() == {"intel"} else None   # another maker's: unread
                 got = self._xpu(xpu, now, 4.0 * max_age) if xpu else (None, self.gpu_devices())
             elif now < self._gpu_off_until or self._still_running():
                 got = (None, True)
