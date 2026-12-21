@@ -69,6 +69,36 @@ installed plugin only when that version changes); git tags mark releases.
   one-agent session is unchanged.
 
 ### Fixed
+- **A bug report shows on GitHub what its scrub read, and every value the session holds is a known value** (review
+  RV3 of `report_issue`, 2026-12-20: F1–F8; vault `Modules/issue_report.md`, `context.md`; proof
+  `tests/test_report_issue_r7.py`, the reviewer's 19 probes and each fix pinned on both sides, written failing first).
+  Old → new:
+  - **Markdown escapes.** `fake\_alloc7`, `spark\-a7` and `qzmira\@x.org` passed the scrub and GitHub showed them
+    unescaped → a known value's `-`, `_` and `.` match behind one or two backslashes (in code too, where the reader
+    still reads the value), and a backslash before `-`, `_`, `.` or `@` inside a word is read as GitHub shows it; a
+    Windows path keeps its backslashes (`C:\Users\x\.ssh`).
+  - **The ledger's values.** Only envelopes, jobs and OPEN blocks were read → every private column of every row:
+    swarm nodes', batch rows' and stewards' hosts, sampled nodes, blocks after they ended, batches' and campaigns'
+    blocks, block workers, the server's own past hostnames and the user's Globus identity (`_LEDGER_PRIVATE`). A test
+    walks the ledger's schema, so a column named like a host, a job, an account or an identity must be classified
+    before it ships.
+  - **A facility the registry does not know**, named in a connect that proposed a config, failed to probe or asked for
+    the host: none of them was a known value → the proposal's draft and its host, and every such name with the host the
+    call gave (the session's new `unlisted_facilities`).
+  - **Entities and comments are escaped in code too.** Our fence and span tracking could disagree with GitHub's (an
+    uneven fence; a span "closed" by a longer backtick run), and an entity built of two (`&#6&#52;;name`) then went out
+    as a live @mention → every entity's `&` and comment's `<` is escaped wherever it stands; in code that shows
+    `&amp;`, cosmetic. A field's unclosed fence is closed, so it no longer turns the sections after it into code; fences
+    follow CommonMark's rule (the same character, at least as long, no info string on a closer).
+  - **Placeholders show.** `<user>` outside code was an unknown HTML tag, which GitHub drops (`ssh @ from /home/`) →
+    every tag outside code is escaped (`\<user>`), so placeholders, `<module>` and `List<String>` show as written and
+    no tag renders; `*` and `~` inside a word are escaped too (`2*3*4` keeps its stars; `qz**mira**` never shows
+    `qzmira`). An empty tag pair or a `<wbr>` that splits a word (`qz<b></b>mira`) goes before the scrub, as an empty
+    comment did.
+  - **Patterns.** The dotless host after `user@` (`<user>@fakegpu044`) and job ids after `jobid`, `job #`, `job IDs:`
+    and in lists (`jobs N, M and K`) are scrubbed; `job 2 of 3` is kept.
+  Two PLAUSIBLE findings are left for the maintainer: a swarm sub-agent's report has no person to say yes (P1), and a
+  private registry (`HPC_BRIDGE_SEARCH_INDEX`) is treated as public (P2).
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node
   telemetry.md` §1, §3, §7). Old → new: the sampler asked only `nvidia-smi`, so a node with GPUs and none of it —
   Aurora's six Intel GPUs a node — read "no GPUs", and "CPU idle while billed" took them for quiet: a job keeping its

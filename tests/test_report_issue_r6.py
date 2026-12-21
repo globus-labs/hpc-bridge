@@ -43,9 +43,12 @@ def test_1_entities_and_comments_in_the_body_are_shown_as_written(text, shown):
     assert shown in body(text)
 
 
-def test_1_code_keeps_its_entities_and_a_defused_mention_keeps_its_comment():
+def test_1_code_shows_its_entities_escaped_too_and_a_defused_mention_keeps_its_comment():
+    # review RV3 (F3): escaped in code too, since no tracker of ours can promise to agree with GitHub on what is code;
+    # there it costs a visible `&amp;` (was: code kept its entities as written)
     b = body("run `echo &lt;x&gt;` then\n```\nif a &lt; b: pass <!-- c -->\n```\ncc @fakemaint")
-    assert "`echo &lt;x&gt;`" in b and "if a &lt; b: pass <!-- c -->" in b and "@<!-- -->fakemaint" in b, b
+    assert "`echo &amp;lt;x&amp;gt;`" in b and "if a &amp;lt; b: pass &lt;!-- c -->" in b, b
+    assert "@<!-- -->fakemaint" in b, b
 
 
 # ---- 2. an entity for `-`, `_` or `.` never splits a known value ----------------------------------------------------
