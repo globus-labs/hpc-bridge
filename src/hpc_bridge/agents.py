@@ -16,8 +16,8 @@ argument for this.
    call's arguments (`hooks/agent_stamp.py`; in Claude Code on every call of the plugin's tools, in every permission
    mode). The server takes them off in its outermost tool-call wrapper (`take_stamp`), before the arguments are
    validated, journalled or put in a headline, and carries them here for the call (`stamped`, a context variable); no
-   tool ever receives them. A `_meta` root wins over a stamped one, and a stamped agent named `main:…` is refused (the
-   server derives main names);
+   tool ever receives them. A `_meta` root wins over a stamped one, and a stamped agent named `main:…` or `root:…` is
+   refused (the server derives main names and consent keys);
 3. else the implicit agent. Nothing is remembered between calls: each call names its agent, or none.
 
 The harnesses' key names live here and in `hooks/agent_stamp.py`, and nowhere else.
@@ -156,7 +156,8 @@ def _from_stamp(stamp: dict[str, Any] | None) -> Agent | None:
     if not stamp:
         return None
     agent, root = _text(stamp.get(STAMP_AGENT)), _text(stamp.get(STAMP_ROOT))
-    if agent is not None and agent.startswith(MAIN_PREFIX):   # reserved: the server derives main names, never a hook
+    if agent is not None and agent.startswith((MAIN_PREFIX, ROOT_PREFIX)):   # reserved: the server derives main
+        # names and conversation consent keys, never a hook (an id `root:S` would ride conversation S's yes)
         return None
     if agent is not None:
         return Agent(id=agent, root=root)

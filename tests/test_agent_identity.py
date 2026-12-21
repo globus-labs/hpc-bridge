@@ -101,6 +101,8 @@ def test_a_meta_root_alone_still_names_no_agent_and_a_stamp_then_decides():
     {"_hpcb_agent": "", "_hpcb_root": ""}, {"_hpcb_agent": None, "_hpcb_root": SESSION},
     {"_hpcb_agent": "x" * 300, "_hpcb_root": SESSION}, {"_hpcb_agent": "", "_hpcb_root": ["a"]},
     {"_hpcb_agent": f"main:{SESSION}", "_hpcb_root": SESSION},   # reserved: the server derives main names
+    {"_hpcb_agent": f"root:{SESSION}"},                          # reserved: a conversation's consent key
+    {"_hpcb_agent": f"root:{SESSION}", "_hpcb_root": SESSION},
 ])
 def test_a_malformed_stamp_is_the_implicit_agent(stamp):
     assert _resolve(stamp=stamp) == agents.IMPLICIT
