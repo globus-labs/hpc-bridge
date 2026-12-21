@@ -195,6 +195,79 @@ installed plugin only when that version changes); git tags mark releases.
   chunks are sized by bytes too: the SDK sends one admission pass's tasks as one submission, which Globus Compute
   refuses past 10 MB, and chunks can now be megabytes, so a pass sends at most 2 MiB of scripts (`pool.PASS_MAX_BYTES`).
   A chunk over what is left gives its last rows back to the backlog, and the next pass sends them.
+- **A bug report shows on GitHub what its scrub read — checked by rendering it — and far more of what the session
+  holds is a known value** (review RV3 of `report_issue`, 2026-12-20: F1–F8, then the PR's review rounds 1 to 3:
+  R1–R7, N1–N5, B1–B4; vault `Modules/issue_report.md`, `context.md`; proof `tests/test_report_issue_r7.py`, the reviewers'
+  probes and each fix pinned on both sides, written failing first). **New declared dependency: `markdown-it-py`**
+  (>=4,<5; already installed as rich's). Old → new:
+  - **The guarantee: the page is rendered and read back.** The finished body is rendered with markdown-it (CommonMark,
+    which GitHub follows, with GFM's tables and strikethrough) and read back, section by section, from each section's
+    own source only (never hpc-bridge's headings, notes and intro lines): the text each block shows with its inline
+    pieces joined (emphasis, a tag, a link or a comment between two halves of a value shows one word; an image's
+    rendered alt text), code, an HTML block's text, and the runs GitHub looks for an @mention in. Then:
+    - a section whose block runs past the next section's heading (an open fence) is shown as plain text, first and
+      alone, and the page read again;
+    - a section that would show a KNOWN value is **withheld**, with a note saying why ("it held a private value split
+      by formatting; rewrite it without the value"), and the answer's notice names it: as plain text a person could
+      still read `qz**mira**`, and an issue's raw Markdown is public through the API (the lead's decision, round 3);
+    - a section that would show a live @mention, holds raw HTML (a defused mention's comment aside), or uses what
+      GitHub renders and CommonMark does not (a pair of single tildes, a footnote, `$` math or a `math` fence) is shown
+      as plain text — a fenced block longer than any backtick run in it, under a note, which GitHub shows as written
+      but for the `&amp;`/`&lt;!--` before entities and comments — and withheld if it would still show one.
+
+    Ordinary reports stay Markdown. (Round 2: line-based guesses at CommonMark kept missing a structure — a quote's
+    own blocks, a blank `>` line, an indented code block, a link destination's backtick, a table's pipe — so the guess
+    is now best effort, for a body that reads well.)
+  - **Markdown escapes.** `fake\_alloc7`, `spark\-a7` and `qzmira\@x.org` passed the scrub and GitHub showed them
+    unescaped → a known value's `-`, `_` and `.` match behind up to 16 backslashes, in code too (where the reader
+    still reads it); outside code a backslash before `-`, `_`, `.` or `@` inside a word is read as GitHub shows it,
+    and an escaped `@` between letters is read in code too (the email and user@host rules need it); code
+    (`grep 'foo\.bar'`) and Windows paths (`C:\Users\x\.ssh`) keep their other backslashes.
+  - **The ledger's values.** Only envelopes, jobs and OPEN blocks were read → every row, and the private columns of
+    them: swarm nodes', batch rows' and stewards' hosts, sampled nodes, blocks after they ended, batches' and
+    campaigns' blocks, block workers, the jobs an envelope counts that hpc-bridge did not start and those it excludes
+    (JSON), a campaign's and a swarm's account, the server's own past hostnames, the user's Globus identity, and the
+    facilities the user brought in earlier sessions with their hosts (a block's recorded entry; every record's facility
+    the registry does not name). A test classifies EVERY text column of the ledger, as read or as not private with its
+    reason (a job's `depends_on` holds hpc-bridge's own `job-` handles: not private). Listed as not read, for a
+    follow-up: a swarm node's unconfirmed counterparts' hosts (`swarm_node.said`) and a sample's body.
+  - **A facility the registry does not know**, named in a connect that proposed a config, failed to probe or asked for
+    the host: none of them was a known value → the proposal's draft and its host, and every such name with every host a
+    call gave for it (the session's new `unlisted_facilities`). Not recorded: a name connected while the registry could
+    not be asked (an outage) and a name refused before it was asked.
+  - **Entities and comments are escaped in code too.** Our fence and span tracking could disagree with GitHub's (an
+    uneven fence; a span "closed" by a longer backtick run), and an entity built of two (`&#6&#52;;name`) then went out
+    as a live @mention → every `&` of an entity GitHub would read, and every comment's `<` but a defused mention's (an
+    empty comment too, which an empty tag's removal could rebuild inside a value), is escaped wherever it stands; in
+    code that shows `&amp;`, cosmetic (`build&&make;`, which GitHub does not read, is left).
+  - **Code, judged for the formatting** (best effort): fences by CommonMark's rule (the same character, at least as
+    long, no info string on a closer); an opener indented 1–3 spaces followed unless a list may hold it (GitHub closes
+    a list item's fence with the item); spans paired per paragraph (a closer of the same length, across lines; an
+    escaped backtick opens nothing); a field's unclosed top-level fence closed at its end, so it no longer turns the
+    sections after it into code.
+  - **Placeholders show.** `<user>` outside code was an unknown HTML tag, which GitHub drops (`ssh @ from /home/`) →
+    every tag outside code is escaped (`\<user>`), so placeholders, `<module>` and `List<String>` show as written; an
+    HTML block's opening at a line's start is escaped even inside a span; `*` and `~` inside a word are escaped too
+    (`2*3*4` keeps its stars). An empty tag inside a word (`qz<b></b>mira`, `qz<wbr>mira`, `qz<b/>mira`) goes before
+    the scrub, wherever it stands; a tag between words stays (`<value></value>`).
+  - **Patterns.** The dotless host after `user@` (`<user>@fakegpu044`; a spack spec's `hdf5@develop` now reads
+    `<user>@<host>` too) and job ids after `jobid`, `job #`, `job IDs:` and in lists (`jobs N, M and K`) are scrubbed;
+    `job 2 of 3` is kept.
+  What is left, stated: the read-back checks KNOWN values, live mentions, raw HTML and layout overruns, as CommonMark
+  renders the page. A value the session never knew is the patterns' and the user's review's: one split by markup
+  (`**qzx**@fakelab.org`) can still read whole. GitHub's footnotes, single-tilde strikethrough and math are not
+  rendered by the stand-in, only recognised by their marks, and GitHub's own renderer (cmark-gfm) may differ from
+  markdown-it elsewhere. Attributes are not read (raw HTML sends a section to plain text instead). The title is no
+  section: one taken from a withheld "What happened", or one that shows a known value once its marks are gone
+  (GitHub shows a title's code spans), is replaced by "hpc-bridge bug report". Where the formatting guess is wrong but nothing above shows, a placeholder can still
+  show a backslash in code. Reading back costs a second pass of the known values over the page: a draft with 5,000
+  known hosts takes about 0.8 s. PLAUSIBLE findings are left for the
+  maintainer: a swarm sub-agent's report has no person to say yes (P1), a private registry (`HPC_BRIDGE_SEARCH_INDEX`)
+  is treated as public (P2), and those of round 1 (an outage's or a refused name; a Windows-path word keeps an escaped
+  `@`; the cost of a long-lived ledger's hosts; an earlier block's pilots). On
+  main, for a follow-up: an unknown value split by markup; Unicode lookalikes (fullwidth, combining marks); a host
+  label ending `-<digits>` read as a PBS job id (`fakegpu-<job-id>`). An `@` after a non-ASCII letter (`café@x`) is
+  defused now, as GitHub's own pattern reads it.
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node
   telemetry.md` §1, §3, §7). Old → new: the sampler asked only `nvidia-smi`, so a node with GPUs and none of it —
   Aurora's six Intel GPUs a node — read "no GPUs", and "CPU idle while billed" took them for quiet: a job keeping its

@@ -38,7 +38,7 @@ def test_r1_node_and_agent_are_never_known_users():
 def test_r1_a_word_login_is_replaced_at_a_label_and_kept_elsewhere():
     known = Known(users={"will"})
     assert scrub(known, "ssh -l will fakebox; squeue -u will; connected as will; user=will; will@fakebox") == (
-        "ssh -l <user> fakebox; squeue -u <user>; connected as <user>; user=<user>; <user>@fakebox")
+        "ssh -l <user> fakebox; squeue -u <user>; connected as <user>; user=<user>; <user>@<host>")   # RV3 F4
     assert scrub(known, "it will start; will's job; the will to run") == "it will start; will's job; the will to run"
 
 

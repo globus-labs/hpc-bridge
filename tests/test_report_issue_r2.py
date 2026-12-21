@@ -410,19 +410,17 @@ async def test_the_hostname_connect_resolved_is_a_known_host(fake_machine):
         assert bit not in _text(sc), (bit, _text(sc))
 
 
-def test_the_ledger_s_accounts_and_job_ids_are_known(fake_machine):
-    class FakeLedger:
-        def envelopes(self):
-            return [{"account": "fakealloc9", "accounts": '["fakealloc8"]'}]
+def test_the_ledger_s_accounts_and_job_ids_are_known(fake_machine, tmp_path):
+    from hpc_bridge.ledger import Ledger
 
-        def jobs(self):
-            return [{"native_id": "9300001", "account": "fakealloc7"}]
-
-        def open_blocks(self):
-            return [{"job": "9300002", "account": None}]
-
+    led = Ledger.open(tmp_path / "led")   # a real ledger: the report reads its columns (RV3 F2)
+    led._con.execute("insert into envelope (id, created_at, account, accounts, cap, deadline, state) "
+                     "values ('e1', 1, 'fakealloc9', '[\"fakealloc8\"]', 1, 2, 'open')")
+    led._con.execute("insert into job (id, envelope_id, created_at, source, native_id, account, worst_case, state) "
+                     "values ('j1', 'e1', 1, 'submit', '9300001', 'fakealloc7', 1, 'queued')")
+    led._con.execute("insert into block (endpoint_id, request, confirmed_at, job) values ('ep', 'r1', 1, '9300002')")
     app = _app()
-    app.ledger = FakeLedger()
+    app.ledger = led
     known = report.known_values(app, report.Setting(facility="anvil", public=True))
     assert {"fakealloc9", "fakealloc8", "fakealloc7"} <= known.accounts and {"9300001", "9300002"} <= known.job_ids
 
@@ -439,7 +437,7 @@ async def test_a_failed_self_registered_facility_and_its_host_are_scrubbed(fake_
         "connect_facility('fakelab-dgx') failed: ssh dgx-head.fakelab.org: Permission denied"))
     for bit in ("fakelab-dgx", "dgx-head"):
         assert bit not in _text(sc), (bit, _text(sc))
-    assert "- Facility: <facility> (" in sc["body"]
+    assert "- Facility: \\<facility> (" in sc["body"]   # escaped, so GitHub shows it (RV3 F5)
 
 
 def test_public_is_decided_by_provenance():

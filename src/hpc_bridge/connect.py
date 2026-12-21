@@ -868,6 +868,7 @@ async def _ladder_entry(
     if entry is None:
         # the registry answered and knows no such facility, and no record is cached: the reuse ladder's facility
         # endpoint rung does not apply, so our own endpoint for the host is asked for before any SSH (`reattach`)
+        app.unlisted_facilities.setdefault(facility, set()).add(ssh_host or "")   # a name the user gave: never reported
         return await _propose_or_ask(
             facility, ssh_host,
             f"{facility!r} isn't in the catalog. Give me its SSH host (ssh_host=… or "
