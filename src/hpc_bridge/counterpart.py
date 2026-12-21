@@ -83,6 +83,7 @@ POLL_MAX_S = 60.0         # one poll's wait, at most
 SCAN_S = 3.0              # one /proc scan, at most: an environ read can block behind a process in D state (Aurora S1)
 SETTLE_S = 2.0            # a reset's count of what is left, taken again for up to this (`settled_work`)
 REOPEN_S = 10.0           # a listen stream that could not be opened, opened again after this (`guard_listen`)
+DEADLINE_MARGIN_S = 0.25  # a wait that would end within this of the deadline gives up instead: a sleep wakes late
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
 SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a session id: a plain name (run_shell's own rule)
 _OWN_VARS = ("HPCB_COUNTERPART_",)   # the counterpart's own settings: never a command's
@@ -2659,7 +2660,8 @@ async def register(factory: Any, agent: Any, name: str, *, tries: int = 1,
         except (OSError, asyncio.TimeoutError, aiohttp.ClientError) as exc:  # noqa: UP041 - the node's Python: 3.10
             left = None if until is None else until - time.monotonic()
             wait = min(2.0 * n, REOPEN_S)
-            if (left is not None and left <= wait) or (n >= tries and (left is None or not transient(exc))):
+            late = left is not None and left <= wait + DEADLINE_MARGIN_S
+            if late or (n >= tries and (left is None or not transient(exc))):
                 raise   # no try starts at or past `until`, the floor of tries included
             log.warning("registration try %d%s did not reach the exchange (%s): trying again%s", n,
                         f" of {tries}" if n <= tries else "", why(exc), "" if left is None else f" ({left:.0f} s left)")
@@ -2692,7 +2694,8 @@ def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1, until: flo
                     return
                 except Exception as exc:
                     left = None if until is None else until - time.monotonic()
-                    if left is None or left <= REOPEN_S or rt._started_event.is_set() or not transient(exc):
+                    if (left is None or left <= REOPEN_S + DEADLINE_MARGIN_S or rt._started_event.is_set()
+                            or not transient(exc)):
                         raise   # no start begins at or past `until`
                     log.warning("its start did not reach the exchange (%s): trying again (%.0f s left)", why(exc),
                                 left)
