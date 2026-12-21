@@ -134,7 +134,8 @@ installed plugin only when that version changes); git tags mark releases.
   nothing; with JavaScript off a `<noscript>` refresh reloads as before; the written file never reloads.
 - **A server handed a dead server's pid never keeps that server's lease, and one server's liveness checks no longer
   hold the others' ledger writes** (the ledger review of 2026-12-20, RV4 F1 and F3; vault `Modules/ledger.md`,
-  `swarm_nodes.md`; proof `tests/test_ledger_review_rv4.py`). Old → new:
+  `swarm_nodes.md`, `swarm_sched.md`, `jobs.md`; proof `tests/test_ledger_review_rv4.py`,
+  `tests/test_ledger_review_rv4_r1.py`). Old → new:
   - F1: a lease matched its holder by host and pid only. A process the OS handed the dead holder's pid (a restarted
     container replays its pids, under the same hostname) "refreshed" the lease and the row kept the dead process's
     start, so a third server on the same ledger read the live holder as gone, took its lease once its heartbeat was
@@ -142,13 +143,18 @@ installed plugin only when that version changes); git tags mark releases.
     host, pid and — when on record — start (`Owner.same_as`), in `take_lease`, `heartbeat`, `reserve`, `take_swarm`
     and the swarm code's own owner check (`swarm_sched._owner_is_me`). A process handed a dead holder's pid takes the
     lease (or the swarm) over as any new server does (heartbeat stale, holder gone), recorded as a takeover, and the
-    row names its own start.
+    row names its own start. A holder recorded with the caller's own host and pid but a start it cannot match (an
+    earlier build's start form, a second reading of this process with none) is no other live process: it is taken
+    over once stale, never a lock-out while the process lives.
   - F3: on macOS `reserve` ran `ps` (0.04-0.4 s) once per live holder inside its write transaction, so several
     servers on one block config kept the write lock held and a waiting write gave up after 10 s with a bare
     `sqlite3.OperationalError` that every `except LedgerError` handler let out (a stop failed half-way) → `reserve`
     reads its holders' liveness before the transaction, and a wait for the write lock given up is `LedgerBusy`, a
     `LedgerError` saying nothing was written and to call again. A stop's own steps (pausing every batch, retiring
-    the config) still fail the call on it rather than skip a step: nothing is released while a batch still admits.
+    the config, closing admission) still fail on it rather than skip a step: nothing is released while a batch still
+    admits, and a stop or teardown whose close of admission met a busy ledger says so (`draining`), never `down`
+    with its envelope still admitting. A swarm submit's task record that met one is written on the next look, before
+    the claim names its task id.
 
 Ledger: `job` gains `node_gpus`, `swarm` gains `read_at` (added on open; nothing migrates). The swarm's terms gain two
 fields (`deadline_counts`, `start_up`): a swarm asked for before this signs terms without them, and is confirmed as it

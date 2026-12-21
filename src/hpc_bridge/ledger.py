@@ -77,9 +77,9 @@ class NetworkFilesystemError(LedgerError):
 
 class LedgerBusy(LedgerError):
     """A transaction gave up waiting for the ledger's write lock (SQLite's "database is locked": another hpc-bridge
-    server's write held it past BUSY_TIMEOUT_MS). Nothing of the transaction was written; the same call made again
-    works once that write is done. A `LedgerError`, so the callers' handlers know it (RV4 F3: a bare
-    sqlite3.OperationalError had escaped them all)."""
+    process's write — a server's, the CLI's, the dashboard's — held it past BUSY_TIMEOUT_MS). Nothing of the
+    transaction was written; the same call made again works once that write is done. A `LedgerError`, so the callers'
+    handlers know it (RV4 F3: a bare sqlite3.OperationalError had escaped them all)."""
 
 
 class NotLeaseHolder(LedgerError):
@@ -1085,10 +1085,18 @@ class Ledger:
                 return False
         return True
 
+    def _gone(self, held: Owner, owner: Owner) -> bool:
+        """Whether a holder that is not `owner` (`Owner.same_as` failed) is gone, for a takeover. One recorded with
+        the caller's own host and pid is no other live process — one pid is one process at a time: a dead process whose
+        pid the caller now has, or the caller under a start it cannot compare (an earlier build's form; a second
+        reading with none). Else `holder_alive` decides. (PR #416 review round 1, P2: such a record had locked the live
+        pid out for good.)"""
+        return (held.host, held.pid) == (owner.host, owner.pid) or not self.holder_alive(held)
+
     def take_lease(self, batch_id: str, owner: Owner, *, now: float | None = None) -> Lease:
         """Take or refresh the batch's lease: refreshed by its holder (`Owner.same_as`: a process handed the holder's
         pid is not it), the row then naming the holder's start; taken over only when the holder's heartbeat is stale
-        AND the holder is gone (`holder_alive`)."""
+        AND the holder is gone (`_gone`)."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             r = c.execute("select owner_host, owner_pid, owner_start, heartbeat from batch where id = ?",
@@ -1101,7 +1109,7 @@ class Ledger:
                 c.execute("update batch set heartbeat = ?, owner_start = ? where id = ?", (at, owner.started, batch_id))
                 return Lease(True, owner, at)
             stale = at - beat > self.lease_stale_s
-            if not (stale and not self.holder_alive(held)):
+            if not (stale and self._gone(held, owner)):
                 return Lease(False, held, beat)
             c.execute("update batch set owner_host = ?, owner_pid = ?, owner_start = ?, heartbeat = ? where id = ?",
                       (owner.host, owner.pid, owner.started, at, batch_id))
@@ -2285,10 +2293,10 @@ class Ledger:
             return "claimed"
 
     def take_swarm(self, swarm_id: str, owner: Owner, *, now: float, stale_s: float) -> bool:
-        """Take a swarm over from an owner that is gone — its heartbeat older than `stale_s` AND its process gone —
-        in ONE BEGIN IMMEDIATE transaction. True when this process owns it now (or already did). Its envelopes move
-        with it (`approved_by` the swarm, not closed): their owner is the swarm's server, and one left with the gone
-        owner read as an orphan (review of 2026-12-06)."""
+        """Take a swarm over from an owner that is gone — its heartbeat older than `stale_s` AND its process gone
+        (`_gone`) — in ONE BEGIN IMMEDIATE transaction. True when this process owns it now (or already did). Its
+        envelopes move with it (`approved_by` the swarm, not closed): their owner is the swarm's server, and one left
+        with the gone owner read as an orphan (review of 2026-12-06)."""
         with self._tx(immediate=True) as c:
             r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
             if r is None:
@@ -2297,7 +2305,7 @@ class Ledger:
             if not mine:
                 held = Owner(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
                 beat = float(r["heartbeat"] or 0.0)
-                if now - beat <= stale_s or (held.pid and self.holder_alive(held)):
+                if now - beat <= stale_s or (held.pid and not self._gone(held, owner)):
                     return False
             c.execute("update swarm set owner_host = ?, owner_pid = ?, owner_start = ?, heartbeat = ? where id = ?",
                       (owner.host, owner.pid, owner.started, now, swarm_id))
@@ -2745,8 +2753,9 @@ def _busy(exc: BaseException) -> LedgerBusy | None:
     if not (isinstance(exc, sqlite3.OperationalError)
             and (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF == sqlite3.SQLITE_BUSY):
         return None
-    return LedgerBusy(f"hpc-bridge's ledger is busy: another hpc-bridge server's write held it for over "
-                      f"{BUSY_TIMEOUT_MS / 1000:g} s ({exc}). Nothing of this step was written; call it again.")
+    return LedgerBusy(f"hpc-bridge's ledger is busy: another hpc-bridge process was writing to it, and this write "
+                      f"gave up after waiting up to {BUSY_TIMEOUT_MS / 1000:g} s ({exc}). Nothing of this step was "
+                      "written; call it again.")
 
 
 class _Tx:
