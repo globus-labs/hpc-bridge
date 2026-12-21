@@ -131,8 +131,9 @@ installed plugin only when that version changes); git tags mark releases.
   each written failing first). Old → new:
   - **A finished job said what it "holds"** (a COMPLETED job's page: "holds 2.61 node-hours") → a job the scheduler
     says ended says what it billed: "billed 2.61 node-hours: charged by the scheduler's accounting", or, never read by
-    the meter, "billed up to …: its worst case"; its ids table says "what it billed". A running job, or one ended only
-    by the page's walltime bound (the meter still holds it), still holds.
+    the meter (ended by its cancel's own listing before any reading included), "billed up to …: its worst case"; a
+    refused one "billed nothing"; its ids table says "what it billed". A running job, or one ended only by the page's
+    walltime bound (the meter still holds it), still holds.
   - **`status()` understated envelopes the tick never reads**: it showed the envelope's `spent` / `committed`
     columns, which only an envelope tick writes, and a swarm's envelope is never ticked — a closed swarm's envelope
     read "spent 0.0" where `status("swm-…")` said 2.6078, an open one "committed 0" while its job held its worst case →
@@ -143,8 +144,8 @@ installed plugin only when that version changes); git tags mark releases.
     unchanged. reach.md says it.
   - **"Memory peak 92 %" beside an empty flag column**: the overview's column is the window's highest, while the
     memory flag was judged on the newest minute alone → a holder's memory flag is judged on the same window (a node at
-    or above 90 % of its limit at any minute of it, said "reached 90 % or more of its limit in the last 1 h (highest
-    92 %, first at 14:05)"), so it fires on what the row shows; a peak that is a share of the node's memory (its job
+    or above 90 % of its limit at any minute of it with a memory reading, CPU reading or not — said "reached 90 % or
+    more of its limit in the last 1 h (highest 92 %, first at 14:05)"), so it fires on what the row shows; a peak that is a share of the node's memory (its job
     sets no limit, so none is near; or its cgroup unread) is marked "node". A node's own flag, beside "Memory now",
     stays on its newest minute.
   - **A Windows checkout with `core.autocrlf` broke the hook launchers** (`#!/bin/sh\r`) → `.gitattributes` keeps

@@ -77,6 +77,35 @@ def test_a_finished_job_the_meter_never_read_says_it_billed_up_to_its_worst_case
                               "accounting"), rec["billing"]
 
 
+def test_a_job_its_cancel_s_listing_ended_before_any_reading_billed_up_to_its_worst_case(tmp_path):
+    """Review round 1 of #412, C1: `jobs._end_unlisted` marks such a job `meter_source` "unlisted" though nothing read
+    it (nothing charged, its worst case held) — never "billed 0 …: charged by the scheduler's accounting"."""
+    now = time.time()
+    led = Ledger.open(tmp_path)
+    _env(led, now)
+    led.reserve_job(ENV, JOB, session="s1", worst_case=3.0, nodes=4, rate=4.0, state="running", native_id="5001",
+                    walltime_s=0.75 * HOUR, no_requeue=1, now=now - HOUR)
+    jobs._end_unlisted(led, [led.job(JOB)], listed=set())                  # its cancel's listing lists it no more
+    j = led.job(JOB)
+    assert j["state"] == "ended" and j["meter_source"] == "unlisted" and float(j["charged"] or 0) == 0.0, j
+    rec = telemetry._record(led, "job", JOB, now)
+    assert rec["phase"] == "ended" and rec["held"] == pytest.approx(3.0), rec
+    assert rec["billing"] == ("billed up to 3 node-hours: its worst case, until the meter reads the scheduler's "
+                              "accounting"), rec["billing"]
+
+
+def test_a_refused_job_billed_nothing_and_float_noise_is_no_more(tmp_path):
+    now = time.time()
+    led = Ledger.open(tmp_path)
+    _env(led, now)
+    led.reserve_job(ENV, JOB, session="s1", worst_case=3.0, nodes=4, rate=4.0, state="refused", now=now - HOUR)
+    assert telemetry._record(led, "job", JOB, now)["billing"] == "billed nothing: it was refused"
+    led.update_job(JOB, state="done", sched_state="COMPLETED", exit_code=0, meter_source="pbs", charged=1.1,
+                   committed=0.2 + 0.1 - 0.3)                               # 5.6e-17: float noise, nothing more
+    words = telemetry._record(led, "job", JOB, now)["billing"]
+    assert words == "billed 1.1 node-hours: charged by the scheduler's accounting", words
+
+
 def test_a_job_the_page_ends_without_the_scheduler_s_word_still_holds(tmp_path):
     """The meter's own bound ended it (unconfirmed): the meter still holds it against the caps, so "holds" is right."""
     now = time.time()
@@ -187,10 +216,12 @@ def test_no_answer_is_a_shell_phase_of_the_product_s_model():
 
 # ---- 4. the memory flag fires on what the row shows -------------------------------------------------------------------
 
-def _mem_job(tmp: Path, now: float, mem_mb: dict[int, float], *, limit_mb: float | None = 1000.0) -> None:
+def _mem_job(tmp: Path, now: float, mem_mb: dict[int, float], *, limit_mb: float | None = 1000.0,
+             cpu_missing: tuple[int, ...] = ()) -> None:
     """A running job with one steward that sampled every minute of the 180-minute window (179: now), its job's memory
     400 MB but at the minutes `mem_mb` names; `limit_mb` its cgroup's memory limit (None: none set, memory.max "max")
-    on a node of 1000 MB."""
+    on a node of 1000 MB; at the minutes `cpu_missing`, no CPU reading (as a steward's first sample, or one after a
+    gap: its CPU is a delta of two readings, its memory read every time)."""
     led = Ledger.open(tmp)
     _env(led, now)
     led.reserve_job(ENV, JOB, session="s1", worst_case=8.0, state="running", rate=2.0, nodes=1, now=now - 4 * HOUR)
@@ -204,7 +235,8 @@ def _mem_job(tmp: Path, now: float, mem_mb: dict[int, float], *, limit_mb: float
         at = start + k * 60 + 20
         body = {"v": 1, "kind": "sample", "agent": agent, "seq": 2 + k, "t": at - 2, "host": "c0001", "period_s": 60.0,
                 "node_cpu_pct": 50.0, "ncpu": 8, "load1": 4.0, "mem_total_mb": 1000.0, "mem_used_mb": 600.0,
-                "job_cpu_used": 4.0, "job_cpus": 8, "job_mem_mb": mem_mb.get(k, 400.0), "job_oom_kills": 0,
+                "job_cpu_used": None if k in cpu_missing else 4.0, "job_cpus": 8, "job_mem_mb": mem_mb.get(k, 400.0),
+                "job_oom_kills": 0,
                 "gpus": None, "unknown": []}
         if limit_mb is not None:
             body["job_mem_limit_mb"] = limit_mb
@@ -254,6 +286,36 @@ def test_memory_where_its_job_sets_no_limit_is_the_node_s_share_and_flags_nothin
     assert "mem" not in hour["keys"], hour                                                 # no limit to be near
 
 
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+def test_a_peak_at_a_minute_with_no_cpu_reading_is_flagged_as_the_row_shows_it(tmp_path):
+    """Review round 1 of #412, C2: the flag's bit was set only on a minute with a CPU reading, while the column counts
+    every minute with a memory reading — "Memory peak 92 %" with no flag again, where the peak fell on such a minute."""
+    now = time.time()
+    _mem_job(tmp_path, now, {150: 920.0}, cpu_missing=(150,))
+    hour = _run_page_js(_payload(tmp_path, now), ROW)["1h"]
+    assert hour["peak"] == 92 and hour["peakOfNode"] is None, hour
+    assert "mem" in hour["keys"] and (hour["max"], hour["since"]) == (92, 150), hour
+
+
+LABELS = """
+    return DATA.holders.map((h) => ({ref: h.ref, phase: h.phase, label: billingLabel(h), billing: h.billing}));"""
+
+
+@pytest.mark.skipif(NODE is None, reason="the page's script runs under node")
+def test_the_ids_table_names_a_finished_job_s_words_what_it_billed(tmp_path):
+    now = time.time()
+    _mem_job(tmp_path, now, {})
+    [running] = _run_page_js(_payload(tmp_path, now), LABELS)
+    assert (running["phase"], running["label"]) == ("running", "what it holds"), running
+    led = Ledger.open(tmp_path)
+    led.update_job(JOB, state="done", sched_state="COMPLETED", exit_code=0, meter_source="sacct", charged=2.5,
+                   committed=0.0, ended_at=now - 120)
+    led.close()
+    [done] = _run_page_js(_payload(tmp_path, now), LABELS)
+    assert (done["phase"], done["label"]) == ("ended", "what it billed"), done
+    assert done["billing"].startswith("billed 2.5 node-hours"), done
+
+
 def test_the_page_s_row_and_the_ids_table_say_billed_and_the_memory_flag_in_jsdom(tmp_path):
     from tests.test_dashboard_billing import _run_page
 
@@ -268,6 +330,13 @@ def test_the_page_s_row_and_the_ids_table_say_billed_and_the_memory_flag_in_jsdo
     page = out["drawers"][row["id"]]
     assert "reached 90 % or more of its limit in the last 1 h (highest 92 %" in page, page
     assert "what it holds" in page and "what it billed" not in page, page               # it runs: it holds
+    led = Ledger.open(tmp_path)
+    led.update_job(JOB, state="done", sched_state="COMPLETED", exit_code=0, charged=2.5, committed=0.0,
+                   ended_at=now - 120)
+    led.close()
+    out = _run_page(tmp_path, dashboard.page(tmp_path, hours=3.0, now=now))
+    page = out["drawers"][out["holders"][0]["id"]]
+    assert "what it billed" in page and "billed 2.5 node-hours" in page and "what it holds" not in page, page
 
 
 # ---- 5. LF on every OS -------------------------------------------------------------------------------------------------

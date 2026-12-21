@@ -515,15 +515,19 @@ def _hold_words(j: Mapping[str, Any], unit: str, *, ended: bool) -> str:
     """What ledger job `j` holds against its envelope (`ledger.job_hold`, the figure `status` reads), in words — or,
     `ended` (the page's phase "ended": the scheduler says it ended), what it BILLED: a finished job holds nothing (the
     Aurora S3 run, 2026-12-20: a COMPLETED job read "holds 2.61 node-hours"). Read by the meter: what it charged by the
-    scheduler's accounting (and what it may still bill, if any is left); never read: up to its worst case. (When the
-    meter last read it is the page's `lastRead`, said in the reader's own time.)"""
+    scheduler's accounting (and what it may still bill, if any is left, at the status figures' 4 places); never read —
+    or ended by its cancel's own listing before any reading (`jobs._end_unlisted`'s "unlisted": nothing charged, its
+    worst case held, review round 1 of #412) — up to its worst case; refused, nothing. (When the meter last read it is
+    the page's `lastRead`, said in the reader's own time.)"""
     hold = job_hold(dict(j))
     metered = (j.get("meter_source") or "none") != "none"
     if ended:
-        if not metered:
-            return f"billed up to {_num(hold)} {unit}: its worst case, until the meter reads the scheduler's accounting"
         charged = float(j.get("charged") or 0.0)
-        more = hold - charged
+        if j.get("state") == "refused":   # never submitted (`ledger.job_hold`: it holds nothing)
+            return "billed nothing: it was refused"
+        if not metered or (charged <= 0 and hold > 0):
+            return f"billed up to {_num(hold)} {unit}: its worst case, until the meter reads the scheduler's accounting"
+        more = round(hold - charged, 4)
         return f"billed {_num(charged)} {unit}: charged by the scheduler's accounting" + (
             f", and up to {_num(more)} more until it is read again" if more > 0 else "")
     if metered:

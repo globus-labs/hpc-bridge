@@ -137,8 +137,10 @@ function jobNotes(h, s) {
     li(icon("failure"), el("b", {text: "OOM kill: "}), `on ${o.nd.host}, ${ago(T - 1 - o.at)} (${clock(o.at)}): its job's memory limit killed a process.`);
   }
   if (s.memNear.length) {   // in the window: the overview's "Memory peak" is its highest there
+    // (a node whose cgroup was unread is judged on the node's memory: said so)
+    const of = s.memNear.every((nd) => nd.memSrc === "job") ? "of its limit" : "of its limit (of the node's memory, where its cgroup was unread)";
     li(icon("risk"), el("b", {text: "Memory near its limit: "}),
-      `${some(s.memNear.length)} reached 90 % or more of its limit in the last ${s.win.label.replace(" (all)", "")} (highest ${s.memMax} %, first at ${clock(s.memSince)}).`);
+      `${some(s.memNear.length)} reached 90 % or more ${of} in the last ${s.win.label.replace(" (all)", "")} (highest ${s.memMax} %, first at ${clock(s.memSince)}).`);
   }
   if (s.silent.length) {
     li(icon("unknown"), el("b", {text: "No report: "}),
@@ -412,6 +414,9 @@ function rawSample(nd) {
   return "{\n" + Object.keys(o).sort().map(line).join(",\n") + "\n}";
 }
 
+/* The ids table's name for its billing words: a job that ended billed, and holds nothing (telemetry._hold_words). */
+function billingLabel(h) { return h.kind === "job" && h.phase === "ended" ? "what it billed" : "what it holds"; }
+
 /* The ids and the ledger's own words, behind a disclosure: for a person who needs them, out of everyone else's way. */
 function idsDetails(h) {
   const row = (k, v) => (v == null || v === "" ? null : el("tr", null, el("th", {text: k}), el("td", {text: String(v)})));
@@ -423,7 +428,7 @@ function idsDetails(h) {
       row("scheduler's job id", h.native),
       row("facility (route)", h.fac),
       row("agent's shell session", h.shell),
-      row(h.kind === "job" && h.phase === "ended" ? "what it billed" : "what it holds", h.billing),   // a finished job holds nothing
+      row(billingLabel(h), h.billing),
       row("its rate", h.rateWhy),
       row("last read by the meter", h.lastRead == null ? null : when(h.lastRead) + (TZ ? " " + TZ : "") + " (" + agoSec(h.lastRead) + ")"),
       row("its walltime", h.walltime ? span(h.walltime) : null),

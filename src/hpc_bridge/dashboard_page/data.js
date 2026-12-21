@@ -110,9 +110,12 @@ function deriveFlags(nd) {
   if (h.billsGpu) runs(idleG, B_WG);
   runs(idleC, B_WC);
   for (let t = nd.t0; t <= nd.t1; t++) {
-    if (!present(t)) { fl[t] |= B_MISS; continue; }
-    // near its limit: never where the job's cgroup sets none (its memory is then a share of the node's)
+    // near its limit: never where the job's cgroup sets none (its memory is then a share of the node's) — judged on
+    // every minute with a memory reading, as the "Memory peak" column reads them, CPU or not (the first sample of a
+    // steward's run, or one after a gap, has memory and no CPU: its CPU is a delta of two readings; review round 1 of
+    // #412)
     if (nd.mem[t] !== NA && nd.mem[t] >= MEM_NEAR && !(nd.memSrc === "job" && nd.memLimit == null)) fl[t] |= B_MEM;
+    if (!present(t)) fl[t] |= B_MISS;
   }
   for (const o of nd.oom) { fl[o] |= B_OOM; for (let t = o; t <= nd.t1; t++) fl[t] |= B_OOMA; }
   let lastP = -1;
