@@ -137,7 +137,8 @@ def test_373_a_swarms_job_asks_one_whole_host_per_chunk():
 async def test_373_an_ssh_pbs_handoffs_config_asks_one_chunk_per_host(tmp_path):
     """export_handoff on an SSH route: the consumer renders hpc-bridge's own PBS template from the record's config as it
     is, so the config carries the placement itself (on 0.1.35, none: its chunks could share a host)."""
-    from tests.test_handoff_phase2b import _export, _ssh_app
+    from tests.support.facility_world import _ssh_app
+    from tests.support.handoff_calls import _export
 
     app = _ssh_app(tmp_path, scheduler="pbs", partitions=(SCALING,))
     ask = await _export(app, {"partition": "debug-scaling", "walltime": "00:30:00", "nodes_per_block": 4,

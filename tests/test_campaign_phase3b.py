@@ -44,9 +44,9 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
   fixes no idle exit for the user endpoint, "— or, if that is skipped (as after an external cancel), at the latest at
   its walltime".
 
-The world: test_handoff_phase2b's — a facility endpoint bound through the real connect path, its metadata the REAL
-Polaris template and schema (`tests/mep_fixtures/polaris-2026-11-30.json`, S3b's free read) or the fake `pbs_mep`
-profile's own files (strict schema); a campaign's chunk runs on a "block" that is this machine's bash with a PBS job's
+The world: tests/support/facility_world.py's — a facility endpoint bound through the real connect path, its metadata
+the REAL Polaris template and schema (`tests/mep_fixtures/polaris-2026-11-30.json`, S3b's free read) or the fake
+`pbs_mep` profile's own files (strict schema); a campaign's chunk runs on a "block" that is this machine's bash with a PBS job's
 environment. And test_campaign_phase3a's SSH world for the SSH texts.
 """
 from __future__ import annotations
@@ -61,17 +61,16 @@ import pytest
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fakes import MEP_UUID, FakeFacility
-from tests.test_handoff_phase2b import (
+from tests.support.facility_world import (
     FAKE_SCHEMA,
     FAKE_TEMPLATE,
     LOAM_UEC,
     _Block,
-    _export,
     _mep_app,
     _pbs_entry,
     _within,
-    _yes,
 )
+from tests.support.handoff_calls import _export, _yes
 
 POLARIS = json.loads((Path(__file__).resolve().parent / "mep_fixtures" / "polaris-2026-11-30.json").read_text())
 REAL_TEMPLATE: str = POLARIS["user_config_template"]

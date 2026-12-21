@@ -229,7 +229,8 @@ async def test_r1_a_facility_endpoint_whose_share_is_unknown_says_more_cores_may
 # =====================================================================================================================
 
 async def test_r1_a_handoff_config_whose_memory_is_above_its_cores_share_is_refused_before_any_canary(tmp_path):
-    from tests.test_handoff_phase2b import _export, _sent, _ssh_app
+    from tests.support.facility_world import _ssh_app
+    from tests.support.handoff_calls import _export, _sent
 
     shared = SHARED.model_copy(update={"name": "main"})
     app = _ssh_app(tmp_path, partitions=(shared,))
@@ -609,7 +610,8 @@ def test_review2_a_jobs_raised_cores_meet_every_cap(cap):
 
 
 async def test_review4_a_handoff_memory_no_node_holds_is_refused_as_such(tmp_path):
-    from tests.test_handoff_phase2b import _export, _sent, _ssh_app
+    from tests.support.facility_world import _ssh_app
+    from tests.support.handoff_calls import _export, _sent
 
     app = _ssh_app(tmp_path, partitions=(SHARED.model_copy(update={"name": "main"}),))
     out = await _export(app, {"partition": "main", "walltime": "00:30:00", "max_blocks": 1, "exclusive": False,

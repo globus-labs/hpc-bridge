@@ -943,7 +943,7 @@ class _Fitted:
     workers: int | None
     uep_exit_s: int | None
     scheduler: str
-    usable_cpus: int | None = None   # the CPUs the template gives a block's worker (handoff.usable_cpus), where set
+    usable_cpus: int | None = None   # the CPUs the template gives a block's worker (uep_template.usable_cpus), if set
 
 
 def _facility_pool(camp: dict[str, Any]) -> bool:
@@ -957,7 +957,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
     PoolRefusal (reason mep | not_rendered | unbounded | schema | invalid | needs_account). `pool_token` (`hpcb_pool`)
     None: the config without it (the ask), its place still checked. `steward`: the pool blocks' steward key
     (stewards.KEY), which the facility's dispatch_uec turns into the first line of worker_init."""
-    from . import handoff, template_render
+    from . import template_render, uep_template
 
     fac = app.facility
     text = getattr(fac, "template_text", None)
@@ -1010,8 +1010,8 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
                                                "max_idletime out")
         rt["max_idletime"] = round(max(float(spec.max_idletime), float(min_charge_h or 0.0) * 3600))
     elif min_charge_h and renders("max_idletime"):   # never below the queue's minimum charge (§7)
-        held = handoff.unsent_value(text, "max_idletime", runtime=template_render.client_runtime(),
-                                    endpoint_version=getattr(fac, "endpoint_version", None))
+        held = uep_template.unsent_value(text, "max_idletime", runtime=template_render.client_runtime(),
+                                         endpoint_version=getattr(fac, "endpoint_version", None))
         if not isinstance(held, int | float) or held < min_charge_h * 3600:
             rt["max_idletime"] = math.ceil(min_charge_h * 3600)
     if spec.gpus:   # a pinned pool: one worker per GPU, each its own device (parsl's available_accelerators; A9)
@@ -1050,7 +1050,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
             wire.pop(k)   # (compute, interface: hpc-bridge's own markers, never a facility template's keys)
 
     for k, v in wire.items():   # the schema first: the endpoint checks a config against it before it renders
-        if isinstance(props.get(k), dict) and (why := handoff._schema_problem(k, v, props[k])) is not None:
+        if isinstance(props.get(k), dict) and (why := uep_template._schema_problem(k, v, props[k])) is not None:
             raise PoolRefusal(f"`{k}`={v!r}: {why}", reason="schema")
     missing_keys = [k for k in (schema.get("required") or []) if isinstance(k, str) and k not in wire]
     if missing_keys == [wk("account")]:
@@ -1070,7 +1070,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
         raise PoolRefusal(f"this facility's template does not render for the pool's config ({e}), so its blocks, "
                           "walltime and idle release are not known — campaigns cannot run here; use run_batch on the "
                           "session's block", reason="unbounded") from None
-    if (directive := handoff.template_directive(cfg, wire, scheduler_of(app))) is not None:
+    if (directive := uep_template.template_directive(cfg, wire, scheduler_of(app))) is not None:
         raise PoolRefusal(f"this facility's template {directive}, so the terms would not describe the blocks that "
                           "run; campaigns cannot run here; use run_batch on the session's block", reason="unbounded")
 
@@ -1087,17 +1087,17 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
             ("min_blocks", 0, 0, "a campaign holds no block, so campaigns cannot run here"),
             ("init_blocks", 0, 1, "a campaign starts no block before a row, so campaigns cannot run here"),
             ("nodes_per_block", 1, 1, "a campaign's pool runs one-node blocks, so campaigns cannot run here")):
-        got = handoff.read(cfg, key, dflt)
+        got = uep_template.read(cfg, key, dflt)
         if not isinstance(got, int) or isinstance(got, bool):
             raise unread(key)
         if got != want:
             raise fixed(key, got, want, fix)
-    wall = handoff.walltime_of(cfg, sched, "00:20:00" if sched == "pbs" else "00:10:00")
+    wall = uep_template.walltime_of(cfg, sched, "00:20:00" if sched == "pbs" else "00:10:00")
     if not isinstance(wall, str) or not _parse_hhmmss(wall):
         raise unread("walltime")
     if float(_parse_hhmmss(wall)) != spec.walltime_s:
         raise fixed("walltime", wall, spec.walltime, f"ask for walltime {wall!r}")
-    idle = handoff.read(cfg, "max_idletime", None)
+    idle = uep_template.read(cfg, "max_idletime", None)
     if idle is None:
         idle_s, said = ENGINE_IDLE_S, f"{ENGINE_IDLE_S:g} s — the engine's default; the template doesn't set it"
     elif isinstance(idle, int | float) and not isinstance(idle, bool) and idle > 0:
@@ -1106,24 +1106,24 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
     else:
         raise unread("max_idletime")
     # the drain_period that renders (the pool's own where the template takes it): a shorter one cycles blocks faster
-    drain = handoff.read(cfg, "drain_period", None)
+    drain = uep_template.read(cfg, "drain_period", None)
     if drain is not None and (isinstance(drain, bool) or not isinstance(drain, int | float) or drain < 0):
         raise unread("drain_period")
     if wk("drain_period") in wire and int(drain or 0) != rt["drain_period"]:
         raise fixed("drain_period", drain, rt["drain_period"], "campaigns cannot run here")
-    got_exit = handoff.uep_exit(cfg)
+    got_exit = uep_template.uep_exit(cfg)
     # the workers parsl runs: the template's max_workers_per_node, at most one per CPU its worker gets (PARSL_CORES —
     # the field report's block ran 1 worker where the terms had said the template's 128)
     return _Fitted(runtime=rt, wire=wire, idle_s=idle_s, idle_said=said, drain_s=int(drain or 0),
-                   workers=handoff.workers_of(cfg, sched), uep_exit_s=got_exit[2] if got_exit else None,
-                   scheduler=sched, usable_cpus=handoff.usable_cpus(cfg, sched))
+                   workers=uep_template.workers_of(cfg, sched), uep_exit_s=got_exit[2] if got_exit else None,
+                   scheduler=sched, usable_cpus=uep_template.usable_cpus(cfg, sched))
 
 
 def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) -> _Plan:
     """A facility endpoint's pool (`fit_facility_pool`) and its terms: the rate in the facility's billing where its
     weights are known, else node-hours; the worst case with two walltimes after the horizon (no --deadline reaches a
     facility's blocks); the idle release as the usual end, the walltime as the sure one (#258, S6)."""
-    from . import handoff
+    from . import uep_template
 
     fac = app.facility
     seed = warmth._seed_uec(app, "compute", session_size=False)
@@ -1150,7 +1150,7 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
                                 min_charge_h=min_h, horizon_s=horizon, drain_s=fit.drain_s or None,
                                 scheduler=fit.scheduler, after=2), 2)
     ends = (f"idle release: {fit.idle_said}; a block is released after it"
-            + handoff.skipped_end(fit.uep_exit_s, end=f"at its walltime ({spec.walltime})")
+            + uep_template.skipped_end(fit.uep_exit_s, end=f"at its walltime ({spec.walltime})")
             + ", which this bound counts")
     blocks = (f"{spec.max_blocks} one-node block(s), billed in node-hours" if unit == "node-hours" else
               f"{spec.max_blocks} block(s) × {fig(rate)} {unit} an hour")

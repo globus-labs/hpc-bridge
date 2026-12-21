@@ -1125,13 +1125,13 @@ def _worker_init_key(fac: Any) -> tuple[str, bool, dict[str, Any]]:
 def _rendered_worker_init(app: AppCtx, wire: dict[str, Any]) -> Any:
     """The worker_init the facility's published template renders for `wire` (as sent by hpc-bridge: its SDK's runtime,
     the facility endpoint's version). Raises TemplateUnread."""
-    from . import handoff, template_render
+    from . import template_render, uep_template
 
     fac = app.facility
     cfg = template_render.render(str(getattr(fac, "template_text", "")), dict(wire),
                                  runtime=template_render.client_runtime(),
                                  endpoint_version=getattr(fac, "endpoint_version", None))
-    return handoff.read(cfg, "worker_init", None)
+    return uep_template.read(cfg, "worker_init", None)
 
 
 def adds_only_the_steward(app: AppCtx, bare: dict[str, Any], keyed: dict[str, Any], text: str) -> bool:
@@ -1160,7 +1160,7 @@ def facility_renders(app: AppCtx, uec: Mapping[str, Any]) -> bool:
     worker_init sent passes the schema's own bounds (Anvil's maxLength), and the steward adds its line and changes
     nothing else (`adds_only_the_steward`). The four in the registry today (Anvil, Delta, Polaris, Crux) all do; a
     template not read takes none. Renders: never under app.lock."""
-    from . import handoff, template_render
+    from . import template_render, uep_template
 
     fac = app.facility
     text = getattr(fac, "template_text", None)
@@ -1183,7 +1183,7 @@ def facility_renders(app: AppCtx, uec: Mapping[str, Any]) -> bool:
         return False
     if w1.get(key) == w0.get(key):
         return False
-    if isinstance(props.get(key), dict) and handoff._schema_problem(key, w1[key], props[key]) is not None:
+    if isinstance(props.get(key), dict) and uep_template._schema_problem(key, w1[key], props[key]) is not None:
         return False
     return adds_only_the_steward(app, w0, w1, snippet(_PROBE, facility_label(_PROBE), walltime_s, wait=True))
 

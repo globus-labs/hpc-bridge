@@ -44,6 +44,9 @@ if _worker := os.environ.get("PYTEST_XDIST_WORKER"):
 # registers every tool, since many tests call the reach tools through it. tests/test_reach_opt_in.py builds servers of
 # its own to test the default, reach off. An AppCtx a test builds is reach off (its default) unless the test says so.
 os.environ["HPC_BRIDGE_REACH"] = "1"
+# Shared fixtures in tests/support/ (moved out of test files) keep pytest's assertion rewriting, as they had in a test
+# module: registered before anything imports them.
+pytest.register_assert_rewrite("tests.support")
 _SCRATCH_GC = tempfile.mkdtemp(prefix="hpcb-test-gc-")
 os.environ["GLOBUS_COMPUTE_USER_DIR"] = _SCRATCH_GC
 os.environ["HPC_BRIDGE_USER_DIR"] = _SCRATCH_GC

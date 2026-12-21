@@ -14,24 +14,17 @@ import pytest
 from hpc_bridge import server
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.profile import Profile
-from tests.test_handoff_phase2b import (
+from tests.support.facility_world import (
     LOAM_UEC,
     POLARIS_SCHEMA,
     POLARIS_TEMPLATE,
-    SESSION_UEP,
     SSH_EID,
     _Block,
-    _export,
     _mep_app,
     _Out,
-    _sent,
     _ssh_app,
-    _ssh_with_handoff,
-    _yes,
 )
-
-SSH_UEC = {"partition": "main", "walltime": "00:10:00", "max_blocks": 1}
-
+from tests.support.handoff_calls import SESSION_UEP, SSH_UEC, _export, _sent, _ssh_with_handoff, _yes
 
 # ---- F1: scheduler directives that override the terms' or the release's bounds are refused, by name -------------------
 

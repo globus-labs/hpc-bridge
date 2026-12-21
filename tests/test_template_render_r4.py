@@ -108,12 +108,13 @@ def test_n2_GC_env_on_an_endpoint_that_does_not_pass_it_is_refused_naming_the_ve
 
 def test_n2_GC_env_printed_from_4_16_or_on_an_unknown_version_is_still_unread():
     """A pin: where the endpoint passes `_GC.env`, or its version is not known, a printed value is unread."""
-    from hpc_bridge import handoff
+    from hpc_bridge import uep_template
 
     for version in ("4.16.0", None):
         cfg = template_render.render(ENV_PRINTED, {}, runtime=template_render.client_runtime(),
                                      endpoint_version=version)
-        assert handoff.read(cfg, "worker_init", None) is handoff._UNSET and handoff.read(cfg, "max_blocks", 1) == 1
+        assert (uep_template.read(cfg, "worker_init", None) is uep_template._UNSET
+                and uep_template.read(cfg, "max_blocks", 1) == 1)
 
 
 def test_n1_the_wrapper_has_the_endpoints_warn():

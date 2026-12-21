@@ -19,6 +19,17 @@ installed plugin only when that version changes); git tags mark releases.
   bound it at 2 s for the test (`jobs.STEWARD_WAIT_S`, written into the script when it is rendered: 18 s and 16 s → 3 s
   and 2 s); the product's bound is unchanged, and pinned. The consolidation plan, its critique and figures are in the
   vault (`Planned/Consolidation blueprint 2026-12.md`, `Planned/Consolidation critique 2026-12.md`), linked from `Home`.
+- **The facility template readers have a module of their own: `hpc_bridge.uep_template`** (consolidation Stage 2, PR
+  0a; an internal refactor, no behaviour change). `read`, `_UNSET`, `walltime_of`, `usable_cpus`, `workers_of`,
+  `unsent_value`, `uep_exit`, `uep_exit_of`, `skipped_end`, `template_directive`, `_directive_problem`,
+  `_schema_problem`, `HEARTBEAT_S` and `MIN_HEARTBEAT_S` (and the constants they read) moved out of `handoff.py`
+  unchanged; the facility endpoint (`facility/mep.py`), campaign pools (`pool.py`), stewards (`stewards.py`) and the
+  notices (`notices/phrases.py`) import them from there, so they outlive `export_handoff` (Stage 3 removes it). The new
+  module is strict under mypy. The tests' shared facility-endpoint world (`_mep_app`, `_ssh_app`, `_Block`, the fake
+  templates and schemas) and the calls that drive a handoff (`_export`, `_yes`, `_sent`, `_ssh_with_handoff`,
+  `SSH_UEC`) moved out of `tests/test_handoff_phase2b.py` and `tests/test_handoff_phase2b_r1.py` into `tests/support/`
+  (`facility_world.py`, `handoff_calls.py`); no test was added, dropped or changed in what it asserts. Vault:
+  `Modules/uep_template.md`.
 
 ## 0.1.39 — 2026-12-21 — the swarm, ledger and counterpart review fixes; Intel GPUs via xpu-smi; a sampler on every node; venv_dir; a flat 3 min charge allowance; commands past 128 KiB; a safer issue report
 

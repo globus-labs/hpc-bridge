@@ -343,7 +343,8 @@ async def test_ensure_endpoint_up_refuses_a_size_that_is_not_a_finite_number(arg
 @pytest.mark.parametrize("v", NON_FINITE, ids=NON_FINITE_IDS)
 async def test_export_handoff_refuses_hours_or_a_config_figure_that_is_not_finite(tmp_path, monkeypatch, v):
     """Main already refused these (`_hours`, `_check_value`); pinned."""
-    from tests.test_handoff_phase2b import LOAM_UEC, _export, _mep_app
+    from tests.support.facility_world import LOAM_UEC, _mep_app
+    from tests.support.handoff_calls import _export
 
     app = await _mep_app(tmp_path, monkeypatch)
     hours = await _export(app, LOAM_UEC, expires_hours=v, confirm_spend=True)
@@ -567,7 +568,8 @@ async def test_a_handoffs_question_says_its_costs_rounded_up(tmp_path, monkeypat
                                                               shown_canary):
     """`_ask_notice` formatted the pool's worst case and the canary's with `:g`. Red on main."""
     from hpc_bridge import handoff
-    from tests.test_handoff_phase2b import LOAM_UEC, _export, _mep_app
+    from tests.support.facility_world import LOAM_UEC, _mep_app
+    from tests.support.handoff_calls import _export
 
     app = await _mep_app(tmp_path, monkeypatch)
     ask = await _export(app, LOAM_UEC)

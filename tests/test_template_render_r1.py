@@ -29,7 +29,7 @@ from typing import Any
 
 import pytest
 
-from hpc_bridge import handoff, template_render
+from hpc_bridge import handoff, template_render, uep_template
 from tests.test_template_render import WIRE, _tmpl, facts_of
 
 
@@ -88,8 +88,9 @@ def test_1_printing_what_only_the_endpoint_knows_as_it_is_still_reads_every_othe
 async def test_1_export_handoff_refuses_a_branch_on_the_endpoints_environment(tmp_path, monkeypatch):
     """Red on 8c61399 (probe p3 A): `_GC.env.TESTBED is defined` read 1 node per block; an endpoint without TESTBED
     renders 8, eight times the worst case the user was asked to approve."""
+    from tests.support.facility_world import POLARIS_SCHEMA, _mep_app
+    from tests.support.handoff_calls import _export
     from tests.test_batch_demo_findings import FACILITY_TEMPLATE
-    from tests.test_handoff_phase2b import POLARIS_SCHEMA, _export, _mep_app
 
     text = FACILITY_TEMPLATE.replace("full_node | default(true, true)", "_GC.env.TESTBED is defined")
     app = await _mep_app(tmp_path, monkeypatch, template=text, schema=POLARIS_SCHEMA)
@@ -108,7 +109,8 @@ def test_2_a_mapping_or_a_key_only_the_endpoint_knows_leaves_its_figures_unread(
     key = _tmpl(provider="    {{ _GC.env.KEY }}: 50\n")
     for text in (whole, key):
         cfg = template_render.render(text, WIRE)
-        assert [handoff.read(cfg, k, 1) for k in ("max_blocks", "nodes_per_block", "walltime")] == [handoff._UNSET] * 3
+        assert ([uep_template.read(cfg, k, 1) for k in ("max_blocks", "nodes_per_block", "walltime")]
+                == [uep_template._UNSET] * 3)
         assert _refusal(text).reason == "unbounded"     # its scheduler_options could be anything there too
 
 
@@ -173,8 +175,9 @@ def test_3_the_same_template_and_config_are_rendered_once(monkeypatch):
 async def test_3_export_handoff_and_open_campaign_render_off_the_event_loop(tmp_path, monkeypatch):
     """Red on 8c61399: the render ran on the event loop's thread, holding every other call while it ran. (A render the
     cache already holds starts no process; one that starts a process does it off the loop.)"""
+    from tests.support.facility_world import LOAM_UEC, POLARIS_SCHEMA, POLARIS_TEMPLATE, _mep_app
+    from tests.support.handoff_calls import _export
     from tests.test_campaign_phase3b import _open, _polaris
-    from tests.test_handoff_phase2b import LOAM_UEC, POLARIS_SCHEMA, POLARIS_TEMPLATE, _export, _mep_app
 
     threads: list[bool] = []
     real = template_render._child
@@ -200,8 +203,9 @@ async def test_3_export_handoff_and_open_campaign_render_off_the_event_loop(tmp_
 async def test_4_a_min_blocks_the_template_leaves_empty_is_refused(tmp_path, monkeypatch, value):
     """Red on 8c61399 (probe p3 C): `min_blocks:` with no value passed the build's checks, then int(None) crashed the
     terms (TypeError)."""
+    from tests.support.facility_world import POLARIS_SCHEMA, _mep_app
+    from tests.support.handoff_calls import _export
     from tests.test_batch_demo_findings import FACILITY_TEMPLATE
-    from tests.test_handoff_phase2b import POLARIS_SCHEMA, _export, _mep_app
 
     text = FACILITY_TEMPLATE.replace("min_blocks: {{ min_blocks|default(0) }}", f"min_blocks:{value}")
     app = await _mep_app(tmp_path, monkeypatch, template=text, schema=POLARIS_SCHEMA)
@@ -215,8 +219,8 @@ async def test_5_a_restarted_server_lists_and_collects_a_canary_whose_template_n
     """Red on 8c61399: the restarted server re-read the figures from the template; where it no longer rendered the
     canary (out, and able to start a billed block) dropped out of the listing and the collect fell through to a new
     build. The figures approved are kept with it on disk, so it is listed and collected as approved."""
-    from tests.test_handoff_phase2b import _export, _sent, _ssh_app, _yes
-    from tests.test_handoff_phase2b_r1 import SSH_UEC
+    from tests.support.facility_world import _ssh_app
+    from tests.support.handoff_calls import SSH_UEC, _export, _sent, _yes
 
     app = _ssh_app(tmp_path)
     app.runners.pending = True

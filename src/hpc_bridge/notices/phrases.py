@@ -25,30 +25,31 @@ def _idle_window_text(app: AppCtx) -> str:
 
 def _uep_exit_s(app: AppCtx) -> int | None:
     """When an idle compute user endpoint of the bound facility usually exits after its last result, in seconds — the
-    template's fixed idle exit (`handoff.uep_exit_of`): a facility endpoint's published one (Polaris: 10 × 30 s), or,
-    on an endpoint hpc-bridge stood up whose template gives each block request its own user endpoint (`fresh_ueps`),
-    hpc-bridge's own (Profile.uep_idle_heartbeats × the engine's 30 s). None: nothing fixes it (an earlier plugin's
-    endpoint, a template that sets none)."""
-    from .. import handoff, template_render
+    template's fixed idle exit (`uep_template.uep_exit_of`): a facility endpoint's published one (Polaris: 10 × 30 s),
+    or, on an endpoint hpc-bridge stood up whose template gives each block request its own user endpoint
+    (`fresh_ueps`), hpc-bridge's own (Profile.uep_idle_heartbeats × the engine's 30 s). None: nothing fixes it (an
+    earlier plugin's endpoint, a template that sets none)."""
+    from .. import template_render, uep_template
 
     fac = app.facility
     if not _has_login_shape(app):   # the request MEPFacility._render_ahead makes at connect: kept
-        got = handoff.uep_exit_of(getattr(fac, "template_text", None), {}, runtime=template_render.client_runtime(),
-                                  endpoint_version=getattr(fac, "endpoint_version", None))
+        got = uep_template.uep_exit_of(getattr(fac, "template_text", None), {},
+                                       runtime=template_render.client_runtime(),
+                                       endpoint_version=getattr(fac, "endpoint_version", None))
         return got[2] if got else None
     hb = int(getattr(app.profile, "uep_idle_heartbeats", 0) or 0)
     if getattr(fac, "fresh_ueps", False) is True and hb > 0:
-        return math.ceil((hb + 2) * handoff.HEARTBEAT_S)
+        return math.ceil((hb + 2) * uep_template.HEARTBEAT_S)
     return None
 
 
 def _skipped_end(app: AppCtx, *, their: bool = False, end: str | None = None) -> str:
     """The clause that follows a text naming a min_blocks-0 block's idle release as its end: S6 saw it skipped after an
     external cancel, the block then held to its user endpoint's exit — at the latest to its walltime
-    (`handoff.skipped_end`)."""
-    from .. import handoff
+    (`uep_template.skipped_end`)."""
+    from .. import uep_template
 
-    return handoff.skipped_end(_uep_exit_s(app), their=their, end=end)
+    return uep_template.skipped_end(_uep_exit_s(app), their=their, end=end)
 
 
 def _wall_clock(wall: float) -> str:

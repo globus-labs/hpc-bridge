@@ -16,8 +16,8 @@ its own walltime. The terms count each held block for a full walltime after the 
 
 Written failing first: commit 1d2274a held the tail to (soft + 2) heartbeats and read the idle keys at any indentation
 and in any branch, so the bound, the branch, the indentation, the heartbeat-floor and the refusal-reason tests here are
-red there; the build makes them green. The world is test_handoff_phase2b's (a canary that runs under bash with a block's
-environment), bound to the REAL Polaris template and schema (`tests/mep_fixtures/polaris-2026-11-30.json`: S3b's free
+red there; the build makes them green. The world is tests/support/facility_world.py's (a canary that runs under bash
+with a block's environment), bound to the REAL Polaris template and schema (`tests/mep_fixtures/polaris-2026-11-30.json`: S3b's free
 metadata read of 2026-11-30).
 """
 from __future__ import annotations
@@ -27,17 +27,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_handoff_phase2b import (
-    FAKE_SCHEMA,
-    FAKE_TEMPLATE,
-    LOAM_UEC,
-    _export,
-    _mep_app,
-    _pbs_entry,
-    _sent,
-    _ssh_app,
-    _yes,
-)
+from tests.support.facility_world import FAKE_SCHEMA, FAKE_TEMPLATE, LOAM_UEC, _mep_app, _pbs_entry, _ssh_app
+from tests.support.handoff_calls import _export, _sent, _yes
 
 POLARIS = json.loads((Path(__file__).resolve().parent / "mep_fixtures" / "polaris-2026-11-30.json").read_text())
 REAL_TEMPLATE: str = POLARIS["user_config_template"]

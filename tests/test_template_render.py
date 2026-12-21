@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from hpc_bridge import handoff, template_render
+from hpc_bridge import handoff, template_render, uep_template
 from hpc_bridge.facility import remote
 from hpc_bridge.profile import Profile
 
@@ -34,8 +34,8 @@ def _ssh(scheduler: str) -> tuple[str, dict[str, Any]]:
 
 
 def _templates() -> dict[str, str]:
+    from tests.support.facility_world import POLARIS_TEMPLATE
     from tests.test_batch_demo_findings import FACILITY_TEMPLATE
-    from tests.test_handoff_phase2b import POLARIS_TEMPLATE
     from tests.test_mep_server import ANVIL_TEMPLATE
 
     return {
@@ -55,7 +55,7 @@ def _templates() -> dict[str, str]:
 TEMPLATES = _templates()
 UNSENT = list(TEMPLATES)
 
-# loam's Polaris-shaped config (tests/test_handoff_phase2b.LOAM_UEC), the least a Polaris config sends, a campaign
+# loam's Polaris-shaped config (tests/support/facility_world.LOAM_UEC), the least a Polaris config sends, a campaign
 # pool's config there (its own token unrendered), and a held pool
 LOAM = {"queue": "debug", "account": "hpcb", "walltime": "00:15:00", "nodes_per_block": 1, "init_blocks": 0,
         "min_blocks": 0, "max_blocks": 2, "max_workers_per_node": 2, "available_accelerators": 2,
@@ -115,17 +115,17 @@ def facts_of(text: str, wire: dict[str, Any], scheduler: str = "pbs", access: st
         handoff._facts(plan)
     except handoff.HandoffRefusal as e:
         return {"refused": e.reason}
-    return {k: "unread" if plan.facts[k] is handoff._UNSET else plan.facts[k] for k in FACT_KEYS}
+    return {k: "unread" if plan.facts[k] is uep_template._UNSET else plan.facts[k] for k in FACT_KEYS}
 
 
 def unsent_idle(name: str) -> Any:
     """The template's idle release when the pool sends none (pool.fit_facility_pool, before its minimum-charge floor)."""
-    return handoff.unsent_value(TEMPLATES[name], "max_idletime")
+    return uep_template.unsent_value(TEMPLATES[name], "max_idletime")
 
 
 def uep_exit_any(name: str) -> Any:
     """The user endpoint's idle exit as the notices read it, with no config (notices._uep_exit_s)."""
-    return handoff.uep_exit_of(TEMPLATES[name], {})
+    return uep_template.uep_exit_of(TEMPLATES[name], {})
 
 
 def _f(mn: Any, mx: Any, init: Any, nodes: Any, wall: Any, idle: Any, drain: Any, workers: Any,
