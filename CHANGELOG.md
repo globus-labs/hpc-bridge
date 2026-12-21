@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.38 — 2026-12-20 — swarms from Claude Code; a swarm's nodes sampled and shown as a swarm; GPUs nvidia-smi cannot read are unknown; the Aurora swarm findings; the dashboard keeps its view
+
 ### Added
 - **A sampler on every node of a multi-node job, ended by the scheduler with the job** (#395, the user's direction of
   2026-12-20: the baseline, by default, at every size; vault `Planned/Node telemetry.md` §1c, §7, `Modules/counterpart.md`,
