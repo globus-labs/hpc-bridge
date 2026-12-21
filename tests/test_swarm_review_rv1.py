@@ -369,7 +369,8 @@ async def test_a_stop_whose_qdel_failed_never_says_the_swarm_ended(tmp_path, mon
     assert _ledger().swarm(sid)["stop"] == "qdel_due"
     notice = st.notice or ""
     assert "ended (qdel of the job)" not in notice and st.status != "down", (st.status, notice)
-    assert f"Not ended: swarm {sid} — `qdel {native}` was not taken by the scheduler" in notice, notice
+    # in the scheduler's own words (round 2 of the PR's review: end_job's line carried into the stop's answer)
+    assert f"Not ended: swarm {sid} — `qdel {native}` failed (qdel: Server busy), so its job can still bill" in notice
     assert f"run `qdel {native}` on the facility" in notice, notice
 
 
@@ -393,7 +394,44 @@ async def test_a_teardown_whose_qdel_failed_never_says_the_swarm_ended(tmp_path,
     assert swarm_job(w)["state"] == "RUNNING"
     notice = st.notice or ""
     assert "ended (qdel of the job)" not in notice and st.status != "down", (st.status, notice)
-    assert f"Not ended: swarm {sid} — `qdel {native}` was not taken" in notice, notice
+    assert f"Not ended: swarm {sid} — `qdel {native}` failed (qdel: Server busy)" in notice, notice
+
+
+def test_a_stop_with_no_word_of_the_qdel_says_it_was_not_taken(monkeypatch):
+    """Where this process has no word of the qdel's last try (another server's look left it owed): the plain words."""
+    from hpc_bridge import server, swarm_sched
+
+    monkeypatch.setattr(swarm_sched, "_terms", lambda row: SimpleNamespace(scheduler="pbs"))
+    row = {"id": "swm-0000000000aa"}
+    swarm_sched.QDEL_SAID.pop(row["id"], None)
+    words = server._qdel_owed(row, "1001.pbsserver")
+    assert words.startswith("Not ended: swarm swm-0000000000aa — `qdel 1001.pbsserver` was not taken by the scheduler "
+                            "(it failed, or no answer of it came back), so its job can still bill."), words
+
+
+async def test_a_stop_of_a_swarm_whose_submit_is_undecided_names_its_job_by_name(tmp_path, monkeypatch):
+    """Review round 2 of the PR (N1): a swarm whose qsub landed but never answered (`job_id` "submitting") has no id to
+    qdel. Its stop had said "`qdel <its job id>` was not taken … run `qdel <its job id>`", with nothing sent; it says
+    the submit is undecided, that hpc-bridge ends a job of its name by its id, and how to look that name up."""
+    from tests.test_swarm_phase2 import _user_confirms
+    from tests.test_swarm_phase3 import _ask, _clocked
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    sid = (await _ask(w)).swarm.swarm_id
+    assert _user_confirms(g, sid).ok
+    w.sched.knob(no_receipt=True, qselect_fail=True)
+    await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert _ledger().swarm(sid)["job_id"] == "submitting"
+    st = await _as(w.app, COORD, "stop_endpoint", swarms="cancel")
+    notice = st.notice or ""
+    assert w.sched.calls("qdel") == []                       # nothing was sent: there is no id
+    assert st.status != "down" and "ended (qdel of the job)" not in notice, (st.status, notice)
+    assert "was not taken" not in notice and "<its" not in notice, notice
+    assert f"Not ended: swarm {sid} — its submit is undecided" in notice, notice
+    assert f"looks for a job named `hpcb-{sid}` on each look and ends it by its id" in notice, notice
+    assert f"(`qselect -N hpcb-{sid}`) and `qdel` what it lists" in notice, notice
 
 
 def test_a_qdel_taken_with_its_listing_unread_counts_as_sent():
@@ -406,6 +444,16 @@ def test_a_qdel_taken_with_its_listing_unread_counts_as_sent():
     assert swarm_sched._qdel_answer("") == (None, "")                       # no evidence it ran
     words = swarm_sched.end_words("qdel", "7", True, None, "HPCB_QDEL_BEGIN\nHPCB_QDEL_RC=0\n", owed=False)
     assert words.startswith("`qdel 7` sent") and "could not be read" in words, words
+
+
+def test_a_qdel_answer_keeps_the_schedulers_words_beside_a_wrappers_lines():
+    """Review round 2 of the PR: every line between the markers, joined (the last 200 characters) — a site wrapper's
+    line after PBS's error never hides the error."""
+    from hpc_bridge import swarm_sched
+
+    out = "HPCB_QDEL_BEGIN\nsite: qdel wrapper v2\nqdel: Server busy\nsite: retry later\nHPCB_QDEL_RC=15\n"
+    assert swarm_sched._qdel_answer(out) == (15, "site: qdel wrapper v2 qdel: Server busy site: retry later")
+    assert len(swarm_sched._qdel_answer("HPCB_QDEL_BEGIN\n" + "x" * 500 + "\nHPCB_QDEL_RC=1\n")[1]) == 200
 
 
 def test_a_qdel_that_fails_silently_quotes_nothing_printed_before_it():

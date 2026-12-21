@@ -565,6 +565,9 @@ async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float) -> Su
 
 
 SUBMITTING: set[str] = set()   # the swarms whose submit THIS process is making (its tick never settles their claim)
+# What this process's last try of each swarm's qdel said, while the scheduler has not taken it (`end_job`): a stop's
+# answer says it in the scheduler's own words (server._qdel_owed)
+QDEL_SAID: dict[str, str] = {}
 
 
 class _Ids:
@@ -816,13 +819,13 @@ def _end_cmd(sched: str, native: str, *, qdel: bool, since: float | None = None)
 
 
 def _qdel_answer(out: str) -> tuple[int | None, str]:
-    """The qdel's (scancel's) own exit and its last line, from what `_end_cmd` printed between its markers — never a
+    """The qdel's (scancel's) own exit and its words — all its lines, joined, their last 200 characters (a site's
+    wrapper may print a line after the scheduler's error) — from what `_end_cmd` printed between its markers, never a
     line printed before it: (None, "") when no answer of it came back (no evidence it ran)."""
     m = re.search(r"HPCB_QDEL_BEGIN\n(.*?)HPCB_QDEL_RC=(\d+)", out, re.S)
     if m is None:
         return None, ""
-    said = [ln.strip() for ln in m.group(1).splitlines() if ln.strip()]
-    return int(m.group(2)), (said[-1][-200:] if said else "")
+    return int(m.group(2)), " ".join(ln.strip() for ln in m.group(1).splitlines() if ln.strip())[-200:]
 
 
 def begin_end(led: Ledger, sid: str, why: str) -> tuple[str | None, str | None, bool]:
@@ -986,7 +989,12 @@ async def end_job(app: AppCtx, sid: str, why: str) -> str:
     out = await _login_run(app, cmd, row)
     gone = after_end(led, sid, out, sent=sent)
     owed = (led.swarm(sid) or {}).get("stop") == "qdel_due"
-    return end_words("qdel" if _terms(row).scheduler == "pbs" else "scancel", str(native), sent, gone, out, owed=owed)
+    word = "qdel" if _terms(row).scheduler == "pbs" else "scancel"
+    if owed and sent:
+        QDEL_SAID[sid] = qdel_failed(word, str(native), out)
+    elif not owed:
+        QDEL_SAID.pop(sid, None)
+    return end_words(word, str(native), sent, gone, out, owed=owed)
 
 
 async def run_stops(app: AppCtx) -> None:
