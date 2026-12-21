@@ -68,9 +68,10 @@ installed plugin only when that version changes); git tags mark releases.
   that fails or reads a utilisation N/A is `unknown` and backed off 5 minutes. The readings count only where the job
   holds its node whole (Aurora's jobs and swarms do), so "GPU idle while billed" fires there as it does for NVIDIA's;
   a job sharing an Intel node starts no dump and reads its GPUs unknown, whatever its environment names (review round
-  1: CUDA's `CUDA_VISIBLE_DEVICES` "" had read as "holds none"); a node with another maker's GPUs beside Intel's
-  reads them all unknown, and a dump listing fewer GPUs than the node's Intel cards is no reading (round 2: the rest
-  had been sent as the node's GPUs, a busy one absent).
+  1: CUDA's `CUDA_VISIBLE_DEVICES` "" had read as "holds none"); a node with another maker's DRM devices beside Intel's
+  reads them all unknown (only makers `/sys/class/drm` shows: an NVIDIA GPU with no `nvidia-drm` loaded is unseen),
+  and a dump listing fewer GPUs than the node's Intel cards is no reading (round 2: the rest had been sent as the
+  node's GPUs, a busy one absent).
   Where GPUs stay unread (no xpu-smi, another job's view of a node, a whole GPU node whose samples list none) the
   summary line says "idle while billed now: can't tell (GPUs unread on 4 nodes)", or names them among the unknowns ("idle
   unknown: 1 node not sampled, GPUs unread on 2 nodes"), never "nothing idle while billed now". The dump's format is
