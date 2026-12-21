@@ -29,10 +29,11 @@ from hpc_bridge.facility.base import ConfigStepFailed
 from hpc_bridge.facility.remote import profile_from_catalog_entry
 from hpc_bridge.models import FacilityDetails
 from hpc_bridge.profile import Profile
+from tests import venv_stubs as vs
 from tests.fakes import MEP_UUID, FakeFacility
 from tests.test_endpoint_venv_build import PIN as _PIN
 from tests.test_endpoint_venv_build import PY as _PY
-from tests.test_endpoint_venv_build import Remote, _ensure
+from tests.test_endpoint_venv_build import Remote, _ensure, _real, box, stubs  # noqa: F401 - the real-shell fixtures
 from tests.test_endpoint_venv_build import _mv as _build_mv
 
 SEEDS = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge" / "catalog" / "seed"
@@ -250,6 +251,8 @@ async def test_no_room_elsewhere_never_sends_the_user_round_to_venv_dir_again(ki
     assert "/scratch/alice/hpc-bridge has no room" not in msg and "read-only filesystem. Put" not in msg
     assert "so moving the venv (venv_dir) would not help" in msg and "venv_dir in connect_facility" not in msg
     assert ("earlier `.failed.*` builds" in msg) is (kind != "read-only")
+    assert ("the site's to fix" in msg) is (kind == "read-only") and "Make that filesystem writable" not in msg
+    assert f"a site module with Python {_PY}" in msg                         # uv's own Python: how to spare it
 
 
 async def test_a_build_that_failed_otherwise_still_says_fix_that():
@@ -257,6 +260,29 @@ async def test_a_build_that_failed_otherwise_still_says_fix_that():
     with pytest.raises(ev.EndpointVenvError, match="Fix that, then connect_facility again") as got:
         await _ensure(r)
     assert "venv_dir" not in str(got.value)
+
+
+@pytest.mark.parametrize(("words", "says"), [
+    ("Disk quota exceeded", "has no room for it"),          # #324's first bring-up: the home at its file quota
+    ("Read-only file system", "is on a read-only filesystem"),
+    ("No space left on device", "has no room for it"),
+])
+async def test_the_venvs_own_directory_that_cannot_be_made_names_venv_dir(box, words, says):  # noqa: F811 - the fixture
+    # round 2: the build's first write is `mkdir -p` of the venv's own directory; its failure named no `.build.`, so the
+    # message said moving the venv "would not help" — on #324's own first bring-up, before ~/hpc-bridge exists. Run
+    # through the real `ensure` in a real shell, mkdir answering as the node would (a wrapper script in the test's own
+    # home, never a link to a real binary).
+    stub = box["home"] / ".local" / "bin" / "mkdir"
+    stub.parent.mkdir(parents=True)
+    stub.write_text(f"#!/bin/sh\necho \"mkdir: cannot create directory '$2': {words}\" >&2\nexit 1\n")
+    stub.chmod(0o755)
+    with pytest.raises(ev.EndpointVenvError) as got:
+        await _real(box)
+    msg = str(got.value)
+    assert f"{ev.MKDIR_FAILED} {box['home']}/hpc-bridge: {words}" in msg      # what failed, and mkdir's reason
+    assert f"{box['home']}/hpc-bridge {says}" in msg and "venv_dir in connect_facility's details=" in msg
+    assert "would not help" not in msg and not isinstance(got.value, ConfigStepFailed)
+    assert vs.calls(box) == []                                                # nothing built
 
 
 # ---- review of #410: a name that only starts with USER, and globs ----------------------------------------------------
@@ -271,14 +297,36 @@ def test_another_variable_or_a_glob_in_venv_dir_is_refused(venv_dir):
 
 
 def test_only_user_itself_is_the_login_name_everywhere_a_template_is_resolved():
-    # F2 on main too: scratch_root and env_setup went through the same rewrite, so `$USERNAME` became `aliceNAME`
+    # F2 on main too: env_setup went through the same rewrite, so `$USERNAME` became `aliceNAME`; the shell reads it now
     entry = CatalogEntry.model_validate({**_ssh_raw(), "compute": {
         **_ssh_raw()["compute"], "env_setup": "export A=$USERNAME B=$USER C=${USER} D={user} E=$USER_x; " + LINE,
-        "scratch_root": "/scratch/$USERNAME/$USER/.hpc-bridge"}})
+        "scratch_root": "/scratch/$USER/${USER}/{user}/.hpc-bridge"}})
     prof = profile_from_catalog_entry(entry, user="alice", account="")
     assert prof.env_setup.startswith("export A=$USERNAME B=alice C=alice D=alice E=$USER_x; ")
-    assert prof.scratch_root == "/scratch/$USERNAME/alice/.hpc-bridge"
+    assert prof.scratch_root == "/scratch/alice/alice/alice/.hpc-bridge"
     assert ev.with_user("$USER/$USER", "alice") == "alice/alice" and ev.with_user("$USERS", "alice") == "$USERS"
+
+
+@pytest.mark.parametrize("scratch_root", ["/scratch/$USERNAME/.hpc-bridge", "$SCRATCH/.hpc-bridge",
+                                          "$HOME/$WORK/.hpc-bridge", "/scratch/${PROJECT}/.hpc-bridge"])
+def test_a_scratch_root_with_another_variable_is_refused(scratch_root):
+    # round 2: the session shell quotes anything but a leading $HOME literal, so `$USERNAME` (main: `aliceNAME`; round 1:
+    # a directory named `$USERNAME`) or `$SCRATCH` is a wrong directory; the login name and a leading $HOME still read
+    with pytest.raises(ValidationError, match=r"scratch_root .* would not expand"):
+        CatalogEntry.model_validate({**_ssh_raw(), "compute": {**_ssh_raw()["compute"], "scratch_root": scratch_root}})
+    for fine in ("$HOME/.hpc-bridge", "${HOME}/x", "~/x", "$HOME", "/scratch/$USER/x", "/scratch/{user}/x"):
+        CatalogEntry.model_validate({**_ssh_raw(), "compute": {**_ssh_raw()["compute"], "scratch_root": fine}})
+    got = connect._details_entry(AppCtx(facility=FakeFacility(), profile=Profile()), "mine",
+                                 _details(scratch_root=scratch_root))
+    assert not isinstance(got, connect._Resolved) and "would not expand" in got.notice
+
+
+def test_a_colon_in_venv_dir_is_refused_it_would_split_the_lines_path(tmp_path):
+    # round 2: `<dir>/a:b` split `PATH="$__hb_v/bin:$PATH"` into `<dir>/a` and a relative `b/…/bin`, so the line ran
+    # another directory's globus-compute-endpoint
+    assert ev.venv_dir_problem("/scratch/a:b") is not None
+    with pytest.raises(ValidationError, match="colons"):
+        _entry(venv_dir="/scratch/a:b")
 
 
 def _cli(path: str, rc: int) -> None:

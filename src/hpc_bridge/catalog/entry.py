@@ -12,7 +12,7 @@ from typing import Any, Literal, NamedTuple
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 from .. import queues
-from ..facility.endpoint_venv import venv_dir_problem
+from ..facility.endpoint_venv import venv_dir_problem, with_user
 from ..models import (
     NAME,
     AllocationUnits,
@@ -737,6 +737,19 @@ class Compute(BaseModel):
     # templated, as scratch_root. None: `$HOME/hpc-bridge`. For a home too small for a venv (#324: TAMU ACES allows
     # 10,000 files in /home). HPC_BRIDGE_REMOTE_VENV still overrides it for a process.
     venv_dir: str | None = None
+
+    @field_validator("scratch_root")
+    @classmethod
+    def _scratch_root_reads_as_written(cls, v: str) -> str:
+        # The session shell expands only a leading $HOME (or ${HOME}/, ~/), and the client puts the login name in for
+        # {user}/$USER/${USER}; any other `$VAR` (`$SCRATCH`, `$USERNAME`) is quoted literal — a directory named after
+        # the variable (review of #410, round 2). A facility endpoint's top level is held to more (`_reachable`).
+        rest = re.sub(r"^(?:\$HOME|\$\{HOME\}|~)(?=/|$)", "", with_user(v, "u"))
+        if "$" in rest:
+            raise ValueError(f"scratch_root {v!r} uses a variable the session shell would not expand: only a leading "
+                             "$HOME (or ~/) and the login name ({user}, $USER) are read — any other $VARIABLE would "
+                             "become a directory of that literal name; spell the path out")
+        return v
 
     @field_validator("venv_dir")
     @classmethod

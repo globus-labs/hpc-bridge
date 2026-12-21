@@ -177,8 +177,9 @@ def venv_in(venv_dir: str) -> str:
 
 
 # A venv_dir's venv, its login name in place: absolute or `$HOME/`, then only characters no shell rewrites — inside
-# double quotes or out (teardown's search reads `find`'s output unquoted): no `$`, quote, space, backslash or glob
-_SAFE_VENV_DIR = re.compile(r"^(?:\$HOME/|/)[A-Za-z0-9._/+@%,:=~-]*$")
+# double quotes or out (teardown's search reads `find`'s output unquoted): no `$`, quote, space, backslash or glob —
+# and no `:`, which would split the line's `PATH="$__hb_v/bin:$PATH"` and run another directory's CLI
+_SAFE_VENV_DIR = re.compile(r"^(?:\$HOME/|/)[A-Za-z0-9._/+@%,=~-]*$")
 
 
 def venv_dir_problem(venv_dir: str) -> str | None:
@@ -187,8 +188,8 @@ def venv_dir_problem(venv_dir: str) -> str | None:
     if _SAFE_VENV_DIR.match(venv_in(with_user(venv_dir, "u"))):
         return None
     return (f"venv_dir {venv_dir!r} must be an absolute or $HOME/ path (~/ is read as $HOME/; {{user}} is the login "
-            "name) of letters, digits and . _ - / + @ % , : = ~ only — no spaces, quotes, backslashes, glob characters "
-            "or other $VARIABLE: hpc-bridge's env_setup quotes it")
+            "name) of letters, digits and . _ - / + @ % , = ~ only — no spaces, quotes, backslashes, glob characters, "
+            "colons or other $VARIABLE: hpc-bridge's env_setup quotes it and puts it on PATH")
 
 
 # ------------------------------------------------------------------------------------------------------ the line
@@ -545,19 +546,26 @@ _BUILD_NOT_THE_CONFIG = re.compile(
 NO_ROOM = re.compile(_NO_ROOM, re.IGNORECASE)
 
 
+# what the build prints when it cannot make the venv's own directory (`build_script`'s first write)
+MKDIR_FAILED = "hpc-bridge: could not make the venv's directory"
+
+
 def no_room_hint(mv: ManagedVenv, tail: str) -> str:
     """What to do when a build's write found no room (`tail`: its error chain). Where the node's words name the venv's
-    own build directory (`<keyed>.build.<token>`), the directory it lives in cannot take it: name the setting that moves
-    it. A write anywhere else — uv's own Python under `~/.local/share/uv`, say — is that filesystem's: moving the venv
-    would not help, and the advice says so rather than send the user round to venv_dir again."""
+    own build directory (`<keyed>.build.<token>`), or the build could not make the directory it goes in
+    (`MKDIR_FAILED`: a home at its file quota before `~/hpc-bridge` exists, #324's first bring-up), the directory it
+    lives in cannot take it: name the setting that moves it. A write anywhere else — uv's own Python under
+    `~/.local/share/uv`, say — is that filesystem's: moving the venv would not help, and the advice says so rather than
+    send the user round to venv_dir again."""
     ro = "read-only file system" in tail.lower()
-    if f"{mv.key.rsplit('/', 1)[-1]}.build." not in tail:
+    if f"{mv.key.rsplit('/', 1)[-1]}.build." not in tail and MKDIR_FAILED not in tail:
         what = "read-only" if ro else "full or over its quota"
-        free = "" if ro else (" (on a home with a file-count quota: remove files you no longer need, earlier "
-                              "`.failed.*` builds of hpc-bridge's among them)")
+        fix = ("that is the site's to fix" if ro else "free room there (on a home with a file-count quota: remove "
+               "files you no longer need, earlier `.failed.*` builds of hpc-bridge's among them)")
         return (f"The filesystem that write went to is {what}, and the node's words do not place it in the venv's own "
-                f"directory under {mv.parent}, so moving the venv (venv_dir) would not help. Make that filesystem "
-                f"writable{free}, then connect_facility again.")
+                f"directory under {mv.parent}, so moving the venv (venv_dir) would not help: {fix}. If it was uv "
+                f"fetching a Python (under ~/.local/share/uv), a site module with Python {mv.python} (`module load …` "
+                "before hpc-bridge's line in env_setup) spares that download. Then connect_facility again.")
     why = ("is on a read-only filesystem" if ro else "has no room for it (full or over its quota — a home directory's "
            "file-count quota is the usual cause: a venv is thousands of files)")
     return (f"{mv.parent} {why}. Put hpc-bridge's venv on another filesystem the compute nodes also mount"
@@ -649,7 +657,11 @@ def build_script(mv: ManagedVenv, *, token: str, method: str, gce: str | None, p
     is a redirect to the shell."""
     reqs = ((f"'{GCE}=={gce}'" + (f" 'globus-sdk=={sdk}'" if sdk else "")) if gce else GCE) + f" '{TEXTTABLE_PIN}'"
     b = _q(build_dir(mv, token))
-    return (f"{mv.prefix}export PATH=\"$HOME/.local/bin:$PATH\"; b={b}; mkdir -p \"${{b%/*}}\" || exit 1; "
+    return (f"{mv.prefix}export PATH=\"$HOME/.local/bin:$PATH\"; b={b}; "
+            # the build's first write, the venv's own directory: a failure names itself, with mkdir's reason, on the
+            # one line the error quotes (`no_room_hint` reads it as the venv's own, as it does `<keyed>.build.`)
+            f'__hb_m=$(mkdir -p "${{b%/*}}" 2>&1) || '
+            f'{{ echo "{MKDIR_FAILED} ${{b%/*}}: ${{__hb_m##*: }}" >&2; exit 1; }}; '
             + _SWEEP.replace("@KEY@", mv.key.rsplit("/", 1)[-1])
             + (_BOOTSTRAP_UV if method == "bootstrap" else "")
             + 'u=$(command -v uv); '

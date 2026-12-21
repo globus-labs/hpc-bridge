@@ -63,19 +63,25 @@ installed plugin only when that version changes); git tags mark releases.
   10,000 files in /home: the 2026-12-11 sweep's bring-up failed with "Disk quota exceeded") → an SSH route's
   `compute.venv_dir` (a registry entry's, or its `personal:` block's) or `venv_dir` in connect_facility's details=
   (a cluster you bring) names the directory: `{venv}` is `<venv_dir>/gce-venv`, `{user}` (or `$USER`) is the login
-  name, `~/` is `$HOME/`; anything but plain characters (relative, spaces, quotes, globs, another `$VAR`) is refused
-  when the entry or details are read, and a facility endpoint's top-level `venv_dir` is refused (it builds no venv).
-  Unset, every facility keeps `$HOME/hpc-bridge`; `HPC_BRIDGE_REMOTE_VENV` still wins for a process. A build a
-  filesystem refused (over quota, full, read-only) says what to do instead of "Fix that": when the node's words name
-  the venv's own build directory, move the venv with `venv_dir`; anywhere else (uv's Python in a full home), make room
-  there — moving the venv would not help. The live runner's ACES entry puts its venv on ACES's scratch. No seed sets
+  name, `~/` is `$HOME/` (not `${HOME}/`); anything but letters, digits and `. _ - / + @ % , = ~` (relative, spaces,
+  quotes, globs, `:`, another `$VAR`) is refused when the entry or details are read, and a facility endpoint's
+  top-level `venv_dir` is refused (it builds no venv). Unset, every facility keeps `$HOME/hpc-bridge`;
+  `HPC_BRIDGE_REMOTE_VENV` still wins for a process. A build a filesystem refused (over quota, full, read-only) says
+  what to do instead of "Fix that": when the node's words name the venv's own build directory, or the build could not
+  make that directory (its first `mkdir -p` now names itself: #324's first bring-up), move the venv with `venv_dir`;
+  anywhere else (uv's Python in a full home), free room there — moving the venv would not help. The live runner's ACES entry puts its venv on ACES's scratch. No seed sets
   it: older plugins ignore the field. Known limit: a reattach with no cached record proposes activating a `venv_dir`
   venv by hand (give `venv_dir` in details=).
-- **`$USERNAME` in a template is no longer `<login>NAME`; teardown's search never globs** (review of #410; proof
-  `tests/test_venv_dir_324.py`). Old → new: every `$USER` in an SSH route's scratch_root and env_setup was replaced by
-  the login name, so `$USERNAME` became `aliceNAME` → only `{user}`, `${USER}` and a `$USER` no name character follows
-  are the login name (`endpoint_venv.with_user`); and teardown's search split `find`'s output with globbing on, so a
-  `*` in a base (`HPC_BRIDGE_REMOTE_VENV`) could run another directory's CLI → it runs with `set -f`.
+- **`$USERNAME` in an env_setup is the shell's again, and a scratch_root with another `$VAR` is refused; teardown's
+  search never re-globs** (review of #410; proof `tests/test_venv_dir_324.py`). Old → new: every `$USER` in an SSH
+  route's scratch_root and env_setup was replaced by the login name, so `$USERNAME` became `aliceNAME` → only
+  `{user}`, `${USER}` and a `$USER` no name character follows are the login name (`endpoint_venv.with_user`), so an
+  env_setup's `$USERNAME` is left for the shell; an SSH route's scratch_root with any other `$VAR` (`$SCRATCH`,
+  `$USERNAME`), which the session shell quotes literal — a directory named after the variable — is refused when the
+  entry or details are read, as a facility endpoint's already was (a facilities.json record holding one is probed
+  afresh). Teardown's search split `find`'s output with globbing on, so a `*` in a base's directory
+  (`HPC_BRIDGE_REMOTE_VENV`) could run another directory's CLI → it runs with `set -f` (a glob in that variable's
+  last part, which `find -name` reads as a pattern, is unchanged).
 
 ### Changed
 - **The spend yes is the conversation's, for every harness** (the user's ruling of 2026-12-20; vault `Planned/Agent
