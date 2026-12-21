@@ -69,6 +69,7 @@ from .ledger import (
     EnvelopeLimit,
     EnvelopeNotOwned,
     Ledger,
+    LedgerBusy,
     LedgerError,
     envelope_accounts,
     job_hold,
@@ -5503,6 +5504,8 @@ def close_admission(app: AppCtx) -> None:
                 led.update_envelope(e["id"], state="closed", closed_at=_now(), close_reason="stop_endpoint")
             elif e["state"] in ENVELOPE_ADMITTING:
                 led.update_envelope(e["id"], state="draining", close_reason="stop_endpoint")
+    except LedgerBusy:
+        raise   # never a skipped close: a stop that did not close admission is not done, and says so (PR #416 R1)
     except LedgerError:
         pass
 

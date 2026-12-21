@@ -49,6 +49,7 @@ from .ledger import (
     JOB_LIVE,
     TERMINAL,
     Ledger,
+    LedgerBusy,
     LedgerError,
     NotLeaseHolder,
     Owner,
@@ -446,6 +447,8 @@ def pause_all(app: AppCtx, reason: str) -> list[str]:
             if ledger_of(app).batch(bid)["state"] == "admitting":
                 pause(app, bid, reason)
                 out.append(bid)
+        except LedgerBusy:
+            raise   # never a skipped pause: nothing may be released while a batch still admits (RV4 F3)
         except LedgerError:
             continue
     return out
@@ -457,6 +460,8 @@ def retire_all(app: AppCtx, rt: ShapeRuntime | None, why: str) -> None:
         return
     try:
         ledger_of(app).retire(app.state.endpoint_id, uec_hash(rt), why=why)
+    except LedgerBusy:
+        raise   # never a skipped retire: a released block's config must admit nothing more (RV4 F3)
     except LedgerError:
         pass
 

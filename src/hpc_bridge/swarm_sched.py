@@ -97,8 +97,10 @@ def _coordinator(row: dict[str, Any]) -> str:
 
 
 def _owner_is_me(app: AppCtx, row: dict[str, Any]) -> bool:
-    me = batch.owner_of(app)
-    return row.get("owner_host") == me.host and int(row.get("owner_pid") or 0) == me.pid
+    """Whether this process owns the swarm: `Owner.same_as`, the ledger's `take_swarm` rule (RV4 F1: a process handed
+    the owner's pid is not it)."""
+    return batch.owner_of(app).same_as(str(row.get("owner_host") or ""), int(row.get("owner_pid") or 0),
+                                       row.get("owner_start"))
 
 
 def deadline_of(led: Ledger, row: dict[str, Any]) -> float | None:
@@ -741,8 +743,10 @@ def _record_task_id(app: AppCtx, row: dict[str, Any]) -> dict[str, Any]:
         return row
     from . import server
 
-    batch.record_interactive(app, gid, shape="login", session_id=server._INTERNAL_SESSION, result_key=None,
-                             handle=str(t))
+    # the record first, never swallowed: a busy ledger (`LedgerBusy`) leaves both writes to the next look — a claim
+    # naming its task id with no record of it could never be polled after this process (PR #416 review round 1, P1)
+    _led(app).record_itask(gid, endpoint_id=app.state.endpoint_id, shape="login", session_id=server._INTERNAL_SESSION,
+                           result_key=None, state_dir=app.scratch_root, handle=str(t))
     _led(app).update_swarm(row["id"], submit_task=gid)
     return _led(app).swarm(row["id"]) or row
 
