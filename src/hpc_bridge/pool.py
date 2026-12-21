@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import gzip
 import hashlib
 import json
@@ -84,6 +85,11 @@ CHUNK_TARGET_S = 60.0          # a task runs about this long once rows are measu
 CHUNK_SPAN_S = 60.0            # a chunk's wrapper starts no row once the task is this old
 CHUNK_MAX = 64                 # rows in one task, at most
 CHUNK_PROBE = 4                # rows measured before chunks grow (at most this many; the window's, if smaller)
+# What one admission pass (`_admit`) sends at most, in scripts (#354): the SDK sends the tasks of one pass as one
+# submission, and Globus Compute refuses a submission over 10 MB (TASK_PAYLOAD_TOO_LARGE; serialized, ~4/3 of the
+# scripts). 2 MiB leaves room for two passes that meet. A chunk over what is left gives its last rows back to the
+# backlog until it fits; a pass's first chunk always goes (one row, at least), and the next pass sends the rest.
+PASS_MAX_BYTES = 2 * 1024 * 1024
 POOL_MARGIN_S = 120.0          # drain_period's margin: the admission margin plus a manager's start after its job's
 POOL_IDLE_S = 120.0            # a pool block's idle release on SSH (§7)
 MIN_DRAIN_S = 60               # a block that drains sooner than this after it starts carries almost nothing
@@ -1671,7 +1677,7 @@ def _names_of(led: Any, live: _Live, bid: str) -> set[str]:
 def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
     """Fill the campaign's window: each free task takes the next chunk of the batch with the fewest tasks out (round
     robin), reserved in the ledger (BEGIN IMMEDIATE: open, this session's, not retired, a free slot) and sent to the
-    pool's own runner. Callers hold app.lock."""
+    pool's own runner — at most PASS_MAX_BYTES of scripts a pass. Callers hold app.lock."""
     if camp["state"] != "open" or not _mine(app, camp) or _elsewhere(app, camp) is not None:
         return 0
     led = _led(app)
@@ -1682,6 +1688,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
     win = _window_of(camp)
     row_engine.wrapper_code()   # read before a chunk is reserved: a missing file raises with nothing changed
     sent = 0
+    left = PASS_MAX_BYTES
     for _ in range(win):
         bs = [b for b in led.campaign_batches(cid) if b["state"] == "admitting"]
         cands = []
@@ -1709,11 +1716,22 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         # that its block has the row's bound left
         check = bool(getattr(_terms_of(camp), "row_walltime_check", False))
         need = float(b["task_walltime_s"]) + row_engine.WRAPPER_TAIL_S + batch.MARGIN_S if check else 0.0
-        script = chunk_script(str(b["command"]), [(t.index, t.attempt, t.row) for t in rows],
-                              results_dir=str(b["results_dir"]), batch_id=b["id"],
-                              task_walltime_s=float(b["task_walltime_s"]), session=session,
-                              names=_names_of(led, live, b["id"]), env_rec=batch.env_rec(b), chunk=chunk,
-                              need_left_s=need)
+        build = functools.partial(chunk_script, str(b["command"]), results_dir=str(b["results_dir"]),
+                                  batch_id=b["id"], task_walltime_s=float(b["task_walltime_s"]), session=session,
+                                  names=_names_of(led, live, b["id"]), env_rec=batch.env_rec(b), chunk=chunk,
+                                  need_left_s=need)
+        script = build([(t.index, t.attempt, t.row) for t in rows])
+        while len(script) > left and len(rows) > 1:   # over what this pass may still send: its last rows go back
+            keep = max(1, min(len(rows) - 1, len(rows) * max(0, left) // len(script)))
+            for t in rows[keep:]:
+                led.unsend(b["id"], t.index, t.attempt)
+            rows = rows[:keep]
+            script = build([(t.index, t.attempt, t.row) for t in rows])
+        if len(script) > left and sent:   # not one row fits what is left: the next pass sends it
+            for t in rows:
+                led.unsend(b["id"], t.index, t.attempt)
+            break
+        left -= len(script)
         try:
             fut = live.runner.submit(script)
         except Exception as exc:  # noqa: BLE001 - never sent: the rows go back as they were
