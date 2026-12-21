@@ -345,7 +345,7 @@ function nodeDetail(nd, win) {
   };
   figs.forEach((f) => f.bind(sync));
   box.append(grid);
-  box.append(el("details", {class: "rawbox"}, el("summary", {text: "Its last sample, as the steward sent it"}), el("pre", {class: "raw", text: rawSample(nd)})));
+  box.append(disclosure("raw", {class: "rawbox"}, el("summary", {text: "Its last sample, as the steward sent it"}), el("pre", {class: "raw", text: rawSample(nd)})));
   return box;
 }
 
@@ -415,7 +415,7 @@ function rawSample(nd) {
 /* The ids and the ledger's own words, behind a disclosure: for a person who needs them, out of everyone else's way. */
 function idsDetails(h) {
   const row = (k, v) => (v == null || v === "" ? null : el("tr", null, el("th", {text: k}), el("td", {text: String(v)})));
-  return el("details", {class: "ids"}, el("summary", {text: "Ids and the ledger's words"}),
+  return disclosure("ids", {class: "ids"}, el("summary", {text: "Ids and the ledger's words"}),
     el("table", {class: "t kvt"}, el("tbody", null,
       row("swarm", h.swarm ? h.swarm.id + (h.swarm.state ? " (" + h.swarm.state + ")" : "") : null),
       row(h.kind === "job" ? "hpc-bridge job" : h.kind, h.ref),

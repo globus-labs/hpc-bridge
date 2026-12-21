@@ -267,7 +267,8 @@ def test_serve_binds_loopback_only_checks_the_host_name_and_rebuilds_the_page(tm
         with urllib.request.urlopen(url + "/", timeout=10) as r:
             body = r.read().decode()
             assert r.status == 200 and r.headers["Content-Type"].startswith("text/html")
-        assert f'http-equiv="refresh" content="{dashboard.REFRESH_S}"' in body and 'id="hpcb-data"' in body
+        assert f'"refresh":{dashboard.REFRESH_S}' in body and 'id="hpcb-data"' in body   # its script reloads it
+        # (the view kept across the reload, and the <noscript> refresh: tests/test_dashboard_keep_view.py)
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(url + "/ledger.sqlite3", timeout=10)
         assert e.value.code == 404

@@ -86,6 +86,13 @@ installed plugin only when that version changes); git tags mark releases.
     agents share, `assign_node`, `run_shell(node=…)`, `cancel("hnd-…")`, a released node bills until the swarm ends,
     the user's own confirmation, the deadline from that sign-in with the queue wait, the dead-man switch, other billed
     paths refused.
+- **The served dashboard keeps its view when it refreshes** (the maintainer's report: "when it updates, it closes the
+  open view for a job"; vault `Modules/dashboard.md`; proof `tests/test_dashboard_keep_view.py`). Old → new: the
+  page's `<meta>` refresh reloaded the URL first loaded, dropping the hash that holds the job open, its node and
+  metric, the window and the filters, so every minute the job's page closed → the page's script reloads it, which
+  keeps the hash, and puts back the scroll of the page and of the job's page and any disclosure open
+  (sessionStorage); it waits until you have been still for 3 s, never mid-click. A job gone from the page opens
+  nothing; with JavaScript off a `<noscript>` refresh reloads as before; the written file never reloads.
 
 Ledger: `job` gains `node_gpus`, `swarm` gains `read_at` (added on open; nothing migrates). The swarm's terms gain two
 fields (`deadline_counts`, `start_up`): a swarm asked for before this signs terms without them, and is confirmed as it

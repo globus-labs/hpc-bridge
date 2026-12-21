@@ -1,6 +1,6 @@
 /* ui.js — shared UI: state in the URL, theme, colours, tooltip, icons, the chrome (top bar, one filter row, the
-   footer), canvas helpers, the legend and the totals. Every label goes in by textContent. The overview is
-   overview.js's; a job's page is job.js's. */
+   footer), canvas helpers, the legend and the totals, and the served page's reload (its view kept). Every label goes
+   in by textContent. The overview is overview.js's; a job's page is job.js's. */
 
 /* ---------- DOM helpers ---------- */
 function el(tag, attrs, ...kids) {
@@ -48,6 +48,12 @@ function setState(patch, scope) {
   writeHash();
   if (scope !== "drawer") renderMain();
   renderDrawer();
+}
+/* A disclosure a person opened stays open: across a re-render, and across the served page's reload (`saveView`). */
+const OPEN = new Set();
+function disclosure(key, attrs, ...kids) {
+  return el("details", Object.assign({}, attrs, {open: OPEN.has(key),
+    ontoggle: (e) => { if (e.currentTarget.open) OPEN.add(key); else OPEN.delete(key); }}), ...kids);
 }
 
 /* ---------- theme and colours ---------- */
@@ -377,12 +383,57 @@ function footer() {
     el("p", null, "Samples from the stewards on your jobs' nodes, about once a minute; what each job holds and bills from "
       + "hpc-bridge's ledger. This page changes nothing. ",
       P.docs ? el("a", {href: P.docs, target: "_blank", rel: "noopener noreferrer", text: "What the page shows and what is sampled"}) : null),
-    el("details", null, el("summary", {text: "How to turn node telemetry off"}),
+    disclosure("optout", null, el("summary", {text: "How to turn node telemetry off"}),
       el("p", {text: P.optOut || ""}), el("p", {text: P.sampleWords || ""})));
 }
+
+/* ---------- the served page's reload: the view kept across it ---------- */
+/* A served page reloads itself every P.refresh seconds: a fresh page from the ledger, nothing of its own to drift.
+   The view rides across the reload. The URL's hash holds the job open, its node and metric, the window and the
+   filters, and a reload keeps the hash (a <meta> refresh did not: it reloads the URL the page was first loaded at, so
+   a job's page closed at every refresh). The scroll of the page and of the job's page, and the disclosures open, go
+   to sessionStorage just before the reload and are read back, once, at the next boot. The reload waits until the
+   person has been still for QUIET_MS (no click, drag, key or scroll): never mid-click. Without JavaScript, the page's
+   <noscript> <meta> refresh reloads it as before. The page written to a file has no P.refresh: it never reloads. */
+const VIEW_KEY = "hpcb-dashboard-view", QUIET_MS = 3000;
+function saveView() {
+  const body = drawerEl.querySelector(".dr-b");
+  const view = {h: S.h, y: Math.round(scrollY), dy: body ? Math.round(body.scrollTop) : 0, open: [...OPEN]};
+  try { sessionStorage.setItem(VIEW_KEY, JSON.stringify(view)); } catch (e) { /* refused: the hash keeps the job */ }
+}
+/* The view the last reload saved, or null — read once, so a reload of the person's own starts afresh. */
+function takeSavedView() {
+  try {
+    const view = JSON.parse(sessionStorage.getItem(VIEW_KEY) || "null");
+    sessionStorage.removeItem(VIEW_KEY);
+    return view && typeof view === "object" ? view : null;
+  } catch (e) { return null; }   // file:// may refuse; a bad entry is no view
+}
+/* Back where it was read: the page's scroll, and the job's page's own where the same job is open again (a job no
+   longer on the page opens nothing: renderDrawer finds no holder). */
+function restoreScroll(view) {
+  window.scrollTo(0, Number(view.y) || 0);
+  const body = drawerEl.querySelector(".dr-b");
+  if (body && view.h === S.h) body.scrollTop = Number(view.dy) || 0;
+}
+function reloadEvery(seconds) {
+  let lastInput = 0;
+  const busy = (e) => { if (e.type !== "pointermove" || e.buttons) lastInput = Date.now(); };   // a drag, not a hover
+  for (const t of ["pointerdown", "pointermove", "keydown", "wheel"]) addEventListener(t, busy, {passive: true});
+  addEventListener("scroll", busy, {passive: true, capture: true});   // the page's, and the job's page's own
+  const tick = () => {
+    if (Date.now() - lastInput < QUIET_MS) { setTimeout(tick, 1000); return; }
+    saveView();
+    location.reload();
+  };
+  setTimeout(tick, seconds * 1000);
+}
+
 function boot(page) {
   PAGE = page;
   readHash();
+  const saved = takeSavedView();   // the view the served page's last reload kept, if any
+  if (saved && Array.isArray(saved.open)) saved.open.forEach((k) => OPEN.add(String(k)));
   let t = "auto";
   try { t = localStorage.getItem("hpcb-dashboard-theme") || "auto"; } catch (e) { /* ignore */ }
   document.body.className = "viz-root";
@@ -403,6 +454,8 @@ function boot(page) {
   addEventListener("hashchange", () => { readHash(); renderMain(); renderDrawer(); });
   renderMain();
   renderDrawer();
+  if (saved) restoreScroll(saved);
+  if (P.refresh) reloadEvery(P.refresh);
 }
 function hatchDefs() {
   return sv("svg", {width: 0, height: 0, style: "position:absolute", "aria-hidden": "true"},
