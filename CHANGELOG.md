@@ -92,9 +92,9 @@ installed plugin only when that version changes); git tags mark releases.
   `HPC_BRIDGE_REMOTE_VENV` still wins for a process. A build a filesystem refused (over quota, full, read-only) says
   what to do instead of "Fix that": when the node's words name the venv's own build directory, or the build could not
   make that directory (its first `mkdir -p` now names itself: #324's first bring-up), move the venv with `venv_dir`;
-  anywhere else (uv's Python in a full home), free room there — moving the venv would not help. The live runner's ACES entry puts its venv on ACES's scratch. No seed sets
-  it: older plugins ignore the field. Known limit: a reattach with no cached record proposes activating a `venv_dir`
-  venv by hand (give `venv_dir` in details=).
+  anywhere else (uv's Python in a full home), free room there — moving the venv would not help. The live runner's
+  ACES entry puts its venv on ACES's scratch. No seed sets it: older plugins ignore the field. Known limit: a reattach
+  with no cached record proposes activating a `venv_dir` venv by hand (give `venv_dir` in details=).
 - **`$USERNAME` in an env_setup is the shell's again, and a scratch_root with another `$VAR` is refused; teardown's
   search never re-globs** (review of #410; proof `tests/test_venv_dir_324.py`). Old → new: every `$USER` in an SSH
   route's scratch_root and env_setup was replaced by the login name, so `$USERNAME` became `aliceNAME` → only
@@ -107,9 +107,10 @@ installed plugin only when that version changes); git tags mark releases.
   an offer replaces the record once it comes up, on an endpoint already online too: before, a reuse never replaced a
   stored record, so the offer came back in every new session — and the same held on main for a record offered back
   for a refused scheduler_options line, now fixed with it (`connect._reuse_runs` counts a record the cache rung refuses
-  as absent; a reuse is still cached only when the endpoint runs these details' env_setup). Teardown's search split `find`'s output with globbing on, so a `*` in a base's directory
-  (`HPC_BRIDGE_REMOTE_VENV`) could run another directory's CLI → it runs with `set -f` (a glob in that variable's
-  last part, which `find -name` reads as a pattern, is unchanged).
+  as absent; a reuse is still cached only when the endpoint runs these details' env_setup). Teardown's search split
+  `find`'s output with globbing on, so a `*` in a base's directory (`HPC_BRIDGE_REMOTE_VENV`) could run another
+  directory's CLI → it runs with `set -f` (a glob in that variable's last part, which `find -name` reads as a pattern,
+  is unchanged).
 
 ### Changed
 - **The spend yes is the conversation's, for every harness** (the user's ruling of 2026-12-20; vault `Planned/Agent

@@ -61,12 +61,12 @@ thousands of files, more than a home directory with a file-count quota allows (T
 write that failed was somewhere else (`uv` keeps the Python it downloads under `~/.local/share/uv`, in your home), the
 message says moving the environment would not help: make room there. For a cluster you bring, give `venv_dir` with
 its settings, a directory on a larger filesystem the compute nodes also see, such as your scratch space
-(`/scratch/{user}/hpc-bridge`); on a registry facility, `HPC_BRIDGE_REMOTE_VENV=<that directory>/gce-venv`. Remove
-the failed build (`<path>.failed.<time>`) to give the quota back. The message says where the failed build is kept (`<path>.failed.<time>`), if anything
-of it was made, and the environment that was there before is left as it was. Fix the cause and connect again. A login node with no internet can still be used: put a
-venv with `globus-compute-endpoint` and `texttable<1.7.2` at `HPC_BRIDGE_REMOTE_VENV` yourself (same endpoint version
-and Python as your client); hpc-bridge uses it when it passes the same check, and when it does not, the message says
-why it was not used.
+(`/scratch/{user}/hpc-bridge`); on a registry facility, `HPC_BRIDGE_REMOTE_VENV=<that directory>/gce-venv`. The
+message says where the failed build is kept (`<path>.failed.<time>`), if anything of it was made: remove it to give
+the quota back. The environment that was there before is left as it was. Fix the cause and connect again. A login
+node with no internet can still be used: put a venv with `globus-compute-endpoint` and `texttable<1.7.2` at
+`HPC_BRIDGE_REMOTE_VENV` yourself (same endpoint version and Python as your client); hpc-bridge uses it when it passes
+the same check, and when it does not, the message says why it was not used.
 
 **"this node's uv (…) is too old to build hpc-bridge's venv"**. The login node's own `uv` predates
 `uv venv --relocatable` (0.2.31). Upgrade it (`uv self update`, or a newer site module), or remove it from your PATH
@@ -81,9 +81,10 @@ same moment and the other one's arrived first but does not work. Connect again; 
 **"checking hpc-bridge's endpoint venv … timed out"**. The login node's filesystem was too slow to answer within a
 minute. Nothing was changed; connect again shortly.
 
-**"this endpoint was started with a different env_setup"**. The facility's `env_setup` was changed, but the endpoint
-was already running and is being reused, so its blocks keep the environment it was started with. That only matters
-if its blocks fail or you meant the change: then ask the agent to tear the endpoint down and connect again.
+**"this endpoint was started with a different env_setup"**. The facility's `env_setup` (or `venv_dir`) was changed,
+but the endpoint was already running and is being reused, so its blocks keep the environment it was started with.
+That only matters if its blocks fail or you meant the change: then ask the agent to tear the endpoint down and
+connect again.
 
 **"no working globus-compute-endpoint venv of hpc-bridge's"** (teardown). A teardown never builds an environment.
 It runs the endpoint's command in the environment the endpoint was started with, even after a reconnect changed

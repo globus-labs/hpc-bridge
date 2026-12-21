@@ -111,15 +111,15 @@ def _commit_proven_facility(app: AppCtx, facility: str) -> None:
 
 def _reuse_runs(app: AppCtx, pending: tuple[str, dict]) -> bool:
     """A configuration confirmed with details= and brought up on a REUSED endpoint is cached only when the cache has no
-    record for its host at all, and the endpoint is known to run what it says: its own worker_init, read from its
-    published template (`adopt_endpoint`), is these details' env_setup — no "started with a different env_setup" note.
-    A returning user whose facilities.json lost the record (deleted by hand, a new laptop) reattached, confirmed the
-    probe's proposal, ran work, and the next session probed again (returning-user cell c14, 2026-10-30). An existing
-    proven record is never replaced from a reuse, and nothing unconfirmed is saved: `pending` holds details= only. A
-    record the cache rung refuses (`_cache_serves`: a scheduler_options line or a scratch_root hpc-bridge no longer
-    accepts) is never served, so it is no proven record to protect: it counts as absent, and the correction the user
-    confirmed from its offer replaces it — before, the offer came back in every new session (review of #410, round 4,
-    and its scheduler_options twin on main)."""
+    record for its host that the cache rung would serve, and the endpoint is known to run what it says: its own
+    worker_init, read from its published template (`adopt_endpoint`), is these details' env_setup — no "started with a
+    different env_setup" note. A returning user whose facilities.json lost the record (deleted by hand, a new laptop)
+    reattached, confirmed the probe's proposal, ran work, and the next session probed again (returning-user cell c14,
+    2026-10-30). An existing proven record is never replaced from a reuse, and nothing unconfirmed is saved: `pending`
+    holds details= only. A record the cache rung refuses (`_cache_serves`: a scheduler_options line or a scratch_root
+    hpc-bridge no longer accepts) is never served, so it is no proven record to protect: it counts as absent, and the
+    correction the user confirmed from its offer replaces it — before, the offer came back in every new session (review
+    of #410, round 4, and its scheduler_options twin on main)."""
     host = pending[0]
     try:
         stored = binding._facility_store().get(host)
@@ -1134,6 +1134,12 @@ def _cached_refusal_proposal(
                 "keep the cached one. Nothing was started."))
 
 
+# a root `echo` prints as the one path it names: path characters, `$NAME`, `${NAME}` and `{user}` only — never a
+# `{a..b}` sequence, a `${X/…}` or `${X-…}` operator or an unbalanced `${` (review round 5 of #410: none could run
+# anything, but each printed something other than the path)
+_ECHO_ROOT = re.compile(r"(?:[A-Za-z0-9_./~-]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{user\})+")
+
+
 def _cached_scratch_root_proposal(
     app: AppCtx, facility: str, cached: FacilityDetails, why: str, *, lead: str = "",
 ) -> ConnectFacilityResult:
@@ -1148,7 +1154,7 @@ def _cached_scratch_root_proposal(
     app.proposed_drafts[facility] = cached
     root = cached.scratch_root
     echo = (f" (they can run `echo {root}` on the login node, in their own terminal, to see it)"
-            if re.fullmatch(r"[A-Za-z0-9_./{}$~-]+", root) else "")
+            if _ECHO_ROOT.fullmatch(root) else "")
     return ConnectFacilityResult(
         phase="proposed_facility_details", facility=facility, proposed_details=cached,
         notice=(lead

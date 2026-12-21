@@ -1358,7 +1358,8 @@ class FacilityDetails(BaseModel):
         "directory is too small for a Python venv (thousands of files: a home with a file-count quota, a "
         "'Disk quota exceeded' build) to a directory on a larger filesystem the compute nodes also mount, such as "
         "the site's scratch or project space. An absolute or $HOME/ path (~/ is read as $HOME/) of letters, digits "
-        "and . _ - / + @ % , = ~ only; '{user}' (or $USER) is templated to the SSH login name. Omit it otherwise.",
+        "and . _ - / + @ % , = ~ only; '{user}' (or $USER, ${USER}) is templated to the SSH login name. Omit it "
+        "otherwise.",
         examples=["/scratch/{user}/hpc-bridge"],
     )
     partition: str = Field(

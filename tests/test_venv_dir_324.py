@@ -381,6 +381,18 @@ async def test_a_cached_record_with_such_a_scratch_root_is_offered_back_not_prob
     assert up.phase == "needs_account" and w.brought_up == [GOOD]
 
 
+@pytest.mark.parametrize("root, shown", [
+    ("$SCRATCH/.hpc-bridge", True), ("${SCRATCH}/{user}/hb", True), ("$HOME/x-1.2/~y", True),
+    ("/scratch/{a..b}/x", False), ("${X/a/b}/x", False), ("${X-y}/x", False), ("${SCRATCH/x", False),
+    ("$(id)/x", False), ("$X;id", False), ("$X/*", False), ("$X y", False), ("$X/:z", False),
+])
+def test_the_echo_hint_is_given_only_for_a_root_echo_prints_as_its_path(root, shown):
+    """Review round 5 of #410 (train): the hint's gate admits path characters, `$NAME`, `${NAME}` and `{user}` only."""
+    from hpc_bridge import connect
+
+    assert bool(connect._ECHO_ROOT.fullmatch(root)) is shown
+
+
 _EID = "00000000-0000-4000-8000-000000000410"   # synthetic
 
 

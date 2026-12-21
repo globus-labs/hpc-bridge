@@ -2000,8 +2000,8 @@ class SlurmFacility:
         if own != self.profile.worker_init and same != self.profile.worker_init:
             self.worker_init_note = (
                 "this endpoint was started with a different env_setup than this facility's current one, and its "
-                "blocks keep the one it was started with. Only if its blocks fail or you changed env_setup: "
-                "teardown_endpoint, then connect_facility, to start it with the current one. ")
+                "blocks keep the one it was started with. Only if its blocks fail or you changed env_setup or "
+                "venv_dir: teardown_endpoint, then connect_facility, to start it with the current one. ")
             if endpoint_venv.is_line(migrate_env_setup(own)) and not endpoint_venv.is_line(self.profile.worker_init):
                 # hpc-bridge's own line replaced by an empty or hand-written one, on a running endpoint (live on
                 # globus1, 2026-10-13: an agent emptied env_setup to "fix" an architecture mismatch)
