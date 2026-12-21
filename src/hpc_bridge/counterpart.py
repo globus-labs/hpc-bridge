@@ -2532,7 +2532,7 @@ async def register(factory: Any, agent: Any, name: str, *, tries: int = 1,
     an agent only through a user client, so one is opened with no listener, registers, and is closed again (each
     registration leaves that closed user mailbox on the exchange). Its first POST has no retry of Academy's, so a
     registration that cannot reach the exchange is tried `tries` times here, and while `transient` until `until` (a
-    monotonic time: the swarm's); each try, and each close, is bounded."""
+    monotonic time: the swarm's; past it no new try starts); each try, and each close, is bounded."""
     import aiohttp
 
     n = 0
@@ -2549,10 +2549,10 @@ async def register(factory: Any, agent: Any, name: str, *, tries: int = 1,
                     pass
         except (OSError, asyncio.TimeoutError, aiohttp.ClientError) as exc:  # noqa: UP041 - the node's Python: 3.10
             left = None if until is None else until - time.monotonic()
-            if n >= tries and (left is None or left <= 0 or not transient(exc)):
-                raise
-            log.warning("registration try %d%s did not reach the exchange (%s): trying again", n,
-                        f" of {tries}" if n < tries else f" ({left:.0f} s left)", why(exc))
+            if (left is not None and left <= 0) or (n >= tries and (left is None or not transient(exc))):
+                raise   # past `until` no new try starts, the floor of tries included
+            log.warning("registration try %d%s did not reach the exchange (%s): trying again%s", n,
+                        f" of {tries}" if n <= tries else "", why(exc), "" if left is None else f" ({left:.0f} s left)")
             wait = min(2.0 * n, REOPEN_S)
             await asyncio.sleep(wait if left is None else max(0.0, min(wait, left)))
 
@@ -2664,7 +2664,7 @@ def run_swarm(argv: list[str]) -> None:   # pragma: no cover
     node.own_env_keys = added
     node.telemetry_s = telemetry_period(cfg)   # the telemetry role's period (none: no samples, looked at again)
     guard_listen(reopen=True)
-    wait = max(0.0, min(node.dead_man_s, node.deadline - time.time()))   # an outage waited out: never past its deadline
+    wait = max(0.0, min(node.dead_man_s, node.deadline - time.time()))   # no new attempt after its deadline
     run_agent(factory, swarm_agent(node), f"hpcb-{kw['swarm_id']}-{kw['node']}", tries=REGISTER_TRIES,
               until=time.monotonic() + wait, ended=node.stop_now)
 

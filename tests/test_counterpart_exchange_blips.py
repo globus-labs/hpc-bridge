@@ -238,6 +238,8 @@ async def test_a_lead_that_starts_during_an_exchange_outage_waits_it_out_past_it
         await _until(lambda: run.record.exists() or run.proc.poll() is not None, s=30, what="neither up nor gone")
         assert run.proc.poll() is None, f"the lead EXITED (rc {run.proc.returncode}): {run.tail()}"
         assert run.text().count("did not reach the exchange (ClientConnectorError)") > 3, run.tail()
+        assert "registration try 3 of 3 did not reach" in run.text(), run.tail()      # the floor's tries, counted
+        assert "registration try 4 did not reach" in run.text(), run.tail()           # past them: the time left
     finally:
         await run.close()
         if runner is not None:
@@ -297,6 +299,44 @@ async def test_a_node_whose_deadline_passes_during_a_start_up_outage_ends_near_i
         assert 1.5 < took < 12, f"its deadline was 3 s away; it held its job {took:.1f} s waiting on the exchange"
     finally:
         await run.close()
+
+
+class StalledRegistration(CuttingExchange):
+    """Takes a registration (POST /mailbox) and answers it only after `stall_s`: an exchange, or a proxy in front of
+    it, that accepts and does not answer in time."""
+
+    def __init__(self, stall_s: float) -> None:
+        super().__init__()
+        self.stall_s, self.posts = stall_s, 0
+
+    def middlewares(self) -> tuple[list, list]:
+        @web.middleware
+        async def mw(request: web.Request, handler):
+            if request.path == "/mailbox" and request.method == "POST":
+                self.posts += 1
+                await asyncio.sleep(self.stall_s)
+                return web.Response(status=503, text="made-up refusal")
+            return await handler(request)
+
+        return [mw], []
+
+
+async def test_no_registration_try_starts_past_the_deadline_the_floor_of_tries_included(tmp_path):
+    """Review round 2, C1-r2: the floor of REGISTER_TRIES ran every remaining try after the deadline (each up to
+    REGISTER_S: 3 tries x 60 s live), the node holding its job meanwhile. Past `until` no new try starts; the one under
+    way may finish first (bounded by REGISTER_S, lowered to 3 s here)."""
+    ex = StalledRegistration(stall_s=8.0)
+    url = await ex.start()
+    run = Run(tmp_path, url, deadline=time.time() + 2, lower={"REGISTER_S = 60.0 ": "REGISTER_S = 3.0 "})
+    try:
+        t0 = time.monotonic()
+        await _until(lambda: run.proc.poll() is not None, s=40, what="the node never gave up")
+        took = time.monotonic() - t0
+        assert took < 3.0 + 4.0, f"tries went on past the deadline: {took:.1f} s, {ex.posts} registrations"
+        assert ex.posts == 1 and "registration try" not in run.text(), run.tail()
+    finally:
+        await run.close()
+        await ex.stop()
 
 
 class StartOutage(CuttingExchange):
@@ -500,6 +540,27 @@ async def test_the_guard_never_reopens_a_refused_credential_a_gone_mailbox_or_a_
     T = install([aiohttp.ConnectionTimeoutError("made-up")])
     with pytest.raises(aiohttp.ConnectionTimeoutError):   # the caller's own timeout: its listen is its own
         await asyncio.wait_for(T.listen(me, 30.0).__anext__(), 5)   # type: ignore[arg-type]
+
+
+def test_an_https_node_proxy_is_refused_with_the_reason():
+    """Review round 2: aiohttp (the node agent's client) ignores an HTTPS proxy set in its environment and connects
+    direct — so with an https:// node_proxy every node waited out its dead-man time for an exchange it could not reach
+    (on main it failed in seconds). Refused where it comes in, the facility details, saying what to give instead."""
+    from pydantic import ValidationError
+
+    from hpc_bridge.models import FacilityDetails, validate_node_proxy
+
+    for v in ("https://proxy.example.invalid:3128", "HTTPS://proxy.example.invalid:3128"):
+        try:
+            validate_node_proxy(v)
+        except ValueError as exc:
+            assert "https:// proxy is not supported" in str(exc) and "http://host:port" in str(exc), exc
+        else:
+            raise AssertionError(f"{v} was accepted")
+        with pytest.raises(ValidationError, match="https:// proxy is not supported"):
+            FacilityDetails(ssh_host="h", interface="i", scheduler="pbs", partition="p", scratch_root="$HOME/x",
+                            node_proxy=v)
+    assert validate_node_proxy("http://proxy.example.invalid:3128") == "http://proxy.example.invalid:3128"
 
 
 def test_a_refused_certificate_never_passes_a_dropped_connection_may():

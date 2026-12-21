@@ -76,11 +76,15 @@ installed plugin only when that version changes); git tags mark releases.
   stream's reopenings (one a minute, ~2800 over a 47 h swarm) — or a few seconds of connections refused — ended the
   lead, and the billed job with it; a lead whose job started during such a blip exited at once → the steward's
   tolerance (`RETRIES` 6, `REGISTER_TRIES` 3), registration — and the Runtime's start, its one exchange call — that
-  goes on while the failure may pass until the node's dead-man time from its start, never past the swarm's deadline,
+  goes on while the failure may pass until the node's dead-man time from its start or the swarm's deadline, whichever
+  is first (no new attempt starts after it; one under way may finish first, bounded by Academy's own retries — about
+  a minute, minutes against an exchange that never answers — and with the node never up, nothing runs meanwhile),
   and a listen stream opened again after `REOPEN_S` (10 s), with no count, when Academy's retries were spent on a
   reason that may pass (`transient`: a connection refused, lost or timed out, a 429 or a 5xx; `guard_listen(reopen=
   True)`, the swarm role's only). A credential refused (401, 403), a certificate refused or a mailbox gone (404)
-  still ends it; the steward and hpc-bridge's own client are unchanged. Once its dead-man switch (or deadline,
+  still ends it (a certificate refused now ends a running swarm too: a wrong certificate served for minutes during a
+  deploy is not waited out); an `https://` `node_proxy` is refused (`models.validate_node_proxy`: the node agent's
+  client ignores an HTTPS proxy, so its nodes would wait out the dead-man time unreachable); the steward and hpc-bridge's own client are unchanged. Once its dead-man switch (or deadline,
   or `end`) has stopped it, the lead ends within `SHUTDOWN_S` (20 s) even with the exchange down. The node program
   grew: the login install command's spare-room cap (`node_install.MAX_CMD_BYTES`) 72 → 76 KiB (~75.1 KB with a proxy;
   one Linux argument still has ~11 KiB to spare).
