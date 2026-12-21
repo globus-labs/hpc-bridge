@@ -76,43 +76,26 @@ def stamp(agent: Any, root: Any) -> dict[str, str]:
 
 # ---- the adapters: the hook's input → its answer, or None (the call goes on as it is) ----------------------------
 
-def _swarm_call(tool: str | None, args: dict[str, Any]) -> bool:
-    """A coordinator's call: open_swarm, assign_node, or a status or cancel of a swarm (`swm-…`) or a node (`hnd-…`)."""
-    if tool in ("open_swarm", "assign_node"):
-        return True
-    return tool in ("status", "cancel") and str(args.get("id") or "").startswith(("swm-", "hnd-"))
-
-
 def claude_code(event: dict[str, Any], servers: frozenset[str] = frozenset({CLAUDE_CODE_SERVER})
                 ) -> dict[str, Any] | None:
-    """Claude Code's own tool names only (`servers`: the plugin's server). Its permission path decides what the answer
-    carries (the live probe of 2026-12-20, 2.1.352):
+    """Claude Code's own tool names only (`servers`: the plugin's server). Every such call is stamped, the main
+    thread's and every subagent's, in every permission mode. What the answer carries is the permission path's (the live
+    probe of 2026-12-20, 2.1.352):
 
     - In every mode but auto, no permissionDecision: the rewrite applies, and the user's own rules and prompts decide
       the call as before.
     - In auto mode, a call whose input a hook changed is refused unreviewed ("a hook changed this call's input after
       auto mode reviewed it"), and the model's retry of that exact input runs with the hook's rewrite dropped — so
-      there the stamp is sent with "allow" (deny and ask rules still apply), and only where it matters: every call of a
-      subagent (it has its own id), and the main agent's swarm calls (`_swarm_call`). The main agent's other calls are
-      left alone in auto mode — unstamped it is the same implicit agent, and the auto-mode review still sees them —
-      so a one-agent session's permission path does not change in any mode. One such call that carries a reserved key
-      the model typed is refused, as no stamp overwrites it there."""
+      there every stamped call goes with "allow" (deny and ask rules still apply): auto mode's own review is skipped
+      for every hpc-bridge call (the user's ruling of 2026-12-20); hpc-bridge's own spend consent and a swarm's
+      confirmation in the user's terminal still apply."""
     name = event.get("tool_name")
     tool, args = tool_of(name), event.get("tool_input")
     if tool is None or not isinstance(args, dict) or not any(str(name).startswith(f"mcp__{s}__") for s in servers):
         return None
-    agent = _id(event.get("agent_id"))
-    auto = event.get("permission_mode") == "auto"
-    if auto and not agent and not _swarm_call(tool, args):
-        if AGENT in args or ROOT in args:
-            return {"hookSpecificOutput": {
-                "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": f"{AGENT} and {ROOT} are hpc-bridge's own: call the tool again without "
-                                            "them."}}
-        return None
     out: dict[str, Any] = {"hookEventName": "PreToolUse",
-                           "updatedInput": {**args, **stamp(agent, event.get("session_id"))}}
-    if auto:
+                           "updatedInput": {**args, **stamp(event.get("agent_id"), event.get("session_id"))}}
+    if event.get("permission_mode") == "auto":
         out["permissionDecision"] = "allow"
     return {"hookSpecificOutput": out}
 

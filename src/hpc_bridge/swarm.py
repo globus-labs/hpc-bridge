@@ -387,10 +387,12 @@ def _member(app: AppCtx, agent: Agent, row: dict[str, Any]) -> bool:
 
 def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     """This agent's role in an open swarm: ("swarm_open", the swarm it coordinates), ("swarm_main", a swarm a
-    harness's main agent coordinates, for a call that names nothing — no stamp, no `_meta`, before this server learnt
-    the conversation it serves: it may be that main agent, so it is held to the coordinator's rule —), ("swarm_worker",
-    the swarm it is a worker of — in this process every agent but its coordinator (phase 2), in any process an agent of
-    its conversation or bound to one of its nodes), or None. Read from the ledger, so a restarted server holds them."""
+    harness's main agent coordinates, for a call that names nothing — no stamp, no `_meta`: in hooked Claude Code a
+    main-thread call whose stamp the hook missed. A safety net for spend refusals only (`spend_refusal`,
+    `submit_refusal`: such a call is held to the coordinator's rule); it gives the call no ownership — never a stop's,
+    a teardown's or a node's (swarm_sched.callers is by name) —), ("swarm_worker", the swarm it is a worker of — in
+    this process every agent but its coordinator (phase 2), in any process an agent of its conversation or bound to one
+    of its nodes), or None. Read from the ledger, so a restarted server holds them."""
     live = _held(app)
     rows = _open_rows(app)
     for r in rows:

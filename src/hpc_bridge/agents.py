@@ -13,24 +13,22 @@ argument for this.
    and a root key (the conversation the agents belong to). Codex's keys carry no vendor prefix, so they are read only
    beside its own turn metadata, never alone; its root thread (its id is the root) is the main agent;
 2. else the STAMP: two reserved keys, `_hpcb_agent` and `_hpcb_root`, that a harness's hook writes into the tool
-   call's arguments (`hooks/agent_stamp.py`). The server takes them off in its outermost tool-call wrapper
-   (`take_stamp`), before the arguments are validated, journalled or put in a headline, and carries them here for the
-   call (`stamped`, a context variable); no tool ever receives them. A `_meta` root wins over a stamped one, and a
-   stamped agent named `main:…` is refused (the server derives main names);
-3. else the conversation this server LEARNT it serves: the first stamped call's root (`stamped_root`; the newest
-   when a later one differs — a /clear'd session —, never merged) is kept on its app (`AppCtx.conversation`), and an
-   unstamped call is then that conversation's main agent — Claude Code's auto mode leaves the main thread's own calls
-   unstamped;
-4. else the implicit agent.
+   call's arguments (`hooks/agent_stamp.py`; in Claude Code on every call of the plugin's tools, in every permission
+   mode). The server takes them off in its outermost tool-call wrapper (`take_stamp`), before the arguments are
+   validated, journalled or put in a headline, and carries them here for the call (`stamped`, a context variable); no
+   tool ever receives them. A `_meta` root wins over a stamped one, and a stamped agent named `main:…` is refused (the
+   server derives main names);
+3. else the implicit agent. Nothing is remembered between calls: each call names its agent, or none.
 
 The harnesses' key names live here and in `hooks/agent_stamp.py`, and nowhere else.
 
 A harness's MAIN agent — Claude Code's main thread, stamped with an empty agent and the root (its subagents carry an
-id, it has none), or unstamped once the conversation is learnt; Codex's root thread — stays the implicit agent for its
-shell: the same session as a call with no stamp, so a one-agent session is unchanged. Its yes is its conversation's,
-which its subagents share. It has a NAME (`Agent.name`, `main:<root>`), so it may coordinate a swarm whose workers are
-the agents of its root. A swarm's roles — its coordinator, a node handle's holder — are keyed on `name`; an agent's
-shell on `id`; a spend yes on `consent`.
+id, it has none); Codex's root thread — stays the implicit agent for its shell: the same session as a call with no
+stamp, so a one-agent session is unchanged. Its yes is its conversation's, which its subagents share. It has a NAME
+(`Agent.name`, `main:<root>`), so it may coordinate a swarm whose workers are the agents of its root. A swarm's roles —
+its coordinator, a node handle's holder — are keyed on `name`; an agent's shell on `id`; a spend yes on `consent`. A
+call whose stamp was missed (the hook failed) is the implicit agent: it has no name, so it is never a coordinator nor a
+node's holder — it fails closed.
 """
 from __future__ import annotations
 
@@ -191,29 +189,10 @@ def _from_meta(ctx: Any) -> Agent | None:
     return None
 
 
-def _app(ctx: Any) -> Any:
-    try:
-        return getattr(ctx.request_context, "lifespan_context", None)
-    except (AttributeError, ValueError):
-        return None
-
-
-def stamped_root(ctx: Any) -> str | None:
-    """The conversation this call's STAMP names, when its root is the one `resolve` takes (no `_meta` root wins over
-    it): what a server learns it serves (`AppCtx.conversation`). None for anything else — a `_meta` root included."""
-    stamp = _from_stamp(_STAMP.get())
-    if stamp is None or stamp.root is None:
-        return None
-    meta = _from_meta(ctx)
-    return None if meta is not None and (meta.id or meta.root) else stamp.root
-
-
 def resolve(ctx: Any) -> Agent:
     """The agent a tool call comes from: the request's `_meta` when it names an agent (or the harness's main agent);
     else the call's stamp, its root a `_meta` root's where there is one; else what `_meta` said of the root alone;
-    else, once a stamped call has shown this server the conversation it serves (`AppCtx.conversation`), that
-    conversation's main agent — an unstamped call is its main thread (Claude Code's auto mode leaves the main thread's
-    own calls unstamped); else the implicit agent. Never raises."""
+    else the implicit agent. Never raises."""
     meta = _from_meta(ctx)
     if meta is not None and (meta.id or meta.main):
         return meta
@@ -222,7 +201,4 @@ def resolve(ctx: Any) -> Agent:
         if meta is not None and meta.root and stamp.root != meta.root:   # the harness's root wins over a stamped one
             return replace(stamp, root=meta.root)
         return stamp
-    if meta is not None:
-        return meta
-    learnt = _text(getattr(_app(ctx), "conversation", None))
-    return Agent(root=learnt, main=True) if learnt is not None else IMPLICIT
+    return meta or IMPLICIT

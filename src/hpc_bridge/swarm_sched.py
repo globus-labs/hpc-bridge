@@ -28,7 +28,7 @@ import time
 from typing import Any, NamedTuple
 
 from . import batch, jobs, meter, node_install, row_engine, session_shell
-from .agents import MAIN_PREFIX, Agent
+from .agents import Agent
 from .context import AppCtx
 from .exchange import exchange_of, exchange_scope
 from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
@@ -1268,11 +1268,8 @@ def live(app: AppCtx) -> list[dict[str, Any]]:
 
 def callers(agent: Agent, row: dict[str, Any]) -> bool:
     """Is swarm `row` the caller's: it coordinates it (by name), or it is an agent of the same harness conversation (its
-    root)? A call that names nothing (before this server learnt its conversation: agents.resolve) may be a harness's
-    main agent: a swarm such an agent coordinates is its too, so a stop or teardown asks about it. Never by which
-    process looks after it: any process's loop takes over a dead owner's swarm."""
-    if not agent.name and not agent.root:
-        return str(_coordinator(row) or "").startswith(MAIN_PREFIX)
+    root)? A call that names no agent owns no swarm. Never by which process looks after it: any process's loop takes
+    over a dead owner's swarm."""
     return bool(agent.name) and (agent.name == _coordinator(row)
                                  or bool(agent.root and agent.root == row.get("root_id")))
 

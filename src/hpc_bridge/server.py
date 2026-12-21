@@ -47,7 +47,7 @@ from . import (
 )
 from . import jobs as jobmode
 from . import pool as poolmode
-from .agents import IMPLICIT, Agent, stamped_root, take_stamp, yes_covers
+from .agents import IMPLICIT, Agent, take_stamp, yes_covers
 from .agents import resolve as resolve_agent
 from .agents import stamped as agent_stamped
 from .binding import (  # noqa: F401 - re-exported for imports; PATCH binding.<name>, not server.<name>
@@ -551,40 +551,9 @@ def _install_agent_stamp(server: FastMCP) -> None:
     async def call_tool(name: str, arguments: dict, *args: Any, **kwargs: Any) -> Any:
         clean, stamp = take_stamp(arguments)
         with agent_stamped(stamp):
-            context = kwargs.get("context", args[0] if args else None)
-            if stamp is not None and (root := stamped_root(context)) is not None \
-                    and (app := _app_of((context,), {})) is not None:
-                _learn_conversation(app, root)
             return await inner(name, clean, *args, **kwargs)
 
     tm.call_tool = call_tool  # type: ignore[method-assign]
-
-
-def _learn_conversation(app: AppCtx, root: str) -> None:
-    """A hook-stamped call named conversation `root`: this server serves it (`AppCtx.conversation`), so a call with no
-    stamp is from now on its main agent (agents.resolve). The first time, the yeses the implicit agent gave were that
-    main agent's (one client per server), so they are re-keyed to the conversation — a block's (`confirmed_by`), the
-    re-bind guard's (`yes_for`, `ask_again_on`) and this session's envelopes' — and its subagents ride them. A later
-    stamp that names another conversation (a /clear'd session) moves the server to it; nothing is carried over."""
-    if app.conversation == root:
-        return
-    first, app.conversation = app.conversation is None, root
-    if not first:
-        return
-    key = Agent(root=root, main=True).consent
-    for rt in app.shapes.values():
-        if "" in rt.confirmed_by:
-            rt.confirmed_by = (rt.confirmed_by - {""}) | {key}
-    if "" in app.yes_for:
-        app.yes_for.setdefault(key, app.yes_for.pop(""))
-    if "" in app.ask_again_on:
-        app.ask_again_on.setdefault(key, app.ask_again_on.pop(""))
-    if (led := batch.ledger_if_any(app)) is None:
-        return
-    for e in led.envelopes(states=jobmode.ENVELOPE_ADMITTING):
-        keys = json.loads(e.get("agents") or "[]")
-        if e.get("approved_by") == app.session_token and "" in keys:
-            led.update_envelope(e["id"], agents=json.dumps([k for k in keys if k != ""] + [key]))
 
 
 def _call_of(name: str, tool: Any, arguments: dict, context: Any, elapsed_s: float) -> display.Call:

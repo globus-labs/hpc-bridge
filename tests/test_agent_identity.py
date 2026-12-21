@@ -112,17 +112,17 @@ def test_nothing_at_all_is_the_implicit_agent_with_no_name():
         assert a == agents.IMPLICIT and a.name == "" and a.implicit
 
 
-def test_a_learnt_conversation_makes_an_unstamped_call_its_main_agent():
+def test_nothing_is_remembered_between_calls():
+    """Review round 2: no conversation is learnt. Each call names its agent, or none: an unstamped call after stamped
+    ones is the implicit agent, and a stamp naming another root is that root's, never a stale one's."""
     from types import SimpleNamespace
 
-    app = SimpleNamespace(conversation=SESSION)
-    a = agents.resolve(_Ctx(app))
-    assert (a.id, a.root, a.main, a.name, a.consent) == ("", SESSION, True, f"main:{SESSION}", f"root:{SESSION}")
-    assert a.session("default") == "default"
-    with agents.stamped(_stamp(SUB1)):
-        assert agents.resolve(_Ctx(app)).id == SUB1               # a stamp still decides
-    assert agents.resolve(_Ctx(app, {AG_ROOT: "root-0001"})).root == "root-0001"   # so does a harness's root
-    assert agents.resolve(_Ctx(SimpleNamespace(conversation=None))) == agents.IMPLICIT
+    app = SimpleNamespace()
+    with agents.stamped(_stamp("", "sess-earlier-0001")):
+        assert agents.resolve(_Ctx(app)).name == "main:sess-earlier-0001"
+    assert agents.resolve(_Ctx(app)) == agents.IMPLICIT
+    with agents.stamped(_stamp("")):
+        assert agents.resolve(_Ctx(app)).name == f"main:{SESSION}"
 
 
 def test_the_stamp_holds_only_while_its_call_runs():
@@ -232,28 +232,25 @@ async def test_a_subagent_uses_the_main_threads_confirmed_block_with_no_question
     assert sum(len(r.commands) for r in made) == sent
 
 
-async def test_the_main_threads_unstamped_yes_covers_its_subagents_once_the_conversation_is_learnt():
-    """Claude Code's auto mode leaves the main thread's own calls unstamped (hooks/agent_stamp.py). Its yes, given
-    before any stamped call, is the implicit agent's; the first stamped call teaches the server its conversation, and
-    that yes becomes the conversation's: the subagent rides it, and the main thread stays one shell."""
-    app, made = _warm(confirmed=False)
-    assert (await _call(app, "ensure_endpoint_up", None, confirm_spend=True)).status == "up"
-    assert app.conversation is None
-    assert (await _call(app, "run_shell", SUB1, command="echo hi")).phase == "complete"
-    assert app.conversation == SESSION
-    assert (await _call(app, "run_shell", None, command="echo hi")).phase == "complete"
-    other = await _call(app, "run_shell", SUB2, root="sess-1111-other-conversation", command="echo hi")
-    assert other.phase == "needs_confirmation", other              # a later conversation (a /clear): asked
-    assert app.conversation == "sess-1111-other-conversation"      # the newest, never merged
-    assert set(_sessions(made)) == {"default", agents.Agent(id=SUB1).session("default")}
-
-
-async def test_before_any_stamp_a_yes_is_the_implicit_agents_alone():
+async def test_a_new_conversation_is_asked_again_and_told_why():
+    """A /clear (or /resume) is a new root: its agents are asked for their own yes, with a notice that does not call
+    the user's own earlier conversation another's. The old conversation's agents keep theirs."""
     app, _made = _warm(confirmed=False)
+    assert (await _call(app, "ensure_endpoint_up", "", confirm_spend=True)).status == "up"        # S1's main thread
+    again = await _call(app, "run_shell", "", root="sess-2222-after-clear", command="echo hi")    # S2's main thread
+    assert again.phase == "needs_confirmation", again
+    assert "given before this conversation began, or outside it" in (again.notice or ""), again.notice
+    assert (await _call(app, "run_shell", SUB1, command="echo hi")).phase == "complete"            # S1's subagent
+
+
+async def test_a_session_with_no_stamps_behaves_as_before():
+    app, made = _warm(confirmed=False)
+    assert (await _call(app, "run_shell", None, command="echo hi")).phase == "needs_confirmation"
     assert (await _call(app, "ensure_endpoint_up", None, confirm_spend=True)).status == "up"
     with agents.stamped(None):
-        assert agents.resolve(_Ctx(app)) == agents.IMPLICIT        # nothing learnt: a one-agent session as today
+        assert agents.resolve(_Ctx(app)) == agents.IMPLICIT
     assert (await _call(app, "run_shell", None, command="echo hi")).phase == "complete"
+    assert set(_sessions(made)) == {"default"}
 
 
 async def test_each_agent_keeps_its_own_busy_guard():
@@ -366,8 +363,8 @@ async def test_a_swarm_with_stamped_ids_opens_assigns_and_keeps_its_refusals(tmp
     assert again.phase == "refused" and again.reason == "swarm_worker", again
     coord_spend = await _call(w.app, "ensure_endpoint_up", "", confirm_spend=True)
     assert coord_spend.status == "refused" and coord_spend.reason == "swarm_open", coord_spend
-    unstamped = await _call(w.app, "ensure_endpoint_up", None, confirm_spend=True)   # the main thread, unstamped
-    assert unstamped.status == "refused" and unstamped.reason == "swarm_open", unstamped   # (auto mode): never a worker
+    unstamped = await _call(w.app, "ensure_endpoint_up", None, confirm_spend=True)   # a call the hook missed
+    assert unstamped.status == "refused" and unstamped.reason == "swarm_open", unstamped   # the safety net
 
     seen_by_coord = await _call(w.app, "status", "", id=sid)
     assert len(seen_by_coord.swarm.nodes) == 2, seen_by_coord
@@ -397,61 +394,114 @@ async def _main_threads_swarm(tmp_path, monkeypatch):
     return w, sid
 
 
+BILLED = (("ensure_endpoint_up", {"confirm_spend": True}),
+          ("submit_job", {"command": "echo x", "walltime": "00:10:00", "confirm_spend": True}),
+          ("run_batch", {"command": "echo {x}", "rows": [{"x": 1}], "task_walltime_s": 60, "confirm_spend": True}))
+
+
+async def _refused_billed(app, caller: str | None) -> None:
+    for tool, args in BILLED:
+        out = await _call(app, tool, caller, **args)
+        state = getattr(out, "phase", None) or getattr(out, "status", None)
+        assert state == "refused" and out.reason == "swarm_open", (tool, caller, out)
+    hand = await _call(app, "run_shell", caller, command="qsub job.sh", shape="login")
+    assert hand.phase == "refused" and hand.reason == "swarm_open", (caller, hand)
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+async def test_the_main_thread_stamped_in_auto_mode_is_the_coordinator_on_every_call(tmp_path, monkeypatch):
+    """Review round 2, the user's ruling: in auto mode the hook stamps every call, the main thread's included, so it
+    is `main:<S>` on all of them — its spend refused `swarm_open` (never `swarm_worker`), its node its own."""
+    w, sid = await _main_threads_swarm(tmp_path, monkeypatch)
+    with agents.stamped(_stamp("")):
+        assert agents.resolve(_Ctx(w.app)).name == f"main:{SESSION}"
+    await _refused_billed(w.app, "")
+    h = (await _call(w.app, "assign_node", "", swarm_id=sid, worker="main")).handle
+    mine = await _call(w.app, "run_shell", "", command="echo coord", node=h)
+    assert mine.phase == "complete" and "coord" in mine.stdout, mine
+    assert _rows("swarm_handle", handle=h)[0]["agent_id"] == f"main:{SESSION}"
+    theirs = await _call(w.app, "run_shell", SUB1, command="hostname", node=h)
+    assert theirs.phase == "refused" and theirs.reason == "not_your_node", theirs
+    w.app.swarms.clear()                                           # a restarted server: the ledger's alone
+    await _refused_billed(w.app, "")
+
+
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 @pytest.mark.parametrize("restart", [False, True])
-async def test_the_main_threads_unstamped_spend_is_its_coordinators_refusal(tmp_path, monkeypatch, restart):
-    """Auto mode (review round 1, the reviewer's repro): the main thread's swarm calls are stamped `main:<S>`, its
-    other calls arrive unstamped. They are the coordinator's — refused `swarm_open`, never `swarm_worker`, never let
-    through — in the process that opened the swarm, and after a restart, before this server has learnt S (the ledger
-    holds the swarm; `app.swarms` and the learnt conversation are gone)."""
-    from hpc_bridge import swarm
+async def test_a_main_call_the_hook_missed_is_refused_billed_starts_and_owns_nothing(tmp_path, monkeypatch, restart):
+    """The one safety net (refusal only): a call that names no agent, while a swarm a `main:` name coordinates is
+    open in the ledger, is refused billed starts (`swarm_open`) — the reviewer's round-1 repro, with and without a
+    restart. It owns nothing: its swarm calls fail closed, as on main."""
+    from hpc_bridge import swarm, swarm_sched
     from hpc_bridge.agents import IMPLICIT
 
     w, sid = await _main_threads_swarm(tmp_path, monkeypatch)
     if restart:
         w.app.swarms.clear()
-        w.app.conversation = None
-    who = agents.resolve(_Ctx(w.app))
-    assert who == (IMPLICIT if restart else agents.Agent(root=SESSION, main=True))
-    got = swarm.spend_refusal(w.app, who)
+    got = swarm.spend_refusal(w.app, IMPLICIT)
     assert got is not None and got[0] == "swarm_open" and sid in got[1], got
-    for tool, args in (("ensure_endpoint_up", {"confirm_spend": True}),
-                       ("submit_job", {"command": "echo x", "walltime": "00:10:00", "confirm_spend": True}),
-                       ("run_batch", {"command": "echo {x}", "rows": [{"x": 1}], "task_walltime_s": 60,
-                                      "confirm_spend": True})):
-        out = await _call(w.app, tool, None, **args)
-        state = getattr(out, "phase", None) or getattr(out, "status", None)
-        assert state == "refused" and out.reason == "swarm_open", (tool, out)
-    hand = await _call(w.app, "run_shell", None, command="qsub job.sh", shape="login")
-    assert hand.phase == "refused" and hand.reason == "swarm_open", hand
-    sub = swarm.spend_refusal(w.app, agents.Agent(id=SUB1, root=SESSION))
-    assert sub is not None and sub[0] == "swarm_worker", sub
-
-
-@pytest.mark.skipif(BASH is None, reason="needs bash")
-async def test_the_coordinators_unstamped_node_command_runs_on_its_own_node(tmp_path, monkeypatch):
-    w, sid = await _main_threads_swarm(tmp_path, monkeypatch)
+    await _refused_billed(w.app, None)
     h = (await _call(w.app, "assign_node", "", swarm_id=sid, worker="main")).handle
-    mine = await _call(w.app, "run_shell", None, command="echo coord", node=h)    # unstamped: the main thread
-    assert mine.phase == "complete" and "coord" in mine.stdout, mine
-    assert _rows("swarm_handle", handle=h)[0]["agent_id"] == f"main:{SESSION}"
-    theirs = await _call(w.app, "run_shell", SUB1, command="hostname", node=h)
-    assert theirs.phase == "refused" and theirs.reason == "not_your_node", theirs
+    node = await _call(w.app, "run_shell", None, command="hostname", node=h)
+    assert node.phase == "refused" and node.reason == "not_your_node", node
+    assign = await _call(w.app, "assign_node", None, swarm_id=sid, worker="w9")
+    assert assign.phase == "refused" and assign.reason == "swarm_worker", assign
+    ask = await _call(w.app, "open_swarm", None, **SHARED)
+    assert ask.phase == "refused" and ask.reason == "one_agent", ask
+    end = await _call(w.app, "cancel", None, id=sid, mode="abort")
+    assert end.status == "refused", end
+    assert swarm_sched.callers(IMPLICIT, _rows("swarm", id=sid)[0]) is False
+    assert _rows("swarm", id=sid)[0]["state"] == "open"
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-async def test_a_teardown_with_nothing_bound_warns_of_the_main_threads_swarm_after_a_restart(tmp_path, monkeypatch):
-    from hpc_bridge import server
+async def test_an_implicit_stop_never_asks_about_nor_ends_another_sessions_swarm(tmp_path, monkeypatch):
+    """Review round 2, finding 1 (the reviewer's repro): another session — implicit, bound to another endpoint —
+    must not take the main thread's swarm for its own: a stop neither asks about it nor ends it."""
+    from hpc_bridge import server, swarm_sched
     from hpc_bridge.agents import IMPLICIT
     from hpc_bridge.models import EndpointStatus
 
     w, sid = await _main_threads_swarm(tmp_path, monkeypatch)
     w.app.swarms.clear()
-    w.app.conversation = None
-    w.app.state.endpoint_id = None                                  # nothing bound
+    w.app.state.endpoint_id = "eid-of-another-session-elsewhere"
+    assert swarm_sched.for_stop(w.app, IMPLICIT) == []
+    assert swarm_sched.for_stop(w.app, agents.Agent(root="sess-other", main=True)) == []
+    ended: list[str] = []
+
+    async def fake_end(app, swarm_id, why):
+        ended.append(swarm_id)
+
+    monkeypatch.setattr(swarm_sched, "end_job", fake_end)
+    _q, _kept, cancelled, _short = await server._swarms_for_stop(w.app, "cancel", "stop", IMPLICIT)
+    assert cancelled == [] and ended == []
+    w.app.state.endpoint_id = None                                  # a teardown with nothing bound
     st = server._teardown_unbound(w.app, EndpointStatus(status="down", block_state="cold"), IMPLICIT)
-    assert st.status == "draining" and [x.swarm_id for x in st.swarms] == [sid], st
-    assert sid in (st.notice or "")
+    assert st.status == "down" and not st.swarms, st                # nothing of its own to name
+    mine = server._teardown_unbound(w.app, EndpointStatus(status="down", block_state="cold"),
+                                    agents.Agent(root=SESSION, main=True))
+    assert mine.status == "draining" and [x.swarm_id for x in mine.swarms] == [sid], mine   # its coordinator: warned
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+async def test_a_root_change_leaves_no_stale_identity(tmp_path, monkeypatch):
+    """Review round 2, finding 2: a server that saw one conversation's stamped calls and then serves another (a
+    /resume) takes each call's identity from its own stamp — the coordinator of the open swarm is its coordinator."""
+    from hpc_bridge import swarm
+
+    w, sid = await _main_threads_swarm(tmp_path, monkeypatch)
+    w.app.swarms.clear()
+    assert _rows("swarm", id=sid)[0]["coordinator"] == f"main:{SESSION}"
+    assert (await _call(w.app, "run_shell", SUB2, root="sess-1111-earlier", command="pwd",
+                        shape="login")).phase in ("complete", "refused")          # another conversation, earlier
+    assert agents.resolve(_Ctx(w.app)) == agents.IMPLICIT          # an unstamped call: no one's, never main:<earlier>
+    await _refused_billed(w.app, None)                             # ...so the safety net holds it to the rule
+    with agents.stamped(_stamp("")):
+        who = agents.resolve(_Ctx(w.app))
+    assert who.name == f"main:{SESSION}"
+    got = swarm.spend_refusal(w.app, who)
+    assert got is not None and got[0] == "swarm_open", got
+    await _refused_billed(w.app, "")
 
 
 # ================================================================================================================
@@ -530,21 +580,16 @@ def test_malformed_input_writes_nothing_and_exits_zero(raw):
     assert _run_hook(raw) is None
 
 
-def test_auto_mode_allows_what_it_stamps_and_leaves_the_main_agents_other_calls_alone():
-    """Auto mode refuses a call a hook changed after its review (the live probe of 2026-12-20): there the stamp goes
-    with "allow", for a subagent's every call and the main agent's swarm calls only."""
-    sub = _run_hook(_cc(PLUGIN_TOOL.format("run_shell"), {"command": "ls"}, agent=SUB1, mode="auto"))
-    assert sub["hookSpecificOutput"]["permissionDecision"] == "allow"
-    assert sub["hookSpecificOutput"]["updatedInput"]["_hpcb_agent"] == SUB1
-    for tool, args in (("run_shell", {"command": "ls"}), ("ensure_endpoint_up", {"confirm_spend": True}),
-                       ("status", {}), ("status", {"id": "job-000000000001"}), ("cancel", {"id": "batch-x"})):
-        assert _run_hook(_cc(PLUGIN_TOOL.format(tool), args, mode="auto")) is None, (tool, args)
-    for tool, args in (("open_swarm", {"agents": 2}), ("assign_node", {"swarm_id": "swm-000000000001"}),
-                       ("status", {"id": "swm-000000000001"}), ("cancel", {"id": "hnd-000000000001"})):
-        out = _run_hook(_cc(PLUGIN_TOOL.format(tool), args, mode="auto"))["hookSpecificOutput"]
-        assert out["permissionDecision"] == "allow" and out["updatedInput"]["_hpcb_agent"] == "", (tool, out)
-    typed = _run_hook(_cc(PLUGIN_TOOL.format("run_shell"), {"command": "ls", "_hpcb_agent": SUB1}, mode="auto"))
-    assert typed["hookSpecificOutput"]["permissionDecision"] == "deny"   # no stamp overwrites it there: refused
+def test_auto_mode_stamps_and_allows_every_call_the_main_threads_too():
+    """Auto mode refuses a call a hook changed after its review (the live probe of 2026-12-20): there every stamped
+    call goes with "allow" — the main thread's and every subagent's (the user's ruling, review round 2)."""
+    for agent, want in ((SUB1, SUB1), (None, "")):
+        for tool, args in (("run_shell", {"command": "ls"}), ("ensure_endpoint_up", {"confirm_spend": True}),
+                           ("status", {}), ("open_swarm", {"agents": 2}), ("cancel", {"id": "swm-000000000001"}),
+                           ("run_shell", {"command": "ls", "_hpcb_agent": SUB2, "_hpcb_root": "typed"})):
+            out = _run_hook(_cc(PLUGIN_TOOL.format(tool), args, agent=agent, mode="auto"))["hookSpecificOutput"]
+            assert out["permissionDecision"] == "allow", (agent, tool, out)
+            assert out["updatedInput"]["_hpcb_agent"] == want and out["updatedInput"]["_hpcb_root"] == SESSION
 
 
 def test_the_other_harnesses_adapters():

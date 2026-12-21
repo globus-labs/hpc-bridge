@@ -933,11 +933,6 @@ class AppCtx:
     # was for another facility (server._ensure_endpoint_up). Cleared once those terms are stated to that agent, and by a
     # re-bind or a teardown (warmth._drop_all_shapes)
     ask_again_on: dict[str, str] = field(default_factory=dict)
-    # The conversation this server serves, as the first hook-stamped call named it (its `_hpcb_root`; the newest when a
-    # later stamp names another — a /clear'd session —, never merged): from then on a call with no stamp is that
-    # conversation's main agent (hpc_bridge.agents.resolve; server._learn_conversation). None: nothing learnt — a
-    # one-agent session, or no stamped call yet. In memory only: a restarted server learns it again.
-    conversation: str | None = None
     # The re-bind guard (jobs.rebind_guard): every bound tool call in flight and the re-bind under way (jobs.InFlight,
     # by an entry's own key) — connect_facility and teardown_endpoint answer busy while one runs, and a bound call that
     # starts during a re-bind does too. Shared by every agent of this server: they share the session's binding.
