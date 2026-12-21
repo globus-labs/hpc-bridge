@@ -69,36 +69,49 @@ installed plugin only when that version changes); git tags mark releases.
   one-agent session is unchanged.
 
 ### Fixed
-- **A bug report shows on GitHub what its scrub read, and every value the session holds is a known value** (review
-  RV3 of `report_issue`, 2026-12-20: F1–F8; vault `Modules/issue_report.md`, `context.md`; proof
-  `tests/test_report_issue_r7.py`, the reviewer's 19 probes and each fix pinned on both sides, written failing first).
-  Old → new:
+- **A bug report shows on GitHub what its scrub read, and far more of what the session holds is a known value**
+  (review RV3 of `report_issue`, 2026-12-20: F1–F8, then the PR's review round 1: R1–R7; vault
+  `Modules/issue_report.md`, `context.md`; proof `tests/test_report_issue_r7.py`, both reviewers' probes and each fix
+  pinned on both sides, written failing first). Old → new:
   - **Markdown escapes.** `fake\_alloc7`, `spark\-a7` and `qzmira\@x.org` passed the scrub and GitHub showed them
-    unescaped → a known value's `-`, `_` and `.` match behind one or two backslashes (in code too, where the reader
-    still reads the value), and a backslash before `-`, `_`, `.` or `@` inside a word is read as GitHub shows it; a
-    Windows path keeps its backslashes (`C:\Users\x\.ssh`).
-  - **The ledger's values.** Only envelopes, jobs and OPEN blocks were read → every private column of every row:
-    swarm nodes', batch rows' and stewards' hosts, sampled nodes, blocks after they ended, batches' and campaigns'
-    blocks, block workers, the server's own past hostnames and the user's Globus identity (`_LEDGER_PRIVATE`). A test
-    walks the ledger's schema, so a column named like a host, a job, an account or an identity must be classified
-    before it ships.
+    unescaped → a known value's `-`, `_` and `.` match behind up to 16 backslashes (in code too, where the reader
+    still reads the value), and outside code a backslash before `-`, `_`, `.` or `@` inside a word is read as GitHub
+    shows it; code (`grep 'foo\.bar'`) and Windows paths (`C:\Users\x\.ssh`) keep their backslashes.
+  - **The ledger's values.** Only envelopes, jobs and OPEN blocks were read → every row, and the private columns of
+    them: swarm nodes', batch rows' and stewards' hosts, sampled nodes, blocks after they ended, batches' and
+    campaigns' blocks, block workers, a job's dependencies, the jobs an envelope counts that hpc-bridge did not start
+    and those it excludes (JSON), a campaign's and a swarm's account, the server's own past hostnames, the user's Globus
+    identity, and the facilities the user brought in earlier sessions with their hosts (a block's recorded entry;
+    every record's facility the registry does not name). A test classifies EVERY text column of the ledger, as read or
+    as not private with its reason, so a column a later build adds is classified before it ships. Two are listed as
+    not read, for a follow-up: a swarm node's unconfirmed counterparts' hosts (`swarm_node.said`) and a sample's body.
   - **A facility the registry does not know**, named in a connect that proposed a config, failed to probe or asked for
-    the host: none of them was a known value → the proposal's draft and its host, and every such name with the host the
-    call gave (the session's new `unlisted_facilities`).
+    the host: none of them was a known value → the proposal's draft and its host, and every such name with every host a
+    call gave for it (the session's new `unlisted_facilities`). Not recorded: a name the registry could not be asked
+    about (an outage) and a name refused before the registry was asked.
   - **Entities and comments are escaped in code too.** Our fence and span tracking could disagree with GitHub's (an
     uneven fence; a span "closed" by a longer backtick run), and an entity built of two (`&#6&#52;;name`) then went out
-    as a live @mention → every entity's `&` and comment's `<` is escaped wherever it stands; in code that shows
-    `&amp;`, cosmetic. A field's unclosed fence is closed, so it no longer turns the sections after it into code; fences
-    follow CommonMark's rule (the same character, at least as long, no info string on a closer).
+    as a live @mention → every `&` of an entity GitHub would read, and every comment's `<`, is escaped wherever it
+    stands; in code that shows `&amp;`, cosmetic (`build&&make;`, which GitHub does not read, is left). Code is judged
+    by CommonMark's rules: fences opened at the margin (the same character, at least as long, no info string on a
+    closer), and spans paired per paragraph (a closer of the same length, across lines, an escaped backtick opens
+    nothing). A field's unclosed fence is closed, so it no longer turns the sections after it into code; a list item's
+    fence is left to GitHub, which closes it with the item.
   - **Placeholders show.** `<user>` outside code was an unknown HTML tag, which GitHub drops (`ssh @ from /home/`) →
     every tag outside code is escaped (`\<user>`), so placeholders, `<module>` and `List<String>` show as written and
-    no tag renders; `*` and `~` inside a word are escaped too (`2*3*4` keeps its stars; `qz**mira**` never shows
-    `qzmira`). An empty tag pair or a `<wbr>` that splits a word (`qz<b></b>mira`) goes before the scrub, as an empty
-    comment did.
-  - **Patterns.** The dotless host after `user@` (`<user>@fakegpu044`) and job ids after `jobid`, `job #`, `job IDs:`
-    and in lists (`jobs N, M and K`) are scrubbed; `job 2 of 3` is kept.
-  Two PLAUSIBLE findings are left for the maintainer: a swarm sub-agent's report has no person to say yes (P1), and a
-  private registry (`HPC_BRIDGE_SEARCH_INDEX`) is treated as public (P2).
+    no tag renders; an HTML block's opening at a line's start is escaped even inside a span; `*` and `~` inside a word
+    are escaped too (`2*3*4` keeps its stars; `qz**mira**` shows as written). An empty tag inside a word
+    (`qz<b></b>mira`, `qz<wbr>mira`, `qz<b/>mira`) goes before the scrub, wherever it stands; a tag between words stays
+    (`<value></value>`).
+  - **Patterns.** The dotless host after `user@` (`<user>@fakegpu044`; a spack spec's `hdf5@develop` now reads
+    `<user>@<host>` too) and job ids after `jobid`, `job #`, `job IDs:` and in lists (`jobs N, M and K`) are scrubbed;
+    `job 2 of 3` is kept.
+  What is left, stated: the display layer guesses at a list item's or an indented block's code, so there a placeholder
+  can show a backslash, and an emphasis or a tag with text that splits a value can render joined (crafted input; the
+  user's review is the last layer). PLAUSIBLE findings are left for the maintainer: a swarm sub-agent's report has no
+  person to say yes (P1), a private registry (`HPC_BRIDGE_SEARCH_INDEX`) is treated as public (P2), and those of round
+  1 (an outage's or a refused name; a Windows-path word keeps an escaped `@`; the cost of a long-lived ledger's hosts;
+  an earlier block's pilots).
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node
   telemetry.md` §1, §3, §7). Old → new: the sampler asked only `nvidia-smi`, so a node with GPUs and none of it —
   Aurora's six Intel GPUs a node — read "no GPUs", and "CPU idle while billed" took them for quiet: a job keeping its

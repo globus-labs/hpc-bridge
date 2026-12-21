@@ -7,6 +7,8 @@ entities and raw HTML): it ships with rich, a dependency of hpc-bridge. Nothing 
 """
 from __future__ import annotations
 
+import html
+import json
 import re
 
 import pytest
@@ -36,7 +38,8 @@ KNOWN = Known(users={"qzmira", "qz_mira2"}, homes={"/home/qzmira"}, accounts={"f
 
 
 def _draft(happened: str, known: Known = KNOWN, **kw) -> report.IssueDraft:
-    return report.draft(None, doing="run_shell", expected="it runs", happened=happened, known=known, recent=[], **kw)
+    kw.setdefault("expected", "it runs")
+    return report.draft(None, doing="run_shell", happened=happened, known=known, recent=[], **kw)
 
 
 def _shown(body: str) -> str:
@@ -220,29 +223,75 @@ def test_f1_a_windows_path_and_an_escape_outside_a_word_are_kept(text):
 
 # ---- F2: every private column the ledger holds is read; a new one must be classified -------------------------------
 
-# Columns named like a host, a job, an account or an identity that are NOT private, each with its reason.
-_NOT_PRIVATE = {
-    ("campaign", "job_id"): "hpc-bridge's own job handle (`job-<hex>`), not the scheduler's id (in job.native_id)",
-    ("swarm", "job_id"): "hpc-bridge's own job handle",
-    ("swarm_node", "job_id"): "hpc-bridge's own job handle",
-    ("envelope", "max_jobs"): "a count",
-    ("block", "owner_machine"): "an opaque machine id the agent is never shown (a token by shape all the same)",
+# Every text column of the ledger that the report does NOT read, by why it is not private (PR #418 review r1, R1: a
+# guard by column NAME missed JSON columns, such as `envelope.unledgered`). A text column in neither this list nor
+# what the report reads (`_LEDGER_PRIVATE`, `_LEDGER_FACILITIES`, `block.entry`) fails the test below.
+_NOT_PRIVATE: dict[str, str] = {
+    "hpc-bridge's own ids, handles, sessions and tokens (random; nothing of the facility's or the user's)": (
+        "batch.id batch.session_id batch.campaign_id block.request block.session campaign.id campaign.session "
+        "campaign.envelope_id campaign.job_id envelope.id envelope.approved_by event.batch_id hand.token "
+        "hand.envelope_id hand.session hand.handle itask.session_id itask.result_key itask.handle job.id "
+        "job.envelope_id job.session_id job.approved_by job.hand meter_reading.envelope_id slot_token.token swarm.id "
+        "swarm.job_id swarm.envelope_id swarm.submit_task swarm_confirm.swarm_id swarm_handle.handle "
+        "swarm_handle.swarm_id swarm_node.swarm_id swarm_node.job_id swarm_node.handle swarm_request.request "
+        "swarm_request.handle swarm_request.session swarm_request.ticket task.batch_id task.chunk tgroup.batch_id "
+        "steward.ref steward_box.ref node_sample.ref meta.key"),
+    "Globus, Academy and harness UUIDs (the uuid rule scrubs any UUID; the bound endpoint's is a known value)": (
+        "batch.endpoint_id batch.task_group_id block.endpoint_id block_measure.endpoint_id block_workers.endpoint_id "
+        "campaign.endpoint_id campaign.uep_id envelope.endpoint_id itask.task_id itask.endpoint_id "
+        "retired.endpoint_id slot_token.endpoint_id steward_home.endpoint swarm.endpoint_id swarm.root_id "
+        "swarm.coordinator swarm.mailbox swarm_handle.agent_id steward.agent steward_box.mailbox node_sample.agent "
+        "task.task_id tgroup.group_id swarm_node.counterpart"),
+    "hashes, digests and nonces": (
+        "batch.uec_hash batch.script_hash block.uec_hash block_measure.uec_hash block_workers.uec_hash "
+        "campaign.uec_hash job.script_hash retired.uec_hash slot_token.uec_hash steward_home.sha swarm.digest "
+        "swarm_confirm.digest swarm_confirm.nonce task.sent_uec"),
+    "credentials the agent is never shown (token-shaped: the secret rules)": (
+        "swarm_confirm.id_token swarm_confirm.exchange_token"),
+    "hpc-bridge's own words: states, kinds, shapes, units, reasons, the scheduler's name (a scheduler message one "
+    "quotes is read by the patterns)": (
+        "batch.shape batch.state batch.pause_reason batch.cancel_requested batch.sizing_defaulted batch.pilot_saved "
+        "batch.needs_yes block.scheduler block.ended_how block.held campaign.scheduler campaign.at_deadline "
+        "campaign.state campaign.pause_reason campaign.close_reason envelope.unit envelope.at_deadline "
+        "envelope.site_backstop envelope.state envelope.close_reason event.kind hand.state hand.note itask.shape "
+        "job.source job.scheduler job.state job.sched_state job.reason job.meter_source meter_reading.source "
+        "retired.why steward.kind steward.state steward.reason steward_box.kind steward_box.why_none "
+        "steward_box.read_error swarm.state swarm.close_reason swarm.stop swarm_handle.worker swarm_handle.released_why "
+        "swarm_node.state swarm_node.worker task.state task.settled_by task.evidence task.unheld task.why "
+        "node_sample.kind"),
+    "the server's own process start times and pid namespace, and an opaque machine id": (
+        "batch.owner_start block.owner_start block.owner_ns block.owner_machine campaign.owner_start "
+        "envelope.owner_start swarm.owner_start task.sent_start"),
+    "a facility's public vocabulary: partitions, an array's spec, the exchange's URL": (
+        "block.partition envelope.partitions job.partition job.array_spec steward_box.exchange"),
+    "numbers and sizes as JSON (cores, memory, GPUs, counts, walls, the agents' count)": (
+        "batch.proposal block_measure.measure campaign.pool campaign.walls envelope.agents job.array_counts "
+        "task.cpus task.gpu_ids meter_reading.detail meta.value"),
+    "paths on the facility (the path rule replaces every segment after the first)": (
+        "batch.results_dir hand.mark_path hand.shim_dir itask.state_dir job.script_path swarm.session_root "
+        "task.stdout_path"),
+    "the user's own commands, rows, output and environments: free text, not a value (the patterns read any quote)": (
+        "batch.command batch.env job.env swarm_request.command task.row_json task.tail task.stderr_tail"),
+    "always empty (the hold design's columns round 3 removed)": "hand.before",
+    "a journal of what other columns hold (task.job_id, envelope.account), never shown as it is": "event.data",
+    "NOT READ, logged for a follow-up (the coordinator's call): a node's unconfirmed counterparts' hosts, and a "
+    "sample's body": "swarm_node.said node_sample.body",
 }
-_NAMED_PRIVATE = re.compile(r"host|job|native|account|user|ident|machine|login")
 
 
-def test_f2_every_column_named_like_a_private_value_is_classified(tmp_path):
+def test_f2_every_text_column_of_the_ledger_is_classified(tmp_path):
     led = Ledger.open(tmp_path / "led")
     read = {(t, c) for cols in report._LEDGER_PRIVATE.values() for t, c in cols}
-    unclassified, missing = [], []
-    tables = [r[0] for r in led._con.execute("select name from sqlite_master where type = 'table'")]
-    columns = {(t, r[1]) for t in tables for r in led._con.execute(f"pragma table_info({t})")}
-    for t, c in sorted(columns):
-        if _NAMED_PRIVATE.search(c) and (t, c) not in read and (t, c) not in _NOT_PRIVATE:
-            unclassified.append(f"{t}.{c}")
-    missing = sorted(f"{t}.{c}" for t, c in read | set(_NOT_PRIVATE) if (t, c) not in columns)
-    assert not unclassified, f"classify these in issue_report._LEDGER_PRIVATE or _NOT_PRIVATE here: {unclassified}"
-    assert not missing, f"no such ledger column (renamed?): {missing}"
+    read |= set(report._LEDGER_FACILITIES) | {("block", "entry")}
+    not_private = {tuple(tc.split(".")) for cols in _NOT_PRIVATE.values() for tc in cols.split()}
+    tables = [r[0] for r in led._con.execute("select name from sqlite_master where type = 'table' "
+                                              "and name not like 'sqlite_%'")]
+    text = {(t, r[1]) for t in tables for r in led._con.execute(f"pragma table_info({t})") if r[2].lower() == "text"}
+    unclassified = sorted(f"{t}.{c}" for t, c in text - read - not_private)
+    both = sorted(f"{t}.{c}" for t, c in read & not_private)
+    gone = sorted(f"{t}.{c}" for t, c in (read | not_private) - text)
+    assert not unclassified, f"read these in issue_report or list them in _NOT_PRIVATE here: {unclassified}"
+    assert not both and not gone, (both, gone)
 
 
 def test_f2_each_kind_of_ledger_row_is_known(fake_machine, tmp_path):
@@ -300,7 +349,8 @@ def test_f3_an_unclosed_fence_never_swallows_the_sections_after_it(fake_machine)
     (["```", "```py", "a", "```"], [True, True, True, True]),       # nor a run with an info string after it
     (["```py`x", "a"], [False, False]),                             # a backtick after a backtick run: no fence
     (["    ```", "a"], [False, False]),                             # indented 4: no fence
-    (["   ```", "a", "  ```  "], [True, True, True]),               # indented 3 at most, spaces after a closer
+    (["   ```", "a", "  ```  "], [False, False, False]),            # an indented opener is not followed (r1, R5)
+    (["```", "a", "  ```  "], [True, True, True]),                  # a closer indented 3 at most, spaces after it
 ])
 def test_f3_fences_open_and_close_by_commonmark_s_rule(lines, code):
     fence, got = None, []
@@ -356,7 +406,8 @@ def test_f5_the_escape_of_a_tag_counts_backslashes_and_spares_what_is_no_tag(fak
 
 @pytest.mark.parametrize("text,out", [
     ("qz<b><i></i></b>mira", "<user>"), ("qz<B></b>mira", "<user>"), ("qz<b>&#8203;</b>mira", "<user>"),
-    ("fake<span class='x'></span>alloc7", "<account>"),
+    ("fake<span class='x'></span>alloc7", "<account>"), ("qz<b/>mira", "<user>"), ("`qz<wbr>mira`", "`<user>`"),
+    ("qz<b></b><i></i>mira", "<user>"),
 ])
 def test_f7_an_empty_tag_pair_never_splits_a_value(text, out):
     assert scrub(KNOWN, text) == out
@@ -416,3 +467,192 @@ async def test_f6_an_unlisted_facility_is_known_after_a_failed_probe_and_an_ask(
                      happened="discovery over SSH to 'dgx-head' failed for fakelab-dgx; fakelab-ws9 asked for a host")
     for bit in ("fakelab-dgx", "dgx-head", "fakelab-ws9"):
         assert bit not in d.body, (bit, d.body.split("\n")[1])
+
+
+# ==== PR #418 review, round 1 (the reviewer's probes, then each fix's other side) =====================================
+
+def _seen(body: str) -> str:
+    """What a reader of the rendered page sees: tags dropped, entities read."""
+    return html.unescape(re.sub(r"<[^>]*>", "", MarkdownIt("commonmark").render(body)))
+
+
+async def _connect_twice(monkeypatch, *hosts):
+    from hpc_bridge import binding, config, connect
+    from tests.test_scheduler_directives import _connect_app
+
+    class _Empty:
+        async def get(self, machine_id):
+            return None
+
+    async def discover(target):
+        raise OSError("fake: connection refused")
+
+    async def no_login(cmd):
+        raise AssertionError("no login-node command here")
+
+    monkeypatch.setattr(binding, "make_catalog", lambda: _Empty())
+    monkeypatch.setattr(connect, "discover_facility_details", discover)
+    monkeypatch.setattr(config, "_control_settings", lambda: (None, 60))
+    app = _connect_app(monkeypatch)
+    phases = [(await connect._connect_facility(app, "fakelab-dgx", ssh_host=h, run_login=no_login)).phase
+              for h in hosts]
+    return app, phases
+
+
+# ---- R1: the ids in the ledger's JSON columns ------------------------------------------------------------------------
+
+def test_r1_unledgered_excluded_and_dependency_job_ids_are_known(fake_machine, tmp_path):
+    # jobs._unledgered_note shows each: "It counts job(s) hpc-bridge did not start: 9311190 (fakerun) — …"
+    led = Ledger.open(tmp_path / "led")
+    led._con.execute("insert into envelope (id, created_at, account, accounts, cap, deadline, state, unledgered, "
+                     "excluded) values ('e1', 1, 'fakealloc9', '[]', 1, 2, 'open', ?, ?)",
+                     (json.dumps([{"native_id": "9311190", "name": "fakerun", "charged": 0.5}]),
+                      json.dumps(["9311191"])))
+    led._con.execute("insert into meter_reading (at, envelope_id, unledgered) values (1, 'e1', ?)",
+                     (json.dumps([{"native_id": "9311192"}]),))
+    led._con.execute("insert into job (id, envelope_id, created_at, source, depends_on, worst_case, state) "
+                     "values ('j1', 'e1', 1, 'submit', '[\"9311193\"]', 1, 'queued')")
+    known = report.known_values(_app_with(led), report.Setting(facility="delta", public=True))
+    assert {"9311190", "9311191", "9311192", "9311193"} <= known.job_ids
+    d = report.draft(None, doing="submit_job", expected="no foreign job counted", known=known, recent=[], happened=(
+        "the notice says it counts job(s) hpc-bridge did not start: 9311190 (fakerun); I had excluded 9311191"))
+    for bit in ("9311190", "9311191"):
+        assert bit not in d.body, (bit, d.body.split("\n")[1])
+
+
+# ---- R2: a facility the user brought in an earlier session, as the ledger names it ------------------------------------
+
+def test_r2_an_earlier_sessions_own_facility_and_host_in_a_block_record_are_known(fake_machine, tmp_path):
+    # notices/earlier.py names a recorded block "… on 'fakelab-dgx' (endpoint …)"; the record keeps the entry it was
+    # bound from (a facility of the user's own: facility_key "session", its ssh_host)
+    led = Ledger.open(tmp_path / "led")
+    entry = json.dumps({"id": "fakelab-dgx", "facility_key": "session", "ssh_host": "dgx-head.fakelab.org"})
+    led._con.execute("insert into block (endpoint_id, request, facility, entry, confirmed_at, job, ended_at) "
+                     "values ('ep', 'r1', 'fakelab-dgx', ?, 1.0, '9300009', 2.0)", (entry,))
+    known = report.known_values(_app_with(led), report.Setting(facility="delta", public=True))
+    d = report.draft(None, doing="stop_endpoint", expected="ok", known=known, recent=[], happened=(
+        "stop_endpoint named an earlier block on 'fakelab-dgx' (login dgx-head) that I never started"))
+    for bit in ("fakelab-dgx", "dgx-head"):
+        assert bit not in d.body, (bit, d.body.split("\n")[1])
+
+
+def test_r2_a_facility_column_is_known_unless_the_registry_names_it(fake_machine, tmp_path):
+    led = Ledger.open(tmp_path / "led")
+    for i, facility in enumerate(("fakelab-ws9", "delta", "anvil-personal", "fakenewreg")):
+        led._con.execute("insert into envelope (id, created_at, facility, cap, deadline, state) "
+                         "values (?, 1, ?, 1, 2, 'open')", (f"e{i}", facility))
+    registry_entry = json.dumps({"id": "fakenewreg", "facility_key": "fakenewreg", "ssh_host": "login.fakenewreg.edu"})
+    led._con.execute("insert into block (endpoint_id, request, facility, entry, confirmed_at) "
+                     "values ('ep', 'r1', 'fakenewreg', ?, 1.0)", (registry_entry,))
+    known = report.known_values(_app_with(led), report.Setting())
+    assert "fakelab-ws9" in known.facilities                     # a submit on a facility the user brought: no block
+    assert not {"delta", "anvil-personal", "fakenewreg"} & known.facilities   # the seed's, a route; newer than the seed
+    assert "login.fakenewreg.edu" not in known.hosts
+
+
+# ---- R3: every host a connect gave for a facility the registry does not know -----------------------------------------
+
+async def test_r3_a_retry_without_the_host_keeps_the_first_host_known(fake_machine, monkeypatch):
+    app, phases = await _connect_twice(monkeypatch, "dgx-head.fakelab.org", None)
+    assert phases[0] == "failed", phases
+    known = report.known_values(app, report.Setting())
+    d = report.draft(None, doing="connect_facility('fakelab-dgx')", expected="a probe", known=known, recent=[],
+                     happened=f"discovery over SSH to 'dgx-head' failed, then the retry said {phases[1]}")
+    assert "dgx-head" not in d.body, d.body.split("\n")[1]
+
+
+async def test_r3_a_second_host_for_the_same_facility_keeps_the_first_known(fake_machine, monkeypatch):
+    app, _ = await _connect_twice(monkeypatch, "dgx-head.fakelab.org", "dgx-login2.fakelab.org")
+    known = report.known_values(app, report.Setting())
+    d = report.draft(None, doing="connect_facility", expected="a probe", known=known, recent=[],
+                     happened="dgx-head refused the probe and dgx-login2 too")
+    for bit in ("dgx-head", "dgx-login2"):
+        assert bit not in d.body, (bit, d.body.split("\n")[1])
+
+
+# ---- R4: code spans paired per paragraph by CommonMark's rule --------------------------------------------------------
+
+def test_r4_a_bash_quote_before_a_code_span_on_the_next_line_keeps_the_placeholders(fake_machine):
+    # bash quotes as `word' (one backtick): CommonMark pairs it with the next line's first backtick, so the span a line
+    # tracker saw is text there, and `<email>` is an unknown tag the page drops
+    d = _draft("bash said: -bash: line 1: `sbatch run.sh'\nthen `ssh qzmira@spark-a7.fakelab.org` hung")
+    assert "<email>" in _seen(d.body.split("## What was expected")[0])
+
+
+@pytest.mark.parametrize("happened", [
+    "x `qz**mira**`` y",                      # a span "closed" by a longer run: no span on GitHub
+    "x \\`qz**mira**` y",                     # an escaped backtick: no span on GitHub
+    "it printed `foo\nbar` qz**mira** `baz`",  # a span across lines: the middle is text on GitHub
+    "x `qz<b>m</b>ira`` y",                   # the same, split by a tag with text in it
+])
+def test_r4_a_split_value_never_shows_whole_where_a_line_tracker_saw_code(fake_machine, happened):
+    assert "qzmira" not in _seen(_draft(happened).body)
+
+
+@pytest.mark.parametrize("text,spans", [
+    ("a `b` c", ["`b`"]),
+    ("a ``b`c`` d", ["``b`c``"]),                      # a run of 2 closes only at a run of 2
+    ("a `b`` c` d", ["`b`` c`"]),                      # the run of 2 inside is content
+    ("a \\`b` c `d`", ["` c `"]),                      # an escaped backtick opens nothing
+    ("a \\\\`b` c", ["`b`"]),                          # an escaped backslash escapes nothing after it
+    ("a `b\nc` d", ["`b\nc`"]),                        # across lines, within a paragraph
+    ("a ```b", []),                                    # no closer: literal
+])
+def test_r4_spans_by_commonmark_s_rule(text, spans):
+    assert [text[a:b] for a, b in report._span_ranges(text)] == spans
+
+
+def test_r4_no_span_crosses_a_blank_line_a_list_item_or_a_heading():
+    text = "a `b\n\nc` d\n- e `f\n- g` h\n## i `j\nk` l"
+    assert [text[a:b] for a, b in report._code_ranges(text)] == []
+
+
+# ---- R5: only a fence opened at the margin is followed and closed -----------------------------------------------------
+
+def test_r5_a_list_items_open_fence_never_drops_the_next_sections_placeholders(fake_machine):
+    d = _draft("- ran:\n  ```\n  sbatch job.sh\nit failed", expected="```\nssh qzmira@spark-a7 works\n```")
+    rendered = MarkdownIt("commonmark").render(d.body)
+    assert "<h2>Environment</h2>" in rendered and "<user>" not in rendered, rendered
+
+
+def test_r5_a_list_items_fence_closed_at_the_margin_agrees_with_github(fake_machine):
+    # GitHub: the margin line ends the list item and OPENS a fence; the line after it is code, the next closes it
+    d = _draft("1. ran:\n   ```\n   x\n```\nssh qzmira@fakegpu048\n```\nby qz**mira** at <user>")
+    assert "qzmira" not in _seen(d.body) and "at <user>" in _seen(d.body.split("## What was expected")[0])
+
+
+# ---- R6: a longer run of backslashes before a separator ---------------------------------------------------------------
+
+@pytest.mark.parametrize("happened", [r"account fake\\\_alloc7 is empty", r"account fake\\\\_alloc7 is empty"])
+def test_r6_a_longer_backslash_run_never_shows_the_value(fake_machine, happened):
+    assert "alloc7" not in _seen(_draft(happened).body)
+
+
+# ---- R7: code GitHub shows as written is left as written, but for what a privacy rule needs ---------------------------
+
+@pytest.mark.parametrize("happened,kept", [
+    ("ran `grep 'foo\\.bar' x.log`", "grep 'foo\\.bar' x.log"),           # a regex's escape, in code
+    ("its config has `<value></value>` empty", "<value></value>"),         # an empty XML element, in code
+    ("ran `cd build&&make; ./run`", "cd build&&make; ./run"),              # no entity at all, in code
+    ("ran `cd x&&make;` and fake&amp &lt; ok", "fake&amp &lt; ok"),        # one GitHub reads, escaped: shown as written
+    ("an empty <td></td> cell between words", "an empty <td></td> cell"),  # not inside a word: shown as written
+])
+def test_r7_code_and_text_are_shown_as_written(fake_machine, happened, kept):
+    assert kept in _seen(_draft(happened, known=Known()).body)
+
+
+def test_r7_what_privacy_needs_still_holds_in_code(fake_machine):
+    # an empty tag inside a word goes wherever it stands (no judgement of code can leave the word whole); tags between
+    # words, in code, stay as written
+    d = _draft("in code `&#6&#52;;fakeghuser and qz<b></b>mira and fake\\_alloc7`\n```\n<a><b></b></a>\n```")
+    seen = _seen(d.body.split("## What was expected")[0])
+    assert "@fakeghuser" not in seen and "&amp;#64;fakeghuser" in seen  # an entity GitHub reads: escaped in code too
+    assert "qz" not in seen and "alloc7" not in seen                     # the values, matched in the span
+    assert "<a><b></b></a>" in seen                                      # XML in a fenced block: as written
+
+
+def test_r7_an_html_block_never_ends_a_paragraph_the_tracker_kept_whole(fake_machine):
+    # `<script>` at a line's start would open an HTML block on GitHub and end the paragraph, unpairing the span the
+    # tracker saw across it: it is escaped there even inside the span
+    d = _draft("x `a\n<script>\nb` y fake<span></span>_alloc7 qz<b>m</b>ira")
+    assert "alloc7" not in _seen(d.body) and "qzmira" not in _seen(d.body)
