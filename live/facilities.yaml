@@ -68,6 +68,8 @@ facilities:
     registry: null
     routes: {personal: key}                       # a key from the ACES portal (49 h), through a jump host on port 8822
     levels: [connects, runs, full]
+    # /home allows 10,000 files, fewer than hpc-bridge's endpoint venv needs (#324): it goes to the scratch filesystem
+    details: {venv_dir: "/scratch/user/{user}/hpc-bridge"}
     needs:
       personal: >-
         An ACCESS project on ACES to charge; a key from the ACES portal (valid 49 h) and its jump host in your ssh

@@ -129,7 +129,11 @@ Then, only after you confirm the proposed settings, hpc-bridge sets up the endpo
   a name ending in `.build.<token>`, checked, and only then renamed into place; a broken one it replaces is kept
   under a name ending in `.broken.<time>`, and a build that fails under `.failed.<time>`. Nothing is deleted. A newer
   endpoint version or Python gets a new environment beside the old ones, since an endpoint may still be running from
-  them. Remove the ones you no longer use if your home quota is tight. If you prepare an environment yourself at
+  them. Remove the ones you no longer use if your home quota is tight. A home too small for it (some sites cap the
+  number of files in a home directory, and the environment is thousands of files) can keep it elsewhere: the
+  facility's `venv_dir` names the directory (a registry facility's entry may set it; for a cluster you bring, give
+  `venv_dir` with its settings, a directory on a larger filesystem the compute nodes also see, such as your scratch
+  space, with `{user}` for your login name). If you prepare an environment yourself at
   `HPC_BRIDGE_REMOTE_VENV` (the same endpoint version and Python as your client), hpc-bridge uses it instead of
   building one: a login node without internet access works that way.
 - **The endpoint.** It writes the endpoint's configuration under `~/.globus_compute/hpc-bridge-<host>/`, copies a

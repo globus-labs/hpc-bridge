@@ -45,13 +45,18 @@ from typing import NamedTuple
 from .base import ConfigStepFailed, said_end
 
 GCE = "globus-compute-endpoint"
+# The directory hpc-bridge keeps its endpoint venvs in, `<dir>/gce-venv-endpoint-<gce>-py<X.Y>`, unless the facility's
+# `venv_dir` (its registry entry's `compute.venv_dir`, or details= for a cluster you bring) names another (#324: TAMU
+# ACES allows 10,000 files in /home, fewer than one venv needs).
+DEFAULT_VENV_DIR = "$HOME/hpc-bridge"
+VENV_STEM = "gce-venv"
 # Where hpc-bridge's venv lives by default, as the login shell expands it: a teardown searches it even when the
 # facility's env_setup is not hpc-bridge's line (emptied or hand-written after the endpoint was started).
-HOME_VENV = "$HOME/hpc-bridge/gce-venv"
-# `{venv}` unless HPC_BRIDGE_REMOTE_VENV says otherwise: the same path, so the build, the discovery probe's check and
-# teardown's search agree. Left for the login node's shell to expand (every use sits inside double quotes, and a
-# compute node's batch job expands worker_init the same way): a home is not always /home/<user> (NERSC's
-# /global/homes/<x>/<user>, where /home/<user> is not writable — the Perlmutter report, 2026-10-29).
+HOME_VENV = f"{DEFAULT_VENV_DIR}/{VENV_STEM}"
+# `{venv}` unless the facility's `venv_dir` or HPC_BRIDGE_REMOTE_VENV says otherwise: the same path, so the build, the
+# discovery probe's check and teardown's search agree. Left for the login node's shell to expand (every use sits inside
+# double quotes, and a compute node's batch job expands worker_init the same way): a home is not always /home/<user>
+# (NERSC's /global/homes/<x>/<user>, where /home/<user> is not writable — the Perlmutter report, 2026-10-29).
 DEFAULT_REMOTE_VENV = HOME_VENV
 # …which plugins up to 0.1.25 spelled `/home/<user>/hpc-bridge/gce-venv`: the same directory wherever the home is
 # /home/<user>, so an endpoint they started is not told its env_setup differs (`spelled_as_default`)
@@ -153,6 +158,28 @@ _SAFE_VERSION = re.compile(r"^[\w.+!-]+$")
 
 def safe_base(path: str) -> bool:
     return bool(_SAFE_BASE.match(path))
+
+
+# How a facility's `venv_dir` (like its `scratch_root`) may name the login user: each becomes the SSH login name
+USER_TOKENS = ("{user}", "${USER}", "$USER")
+
+
+def venv_in(venv_dir: str) -> str:
+    """The unkeyed `{venv}` in `venv_dir`: `<dir>/gce-venv` (a leading `~/` as `$HOME/`). hpc-bridge's venvs sit beside
+    it, `<dir>/gce-venv-endpoint-<gce>-py<X.Y>`."""
+    return f"{shell_path(venv_dir).rstrip('/')}/{VENV_STEM}"
+
+
+def venv_dir_problem(venv_dir: str) -> str | None:
+    """Why `venv_dir` cannot hold hpc-bridge's venv, or None. With a login name in place of `{user}` (or `$USER`), the
+    venv in it must be a path hpc-bridge's line can put in double quotes as it is (`safe_base`)."""
+    path = venv_dir
+    for tok in USER_TOKENS:
+        path = path.replace(tok, "u")
+    if "{" not in path and "}" not in path and safe_base(venv_in(path)):
+        return None
+    return (f"venv_dir {venv_dir!r} must be an absolute or $HOME/ path (~/ is read as $HOME/; {{user}} is the login "
+            "name) with no spaces, quotes, backslashes or other $VARIABLE: hpc-bridge's env_setup quotes it")
 
 
 # ------------------------------------------------------------------------------------------------------ the line
@@ -496,13 +523,25 @@ def _stamp() -> str:
 # EndpointVenvError (kept), never EndpointVenvConfigError. A "Permission denied" on the venv's own path is NOT here: the
 # path is the configuration's choice (env_setup's base, or HPC_BRIDGE_REMOTE_VENV) — a made-up `/sw/hpc-bridge` in a
 # details= is its own failure (review round 4). Read from the end of the build's error output (`_build_tail`).
+_NO_ROOM = r"read-only file system|no space left on device|disk quota exceeded"
 _BUILD_NOT_THE_CONFIG = re.compile(
     r"temporary failure in name resolution|name or service not known|nodename nor servname|could not resolve host"
     r"|failed to lookup address|dns error|network is unreachable|no route to host|connection refused"
-    r"|connection reset|curl: \((?:5|6|7|28|35|52|56)\)|network timeout|\btimed out\b"
-    r"|read-only file system|no space left on device|disk quota exceeded",
+    r"|connection reset|curl: \((?:5|6|7|28|35|52|56)\)|network timeout|\btimed out\b|" + _NO_ROOM,
     re.IGNORECASE,
 )
+# …of those, a filesystem that cannot take the venv (read-only, full, over quota): the error says where to put it
+# instead (#324: a Python venv is thousands of files, and TAMU ACES allows 10,000 in a home directory)
+NO_ROOM = re.compile(_NO_ROOM, re.IGNORECASE)
+
+
+def no_room_hint(mv: ManagedVenv) -> str:
+    """What to do when the filesystem holding `mv` cannot take a venv: name the setting that moves it."""
+    return (f"{mv.parent} cannot take it (read-only, full or over its quota — a home directory's file-count quota is "
+            "the usual cause: a venv is thousands of files). Put hpc-bridge's venv on a larger filesystem the compute "
+            "nodes also mount, such as the site's scratch: venv_dir in connect_facility's details= for a cluster you "
+            "bring (a registry facility's is its entry's compute.venv_dir; HPC_BRIDGE_REMOTE_VENV=<dir>/gce-venv "
+            "moves it for this process), then connect_facility again.")
 
 
 def _tail(*texts: str, lines: int = 6) -> str:
@@ -757,8 +796,10 @@ async def ensure(run: Run, mv: ManagedVenv, *, host: str, gce: str | None, pytho
             # node's DNS or route) or found no room to write — the same env_setup may build next time
             tail = _build_tail(err, out)
             config = rc not in _BUILD_CUT and not _BUILD_NOT_THE_CONFIG.search(tail)
+            then = no_room_hint(mv) if rc not in _BUILD_CUT and NO_ROOM.search(tail) else (
+                "Fix that, then connect_facility again.")
             raise await failed(f"could not build hpc-bridge's endpoint venv for {mv.key} on {host} ({what}): {when}. "
-                               "Fix that, then connect_facility again.", config=config, said=when, tail=tail)
+                               + then, config=config, said=when, tail=tail)
         v = await _check(run, mv, host, "verify", b)
         bad = problem(v, gce=gce, python=python)
         if bad == "timed out":

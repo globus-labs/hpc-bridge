@@ -669,6 +669,7 @@ def _entry_from_written(facility: str, details: FacilityDetails) -> CatalogEntry
             interface=details.interface,
             env_setup=details.env_setup,
             scratch_root=details.scratch_root,
+            venv_dir=details.venv_dir,
             endpoint_name=ep_name,
             amqp_port=details.amqp_port,
             scheduler_options=details.scheduler_options,

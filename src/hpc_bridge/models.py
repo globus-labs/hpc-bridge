@@ -1348,6 +1348,16 @@ class FacilityDetails(BaseModel):
         "templated to the SSH login name).",
         examples=["/anvil/scratch/{user}/.hpc-bridge", "/lustre/orion/scratch/{user}/.hpc-bridge"],
     )
+    venv_dir: str | None = Field(
+        default=None,
+        description="Optional: the directory on the login node for hpc-bridge's own endpoint venv — it builds "
+        "<venv_dir>/gce-venv-endpoint-<version>-py<X.Y> there (default $HOME/hpc-bridge). Set it when the home "
+        "directory is too small for a Python venv (thousands of files: a home with a file-count quota, a "
+        "'Disk quota exceeded' build) to a directory on a larger filesystem the compute nodes also mount, such as "
+        "the site's scratch or project space. An absolute or $HOME/ path; '{user}' is templated to the SSH login "
+        "name. Omit it otherwise.",
+        examples=["/scratch/{user}/hpc-bridge"],
+    )
     partition: str = Field(
         description="Default scheduler partition/queue for compute blocks.",
         examples=["shared", "batch", "debug"],

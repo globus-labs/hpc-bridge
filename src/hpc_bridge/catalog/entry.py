@@ -12,6 +12,7 @@ from typing import Any, Literal, NamedTuple
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 from .. import queues
+from ..facility.endpoint_venv import venv_dir_problem
 from ..models import (
     NAME,
     AllocationUnits,
@@ -731,6 +732,20 @@ class Compute(BaseModel):
     env_setup: str  # bash that puts globus-compute-endpoint on PATH (module + venv)
     scratch_root: str  # session-shell root on the shared filesystem; {user} templated
     endpoint_name: str | None = None  # None ⇒ derive hpc-bridge-<id> (never the bare collision name)
+    # An SSH route's directory for hpc-bridge's own endpoint venv on the login node (`{venv}` is `<venv_dir>/gce-venv`,
+    # the venvs `<venv_dir>/gce-venv-endpoint-<gce>-py<X.Y>`), on a filesystem the compute nodes also mount; {user}
+    # templated, as scratch_root. None: `$HOME/hpc-bridge`. For a home too small for a venv (#324: TAMU ACES allows
+    # 10,000 files in /home). HPC_BRIDGE_REMOTE_VENV still overrides it for a process.
+    venv_dir: str | None = None
+
+    @field_validator("venv_dir")
+    @classmethod
+    def _safe_venv_dir(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        if (why := venv_dir_problem(v)) is not None:
+            raise ValueError(why)
+        return v
 
     @field_validator("endpoint_name")
     @classmethod
@@ -1279,6 +1294,12 @@ class CatalogEntry(BaseModel):
                         "worker-side forms ($HOME for scratch_root; $HOME/$USER in env_setup); an SSH route's own "
                         "forms belong in its `personal:` block"
                     )
+            if self.compute.venv_dir is not None:
+                raise ValueError(
+                    "compute.venv_dir is where hpc-bridge builds its own endpoint venv over SSH, but the top level "
+                    "is a facility endpoint (compute_mep_uuid), which builds none: an SSH route's venv_dir belongs in "
+                    "its `personal:` block's compute"
+                )
             # scratch_root is spliced into the session-shell wrapper by `Session.quoted_state_dir`,
             # which expands ONLY a leading $HOME/ (or ${HOME}/, ~/); any other `$VAR` — `$USER`
             # included — is shell-quoted LITERAL, so `/scratch/$USER/…` would create a directory

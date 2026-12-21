@@ -1,0 +1,243 @@
+"""#324: where hpc-bridge's endpoint venv lives, per facility.
+
+hpc-bridge built its endpoint venv under `$HOME/hpc-bridge/gce-venv-endpoint-<gce>-py<X.Y>` on every SSH facility; only
+the process-wide HPC_BRIDGE_REMOTE_VENV moved it, so a registry entry could not say where a facility's venv belongs. A
+home with a small file-count quota (TAMU ACES: 10,000 files in /home) cannot hold a Python venv with
+globus-compute-endpoint: the first live sweep's ACES bring-up (2026-12-11) failed building it, "Disk quota exceeded".
+
+Now a route's `compute.venv_dir` (a registry entry's, its `personal:` block's, or details= `venv_dir` for a cluster you
+bring) names the directory: `{venv}` is `<venv_dir>/gce-venv`, `{user}` templated as in scratch_root, refused when the
+line could not quote it. Unset, every facility keeps `$HOME/hpc-bridge`; HPC_BRIDGE_REMOTE_VENV still wins for a
+process. A build the filesystem refused for want of room names the setting. Written test-first: red on bfab500a.
+"""
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from hpc_bridge import binding, connect
+from hpc_bridge.catalog.bundled import BundledCatalog
+from hpc_bridge.catalog.entry import CatalogEntry, personal_raw_problems
+from hpc_bridge.context import AppCtx
+from hpc_bridge.facility import endpoint_venv as ev
+from hpc_bridge.facility.base import ConfigStepFailed
+from hpc_bridge.facility.remote import profile_from_catalog_entry
+from hpc_bridge.models import FacilityDetails
+from hpc_bridge.profile import Profile
+from tests.fakes import MEP_UUID, FakeFacility
+from tests.test_endpoint_venv_build import Remote, _ensure
+
+SEEDS = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge" / "catalog" / "seed"
+LIVE = Path(__file__).resolve().parents[1] / "live" / "facilities.yaml"
+LINE = ev.short_env_setup("{venv}")
+PY, GCE = ev.client_python(), ev.client_gce()
+
+
+def _ssh_raw(**compute) -> dict:
+    """A registry entry reached only over SSH (Expanse's shape), on hpc-bridge's own venv line."""
+    return {
+        "id": "bigiron", "facility_key": "example", "facility": "Example U", "description": "a cluster over SSH",
+        "display_name": "Big Iron", "ssh_host": "login.bigiron.example.edu", "account_required": True,
+        "compute": {"scheduler": "slurm", "interface": "ib0", "env_setup": LINE,
+                    "scratch_root": "/scratch/{user}/.hpc-bridge", **compute},
+        "defaults": {"partition": "batch"},
+        "last_validated": "2026-12-20",
+    }
+
+
+def _entry(**compute) -> CatalogEntry:
+    return CatalogEntry.model_validate(_ssh_raw(**compute))
+
+
+def _base(entry: CatalogEntry, *, user: str = "alice", venv: str | None = None) -> str:
+    prof = profile_from_catalog_entry(entry, user=user, account="", venv=venv)
+    mv = ev.managed_venv(prof.env_setup)
+    assert mv is not None and prof.worker_init == prof.env_setup   # the compute node activates the same venv
+    return mv.base
+
+
+# ---- a registry entry says where the venv lives ---------------------------------------------------------------------
+
+def test_a_registry_entrys_venv_dir_is_where_the_bring_up_builds_and_the_worker_activates():
+    entry = _entry(venv_dir="/scratch/{user}/hpc-bridge")
+    assert entry.compute.venv_dir == "/scratch/{user}/hpc-bridge"
+    prof = profile_from_catalog_entry(entry, user="alice", account="")
+    mv = ev.managed_venv(prof.env_setup)
+    assert mv is not None and mv.base == "/scratch/alice/hpc-bridge/gce-venv"
+    assert mv.key == ev.keyed_venv("/scratch/alice/hpc-bridge/gce-venv", python=PY, gce=GCE)
+    assert prof.worker_init == prof.env_setup and '__hb_b="/scratch/alice/hpc-bridge/gce-venv"' in prof.worker_init
+
+
+def test_without_venv_dir_every_facility_keeps_the_home_default():
+    # a guard, green before and after: an entry that names no venv_dir, and every seed's SSH route on hpc-bridge's line
+    assert _base(_entry()) == "$HOME/hpc-bridge/gce-venv"
+    routes = [e.route(r) for e in BundledCatalog(SEEDS).entries() for r in e.routes() if r == "personal"]
+    lines = [r for r in routes if ev.is_line(ev.migrate_env_setup(r.compute.env_setup))]
+    assert len(lines) >= 5
+    for r in lines:
+        assert _base(r) == "$HOME/hpc-bridge/gce-venv", r.id
+
+
+def test_the_default_venv_dir_is_the_old_default_venvs_directory():
+    assert ev.DEFAULT_VENV_DIR == "$HOME/hpc-bridge" and ev.venv_in(ev.DEFAULT_VENV_DIR) == ev.DEFAULT_REMOTE_VENV
+    assert all(e.route(r).compute.venv_dir is None for e in BundledCatalog(SEEDS).entries() for r in e.routes())
+
+
+def test_hpc_bridge_remote_venv_still_wins_for_a_process(monkeypatch):
+    entry = _entry(venv_dir="/scratch/{user}/hpc-bridge")
+    assert _base(entry, venv="/elsewhere/gce") == "/elsewhere/gce"
+    # …on the path a bring-up takes: binding passes the variable in
+    monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "alice")
+    monkeypatch.delenv("HPC_BRIDGE_SSH_KEY", raising=False)
+    monkeypatch.setenv("HPC_BRIDGE_REMOTE_VENV", "/elsewhere/gce")
+    assert binding._facility_from_entry(entry, account="").cli.venv.base == "/elsewhere/gce"
+    monkeypatch.delenv("HPC_BRIDGE_REMOTE_VENV")
+    assert binding._facility_from_entry(entry, account="").cli.venv.base == "/scratch/alice/hpc-bridge/gce-venv"
+
+
+@pytest.mark.parametrize(("venv_dir", "base"), [
+    ("~/big", "$HOME/big/gce-venv"),                         # `~` does not expand inside the line's quotes
+    ("$HOME/big/", "$HOME/big/gce-venv"),
+    ("/scratch/$USER/hpc-bridge", "/scratch/alice/hpc-bridge/gce-venv"),   # as scratch_root takes it
+    ("/scratch/${USER}", "/scratch/alice/gce-venv"),
+    ("/proj/x/{user}/", "/proj/x/alice/gce-venv"),
+])
+def test_venv_dir_takes_the_forms_scratch_root_takes(venv_dir, base):
+    assert _base(_entry(venv_dir=venv_dir)) == base
+
+
+@pytest.mark.parametrize("venv_dir", [
+    "relative/dir",                 # the login shell's working directory is not a place
+    "/scratch/a b",                 # split by the shell
+    '/scratch/"$(id)"',             # a command, run
+    "/scratch/`id`",
+    "$SCRATCH/hpc-bridge",          # a variable the line would not expand: spell the path out
+    "/scratch/x\\y",
+    "/scratch/{venv}",
+    "${HOME}/x",
+])
+def test_an_unsafe_venv_dir_is_refused_at_the_entry(venv_dir):
+    with pytest.raises(ValidationError, match="venv_dir"):
+        _entry(venv_dir=venv_dir)
+    assert ev.venv_dir_problem(venv_dir) is not None
+    assert ev.venv_dir_problem("/scratch/{user}/hpc-bridge") is None
+
+
+def test_a_blank_venv_dir_is_unset():
+    assert _entry(venv_dir="  ").compute.venv_dir is None
+
+
+# ---- routes: a facility endpoint builds no venv; a personal route may say where its venv goes --------------------------
+
+def _two(personal_compute: dict | None = None, **top) -> dict:
+    return {
+        "id": "twoway", "facility_key": "example", "facility": "Example U", "description": "both routes",
+        "display_name": "Two Way", "compute_mep_uuid": MEP_UUID, "ssh_host": None, "account_required": True,
+        "compute": {"scheduler": "slurm", "interface": "ib0", "env_setup": "true", "scratch_root": "$HOME/.hpc-bridge",
+                    **top},
+        "defaults": {"partition": "batch"},
+        "personal": {"ssh_host": "login.twoway.example.edu",
+                     "compute": {"scheduler": "slurm", "interface": "ib0", "env_setup": LINE,
+                                 "scratch_root": "/scratch/{user}/.hpc-bridge", **(personal_compute or {})},
+                     "defaults": {"partition": "batch"}},
+        "last_validated": "2026-12-20",
+    }
+
+
+def test_a_facility_endpoints_top_level_venv_dir_is_refused():
+    with pytest.raises(ValidationError, match=r"venv_dir.*personal"):
+        CatalogEntry.model_validate(_two(venv_dir="/scratch/u/hpc-bridge"))
+
+
+def test_a_personal_routes_venv_dir_reaches_its_bring_up_and_passes_the_curators_check():
+    raw = _two({"venv_dir": "/scratch/{user}/hpc-bridge"})
+    assert personal_raw_problems(copy.deepcopy(raw)) == []
+    entry = CatalogEntry.model_validate(raw)
+    assert _base(entry.route("personal")) == "/scratch/alice/hpc-bridge/gce-venv"
+    assert entry.route("facility").compute.venv_dir is None
+
+
+# ---- a cluster you bring: details= venv_dir ---------------------------------------------------------------------------
+
+def _details(**over) -> FacilityDetails:
+    return FacilityDetails(**{"ssh_host": "login.example.edu", "interface": "ib0", "env_setup": LINE,
+                              "scratch_root": "/scratch/{user}/.hpc-bridge", "partition": "batch", **over})
+
+
+def test_details_venv_dir_is_where_a_brought_cluster_builds(monkeypatch):
+    monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "alice")
+    monkeypatch.delenv("HPC_BRIDGE_SSH_KEY", raising=False)
+    monkeypatch.delenv("HPC_BRIDGE_REMOTE_VENV", raising=False)
+    d = _details(venv_dir="/scratch/{user}/hpc-bridge")
+    fac = binding._facility_from_entry(binding._entry_from_details("mine", d), account="")
+    # what ensure_venv builds into
+    assert fac.cli.venv.key == ev.keyed_venv("/scratch/alice/hpc-bridge/gce-venv", python=PY, gce=GCE)
+    # the config the local cache (facilities.json) keeps, read back, says the same
+    again = FacilityDetails(**d.model_dump(mode="json"))
+    assert binding._entry_from_details("mine", again).compute.venv_dir == "/scratch/{user}/hpc-bridge"
+    # without it, the default
+    assert binding._facility_from_entry(binding._entry_from_details("mine", _details()), account="").cli.venv.base == (
+        "$HOME/hpc-bridge/gce-venv")
+
+
+def test_details_that_leave_env_setup_to_the_proposal_keep_their_venv_dir():
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app.proposed_drafts["mine"] = _details()   # the probe's proposal: hpc-bridge's own line, `{venv}` open
+    got = connect._details_entry(app, "mine", _details(env_setup=None, venv_dir="/scratch/{user}/hpc-bridge"))
+    assert isinstance(got, connect._Resolved), got
+    assert got.entry.compute.env_setup == LINE and got.entry.compute.venv_dir == "/scratch/{user}/hpc-bridge"
+    assert _base(got.entry) == "/scratch/alice/hpc-bridge/gce-venv"
+
+
+def test_an_unsafe_details_venv_dir_is_refused_before_anything_starts():
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    got = connect._details_entry(app, "mine", _details(venv_dir="/scratch/a b"))
+    assert not isinstance(got, connect._Resolved)
+    assert got.phase == "failed" and "invalid facility details" in got.notice and "venv_dir" in got.notice
+
+
+# ---- a build the filesystem had no room for names the setting ---------------------------------------------------------
+
+@pytest.mark.parametrize("said", [
+    "error: failed to create directory `/home/u/hpc-bridge/gce-venv-endpoint-4.18.0-py3.13.build.x/lib/python3.13/"
+    "site-packages/filelock-4.5.1.dist-info`: Disk quota exceeded (os error 122)",
+    "error: Failed to write to /home/u/hpc-bridge/x.build: No space left on device (os error 28)",
+    "error: failed to create directory `/home/u/hpc-bridge/x.build`: Read-only file system (os error 30)",
+])
+async def test_a_build_with_no_room_names_venv_dir(said):
+    r = Remote("missing", build_rc=2, build_err="Resolved 41 packages in 2.1s\n" + said + "\n")
+    with pytest.raises(ev.EndpointVenvError) as got:
+        await _ensure(r)
+    msg = str(got.value)
+    assert said.split(": ", 1)[1][:30] in msg                         # what the node said, as before
+    assert "/home/u/hpc-bridge cannot take it" in msg and "file-count quota" in msg
+    assert "venv_dir in connect_facility's details=" in msg and "compute.venv_dir" in msg
+    assert "HPC_BRIDGE_REMOTE_VENV=<dir>/gce-venv" in msg and msg.count("connect_facility again") == 1
+    assert "Fix that" not in msg and "Nothing was started or billed." in msg
+    assert not isinstance(got.value, ConfigStepFailed)                 # the node's, not the config's: it is kept
+
+
+async def test_a_build_that_failed_otherwise_still_says_fix_that():
+    r = Remote("missing", build_rc=2, build_err="error: No interpreter found for Python 3.13\n")
+    with pytest.raises(ev.EndpointVenvError, match="Fix that, then connect_facility again") as got:
+        await _ensure(r)
+    assert "venv_dir" not in str(got.value)
+
+
+# ---- the live runner: a brought cluster's details may say where its venv goes -----------------------------------------
+
+def test_the_live_manifest_takes_venv_dir_for_a_brought_cluster():
+    from live import manifest
+
+    raw = {"facilities": [{"id": "bee", "name": "Bee", "registry": None, "routes": {"personal": "key"},
+                           "levels": ["connects"], "needs": {"personal": "SSH with a key"},
+                           "details": {"venv_dir": "/scratch/{user}/hpc-bridge"}}]}
+    (bee,) = manifest.parse_manifest(raw, registry={})
+    assert bee.details == {"venv_dir": "/scratch/{user}/hpc-bridge"}
+    # ACES's home allows 10,000 files: its venv goes to its scratch, as its scratch_root does
+    aces = next(f for f in manifest.load_manifest(LIVE, registry=None) if f.id == "aces")
+    assert ev.venv_dir_problem(aces.details["venv_dir"]) is None
+    assert aces.details["venv_dir"].startswith("/scratch/")

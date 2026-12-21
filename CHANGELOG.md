@@ -55,6 +55,19 @@ installed plugin only when that version changes); git tags mark releases.
 - **`status()` with no id lists each swarm itself** (`kind: swarm`: active while open or closing, its nodes counted by
   state, its job and envelope named), not just its job and envelope. Reach's note of open work (reach off) names
   each swarm once, and says `status()` lists swarms.
+- **A facility can say where hpc-bridge's endpoint venv lives: `venv_dir`** (#324; vault `Concepts/Standing up the
+  endpoint.md`, `Concepts/Facility catalog.md`, `Modules/facility-endpoint_venv.md`, `Modules/facility-remote.md`,
+  `Reference/Configuration.md`, `Planned/Live facility testing.md`; proof `tests/test_venv_dir_324.py`). Old → new:
+  the venv was always built under `$HOME/hpc-bridge/gce-venv-endpoint-<gce>-py<X.Y>`, and only the process-wide
+  `HPC_BRIDGE_REMOTE_VENV` moved it, so a home with a small file-count quota could not hold it (TAMU ACES allows
+  10,000 files in /home: the 2026-12-11 sweep's bring-up failed with "Disk quota exceeded") → an SSH route's
+  `compute.venv_dir` (a registry entry's, or its `personal:` block's) or `venv_dir` in connect_facility's details=
+  (a cluster you bring) names the directory: `{venv}` is `<venv_dir>/gce-venv`, `{user}` (or `$USER`) is the login
+  name, `~/` is `$HOME/`; a path hpc-bridge's line cannot quote as it is (relative, spaces, quotes, another `$VAR`) is
+  refused when the entry or details are read, and a facility endpoint's top-level `venv_dir` is refused (it builds no
+  venv). Unset, every facility keeps `$HOME/hpc-bridge`; `HPC_BRIDGE_REMOTE_VENV` still wins for a process. A build
+  the filesystem refused for want of room (over quota, full, read-only) names the setting instead of "Fix that". The
+  live runner's ACES entry puts its venv on ACES's scratch. No seed sets it: older plugins ignore the field.
 
 ### Changed
 - **The spend yes is the conversation's, for every harness** (the user's ruling of 2026-12-20; vault `Planned/Agent
