@@ -17,6 +17,7 @@ connect already resolved) and reaches no network: the agent posts, on the user's
 """
 from __future__ import annotations
 
+import bisect
 import functools
 import getpass
 import html
@@ -254,6 +255,9 @@ def clean(text: str | None, *, one_line: bool = False) -> str:
         text = _no_empty_tags(text)
     if "\\" in text:
         text = _outside_code(text, _md_unescaped)
+        # an escaped `@` between letters, in code too: the email and user@host rules need it (`qzx\@fakelab.org` in a
+        # span published `qzx`: review r2, N4); a `\@` in real code is rare
+        text = re.sub(r"(?<=[A-Za-z0-9])\\@(?=[A-Za-z0-9])", "@", text)
     text = _HYPHEN_WRAP.sub("", _join_continued(text))
     return " ".join(text.split()) if one_line else text
 
@@ -290,11 +294,13 @@ _ORDERED = re.compile(r"[ ]{0,3}(\d{1,9})[.)](?:[ \t]+\S|$)")
 _QUOTE = re.compile(r"[ ]{0,3}>")
 _BREAK = re.compile(r"[ ]{0,3}(?:=+|-+|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})[ \t]*")
 # An HTML block's opening, which GitHub lets interrupt a paragraph (CommonMark's types 1-6; `<!--` is `&lt;!--` by
-# then): escaped wherever it starts a line outside a fence, a span included (`_literal_markup`), so no HTML block ends a
-# paragraph this did not end.
+# then): escaped wherever it starts a line (at the margin, up to 3 spaces) outside a fence, a span included
+# (`_literal_markup`). One inside a quote or a list item is not seen here; the backstop is (`_finished`).
 _HTML_BLOCK = re.compile(r"(?m)^([ ]{0,3})(\\*)<(?=[?!]|/?[A-Za-z])")
 _TICKS = re.compile(r"`+")
-_OPEN_COMMENT = re.compile(r"(?<!@)<!--(?! -->)")   # any comment but a defused mention's `@<!-- -->`
+# Every comment but a defused mention's `@<!-- -->` — an empty one too, which an empty tag's removal can leave inside a
+# value (`qz<!-<b></b>- -->mira`: PR #418 review r2, N1)
+_OPEN_COMMENT = re.compile(r"(?<!@)<!--")
 # What GitHub would read as markup outside code (`_literal_markup`): a `<` that opens a tag or a declaration
 # (`<user>`, `<b>`, `</b>`, `<?x`, `<!DOCTYPE`; never a comment: those are `&lt;!--` by then, and a defused mention
 # keeps its own), with the backslashes before it — but a URL's autolink (`<https://…>`), which shows its own text; and
@@ -304,19 +310,33 @@ _TAG_OPEN = re.compile(r"(\\*)<(?=[A-Za-z/?]|![A-Za-z\[])(?![A-Za-z][A-Za-z0-9+.
 _IN_WORD_STARS = re.compile(r"(?<=[A-Za-z0-9])((?:\\?[*~]){1,64})(?=[A-Za-z0-9])")
 
 
-def _fence_after(fence: str | None, line: str) -> tuple[str | None, bool]:
+def _in_list(listed: bool, blank: bool, line: str) -> tuple[bool, bool]:
+    """(whether a list item may still hold the next line, whether `line` was blank): a list starts at an item; a line at
+    the margin that is no item ends it after a blank line, or when it starts a heading, a quote or a fence (a lazy line
+    keeps it)."""
+    if not line.strip():
+        return listed, True
+    if _BULLET.match(line) or _ORDERED.match(line):
+        return True, False
+    if line[:1] not in (" ", "\t") and (blank or _HEADING.match(line) or _QUOTE.match(line)
+                                         or _FENCE_LINE.match(line)):
+        return False, False
+    return listed, False
+
+
+def _fence_after(fence: str | None, line: str, listed: bool = True) -> tuple[str | None, bool]:
     """CommonMark's rule for a fenced code block opened at the margin: it opens on a line of 3 or more backticks or
     tildes at column 0 (no backtick after a backtick one's run), and closes on a line of the SAME character, at least as
     many, indented 3 spaces at most, with nothing but spaces or tabs after them; any other line inside it is code. (The
-    fence open after `line`, or None; whether `line` itself opened or closed one.) An indented opener is not followed
-    (PR #418 review r1, R5): a fence at the margin is always a top-level one (a list item's content is indented, a
-    quote's line starts with `>`), but an indented one may be a list item's, which GitHub closes with the item."""
+    fence open after `line`, or None; whether `line` itself opened or closed one.) An opener indented 1-3 spaces is
+    followed unless a list may hold it (`listed`, `_in_list`): a list item's fence GitHub closes with the item (PR
+    #418 review r1, R5), but a top-level one it opens as any other (review r2, N3)."""
     m = _FENCE_LINE.fullmatch(line)
     if m is None:
         return fence, False
     run, rest = m.group(1), m.group(2)
     if fence is None:
-        return (None, False) if line[:1] == " " or (run[0] == "`" and "`" in rest) else (run, True)
+        return (None, False) if (listed and line[:1] == " ") or (run[0] == "`" and "`" in rest) else (run, True)
     if run[0] == fence[0] and len(run) >= len(fence) and not rest.strip(" \t"):
         return None, True
     return fence, False
@@ -326,8 +346,11 @@ def _fence_closed(text: str) -> str:
     """`text` with the fence it leaves open closed (review RV3, F3): an agent's unclosed fence must not turn the rest
     of the body into code."""
     fence: str | None = None
+    listed = blank = False
     for line in text.split("\n"):
-        fence, _ = _fence_after(fence, line)
+        if fence is None:
+            listed, blank = _in_list(listed, blank, line)
+        fence, _ = _fence_after(fence, line, listed)
     return text if fence is None else f"{text}\n{fence}"
 
 
@@ -357,13 +380,15 @@ def _span_ranges(s: str) -> list[tuple[int, int]]:
 def _code_ranges(text: str, *, spans: bool = True) -> list[tuple[int, int]]:
     """Where GitHub reads `text` as code, as (start, end) offsets in order: the lines of a fenced block opened at the
     margin (`_fence_after`) and, with `spans`, the code spans of each paragraph (`_span_ranges`; a paragraph ends where
-    CommonMark lets a block interrupt one: `_HEADING` … `_BREAK`). Not followed: an indented code block, an indented
-    (a list item's) fence, a quote's fence, a list item's lazy text. There a guess can be wrong; what a privacy rule
-    needs never rests on it (`_literal_markup`, `clean`)."""
+    CommonMark lets a block interrupt one: `_HEADING` … `_BREAK`). Best effort, for a body that reads well: not
+    followed are an indented code block, a list item's fence, the blocks inside a quote (its own list items, headings,
+    breaks, blank `>` lines), a list item's lazy text, a link destination's backtick and a table's pipe (PR #418 review
+    r2, N2, N2b). There a guess can be wrong; the backstop reads the rendered page back (`_finished`)."""
     ranges: list[tuple[int, int]] = []
     fence: str | None = None
     para: list[int] = []                       # [start, end] of the paragraph being read
     listed = quoted = False                    # it began with a list item; its last line was a quote's
+    in_list = blank = False                    # a list may hold the next line (`_in_list`); the last line was blank
 
     def close() -> None:
         if para:
@@ -376,7 +401,9 @@ def _code_ranges(text: str, *, spans: bool = True) -> list[tuple[int, int]]:
         start, end = pos, pos + len(line)
         pos = end + 1
         was = fence
-        fence, own = _fence_after(fence, line)
+        if fence is None:
+            in_list, blank = _in_list(in_list, blank, line)
+        fence, own = _fence_after(fence, line, in_list)
         if was is not None or own:
             close()
             ranges.append((start, end))
@@ -440,14 +467,15 @@ def _shown_as_text(part: str) -> str:
 def _literal_markup(text: str) -> str:
     """The finished body as GitHub must show it: as it was written, with no markup live but a defused mention's.
     - EVERYWHERE, code included: the `&` of every entity GitHub would read (`&lt;` -> `&amp;lt;`) and every HTML
-      comment's `<` (`&lt;!--`), so no entity spells a mention, a value or markup, none built of two (`&#6&#52;;`,
-      `<!-&#45;`), and no comment hides text. In code this shows `&amp;` where GitHub would have shown the entity as
-      written: cosmetic, and the price of never having to agree with GitHub on what is code (review RV3, F3: an uneven
-      fence, or a span closed by a longer backtick run, turned code back into text, and an entity built of two became
-      a live mention).
+      comment's `<` (`&lt;!--`) but a defused mention's, so no entity spells a mention, a value or markup, none built of
+      two (`&#6&#52;;`, `<!-&#45;`), and no comment hides text (an empty one too: review r2, N1). In code this shows
+      `&amp;` where GitHub would have shown the entity as written: cosmetic, and the price of never having to agree
+      with GitHub on what is code (review RV3, F3: an uneven fence, or a span closed by a longer backtick run, turned
+      code back into text, and an entity built of two became a live mention).
     - Outside code (`_outside_code`): every `<` that opens a tag escaped, so a placeholder shows (`\\<user>` reads
       `<user>`, where `<user>` was an unknown tag GitHub drops: review RV3, F5) and no tag renders; and `*`/`~` inside a
-      word escaped, so emphasis never joins a split value. A wrong guess here costs only how a line looks."""
+      word escaped, so emphasis never joins a split value. Best effort: where the guess of what is code is wrong, the
+      backstop (`_finished`) shows the section as plain text."""
     text = _outside_code(_OPEN_COMMENT.sub("&lt;!--", _ENTITY.sub(_amp, text)), _shown_as_text)
     return _outside_code(text, lambda part: _HTML_BLOCK.sub(_escape_block, part), spans=False)
 
@@ -965,6 +993,9 @@ _LABEL_AT = {
 }
 
 
+_DIGIT_RUN = re.compile(r"(?:(?<=%[0-9A-Fa-f]{2})|(?<![\d%])(?<!%[0-9A-Fa-f]))\d{5,12}(?!\d)")
+
+
 class Scrubber:
     """One deterministic pass over text: the known values, and the patterns. Each private thing becomes its kind's
     placeholder (`<user>`, `<account>`, …), counted by kind in `counts`. Every pattern is linear in the text's length
@@ -1049,9 +1080,24 @@ class Scrubber:
             text = self._sub(kind, rx, text, _relabel(kind))
         return _LABELS_BEFORE.sub("<host>", _DOMAIN_AFTER.sub(self._domain, text))
 
+    def finds(self, text: str) -> bool:
+        """Whether `text` shows a known value — the home, a value at its label, a whole word, inside a token, a job id
+        of digits — as the scrub would match it (the backstop's question about a rendered page: `_read_back`). Counts
+        nothing."""
+        if any(home.search(text) for home in self._homes) or any(rx.search(text) for _, rx in self._labels):
+            return True
+        for part in self._protected.split(text):
+            if self._protected.fullmatch(part):
+                continue
+            if self._digit_jobs and any(m.group(0) in self._digit_jobs for m in _DIGIT_RUN.finditer(part)):
+                return True
+            if any(rx is not None and rx.search(part) for rx in (self._token, self._word)):
+                return True
+        return False
+
     def _known_in(self, part: str) -> str:
         if self._digit_jobs:
-            part = re.sub(r"(?:(?<=%[0-9A-Fa-f]{2})|(?<![\d%])(?<!%[0-9A-Fa-f]))\d{5,12}(?!\d)", self._digits, part)
+            part = _DIGIT_RUN.sub(self._digits, part)
         for rx in (self._token, self._word):
             if rx is not None:
                 part = rx.sub(self._replace_known, part)
@@ -1261,16 +1307,16 @@ _LEDGER_PRIVATE: dict[str, tuple[tuple[str, str], ...]] = {
     "job_ids": (("block", "job"), ("block_measure", "block_job"), ("block_workers", "block_job"), ("job", "native_id"),
                 ("steward", "native"), ("task", "job_id"), ("task", "sent_job"), ("batch", "blocks_seen"),
                 ("campaign", "blocks_seen"), ("envelope", "unledgered"), ("envelope", "excluded"),
-                ("meter_reading", "unledgered"), ("job", "depends_on")),
+                ("meter_reading", "unledgered")),
     "hosts": (("swarm_node", "host"), ("steward", "host"), ("node_sample", "host"), ("task", "host"),
               ("task", "sent_host"), ("batch", "owner_host"), ("block", "owner_host"), ("campaign", "owner_host"),
               ("envelope", "owner_host"), ("swarm", "owner_host")),
     "ids": (("swarm", "identity"), ("swarm_confirm", "identity")),   # the user's Globus identity
 }
-# A JSON column, by name: what to take from it — its list's items (None: `blocks_seen`, `excluded`, a job's
-# `depends_on`), or one key of its object or of each object in its list (`unledgered`: [{native_id, name, …}]; a
-# campaign's `uec` and `terms`, a swarm's `terms`: {account, …}).
-_LEDGER_JSON: dict[str, str | None] = {"accounts": None, "blocks_seen": None, "excluded": None, "depends_on": None,
+# A JSON column, by name: what to take from it — its list's items (None: `blocks_seen`, `excluded`), or one key of its
+# object or of each object in its list (`unledgered`: [{native_id, name, …}]; a campaign's `uec` and `terms`, a swarm's
+# `terms`: {account, …}).
+_LEDGER_JSON: dict[str, str | None] = {"accounts": None, "blocks_seen": None, "excluded": None,
                                        "unledgered": "native_id", "uec": "account", "terms": "account"}
 # The facility each record was made for (`context.facility_key`): a registry id, or the id of a facility the user
 # brought — named again in later sessions' notices (an earlier block "on 'fakelab-dgx'"; review r1, R2). A value is a
@@ -1376,6 +1422,100 @@ def _heredoc_word(body: str) -> str:
     return word
 
 
+# ---- the backstop: the page GitHub would show, read back ------------------------------------------------------------
+# The trackers above (`_code_ranges`, `_literal_markup`) are best effort, for a body that reads well: they guess at
+# CommonMark from lines, and a crafted or unlucky structure (a quote's own blocks, a link destination's backtick, a
+# table's pipe) can make a guess wrong (PR #418 review r2, N2, N2b). The GUARANTEE is this: the finished body is
+# rendered with markdown-it (CommonMark, which GitHub follows, with GFM's tables and strikethrough), and what a reader
+# would see is read back, section by section. A section that shows a known value or a live @mention, or that GitHub
+# would read a placeholder in as an HTML tag and drop (F5's wrong result), is shown again as plain text — a fenced block
+# longer than any backtick run in it, so its scrubbed source shows exactly as written and nothing joins or hides —
+# until no section does.
+
+_HTML_HIDDEN = re.compile(r"<!--.*?-->|<[^>]*>", re.S)
+PLAIN_NOTE = "_Shown as plain text: as Markdown, part of it would have shown joined or hidden._"
+WITHHELD = "_(withheld: hpc-bridge could not show it without a private value)_"
+
+
+def _html_shown(fragment: str) -> str:
+    """What a browser shows of raw HTML: its text, without tags or comments, its entities read."""
+    return html.unescape(_HTML_HIDDEN.sub("", fragment))
+
+
+def _read_back(text: str, starts: Sequence[int]) -> dict[int, tuple[list[str], list[str], list[str]]]:
+    """What a reader of `text`, rendered, sees in each section (`starts`: the line each section opens on): (the text
+    each block shows, with its inline pieces joined — emphasis, a tag, a link or a comment between two halves of a
+    value shows them as one word —, code as written and an HTML block's text; the runs of plain text GitHub looks for
+    an @mention in, never code and never across a tag, a comment, emphasis or a link; the raw HTML it holds)."""
+    from markdown_it import MarkdownIt
+
+    seen: dict[int, tuple[list[str], list[str], list[str]]] = {}
+    for tok in MarkdownIt("commonmark").enable(["table", "strikethrough"]).parse(text):
+        if tok.map is None:
+            continue
+        shown, plain, raw = seen.setdefault(max(0, bisect.bisect_right(starts, tok.map[0]) - 1), ([], [], []))
+        if tok.type == "inline":
+            joined: list[str] = []
+            run: list[str] = []
+            for child in tok.children or []:
+                if child.type in ("text", "softbreak", "hardbreak"):
+                    piece = child.content if child.type == "text" else "\n"
+                    joined.append(piece)
+                    run.append(piece)
+                    continue
+                if run:
+                    plain.append("".join(run))
+                    run = []
+                if child.type in ("code_inline", "image"):
+                    joined.append(child.content)
+                elif child.type == "html_inline":
+                    joined.append(_html_shown(child.content))
+                    raw.append(child.content)
+            if run:
+                plain.append("".join(run))
+            shown.append("".join(joined))
+        elif tok.type in ("fence", "code_block"):
+            shown.append(tok.content)
+        elif tok.type == "html_block":
+            shown.append(_html_shown(tok.content))
+            plain.append(_html_shown(tok.content))
+            raw.append(tok.content)
+    return seen
+
+
+_PLACEHOLDER = re.compile(r"<(?:" + "|".join(re.escape(k) for k in KINDS) + r")>")
+
+
+def _as_plain(source: str) -> str:
+    """`source` shown exactly as written: a fenced block longer than any backtick run in it, after a note."""
+    fence = "`" * max(3, max((len(r) for r in re.findall(r"`+", source)), default=0) + 1)
+    return f"{PLAIN_NOTE}\n\n{fence}\n{source}\n{fence}"
+
+
+def _finished(sections: Sequence[tuple[str, str, str]], scrub: Scrubber) -> str:
+    """The body, each section (heading, its Markdown, its source as plain text) as Markdown, or as plain text where the
+    page would show a known value or a live @mention, or drop a placeholder as an HTML tag (`_read_back`), read back
+    again after every change; a section still doing so as plain text (none should) is withheld."""
+    plain: set[int] = set()
+    withheld: set[int] = set()
+    for _ in range(2 * len(sections) + 1):
+        parts = [f"## {head}\n{WITHHELD if i in withheld else _as_plain(src) if i in plain else shown}"
+                 for i, (head, shown, src) in enumerate(sections)]
+        starts, line = [], 0
+        for part in parts:
+            starts.append(line)
+            line += part.count("\n") + 2
+        text = _literal_markup(_visible_only("\n\n".join(parts)))
+        bad = {i for i, (shown_, runs, raw) in _read_back(text, starts).items()
+               if any(scrub.finds(t) for t in shown_) or any(_MENTION.search(r) for r in runs)
+               or any(_PLACEHOLDER.search(h) for h in raw)} - withheld
+        if not bad:
+            return text
+        withheld |= bad & plain
+        plain |= bad
+    return "\n\n".join(f"## {head}\n{WITHHELD}" for head, _, _ in sections)
+
+
 def draft(app: AppCtx | None = None, *, doing: str, expected: str, happened: str, facility: str | None = None,
           title: str | None = None, include_log_excerpt: bool = False, setting: Setting | None = None,
           tools: Collection[str] = (), known: Known | None = None,
@@ -1404,22 +1544,26 @@ def draft(app: AppCtx | None = None, *, doing: str, expected: str, happened: str
                                  TITLE_MAX)).strip()
     name = name if name.strip(" …") else "hpc-bridge bug report"
 
-    def field_text(scrubbed: str) -> str:
-        return defuse(_fence_closed(_cut(scrubbed.strip(), FIELD_MAX))) or "_(not said)_"
+    def field(head: str, scrubbed: str) -> tuple[str, str, str]:
+        """(heading, the field as Markdown, its source as plain text)."""
+        cut = defuse(_cut(scrubbed.strip(), FIELD_MAX))
+        return head, (_fence_closed(cut) if cut else "_(not said)_"), cut or "(not said)"
 
     env = [scrub(line) for line in _environment(setting)]
     if said_c and said_c != (setting.facility or ""):
         env.insert(2, f"- Facility, as the agent named it: {defuse(_cut(scrub(said_c), FACILITY_SAID_MAX))}")
+    recent_s = _recent_lines([defuse(scrub(s)) for s in summaries])
     sections = [
-        ("What happened", field_text(happened_s)),
-        ("What was expected", field_text(scrub(expected_c))),
-        ("What the agent was doing", field_text(scrub(doing_c))),
-        ("Environment", "\n".join(env)),
-        ("Recent tool calls", _recent_lines([defuse(scrub(s)) for s in summaries])),
+        field("What happened", happened_s),
+        field("What was expected", scrub(expected_c)),
+        field("What the agent was doing", scrub(doing_c)),
+        ("Environment", "\n".join(env), "\n".join(env)),
+        ("Recent tool calls", recent_s, recent_s),
     ]
     if include_log_excerpt:
-        sections.append(("Log excerpt", _excerpt(notices, scrub)))
-    text = _literal_markup(_visible_only("\n\n".join(f"## {head}\n{body}" for head, body in sections)))
+        excerpt = _excerpt(notices, scrub)
+        sections.append(("Log excerpt", excerpt, excerpt))
+    text = _finished(sections, scrub)
     name = " ".join(_visible_only(name).split())
     # count what is VISIBLE: the placeholders the title and body show, after every cut
     shown = Counter(k for k in re.findall(r"<([a-z-]+)>", f"{name}\n{text}") if k in KINDS)

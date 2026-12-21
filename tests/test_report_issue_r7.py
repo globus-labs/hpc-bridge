@@ -231,7 +231,8 @@ _NOT_PRIVATE: dict[str, str] = {
         "batch.id batch.session_id batch.campaign_id block.request block.session campaign.id campaign.session "
         "campaign.envelope_id campaign.job_id envelope.id envelope.approved_by event.batch_id hand.token "
         "hand.envelope_id hand.session hand.handle itask.session_id itask.result_key itask.handle job.id "
-        "job.envelope_id job.session_id job.approved_by job.hand meter_reading.envelope_id slot_token.token swarm.id "
+        "job.envelope_id job.session_id job.approved_by job.hand job.depends_on meter_reading.envelope_id "
+        "slot_token.token swarm.id "
         "swarm.job_id swarm.envelope_id swarm.submit_task swarm_confirm.swarm_id swarm_handle.handle "
         "swarm_handle.swarm_id swarm_node.swarm_id swarm_node.job_id swarm_node.handle swarm_request.request "
         "swarm_request.handle swarm_request.session swarm_request.ticket task.batch_id task.chunk tgroup.batch_id "
@@ -257,7 +258,7 @@ _NOT_PRIVATE: dict[str, str] = {
         "job.source job.scheduler job.state job.sched_state job.reason job.meter_source meter_reading.source "
         "retired.why steward.kind steward.state steward.reason steward_box.kind steward_box.why_none "
         "steward_box.read_error swarm.state swarm.close_reason swarm.stop swarm_handle.worker swarm_handle.released_why "
-        "swarm_node.state swarm_node.worker task.state task.settled_by task.evidence task.unheld task.why "
+        "swarm_node.state swarm_node.worker task.state task.settled_by task.unheld task.why "
         "node_sample.kind"),
     "the server's own process start times and pid namespace, and an opaque machine id": (
         "batch.owner_start block.owner_start block.owner_ns block.owner_machine campaign.owner_start "
@@ -266,12 +267,14 @@ _NOT_PRIVATE: dict[str, str] = {
         "block.partition envelope.partitions job.partition job.array_spec steward_box.exchange"),
     "numbers and sizes as JSON (cores, memory, GPUs, counts, walls, the agents' count)": (
         "batch.proposal block_measure.measure campaign.pool campaign.walls envelope.agents job.array_counts "
-        "task.cpus task.gpu_ids meter_reading.detail meta.value"),
+        "task.cpus task.gpu_ids meta.value"),
     "paths on the facility (the path rule replaces every segment after the first)": (
         "batch.results_dir hand.mark_path hand.shim_dir itask.state_dir job.script_path swarm.session_root "
         "task.stdout_path"),
-    "the user's own commands, rows, output and environments: free text, not a value (the patterns read any quote)": (
-        "batch.command batch.env job.env swarm_request.command task.row_json task.tail task.stderr_tail"),
+    "free text, not a value (the patterns read any quote of it): the user's own commands, rows, output and "
+    "environments, a submit's failure text, a meter's read error": (
+        "batch.command batch.env job.env swarm_request.command task.row_json task.tail task.stderr_tail "
+        "task.evidence meter_reading.detail"),
     "always empty (the hold design's columns round 3 removed)": "hand.before",
     "a journal of what other columns hold (task.job_id, envelope.account), never shown as it is": "event.data",
     "NOT READ, logged for a follow-up (the coordinator's call): a node's unconfirmed counterparts' hosts, and a "
@@ -471,9 +474,9 @@ async def test_f6_an_unlisted_facility_is_known_after_a_failed_probe_and_an_ask(
 
 # ==== PR #418 review, round 1 (the reviewer's probes, then each fix's other side) =====================================
 
-def _seen(body: str) -> str:
+def _seen(body: str, md: MarkdownIt | None = None) -> str:
     """What a reader of the rendered page sees: tags dropped, entities read."""
-    return html.unescape(re.sub(r"<[^>]*>", "", MarkdownIt("commonmark").render(body)))
+    return html.unescape(re.sub(r"<[^>]*>", "", (md or MarkdownIt("commonmark")).render(body)))
 
 
 async def _connect_twice(monkeypatch, *hosts):
@@ -501,7 +504,7 @@ async def _connect_twice(monkeypatch, *hosts):
 
 # ---- R1: the ids in the ledger's JSON columns ------------------------------------------------------------------------
 
-def test_r1_unledgered_excluded_and_dependency_job_ids_are_known(fake_machine, tmp_path):
+def test_r1_unledgered_and_excluded_job_ids_are_known_and_a_dependency_handle_is_not(fake_machine, tmp_path):
     # jobs._unledgered_note shows each: "It counts job(s) hpc-bridge did not start: 9311190 (fakerun) — …"
     led = Ledger.open(tmp_path / "led")
     led._con.execute("insert into envelope (id, created_at, account, accounts, cap, deadline, state, unledgered, "
@@ -510,10 +513,11 @@ def test_r1_unledgered_excluded_and_dependency_job_ids_are_known(fake_machine, t
                       json.dumps(["9311191"])))
     led._con.execute("insert into meter_reading (at, envelope_id, unledgered) values (1, 'e1', ?)",
                      (json.dumps([{"native_id": "9311192"}]),))
+    # a job's depends_on holds hpc-bridge's own handles (jobs.py writes `job-<hex>`): never a value (review r2, N5)
     led._con.execute("insert into job (id, envelope_id, created_at, source, depends_on, worst_case, state) "
-                     "values ('j1', 'e1', 1, 'submit', '[\"9311193\"]', 1, 'queued')")
+                     "values ('job-0f9e8d7c6b5a', 'e1', 1, 'submit', '[\"job-0a1b2c3d4e5f\"]', 1, 'queued')")
     known = report.known_values(_app_with(led), report.Setting(facility="delta", public=True))
-    assert {"9311190", "9311191", "9311192", "9311193"} <= known.job_ids
+    assert {"9311190", "9311191", "9311192"} <= known.job_ids and "job-0a1b2c3d4e5f" not in known.job_ids
     d = report.draft(None, doing="submit_job", expected="no foreign job counted", known=known, recent=[], happened=(
         "the notice says it counts job(s) hpc-bridge did not start: 9311190 (fakerun); I had excluded 9311191"))
     for bit in ("9311190", "9311191"):
@@ -656,3 +660,180 @@ def test_r7_an_html_block_never_ends_a_paragraph_the_tracker_kept_whole(fake_mac
     # tracker saw across it: it is escaped there even inside the span
     d = _draft("x `a\n<script>\nb` y fake<span></span>_alloc7 qz<b>m</b>ira")
     assert "alloc7" not in _seen(d.body) and "qzmira" not in _seen(d.body)
+
+
+# ==== PR #418 review, round 2: the reviewer's probes, then the backstop itself =======================================
+# Each probe must come out with no visible known value (and no dropped placeholder where it checks one): because the
+# trackers read it right, or because the backstop (`_finished`, `_read_back`) showed its section as plain text.
+
+KNOWN_R2 = Known(users={"qzmira"}, accounts={"fake_alloc7"}, hosts={"spark-a7.fakelab.org"}, job_ids={"9200417"},
+                 keep={"anvil"})
+
+
+def _draft2(happened: str, **kw) -> report.IssueDraft:
+    return _draft(happened, known=KNOWN_R2, **kw)
+
+
+def _happened(d: report.IssueDraft) -> str:
+    return d.body.split("## What was expected")[0]
+
+
+@pytest.mark.parametrize("happened", [
+    "user qz<!-<b></b>- -->mira on the node",
+    "user qz<!-- -<wbr>->mira on the node",
+    "user qz<!-<x/>- -->mira on the node",
+    "node spark<!-<i></i>- -->-a7 died",
+    "qstat said\n    Output_Path = qz<!--\n\t -->mira\nthen nothing",     # on main: a continuation rebuilt it
+])
+def test_n1_an_empty_tag_or_a_continuation_never_rebuilds_a_hidden_comment(fake_machine, happened):
+    seen = _seen(_draft2(happened).body)
+    assert "qzmira" not in seen and "spark-a7" not in seen
+
+
+def test_n1_every_comment_but_a_defused_mentions_is_shown(fake_machine):
+    b = _happened(_draft2("a <!-- note --> b, c <!-- -->d and cc @fakemaint"))
+    assert "a &lt;!-- note --> b, c d" in b and "@<!-- -->fakemaint" in b, b   # an empty one only splits: it goes
+
+
+def test_n2_a_blank_quote_line_never_drops_a_placeholder(fake_machine):
+    d = _draft2("> bash: `sbatch' failed for qzmira\n>\n> retry `x` ok")
+    assert "failed for <user>" in _seen(_happened(d))
+
+
+@pytest.mark.parametrize("happened", [
+    "> bash: `sbatch' failed for qz**mira**\n>\n> retry `x` ok",
+    "> bash: `sbatch' failed for qz<b>m</b>ira\n>\n> retry `x` ok",
+    "> `a\n>\nqz**mira** b` c",
+    "> - a `b\n> - qz**mira** c` d",
+    "> a `b\n> # qz**mira** c` d",
+    "> a `b\n> ***\n> qz**mira** c` d",
+    "> a `b\n> > qz**mira** c` d",
+    "> it said `run\n> <div> qz<b>m</b>ira ` done",
+    "- a\n    - b `x\n      <div> qz<b>m</b>ira ` y",
+    "see [log](http://x.org/a`b) qz**mira** `c` ok",                    # N2b: a link destination's backtick
+    "by qz[mira](x) here",                                            # round 1's on-main cases, closed too
+    "on fake_**alloc7** here", "on **fake**_alloc7 here", "on fake._alloc7_ here",
+])
+def test_n2_a_split_value_never_shows_whole_whatever_the_tracker_reads(fake_machine, happened):
+    seen = _seen(_draft2(happened).body).lower()
+    assert not re.search(r"qzmira|fake[-_.]alloc7", seen), seen
+
+
+def test_n2_an_indented_code_block_then_a_paragraph_line(fake_machine):
+    d = _draft2("it printed:\n\n    -bash: `sbatch run.sh'\nas qzmira, then `x` y")
+    assert "as <user>" in _seen(_happened(d))
+    assert "qzmira" not in _seen(_draft2("it printed:\n\n    -bash: `sbatch run.sh'\nby qz<b>m</b>ira then `x` y").body)
+
+
+def test_n2b_a_gfm_table_splits_a_span_at_its_pipe(fake_machine):
+    d = _draft2("| a | b |\n|---|---|\n| `qz**mira**|x` | y |")
+    assert "qzmira" not in _seen(d.body, MarkdownIt("commonmark").enable("table"))
+
+
+def test_n3_an_indented_fence_closed_at_the_margin(fake_machine):
+    seen = _seen(_happened(_draft2("ran:\n  ```\n  sbatch job.sh\n```\nafter that qz**mira** said <x> qzmira")))
+    assert "qzmira" not in seen and "<user>" in seen
+
+
+def test_n3_an_unclosed_indented_fence_never_swallows_the_body_or_flips_the_next_field(fake_machine):
+    d = _draft2("ran:\n  ```\n  sbatch job.sh", expected="```\nssh qzmira@spark-a7 as qz**mira**\n```")
+    assert "<h2>What was expected</h2>" in MarkdownIt("commonmark").render(d.body) and "qzmira" not in _seen(d.body)
+
+
+def test_n3_an_indented_fence_whose_closer_the_field_cut_dropped(fake_machine):
+    log = "\n".join(f"  step {i}: ok" for i in range(200))
+    d = _draft2(f"log:\n  ```\n{log}\n  ```", expected="```\nssh qzmira@spark-a7 as qz**mira**\n```")
+    assert "<h2>What was expected</h2>" in MarkdownIt("commonmark").render(d.body) and "qzmira" not in _seen(d.body)
+
+
+@pytest.mark.parametrize("lines,code", [
+    (["- ran:", "  ```", "  x", "it failed"], [False, False, False, False]),     # a list item's: not followed
+    (["ran:", "  ```", "  x"], [False, True, True]),                            # a top-level one: followed
+    (["- a", "", "text", "  ```", "x"], [False, False, False, True, True]),     # a list ended by a blank line
+])
+def test_n3_an_indented_opener_is_followed_unless_a_list_may_hold_it(lines, code):
+    text = "\n".join(lines)
+    ranges = report._code_ranges(text, spans=False)
+    got, pos = [], 0
+    for line in lines:
+        got.append(any(a <= pos < b or (a == pos == b) for a, b in ranges) if line else False)
+        pos += len(line) + 1
+    assert got == code
+
+
+@pytest.mark.parametrize(("happened", "private"), [
+    ("ran `ssh qzx\\@fakelab.org` and it hung", "qzx"),
+    ("ran `ssh qzx\\@fakegpu\\-048` and it hung", "fakegpu"),
+    ("ran `ssh qzx\\@fakegpu\\-048` and it hung", "qzx"),
+])
+def test_n4_an_escaped_address_in_code_is_still_scrubbed(fake_machine, happened, private):
+    assert private not in _seen(_happened(_draft2(happened)))
+
+
+def test_n5_a_dependency_handle_is_not_scrubbed_as_a_job_id(fake_machine, tmp_path):
+    led = Ledger.open(tmp_path / "led")
+    led._con.execute("insert into job (id, envelope_id, created_at, source, depends_on, worst_case, state) "
+                     "values ('job-0f9e8d7c6b5a', 'e1', 2, 'submit', ?, 1, 'queued')", (json.dumps(["job-0a1b2c3d4e5f"]),))
+    known = report.known_values(_app_with(led), report.Setting(facility="delta", public=True))
+    d = report.draft(None, doing="submit_job", expected="job-0f9e8d7c6b5a starts after job-0a1b2c3d4e5f",
+                     happened="it never left the queue", known=known, recent=[])
+    assert "job-0a1b2c3d4e5f" in d.body
+
+
+# ---- the backstop, directly ------------------------------------------------------------------------------------------
+
+def test_backstop_shows_a_section_the_tracker_misreads_as_plain_text(fake_machine):
+    # a link destination's backtick: the trackers pair `…b) qz**mira** `` as a span; on GitHub it is text
+    d = _draft2("see [log](https://github.com/a`b) qz**mira** `c` ok")
+    happened = _happened(d)
+    assert report.PLAIN_NOTE in happened and "\n```\nsee [log](https://github.com/a`b) qz**mira** `c` ok\n```" in happened
+    assert "qzmira" not in _seen(d.body)
+    assert report.PLAIN_NOTE not in d.body.split("## What was expected")[1]   # only that section
+
+
+@pytest.mark.parametrize("markdown,shown,runs,raw", [
+    ("by qz**mira** here", "by qzmira here", ["by qz", "mira", " here"], []),   # emphasis joins the value
+    ("by qz<!-- -->mira", "by qzmira", ["by qz", "mira"], ["<!-- -->"]),       # a comment hides, joining it
+    ("<div>\nqz<b>m</b>ira\n</div>", "\nqzmira\n", ["\nqzmira\n"], ["<div>\nqz<b>m</b>ira\n</div>"]),
+    ("cc @<!-- -->x and `@y`", "cc @x and @y", ["cc @", "x and "], ["<!-- -->"]),   # code: no mention run
+    ("a [qz](u)mira", "a qzmira", ["a ", "qz", "mira"], []),                         # a link's text joins
+])
+def test_read_back_sees_what_a_reader_sees(markdown, shown, runs, raw):
+    got = report._read_back(markdown, [0])[0]
+    assert (got[0], got[1], got[2]) == ([shown], runs, raw)
+
+
+def _sections(*items: tuple[str, str]) -> list[tuple[str, str, str]]:
+    return [(head, body, body) for head, body in items]
+
+
+@pytest.mark.parametrize("markdown", [
+    "cc @fakeghuser please",                                  # a live mention
+    "see [l](https://github.com/a`b) qz**mira** `c` ok",      # a value joined where the tracker saw code
+    "see [l](https://github.com/a`b) <user> `c` ok",          # a placeholder GitHub drops as an HTML tag there
+])
+def test_backstop_shows_what_would_leak_as_plain_text(markdown):
+    out = report._finished(_sections(("A", markdown), ("B", "fine")), Scrubber(KNOWN_R2))
+    a, b = out.split("## B")
+    assert report.PLAIN_NOTE in a and "```\n" + markdown + "\n```" in a and report.PLAIN_NOTE not in b, out
+
+
+def test_backstop_fence_is_longer_than_any_backtick_run_in_the_section():
+    src = "cc @fakeghuser\n`````\nstill inside"
+    out = report._finished(_sections(("A", src)), Scrubber(KNOWN_R2))
+    assert "\n``````\n" + src + "\n``````" in out
+    assert MarkdownIt("commonmark").parse(out)[-1].type == "fence"        # one block to the end: nothing closed it
+
+
+def test_backstop_withholds_a_section_whose_plain_text_still_shows_a_value():
+    markdown = "see [l](https://github.com/a`b) qz**mira** `c` ok"
+    out = report._finished([("A", markdown, "by qzmira")], Scrubber(KNOWN_R2))   # a source the scrub missed
+    assert report.WITHHELD in out and "qzmira" not in out
+
+
+def test_backstop_leaves_ordinary_reports_as_markdown(fake_machine):
+    for happened in ("sbatch failed: Invalid account for qzmira",
+                     "run_shell rc=1:\n```\nKeyError: fake_alloc7\n```\nthen status said draining",
+                     "I ran `squeue -u qzmira` and saw job 9311111 *pending* for **2 hours**",
+                     "1. connect_facility\n2. ensure_endpoint_up\n   ```\n   no worker\n   ```\n3. run_shell hung"):
+        assert report.PLAIN_NOTE not in _draft2(happened).body, happened
