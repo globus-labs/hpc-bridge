@@ -75,8 +75,8 @@ installed plugin only when that version changes); git tags mark releases.
   summary line says "idle while billed now: can't tell (GPUs unread on 4 nodes)", or names them among the unknowns ("idle
   unknown: 1 node not sampled, GPUs unread on 2 nodes"), never "nothing idle while billed now". The dump's format is
   checked against Intel's docs and source (xpu-smi 1.2.44, 1.3.8, 2.4.1), not yet on a real node. The node program's
-  install command for the login shape grows to ~74.8 KB, so its spare-room cap `node_install.MAX_CMD_BYTES` goes
-  72 → 76 KiB (vault `Modules/node_install.md`); Linux's 128 KiB argument limit is still checked, about 11 KiB to spare.
+  install command for the login shape grows to ~75.1 KB, so its spare-room cap `node_install.MAX_CMD_BYTES` goes
+  72 → 75 KiB (vault `Modules/node_install.md`); Linux's 128 KiB argument limit is still checked, about 12 KiB to spare.
 
 ### Changed
 - **The spend yes is the conversation's, for every harness** (the user's ruling of 2026-12-20; vault `Planned/Agent
