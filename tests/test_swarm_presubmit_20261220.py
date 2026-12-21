@@ -46,6 +46,15 @@ Review round 1 of #413 (11–16 written failing first against e72ca7f8, the PR's
 15. A deadline that passes during a collect closes the swarm and says so, never "call again until" a time gone.
 16. A failure a retry cannot fix (the ceiling, the venv build) says what must change first; one that may clear says to
     call again, and to cancel if it fails the same way.
+
+Review round 2 of #413 (17–20 written failing first against 01a9725b, round 1's commit):
+17. N1: S5's cold_start twice in a row: neither answer says a retry will not fix it, nor to cancel — the login node
+    was busy, call again in a minute or two — and the third collect submits once (the second had said to cancel,
+    which uses up the user's sign-in on a transient).
+18. P1: a ledger that fails the release inside the cancel handler never replaces the cancel.
+19. The words are by cause: a login-channel failure at job.sh's write is never blamed on the facility; the install's
+    own failure quotes what it said, never "the venv must build" for every cause.
+20. The ceiling's words say another swarm's undecided hold cannot be cancelled and frees at its deadline.
 """
 from __future__ import annotations
 
@@ -82,17 +91,27 @@ def _held(sid: str) -> tuple[list[dict], list[dict]]:
 
 def _left_open(out, sid: str) -> None:
     """A failure before the qsub: refused `not_submitted`, the swarm open and claimable, nothing held, and the answer
-    says so — nothing reached the scheduler, call open_swarm(swarm_id) again, no new confirmation, cancel to give up."""
+    says so — nothing reached the scheduler, call open_swarm(swarm_id) again, no new confirmation. (Whether it says to
+    cancel depends on the cause: `_said_busy`, and test 16.)"""
     assert out.phase == "refused" and out.reason == "not_submitted", out
     assert out.swarm is not None and out.swarm.state == "open", out
     words = " ".join((out.notice or "").split())
     for said in ("Nothing was submitted", "nothing reached the scheduler", f'open_swarm(swarm_id="{sid}") again',
-                 "no new confirmation", f'cancel("{sid}")'):
+                 "no new confirmation"):
         assert said in words, (said, words)
     assert "The swarm is closed" not in words, words
     row = _ledger().swarm(sid)
     assert row["state"] == "open" and row["job_id"] is None and row["envelope_id"] is None, row
     assert _held(sid) == ([], []), _held(sid)
+
+
+def _said_busy(out, sid: str) -> None:
+    """No answer came (the login check unanswered, a timeout, a lost task): the login node was busy, call again in a
+    minute or two — never that a retry will not fix it, nor to cancel (review round 2 of #413, N1)."""
+    words = " ".join((out.notice or "").split())
+    assert "busy or still coming up" in words and "in a minute or two" in words, words
+    assert "will not fix it" not in words and "will not change this" not in words, words
+    assert f'cancel("{sid}")' not in words, words
 
 
 async def _submits_once(w, sid: str, signed: int, g) -> None:
@@ -132,6 +151,7 @@ async def test_the_install_coming_back_cold_start_keeps_the_confirmed_swarm_and_
     _left_open(out, sid)
     assert "the counterpart could not be laid down on the login node" in (out.notice or "")
     assert "cold_start" in (out.notice or "") and "21 s" in (out.notice or ""), out.notice   # the outcome's words
+    _said_busy(out, sid)
     assert _qsubs(w) == []
     assert any(r["id_token"] for r in _rows("swarm_confirm", swarm_id=sid))   # the confirmation is kept
     await _submits_once(w, sid, signed, g)
@@ -205,6 +225,13 @@ async def test_a_failure_before_the_qsub_leaves_the_swarm_open_and_the_retry_sub
     _fail_once(step, w, monkeypatch)
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     _left_open(out, sid)
+    words = " ".join((out.notice or "").split())
+    if step in ("job_sh_unanswered", "qsub_check_unanswered"):   # no answer: busy, call again in a minute or two
+        _said_busy(out, sid)
+    elif step == "venv_build":                                   # the install's own failure: what must change first
+        assert "A retry alone will not change this" in words and f'cancel("{sid}")' in words, words
+    else:                                                        # may clear, may not: again, then tell and cancel
+        assert "If it fails the same way again" in words and f'cancel("{sid}")' in words, words
     assert _qsubs(w) == [], _qsubs(w)
     await _submits_once(w, sid, signed, g)
 
@@ -608,11 +635,106 @@ async def test_a_failure_a_retry_cannot_fix_says_what_must_change_first(tmp_path
     _left_open(ceiling, sid)
     words = _words(ceiling)
     assert "A retry alone will not change this" in words and "close" in words and "cancel(" in words, words
+    assert "undecided hold cannot be cancelled" in words, words                # 20: another swarm's F2 hold
     monkeypatch.delenv("HPC_BRIDGE_ENVELOPE_MAX")
     (w.home / ".pypi_needs_proxy").write_text("")                              # the venv build fails
     import shutil
     shutil.rmtree(w.home / ".hpc-bridge" / "counterpart", ignore_errors=True)
     venv = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     _left_open(venv, sid)
-    assert "A retry alone will not change this" in _words(venv) and "venv" in _words(venv), venv.notice
+    assert "A retry alone will not change this" in _words(venv) and "the install must succeed" in _words(venv), \
+        venv.notice
     assert _qsubs(w) == []
+
+
+# ---- 17.–20. review round 2 of #413 ----------------------------------------------------------------------------------
+
+async def test_two_cold_starts_in_a_row_are_told_to_wait_never_to_cancel_and_the_third_collect_submits(tmp_path,
+                                                                                                       monkeypatch):
+    from hpc_bridge import swarm_sched
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    signed = len(g.sign_ins)
+    real = swarm_sched._login_shell
+    cold = [1, 1]
+
+    async def busy_login(app, cmd, session):   # the login worker still busy on the immediate retry
+        if INSTALL in cmd and cold:
+            cold.pop()
+            return _cold()
+        return await real(app, cmd, session)
+
+    monkeypatch.setattr(swarm_sched, "_login_shell", busy_login)
+    for _ in range(2):
+        out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+        _left_open(out, sid)
+        _said_busy(out, sid)
+    await _submits_once(w, sid, signed, g)                                     # and the retry did fix it
+
+
+async def test_a_ledger_that_fails_the_release_never_replaces_the_cancel(tmp_path, monkeypatch):
+    import asyncio
+    import sqlite3
+
+    from hpc_bridge import swarm_sched
+    from hpc_bridge.ledger import Ledger
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    real = swarm_sched._login_shell
+
+    async def cancelled(app, cmd, session):
+        if INSTALL in cmd:
+            raise asyncio.CancelledError()
+        return await real(app, cmd, session)
+
+    def locked(self, swarm_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(swarm_sched, "_login_shell", cancelled)
+    monkeypatch.setattr(Ledger, "release_swarm_submit", locked)
+    with pytest.raises(asyncio.CancelledError):                                # the cancel, never the ledger's error
+        await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert _qsubs(w) == []
+
+
+async def test_a_login_channel_failure_at_the_write_is_never_blamed_on_the_facility(tmp_path, monkeypatch):
+    from hpc_bridge import jobs
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    real = jobs._login
+    left = [1]
+
+    async def channel_fails(app, cmd):
+        if left and "job.sh" in cmd:
+            left.pop()
+            raise RuntimeError("Task failed to execute: the worker was lost")
+        return await real(app, cmd)
+
+    monkeypatch.setattr(jobs, "_login", channel_fails)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    _left_open(out, sid)
+    words = _words(out)
+    assert "login channel failed" in words, words
+    assert "full disk" not in words and "on the facility" not in words, words   # not the facility's
+    assert "If it fails the same way again" in words, words
+
+
+async def test_an_install_that_cannot_create_its_directory_quotes_that_never_a_venv_build(tmp_path, monkeypatch):
+    import shutil
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    shutil.rmtree(w.home / ".hpc-bridge", ignore_errors=True)
+    (w.home / ".hpc-bridge").write_text("a file where the directory goes")    # synthetic: the install cannot mkdir
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    _left_open(out, sid)
+    words = _words(out)
+    assert "cannot create" in words and "the install must succeed on the login node first" in words, words
+    assert "venv must build" not in words, words

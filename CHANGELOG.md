@@ -91,9 +91,12 @@ installed plugin only when that version changes); git tags mark releases.
   install presumed lost is let go of (its handle dropped), so the next collect sends it again rather than answering
   the same for ever; a collect its client cancels mid-submit (Esc, a per-call timeout: `CancelledError`) releases the
   claim before re-raising, where the loop had closed the swarm ("its job never reached the scheduler"); a deadline
-  that passes during the collect closes the swarm and says so; and a failure a retry cannot fix (the ceiling, the venv
-  build, a write the facility refused, no Globus login) says what must change first, others to call again — and to
-  cancel if it fails the same way.
+  that passes during the collect closes the swarm and says so. The answer's next step is by cause (review round 2):
+  no answer (the login check unanswered, a timeout, a lost worker or task) — the login node was busy or still coming
+  up, call again in a minute or two, never "cancel"; a failure a retry cannot fix (the ceiling — another swarm's
+  undecided hold frees only at its deadline —, the install's own failure, quoted, a write the facility refused, no
+  Globus login) — what must change first, or cancel; anything else — call again, and if it fails the same way, tell
+  the user and cancel. A ledger that fails the release while a cancel propagates never replaces the cancel.
 - **An undecided swarm submit keeps its worst case held until the sweep decides** (RV4's F2, the ledger review of
   2026-12-20; vault `Modules/swarm_sched.md`, `Modules/ledger.md`; proof `tests/test_swarm_presubmit_20261220.py`).
   Old → new: a qsub that answered no job id while no job of its name was listed closed the swarm with its job
