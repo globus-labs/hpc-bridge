@@ -43,10 +43,11 @@ SWARM_ARGV = ["--swarm", "swm-0123456789ab", "--job", "job-0123456789ab", "--nod
 
 # ---- (a), (b): the role ------------------------------------------------------------------------------------------------
 
-def test_the_roles_are_swarm_and_steward_and_a_missing_role_reads_as_swarm():
+def test_the_roles_are_swarm_steward_and_sampler_and_a_missing_role_reads_as_swarm():
     from hpc_bridge import counterpart
 
-    assert list(counterpart.ROLES) == ["swarm", "steward"]   # the steward: tests/test_steward_node.py
+    # the steward: tests/test_steward_node.py; the sampler (#395): tests/test_node_samplers_node.py
+    assert list(counterpart.ROLES) == ["swarm", "steward", "sampler"]
     assert counterpart.role_of(SWARM_ARGV) == ("swarm", SWARM_ARGV)                     # none named: swarm
     assert counterpart.role_of(["--role", "swarm", *SWARM_ARGV]) == ("swarm", SWARM_ARGV)
     assert counterpart.role_of([*SWARM_ARGV, "--role=swarm"]) == ("swarm", SWARM_ARGV)
@@ -62,7 +63,7 @@ def test_a_role_this_build_does_not_have_refuses_to_start_saying_so(capsys):
         counterpart.role_of(["--role", "telemetry", *SWARM_ARGV])
     assert got.value.code == 2
     err = capsys.readouterr().err
-    assert "no role 'telemetry' in this counterpart (its roles: swarm, steward): it does not start" in err, err
+    assert "no role 'telemetry' in this counterpart (its roles: swarm, steward, sampler): it does not start" in err, err
 
 
 def test_the_shipped_file_refuses_an_unknown_role_before_it_reads_anything(tmp_path):

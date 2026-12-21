@@ -6,6 +6,27 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Added
+- **A sampler on every node of a multi-node job, ended by the scheduler with the job** (#395, the user's direction of
+  2026-12-20: the baseline, by default, at every size; vault `Planned/Node telemetry.md` §1c, §7, `Modules/counterpart.md`,
+  `jobs.md`, `telemetry.md`, `docs/user/stewards.md`; proof `tests/test_node_samplers.py`,
+  `tests/test_node_samplers_node.py`, and on the fake cluster's Slurm and OpenPBS
+  `agentic/fakecluster/bin/node_samplers_cell.py`). Old → new: a 5-node job's steward sampled only the node its job
+  script runs on — "1 of 5 reporting", four rows "not sampled" for the job's whole life → its job.sh starts one
+  `counterpart.py --role sampler` on every node with the scheduler's own launcher, inside the job — Slurm's
+  `srun --overlap --ntasks-per-node=1` (a step that shares every resource, so the user's own `srun` starts at once),
+  PBS's `mpiexec --ppn 1` where it is Cray PALS's, else `pbsdsh` — never ssh or nohup. Each samples its node as the
+  steward does and pushes the same `sample` into the job's mailbox, its own agent per node, naming the steward it
+  stands beside (`lead`); the page counts it as that run's node ("5 of 5 reporting", each node's own flags). The one on
+  the job script's own node idles. The launcher is fixed per scheduler (the registry models no launcher). Its lifetime,
+  in layers: the scheduler's reaping; its launcher's death (PDEATHSIG); the payload's exit code, the steward's report,
+  the steward silent 5 minutes, or the walltime passed; otherwise idle, never gone early. For every multi-node job with
+  a steward placed that may carry a node process (the footprint rule); none with telemetry off or an older node program
+  installed, none on a Slurm older than 22.05 (whose `--overlap` could hold the user's own srun); `samplers.log` says
+  which. A steward's checkpoint never signals the launcher (its pid beside job.sh), and a sampler writes only to its
+  own log, never the job's output. The ledger's `job` table gains `node_samplers` (added on open). The node program
+  grew: `node_install.MAX_CMD_BYTES` 72 → 83 KiB (the install command with a proxy ~83.4 KB with the xpu-smi reader
+  and the counterpart fixes below; ~1.3 KiB to spare at the cap under Linux's 128 KiB argument). Campaign pool blocks
+  are one node each and swarms sample every node already; a session's multi-node block is a follow-up.
 - **One way to say which agent calls, across harnesses: swarms from Claude Code** (vault `Planned/Agent swarms.md`
   §5, `Modules/agents.md`, `display-mod.md`, `Reference/Plugin packaging.md`; proof `tests/test_agent_identity.py`,
   the display mod's tests; a live headless probe through the plugin, 2026-12-20). Old → new: only Antigravity's
@@ -76,9 +97,9 @@ installed plugin only when that version changes); git tags mark releases.
   summary line says "idle while billed now: can't tell (GPUs unread on 4 nodes)", or names them among the unknowns ("idle
   unknown: 1 node not sampled, GPUs unread on 2 nodes"), never "nothing idle while billed now". The dump's format is
   checked against Intel's docs and source (xpu-smi 1.2.44, 1.3.8, 2.4.1), not yet on a real node. The node program's
-  install command for the login shape grows to ~75.1 KB (~77.6 KB with the counterpart fixes below), so its
-  spare-room cap `node_install.MAX_CMD_BYTES` goes 72 → 77 KiB (vault `Modules/node_install.md`); Linux's 128 KiB
-  argument limit is still checked, about 9 KiB to spare.
+  install command for the login shape grows to ~75.1 KB (~83.4 KB with the sampler role above and the counterpart
+  fixes below), so its spare-room cap `node_install.MAX_CMD_BYTES` goes 72 → 83 KiB (vault `Modules/node_install.md`);
+  Linux's 128 KiB argument limit is still checked, about 1.3 KiB to spare at the cap.
 - **A facility can say where hpc-bridge's endpoint venv lives: `venv_dir`** (#324; vault `Concepts/Standing up the
   endpoint.md`, `Concepts/Facility catalog.md`, `Modules/facility-endpoint_venv.md`, `Modules/facility-remote.md`,
   `Reference/Configuration.md`, `Planned/Live facility testing.md`; proof `tests/test_venv_dir_324.py`). Old → new:
@@ -289,8 +310,8 @@ installed plugin only when that version changes); git tags mark releases.
   `https://` one is still read (a stop reaches its block); a cached facilities.json config is served without it,
   saying so. Once its dead-man switch (or deadline, or `end`) has stopped it, the lead ends within `SHUTDOWN_S` (20 s)
   even with the exchange down. The node program grew: the login install command's spare-room cap
-  (`node_install.MAX_CMD_BYTES`) 72 → 77 KiB (~77.6 KB with a proxy, the xpu-smi reader above included; one Linux
-  argument still has ~9 KiB to spare).
+  (`node_install.MAX_CMD_BYTES`) 72 → 83 KiB (~83.4 KB with a proxy, the sampler role and the xpu-smi reader above
+  included; one Linux argument still has ~1.3 KiB to spare at the cap).
 - **A swarm node's commands never outlive its counterpart** (finding 2; proof
   `tests/test_counterpart_exchange_blips.py`). Old → new: a Runtime that ended any way but its own stop (a refused
   credential, a mailbox gone, a loop that raised) left the node's commands running in their own sessions, with no

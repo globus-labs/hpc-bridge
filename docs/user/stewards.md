@@ -43,6 +43,15 @@ login or any other credential.
 - **One steward process, about 80 MB of memory,** started by the job's or block's own script beside your work. It is
   not one of your tasks and has no allocation of its own. Your jobs on the same node share one process; a block has its
   own. A block with less than 4 GB of memory gets none. The free login shape never has one.
+- **On a job of several nodes, one node sampler on every node** — about 80 MB on each of its other nodes; the one on
+  the node its script runs on only waits, as the steward samples that node —, started by the job's own script with the
+  scheduler's own launcher (Slurm's `srun --overlap`, from Slurm 22.05, which never takes resources your own steps
+  need — on an older Slurm none starts; PBS's `mpiexec` on Cray PALS systems, else `pbsdsh`), so the scheduler ends them
+  with the job. Each samples its node as the steward samples its own and sends the same `sample`, naming the job's
+  steward; it answers its status and nothing else, and writes only to its own log beside the job's script, never to
+  your job's output. A checkpoint signal reaches your command, never them. A job too small to carry the steward's
+  process gets none, and with telemetry off none starts. On Slurm they are a step of your job (`sacct` lists it as
+  `hpcb-samplers`, step 0). Each ends with your job, at the latest two minutes past its walltime.
 - It ends when its job ends, at the latest at the walltime. It never starts, holds or extends a job or a block.
 - It has no shell and runs nothing of yours. hpc-bridge can ask it three things: its status, to send its job a
   checkpoint signal, and to cancel its own job (what a stop already does through the scheduler).
@@ -63,8 +72,8 @@ the job has ended.
 - **With node telemetry, about once a minute,** a `sample` of numbers only (about 0.5 KB, plus about 50 bytes a GPU).
   In the words the node-health page and `hpc-bridge dashboard --help` use:
 
-> Each steward, and each node of a swarm, samples once a minute: its job's CPU use, CPUs, memory use, memory limit
-> and OOM kills (its cgroup); the node's CPU count and memory size; and the utilisation and memory of the job's own
+> Each steward, each other node of a multi-node job (its node sampler) and each node of a swarm samples once a
+> minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup); the node's CPU count and memory size; and the utilisation and memory of the job's own
 > GPUs, never another job's
 > (every GPU of a node the job holds whole; elsewhere none the scheduler does not name). The node's own CPU, load
 > and memory use go only where the job's cgroup cannot be read. Numbers only: no path, user name, process name or
@@ -88,6 +97,9 @@ shell for the agent that holds it): with node telemetry it sends the same `sampl
 swarm's own mailbox on the exchange, with two keys more — `swarm` (the swarm's id) and `node` (the node's index in the
 job) —; its id is that program's own, and its job label the swarm's job. It is turned off the same way (below).
 
+**A multi-node job's node samplers** send the same `sample` of their node into the job's own mailbox, with one key
+more — `lead`, the id of the job's steward it stands beside —; its id is the sampler's own, and its host its node's.
+
 **This is new:** with telemetry on, the exchange carries a per-minute record of how each of your jobs used its CPUs,
 memory and GPUs, linked there to your Globus identity. hpc-bridge reads it into its own state on your machine to draw
 the node-health page.
@@ -110,9 +122,11 @@ state on your machine only: it reaches no facility, and changes nothing.
   state, since when (your local time), its rate, its CPU and GPU now, its memory's peak in the window, a flag, and a
   small strip of the window where samples exist. A row opens the job's page: one sentence, a note on anything that
   matters, one chart (a row per node, a cell per minute), and the ids behind "Ids and the ledger's words".
-- **Not sampled** (an empty outlined row): no steward samples that node. A job's steward runs on the node its job
-  script starts on, so a 5-node job has one node sampled and four not. Not sampled is not idle: nothing is known of
-  those nodes, and the summary line says so ("idle unknown: 4 nodes not sampled") rather than "nothing idle".
+- **Not sampled** (an empty outlined row): nothing samples that node yet. A job's steward runs on the node its job
+  script starts on, and a node sampler on each of its other nodes, so a 5-node job reads "5 of 5 reporting" once they
+  are up (a job placed with no steward, or too small to carry one, has none). Not sampled is not idle: nothing is
+  known of those nodes, and the summary line says so ("idle unknown: 4 nodes not sampled") rather than "nothing
+  idle".
 - **A swarm** is one row named by its swarm ("Aurora · capacity · swarm swm-…"), "queued: 4 nodes requested" while its
   job waits. Its page lists every node of its job: its host, the worker holding it, its state (held, free, busy), its
   CPU and memory now and its flag; each node sampled has its own row in the chart.

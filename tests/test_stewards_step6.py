@@ -444,16 +444,16 @@ def test_what_a_shared_agent_said_is_kept_so_the_next_process_goes_on_as_the_sam
 
 
 def test_a_shared_agents_checkpoint_never_reaches_its_keeper(tmp_path, monkeypatch):
-    seen: list[tuple[int, int]] = []
-    monkeypatch.setattr(counterpart, "payload_targets", lambda parent, signum, me, tree, *a: seen.append((parent, me))
-                        or [])
+    seen: list[tuple[int, int, tuple[int, ...]]] = []
+    monkeypatch.setattr(counterpart, "payload_targets", lambda parent, signum, me, tree, *a, skip=(): seen.append(
+                        (parent, me, skip)) or [])
     p = _sleeper()
     try:
         st = _shared(tmp_path, p.pid, exclude=4242)
         st.act("checkpoint", {"sig": "USR1"})
-        assert seen == [(p.pid, 4242)]                                       # the payload under its job script, never
+        assert seen == [(p.pid, 4242, ())]                                   # the payload under its job script, never
     finally:                                                                 # its keeper (whose tree holds the process)
-        p.kill()
+        p.kill()                                                             # (no sampler launcher here: none skipped)
 
 
 def test_the_spool_requests_and_one_node_process_at_a_time(tmp_path, monkeypatch):
