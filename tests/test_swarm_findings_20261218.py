@@ -449,6 +449,69 @@ async def test_a_swarm_s_drain_never_ends_its_job_at_once_while_a_node_s_work_co
         _reset_all(w)
 
 
+async def test_a_draining_give_back_says_what_was_actually_sent(tmp_path, monkeypatch):
+    """Review round 2 of #405: the draining answer said "TERM, then a kill after the grace" for every draining
+    give-back — an abort sends no TERM, nor does a drain whose node read nothing running but whose reset left work it
+    could not read. It says what was sent."""
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    gate = threading.Event()
+    try:
+        sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+        _patient(monkeypatch)
+        a = await _assign(w, sid, "w1")
+        assert (await _on(w, W1, a.handle, "echo hi")).phase == "complete"
+        d, gate = _hung_work(tmp_path, w.exchange.by_node(a.node.node), monkeypatch)
+        out = await _as(w.app, W1, "cancel", id=a.handle, mode="abort")      # a reset, which cannot kill it
+        said = _flat(out.notice)
+        assert out.status == "draining" and "TERM" not in said, out
+        assert "work the node could not read in time is left, never killed blind" in said, said
+        b = await _assign(w, sid, "w2")
+        assert (await _on(w, W2, b.handle, "sleep 600")).phase == "running"
+        term = _flat((await _as(w.app, W2, "cancel", id=b.handle)).notice)   # a drain with a command running
+        assert "its commands got TERM, and what still runs after the grace" in term, term
+        shutil.rmtree(d)
+    finally:
+        gate.set()
+        _reset_all(w)
+
+
+async def test_a_lost_node_heard_again_is_free_only_with_nothing_of_it_running(tmp_path, monkeypatch):
+    """Review round 2 of #405 (pre-existing): a draining node — its holder gone, its command ignoring TERM — went
+    silent (`lost`), and when its counterpart answered again the renewal made it `free` (no holder), whatever ran
+    there: it was given to the next worker while the old command still ran, and the drained-node look, which only
+    looks at draining nodes, never ended it. Heard again, it is free only once nothing of it runs."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    try:
+        sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+        a = await _assign(w, sid, "w1")
+        idx = a.node.node
+        assert (await _on(w, W1, a.handle, "trap '' TERM; sleep 600")).phase == "running"
+        assert (await _as(w.app, W1, "cancel", id=a.handle)).status == "draining"
+
+        def node() -> dict:
+            return next(x for x in _ledger().swarm_nodes(sid) if x["idx"] == idx)
+
+        cp = w.exchange.by_node(idx)
+        w.exchange.dead.add(cp.id)                                            # silent: three renewals missed
+        w.clock.advance(swarm_nodes.SILENT_S + 1)
+        await swarm_nodes.tick(w.app)
+        assert node()["state"] == "lost", node()
+        w.exchange.dead.discard(cp.id)                                        # heard again
+        w.clock.advance(60)
+        await swarm_nodes.tick(w.app)
+        state, running = node()["state"], cp.work()[0]
+        assert state in ("draining", "free") and not (state == "free" and running), (node(), running)
+        for i in (2, 3, 4):                                                   # whoever gets the node gets it bare
+            if (await _assign(w, sid, f"w{i}")).node.node == idx:
+                assert cp.work()[0] == 0, cp.work()
+    finally:
+        _reset_all(w)
+
+
 def _settle(pred, s: float = 10.0) -> bool:
     end = time.time() + s
     while time.time() < end:

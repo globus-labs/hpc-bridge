@@ -1233,7 +1233,14 @@ async def test_a_ghost_never_reattaches_and_the_next_holder_starts_fresh(tmp_pat
     long = await _on(w, W1, h1, "export HPCB_MARK=w1; cd /tmp && sleep 300")
     assert long.phase == "running" and long.task_id and long.task_id.startswith(h1 + "."), long
     rel = await _as(w.app, COORD, "cancel", id=h1, mode="abort")
-    assert rel.status == "down", rel
+    # `down`; or `draining` when the reset's count still saw the killed sleep (not yet reaped: the safe side, review
+    # round 2 of #405) — then the drained-node look frees the node once nothing of it runs
+    assert rel.status in ("down", "draining"), rel
+    if rel.status == "draining":
+        from hpc_bridge import counterpart, swarm_nodes
+
+        w.clock.advance(counterpart.GRACE_S + 1)
+        await swarm_nodes.tick(w.app)
     ghost = await _on(w, W1, h1, "echo back")                                  # the App resumed the conversation
     assert ghost.phase == "refused" and ghost.reason == "node_released" and "coordinator" in (ghost.notice or "")
     old = await _as(w.app, W1, "poll_task", task_id=long.task_id)
