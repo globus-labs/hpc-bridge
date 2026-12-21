@@ -13,6 +13,8 @@ process. A build the filesystem refused for want of room names the setting. Writ
 from __future__ import annotations
 
 import copy
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -28,7 +30,10 @@ from hpc_bridge.facility.remote import profile_from_catalog_entry
 from hpc_bridge.models import FacilityDetails
 from hpc_bridge.profile import Profile
 from tests.fakes import MEP_UUID, FakeFacility
+from tests.test_endpoint_venv_build import PIN as _PIN
+from tests.test_endpoint_venv_build import PY as _PY
 from tests.test_endpoint_venv_build import Remote, _ensure
+from tests.test_endpoint_venv_build import _mv as _build_mv
 
 SEEDS = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge" / "catalog" / "seed"
 LIVE = Path(__file__).resolve().parents[1] / "live" / "facilities.yaml"
@@ -201,23 +206,50 @@ def test_an_unsafe_details_venv_dir_is_refused_before_anything_starts():
 
 # ---- a build the filesystem had no room for names the setting ---------------------------------------------------------
 
-@pytest.mark.parametrize("said", [
-    "error: failed to create directory `/home/u/hpc-bridge/gce-venv-endpoint-4.18.0-py3.13.build.x/lib/python3.13/"
-    "site-packages/filelock-4.5.1.dist-info`: Disk quota exceeded (os error 122)",
-    "error: Failed to write to /home/u/hpc-bridge/x.build: No space left on device (os error 28)",
-    "error: failed to create directory `/home/u/hpc-bridge/x.build`: Read-only file system (os error 30)",
-])
-async def test_a_build_with_no_room_names_venv_dir(said):
+_KEY = _build_mv().key   # /home/u/hpc-bridge/gce-venv-endpoint-<pin>-py<this python>
+_NO_ROOM_SAID = {        # how uv says it, per kind; `{at}` is the directory it could not write
+    "quota": "error: failed to create directory `{at}/lib/python3.13/site-packages/filelock-4.5.1.dist-info`: Disk "
+             "quota exceeded (os error 122)",
+    "full": "error: Failed to write to {at}/bin/python: No space left on device (os error 28)",
+    "read-only": "error: failed to create directory `{at}/lib`: Read-only file system (os error 30)",
+}
+
+
+async def _no_room(kind: str, at: str, mv: ev.ManagedVenv | None = None) -> ev.EndpointVenvError:
+    said = _NO_ROOM_SAID[kind].format(at=at)
     r = Remote("missing", build_rc=2, build_err="Resolved 41 packages in 2.1s\n" + said + "\n")
     with pytest.raises(ev.EndpointVenvError) as got:
-        await _ensure(r)
+        await _ensure(r, mv)
     msg = str(got.value)
     assert said.split(": ", 1)[1][:30] in msg                         # what the node said, as before
-    assert "/home/u/hpc-bridge cannot take it" in msg and "file-count quota" in msg
-    assert "venv_dir in connect_facility's details=" in msg and "compute.venv_dir" in msg
-    assert "HPC_BRIDGE_REMOTE_VENV=<dir>/gce-venv" in msg and msg.count("connect_facility again") == 1
-    assert "Fix that" not in msg and "Nothing was started or billed." in msg
+    assert "Fix that" not in msg and "Nothing was started or billed." in msg and msg.count("connect_facility again") == 1
     assert not isinstance(got.value, ConfigStepFailed)                 # the node's, not the config's: it is kept
+    return got.value
+
+
+@pytest.mark.parametrize("kind", ["quota", "full"])
+async def test_a_build_with_no_room_in_its_own_directory_names_venv_dir(kind):
+    msg = str(await _no_room(kind, f"{_KEY}.build.0123abcd"))
+    assert "/home/u/hpc-bridge has no room for it" in msg and "file-count quota" in msg
+    assert "venv_dir in connect_facility's details=" in msg and "compute.venv_dir" in msg
+    assert "HPC_BRIDGE_REMOTE_VENV=<dir>/gce-venv" in msg and ", one with room" in msg
+
+
+async def test_a_read_only_build_directory_is_not_called_a_size_problem():
+    msg = str(await _no_room("read-only", f"{_KEY}.build.0123abcd"))
+    assert "/home/u/hpc-bridge is on a read-only filesystem" in msg and "venv_dir" in msg
+    assert "quota" not in msg.split("(os error 30)")[1] and "room" not in msg   # nothing about size
+
+
+@pytest.mark.parametrize("kind", ["quota", "full", "read-only"])
+async def test_no_room_elsewhere_never_sends_the_user_round_to_venv_dir_again(kind):
+    # review of #410, F1: with the venv on scratch, a full HOME — uv's own Python under ~/.local/share/uv — said
+    # "/scratch/alice/hpc-bridge cannot take it … set venv_dir", which the user had already done
+    mv = ev.managed_venv(ev.short_env_setup("/scratch/alice/hpc-bridge/gce-venv", python=_PY, gce=_PIN))
+    msg = str(await _no_room(kind, "/home/alice/.local/share/uv/python/cpython-3.13-linux-x86_64-gnu", mv))
+    assert "/scratch/alice/hpc-bridge has no room" not in msg and "read-only filesystem. Put" not in msg
+    assert "so moving the venv (venv_dir) would not help" in msg and "venv_dir in connect_facility" not in msg
+    assert ("earlier `.failed.*` builds" in msg) is (kind != "read-only")
 
 
 async def test_a_build_that_failed_otherwise_still_says_fix_that():
@@ -225,6 +257,55 @@ async def test_a_build_that_failed_otherwise_still_says_fix_that():
     with pytest.raises(ev.EndpointVenvError, match="Fix that, then connect_facility again") as got:
         await _ensure(r)
     assert "venv_dir" not in str(got.value)
+
+
+# ---- review of #410: a name that only starts with USER, and globs ----------------------------------------------------
+
+@pytest.mark.parametrize("venv_dir", ["/scratch/$USERNAME/hpc-bridge", "/scratch/$USER_x/hpc-bridge",
+                                      "/scratch/a*b", "/scratch/[ab]", "/scratch/a?b", "/scratch/a!b"])
+def test_another_variable_or_a_glob_in_venv_dir_is_refused(venv_dir):
+    # F2: `$USERNAME` was rewritten to `<login>NAME`; F3: a glob passed, and teardown's search re-globbed it
+    assert ev.venv_dir_problem(venv_dir) is not None
+    with pytest.raises(ValidationError, match="venv_dir"):
+        _entry(venv_dir=venv_dir)
+
+
+def test_only_user_itself_is_the_login_name_everywhere_a_template_is_resolved():
+    # F2 on main too: scratch_root and env_setup went through the same rewrite, so `$USERNAME` became `aliceNAME`
+    entry = CatalogEntry.model_validate({**_ssh_raw(), "compute": {
+        **_ssh_raw()["compute"], "env_setup": "export A=$USERNAME B=$USER C=${USER} D={user} E=$USER_x; " + LINE,
+        "scratch_root": "/scratch/$USERNAME/$USER/.hpc-bridge"}})
+    prof = profile_from_catalog_entry(entry, user="alice", account="")
+    assert prof.env_setup.startswith("export A=$USERNAME B=alice C=alice D=alice E=$USER_x; ")
+    assert prof.scratch_root == "/scratch/$USERNAME/alice/.hpc-bridge"
+    assert ev.with_user("$USER/$USER", "alice") == "alice/alice" and ev.with_user("$USERS", "alice") == "$USERS"
+
+
+def _cli(path: str, rc: int) -> None:
+    """A stub globus-compute-endpoint that exits `rc`: a wrapper script in tmp, never a link to a real binary."""
+    os.makedirs(f"{path}/bin", exist_ok=True)
+    with open(f"{path}/bin/globus-compute-endpoint", "w") as f:
+        f.write(f"#!/bin/sh\nexit {rc}\n")
+    os.chmod(f"{path}/bin/globus-compute-endpoint", 0o755)
+
+
+def test_teardowns_search_never_globs_into_another_directorys_venv(tmp_path):
+    # F3, and its variant on main: HPC_BRIDGE_REMOTE_VENV may still hold a glob (`safe_base` admits one), and the
+    # search split `find`'s output unquoted — `<tmp>/a*b/…` also matched `<tmp>/aXb/…`, whose CLI the teardown ran
+    mv = ev.managed_venv(ev.short_env_setup(f"{tmp_path}/a*b/gce-venv", python=_PY, gce=_PIN))
+    assert mv is not None
+    older = f"{mv.base}-endpoint-0.0.1-py{_PY}"
+    _cli(mv.key, 1)
+    _cli(older, 1)
+    _cli(older.replace("/a*b/", "/aXb/"), 0)    # another directory's venv, which works
+    (tmp_path / "home").mkdir()
+    out = subprocess.run(["bash", "-c", ev.find_script(mv, (ev.HOME_VENV,))], capture_output=True, text=True,
+                         env={"HOME": str(tmp_path / "home"), "PATH": "/usr/bin:/bin"}, check=False).stdout
+    assert "/aXb/" not in out and "HPCB_CLI=" not in out, out
+    _cli(older, 0)                               # its own older venv, which works now: found, as before
+    out = subprocess.run(["bash", "-c", ev.find_script(mv, (ev.HOME_VENV,))], capture_output=True, text=True,
+                         env={"HOME": str(tmp_path / "home"), "PATH": "/usr/bin:/bin"}, check=False).stdout
+    assert f"HPCB_CLI={older}" in out, out
 
 
 # ---- the live runner: a brought cluster's details may say where its venv goes -----------------------------------------

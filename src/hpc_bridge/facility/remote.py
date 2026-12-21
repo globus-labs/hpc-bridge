@@ -46,13 +46,13 @@ from . import endpoint_venv
 from .base import EndpointHandle, endpoint_metadata, said_end, step_error
 from .endpoint_venv import (
     DEFAULT_REMOTE_VENV,
-    USER_TOKENS,
     managed_venv,
     migrate_env_setup,
     safe_base,
     shell_path,
     spelled_as_default,
     venv_in,
+    with_user,
 )
 
 # A Globus endpoint UUID — scopes the per-UEP pidfile-cleanup glob to one endpoint, and refuses to
@@ -687,9 +687,8 @@ def profile_from_catalog_entry(
         # Accept the plugin template ({user}) AND the natural shell idiom ($USER/${USER}) —
         # a BYO facility's scratch_root is embedded in the session shim *single-quoted*, so the
         # remote shell never expands $USER; we must resolve it here or `mkdir` hits a literal $USER.
-        for tok in USER_TOKENS:
-            template = template.replace(tok, user)
-        return template
+        # `$USERNAME` (any name that only starts with USER) is another variable: left as it is (review of #410, F2).
+        return with_user(template, user)
 
     # the venv's place: HPC_BRIDGE_REMOTE_VENV for this process, else the route's own venv_dir (#324), else the default
     own = entry.compute.venv_dir

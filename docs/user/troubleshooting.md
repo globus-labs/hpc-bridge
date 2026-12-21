@@ -56,8 +56,10 @@ when it is missing or broken. This time the build failed; the message ends with 
 network to PyPI (or to astral.sh when `uv` is being installed), a full home quota, or a home directory hpc-bridge
 cannot write to (`Permission denied` creating `$HOME/hpc-bridge`, the default place: set `HPC_BRIDGE_REMOTE_VENV` to a
 path you can write). When the filesystem had no room for it ("Disk quota exceeded", "No space left on device",
-"Read-only file system"), the message says so and names `venv_dir`: the environment is thousands of files, more than a
-home directory with a file-count quota allows (TAMU ACES allows 10,000). For a cluster you bring, give `venv_dir` with
+"Read-only file system") where the environment is built, the message says so and names `venv_dir`: the environment is
+thousands of files, more than a home directory with a file-count quota allows (TAMU ACES allows 10,000). When the
+write that failed was somewhere else (`uv` keeps the Python it downloads under `~/.local/share/uv`, in your home), the
+message says moving the environment would not help: make room there. For a cluster you bring, give `venv_dir` with
 its settings, a directory on a larger filesystem the compute nodes also see, such as your scratch space
 (`/scratch/{user}/hpc-bridge`); on a registry facility, `HPC_BRIDGE_REMOTE_VENV=<that directory>/gce-venv`. Remove
 the failed build (`<path>.failed.<time>`) to give the quota back. The message says where the failed build is kept (`<path>.failed.<time>`), if anything
