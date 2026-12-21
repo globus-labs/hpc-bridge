@@ -79,8 +79,12 @@ installed plugin only when that version changes); git tags mark releases.
   env_setup's `$USERNAME` is left for the shell; an SSH route's scratch_root with any other `$VAR` (`$SCRATCH`,
   `$USERNAME`), which the session shell quotes literal — a directory named after the variable — is refused where a
   configuration enters: details=, the ingest, and a facilities.json record, which is offered back for the user to spell
-  the root out (no probe). An entry read back from the ledger is not checked, so a stop still reaches a block an
-  older plugin recorded with such a root. Teardown's search split `find`'s output with globbing on, so a `*` in a base's directory
+  the root out (no probe; the notice gives the `echo` that shows it). An entry read back from the ledger is not
+  checked, so a stop still reaches a block an older plugin recorded with such a root. A correction confirmed from such
+  an offer replaces the record once it comes up, on an endpoint already online too: before, a reuse never replaced a
+  stored record, so the offer came back in every new session — and the same held on main for a record offered back
+  for a refused scheduler_options line, now fixed with it (`connect._reuse_runs` counts a record the cache rung refuses
+  as absent; a reuse is still cached only when the endpoint runs these details' env_setup). Teardown's search split `find`'s output with globbing on, so a `*` in a base's directory
   (`HPC_BRIDGE_REMOTE_VENV`) could run another directory's CLI → it runs with `set -f` (a glob in that variable's
   last part, which `find -name` reads as a pattern, is unchanged).
 

@@ -375,9 +375,68 @@ async def test_a_cached_record_with_such_a_scratch_root_is_offered_back_not_prob
     assert offer.proposed_details.scratch_root == "$SCRATCH/.hpc-bridge" and app.proposed_drafts["byo"] is not None
     assert "no longer accepted as it is: scratch_root '$SCRATCH/.hpc-bridge' uses a variable" in offer.notice
     assert "with scratch_root spelled out" in offer.notice and "Nothing was started." in offer.notice
+    assert "(they can run `echo $SCRATCH/.hpc-bridge` on the login node, in their own terminal" in offer.notice
     fixed = offer.proposed_details.model_copy(update={"env_setup": None, "scratch_root": "/scratch/{user}/.hpc-bridge"})
     up = await server._connect_facility(app, "byo", details=fixed)
     assert up.phase == "needs_account" and w.brought_up == [GOOD]
+
+
+_EID = "00000000-0000-4000-8000-000000000410"   # synthetic
+
+
+def _reused_endpoint(w, *, runs_it: bool = True):
+    """warmth._provision finding our endpoint for the host already online (a returning user's, the usual case): reused,
+    and — as `adopt_endpoint` reads it from the endpoint's published template — its own worker_init, which is this
+    config's env_setup when `runs_it`, else another (the "started with a different env_setup" note)."""
+    async def provision(app, shape, **kw):
+        w.brought_up.append(app.facility.env_setup)
+        app.state.endpoint_id, app.state.reused = _EID, True
+        app.facility.endpoint_worker_init = app.facility.env_setup if runs_it else "module load other"
+        app.facility.worker_init_note = "" if runs_it else "started with a different env_setup"
+        return "warm"
+    return provision
+
+
+@pytest.mark.parametrize("refused", ["scratch_root", "scheduler_options"])
+async def test_a_correction_proven_on_a_reused_endpoint_replaces_the_offered_record(monkeypatch, refused):
+    # round 4, R4-F1: the correction came up on the endpoint already online, `_reuse_runs` saw the refused record still
+    # stored and kept it, so every new session was offered it again. The scheduler_options twin was on main.
+    from hpc_bridge import server, warmth
+    from tests.test_failed_details import GOOD, HOST, World, _app
+
+    w = World(monkeypatch)
+    monkeypatch.setattr(warmth, "_provision", _reused_endpoint(w))
+    bad = ({"scratch_root": "$SCRATCH/.hpc-bridge"} if refused == "scratch_root"
+           else {"scheduler": "slurm", "scheduler_options": "#SBATCH -A someacct"})
+    binding._facility_store().put(HOST, {**_details(ssh_host=HOST, env_setup=GOOD).model_dump(mode="json"), **bad})
+    app = _app()
+    offer = await server._connect_facility(app, "byo", ssh_host=HOST)
+    assert offer.phase == "proposed_facility_details" and "no longer accepted" in offer.notice
+    fixed = offer.proposed_details.model_copy(update={"env_setup": None, "scratch_root": "/scratch/{user}/.hpc-bridge"})
+    up = await server._connect_facility(app, "byo", details=fixed)
+    assert up.phase == "needs_account" and w.brought_up == [GOOD] and app.state.reused
+    stored = binding._facility_store().get(HOST)
+    assert stored["scratch_root"] == "/scratch/{user}/.hpc-bridge" and not stored.get("scheduler_options")
+    # a new session: the corrected record serves, with no offer and no probe
+    again = await server._connect_facility(_app(), "byo", ssh_host=HOST)
+    assert again.phase == "needs_account" and w.probed == [], again.notice
+
+
+async def test_a_reused_endpoint_that_runs_another_env_setup_still_caches_nothing(monkeypatch):
+    # the guard round 4's fix keeps: with the refused record counted as absent, a reuse is cached only when the endpoint
+    # is known to run these details (its own worker_init is their env_setup) — never an unproven config
+    from hpc_bridge import server, warmth
+    from tests.test_failed_details import GOOD, HOST, World, _app
+
+    w = World(monkeypatch)
+    monkeypatch.setattr(warmth, "_provision", _reused_endpoint(w, runs_it=False))
+    binding._facility_store().put(HOST, {**_details(ssh_host=HOST, env_setup=GOOD).model_dump(mode="json"),
+                                         "scratch_root": "$SCRATCH/.hpc-bridge"})
+    app = _app()
+    offer = await server._connect_facility(app, "byo", ssh_host=HOST)
+    fixed = offer.proposed_details.model_copy(update={"env_setup": None, "scratch_root": "/scratch/{user}/.hpc-bridge"})
+    assert (await server._connect_facility(app, "byo", details=fixed)).phase == "needs_account"
+    assert binding._facility_store().get(HOST)["scratch_root"] == "$SCRATCH/.hpc-bridge"
 
 
 def test_a_colon_in_venv_dir_is_refused_it_would_split_the_lines_path(tmp_path):
