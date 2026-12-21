@@ -559,9 +559,11 @@ async def test_a_5xx_never_puts_the_credential_in_a_swarm_counterparts_log(tmp_p
     try:
         home, job = _home(tmp_path, url, {"RETRIES = 6 ": "RETRIES = 0 "})
         _credential(home, VALUE)
+        # a swarm's lead registers on while the exchange's answer may pass, until its dead-man time (RV2 finding 1):
+        # 5 s here, so it gives up within the test's bound
         argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
                 "--swarm", "swm-0123456789ab", "--job", "job-5xx", "--node", "0", "--dir", str(job),
-                "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--native", "9156633", "--lead"]
+                "--dead-man-s", "5", "--deadline", str(int(time.time()) + 600), "--native", "9156633", "--lead"]
         proc = subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
                                 stdout=(tmp_path / "steward.log").open("w"), stderr=subprocess.STDOUT, cwd=str(job))
         await _until(lambda: proc.poll() is not None, s=60, what="the counterpart did not stop")

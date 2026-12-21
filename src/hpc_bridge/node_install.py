@@ -92,12 +92,13 @@ def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
 
 
 # what install_cmd may return for the login shape: base64 again in session_shell (x4/3) plus its wrappers (16 KiB is
-# ample) must stay under Linux's 128 KiB for one argument (MAX_ARG_STRLEN): 75 KiB gives 100 + 16 = 116 KiB, 12 KiB
+# ample) must stay under Linux's 128 KiB for one argument (MAX_ARG_STRLEN): 77 KiB gives ~103 + 16 = ~119 KiB, ~9 KiB
 # to spare (tests/test_node_roles.py checks both). It was 64 KiB until steward hardening's review round 1, whose venv
 # switch and pinned imports took the login command with a proxy to ~66.2 KB; 72 KiB until the xpu-smi reader (Intel
-# GPUs, 2026-12-20) took it to ~75.1 KB (75,061 B). (A compute node's command, python=True, goes as a function task's
-# argument, counterpart.lay_down, written to a file: no argument limit applies to it.)
-MAX_CMD_BYTES = 75 * 1024
+# GPUs) and RV2's counterpart fixes (the swarm role's outage tolerance; both 2026-12-20) took it to ~77.6 KB (77,637 B;
+# the smallest whole KiB with 1 KiB above it, the train of 2026-12-21). (A compute node's command, python=True, goes as
+# a function task's argument, counterpart.lay_down, written to a file: no argument limit applies to it.)
+MAX_CMD_BYTES = 77 * 1024
 # the facility home's counterpart.py's sha256 into `h` (GNU sha256sum, else BSD shasum; empty when there is none)
 _SHA_OF_CP = ('h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) '
               '| cut -c1-64)')

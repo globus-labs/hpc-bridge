@@ -57,7 +57,15 @@ from .facility.remote import (
     same_login,
 )
 from .lifecycle import EndpointState, ProvisionResult, ensure_warm
-from .models import ROUTES, BlockTerms, ConnectFacilityResult, FacilityDetails, SpendUnit, validate_host
+from .models import (
+    ROUTES,
+    BlockTerms,
+    ConnectFacilityResult,
+    FacilityDetails,
+    SpendUnit,
+    node_proxy_problem,
+    validate_host,
+)
 from .notices.connect import (
     _choose_route_result,
     _directive_note,
@@ -749,6 +757,9 @@ def _details_entry(app: AppCtx, facility: str, details: FacilityDetails) -> _Res
         draft = app.proposed_drafts.get(facility)
         if draft is not None and draft.partitions and draft.ssh_host == details.ssh_host:
             details = details.model_copy(update={"partitions": draft.partitions})
+    if (why := node_proxy_problem(details.node_proxy)) is not None:   # where a node_proxy enters (never on a read)
+        return ConnectFacilityResult(phase="failed", facility=facility,
+                                     notice=f"invalid facility details: {why}. Nothing was started.")
     try:
         # scheduler_options as the submit script carries them (a bare "-l …" gets the scheduler's prefix), said back
         details, rewrites = binding._directive_details(details)
@@ -834,6 +845,13 @@ async def _ladder_entry(
             # a record whose host is not the host it is filed under must never redirect the bootstrap (C-5)
             cached = None
         if cached is not None:
+            proxy_note = ""
+            if node_proxy_problem(cached.get("node_proxy")) is not None:   # an earlier plugin took an https:// one,
+                # which the node agent ignored (it connected direct): served without it, saying so, never re-probed
+                proxy_note = (f"the cached configuration's node_proxy {cached['node_proxy']!r} is left out: an "
+                              "https:// proxy was never used (the node agent connects direct); give an http:// one "
+                              "with details= if the nodes need it. ")
+                cached = {**cached, "node_proxy": None}
             try:
                 cached_details, rewrites = binding._directive_details(FacilityDetails(**cached))
                 entry = binding._entry_from_written(facility, cached_details)
@@ -841,7 +859,7 @@ async def _ladder_entry(
                 app.session_facilities[facility] = entry
                 app.from_cache[facility] = host
                 session_scoped = True
-                directive_note = _directive_note(rewrites)  # a bare option cached by an earlier plugin
+                directive_note = _directive_note(rewrites) + proxy_note  # a bare option cached by an earlier plugin
                 if directive_note:
                     app.directive_notes[facility] = directive_note
             except binding.SchedulerOptionsError:  # cached before such lines were refused: offered back, without

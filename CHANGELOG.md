@@ -76,8 +76,9 @@ installed plugin only when that version changes); git tags mark releases.
   summary line says "idle while billed now: can't tell (GPUs unread on 4 nodes)", or names them among the unknowns ("idle
   unknown: 1 node not sampled, GPUs unread on 2 nodes"), never "nothing idle while billed now". The dump's format is
   checked against Intel's docs and source (xpu-smi 1.2.44, 1.3.8, 2.4.1), not yet on a real node. The node program's
-  install command for the login shape grows to ~75.1 KB, so its spare-room cap `node_install.MAX_CMD_BYTES` goes
-  72 → 75 KiB (vault `Modules/node_install.md`); Linux's 128 KiB argument limit is still checked, about 12 KiB to spare.
+  install command for the login shape grows to ~75.1 KB (~77.6 KB with the counterpart fixes below), so its
+  spare-room cap `node_install.MAX_CMD_BYTES` goes 72 → 77 KiB (vault `Modules/node_install.md`); Linux's 128 KiB
+  argument limit is still checked, about 9 KiB to spare.
 - **A facility can say where hpc-bridge's endpoint venv lives: `venv_dir`** (#324; vault `Concepts/Standing up the
   endpoint.md`, `Concepts/Facility catalog.md`, `Modules/facility-endpoint_venv.md`, `Modules/facility-remote.md`,
   `Reference/Configuration.md`, `Planned/Live facility testing.md`; proof `tests/test_venv_dir_324.py`). Old → new:
@@ -268,6 +269,43 @@ installed plugin only when that version changes); git tags mark releases.
   main, for a follow-up: an unknown value split by markup; Unicode lookalikes (fullwidth, combining marks); a host
   label ending `-<digits>` read as a PBS job id (`fakegpu-<job-id>`). An `@` after a non-ASCII letter (`café@x`) is
   defused now, as GitHub's own pattern reads it.
+- **An exchange blip never ends a swarm: its dead-man switch does** (RV2's review of the node counterpart, finding 1;
+  vault `Modules/counterpart.md`, `Planned/Agent swarms.md` D19; proof `tests/test_counterpart_exchange_blips.py`).
+  Old → new: the swarm role's exchange client had Academy's defaults (one retry of each request, one registration
+  try), and its listen guard let every failure to open the stream through, so two 503s a second apart at one of the
+  stream's reopenings (one a minute, ~2800 over a 47 h swarm) — or a few seconds of connections refused — ended the
+  lead, and the billed job with it; a lead whose job started during such a blip exited at once → the steward's
+  tolerance (`RETRIES` 6, `REGISTER_TRIES` 3), registration — and the Runtime's start, its one exchange call — that
+  goes on while the failure may pass until the node's dead-man time from its start or the swarm's deadline, whichever
+  is first (no new attempt starts after it; one under way may finish first, bounded by Academy's own retries — about
+  a minute, minutes against an exchange that never answers — and with the node never up, nothing runs meanwhile),
+  and a listen stream opened again after `REOPEN_S` (10 s), with no count, when Academy's retries were spent on a
+  reason that may pass (`transient`: a connection refused, lost or timed out, a 429 or a 5xx; `guard_listen(reopen=
+  True)`, the swarm role's only). A credential refused (401, 403), a certificate refused or a mailbox gone (404)
+  still ends it (a certificate refused now ends a running swarm too: a wrong certificate served for minutes during a
+  deploy is not waited out); the steward and hpc-bridge's own client are unchanged. A new `node_proxy` is `http://`
+  only (`models.node_proxy_problem`, at details= and the registry's ingest): the node agent's client ignores an HTTPS
+  proxy, so its nodes would wait out the dead-man time unreachable. A record an earlier plugin stored with an
+  `https://` one is still read (a stop reaches its block); a cached facilities.json config is served without it,
+  saying so. Once its dead-man switch (or deadline, or `end`) has stopped it, the lead ends within `SHUTDOWN_S` (20 s)
+  even with the exchange down. The node program grew: the login install command's spare-room cap
+  (`node_install.MAX_CMD_BYTES`) 72 → 77 KiB (~77.6 KB with a proxy, the xpu-smi reader above included; one Linux
+  argument still has ~9 KiB to spare).
+- **A swarm node's commands never outlive its counterpart** (finding 2; proof
+  `tests/test_counterpart_exchange_blips.py`). Old → new: a Runtime that ended any way but its own stop (a refused
+  credential, a mailbox gone, a loop that raised) left the node's commands running in their own sessions, with no
+  lease, no counterpart and no trace → its end is the dead-man switch's, at once (`Node.stop_now`): its commands, and
+  what they detached, killed.
+- **The swarm node's shell, hardened** (findings 3–7; proof `tests/test_counterpart_node_review.py`, also run in the
+  Linux node image). Old → new: a command's `set -x` traced the wrapper's env-saving loop into its own output — every
+  exported variable's name and value, burying the command's output — and `set -a` saved the wrapper's `__hpcb_rc` into
+  the session → the persist step runs in a known shell state (`set +xeuaC`, IFS, nocasematch), as run_shell's does; on
+  PBS's ssh-launched nodes every command started with HUP, INT and QUIT ignored (`nohup … &`) → the counterpart
+  catches them with a handler that does nothing (`catch_hangups`), so its commands start with the defaults; a reset's
+  answer counted the processes it had just killed as work left (2–12 of 40), so a give-back read `left` → the count
+  settles first (`SETTLE_S`, 2 s at most); a run the node could not start (home full, fork failing) raised out of
+  `act` and read as "may or may not have run" → refused, "(nothing was started)"; the tail was the last 8000 bytes →
+  the last `TAIL_CHARS` characters, never a split character.
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node
   telemetry.md` §1, §3, §7). Old → new: the sampler asked only `nvidia-smi`, so a node with GPUs and none of it —
   Aurora's six Intel GPUs a node — read "no GPUs", and "CPU idle while billed" took them for quiet: a job keeping its

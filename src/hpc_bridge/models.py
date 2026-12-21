@@ -1310,17 +1310,32 @@ def validate_host(v: str) -> str:
     return v
 
 
-# a facility's proxy for its compute nodes' outbound traffic (swarm phase 3, A8): http(s)://host[:port], nothing else
+# a facility's proxy for its compute nodes' outbound traffic (swarm phase 3, A8): its form, http:// or https://
+# host[:port] and nothing else, on every read; a new one http:// only (`node_proxy_problem`)
 SAFE_PROXY = re.compile(r"^https?://[A-Za-z0-9][A-Za-z0-9.-]{0,252}(:[0-9]{1,5})?/?$")
 
 
 def validate_node_proxy(v: str | None) -> str | None:
+    """The form check, on every read (a stored record an earlier plugin wrote with an https:// proxy stays readable,
+    so a stop can reach its block): http:// or https://host[:port]. A NEW one must also pass `node_proxy_problem`."""
     if v is None or not str(v).strip():
         return None
     v = str(v).strip()
     if not SAFE_PROXY.match(v):
-        raise ValueError(f"invalid node_proxy {v!r}: http://host:port or https://host:port only")
+        raise ValueError(f"invalid node_proxy {v!r}: http://host:port only")
     return v
+
+
+def node_proxy_problem(v: str | None) -> str | None:
+    """Why a node_proxy given NOW is refused, or None: an https:// one. The node agent's client (aiohttp) ignores an
+    HTTPS proxy set in its environment and connects direct, so its nodes would wait out their dead-man time for an
+    exchange they cannot reach (review round 2 of #420); an http:// proxy still carries the exchange's TLS (CONNECT).
+    Checked where a configuration enters — details= (`connect._details_entry`) and the registry's ingest
+    (`catalog.entry.node_proxy_raw_problems`) — never on a read (round 3)."""
+    if v and str(v).strip().lower().startswith("https://"):
+        return (f"node_proxy {str(v).strip()!r}: an https:// proxy is not supported (the node agent's client ignores "
+                "it); give the proxy's http://host:port — the exchange's traffic stays TLS through it")
+    return None
 
 
 class FacilityDetails(BaseModel):
