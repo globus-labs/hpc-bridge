@@ -644,7 +644,7 @@ _Amended by the live checks of 2026-12-02 (the user's decisions):_ Globus's id_t
 
 Globus enforcing `prompt=login` was observed too, and the `last_authentication` check makes it something hpc-bridge verifies. The swarm's deadline counts from the verified `iat`.
 
-**D19. The dead-man switch's wait is set per swarm, default 60 minutes** (the user's choice, 2026-12-02). The coordinator sets it at launch (`open_swarm(dead_man_minutes=…)`, from 15 minutes to 24 hours: long enough for a laptop asleep overnight) and the terms show it. A short laptop sleep or network blip does not end the swarm; an abandoned swarm idles at most that long before its counterparts end the job.
+**D19. The dead-man switch's wait is set per swarm, default 60 minutes** (the user's choice, 2026-12-02). The coordinator sets it at launch (`open_swarm(dead_man_minutes=…)`, from 15 minutes to 24 hours: long enough for a laptop asleep overnight) and the terms show it. A short laptop sleep or network blip does not end the swarm; an abandoned swarm idles at most that long before its counterparts end the job. The node's side of that (RV2's review, 2026-12-20): an exchange outage shorter than the dead-man time never ends a counterpart — its registration and its listen stream wait it out ([[counterpart]] `run_swarm`, `guard_listen(reopen=True)`); before, two 503s a second apart ended the lead.
 
 **D20. An active worker** (the user's choice, 2026-12-02) is one that made an hpc-bridge call within its lease window, **or** whose node's counterpart reports a command of its session still running. A worker waiting on a long simulation stays active.
 

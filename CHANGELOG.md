@@ -69,6 +69,34 @@ installed plugin only when that version changes); git tags mark releases.
   one-agent session is unchanged.
 
 ### Fixed
+- **An exchange blip never ends a swarm: its dead-man switch does** (RV2's review of the node counterpart, finding 1;
+  vault `Modules/counterpart.md`, `Planned/Agent swarms.md` D19; proof `tests/test_counterpart_exchange_blips.py`).
+  Old → new: the swarm role's exchange client had Academy's defaults (one retry of each request, one registration
+  try), and its listen guard let every failure to open the stream through, so two 503s a second apart at one of the
+  stream's reopenings (one a minute, ~2800 over a 47 h swarm) — or a few seconds of connections refused — ended the
+  lead, and the billed job with it; a lead whose job started during such a blip exited at once → the steward's
+  tolerance (`RETRIES` 6, `REGISTER_TRIES` 3), registration that goes on while the failure may pass until the node's
+  dead-man time from its start, and a listen stream opened again after `REOPEN_S` (10 s), with no count, when
+  Academy's retries were spent on a reason that may pass (`transient`: a connection refused, lost or timed out, a 429
+  or a 5xx; `guard_listen(reopen=True)`, the swarm role's only). A credential refused (401, 403) or a mailbox gone
+  (404) still ends it; the steward and hpc-bridge's own client are unchanged. Once its dead-man switch (or deadline,
+  or `end`) has stopped it, the lead ends within `SHUTDOWN_S` (20 s) even with the exchange down. The node program
+  grew: the login install command's spare-room cap (`node_install.MAX_CMD_BYTES`) 72 → 76 KiB (~74.7 KB with a proxy;
+  one Linux argument still has ~11 KiB to spare).
+- **A swarm node's commands never outlive its counterpart** (finding 2; proof `tests/test_counterpart_exchange_blips.py`).
+  Old → new: a Runtime that ended any way but its own stop (a refused credential, a mailbox gone, a loop that raised)
+  left the node's commands running in their own sessions, with no lease, no counterpart and no trace → its end is the
+  dead-man switch's, at once (`Node.stop_now`): its commands, and what they detached, killed.
+- **The swarm node's shell, hardened** (findings 3–7; proof `tests/test_counterpart_node_review.py`, also run in the
+  Linux node image). Old → new: a command's `set -x` traced the wrapper's env-saving loop into its own output — every
+  exported variable's name and value, burying the command's output — and `set -a` saved the wrapper's `__hpcb_rc` into
+  the session → the persist step runs in a known shell state (`set +xeuaC`, IFS, nocasematch), as run_shell's does;
+  on PBS's ssh-launched nodes every command started with HUP, INT and QUIT ignored (`nohup … &`) → the counterpart
+  catches them with a handler that does nothing (`catch_hangups`), so its commands start with the defaults; a reset's
+  answer counted the processes it had just killed as work left (2–12 of 40), so a give-back read `left` → the count
+  settles first (`SETTLE_S`, 2 s at most); a run the node could not start (home full, fork failing) raised out of
+  `act` and read as "may or may not have run" → refused, "(nothing was started)"; the tail was the last 8000 bytes →
+  the last `TAIL_CHARS` characters, never a split character.
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node
   telemetry.md` §1, §3, §7). Old → new: the sampler asked only `nvidia-smi`, so a node with GPUs and none of it —
   Aurora's six Intel GPUs a node — read "no GPUs", and "CPU idle while billed" took them for quiet: a job keeping its

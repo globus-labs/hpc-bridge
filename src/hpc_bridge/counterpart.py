@@ -74,13 +74,15 @@ GRACE_S = 120.0           # between the TERM of a wind-down and the kill
 TAIL_CHARS = 8000         # a command's output is returned cut to its last this many characters
 POLL_MAX_S = 60.0         # one poll's wait, at most
 SCAN_S = 3.0              # one /proc scan, at most: an environ read can block behind a process in D state (Aurora S1)
+SETTLE_S = 2.0            # a reset's count of what is left, taken again for up to this (`settled_work`)
+REOPEN_S = 10.0           # a listen stream that could not be opened, opened again after this (`guard_listen`)
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
 SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a session id: a plain name (run_shell's own rule)
 _OWN_VARS = ("HPCB_COUNTERPART_",)   # the counterpart's own settings: never a command's
 _SIGNALS = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "USR1": signal.SIGUSR1, "USR2": signal.SIGUSR2,
             "HUP": signal.SIGHUP, "CONT": signal.SIGCONT, "KILL": signal.SIGKILL}
-# never kept in a session's env file: the shell's own, and the marker (set afresh for each command)
-_SKIP_ENV = "PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_*|" + WORK_MARKER
+# never kept in a session's env file: the shell's own, the wrapper's own, and the marker (set afresh for each command)
+_SKIP_ENV = "PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_*|__hpcb_*|" + WORK_MARKER
 # the job's own scheduler variables (job.env, written by the job script): the only names read from that file
 JOB_VARS = ("PBS_JOBID", "PBS_NODEFILE", "SLURM_JOB_ID", "SLURM_JOBID", "SLURM_JOB_NODELIST", "SLURM_NODELIST",
             "SLURM_JOB_NUM_NODES", "SLURM_NNODES")
@@ -207,10 +209,7 @@ class Node:
         """Up: its id written where hpc-bridge reads it (`_record`); one started past the deadline stops at once."""
         self._record()
         if self.started_late:
-            with self._lock:
-                sig = self._stop()
-            if sig is not None:
-                self._signal_marked(sig)
+            self.stop_now()
 
     def started(self) -> dict[str, Any]:
         """Its one message to the swarm's mailbox: who it is, so hpc-bridge renews its lease with no login shape. In
@@ -292,12 +291,13 @@ class Node:
             fh.write(command + "\n")
         out = os.path.join(sd, f"{ticket}.out")
         # under bash, as run_shell's commands; the session's env kept one `export NAME=<%q>` line per variable (a
-        # multi-line value stays one line), in a known shell state whatever the command left (IFS, set -eu)
+        # multi-line value stays one line), in a known shell state whatever the command left (set -xaeuC, IFS,
+        # nocasematch: as run_shell's), the rc's capture and `set +x` untraced
         wrapper = (
             f'cd "$(cat {_q(sd)}/cwd 2>/dev/null || echo {_q(self.dir)})" 2>/dev/null || cd {_q(self.dir)}; '
             f'[ -f {_q(sd)}/env ] && . {_q(sd)}/env; '
-            f'. {_q(cmd_file)}; __hpcb_rc=$?; '
-            "set +eu; IFS=$' \\t\\n'; "
+            f'. {_q(cmd_file)}; {{ __hpcb_rc=$?; set +x; }} 2>/dev/null; '
+            "set +euaC; shopt -u nocasematch 2>/dev/null; IFS=$' \\t\\n'; "
             f'pwd > {_q(sd)}/cwd.new && mv {_q(sd)}/cwd.new {_q(sd)}/cwd; '
             f'for __hpcb_n in $(compgen -A export); do case "$__hpcb_n" in {_SKIP_ENV}) continue;; esac; '
             f'printf "export %s=%q\\n" "$__hpcb_n" "${{!__hpcb_n}}"; done > {_q(sd)}/env.new && '
@@ -313,15 +313,24 @@ class Node:
         return {"ticket": ticket}
 
     def _tail(self, c: _Command) -> tuple[str, bool]:
+        """The output's last TAIL_CHARS characters (not bytes), and whether it was cut: read from 4 bytes a character
+        before the end, a character the read split dropped."""
+        span = 4 * TAIL_CHARS
         try:
             size = os.path.getsize(c.out)
             with open(c.out, "rb") as fh:
-                if size > TAIL_CHARS:
-                    fh.seek(size - TAIL_CHARS)
-                data = fh.read()
+                if size > span:
+                    fh.seek(size - span)
+                data = fh.read(span)
         except OSError:
             return "", False
-        return data.decode("utf-8", "replace"), size > TAIL_CHARS
+        cut = size > span
+        if cut:   # continuation bytes (10xxxxxx) at its start
+            data = data[next((i for i, b in enumerate(data[:4]) if b & 0xC0 != 0x80), 0):]
+        text = data.decode("utf-8", "replace")
+        if len(text) > TAIL_CHARS:
+            text, cut = text[-TAIL_CHARS:], True
+        return text, cut
 
     def _poll(self, ticket: str, wait_s: float) -> dict[str, Any]:
         """A command's state, waiting up to `wait_s` for its exit — the wait, read and count OUTSIDE the lock."""
@@ -497,6 +506,16 @@ class Node:
         scan = self._marked(None, groups)
         return len(groups) + len(scan.pids), scan.unread
 
+    def settled_work(self) -> tuple[int, int]:
+        """`work()` just after a kill, taken again for up to SETTLE_S while something runs: a process just killed is
+        counted until it is torn down and reaped (a give-back read it as work left). Never with the lock held."""
+        end = time.monotonic() + SETTLE_S
+        running, unread = self.work()
+        while running and time.monotonic() < end:
+            time.sleep(0.1)
+            running, unread = self.work()
+        return running, unread
+
     # ---- the lease, the deadline, the dead-man switch -------------------------------------------------------------
     def _wind_down(self, why: str, now: float) -> int | None:
         if self.winding is None:
@@ -515,6 +534,14 @@ class Node:
         self._reset(None)
         self.stopped = True
         return signal.SIGKILL
+
+    def stop_now(self) -> None:
+        """Its commands, and what they detached, killed now (no TERM, no grace), and it stops: started past the
+        deadline, or its Runtime ended any other way (`run_swarm`). Never with the lock held."""
+        with self._lock:
+            sig = self._stop()
+        if sig is not None:
+            self._signal_marked(sig)
 
     def tick(self, now: float | None = None) -> None:
         with self._lock:
@@ -550,7 +577,8 @@ class Node:
 
     def act(self, action: Any, args: Any) -> dict[str, Any]:
         """Every call the exchange delivers: JSON in, JSON out. An unknown action, or arguments that are not an
-        object, are refused. Its /proc reads run after its locked part, with the lock released (`_unlocked`)."""
+        object, are refused, and so is what the node could not do (an OSError: a full home, a failed fork). Its /proc
+        reads run after its locked part, with the lock released (`_unlocked`)."""
         if not isinstance(args, dict):
             return {"refused": "arguments must be a JSON object"}
         try:
@@ -561,6 +589,9 @@ class Node:
             return self._unlocked(str(action), args, got)
         except (TypeError, ValueError, KeyError) as exc:
             return {"refused": f"{type(exc).__name__}: {exc}"[:300]}
+        except OSError as exc:   # its strerror, never its path
+            started = " (nothing was started)" if action == "run" else ""
+            return {"refused": f"{type(exc).__name__}: {exc.strerror or exc}{started}"[:300]}
 
     def _unlocked(self, action: str, a: dict[str, Any], got: dict[str, Any]) -> dict[str, Any]:
         """The count for status and renew (`running`, `unread`); what the commands detached, for signal, reset, end."""
@@ -574,7 +605,7 @@ class Node:
                 got["signalled"] = int(got.get("signalled") or 0) + self._signal_marked(sig, self._session_of(a))
         elif action == "reset":   # and what is left: a process not read in time is never killed blind
             got["killed"] = int(got.get("killed") or 0) + self._signal_marked(signal.SIGKILL, self._session_of(a))
-            got["running"], got["unread"] = self.work()
+            got["running"], got["unread"] = self.settled_work()
         elif action == "end":
             self._signal_marked(signal.SIGKILL)
         return got
@@ -2340,7 +2371,21 @@ def client_timeout() -> Any:
     return aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=SOCK_READ_S)
 
 
-def guard_listen() -> None:
+TRANSIENT_STATUS = frozenset({429, 500, 502, 503, 504})
+LISTEN_REOPENS = False   # `guard_listen(reopen=True)`: the swarm role's, for its whole process
+
+
+def transient(exc: BaseException) -> bool:
+    """An exchange failure that may pass: a connection refused, lost or timed out, a 429 or a 5xx (Academy's own
+    reading). Never a 401, 403 or 404."""
+    import aiohttp
+
+    if isinstance(exc, aiohttp.ClientResponseError):
+        return exc.status in TRANSIENT_STATUS
+    return isinstance(exc, aiohttp.ClientConnectionError | aiohttp.ClientPayloadError | OSError | asyncio.TimeoutError)
+
+
+def guard_listen(*, reopen: bool = False) -> None:
     """A STOPGAP for academy-agents/academy#421: drop it once Academy reconnects a cut or stalled stream itself.
 
     Two ways the hosted exchange's listen stream (SSE) dies under a live client, and Academy 1.0.0's
@@ -2362,13 +2407,19 @@ def guard_listen() -> None:
     times out (and is sent again), a renewal repeats on the next tick.
 
     No retry count: an exchange that only ever cuts brings a counterpart no renewals, and its dead-man time ends the
-    job; hpc-bridge stops renewing a swarm it has not heard for that long. Patched once per process."""
+    job; hpc-bridge stops renewing a swarm it has not heard for that long. Patched once per process.
+
+    `reopen` (the swarm role's, D19): a stream that could not be OPENED, Academy's retries spent on a `transient`
+    failure, is opened again after REOPEN_S, with no count: its dead-man switch ends an unreachable swarm, never a blip
+    (two 503s ended the lead). A 401, 403 or 404, or a listen with a timeout of its own, still propagates."""
     import contextlib
     import logging
 
     import aiohttp
     from academy.exchange.cloud.client import HttpExchangeTransport
 
+    global LISTEN_REOPENS
+    LISTEN_REOPENS = LISTEN_REOPENS or reopen
     listen = HttpExchangeTransport.listen
     if getattr(listen, "hpcb_guarded", False):
         return
@@ -2387,6 +2438,11 @@ def guard_listen() -> None:
                             self.mailbox_id, how, why(exc))
                 await asyncio.sleep(self._retry_time_ms / 1000)
             except Exception as exc:
+                if LISTEN_REOPENS and timeout is None and transient(exc):
+                    log.warning("hpc-bridge: the exchange's listen stream of %s could not be opened (%s); trying "
+                                "again in %.0f s", self.mailbox_id, why(exc), REOPEN_S)
+                    await asyncio.sleep(REOPEN_S)
+                    continue
                 if refused(exc):   # its credential refused: a steward runs again as itself once a newer one is in
                     _REFUSED.add(str(getattr(self.mailbox_id, "uid", self.mailbox_id)))
                 raise
@@ -2464,16 +2520,20 @@ async def push_event(agent: Any, mailbox: str, event: dict[str, Any],
         return False
 
 
-async def register(factory: Any, agent: Any, name: str, *, tries: int = 1) -> Any:   # pragma: no cover
+async def register(factory: Any, agent: Any, name: str, *, tries: int = 1,
+                   until: float | None = None) -> Any:   # pragma: no cover
     """`agent` (an Academy Agent class) registered on the exchange as `name`: its registration.
 
     A WORKAROUND for hpc-bridge#345 (drop it once Academy lets an agent register itself): academy-py 1.0.0 registers
     an agent only through a user client, so one is opened with no listener, registers, and is closed again (each
     registration leaves that closed user mailbox on the exchange). Its first POST has no retry of Academy's, so a
-    registration that cannot reach the exchange is tried `tries` times here; each try, and each close, is bounded."""
+    registration that cannot reach the exchange is tried `tries` times here, and while `transient` until `until` (a
+    monotonic time: the swarm's); each try, and each close, is bounded."""
     import aiohttp
 
-    for n in range(1, tries + 1):
+    n = 0
+    while True:
+        n += 1
         try:
             uc = await asyncio.wait_for(factory.create_user_client(start_listener=False), REGISTER_S)
             try:
@@ -2484,29 +2544,34 @@ async def register(factory: Any, agent: Any, name: str, *, tries: int = 1) -> An
                 except Exception:  # noqa: BLE001 - its user mailbox is left open on the exchange: harmless
                     pass
         except (OSError, asyncio.TimeoutError, aiohttp.ClientError) as exc:  # noqa: UP041 - the node's Python: 3.10
-            if n >= tries:
+            if n >= tries and (until is None or time.monotonic() >= until or not transient(exc)):
                 raise
-            log.warning("registration try %d of %d did not reach the exchange (%s): trying again", n, tries, why(exc))
-            await asyncio.sleep(2.0 * n)
-    raise AssertionError("unreachable")
+            log.warning("registration try %d did not reach the exchange (%s): trying again", n, why(exc))
+            await asyncio.sleep(min(2.0 * n, REOPEN_S))
 
 
-def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1,
-              registered: Callable[[Any], None] | None = None) -> None:   # pragma: no cover
+def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1, until: float | None = None,
+              registered: Callable[[Any], None] | None = None,
+              ended: Callable[[], None] | None = None) -> None:   # pragma: no cover
     """Register `agent` (an Academy Agent class) on the exchange as `name` (`register`) and run it until it shuts
     down: JSON only (A1: a pickled call is refused before it is read), its listen stream guarded (`guard_listen`).
-    `registered(reg)` runs once it is registered, before it runs (the steward's `steward.up`)."""
+    `registered(reg)` runs once it is registered, before it runs (the steward's `steward.up`); `ended()` once its run
+    is over, however it ended, before the loop's threads are waited on."""
     from academy.runtime import Runtime, RuntimeConfig
     from academy.serialize import SerializationStrategy
 
     JSON = SerializationStrategy.JSON
 
     async def run() -> None:
-        reg = await register(factory, agent, name, tries=tries)
-        if registered is not None:
-            registered(reg)
-        cfg_rt = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON)
-        await Runtime(agent(), exchange_factory=factory, registration=reg, config=cfg_rt).run_until_complete()
+        try:
+            reg = await register(factory, agent, name, tries=tries, until=until)
+            if registered is not None:
+                registered(reg)
+            cfg_rt = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON)
+            await Runtime(agent(), exchange_factory=factory, registration=reg, config=cfg_rt).run_until_complete()
+        finally:
+            if ended is not None:
+                ended()
 
     guard_listen()
     asyncio.run(run())
@@ -2548,22 +2613,40 @@ def swarm_agent(node: Node) -> Any:   # pragma: no cover
                     await asyncio.wait_for(shutdown.wait(), 1.0)
                 except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
                     pass
+            if node.stopped:   # the shutdown's exchange calls (retried a minute when it is down) never hold the job
+                exit_within(SHUTDOWN_S)
             self.agent_shutdown()
 
     return Counterpart
 
 
+def _caught(_signum: int, _frame: Any) -> None:
+    """A signal caught, and let go (`catch_hangups`)."""
+
+
+def catch_hangups() -> None:
+    """HUP, INT and QUIT caught, and let go: ssh's `nohup … &` starts a node's counterpart with them ignored, which
+    every command it ran inherited; a caught signal is reset in an exec'd child."""
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
+        signal.signal(sig, _caught)
+
+
 def run_swarm(argv: list[str]) -> None:   # pragma: no cover
-    """The swarm role: its settings (`parse_args`), its exchange client, its `Node`, run as `hpcb-<swarm>-<node>`."""
+    """The swarm role: its signals (`catch_hangups`), its settings (`parse_args`), its exchange client, its `Node`, run
+    as `hpcb-<swarm>-<node>`. An exchange outage shorter than its dead-man time never ends it (D19); however its run
+    ends, its commands are killed (`Node.stop_now`)."""
     import socket
 
+    catch_hangups()
     kw = parse_args(argv)
     cfg = read_config()
-    factory, added = connect(cfg)
+    factory, added = connect(cfg, retries=RETRIES)
     node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"))
     node.own_env_keys = added
     node.telemetry_s = telemetry_period(cfg)   # the telemetry role's period (none: no samples, looked at again)
-    run_agent(factory, swarm_agent(node), f"hpcb-{kw['swarm_id']}-{kw['node']}")
+    guard_listen(reopen=True)
+    run_agent(factory, swarm_agent(node), f"hpcb-{kw['swarm_id']}-{kw['node']}", tries=REGISTER_TRIES,
+              until=time.monotonic() + node.dead_man_s, ended=node.stop_now)
 
 
 # ---- on the node: the steward role's agent --------------------------------------------------------------------------
