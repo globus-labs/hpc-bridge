@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 from . import shapes
 from .config import CANARY_TIMEOUT_MAX_S
 from .login import LoginNeededError, login_expired
-from .session_shell import JOB_ID_EXPR, REMAINING_SH
+from .session_shell import JOB_ID_EXPR, REMAINING_SH, stop_label
 from .sizing import MEASURE_SH, BlockMeasure, parse_measure
 
 
@@ -398,6 +398,47 @@ def _under_ceiling(command: str, ceiling_s: float) -> str:
             f"if [ \"$__hb_rc\" -eq 124 ] || [ \"$__hb_rc\" -eq 137 ]; then "
             f"[ $(( $(date +%s) - __hb_t0 )) -ge {cap - 1} ] && echo \"{CEILING_CUT_MARKER} {cap}\" >&2; fi; "
             "exit \"$__hb_rc\"; else exec /bin/bash -c \"$__hb_cmd\"; fi")
+
+
+# Linux takes at most 128 KiB in ONE argument of an exec (MAX_ARG_STRLEN: 32 pages of 4 KiB, its closing NUL included),
+# and ShellFunction hands a task's whole script to `/bin/bash -c` as one argument: a longer script failed at exec,
+# before any of it ran, and came back as a bare failure (#354: a campaign chunk of a few rows of an 8 KB command, a
+# submit_job command over ~50K characters, a run_batch row near MAX_COMMAND, a long run_shell). A script that long goes
+# as a FILE instead (`run_file`); every script under it goes as before.
+ARG_MAX_BYTES = 128 * 1024
+# Where the file route's line names the file: `run_file` puts the file's path there on the worker.
+FILE_MARK = "@@FILE@@"
+
+
+def run_file(script: str, command: str, walltime: float, snippet_lines: int) -> object:
+    """On the worker, a script too long for one argument (`GlobusRunner.submit`): `script` written to a file of its own
+    — a fresh name in the worker's temporary directory (mkstemp, readable by this user alone; /tmp where that
+    directory's path would need quoting) — then `command`, with that file's path for FILE_MARK, run as ShellFunction
+    runs any task's script: the same walltime, output and result. `command` sources the file, and bash reads a sourced
+    file whole before it runs it, so the file's first command removes it: once the command starts, no path is left on
+    disk, whatever ends the worker after (a block's end, a lost worker, a stop). Self-contained — its imports in its
+    body — because it goes as its SOURCE (`submit_function`)."""
+    import os
+    import re
+    import tempfile
+
+    from globus_compute_sdk import ShellFunction
+
+    tmp = tempfile.gettempdir()
+    fd, path = tempfile.mkstemp(prefix="hpcb-", suffix=".sh",
+                                dir=tmp if re.fullmatch(r"[A-Za-z0-9_./-]+", tmp) else "/tmp")  # noqa: S108
+    mine = os.fstat(fd)
+    try:
+        with os.fdopen(fd, "wb") as f:   # the bytes `bash -c` would have been handed, after the removal (one line)
+            f.write(os.fsencode(f"rm -f -- {path}; {script}"))
+        return ShellFunction("{script}", walltime=walltime, snippet_lines=snippet_lines)(
+            script=command.replace("@@FILE@@", path))
+    finally:   # the command never reached its first line (bash never started): removed here, while it is still ours
+        try:
+            if os.path.samestat(os.lstat(path), mine):
+                os.unlink(path)
+        except OSError:
+            pass
 
 
 def _error_message(exc: BaseException) -> str:
@@ -1028,11 +1069,18 @@ class GlobusRunner:
         the worker up to `walltime` regardless of when the caller stops waiting; the long-lived
         Executor's result subscription resolves the future whenever it finishes, so a later poll can
         retrieve it. This is what lets a long task outlive the client sync-wait as a poll handle."""
-        if self.kills_at_ceiling:   # the SDK waits a little past the kill: what it returns is the killed command's own
-            command, wait = _under_ceiling(command, self.walltime), self.walltime + KILL_GRACE_S + 2
-        else:
-            wait = self.walltime
-        return self._tag(self.executor().submit(self._shell(wait), script=command))
+        wait = self.walltime + KILL_GRACE_S + 2 if self.kills_at_ceiling else self.walltime
+        script = _under_ceiling(command, self.walltime) if self.kills_at_ceiling else command
+        if len(script.encode("utf-8", "surrogatepass")) < ARG_MAX_BYTES:
+            return self._tag(self.executor().submit(self._shell(wait), script=script))
+        # too long for one argument (#354): the command goes as the task's argument, written to a file on the worker
+        # (`run_file`), and a short line sources that file in the task's own shell — under the ceiling where the shape
+        # kills at it. A stoppable command's line still names its results dir (`stop_label`, a comment), which a stop
+        # proves its wrapper by.
+        run = f". {FILE_MARK}" + (f"  # {label}" if (label := stop_label(command)) is not None else "")
+        if self.kills_at_ceiling:
+            run = _under_ceiling(run, self.walltime)
+        return self.submit_function(run_file, command, run, float(max(1, math.ceil(wait))), SNIPPET_LINES)
 
     def _shell(self, walltime: float) -> Any:
         """This runner's shell function for tasks that run up to `walltime`, built once: the SDK's Executor registers a

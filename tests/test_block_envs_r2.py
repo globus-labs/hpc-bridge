@@ -995,6 +995,17 @@ def test_r2n8_a_second_build_never_moves_aside_the_ready_env_the_first_just_clai
     assert d.stat().st_ino == claimed and _beside(root) == [d.name], _beside(root)
 
 
+def test_r2n8_a_second_box_never_rewrites_the_uv_stub_a_running_build_executes(tmp_path):
+    """The flake of test_r2n8 (CI, twice): its second `_box` rewrote the uv stub in place while the first build ran
+    it — "Text file busy", or Python reading the stub half-written (an IndentationError). A second box leaves it be."""
+    _box(tmp_path)
+    uv = tmp_path / "uvbin" / "uv"
+    ino = uv.stat().st_ino
+    uv.chmod(0o555)                                  # a write in place now fails: the stub is never opened to write
+    _box(tmp_path, HPCB_TEST_UV_SLOW="1.5")
+    assert uv.stat().st_ino == ino
+
+
 # ---- NS2/NS3 / NS4 / NS9 -------------------------------------------------------------------------------------------------
 
 def test_ns2_an_unsafe_refusal_names_the_owner_and_mode_it_saw_and_what_can_cause_it(tmp_path):

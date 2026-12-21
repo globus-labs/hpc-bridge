@@ -911,8 +911,15 @@ def _note_dispatch(rt: ShapeRuntime, out: ShellOutcome, *, at: float | None = No
 _IDLE_GRACE_S = 15.0
 # The latest an idle block outlives its window on any endpoint hpc-bridge has configured (two 30 s passes + their work);
 # approximate on a facility MEP, whose period is unknown. A block presumed or found gone is billed up to here (capped at
-# its walltime's end): an upper bound, the honest side of a spend estimate.
+# its walltime's end and the charge allowance after it: `_bill_end`): an upper bound, the honest side of a spend
+# estimate.
 _RELEASE_BOUND_S = 65.0
+
+def _bill_end(since: float, wall: float) -> float:
+    """The latest a block that started at `since` can bill to by its walltime `wall` (seconds): its walltime's end and
+    the charge allowance a facility may bill past it (resources.bill_bound_s). Every billing bound the walltime sets
+    reads it; when the block can no longer RUN (the presumption, `LeftBlock.ends_by`) is the walltime's end alone."""
+    return since + resources.bill_bound_s(wall)
 
 def _idle_window(app: AppCtx) -> int | None:
     """The idle-release window the clock may presume from: None when it is unknown, or when the facility holds its
@@ -966,13 +973,14 @@ def _presumed_idle_released(app: AppCtx, shape: str, rt: ShapeRuntime) -> tuple[
     return f"the previous block {how} (no task for ~{int(now - last)} s, past the {idle} s idle window)", bound
 
 def _presumed_past_walltime(app: AppCtx, shape: str, rt: ShapeRuntime) -> tuple[str, float] | None:
-    """(why, its walltime's end) when the block is older than its walltime."""
+    """(why, the latest it can bill to: its walltime's end and the charge allowance, `_bill_end`) when the block is
+    older than its walltime."""
     if _no_idle_block(app, shape, rt):
         return None
     wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
     if rt.block.since is not None and wall and time.monotonic() - rt.block.since >= wall:
         return (f"the previous block reached its walltime ({rt.user_endpoint_config.get('walltime')})",
-                rt.block.since + wall)
+                _bill_end(rt.block.since, wall))
     return None
 
 def _presumed_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> tuple[str, float] | None:
@@ -984,9 +992,10 @@ def _presumed_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> tuple[str, fl
 
 def _release_bound(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     """The latest a block with no task of ours could have lived: its last activity, plus its idle window, plus
-    _RELEASE_BOUND_S — and never past its walltime's end. An upper bound, the honest side of a spend estimate. None
-    when either is unknown (bill to now). A late answer from another job than the block's (`_late_answer`) is another
-    block, which started before it answered: its walltime ends no later than that answer plus the walltime."""
+    _RELEASE_BOUND_S — and never past its walltime's end and the charge allowance after it (`_bill_end`). An upper
+    bound, the honest side of a spend estimate. None when either is unknown (bill to now). A late answer from another
+    job than the block's (`_late_answer`) is another block, which started before it answered: its walltime ends no
+    later than that answer plus the walltime."""
     idle, last = _idle_window(app), _last_activity(app, shape, rt)
     if not idle or last is None:
         return None
@@ -997,7 +1006,7 @@ def _release_bound(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     start = rt.block.since
     if (late := _late_answer(rt)) is not None and late.answered_at is not None and late.worker_job != rt.block.job:
         start = max(start, late.answered_at)
-    return min(bound, start + wall)
+    return min(bound, _bill_end(start, wall))
 
 def _presumed_release_at(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     """The latest the clock says the shape's block lived (the bill's end), for banking on a stop/teardown that never
@@ -1201,7 +1210,9 @@ def _answering_block_since(app: AppCtx, rt: ShapeRuntime, job: str | None, now: 
     No job outlives its walltime: one that answers past it plus _REQUEUE_GRACE_S, counted from its first proof, was
     requeued under the same id (a preemption, a node failure, a PBS rerun) and runs a fresh walltime from that answer.
     `now` is when the block answered (a check's answer may be up to the runner's freshness window old), not the call's
-    clock."""
+    clock. "Latest possible end" is when it can still RUN — its walltime's end at most —, never `Presumed.until`'s
+    charge allowance past it (the latest it can BILL to, `_bill_end`): a block answering in those 3 min is a new one
+    (review round 2 of the charge allowance)."""
     old, old_job, until = rt.presumed.since, rt.presumed.job, rt.presumed.until
     if job is not None and (old is None or old_job is not None):  # by job: the earliest proof of it
         ages = [app.job_seen_since.get((app.state.endpoint_id, job), now)]
@@ -1214,6 +1225,9 @@ def _answering_block_since(app: AppCtx, rt: ShapeRuntime, job: str | None, now: 
             app.job_seen_since[(app.state.endpoint_id, job)] = now
             return now
         return min(ages)
+    wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
+    if old is not None and until is not None and wall:   # it can RUN no later than its walltime's end
+        until = min(until, old + wall)
     return old if old is not None and until is not None and now < until else now
 
 def _template_reads(app: AppCtx) -> None:
@@ -2846,8 +2860,9 @@ def _resolve_left(app: AppCtx, shape: str, rt: ShapeRuntime, now: float,
     A held block (#212: its submit may have queued a job) is a "held" entry in place of 2–5, and carries the cause on 1
     (`held`: that job may be queued beside the block).
     A check still queued is flagged on 1, 2 and 4. The latest end (`until`, `bound`) is the idle bound — last activity +
-    idle window + _RELEASE_BOUND_S, capped at the walltime — or the walltime's end alone when the idle window is
-    unknown, or when work of ours may still be on the block (`_work_on_block`: no idle window has started)."""
+    idle window + _RELEASE_BOUND_S, capped at the walltime's end and the charge allowance (`_bill_end`) — or that
+    walltime bound alone when the idle window is unknown, or when work of ours may still be on the block
+    (`_work_on_block`: no idle window has started). `ends_by`, when it can no longer run, is its walltime's end."""
     if not _billable(rt):
         return None
     uec = rt.user_endpoint_config
@@ -2863,18 +2878,19 @@ def _resolve_left(app: AppCtx, shape: str, rt: ShapeRuntime, now: float,
         until = seen + idle + _RELEASE_BOUND_S if idle else None
         bound = "idle" if idle else ("walltime" if wall else None)
         ends = seen + wall if wall else None  # it started before it answered: its walltime ends before this
-        if ends is not None:
-            until = min(until, ends) if until is not None else ends
+        if wall:   # …and it bills no later than that end and the charge allowance
+            until = min(until, _bill_end(seen, wall)) if until is not None else _bill_end(seen, wall)
         return replace(base, job=job, until=until, bound=bound, ends_by=ends, check_queued=check_queued)
 
     if rt.block.since is not None:
         ends = rt.block.since + wall if wall else None
+        billed = _bill_end(rt.block.since, wall) if wall else None   # the latest it can bill to, by its walltime
         if _work_on_block(app, shape, rt):
-            until, bound = ends, ("busy" if ends is not None else None)
+            until, bound = billed, ("busy" if billed is not None else None)
         else:
             until, bound = _release_bound(app, shape, rt), "idle"
             if until is None:
-                until, bound = ends, ("walltime" if ends is not None else None)
+                until, bound = billed, ("walltime" if billed is not None else None)
         # the clock is banked first (_leave_block): from where it stopped
         return replace(base, job=rt.block.job, until=until, bound=bound, ends_by=ends, verified=True), None
     if held is not None:   # no block seen: the job its submit may have queued (#212), its id unknown, its end too

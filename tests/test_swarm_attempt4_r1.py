@@ -231,7 +231,7 @@ async def test_an_unread_end_holds_its_whole_worst_case_and_reads_not_known(tmp_
     st = await _as(w.app, COORD, "status", id=sid)
     assert st.swarm.billed_node_hours is None and "not known" in (st.notice or ""), st   # never 0, never a guess
     assert st.envelope is not None, st                                         # its whole worst case stays held
-    assert st.envelope.spent + st.envelope.committed == pytest.approx(nodes * 1.0, abs=0.01), st.envelope
+    assert st.envelope.spent + st.envelope.committed == pytest.approx(nodes * 1.05, abs=0.01), st.envelope   # + 3 min
 
 
 # ---- 5. a queued install is still running; past the grace for a lost task it has failed --------------------------------
@@ -283,7 +283,7 @@ async def test_an_install_past_its_ceiling_and_the_lost_task_grace_has_failed(tm
     for h in w.app.tasks.values():
         h.submitted_at -= h.ceiling_s + warmth._LOST_TASK_GRACE_S + 1
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
-    assert out.phase == "refused" and out.reason == "submit_failed", out
+    assert out.phase == "refused" and out.reason == "not_submitted", out      # (B8: the swarm stays open)
     assert "lost" in (out.notice or ""), out.notice
 
 
@@ -347,11 +347,14 @@ async def test_a_failed_installs_login_session_is_reset(tmp_path, monkeypatch):
     w = pbs_world(tmp_path)
     (w.home / ".pypi_needs_proxy").write_text("")                              # the venv build fails
     sid = await _confirmed(w, g)
-    assert (await _as(w.app, COORD, "open_swarm", swarm_id=sid)).reason == "submit_failed"
+    # (B8, 2026-12-20: a failure before the qsub leaves the swarm open — `not_submitted` — and its session waits for
+    # the swarm's close, which a cancel makes here)
+    assert (await _as(w.app, COORD, "open_swarm", swarm_id=sid)).reason == "not_submitted"
     name = swarm_sched._submit_session(sid)
     made = [p for p in tmp_path.rglob(name) if p.is_dir()]
     assert made, "the install made no session"
     assert _ledger().swarm(sid).get("session_root")
+    assert (await _as(w.app, COORD, "cancel", id=sid)).status == "down"
     await swarm_sched.reset_sessions(w.app)
     assert not [p for p in made if p.exists()], made
 

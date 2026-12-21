@@ -854,7 +854,7 @@ async def test_collecting_the_users_confirmation_submits_one_job_and_reserves_it
     sid = out.swarm.swarm_id
     assert len(_qsubs(w)) == 1 and w.compute == []                           # one qsub; never a parsl block
     assert out.job is not None and out.job.native_id and out.job.native_id.endswith(".pbsserver"), out
-    assert out.job.source == "swarm" and out.job.worst_case == pytest.approx(8.0)   # 4 nodes × 2 h × 1/node-hour
+    assert out.job.source == "swarm" and out.job.worst_case == pytest.approx(8.2)   # 4 nodes × 2.05 h × 1/node-hour
     led = _ledger()
     s = led.swarm(sid)
     job = led.job(s["job_id"])
@@ -963,9 +963,11 @@ async def test_a_submit_that_fails_closes_the_swarm_and_leaves_the_coordinator_f
     assert out.phase == "refused" and out.reason == "submit_failed", out
     assert "qsub" in (out.notice or "")
     s = _ledger().swarm(sid)
-    assert s["state"] == "closed", s                                          # honest: nothing of it can bill
+    assert s["state"] == "closed", s
     env = _ledger().envelope(s["envelope_id"]) if s.get("envelope_id") else None
-    assert env is None or env["state"] == "closed"
+    # refused: nothing of it can bill, its envelope closed. No id and no job of its name listed: it may yet appear, so
+    # its worst case stays held — the envelope draining, admitting nothing — until the sweep decides (RV4 F2, B8)
+    assert env is None or env["state"] == ("closed" if knob == "refuse" else "draining"), env
     after = await _as(w.app, COORD, "ensure_endpoint_up", shape="compute", confirm_spend=True)
     assert getattr(after, "reason", None) not in ("swarm_open", "swarm_worker"), after
 
@@ -1332,7 +1334,7 @@ async def test_a_command_whose_answer_was_lost_runs_once_when_retried(tmp_path, 
     m = tmp_path / "ran"
     w.exchange.lose_answer.add(w.exchange.by_node(got.node.node).id)
     first = await _on(w, W1, got.handle, f"echo once >> {m}")
-    assert first.phase == "failed" and "answer" in (first.notice or ""), first   # it may have run: never says not
+    assert first.phase == "no_answer" and "answer" in (first.notice or ""), first   # it may have run: never says not
     retry = await _on(w, W1, got.handle, f"echo once >> {m}")
     assert retry.phase in ("complete", "running"), retry
     assert _settle(lambda: m.exists()) and m.read_text().count("once") == 1   # the ledger's request id, deduped
@@ -1385,7 +1387,7 @@ async def test_a_silent_counterpart_is_a_bounded_failure_and_its_node_reads_lost
     w.exchange.dead.add(w.exchange.by_node(got.node.node).id)
     t0 = time.monotonic()
     out = await _on(w, W1, got.handle, "hostname")
-    assert out.phase == "failed" and "answer" in (out.notice or ""), out
+    assert out.phase == "no_answer" and "answer" in (out.notice or ""), out
     assert swarm_sched.CALL_TIMEOUT_S <= time.monotonic() - t0 < 5            # the fake waits out the bound
     w.clock.advance(swarm_nodes.SILENT_S + 1)                                  # past 3 missed renewals
     w.exchange.tick()

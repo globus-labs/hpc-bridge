@@ -210,7 +210,7 @@ async def test_A4_an_adopted_job_gets_no_deadline_and_a_long_one_is_never_cancel
     out = await server._run_shell(pbs.app, f"qsub {script}", shape="login", agent_call=True, confirm_spend=True)
     hand = next(j for j in pbs.sched.submitted() if j["id"] != first.job.native_id.split(".")[0])
     assert hand["state"] != "CANCELLED" and pbs.sched.calls("qdel") == [], (out.notice, hand)
-    assert out.jobs and out.jobs[0].worst_case == pytest.approx(20.0) and out.jobs[0].deadline is None, out.jobs
+    assert out.jobs and out.jobs[0].worst_case == pytest.approx(20.2) and out.jobs[0].deadline is None, out.jobs
 
 
 # A5: adoption understated the worst case
@@ -222,7 +222,7 @@ async def test_A5_a_hand_pbs_array_is_reserved_for_every_task(pbs):
     script.write_text("#!/bin/bash\n#PBS -l select=1:ncpus=4\n#PBS -l walltime=01:00:00\nsleep 300\n")
     out = await server._run_shell(pbs.app, f"qsub -J 0-9 {script}", shape="login", agent_call=True,
                                   confirm_spend=True)
-    assert out.jobs and out.jobs[0].worst_case == pytest.approx(40.0), out.jobs   # 10 tasks × 4 × 1 h
+    assert out.jobs and out.jobs[0].worst_case == pytest.approx(42.0), out.jobs   # 10 tasks × 4 × 1.05 h
 
 
 def test_A5_a_stepped_slurm_array_counts_every_task():
@@ -377,7 +377,7 @@ async def test_B3_a_sacct_outage_keeps_counting_unledgered_jobs(world):
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})
     world.sched.add_job(name="bypass", state="RUNNING", elapsed=0, timelimit_min=60, billing=4)
     env = await server._status(world.app, out.envelope.envelope_id)
-    assert env.envelope.remaining == pytest.approx(2.0), env.envelope
+    assert env.envelope.remaining == pytest.approx(1.6), env.envelope   # 10 − 2 × 4.2 (each 1 h + 3 min)
     world.sched.knob(sacct_down=True)
     again = await _submit(world.app, command="sleep 61", confirm_spend=True)
     # never admitted while what it holds cannot be read: the unledgered job still counts. It would fit only were the
@@ -581,7 +581,7 @@ async def test_live_a_hung_sacct_is_bounded_held_at_full_walltime_and_frees_the_
     world.sched.knob(sacct_hang=30)
     st = await server._status(world.app, out.job.job_id)
     assert st.job.meter_source in ("missing", "squeue") and "full walltime" in (st.notice or ""), (st.job, st.notice)
-    assert st.job.charged + st.job.committed == pytest.approx(4.0)
+    assert st.job.charged + st.job.committed == pytest.approx(4.2)
     world.sched.knob(sacct_hang=0)
     again = await server._status(world.app, out.job.job_id)
     assert again.job.meter_source == "sacct" and again.job.charged < 4.0, (again.job, again.notice)

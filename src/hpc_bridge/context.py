@@ -672,6 +672,10 @@ class AppCtx:
     # that omits env_setup takes the proposal's, so the agent never has to echo hpc-bridge's env_setup line back
     # (gpt-oss corrupted a 3.8 KB one doing that, 2026-10-10).
     proposed_drafts: dict[str, FacilityDetails] = field(default_factory=dict)
+    # Every facility id a connect_facility named this session that the registry answered it does not know, with every
+    # ssh_host a call for it gave ("" for none), whatever came of it (asked for the host, proposed a config, failed to
+    # probe, handed off for a code): names the user gave, which a bug report never shows (issue_report._session_values).
+    unlisted_facilities: dict[str, set[str]] = field(default_factory=dict)
     # How a connect wrote a facility's scheduler_options as directives (notices.connect._directive_note), kept until
     # a result carries it: a connect that answers needs_preauth first is resumed later with no details (connect).
     # Dropped with the details= config it describes when that one's bring-up fails on the login node

@@ -208,13 +208,13 @@ async def test_sf2_the_session_terms_count_a_longer_walltime_of_the_templates_ow
     """Red on d834f1b: parsl writes `--time=00:15:00` before the template's `--time=48:00:00`, which stands — the terms
     charged 0.25 core-hours for a block that may run 48 h."""
     t = await _anvil_terms(monkeypatch, "#SBATCH --time=48:00:00")
-    assert (t.max_charge, t.walltime) == (48.0, "48:00:00"), t
+    assert (t.max_charge, t.walltime) == (48.05, "48:00:00"), t   # + the 3 min allowance
 
 
 async def test_sf2_the_session_terms_count_a_node_count_of_the_templates_own(monkeypatch):
     """Red on d834f1b: the template's `--nodes=4` stands; the terms counted one node."""
     t = await _anvil_terms(monkeypatch, "#SBATCH --nodes=4")
-    assert (t.max_charge, t.nodes) == (1.0, 4), t
+    assert (t.max_charge, t.nodes) == (1.2, 4), t   # 4 nodes × 1 core × (15 min + 3)
 
 
 async def test_sf2_a_walltime_line_that_cannot_be_read_leaves_the_charge_not_known(monkeypatch):

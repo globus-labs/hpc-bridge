@@ -230,7 +230,8 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
     if not isinstance(walltime, str) or not _WALLTIME.match(walltime.strip()):
         raise SwarmRefusal("invalid", f"walltime {walltime!r}: write it as HH:MM:SS (e.g. 02:00:00)")
     wt = walltime.strip()
-    wall_h = float(_parse_hhmmss(wt)) / 3600.0
+    wall_s = float(_parse_hhmmss(wt))
+    wall_h = wall_s / 3600.0
     if wall_h <= 0:
         raise SwarmRefusal("invalid", "walltime must be more than 0, as HH:MM:SS")
     try:
@@ -253,9 +254,9 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                             array=None, depends_on=None)
     except jobs.JobRefusal as exc:
         raise SwarmRefusal("invalid", str(exc)) from None
-    # one job: its nodes × max(walltime, the queue's minimum) × rate, in spec_of's unit (resources.rate_of: node-hours
-    # on a PBS queue with no charge weights — ALCF's — as for Jobs mode)
-    unit = spec.unit if spec.unit == jobs.NODE_HOURS else (app.charge_unit or jobs.UNIT)
+    # one job: its nodes × max(walltime + the charge allowance, the queue's minimum) × rate (resources.billed_hours), in
+    # spec_of's unit (resources.rate_of: node-hours on a PBS queue with no charge weights — ALCF's — as for Jobs mode)
+    unit = spec.unit   # Jobs mode's: a swarm and a submit_job envelope fit one ceiling (never Anvil's "SU": RV1 C3)
     job_cost = spec.per_task
     worst = jobs._up(n_jobs * job_cost)
     if cap is None:
@@ -278,10 +279,9 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                                f"for a cap of at least {jobs.fig_up(one)} {unit}, or for fewer nodes or a shorter "
                                "walltime")
     rate = spec.rate / per_job
-    hours = f"{wall_h:g} h" + (f" (at least the queue's minimum charge of {spec.min_charge_h:g} h)"
-                              if spec.min_charge_h and spec.min_charge_h > wall_h else "")
+    billed_h = resources.billed_hours(wall_s, spec.min_charge_h)
     basis = (f"{n_jobs} job{'' if n_jobs == 1 else 's'} × {per_job} node{'' if per_job == 1 else 's'} × {rate:g} per "
-             f"node-hour × {hours}")
+             f"node-hour × {resources.hours_words(wall_s, spec.min_charge_h)}")
     from .swarm_sched import START_UP_WORDS
 
     return SwarmTerms(facility=jobs.facility_key(app), scheduler=jobs.scheduler_of(app), coordinator=coordinator,
@@ -289,7 +289,7 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                       nodes_per_job=per_job, walltime=wt, queue=spec.partition, account=spec.account,
                       request=_request_line(jobs.scheduler_of(app), per_job, wt, spec.partition, spec.account,
                                             gpus=spec.gpus),
-                      hours_per_agent=per_agent * wall_h, deadline_hours=deadline, cap=cap_v,
+                      hours_per_agent=per_agent * billed_h, deadline_hours=deadline, cap=cap_v,
                       unit=unit, rate=rate, worst_case=worst, basis=basis, binds=BINDS,
                       dead_man_minutes=int(dead_man_minutes), deadline_counts=deadline_words(deadline, wt),
                       start_up=f"{START_UP_WORDS[0].upper()}{START_UP_WORDS[1:]}.")
@@ -633,9 +633,11 @@ def _bound_elsewhere(app: AppCtx, row: dict[str, Any], terms: SwarmTerms) -> str
             f"afresh). {_ends(sid)}")
 
 
-def _closed(row: dict[str, Any], why: str) -> SwarmResult:
+def _closed(led: Ledger, row: dict[str, Any], why: str) -> SwarmResult:
+    from .swarm_sched import undecided_words
+
     sid = row["id"]
-    tail = ("nothing of it was submitted" if not row.get("job_id") else
+    tail = (undecided_words(led, row) or "nothing of it was submitted" if not row.get("job_id") else
             "its job is ended (it stays `closing` until the scheduler lists it no more)")
     return SwarmResult(phase="refused", reason="closed", swarm=_info(row), notice=(
         f"Swarm {sid} is {row.get('state') if row.get('state') == 'closing' else 'closed'} ({why}): {tail}. Ask for a "
@@ -652,7 +654,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     sid = row["id"]
     if row["state"] in ("closed", "closing"):
         app.swarms.pop(sid, None)
-        return _closed(row, row.get("close_reason") or "ended")
+        return _closed(led, row, row.get("close_reason") or "ended")
     if row["state"] == "requested" and not collect:
         return _question(row)
     verdict, why, claims = _consent(app, led, row)
@@ -664,7 +666,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
         app.swarms.pop(sid, None)
         if row["state"] == "open":   # an open swarm whose confirmation no longer verifies is closed — its job ended
             led.close_swarm(sid, reason="its confirmation no longer verifies")    # by the loop (run_stops)
-            return _closed(led.swarm(sid) or row, f"its confirmation no longer verifies: {why}")
+            return _closed(led, led.swarm(sid) or row, f"its confirmation no longer verifies: {why}")
         return _question(row, reason="out_of_band" if verdict == "none" else "confirmation_invalid",
                          why=why + ("" if verdict == "none" else " Ask the user to run the command again (a fresh "
                                                                  "sign-in)."))
@@ -672,7 +674,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     if deadline <= time.time():
         app.swarms.pop(sid, None)
         led.close_swarm(sid, reason="its deadline passed", drain_at=deadline)   # D15: a drain, never a qdel at once
-        return _closed(led.swarm(sid) or row, "its deadline passed")
+        return _closed(led, led.swarm(sid) or row, "its deadline passed")
     terms = SwarmTerms.model_validate(json.loads(row["terms"]))
     if not row.get("job_id") and (other := _bound_elsewhere(app, row, terms)) is not None:   # a submit would go there
         return SwarmResult(phase="refused", reason="other_facility",
@@ -692,6 +694,8 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     got = await swarm_sched.ensure_job(app, row, deadline)
     swarm_nodes.ensure_loop(app)
     row = led.swarm(sid) or row
+    if got.reason == "not_submitted":   # a step before its qsub failed: nothing reached the scheduler, the swarm stays
+        return SwarmResult(phase="refused", reason=got.reason, swarm=_info(row), notice=got.notice)   # open (its roles)
     if got.reason in ("submit_failed", "no_exchange", "envelope_ceiling", "submit_unknown", "other_facility"):
         app.swarms.pop(sid, None)
         return SwarmResult(phase="refused", reason=got.reason, swarm=_info(row), notice=got.notice)

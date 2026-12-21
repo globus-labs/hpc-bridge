@@ -49,6 +49,7 @@ from .ledger import (
     JOB_LIVE,
     TERMINAL,
     Ledger,
+    LedgerBusy,
     LedgerError,
     NotLeaseHolder,
     Owner,
@@ -446,6 +447,8 @@ def pause_all(app: AppCtx, reason: str) -> list[str]:
             if ledger_of(app).batch(bid)["state"] == "admitting":
                 pause(app, bid, reason)
                 out.append(bid)
+        except LedgerBusy:
+            raise   # never a skipped pause: nothing may be released while a batch still admits (RV4 F3)
         except LedgerError:
             continue
     return out
@@ -457,6 +460,8 @@ def retire_all(app: AppCtx, rt: ShapeRuntime | None, why: str) -> None:
         return
     try:
         ledger_of(app).retire(app.state.endpoint_id, uec_hash(rt), why=why)
+    except LedgerBusy:
+        raise   # never a skipped retire: a released block's config must admit nothing more (RV4 F3)
     except LedgerError:
         pass
 
@@ -1502,12 +1507,19 @@ def _iso(wall: float | None) -> str | None:
     return None if wall is None else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wall))
 
 
+def _bill_end(wall: float | None) -> float | None:
+    """The latest a block whose run ends at `wall` (wall clock) can bill to: that end and the charge allowance a
+    facility may bill past it (resources.CHARGE_ALLOWANCE_S) — every BlockLeft.bill_until here reads it."""
+    return None if wall is None else wall + resources.CHARGE_ALLOWANCE_S
+
+
 def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
     """Every block of ours that can still bill: the session's confirmed block; the ones a stop, detach, reconnect or
     switch left draining on this endpoint (`app.left_blocks`, a facility endpoint's); the one the batch's next-block
     switch left to run out its last minutes; a block the facility started for a task of ours after the confirmed one
     went; and, for a while after a reap, the reaped block's user endpoint, which may start a pilot for the task that
-    was out on it."""
+    was out on it. Each `bill_until` is the latest it can bill to: its end and the charge allowance (`_bill_end`; a
+    left block's `until` carries it already, warmth._bill_end)."""
     out: list[BlockLeft] = []
     named: set[str] = set()
     ssh = _has_login_shape(app)
@@ -1517,7 +1529,7 @@ def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
         how = ("stop_endpoint() releases it" if ssh else
                "the facility idle-releases it once no work is sent (nothing here can cancel it); the user's own "
                f"scancel {job} ends it now" if job else "the facility idle-releases it once no work is sent")
-        out.append(BlockLeft(job_id=job, bill_until=_iso(run.block_end_at), how_to_end=how))
+        out.append(BlockLeft(job_id=job, bill_until=_iso(_bill_end(run.block_end_at)), how_to_end=how))
         if job:
             named.add(str(job))
     now_m, now_w = time.monotonic(), _now()
@@ -1548,7 +1560,7 @@ def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
                                                         f"; the user's own scancel {job} ends it now"))))
             named.add(job)
     if run.old_uep and now_w < run.old_uep_until:
-        out.append(BlockLeft(job_id=None, bill_until=_iso(run.old_uep_until), how_to_end=(
+        out.append(BlockLeft(job_id=None, bill_until=_iso(_bill_end(run.old_uep_until)), how_to_end=(
             f"the reaped block's user endpoint ({run.old_uep}) may start a pilot for the task that was out on it: "
             f"hpc-bridge cancels its pilots by that marker until {_iso(run.old_uep_until)}")))
     return out
@@ -2034,11 +2046,13 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
     async with app.lock:
         if app.shapes.get("compute") is not rt or led.batch(run.batch_id)["state"] != "admitting":
             return None
-        # the block in front runs out its last minutes on its own: banked to its end, and named while it can bill
+        # the block in front runs out its last minutes on its own: banked to its end and the charge allowance a facility
+        # may bill past it (resources.bill_bound_s), and named until then — while it can bill
         warmth._bank_warm_interval(rt, app)
-        if rem > 0:
-            rt.spend_accrued += warmth.node_hours(rem, warmth._block_nodes(rt, app))
-        run.switched_left.append((old_job, _now() + max(0.0, rem)))
+        billed = resources.bill_bound_s(rem)
+        if billed > 0:
+            rt.spend_accrued += warmth.node_hours(billed, warmth._block_nodes(rt, app))
+        run.switched_left.append((old_job, _now() + max(0.0, billed)))
         warmth._drop_compute_shape_locked(app)
         run.switching = True
     try:
@@ -3069,17 +3083,21 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             created_at=_iso(float(b["created_at"])) or "", tasks=sum(c.values()), counts=counts,
             command=_preview(b.get("command")), stale=_batch_stale(app, led, b, now) if active else None,
             env=env_mod.label(env_rec(b)))))
+    from .jobs import envelope_spend  # (jobs imports this module)
+
     envs = {e["id"]: e for e in led.envelopes()}
     for e in envs.values():
         active = e["state"] in _ACTIVE_ENVELOPE
         why = [w for w in (
             f"its deadline passed {_ago(now - float(e['deadline']))} ago" if float(e["deadline"]) < now else None,
             _reading_stale(e.get("metered_at"), now)) if w] if active else []
+        # status(id)'s own figures, from its job rows — never the columns only an envelope tick writes (a swarm's
+        # envelope is never ticked: its listing read "spent 0.0" after its job charged 2.6, the Aurora S3 run)
+        spent, committed = envelope_spend(app, e)
         out.append((float(e["created_at"]), LedgerEntry(
             id=e["id"], kind="envelope", facility=e.get("facility"), state=str(e["state"]), active=active,
-            created_at=_iso(float(e["created_at"])) or "", spent=round(float(e.get("spent") or 0.0), 4),
-            committed=round(float(e.get("committed") or 0.0), 4), cap=float(e["cap"]), unit=e.get("unit"),
-            stale="; ".join(why) or None)))
+            created_at=_iso(float(e["created_at"])) or "", spent=spent, committed=committed, cap=float(e["cap"]),
+            unit=e.get("unit"), stale="; ".join(why) or None)))
     for cp in led.campaigns():
         cc = led.campaign_counts(cp["id"])
         held_c = sum(cc.get(k, 0) for k in HOLDING)

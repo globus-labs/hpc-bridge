@@ -67,7 +67,7 @@ async def test_a_whole_node_multi_node_pbs_job_asks_one_chunk_per_host_and_is_co
     assert "#PBS -l place=excl" not in heads, heads
     assert out.terms.unit == "node-hours" and out.terms.rate == pytest.approx(10.0), out.terms   # nodes asked = held
     tasks = 4 if array else 1
-    assert out.job.worst_case == pytest.approx(10.0 * tasks), out.job                        # 10 nodes × 1 h a task
+    assert out.job.worst_case == pytest.approx(10.5 * tasks), out.job                # 10 nodes × (1 h + 3 min) a task
     if array:
         assert "#PBS -J 0-3" in heads, heads
 
@@ -519,7 +519,7 @@ async def test_a_stale_reading_never_counts_the_envelopes_own_running_job_below_
     from hpc_bridge import jobs, server
 
     first = await _confirmed(polaris.app, command="sleep 3600", partition="debug-scaling", nodes=2,
-                             walltime="02:00:00", envelope={"cap": 5})                  # 2 nodes × 2 h = 4 of 5
+                             walltime="02:00:00", envelope={"cap": 5})        # 2 nodes × (2 h + 3 min) = 4.1 of 5
     eid = first.envelope.envelope_id
     native = first.job.native_id
     polaris.sched.set(native, state="RUNNING", start_time=jobs._now() - 3600)        # one of its two hours used
@@ -528,7 +528,7 @@ async def test_a_stale_reading_never_counts_the_envelopes_own_running_job_below_
     polaris.sched.set(native, state="COMPLETED", end_time=jobs._now())               # it ends, unread
     _login_down(monkeypatch)
     held = jobs.envelope_info(polaris.app, polaris.app.ledger.envelope(eid))
-    assert held.spent + held.committed == pytest.approx(4.0, abs=0.05), held          # never less than it can bill
+    assert held.spent + held.committed == pytest.approx(4.1, abs=0.05), held          # never less than it can bill
     out = await _submit(polaris.app, command="hostname", partition="debug-scaling", walltime="02:00:00")   # needs 2
     # not admitted. It would fit only at the unread job's last charge, so the answer is #372's for that case
     # (`jobs._fits_at_last_charge`): busy, meter_unread, the yes kept — a reading that finds the first job ended makes

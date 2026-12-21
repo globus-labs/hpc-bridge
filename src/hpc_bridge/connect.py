@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -56,7 +57,15 @@ from .facility.remote import (
     same_login,
 )
 from .lifecycle import EndpointState, ProvisionResult, ensure_warm
-from .models import ROUTES, BlockTerms, ConnectFacilityResult, FacilityDetails, SpendUnit, validate_host
+from .models import (
+    ROUTES,
+    BlockTerms,
+    ConnectFacilityResult,
+    FacilityDetails,
+    SpendUnit,
+    node_proxy_problem,
+    validate_host,
+)
 from .notices.connect import (
     _choose_route_result,
     _directive_note,
@@ -110,19 +119,38 @@ def _commit_proven_facility(app: AppCtx, facility: str) -> None:
 
 def _reuse_runs(app: AppCtx, pending: tuple[str, dict]) -> bool:
     """A configuration confirmed with details= and brought up on a REUSED endpoint is cached only when the cache has no
-    record for its host at all, and the endpoint is known to run what it says: its own worker_init, read from its
-    published template (`adopt_endpoint`), is these details' env_setup — no "started with a different env_setup" note.
-    A returning user whose facilities.json lost the record (deleted by hand, a new laptop) reattached, confirmed the
-    probe's proposal, ran work, and the next session probed again (returning-user cell c14, 2026-10-30). An existing
-    proven record is never replaced from a reuse, and nothing unconfirmed is saved: `pending` holds details= only."""
+    record for its host that the cache rung would serve, and the endpoint is known to run what it says: its own
+    worker_init, read from its published template (`adopt_endpoint`), is these details' env_setup — no "started with a
+    different env_setup" note. A returning user whose facilities.json lost the record (deleted by hand, a new laptop)
+    reattached, confirmed the probe's proposal, ran work, and the next session probed again (returning-user cell c14,
+    2026-10-30). An existing proven record is never replaced from a reuse, and nothing unconfirmed is saved: `pending`
+    holds details= only. A record the cache rung refuses (`_cache_serves`: a scheduler_options line or a scratch_root
+    hpc-bridge no longer accepts) is never served, so it is no proven record to protect: it counts as absent, and the
+    correction the user confirmed from its offer replaces it — before, the offer came back in every new session (review
+    of #410, round 4, and its scheduler_options twin on main)."""
     host = pending[0]
     try:
-        if binding._facility_store().get(host) is not None:
-            return False
+        stored = binding._facility_store().get(host)
     except Exception:  # noqa: BLE001 - an unreadable cache proves nothing either way: leave it
+        return False
+    if stored is not None and _cache_serves(stored):
         return False
     fac = app.facility
     return getattr(fac, "endpoint_worker_init", None) is not None and not getattr(fac, "worker_init_note", "")
+
+
+def _cache_serves(stored: dict) -> bool:
+    """Whether the cache rung (`_ladder_entry`) would serve this facilities.json record rather than offer it back: False
+    for one whose scheduler_options or scratch_root hpc-bridge refuses now (`_cached_refusal_proposal`,
+    `_cached_scratch_root_proposal`). Any other trouble reading it is left as it was: a record is protected."""
+    try:
+        details, _ = binding._directive_details(FacilityDetails(**stored))
+        binding._entry_from_written("cached", details)
+    except (binding.SchedulerOptionsError, binding.ScratchRootError):
+        return False
+    except Exception:  # noqa: BLE001 - not one the rung offers back: protected as before
+        return True
+    return True
 
 
 def _drop_failed_details(app: AppCtx, facility: str, notice: str, entry: CatalogEntry) -> str:
@@ -729,6 +757,9 @@ def _details_entry(app: AppCtx, facility: str, details: FacilityDetails) -> _Res
         draft = app.proposed_drafts.get(facility)
         if draft is not None and draft.partitions and draft.ssh_host == details.ssh_host:
             details = details.model_copy(update={"partitions": draft.partitions})
+    if (why := node_proxy_problem(details.node_proxy)) is not None:   # where a node_proxy enters (never on a read)
+        return ConnectFacilityResult(phase="failed", facility=facility,
+                                     notice=f"invalid facility details: {why}. Nothing was started.")
     try:
         # scheduler_options as the submit script carries them (a bare "-l …" gets the scheduler's prefix), said back
         details, rewrites = binding._directive_details(details)
@@ -814,6 +845,13 @@ async def _ladder_entry(
             # a record whose host is not the host it is filed under must never redirect the bootstrap (C-5)
             cached = None
         if cached is not None:
+            proxy_note = ""
+            if node_proxy_problem(cached.get("node_proxy")) is not None:   # an earlier plugin took an https:// one,
+                # which the node agent ignored (it connected direct): served without it, saying so, never re-probed
+                proxy_note = (f"the cached configuration's node_proxy {cached['node_proxy']!r} is left out: an "
+                              "https:// proxy was never used (the node agent connects direct); give an http:// one "
+                              "with details= if the nodes need it. ")
+                cached = {**cached, "node_proxy": None}
             try:
                 cached_details, rewrites = binding._directive_details(FacilityDetails(**cached))
                 entry = binding._entry_from_written(facility, cached_details)
@@ -821,13 +859,17 @@ async def _ladder_entry(
                 app.session_facilities[facility] = entry
                 app.from_cache[facility] = host
                 session_scoped = True
-                directive_note = _directive_note(rewrites)  # a bare option cached by an earlier plugin
+                directive_note = _directive_note(rewrites) + proxy_note  # a bare option cached by an earlier plugin
                 if directive_note:
                     app.directive_notes[facility] = directive_note
             except binding.SchedulerOptionsError:  # cached before such lines were refused: offered back, without
                 # them, for the user to confirm — "with ssh_host=" would re-read this same record (keyed on it);
                 # after a dropped details=, it opens with what failed, as a probe's proposal does
                 return _cached_refusal_proposal(app, facility, FacilityDetails(**cached), lead=lead)
+            except binding.ScratchRootError as exc:   # cached before such a root was refused: offered back as it is,
+                # saying why, for the user to spell the path out — never skipped silently for a fresh probe — until a
+                # correction is proven, which replaces it (`_reuse_runs` counts the refused record as absent)
+                return _cached_scratch_root_proposal(app, facility, cached_details, str(exc), lead=lead)
             except Exception:  # noqa: BLE001 - stale/invalid cached config
                 entry = None
     if entry is None and registry_error is not None:
@@ -844,6 +886,7 @@ async def _ladder_entry(
     if entry is None:
         # the registry answered and knows no such facility, and no record is cached: the reuse ladder's facility
         # endpoint rung does not apply, so our own endpoint for the host is asked for before any SSH (`reattach`)
+        app.unlisted_facilities.setdefault(facility, set()).add(ssh_host or "")   # a name the user gave: never reported
         return await _propose_or_ask(
             facility, ssh_host,
             f"{facility!r} isn't in the catalog. Give me its SSH host (ssh_host=… or "
@@ -1108,6 +1151,37 @@ def _cached_refusal_proposal(
                 "without them (`proposed_details`): review it WITH THE USER (a directive they need goes back in this "
                 f"scheduler's own form), then call connect_facility({facility!r}, details=…); leave env_setup out to "
                 "keep the cached one. Nothing was started."))
+
+
+# a root `echo` prints as the one path it names: path characters, `$NAME`, `${NAME}` and `{user}` only — never a
+# `{a..b}` sequence, a `${X/…}` or `${X-…}` operator or an unbalanced `${` (review round 5 of #410: none could run
+# anything, but each printed something other than the path)
+_ECHO_ROOT = re.compile(r"(?:[A-Za-z0-9_./~-]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{user\})+")
+
+
+def _cached_scratch_root_proposal(
+    app: AppCtx, facility: str, cached: FacilityDetails, why: str, *, lead: str = "",
+) -> ConnectFacilityResult:
+    """A configuration cached by an earlier session whose scratch_root holds a variable the session shell would not
+    expand (`binding.ScratchRootError`, review of #410, round 3): offered back as a PROPOSAL, as it is, saying why, for
+    the user to spell the path out and confirm with details= — as `_cached_refusal_proposal` does for refused
+    scheduler_options (the store is keyed on ssh_host, so asking for a probe would reach this record again). It is
+    offered at each connect until a correction comes up and is cached in its place, a reused endpoint's included
+    (`_reuse_runs`, round 4). Nothing is bound; the draft seeds `proposed_drafts`, so details= may leave env_setup out.
+    Where the root is plain (`$VAR`s and path characters), the notice gives the `echo` that shows the path."""
+    app.proposed_facility = facility  # a run_shell meanwhile is told to finish this connect
+    app.proposed_drafts[facility] = cached
+    root = cached.scratch_root
+    echo = (f" (they can run `echo {root}` on the login node, in their own terminal, to see it)"
+            if _ECHO_ROOT.fullmatch(root) else "")
+    return ConnectFacilityResult(
+        phase="proposed_facility_details", facility=facility, proposed_details=cached,
+        notice=(lead
+                + f"the configuration cached for {facility!r} from an earlier session is no longer accepted as it is: "
+                f"{why}. This is that configuration (`proposed_details`): ask the user for the path that variable "
+                f"names on the login node{echo}, then call connect_facility({facility!r}, details=…) with scratch_root "
+                "spelled out ({user} for the login name); leave env_setup out to keep the cached one. Nothing was "
+                "started."))
 
 
 def _left_checks_note(app: AppCtx, old_eid: str | None, queued: int, left: SshLeft | None = None) -> str:

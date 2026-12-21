@@ -355,7 +355,7 @@ async def test_r1_s3_a_block_confirmed_inside_an_envelope_is_its_reservation_cou
     env = await server._status(world.app, out.envelope.envelope_id)
     e = env.envelope
     assert jid not in {u.native_id for u in e.unledgered}, e.unledgered   # it is the reservation
-    assert abs(e.spent + e.committed - 8.0) < 1e-6, (e.spent, e.committed)
+    assert abs(e.spent + e.committed - 8.4) < 1e-6, (e.spent, e.committed)   # 2 × 4 × (1 h + 3 min)
     assert "confirmed before this envelope opened" not in (env.notice or ""), env.notice
     other = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=0, timelimit_min=60, billing=4)
     world.app.session_pilots.add((world.app.state.endpoint_id, other))   # another of this session's, unreserved
@@ -449,7 +449,7 @@ async def test_r2_b1_a_pilot_told_by_its_user_endpoint_is_linked_and_stays_linke
     assert rt.pilots is not None and rt.pilots.exact is True
     e = (await server._status(world.app, eid)).envelope
     assert _pools(world) == [jid] and jid not in {u.native_id for u in e.unledgered}, e.unledgered
-    assert abs(e.spent + e.committed - 8.0) < 1e-6, (e.spent, e.committed)
+    assert abs(e.spent + e.committed - 8.4) < 1e-6, (e.spent, e.committed)   # 2 × 4 × (1 h + 3 min)
     other = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=0, timelimit_min=60, billing=4)
     rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), other, time.monotonic()
     e = (await server._status(world.app, eid)).envelope

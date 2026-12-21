@@ -2750,6 +2750,35 @@ def _short_swarms(rows: list[dict], agent: Agent, why: str) -> str:
             + 'stop_endpoint(swarms="cancel") ends it.')
 
 
+def _qdel_owed(row: dict, native: str) -> str:
+    """The words for a swarm a stop or teardown asked to end whose qdel the scheduler did not take — it failed, or no
+    answer of it came back (`swarm_sched.after_end` left it owed; PR #414's review round 1: the answer had said
+    "ended"): in the scheduler's own words where this process's last try had them (`swarm_sched.QDEL_SAID`)."""
+    q = f"`{'qdel' if swarm_sched._terms(row).scheduler == 'pbs' else 'scancel'} {native}`"
+    said = swarm_sched.QDEL_SAID.get(row["id"]) or (f"{q} was not taken by the scheduler (it failed, or no answer of "
+                                                   "it came back)")
+    return (f"Not ended: swarm {row['id']} — {said}, so its job can still bill. hpc-bridge sends it on its next look "
+            f"while its endpoint can be reached; else run {q} on the facility. ")
+
+
+def _submit_undecided(row: dict) -> str:
+    """The words for a swarm a stop or teardown asked to end whose submit is not decided yet (`job_id` "submitting":
+    no job id has come back from its qsub — its task still on its way, held by Globus Compute's rate limit, or its
+    answer lost): no qdel can go without its job's id; the loop reads its qsub's answer when it comes
+    (`swarm_sched.settle_claim`), or finds a job of its name (`sweep`), and ends it by its id (PR #414's review round
+    2: it had said a qdel "was not taken" when none was sent; round 3: never "its answer was lost" of a task on its
+    way). In the scheduler's own commands: sbatch and scancel on Slurm (round 4, W1)."""
+    name = f"hpcb-{row['id']}"
+    pbs = swarm_sched._terms(row).scheduler == "pbs"
+    look = f"`qselect -N {name}`" if pbs else f"`squeue -h -n {name} -o %i`"
+    sub, kill = ("qsub", "qdel") if pbs else ("sbatch", "scancel")
+    return (f"Not ended: swarm {row['id']} — its submit is not decided yet (no job id has come back from its {sub}: "
+            f"still on its way, or lost), so a job of it may be queued or running, billing; no {kill} can be sent "
+            f"without its id. hpc-bridge reads its {sub}'s answer, or looks for a job named `{name}`, on each look and "
+            f"ends it by its id while its endpoint can be reached; else look that name up on the facility ({look}) and "
+            f"`{kill}` what it lists. ")
+
+
 def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: list[dict],
                   short: list[dict] | None = None, agent: Agent = IMPLICIT) -> EndpointStatus:
     led = batch.ledger_of(app)
@@ -2767,12 +2796,23 @@ def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: 
     if cancelled:
         rows = [led.swarm(r["id"]) or r for r in cancelled]
         st.swarms = named(rows)
-        left = [r["id"] for r in rows if r["state"] != "closed"]
-        if left and st.status == "down":
+        # never "ended": a submit still undecided (no job id to qdel), or a qdel the scheduler did not take (it
+        # failed, or no answer of it came back: still owed)
+        not_ended: dict[str, str] = {}
+        for r in (r for r in rows if r["state"] != "closed"):
+            nid = _swarm_native(app, r)
+            if nid is None:
+                not_ended[r["id"]] = _submit_undecided(r)
+            elif r.get("stop") == "qdel_due":
+                not_ended[r["id"]] = _qdel_owed(r, nid)
+        sent = [r for r in rows if r["id"] not in not_ended]
+        left = [r["id"] for r in sent if r["state"] != "closed"]   # listed after the qdel, or its listing unread
+        if (not_ended or left) and st.status == "down":
             st.status, st.spend_stopped = "draining", None
-        st.notice = ((f"Swarm(s) {', '.join(r['id'] for r in rows)} ended (qdel of the job)"
-                      + (f"; still listed: {', '.join(left)} — call again to confirm. " if left else ". "))
-                     + (st.notice or ""))
+        said = ((f"Swarm(s) {', '.join(r['id'] for r in sent)} ended (qdel of the job)"
+                 + (f"; still listed, or not read yet: {', '.join(left)} — call again to confirm. " if left else ". "))
+                if sent else "")
+        st.notice = said + "".join(not_ended.values()) + (st.notice or "")
     if short:   # not reached in the stop's time: named, never down (the branch's review round 3)
         rows = [led.swarm(r["id"]) or r for r in short]
         st.swarms = named(rows)
@@ -2781,6 +2821,17 @@ def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: 
         st.spend_stopped = False
         st.notice = (_short_swarms(rows, agent, "the stop's time ran out before its end was done") + " "
                      + (st.notice or ""))
+    return st
+
+
+def _after_waiting(st: EndpointStatus, rows: list[dict], agent: Agent, op: str) -> EndpointStatus:
+    """The stop's or teardown's answer with the swarms it closed that had no job yet (`swarm_sched.close_waiting`):
+    named first — the caller's own as its own — and listed in `swarms`. Nothing of them billed, so the status stands."""
+    if not rows:
+        return st
+    ids = {r["id"] for r in rows}
+    st.swarms = [swarm_sched.info_of(r) for r in rows] + [s for s in (st.swarms or []) if s.swarm_id not in ids]
+    st.notice = f"{swarm_sched.closed_waiting_words(rows, agent, op)} {st.notice or ''}".strip()
     return st
 
 
@@ -3024,6 +3075,7 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
         # with theirs (`also`) even when no endpoint can be reached, ended or kept after (the branch's review round 1:
         # each endpoint's stop had ended the caller's swarm again, and one reached nowhere was never asked about)
         rows = _cold_swarms(app, agent)
+        stops = earlier.stop_endpoints(app)   # read before the stop: its release closes their records (PR #413 r5, C1)
         # each endpoint's stop within one budget that starts once the setup is done — the setup itself at most
         # STOP_COLD_SETUP_S (the branch's review round 4: the budget had started before it, so a slow setup left the
         # ask's and the Jobs-mode step's reads no time); the setups run side by side (round 5: one after another, a
@@ -3041,6 +3093,7 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
                     return q
                 if kept or cancelled or short:
                     cold = _after_swarms(app, cold, kept, cancelled, short, agent)
+                cold = _after_waiting(cold, swarm_sched.close_waiting(app, stops, "stop"), agent, "stop")
             # the session's own detached blocks, too — but never while the answer only ASKS: that stop pauses batches
             # (review round 2: a question had changed state)
             if (cold.status != "needs_confirmation" and not _has_login_shape(app) and warmth._prune_left(app)):
@@ -3058,8 +3111,10 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
             return q
         if (moved := _stop_moved(app)) is not None:
             return moved
+        waiting = swarm_sched.close_waiting(app, {eid} if eid else set(), "stop")   # nothing more starts there
         st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
-        return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
+        st = _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
+        return _after_waiting(st, waiting, agent, "stop")
 
 
 def _in_flight_status(app: AppCtx, exc: jobmode.CallInFlight | jobmode.InFlight, done: str) -> EndpointStatus:
@@ -3586,7 +3641,8 @@ _UNCONFIRMED: dict[str, str] = {
     # a command of ours still out on an endpoint that reads offline: nothing was released (`_offline_with_commands`)
     "offline_commands": ("Spend is NOT confirmed stopped, and nothing was released: the login endpoint reads OFFLINE, "
                          "so no cancel can be dispatched through it, and {what} may still be running on a block "
-                         "already submitted, which bills until {it} {ends} — at the latest at the block's walltime."
+                         "already submitted, which bills until {it} {ends} — at the latest at the block's walltime "
+                         "and the " + resources.ALLOWANCE_WORDS + "."
                          "{cancel} Do not call stop_endpoint again while it is offline: once it is back online, a stop "
                          "asks the service about {them} again. connect_facility stands the endpoint up afresh."),
     # the release could not be sent (the endpoint reads offline: ORPHANED), and a task of ours may still be queued there
@@ -4079,8 +4135,10 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | N
     if q is not None:
         return q   # a swarm that turned up since the ask: nothing has been done yet
     act.settled = {r["id"] for r in kept + cancelled}
+    waiting = swarm_sched.close_waiting(app, {act.eid}, "teardown")   # nothing more starts there
     st = await _teardown_endpoint_rest(app, jobs, handoffs, campaigns, act=act)
-    return _after_swarms(app, st, kept, cancelled) if (kept or cancelled) else st
+    st = _after_swarms(app, st, kept, cancelled) if (kept or cancelled) else st
+    return _after_waiting(st, waiting, agent, "teardown")
 
 
 TEARDOWN_ACT_S = 180.0   # what a teardown does before it claims its endpoint (its cancels and their waits), at most:
@@ -5750,7 +5808,8 @@ _RUN_SHELL_REACH_DOC = """
 
     In a swarm, `node` is a node handle ("hnd-…", from assign_node): the command runs on that node of the swarm's job,
     in `session_id`'s shell there, through the node's counterpart (never a block); a long one is polled with
-    poll_task("hnd-….n"). The node is your own: give it back with cancel("hnd-…")."""
+    poll_task("hnd-….n"). phase="no_answer": the node's answer did not come back in time, so what the command did is
+    unknown (not failed) — the notice says what to do. The node is your own: give it back with cancel("hnd-…")."""
 
 
 @_fills_spend
@@ -5787,7 +5846,7 @@ async def poll_task(task_id: str, ctx: Context, wait: float = 0.0) -> ShellOutco
     stopped/repointed). One with no result past its ceiling still reads phase="running" — it may only be queued
     behind a relaunching block — and its notice says how to abandon it instead. A swarm node's command (a task_id
     "hnd-….n") waits at most 60 s a call (the node's own cap): a longer `wait` is cut to 60, and a running answer
-    says so — poll again."""
+    says so — poll again; phase="no_answer" is an answer that did not come back in time (unknown, not failed)."""
     try:
         if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
             return await swarm_nodes.poll(ctx.request_context.lifespan_context, resolve_agent(ctx), task_id, wait)
@@ -6053,7 +6112,8 @@ async def submit_job(
     envelope.
 
     Spend: every job runs under a budget ENVELOPE the user approves once — the first call answers
-    phase="needs_confirmation" with `terms` (the job's worst case: EVERY array task × its size × walltime) and the
+    phase="needs_confirmation" with `terms` (the job's worst case: EVERY array task × its size × (walltime + the 3
+    min a facility may bill past it)) and the
     `envelope` it would open (cap, deadline ≤ 24 h by default, site backstop "none" unless the user names one).
     Nothing is submitted until the user's yes comes back as confirm_spend=True (with `envelope={cap, deadline_hours,
     max_jobs, site_backstop, …}` when the user set them). Later jobs that fit are admitted at once; one that does not
@@ -6245,7 +6305,8 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     max_concurrent_blocks.
 
     Spend: the first call answers phase="needs_confirmation" with `terms` — the pool's worst case to the deadline (every
-    block back to back, each at least a queue's minimum charge, plus one more), in the facility's unit — and the
+    block back to back, each its run and the 3 min a facility may bill past it, at least a queue's minimum charge, plus
+    one more), in the facility's unit — and the
     `envelope` it would open, and `user_endpoint_config`, the template keys it would send; nothing is opened or
     started. Ask the user; on their yes call again with the same
     arguments and confirm_spend=True. Inside this session's open envelope a campaign that fits opens on its first call

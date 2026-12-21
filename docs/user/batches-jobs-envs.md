@@ -60,7 +60,7 @@ arrays, and can wait for other jobs.
 > Cancel job job-3f2a.
 
 **Before any spend.** The first job proposes a budget, with nothing submitted yet: the job's worst case (every array
-task × its size × its walltime, never below the queue's minimum charge), a cap, and a deadline (24 hours unless you say
+task × its size × its walltime and the 3 minutes a facility may bill past it, never below the queue's minimum charge), a cap, and a deadline (24 hours unless you say
 otherwise, at most 7 days). Your yes opens it; after that a job that fits starts at once, and one that doesn't asks
 again. [Jobs and their budget](costs-and-stopping.md#jobs-and-their-budget) has how it is counted, and what a stop does
 with jobs still running.

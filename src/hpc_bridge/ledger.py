@@ -75,6 +75,13 @@ class NetworkFilesystemError(LedgerError):
     """The state dir is on a network filesystem."""
 
 
+class LedgerBusy(LedgerError):
+    """A transaction gave up waiting for the ledger's write lock (SQLite's "database is locked": another hpc-bridge
+    process's write — a server's, the CLI's, the dashboard's — held it past BUSY_TIMEOUT_MS). Nothing of the
+    transaction was written; the same call made again works once that write is done. A `LedgerError`, so the callers'
+    handlers know it (RV4 F3: a bare sqlite3.OperationalError had escaped them all)."""
+
+
 class NotLeaseHolder(LedgerError):
     """This process does not hold the batch's lease: it may read the batch, never admit or collect for it."""
 
@@ -290,6 +297,14 @@ class Owner:
     def here(cls) -> Owner:
         return cls(socket.gethostname(), os.getpid(), proc_start(os.getpid()))
 
+    def same_as(self, host: str, pid: int, started: str | None) -> bool:
+        """Whether the holder on record (`host`, `pid`, `started`) is this process: the same host and pid, and its
+        start, when on record, this process's. A pid the OS handed on to another process (a restarted container replays
+        its pids under the same hostname) is another owner: it takes a lease or a swarm over as any new server does,
+        never refreshes the dead one's (review round 2; RV4 F1: the refresh had kept the dead process's start, so a
+        third server read the live holder as gone and took its lease). `started` stays out of `==`."""
+        return (host, pid) == (self.host, self.pid) and started in (None, self.started)
+
     def __str__(self) -> str:
         return f"pid {self.pid} on {self.host}"
 
@@ -323,6 +338,12 @@ class Reserved(list[TaskRow]):
 def window_for(workers: int | None) -> int:
     """A block's window: its workers less one kept for interactive work; 1 when the count is unknown or 1."""
     return max(1, (workers or 1) - 1)
+
+
+def _waiting(peer: Any, at: float) -> bool:
+    """Whether a peer batch on the block waits for a slot (`reserve`'s fairness): it has a backlog, and the block's rows
+    refused it within WANT_FRESH_S."""
+    return bool(peer["backlogged"] and peer["want_at"] is not None and float(peer["want_at"]) >= at - WANT_FRESH_S)
 
 
 def _need(b: Any) -> tuple[int, int, int]:
@@ -867,7 +888,10 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # the GPUs each of its nodes has by its partition's registry entry, for a job that holds its
                           # nodes whole (null: not known, or a slice): a node that sampled none of them reads its GPUs
                           # unknown on the node telemetry page, never "none" (telemetry.view; Aurora's Intel GPUs)
-                          ("node_gpus", "integer")],
+                          ("node_gpus", "integer"),
+                          # its job.sh starts a sampler on each of its nodes (#395, jobs.samples_every_node): the page
+                          # says its nodes not sampled yet wait for those, not that only one node is ever sampled
+                          ("node_samplers", "integer default 0")],
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
                   # last call, the job's start (stime), and where a
@@ -1064,9 +1088,18 @@ class Ledger:
                 return False
         return True
 
+    def _gone(self, held: Owner, owner: Owner) -> bool:
+        """Whether a holder that is not `owner` (`Owner.same_as` failed) is gone, for a takeover. One recorded with
+        the caller's own host and pid is no other live process — one pid is one process at a time: a dead process whose
+        pid the caller now has, or the caller under a start it cannot compare (an earlier build's form; a second
+        reading with none). Else `holder_alive` decides. (PR #416 review round 1, P2: such a record had locked the live
+        pid out for good.)"""
+        return (held.host, held.pid) == (owner.host, owner.pid) or not self.holder_alive(held)
+
     def take_lease(self, batch_id: str, owner: Owner, *, now: float | None = None) -> Lease:
-        """Take or refresh the batch's lease: refreshed by its holder; taken over only when the holder's heartbeat is
-        stale AND the holder is gone (`holder_alive`)."""
+        """Take or refresh the batch's lease: refreshed by its holder (`Owner.same_as`: a process handed the holder's
+        pid is not it), the row then naming the holder's start; taken over only when the holder's heartbeat is stale
+        AND the holder is gone (`_gone`)."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             r = c.execute("select owner_host, owner_pid, owner_start, heartbeat from batch where id = ?",
@@ -1075,11 +1108,11 @@ class Ledger:
                 raise UnknownBatch(batch_id)
             held = Owner(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
             beat = float(r["heartbeat"] or 0.0)
-            if held == owner:
-                c.execute("update batch set heartbeat = ? where id = ?", (at, batch_id))
+            if owner.same_as(held.host, held.pid, held.started):
+                c.execute("update batch set heartbeat = ?, owner_start = ? where id = ?", (at, owner.started, batch_id))
                 return Lease(True, owner, at)
             stale = at - beat > self.lease_stale_s
-            if not (stale and not self.holder_alive(held)):
+            if not (stale and self._gone(held, owner)):
                 return Lease(False, held, beat)
             c.execute("update batch set owner_host = ?, owner_pid = ?, owner_start = ?, heartbeat = ? where id = ?",
                       (owner.host, owner.pid, owner.started, at, batch_id))
@@ -1088,9 +1121,11 @@ class Ledger:
             return Lease(True, owner, at)
 
     def heartbeat(self, batch_id: str, owner: Owner) -> bool:
+        """Refresh the lease `owner` holds (`Owner.same_as`, in SQL): False when another process holds it."""
         with self._tx() as c:
-            cur = c.execute("update batch set heartbeat = ? where id = ? and owner_host = ? and owner_pid = ?",
-                            (time.time(), batch_id, owner.host, owner.pid))
+            cur = c.execute("update batch set heartbeat = ? where id = ? and owner_host = ? and owner_pid = ? and "
+                            "(owner_start is null or owner_start = ?)",
+                            (time.time(), batch_id, owner.host, owner.pid, owner.started))
             return cur.rowcount == 1
 
     # -- the task groups a batch's runners were minted ------------------------------------------------------------
@@ -1132,7 +1167,7 @@ class Ledger:
         when its start time, if on record, is the caller's (review round 2: a restarted server handed the dead one's
         pid had taken that server's rows for its own, and held them for good)."""
         key = (str(row["owner_host"] or ""), int(row["owner_pid"] or 0), row["owner_start"])
-        if owner is not None and key[:2] == (owner.host, owner.pid) and key[2] in (None, owner.started):
+        if owner is not None and owner.same_as(*key):
             return True
         if key not in seen:
             seen[key] = self.holder_alive(Owner(*key))
@@ -1218,6 +1253,56 @@ class Ledger:
                                      by_sender=by_sender)
         holds.pop(batch_id, None)
         return holds
+
+    def _held_by(self, c: sqlite3.Connection, bid: str, owner: Owner, seen: dict[tuple[str, int, str | None], bool],
+                 *, at: float, margin_s: float, by_sender: bool) -> int:
+        """A batch's own window (`reserve`): its rows out, wherever they went — but not one a server that is GONE sent
+        (in flight or presumed lost) past task_walltime_s + `margin_s` since its admission: the wrapper's own end, so
+        it holds no worker any more, whoever holds the lease now (the restart block review, item 6: the killed
+        server's three rows, uncollectable through a Globus outage, held the resumed batch's whole window). A submit
+        of unknown fate always holds; a row recorded before its sender was, too; and on a facility endpoint
+        (`by_sender` False) every row out."""
+        hold = ",".join("?" * len(HOLDING))
+        tw = c.execute("select task_walltime_s from batch where id = ?", (bid,)).fetchone()
+        bound = float((tw[0] if tw is not None else 0.0) or 0.0) + margin_s
+        n = 0
+        for t in c.execute(f"select state, coalesce(admitted_at, unknown_since, 0) as sent_at, sent_host, sent_pid, "
+                           f"sent_start from task where batch_id = ? and state in ({hold})", (bid, *HOLDING)):
+            if (by_sender and t["state"] != "submit_unknown" and t["sent_pid"] is not None
+                    and at - float(t["sent_at"] or 0.0) >= bound
+                    and not self._alive({"owner_host": t["sent_host"], "owner_pid": t["sent_pid"],
+                                         "owner_start": t["sent_start"]}, owner, seen)):
+                continue
+            n += 1
+        return n
+
+    def _peers(self, c: sqlite3.Connection, batch_id: str, endpoint_id: str | None, uec_hash: str, owner: Owner,
+               seen: dict[tuple[str, int, str | None], bool]) -> list[sqlite3.Row]:
+        """The OTHER batches admitting on this block's config whose lease holder still runs (`reserve`), each with the
+        time it last admitted (`last`) and whether it has a backlog (`backlogged`)."""
+        return [r for r in c.execute(
+            "select o.*, (select max(admitted_at) from task where batch_id = o.id) as last, exists (select 1 from "
+            "task where batch_id = o.id and state = 'backlog') as backlogged from batch o where o.id != ? and "
+            "o.endpoint_id is ? and o.uec_hash = ? and o.state = 'admitting'",
+            (batch_id, endpoint_id, uec_hash)) if self._alive(r, owner, seen)]
+
+    def _liveness(self, batch_id: str, owner: Owner, *, uec_hash: str, at: float, block_job: str | None,
+                  margin_s: float, by_sender: bool) -> dict[tuple[str, int, str | None], bool]:
+        """Whether each server `reserve` judges still runs (`holder_alive`), read BEFORE its write transaction by the
+        reads it makes there (RV4 F3: `holder_alive` may run `ps` — 0.04-0.4 s each on macOS — and inside BEGIN
+        IMMEDIATE, once per live holder, it held every other server's write past its busy timeout). As fresh as a read
+        inside: a process can die mid-transaction either way. A holder these reads did not see (a batch or a row
+        another server wrote in between) is judged inside, as before (`_alive`)."""
+        seen: dict[tuple[str, int, str | None], bool] = {}
+        b = self._con.execute("select endpoint_id from batch where id = ?", (batch_id,)).fetchone()
+        if b is None:
+            return seen
+        self._on_block_use(self._con, b["endpoint_id"], uec_hash, block_job, at, margin_s, owner, seen,
+                           by_sender=by_sender)
+        peers = self._peers(self._con, batch_id, b["endpoint_id"], uec_hash, owner, seen)
+        for bid in [batch_id] + [str(r["id"]) for r in peers if _waiting(r, at)]:
+            self._held_by(self._con, bid, owner, seen, at=at, margin_s=margin_s, by_sender=by_sender)
+        return seen
 
     # -- the block's worker count, as a task on it reported it ------------------------------------------------------
     def learn_workers(self, endpoint_id: str | None, uec_hash: str, block_job: str | None, workers: int, *,
@@ -1318,41 +1403,24 @@ class Ledger:
         the block, then the one that admitted less recently, then the lower id: one order whoever reads it, so two
         waiters never defer to each other. The answer carries the other batches holding the block (`holders`).
         `by_sender` False — a facility endpoint, where a dead server's row can still be delivered late and run: every
-        row out holds, a gone sender's too, and a row's liveness is its batch's lease holder's (`_on_block`)."""
+        row out holds, a gone sender's too, and a row's liveness is its batch's lease holder's (`_on_block`).
+        The holders' liveness is read before the transaction (`_liveness`: never `ps` inside the write lock)."""
         at = time.time() if now is None else now
+        seen = self._liveness(batch_id, owner, uec_hash=uec_hash, at=at, block_job=block_job, margin_s=margin_s,
+                              by_sender=by_sender)
         with self._tx(immediate=True) as c:
             b = c.execute("select * from batch where id = ?", (batch_id,)).fetchone()
             if b is None:
                 raise UnknownBatch(batch_id)
-            if (str(b["owner_host"] or ""), int(b["owner_pid"] or 0)) != (owner.host, owner.pid):
+            if not owner.same_as(str(b["owner_host"] or ""), int(b["owner_pid"] or 0), b["owner_start"]):
                 raise NotLeaseHolder(f"{batch_id} is held by pid {b['owner_pid']} on {b['owner_host']}")
             why = c.execute("select why from retired where endpoint_id = ? and uec_hash = ?",
                             (b["endpoint_id"], uec_hash)).fetchone()
             if why is not None:
                 raise RetiredConfig(str(why[0] or "this block's config was retired"))
-            hold = ",".join("?" * len(HOLDING))
-            seen: dict[tuple[str, int, str | None], bool] = {}
 
             def held_by(bid: str) -> int:
-                """A batch's own window: its rows out, wherever they went — but not one a server that is GONE sent
-                (in flight or presumed lost) past task_walltime_s + `margin_s` since its admission: the wrapper's own
-                end, so it holds no worker any more, whoever holds the lease now (the restart block review, item 6:
-                the killed server's three rows, uncollectable through a Globus outage, held the resumed batch's whole
-                window). A submit of unknown fate always holds; a row recorded before its sender was, too; and on a
-                facility endpoint (`by_sender` False) every row out."""
-                tw = c.execute("select task_walltime_s from batch where id = ?", (bid,)).fetchone()
-                bound = float((tw[0] if tw is not None else 0.0) or 0.0) + margin_s
-                n = 0
-                for t in c.execute(f"select state, coalesce(admitted_at, unknown_since, 0) as sent_at, sent_host, "
-                                   f"sent_pid, sent_start from task where batch_id = ? and state in ({hold})",
-                                   (bid, *HOLDING)):
-                    if (by_sender and t["state"] != "submit_unknown" and t["sent_pid"] is not None
-                            and at - float(t["sent_at"] or 0.0) >= bound
-                            and not self._alive({"owner_host": t["sent_host"], "owner_pid": t["sent_pid"],
-                                                 "owner_start": t["sent_start"]}, owner, seen)):
-                        continue
-                    n += 1
-                return n
+                return self._held_by(c, bid, owner, seen, at=at, margin_s=margin_s, by_sender=by_sender)
 
             held = held_by(batch_id)
             holds, out, use = self._on_block_use(c, b["endpoint_id"], uec_hash, block_job, at, margin_s, owner, seen,
@@ -1360,15 +1428,10 @@ class Ledger:
             mine_on = holds.pop(batch_id, 0)
             mine_use = use.pop(batch_id, [0, 0, 0])
             others = sum(holds.values())
-            peers = [r for r in c.execute(
-                "select o.*, (select max(admitted_at) from task where batch_id = o.id) as last, exists (select 1 from "
-                "task where batch_id = o.id and state = 'backlog') as backlogged from batch o where o.id != ? and "
-                "o.endpoint_id is ? and o.uec_hash = ? and o.state = 'admitting'",
-                (batch_id, b["endpoint_id"], uec_hash)) if self._alive(r, owner, seen)]
+            peers = self._peers(c, batch_id, b["endpoint_id"], uec_hash, owner, seen)
             backlog = int(c.execute("select count(*) from task where batch_id = ? and state = 'backlog' and "
                                     "(not_before is null or not_before <= ?)", (batch_id, at)).fetchone()[0])
-            waiting = [r for r in peers if r["backlogged"] and r["want_at"] is not None
-                       and float(r["want_at"]) >= at - WANT_FRESH_S]
+            waiting = [r for r in peers if _waiting(r, at)]
             rank = {str(r["id"]): (out.get(str(r["id"]), 0), float(r["last"] or 0.0), str(r["id"])) for r in waiting}
             measure = self._measure_of(c, b["endpoint_id"], uec_hash, block_job) if b["cores"] is not None else None
             if measure is None:   # rows a worker each: the block's window (PR 1)
@@ -2232,20 +2295,43 @@ class Ledger:
                       "heartbeat = ? where id = ?", (owner.host, owner.pid, owner.started, now, swarm_id))
             return "claimed"
 
+    def close_unsubmitted(self, swarm_id: str, *, reason: str, now: float | None = None) -> bool:
+        """A swarm with no job yet — asked for (`requested`), or confirmed and not submitted (`open`, no job id) —
+        closed in ONE BEGIN IMMEDIATE transaction, only while it still has none (a collect that claimed it meanwhile is
+        that submit's to settle, and the stop asks about it as a swarm whose job can bill). True when it closed it.
+        For a stop of its endpoint: nothing more starts there (PR #413 review round 4, P2)."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            r = c.execute("select state, job_id, sweep from swarm where id = ?", (swarm_id,)).fetchone()
+            if r is None or r["state"] not in ("requested", "open") or r["job_id"] or r["sweep"]:
+                return False   # (`sweep`: an undecided submit mid-close — its qsub may have run: PR #413 r5, C2)
+            self._close_swarm(c, swarm_id, reason, at)
+            return True
+
+    def release_swarm_submit(self, swarm_id: str) -> bool:
+        """A claimed submit that sent nothing to the scheduler (its qsub was never sent: swarm_sched `_not_sent`),
+        released in ONE BEGIN IMMEDIATE transaction: the swarm stays open, its submit claimable again (job_id cleared,
+        and envelope_id — the envelope it named was closed). False when the swarm is no longer open with its submit
+        claimed (a cancel or `hpc-bridge close` came meanwhile): nothing changes here."""
+        with self._tx(immediate=True) as c:
+            n = c.execute("update swarm set job_id = null, envelope_id = null where id = ? and state = 'open' and "
+                          "job_id = 'submitting'", (swarm_id,)).rowcount
+        return n == 1
+
     def take_swarm(self, swarm_id: str, owner: Owner, *, now: float, stale_s: float) -> bool:
-        """Take a swarm over from an owner that is gone — its heartbeat older than `stale_s` AND its process gone —
-        in ONE BEGIN IMMEDIATE transaction. True when this process owns it now (or already did). Its envelopes move
-        with it (`approved_by` the swarm, not closed): their owner is the swarm's server, and one left with the gone
-        owner read as an orphan (review of 2026-12-06)."""
+        """Take a swarm over from an owner that is gone — its heartbeat older than `stale_s` AND its process gone
+        (`_gone`) — in ONE BEGIN IMMEDIATE transaction. True when this process owns it now (or already did). Its
+        envelopes move with it (`approved_by` the swarm, not closed): their owner is the swarm's server, and one left
+        with the gone owner read as an orphan (review of 2026-12-06)."""
         with self._tx(immediate=True) as c:
             r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
             if r is None:
                 return False
-            mine = r["owner_host"] == owner.host and int(r["owner_pid"] or 0) == owner.pid
+            mine = owner.same_as(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
             if not mine:
                 held = Owner(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
                 beat = float(r["heartbeat"] or 0.0)
-                if now - beat <= stale_s or (held.pid and self.holder_alive(held)):
+                if now - beat <= stale_s or (held.pid and not self._gone(held, owner)):
                     return False
             c.execute("update swarm set owner_host = ?, owner_pid = ?, owner_start = ?, heartbeat = ? where id = ?",
                       (owner.host, owner.pid, owner.started, now, swarm_id))
@@ -2256,12 +2342,20 @@ class Ledger:
                           (now, swarm_id, "swarm.takeover", json.dumps({"pid": owner.pid})))
             return True
 
-    def finish_swarm(self, swarm_id: str, *, reason: str, now: float | None = None) -> None:
+    def finish_swarm(self, swarm_id: str, *, reason: str, now: float | None = None,
+                     undecided_job: str | None = None) -> None:
         """A swarm whose job the scheduler lists no more (or that never had one): closed. Its job has ended, so what was
         still recorded on its nodes ended with it: each node `ended` with nothing running, and each command whose
         outcome never reached its agent settled as ended with the job (`swarm_request.ended_at`: a later poll says so,
         with no result). A swarm closed here straight from `open` — its job ended on its own, its submit failed — has
-        its close decided here, so its `swarm.close` event is written here (`_closes`)."""
+        its close decided here, so its `swarm.close` event is written here (`_closes`).
+
+        `undecided_job`: its submit was decided WITHOUT evidence (its qsub answered no job id and no job of its name was
+        listed: swarm_sched `_fail_submit(sweep=True)`), so that job may still be on the scheduler. In this same
+        transaction it stays `submit_unknown`, holding its worst case, and its envelope `draining` — counted against
+        HPC_BRIDGE_ENVELOPE_MAX, admitting nothing — until the sweeper finds the job (`reopen_to_end`) or the swarm's
+        deadline passes with none (swarm_sched `_end_sweeps`). (RV4 F2, 2026-12-20: refused and closed, its share was
+        freed for up to 47 h while its job could be running.)"""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             r = c.execute("select state from swarm where id = ?", (swarm_id,)).fetchone()
@@ -2274,24 +2368,56 @@ class Ledger:
             c.execute("update swarm_node set state = 'ended', running = 0 where swarm_id = ?", (swarm_id,))
             c.execute("update swarm_request set ended_at = ? where returned = 0 and ended_at is null and handle in "
                       "(select handle from swarm_handle where swarm_id = ?)", (at, swarm_id))
-            self._close_swarm_envelopes(c, swarm_id, at)
+            keep = None
+            if undecided_job:
+                c.execute("update job set state = 'submit_unknown' where id = ?", (undecided_job,))
+                got = c.execute("select envelope_id from job where id = ?", (undecided_job,)).fetchone()
+                keep = None if got is None else got["envelope_id"]
+                c.execute("update envelope set state = 'draining', closed_at = null, close_reason = ? where id = ?",
+                          ("its swarm's submit is undecided: its job is looked for by its name until the swarm's "
+                           "deadline", keep))
+            self._close_swarm_envelopes(c, swarm_id, at, keep=keep)
             self._closes(c, swarm_id, None if r is None else r["state"], reason, at)
 
     @staticmethod
-    def _close_swarm_envelopes(c: sqlite3.Connection, swarm_id: str, at: float) -> None:
+    def _close_swarm_envelopes(c: sqlite3.Connection, swarm_id: str, at: float, keep: str | None = None) -> None:
         """A closed swarm's budget closes with it: every envelope it opened (`approved_by` the swarm), whether its row
-        names it or not (one opened just as another path closed the swarm: live, Aurora, 2026-12-02)."""
+        names it or not (one opened just as another path closed the swarm: live, Aurora, 2026-12-02) — but `keep`, the
+        envelope of a job whose submit is undecided (`finish_swarm`'s `undecided_job`)."""
         c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
-                  "where approved_by = ? and state != 'closed'", (at, "its swarm closed", swarm_id))
+                  "where approved_by = ? and state != 'closed' and id is not ?", (at, "its swarm closed", swarm_id,
+                                                                                  keep))
+
+    def end_sweep(self, swarm_id: str, *, reason: str, now: float | None = None) -> bool:
+        """The sweep of a closed swarm whose submit was decided without evidence, ended at its deadline with no job of
+        its name found (swarm_sched `_end_sweeps`), in ONE BEGIN IMMEDIATE transaction: `sweep` cleared only while it is
+        still set; its swarm job refused, and its envelope closed, only while that job is still `submit_unknown` and
+        the envelope `draining` — so a job another server's sweeper has just found (`queued`, `reopen_to_end`) keeps
+        its hold (review round 1 of #413, C2: separate writes from a stale read had closed it). False when there was
+        no sweep left to end."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            if c.execute("update swarm set sweep = 0 where id = ? and sweep = 1", (swarm_id,)).rowcount != 1:
+                return False
+            r = c.execute("select envelope_id from swarm where id = ?", (swarm_id,)).fetchone()
+            env = None if r is None else r["envelope_id"]
+            if env is not None and c.execute(
+                    "update job set state = 'refused', reason = ? where envelope_id = ? and source = 'swarm' and "
+                    "state = 'submit_unknown'", (reason[:300], env)).rowcount:
+                c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = ? where id = ? and "
+                          "state = 'draining'", (at, reason, env))
+            return True
 
     def reopen_to_end(self, swarm_id: str) -> None:
-        """A swarm closed while its job reached the scheduler (another path closed it mid-submit): `closing` again,
-        its qdel owed, its envelope open again — so its job is ended by its id, with evidence, and accounted."""
+        """A swarm closed while its job reached the scheduler (another path closed it mid-submit, or its submit was
+        decided without evidence and the sweeper found the job): `closing` again, its qdel owed, its envelope
+        `draining` — so its job is ended by its id, with evidence, and accounted, and the envelope admits nothing and
+        counts against HPC_BRIDGE_ENVELOPE_MAX (RV4 F2: it had reopened `open`, with no check against the ceiling)."""
         with self._tx(immediate=True) as c:
             c.execute("update swarm set state = 'closing', stop = 'qdel_due', closed_at = null where id = ? and "
                       "job_id is not null and job_id != 'submitting' and state = 'closed'", (swarm_id,))
-            c.execute("update envelope set state = 'open', closed_at = null where id = (select envelope_id from swarm "
-                      "where id = ? and state = 'closing')", (swarm_id,))
+            c.execute("update envelope set state = 'draining', closed_at = null where id = (select envelope_id from "
+                      "swarm where id = ? and state = 'closing')", (swarm_id,))
 
     def add_swarm_nodes(self, swarm_id: str, job_id: str, n: int) -> None:
         with self._tx(immediate=True) as c:
@@ -2687,26 +2813,47 @@ class Ledger:
                           ((error or "the read failed")[:300], kind, ref))
 
 
+def _busy(exc: BaseException) -> LedgerBusy | None:
+    """The `LedgerBusy` for a wait for the write lock given up — SQLITE_BUSY, any of its extended codes ("database is
+    locked") — else None: every other error goes on as it is."""
+    if not (isinstance(exc, sqlite3.OperationalError)
+            and (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF == sqlite3.SQLITE_BUSY):
+        return None
+    return LedgerBusy(f"hpc-bridge's ledger is busy: another hpc-bridge process was writing to it, and this write "
+                      f"gave up after waiting up to {BUSY_TIMEOUT_MS / 1000:g} s ({exc}). Nothing of this step was "
+                      "written; call it again.")
+
+
 class _Tx:
     """A transaction on an autocommit connection: BEGIN (IMMEDIATE when asked) … COMMIT, ROLLBACK on error — and when
     the COMMIT itself fails (a full disk, an I/O error), so the connection is never left inside a transaction that
-    holds the write lock."""
+    holds the write lock. A wait for the write lock given up — at BEGIN IMMEDIATE, at a deferred transaction's first
+    write, at COMMIT — is rolled back and raised as `LedgerBusy` (`_busy`)."""
 
     def __init__(self, con: sqlite3.Connection, immediate: bool) -> None:
         self._con, self._immediate = con, immediate
 
     def __enter__(self) -> sqlite3.Connection:
-        self._con.execute("begin immediate" if self._immediate else "begin")
+        try:
+            self._con.execute("begin immediate" if self._immediate else "begin")
+        except sqlite3.OperationalError as exc:
+            if (busy := _busy(exc)) is not None:
+                raise busy from exc
+            raise
         return self._con
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if exc_type is not None:
-            self._rollback()   # and the error that got here goes on
+            self._rollback()   # and the error that got here goes on (a busy wait as LedgerBusy)
+            if (busy := _busy(exc)) is not None:
+                raise busy from exc
             return
         try:
             self._con.execute("commit")
-        except BaseException:
+        except BaseException as err:
             self._rollback()
+            if (busy := _busy(err)) is not None:
+                raise busy from err
             raise
 
     def _rollback(self) -> None:

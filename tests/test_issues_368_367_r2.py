@@ -33,7 +33,7 @@ from tests.test_campaign_phase3a import world  # noqa: F401 - `world` is the fix
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 
-USERS_JOB = 32 * 10.0   # billing 32 for its 10 h limit
+USERS_JOB = 32 * 10.05   # billing 32 for its 10 h limit and the 3 min a facility may bill past it
 
 
 def _squeue_timed_out(real):
@@ -92,11 +92,11 @@ async def test_r2_a_new_envelopes_first_reading_with_squeue_timed_out_counts_wha
 async def test_r2_so_a_later_job_that_does_not_fit_beside_the_users_job_is_refused(world, monkeypatch):  # noqa: F811
     """Cap 330; ours holds 0.67; the user starts their own job (320). The next submit_job (worst case 16) reads with
     squeue timing out: 0.67 + 320 + 16 = 336.67 > 330, so it is refused and nothing is submitted (the branch queued it
-    at 16.67 held)."""
+    at 16.67 held). With the 3 min a facility may bill past each walltime: 0.87 + 321.6 + 16.2 = 338.67."""
     app, sched = world.app, world.sched
     first = await _confirmed(app, command="sleep 60", walltime="00:10:00", envelope={"cap": 330})
     env = first.envelope.envelope_id
-    assert first.job.worst_case == pytest.approx(4 / 6, abs=1e-3)
+    assert first.job.worst_case == pytest.approx(4 * 13 / 60, abs=1e-3)   # 10 min + 3, at 4 an hour
     _users_job(sched, "mine")
     monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(jobmode._login))
     submitted = len(sched.submitted())
@@ -106,7 +106,7 @@ async def test_r2_so_a_later_job_that_does_not_fit_beside_the_users_job_is_refus
     assert len(sched.submitted()) == submitted                         # nothing reached the scheduler
     led = batch.ledger_of(app)
     assert float(led.envelope(env)["unledgered_hold"]) == pytest.approx(USERS_JOB)
-    assert envelope_hold(led._con, env)[0] == pytest.approx(4 / 6 + USERS_JOB, abs=1e-3)
+    assert envelope_hold(led._con, env)[0] == pytest.approx(4 * 13 / 60 + USERS_JOB, abs=1e-3)
 
 
 async def test_r2_what_only_squeue_listed_stays_counted_beside_what_sacct_lists_now(world, monkeypatch):  # noqa: F811

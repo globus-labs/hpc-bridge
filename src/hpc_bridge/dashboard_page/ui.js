@@ -165,7 +165,7 @@ function nodeFlagNow(nd) {
 function holderChip(s) {
   if (s.wasteNow.length) { const k = s.flagKeys.includes("gpu") ? "gpu" : "cpu"; return chip(k, null, dur(T - 1 - s.wasteSince)); }
   if (s.ooms.length) return chip("oom", null, ago(T - 1 - s.ooms[0].at));
-  if (s.memNow.length) return chip("mem", "Memory " + s.memMax + " %", null);
+  if (s.memNear.length) return chip("mem", "Memory " + s.memMax + " %", null);
   if (s.silent.length) return chip("silent", null, ago(T - s.silentSince));
   return null;
 }
@@ -198,11 +198,12 @@ function visible(win) {
 }
 /* What bills now, over the live holders only (a job past its walltime since its last reading is in none of it): the
    nodes they hold — reporting, not reporting, not sampled — and their rates, idle time and its accrual, each unit
-   apart (never added across units; a rate not known here is said, never 0). And what is held against the caps for
+   apart (never added across units; a rate not known here is said, never 0); and the nodes reporting whose GPUs are
+   unread at their newest sample (`gpuUnread`: whether they idle cannot be told). And what is held against the caps for
    what bills nothing now: the jobs counted in nothing now (`capUnconfirmed`) and the queued swarms (`capQueued`). */
 function fleetTotals(sums) {
-  const t = {live: 0, held: 0, reporting: 0, quiet: 0, notSampled: 0, bill: {}, waste: {}, acc: {}, rateUnknown: 0,
-             unread: 0, capHeld: {}, capUnconfirmed: 0, capQueued: 0};
+  const t = {live: 0, held: 0, reporting: 0, quiet: 0, notSampled: 0, gpuUnread: 0, bill: {}, waste: {}, acc: {},
+             rateUnknown: 0, unread: 0, capHeld: {}, capUnconfirmed: 0, capQueued: 0};
   const add = (o, u, v) => { o[u] = (o[u] || 0) + v; };
   for (const s of sums) {
     const h = s.h;
@@ -215,9 +216,10 @@ function fleetTotals(sums) {
     else if (h.swarm && h.phase === "queued" && !h.live && h.capHeld > 0) { add(t.capHeld, h.unit, h.capHeld); t.capQueued++; }
     if (!h.live) continue;
     t.live++;
-    const on = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent).length;
+    const reporting = h.nodes.filter((nd) => nd.current && !nd.now.ended && !nd.now.silent), on = reporting.length;
     t.held += h.held; t.reporting += on; t.notSampled += h.notSampled;
     t.quiet += Math.max(0, h.held - on - h.notSampled);
+    t.gpuUnread += reporting.filter((nd) => nd.now.lastP >= 0 && (nd.fl[nd.now.lastP] & B_GUNK)).length;
     if (h.rate == null) t.rateUnknown++; else add(t.bill, h.unit, h.rate);
     if (s.wasteRate) add(t.waste, h.wunit, s.wasteRate);
     if (s.wasteAcc) add(t.acc, h.wunit, s.wasteAcc);
@@ -225,12 +227,15 @@ function fleetTotals(sums) {
   return t;
 }
 /* Which nodes billing now nothing can be said of, for the summary line's idle part: "4 nodes not sampled", "4 nodes
-   not sampled, 1 no report", "1 node no report" — "" where every node held reports. "Nothing idle while billed now"
-   is said only then: a node not sampled, or silent, is unknown, never idle and never not idle. */
+   not sampled, 1 no report", "1 node no report", "1 node not sampled, GPUs unread on 2 nodes" — "" where every node
+   held reports and every GPU reporting is read. "Nothing idle while billed now" is said only then: a node not
+   sampled, or silent, or whose GPUs are unread (Intel's with no xpu-smi, another job's view of a node), is unknown,
+   never idle and never not idle. */
 function idleUnknownWords(tot) {
   const parts = [];
   if (tot.notSampled) parts.push(plural(tot.notSampled, "node") + " not sampled");
   if (tot.quiet) parts.push((parts.length ? tot.quiet.toLocaleString("en-US") : plural(tot.quiet, "node")) + " no report");
+  if (tot.gpuUnread) parts.push("GPUs unread on " + plural(tot.gpuUnread, "node"));
   return parts.join(", ");
 }
 /* A unit as said of `v` of it: "1 node-hour", "5 node-hours". */

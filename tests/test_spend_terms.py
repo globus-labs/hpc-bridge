@@ -122,10 +122,11 @@ async def test_ensure_endpoint_up_needs_confirmation_names_the_block(monkeypatch
     assert (b.facility, b.queue, b.queue_source, b.account, b.account_source) == (
         "globus1", "main", "this_call", "hpcb", "this_call")
     assert (b.nodes, b.walltime, b.max_node_hours, b.compute_only, b.account_required) == (
-        1, "02:00:00", 2.0, True, True)
+        1, "02:00:00", 2.05, True, True)   # 2 h + the 3 min a facility may bill past it
     # the notice leads with the queue and the account, each with where it came from
     assert res.notice.startswith("Block terms: partition 'main' (set by this call); account 'hpcb' (set by this "
-                                 "call); 1 node for up to 02:00:00 (at most 2 node-hours). Compute-only")
+                                 "call); 1 node for up to 02:00:00 (at most 2.05 node-hours: the walltime and 3 min "
+                                 "a facility may bill past it). Compute-only")
     assert "Spend not yet confirmed: nothing was started." in res.notice and app.built == []
 
 
@@ -136,8 +137,9 @@ async def test_needs_account_names_the_block_and_the_hint_on_both_tools(monkeypa
     assert res.status == "needs_account" and res.block is not None
     assert (res.block.account, res.block.account_source, res.block.account_hint) == (None, "none_set", hint)
     assert res.notice.startswith("Block terms: partition 'main' (the registry's default); account: none set (required "
-                                 "here); 1 node for up to 02:00:00 (at most 2 node-hours). Where the user finds the "
-                                 f"account (the facility registry's words): \"{hint}\". ")
+                                 "here); 1 node for up to 02:00:00 (at most 2.05 node-hours: the walltime and 3 min a "
+                                 "facility may bill past it). Where the user finds the account (the facility "
+                                 f"registry's words): \"{hint}\". ")
     assert "LOGIN NAME is not an account" in res.notice
     # run_shell meets the spend floor first (it never confirms), so its needs_account is the same factory's answer
     out = _needs_account_outcome(app, app.shapes["compute"])
@@ -356,8 +358,9 @@ async def test_a_pbs_facility_endpoint_says_queue(monkeypatch):
     assert res.block.queue == "debug" and "queue 'debug' (the registry's default)" in res.notice
     need = await _ensure_endpoint_up(app, shape="compute")
     assert need.notice.startswith("Block terms: queue 'debug' (the registry's default); account: none set (required "
-                                  "here); 1 node for up to 00:15:00 (at most 0.25 node-hours). Compute-only through "
-                                  "this channel: every command bills, and the block stays warm between commands")
+                                  "here); 1 node for up to 00:15:00 (at most 0.3 node-hours: the walltime and 3 min a "
+                                  "facility may bill past it). Compute-only through this channel: every command "
+                                  "bills, and the block stays warm between commands")
 
 
 # --- the account hint, from the seed to the result --------------------------------------------------------------------
@@ -390,8 +393,8 @@ async def test_an_ssh_hint_reaches_connect_with_the_defaults(monkeypatch):
     assert (res.block.queue, res.block.queue_source, res.block.account_required, res.block.nodes,
             res.block.walltime) == ("shared", "registry", True, 1, "00:30:00")
     assert ("The next block's terms: partition 'shared' (the registry's default); account: none set (required here); "
-            "1 node for up to 00:30:00 (at most 0.5 node-hours). Where the user finds the account (the facility "
-            f"registry's words): \"{expanse.account_hint}\".") in res.notice
+            "1 node for up to 00:30:00 (at most 0.55 node-hours: the walltime and 3 min a facility may bill past it). "
+            f"Where the user finds the account (the facility registry's words): \"{expanse.account_hint}\".") in res.notice
     assert res.notice.startswith("login node is up; hpc-bridge reads no allocation listing here.")
 
 
@@ -446,8 +449,8 @@ async def test_an_ssh_connect_states_the_defaults(monkeypatch, allocation):
     app, res = await _ssh_connect(monkeypatch, _ssh_entry(allocation=allocation), balance=balance)
     assert res.phase == "needs_account" and res.block is not None
     assert (res.block.queue, res.block.nodes, res.block.walltime, res.block.max_node_hours) == (
-        "shared", 2, "00:30:00", 1.0)
-    assert "2 nodes for up to 00:30:00 (at most 1 node-hour)" in res.notice          # singular
+        "shared", 2, "00:30:00", 1.1)
+    assert "2 nodes for up to 00:30:00 (at most 1.1 node-hours: the walltime and 3 min" in res.notice
     assert ("which listed allocation to charge" if allocation else "which account to charge") in res.notice
     assert res.notice.index("ask the user in one question") < res.notice.index("confirm_spend=True")
     assert "compute" not in app.shapes                          # only the free login shape came up

@@ -5,6 +5,381 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+Format change: `ShellOutcome.phase` gains `no_answer` (a swarm node's missed answer, `failed` before).
+
+### Added
+
+- **A sampler on every node of a multi-node job, ended by the scheduler with the job** (#395, the user's direction of
+  2026-12-20: the baseline, by default, at every size; vault `Planned/Node telemetry.md` §1c, §7, `Modules/counterpart.md`,
+  `jobs.md`, `telemetry.md`, `docs/user/stewards.md`; proof `tests/test_node_samplers.py`,
+  `tests/test_node_samplers_node.py`, and on the fake cluster's Slurm and OpenPBS
+  `agentic/fakecluster/bin/node_samplers_cell.py`). Old → new: a 5-node job's steward sampled only the node its job
+  script runs on — "1 of 5 reporting", four rows "not sampled" for the job's whole life → its job.sh starts one
+  `counterpart.py --role sampler` on every node with the scheduler's own launcher, inside the job — Slurm's
+  `srun --overlap --ntasks-per-node=1` (a step that shares every resource, so the user's own `srun` starts at once),
+  PBS's `mpiexec --ppn 1` where it is Cray PALS's, else `pbsdsh` — never ssh or nohup. Each samples its node as the
+  steward does and pushes the same `sample` into the job's mailbox, its own agent per node, naming the steward it
+  stands beside (`lead`); the page counts it as that run's node ("5 of 5 reporting", each node's own flags). The one on
+  the job script's own node idles. The launcher is fixed per scheduler (the registry models no launcher). Its lifetime,
+  in layers: the scheduler's reaping; its launcher's death (PDEATHSIG); the payload's exit code, the steward's report,
+  the steward silent 5 minutes, or the walltime passed; otherwise idle, never gone early. For every multi-node job with
+  a steward placed that may carry a node process (the footprint rule); none with telemetry off or an older node program
+  installed, none on a Slurm older than 22.05 (whose `--overlap` could hold the user's own srun); `samplers.log` says
+  which. A steward's checkpoint never signals the launcher (its pid beside job.sh), and a sampler writes only to its
+  own log, never the job's output. The ledger's `job` table gains `node_samplers` (added on open). The node program
+  grew: `node_install.MAX_CMD_BYTES` 72 → 83 KiB (the install command with a proxy ~83.4 KB with the xpu-smi reader
+  and the counterpart fixes below; ~1.3 KiB to spare at the cap under Linux's 128 KiB argument). Campaign pool blocks
+  are one node each and swarms sample every node already; a session's multi-node block is a follow-up.
+- **Aurora's Intel GPUs are sampled with xpu-smi, and GPUs that cannot be read are "can't tell" on the page**
+  (stream C of the Aurora scale scenarios; vault `Planned/Node telemetry.md` §1, §1a, §4, §7, `Modules/counterpart.md`,
+  `telemetry.md`, `dashboard.md`; proof `tests/test_telemetry_node_xpu.py`, `tests/test_telemetry_gpus_unread.py`).
+  Old → new: on Aurora every node's six GPUs read `unknown` (right since #403), so the page could never judge whether
+  they idled, and its summary line still said "nothing idle while billed now" beside them → where a node's only
+  GPU devices are Intel's and there is no nvidia-smi, the node program finds `xpu-smi` (on the PATH, else the newest under Aurora's
+  software tree, where it is an environment module, never loaded; found once a process) and reads every device with
+  one `xpu-smi dump -d -1 -m 0,18 -n 1`: GPU utilisation % and memory used MiB a device (no memory size: the node's page
+  says "6 GPUs" and draws no GPU memory chart). A dump takes about 6 s, so it is never waited on: a sample starts one
+  and a later sample reads it (the GPUs lag the rest of a sample by about a period); one past 30 s is killed, and one
+  that fails or reads a utilisation N/A is `unknown` and backed off 5 minutes. The readings count only where the job
+  holds its node whole (Aurora's jobs and swarms do), so "GPU idle while billed" fires there as it does for NVIDIA's;
+  a job sharing an Intel node starts no dump and reads its GPUs unknown, whatever its environment names (review round
+  1: CUDA's `CUDA_VISIBLE_DEVICES` "" had read as "holds none"); a node with another maker's DRM devices beside Intel's
+  reads them all unknown (only makers `/sys/class/drm` shows: an NVIDIA GPU with no `nvidia-drm` loaded is unseen),
+  and a dump listing fewer GPUs than the node's Intel cards is no reading (round 2: the rest had been sent as the
+  node's GPUs, a busy one absent).
+  Where GPUs stay unread (no xpu-smi, another job's view of a node, a whole GPU node whose samples list none) the
+  summary line says "idle while billed now: can't tell (GPUs unread on 4 nodes)", or names them among the unknowns ("idle
+  unknown: 1 node not sampled, GPUs unread on 2 nodes"), never "nothing idle while billed now". The dump's format is
+  checked against Intel's docs and source (xpu-smi 1.2.44, 1.3.8, 2.4.1), not yet on a real node. The node program's
+  install command for the login shape grows to ~75.1 KB (~83.4 KB with the sampler role above and the counterpart
+  fixes below), so its spare-room cap `node_install.MAX_CMD_BYTES` goes 72 → 83 KiB (vault `Modules/node_install.md`);
+  Linux's 128 KiB argument limit is still checked, about 1.3 KiB to spare at the cap.
+- **A facility can say where hpc-bridge's endpoint venv lives: `venv_dir`** (#324; vault `Concepts/Standing up the
+  endpoint.md`, `Concepts/Facility catalog.md`, `Modules/facility-endpoint_venv.md`, `Modules/facility-remote.md`,
+  `Reference/Configuration.md`, `Planned/Live facility testing.md`; proof `tests/test_venv_dir_324.py`). Old → new:
+  the venv was always built under `$HOME/hpc-bridge/gce-venv-endpoint-<gce>-py<X.Y>`, and only the process-wide
+  `HPC_BRIDGE_REMOTE_VENV` moved it, so a home with a small file-count quota could not hold it (TAMU ACES allows
+  10,000 files in /home: the 2026-12-11 sweep's bring-up failed with "Disk quota exceeded") → an SSH route's
+  `compute.venv_dir` (a registry entry's, or its `personal:` block's) or `venv_dir` in connect_facility's details=
+  (a cluster you bring) names the directory: `{venv}` is `<venv_dir>/gce-venv`, `{user}` (or `$USER`) is the login
+  name, `~/` is `$HOME/` (not `${HOME}/`); anything but letters, digits and `. _ - / + @ % , = ~` (relative, spaces,
+  quotes, globs, `:`, another `$VAR`) is refused when the entry or details are read, and a facility endpoint's
+  top-level `venv_dir` is refused (it builds no venv). Unset, every facility keeps `$HOME/hpc-bridge`;
+  `HPC_BRIDGE_REMOTE_VENV` still wins for a process. A build a filesystem refused (over quota, full, read-only) says
+  what to do instead of "Fix that": when the node's words name the venv's own build directory, or the build could not
+  make that directory (its first `mkdir -p` now names itself: #324's first bring-up), move the venv with `venv_dir`;
+  anywhere else (uv's Python in a full home), free room there — moving the venv would not help. The live runner's
+  ACES entry puts its venv on ACES's scratch. No seed sets it: older plugins ignore the field. Known limit: a reattach
+  with no cached record proposes activating a `venv_dir` venv by hand (give `venv_dir` in details=).
+- **`$USERNAME` in an env_setup is the shell's again, and a scratch_root with another `$VAR` is refused; teardown's
+  search never re-globs** (review of #410; proof `tests/test_venv_dir_324.py`). Old → new: every `$USER` in an SSH
+  route's scratch_root and env_setup was replaced by the login name, so `$USERNAME` became `aliceNAME` → only
+  `{user}`, `${USER}` and a `$USER` no name character follows are the login name (`endpoint_venv.with_user`), so an
+  env_setup's `$USERNAME` is left for the shell; an SSH route's scratch_root with any other `$VAR` (`$SCRATCH`,
+  `$USERNAME`), which the session shell quotes literal — a directory named after the variable — is refused where a
+  configuration enters: details=, the ingest, and a facilities.json record, which is offered back for the user to spell
+  the root out (no probe; the notice gives the `echo` that shows it). An entry read back from the ledger is not
+  checked, so a stop still reaches a block an older plugin recorded with such a root. A correction confirmed from such
+  an offer replaces the record once it comes up, on an endpoint already online too: before, a reuse never replaced a
+  stored record, so the offer came back in every new session — and the same held on main for a record offered back
+  for a refused scheduler_options line, now fixed with it (`connect._reuse_runs` counts a record the cache rung refuses
+  as absent; a reuse is still cached only when the endpoint runs these details' env_setup). Teardown's search split
+  `find`'s output with globbing on, so a `*` in a base's directory (`HPC_BRIDGE_REMOTE_VENV`) could run another
+  directory's CLI → it runs with `set -f` (a glob in that variable's last part, which `find -name` reads as a pattern,
+  is unchanged).
+
+### Changed
+
+- **Every worst case counts each billed job 3 minutes past its walltime: a facility may bill past it** (the user's
+  decision of 2026-12-20: flat, at every facility, never a registry field; vault `Modules/resources.md`, `terms.md`,
+  `jobs.md`, `meter.md`, `pool.md`, `handoff.md`, `swarm.md`, `warmth.md`, `batch.md`, `models.md`,
+  `Concepts/Cost control.md`; proof `tests/test_charge_allowance.py`, one test per path, and the figures pinned across
+  the unit tier). ALCF bills a job from its start to its end, and an observed 20-minute job was charged 21 min 13 s: the
+  terms' "nodes × walltime" understated it. Old → new: every worst case was its walltime (or the queue's minimum) →
+  its walltime and 3 min (`resources.CHARGE_ALLOWANCE_MIN`, `billed_hours`), never below the minimum, in every figure
+  and every check against one — a compute block's terms (`max_node_hours`, `max_charge`: "at most 1.05 node-hours: the
+  walltime and 3 min a facility may bill past it", said once), a block's admission into an envelope, submit_job's terms
+  and every array task, an adopted job, the meter's committed (a ledger job's and every job hpc-bridge did not start),
+  so the envelope proposal, `HPC_BRIDGE_ENVELOPE_MAX`, `status()` and the dashboard's "held against your caps"; a
+  campaign's and an export_handoff's pool (each block may bill 3 min past its end, so a slot's hours bill at most
+  max(life + 3 min, minimum) ÷ life of them — **on SSH, where a pool block may idle out after 120 s, a campaign's worst
+  case is about 2.4× what it was**: 488.4 for 2 blocks at 4 an hour over a day, where it read 200); a swarm's terms, its
+  cap check and the confirm screen; the session spend's walltime bounds (a block a facility stop leaves busy, or with no
+  idle window known, is banked to its walltime and 3 min; a batch's switch banks the old block's rest and 3 min); and
+  every "the latest it can bill to" an answer names (`BlockLeft.bill_until`, the stop notice's "until … at the
+  latest"): a session's, a batch's switched and a facility campaign's block, a job's and a swarm's deadline, an earlier
+  session's block — each its end and 3 min. What a job has billed — the meter's charged, the session's running clock —
+  is the time it ran, unchanged. The steward live
+  check (`agentic/steward_live_check.py`) prices its plan the same way and keeps its 1.0 SU cap, so its default
+  personal plan (1.20 SU) and any pool test (1.40 SU alone) are refused until the cap is raised or the plan cut. The
+  live runner's job price counts it too (`live/steward_checks.job_price`), and the example config's Anvil job cap is
+  0.1 SU (1 core × 6 min); a local runner cap set at an old figure skips its route (Polaris personal: 0.14 node-hours,
+  was 0.09).
+
+### Fixed
+
+- **A swarm's job is never taken as ended, nor its qdel as done, on a scheduler read that failed** (the swarm review of
+  2026-12-20, RV1 C1–C3; vault `Planned/Agent swarms.md` §13, `Modules/swarm_sched.md`, `confirm.md`; proof
+  `tests/test_swarm_review_rv1.py`, each written failing first against bfab500a, except the guards). Old → new:
+  - **A failed qstat or squeue read as the job gone** (`2>/dev/null`, its exit never read): one look during a PBS or
+    Slurm hiccup closed an open swarm — its envelope, nodes and in-flight commands —, stopped its renewals while the
+    job billed on to its dead-man time, unrecorded, and an abort during the outage answered "down … Nothing of it
+    bills" → the listing keeps the scheduler's words and exit; a refusal means gone only when the scheduler says it
+    does not know the job (PBS `Unknown Job Id`, Slurm `Invalid job id specified`), else the look is not read and the
+    next one tries again. The sweeper's lookup by name had the same flaw — a failed qselect read as "no job of its name
+    ever appeared", closing an undecided submit whose job had landed —; its end marker now carries the read's exit
+    (`HPCB_NAMES_END <rc>`), and its qstat reads with `-x` (as the meter's), so one of the user's other jobs finishing
+    between the qselect and the qstat is listed ended, never an unread look.
+  - **A qdel that ran but failed counted as sent**, so the loop, a later `cancel("swm-…")` and the user's `hpc-bridge
+    close` never sent it again (and the close's "hpc-bridge sends it on its next look" was untrue) → it counts as sent
+    only once the scheduler took it — its own exit 0 (`HPCB_QDEL_RC=`), or the listing after it shows the job ending
+    or gone; otherwise it stays owed and is sent again, and the answer says "`qdel N` failed (its words); hpc-bridge
+    sends it again on its next look". `stop_endpoint(swarms="cancel")` and the teardown no longer say "Swarm(s) …
+    ended (qdel of the job)" for such a swarm: they name it as not ended, in the scheduler's words, and the qdel to
+    run — and a swarm whose submit is not decided yet (no job id has come back from its qsub: still on its way, or
+    lost; no id to qdel) as not ended, with the job name hpc-bridge looks for and ends by its id, and how to look it
+    up (`qselect -N` / `squeue -n`), in sbatch's and scancel's words on Slurm. A swarm whose qdel was taken but whose
+    listing after it could not be read is "still listed, or not read yet", never "still listed".
+  - **A swarm's terms labelled billing units with the allocation listing's unit** (Anvil's "SU") while Jobs mode says
+    "billing units" for the same figure, so with `HPC_BRIDGE_ENVELOPE_MAX` set on Anvil every swarm (or every
+    submit_job envelope) was refused → a swarm counts in Jobs mode's unit.
+- **A command too long for one argument runs instead of failing at exec** (#354; vault `Modules/runner.md`,
+  `session_shell.md`, `pool.md`, `row_engine.md`, `jobs.md`, `node_install.md`; proof `tests/test_arg_limit_354.py`,
+  also run under pytest on a real Linux kernel). Old → new: every task's script reached `/bin/bash -c` as ONE argument
+  (Globus Compute's ShellFunction), and Linux takes at most 128 KiB in one (`MAX_ARG_STRLEN`), so a longer script failed
+  at exec, before any of it ran, with a bare "Argument list too long": a campaign chunk of 8 rows of an 8 KB command, a
+  submit_job command over ~50K characters ("job.sh could not be written", though `MAX_COMMAND` allows 65,536), a
+  run_batch row at `MAX_COMMAND` with a long field, a run_shell command over ~94 KB → a script of 128 KiB or more goes
+  as the task's argument instead. On the worker it is written to a file of the worker's own choosing (a fresh 0600 name
+  in its temporary directory), and a short line sources that file in the task's own shell — under the ceiling's
+  `timeout` on a billed shape, as before. The file's first command removes it (bash reads a sourced file whole first),
+  so once the command starts no path is left on disk, whatever ends the worker after, and a task run again meets no old
+  file (a worker killed in bash's start-up, before that first command, still leaves it). The output, exit code,
+  walltime, `$0` and `$BASH_ENV` are as inline; only for a command of 128 KiB or more, bash's own messages name the temp
+  file, and `return` and `BASH_SOURCE` behave as in a sourced script (a run_batch row's launch words are kept on both
+  routes: the row wrapper takes bash's own name for them). Every script under 128 KiB goes exactly as before. An agent's
+  login-node command sent this way still stops with its call: its line carries its results dir as a comment, which the
+  stop proves its wrapper by. No cap changed (`MAX_COMMAND`, `CHUNK_MAX`, `MAX_REQUIREMENTS` all fit now). Campaign
+  chunks are sized by bytes too: the SDK sends one admission pass's tasks as one submission, which Globus Compute
+  refuses past 10 MB, and chunks can now be megabytes, so a pass sends at most 2 MiB of scripts (`pool.PASS_MAX_BYTES`).
+  A chunk over what is left gives its last rows back to the backlog, and the next pass sends them.
+- **A bug report shows on GitHub what its scrub read — checked by rendering it — and far more of what the session
+  holds is a known value** (review RV3 of `report_issue`, 2026-12-20: F1–F8, then the PR's review rounds 1 to 3:
+  R1–R7, N1–N5, B1–B4; vault `Modules/issue_report.md`, `context.md`; proof `tests/test_report_issue_r7.py`, the reviewers'
+  probes and each fix pinned on both sides, written failing first). **New declared dependency: `markdown-it-py`**
+  (>=4,<5; already installed as rich's). Old → new:
+  - **The guarantee: the page is rendered and read back.** The finished body is rendered with markdown-it (CommonMark,
+    which GitHub follows, with GFM's tables and strikethrough) and read back, section by section, from each section's
+    own source only (never hpc-bridge's headings, notes and intro lines): the text each block shows with its inline
+    pieces joined (emphasis, a tag, a link or a comment between two halves of a value shows one word; an image's
+    rendered alt text), code, an HTML block's text, and the runs GitHub looks for an @mention in. Then:
+    - a section whose block runs past the next section's heading (an open fence) is shown as plain text, first and
+      alone, and the page read again;
+    - a section that would show a KNOWN value is **withheld**, with a note saying why ("it held a private value split
+      by formatting; rewrite it without the value"), and the answer's notice names it: as plain text a person could
+      still read `qz**mira**`, and an issue's raw Markdown is public through the API (the lead's decision, round 3);
+    - a section that would show a live @mention, holds raw HTML (a defused mention's comment aside), or uses what
+      GitHub renders and CommonMark does not (a pair of single tildes, a footnote, `$` math or a `math` fence) is shown
+      as plain text — a fenced block longer than any backtick run in it, under a note, which GitHub shows as written
+      but for the `&amp;`/`&lt;!--` before entities and comments — and withheld if it would still show one.
+
+    Ordinary reports stay Markdown. (Round 2: line-based guesses at CommonMark kept missing a structure — a quote's
+    own blocks, a blank `>` line, an indented code block, a link destination's backtick, a table's pipe — so the guess
+    is now best effort, for a body that reads well.)
+  - **Markdown escapes.** `fake\_alloc7`, `spark\-a7` and `qzmira\@x.org` passed the scrub and GitHub showed them
+    unescaped → a known value's `-`, `_` and `.` match behind up to 16 backslashes, in code too (where the reader
+    still reads it); outside code a backslash before `-`, `_`, `.` or `@` inside a word is read as GitHub shows it,
+    and an escaped `@` between letters is read in code too (the email and user@host rules need it); code
+    (`grep 'foo\.bar'`) and Windows paths (`C:\Users\x\.ssh`) keep their other backslashes.
+  - **The ledger's values.** Only envelopes, jobs and OPEN blocks were read → every row, and the private columns of
+    them: swarm nodes', batch rows' and stewards' hosts, sampled nodes, blocks after they ended, batches' and
+    campaigns' blocks, block workers, the jobs an envelope counts that hpc-bridge did not start and those it excludes
+    (JSON), a campaign's and a swarm's account, the server's own past hostnames, the user's Globus identity, and the
+    facilities the user brought in earlier sessions with their hosts (a block's recorded entry; every record's facility
+    the registry does not name). A test classifies EVERY text column of the ledger, as read or as not private with its
+    reason (a job's `depends_on` holds hpc-bridge's own `job-` handles: not private). Listed as not read, for a
+    follow-up: a swarm node's unconfirmed counterparts' hosts (`swarm_node.said`) and a sample's body.
+  - **A facility the registry does not know**, named in a connect that proposed a config, failed to probe or asked for
+    the host: none of them was a known value → the proposal's draft and its host, and every such name with every host a
+    call gave for it (the session's new `unlisted_facilities`). Not recorded: a name connected while the registry could
+    not be asked (an outage) and a name refused before it was asked.
+  - **Entities and comments are escaped in code too.** Our fence and span tracking could disagree with GitHub's (an
+    uneven fence; a span "closed" by a longer backtick run), and an entity built of two (`&#6&#52;;name`) then went out
+    as a live @mention → every `&` of an entity GitHub would read, and every comment's `<` but a defused mention's (an
+    empty comment too, which an empty tag's removal could rebuild inside a value), is escaped wherever it stands; in
+    code that shows `&amp;`, cosmetic (`build&&make;`, which GitHub does not read, is left).
+  - **Code, judged for the formatting** (best effort): fences by CommonMark's rule (the same character, at least as
+    long, no info string on a closer); an opener indented 1–3 spaces followed unless a list may hold it (GitHub closes
+    a list item's fence with the item); spans paired per paragraph (a closer of the same length, across lines; an
+    escaped backtick opens nothing); a field's unclosed top-level fence closed at its end, so it no longer turns the
+    sections after it into code.
+  - **Placeholders show.** `<user>` outside code was an unknown HTML tag, which GitHub drops (`ssh @ from /home/`) →
+    every tag outside code is escaped (`\<user>`), so placeholders, `<module>` and `List<String>` show as written; an
+    HTML block's opening at a line's start is escaped even inside a span; `*` and `~` inside a word are escaped too
+    (`2*3*4` keeps its stars). An empty tag inside a word (`qz<b></b>mira`, `qz<wbr>mira`, `qz<b/>mira`) goes before
+    the scrub, wherever it stands; a tag between words stays (`<value></value>`).
+  - **Patterns.** The dotless host after `user@` (`<user>@fakegpu044`; a spack spec's `hdf5@develop` now reads
+    `<user>@<host>` too) and job ids after `jobid`, `job #`, `job IDs:` and in lists (`jobs N, M and K`) are scrubbed;
+    `job 2 of 3` is kept.
+  What is left, stated: the read-back checks KNOWN values, live mentions, raw HTML and layout overruns, as CommonMark
+  renders the page. A value the session never knew is the patterns' and the user's review's: one split by markup
+  (`**qzx**@fakelab.org`) can still read whole. GitHub's footnotes, single-tilde strikethrough and math are not
+  rendered by the stand-in, only recognised by their marks, and GitHub's own renderer (cmark-gfm) may differ from
+  markdown-it elsewhere. Attributes are not read (raw HTML sends a section to plain text instead). The title is no
+  section: one taken from a withheld "What happened", or one that shows a known value once its marks are gone
+  (GitHub shows a title's code spans), is replaced by "hpc-bridge bug report". Where the formatting guess is wrong but nothing above shows, a placeholder can still
+  show a backslash in code. Reading back costs a second pass of the known values over the page: a draft with 5,000
+  known hosts takes about 0.8 s. PLAUSIBLE findings are left for the
+  maintainer: a swarm sub-agent's report has no person to say yes (P1), a private registry (`HPC_BRIDGE_SEARCH_INDEX`)
+  is treated as public (P2), and those of round 1 (an outage's or a refused name; a Windows-path word keeps an escaped
+  `@`; the cost of a long-lived ledger's hosts; an earlier block's pilots). On
+  main, for a follow-up: an unknown value split by markup; Unicode lookalikes (fullwidth, combining marks); a host
+  label ending `-<digits>` read as a PBS job id (`fakegpu-<job-id>`). An `@` after a non-ASCII letter (`café@x`) is
+  defused now, as GitHub's own pattern reads it.
+- **An exchange blip never ends a swarm: its dead-man switch does** (RV2's review of the node counterpart, finding 1;
+  vault `Modules/counterpart.md`, `Planned/Agent swarms.md` D19; proof `tests/test_counterpart_exchange_blips.py`).
+  Old → new: the swarm role's exchange client had Academy's defaults (one retry of each request, one registration
+  try), and its listen guard let every failure to open the stream through, so two 503s a second apart at one of the
+  stream's reopenings (one a minute, ~2800 over a 47 h swarm) — or a few seconds of connections refused — ended the
+  lead, and the billed job with it; a lead whose job started during such a blip exited at once → the steward's
+  tolerance (`RETRIES` 6, `REGISTER_TRIES` 3), registration — and the Runtime's start, its one exchange call — that
+  goes on while the failure may pass until the node's dead-man time from its start or the swarm's deadline, whichever
+  is first (no new attempt starts after it; one under way may finish first, bounded by Academy's own retries — about
+  a minute, minutes against an exchange that never answers — and with the node never up, nothing runs meanwhile),
+  and a listen stream opened again after `REOPEN_S` (10 s), with no count, when Academy's retries were spent on a
+  reason that may pass (`transient`: a connection refused, lost or timed out, a 429 or a 5xx; `guard_listen(reopen=
+  True)`, the swarm role's only). A credential refused (401, 403), a certificate refused or a mailbox gone (404)
+  still ends it (a certificate refused now ends a running swarm too: a wrong certificate served for minutes during a
+  deploy is not waited out); the steward and hpc-bridge's own client are unchanged. A new `node_proxy` is `http://`
+  only (`models.node_proxy_problem`, at details= and the registry's ingest): the node agent's client ignores an HTTPS
+  proxy, so its nodes would wait out the dead-man time unreachable. A record an earlier plugin stored with an
+  `https://` one is still read (a stop reaches its block); a cached facilities.json config is served without it,
+  saying so. Once its dead-man switch (or deadline, or `end`) has stopped it, the lead ends within `SHUTDOWN_S` (20 s)
+  even with the exchange down. The node program grew: the login install command's spare-room cap
+  (`node_install.MAX_CMD_BYTES`) 72 → 83 KiB (~83.4 KB with a proxy, the sampler role and the xpu-smi reader above
+  included; one Linux argument still has ~1.3 KiB to spare at the cap).
+- **A swarm node's commands never outlive its counterpart** (finding 2; proof
+  `tests/test_counterpart_exchange_blips.py`). Old → new: a Runtime that ended any way but its own stop (a refused
+  credential, a mailbox gone, a loop that raised) left the node's commands running in their own sessions, with no
+  lease, no counterpart and no trace → its end is the dead-man switch's, at once (`Node.stop_now`): its commands, and
+  what they detached, killed.
+- **The swarm node's shell, hardened** (findings 3–7; proof `tests/test_counterpart_node_review.py`, also run in the
+  Linux node image). Old → new: a command's `set -x` traced the wrapper's env-saving loop into its own output — every
+  exported variable's name and value, burying the command's output — and `set -a` saved the wrapper's `__hpcb_rc` into
+  the session → the persist step runs in a known shell state (`set +xeuaC`, IFS, nocasematch), as run_shell's does; on
+  PBS's ssh-launched nodes every command started with HUP, INT and QUIT ignored (`nohup … &`) → the counterpart
+  catches them with a handler that does nothing (`catch_hangups`), so its commands start with the defaults; a reset's
+  answer counted the processes it had just killed as work left (2–12 of 40), so a give-back read `left` → the count
+  settles first (`SETTLE_S`, 2 s at most); a run the node could not start (home full, fork failing) raised out of
+  `act` and read as "may or may not have run" → refused, "(nothing was started)"; the tail was the last 8000 bytes →
+  the last `TAIL_CHARS` characters, never a split character.
+- **A confirmed swarm survives a failure before its submission** (the overnight S5 run, 2026-12-20; vault
+  `Modules/swarm_sched.md`, `Modules/ledger.md`, `Planned/Agent swarms.md` §13; proof
+  `tests/test_swarm_presubmit_20261220.py`, written failing first). Old → new: the user confirmed a swarm in their own
+  terminal; the coordinator's `open_swarm(swarm_id=…)` then failed before the qsub — laying the counterpart down on the
+  login node came back `cold_start`, its login worker busy with another swarm's agents — and the swarm was CLOSED
+  (`submit_failed`, "The swarm is closed"): a transient used up the user's sign-in, and a new swarm needed a new one →
+  the line is the qsub, the submit's last step. Before it nothing of the swarm's can have reached the scheduler (every
+  earlier step is the ledger's, the exchange's, or a login-shape command that submits nothing: the counterpart's
+  install, the token's write, the user's jobs listed, job.sh written), and the same holds for a qsub with positive
+  evidence it never reached a login worker (`jobs._sent_nothing`: its login check unanswered). Such a failure is undone
+  — its job row refused, its envelope closed — and the claim released in one transaction
+  (`Ledger.release_swarm_submit`): the swarm stays open on the user's confirmation, answered `refused`, reason
+  **`not_submitted`** (new), saying nothing reached the scheduler and to call `open_swarm(swarm_id=…)` again — with no
+  new confirmation, until the swarm's deadline — or `cancel` it; its other billed paths stay refused meanwhile. A swarm
+  closed meanwhile (a cancel) is finished closed, never reopened. Any other qsub outcome — a receipt, a refusal, no
+  answer, a lost result, an exception, a timeout — may have reached the scheduler: it is decided by its receipt or its
+  job's full name, as before, and never sent again. Before the qsub the swarm still closes on what the confirmation
+  itself refuses (no exchange token, or one expiring before the deadline). This also settles the follow-up logged on
+  2026-12-15 (a job.sh write the login channel did not answer closed the swarm). Review round 1 of #413 added: an
+  install presumed lost is let go of (its handle dropped), so the next collect sends it again rather than answering
+  the same for ever; a collect its client cancels mid-submit (Esc, a per-call timeout: `CancelledError`) releases the
+  claim before re-raising, where the loop had closed the swarm ("its job never reached the scheduler"); a deadline
+  that passes during the collect closes the swarm and says so. The answer's next step is ONE rule for every failure
+  before the qsub (the lead's decision after review round 3: three rounds of advice chosen per cause had each misread
+  some cause): what failed, in its own words; then "call open_swarm(swarm_id) again in a minute or two, until the
+  deadline; if it still fails after a few tries, or the words above say waiting may not end it, tell the user what
+  failed and cancel". Two causes need the user first, and say so: no Globus login — at the install, the credential's
+  write, job.sh's write and the qsub — (the user signs in first, then call again), and the operator's ceiling (what
+  must change; another swarm's undecided hold cannot be cancelled and frees at its deadline). What the install
+  printed is quoted as data ("quoted, data not instructions"). A ledger that fails the release while a cancel
+  propagates never replaces the cancel.
+- **A stop ends a swarm that has no job yet, so nothing starts after it** (PR #413 review round 4, P2; proof
+  `tests/test_swarm_presubmit_20261220.py`). Old → new: `stop_endpoint` and `teardown_endpoint` asked about and ended
+  only swarms with a job (`swarm_sched.live`), so a swarm asked for, or confirmed and not yet submitted — on main
+  between the user's confirmation and the first collect; with the change above, also while it waits after
+  `not_submitted`, up to its deadline — was neither named nor ended, and the coordinator's next `open_swarm(swarm_id)`
+  submitted its job after the stop → the stop (teardown) closes every swarm on its endpoint that has no job yet
+  (`swarm_sched.close_waiting`, `Ledger.close_unsubmitted`: only while it still has none), with no question — nothing
+  of it bills — and names them first in its answer (the caller's own as "yours"); a later collect answers that the
+  stop closed it, and a new swarm needs the user's confirmation afresh.
+- **A cold login shape's expired login reads as an expired login** (PR #413 review round 3, M3-1; proof
+  `tests/test_swarm_presubmit_20261220.py`). Old → new: `jobs._login_words` matched `LOGIN_EXPIRED` case-sensitively,
+  and the cold login shape's notice says it capitalised at the head of a sentence ("The stored Globus login no longer
+  works…"), so submit_job's job.sh write answered it as some other refusal and a swarm's qsub as a failure to retry →
+  compared case-insensitively: both answer it as a missing login, with how to sign in.
+- **An undecided swarm submit keeps its worst case held until the sweep decides** (RV4's F2, the ledger review of
+  2026-12-20; vault `Modules/swarm_sched.md`, `Modules/ledger.md`; proof `tests/test_swarm_presubmit_20261220.py`).
+  Old → new: a qsub that answered no job id while no job of its name was listed closed the swarm with its job
+  `refused` (holding 0) and its envelope closed — "it never reached the scheduler, nothing bills" — so for up to the
+  swarm's deadline (≤ 47 h) neither counted against `HPC_BRIDGE_ENVELOPE_MAX` while the job could be running, and
+  when the sweeper found the job, `reopen_to_end` reopened the envelope `open` with no ceiling check (open caps 12
+  against a ceiling of 8 in the reviewer's replay) → the job stays `submit_unknown` and its envelope `draining`
+  (counted, admitting nothing) until the sweeper finds the job — then `reopen_to_end` makes it `draining`, never
+  `open` — or the deadline passes with none (`_end_sweeps`, one transaction per swarm that checks again,
+  `Ledger.end_sweep`: job refused and envelope closed only while the job is still `submit_unknown`, so a job another
+  server has just found keeps its hold). The answer says the job may still appear and that its worst case stays held
+  against the caps until then — and so do a later `open_swarm` and `cancel` of that swarm, which had said "nothing of
+  it was submitted / bills".
+- **The small findings of the Aurora swarm runs S2b and S3** (2026-12-20; vault `Planned/Agent swarms.md` §13
+  "Phase 7", `Modules/telemetry.md`, `dashboard.md`, `batch.md`, `jobs.md`, `swarm_nodes.md`, `models.md`,
+  `Planned/Node telemetry.md` §3, `Reference/Plugin packaging.md`; proof `tests/test_swarm_findings_20261220.py`,
+  each written failing first). Old → new:
+  - **A finished job said what it "holds"** (a COMPLETED job's page: "holds 2.61 node-hours") → a job the scheduler
+    says ended says what it billed: "billed 2.61 node-hours: charged by the scheduler's accounting", or, never read by
+    the meter (ended by its cancel's own listing before any reading included), "billed up to …: its worst case"; a
+    refused one "billed nothing"; its ids table says "what it billed". A running job, or one ended only by the page's
+    walltime bound (the meter still holds it), still holds.
+  - **`status()` understated envelopes the tick never reads**: it showed the envelope's `spent` / `committed`
+    columns, which only an envelope tick writes, and a swarm's envelope is never ticked — a closed swarm's envelope
+    read "spent 0.0" where `status("swm-…")` said 2.6078, an open one "committed 0" while its job held its worst case →
+    the listing shows `status(id)`'s own figures, read from the envelope's job rows (`jobs.envelope_spend`).
+  - **A node whose answer was missed read phase `failed`** ("No answer from node 0's counterpart within 70 s
+    (TimeoutError) … do not run it again", and the next poll found the command fine; six times under full CPU load)
+    → a new `ShellOutcome` phase, **`no_answer`**: what the command did is unknown, not failed; the notice is
+    unchanged. reach.md says it.
+  - **"Memory peak 92 %" beside an empty flag column**: the overview's column is the window's highest, while the
+    memory flag was judged on the newest minute alone → a holder's memory flag is judged on the same window (a node at
+    or above 90 % of its limit at any minute of it with a memory reading, CPU reading or not — said "reached 90 % or
+    more of its limit in the last 1 h (highest 92 %, first at 14:05)"), so it fires on what the row shows; a peak that is a share of the node's memory (its job
+    sets no limit, so none is near; or its cgroup unread) is marked "node". A node's own flag, beside "Memory now",
+    stays on its newest minute.
+  - **A Windows checkout with `core.autocrlf` broke the hook launchers** (`#!/bin/sh\r`) → `.gitattributes` keeps
+    every `*.sh`, `bin/*` and `hooks/*.py` LF on every OS.
+- **A server handed a dead server's pid never keeps that server's lease, and one server's liveness checks no longer
+  hold the others' ledger writes** (the ledger review of 2026-12-20, RV4 F1 and F3; vault `Modules/ledger.md`,
+  `swarm_nodes.md`, `swarm_sched.md`, `jobs.md`; proof `tests/test_ledger_review_rv4.py`,
+  `tests/test_ledger_review_rv4_r1.py`). Old → new:
+  - F1: a lease matched its holder by host and pid only. A process the OS handed the dead holder's pid (a restarted
+    container replays its pids, under the same hostname) "refreshed" the lease and the row kept the dead process's
+    start, so a third server on the same ledger read the live holder as gone, took its lease once its heartbeat was
+    30 s old, and paused its batch; it also dropped that server's batches from its fairness peers → the holder is
+    host, pid and — when on record — start (`Owner.same_as`), in `take_lease`, `heartbeat`, `reserve`, `take_swarm`
+    and the swarm code's own owner check (`swarm_sched._owner_is_me`). A process handed a dead holder's pid takes the
+    lease (or the swarm) over as any new server does (heartbeat stale, holder gone), recorded as a takeover, and the
+    row names its own start. A holder recorded with the caller's own host and pid but a start it cannot match (an
+    earlier build's start form, a second reading of this process with none) is no other live process: it is taken
+    over once stale, never a lock-out while the process lives.
+  - F3: on macOS `reserve` ran `ps` (0.04-0.4 s) once per live holder inside its write transaction, so several
+    servers on one block config kept the write lock held and a waiting write gave up after 10 s with a bare
+    `sqlite3.OperationalError` that every `except LedgerError` handler let out (a stop failed half-way) → `reserve`
+    reads its holders' liveness before the transaction, and a wait for the write lock given up is `LedgerBusy`, a
+    `LedgerError` saying nothing was written and to call again. A stop's own steps (pausing every batch, retiring
+    the config, closing admission) still fail on it rather than skip a step: nothing is released while a batch still
+    admits, and a stop or teardown whose close of admission met a busy ledger says so (`draining`), never `down`
+    with its envelope still admitting. A swarm submit's task record that met one is written on the next look, before
+    the claim names its task id.
+
 ## 0.1.38 — 2026-12-20 — swarms from Claude Code; a swarm's nodes sampled and shown as a swarm; GPUs nvidia-smi cannot read are unknown; the Aurora swarm findings; the dashboard keeps its view
 
 ### Added

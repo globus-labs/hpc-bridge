@@ -214,7 +214,7 @@ async def test_jobs_mode_counts_a_pbs_queue_with_no_charge_weights_in_node_hours
                     whole_node=True, confirm_spend=False, envelope={"deadline_hours": 2})
     t = got.terms
     assert (t.unit, t.rate) == ("node-hours", 2.0), t                          # 2 nodes × 1 per node-hour
-    assert abs(t.worst_case - 1.0) < 1e-6, t                                   # 2 × 0.5 h
+    assert abs(t.worst_case - 1.1) < 1e-6, t                                   # 2 × (0.5 h + 3 min)
 
 
 def test_the_meter_estimates_a_users_own_job_there_in_node_hours():
@@ -227,5 +227,5 @@ def test_the_meter_estimates_a_users_own_job_there_in_node_hours():
     rows = meter.unledgered(view, set(), set(), horizon_s=7200.0,
                             rate_of=lambda r: (r.nodes or 1.0, "node-hours") if r.partition == "debug" else
                             (r.cpus or 1.0, "billing units"))
-    assert len(rows) == 1 and abs(rows[0]["committed"] - 3.0) < 1e-6, rows    # 3 nodes × 1 h, not 624 cores
+    assert len(rows) == 1 and abs(rows[0]["committed"] - 3.15) < 1e-6, rows   # 3 nodes × 1.05 h, not 624 cores
     assert rows[0]["unit"] == "node-hours", rows

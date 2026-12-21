@@ -69,6 +69,7 @@ from .ledger import (
     EnvelopeLimit,
     EnvelopeNotOwned,
     Ledger,
+    LedgerBusy,
     LedgerError,
     envelope_accounts,
     job_hold,
@@ -426,11 +427,13 @@ def _no_answer_words(out: Any) -> str:
 def _login_words(out: Any = None, *, exc: BaseException | None = None) -> str | None:
     """The words of a login-shape command's answer that says no Globus login works — none is stored (NO_LOGIN, a
     LoginNeededError), or Globus will not renew the stored one (LOGIN_EXPIRED, `login_expired`) — which say how to sign
-    in; None when it says anything else. One rule for the meter's reads and the job's write (review round 2)."""
+    in; None when it says anything else. One rule for the meter's reads and the job's write (review round 2). Compared
+    case-insensitively: the cold login shape says LOGIN_EXPIRED at the head of a sentence, capitalised
+    (`notices.block._login_expired_notice`), and had read as some other failure (PR #413 review round 3, M3-1)."""
     if exc is not None:
         return _hpc_bridge_error(exc) if isinstance(exc, LoginNeededError) or login_expired(exc) else None
-    notice = str(getattr(out, "notice", None) or "")
-    return _outcome_words(out) if NO_LOGIN in notice or LOGIN_EXPIRED in notice else None
+    notice = str(getattr(out, "notice", None) or "").lower()
+    return _outcome_words(out) if NO_LOGIN.lower() in notice or LOGIN_EXPIRED.lower() in notice else None
 
 
 def login_refusal_words(e: dict[str, Any] | None, why: str, *, call: str, nothing: str) -> str:
@@ -1798,16 +1801,40 @@ def job_info(j: dict[str, Any], app: AppCtx | None = None) -> JobInfo:
                    env=env_mod.info_of_record(app, batch.env_rec(j)))
 
 
-def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None) -> EnvelopeInfo:
-    led = _ledger(app)
-    jobs = [j for j in led.jobs(envelope_id=e["id"]) if j.get("state") != "refused"]
-    held = sum(job_hold(j) for j in jobs) + float(e.get("unledgered_hold") or 0.0)
-    # marked again as it is shown, before the exclusions apply: a block the session learnt of after the last reading (a
-    # probe since, an earlier server's record) is named as hpc-bridge's, never as a job to exclude, and stays counted
-    un = _less_excluded(_mark_session_blocks(app, json.loads(e.get("unledgered") or "[]")),
-                        set(json.loads(e.get("excluded") or "[]")))
-    spent = sum(float(j.get("charged") or 0) for j in jobs) + sum(
+def _envelope_rows(app: AppCtx, e: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Envelope `e`'s jobs (less the refused) and the jobs hpc-bridge did not start that its last reading counted,
+    less the user's exclusions — marked again as they are shown, before the exclusions apply: a block the session
+    learnt of after the last reading (a probe since, an earlier server's record) is named as hpc-bridge's, never as a
+    job to exclude, and stays counted."""
+    rows = [j for j in _ledger(app).jobs(envelope_id=e["id"]) if j.get("state") != "refused"]
+    un = json.loads(e.get("unledgered") or "[]")
+    if un:
+        un = _less_excluded(_mark_session_blocks(app, un), set(json.loads(e.get("excluded") or "[]")))
+    return rows, un
+
+
+def _spend_of(e: dict[str, Any], rows: list[dict[str, Any]], un: list[dict[str, Any]]) -> tuple[float, float]:
+    """(spent, held) of envelope `e`, from its job rows `rows` and the counted jobs `un` (`_envelope_rows`): what they
+    charged, and what it holds — each job's `job_hold` plus the counted jobs' last hold. Committed is the difference."""
+    held = sum(job_hold(j) for j in rows) + float(e.get("unledgered_hold") or 0.0)
+    spent = sum(float(j.get("charged") or 0) for j in rows) + sum(
         float(u.get("charged") or 0) for u in _counted(un, e.get("unit") or UNIT))
+    return spent, held
+
+
+def envelope_spend(app: AppCtx, e: dict[str, Any]) -> tuple[float, float]:
+    """What envelope `e` has spent and still commits, in its unit — `status(id)`'s figures (`envelope_info`), read from
+    its job rows (what each charged, and its `job_hold` past that) and the jobs its last reading counted, never from
+    the envelope's `spent` / `committed` columns, which only an envelope tick writes: a swarm's loop meters its job's
+    row alone, so the listing that read them said a closed swarm's envelope had spent 0.0 (the Aurora S3 run,
+    2026-12-20). Read by `status()` with no id (batch.listing), so the listing never says less than `status(id)`."""
+    spent, held = _spend_of(e, *_envelope_rows(app, e))
+    return round(spent, 4), round(held - spent, 4)
+
+
+def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None) -> EnvelopeInfo:
+    jobs, un = _envelope_rows(app, e)
+    spent, held = _spend_of(e, jobs, un)
     cap = float(e["cap"])
     return EnvelopeInfo(
         envelope_id=e["id"], state=state or e["state"], facility=e.get("facility"), account=e.get("account"),  # type: ignore[arg-type]
@@ -2260,9 +2287,9 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
                          "cores= (a slice) or pick a partition whose node size is known")
     rate, unit, per_hour = got
     min_h = shape.min_charge_h if shape is not None else None
-    per_task = rate * max(wall / 3600, min_h or 0.0)
-    hours = f"{fig(wall / 3600)} h" + (f" (at least the queue's minimum charge of {fig(min_h)} h)"
-                                     if min_h and min_h * 3600 > wall else "")
+    # each task bills its walltime and the charge allowance past it, never below the queue's minimum charge
+    per_task = rate * resources.billed_hours(wall, min_h)
+    hours = resources.hours_words(wall, min_h)
     basis = (f"{tasks} task{'s' if tasks > 1 else ''} × " if tasks > 1 else "") + f"{rate:g}/h ({per_hour}) × {hours}"
     cmd = command
     if array is not None:
@@ -2398,6 +2425,9 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
         lines.append(f'{row_engine.FIELD_VAR}index="$__hpcb_task"; export {row_engine.FIELD_VAR}index')
     if sw is not None:
         lines += sw[1]   # the steward started, before the scrub, the cwd and the session's env
+    if samples_every_node(spec, steward, steward_host):   # a sampler on each of its nodes (#395), beside the steward
+        lines += sampler_lines(job_id, str(steward), spec.walltime_s, sched=sched, nodes=spec.nodes, gpus=spec.gpus,
+                               whole_node=bool(spec.whole_node))
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     lines += [
         "# hpc-bridge's own endpoint venv is never the job's (session_shell.ENDPOINT_VENV_SCRUB)",
@@ -2523,6 +2553,99 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
              head, keep, start],
             ["# a steward that registered reports the exit code (steward.done): wait for it, never more than 15 s; "
              "then a signal held back ends this script as it would have", wait])
+
+
+def samples_every_node(spec: Spec, steward: str | None, steward_host: bool) -> bool:
+    """Does the job's script start a sampler on each of its nodes (#395; the ledger's `job.node_samplers`)? Every job
+    of several nodes whose steward was placed (stewards on, its facility's nodes may reach the exchange) and which may
+    carry a node process (the footprint rule, `stewards.footprint_ok`: a sampler is one, ~80 MB on each node — the
+    rule that lets its first node carry the steward's). The baseline at every size: no limit on how many nodes."""
+    return steward is not None and steward_host and spec.nodes > 1
+
+
+# what job.sh greps the facility home's counterpart.py for before it launches a sampler: the role's entry in its ROLES
+# (an older node program has none, and its refusal would land in the user's .e under pbsdsh: review round 2, N1)
+SAMPLER_ROLE_MARK = '"sampler": run_sampler'
+
+
+def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, nodes: int, gpus: int | None = None,
+                  whole_node: bool = False) -> list[str]:
+    """The job.sh lines that start a sampler on every node of a multi-node job (#395; vault `Planned/Node telemetry.md`
+    §1c): `counterpart.py --role sampler` (its process, its lifetime and what it sends: hpc_bridge.counterpart's sampler
+    role), one per node, started INSIDE the job by its scheduler's own launcher — never ssh, never nohup — so the
+    scheduler ends them with the job, normally, cancelled or at its walltime, as it ends the job's own processes:
+
+    - Slurm 22.05 or later (`srun --version`): one job step, `srun --overlap --ntasks-per-node=1` over the job's nodes.
+      `--overlap` there shares every resource with the job's other steps, so the user's own `srun` starts at once and is
+      never queued behind it (`--cpus-per-task=1`; its node's GPUs where the job asked some, `--gres`, shared too, so
+      nvidia-smi sees them under device constraints). Before 22.05 `--overlap` overlapped only steps that asked for it
+      too, so a user's step over every core could wait for the job's whole walltime: there, no sampler (said in
+      `samplers.log`), and its other nodes stay "not sampled".
+    - PBS: `mpiexec -n <its hosts> --ppn 1` where `mpiexec` is Cray PALS's (ALCF's Polaris, Aurora, Crux: its path
+      under a `pals` directory, or PALS's `palstat` beside it) — PALS ends a launch's ranks with its job; else `pbsdsh`
+      (on every vnode of the job: TM tasks, which the mom kills with the job). OpenPBS's own `mpiexec` wrapper is not
+      PALS's and is not used. Neither present: no sampler, said in `samplers.log`.
+
+    Fixed per scheduler, never a registry field: the registry models a facility's scheduler, not its launchers (a
+    swarm's launcher is not in it either), and the one choice within PBS is read from the node itself.
+
+    Only where the job's keeper started (the node program is installed: `__hpcb_sw`), counterpart.json names a
+    sampling period (telemetry on: the switch is the facility home's, as the stewards' is) and the installed
+    counterpart.py has the sampler role (SAMPLER_ROLE_MARK: an older one would refuse it); otherwise `samplers.log`
+    says which, as the page's words for its nodes not sampled promise (telemetry.SAMPLERS_SILENT). An earlier run's
+    exit code and launcher pid are removed first, so any exit code a sampler finds is this run's. The launch starts
+    one on EVERY node, the job script's own included: the one there idles (the steward samples that node), so no
+    launcher's rule for a task that exits early (Slurm's WaitTime, an MPI launcher's abort) touches the others. The
+    launcher runs in the background, never waited on, `disown`ed (no job-status line in the user's stderr), and its
+    pid goes beside job.sh (`samplers[.<task>].pid`): a steward's checkpoint signals the payload, never the launcher
+    (counterpart.payload_targets). The launcher's own words go to `samplers[.<task>].log`, each sampler's to its own
+    `sampler.<host>[.<task>].log`. Ids and paths only, never a value."""
+    if not JOB_ID.match(job_id):
+        raise JobRefusal(f"invalid job id {job_id!r}")
+    box = str(uuid.UUID(mailbox))
+    cmd = ('"$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" --role sampler '
+           f'--mailbox {box} --record {job_id} --dir "$__hpcb_dir" --lead "$(uname -n)" '
+           f'--walltime-s {int(walltime_s)} --t0 "$__hpcb_t0" ${{__hpcb_task:+--task "$__hpcb_task"}}'
+           + (" --whole-node" if whole_node else ""))
+    log = '"$__hpcb_dir/samplers$__hpcb_s.log"'
+    out = f"</dev/null >>{log} 2>&1 & __hpcb_lp=$!"
+    if sched == "pbs":
+        launch = [
+            '  __hpcb_nn=$(( $(sort -u "$PBS_NODEFILE" | wc -l) )); __hpcb_px=',
+            '  __hpcb_mx=$(command -v mpiexec 2>/dev/null)',
+            '  case "$__hpcb_mx" in */pals/*) __hpcb_px=1;; ?*) [ -x "${__hpcb_mx%/*}/palstat" ] && __hpcb_px=1;; esac',
+            '  if [ -n "$__hpcb_px" ]; then',
+            f'    mpiexec -n "$__hpcb_nn" --ppn 1 {cmd} {out}',
+            "  elif command -v pbsdsh >/dev/null 2>&1; then",
+            f"    pbsdsh -- {cmd} {out}",
+            f'  else echo "no launcher (neither PALS mpiexec nor pbsdsh): no sampler on its other nodes" >>{log}; fi',
+        ]
+    else:
+        gres = f" --gres=gpu:{int(gpus)}" if gpus else ""
+        launch = [
+            # its Slurm's version: `srun --version` says `slurm 23.11.4` (or `slurm-wlm …`): major and minor
+            "  __hpcb_sv=$(srun --version 2>/dev/null | sed -n 's/^[^0-9]*\\([0-9][0-9]*\\)\\.\\([0-9][0-9]*\\).*/\\1 "
+            "\\2/p' | head -n 1); __hpcb_sa=${__hpcb_sv% *}; __hpcb_sb=${__hpcb_sv#* }",
+            '  if [ -n "$__hpcb_sv" ] && { [ "$__hpcb_sa" -gt 22 ] || { [ "$__hpcb_sa" -eq 22 ] && '
+            '[ "$__hpcb_sb" -ge 5 ]; }; }; then',
+            f"    srun --overlap --nodes={int(nodes)} --ntasks={int(nodes)} --ntasks-per-node=1 --cpus-per-task=1{gres}"
+            f" --kill-on-bad-exit=0 --input=none --output=/dev/null --job-name=hpcb-samplers {cmd} {out}",
+            '  else echo "Slurm ${__hpcb_sv:-of unknown version} is older than 22.05, whose --overlap overlaps only '
+            "steps that ask for it too (a sampler step could hold the job's own srun): no sampler on its other nodes"
+            f'" >>{log}; fi',
+        ]
+    return ["# a sampler on every node of this job (#395), started by its scheduler's own launcher as part of the job, "
+            "so the scheduler ends them with it; never resources the job's own steps need; the one on this node idles",
+            'rm -f "$__hpcb_dir/exit_code$__hpcb_s" "$__hpcb_dir/samplers$__hpcb_s.pid"; __hpcb_lp=; __hpcb_why=',
+            'if [ -z "$__hpcb_sw" ]; then __hpcb_why="the node program is not installed here"',
+            'elif ! grep -q \'"telemetry_s"\' "$__hpcb_nh/counterpart.json" 2>/dev/null; then '
+            '__hpcb_why="telemetry is off (counterpart.json names no sampling period)"',
+            f"elif ! grep -q '{SAMPLER_ROLE_MARK}' \"$__hpcb_nh/counterpart.py\" 2>/dev/null; then "
+            '__hpcb_why="the node program installed here is an older one, with no sampler role"; fi',
+            f'if [ -n "$__hpcb_why" ]; then echo "no sampler on its other nodes: $__hpcb_why" >>{log}; else',
+            *launch, "fi",
+            'if [ -n "$__hpcb_lp" ]; then echo "$__hpcb_lp" >"$__hpcb_dir/samplers$__hpcb_s.pid"; '
+            'disown "$__hpcb_lp" 2>/dev/null; fi']
 
 
 _LOCAL_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
@@ -3503,6 +3626,8 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
                                                                      shape=spec.shape))
     text = job_script(app, job_id=job_id, envelope_id=e["id"], spec=spec, deadline=deadline, steward=placed.mailbox,
                       steward_host=placed.may_host)
+    if samples_every_node(spec, placed.mailbox, placed.may_host):   # its script starts a sampler on each node (#395)
+        led.update_job(job_id, node_samplers=1)
     if (held := await _login_free(app, LOGIN_BUSY_WAIT_S)) is not None:   # a reading that outlived its wait: busy
         led.update_job(job_id, state="refused", reason="not submitted: hpc-bridge's login channel was busy")
         return JobStatus(phase="busy", reason="login_channel_busy", terms=terms,
@@ -3662,8 +3787,9 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
             note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
                      f"{_last_read(row.get('metered_at'), _now())}.)")
         if info.meter_source in ("missing", "squeue"):
-            note += (f" {tool} did not list it: it is counted at its full walltime until {tool} does." if t.ok else
-                     f" Until {tool} lists it, it is counted at its full walltime.")
+            held = f"its full walltime and the {resources.ALLOWANCE_WORDS}"
+            note += (f" {tool} did not list it: it is counted at {held} until {tool} does." if t.ok else
+                     f" Until {tool} lists it, it is counted at {held}.")
         said = await _steward_words(app, row)
         if aborted := app.deadline_aborts.pop(str(row["envelope_id"]), None):   # (said once: the tick's abort)
             note = f"{aborted} {note}"
@@ -3926,11 +4052,17 @@ def _said_by_id(ids: list[str], lines: list[str], rc: str | None) -> dict[str, s
     return out
 
 
+def job_bill_until(deadline: Any) -> str | None:
+    """A job's BlockLeft.bill_until: the latest it can bill to — its deadline (no job of ours runs past it) and the
+    charge allowance a facility may bill past its end (resources.CHARGE_ALLOWANCE_S); None with no deadline."""
+    return iso_utc(float(deadline) + resources.CHARGE_ALLOWANCE_S) if deadline is not None else None
+
+
 def _left(rows: list[dict[str, Any]]) -> list[BlockLeft]:
     out = []
     for j in rows:
         info = job_info(j)
-        out.append(BlockLeft(job_id=j.get("native_id"), bill_until=iso_utc(j.get("deadline")),
+        out.append(BlockLeft(job_id=j.get("native_id"), bill_until=job_bill_until(j.get("deadline")),
                              how_to_end=f"cancel('{j['id']}', 'abort') (scancel/qdel {j.get('native_id')}); it can "
                                         f"still bill up to {fig_up(info.committed)} {info.unit}"))
     return out
@@ -4516,12 +4648,13 @@ def _request_rate(app: AppCtx, r: _Request) -> tuple[float, str]:
 
 
 def _worst(app: AppCtx, r: _Request, rate: float, *, horizon_s: float = 0.0) -> tuple[float, float | None]:
-    """(a request's worst case — every task, at `rate`, for its walltime and never below the queue's minimum charge
-    (review B4); one with no walltime (UNLIMITED, a PBS job without one) for `horizon_s` —, that minimum)."""
+    """(a request's worst case — every task, at `rate`, for its walltime and the charge allowance past it, never below
+    the queue's minimum charge (review B4; resources.billed_hours); one with no walltime (UNLIMITED, a PBS job without
+    one) for `horizon_s` and the allowance —, that minimum)."""
     shape = resources.shape_of(getattr(app.facility, "partitions", None), r.partition)
     min_h = shape.min_charge_h if shape is not None else None
     wall = r.walltime_s if r.walltime_s > 0 else horizon_s
-    return r.tasks * rate * max(wall / 3600, min_h or 0.0), min_h
+    return r.tasks * rate * resources.billed_hours(wall, min_h), min_h
 
 
 def _adopt_horizon(e: dict[str, Any], r: _Request) -> float:
@@ -5077,7 +5210,7 @@ async def _admit_block(app: AppCtx, shape: str, e: dict[str, Any], uec: dict[str
 @dataclass(frozen=True)
 class _Price:
     """What a block is reserved at: its size, rate an hour and unit (resources.rate_of), the queue's minimum charge, and
-    its worst case — the rate × max(walltime, that minimum)."""
+    its worst case — the rate × max(walltime + the charge allowance, that minimum) (resources.billed_hours)."""
 
     size: resources.Size
     rate: float
@@ -5097,7 +5230,7 @@ def _priced(app: AppCtx, uec: dict[str, Any], wall: float) -> _Price | None:
         return None
     rate, unit, _per = got
     min_h = sh.min_charge_h if sh is not None else None
-    return _Price(size, rate, unit, min_h, rate * max(wall / 3600, min_h or 0.0))
+    return _Price(size, rate, unit, min_h, rate * resources.billed_hours(wall, min_h))
 
 
 def _cheaper_blocks(app: AppCtx, e: dict[str, Any], uec: dict[str, Any], p: _Price, wall: float, *,
@@ -5479,6 +5612,8 @@ def close_admission(app: AppCtx) -> None:
                 led.update_envelope(e["id"], state="closed", closed_at=_now(), close_reason="stop_endpoint")
             elif e["state"] in ENVELOPE_ADMITTING:
                 led.update_envelope(e["id"], state="draining", close_reason="stop_endpoint")
+    except LedgerBusy:
+        raise   # never a skipped close: a stop that did not close admission is not done, and says so (PR #416 R1)
     except LedgerError:
         pass
 

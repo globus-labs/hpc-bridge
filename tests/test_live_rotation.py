@@ -39,8 +39,9 @@ def _job_terms(**over: Any) -> Any:
     from hpc_bridge.models import JobTerms
 
     base = {"facility": "anvil-personal", "account": "cis999111", "partition": "shared", "nodes": 1,
-            "cores_per_node": 1, "walltime": "23:00:00", "rate": 1.0, "unit": "billing units", "worst_case": 23.0,
-            "basis": "1/h × 23 h", "deadline": "2026-12-17T20:00:00Z", "binds": "the cap"}
+            "cores_per_node": 1, "walltime": "23:00:00", "rate": 1.0, "unit": "billing units", "worst_case": 23.05,
+            "basis": "1/h × (23 h walltime + 3 min a facility may bill past it)", "deadline": "2026-12-17T20:00:00Z",
+            "binds": "the cap"}
     base.update(over)
     return JobTerms(**base)
 
@@ -220,7 +221,7 @@ def test_one_rotation_end_to_end(tmp_path):
     assert r.bill["scheduler"] == pytest.approx(ran_h, rel=1e-3) and r.bill["scheduler"] < rotation.CAP_SU
     # booked in the month at its worst before the yes, settled at the scheduler's figure
     entries = [e for e in ledger.entries() if e["route"] == "personal-rotation"]
-    assert len(entries) == 1 and entries[0]["worst"] == pytest.approx(23.0)
+    assert len(entries) == 1 and entries[0]["worst"] == pytest.approx(23.05)   # 23 h and the 3 min allowance
     assert entries[0]["spend"] == pytest.approx(ran_h, rel=1e-3)
     assert runs.approved(api, job=True) is None
     assert any("credential.exp moved on" in line for line in said)
@@ -325,7 +326,7 @@ def test_the_dry_run_says_the_job_the_cap_the_month_and_the_consent(cli, capsys,
     assert rotation.main([*cli["args"], "--dry-run"]) == rotation.EXIT_OK
     out = capsys.readouterr().out
     assert "shared, 1 core, 23:00:00, account c********" in out and "cis999111" not in out
-    assert "worst case 23 SU, hard cap 25 SU" in out and "past the runner's 20 a month" in out
+    assert "worst case 23.05 SU, hard cap 25 SU" in out and "past the runner's 20 a month" in out
     assert "--globus-login" in out and os.environ["HPC_BRIDGE_STEWARDS"] == "1"
     assert not (cli["tmp"] / "root" / "stewards").exists()
 

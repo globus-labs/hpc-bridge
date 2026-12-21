@@ -69,6 +69,7 @@ from .swarm_sched import (
     run_stops,
     settle_claim,
     sweep,
+    undecided_words,
 )
 
 RENEW_S = 60.0                    # the owner renews every counterpart's lease this often (its tick)
@@ -261,7 +262,9 @@ def _outcome(got: dict[str, Any], handle: str) -> ShellOutcome:
 
 def _no_answer(led: Ledger, row: dict[str, Any], node: dict[str, Any], handle: str, bound: float, exc: Exception, *,
                ticket: Any = None) -> ShellOutcome:
-    """A node call that got no answer, saying only what is known. With a ticket the command started there: poll it,
+    """A node call that got no answer, saying only what is known: phase `no_answer` — the answer was missed and what
+    the command did is unknown, never `failed` (the Aurora runs S1–S3: six polls under full CPU load went unanswered
+    for 70 s, and the next poll found each command fine). With a ticket the command started there: poll it,
     never run it again. Without one it may or may not have run (a send can arrive while its answer is lost, a lost
     node's included): the same command again on this node is the same request, run once — anywhere else it could run
     twice. Its swarm closing or closed: nothing more runs there (a resend would be refused; a poll of a command that
@@ -273,7 +276,7 @@ def _no_answer(led: Ledger, row: dict[str, Any], node: dict[str, Any], handle: s
     n = next((x for x in led.swarm_nodes(sid) if x["idx"] == idx), node)
     said = f"No answer from node {idx}'s counterpart within {bound:g} s ({str(exc) or type(exc).__name__})."
     if now_row["state"] in ("closing", "closed"):
-        return ShellOutcome(phase="failed", block_state="warm", notice=(
+        return ShellOutcome(phase="no_answer", block_state="warm", notice=(
             f"{said} Its swarm is {now_row['state']} ({now_row.get('close_reason') or 'ending'}): its job has ended or "
             f"is ending, and nothing more runs there. status(\"{sid}\") shows the swarm."))
     if n.get("state") == "lost":
@@ -287,7 +290,7 @@ def _no_answer(led: Ledger, row: dict[str, Any], node: dict[str, Any], handle: s
     else:
         then = (" The command may or may not have run: the same command sent again to this node is the same request "
                 "and runs once; anywhere else it could run twice.")
-    return ShellOutcome(phase="failed", block_state="warm",
+    return ShellOutcome(phase="no_answer", block_state="warm",
                         notice=f"{said}{known}{then} status(\"{sid}\") shows the swarm.")
 
 
@@ -505,7 +508,7 @@ def _left(led: Ledger, row: dict[str, Any]) -> list[BlockLeft]:
     j = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
     if not j or not j.get("native_id"):
         return []
-    return [BlockLeft(job_id=str(j["native_id"]), bill_until=jobs.iso_utc(j.get("deadline")),
+    return [BlockLeft(job_id=str(j["native_id"]), bill_until=jobs.job_bill_until(j.get("deadline")),
                       how_to_end=f"cancel(\"{row['id']}\") ends the swarm's job; its walltime ends it at the latest")]
 
 
@@ -646,9 +649,9 @@ async def cancel_swarm(app: AppCtx, agent: Agent, swarm_id: str, mode: str) -> C
     touch(app, agent, row)
     app.swarms.pop(swarm_id, None)
     m: Literal["drain", "abort"] = "abort" if mode == "abort" else "drain"
-    if row["state"] == "closed":
-        return CancelResult(id=swarm_id, status="down", mode=m, notice=f"Swarm {swarm_id} is closed: nothing of it "
-                                                                       "bills.")
+    if row["state"] == "closed":   # (one whose submit is undecided: its job may be out there, its worst case held)
+        tail = undecided_words(led, row) or "nothing of it bills"
+        return CancelResult(id=swarm_id, status="down", mode=m, notice=f"Swarm {swarm_id} is closed; {tail}.")
     if not row.get("job_id"):
         led.close_swarm(swarm_id, reason="closed by its coordinator (cancel)")
         return CancelResult(id=swarm_id, status="down", mode=m, notice=(

@@ -181,7 +181,8 @@ async def test_a_bind_reads_an_earlier_sessions_adopted_jobs_and_drops_every_hol
     crux = await _crux(pbs)
     app = _later_session(pbs)
     led = jobmode._ledger(app)
-    assert _hold(app, crux.env) == pytest.approx(1 * 6 + 1 * 8 + 2 * 8 + 1 * 6, abs=0.1)   # held at their worst
+    # held at their worst: each walltime and the 3 min a facility may bill past it
+    assert _hold(app, crux.env) == pytest.approx(1 * 6.05 + 1 * 8.05 + 2 * 8.05 + 1 * 6.05, abs=0.1)
     before = _reads(pbs)
 
     res = await server._connect_facility(app, FACILITY)
@@ -289,7 +290,7 @@ async def test_past_pbs_history_and_its_walltime_a_job_reads_ended_whatever_its_
     for job in (rerun, plain):
         row = led.job(job)
         assert (row["state"], row["meter_source"]) == ("ended", jobmode.RAN_OUT), row
-        assert jobmode.job_hold(row) == pytest.approx(8.0), row                          # kept, never lowered
+        assert jobmode.job_hold(row) == pytest.approx(8.05), row                         # kept, never lowered
     assert await jobmode.billing_jobs(app, fresh=False) == []
 
 
@@ -305,8 +306,8 @@ async def test_past_pbs_history_with_the_listing_failed_a_job_that_may_rerun_kee
     c = await _caught_up(app)
     assert c.outcome.startswith("not read"), c
     r, p = led.job(rerun), led.job(plain)
-    assert r["state"] == "running" and jobmode.is_past(r) and jobmode.job_hold(r) == pytest.approx(8.0), r
-    assert p["state"] == "ended" and jobmode.job_hold(p) == pytest.approx(8.0), p
+    assert r["state"] == "running" and jobmode.is_past(r) and jobmode.job_hold(r) == pytest.approx(8.05), r
+    assert p["state"] == "ended" and jobmode.job_hold(p) == pytest.approx(8.05), p
     assert [j["id"] for j in await jobmode.billing_jobs(app, fresh=False)] == [rerun]
 
 
@@ -598,7 +599,7 @@ async def test_decision_1_an_adopted_job_past_history_and_its_bound_reads_ended_
     assert c.outcome.startswith("read"), c
     assert (row["state"], row["meter_source"]) == ("ended", jobmode.RAN_OUT), row
     assert "neither queued nor running" in (row["reason"] or ""), row["reason"]
-    assert jobmode.job_hold(row) == pytest.approx(6.0), row                 # its worst case, kept
+    assert jobmode.job_hold(row) == pytest.approx(6.05), row                # its worst case, kept
     assert await jobmode.billing_jobs(app, fresh=False) == []                # off the billing lists
     st = await jobmode.status(app, job)
     assert st.phase == "ended" and "has ended (unconfirmed)" in (st.notice or ""), st
@@ -612,7 +613,7 @@ async def test_decision_1_with_the_live_listing_failed_nothing_changes(pbs, bind
     await server._connect_facility(app, FACILITY)
     await _caught_up(app)
     row = led.job(job)
-    assert row["state"] == "running" and jobmode.job_hold(row) == pytest.approx(6.0), row
+    assert row["state"] == "running" and jobmode.job_hold(row) == pytest.approx(6.05), row
     assert [j["id"] for j in await jobmode.billing_jobs(app, fresh=False)] == [job]
 
 

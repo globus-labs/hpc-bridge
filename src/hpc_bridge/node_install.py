@@ -92,11 +92,15 @@ def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
 
 
 # what install_cmd may return for the login shape: base64 again in session_shell (x4/3) plus its wrappers (16 KiB is
-# ample) must stay under Linux's 128 KiB for one argument (MAX_ARG_STRLEN): 72 KiB gives 96 + 16 = 112 KiB, 16 KiB to
-# spare (tests/test_node_roles.py checks both). It was 64 KiB until steward hardening's review round 1, whose venv
-# switch and pinned imports took the login command with a proxy to ~66.2 KB. (A compute node's command, python=True,
-# goes as a function task's argument, counterpart.lay_down, written to a file: no argument limit applies to it.)
-MAX_CMD_BYTES = 72 * 1024
+# ample: session_shell.wrap's, stoppable with a result key, measured ~7.7 KB) must stay under Linux's 128 KiB for one
+# argument (MAX_ARG_STRLEN): 83 KiB gives ~110.7 + 16 = ~126.7 KiB, ~1.3 KiB to spare (tests/test_node_roles.py checks
+# both). It was 64 KiB until steward hardening's review round 1 (its venv switch and pinned imports: ~66.2 KB), then
+# 72 KiB until the xpu-smi reader (Intel GPUs), RV2's counterpart fixes (the swarm role's outage tolerance) and the
+# sampler role (#395), all 2026-12-20, took the login command with a proxy to ~83.4 KB (83,373 B; the smallest whole
+# KiB with 1 KiB above it, the train of 2026-12-21). Little room is left: #354's file route (runner) is the way past.
+# (A compute node's command, python=True, goes as a function task's argument, counterpart.lay_down, written to a file:
+# no argument limit applies to it.)
+MAX_CMD_BYTES = 83 * 1024
 # the facility home's counterpart.py's sha256 into `h` (GNU sha256sum, else BSD shasum; empty when there is none)
 _SHA_OF_CP = ('h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) '
               '| cut -c1-64)')

@@ -329,7 +329,7 @@ async def test_a_self_registered_facility_name_is_written_as_a_placeholder(fake_
     app.session_facilities["fakelab-dgx"] = SimpleNamespace(id="fakelab-dgx")
     sc = await _report(app, happened="connect_facility(fakelab-dgx) failed: ssh fakelab-dgx refused")
     assert "fakelab-dgx" not in sc["body"] and "fakelab-dgx" not in sc["title"], sc["body"]
-    assert "- Facility: <facility> (" in sc["body"], sc["body"]
+    assert "- Facility: \\<facility> (" in sc["body"], sc["body"]   # escaped, so GitHub shows it (RV3 F5)
 
 
 async def test_a_registry_facility_keeps_its_public_name(fake_machine):

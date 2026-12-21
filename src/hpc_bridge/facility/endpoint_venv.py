@@ -45,13 +45,18 @@ from typing import NamedTuple
 from .base import ConfigStepFailed, said_end
 
 GCE = "globus-compute-endpoint"
+# The directory hpc-bridge keeps its endpoint venvs in, `<dir>/gce-venv-endpoint-<gce>-py<X.Y>`, unless the facility's
+# `venv_dir` (its registry entry's `compute.venv_dir`, or details= for a cluster you bring) names another (#324: TAMU
+# ACES allows 10,000 files in /home, fewer than one venv needs).
+DEFAULT_VENV_DIR = "$HOME/hpc-bridge"
+VENV_STEM = "gce-venv"
 # Where hpc-bridge's venv lives by default, as the login shell expands it: a teardown searches it even when the
 # facility's env_setup is not hpc-bridge's line (emptied or hand-written after the endpoint was started).
-HOME_VENV = "$HOME/hpc-bridge/gce-venv"
-# `{venv}` unless HPC_BRIDGE_REMOTE_VENV says otherwise: the same path, so the build, the discovery probe's check and
-# teardown's search agree. Left for the login node's shell to expand (every use sits inside double quotes, and a
-# compute node's batch job expands worker_init the same way): a home is not always /home/<user> (NERSC's
-# /global/homes/<x>/<user>, where /home/<user> is not writable — the Perlmutter report, 2026-10-29).
+HOME_VENV = f"{DEFAULT_VENV_DIR}/{VENV_STEM}"
+# `{venv}` unless the facility's `venv_dir` or HPC_BRIDGE_REMOTE_VENV says otherwise: the same path, so the build, the
+# discovery probe's check and teardown's search agree. Left for the login node's shell to expand (every use sits inside
+# double quotes, and a compute node's batch job expands worker_init the same way): a home is not always /home/<user>
+# (NERSC's /global/homes/<x>/<user>, where /home/<user> is not writable — the Perlmutter report, 2026-10-29).
 DEFAULT_REMOTE_VENV = HOME_VENV
 # …which plugins up to 0.1.25 spelled `/home/<user>/hpc-bridge/gce-venv`: the same directory wherever the home is
 # /home/<user>, so an endpoint they started is not told its env_setup differs (`spelled_as_default`)
@@ -153,6 +158,38 @@ _SAFE_VERSION = re.compile(r"^[\w.+!-]+$")
 
 def safe_base(path: str) -> bool:
     return bool(_SAFE_BASE.match(path))
+
+
+# How a facility's templates (scratch_root, env_setup, venv_dir) may name the login user: `{user}`, `${USER}`, or
+# `$USER` where no name character follows it (`$USERNAME` is another variable, never `<login>NAME`)
+_USER_TOKEN = re.compile(r"\{user\}|\$\{USER\}|\$USER(?![A-Za-z0-9_])")
+
+
+def with_user(template: str, user: str) -> str:
+    """`template` with the login name in place of each `{user}`, `${USER}` and `$USER`."""
+    return _USER_TOKEN.sub(lambda _m: user, template)
+
+
+def venv_in(venv_dir: str) -> str:
+    """The unkeyed `{venv}` in `venv_dir`: `<dir>/gce-venv` (a leading `~/` as `$HOME/`). hpc-bridge's venvs sit beside
+    it, `<dir>/gce-venv-endpoint-<gce>-py<X.Y>`."""
+    return f"{shell_path(venv_dir).rstrip('/')}/{VENV_STEM}"
+
+
+# A venv_dir's venv, its login name in place: absolute or `$HOME/`, then only characters no shell rewrites — inside
+# double quotes or out (teardown's search reads `find`'s output unquoted): no `$`, quote, space, backslash or glob —
+# and no `:`, which would split the line's `PATH="$__hb_v/bin:$PATH"` and run another directory's CLI
+_SAFE_VENV_DIR = re.compile(r"^(?:\$HOME/|/)[A-Za-z0-9._/+@%,=~-]*$")
+
+
+def venv_dir_problem(venv_dir: str) -> str | None:
+    """Why `venv_dir` cannot hold hpc-bridge's venv, or None. With a login name in place of `{user}` (or `$USER`), the
+    venv in it must be a path of plain characters (`_SAFE_VENV_DIR`), which hpc-bridge's line quotes as it is."""
+    if _SAFE_VENV_DIR.match(venv_in(with_user(venv_dir, "u"))):
+        return None
+    return (f"venv_dir {venv_dir!r} must be an absolute or $HOME/ path (~/ is read as $HOME/; {{user}} is the login "
+            "name) of letters, digits and . _ - / + @ % , = ~ only — no spaces, quotes, backslashes, glob characters, "
+            "colons or other $VARIABLE: hpc-bridge's env_setup quotes it and puts it on PATH")
 
 
 # ------------------------------------------------------------------------------------------------------ the line
@@ -496,13 +533,45 @@ def _stamp() -> str:
 # EndpointVenvError (kept), never EndpointVenvConfigError. A "Permission denied" on the venv's own path is NOT here: the
 # path is the configuration's choice (env_setup's base, or HPC_BRIDGE_REMOTE_VENV) — a made-up `/sw/hpc-bridge` in a
 # details= is its own failure (review round 4). Read from the end of the build's error output (`_build_tail`).
+_NO_ROOM = r"read-only file system|no space left on device|disk quota exceeded"
 _BUILD_NOT_THE_CONFIG = re.compile(
     r"temporary failure in name resolution|name or service not known|nodename nor servname|could not resolve host"
     r"|failed to lookup address|dns error|network is unreachable|no route to host|connection refused"
-    r"|connection reset|curl: \((?:5|6|7|28|35|52|56)\)|network timeout|\btimed out\b"
-    r"|read-only file system|no space left on device|disk quota exceeded",
+    r"|connection reset|curl: \((?:5|6|7|28|35|52|56)\)|network timeout|\btimed out\b|" + _NO_ROOM,
     re.IGNORECASE,
 )
+# …of those, a filesystem that cannot take a write (read-only, full, over quota): the error says what to do — where the
+# venv's own build could not be written, where to put the venv instead (#324: a Python venv is thousands of files, and
+# TAMU ACES allows 10,000 in a home directory)
+NO_ROOM = re.compile(_NO_ROOM, re.IGNORECASE)
+
+
+# what the build prints when it cannot make the venv's own directory (`build_script`'s first write)
+MKDIR_FAILED = "hpc-bridge: could not make the venv's directory"
+
+
+def no_room_hint(mv: ManagedVenv, tail: str) -> str:
+    """What to do when a build's write found no room (`tail`: its error chain). Where the node's words name the venv's
+    own build directory (`<keyed>.build.<token>`), or the build could not make the directory it goes in
+    (`MKDIR_FAILED`: a home at its file quota before `~/hpc-bridge` exists, #324's first bring-up), the directory it
+    lives in cannot take it: name the setting that moves it. A write anywhere else — uv's own Python under
+    `~/.local/share/uv`, say — is that filesystem's: moving the venv would not help, and the advice says so rather than
+    send the user round to venv_dir again."""
+    ro = "read-only file system" in tail.lower()
+    if f"{mv.key.rsplit('/', 1)[-1]}.build." not in tail and MKDIR_FAILED not in tail:
+        what = "read-only" if ro else "full or over its quota"
+        fix = ("that is the site's to fix" if ro else "free room there (on a home with a file-count quota: remove "
+               "files you no longer need, earlier `.failed.*` builds of hpc-bridge's among them)")
+        return (f"The filesystem that write went to is {what}, and the node's words do not place it in the venv's own "
+                f"directory under {mv.parent}, so moving the venv (venv_dir) would not help: {fix}. If it was uv "
+                f"fetching a Python (under ~/.local/share/uv), a site module with Python {mv.python} (`module load …` "
+                "before hpc-bridge's line in env_setup) spares that download. Then connect_facility again.")
+    why = ("is on a read-only filesystem" if ro else "has no room for it (full or over its quota — a home directory's "
+           "file-count quota is the usual cause: a venv is thousands of files)")
+    return (f"{mv.parent} {why}. Put hpc-bridge's venv on another filesystem the compute nodes also mount"
+            f"{'' if ro else ', one with room'}, such as the site's scratch: venv_dir in connect_facility's details= "
+            "for a cluster you bring (a registry facility's is its entry's compute.venv_dir; "
+            "HPC_BRIDGE_REMOTE_VENV=<dir>/gce-venv moves it for this process), then connect_facility again.")
 
 
 def _tail(*texts: str, lines: int = 6) -> str:
@@ -554,7 +623,8 @@ def _method(s: VenvState, python: str, skipped: str = "") -> str:
     raise EndpointVenvConfigError(  # env_setup's site prefix brings none of them: a module load there would
         f"no uv, no curl and no python3 on the login node, so hpc-bridge cannot build its endpoint venv (Python "
         f"{python}) there. Make uv or python3 available (a site `module load …` before hpc-bridge's line in "
-        "env_setup), or prepare a venv with globus-compute-endpoint at HPC_BRIDGE_REMOTE_VENV, then connect_facility "
+        "env_setup), or prepare a venv with globus-compute-endpoint at <venv_dir>/gce-venv (the facility's venv_dir, "
+        "else $HOME/hpc-bridge) or at HPC_BRIDGE_REMOTE_VENV, then connect_facility "
         f"again.{why} Nothing was started or billed.", said="")  # the check's finding, not words a node printed
 
 
@@ -587,7 +657,11 @@ def build_script(mv: ManagedVenv, *, token: str, method: str, gce: str | None, p
     is a redirect to the shell."""
     reqs = ((f"'{GCE}=={gce}'" + (f" 'globus-sdk=={sdk}'" if sdk else "")) if gce else GCE) + f" '{TEXTTABLE_PIN}'"
     b = _q(build_dir(mv, token))
-    return (f"{mv.prefix}export PATH=\"$HOME/.local/bin:$PATH\"; b={b}; mkdir -p \"${{b%/*}}\" || exit 1; "
+    return (f"{mv.prefix}export PATH=\"$HOME/.local/bin:$PATH\"; b={b}; "
+            # the build's first write, the venv's own directory: a failure names itself, with mkdir's reason, on the
+            # one line the error quotes (`no_room_hint` reads it as the venv's own, as it does `<keyed>.build.`)
+            f'__hb_m=$(mkdir -p "${{b%/*}}" 2>&1) || '
+            f'{{ echo "{MKDIR_FAILED} ${{b%/*}}: ${{__hb_m##*: }}" >&2; exit 1; }}; '
             + _SWEEP.replace("@KEY@", mv.key.rsplit("/", 1)[-1])
             + (_BOOTSTRAP_UV if method == "bootstrap" else "")
             + 'u=$(command -v uv); '
@@ -719,8 +793,8 @@ async def ensure(run: Run, mv: ManagedVenv, *, host: str, gce: str | None, pytho
     if s.exists and not s.pyvenv and not s.empty:
         raise EndpointVenvError(
             f"{mv.key} on {host} exists and is not a venv: hpc-bridge will not move or replace it. Move it away "
-            "(or set HPC_BRIDGE_REMOTE_VENV to another path), then connect_facility again. Nothing was started or "
-            "billed.")
+            "(or set the facility's venv_dir to another directory, or HPC_BRIDGE_REMOTE_VENV to another path), then "
+            "connect_facility again. Nothing was started or billed.")
     method = _method(s, python, skipped)
     token = uuid.uuid4().hex[:16]
     b = build_dir(mv, token)
@@ -757,8 +831,10 @@ async def ensure(run: Run, mv: ManagedVenv, *, host: str, gce: str | None, pytho
             # node's DNS or route) or found no room to write — the same env_setup may build next time
             tail = _build_tail(err, out)
             config = rc not in _BUILD_CUT and not _BUILD_NOT_THE_CONFIG.search(tail)
+            then = no_room_hint(mv, tail) if rc not in _BUILD_CUT and NO_ROOM.search(tail) else (
+                "Fix that, then connect_facility again.")
             raise await failed(f"could not build hpc-bridge's endpoint venv for {mv.key} on {host} ({what}): {when}. "
-                               "Fix that, then connect_facility again.", config=config, said=when, tail=tail)
+                               + then, config=config, said=when, tail=tail)
         v = await _check(run, mv, host, "verify", b)
         bad = problem(v, gce=gce, python=python)
         if bad == "timed out":
@@ -841,7 +917,9 @@ def find_script(mv: ManagedVenv, extra_bases: tuple[str, ...] = ()) -> str:
     base (newest version first), each once, skipping builds, moved-aside venvs and locks. Each `version` is capped and
     no new candidate is tried once the deadline (counted from the loop's start, not the login profile's) passes, so the
     whole search fits the teardown's ssh budget. A candidate whose `version` only ran out of time is reported as
-    `HPCB_SLOW`, and candidates the deadline left untried as `HPCB_UNTRIED`: unknown, not broken."""
+    `HPCB_SLOW`, and candidates the deadline left untried as `HPCB_UNTRIED`: unknown, not broken. Globbing is off for
+    the loop's word list: `find`'s output is split unquoted, and a `*`, `?` or `[` in a base it prints must never
+    expand into another directory, whose CLI would then run (review of #410, F3)."""
     b, k = _q(mv.base), _q(mv.key)
     extra = [e for e in dict.fromkeys(extra_bases) if e != mv.base and safe_base(e)]
     unkeyed = "".join(f" {_q(e)}" for e in extra)
@@ -849,7 +927,7 @@ def find_script(mv: ManagedVenv, extra_bases: tuple[str, ...] = ()) -> str:
                     "| sort -rV)" for i in range(len(extra)))
     bind = "".join(f"__hb_e{i}={_q(e)}; " for i, e in enumerate(extra))
     return (
-        f"{mv.prefix}b={b}; k={k}; {bind}__hb_seen=' '; __hb_t0=$SECONDS; " + _cap(_FIND_CAP_S)
+        f"{mv.prefix}b={b}; k={k}; {bind}__hb_seen=' '; __hb_t0=$SECONDS; " + _cap(_FIND_CAP_S) + "set -f; "
         + f'for d in "$k" "$b"{unkeyed} $(find "${{b%/*}}" -maxdepth 1 -name "${{b##*/}}-endpoint-*" 2>/dev/null '
         f'| sort -rV){keyed}; do '
         f'[ "$((SECONDS - __hb_t0))" -lt {_FIND_DEADLINE_S} ] || {{ echo HPCB_UNTRIED=1; break; }}; '
@@ -857,7 +935,7 @@ def find_script(mv: ManagedVenv, extra_bases: tuple[str, ...] = ()) -> str:
         "case $d in (*.build.*|*.broken.*|*.failed.*|*.lock|*.old.*) continue;; esac; "
         f'[ -x "$d/bin/{GCE}" ] || continue; __hb_cap "$d/bin/{GCE}" version >/dev/null 2>&1; r=$?; '
         '[ "$r" -eq 0 ] && { echo "HPCB_CLI=$d"; break; }; '
-        '[ "$r" -eq 124 ] && [ -z "${__hb_s:-}" ] && { __hb_s=$d; echo "HPCB_SLOW=$d"; }; done; true'
+        '[ "$r" -eq 124 ] && [ -z "${__hb_s:-}" ] && { __hb_s=$d; echo "HPCB_SLOW=$d"; }; done; set +f; true'
     )
 
 

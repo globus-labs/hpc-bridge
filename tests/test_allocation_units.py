@@ -236,12 +236,14 @@ def test_the_ingest_refuses_a_seed_whose_allocation_units_cannot_be_used(tmp_pat
 async def test_a_one_gpu_hour_on_each_delta_gpu_partition_is_its_charge_factor_in_gpu_hours(partition, factor):
     """Red on 6b385c5: the terms said 500 / 1000 / 1500 / 3000 "billing units". A 1-GPU, 4-core slice for an hour bills
     its GPU under MAX_TRES — NCSA's charge factor × 1000 — and the terms say it in GPU-hours, billing ÷ 1000, with the
-    billing beside it so the user can check it against the scheduler's figure."""
+    billing beside it so the user can check it against the scheduler's figure. The terms count the hour and the 3 min a
+    facility may bill past it (1.05 h), rounded up to the cent."""
     app = _ssh_app("delta", DELTA_ACCOUNT)
     r = await _terms(app, account=DELTA_ACCOUNT, partition=partition, gpus=1, cores=4, walltime="01:00:00")
     b = r.block
-    billing, basis = _billing_basis(partition, 4, 1, 1.0)
-    assert billing == factor * 1000
+    billing, basis = _billing_basis(partition, 4, 1, 1.05)
+    assert billing == pytest.approx(factor * 1050)
+    factor = math.ceil(factor * 1.05 * 100 - 1e-9) / 100
     assert (b.max_charge, b.charge_unit) == (factor, "GPU-hours"), b
     assert b.charge_basis == f"{basis} = {billing:g} billing units, 1000 per GPU-hour", b.charge_basis
     assert f"at most {factor:g} GPU-hours: {b.charge_basis}" in (r.notice or ""), r.notice
@@ -249,48 +251,51 @@ async def test_a_one_gpu_hour_on_each_delta_gpu_partition_is_its_charge_factor_i
 
 async def test_delta_cpu_bills_its_cpu_allocation_in_core_hours():
     """Red on 6b385c5 ("4000 billing units"). `cpu` charges Delta's CPU allocation, core-hours: a core-hour bills 1000
-    (NCSA: 1 SU a core-hour; a 128-core node for an hour, 128): 4 cores for an hour are 4 core-hours."""
+    (NCSA: 1 SU a core-hour; a 128-core node for an hour, 128): 4 cores for an hour are 4 core-hours — 4.2 with the 3
+    min a facility may bill past the walltime."""
     app = _ssh_app("delta", DELTA_ACCOUNT)
     r = await _terms(app, account=DELTA_ACCOUNT, partition="cpu", cores=4, walltime="01:00:00")
     b = r.block
     assert (b.gpus_per_node or 0) == 0
-    assert (b.max_charge, b.charge_unit) == (4.0, "core-hours"), b
-    assert (b.charge_basis or "").endswith(" = 4000 billing units, 1000 per core-hour"), b.charge_basis
+    assert (b.max_charge, b.charge_unit) == (4.2, "core-hours"), b
+    assert (b.charge_basis or "").endswith(" = 4200 billing units, 1000 per core-hour"), b.charge_basis
 
 
 @pytest.mark.parametrize(("stewards_env", "gb"), [("0", "0.9"), ("1", "2")])
 async def test_delta_facility_routes_default_block_reads_in_gpu_hours_rounded_up(monkeypatch, stewards_env, gb):
     """Red on 6b385c5 (125 billing units). The facility endpoint's default block — 1 core and 1 A40 GPU for 15 minutes,
-    billed by its GPU: 125 billing units — is 0.125 GPU-hours, quoted up to the cent: 0.13, never under the bill. With
-    stewards on (the default since #390) the block holds 2000 MB for its steward (#383, D1), stewards off the template's
-    0.9 GB: the GPU bills either way."""
+    billed by its GPU: 125 billing units — is 0.125 GPU-hours, quoted up to the cent: 0.13, never under the bill (0.15
+    since the terms count the 3 min a facility may bill past the walltime: 150 billing units). With stewards on (the
+    default since #390) the block holds 2000 MB for its steward (#383, D1), stewards off the template's 0.9 GB: the GPU
+    bills either way."""
     monkeypatch.setenv("HPC_BRIDGE_STEWARDS", stewards_env)
     app = await _session(monkeypatch, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA, eid="delta", version="4.19.0")
     r = await _terms(app, account=DELTA_ACCOUNT)
     b = r.block
     assert (b.queue, b.cores_per_node, b.gpus_per_node) == ("gpuA40x4", 1, 1), b
-    assert (b.max_charge, b.charge_unit) == (0.13, "GPU-hours"), b
-    assert (b.charge_basis or "").startswith(f"max(1 core × 31.25, {gb} GB × 8, 1 GPU × 500) × 0.25 h"), b.charge_basis
-    assert (b.charge_basis or "").endswith(" = 125 billing units, 1000 per GPU-hour"), b.charge_basis
-    assert "at most 0.13 GPU-hours: " in (r.notice or ""), r.notice
+    assert (b.max_charge, b.charge_unit) == (0.15, "GPU-hours"), b
+    assert (b.charge_basis or "").startswith(f"max(1 core × 31.25, {gb} GB × 8, 1 GPU × 500) × 0.3 h"), b.charge_basis
+    assert (b.charge_basis or "").endswith(" = 150 billing units, 1000 per GPU-hour"), b.charge_basis
+    assert "at most 0.15 GPU-hours: " in (r.notice or ""), r.notice
 
 
 async def test_a_quote_in_allocation_units_never_reads_under_the_bill():
-    """17 cores on gpuA40x4 for 15 minutes bill 132.8125 billing units (cores dominate): 0.1328125 GPU-hours, quoted
-    0.14 — up to the cent, never 0.13."""
+    """17 cores on gpuA40x4 for 15 minutes and the 3 a facility may bill past them bill 159.375 billing units (cores
+    dominate): 0.159375 GPU-hours, quoted 0.16 — up to the cent, never 0.15."""
     app = _ssh_app("delta", DELTA_ACCOUNT)
     r = await _terms(app, account=DELTA_ACCOUNT, partition="gpuA40x4", cores=17, gpus=1, walltime="00:15:00")
-    assert (r.block.max_charge, r.block.charge_unit) == (0.14, "GPU-hours"), r.block
-    assert r.block.max_charge * 1000 >= 132.8125
+    assert (r.block.max_charge, r.block.charge_unit) == (0.16, "GPU-hours"), r.block
+    assert r.block.max_charge * 1000 >= 159.375
 
 
 async def test_a_large_billing_figure_beside_it_is_written_out_in_full():
-    """A whole `cpu` node for 48 hours bills its memory, 251.6 GB × 512 × 48 = 6183321.6 billing units: written out in
-    full beside the 6183.33 core-hours, never as `6.18332e+06` (six significant figures, which can read under it)."""
+    """A whole `cpu` node for 48 hours and the 3 min a facility may bill past them bills its memory, 251.6 GB × 512 ×
+    48.05 = 6189762.56 billing units: written out in full beside the 6189.77 core-hours, never as `6.18976e+06` (six
+    significant figures, which can read under it)."""
     app = _ssh_app("delta", DELTA_ACCOUNT)
     r = await _terms(app, account=DELTA_ACCOUNT, partition="cpu", whole_node=True, walltime="48:00:00")
-    assert (r.block.max_charge, r.block.charge_unit) == (6183.33, "core-hours"), r.block
-    assert (r.block.charge_basis or "").endswith(" = 6183321.6 billing units, 1000 per core-hour"), r.block
+    assert (r.block.max_charge, r.block.charge_unit) == (6189.77, "core-hours"), r.block
+    assert (r.block.charge_basis or "").endswith(" = 6189762.56 billing units, 1000 per core-hour"), r.block
     assert "e+0" not in (r.notice or ""), r.notice
 
 
@@ -302,10 +307,10 @@ async def test_a_facility_with_no_allocation_units_keeps_billing_units_or_its_li
     app = await _session(monkeypatch, template=ANVIL_TEMPLATE, schema=ANVIL_SCHEMA)
     r = await _terms(app, account=ANVIL_ACCOUNT, partition="wide")
     b = r.block
-    assert (b.max_charge, b.charge_unit, b.charge_basis) == (32.0, "billing units", "128 cores × 0.25 h"), b
+    assert (b.max_charge, b.charge_unit, b.charge_basis) == (38.4, "billing units", "128 cores × 0.3 h"), b
     app.charge_unit = "SU"   # Anvil's `mybalance` listing (connect sets it)
     r = await _terms(app, partition="wide")
-    assert (r.block.max_charge, r.block.charge_unit, r.block.charge_basis) == (32.0, "SU", "128 cores × 0.25 h")
+    assert (r.block.max_charge, r.block.charge_unit, r.block.charge_basis) == (38.4, "SU", "128 cores × 0.3 h")
 
 
 async def test_a_partition_whose_kind_has_no_unit_named_keeps_billing_units():
@@ -314,9 +319,9 @@ async def test_a_partition_whose_kind_has_no_unit_named_keeps_billing_units():
     app = _ssh_app("delta", DELTA_ACCOUNT)
     app.facility.allocation_units = _units(billing_per_unit=1000, gpu="GPU-hours")
     r = await _terms(app, account=DELTA_ACCOUNT, partition="cpu", cores=4, walltime="01:00:00")
-    assert (r.block.max_charge, r.block.charge_unit) == (4000.0, "billing units"), r.block
+    assert (r.block.max_charge, r.block.charge_unit) == (4200.0, "billing units"), r.block
     gpu = await _terms(app, partition="gpuA100x4", gpus=1, cores=4)
-    assert (gpu.block.max_charge, gpu.block.charge_unit) == (1.0, "GPU-hours"), gpu.block
+    assert (gpu.block.max_charge, gpu.block.charge_unit) == (1.05, "GPU-hours"), gpu.block
 
 
 # SDSC Expanse `shared`'s TRESBillingWeights, read live 2026-12-12 (the seed's comment): a core 3600, a GB 1800, under
@@ -333,9 +338,9 @@ async def test_expanse_shared_states_its_charge_with_its_memory(kw, billing_h):
     bills it — the bill figured here from the weights alone, never from hpc-bridge's own rate rule."""
     app = _ssh_app("expanse", "abc123")
     r = await _terms(app, account="abc123", partition="shared", walltime="00:05:00", **kw)
-    su = billing_h * (5 / 60) / EXPANSE_SU
+    su = billing_h * (8 / 60) / EXPANSE_SU   # its 5 min walltime and the 3 a facility may bill past it
     assert r.block.charge_unit == "SU" and r.block.max_charge == pytest.approx(math.ceil(su * 100) / 100), r.block
-    assert r.block.max_node_hours == 0.09
+    assert r.block.max_node_hours == 0.14
 
 
 # ---- 4. the live runner reads the bill by the product's own factor -----------------------------------------------------
@@ -346,16 +351,17 @@ async def test_the_runners_gpu_hours_are_the_products_never_the_partitions_own_w
     """Red on 6b385c5: the runner priced a 1-GPU, 30-minute block at its GPUs × hours, 0.5 — over the allocation's
     figure on gpuA40x4 (0.25) and UNDER it on gpuA100x8 (0.75) and gpuH200x8 (1.5) — and read the bill as billing ÷ the
     partition's own GPU weight, which hid the under-read. Now the worst case is the terms' own figure in GPU-hours, and
-    the bill is the scheduler's billing ÷ the same factor the terms used."""
+    the bill is the scheduler's billing ÷ the same factor the terms used. The worst case counts the 3 min a facility may
+    bill past the walltime (0.55 h), rounded up to the cent."""
     r_ = _runs()
     app = _ssh_app("delta", DELTA_ACCOUNT)
     r = await _terms(app, account=DELTA_ACCOUNT, partition=partition, gpus=1, cores=4, walltime="00:30:00")
     price = _price(app, r.block, "GPU-hours")
-    assert price is not None and price.worst == pytest.approx(factor * 0.5), price
+    assert price is not None and price.worst == pytest.approx(math.ceil(factor * 0.55 * 100 - 1e-9) / 100), price
     assert price.per_unit == 1000.0
     sacct = f"7|COMPLETED|1800|1|billing={factor * 1000:g},cpu=4,gres/gpu=1,mem=4000M,node=1\nHPCB_SACCT_RC=0\n"
     bill = _bill(sacct, price)
-    assert bill == pytest.approx(factor * 0.5)                    # run to its walltime: the bill is the worst case
+    assert bill == pytest.approx(factor * 0.5)                    # run to its walltime: under the worst case
     assert r_.covered(price.worst, bill, price.rate_s)
 
 
@@ -428,13 +434,14 @@ def _sacct(elapsed: int, tres: str) -> str:
 
 SWEEPS = [
     # (facility, route, cap unit, ensure_endpoint_up's runs block, worst case, sacct row, published bill)
-    ("anvil", "personal", "SU", {"partition": "shared", "cores": 1, "walltime": "00:15:00"}, 0.25,
+    # (the worst cases count the 3 min a facility may bill past each walltime)
+    ("anvil", "personal", "SU", {"partition": "shared", "cores": 1, "walltime": "00:15:00"}, 0.3,
      _sacct(45, "billing=1,cpu=1,mem=1896M,node=1"), 0.0125),                                    # 2026-12-12
-    ("expanse", "personal", "SU", {"partition": "debug", "cores": 1, "walltime": "00:05:00"}, 0.09,
+    ("expanse", "personal", "SU", {"partition": "debug", "cores": 1, "walltime": "00:05:00"}, 0.14,
      _sacct(37, "billing=3600,cpu=1,mem=1G,node=1"), 0.0103),                                    # 2026-12-13
-    ("delta", "personal", "GPU-hours", {"partition": "gpuA40x4-interactive", "gpus": 1, "walltime": "00:05:00"}, 0.09,
+    ("delta", "personal", "GPU-hours", {"partition": "gpuA40x4-interactive", "gpus": 1, "walltime": "00:05:00"}, 0.14,
      _sacct(81, "billing=1000,cpu=8,gres/gpu=1,mem=8000M,node=1"), 0.0225),                      # 2026-12-13
-    ("deltaai", "personal", "GPU-hours", {"partition": "ghx4", "gpus": 1, "walltime": "00:15:00"}, 0.3,
+    ("deltaai", "personal", "GPU-hours", {"partition": "ghx4", "gpus": 1, "walltime": "00:15:00"}, 0.36,
      _sacct(34, "billing=1000,cpu=8,gres/gpu=1,mem=113000M,node=1"), 0.0095),                    # 2026-12-12
 ]
 
@@ -454,10 +461,10 @@ async def test_the_billed_sweeps_personal_routes_still_reconcile(eid, route, uni
 
 
 @pytest.mark.parametrize(("eid", "template", "schema", "version", "unit", "block", "worst", "sacct", "published"), [
-    ("anvil", ANVIL_TEMPLATE, ANVIL_SCHEMA, "4.16.0", "SU", {"account": ANVIL_ACCOUNT, "walltime": "00:15:00"}, 0.25,
+    ("anvil", ANVIL_TEMPLATE, ANVIL_SCHEMA, "4.16.0", "SU", {"account": ANVIL_ACCOUNT, "walltime": "00:15:00"}, 0.3,
      _sacct(138, "billing=1,cpu=1,mem=1896M,node=1"), 0.0384),                                   # 2026-12-12
     ("delta", DELTA_TEMPLATE, DELTA_SCHEMA, "4.19.0", "GPU-hours",
-     {"account": DELTA_ACCOUNT, "partition": "gpuA40x4-interactive", "walltime": "00:05:00"}, 0.09,
+     {"account": DELTA_ACCOUNT, "partition": "gpuA40x4-interactive", "walltime": "00:05:00"}, 0.14,
      _sacct(136, "billing=1000,cpu=1,gres/gpu=1,mem=1000M,node=1"), 0.0378),                     # 2026-12-13
 ], ids=["anvil-facility", "delta-facility"])
 async def test_the_billed_sweeps_facility_routes_still_reconcile(monkeypatch, eid, template, schema, version, unit,
@@ -490,7 +497,8 @@ def test_the_sweeps_gpu_partitions_weigh_a_gpu_at_the_factor_so_old_and_new_read
 # factor while the terms stayed in billing units.
 
 async def test_r1_1_an_su_cap_on_a_delta_gpu_block_is_not_priced():
-    """gpuH200x8, 1 core and 8 GPUs, 15 minutes, cap 2 SU: the terms say 6 GPU-hours (8 × 3000 × 0.25 h ÷ 1000). On
+    """gpuH200x8, 1 core and 8 GPUs, 15 minutes, cap 2 SU: the terms say 7.2 GPU-hours (8 × 3000 × 0.3 h ÷ 1000, the
+    15 minutes and the 3 a facility may bill past them). On
     5d84866 the runner dropped that figure (not SU) and priced the cores × hours, 0.25 SU — under the cap — for a block
     whose bill it reads at 6 SU. A figure in another of the allocation's units is never re-read: cost not known."""
     r_, p = _runs(), _public()
@@ -498,12 +506,12 @@ async def test_r1_1_an_su_cap_on_a_delta_gpu_block_is_not_priced():
 
     app = _ssh_app("delta", DELTA_ACCOUNT)
     t = (await _terms(app, account=DELTA_ACCOUNT, partition="gpuH200x8", gpus=8, cores=1, walltime="00:15:00")).block
-    assert (t.max_charge, t.charge_unit) == (6.0, "GPU-hours"), t
+    assert (t.max_charge, t.charge_unit) == (7.2, "GPU-hours"), t
     price = _price(app, t, "SU")
     assert price is None
     cfg = RunsConfig(cap=Cap(2.0, "SU"), partition="gpuH200x8", cores=1, gpus=8, walltime="00:15:00")
     assert r_.refusal(t, cfg, price, spent=0.0, gpu_ok=True) == p.COST_UNKNOWN
-    assert _price(app, t, "GPU-hours").worst == 6.0                       # in its own unit it is priced
+    assert _price(app, t, "GPU-hours").worst == 7.2                       # in its own unit it is priced
 
 
 async def test_r1_2_a_facility_with_no_factor_keeps_mains_gpu_hours_rule():
@@ -518,22 +526,22 @@ async def test_r1_2_a_facility_with_no_factor_keeps_mains_gpu_hours_rule():
     app = _app(partitions=(gpu,), partition="gpu")
     assert getattr(app.facility, "allocation_units", None) is None
     t = (await _terms(app, partition="gpu", gpus=4, cores=1, walltime="00:15:00")).block
-    assert (t.max_charge, t.charge_unit, t.gpus_per_node) == (0.25, "billing units", 4), t
+    assert (t.max_charge, t.charge_unit, t.gpus_per_node) == (0.3, "billing units", 4), t   # 15 + 3 min
     price = _price(app, t, "GPU-hours")
-    assert price.per_unit is None and price.worst == 1.0, price
+    assert price.per_unit is None and price.worst == 1.2, price
     bill = _bill("7|COMPLETED|900|1|billing=1,cpu=1,gres/gpu=4,mem=1000M,node=1\nHPCB_SACCT_RC=0\n", price)
     assert bill == pytest.approx(1.0)
 
 
 async def test_r1_3_a_bill_with_no_billing_read_by_a_factor_is_unknown_never_a_false_understatement(tmp_path):
-    """Delta gpuA40x4, 1 GPU for 30 minutes: the worst case is 0.25 GPU-hours (A100-normalised). A record with no
-    `billing=` was read as the physical GPUs × elapsed, 0.5 — FAILED "spend understated" though the real charge was the
+    """Delta gpuA40x4, 1 GPU for 30 minutes: the worst case is 0.28 GPU-hours (A100-normalised, with the 3 min a
+    facility may bill past the walltime). A record with no `billing=` was read as the physical GPUs × elapsed, 0.5 — FAILED "spend understated" though the real charge was the
     worst case. Not known now: `reconciled: unknown`, the worst case kept."""
     r_, p = _runs(), _public()
     app = _ssh_app("delta", DELTA_ACCOUNT)
     t = (await _terms(app, account=DELTA_ACCOUNT, partition="gpuA40x4", gpus=1, cores=4, walltime="00:30:00")).block
     price = _price(app, t, "GPU-hours")
-    assert (price.worst, price.per_unit) == (0.25, 1000.0)
+    assert (price.worst, price.per_unit) == (0.28, 1000.0)   # 0.55 h with the 3 min a facility may bill past it
     sacct = "7|COMPLETED|1800|1|cpu=4,gres/gpu=1,mem=4000M,node=1\nHPCB_SACCT_RC=0\n"
     assert _bill(sacct, price) is None
     led = r_.Ledger(tmp_path / "spend.json")
@@ -542,7 +550,7 @@ async def test_r1_3_a_bill_with_no_billing_read_by_a_factor_is_unknown_never_a_f
     blk = r_.Block(facility="delta", route="personal", scheduler="slurm", job="7", price=price, entry=entry, ran=True)
     o = r_.settle(_ran(blk), r_.parse_accounting("slurm", "7", sacct), "", led)
     assert (o.result, o.evidence["reconciled"]) == ("pass", "unknown"), (o.result, o.reason)
-    assert o.reason == p.runs_unknown("no charge in the record") and o.spend == 0.25
+    assert o.reason == p.runs_unknown("no charge in the record") and o.spend == 0.28
 
 
 @pytest.mark.parametrize("name", ["billing units", "Billing Units", "billing unit", "node-hours", "NODE-HOURS",
@@ -601,7 +609,7 @@ async def test_r1_terms_on_a_facility_with_allocation_units_never_label_a_raw_fi
     app.facility.allocation_units = _units(billing_per_unit=1000, gpu="GPU-hours")
     app.charge_unit = "SU"
     r = await _terms(app, account=DELTA_ACCOUNT, partition="cpu", cores=4, walltime="01:00:00")
-    assert (r.block.max_charge, r.block.charge_unit) == (4000.0, "billing units"), r.block
+    assert (r.block.max_charge, r.block.charge_unit) == (4200.0, "billing units"), r.block
 
 
 # ==== review round 2 (777306d) ===========================================================================================
@@ -633,7 +641,7 @@ async def test_r2_a_units_name_is_kept_without_stray_whitespace_so_the_terms_and
     app = _ssh_app("delta", DELTA_ACCOUNT)
     app.facility.allocation_units = units
     t = (await _terms(app, account=DELTA_ACCOUNT, partition="gpuA40x4", gpus=1, cores=4, walltime="00:15:00")).block
-    assert (t.max_charge, t.charge_unit) == (0.13, "GPU-hours"), t
-    assert (t.charge_basis or "").endswith(" = 125 billing units, 1000 per GPU-hour"), t.charge_basis
+    assert (t.max_charge, t.charge_unit) == (0.15, "GPU-hours"), t
+    assert (t.charge_basis or "").endswith(" = 150 billing units, 1000 per GPU-hour"), t.charge_basis
     price = _price(app, t, "GPU-hours")
-    assert price is not None and (price.worst, price.per_unit) == (0.13, 1000.0), price
+    assert price is not None and (price.worst, price.per_unit) == (0.15, 1000.0), price

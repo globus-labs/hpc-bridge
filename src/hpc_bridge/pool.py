@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import gzip
 import hashlib
 import json
@@ -84,6 +85,11 @@ CHUNK_TARGET_S = 60.0          # a task runs about this long once rows are measu
 CHUNK_SPAN_S = 60.0            # a chunk's wrapper starts no row once the task is this old
 CHUNK_MAX = 64                 # rows in one task, at most
 CHUNK_PROBE = 4                # rows measured before chunks grow (at most this many; the window's, if smaller)
+# What one admission pass (`_admit`) sends at most, in scripts (#354): the SDK sends the tasks of one pass as one
+# submission, and Globus Compute refuses a submission over 10 MB (TASK_PAYLOAD_TOO_LARGE; serialized, ~4/3 of the
+# scripts). 2 MiB leaves room for two passes that meet. A chunk over what is left gives its last rows back to the
+# backlog until it fits; a pass's first chunk always goes (one row, at least), and the next pass sends the rest.
+PASS_MAX_BYTES = 2 * 1024 * 1024
 POOL_MARGIN_S = 120.0          # drain_period's margin: the admission margin plus a manager's start after its job's
 POOL_IDLE_S = 120.0            # a pool block's idle release on SSH (§7)
 MIN_DRAIN_S = 60               # a block that drains sooner than this after it starts carries almost nothing
@@ -225,27 +231,47 @@ def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float
     """The most a pool can bill to its deadline — a campaign's and a handoff's alike. Each of its `max_blocks` slots
     holds one block at a time (parsl counts a draining block among them), back to back. `rate`: one block's billing
     per hour. A block holds its slot from its submission to its end — its slot time, queued and running — and is
-    charged max(its run, the queue's minimum); one that never runs is charged nothing. Its slot time is at least
+    charged max(its run + A, the queue's minimum), A the charge allowance a facility may bill a job past its end
+    (resources.CHARGE_ALLOWANCE_S); one that never runs is charged nothing. Its slot time is at least
     `shortest_life_s` — min(idle release, drain_period, walltime): its idle clock starts no earlier than its
     submission (parsl submits a block only for work queued), so even a block idle-released soon after it starts has
     held its slot that long; a busy one drains at its drain_period and parsl starts the next for the work queued
-    (review round 1); walltime counts from its start. So its charge is at most its slot time × max(1, minimum ÷ that
-    life). In a slot, every block submitted before the deadline but the last had ended before the last was submitted,
-    so their slot times sum to at most the horizon (review 2026-12, round 1: slot time, not run time — a run alone
-    can be shorter than the life); the last, and on PBS (no --deadline) one more submitted after it for rows already
-    out — `after` blocks in all — are charged at most max(walltime, minimum) each:
+    (review round 1); walltime counts from its start. So its charge is at most its slot time × max(life + A, minimum)
+    ÷ that life: the allowance and the minimum weigh most on the shortest block. In a slot, every block submitted
+    before the deadline but the last had ended before the last was submitted, so their slot times sum to at most the
+    horizon (review 2026-12, round 1: slot time, not run time — a run alone can be shorter than the life); the last,
+    and on PBS (no --deadline) one more submitted after it for rows already out — `after` blocks in all — are charged
+    at most max(walltime + A, minimum) each:
 
-        per slot = horizon × max(1, minimum ÷ shortest life) + after × max(walltime, minimum)
+        per slot = horizon × max(life + A, minimum) ÷ life + after × max(walltime + A, minimum)
 
-    With no minimum that is the horizon plus `after` walltimes. (The handoff's own bound, with drain_period counted —
-    review 2026-12 — and never above round 2's min(n × max(minimum, walltime), horizon + after × walltime +
-    n × minimum), n = ⌈horizon ÷ life⌉ + after, which it replaces.)"""
-    wall_h, hours = float(walltime_s) / 3600, max(0.0, float(horizon_s)) / 3600
+    With no minimum that is the horizon × (1 + A ÷ life) plus `after` × (walltime + A). (The handoff's own bound, with
+    drain_period counted — review 2026-12 — and, the allowance aside, never above round 2's min(n × max(minimum,
+    walltime), horizon + after × walltime + n × minimum), n = ⌈horizon ÷ life⌉ + after, which it replaces.)"""
+    hours = max(0.0, float(horizon_s)) / 3600
     if after is None:   # a facility endpoint's blocks never carry --deadline: two there (the caller says so)
         after = 2 if scheduler == "pbs" else 1
-    mc = float(min_charge_h or 0.0)
-    factor = max(1.0, mc * 3600 / shortest_life_s(idle_s, drain_s, walltime_s))
-    return float(max_blocks) * float(rate) * (hours * factor + after * max(wall_h, mc))
+    factor = slot_factor(shortest_life_s(idle_s, drain_s, walltime_s), min_charge_h)
+    return float(max_blocks) * float(rate) * (hours * factor + after * resources.billed_hours(walltime_s,
+                                                                                              min_charge_h))
+
+
+def slot_factor(life_s: float, min_charge_h: float | None) -> float:
+    """How many times its slot time a pool block can bill at most (`worst_case`): max(life + the charge allowance, the
+    queue's minimum) ÷ life, `life_s` its shortest life (`shortest_life_s`)."""
+    return max(resources.bill_bound_s(life_s), float(min_charge_h or 0.0) * 3600) / life_s
+
+
+def slot_words(life_s: float, min_charge_h: float | None, walltime: str) -> tuple[str, str]:
+    """How a pool's terms say what one block is charged (`worst_case`): (a block inside the horizon, one after it) —
+    "its run + 3 min a facility may bill past it" or "max(…, the queue's 2 h minimum)"; "01:00:00 walltime + 3 min" or
+    "max(…, 2 h minimum)"."""
+    run = f"its run + {resources.ALLOWANCE_WORDS}"
+    last = f"{walltime} walltime + {resources.CHARGE_ALLOWANCE_MIN} min"
+    if min_charge_h:
+        return (f"max({run}, the queue's {float(min_charge_h):g} h minimum)",
+                f"max({last}, {float(min_charge_h):g} h minimum)")
+    return run, last
 
 
 def shortest_life_s(idle_s: float, drain_s: float | None, walltime_s: float) -> float:
@@ -859,16 +885,12 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
                        min_charge_h=min_h, horizon_s=horizon, drain_s=spec.drain_period_s, scheduler=sched)
     worst = jobs._up(worst, 2)
     after = "two more (PBS has no --deadline)" if sched == "pbs" else "one more"
-    if min_h:
-        life = shortest_life_s(idle, spec.drain_period_s, spec.walltime_s)
-        basis = (f"{spec.max_blocks} block slot(s) × {fig(float(rate))} {unit}/h, each slot's blocks back to back: "
-                 f"a block lives at least {life:g} s (the idle release or the drain period) and is charged at least "
-                 f"the queue's {min_h:g} h minimum, so the {horizon / 3600:.4g} h to the deadline bill at most "
-                 f"{max(1.0, min_h * 3600 / life):.4g}× their hours, plus {after}, each charged max({spec.walltime} "
-                 f"walltime, {min_h:g} h minimum)")
-    else:
-        basis = (f"{spec.max_blocks} block(s) × {fig(float(rate))} {unit}/h, back to back for the "
-                 f"{horizon / 3600:.4g} h to the deadline, plus {after} of {spec.walltime} past it")
+    life = shortest_life_s(idle, spec.drain_period_s, spec.walltime_s)
+    charged, last = slot_words(life, min_h, spec.walltime)
+    basis = (f"{spec.max_blocks} block slot(s) × {fig(float(rate))} {unit}/h, each slot's blocks back to back: "
+             f"a block lives at least {life:g} s (the idle release or the drain period) and is charged {charged}, so "
+             f"the {horizon / 3600:.4g} h to the deadline bill at most {slot_factor(life, min_h):.4g}× their hours, "
+             f"plus {after}, each charged {last}")
     partition = uec.get("partition")
     account = uec.get("account") or None
     terms = CampaignTerms(
@@ -1137,9 +1159,11 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
         pinned = ((f"; pinned: {spec.gpus} of the node's {node_gpus} GPUs, one worker each"
                    + (" (the whole node bills)" if spec.gpus < node_gpus else "")) if node_gpus else
                   f"; pinned: {spec.gpus} workers, one GPU each (the node's GPU count is not known here)")
-    basis = (f"{blocks}, back to back for the {horizon / 3600:.4g} h to the deadline, plus two more of {spec.walltime} "
-             "past it (no --deadline reaches a facility's blocks)"
-             + (f", each charged at least the queue's {min_h:g} h minimum" if min_h else "") + f"; {ends}{pinned}"
+    life = shortest_life_s(fit.idle_s, fit.drain_s or None, spec.walltime_s)
+    charged, last = slot_words(life, min_h, spec.walltime)
+    basis = (f"{blocks}, back to back for the {horizon / 3600:.4g} h to the deadline — a block lives at least "
+             f"{life:g} s and is charged {charged}, so those hours bill at most {slot_factor(life, min_h):.4g}× — plus "
+             f"two more past it (no --deadline reaches a facility's blocks), each charged {last}; {ends}{pinned}"
              + _usable_words(app, spec, size, partition, fit.usable_cpus, fit.workers))
     binds = (FACILITY_BINDS + " Drain-only: a facility endpoint gives hpc-bridge no channel to its scheduler, so it "
              "cannot read or end this pool's blocks — a drain stops admission and each block ends by itself; "
@@ -1671,7 +1695,7 @@ def _names_of(led: Any, live: _Live, bid: str) -> set[str]:
 def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
     """Fill the campaign's window: each free task takes the next chunk of the batch with the fewest tasks out (round
     robin), reserved in the ledger (BEGIN IMMEDIATE: open, this session's, not retired, a free slot) and sent to the
-    pool's own runner. Callers hold app.lock."""
+    pool's own runner — at most PASS_MAX_BYTES of scripts a pass. Callers hold app.lock."""
     if camp["state"] != "open" or not _mine(app, camp) or _elsewhere(app, camp) is not None:
         return 0
     led = _led(app)
@@ -1682,6 +1706,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
     win = _window_of(camp)
     row_engine.wrapper_code()   # read before a chunk is reserved: a missing file raises with nothing changed
     sent = 0
+    left = PASS_MAX_BYTES
     for _ in range(win):
         bs = [b for b in led.campaign_batches(cid) if b["state"] == "admitting"]
         cands = []
@@ -1709,11 +1734,22 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         # that its block has the row's bound left
         check = bool(getattr(_terms_of(camp), "row_walltime_check", False))
         need = float(b["task_walltime_s"]) + row_engine.WRAPPER_TAIL_S + batch.MARGIN_S if check else 0.0
-        script = chunk_script(str(b["command"]), [(t.index, t.attempt, t.row) for t in rows],
-                              results_dir=str(b["results_dir"]), batch_id=b["id"],
-                              task_walltime_s=float(b["task_walltime_s"]), session=session,
-                              names=_names_of(led, live, b["id"]), env_rec=batch.env_rec(b), chunk=chunk,
-                              need_left_s=need)
+        build = functools.partial(chunk_script, str(b["command"]), results_dir=str(b["results_dir"]),
+                                  batch_id=b["id"], task_walltime_s=float(b["task_walltime_s"]), session=session,
+                                  names=_names_of(led, live, b["id"]), env_rec=batch.env_rec(b), chunk=chunk,
+                                  need_left_s=need)
+        script = build([(t.index, t.attempt, t.row) for t in rows])
+        while len(script) > left and len(rows) > 1:   # over what this pass may still send: its last rows go back
+            keep = max(1, min(len(rows) - 1, len(rows) * max(0, left) // len(script)))
+            for t in rows[keep:]:
+                led.unsend(b["id"], t.index, t.attempt)
+            rows = rows[:keep]
+            script = build([(t.index, t.attempt, t.row) for t in rows])
+        if len(script) > left and sent:   # not one row fits what is left: the next pass sends it
+            for t in rows:
+                led.unsend(b["id"], t.index, t.attempt)
+            break
+        left -= len(script)
         try:
             fut = live.runner.submit(script)
         except Exception as exc:  # noqa: BLE001 - never sent: the rows go back as they were
@@ -2268,8 +2304,9 @@ def _left(app: AppCtx, jobs_: Iterable[str]) -> list[BlockLeft]:
 
 def _left_facility(app: AppCtx, camp: dict[str, Any]) -> list[BlockLeft]:
     """A facility endpoint's pool blocks, as its rows reported them: nothing here can read or end them. Each bills at
-    the latest until its walltime from its first row's start (the block started before it), and the user's own
-    qdel/scancel on the facility ends it sooner."""
+    the latest until its walltime from its first row's start (the block started before it) and the charge allowance a
+    facility may bill past it (resources.bill_bound_s), and the user's own qdel/scancel on the facility ends it
+    sooner."""
     led = _led(app)
     wall = float(camp.get("walltime_s") or 0.0)
     first: dict[str, float] = {}
@@ -2281,7 +2318,7 @@ def _left_facility(app: AppCtx, camp: dict[str, Any]) -> list[BlockLeft]:
     cancel = "qdel" if str(camp.get("scheduler") or "") == "pbs" else "scancel"   # the campaign's own facility's
     out = []
     for j in json.loads(camp.get("blocks_seen") or "[]"):
-        until = first[str(j)] + wall if str(j) in first else _now() + wall
+        until = (first[str(j)] if str(j) in first else _now()) + resources.bill_bound_s(wall)
         out.append(BlockLeft(job_id=str(j), bill_until=iso_utc(until), how_to_end=(
             f"`{cancel} {shlex.quote(str(j))}` on the facility ends it — once nothing of the campaign is queued or "
             "running: a cancel while work is queued gets a replacement block (S6); nothing here can cancel it. Else it "

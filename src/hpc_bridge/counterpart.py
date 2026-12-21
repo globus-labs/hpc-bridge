@@ -3,10 +3,10 @@
 
 Roles: a launch may name one on its command line (`--role`); none named reads as `swarm` (a swarm's job script names
 none), and a role this build does not have refuses to start (`role_of`). The role is never in counterpart.json: that
-file is one per facility home, shared by every job there. There are two roles, `swarm` and `steward`. The shared core
-is every role's: the exchange client (its credential, its proxy, its bounded and guarded listen stream: `connect`,
-`client_timeout`, `guard_listen`), one agent registered and run under a JSON-only Runtime (`register`, `run_agent`),
-each call off the event loop (`serve`), and a message pushed to a mailbox (`push_event`).
+file is one per facility home, shared by every job there. There are three roles, `swarm`, `steward` and `sampler`.
+The shared core is every role's: the exchange client (its credential, its proxy, its bounded and guarded listen stream:
+`connect`, `client_timeout`, `guard_listen`), one agent registered and run under a JSON-only Runtime (`register`,
+`run_agent`), each call off the event loop (`serve`), and a message pushed to a mailbox (`push_event`).
 
 The swarm role (swarm phase 3): the swarm's job script starts one counterpart on each of its nodes (the first one, the
 lead, in the script's foreground). It is the node's shell for the agent that holds the node: it runs the agent's
@@ -30,6 +30,10 @@ period (`telemetry_s`), each steward also pushes a bounded `sample` of its node 
 nvidia-smi lists) once a period (`NodeSampler`, `JobSteward.take_samples`). The swarm role samples its node the same
 way, into the swarm's mailbox (`swarm_samples`, `Node.sample_event`). Absent, nothing is sampled.
 
+The sampler role (#395): a multi-node job's script starts one on every node, by its scheduler's own launcher, so the
+scheduler ends it with the job; each samples its node as the steward samples its own, into the job's mailbox, naming
+the steward it stands beside (`JobNode`, `JobEnd`, `run_sampler`). The one on the steward's own node idles.
+
 This file is shipped as it is to the facility (hpc_bridge.node_install) and run with its own venv's Python: the
 standard library only at import, Academy (the exchange client) only in the functions that run on the node. `Node` is
 the whole of the swarm role's behaviour, `Steward` the steward role's, and they are what the tests drive; `main()`
@@ -49,6 +53,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import glob
+import itertools
 import json
 import logging
 import os
@@ -74,13 +81,16 @@ GRACE_S = 120.0           # between the TERM of a wind-down and the kill
 TAIL_CHARS = 8000         # a command's output is returned cut to its last this many characters
 POLL_MAX_S = 60.0         # one poll's wait, at most
 SCAN_S = 3.0              # one /proc scan, at most: an environ read can block behind a process in D state (Aurora S1)
+SETTLE_S = 2.0            # a reset's count of what is left, taken again for up to this (`settled_work`)
+REOPEN_S = 10.0           # a listen stream that could not be opened, opened again after this (`guard_listen`)
+DEADLINE_MARGIN_S = 0.25  # a wait that would end within this of the deadline gives up instead: a sleep wakes late
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
 SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a session id: a plain name (run_shell's own rule)
 _OWN_VARS = ("HPCB_COUNTERPART_",)   # the counterpart's own settings: never a command's
 _SIGNALS = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "USR1": signal.SIGUSR1, "USR2": signal.SIGUSR2,
             "HUP": signal.SIGHUP, "CONT": signal.SIGCONT, "KILL": signal.SIGKILL}
-# never kept in a session's env file: the shell's own, and the marker (set afresh for each command)
-_SKIP_ENV = "PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_*|" + WORK_MARKER
+# never kept in a session's env file: the shell's own, the wrapper's own, and the marker (set afresh for each command)
+_SKIP_ENV = "PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_*|__hpcb_*|" + WORK_MARKER
 # the job's own scheduler variables (job.env, written by the job script): the only names read from that file
 JOB_VARS = ("PBS_JOBID", "PBS_NODEFILE", "SLURM_JOB_ID", "SLURM_JOBID", "SLURM_JOB_NODELIST", "SLURM_NODELIST",
             "SLURM_JOB_NUM_NODES", "SLURM_NNODES")
@@ -130,6 +140,11 @@ READ_MAX = 65536           # a /proc or cgroup file is read this far, at most
 GPU_VENDORS = {0x8086: "intel", 0x1002: "amd", 0x10DE: "nvidia"}
 DRM_ENTRIES_MAX = 64       # /sys/class/drm entries looked at, at most
 _DRM_DEVICE = re.compile(r"^(card|renderD)[0-9]+$")   # a DRM device node (not a connector: card0-HDMI-A-1)
+# Intel's GPUs: xpu-smi, on the PATH or else the newest these match (Aurora's: a module, never loaded)
+XPU_SMI_PATHS = ("/opt/aurora/*/spack/unified/*/install/linux-x86_64/xpu-smi-*/bin/xpu-smi",)
+XPU_SMI_FOUND_MAX = 32     # paths a pattern yields, at most
+XPU_SMI_ARGS = ("dump", "-d", "-1", "-m", "0,18", "-n", "1")   # every device once: utilisation %, memory used MiB
+XPU_SMI_S = 30.0           # a dump, at most (~6 s on Aurora: never waited on, `NodeSampler._xpu`)
 log = logging.getLogger("hpc_bridge.steward")
 
 
@@ -207,10 +222,7 @@ class Node:
         """Up: its id written where hpc-bridge reads it (`_record`); one started past the deadline stops at once."""
         self._record()
         if self.started_late:
-            with self._lock:
-                sig = self._stop()
-            if sig is not None:
-                self._signal_marked(sig)
+            self.stop_now()
 
     def started(self) -> dict[str, Any]:
         """Its one message to the swarm's mailbox: who it is, so hpc-bridge renews its lease with no login shape. In
@@ -292,12 +304,13 @@ class Node:
             fh.write(command + "\n")
         out = os.path.join(sd, f"{ticket}.out")
         # under bash, as run_shell's commands; the session's env kept one `export NAME=<%q>` line per variable (a
-        # multi-line value stays one line), in a known shell state whatever the command left (IFS, set -eu)
+        # multi-line value stays one line), in a known shell state whatever the command left (set -xaeuC, IFS,
+        # nocasematch: as run_shell's), the rc's capture and `set +x` untraced
         wrapper = (
             f'cd "$(cat {_q(sd)}/cwd 2>/dev/null || echo {_q(self.dir)})" 2>/dev/null || cd {_q(self.dir)}; '
             f'[ -f {_q(sd)}/env ] && . {_q(sd)}/env; '
-            f'. {_q(cmd_file)}; __hpcb_rc=$?; '
-            "set +eu; IFS=$' \\t\\n'; "
+            f'. {_q(cmd_file)}; {{ __hpcb_rc=$?; set +x; }} 2>/dev/null; '
+            "set +euaC; shopt -u nocasematch 2>/dev/null; IFS=$' \\t\\n'; "
             f'pwd > {_q(sd)}/cwd.new && mv {_q(sd)}/cwd.new {_q(sd)}/cwd; '
             f'for __hpcb_n in $(compgen -A export); do case "$__hpcb_n" in {_SKIP_ENV}) continue;; esac; '
             f'printf "export %s=%q\\n" "$__hpcb_n" "${{!__hpcb_n}}"; done > {_q(sd)}/env.new && '
@@ -313,15 +326,24 @@ class Node:
         return {"ticket": ticket}
 
     def _tail(self, c: _Command) -> tuple[str, bool]:
+        """The output's last TAIL_CHARS characters (not bytes), and whether it was cut: read from 4 bytes a character
+        before the end, a character the read split dropped."""
+        span = 4 * TAIL_CHARS
         try:
             size = os.path.getsize(c.out)
             with open(c.out, "rb") as fh:
-                if size > TAIL_CHARS:
-                    fh.seek(size - TAIL_CHARS)
-                data = fh.read()
+                if size > span:
+                    fh.seek(size - span)
+                data = fh.read(span)
         except OSError:
             return "", False
-        return data.decode("utf-8", "replace"), size > TAIL_CHARS
+        cut = size > span
+        if cut:   # continuation bytes (10xxxxxx) at its start
+            data = data[next((i for i, b in enumerate(data[:4]) if b & 0xC0 != 0x80), 0):]
+        text = data.decode("utf-8", "replace")
+        if len(text) > TAIL_CHARS:
+            text, cut = text[-TAIL_CHARS:], True
+        return text, cut
 
     def _poll(self, ticket: str, wait_s: float) -> dict[str, Any]:
         """A command's state, waiting up to `wait_s` for its exit — the wait, read and count OUTSIDE the lock."""
@@ -497,6 +519,16 @@ class Node:
         scan = self._marked(None, groups)
         return len(groups) + len(scan.pids), scan.unread
 
+    def settled_work(self) -> tuple[int, int]:
+        """`work()` just after a kill, taken again for up to SETTLE_S while something runs: a process just killed is
+        counted until it is torn down and reaped (a give-back read it as work left). Never with the lock held."""
+        end = time.monotonic() + SETTLE_S
+        running, unread = self.work()
+        while running and time.monotonic() < end:
+            time.sleep(0.1)
+            running, unread = self.work()
+        return running, unread
+
     # ---- the lease, the deadline, the dead-man switch -------------------------------------------------------------
     def _wind_down(self, why: str, now: float) -> int | None:
         if self.winding is None:
@@ -515,6 +547,14 @@ class Node:
         self._reset(None)
         self.stopped = True
         return signal.SIGKILL
+
+    def stop_now(self) -> None:
+        """Its commands, and what they detached, killed now (no TERM, no grace), and it stops: started past the
+        deadline, or its Runtime ended any other way (`run_swarm`). Never with the lock held."""
+        with self._lock:
+            sig = self._stop()
+        if sig is not None:
+            self._signal_marked(sig)
 
     def tick(self, now: float | None = None) -> None:
         with self._lock:
@@ -550,7 +590,8 @@ class Node:
 
     def act(self, action: Any, args: Any) -> dict[str, Any]:
         """Every call the exchange delivers: JSON in, JSON out. An unknown action, or arguments that are not an
-        object, are refused. Its /proc reads run after its locked part, with the lock released (`_unlocked`)."""
+        object, are refused, and so is what the node could not do (an OSError: a full home, a failed fork). Its /proc
+        reads run after its locked part, with the lock released (`_unlocked`)."""
         if not isinstance(args, dict):
             return {"refused": "arguments must be a JSON object"}
         try:
@@ -561,6 +602,9 @@ class Node:
             return self._unlocked(str(action), args, got)
         except (TypeError, ValueError, KeyError) as exc:
             return {"refused": f"{type(exc).__name__}: {exc}"[:300]}
+        except OSError as exc:   # its strerror, never its path
+            started = " (nothing was started)" if action == "run" else ""
+            return {"refused": f"{type(exc).__name__}: {exc.strerror or exc}{started}"[:300]}
 
     def _unlocked(self, action: str, a: dict[str, Any], got: dict[str, Any]) -> dict[str, Any]:
         """The count for status and renew (`running`, `unread`); what the commands detached, for signal, reset, end."""
@@ -574,7 +618,7 @@ class Node:
                 got["signalled"] = int(got.get("signalled") or 0) + self._signal_marked(sig, self._session_of(a))
         elif action == "reset":   # and what is left: a process not read in time is never killed blind
             got["killed"] = int(got.get("killed") or 0) + self._signal_marked(signal.SIGKILL, self._session_of(a))
-            got["running"], got["unread"] = self.work()
+            got["running"], got["unread"] = self.settled_work()
         elif action == "end":
             self._signal_marked(signal.SIGKILL)
         return got
@@ -719,7 +763,7 @@ def catches(pid: int, signum: int) -> bool:
 
 
 def payload_targets(parent: int, signum: int, me: int, tree: Mapping[int, list[int]],
-                    handles: Callable[[int, int], bool] = catches) -> list[int]:
+                    handles: Callable[[int, int], bool] = catches, *, skip: tuple[int, ...] = ()) -> list[int]:
     """Who a checkpoint signal goes to: every one of the payload's own processes — as a terminal's Ctrl-C reaches a
     whole foreground job, or Slurm's signal a whole step — and never the job script (`parent`), nor this steward (`me`)
     or what it runs.
@@ -729,10 +773,11 @@ def payload_targets(parent: int, signum: int, me: int, tree: Mapping[int, list[i
     or USR2 at once, record a false exit code and end the job under its payload. It gets the signal only when it
     handles it itself (`handles`: a trap in the payload's own shell code; bash's own SIGINT handler while it waits,
     which waits for the payload and then does what the payload did), or has no children (it is the payload: shell
-    code running, or a command that replaced it)."""
+    code running, or a command that replaced it). `skip`: more of the job script's children that are hpc-bridge's own,
+    never the payload (job.sh's sampler launcher), with all they run."""
     out: list[int] = []
     for top in tree.get(parent, []):
-        if top == me:
+        if top == me or top in skip:
             continue
         below, todo = [], list(tree.get(top, []))
         while todo:
@@ -1078,15 +1123,25 @@ class Steward:
             return {"refused": f"checkpoint's signal {sig!r} is not one of {', '.join(CHECKPOINT_SIGNALS)}"}
         signum = int(getattr(signal, "SIG" + name))
         sent = []
-        # never this steward or what it runs: its own process, or (the node's shared process) its job's keeper's tree
+        # never this steward or what it runs: its own process, or (the node's shared process) its job's keeper's tree;
+        # nor job.sh's sampler launcher (#395: its pid beside job.sh, `samplers[.<task>].pid`) and what it runs
         me = self.exclude if self.exclude is not None else os.getpid()
-        for pid in payload_targets(self.parent, signum, me, process_tree()):
+        for pid in payload_targets(self.parent, signum, me, process_tree(), skip=self.launcher()):
             try:
                 os.kill(pid, signum)
                 sent.append(pid)
             except OSError as exc:
                 log.warning("checkpoint: %s to %d: %s", name, pid, exc)
         return {"signal": name, "signalled": sent, "t": self.clock()}
+
+    def launcher(self) -> tuple[int, ...]:
+        """job.sh's sampler launcher (srun, mpiexec or pbsdsh: a direct child of the job script, #395), by the pid
+        job.sh wrote beside itself; none when there is no such file."""
+        try:
+            with open(os.path.join(self.dir, "samplers" + (f".{self.task}" if self.task else "") + ".pid")) as fh:
+                return (int(fh.read(64).split()[0]),)
+        except (OSError, ValueError, IndexError):
+            return ()
 
     def end_command(self) -> list[str] | None:
         """Its own job's cancel, and only its own: `scancel <its cancel id>` (an array task's own `<array>_<task>`) or
@@ -1140,13 +1195,14 @@ class Steward:
                 self.by_end = False
 
 
-def die_with_parent() -> bool:
+def die_with_parent(*, orphan_exits: bool = True) -> bool:
     """PR_SET_PDEATHSIG: the kernel sends this process SIGUSR2 when its parent — the job script — exits. Without it a
     steward still connecting outlived its job by 13 s (A2: reparented to init, the scheduler's process tracking lost
     it). The steward role's only, never the shared core's: a swarm's counterparts started over ssh would die with their
     ssh. Until its agent is up a SIGUSR2 with the parent gone just ends it (one while the parent lives is someone
-    else's, and changes nothing). Exits at once when the parent is already init. Linux only, through ctypes; elsewhere,
-    or with no prctl, it does nothing and answers False."""
+    else's, and changes nothing). Exits at once when the parent is already init — unless `orphan_exits` is False (the
+    sampler role: a launcher may start its task as init's child, and its other ends then still hold). Linux only,
+    through ctypes; elsewhere, or with no prctl, it does nothing and answers False."""
     if not sys.platform.startswith("linux"):
         return False
     parent = os.getppid()
@@ -1163,7 +1219,7 @@ def die_with_parent() -> bool:
             return False
     except (OSError, AttributeError):
         return False
-    if os.getppid() == 1:   # the job script was gone before the call
+    if os.getppid() == 1 and orphan_exits:   # the job script was gone before the call
         os._exit(0)
     return True
 
@@ -1537,20 +1593,46 @@ def _r(v: float | None, nd: int = 1) -> float | None:
     return None if v is None else round(v, nd)
 
 
+def _num_key(path: str) -> list[Any]:   # numbers compared as numbers: 1.2.10 after 1.2.9
+    return [int(x) if i % 2 else x for i, x in enumerate(re.split(r"([0-9]+)", path))]
+
+
+def xpu_rows(out: str) -> list[dict[str, Any]] | None:
+    """`XPU_SMI_ARGS`' output as {util, mem, total: None} a device, or None where it is not one (Intel's docs, 1.2-2.4:
+    a `Timestamp, DeviceId, …` header, then `time, id, util, MiB` a device; `N/A` none). Read by place, not name."""
+    lines = [[c.strip().strip('"') for c in ln.split(",")] for ln in str(out or "").splitlines() if ln.strip()]
+    start = next((i for i, c in enumerate(lines) if c[:2] == ["Timestamp", "DeviceId"]), None)
+    if start is None:
+        return None
+    rows, seen = [], set()
+    for c in lines[start + 1:start + 1 + GPUS_LISTED]:
+        if len(c) != 4 or not c[1].isdigit() or c[1] in seen:
+            return None
+        seen.add(c[1])
+        vals = [float(v) if re.fullmatch(r"[0-9]+(\.[0-9]+)?", v) else None for v in c[2:]]
+        rows.append({"util": vals[0], "mem": vals[1], "total": None})
+    return rows or None
+
+
 class NodeSampler:
     """The telemetry role's sampler: standard library only, every read bounded (files at most READ_MAX; nvidia-smi
     under SAMPLE_CMD_S, and not run again for GPU_BACKOFF_S after it failed). The node's own numbers are taken once per
     half period for every agent of this process (one monitor per node); a job's CPU use is the change in its cgroup's
     CPU time since its last sample. Paths and commands are the tests' seams (`sys`: /sys, where a node's GPU devices
-    are found with no nvidia-smi: `gpu_devices`)."""
+    are found with no nvidia-smi: `gpu_makers`; `xpu_paths`)."""
 
     def __init__(self, *, proc: str = "/proc", cgroup: str = "/sys/fs/cgroup",
                  popen: Callable[..., Any] = subprocess.Popen, which: Callable[[str], str | None] = shutil.which,
                  clock: Callable[[], float] = time.monotonic, me: int | None = None,
-                 env: Mapping[str, str] | None = None, sys: str = "/sys") -> None:
+                 env: Mapping[str, str] | None = None, sys: str = "/sys",
+                 xpu_paths: tuple[str, ...] = XPU_SMI_PATHS) -> None:
         self.proc, self.cgroup, self.popen, self.which, self.clock = proc, cgroup, popen, which, clock
-        self.sys = sys
-        self._devices: bool | None = None   # the node has a GPU device (`gpu_devices`): read once, it never changes
+        self.sys, self.xpu_paths = sys, xpu_paths
+        self._makers: frozenset[str] | None = None   # `gpu_makers`: read once
+        self._intel_cards = 0                        # ... and its Intel `card<N>` entries: a dump lists them all
+        self._xpu_exe: str | None = None             # `xpu_smi`: found once ("" none)
+        self._xpu_proc: tuple[Any, float, bool] | None = None   # a dump not yet read: (process, started, killed)
+        self._xpu_read: tuple[float, list[dict[str, Any]] | None] | None = None   # the last read: (started, rows)
         self.me = os.getpid() if me is None else me
         self.env: Mapping[str, str] = os.environ if env is None else env   # the job's devices (`job_gpus`)
         self._lock = threading.Lock()
@@ -1678,14 +1760,15 @@ class NodeSampler:
         return out, any(v is not None for v in (used, mem, oom, cpus))
 
     # ---- the GPUs ----------------------------------------------------------------------------------------------
-    def gpu_devices(self) -> bool:
-        """Does this node have a GPU, whatever reads it? A DRM device (`card<N>` or `renderD<N>` under
-        /sys/class/drm, at most DRM_ENTRIES_MAX looked at) whose PCI vendor is a GPU maker's (GPU_VENDORS: Intel,
-        AMD, NVIDIA) — a BMC's display (ASPEED, Matrox) is none. Read once (devices do not come and go under a job);
-        False when /sys cannot be read (nothing seen, nothing said)."""
-        if self._devices is not None:
-            return self._devices
-        found = False
+    def gpu_makers(self) -> frozenset[str]:
+        """This node's GPU makers, whatever reads them: of each DRM device (`card<N>` or `renderD<N>` under
+        /sys/class/drm, at most DRM_ENTRIES_MAX looked at) whose PCI vendor is a GPU maker's (GPU_VENDORS) — a BMC's
+        display (ASPEED, Matrox) is none. Read once (devices do not come and go under a job); none when /sys cannot be
+        read (nothing seen, nothing said)."""
+        if self._makers is not None:
+            return self._makers
+        found: set[str] = set()
+        cards = 0
         base = os.path.join(self.sys, "class", "drm")
         try:
             names = sorted(n for n in os.listdir(base) if _DRM_DEVICE.match(n))[:DRM_ENTRIES_MAX]
@@ -1698,17 +1781,72 @@ class NodeSampler:
             except ValueError:
                 continue
             if vendor in GPU_VENDORS:
-                found = True
-                break
-        self._devices = found
-        return found
+                found.add(GPU_VENDORS[vendor])
+                if GPU_VENDORS[vendor] == "intel" and name.startswith("card"):
+                    cards += 1
+        self._makers, self._intel_cards = frozenset(found), cards
+        return self._makers
+
+    def gpu_devices(self) -> bool:
+        return bool(self.gpu_makers())
+
+    def xpu_smi(self) -> str | None:
+        """xpu-smi: the PATH's, else the newest executable `xpu_paths` match; found once a process."""
+        if self._xpu_exe is None:
+            exe = self.which("xpu-smi") or max(
+                (p for pat in self.xpu_paths for p in itertools.islice(glob.iglob(pat), XPU_SMI_FOUND_MAX)
+                 if os.access(p, os.X_OK)), key=_num_key, default="")
+            self._xpu_exe = exe
+        return self._xpu_exe or None
+
+    def _xpu(self, exe: str, now: float, fresh_s: float) -> tuple[list[dict[str, Any]] | None, bool]:
+        """Intel's GPUs by a dump never waited on (it takes ~6 s): each read starts one where none runs, and reads the
+        one a read before started once it has ended, counted `fresh_s` from its start. One that fails, lists fewer
+        GPUs than the node's Intel cards, reads a GPU's utilisation N/A, or runs past XPU_SMI_S (killed, then kept
+        while it lives: none other starts) is unknown, and none starts for GPU_BACKOFF_S. Its rows have no index:
+        `sample` asks it only with `whole_node`; `gpus`, only where Intel is the node's one GPU maker."""
+        if self._xpu_proc is not None:
+            p, started, killed = self._xpu_proc
+            try:
+                rc = p.poll()
+            except (OSError, ValueError):
+                rc = None
+            rows, settled = None, rc is not None   # settled: it ended, or is killed now
+            if rc is None and not killed and now - started > XPU_SMI_S:
+                try:
+                    p.kill()
+                except (OSError, ValueError):
+                    pass
+                self._xpu_proc, settled = (p, started, True), True
+            elif rc is not None:
+                self._xpu_proc = None
+                try:   # it has exited: all it wrote is in its pipe (a killed one's is never read)
+                    rows = xpu_rows(p.communicate(timeout=1.0)[0]) if rc == 0 and not killed else None
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+                with contextlib.suppress(OSError, ValueError, AttributeError):
+                    p.stdout.close()
+            if settled:
+                ok = rows is not None and len(rows) >= self._intel_cards and all(r["util"] is not None for r in rows)
+                self._xpu_read = (started, rows if ok else None)
+                if not ok:
+                    self._gpu_off_until = now + GPU_BACKOFF_S
+        if self._xpu_proc is None and now >= self._gpu_off_until:
+            env = {k: v for k, v in os.environ.items() if k != "ZE_AFFINITY_MASK"}   # a rank's view: not ours
+            try:
+                self._xpu_proc = (self.popen([exe, *XPU_SMI_ARGS], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                             stderr=subprocess.DEVNULL, text=True, env=env), now, False)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self._gpu_off_until = now + GPU_BACKOFF_S
+        got = self._xpu_read
+        return (got[1], False) if got and got[1] is not None and now - got[0] <= fresh_s else (None, True)
 
     def gpus(self, max_age: float) -> tuple[list[dict[str, Any]] | None, bool]:
         """(the GPUs nvidia-smi lists — utilisation %, memory used and total MB, each None when it says N/A — or None
         where there is no nvidia-smi, and whether that read is unknown: nvidia-smi failed, ran past SAMPLE_CMD_S, or
         is in its GPU_BACKOFF_S after that, or another sample's nvidia-smi is still running — or there is no
-        nvidia-smi on a node that has GPUs all the same (`gpu_devices`: Aurora's Intel GPUs), which is unknown, never
-        "no GPUs").
+        nvidia-smi on a node that has GPUs all the same (`gpu_devices`), which is unknown, never "no GPUs" — Intel's
+        read by xpu-smi where found (`_xpu`, fresh for two periods: `max_age` is half of one).
 
         The lock is never waited on: a probe still running (an nvidia-smi on a wedged GPU, in uninterruptible sleep,
         can outlive every bound) makes every later read `unknown` at once, so no sample piles up behind it."""
@@ -1721,7 +1859,8 @@ class NodeSampler:
             exe = self.which("nvidia-smi")
             got: tuple[list[dict[str, Any]] | None, bool]
             if exe is None:
-                got = (None, self.gpu_devices())
+                xpu = self.xpu_smi() if self.gpu_makers() == {"intel"} else None   # another maker's: unread
+                got = self._xpu(xpu, now, 4.0 * max_age) if xpu else (None, self.gpu_devices())
             elif now < self._gpu_off_until or self._still_running():
                 got = (None, True)
             else:
@@ -1823,12 +1962,12 @@ class NodeSampler:
             mine, theirs = self.job_cgroup(self.me), self.job_cgroup(pid)
             if whole_node:   # the node is the job's alone: what nvidia-smi lists is its own (none listed: none)
                 gpus, gpu_unknown = self.gpus(period / 2)
-            elif mine is not None and mine == theirs:
+            elif mine is not None and mine == theirs and self.which("nvidia-smi") is not None:
                 listed, gpu_unknown = self.gpus(period / 2)
                 if listed is not None and not gpu_unknown:
                     gpus, gpu_unknown = self.job_gpus(listed)
-            else:   # another job's view of the GPUs: unknown wherever the node may have some
-                gpu_unknown = self.which("nvidia-smi") is not None or self.gpu_devices()
+            else:   # another job's view, or GPUs no scheduler's list names (xpu-smi's own ids: no dump started):
+                gpu_unknown = self.which("nvidia-smi") is not None or self.gpu_devices()   # unknown, if any
         except Exception:  # noqa: BLE001
             gpus, gpu_unknown = None, True
         if gpu_unknown:
@@ -2058,9 +2197,11 @@ def telemetry_switch(period: float | None, path: str | None = None) -> Telemetry
         return _SWITCHES[where]
 
 
-async def swarm_samples(node: Node, push: Callable[[dict[str, Any]], Awaitable[bool]], shutdown: asyncio.Event, *,
-                        sampler: NodeSampler | None = None, path: str | None = None) -> None:
-    """The swarm role's telemetry — the steward's `take_samples`, for one node of a swarm's job: counterpart.json's
+async def swarm_samples(node: Node | JobNode, push: Callable[[dict[str, Any]], Awaitable[bool]],
+                        shutdown: asyncio.Event, *, sampler: NodeSampler | None = None,
+                        path: str | None = None) -> None:
+    """The swarm role's telemetry — the steward's `take_samples`, for one node of a swarm's job (and the sampler
+    role's, for one other node of a multi-node job: `JobNode`, whole only where its job is): counterpart.json's
     `telemetry_s` (`path`: the facility home's; read again whenever the file changes, `TelemetrySwitch` — so the
     stewards' opt-out, an install that leaves it out, stops it within a tick; none: no samples, and it looks again
     every TELEMETRY_LOOK_S), at each of the process's ticks (`until_tick`) one bounded sample of its node and its job's
@@ -2105,7 +2246,7 @@ async def swarm_samples(node: Node, push: Callable[[dict[str, Any]], Awaitable[b
 # The shared core: every role's
 # ================================================================================================================
 
-async def serve(node: Node | Steward, action: Any, args: Any) -> dict[str, Any]:
+async def serve(node: Node | Steward | JobNode, action: Any, args: Any) -> dict[str, Any]:
     """One call the exchange delivered, run in a thread off the event loop: a poll that waits 20 s never holds up a
     renewal or the timer (the node's state is under its lock). Each role's actions are behind the one `call` action."""
     return await asyncio.to_thread(node.act, action, args)
@@ -2340,7 +2481,25 @@ def client_timeout() -> Any:
     return aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=SOCK_READ_S)
 
 
-def guard_listen() -> None:
+TRANSIENT_STATUS = frozenset({429, 500, 502, 503, 504})
+LISTEN_REOPENS = False   # `guard_listen(reopen=True)`: the swarm role's, for its whole process
+
+
+def transient(exc: BaseException) -> bool:
+    """An exchange failure that may pass: a connection refused, lost or timed out, a 429 or a 5xx (Academy's own
+    reading). Never a 401, 403 or 404, nor a certificate refused (refused again however long it waits)."""
+    import ssl
+
+    import aiohttp
+
+    if isinstance(exc, aiohttp.ClientConnectorCertificateError | ssl.CertificateError):
+        return False
+    if isinstance(exc, aiohttp.ClientResponseError):
+        return exc.status in TRANSIENT_STATUS
+    return isinstance(exc, aiohttp.ClientConnectionError | aiohttp.ClientPayloadError | OSError | asyncio.TimeoutError)
+
+
+def guard_listen(*, reopen: bool = False) -> None:
     """A STOPGAP for academy-agents/academy#421: drop it once Academy reconnects a cut or stalled stream itself.
 
     Two ways the hosted exchange's listen stream (SSE) dies under a live client, and Academy 1.0.0's
@@ -2362,13 +2521,19 @@ def guard_listen() -> None:
     times out (and is sent again), a renewal repeats on the next tick.
 
     No retry count: an exchange that only ever cuts brings a counterpart no renewals, and its dead-man time ends the
-    job; hpc-bridge stops renewing a swarm it has not heard for that long. Patched once per process."""
+    job; hpc-bridge stops renewing a swarm it has not heard for that long. Patched once per process.
+
+    `reopen` (the swarm role's, D19): a stream that could not be OPENED, Academy's retries spent on a `transient`
+    failure, is opened again after REOPEN_S, with no count: its dead-man switch ends an unreachable swarm, never a blip
+    (two 503s ended the lead). A 401, 403 or 404, or a listen with a timeout of its own, still propagates."""
     import contextlib
     import logging
 
     import aiohttp
     from academy.exchange.cloud.client import HttpExchangeTransport
 
+    global LISTEN_REOPENS
+    LISTEN_REOPENS = LISTEN_REOPENS or reopen
     listen = HttpExchangeTransport.listen
     if getattr(listen, "hpcb_guarded", False):
         return
@@ -2387,6 +2552,11 @@ def guard_listen() -> None:
                             self.mailbox_id, how, why(exc))
                 await asyncio.sleep(self._retry_time_ms / 1000)
             except Exception as exc:
+                if LISTEN_REOPENS and timeout is None and transient(exc):
+                    log.warning("hpc-bridge: the exchange's listen stream of %s could not be opened (%s); trying "
+                                "again in %.0f s", self.mailbox_id, why(exc), REOPEN_S)
+                    await asyncio.sleep(REOPEN_S)
+                    continue
                 if refused(exc):   # its credential refused: a steward runs again as itself once a newer one is in
                     _REFUSED.add(str(getattr(self.mailbox_id, "uid", self.mailbox_id)))
                 raise
@@ -2464,16 +2634,20 @@ async def push_event(agent: Any, mailbox: str, event: dict[str, Any],
         return False
 
 
-async def register(factory: Any, agent: Any, name: str, *, tries: int = 1) -> Any:   # pragma: no cover
+async def register(factory: Any, agent: Any, name: str, *, tries: int = 1,
+                   until: float | None = None) -> Any:   # pragma: no cover
     """`agent` (an Academy Agent class) registered on the exchange as `name`: its registration.
 
     A WORKAROUND for hpc-bridge#345 (drop it once Academy lets an agent register itself): academy-py 1.0.0 registers
     an agent only through a user client, so one is opened with no listener, registers, and is closed again (each
     registration leaves that closed user mailbox on the exchange). Its first POST has no retry of Academy's, so a
-    registration that cannot reach the exchange is tried `tries` times here; each try, and each close, is bounded."""
+    registration that cannot reach the exchange is tried `tries` times here, and while `transient` until `until` (a
+    monotonic time: the swarm's; past it no new try starts); each try, and each close, is bounded."""
     import aiohttp
 
-    for n in range(1, tries + 1):
+    n = 0
+    while True:
+        n += 1
         try:
             uc = await asyncio.wait_for(factory.create_user_client(start_listener=False), REGISTER_S)
             try:
@@ -2484,29 +2658,51 @@ async def register(factory: Any, agent: Any, name: str, *, tries: int = 1) -> An
                 except Exception:  # noqa: BLE001 - its user mailbox is left open on the exchange: harmless
                     pass
         except (OSError, asyncio.TimeoutError, aiohttp.ClientError) as exc:  # noqa: UP041 - the node's Python: 3.10
-            if n >= tries:
-                raise
-            log.warning("registration try %d of %d did not reach the exchange (%s): trying again", n, tries, why(exc))
-            await asyncio.sleep(2.0 * n)
-    raise AssertionError("unreachable")
+            left = None if until is None else until - time.monotonic()
+            wait = min(2.0 * n, REOPEN_S)
+            late = left is not None and left <= wait + DEADLINE_MARGIN_S
+            if late or (n >= tries and (left is None or not transient(exc))):
+                raise   # no try starts at or past `until`, the floor of tries included
+            log.warning("registration try %d%s did not reach the exchange (%s): trying again%s", n,
+                        f" of {tries}" if n <= tries else "", why(exc), "" if left is None else f" ({left:.0f} s left)")
+            await asyncio.sleep(wait)
 
 
-def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1,
-              registered: Callable[[Any], None] | None = None) -> None:   # pragma: no cover
+def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1, until: float | None = None,
+              registered: Callable[[Any], None] | None = None,
+              ended: Callable[[], None] | None = None) -> None:   # pragma: no cover
     """Register `agent` (an Academy Agent class) on the exchange as `name` (`register`) and run it until it shuts
     down: JSON only (A1: a pickled call is refused before it is read), its listen stream guarded (`guard_listen`).
-    `registered(reg)` runs once it is registered, before it runs (the steward's `steward.up`)."""
+    `registered(reg)` runs once it is registered, before it runs (the steward's `steward.up`); `ended()` once its run
+    is over, however it ended, before the loop's threads are waited on. Given `until`, a Runtime whose start failed
+    (its one exchange call, before the agent ever came up) is started again while `transient`, until then."""
     from academy.runtime import Runtime, RuntimeConfig
     from academy.serialize import SerializationStrategy
 
     JSON = SerializationStrategy.JSON
 
     async def run() -> None:
-        reg = await register(factory, agent, name, tries=tries)
-        if registered is not None:
-            registered(reg)
-        cfg_rt = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON)
-        await Runtime(agent(), exchange_factory=factory, registration=reg, config=cfg_rt).run_until_complete()
+        try:
+            reg = await register(factory, agent, name, tries=tries, until=until)
+            if registered is not None:
+                registered(reg)
+            cfg_rt = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON)
+            while True:
+                rt = Runtime(agent(), exchange_factory=factory, registration=reg, config=cfg_rt)
+                try:
+                    await rt.run_until_complete()
+                    return
+                except Exception as exc:
+                    left = None if until is None else until - time.monotonic()
+                    if (left is None or left <= REOPEN_S + DEADLINE_MARGIN_S or rt._started_event.is_set()
+                            or not transient(exc)):
+                        raise   # no start begins at or past `until`
+                    log.warning("its start did not reach the exchange (%s): trying again (%.0f s left)", why(exc),
+                                left)
+                    await asyncio.sleep(REOPEN_S)
+        finally:
+            if ended is not None:
+                ended()
 
     guard_listen()
     asyncio.run(run())
@@ -2548,22 +2744,41 @@ def swarm_agent(node: Node) -> Any:   # pragma: no cover
                     await asyncio.wait_for(shutdown.wait(), 1.0)
                 except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
                     pass
+            if node.stopped:   # the shutdown's exchange calls (retried a minute when it is down) never hold the job
+                exit_within(SHUTDOWN_S)
             self.agent_shutdown()
 
     return Counterpart
 
 
+def _caught(_signum: int, _frame: Any) -> None:
+    """A signal caught, and let go (`catch_hangups`)."""
+
+
+def catch_hangups() -> None:
+    """HUP, INT and QUIT caught, and let go: ssh's `nohup … &` starts a node's counterpart with them ignored, which
+    every command it ran inherited; a caught signal is reset in an exec'd child."""
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
+        signal.signal(sig, _caught)
+
+
 def run_swarm(argv: list[str]) -> None:   # pragma: no cover
-    """The swarm role: its settings (`parse_args`), its exchange client, its `Node`, run as `hpcb-<swarm>-<node>`."""
+    """The swarm role: its signals (`catch_hangups`), its settings (`parse_args`), its exchange client, its `Node`, run
+    as `hpcb-<swarm>-<node>`. An exchange outage shorter than its dead-man time never ends it (D19); however its run
+    ends, its commands are killed (`Node.stop_now`)."""
     import socket
 
+    catch_hangups()
     kw = parse_args(argv)
     cfg = read_config()
-    factory, added = connect(cfg)
+    factory, added = connect(cfg, retries=RETRIES)
     node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"))
     node.own_env_keys = added
     node.telemetry_s = telemetry_period(cfg)   # the telemetry role's period (none: no samples, looked at again)
-    run_agent(factory, swarm_agent(node), f"hpcb-{kw['swarm_id']}-{kw['node']}")
+    guard_listen(reopen=True)
+    wait = max(0.0, min(node.dead_man_s, node.deadline - time.time()))   # no new attempt after its deadline
+    run_agent(factory, swarm_agent(node), f"hpcb-{kw['swarm_id']}-{kw['node']}", tries=REGISTER_TRIES,
+              until=time.monotonic() + wait, ended=node.stop_now)
 
 
 # ---- on the node: the steward role's agent --------------------------------------------------------------------------
@@ -3110,9 +3325,275 @@ def run_steward(argv: list[str]) -> int:   # pragma: no cover
     return 0
 
 
+# ================================================================================================================
+# The sampler role: a multi-node job's other nodes (#395; vault `Planned/Node telemetry.md` §1c)
+# ================================================================================================================
+# job.sh starts one on EVERY node of a multi-node job by its scheduler's own launcher (hpc_bridge.jobs.sampler_lines),
+# so the scheduler ends it with the job. It samples its node as a steward does (`swarm_samples` over a `JobNode`) into
+# the job's mailbox, naming the steward it stands beside (`lead`, from steward.state). With telemetry off it ends at
+# once. The one on the steward's node, and a second one on any node, idles. Its other ends (`JobEnd`): its launcher's
+# death (PDEATHSIG), the payload's exit code, the steward's report or silence, the walltime. Otherwise it idles, never
+# gone early (a launcher may end a step when one task exits).
+
+LEAD_SILENT_S = 300.0     # its job's steward silent this long (steward.state unchanged), by this node's clock: it ends
+SAMPLER_LOOK_S = 5.0      # how often it looks at its job's end
+SAMPLER_SLACK_S = 120.0   # this long past its job's walltime (from the job script's start), it ends
+_TASK = re.compile(r"^[A-Za-z0-9_-]{0,64}$")   # an array task's index
+
+
+def parse_sampler_args(argv: list[str]) -> dict[str, Any]:
+    """The sampler role's settings, as job.sh passes them: ids and paths only."""
+    p = argparse.ArgumentParser(prog="counterpart.py --role sampler", allow_abbrev=False)
+    p.add_argument("--mailbox", required=True, type=_uuid)   # the job's (its steward's)
+    p.add_argument("--record", required=True)
+    p.add_argument("--dir", required=True)                   # beside job.sh
+    p.add_argument("--lead", required=True)                  # the node its job script runs on (`uname -n` there)
+    p.add_argument("--walltime-s", required=True, type=_positive)
+    p.add_argument("--t0", type=_lenient_time)
+    p.add_argument("--task", default="")
+    p.add_argument("--whole-node", action="store_true")
+    a = p.parse_args(argv)
+    if not _TASK.match(a.task):
+        p.error(f"--task {a.task!r} is not an array task's index")
+    return {"mailbox": a.mailbox, "record": a.record, "dir": a.dir, "lead": a.lead, "walltime_s": a.walltime_s,
+            "t0": a.t0, "task": a.task, "whole_node": a.whole_node}
+
+
+class JobEnd:
+    """What a sampler's node can tell of its job's end (`why()`, None while it runs; never raises): the markers beside
+    job.sh — any there at all, as job.sh removes an earlier run's before it launches the samplers (so a payload that
+    ends before a sampler starts still ends it) —, its steward's silence (steward.state's signature unchanged, timed by
+    this node's monotonic clock), the walltime. `lead`: the steward's agent id."""
+
+    def __init__(self, dir: str, task: str = "", *, t0: float | None, walltime_s: float,  # noqa: A002
+                 clock: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic,
+                 silent_s: float = LEAD_SILENT_S) -> None:
+        s = f".{task}" if task else ""
+        self.exit_path, self.done_path, self.state_path = (os.path.join(dir, n + s) for n in (
+            "exit_code", "steward.done", "steward.state"))
+        self.clock, self.mono, self.silent_s = clock, mono, float(silent_s)
+        self._state = Steward._signature(self.state_path)
+        self._since = mono()   # the steward's last word, or this sampler's start
+        self.end_at = (t0 if t0 is not None else clock()) + float(walltime_s) + SAMPLER_SLACK_S
+        self.lead: str | None = None
+        if self._state is not None:
+            self.lead = self._lead()
+        self.ended: str | None = None
+
+    def _lead(self) -> str | None:
+        try:
+            with open(self.state_path) as fh:
+                return str(uuid.UUID(str(json.loads(fh.read(READ_MAX))["agent"])))
+        except (OSError, ValueError, TypeError, KeyError):
+            return self.lead
+
+    def why(self) -> str | None:
+        for path, words in ((self.exit_path, "its command exited"), (self.done_path, "its steward reported its end")):
+            if Steward._signature(path) is not None:
+                return words
+        sig, now = Steward._signature(self.state_path), self.mono()
+        if sig != self._state:
+            self._state, self._since = sig, now
+            if sig is not None:
+                self.lead = self._lead()
+        elif now - self._since >= self.silent_s:
+            return f"its steward has said nothing for {int(self.silent_s)} s"
+        if self.clock() >= self.end_at:
+            return "its walltime has passed"
+        return None
+
+
+def idle(end: JobEnd, why_idle: str, sleep: Callable[[float], None] = time.sleep) -> int:
+    """Sample nothing until the job ends (`JobEnd.why`); never gone early."""
+    log.info("this sampler idles (%s) until its job ends", why_idle)
+    while (w := end.why()) is None:
+        sleep(SAMPLER_LOOK_S)
+    end.ended = w
+    log.info("its job is ending (%s): the sampler ends", w)
+    return 0
+
+
+def take_node(dir: str, host: str, task: str = "") -> int | None:  # noqa: A002
+    """This node's one sampler for its job: `sampler.<host>[.<task>].lock` beside job.sh (flock, never waited on, held
+    for life). None: another holds it (pbsdsh on a job whose chunks share a node). NO_LOCK (no lock to take): sample."""
+    import errno
+    import fcntl
+
+    try:
+        fd = os.open(os.path.join(dir, f"sampler.{host}{'.' + task if task else ''}.lock"), os.O_RDWR | os.O_CREAT,
+                     0o600)
+    except OSError:
+        return NO_LOCK
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        return None if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES) else NO_LOCK
+    return fd
+
+
+class JobNode:
+    """One other node of a multi-node job, as `swarm_samples` samples it (its own process's cgroup is its job's there),
+    and the one action it answers (`status`)."""
+
+    def __init__(self, *, mailbox: str, record: str, host: str, lead: str | None, task: str = "",
+                 whole_node: bool = False, env: Mapping[str, str] | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.id = ""
+        self.mailbox, self.record, self.host, self.lead = mailbox, record, host, lead
+        self.whole_node = bool(whole_node)
+        self.parent: int | None = os.getpid()
+        self.telemetry_s: float | None = None
+        self.stopped = False
+        ident = job_identity(os.environ if env is None else env) or {}
+        self.scheduler: str | None = ident.get("scheduler")
+        self.job: str | None = ident.get("job")
+        self.task: str | None = task or ident.get("task")
+        self.cancel_id: str | None = ident.get("cancel_id")
+        self.clock = clock
+        self.seq = 0
+        self._seq_lock = threading.Lock()
+
+    def sample_event(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
+        """A steward's sample's shape plus `lead`; None before it is registered or knows its steward, or once ending."""
+        if self.stopped or not self.id or not self.lead:
+            return None
+        with self._seq_lock:
+            self.seq += 1
+            seq = self.seq
+        return {"v": 1, "kind": "sample", "agent": self.id, "seq": seq, "t": self.clock(), "record": self.record,
+                "scheduler": self.scheduler, "job": self.job, "task": self.task, "host": self.host, "lead": self.lead,
+                **{k: v for k, v in body.items() if k in SAMPLE_FIELDS}}
+
+    def act(self, action: Any, args: Any) -> dict[str, Any]:
+        if action == "status":
+            return {"agent": self.id, "record": self.record, "host": self.host, "lead": self.lead, "job": self.job,
+                    "task": self.task, "seq": self.seq, "t": self.clock()}
+        return {"refused": f"no action {action!r}: a node sampler answers status only"}
+
+
+def sampler_agent(jn: JobNode, end: JobEnd, watch: CredentialWatch) -> Any:   # pragma: no cover
+    """Its Academy agent: `take_samples` (`swarm_samples` into the job's mailbox) and `watch_end` (`JobEnd.why` off the
+    event loop, and the credential read again when rewritten, every SAMPLER_LOOK_S; its job ending shuts it down)."""
+    from academy.agent import Agent, action, loop
+
+    class JobNodeSampler(Agent):
+        @action
+        async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+            return await serve(jn, name, args)
+
+        @loop
+        async def take_samples(self, shutdown: asyncio.Event) -> None:
+            jn.id = str(self.agent_id.uid)
+            try:
+                await swarm_samples(jn, lambda ev: push_event(self, jn.mailbox, ev, timeout=CALL_S), shutdown)
+            except Exception as exc:  # noqa: BLE001 - never its end
+                log.warning("its samples stop: %s", why(exc))
+
+        @loop
+        async def watch_end(self, shutdown: asyncio.Event) -> None:
+            while not shutdown.is_set():
+                ending = None
+                try:
+                    watch.check()
+                    ending = await asyncio.to_thread(end.why)   # stats on the shared filesystem
+                except Exception as exc:  # noqa: BLE001 - looked at again
+                    log.warning("its job's end could not be read: %s", why(exc))
+                jn.lead = end.lead or jn.lead
+                if ending is not None:
+                    jn.stopped, end.ended = True, ending
+                    log.info("its job is ending (%s): the sampler ends", ending)
+                    self.agent_shutdown()
+                    return
+                try:
+                    await asyncio.wait_for(shutdown.wait(), SAMPLER_LOOK_S)
+                except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
+                    pass
+
+    JobNodeSampler.__module__ = "hpcb_sampler"
+    return JobNodeSampler
+
+
+def own_output(argv: list[str]) -> None:
+    """Its stdout and stderr onto its own log beside job.sh (`sampler.<host>[.<task>].log`, by its `--dir` and `--task`
+    as given), else /dev/null — never its job's own output files (a TM task's, pbsdsh's, go to the user's .o and .e):
+    an argparse error, a traceback or a warning lands in its log."""
+    def opt(name: str) -> str:
+        try:
+            return argv[argv.index(name) + 1]
+        except (ValueError, IndexError):
+            return ""
+
+    task = opt("--task") if _TASK.match(opt("--task")) else ""
+    path = os.path.join(opt("--dir"), f"sampler.{node_name()}{'.' + task if task else ''}.log") if opt("--dir") else ""
+    try:
+        fd = os.open(path or os.devnull, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    except OSError:
+        fd = os.open(os.devnull, os.O_WRONLY)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    if fd > 2:
+        os.close(fd)
+
+
+def run_sampler(argv: list[str]) -> int:   # pragma: no cover - runs on the facility, with academy installed
+    """The sampler role: PDEATHSIG first, its output onto its own log beside job.sh (`own_output`); telemetry off
+    (counterpart.json names no period, or none can be read): gone at once, on every node; idle on its steward's node or
+    as a second one; else it waits for its steward's id (and a usable credential on the hosted exchange) and runs as
+    `hpcb-sampler-<job>-<host>` until its job ends, idling if it cannot. Returns 0 (main()'s 1 if anything escapes)."""
+    die_with_parent(orphan_exits=False)
+    own_output(argv)
+    kw = parse_sampler_args(argv)
+    host, task = node_name(), kw["task"]
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    redact_logs()
+    logging.getLogger("academy").setLevel(logging.WARNING)
+    logging.getLogger("academy.exchange.cloud.client").addFilter(quiet_cancelled)   # hpc-bridge#347
+    try:
+        cfg = read_config()
+        period = telemetry_period(cfg)
+    except (OSError, ValueError) as exc:
+        log.info("counterpart.json could not be read (%s): nothing to sample, the sampler ends", type(exc).__name__)
+        return 0
+    if period is None:
+        log.info("telemetry is off (counterpart.json names no period): nothing to sample, the sampler ends")
+        return 0
+    end = JobEnd(kw["dir"], task, t0=kw["t0"], walltime_s=kw["walltime_s"])
+    if host == kw["lead"]:
+        return idle(end, "its job's steward samples this node: its job script runs here")
+    if take_node(kw["dir"], host, task) is None:
+        return idle(end, "another sampler of this job samples this node")
+    try:
+        from academy.exchange.cloud.client import DEFAULT_EXCHANGE_URL
+
+        headers: dict[str, str] = {}
+        watch = CredentialWatch(credential_path(), headers)
+        hosted = cfg.get("exchange") == DEFAULT_EXCHANGE_URL
+        while end.lead is None or (hosted and usable_credential(watch.path) is None):
+            if (w := end.why()) is not None:
+                log.info("its job is ending (%s) before it could sample: the sampler ends", w)
+                return 0
+            time.sleep(SAMPLER_LOOK_S)
+            watch.check()
+        jn = JobNode(mailbox=kw["mailbox"], record=kw["record"], host=host, lead=end.lead, task=task,
+                     whole_node=kw["whole_node"])
+        jn.telemetry_s = period
+        log.info("this sampler samples its node beside its job's steward (agent %s)", end.lead)
+        run_agent(steward_factory(cfg, headers), sampler_agent(jn, end, watch),
+                  f"hpcb-sampler-{jn.cancel_id or kw['record']}-{host}", tries=REGISTER_TRIES)
+    except Exception as exc:  # noqa: BLE001 - one line; then it idles until its job ends
+        log.warning("this sampler stopped sampling: %s", why(exc))
+    return idle(end, "it could not go on sampling") if end.ended is None else 0
+
+
 # ---- the role, and main --------------------------------------------------------------------------------------------
 
-ROLES = {"swarm": run_swarm, "steward": run_steward}   # each role this build has, and how it starts
+ROLES = {"swarm": run_swarm, "steward": run_steward, "sampler": run_sampler}   # each role this build has
 
 
 def role_of(argv: list[str]) -> tuple[str, list[str]]:

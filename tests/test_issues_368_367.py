@@ -236,7 +236,7 @@ async def test_7_polaris_debug_scaling_job_the_meter_cannot_read_ends_one_wallti
     out = await _confirmed(app, command="sleep 3600", partition="debug-scaling", nodes=10, walltime="01:00:00",
                            envelope={"cap": 91})
     job, native = out.job.job_id, out.job.native_id
-    assert out.job.worst_case == pytest.approx(10.0) and out.envelope.unit == "node-hours", out
+    assert out.job.worst_case == pytest.approx(10.5) and out.envelope.unit == "node-hours", out   # 10 × (1 h + 3 min)
     base = native.split(".")[0]
     start = time.time() - 25
     sched.set(base, state="RUNNING", start_time=start)
@@ -256,7 +256,7 @@ async def test_7_polaris_debug_scaling_job_the_meter_cannot_read_ends_one_wallti
     words = st.notice or ""
     assert st.phase == "ended" and st.job.state == "ENDED" and st.job.meter_source == "walltime", (st.phase, st.job)
     assert "has ended (unconfirmed)" in words, words
-    assert "up to 10 node-hours is held until the accounting lists it" in words, words
+    assert "up to 10.5 node-hours is held until the accounting lists it" in words, words
     assert jobmode.envelope_info(app, led.envelope(out.envelope.envelope_id)).remaining == pytest.approx(room)
 
     # the read works again, and PBS's history has it: F, Exit_status 0, 00:41:46 used on 10 nodes

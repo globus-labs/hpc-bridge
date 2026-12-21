@@ -12,12 +12,14 @@ from typing import Any, Literal, NamedTuple
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 from .. import queues
+from ..facility.endpoint_venv import venv_dir_problem, with_user
 from ..models import (
     NAME,
     AllocationUnits,
     PartitionShape,
     RouteName,
     RouteSummary,
+    node_proxy_problem,
     validate_host,
     validate_node_proxy,
 )
@@ -719,6 +721,35 @@ def worker_env_problems(compute: Compute, mep_uuid: str | None = None) -> list[s
     return problems
 
 
+def scratch_root_problem(scratch_root: str) -> str | None:
+    """Why an SSH route's `scratch_root` would not land where it reads, or None. The session shell expands only a
+    leading $HOME (or ${HOME}/, ~/), and the client puts the login name in for {user}/$USER/${USER}; any other `$VAR`
+    (`$SCRATCH`, `$USERNAME`) is quoted literal — a directory named after the variable (review of #410, round 2).
+    Checked where a configuration ENTERS (`binding._entry_from_written` for details= and the facilities.json rung;
+    `scratch_root_raw_problems` at ingest), never on every read: a block an older plugin recorded in the ledger with
+    such a root must stay reachable by a stop (round 3). A facility endpoint's top level is held to more
+    (`_reachable`)."""
+    rest = re.sub(r"^(?:\$HOME|\$\{HOME\}|~)(?=/|$)", "", with_user(scratch_root, "u"))
+    if "$" not in rest:
+        return None
+    return (f"scratch_root {scratch_root!r} uses a variable the session shell would not expand: only a leading $HOME "
+            "(or ${HOME}/, ~/) and the login name ({user}, $USER, ${USER}) are read — any other $VARIABLE would become "
+            "a directory of that literal name; spell the path out")
+
+
+def scratch_root_raw_problems(row: Any) -> list[str]:
+    """The curator's check of a seed row's scratch_roots — its own compute's and its `personal:` block's
+    (`scratch_root_problem`): a registry entry enters at ingest."""
+    if not isinstance(row, dict):
+        return []
+    blocks = [("compute", row.get("compute"))]
+    if isinstance(row.get("personal"), dict):
+        blocks.append(("personal.compute", row["personal"].get("compute")))
+    return [f"{where}.{why}" for where, block in blocks
+            if isinstance(block, dict) and isinstance(block.get("scratch_root"), str)
+            and (why := scratch_root_problem(block["scratch_root"]))]
+
+
 class Compute(BaseModel):
     """Machine-invariant facts the plugin PINS — the user/agent cannot override these.
 
@@ -731,6 +762,20 @@ class Compute(BaseModel):
     env_setup: str  # bash that puts globus-compute-endpoint on PATH (module + venv)
     scratch_root: str  # session-shell root on the shared filesystem; {user} templated
     endpoint_name: str | None = None  # None ⇒ derive hpc-bridge-<id> (never the bare collision name)
+    # An SSH route's directory for hpc-bridge's own endpoint venv on the login node (`{venv}` is `<venv_dir>/gce-venv`,
+    # the venvs `<venv_dir>/gce-venv-endpoint-<gce>-py<X.Y>`), on a filesystem the compute nodes also mount; {user}
+    # templated, as scratch_root. None: `$HOME/hpc-bridge`. For a home too small for a venv (#324: TAMU ACES allows
+    # 10,000 files in /home). HPC_BRIDGE_REMOTE_VENV still overrides it for a process.
+    venv_dir: str | None = None
+
+    @field_validator("venv_dir")
+    @classmethod
+    def _safe_venv_dir(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        if (why := venv_dir_problem(v)) is not None:
+            raise ValueError(why)
+        return v
 
     @field_validator("endpoint_name")
     @classmethod
@@ -921,6 +966,19 @@ def allocation_units_raw_problems(row: Any) -> list[str]:
             problems.append(f"{label}.allocation_units = {shown(defaults['allocation_units'])} is not usable "
                             f"({why})"[:300])
     return problems
+
+
+def node_proxy_raw_problems(row: Any) -> list[str]:
+    """The curator's check of a seed row's node_proxy — its own compute's and its `personal:` block's
+    (`models.node_proxy_problem`: http:// only): a registry entry enters at ingest; the client reads either form."""
+    if not isinstance(row, dict):
+        return []
+    blocks = [("compute", row.get("compute"))]
+    if isinstance(row.get("personal"), dict):
+        blocks.append(("personal.compute", row["personal"].get("compute")))
+    return [f"{where}.{why}" for where, block in blocks
+            if isinstance(block, dict) and isinstance(block.get("node_proxy"), str)
+            and (why := node_proxy_problem(block["node_proxy"]))]
 
 
 def quick_partition_raw_problems(row: Any) -> list[str]:
@@ -1279,6 +1337,12 @@ class CatalogEntry(BaseModel):
                         "worker-side forms ($HOME for scratch_root; $HOME/$USER in env_setup); an SSH route's own "
                         "forms belong in its `personal:` block"
                     )
+            if self.compute.venv_dir is not None:
+                raise ValueError(
+                    "compute.venv_dir is where hpc-bridge builds its own endpoint venv over SSH, but the top level "
+                    "is a facility endpoint (compute_mep_uuid), which builds none: an SSH route's venv_dir belongs in "
+                    "its `personal:` block's compute"
+                )
             # scratch_root is spliced into the session-shell wrapper by `Session.quoted_state_dir`,
             # which expands ONLY a leading $HOME/ (or ${HOME}/, ~/); any other `$VAR` — `$USER`
             # included — is shell-quoted LITERAL, so `/scratch/$USER/…` would create a directory

@@ -51,6 +51,8 @@ from .endpoint_venv import (
     safe_base,
     shell_path,
     spelled_as_default,
+    venv_in,
+    with_user,
 )
 
 # A Globus endpoint UUID — scopes the per-UEP pidfile-cleanup glob to one endpoint, and refuses to
@@ -667,10 +669,11 @@ def profile_from_catalog_entry(
     """Build a `MachineProfile` from a catalog entry plus per-user runtime values.
 
     The catalog stores user-agnostic templates; this resolves them at provision time:
-    ``{user}`` is the SSH login user and ``{venv}`` is the remote globus-compute-endpoint venv
-    (defaults to ``$HOME/hpc-bridge/gce-venv``, left for the login node to expand: a home is not always
-    ``/home/{user}``; a leading ``~/`` becomes ``$HOME/``, since hpc-bridge's line quotes it). ``account`` and the
-    derived ``worker_init`` (= the resolved ``env_setup``, replayed on the compute worker) are supplied
+    ``{user}`` is the SSH login user and ``{venv}`` is the remote globus-compute-endpoint venv: ``venv``
+    (HPC_BRIDGE_REMOTE_VENV) when given, else ``<venv_dir>/gce-venv`` for the route's ``compute.venv_dir`` (its
+    ``{user}`` resolved too; #324), else ``$HOME/hpc-bridge/gce-venv`` — left for the login node to expand: a home is
+    not always ``/home/{user}``; a leading ``~/`` becomes ``$HOME/``, since hpc-bridge's line quotes it. ``account``
+    and the derived ``worker_init`` (= the resolved ``env_setup``, replayed on the compute worker) are supplied
     here, never stored in the catalog. ``partition`` overrides the entry's default when given.
     Substitution uses ``str.replace`` (not ``str.format``) so literal shell braces in ``env_setup``
     are left untouched.
@@ -680,15 +683,21 @@ def profile_from_catalog_entry(
     version and Python (`endpoint_venv.migrate_env_setup`). The registry and facilities.json keep their text, so an
     older plugin reading them is unaffected. Hand-written text is used exactly as given.
     """
-    venv = shell_path(venv or DEFAULT_REMOTE_VENV)
-
-    def _resolve(template: str) -> str:
-        # Accept the plugin template ({user}/{venv}) AND the natural shell idiom ($USER/${USER}) —
+    def _user(template: str) -> str:
+        # Accept the plugin template ({user}) AND the natural shell idiom ($USER/${USER}) —
         # a BYO facility's scratch_root is embedded in the session shim *single-quoted*, so the
         # remote shell never expands $USER; we must resolve it here or `mkdir` hits a literal $USER.
-        for tok in ("{user}", "${USER}", "$USER"):
-            template = template.replace(tok, user)
-        return template.replace("{venv}", venv)
+        # `$USERNAME` (any name that only starts with USER) is another variable: left as it is (review of #410, F2).
+        return with_user(template, user)
+
+    # the venv's place: HPC_BRIDGE_REMOTE_VENV for this process, else the route's own venv_dir (#324), else the default
+    own = entry.compute.venv_dir
+    source = ("HPC_BRIDGE_REMOTE_VENV" if venv else f"the facility's venv_dir {own!r}" if own
+              else "the default")
+    venv = shell_path(venv or (venv_in(_user(own)) if own else DEFAULT_REMOTE_VENV))
+
+    def _resolve(template: str) -> str:
+        return _user(template).replace("{venv}", venv)
 
     kw = entry.profile_kwargs()
     # Naming convention: never the bare "hpc-bridge" — endpoints are keyed by identity+name, so a
@@ -697,7 +706,7 @@ def profile_from_catalog_entry(
     kw["endpoint_name"] = kw["endpoint_name"] or f"hpc-bridge-{entry.id}"
     template = migrate_env_setup(kw["env_setup"])
     if endpoint_venv.is_line(template) and "{venv}" in template and not safe_base(venv):
-        raise ValueError(f"the remote venv path {venv!r} (HPC_BRIDGE_REMOTE_VENV) must be an absolute or $HOME/ path "
+        raise ValueError(f"the remote venv path {venv!r} ({source}) must be an absolute or $HOME/ path "
                          "with no spaces, quotes, `$` or backslashes: hpc-bridge's env_setup quotes it")
     kw["env_setup"] = _resolve(template)
     kw["scratch_root"] = _resolve(kw["scratch_root"])
@@ -1991,8 +2000,8 @@ class SlurmFacility:
         if own != self.profile.worker_init and same != self.profile.worker_init:
             self.worker_init_note = (
                 "this endpoint was started with a different env_setup than this facility's current one, and its "
-                "blocks keep the one it was started with. Only if its blocks fail or you changed env_setup: "
-                "teardown_endpoint, then connect_facility, to start it with the current one. ")
+                "blocks keep the one it was started with. Only if its blocks fail or you changed env_setup or "
+                "venv_dir: teardown_endpoint, then connect_facility, to start it with the current one. ")
             if endpoint_venv.is_line(migrate_env_setup(own)) and not endpoint_venv.is_line(self.profile.worker_init):
                 # hpc-bridge's own line replaced by an empty or hand-written one, on a running endpoint (live on
                 # globus1, 2026-10-13: an agent emptied env_setup to "fix" an architecture mismatch)

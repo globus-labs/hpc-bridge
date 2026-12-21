@@ -998,8 +998,8 @@ def _listing_app(tmp_path):
     led.reserve_job("env-0000000000e1", "job-0000000000j1", session="s1", worst_case=4.0, tasks=10,
                     native_id="1234", state="running", array_spec="0-9%2", now=now - 20)
     led.update_job("job-0000000000j1", array_counts='{"COMPLETED": 8, "RUNNING": 1, "PENDING": 1}',
-                   sched_state="RUNNING", metered_at=now - 10, charged=1.5, committed=2.0)
-    led.update_envelope("env-0000000000e1", spent=1.5, committed=2.0)
+                   sched_state="RUNNING", metered_at=now - 10, charged=1.5, committed=2.0, meter_source="sacct")
+    led.update_envelope("env-0000000000e1", spent=1.5, committed=2.0)   # (the listing reads the job rows, as status(id))
     led.add_envelope("env-0000000000e2", facility="otherhpc", account=None, unit="billing units", cap=5.0,
                      deadline=now - DAY, approved_by="s0", owner=me, now=now - 5 * DAY)
     led.update_envelope("env-0000000000e2", state="closed")

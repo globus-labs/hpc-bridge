@@ -259,9 +259,10 @@ async def test_the_latest_end_is_the_release_bound_as_a_clock_time(monkeypatch, 
 async def test_the_bound_is_capped_at_the_walltime(monkeypatch):
     app, _r = await _warm(monkeypatch, "100")
     rt = app.shapes["compute"]
-    rt.block.since -= 2 * 3600 - 120  # the 02:00:00 block has two minutes left: it ends before its idle window would
+    # the 02:00:00 block has two minutes left: it ends before its idle window would, and bills at most 3 min past it
+    rt.block.since -= 2 * 3600 - 120
     await _stop_endpoint(app)
-    assert app.left_blocks[-1].until == pytest.approx(rt.block.since + 7200, abs=0.5)
+    assert app.left_blocks[-1].until == pytest.approx(rt.block.since + 7200 + 180, abs=0.5)
 
 
 async def test_an_unknown_idle_window_bounds_the_block_by_its_walltime_alone(monkeypatch):
@@ -271,8 +272,9 @@ async def test_an_unknown_idle_window_bounds_the_block_by_its_walltime_alone(mon
     rt = app.shapes["compute"]
     since = rt.block.since
     res = await _stop_endpoint(app)
-    assert app.left_blocks[-1].until == pytest.approx(since + 7200, abs=0.5)
-    assert "(in ~120 min) at the latest (its walltime: the facility's idle window is unknown here)" in res.notice
+    assert app.left_blocks[-1].until == pytest.approx(since + 7200 + 180, abs=0.5)   # and the 3 min allowance
+    assert ("(in ~123 min) at the latest (its walltime and the 3 min a facility may bill past it: the facility's idle "
+            "window is unknown here)") in res.notice
     assert res.spend_stopped is False and app.left_blocks[-1].bound == "walltime"
 
     app2, _r2 = await _warm(monkeypatch, "100")
@@ -555,12 +557,13 @@ async def test_a_reconnect_under_a_running_task_bounds_the_block_by_its_walltime
     since = app.shapes["compute"].block.since
     await _reconnect(app)
     left = app.left_blocks[-1]
-    assert left.how == "reconnect" and left.bound == "busy" and left.until == pytest.approx(since + 7200)
-    assert _billed_s(app) == pytest.approx(7200, abs=0.01)  # banked to its walltime bound, kept by the session
+    assert left.how == "reconnect" and left.bound == "busy" and left.until == pytest.approx(since + 7200 + 180)
+    assert _billed_s(app) == pytest.approx(7380, abs=0.01)  # banked to its walltime bound (+ 3 min), kept
     clock[0] = t0 + 1200  # well past the idle bound, still inside the walltime: the task may be running
     res = await _stop_endpoint(app)
     assert res.spend_stopped is False and res.block_state == "warm" and "presumed released" not in res.notice
-    assert "(its walltime: work of ours may still be running on it)" in res.notice
+    assert "(its walltime and the 3 min a facility may bill past it: work of ours may still be running on it)" in (
+        res.notice)
     assert "by an earlier reconnect" in res.notice
 
 
@@ -855,8 +858,9 @@ async def test_quick_stops_with_no_idle_window_count_the_walltime_once(monkeypat
     # its age when it answers again (dated by its job), so its walltime end does not move and no tail is added past it.
     seen, last_end = await _cycles(monkeypatch, clock, idle=None, stops=4)
     assert seen == sorted(seen)
-    assert seen[0] == pytest.approx(7200, abs=0.01)  # the first stop: to its walltime's end
-    assert seen[-1] == pytest.approx(7200 + 3 * 60, abs=0.01)
+    # the first stop: to its walltime's end and the 3 min a facility may bill past it
+    assert seen[0] == pytest.approx(7200 + 180, abs=0.01)
+    assert seen[-1] == pytest.approx(7200 + 180 + 3 * 60, abs=0.01)
     assert seen[-1] <= last_end + 7200 and seen[-1] / 3600 < 2.2  # not 8 node-h
 
 
@@ -978,8 +982,9 @@ async def _up_after_the_yes(app, runner, clock, *, queued_s=100.0, ran_s=40.0):
 
 async def test_a_left_block_counted_from_its_jobs_start_is_counted_to_that_starts_walltime(monkeypatch, clock):
     """The clock from the job's start, and the block's walltime from the same start: a facility stop with the idle
-    window unknown banks it to that walltime's end, so the figure is the walltime — the most the terms said it could
-    cost — never the walltime plus the start-up (the end counted from the first answer, the clock from the start)."""
+    window unknown banks it to that walltime's end and the 3 min a facility may bill past it, so the figure is the
+    walltime and that allowance — the most the terms said it could cost — never the walltime plus the start-up (the end
+    counted from the first answer, the clock from the start)."""
     app, runner = await _attached(monkeypatch, canary=_TIMEOUT)
     app.facility.max_idletime_s = None
     app.charge_factor = 1.0
@@ -988,8 +993,8 @@ async def test_a_left_block_counted_from_its_jobs_start_is_counted_to_that_start
     assert rt.block.scheduler_start is not None and rt.block.since == rt.warm_since < t0 - 40
     clock[0] = t0 + 10
     res = await _stop_endpoint(app)
-    assert res.status == "draining" and app.left_blocks[-1].until == pytest.approx(rt.block.since + 7200)
-    assert _billed_s(app) == pytest.approx(7200, abs=0.01)
+    assert res.status == "draining" and app.left_blocks[-1].until == pytest.approx(rt.block.since + 7200 + 180)
+    assert _billed_s(app) == pytest.approx(7380, abs=0.01)
 
 
 async def test_a_job_met_again_is_not_counted_again_from_its_start(monkeypatch, clock):

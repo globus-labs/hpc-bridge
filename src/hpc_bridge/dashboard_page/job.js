@@ -136,9 +136,11 @@ function jobNotes(h, s) {
   for (const o of s.ooms) {
     li(icon("failure"), el("b", {text: "OOM kill: "}), `on ${o.nd.host}, ${ago(T - 1 - o.at)} (${clock(o.at)}): its job's memory limit killed a process.`);
   }
-  if (s.memNow.length) {
+  if (s.memNear.length) {   // in the window: the overview's "Memory peak" is its highest there
+    // (a node whose cgroup was unread is judged on the node's memory: said so)
+    const of = s.memNear.every((nd) => nd.memSrc === "job") ? "of its limit" : "of its limit (of the node's memory, where its cgroup was unread)";
     li(icon("risk"), el("b", {text: "Memory near its limit: "}),
-      `${some(s.memNow.length)} been at or above 90 % (highest ${s.memMax} %) since ${clock(s.memSince)}.`);
+      `${some(s.memNear.length)} reached 90 % or more ${of} in the last ${s.win.label.replace(" (all)", "")} (highest ${s.memMax} %, first at ${clock(s.memSince)}).`);
   }
   if (s.silent.length) {
     li(icon("unknown"), el("b", {text: "No report: "}),
@@ -315,7 +317,9 @@ function nodeDetail(nd, win) {
     el("span", null, el("b", {text: nd.ncpu == null ? "?" : String(nd.ncpu)}), nd.cpuSrc === "job" ? " CPUs (its job's)" : " CPUs (the node's)"),
     el("span", null, el("b", {text: gb(nd.memTotal) + " GB"}), " memory" + (nd.memSrc !== "job" ? ""
       : nd.memLimit == null ? ", job limit none set" : ", job limit " + gb(nd.memLimit) + " GB")),
-    nd.g ? el("span", null, el("b", {text: nd.g + " GPUs"}), " × " + gb(nd.gpuTotal) + " GB") : el("span", {class: "muted", text: "no GPUs seen"}),
+    // (Intel's GPUs, read by xpu-smi, come with no memory size: their count alone)
+    nd.g ? el("span", null, el("b", {text: nd.g + " GPUs"}), nd.gpuTotal == null ? "" : " × " + gb(nd.gpuTotal) + " GB")
+      : el("span", {class: "muted", text: "no GPUs seen"}),
     nd.oomKills ? el("span", null, "OOM kills ", el("b", {text: String(nd.oomKills)})) : null));
   // node-wide numbers (other users' work too, on a shared node) are sent only where the job's own cgroup cannot be
   // read: then its charts are the node's, said so
@@ -329,7 +333,8 @@ function nodeDetail(nd, win) {
      get: (t) => nd.mem[t], lim: nd.memSrc === "job" && nd.memLimit == null ? null : MEM_NEAR},
   ];
   for (let k = 0; k < nd.g; k++) charts.push({short: `GPU ${k}`, cap: `GPU ${k} · utilisation %`, get: (t) => (nd.fl[t] & B_GUNK ? NA : nd.pg[k * T + t])});
-  for (let k = 0; k < nd.g; k++) charts.push({short: `GPU ${k} memory`, cap: `GPU ${k} · memory, % of ${gb(nd.gpuTotal)} GB`, get: (t) => (nd.fl[t] & B_GUNK ? NA : nd.pm[k * T + t])});
+  // a GPU's memory as a share of its size: only where its size is known (xpu-smi's readings carry none)
+  if (nd.gpuTotal != null) for (let k = 0; k < nd.g; k++) charts.push({short: `GPU ${k} memory`, cap: `GPU ${k} · memory, % of ${gb(nd.gpuTotal)} GB`, get: (t) => (nd.fl[t] & B_GUNK ? NA : nd.pm[k * T + t])});
   const grid = el("div", {class: "smalls"});
   const figs = charts.map((c) => small(nd, c, win));
   figs.forEach((f) => grid.append(f.fig));
@@ -412,6 +417,9 @@ function rawSample(nd) {
   return "{\n" + Object.keys(o).sort().map(line).join(",\n") + "\n}";
 }
 
+/* The ids table's name for its billing words: a job that ended billed, and holds nothing (telemetry._hold_words). */
+function billingLabel(h) { return h.kind === "job" && h.phase === "ended" ? "what it billed" : "what it holds"; }
+
 /* The ids and the ledger's own words, behind a disclosure: for a person who needs them, out of everyone else's way. */
 function idsDetails(h) {
   const row = (k, v) => (v == null || v === "" ? null : el("tr", null, el("th", {text: k}), el("td", {text: String(v)})));
@@ -423,7 +431,7 @@ function idsDetails(h) {
       row("scheduler's job id", h.native),
       row("facility (route)", h.fac),
       row("agent's shell session", h.shell),
-      row("what it holds", h.billing),
+      row(billingLabel(h), h.billing),
       row("its rate", h.rateWhy),
       row("last read by the meter", h.lastRead == null ? null : when(h.lastRead) + (TZ ? " " + TZ : "") + " (" + agoSec(h.lastRead) + ")"),
       row("its walltime", h.walltime ? span(h.walltime) : null),

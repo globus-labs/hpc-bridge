@@ -687,7 +687,7 @@ def _venv_note(venv: str | None, state: str | None) -> str:
         return f" Existing venv {venv}: not checked in time (slow filesystem?); checked again at start."
     if s == "not a venv":
         return (f" {venv} exists and is NOT a venv: hpc-bridge will not replace it, so the start fails — move it "
-                "away, or set HPC_BRIDGE_REMOTE_VENV.")
+                "away, or give venv_dir (another directory) in details=, or set HPC_BRIDGE_REMOTE_VENV.")
     want_py, want_gce = _client_python(), _gce_version()
     if isinstance(s, tuple):
         if s[0] == want_py and (want_gce is None or s[1] == want_gce):

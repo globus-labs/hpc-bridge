@@ -45,7 +45,7 @@ OTHER = "other"   # what an answer outside the lists below is recorded as
 CONNECT_PHASES = frozenset({"needs_account", "provisioning", "needs_facility_details", "proposed_facility_details",
                             "needs_preauth", "needs_login", "choose_route", "busy", "unsupported", "failed", OTHER})
 SHELL_PHASES = frozenset({"complete", "cold_start", "failed", "needs_confirmation", "needs_account", "running",
-                          "env_building", "refused", OTHER})
+                          "env_building", "refused", "no_answer", OTHER})
 STATUSES = frozenset({"up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                       "refused", "busy", "error", OTHER})
 STEPS = frozenset({"plan", "sign-in", "connect", "login", "versions", "scheduler", "allocations", "teardown",

@@ -212,11 +212,14 @@ def estimate(entry: Any, unit: str, *, partition: str | None, nodes: int | None,
     """A block's or a job's cost in `unit`, estimated from the registry's partition (the dry run's; the runner's
     budget check reads hpc-bridge's own terms when it runs): node-hours its nodes × hours; SU its cores × hours × the
     partition's CPU weight (one SU a core-hour where the registry converts billing to SU: Expanse); GPU-hours its GPUs
-    × hours × one GPU's weight over the registry's billing per GPU-hour (Delta), else one. None when not known."""
+    × hours × one GPU's weight over the registry's billing per GPU-hour (Delta), else one — the hours its walltime and
+    the 3 min a facility may bill past it (resources.billed_hours), as the terms count them. None when not known."""
+    from hpc_bridge import resources as res
+
     secs = runs._secs(walltime)
     if secs is None:
         return None
-    h, n = secs / 3600, nodes or 1
+    h, n = res.billed_hours(secs), nodes or 1
     shape = _shape(entry, partition)
     whole = whole if whole is not None else getattr(shape, "kind", None) == "whole_node"
     units = getattr(getattr(entry, "defaults", None), "allocation_units", None)
@@ -929,11 +932,14 @@ def job_price(terms: Any, unit: str, facility: Any) -> runs.Price | None:
     terms' own node-hours where they quote them); SU its cores × hours × the partition's CPU weight (one SU a
     core-hour where the registry converts billing to SU), or the terms' billing units where no factor applies, the
     larger; GPU-hours its GPUs × hours × one GPU's weight over the registry's billing per GPU-hour, or the terms'
-    billing over the same factor, the larger. None when it cannot be said."""
+    billing over the same factor, the larger. The hours are the walltime and the 3 min a facility may bill past it
+    (resources.billed_hours), as the product's own worst case counts them. None when it cannot be said."""
+    from hpc_bridge import resources as res
+
     secs = runs._secs(terms.walltime)
     if not secs:
         return None
-    h, n = secs / 3600, int(terms.nodes or 1)
+    h, n = res.billed_hours(secs), int(terms.nodes or 1)
     shape = None
     with contextlib.suppress(Exception):
         from hpc_bridge import resources

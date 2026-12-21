@@ -28,7 +28,7 @@ facilities:
     accounts: {facility: abc123456, personal: abc123456}
     runs:
       facility: {partition: shared, cores: 1, cap: 0.5 SU}
-      personal: {partition: shared, cores: 1, cap: 0.5 SU, job: {cores: 1, cap: 0.06 SU}}
+      personal: {partition: shared, cores: 1, cap: 0.5 SU, job: {cores: 1, cap: 0.1 SU}}   # 1 core × (3 min + 3)
   delta:
     gpu: true
     accounts: {facility: abcd-delta-gpu, personal: abcd-delta-gpu}
@@ -39,7 +39,7 @@ facilities:
     gpu: true
     accounts: {personal: abcd-dtai-gh}
     runs:
-      personal: {cap: 0.3 GPU-hours}     # 1 GH200 on ghx4: hpc-bridge's terms cost its slice at ~0.30 GPU-hours
+      personal: {cap: 0.3 GPU-hours}     # 1 GH200 on ghx4: hpc-bridge's terms cost its 5-min slice at ~0.16 GPU-hours
   crux:
     ssh_host: my-crux-alias
     accounts: {facility: MyProject, personal: MyProject}

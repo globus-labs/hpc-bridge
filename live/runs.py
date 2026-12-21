@@ -286,7 +286,7 @@ class Price:
     one unit of the cap's (`per_unit`, `Billed.per_unit`), else main's rules, with one GPU's weight (`gpu_weight`)."""
     unit: str
     worst: float
-    node_hours: float      # the terms' max_node_hours (nodes × walltime)
+    node_hours: float      # the terms' max_node_hours (nodes × (walltime + the 3 min charge allowance))
     nodes: int
     per_unit: float | None = None
     gpu_weight: float | None = None
