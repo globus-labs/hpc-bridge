@@ -5,9 +5,10 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
-## 0.1.38 — 2026-12-20 — swarms from Claude Code; a swarm's nodes sampled and shown as a swarm; GPUs nvidia-smi cannot read are unknown; the Aurora swarm findings; the dashboard keeps its view
+Format change: `ShellOutcome.phase` gains `no_answer` (a swarm node's missed answer, `failed` before).
 
 ### Added
+
 - **A sampler on every node of a multi-node job, ended by the scheduler with the job** (#395, the user's direction of
   2026-12-20: the baseline, by default, at every size; vault `Planned/Node telemetry.md` §1c, §7, `Modules/counterpart.md`,
   `jobs.md`, `telemetry.md`, `docs/user/stewards.md`; proof `tests/test_node_samplers.py`,
@@ -29,55 +30,6 @@ installed plugin only when that version changes); git tags mark releases.
   grew: `node_install.MAX_CMD_BYTES` 72 → 83 KiB (the install command with a proxy ~83.4 KB with the xpu-smi reader
   and the counterpart fixes below; ~1.3 KiB to spare at the cap under Linux's 128 KiB argument). Campaign pool blocks
   are one node each and swarms sample every node already; a session's multi-node block is a follow-up.
-- **One way to say which agent calls, across harnesses: swarms from Claude Code** (vault `Planned/Agent swarms.md`
-  §5, `Modules/agents.md`, `display-mod.md`, `Reference/Plugin packaging.md`; proof `tests/test_agent_identity.py`,
-  the display mod's tests; a live headless probe through the plugin, 2026-12-20). Old → new: only Antigravity's
-  `_meta` named an agent, so Claude Code's subagents, which share one server and send no per-agent `_meta`, were one
-  implicit agent — one shell, one spend yes — and `open_swarm` refused Claude Code (`one_agent`) → `agents.resolve`
-  reads, in order, a harness's own `_meta` (Antigravity's keys; Codex's `threadId` / `sessionId`, only beside its
-  `x-codex-turn-metadata`), else a **stamp** of two reserved argument keys a hook writes (`_hpcb_agent`,
-  `_hpcb_root`), else the implicit agent. The server takes the stamp off in its outermost tool-call wrapper, so no
-  tool's schema changes and no tool, journal line or headline sees it; the journal records the agent a call named.
-  The plugin ships the hook (`hooks/agent-stamp.sh` → `hooks/agent_stamp.py`, the standard library under the
-  plugin's own Python, failing open): on every call of the plugin's own tools (never a server merely called
-  `endpoint`), the main thread's included, in every permission mode, it writes the subagent's `agent_id` (`""` on
-  the main thread) and the session, overwriting anything the model typed (where the hook fails, times out or is
-  absent, a stamp the model typed is trusted: guard rails, not security, D13); a stamped `main:…` agent is refused,
-  and a harness's `_meta` root wins over a stamped one. Claude Code's main thread stays the implicit agent
-  (its shell unchanged) with a name, `main:<session>`, on all its calls, so it may coordinate a swarm of its subagents;
-  roles go by that name. Codex's root thread (its `threadId` is its `sessionId`) is the main agent too, so a one-agent
-  Codex session keeps `sessions/default`. Each subagent now has its own shell and busy guard, side by side. A call
-  whose stamp was missed (the hook failed) is the implicit agent and fails closed: it is never counted as a swarm's
-  coordinator or member (a stop on the swarm's own endpoint still lists it, as before), and while a swarm a main
-  thread coordinates is open, it is refused billed starts (`swarm_open`). No
-  `permissionDecision` except in auto mode, which refuses a call a hook changed after its review: there `allow` on
-  every stamped call. In auto mode, when the plugin's hook runs, Claude Code's own review is skipped for all
-  hpc-bridge calls; hpc-bridge's own spend consent and a swarm's confirmation in the user's terminal still apply. The
-  display mod never shows the two keys in a tool row. Adapters for Codex, Antigravity and Hermes are in the script,
-  not wired.
-
-- **A swarm's nodes are sampled, and the node telemetry page shows a swarm as a swarm** (gap 2 of the Aurora scale
-  scenarios, the maintainer's approval of 2026-12-18; vault `Planned/Node telemetry.md` §1b, §4, `Planned/Agent
-  swarms.md` §13, `Modules/counterpart.md`, `telemetry.md`, `dashboard.md`, `swarm_nodes.md`; proof
-  `tests/test_swarm_telemetry.py`, `tests/test_telemetry_node_swarm.py`). Old → new: a running swarm's job was one
-  row, "none of 4 reporting", every node "not sampled: no steward was placed for it", billed at 4 node-hours an hour,
-  beside "nothing idle while billed now"; nothing per node or per worker, no swarm id, nothing while queued → each
-  node's counterpart samples its node (and its job's cgroup where readable) once a period, as a steward does: the same
-  sampler, period, bounds and opt-out (`HPC_BRIDGE_TELEMETRY=0` / `HPC_BRIDGE_STEWARDS=0` on the installing server),
-  pushed once, never resent, into the swarm's own mailbox (the one each counterpart's `started` goes to: no new
-  mailbox, flag or job-script line). hpc-bridge reads it in the telemetry pass (the swarms the process owns), and the
-  tick's read for `started` keeps any sample it takes, so nothing is lost between the two readers; samples are kept
-  keyed to the swarm's job record and the counterpart, with the node's index and host. The page joins each sample to
-  its node by the node's confirmed counterpart (a sample from any other agent is never shown) and shows the swarm: its
-  row "Aurora · capacity · swarm swm-…", "3 of 4 reporting", its rate; "queued: 4 nodes requested" while its job
-  waits; its page a node table (host, the worker holding it, held / free / busy, CPU and memory now, GPU now, flag),
-  a chart row per node, and the flags per node. Billed now is its job's, as for any job; while its job waits, its
-  worst case counts in the summary line's "held against your caps" ("…, a queued swarm's worst case"), once. The
-  sampler never takes the counterpart's own lock on its event loop: an action holding it (a command's start, a
-  reset's kills, a /proc scan) cannot freeze the counterpart's listener, heartbeat and answers.
-- **`status()` with no id lists each swarm itself** (`kind: swarm`: active while open or closing, its nodes counted by
-  state, its job and envelope named), not just its job and envelope. Reach's note of open work (reach off) names
-  each swarm once, and says `status()` lists swarms.
 - **Aurora's Intel GPUs are sampled with xpu-smi, and GPUs that cannot be read are "can't tell" on the page**
   (stream C of the Aurora scale scenarios; vault `Planned/Node telemetry.md` §1, §1a, §4, §7, `Modules/counterpart.md`,
   `telemetry.md`, `dashboard.md`; proof `tests/test_telemetry_node_xpu.py`, `tests/test_telemetry_gpus_unread.py`).
@@ -137,6 +89,7 @@ installed plugin only when that version changes); git tags mark releases.
   is unchanged).
 
 ### Changed
+
 - **Every worst case counts each billed job 3 minutes past its walltime: a facility may bill past it** (the user's
   decision of 2026-12-20: flat, at every facility, never a registry field; vault `Modules/resources.md`, `terms.md`,
   `jobs.md`, `meter.md`, `pool.md`, `handoff.md`, `swarm.md`, `warmth.md`, `batch.md`, `models.md`,
@@ -162,18 +115,9 @@ installed plugin only when that version changes); git tags mark releases.
   live runner's job price counts it too (`live/steward_checks.job_price`), and the example config's Anvil job cap is
   0.1 SU (1 core × 6 min); a local runner cap set at an old figure skips its route (Polaris personal: 0.14 node-hours,
   was 0.09).
-- **The spend yes is the conversation's, for every harness** (the user's ruling of 2026-12-20; vault `Planned/Agent
-  swarms.md` §5, `Modules/agents.md`, `jobs.md`; proof `tests/test_agent_identity.py`, `tests/test_swarm_phase2.py`,
-  `tests/test_swarm_phase2_r1.py`). Old → new: one agent's yes on a block or a budget envelope never covered another
-  agent, even of the same conversation → a yes any agent of a conversation relays covers every agent of it (Claude
-  Code's session, Antigravity's `root_conversation_id`, Codex's `sessionId`: `Agent.consent`, `agents.yes_covers`),
-  so a subagent uses a block the main thread confirmed with no question. An agent of another conversation (a /clear'd
-  session's included: "given before this conversation began"), and the implicit agent, still need their own yes.
-  Shells and busy guards stay per agent. A
-  swarm's spend still comes only from the user's signed `hpc-bridge confirm`, a worker's spend is still refused, and a
-  one-agent session is unchanged.
 
 ### Fixed
+
 - **A swarm's job is never taken as ended, nor its qdel as done, on a scheduler read that failed** (the swarm review of
   2026-12-20, RV1 C1–C3; vault `Planned/Agent swarms.md` §13, `Modules/swarm_sched.md`, `confirm.md`; proof
   `tests/test_swarm_review_rv1.py`, each written failing first against bfab500a, except the guards). Old → new:
@@ -387,6 +331,121 @@ installed plugin only when that version changes); git tags mark releases.
   server has just found keeps its hold). The answer says the job may still appear and that its worst case stays held
   against the caps until then — and so do a later `open_swarm` and `cancel` of that swarm, which had said "nothing of
   it was submitted / bills".
+- **The small findings of the Aurora swarm runs S2b and S3** (2026-12-20; vault `Planned/Agent swarms.md` §13
+  "Phase 7", `Modules/telemetry.md`, `dashboard.md`, `batch.md`, `jobs.md`, `swarm_nodes.md`, `models.md`,
+  `Planned/Node telemetry.md` §3, `Reference/Plugin packaging.md`; proof `tests/test_swarm_findings_20261220.py`,
+  each written failing first). Old → new:
+  - **A finished job said what it "holds"** (a COMPLETED job's page: "holds 2.61 node-hours") → a job the scheduler
+    says ended says what it billed: "billed 2.61 node-hours: charged by the scheduler's accounting", or, never read by
+    the meter (ended by its cancel's own listing before any reading included), "billed up to …: its worst case"; a
+    refused one "billed nothing"; its ids table says "what it billed". A running job, or one ended only by the page's
+    walltime bound (the meter still holds it), still holds.
+  - **`status()` understated envelopes the tick never reads**: it showed the envelope's `spent` / `committed`
+    columns, which only an envelope tick writes, and a swarm's envelope is never ticked — a closed swarm's envelope
+    read "spent 0.0" where `status("swm-…")` said 2.6078, an open one "committed 0" while its job held its worst case →
+    the listing shows `status(id)`'s own figures, read from the envelope's job rows (`jobs.envelope_spend`).
+  - **A node whose answer was missed read phase `failed`** ("No answer from node 0's counterpart within 70 s
+    (TimeoutError) … do not run it again", and the next poll found the command fine; six times under full CPU load)
+    → a new `ShellOutcome` phase, **`no_answer`**: what the command did is unknown, not failed; the notice is
+    unchanged. reach.md says it.
+  - **"Memory peak 92 %" beside an empty flag column**: the overview's column is the window's highest, while the
+    memory flag was judged on the newest minute alone → a holder's memory flag is judged on the same window (a node at
+    or above 90 % of its limit at any minute of it with a memory reading, CPU reading or not — said "reached 90 % or
+    more of its limit in the last 1 h (highest 92 %, first at 14:05)"), so it fires on what the row shows; a peak that is a share of the node's memory (its job
+    sets no limit, so none is near; or its cgroup unread) is marked "node". A node's own flag, beside "Memory now",
+    stays on its newest minute.
+  - **A Windows checkout with `core.autocrlf` broke the hook launchers** (`#!/bin/sh\r`) → `.gitattributes` keeps
+    every `*.sh`, `bin/*` and `hooks/*.py` LF on every OS.
+- **A server handed a dead server's pid never keeps that server's lease, and one server's liveness checks no longer
+  hold the others' ledger writes** (the ledger review of 2026-12-20, RV4 F1 and F3; vault `Modules/ledger.md`,
+  `swarm_nodes.md`, `swarm_sched.md`, `jobs.md`; proof `tests/test_ledger_review_rv4.py`,
+  `tests/test_ledger_review_rv4_r1.py`). Old → new:
+  - F1: a lease matched its holder by host and pid only. A process the OS handed the dead holder's pid (a restarted
+    container replays its pids, under the same hostname) "refreshed" the lease and the row kept the dead process's
+    start, so a third server on the same ledger read the live holder as gone, took its lease once its heartbeat was
+    30 s old, and paused its batch; it also dropped that server's batches from its fairness peers → the holder is
+    host, pid and — when on record — start (`Owner.same_as`), in `take_lease`, `heartbeat`, `reserve`, `take_swarm`
+    and the swarm code's own owner check (`swarm_sched._owner_is_me`). A process handed a dead holder's pid takes the
+    lease (or the swarm) over as any new server does (heartbeat stale, holder gone), recorded as a takeover, and the
+    row names its own start. A holder recorded with the caller's own host and pid but a start it cannot match (an
+    earlier build's start form, a second reading of this process with none) is no other live process: it is taken
+    over once stale, never a lock-out while the process lives.
+  - F3: on macOS `reserve` ran `ps` (0.04-0.4 s) once per live holder inside its write transaction, so several
+    servers on one block config kept the write lock held and a waiting write gave up after 10 s with a bare
+    `sqlite3.OperationalError` that every `except LedgerError` handler let out (a stop failed half-way) → `reserve`
+    reads its holders' liveness before the transaction, and a wait for the write lock given up is `LedgerBusy`, a
+    `LedgerError` saying nothing was written and to call again. A stop's own steps (pausing every batch, retiring
+    the config, closing admission) still fail on it rather than skip a step: nothing is released while a batch still
+    admits, and a stop or teardown whose close of admission met a busy ledger says so (`draining`), never `down`
+    with its envelope still admitting. A swarm submit's task record that met one is written on the next look, before
+    the claim names its task id.
+
+## 0.1.38 — 2026-12-20 — swarms from Claude Code; a swarm's nodes sampled and shown as a swarm; GPUs nvidia-smi cannot read are unknown; the Aurora swarm findings; the dashboard keeps its view
+
+### Added
+- **One way to say which agent calls, across harnesses: swarms from Claude Code** (vault `Planned/Agent swarms.md`
+  §5, `Modules/agents.md`, `display-mod.md`, `Reference/Plugin packaging.md`; proof `tests/test_agent_identity.py`,
+  the display mod's tests; a live headless probe through the plugin, 2026-12-20). Old → new: only Antigravity's
+  `_meta` named an agent, so Claude Code's subagents, which share one server and send no per-agent `_meta`, were one
+  implicit agent — one shell, one spend yes — and `open_swarm` refused Claude Code (`one_agent`) → `agents.resolve`
+  reads, in order, a harness's own `_meta` (Antigravity's keys; Codex's `threadId` / `sessionId`, only beside its
+  `x-codex-turn-metadata`), else a **stamp** of two reserved argument keys a hook writes (`_hpcb_agent`,
+  `_hpcb_root`), else the implicit agent. The server takes the stamp off in its outermost tool-call wrapper, so no
+  tool's schema changes and no tool, journal line or headline sees it; the journal records the agent a call named.
+  The plugin ships the hook (`hooks/agent-stamp.sh` → `hooks/agent_stamp.py`, the standard library under the
+  plugin's own Python, failing open): on every call of the plugin's own tools (never a server merely called
+  `endpoint`), the main thread's included, in every permission mode, it writes the subagent's `agent_id` (`""` on
+  the main thread) and the session, overwriting anything the model typed (where the hook fails, times out or is
+  absent, a stamp the model typed is trusted: guard rails, not security, D13); a stamped `main:…` agent is refused,
+  and a harness's `_meta` root wins over a stamped one. Claude Code's main thread stays the implicit agent
+  (its shell unchanged) with a name, `main:<session>`, on all its calls, so it may coordinate a swarm of its subagents;
+  roles go by that name. Codex's root thread (its `threadId` is its `sessionId`) is the main agent too, so a one-agent
+  Codex session keeps `sessions/default`. Each subagent now has its own shell and busy guard, side by side. A call
+  whose stamp was missed (the hook failed) is the implicit agent and fails closed: it is never counted as a swarm's
+  coordinator or member (a stop on the swarm's own endpoint still lists it, as before), and while a swarm a main
+  thread coordinates is open, it is refused billed starts (`swarm_open`). No
+  `permissionDecision` except in auto mode, which refuses a call a hook changed after its review: there `allow` on
+  every stamped call. In auto mode, when the plugin's hook runs, Claude Code's own review is skipped for all
+  hpc-bridge calls; hpc-bridge's own spend consent and a swarm's confirmation in the user's terminal still apply. The
+  display mod never shows the two keys in a tool row. Adapters for Codex, Antigravity and Hermes are in the script,
+  not wired.
+
+- **A swarm's nodes are sampled, and the node telemetry page shows a swarm as a swarm** (gap 2 of the Aurora scale
+  scenarios, the maintainer's approval of 2026-12-18; vault `Planned/Node telemetry.md` §1b, §4, `Planned/Agent
+  swarms.md` §13, `Modules/counterpart.md`, `telemetry.md`, `dashboard.md`, `swarm_nodes.md`; proof
+  `tests/test_swarm_telemetry.py`, `tests/test_telemetry_node_swarm.py`). Old → new: a running swarm's job was one
+  row, "none of 4 reporting", every node "not sampled: no steward was placed for it", billed at 4 node-hours an hour,
+  beside "nothing idle while billed now"; nothing per node or per worker, no swarm id, nothing while queued → each
+  node's counterpart samples its node (and its job's cgroup where readable) once a period, as a steward does: the same
+  sampler, period, bounds and opt-out (`HPC_BRIDGE_TELEMETRY=0` / `HPC_BRIDGE_STEWARDS=0` on the installing server),
+  pushed once, never resent, into the swarm's own mailbox (the one each counterpart's `started` goes to: no new
+  mailbox, flag or job-script line). hpc-bridge reads it in the telemetry pass (the swarms the process owns), and the
+  tick's read for `started` keeps any sample it takes, so nothing is lost between the two readers; samples are kept
+  keyed to the swarm's job record and the counterpart, with the node's index and host. The page joins each sample to
+  its node by the node's confirmed counterpart (a sample from any other agent is never shown) and shows the swarm: its
+  row "Aurora · capacity · swarm swm-…", "3 of 4 reporting", its rate; "queued: 4 nodes requested" while its job
+  waits; its page a node table (host, the worker holding it, held / free / busy, CPU and memory now, GPU now, flag),
+  a chart row per node, and the flags per node. Billed now is its job's, as for any job; while its job waits, its
+  worst case counts in the summary line's "held against your caps" ("…, a queued swarm's worst case"), once. The
+  sampler never takes the counterpart's own lock on its event loop: an action holding it (a command's start, a
+  reset's kills, a /proc scan) cannot freeze the counterpart's listener, heartbeat and answers.
+- **`status()` with no id lists each swarm itself** (`kind: swarm`: active while open or closing, its nodes counted by
+  state, its job and envelope named), not just its job and envelope. Reach's note of open work (reach off) names
+  each swarm once, and says `status()` lists swarms.
+
+### Changed
+- **The spend yes is the conversation's, for every harness** (the user's ruling of 2026-12-20; vault `Planned/Agent
+  swarms.md` §5, `Modules/agents.md`, `jobs.md`; proof `tests/test_agent_identity.py`, `tests/test_swarm_phase2.py`,
+  `tests/test_swarm_phase2_r1.py`). Old → new: one agent's yes on a block or a budget envelope never covered another
+  agent, even of the same conversation → a yes any agent of a conversation relays covers every agent of it (Claude
+  Code's session, Antigravity's `root_conversation_id`, Codex's `sessionId`: `Agent.consent`, `agents.yes_covers`),
+  so a subagent uses a block the main thread confirmed with no question. An agent of another conversation (a /clear'd
+  session's included: "given before this conversation began"), and the implicit agent, still need their own yes.
+  Shells and busy guards stay per agent. A
+  swarm's spend still comes only from the user's signed `hpc-bridge confirm`, a worker's spend is still refused, and a
+  one-agent session is unchanged.
+
+### Fixed
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node
   telemetry.md` §1, §3, §7). Old → new: the sampler asked only `nvidia-smi`, so a node with GPUs and none of it —
   Aurora's six Intel GPUs a node — read "no GPUs", and "CPU idle while billed" took them for quiet: a job keeping its
@@ -443,31 +502,6 @@ installed plugin only when that version changes); git tags mark releases.
     agents share, `assign_node`, `run_shell(node=…)`, `cancel("hnd-…")`, a released node bills until the swarm ends,
     the user's own confirmation, the deadline from that sign-in with the queue wait, the dead-man switch, other billed
     paths refused.
-- **The small findings of the Aurora swarm runs S2b and S3** (2026-12-20; vault `Planned/Agent swarms.md` §13
-  "Phase 7", `Modules/telemetry.md`, `dashboard.md`, `batch.md`, `jobs.md`, `swarm_nodes.md`, `models.md`,
-  `Planned/Node telemetry.md` §3, `Reference/Plugin packaging.md`; proof `tests/test_swarm_findings_20261220.py`,
-  each written failing first). Old → new:
-  - **A finished job said what it "holds"** (a COMPLETED job's page: "holds 2.61 node-hours") → a job the scheduler
-    says ended says what it billed: "billed 2.61 node-hours: charged by the scheduler's accounting", or, never read by
-    the meter (ended by its cancel's own listing before any reading included), "billed up to …: its worst case"; a
-    refused one "billed nothing"; its ids table says "what it billed". A running job, or one ended only by the page's
-    walltime bound (the meter still holds it), still holds.
-  - **`status()` understated envelopes the tick never reads**: it showed the envelope's `spent` / `committed`
-    columns, which only an envelope tick writes, and a swarm's envelope is never ticked — a closed swarm's envelope
-    read "spent 0.0" where `status("swm-…")` said 2.6078, an open one "committed 0" while its job held its worst case →
-    the listing shows `status(id)`'s own figures, read from the envelope's job rows (`jobs.envelope_spend`).
-  - **A node whose answer was missed read phase `failed`** ("No answer from node 0's counterpart within 70 s
-    (TimeoutError) … do not run it again", and the next poll found the command fine; six times under full CPU load)
-    → a new `ShellOutcome` phase, **`no_answer`**: what the command did is unknown, not failed; the notice is
-    unchanged. reach.md says it.
-  - **"Memory peak 92 %" beside an empty flag column**: the overview's column is the window's highest, while the
-    memory flag was judged on the newest minute alone → a holder's memory flag is judged on the same window (a node at
-    or above 90 % of its limit at any minute of it with a memory reading, CPU reading or not — said "reached 90 % or
-    more of its limit in the last 1 h (highest 92 %, first at 14:05)"), so it fires on what the row shows; a peak that is a share of the node's memory (its job
-    sets no limit, so none is near; or its cgroup unread) is marked "node". A node's own flag, beside "Memory now",
-    stays on its newest minute.
-  - **A Windows checkout with `core.autocrlf` broke the hook launchers** (`#!/bin/sh\r`) → `.gitattributes` keeps
-    every `*.sh`, `bin/*` and `hooks/*.py` LF on every OS.
 - **The served dashboard keeps its view when it refreshes** (the maintainer's report: "when it updates, it closes the
   open view for a job"; vault `Modules/dashboard.md`; proof `tests/test_dashboard_keep_view.py`). Old → new: the
   page's `<meta>` refresh reloaded the URL first loaded, dropping the hash that holds the job open, its node and
@@ -475,33 +509,10 @@ installed plugin only when that version changes); git tags mark releases.
   keeps the hash, and puts back the scroll of the page and of the job's page and any disclosure open
   (sessionStorage); it waits until you have been still for 3 s, never mid-click. A job gone from the page opens
   nothing; with JavaScript off a `<noscript>` refresh reloads as before; the written file never reloads.
-- **A server handed a dead server's pid never keeps that server's lease, and one server's liveness checks no longer
-  hold the others' ledger writes** (the ledger review of 2026-12-20, RV4 F1 and F3; vault `Modules/ledger.md`,
-  `swarm_nodes.md`, `swarm_sched.md`, `jobs.md`; proof `tests/test_ledger_review_rv4.py`,
-  `tests/test_ledger_review_rv4_r1.py`). Old → new:
-  - F1: a lease matched its holder by host and pid only. A process the OS handed the dead holder's pid (a restarted
-    container replays its pids, under the same hostname) "refreshed" the lease and the row kept the dead process's
-    start, so a third server on the same ledger read the live holder as gone, took its lease once its heartbeat was
-    30 s old, and paused its batch; it also dropped that server's batches from its fairness peers → the holder is
-    host, pid and — when on record — start (`Owner.same_as`), in `take_lease`, `heartbeat`, `reserve`, `take_swarm`
-    and the swarm code's own owner check (`swarm_sched._owner_is_me`). A process handed a dead holder's pid takes the
-    lease (or the swarm) over as any new server does (heartbeat stale, holder gone), recorded as a takeover, and the
-    row names its own start. A holder recorded with the caller's own host and pid but a start it cannot match (an
-    earlier build's start form, a second reading of this process with none) is no other live process: it is taken
-    over once stale, never a lock-out while the process lives.
-  - F3: on macOS `reserve` ran `ps` (0.04-0.4 s) once per live holder inside its write transaction, so several
-    servers on one block config kept the write lock held and a waiting write gave up after 10 s with a bare
-    `sqlite3.OperationalError` that every `except LedgerError` handler let out (a stop failed half-way) → `reserve`
-    reads its holders' liveness before the transaction, and a wait for the write lock given up is `LedgerBusy`, a
-    `LedgerError` saying nothing was written and to call again. A stop's own steps (pausing every batch, retiring
-    the config, closing admission) still fail on it rather than skip a step: nothing is released while a batch still
-    admits, and a stop or teardown whose close of admission met a busy ledger says so (`draining`), never `down`
-    with its envelope still admitting. A swarm submit's task record that met one is written on the next look, before
-    the claim names its task id.
 
 Ledger: `job` gains `node_gpus`, `swarm` gains `read_at` (added on open; nothing migrates). The swarm's terms gain two
 fields (`deadline_counts`, `start_up`): a swarm asked for before this signs terms without them, and is confirmed as it
-was asked. `ShellOutcome.phase` gains `no_answer` (a swarm node's missed answer, `failed` before).
+was asked.
 
 ## 0.1.37 — 2026-12-17 — the Academy consent is optional; a truthful, legible dashboard; catch-up on connect; steward hardening; job-state fixes
 
