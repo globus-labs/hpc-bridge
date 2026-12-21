@@ -259,7 +259,7 @@ async def test_a_lead_whose_exchange_stays_unreachable_gives_up_at_its_dead_man_
         await _until(lambda: run.proc.poll() is not None, s=40, what="the lead never gave up")
         took = time.monotonic() - t0
         assert run.proc.returncode == 1 and "the swarm role stops: ClientConnectorError" in run.text(), run.tail()
-        assert 2.5 <= took < 30, took
+        assert 2.0 <= took < 30, took   # it gives up a wait (REOPEN_S) early rather than try at the deadline
     finally:
         await run.close()
 
@@ -334,6 +334,43 @@ async def test_no_registration_try_starts_past_the_deadline_the_floor_of_tries_i
         took = time.monotonic() - t0
         assert took < 3.0 + 4.0, f"tries went on past the deadline: {took:.1f} s, {ex.posts} registrations"
         assert ex.posts == 1 and "registration try" not in run.text(), run.tail()
+    finally:
+        await run.close()
+        await ex.stop()
+
+
+class FastThenStall(CuttingExchange):
+    """POST /mailbox: the first answered 503 at once, every later one held `stall_s` (then 503)."""
+
+    def __init__(self, stall_s: float) -> None:
+        super().__init__()
+        self.stall_s, self.posts = stall_s, []
+
+    def middlewares(self) -> tuple[list, list]:
+        @web.middleware
+        async def mw(request: web.Request, handler):
+            if request.path == "/mailbox" and request.method == "POST":
+                self.posts.append(time.time())
+                if len(self.posts) > 1:
+                    await asyncio.sleep(self.stall_s)
+                return web.Response(status=503, text="made-up refusal")
+            return await handler(request)
+
+        return [mw], []
+
+
+async def test_no_try_starts_at_the_deadline_a_wait_into_it_gives_up_instead(tmp_path):
+    """Review round 3, C2-r3: the wait before the next try was cut to the time left, so that try started AT the
+    deadline and ran its whole REGISTER_S (lowered to 5 s) past it. A node now gives up rather than wait into it."""
+    ex = FastThenStall(stall_s=30.0)
+    url = await ex.start()
+    deadline = time.time() + 2.5
+    run = Run(tmp_path, url, deadline=deadline, lower={"REGISTER_S = 60.0 ": "REGISTER_S = 5.0 "})
+    try:
+        await _until(lambda: run.proc.poll() is not None, s=40, what="the node never gave up")
+        rel = [round(p - deadline, 2) for p in ex.posts]
+        assert ex.posts and all(p < deadline for p in ex.posts), f"a try started at or past the deadline: {rel}"
+        assert time.time() < deadline + 5.0 + 3.0   # at most the try under way before it (its REGISTER_S)
     finally:
         await run.close()
         await ex.stop()
@@ -540,27 +577,6 @@ async def test_the_guard_never_reopens_a_refused_credential_a_gone_mailbox_or_a_
     T = install([aiohttp.ConnectionTimeoutError("made-up")])
     with pytest.raises(aiohttp.ConnectionTimeoutError):   # the caller's own timeout: its listen is its own
         await asyncio.wait_for(T.listen(me, 30.0).__anext__(), 5)   # type: ignore[arg-type]
-
-
-def test_an_https_node_proxy_is_refused_with_the_reason():
-    """Review round 2: aiohttp (the node agent's client) ignores an HTTPS proxy set in its environment and connects
-    direct — so with an https:// node_proxy every node waited out its dead-man time for an exchange it could not reach
-    (on main it failed in seconds). Refused where it comes in, the facility details, saying what to give instead."""
-    from pydantic import ValidationError
-
-    from hpc_bridge.models import FacilityDetails, validate_node_proxy
-
-    for v in ("https://proxy.example.invalid:3128", "HTTPS://proxy.example.invalid:3128"):
-        try:
-            validate_node_proxy(v)
-        except ValueError as exc:
-            assert "https:// proxy is not supported" in str(exc) and "http://host:port" in str(exc), exc
-        else:
-            raise AssertionError(f"{v} was accepted")
-        with pytest.raises(ValidationError, match="https:// proxy is not supported"):
-            FacilityDetails(ssh_host="h", interface="i", scheduler="pbs", partition="p", scratch_root="$HOME/x",
-                            node_proxy=v)
-    assert validate_node_proxy("http://proxy.example.invalid:3128") == "http://proxy.example.invalid:3128"
 
 
 def test_a_refused_certificate_never_passes_a_dropped_connection_may():

@@ -2549,12 +2549,12 @@ async def register(factory: Any, agent: Any, name: str, *, tries: int = 1,
                     pass
         except (OSError, asyncio.TimeoutError, aiohttp.ClientError) as exc:  # noqa: UP041 - the node's Python: 3.10
             left = None if until is None else until - time.monotonic()
-            if (left is not None and left <= 0) or (n >= tries and (left is None or not transient(exc))):
-                raise   # past `until` no new try starts, the floor of tries included
+            wait = min(2.0 * n, REOPEN_S)
+            if (left is not None and left <= wait) or (n >= tries and (left is None or not transient(exc))):
+                raise   # no try starts at or past `until`, the floor of tries included
             log.warning("registration try %d%s did not reach the exchange (%s): trying again%s", n,
                         f" of {tries}" if n <= tries else "", why(exc), "" if left is None else f" ({left:.0f} s left)")
-            wait = min(2.0 * n, REOPEN_S)
-            await asyncio.sleep(wait if left is None else max(0.0, min(wait, left)))
+            await asyncio.sleep(wait)
 
 
 def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1, until: float | None = None,
@@ -2583,11 +2583,11 @@ def run_agent(factory: Any, agent: Any, name: str, *, tries: int = 1, until: flo
                     return
                 except Exception as exc:
                     left = None if until is None else until - time.monotonic()
-                    if left is None or left <= 0 or rt._started_event.is_set() or not transient(exc):
-                        raise
+                    if left is None or left <= REOPEN_S or rt._started_event.is_set() or not transient(exc):
+                        raise   # no start begins at or past `until`
                     log.warning("its start did not reach the exchange (%s): trying again (%.0f s left)", why(exc),
                                 left)
-                    await asyncio.sleep(min(REOPEN_S, left))
+                    await asyncio.sleep(REOPEN_S)
         finally:
             if ended is not None:
                 ended()

@@ -83,20 +83,23 @@ installed plugin only when that version changes); git tags mark releases.
   reason that may pass (`transient`: a connection refused, lost or timed out, a 429 or a 5xx; `guard_listen(reopen=
   True)`, the swarm role's only). A credential refused (401, 403), a certificate refused or a mailbox gone (404)
   still ends it (a certificate refused now ends a running swarm too: a wrong certificate served for minutes during a
-  deploy is not waited out); an `https://` `node_proxy` is refused (`models.validate_node_proxy`: the node agent's
-  client ignores an HTTPS proxy, so its nodes would wait out the dead-man time unreachable); the steward and hpc-bridge's own client are unchanged. Once its dead-man switch (or deadline,
-  or `end`) has stopped it, the lead ends within `SHUTDOWN_S` (20 s) even with the exchange down. The node program
-  grew: the login install command's spare-room cap (`node_install.MAX_CMD_BYTES`) 72 → 76 KiB (~75.1 KB with a proxy;
-  one Linux argument still has ~11 KiB to spare).
-- **A swarm node's commands never outlive its counterpart** (finding 2; proof `tests/test_counterpart_exchange_blips.py`).
-  Old → new: a Runtime that ended any way but its own stop (a refused credential, a mailbox gone, a loop that raised)
-  left the node's commands running in their own sessions, with no lease, no counterpart and no trace → its end is the
-  dead-man switch's, at once (`Node.stop_now`): its commands, and what they detached, killed.
+  deploy is not waited out); the steward and hpc-bridge's own client are unchanged. A new `node_proxy` is `http://`
+  only (`models.node_proxy_problem`, at details= and the registry's ingest): the node agent's client ignores an HTTPS
+  proxy, so its nodes would wait out the dead-man time unreachable. A record an earlier plugin stored with an
+  `https://` one is still read (a stop reaches its block); a cached facilities.json config is served without it,
+  saying so. Once its dead-man switch (or deadline, or `end`) has stopped it, the lead ends within `SHUTDOWN_S` (20 s)
+  even with the exchange down. The node program grew: the login install command's spare-room cap
+  (`node_install.MAX_CMD_BYTES`) 72 → 76 KiB (~75.2 KB with a proxy; one Linux argument still has ~11 KiB to spare).
+- **A swarm node's commands never outlive its counterpart** (finding 2; proof
+  `tests/test_counterpart_exchange_blips.py`). Old → new: a Runtime that ended any way but its own stop (a refused
+  credential, a mailbox gone, a loop that raised) left the node's commands running in their own sessions, with no
+  lease, no counterpart and no trace → its end is the dead-man switch's, at once (`Node.stop_now`): its commands, and
+  what they detached, killed.
 - **The swarm node's shell, hardened** (findings 3–7; proof `tests/test_counterpart_node_review.py`, also run in the
   Linux node image). Old → new: a command's `set -x` traced the wrapper's env-saving loop into its own output — every
   exported variable's name and value, burying the command's output — and `set -a` saved the wrapper's `__hpcb_rc` into
-  the session → the persist step runs in a known shell state (`set +xeuaC`, IFS, nocasematch), as run_shell's does;
-  on PBS's ssh-launched nodes every command started with HUP, INT and QUIT ignored (`nohup … &`) → the counterpart
+  the session → the persist step runs in a known shell state (`set +xeuaC`, IFS, nocasematch), as run_shell's does; on
+  PBS's ssh-launched nodes every command started with HUP, INT and QUIT ignored (`nohup … &`) → the counterpart
   catches them with a handler that does nothing (`catch_hangups`), so its commands start with the defaults; a reset's
   answer counted the processes it had just killed as work left (2–12 of 40), so a give-back read `left` → the count
   settles first (`SETTLE_S`, 2 s at most); a run the node could not start (home full, fork failing) raised out of

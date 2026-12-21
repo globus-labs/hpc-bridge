@@ -95,7 +95,7 @@ def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
 # ample) must stay under Linux's 128 KiB for one argument (MAX_ARG_STRLEN): 76 KiB gives ~101 + 16 = ~117 KiB, ~11 KiB
 # to spare (tests/test_node_roles.py checks both). It was 64 KiB until steward hardening's review round 1, whose venv
 # switch and pinned imports took the login command with a proxy to ~66.2 KB; 72 KiB until RV2's counterpart fixes
-# (2026-12-20: the swarm role's outage tolerance) took it to ~75.1 KB. (A compute node's command, python=True, goes as
+# (2026-12-20: the swarm role's outage tolerance) took it to ~75.2 KB. (A compute node's command, python=True, goes as
 # a function task's argument, counterpart.lay_down, written to a file: no argument limit applies to it.)
 MAX_CMD_BYTES = 76 * 1024
 # the facility home's counterpart.py's sha256 into `h` (GNU sha256sum, else BSD shasum; empty when there is none)

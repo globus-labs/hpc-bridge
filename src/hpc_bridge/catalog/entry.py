@@ -18,6 +18,7 @@ from ..models import (
     PartitionShape,
     RouteName,
     RouteSummary,
+    node_proxy_problem,
     validate_host,
     validate_node_proxy,
 )
@@ -921,6 +922,19 @@ def allocation_units_raw_problems(row: Any) -> list[str]:
             problems.append(f"{label}.allocation_units = {shown(defaults['allocation_units'])} is not usable "
                             f"({why})"[:300])
     return problems
+
+
+def node_proxy_raw_problems(row: Any) -> list[str]:
+    """The curator's check of a seed row's node_proxy — its own compute's and its `personal:` block's
+    (`models.node_proxy_problem`: http:// only): a registry entry enters at ingest; the client reads either form."""
+    if not isinstance(row, dict):
+        return []
+    blocks = [("compute", row.get("compute"))]
+    if isinstance(row.get("personal"), dict):
+        blocks.append(("personal.compute", row["personal"].get("compute")))
+    return [f"{where}.{why}" for where, block in blocks
+            if isinstance(block, dict) and isinstance(block.get("node_proxy"), str)
+            and (why := node_proxy_problem(block["node_proxy"]))]
 
 
 def quick_partition_raw_problems(row: Any) -> list[str]:
