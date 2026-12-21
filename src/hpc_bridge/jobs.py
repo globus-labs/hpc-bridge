@@ -1798,16 +1798,40 @@ def job_info(j: dict[str, Any], app: AppCtx | None = None) -> JobInfo:
                    env=env_mod.info_of_record(app, batch.env_rec(j)))
 
 
-def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None) -> EnvelopeInfo:
-    led = _ledger(app)
-    jobs = [j for j in led.jobs(envelope_id=e["id"]) if j.get("state") != "refused"]
-    held = sum(job_hold(j) for j in jobs) + float(e.get("unledgered_hold") or 0.0)
-    # marked again as it is shown, before the exclusions apply: a block the session learnt of after the last reading (a
-    # probe since, an earlier server's record) is named as hpc-bridge's, never as a job to exclude, and stays counted
-    un = _less_excluded(_mark_session_blocks(app, json.loads(e.get("unledgered") or "[]")),
-                        set(json.loads(e.get("excluded") or "[]")))
-    spent = sum(float(j.get("charged") or 0) for j in jobs) + sum(
+def _envelope_rows(app: AppCtx, e: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Envelope `e`'s jobs (less the refused) and the jobs hpc-bridge did not start that its last reading counted,
+    less the user's exclusions — marked again as they are shown, before the exclusions apply: a block the session
+    learnt of after the last reading (a probe since, an earlier server's record) is named as hpc-bridge's, never as a
+    job to exclude, and stays counted."""
+    rows = [j for j in _ledger(app).jobs(envelope_id=e["id"]) if j.get("state") != "refused"]
+    un = json.loads(e.get("unledgered") or "[]")
+    if un:
+        un = _less_excluded(_mark_session_blocks(app, un), set(json.loads(e.get("excluded") or "[]")))
+    return rows, un
+
+
+def _spend_of(e: dict[str, Any], rows: list[dict[str, Any]], un: list[dict[str, Any]]) -> tuple[float, float]:
+    """(spent, held) of envelope `e`, from its job rows `rows` and the counted jobs `un` (`_envelope_rows`): what they
+    charged, and what it holds — each job's `job_hold` plus the counted jobs' last hold. Committed is the difference."""
+    held = sum(job_hold(j) for j in rows) + float(e.get("unledgered_hold") or 0.0)
+    spent = sum(float(j.get("charged") or 0) for j in rows) + sum(
         float(u.get("charged") or 0) for u in _counted(un, e.get("unit") or UNIT))
+    return spent, held
+
+
+def envelope_spend(app: AppCtx, e: dict[str, Any]) -> tuple[float, float]:
+    """What envelope `e` has spent and still commits, in its unit — `status(id)`'s figures (`envelope_info`), read from
+    its job rows (what each charged, and its `job_hold` past that) and the jobs its last reading counted, never from
+    the envelope's `spent` / `committed` columns, which only an envelope tick writes: a swarm's loop meters its job's
+    row alone, so the listing that read them said a closed swarm's envelope had spent 0.0 (the Aurora S3 run,
+    2026-12-20). Read by `status()` with no id (batch.listing), so the listing never says less than `status(id)`."""
+    spent, held = _spend_of(e, *_envelope_rows(app, e))
+    return round(spent, 4), round(held - spent, 4)
+
+
+def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None) -> EnvelopeInfo:
+    jobs, un = _envelope_rows(app, e)
+    spent, held = _spend_of(e, jobs, un)
     cap = float(e["cap"])
     return EnvelopeInfo(
         envelope_id=e["id"], state=state or e["state"], facility=e.get("facility"), account=e.get("account"),  # type: ignore[arg-type]

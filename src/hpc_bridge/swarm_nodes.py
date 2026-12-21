@@ -261,7 +261,9 @@ def _outcome(got: dict[str, Any], handle: str) -> ShellOutcome:
 
 def _no_answer(led: Ledger, row: dict[str, Any], node: dict[str, Any], handle: str, bound: float, exc: Exception, *,
                ticket: Any = None) -> ShellOutcome:
-    """A node call that got no answer, saying only what is known. With a ticket the command started there: poll it,
+    """A node call that got no answer, saying only what is known: phase `no_answer` — the answer was missed and what
+    the command did is unknown, never `failed` (the Aurora runs S1–S3: six polls under full CPU load went unanswered
+    for 70 s, and the next poll found each command fine). With a ticket the command started there: poll it,
     never run it again. Without one it may or may not have run (a send can arrive while its answer is lost, a lost
     node's included): the same command again on this node is the same request, run once — anywhere else it could run
     twice. Its swarm closing or closed: nothing more runs there (a resend would be refused; a poll of a command that
@@ -273,7 +275,7 @@ def _no_answer(led: Ledger, row: dict[str, Any], node: dict[str, Any], handle: s
     n = next((x for x in led.swarm_nodes(sid) if x["idx"] == idx), node)
     said = f"No answer from node {idx}'s counterpart within {bound:g} s ({str(exc) or type(exc).__name__})."
     if now_row["state"] in ("closing", "closed"):
-        return ShellOutcome(phase="failed", block_state="warm", notice=(
+        return ShellOutcome(phase="no_answer", block_state="warm", notice=(
             f"{said} Its swarm is {now_row['state']} ({now_row.get('close_reason') or 'ending'}): its job has ended or "
             f"is ending, and nothing more runs there. status(\"{sid}\") shows the swarm."))
     if n.get("state") == "lost":
@@ -287,7 +289,7 @@ def _no_answer(led: Ledger, row: dict[str, Any], node: dict[str, Any], handle: s
     else:
         then = (" The command may or may not have run: the same command sent again to this node is the same request "
                 "and runs once; anywhere else it could run twice.")
-    return ShellOutcome(phase="failed", block_state="warm",
+    return ShellOutcome(phase="no_answer", block_state="warm",
                         notice=f"{said}{known}{then} status(\"{sid}\") shows the swarm.")
 
 

@@ -3069,17 +3069,21 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             created_at=_iso(float(b["created_at"])) or "", tasks=sum(c.values()), counts=counts,
             command=_preview(b.get("command")), stale=_batch_stale(app, led, b, now) if active else None,
             env=env_mod.label(env_rec(b)))))
+    from .jobs import envelope_spend  # (jobs imports this module)
+
     envs = {e["id"]: e for e in led.envelopes()}
     for e in envs.values():
         active = e["state"] in _ACTIVE_ENVELOPE
         why = [w for w in (
             f"its deadline passed {_ago(now - float(e['deadline']))} ago" if float(e["deadline"]) < now else None,
             _reading_stale(e.get("metered_at"), now)) if w] if active else []
+        # status(id)'s own figures, from its job rows — never the columns only an envelope tick writes (a swarm's
+        # envelope is never ticked: its listing read "spent 0.0" after its job charged 2.6, the Aurora S3 run)
+        spent, committed = envelope_spend(app, e)
         out.append((float(e["created_at"]), LedgerEntry(
             id=e["id"], kind="envelope", facility=e.get("facility"), state=str(e["state"]), active=active,
-            created_at=_iso(float(e["created_at"])) or "", spent=round(float(e.get("spent") or 0.0), 4),
-            committed=round(float(e.get("committed") or 0.0), 4), cap=float(e["cap"]), unit=e.get("unit"),
-            stale="; ".join(why) or None)))
+            created_at=_iso(float(e["created_at"])) or "", spent=spent, committed=committed, cap=float(e["cap"]),
+            unit=e.get("unit"), stale="; ".join(why) or None)))
     for cp in led.campaigns():
         cc = led.campaign_counts(cp["id"])
         held_c = sum(cc.get(k, 0) for k in HOLDING)

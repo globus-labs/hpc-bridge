@@ -1332,7 +1332,7 @@ async def test_a_command_whose_answer_was_lost_runs_once_when_retried(tmp_path, 
     m = tmp_path / "ran"
     w.exchange.lose_answer.add(w.exchange.by_node(got.node.node).id)
     first = await _on(w, W1, got.handle, f"echo once >> {m}")
-    assert first.phase == "failed" and "answer" in (first.notice or ""), first   # it may have run: never says not
+    assert first.phase == "no_answer" and "answer" in (first.notice or ""), first   # it may have run: never says not
     retry = await _on(w, W1, got.handle, f"echo once >> {m}")
     assert retry.phase in ("complete", "running"), retry
     assert _settle(lambda: m.exists()) and m.read_text().count("once") == 1   # the ledger's request id, deduped
@@ -1385,7 +1385,7 @@ async def test_a_silent_counterpart_is_a_bounded_failure_and_its_node_reads_lost
     w.exchange.dead.add(w.exchange.by_node(got.node.node).id)
     t0 = time.monotonic()
     out = await _on(w, W1, got.handle, "hostname")
-    assert out.phase == "failed" and "answer" in (out.notice or ""), out
+    assert out.phase == "no_answer" and "answer" in (out.notice or ""), out
     assert swarm_sched.CALL_TIMEOUT_S <= time.monotonic() - t0 < 5            # the fake waits out the bound
     w.clock.advance(swarm_nodes.SILENT_S + 1)                                  # past 3 missed renewals
     w.exchange.tick()

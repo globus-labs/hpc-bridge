@@ -62,7 +62,7 @@ function jobTable(sums, win) {
   const th = (t, cls, title) => el("th", {class: cls || null, text: t, title: title || null});
   return el("table", {class: "t jobs"},
     el("thead", null, el("tr", null, th("Where"), th("Nodes"), th("State"), th("Since" + (TZ ? " (" + TZ + ")" : "")),
-      th("Rate", "r"), th("CPU now", "r"), th("GPU now", "r"), th("Memory peak", "r", "the highest in the window"),
+      th("Rate", "r"), th("CPU now", "r"), th("GPU now", "r"), th("Memory peak", "r", "the highest in the window: 90 % of its limit or more is flagged"),
       th("Flag"), th("Last " + win.label.replace(" (all)", ""), "strip"))), tb);
 }
 
@@ -88,7 +88,7 @@ function jobRow(s, win) {
     cell("r num", h.live ? rateWords(h) : "–"),
     cell("r num", pct(now.cpu) || "–", range(now.cpu), now.cpu && h.cpuNode ? el("span", {class: "muted small", text: " node", title: "node-wide: the job's own cgroup could not be read"}) : null),
     cell("r num", ...gpu),
-    cell("r num", now.memPeak == null ? "–" : Math.round(now.memPeak) + " %", now.memPeak != null && h.memNode ? el("span", {class: "muted small", text: " node"}) : null),
+    cell("r num", now.memPeak == null ? "–" : Math.round(now.memPeak) + " %", now.memPeakNode ? el("span", {class: "muted small", text: " node", title: now.memPeakNode}) : null),
     cell("flag", flag || ""),
     cell("strip", strip));
   return tr;

@@ -511,8 +511,21 @@ def flags_of(h: Holding, now: float) -> list[Flag]:
     return out
 
 
-def _hold_words(hold: float, unit: str, metered: bool) -> str:
-    """(When the meter last read it is the page's `lastRead`, said in the reader's own time.)"""
+def _hold_words(j: Mapping[str, Any], unit: str, *, ended: bool) -> str:
+    """What ledger job `j` holds against its envelope (`ledger.job_hold`, the figure `status` reads), in words — or,
+    `ended` (the page's phase "ended": the scheduler says it ended), what it BILLED: a finished job holds nothing (the
+    Aurora S3 run, 2026-12-20: a COMPLETED job read "holds 2.61 node-hours"). Read by the meter: what it charged by the
+    scheduler's accounting (and what it may still bill, if any is left); never read: up to its worst case. (When the
+    meter last read it is the page's `lastRead`, said in the reader's own time.)"""
+    hold = job_hold(dict(j))
+    metered = (j.get("meter_source") or "none") != "none"
+    if ended:
+        if not metered:
+            return f"billed up to {_num(hold)} {unit}: its worst case, until the meter reads the scheduler's accounting"
+        charged = float(j.get("charged") or 0.0)
+        more = hold - charged
+        return f"billed {_num(charged)} {unit}: charged by the scheduler's accounting" + (
+            f", and up to {_num(more)} more until it is read again" if more > 0 else "")
     if metered:
         return f"holds {_num(hold)} {unit}: charged and committed by the scheduler's accounting"
     return f"holds {_num(hold)} {unit}: its worst case, until the meter reads the scheduler's accounting"
@@ -647,7 +660,6 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
         j = led.job(ref) or {}
         e = led.envelope(str(j.get("envelope_id"))) if j.get("envelope_id") else None
         unit = str(j.get("unit") or (e or {}).get("unit") or "units")
-        metered = (j.get("meter_source") or "none") != "none"
         per_task = float(j["rate"]) if isinstance(j.get("rate"), int | float) and j["rate"] > 0 else None
         n_tasks, why = _tasks_now(j)
         rate = None if per_task is None else per_task * n_tasks
@@ -660,6 +672,8 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
         seen, seen_by = page_seen_at(j) if j else (None, "")
         # the ledger says it runs, yet nothing ever saw it running — no reading, no adoption's read: unknown
         unread = state == "running" and seen is None and ran_out is None
+        phase = ("unconfirmed" if ran_out is not None else "unread" if unread
+                 else "running" if state == "running" else "ended" if state in JOB_ENDED else "queued")
         return {"unit": unit, "rate": rate, "per_task": per_task,
                 "per_node": None if per_task is None else per_task / max(1, int(j.get("nodes") or 1)),
                 "rate_words": "" if rate is None else (f"{_num(rate)} {unit} an hour now" + (
@@ -672,12 +686,11 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
                 "live": state == "running" and ran_out is None and not unread,
                 "ended": state in JOB_ENDED,
                 "state": " · ".join(str(x) for x in (j.get("state"), j.get("sched_state")) if x),
-                "billing": _hold_words(job_hold(j), unit, metered) if j else "",
+                "billing": _hold_words(j, unit, ended=phase == "ended") if j else "",
                 # what the spend meter holds for it against its envelope's cap (the figure `status` reads)
                 "held": job_hold(j) if j else None,
                 "bills_gpu": bool(j.get("gpus")) or "gpu" in unit.lower(),
-                "phase": ("unconfirmed" if ran_out is not None else "unread" if unread
-                          else "running" if state == "running" else "ended" if state in JOB_ENDED else "queued"),
+                "phase": phase,
                 "outcome": state if state in JOB_ENDED else "", "last_read": seen, "seen_by": seen_by,
                 "ran_out": ran_out, "may_rerun": adopted or not j.get("no_requeue"), "adopted": adopted,
                 "walltime_s": j.get("walltime_s"), "since": j.get("created_at"),

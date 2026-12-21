@@ -136,9 +136,9 @@ function jobNotes(h, s) {
   for (const o of s.ooms) {
     li(icon("failure"), el("b", {text: "OOM kill: "}), `on ${o.nd.host}, ${ago(T - 1 - o.at)} (${clock(o.at)}): its job's memory limit killed a process.`);
   }
-  if (s.memNow.length) {
+  if (s.memNear.length) {   // in the window: the overview's "Memory peak" is its highest there
     li(icon("risk"), el("b", {text: "Memory near its limit: "}),
-      `${some(s.memNow.length)} been at or above 90 % (highest ${s.memMax} %) since ${clock(s.memSince)}.`);
+      `${some(s.memNear.length)} reached 90 % or more of its limit in the last ${s.win.label.replace(" (all)", "")} (highest ${s.memMax} %, first at ${clock(s.memSince)}).`);
   }
   if (s.silent.length) {
     li(icon("unknown"), el("b", {text: "No report: "}),
@@ -423,7 +423,7 @@ function idsDetails(h) {
       row("scheduler's job id", h.native),
       row("facility (route)", h.fac),
       row("agent's shell session", h.shell),
-      row("what it holds", h.billing),
+      row(h.kind === "job" && h.phase === "ended" ? "what it billed" : "what it holds", h.billing),   // a finished job holds nothing
       row("its rate", h.rateWhy),
       row("last read by the meter", h.lastRead == null ? null : when(h.lastRead) + (TZ ? " " + TZ : "") + " (" + agoSec(h.lastRead) + ")"),
       row("its walltime", h.walltime ? span(h.walltime) : null),
