@@ -414,7 +414,8 @@ def _another_envelope(env: dict, cap: float = 5.0) -> None:
 
 async def _undecided(tmp_path, monkeypatch):
     """A confirmed swarm whose qsub answers with no job id while no job of its name is listed (the fake PBS's
-    `lost_submit`), under a ceiling of 10 (the swarm's worst case and cap: 8)."""
+    `lost_submit`), under a ceiling of 10 (the swarm's worst case and cap: 8.2 — 4 nodes × (2 h walltime + the 3 min
+    charge allowance))."""
     from tests.test_swarm_phase3 import _clocked
 
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "10")
@@ -437,9 +438,9 @@ async def test_an_undecided_submit_keeps_its_worst_case_held_against_the_ceiling
     assert "never sent again" in words, words
     row, env, job = _swarm_rows(sid)
     assert row["state"] == "closed" and row["sweep"] == 1, row                 # closed: the coordinator is free
-    assert job["state"] == "submit_unknown" and job["worst_case"] == pytest.approx(8.0), job   # it may be running
+    assert job["state"] == "submit_unknown" and job["worst_case"] == pytest.approx(8.2), job   # it may be running
     assert env["state"] == "draining", env                                     # counted, admitting nothing
-    with pytest.raises(EnvelopeCeiling):                                       # 8 held + 5 > 10
+    with pytest.raises(EnvelopeCeiling):                                       # 8.2 held + 5 > 10
         _another_envelope(env)
     assert len(_qsubs(w)) == 1                                                 # and never sent again
 
