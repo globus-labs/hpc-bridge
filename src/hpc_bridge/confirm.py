@@ -257,15 +257,18 @@ def _terms_screen(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> Panel
     worst = Text.assemble((_amount(terms["worst_case"], terms["unit"]), "bold yellow"),
                           (f"  ({_shown(terms['basis'])})", "dim"))
     dead_man = _shown(terms.get("dead_man_minutes", 60))
+    # how the deadline counts (from the sign-in, queue wait included) and the billed start-up, as the terms say them
+    ends = [("deadline", Text(f"{terms['deadline_hours']:g} h from your sign-in"))]
+    ends += [("queue wait", Text(_shown(terms["deadline_counts"])))] if terms.get("deadline_counts") else []
+    ends += [("dead-man", Text(f"{dead_man} min: with no word from hpc-bridge that long, the job ends itself"))]
+    cost = [("worst case", worst), ("cap", Text(_amount(terms["cap"], terms["unit"]), style="bold yellow"))]
+    cost += [("start-up", Text(_shown(terms["start_up"])))] if terms.get("start_up") else []
     body = Group(
         _section("What runs", [("facility", where), ("job" if n_jobs == 1 else "jobs", job), ("agents", agents)]),
         Text(),
-        _section("What it can cost", [("worst case", worst),
-                                      ("cap", Text(_amount(terms["cap"], terms["unit"]), style="bold yellow"))]),
+        _section("What it can cost", cost),
         Text(),
-        _section("When it ends", [
-            ("deadline", Text(f"{terms['deadline_hours']:g} h from your sign-in")),
-            ("dead-man", Text(f"{dead_man} min: with no word from hpc-bridge that long, the job ends itself"))]),
+        _section("When it ends", ends),
         Text(),
         Rule(characters=_mark("rule"), style="dim"),
         Text(_shown(terms["binds"]), style="italic dim"),

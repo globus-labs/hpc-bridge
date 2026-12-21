@@ -5765,7 +5765,9 @@ async def poll_task(task_id: str, ctx: Context, wait: float = 0.0) -> ShellOutco
     up to the block walltime and the block stays warm while it runs, so a long job never needs detaching. An unknown
     or ended task_id returns a failed outcome explaining why (already retrieved, or the block was
     stopped/repointed). One with no result past its ceiling still reads phase="running" — it may only be queued
-    behind a relaunching block — and its notice says how to abandon it instead."""
+    behind a relaunching block — and its notice says how to abandon it instead. A swarm node's command (a task_id
+    "hnd-….n") waits at most 60 s a call (the node's own cap): a longer `wait` is cut to 60, and a running answer
+    says so — poll again."""
     try:
         if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
             return await swarm_nodes.poll(ctx.request_context.lifespan_context, resolve_agent(ctx), task_id, wait)
@@ -6265,7 +6267,9 @@ async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | No
     through this chat.
 
     `agents` and `walltime` (HH:MM:SS) are required; `queue`, `account`, `cap`, `deadline_hours` (at most 47) and
-    `dead_man_minutes` (15 to 1440: how long the job outlives silence from here) have defaults.
+    `dead_man_minutes` (15 to 1440: how long the job outlives silence from here) have defaults. The deadline counts
+    from the user's sign-in, queue wait included: its default is the walltime plus 2 h for the queue, and a job that
+    waits longer than the deadline less the walltime gets less than its walltime.
 
     phase="needs_confirmation": show the `terms` and ask the USER to run `confirm_command` (`hpc-bridge confirm
     swm-…`). Then open_swarm(swarm_id="swm-…") submits the job (phase="open", `job`); give nodes out with
@@ -6287,7 +6291,8 @@ async def assign_node(ctx: Context, swarm_id: str, worker: str) -> NodeResult:
     The worker runs commands there with run_shell(node="hnd-…", command=…), polls a long one with poll_task, and gives
     the node back with cancel("hnd-…"): the node is then free (still billed: it stays in the job) and can be given
     again. Refused by name: swarm_worker (not the coordinator), per_agent_max (the worker holds its nodes already: the
-    answer carries its handle), swarm_full (no node can be given now: the notice says why), closed, unknown_swarm."""
+    answer carries every handle it holds, `handles`), swarm_full (no node can be given now: the notice says why),
+    closed, unknown_swarm."""
     try:
         return await swarm_nodes.assign(ctx.request_context.lifespan_context, resolve_agent(ctx), swarm_id, worker)
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal

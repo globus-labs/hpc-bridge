@@ -22,7 +22,8 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
 - MCP tool 19, `open_swarm` (flat arguments, HPC vocabulary): agents (required), walltime ("HH:MM:SS", required),
   nodes_per_agent (1; ONE job of agents × nodes_per_agent nodes, the agents share it — the code review's slice 7
   removed the unbuilt job-per-agent mode), queue (the facility's default), account (the session's), cap (the worst
-  case), deadline_hours (the walltime; at most 168), swarm_id (to collect the user's confirmation). Answers
+  case), deadline_hours (the walltime — since 2026-12-18 plus 2 h for the queue —; at most 168, now 47), swarm_id (to
+  collect the user's confirmation). Answers
   `models.SwarmResult` {phase: needs_confirmation | open | refused, reason, swarm: {swarm_id "swm-"+12 hex, state
   requested | open, coordinator, requested_at}, terms: {facility, agents, nodes_per_agent, jobs, nodes_per_job,
   walltime, queue, account, request (the scheduler line, as a user writes it), hours_per_agent, deadline_hours,
@@ -489,7 +490,8 @@ async def test_the_terms_are_the_scheduler_request_a_user_would_write(tmp_path, 
     w = _world(tmp_path)
     t = (await _ask(w)).terms                              # ONE 2-node job they share, 2 h, the default queue
     assert (t.agents, t.nodes_per_agent, t.jobs, t.nodes_per_job) == (2, 1, 1, 2)
-    assert (t.walltime, t.queue, t.deadline_hours) == ("02:00:00", "main", 2.0)      # deadline: the walltime
+    # deadline: the walltime plus the queue allowance (2 h: it counts from the user's sign-in, queue wait included)
+    assert (t.walltime, t.queue, t.deadline_hours) == ("02:00:00", "main", 4.0)
     assert "sbatch" in t.request and "--nodes=2" in t.request and "02:00:00" in t.request and "main" in t.request
     assert t.hours_per_agent == 2.0                        # node-hours: its nodes × the walltime
     assert t.rate > 0 and t.unit

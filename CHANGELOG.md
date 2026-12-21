@@ -45,8 +45,51 @@ installed plugin only when that version changes); git tags mark releases.
   idles.
 - **A swarm's job row is marked as asking no rerun** (`no_requeue`, as its `-r n` / `--no-requeue` asks) and as holding
   its nodes whole, so the page never says "may have re-run" for it.
+- **The swarm findings of the Aurora scale scenarios** (S0–S2, 2026-12-18; the maintainer's approval of the batch;
+  vault `Planned/Agent swarms.md` §13 "Phase 6", `Modules/swarm.md`, `swarm_nodes.md`, `counterpart.md`; proof
+  `tests/test_swarm_findings_20261218.py`, `tests/test_counterpart_scan.py`, each written failing first). Old → new:
+  - **The deadline counts from the user's sign-in, queue wait included**, and its default was the walltime: a job that
+    waited 16 minutes got 2.5 of its 20 → the default `deadline_hours` is the walltime plus 2 h for the queue
+    (`swarm.QUEUE_ALLOWANCE_H`), at most 47; the deadline still means what the user signs (an absolute time from the
+    sign-in). The terms say it plainly (`SwarmTerms.deadline_counts`, on the confirm screen and in the question): "if
+    the job waits more than 2 h in the queue, it gets less than its walltime". While the job is queued, `status` says
+    what it would get if it started now, once that is below its walltime.
+  - **Two spend figures mid-run, unexplained** (status 0.371 node-hours, its envelope's spent 0.1489) → the status names
+    both with their sources: its own clock since the job started, and the scheduler's accounting with the time it was
+    read (the envelope's `spent`, which lags); `SwarmStatus` gains `clock_node_hours`, `accounting_node_hours` and
+    `accounting_read_at` (the coordinator's).
+  - **Giving a node back read "cancel (drain): down · 1 block may still bill"** while the swarm stayed open → "node 3
+    given back · still billed with its job in swm-… until the swarm ends" (or "— draining"), in the headline; the
+    notice says the node is free and can be given again only when it is (a draining node is free once nothing of it
+    runs; one given back earlier may since be another worker's). The answer's `status` keeps its meaning (the
+    handle's), and `CancelResult` gains `node`, `swarm_id`, `swarm_state` for a node give-back (left out of every
+    other cancel's answer).
+  - **`per_agent_max` named one of the worker's handles** → every one (`NodeResult.handles`, and the notice).
+  - **poll_task's wait on a node's command stopped at 60 s, unsaid** → the tool's description says so, and a running
+    answer whose wait was cut says so (the cap is unchanged).
+  - **A counterpart went unanswered for 100 s** while a GPU-driver call ran on its node: it read every process's
+    `/proc/<pid>/environ` holding its lock, and such a read can block behind a process in D state → it reads only this
+    user's processes outside its commands' live groups and its own group, outside the lock, in a thread bounded by
+    `SCAN_S` (3 s); a process not read in time is `unread` (unknown, never counted ours or not, never signalled), and
+    a read still blocked is skipped by later scans. hpc-bridge counts `running + unread` as what may run on a node:
+    a give-back, a renewal, the drained-node look, the coordinator-gone rule and a swarm's drain never call such a
+    node idle, reset it in place of a TERM, free it or end the job at once (review round 1); a reset answers what is
+    left, and a node whose work could not be read stays draining until it can be, or until the swarm ends. Node
+    code: its tests run in the fake node image too.
+  - **The counterparts' billed start-up was unsaid** (95–120 s a node, from the job's start to the first command) →
+    the terms, assign_node's notice and cold_start's say "each node's counterpart takes about 1–2 minutes after the job
+    starts before it takes commands (billed)" (`swarm_sched.START_UP_WORDS`).
+  - **A bare `HPC_BRIDGE_ENVELOPE_MAX` refused node-hours with the fix in the abstract** → the refusal says a bare
+    number counts billing units, never guesses the unit, and names what to write for that figure, as the operator
+    wrote it (`HPC_BRIDGE_ENVELOPE_MAX="3 node-hours"`; never `1.23457e+06`).
+  - **The driving-hpc skill's reach.md had no swarm guidance** → a section of domain facts: one job of N nodes the
+    agents share, `assign_node`, `run_shell(node=…)`, `cancel("hnd-…")`, a released node bills until the swarm ends,
+    the user's own confirmation, the deadline from that sign-in with the queue wait, the dead-man switch, other billed
+    paths refused.
 
-Ledger: `job` gains `node_gpus`, `swarm` gains `read_at` (added on open; nothing migrates).
+Ledger: `job` gains `node_gpus`, `swarm` gains `read_at` (added on open; nothing migrates). The swarm's terms gain two
+fields (`deadline_counts`, `start_up`): a swarm asked for before this signs terms without them, and is confirmed as it
+was asked.
 
 ## 0.1.37 — 2026-12-17 — the Academy consent is optional; a truthful, legible dashboard; catch-up on connect; steward hardening; job-state fixes
 

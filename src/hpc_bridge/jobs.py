@@ -2723,7 +2723,7 @@ def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str
     led = _ledger(app)
     envs = [e for e in led.envelopes(facility=facility_key(app), states=("open", "exhausted", "draining"))
             if e["id"] != except_id]
-    clash = unit_clash(envs, accounts=accounts or [""], unit=unit, ceiling_unit=ceiling_unit())
+    clash = unit_clash(envs, accounts=accounts or [""], unit=unit, ceiling_unit=ceiling_unit(), ceiling=top)
     return top, max((sum(led.ceiling_share(e) for e in envs if a in envelope_accounts(e)) for a in accounts or [""]),
                     default=0.0), clash
 

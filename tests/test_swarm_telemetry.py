@@ -405,7 +405,9 @@ def _gpu_job(tmp_path, *, node_gpus: int | None, cpu: float = 0.5) -> tuple[obje
     from tests.test_dashboard_billing import ENV, HOUR, _steward
     from tests.test_dashboard_billing import _ledger as _bled
 
-    now = time.time()
+    # mid-minute: _steward's samples sit 5 s into each minute before `now`, so a `now` in a minute's last 5 s moved them
+    # one minute bucket later and left the oldest of the checked buckets empty (a 1-in-12 flake: "264 == 10")
+    now = time.time() // 60 * 60 + 30
     led = _bled(tmp_path, now)
     ref = "job-00000000ab01"
     led.reserve_job(ENV, ref, session="s1", worst_case=8.0, nodes=1, rate=1.0, state="running", whole_node=1,

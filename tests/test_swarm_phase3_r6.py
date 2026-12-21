@@ -130,7 +130,7 @@ async def test_an_open_swarm_whose_submit_never_answers_closes_at_its_deadline_o
     sid, _late = await _collect_held(w, g)                                     # its qsub's task never comes back
     await swarm_nodes.tick(w.app)
     assert (_ledger().swarm(sid)["state"], _ledger().swarm(sid)["job_id"]) == ("open", "submitting")
-    w.clock.advance(2 * 3600 + 60)                                             # past its deadline: no agent calls
+    w.clock.advance(4 * 3600 + 60)                                             # past its deadline (4 h): no agent calls
     await swarm_nodes.tick(w.app)
     row = _ledger().swarm(sid)
     assert row["state"] == "closed" and "no job" in row["close_reason"] and swarm_sched.live(w.app) == [], row

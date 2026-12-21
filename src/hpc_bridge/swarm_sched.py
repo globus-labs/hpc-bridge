@@ -38,6 +38,12 @@ CALL_TIMEOUT_S = 10.0             # every call to a counterpart is bounded: a de
 LOGIN_WAIT_S = 120.0              # a login-shape command on another facility's endpoint (the loop's reads there)
 GONE_WAIT_S = 60.0                # a teardown that cancels a swarm reads its job this long for it to be gone…
 GONE_POLL_S = 2.0                 # …this often
+# How long each node's counterpart takes, from the job's start, before it takes commands — billed: its venv's Python
+# and the exchange's registration (95–120 s a node on Aurora, S0–S2 of the scale scenarios, 2026-12-18). Said in the
+# swarm's terms (`SwarmTerms.start_up`) and in assign_node's and cold_start's notices.
+START_UP_MIN = (1, 2)
+START_UP_WORDS = (f"each node's counterpart takes about {START_UP_MIN[0]}–{START_UP_MIN[1]} minutes after the job "
+                  "starts before it takes commands (billed)")
 
 # Where a closing swarm's stop is (the ledger's `stop`; "none" while it is open). `run_stops` takes it a step a look:
 #   drain_due  a drain is owed (D15), counted from `stop_at`: TERM every command once — or, nothing running, qdel_due
