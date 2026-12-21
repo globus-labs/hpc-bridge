@@ -238,10 +238,11 @@ class ShapeRuntime:
     # the block is reaped (idle-release, walltime, or found gone) or its partition or account is switched, so the NEXT
     # block is asked for again.
     spend_confirmed: bool = False
-    # Swarm phase 2 (hpc_bridge.agents): WHO said that yes — the agents (`Agent.id`; "" the implicit one) whose own
-    # confirm_spend covers this block, reset by the confirmation that follows a cleared `spend_confirmed`. One agent's
-    # yes never covers another agent's call (server._agent_not_covered). Empty with `spend_confirmed` set: the implicit
-    # agent's (a yes set directly, as before agents were told apart).
+    # Swarm phase 2 (hpc_bridge.agents): WHERE that yes was said — the conversations (`Agent.consent`: `root:<root>`,
+    # else the agent's id; "" the implicit agent) whose confirm_spend covers this block, reset by the confirmation that
+    # follows a cleared `spend_confirmed`. A yes covers every agent of its conversation, never another conversation's
+    # (server._agent_not_covered, agents.yes_covers). Empty with `spend_confirmed` set: the implicit agent's (a yes set
+    # directly, as before agents were told apart).
     confirmed_by: set[str] = field(default_factory=set)
     # The current block: its age, job, last proof of life and stopped spend clock (`Block`).
     block: Block = field(default_factory=Block)
@@ -926,7 +927,8 @@ class AppCtx:
     # job ids this process is admitting right now (reserved, not yet submitted): a stop or cancel meanwhile asks the
     # admission to give up (`cancel_requested`) and counts the job as one that can still bill (review B2)
     jobs_admitting: set[str] = field(default_factory=set)
-    # agent id -> the facility (its key) whose next ensure_endpoint_up(confirm_spend=True) from that agent on a billed
+    # consent key (`Agent.consent`: a conversation's; else an agent's id) -> the facility (its key) whose next
+    # ensure_endpoint_up(confirm_spend=True) from that conversation on a billed
     # shape states that facility's terms first: the agent's block admission met a re-bind to it, so the yes it carried
     # was for another facility (server._ensure_endpoint_up). Cleared once those terms are stated to that agent, and by a
     # re-bind or a teardown (warmth._drop_all_shapes)
@@ -938,7 +940,8 @@ class AppCtx:
     # A re-bind refused for a call in flight (jobs.InFlight, `waiting`): new counted calls are held off for
     # jobs.REBIND_WAIT_S after its last try, so overlapping calls cannot keep it out for ever. None: no re-bind waits.
     rebind_waiting: Any = None
-    # agent id -> the facility (its key, and its route: an endpoint of the user's own or not) a block yes of theirs was
+    # consent key (`Agent.consent`) -> the facility (its key, and its route: an endpoint of the user's own or not) a
+    # block yes of theirs was
     # for, held off (busy, call_in_flight) while a re-bind was under way: their next billed ensure_endpoint_up on
     # another facility or route states its terms first, as `ask_again_on` does (server._ensure_endpoint_up). Kept
     # across the re-bind, which clears `ask_again_on`; dropped once a connect states the terms to that agent, and by

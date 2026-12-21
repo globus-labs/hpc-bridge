@@ -6,7 +6,8 @@ What it is: a swarm is several agents of one harness working through one hpc-bri
 account) and its worst case, and opens only after the USER confirms those exact terms in their own terminal —
 `hpc-bridge confirm <swarm_id>`, a fresh Globus sign-in in their browser (hpc_bridge.confirm). A yes the agent relays
 (confirm_spend) never opens one: a harness can run tool calls with no prompt, so a tool call proves nothing about the
-user. A swarm is one job the agents share, for a client that names its agents (`_meta`): others are refused at ask.
+user. A swarm is one job the agents share, for a client that names its agents (hpc_bridge.agents): others are refused
+at ask.
 Collecting the user's confirmation submits the swarm's one job (hpc_bridge.swarm_sched), on the facility and endpoint
 it was asked on, and nowhere else.
 While a swarm is open, every other agent of it is refused spend, and its coordinator's other billed paths are refused
@@ -24,10 +25,10 @@ hashed again against the digest the nonce binds. When Globus cannot be reached f
 answer says so. These are guard rails against a relayed or forged consent, not a boundary against an agent that holds
 the user's own shell (D13).
 
-The identity of a caller is hpc_bridge.agents'. The swarm's rows are the ledger's (`swarm`, `swarm_confirm`). Roles
-(`spend_refusal`): in the process that opened a swarm (`AppCtx.swarms`) every agent but its coordinator is a worker;
-in any process, an agent whose `_meta` root is an open swarm's, or bound to one of its handles, is a member — read from
-the ledger, so a restarted server enforces them too.
+The identity of a caller is hpc_bridge.agents' (roles go by its `name`). The swarm's rows are the ledger's (`swarm`,
+`swarm_confirm`). Roles (`spend_refusal`): in the process that opened a swarm (`AppCtx.swarms`) every agent but its
+coordinator is a worker; in any process, an agent whose root is an open swarm's, or bound to one of its handles, is a
+member — read from the ledger, so a restarted server enforces them too.
 """
 from __future__ import annotations
 
@@ -44,7 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from . import batch, jobs, resources
-from .agents import Agent
+from .agents import MAIN_PREFIX, Agent
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound
 from .ledger import SWARM_MAX_HOURS, Ledger
@@ -424,21 +425,29 @@ def _member(app: AppCtx, agent: Agent, row: dict[str, Any]) -> bool:
     coordinator asked from) and the agents bound to its handles."""
     if agent.root and agent.root == row.get("root_id"):
         return True
-    return bool(agent.id) and any(h.get("agent_id") == agent.id
+    return bool(agent.name) and any(h.get("agent_id") == agent.name
                                   for h in batch.ledger_of(app).swarm_handles(row["id"], live=True))
 
 
 def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
-    """This agent's role in an open swarm: ("swarm_open", the swarm it coordinates), ("swarm_worker", the swarm it is a
-    worker of — in this process every agent but its coordinator (phase 2), in any process an agent of its conversation
-    or bound to one of its nodes), or None."""
+    """This agent's role in an open swarm: ("swarm_open", the swarm it coordinates), ("swarm_main", a swarm a
+    harness's main agent coordinates, for a call that names nothing — no stamp, no `_meta`: in hooked Claude Code a
+    main-thread call whose stamp the hook missed. A safety net for spend refusals only (`spend_refusal`,
+    `submit_refusal`: such a call is held to the coordinator's rule); it never makes the call a coordinator or member
+    (roles and swarm_sched.callers go by name; a stop on the swarm's own endpoint lists the swarm by endpoint, as
+    before) —), ("swarm_worker", the swarm it is a worker of — in
+    this process every agent but its coordinator (phase 2), in any process an agent of its conversation or bound to one
+    of its nodes), or None. Read from the ledger, so a restarted server holds them."""
     live = _held(app)
     rows = _open_rows(app)
     for r in rows:
-        if agent.id and _coordinator(r) == agent.id:
+        if agent.name and _coordinator(r) == agent.name:
             return "swarm_open", r["id"]
-    worker_of = next(iter(live), None) if live and not any(s["coordinator"] == agent.id for s in live.values()) \
-        else next((r["id"] for r in rows if _coordinator(r) != agent.id and _member(app, agent, r)), None)
+    main = next((r["id"] for r in rows if str(_coordinator(r) or "").startswith(MAIN_PREFIX)), None)
+    if main is not None and not agent.name and not agent.root:
+        return "swarm_main", main
+    worker_of = next(iter(live), None) if live and not any(s["coordinator"] == agent.name for s in live.values()) \
+        else next((r["id"] for r in rows if _coordinator(r) != agent.name and _member(app, agent, r)), None)
     return None if worker_of is None else ("swarm_worker", worker_of)
 
 
@@ -450,6 +459,13 @@ def _way_on(app: AppCtx, sid: str) -> str:
                 f"with cancel(\"{sid}\").")
     return (f"End the swarm first with cancel(\"{sid}\"), or the user ends it with `hpc-bridge close {sid}` in their "
             "own terminal; putting work on its nodes needs HPC_BRIDGE_REACH=1, which this server was started without.")
+
+
+def _unnamed_way_on(sid: str) -> str:
+    """The way on for a call that names no agent (`swarm_main`): it may be another session's, and it can neither give
+    nodes out nor end the swarm, so it is told only who starts spend and how the user ends the swarm."""
+    return (f"The swarm's coordinator starts its spend; the user can end the swarm with `hpc-bridge close {sid}` in "
+            "their own terminal.")
 
 
 def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
@@ -465,6 +481,11 @@ def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
         return reason, (
             f"Refused, nothing was started: your swarm {sid} is open, and its budget is the one the user confirmed — a "
             f"yes in this chat proves nothing about the user. {_way_on(app, sid)} Free login-shape commands still run.")
+    if reason == "swarm_main":
+        return "swarm_open", (
+            f"Refused, nothing was started: a swarm of this user's ({sid}) is open, and while it is open its "
+            "coordinator's other billed paths are refused — its budget is the one the user confirmed, and this call, "
+            f"which names no agent, is held to that. {_unnamed_way_on(sid)} Free login-shape commands still run.")
     return reason, (
         f"Refused, nothing was started: swarm {sid} is open, and while it is open only its coordinator — the agent "
         "that asked for it — may start spend (a billed block, a job, a batch, a campaign, a handoff, another swarm). "
@@ -491,8 +512,9 @@ def submit_refusal(app: AppCtx, agent: Agent, submit: str | None, *, unread: str
         why = (f"Refused, nothing ran: hpc-bridge could not read the command to check it for a scheduler job "
                f"submitted by hand ({unread}). While swarm {sid} is open a command is run only once it is read: a job "
                f"submitted from it would bill outside the swarm's budget, the one the user confirmed. {advice}")
-    if reason == "swarm_open":
-        return reason, f"{why} {_way_on(app, sid)} Free login-shape commands still run."
+    if reason in ("swarm_open", "swarm_main"):
+        way = _way_on(app, sid) if reason == "swarm_open" else _unnamed_way_on(sid)
+        return "swarm_open", f"{why} {way} Free login-shape commands still run."
     nodes = ("Put the work on a node of the swarm: run_shell(node=…) on your own node, which the coordinator gives "
              "with assign_node." if app.reach else
              "Its nodes take work through a server started with HPC_BRIDGE_REACH=1, which this one was started "
@@ -698,7 +720,7 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
         if row is None:
             return SwarmResult(phase="refused", reason="unknown_swarm", notice=(
                 f"No swarm {sid!r} in the ledger: ask for one with open_swarm(agents=…, walltime=…)."))
-        if _coordinator(row) != agent.id:
+        if _coordinator(row) != agent.name:
             return SwarmResult(phase="refused", reason="swarm_worker", notice=(
                 f"Refused: swarm {sid} was asked for by another agent; only its coordinator collects it. Ask the "
                 "coordinator."))
@@ -714,15 +736,15 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
         return SwarmResult(phase="refused", reason="no_login_shape", notice=(
             "A swarm needs the endpoint's free login shape — its counterpart is laid down, and its job submitted and "
             f"read, through it — and {why}. Use run_batch on a confirmed block instead. {then} Nothing was recorded."))
-    if agent.implicit:
+    if not agent.name:
         return SwarmResult(phase="refused", reason="one_agent", notice=(
-            "A swarm is for a harness that names each of its agents (in its requests' MCP _meta); this client names "
-            "none, so it is one agent and could never use a swarm's nodes. Run its work with ensure_endpoint_up and "
-            "run_shell, or submit_job. Nothing was recorded."))
+            "A swarm is for a harness that names each of its agents (in its requests' MCP _meta, or through "
+            "hpc-bridge's own hook); this client names none, so it is one agent and could never use a swarm's nodes. "
+            "Run its work with ensure_endpoint_up and run_shell, or submit_job. Nothing was recorded."))
     try:
         terms = terms_for(app, agents=agents, walltime=walltime, nodes_per_agent=nodes_per_agent, queue=queue,
                           account=account, cap=cap, deadline_hours=deadline_hours,
-                          dead_man_minutes=dead_man_minutes, coordinator=agent.id)
+                          dead_man_minutes=dead_man_minutes, coordinator=agent.name)
     except SwarmRefusal as exc:
         return SwarmResult(phase="refused", reason=exc.reason, notice=f"{exc.notice}. Nothing was recorded.")
     if (over := swarm_sched.ceiling_refusal(app, terms)) is not None:
@@ -734,6 +756,6 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
             "connect_facility, which logs in), then ask for the swarm again. Nothing was recorded."))
     dumped = terms.model_dump(mode="json")
     row = led.ask_swarm(f"swm-{secrets.token_hex(6)}", facility=jobs.facility_key(app),
-                        endpoint_id=app.state.endpoint_id, root_id=agent.root, coordinator=agent.id,
+                        endpoint_id=app.state.endpoint_id, root_id=agent.root, coordinator=agent.name,
                         identity=identity, terms=dumped, digest=terms_digest(dumped), owner=batch.owner_of(app))
     return await _settle(app, led, row, collect=False)   # the swarms the ask swept: the loop ends their jobs

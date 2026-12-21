@@ -183,6 +183,27 @@ describe('ToolUse: the row as the engine draws it, and on a phone the summary un
       await row.unmount()
     }
   })
+
+  test('on every surface the row never shows the agent stamp\'s keys; the rest of its input is as it came', async ($, on) => {
+    on('ui.render', { component: 'ToolUse' }, ($, e) => { // the engine's row, drawn from the input it is handed
+      const { Text } = $.ui.resolve(e)
+
+      return <Text>{`row ${JSON.stringify(e.props.input)}`}</Text>
+    })
+    const stamped = { command: 'hostname', _hpcb_agent: 'agent-0001', _hpcb_root: 'root-0001' }
+    for (const surface of ALL) {
+      for (const more of [{}, { isRunning: true, output: undefined }, { isExpanded: true }]) {
+        const ui = await mountRow($, surface, 'runShellExit0', { input: stamped, ...more })
+        const shown = await texts(ui)
+        expect(shown[0]).toBe(`row ${JSON.stringify({ command: 'hostname' })}`)
+        expect(shown.some(text => text.includes('_hpcb_'))).toBe(false)
+        await ui.unmount()
+      }
+    }
+    const plain = await mountRow($, 'terminal', 'runShellExit0') // nothing to hide: the input as it came
+    expect(await texts(plain)).toEqual([`row ${JSON.stringify(ANSWERS.runShellExit0.input)}`])
+    await plain.unmount()
+  })
 })
 
 describe('ToolGroup: on the terminal, a run of hpc-bridge calls says its latest summary and its count', () => {

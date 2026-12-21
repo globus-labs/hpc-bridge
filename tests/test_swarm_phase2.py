@@ -6,6 +6,9 @@ its own spend yes. A swarm is asked for with one new tool, `open_swarm`, which s
 scheduler terms and opens only after the USER confirms it themselves, in their own terminal, with a fresh Globus
 sign-in — never on a yes the agent relays. Phase 2 submits nothing: it opens the swarm's budget, and refuses spend to
 every agent but the one that asked for it. A client that sends no `_meta` (Claude Code) sees no change at all.
+(Since 2026-12-20, the user's ruling: the spend yes is the CONVERSATION's — one relayed by any agent of a root covers
+every agent of it; an agent of another root, or the implicit agent, needs its own. Shells stay per agent. Claude Code
+names its agents by the plugin hook's stamp: tests/test_agent_identity.py.)
 
 Written failing first (stage A, c0a5ea0: strict xfails; the one-agent guards green); green with the build (stage B),
 the marks off. Fix round 1 (tests/test_swarm_phase2_r1.py) keeps the confirmation's Globus id_token again (the revised
@@ -13,12 +16,15 @@ ruling), so its forged-row test, with signed tokens, lives there.
 
 The surface these tests are written against (the stage-A checkpoint fixes it):
 
-- `hpc_bridge.agents`: `AGENT_META_KEYS` = ("antigravity.google/conversation_id",), `SWARM_META_KEYS` =
-  ("antigravity.google/root_conversation_id",) — the only place a harness's key is named. `resolve(ctx) -> Agent`: the
-  request's `_meta` (ctx.request_context.meta, the SDK's RequestParams.Meta; extra keys in `model_extra`), else the one
-  implicit agent. `Agent(id, implicit, root)`, `.session(session_id) -> str`: the implicit agent's is the session_id as
-  given (unchanged); a named agent's is its own, never another agent's. NO tool gains an argument for this.
-- The spend floor and the busy guard are per agent: one agent's yes never covers another agent's call.
+- `hpc_bridge.agents`: its `META_SOURCES` are the only place a harness's key is named (Antigravity's
+  "antigravity.google/conversation_id" and "…/root_conversation_id" here). `resolve(ctx) -> Agent`: the request's
+  `_meta` (ctx.request_context.meta, the SDK's RequestParams.Meta; extra keys in `model_extra`), else a hook's stamp,
+  else the one implicit agent. `Agent(id, root, main)`, `.session(session_id) -> str`: the implicit agent's is the
+  session_id as given (unchanged); a named agent's is its own, never another agent's. NO tool gains an argument for
+  this.
+- The busy guard is per agent; the spend yes is per conversation (`Agent.consent`, the user's ruling of 2026-12-20:
+  one relayed by any agent of a root covers every agent of it; another root's agent, or the implicit agent, needs its
+  own).
 - MCP tool 19, `open_swarm` (flat arguments, HPC vocabulary): agents (required), walltime ("HH:MM:SS", required),
   nodes_per_agent (1; ONE job of agents × nodes_per_agent nodes, the agents share it — the code review's slice 7
   removed the unbuilt job-per-agent mode), queue (the facility's default), account (the session's), cap (the worst
@@ -72,7 +78,9 @@ FIX = HERE / "pool_fixtures"
 AGENT_KEY = "antigravity.google/conversation_id"
 ROOT_KEY = "antigravity.google/root_conversation_id"
 ROOT = "root-7f3e2a10-swarm"
+OTHER_ROOT = "root-0b1c2d3e-other"   # another conversation of the same harness
 COORD, W1, W2 = "conv-coordinator-0001", "conv-worker-0001", "conv-worker-0002"
+W3_OTHER = "conv-worker-0003"   # an agent of OTHER_ROOT
 USER = "b6f1c2d4-1111-4a2b-8c3d-000000000001"     # the hpc-bridge login's Globus identity
 OTHER = "b6f1c2d4-1111-4a2b-8c3d-000000000002"    # someone else's
 SWM = re.compile(r"^swm-[0-9a-f]{12}$")
@@ -110,12 +118,13 @@ class _Ctx:
         pass
 
 
-async def _call(app, tool: str, *, agent: str | None = None, **args):
+async def _call(app, tool: str, *, agent: str | None = None, root: str = ROOT, **args):
     """One tool call through FastMCP's tool manager (an argument the tool does not take is dropped, as it is for a real
-    client), from `agent` (its `_meta`), else with no `_meta` (a one-agent client)."""
+    client), from `agent` of conversation `root` (its `_meta`), else with no `_meta` (a one-agent client)."""
     from hpc_bridge import server
 
-    return await server.mcp._tool_manager.call_tool(tool, args, context=_Ctx(app, _meta(agent) if agent else None))
+    return await server.mcp._tool_manager.call_tool(tool, args,
+                                                    context=_Ctx(app, _meta(agent, root) if agent else None))
 
 
 def _apps_runners(app, res=None, *, pending=False) -> list:
@@ -445,21 +454,30 @@ async def test_a_reset_resets_only_the_calling_agents_session():
     assert len(dirs) == 2 and dirs[0] != dirs[1], dirs
 
 
-async def test_one_agents_yes_never_covers_another():
+async def test_a_yes_covers_every_agent_of_its_conversation_and_never_another():
+    """Consent is the user's conversation's (the user's ruling of 2026-12-20, replacing phase 2's "one agent's yes
+    never covers another"): a yes one agent relays covers every agent of its root; an agent of another root, and the
+    implicit agent, still need their own. The shells stay apart."""
     app, made = _warm(confirmed=False)
     yes = await _call(app, "ensure_endpoint_up", agent=W1, confirm_spend=True)
     assert yes.status == "up", yes
+    same = await _call(app, "run_shell", agent=W2, command="echo hi")          # W2: W1's conversation
+    assert same.phase == "complete", same
+    assert (await _call(app, "ensure_endpoint_up", agent=W2)).status == "up"
     sent = sum(len(r.commands) for r in made)
-    ask = await _call(app, "ensure_endpoint_up", agent=W2)
+    ask = await _call(app, "ensure_endpoint_up", agent=W2, root=OTHER_ROOT)  # the same id, another conversation
     assert ask.status == "needs_confirmation", ask
-    ran = await _call(app, "run_shell", agent=W2, command="echo hi")
+    ran = await _call(app, "run_shell", agent=W3_OTHER, root=OTHER_ROOT, command="echo hi")
     assert ran.phase == "needs_confirmation", ran
-    assert sum(len(r.commands) for r in made) == sent            # nothing of W2's was sent on W1's yes
-    mine = await _call(app, "run_shell", agent=W1, command="echo hi")
-    assert mine.phase == "complete", mine                       # W1's own yes still covers W1
-    own = await _call(app, "ensure_endpoint_up", agent=W2, confirm_spend=True)
-    assert own.status == "up", own                               # W2's own yes (no swarm, no roles)
-    assert (await _call(app, "run_shell", agent=W2, command="echo hi")).phase == "complete"
+    nameless = await _call(app, "run_shell", command="echo hi")                # the implicit agent
+    assert nameless.phase == "needs_confirmation", nameless
+    assert sum(len(r.commands) for r in made) == sent            # nothing was sent on another conversation's yes
+    own = await _call(app, "ensure_endpoint_up", agent=W3_OTHER, root=OTHER_ROOT, confirm_spend=True)
+    assert own.status == "up", own                               # its own conversation's yes (no swarm, no roles)
+    assert (await _call(app, "run_shell", agent=W3_OTHER, root=OTHER_ROOT, command="echo hi")).phase == "complete"
+    assert (await _call(app, "run_shell", agent=W2, root=OTHER_ROOT, command="echo hi")).phase == "complete"
+    dirs = _sessions(made)
+    assert len(set(dirs)) == 2 and "default" not in dirs, dirs  # a shell per agent id (W2's, W3's), whatever the yes
 
 
 # ================================================================================================================

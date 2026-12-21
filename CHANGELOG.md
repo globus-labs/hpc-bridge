@@ -6,6 +6,33 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Added
+- **One way to say which agent calls, across harnesses: swarms from Claude Code** (vault `Planned/Agent swarms.md`
+  §5, `Modules/agents.md`, `display-mod.md`, `Reference/Plugin packaging.md`; proof `tests/test_agent_identity.py`,
+  the display mod's tests; a live headless probe through the plugin, 2026-12-20). Old → new: only Antigravity's
+  `_meta` named an agent, so Claude Code's subagents, which share one server and send no per-agent `_meta`, were one
+  implicit agent — one shell, one spend yes — and `open_swarm` refused Claude Code (`one_agent`) → `agents.resolve`
+  reads, in order, a harness's own `_meta` (Antigravity's keys; Codex's `threadId` / `sessionId`, only beside its
+  `x-codex-turn-metadata`), else a **stamp** of two reserved argument keys a hook writes (`_hpcb_agent`,
+  `_hpcb_root`), else the implicit agent. The server takes the stamp off in its outermost tool-call wrapper, so no
+  tool's schema changes and no tool, journal line or headline sees it; the journal records the agent a call named.
+  The plugin ships the hook (`hooks/agent-stamp.sh` → `hooks/agent_stamp.py`, the standard library under the
+  plugin's own Python, failing open): on every call of the plugin's own tools (never a server merely called
+  `endpoint`), the main thread's included, in every permission mode, it writes the subagent's `agent_id` (`""` on
+  the main thread) and the session, overwriting anything the model typed (where the hook fails, times out or is
+  absent, a stamp the model typed is trusted: guard rails, not security, D13); a stamped `main:…` agent is refused,
+  and a harness's `_meta` root wins over a stamped one. Claude Code's main thread stays the implicit agent
+  (its shell unchanged) with a name, `main:<session>`, on all its calls, so it may coordinate a swarm of its subagents;
+  roles go by that name. Codex's root thread (its `threadId` is its `sessionId`) is the main agent too, so a one-agent
+  Codex session keeps `sessions/default`. Each subagent now has its own shell and busy guard, side by side. A call
+  whose stamp was missed (the hook failed) is the implicit agent and fails closed: it is never counted as a swarm's
+  coordinator or member (a stop on the swarm's own endpoint still lists it, as before), and while a swarm a main
+  thread coordinates is open, it is refused billed starts (`swarm_open`). No
+  `permissionDecision` except in auto mode, which refuses a call a hook changed after its review: there `allow` on
+  every stamped call. In auto mode, when the plugin's hook runs, Claude Code's own review is skipped for all
+  hpc-bridge calls; hpc-bridge's own spend consent and a swarm's confirmation in the user's terminal still apply. The
+  display mod never shows the two keys in a tool row. Adapters for Codex, Antigravity and Hermes are in the script,
+  not wired.
+
 - **A swarm's nodes are sampled, and the node telemetry page shows a swarm as a swarm** (gap 2 of the Aurora scale
   scenarios, the maintainer's approval of 2026-12-18; vault `Planned/Node telemetry.md` §1b, §4, `Planned/Agent
   swarms.md` §13, `Modules/counterpart.md`, `telemetry.md`, `dashboard.md`, `swarm_nodes.md`; proof
@@ -28,6 +55,18 @@ installed plugin only when that version changes); git tags mark releases.
 - **`status()` with no id lists each swarm itself** (`kind: swarm`: active while open or closing, its nodes counted by
   state, its job and envelope named), not just its job and envelope. Reach's note of open work (reach off) names
   each swarm once, and says `status()` lists swarms.
+
+### Changed
+- **The spend yes is the conversation's, for every harness** (the user's ruling of 2026-12-20; vault `Planned/Agent
+  swarms.md` §5, `Modules/agents.md`, `jobs.md`; proof `tests/test_agent_identity.py`, `tests/test_swarm_phase2.py`,
+  `tests/test_swarm_phase2_r1.py`). Old → new: one agent's yes on a block or a budget envelope never covered another
+  agent, even of the same conversation → a yes any agent of a conversation relays covers every agent of it (Claude
+  Code's session, Antigravity's `root_conversation_id`, Codex's `sessionId`: `Agent.consent`, `agents.yes_covers`),
+  so a subagent uses a block the main thread confirmed with no question. An agent of another conversation (a /clear'd
+  session's included: "given before this conversation began"), and the implicit agent, still need their own yes.
+  Shells and busy guards stay per agent. A
+  swarm's spend still comes only from the user's signed `hpc-bridge confirm`, a worker's spend is still refused, and a
+  one-agent session is unchanged.
 
 ### Fixed
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node

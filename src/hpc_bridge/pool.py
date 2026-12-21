@@ -1287,7 +1287,8 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
     """open_campaign (see the tool). The first call states the terms and opens nothing; the user's yes
     (confirm_spend=True) opens the envelope with the campaign, or — inside this session's open envelope — the campaign
     alone; a campaign that fits that envelope opens on its first call (the envelope is the approval, as for a job) —
-    when the envelope's yes covers this agent (`agent_id`, swarm phase 2; another agent's needs its own yes).
+    when the envelope's yes covers this call (`agent_id`: its consent key, swarm phase 2; another conversation's
+    needs its own yes).
     `exclude_jobs`: as submit_job's — the jobs the user says are not theirs to count, applied with their yes and kept
     on the envelope (review round 2: a campaign had no way past a job of another unit)."""
     if _no_facility_bound(app):
@@ -2092,8 +2093,9 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
                    session_id: str, idempotent: bool, env: Any, sized: bool, agent_id: str = "",
                    confirm_spend: bool = False) -> BatchStatus:
     """run_batch(…, campaign_id=…): the rows go to the campaign's own pool — never the session's block — with no spend
-    question (the campaign's envelope is the approval) when that envelope's yes covers this agent (`agent_id`, swarm
-    phase 2: another agent's rows need its own yes, confirm_spend=True); refused while the campaign admits nothing."""
+    question (the campaign's envelope is the approval) when that envelope's yes covers this call (`agent_id`, swarm
+    phase 2: another conversation's rows need its own yes, confirm_spend=True); refused while the campaign admits
+    nothing."""
     if not isinstance(cid, str) or not CAMP_ID.match(cid):
         return batch.refused(f"{cid!r} is no campaign id (camp-<12 hex>)")
     led = _led(app)
