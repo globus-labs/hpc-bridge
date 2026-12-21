@@ -70,19 +70,28 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### Fixed
 - **A bug report shows on GitHub what its scrub read — checked by rendering it — and far more of what the session
-  holds is a known value** (review RV3 of `report_issue`, 2026-12-20: F1–F8, then the PR's review rounds 1 and 2:
-  R1–R7, N1–N5; vault `Modules/issue_report.md`, `context.md`; proof `tests/test_report_issue_r7.py`, the reviewers'
+  holds is a known value** (review RV3 of `report_issue`, 2026-12-20: F1–F8, then the PR's review rounds 1 to 3:
+  R1–R7, N1–N5, B1–B4; vault `Modules/issue_report.md`, `context.md`; proof `tests/test_report_issue_r7.py`, the reviewers'
   probes and each fix pinned on both sides, written failing first). **New declared dependency: `markdown-it-py`**
   (>=4,<5; already installed as rich's). Old → new:
   - **The guarantee: the page is rendered and read back.** The finished body is rendered with markdown-it (CommonMark,
-    which GitHub follows, with GFM's tables and strikethrough) and what a reader would see is read back, section by
-    section: the text each block shows with its inline pieces joined (emphasis, a tag, a link or a comment between two
-    halves of a value shows one word), code, an HTML block's text, and the runs GitHub looks for an @mention in. A
-    section that would show a known value or a live @mention, or drop a placeholder as an HTML tag, is shown as plain
-    text instead — a fenced block longer than any backtick run in it, under a note ("Shown as plain text: …"), so its
-    scrubbed source shows exactly as written. Ordinary reports stay Markdown. (Round 2: line-based guesses at
-    CommonMark kept missing a structure — a quote's own blocks, a blank `>` line, an indented code block, a link
-    destination's backtick, a table's pipe — so the guess is now best effort, for a body that reads well.)
+    which GitHub follows, with GFM's tables and strikethrough) and read back, section by section, from each section's
+    own source only (never hpc-bridge's headings, notes and intro lines): the text each block shows with its inline
+    pieces joined (emphasis, a tag, a link or a comment between two halves of a value shows one word; an image's
+    rendered alt text), code, an HTML block's text, and the runs GitHub looks for an @mention in. Then:
+    - a section whose block runs past the next section's heading (an open fence) is shown as plain text, first and
+      alone, and the page read again;
+    - a section that would show a KNOWN value is **withheld**, with a note saying why ("it held a private value split
+      by formatting; rewrite it without the value"), and the answer's notice names it: as plain text a person could
+      still read `qz**mira**`, and an issue's raw Markdown is public through the API (the lead's decision, round 3);
+    - a section that would show a live @mention, holds raw HTML (a defused mention's comment aside), or uses what
+      GitHub renders and CommonMark does not (a pair of single tildes, a footnote, `$` math or a `math` fence) is shown
+      as plain text — a fenced block longer than any backtick run in it, under a note, which GitHub shows as written
+      but for the `&amp;`/`&lt;!--` before entities and comments — and withheld if it would still show one.
+
+    Ordinary reports stay Markdown. (Round 2: line-based guesses at CommonMark kept missing a structure — a quote's
+    own blocks, a blank `>` line, an indented code block, a link destination's backtick, a table's pipe — so the guess
+    is now best effort, for a body that reads well.)
   - **Markdown escapes.** `fake\_alloc7`, `spark\-a7` and `qzmira\@x.org` passed the scrub and GitHub showed them
     unescaped → a known value's `-`, `_` and `.` match behind up to 16 backslashes, in code too (where the reader
     still reads it); outside code a backslash before `-`, `_`, `.` or `@` inside a word is read as GitHub shows it,
@@ -118,14 +127,21 @@ installed plugin only when that version changes); git tags mark releases.
   - **Patterns.** The dotless host after `user@` (`<user>@fakegpu044`; a spack spec's `hdf5@develop` now reads
     `<user>@<host>` too) and job ids after `jobid`, `job #`, `job IDs:` and in lists (`jobs N, M and K`) are scrubbed;
     `job 2 of 3` is kept.
-  What is left, stated: the read-back checks KNOWN values, live mentions and dropped placeholders, as CommonMark
-  renders the page; a value the session never knew is the patterns' and the user's review's, and GitHub's own renderer
-  (cmark-gfm) may differ from markdown-it in a corner the read-back cannot see. Where the formatting guess is wrong but
-  nothing private shows, a placeholder can still show a backslash in code. PLAUSIBLE findings are left for the
+  What is left, stated: the read-back checks KNOWN values, live mentions, raw HTML and layout overruns, as CommonMark
+  renders the page. A value the session never knew is the patterns' and the user's review's: one split by markup
+  (`**qzx**@fakelab.org`) can still read whole. GitHub's footnotes, single-tilde strikethrough and math are not
+  rendered by the stand-in, only recognised by their marks, and GitHub's own renderer (cmark-gfm) may differ from
+  markdown-it elsewhere. Attributes are not read (raw HTML sends a section to plain text instead). The title is no
+  section: one taken from a withheld "What happened", or one that shows a known value once its marks are gone
+  (GitHub shows a title's code spans), is replaced by "hpc-bridge bug report". Where the formatting guess is wrong but nothing above shows, a placeholder can still
+  show a backslash in code. Reading back costs a second pass of the known values over the page: a draft with 5,000
+  known hosts takes about 0.8 s. PLAUSIBLE findings are left for the
   maintainer: a swarm sub-agent's report has no person to say yes (P1), a private registry (`HPC_BRIDGE_SEARCH_INDEX`)
   is treated as public (P2), and those of round 1 (an outage's or a refused name; a Windows-path word keeps an escaped
-  `@`; the cost of a long-lived ledger's hosts; an earlier block's pilots). On main, for a follow-up: a host label
-  ending `-<digits>` is read as a PBS job id (`fakegpu-<job-id>`).
+  `@`; the cost of a long-lived ledger's hosts; an earlier block's pilots). On
+  main, for a follow-up: an unknown value split by markup; Unicode lookalikes (fullwidth, combining marks); a host
+  label ending `-<digits>` read as a PBS job id (`fakegpu-<job-id>`). An `@` after a non-ASCII letter (`café@x`) is
+  defused now, as GitHub's own pattern reads it.
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node
   telemetry.md` §1, §3, §7). Old → new: the sampler asked only `nvidia-smi`, so a node with GPUs and none of it —
   Aurora's six Intel GPUs a node — read "no GPUs", and "CPU idle while billed" took them for quiet: a job keeping its

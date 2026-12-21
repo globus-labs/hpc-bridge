@@ -180,7 +180,8 @@ _URLISH = re.compile(r"[^\s\"'`]{1,4096}")   # `<` and `>` in: a placeholder (`<
 _ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 _URL_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/@:\\")
 # An @mention as GitHub reads one: `(?:^|\W)@name`.
-_MENTION = re.compile(r"(?<!\w)@(?=[A-Za-z0-9][A-Za-z0-9-]{0,38}(?![A-Za-z0-9-]))")
+# (an ASCII look-behind, as GitHub's own pattern is Ruby's ASCII `\W`: `café@name` is a mention there; review r3, P2)
+_MENTION = re.compile(r"(?<![A-Za-z0-9_])@(?=[A-Za-z0-9][A-Za-z0-9-]{0,38}(?![A-Za-z0-9-]))")
 
 
 def _visible(c: str) -> bool:
@@ -1426,15 +1427,49 @@ def _heredoc_word(body: str) -> str:
 # The trackers above (`_code_ranges`, `_literal_markup`) are best effort, for a body that reads well: they guess at
 # CommonMark from lines, and a crafted or unlucky structure (a quote's own blocks, a link destination's backtick, a
 # table's pipe) can make a guess wrong (PR #418 review r2, N2, N2b). The GUARANTEE is this: the finished body is
-# rendered with markdown-it (CommonMark, which GitHub follows, with GFM's tables and strikethrough), and what a reader
-# would see is read back, section by section. A section that shows a known value or a live @mention, or that GitHub
-# would read a placeholder in as an HTML tag and drop (F5's wrong result), is shown again as plain text — a fenced block
-# longer than any backtick run in it, so its scrubbed source shows exactly as written and nothing joins or hides —
-# until no section does.
+# rendered with markdown-it (CommonMark, which GitHub follows, with GFM's tables and strikethrough) and read back,
+# section by section, as a reader would see it (`_read_back`). Then, until nothing changes (`_finished`):
+# - a section whose block runs past the next section's heading (an open fence, an HTML block) is shown as plain text,
+#   alone and first, and the page read again (review r3, B3);
+# - a section that shows a KNOWN value is WITHHELD, with a note saying why: as plain text a person could still read a
+#   value split by formatting (`qz**mira**`), and an issue's raw Markdown is public through the API (the lead's
+#   decision, 2026-12-21);
+# - a section that shows a live @mention, holds raw HTML (a defused mention's `<!-- -->` aside: review r3, B2) or uses
+#   what GitHub renders and CommonMark does not (a single-tilde strikethrough, a footnote, `$` math: review r3, P1) is
+#   shown as plain text — a fenced block longer than any backtick run in it, under a note — and withheld if it still
+#   does as plain text.
+# What is read back is only what the section's own source put on the page: never hpc-bridge's headings, notes and
+# intro lines (review r3, B4).
 
 _HTML_HIDDEN = re.compile(r"<!--.*?-->|<[^>]*>", re.S)
-PLAIN_NOTE = "_Shown as plain text: as Markdown, part of it would have shown joined or hidden._"
-WITHHELD = "_(withheld: hpc-bridge could not show it without a private value)_"
+PLAIN_NOTE = "_Shown as plain text: rendered as Markdown on GitHub, part of it would not have read as written._"
+WITHHELD = "_(withheld: it held a private value split by formatting; rewrite it without the value)_"
+WITHHELD_OTHER = "_(withheld: hpc-bridge could not show it safely, even as plain text)_"
+NOT_SAID = "_(not said)_"
+NO_CALLS = "_(none recorded by this server process)_"
+CALLS_INTRO = "In the order they finished; each is the answer's own one-line summary."
+NO_NOTICES = "_(no notices recorded by this server process)_"
+EXCERPT_INTRO = ("The last notices hpc-bridge gave, in the order their calls finished, scrubbed; included because the "
+                 "user agreed.")
+# hpc-bridge's own lines in a section, never read back as the section's (a known value `recent` must not withhold
+# "Recent tool calls")
+_FIXED = frozenset({PLAIN_NOTE, WITHHELD, WITHHELD_OTHER, NOT_SAID, NO_CALLS, CALLS_INTRO, NO_NOTICES, EXCERPT_INTRO})
+# What GitHub renders and CommonMark does not, read in a section's text outside code (code spans are `\x00` there): a
+# pair of single tildes (`fake_~alloc7~` strikes `alloc7`), a footnote's reference, `$` math (`$…$`, `$$`, `` $`…`$ ``)
+_GITHUB_ONLY = re.compile(r"(?<!~)~(?!~)(?=\S)[^~\n\x00]{0,512}?(?<=\S)(?<!~)~(?!~)|\[\^[^\]\s]{1,64}\]|\$\$"
+                          r"|\$(?=[^\s$])[^$\n\x00]{0,512}?(?<=[^\s$])\$(?!\d)|\$\x00\$")
+_FOOTNOTE_DEFINITION = re.compile(r"[ ]{0,3}\[\^[^\]\s]{1,64}\]:")
+
+
+@dataclass
+class _Seen:
+    """What one section shows on the rendered page (`_read_back`)."""
+
+    shown: list[str] = field(default_factory=list)    # each block's text, its inline pieces joined; code as written
+    runs: list[str] = field(default_factory=list)     # the runs of plain text GitHub looks for an @mention in
+    raw: list[str] = field(default_factory=list)      # raw HTML: there only where a guess at code failed
+    github_only: bool = False                         # what GitHub renders and CommonMark does not (`_GITHUB_ONLY`)
+    overrun: bool = False                             # a block of its runs past the next section's heading
 
 
 def _html_shown(fragment: str) -> str:
@@ -1442,78 +1477,126 @@ def _html_shown(fragment: str) -> str:
     return html.unescape(_HTML_HIDDEN.sub("", fragment))
 
 
-def _read_back(text: str, starts: Sequence[int]) -> dict[int, tuple[list[str], list[str], list[str]]]:
-    """What a reader of `text`, rendered, sees in each section (`starts`: the line each section opens on): (the text
-    each block shows, with its inline pieces joined — emphasis, a tag, a link or a comment between two halves of a
-    value shows them as one word —, code as written and an HTML block's text; the runs of plain text GitHub looks for
-    an @mention in, never code and never across a tag, a comment, emphasis or a link; the raw HTML it holds)."""
+def _alt(tok: Any) -> str:
+    """An image's alt text as the page has it: its label rendered as text, joined (review r3, B1)."""
+    return "".join(c.content if c.type in ("text", "code_inline") else "\n" if c.type in ("softbreak", "hardbreak")
+                   else _alt(c) if c.type == "image" else "" for c in tok.children or [])
+
+
+def _read_back(text: str, starts: Sequence[int]) -> dict[int, _Seen]:
+    """What a reader of `text`, rendered, sees in each section (`starts`: the line each section's heading is on),
+    from the section's own source only (its heading and hpc-bridge's fixed lines, `_FIXED`, are skipped): each block's
+    text with its inline pieces joined (emphasis, a tag, a link or a comment between two halves of a value shows them
+    as one word; an image's alt text), code as written and an HTML block's text; the runs of plain text GitHub looks
+    for an @mention in (never code, never across a tag, a comment, emphasis or a link); any raw HTML; whether it uses
+    what only GitHub renders; whether a block of its runs into the next section. Not read: attributes (raw HTML sends
+    the section to plain text instead), and layout but for that overrun."""
     from markdown_it import MarkdownIt
 
-    seen: dict[int, tuple[list[str], list[str], list[str]]] = {}
+    seen: dict[int, _Seen] = {}
+    code_lines: set[int] = set()
+    heading = False
     for tok in MarkdownIt("commonmark").enable(["table", "strikethrough"]).parse(text):
         if tok.map is None:
             continue
-        shown, plain, raw = seen.setdefault(max(0, bisect.bisect_right(starts, tok.map[0]) - 1), ([], [], []))
-        if tok.type == "inline":
+        at = max(0, bisect.bisect_right(starts, tok.map[0]) - 1)
+        sec = seen.setdefault(at, _Seen())
+        if tok.type in ("fence", "code_block", "html_block"):
+            code_lines |= set(range(tok.map[0], tok.map[1]))
+            if at + 1 < len(starts) and tok.map[1] > starts[at + 1]:
+                sec.overrun = True
+        if tok.type == "heading_open":
+            heading = tok.map[0] == starts[at]   # the section's own heading: hpc-bridge's words
+        elif tok.type == "inline":
+            if heading or tok.content in _FIXED:
+                heading = False
+                continue
             joined: list[str] = []
+            prose: list[str] = []
             run: list[str] = []
             for child in tok.children or []:
                 if child.type in ("text", "softbreak", "hardbreak"):
                     piece = child.content if child.type == "text" else "\n"
                     joined.append(piece)
+                    prose.append(piece)
                     run.append(piece)
                     continue
                 if run:
-                    plain.append("".join(run))
+                    sec.runs.append("".join(run))
                     run = []
-                if child.type in ("code_inline", "image"):
+                if child.type == "code_inline":
                     joined.append(child.content)
+                    prose.append("\x00")
+                elif child.type == "image":
+                    joined.append(_alt(child))
                 elif child.type == "html_inline":
                     joined.append(_html_shown(child.content))
-                    raw.append(child.content)
+                    sec.raw.append(child.content)
             if run:
-                plain.append("".join(run))
-            shown.append("".join(joined))
+                sec.runs.append("".join(run))
+            sec.shown.append("".join(joined))
+            sec.github_only |= _GITHUB_ONLY.search("".join(prose)) is not None
         elif tok.type in ("fence", "code_block"):
-            shown.append(tok.content)
+            sec.shown.append(tok.content)
+            sec.github_only |= tok.type == "fence" and tok.info.strip().lower() == "math"   # GitHub renders math there
         elif tok.type == "html_block":
-            shown.append(_html_shown(tok.content))
-            plain.append(_html_shown(tok.content))
-            raw.append(tok.content)
+            sec.shown.append(_html_shown(tok.content))
+            sec.runs.append(_html_shown(tok.content))
+            sec.raw.append(tok.content)
+    # a footnote's definition: CommonMark reads it as a link reference definition, which leaves no token
+    for n, line in enumerate(text.split("\n")):
+        if n not in code_lines and _FOOTNOTE_DEFINITION.match(line):
+            seen.setdefault(max(0, bisect.bisect_right(starts, n) - 1), _Seen()).github_only = True
     return seen
 
 
-_PLACEHOLDER = re.compile(r"<(?:" + "|".join(re.escape(k) for k in KINDS) + r")>")
-
-
 def _as_plain(source: str) -> str:
-    """`source` shown exactly as written: a fenced block longer than any backtick run in it, after a note."""
+    """`source` as plain text: a fenced block longer than any backtick run in it, after a note. GitHub shows it as
+    written (but for the `&amp;` and `&lt;!--` the finished body puts before every entity and comment)."""
     fence = "`" * max(3, max((len(r) for r in re.findall(r"`+", source)), default=0) + 1)
     return f"{PLAIN_NOTE}\n\n{fence}\n{source}\n{fence}"
 
 
-def _finished(sections: Sequence[tuple[str, str, str]], scrub: Scrubber) -> str:
-    """The body, each section (heading, its Markdown, its source as plain text) as Markdown, or as plain text where the
-    page would show a known value or a live @mention, or drop a placeholder as an HTML tag (`_read_back`), read back
-    again after every change; a section still doing so as plain text (none should) is withheld."""
+def _finished(sections: Sequence[tuple[str, str, str]], scrub: Scrubber) -> tuple[str, list[str]]:
+    """The body, each section (heading, its Markdown, its source as plain text) as Markdown, as plain text or withheld
+    (the backstop's rules, above), read back after every change; and the headings of the sections withheld for a
+    known value."""
     plain: set[int] = set()
-    withheld: set[int] = set()
-    for _ in range(2 * len(sections) + 1):
-        parts = [f"## {head}\n{WITHHELD if i in withheld else _as_plain(src) if i in plain else shown}"
+    withheld: dict[int, str] = {}
+    for _ in range(3 * len(sections) + 1):
+        parts = [f"## {head}\n{withheld[i] if i in withheld else _as_plain(src) if i in plain else shown}"
                  for i, (head, shown, src) in enumerate(sections)]
         starts, line = [], 0
         for part in parts:
             starts.append(line)
             line += part.count("\n") + 2
         text = _literal_markup(_visible_only("\n\n".join(parts)))
-        bad = {i for i, (shown_, runs, raw) in _read_back(text, starts).items()
-               if any(scrub.finds(t) for t in shown_) or any(_MENTION.search(r) for r in runs)
-               or any(_PLACEHOLDER.search(h) for h in raw)} - withheld
-        if not bad:
-            return text
-        withheld |= bad & plain
-        plain |= bad
-    return "\n\n".join(f"## {head}\n{WITHHELD}" for head, _, _ in sections)
+        back = _read_back(text, starts)
+
+        def worse(i: int) -> None:
+            if i in plain:
+                withheld[i] = WITHHELD_OTHER
+            else:
+                plain.add(i)
+
+        over = sorted(i for i, b in back.items() if b.overrun and i not in withheld)
+        if over:                               # one at a time, first: the sections after it get their headings back
+            worse(over[0])
+            continue
+        changed = False
+        for i, b in sorted(back.items()):
+            if i in withheld:
+                continue
+            if any(scrub.finds(t) for t in b.shown):
+                withheld[i] = WITHHELD
+                changed = True
+            elif (any(_MENTION.search(r) for r in b.runs) or any(h != "<!-- -->" for h in b.raw)
+                  or b.github_only):
+                worse(i)
+                changed = True
+        if not changed:
+            return text, [sections[i][0] for i, why in sorted(withheld.items()) if why == WITHHELD]
+    return "\n\n".join(f"## {head}\n{WITHHELD_OTHER}" for head, _, _ in sections), []
 
 
 def draft(app: AppCtx | None = None, *, doing: str, expected: str, happened: str, facility: str | None = None,
@@ -1547,7 +1630,7 @@ def draft(app: AppCtx | None = None, *, doing: str, expected: str, happened: str
     def field(head: str, scrubbed: str) -> tuple[str, str, str]:
         """(heading, the field as Markdown, its source as plain text)."""
         cut = defuse(_cut(scrubbed.strip(), FIELD_MAX))
-        return head, (_fence_closed(cut) if cut else "_(not said)_"), cut or "(not said)"
+        return head, (_fence_closed(cut) if cut else NOT_SAID), cut or "(not said)"
 
     env = [scrub(line) for line in _environment(setting)]
     if said_c and said_c != (setting.facility or ""):
@@ -1563,8 +1646,14 @@ def draft(app: AppCtx | None = None, *, doing: str, expected: str, happened: str
     if include_log_excerpt:
         excerpt = _excerpt(notices, scrub)
         sections.append(("Log excerpt", excerpt, excerpt))
-    text = _finished(sections, scrub)
+    text, withheld = _finished(sections, scrub)
     name = " ".join(_visible_only(name).split())
+    # the title is no section, so nothing reads it back: one taken from a withheld "What happened", or one that shows a
+    # known value once its marks are gone (GitHub shows a title's code spans: `qz`mira``), is replaced
+    title_out = ((not title_c and "What happened" in withheld)
+                 or scrub.finds(re.sub(r"[*_~`]|<[^>\n]{0,128}>", "", name)))
+    if title_out:
+        name = "hpc-bridge bug report"
     # count what is VISIBLE: the placeholders the title and body show, after every cut
     shown = Counter(k for k in re.findall(r"<([a-z-]+)>", f"{name}\n{text}") if k in KINDS)
     body = text + "\n\n---\n" + _footer(shown)
@@ -1577,7 +1666,9 @@ def draft(app: AppCtx | None = None, *, doing: str, expected: str, happened: str
               f"gh issue create --repo {REPO} --label {LABEL} --title {q(name)} --body-file - <<'{word}'")
     return IssueDraft(phase="drafted", title=name, body_file=str(path) if path else None, search_command=search,
                       create_command=create, log_excerpt=include_log_excerpt, scrubbed=dict(shown), body=body,
-                      notice=_rule(path, why, word, include_log_excerpt, any(c.notice for c in calls)))
+                      notice=_withheld_said(withheld) + ("The title was replaced: it held a private value split by "
+                                                          "formatting. " if title_out and title_c else "")
+                      + _rule(path, why, word, include_log_excerpt, any(c.notice for c in calls)))
 
 
 def _environment(s: Setting) -> list[str]:
@@ -1595,10 +1686,20 @@ def _environment(s: Setting) -> list[str]:
     return lines
 
 
+def _withheld_said(heads: Sequence[str]) -> str:
+    """The notice's opening when the backstop withheld a section for a known value: which, and what to do."""
+    if not heads:
+        return ""
+    names = ", ".join(f"'{h}'" for h in heads)
+    return (f"WITHHELD from the draft: {names} — rendered on GitHub, it would have shown a private value the "
+            "scrub could not see, split by formatting (emphasis, a tag, a link). Rewrite that field in plain words "
+            "without the value and call report_issue again before showing the user. ")
+
+
 def _recent_lines(lines: Sequence[str]) -> str:
     if not lines:
-        return "_(none recorded by this server process)_"
-    return "\n".join(["In the order they finished; each is the answer's own one-line summary.", *lines])
+        return NO_CALLS
+    return "\n".join([CALLS_INTRO, *lines])
 
 
 def _excerpt(notices: Sequence[tuple[str, str]], scrub: Scrubber) -> str:
@@ -1613,9 +1714,8 @@ def _excerpt(notices: Sequence[tuple[str, str]], scrub: Scrubber) -> str:
         kept.append(line)
         room -= len(line) + 1
     if not kept:
-        return "_(no notices recorded by this server process)_"
-    return ("The last notices hpc-bridge gave, in the order their calls finished, scrubbed; included because the user "
-            "agreed.\n\n```text\n" + "\n".join(reversed(kept)) + "\n```")
+        return NO_NOTICES
+    return EXCERPT_INTRO + "\n\n```text\n" + "\n".join(reversed(kept)) + "\n```"
 
 
 def _footer(shown: Counter[str]) -> str:

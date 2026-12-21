@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import html
 import json
+import random
 import re
+import time
+from html.parser import HTMLParser
 
 import pytest
 from markdown_it import MarkdownIt
@@ -39,7 +42,8 @@ KNOWN = Known(users={"qzmira", "qz_mira2"}, homes={"/home/qzmira"}, accounts={"f
 
 def _draft(happened: str, known: Known = KNOWN, **kw) -> report.IssueDraft:
     kw.setdefault("expected", "it runs")
-    return report.draft(None, doing="run_shell", happened=happened, known=known, recent=[], **kw)
+    kw.setdefault("doing", "run_shell")
+    return report.draft(None, happened=happened, known=known, recent=[], **kw)
 
 
 def _shown(body: str) -> str:
@@ -782,13 +786,14 @@ def test_n5_a_dependency_handle_is_not_scrubbed_as_a_job_id(fake_machine, tmp_pa
 
 # ---- the backstop, directly ------------------------------------------------------------------------------------------
 
-def test_backstop_shows_a_section_the_tracker_misreads_as_plain_text(fake_machine):
-    # a link destination's backtick: the trackers pair `…b) qz**mira** `` as a span; on GitHub it is text
+def test_backstop_withholds_a_section_whose_page_would_show_a_known_value(fake_machine):
+    # a link destination's backtick: the trackers pair `…b) qz**mira** `` as a span; on GitHub it is text, and the page
+    # reads `qzmira`. Withheld (the lead's decision, review r3): as plain text a person still reads `qz**mira**`
     d = _draft2("see [log](https://github.com/a`b) qz**mira** `c` ok")
     happened = _happened(d)
-    assert report.PLAIN_NOTE in happened and "\n```\nsee [log](https://github.com/a`b) qz**mira** `c` ok\n```" in happened
-    assert "qzmira" not in _seen(d.body)
-    assert report.PLAIN_NOTE not in d.body.split("## What was expected")[1]   # only that section
+    assert report.WITHHELD in happened and "mira" not in d.body
+    assert "WITHHELD from the draft: 'What happened'" in d.notice and "without the value" in d.notice
+    assert report.WITHHELD not in d.body.split("## What was expected")[1]   # only that section
 
 
 @pytest.mark.parametrize("markdown,shown,runs,raw", [
@@ -797,10 +802,11 @@ def test_backstop_shows_a_section_the_tracker_misreads_as_plain_text(fake_machin
     ("<div>\nqz<b>m</b>ira\n</div>", "\nqzmira\n", ["\nqzmira\n"], ["<div>\nqz<b>m</b>ira\n</div>"]),
     ("cc @<!-- -->x and `@y`", "cc @x and @y", ["cc @", "x and "], ["<!-- -->"]),   # code: no mention run
     ("a [qz](u)mira", "a qzmira", ["a ", "qz", "mira"], []),                         # a link's text joins
+    ("an ![qz[mira](y)](x) image", "an qzmira image", ["an ", " image"], []),       # an image's rendered alt (B1)
 ])
 def test_read_back_sees_what_a_reader_sees(markdown, shown, runs, raw):
     got = report._read_back(markdown, [0])[0]
-    assert (got[0], got[1], got[2]) == ([shown], runs, raw)
+    assert (got.shown, got.runs, got.raw) == ([shown], runs, raw)
 
 
 def _sections(*items: tuple[str, str]) -> list[tuple[str, str, str]]:
@@ -809,31 +815,189 @@ def _sections(*items: tuple[str, str]) -> list[tuple[str, str, str]]:
 
 @pytest.mark.parametrize("markdown", [
     "cc @fakeghuser please",                                  # a live mention
-    "see [l](https://github.com/a`b) qz**mira** `c` ok",      # a value joined where the tracker saw code
-    "see [l](https://github.com/a`b) <user> `c` ok",          # a placeholder GitHub drops as an HTML tag there
+    "see [l](https://github.com/a`b) <user> `c` ok",          # raw HTML where the tracker saw code (a dropped tag)
+    'see [l](https://github.com/a`b) <span title="x">h</span> `c` ok',   # any raw HTML (B2)
+    "x fake_~alloc7~ y",                                      # GitHub's single-tilde strikethrough (P1)
+    "see x[^1] there",                                        # a footnote's reference (P1)
+    "math $\\text{qz}$mira",                                  # `$` math (P1)
 ])
-def test_backstop_shows_what_would_leak_as_plain_text(markdown):
-    out = report._finished(_sections(("A", markdown), ("B", "fine")), Scrubber(KNOWN_R2))
+def test_backstop_shows_what_github_would_render_otherwise_as_plain_text(markdown):
+    out, withheld = report._finished(_sections(("A", markdown), ("B", "fine")), Scrubber(KNOWN_R2))
     a, b = out.split("## B")
     assert report.PLAIN_NOTE in a and "```\n" + markdown + "\n```" in a and report.PLAIN_NOTE not in b, out
+    assert withheld == []
+
+
+def test_backstop_withholds_a_known_value_and_names_the_section():
+    out, withheld = report._finished(_sections(("A", "see [l](https://github.com/a`b) qz**mira** `c` ok"),
+                                               ("B", "fine")), Scrubber(KNOWN_R2))
+    assert withheld == ["A"] and report.WITHHELD in out.split("## B")[0] and "mira" not in out
 
 
 def test_backstop_fence_is_longer_than_any_backtick_run_in_the_section():
     src = "cc @fakeghuser\n`````\nstill inside"
-    out = report._finished(_sections(("A", src)), Scrubber(KNOWN_R2))
+    out, _ = report._finished(_sections(("A", src)), Scrubber(KNOWN_R2))
     assert "\n``````\n" + src + "\n``````" in out
     assert MarkdownIt("commonmark").parse(out)[-1].type == "fence"        # one block to the end: nothing closed it
 
 
-def test_backstop_withholds_a_section_whose_plain_text_still_shows_a_value():
-    markdown = "see [l](https://github.com/a`b) qz**mira** `c` ok"
-    out = report._finished([("A", markdown, "by qzmira")], Scrubber(KNOWN_R2))   # a source the scrub missed
-    assert report.WITHHELD in out and "qzmira" not in out
+def test_backstop_withholds_a_plain_section_that_still_shows_what_it_should_not(monkeypatch):
+    monkeypatch.setattr(report, "_as_plain", lambda source: source)     # a plain text that would not hold
+    out, withheld = report._finished(_sections(("A", "cc @fakeghuser"), ("B", "fine")), Scrubber(KNOWN_R2))
+    assert report.WITHHELD_OTHER in out.split("## B")[0] and "fakeghuser" not in out and withheld == []
 
 
 def test_backstop_leaves_ordinary_reports_as_markdown(fake_machine):
     for happened in ("sbatch failed: Invalid account for qzmira",
                      "run_shell rc=1:\n```\nKeyError: fake_alloc7\n```\nthen status said draining",
                      "I ran `squeue -u qzmira` and saw job 9311111 *pending* for **2 hours**",
-                     "1. connect_facility\n2. ensure_endpoint_up\n   ```\n   no worker\n   ```\n3. run_shell hung"):
-        assert report.PLAIN_NOTE not in _draft2(happened).body, happened
+                     "1. connect_facility\n2. ensure_endpoint_up\n   ```\n   no worker\n   ```\n3. run_shell hung",
+                     "it took ~30 s, then ~2 min; costs $5 and $10; `export PATH=$HOME/bin:$PATH`"):
+        body = _draft2(happened).body
+        assert report.PLAIN_NOTE not in body and report.WITHHELD not in body, happened
+
+
+# ==== PR #418 review, round 3: the backstop's gaps ===================================================================
+
+class _Page(HTMLParser):
+    """The rendered page as a browser reads it: its text, and the alt/title attributes it shows."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.text: list[str] = []
+        self.attrs: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        self.attrs += [v for k, v in attrs if k in ("alt", "title") and v]
+
+    handle_startendtag = handle_starttag
+
+    def handle_data(self, data):
+        self.text.append(data)
+
+
+_GFM = MarkdownIt("commonmark").enable(["table", "strikethrough"])
+
+
+def _page(body: str) -> _Page:
+    page = _Page()
+    page.feed(_GFM.render(body))
+    return page
+
+
+def _headings(body: str) -> list[str]:
+    toks = _GFM.parse(body)
+    return [toks[i + 1].content for i, tok in enumerate(toks) if tok.type == "heading_open"]
+
+
+@pytest.mark.parametrize("happened", [
+    "the node log: ![qz[mira](y)](x) as shown",
+    "the node log: ![qz![](y)mira](x) as shown",
+    "the node log: ![fake_[alloc7](y)](x) as shown",
+])
+def test_b1_an_images_alt_text_never_shows_a_known_value(fake_machine, happened):
+    page = _page(_draft2(happened).body)
+    assert not any("qzmira" in a or "fake_alloc7" in a for a in page.attrs), page.attrs
+
+
+@pytest.mark.parametrize("happened", [
+    'see [log](http://x.org/a`b) <img src="x" alt="qz&#109ira"> `c` ok',
+    'see [log](http://x.org/a`b) <span title="qz&#109ira">hover</span> `c` ok',
+])
+def test_b2_a_live_tags_attribute_never_shows_a_known_value(fake_machine, happened):
+    page = _page(_draft2(happened).body)
+    assert not any("qzmira" in a for a in page.attrs), page.attrs
+
+
+_LOG = "\n".join(f"  step {i}: ok" for i in range(300))
+_HEADINGS = ["What happened", "What was expected", "What the agent was doing", "Environment", "Recent tool calls"]
+
+
+def test_b3_a_cut_fence_under_a_numbered_item_never_swallows_the_rest_of_the_body(fake_machine):
+    d = _draft2("what I did:\n\n1. ran the job script\n  ```\n" + _LOG + "\n  ```", expected="ssh qzmira@spark-a7 works")
+    assert _headings(d.body) == _HEADINGS
+
+
+def test_b3_the_same_with_a_fenced_expectation_never_shows_it_as_plain_text(fake_machine):
+    d = _draft2("what I did:\n\n1. ran the job script\n  ```\n" + _LOG + "\n  ```",
+                expected="```\nssh qzmira@spark-a7 works\n```")
+    assert report.PLAIN_NOTE not in d.body.split("## What was expected")[-1] and _headings(d.body) == _HEADINGS
+
+
+@pytest.mark.parametrize("known", [Known(facilities={"recent"}), Known(facilities={"environment"}),
+                                   Known(users={"happened"}), Known(users={"shown"}), Known(facilities={"finished"})])
+def test_b4_a_known_value_that_is_one_of_hpc_bridges_own_words_never_withholds_a_section(fake_machine, known):
+    d = report.draft(None, doing="run_shell", happened="it hung on the node", expected="it runs", known=known,
+                     recent=[])
+    assert report.WITHHELD not in d.body and report.PLAIN_NOTE not in d.body
+
+
+def test_p2_a_mention_after_a_non_ascii_letter_is_defused(fake_machine):
+    b = _happened(_draft2("merci café@fakeghuser"))
+    assert "café@<!-- -->fakeghuser" in b, b
+
+
+def test_sanity_the_plain_fence_holds_whatever_the_source():
+    alpha = ["`", "``", "```", "````", "~~~", "~", " ", "    ", "\n", "\t", "\r", "\r\n", ">", "- ", "1. ", "<",
+             "<pre>", "<!--", "-->", "a", "@", "&lt;", "&#64;", "\\", "\\`", "#", "|", "\u2028", "\x0b", "\x85", "=",
+             "---"]
+    rng = random.Random(418)
+    for _ in range(1500):
+        src = "".join(rng.choice(alpha) for _ in range(rng.randint(1, 40)))
+        src = report._visible_only(src.replace("\r\n", "\n").replace("\r", "\n"))
+        text = report._literal_markup(report._visible_only(
+            "\n\n".join(["## A\nbefore", "## B\n" + report._as_plain(src), "## C\nafter"])))
+        fences = [t for t in _GFM.parse(text) if t.type == "fence"]
+        assert _headings(text) == ["A", "B", "C"] and len(fences) == 1, repr(src)
+        got = fences[0].content.replace("&amp;", "&").replace("&lt;!--", "<!--")
+        assert got.rstrip("\n") == src.rstrip("\n"), repr(src)
+
+
+@pytest.mark.parametrize("happened", [
+    "run_shell came back with exit 127:\n\n```\n-bash: line 1: sbatch: command not found\n```\n\nexpected `sbatch`",
+    "Traceback (most recent call last):\n  File \"<stdin>\", line 1, in <module>\nKeyError: 'x'",
+    "squeue showed:\n\n| JOBID | USER | STATE |\n|---|---|---|\n| 9200417 | qzmira | PD |\n\nthen nothing",
+    "> sbatch: error: Invalid account or account/partition combination\n>\n> (account fake_alloc7 on spark-a7)",
+    "it printed `std::vector<int>` errors; `g++ -O2 a.cpp && ./a.out`, then <details> and a <- b",
+    "the log has `@pytest.fixture` and `@types/node`; cc @someone",
+    "- first with `code`\n- second:\n\n  ```\n  nested code\n  ```\n\n- third with **bold** and _em_",
+    "Windows client: C:\\Users\\qzmira\\.ssh\\config has `Host spark-a7`",
+    "Heading-ish\n===\n\nsetext\n---\n    indented code\n\n~~~\nweird ``` inside\n~~~",
+    "user **qzmira** on spark-a7 got `Permission denied`; see [docs](https://github.com/x) and ![s](https://e.org/x.png)",
+])
+def test_sanity_ordinary_reports_stay_markdown(fake_machine, happened):
+    body = _draft2(happened).body
+    assert report.PLAIN_NOTE not in body and report.WITHHELD not in body
+
+
+@pytest.mark.parametrize("field", [
+    "[" * 3990, "![" * 1995, "[a](" * 998, "*a" * 1995, "<a " * 1330, ">" * 3990, "|a" * 1995,
+    " ".join("`" * (i % 60 + 1) for i in range(200)), "qz[mira](x) " * 330, "~a~ " * 990, "$a$ " * 990,
+])
+def test_sanity_no_input_stalls_the_backstop(fake_machine, field):
+    _draft2("warm")
+    t0 = time.perf_counter()
+    _draft2(field, expected=field, doing=field)
+    assert time.perf_counter() - t0 < 5.0
+
+
+def test_sanity_a_split_value_never_shows_in_the_pages_text_or_attributes(fake_machine):
+    splits = ["qz**mira**", "qz<b>m</b>ira", "qz~~mira~~", "qz[mira](x)", "qz`mira`", "**qz**mira", "qz_mira_",
+              "![qz[mira](y)](x)", "qz~mira~"]
+    pre = ["", "> ", "- ", "1. ", "  ", "    ", "> - ", "| ", "# "]
+    mids = ["see [log](http://x.org/a`b) ", "it said `run\n", "> a `b\n", "`", "``", " | ", "\n>\n", "\n\n", "\n",
+            " ", "~~~\n", "```\n", "<div>\n"]
+    rng = random.Random(3)
+    for _ in range(400):
+        s = "".join(rng.choice(pre) + rng.choice(mids) + rng.choice(splits) + rng.choice(mids)
+                    for _ in range(rng.randint(1, 4)))
+        page = _page(_draft2(s).body)
+        assert "qzmira" not in html.unescape("".join(page.text)) and not any("qzmira" in a for a in page.attrs), s
+
+
+def test_a_title_never_carries_what_its_section_withheld_or_a_split_value(fake_machine):
+    d = _draft2("see [log](https://github.com/a`b) qz**mira** `c` ok")          # the title is taken from it
+    assert d.title == "hpc-bridge bug report" and "mira" not in d.title
+    d = _draft2("it hung", title="run_shell hung for qz`mira` today")           # GitHub shows a title's code span
+    assert d.title == "hpc-bridge bug report" and "The title was replaced" in d.notice
+    assert _draft2("it hung", title="run_shell hung on the node").title == "run_shell hung on the node"
