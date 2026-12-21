@@ -210,8 +210,14 @@ def _install_uv(bindir: Path) -> Path:
     """The uv stub, and a `curl` that reaches the index (a build inside a block probes it first): never the network."""
     bindir.mkdir(parents=True, exist_ok=True)
     p = bindir / "uv"
-    p.write_text(f"#!{sys.executable}\n" + _UV)
-    p.chmod(0o755)
+    body = f"#!{sys.executable}\n" + _UV
+    # never rewritten in place: a second `_box` while a build still runs the stub had truncated it under that build
+    # (CI: "Text file busy", or Python reading the stub half-written — an IndentationError); a new stub goes in whole
+    if not (p.is_file() and not p.is_symlink() and p.read_text() == body):
+        tmp = bindir / ".uv.tmp"
+        tmp.write_text(body)
+        tmp.chmod(0o755)
+        os.replace(tmp, p)
     if not (bindir / "curl").exists():
         _tool(bindir, "curl", "exit 0")
     return p
