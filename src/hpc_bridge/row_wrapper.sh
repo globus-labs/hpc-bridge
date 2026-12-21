@@ -476,10 +476,12 @@ wait "$__hb_w"   # the watcher's TERM wrote its counts (`.rq`): at once, or afte
                  # watcher killing the row ignores the TERM and ends by itself: that second, then its last kill)
 [ -s "$__hb_a/.stdout.tail" ] || tail -c "$__hb_TAIL_BYTES" "$__hb_a/stdout" > "$__hb_a/.stdout.tail"
 [ -s "$__hb_a/.stderr.tail" ] || tail -c "$__hb_STDERR_TAIL_BYTES" "$__hb_a/stderr" > "$__hb_a/.stderr.tail"
-# the launch's words: bash's own (`$0: …`: a fork, or a stream of the command's, that failed), never its job-control
+# the launch's words: bash's own (`<name>: …`: a fork, or a stream of the command's, that failed), never its job-control
 # chatter — the `child setpgid` complaint (above), and the notice of a job that ended while job control was on
-# (`[7] Exit 3 ( …the command's shell, as written… )`), which a loaded machine's late wrapper printed too
-awk -v p="$0: " 'index($0, p) == 1 && index($0, "child setpgid (") == 0' "$__hb_td/launch.err" >&2
+# (`[7] Exit 3 ( …the command's shell, as written… )`), which a loaded machine's late wrapper printed too. The name is
+# bash's own: the sourced file's where there is one (a row too long for one argument is sourced from a file: #354),
+# else `$0`
+awk -v p="${BASH_SOURCE[0]:-$0}: " 'index($0, p) == 1 && index($0, "child setpgid (") == 0' "$__hb_td/launch.err" >&2
 rm -rf "$__hb_td"
 __hb_why=$(cat "$__hb_a/.why" 2>/dev/null)
 case "$__hb_why" in

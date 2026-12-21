@@ -441,6 +441,39 @@ def test_a_bash_env_that_moves_tmpdir_changes_nothing_and_it_runs_once(linux, tm
     assert big.stderr.count("bash_env") == small.stderr.count("bash_env") == 1
 
 
+def _launch_with_its_filter(pad: int) -> str:
+    """A run_batch row's launch as row_wrapper.sh runs it — its stderr set aside in launch.err, the command started
+    under job control, and the wrapper's own filter line verbatim (`row_engine.wrapper_code()`) folding bash's own words
+    back — where the command's stdout stream cannot be opened (a launch failure bash itself reports). `pad` > 0: past
+    one argument's limit, so it goes as a file."""
+    [line] = [ln for ln in row_engine.wrapper_code().splitlines() if re.match(r'awk -v p="[^"]*: ".*launch\.err', ln)]
+    return ((f": {_noise(pad)}\n" if pad else "")
+            + '__hb_td=$(mktemp -d "${TMPDIR:-/tmp}/launch.XXXXXX")\n'
+            + 'exec 5>&2 2> "$__hb_td/launch.err"\n'
+            + "set -m\n"
+            + '( echo the-command ) > "$__hb_td/no/such/dir/stdout" &\n'
+            + "__hb_c=$!\n"
+            + "set +m\n"
+            + "exec 2>&5 5>&-\n"
+            + 'wait "$__hb_c" 2>/dev/null\n'
+            + f"{line}\n"
+            + 'rm -rf "$__hb_td"\n')
+
+
+@pytest.mark.parametrize("route", ["inline", "file"])
+def test_a_rows_launch_words_survive_on_both_routes(linux, route):
+    """Review round 2, C1: the row wrapper keeps bash's own launch words (a fork, or a stream of the command's, that
+    failed) from launch.err by their prefix, which it took to be `$0`. A sourced script's messages carry the file's
+    name instead, so on the file route a row's error lost its cause. The prefix is now bash's own rule: the sourced
+    file's name where there is one, else `$0`."""
+    w = _Worker()
+    script = _launch_with_its_filter(LIMIT if route == "file" else 0)
+    res = _runner(w).submit(script).result(timeout=60)
+    assert (len(w.function_tasks), len(w.shell_tasks)) == ((1, 0) if route == "file" else (0, 1))
+    words = [ln for ln in res.stderr.splitlines() if "no/such/dir/stdout" in ln]
+    assert words and "No such file or directory" in words[0], res.stderr[-800:]
+
+
 # ---- a real Linux kernel ----------------------------------------------------------------------------------------------
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux's own limit: macOS has none per argument")
