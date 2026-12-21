@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.38 — 2026-12-20 — swarms from Claude Code; a swarm's nodes sampled and shown as a swarm; GPUs nvidia-smi cannot read are unknown; the Aurora swarm findings; the dashboard keeps its view
+
 ### Added
 - **One way to say which agent calls, across harnesses: swarms from Claude Code** (vault `Planned/Agent swarms.md`
   §5, `Modules/agents.md`, `display-mod.md`, `Reference/Plugin packaging.md`; proof `tests/test_agent_identity.py`,
