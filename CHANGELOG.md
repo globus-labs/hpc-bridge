@@ -175,6 +175,26 @@ installed plugin only when that version changes); git tags mark releases.
   - **A swarm's terms labelled billing units with the allocation listing's unit** (Anvil's "SU") while Jobs mode says
     "billing units" for the same figure, so with `HPC_BRIDGE_ENVELOPE_MAX` set on Anvil every swarm (or every
     submit_job envelope) was refused → a swarm counts in Jobs mode's unit.
+- **A command too long for one argument runs instead of failing at exec** (#354; vault `Modules/runner.md`,
+  `session_shell.md`, `pool.md`, `row_engine.md`, `jobs.md`, `node_install.md`; proof `tests/test_arg_limit_354.py`,
+  also run under pytest on a real Linux kernel). Old → new: every task's script reached `/bin/bash -c` as ONE argument
+  (Globus Compute's ShellFunction), and Linux takes at most 128 KiB in one (`MAX_ARG_STRLEN`), so a longer script failed
+  at exec, before any of it ran, with a bare "Argument list too long": a campaign chunk of 8 rows of an 8 KB command, a
+  submit_job command over ~50K characters ("job.sh could not be written", though `MAX_COMMAND` allows 65,536), a
+  run_batch row at `MAX_COMMAND` with a long field, a run_shell command over ~94 KB → a script of 128 KiB or more goes
+  as the task's argument instead. On the worker it is written to a file of the worker's own choosing (a fresh 0600 name
+  in its temporary directory), and a short line sources that file in the task's own shell — under the ceiling's
+  `timeout` on a billed shape, as before. The file's first command removes it (bash reads a sourced file whole first),
+  so once the command starts no path is left on disk, whatever ends the worker after, and a task run again meets no old
+  file (a worker killed in bash's start-up, before that first command, still leaves it). The output, exit code,
+  walltime, `$0` and `$BASH_ENV` are as inline; only for a command of 128 KiB or more, bash's own messages name the temp
+  file, and `return` and `BASH_SOURCE` behave as in a sourced script (a run_batch row's launch words are kept on both
+  routes: the row wrapper takes bash's own name for them). Every script under 128 KiB goes exactly as before. An agent's
+  login-node command sent this way still stops with its call: its line carries its results dir as a comment, which the
+  stop proves its wrapper by. No cap changed (`MAX_COMMAND`, `CHUNK_MAX`, `MAX_REQUIREMENTS` all fit now). Campaign
+  chunks are sized by bytes too: the SDK sends one admission pass's tasks as one submission, which Globus Compute
+  refuses past 10 MB, and chunks can now be megabytes, so a pass sends at most 2 MiB of scripts (`pool.PASS_MAX_BYTES`).
+  A chunk over what is left gives its last rows back to the backlog, and the next pass sends them.
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node
   telemetry.md` §1, §3, §7). Old → new: the sampler asked only `nvidia-smi`, so a node with GPUs and none of it —
   Aurora's six Intel GPUs a node — read "no GPUs", and "CPU idle while billed" took them for quiet: a job keeping its

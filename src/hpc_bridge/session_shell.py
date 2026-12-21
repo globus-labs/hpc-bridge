@@ -397,6 +397,18 @@ _STOP_HEAD = ("printf '%s\\n' \"$$\" >| @@SD@@/results/@@KEY@@/pid 2>/dev/null\n
               "if [ -e @@SD@@/results/@@KEY@@/stop ]; then\n"
               f"  printf '{STOP_MARK} stopped before it started: its call was cancelled\\n' >&2; exit 143\n"
               "fi\n")
+_STOP_KEY_LINE = re.compile(r"^export __hb_stopkey=([A-Za-z0-9_-]{1,64})$", re.M)
+
+
+def stop_label(command: str) -> str | None:
+    """What the command line of the shell that runs `command` must still carry when the command is too long to be on it
+    (sent as a file, runner.submit: the line names the file, and carries this as a comment): for a stoppable command,
+    its results dir as its own text would have named it (`/results/<key>/`), by which `stop_command` proves its
+    wrapper; None for any other."""
+    m = _STOP_KEY_LINE.search(command)
+    return f"/results/{m.group(1)}/" if m else None
+
+
 _STOP_SH = r"""__hb_d=@@SD@@/results/@@KEY@@
 umask 077; mkdir -p "$__hb_d" 2>/dev/null
 if ! : >| "$__hb_d/stop" 2>/dev/null; then echo "@@MARK@@ FAILED cannot write its stop marker"; exit 0; fi
