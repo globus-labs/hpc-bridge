@@ -1751,7 +1751,7 @@ class NodeSampler:
         """Intel's GPUs by a dump never waited on (it takes ~6 s): each read starts one where none runs, and reads the
         one a read before started once it has ended, counted `fresh_s` from its start. One that fails, reads a GPU's
         utilisation N/A, or runs past XPU_SMI_S (killed, then kept while it lives: none other starts) is unknown, and
-        none starts for GPU_BACKOFF_S. Its rows have no index: a job's only with `whole_node` (`job_gpus`)."""
+        none starts for GPU_BACKOFF_S. Its rows have no index: `sample` asks it only with `whole_node`."""
         if self._xpu_proc is not None:
             p, started, killed = self._xpu_proc
             try:
@@ -1909,12 +1909,12 @@ class NodeSampler:
             mine, theirs = self.job_cgroup(self.me), self.job_cgroup(pid)
             if whole_node:   # the node is the job's alone: what nvidia-smi lists is its own (none listed: none)
                 gpus, gpu_unknown = self.gpus(period / 2)
-            elif mine is not None and mine == theirs:
+            elif mine is not None and mine == theirs and self.which("nvidia-smi") is not None:
                 listed, gpu_unknown = self.gpus(period / 2)
                 if listed is not None and not gpu_unknown:
                     gpus, gpu_unknown = self.job_gpus(listed)
-            else:   # another job's view of the GPUs: unknown wherever the node may have some
-                gpu_unknown = self.which("nvidia-smi") is not None or self.gpu_devices()
+            else:   # another job's view, or GPUs no scheduler's list names (xpu-smi's own ids: no dump started):
+                gpu_unknown = self.which("nvidia-smi") is not None or self.gpu_devices()   # unknown, if any
         except Exception:  # noqa: BLE001
             gpus, gpu_unknown = None, True
         if gpu_unknown:

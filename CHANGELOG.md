@@ -66,9 +66,11 @@ installed plugin only when that version changes); git tags mark releases.
   says "6 GPUs" and draws no GPU memory chart). A dump takes about 6 s, so it is never waited on: a sample starts one
   and a later sample reads it (the GPUs lag the rest of a sample by about a period); one past 30 s is killed, and one
   that fails or reads a utilisation N/A is `unknown` and backed off 5 minutes. The readings count only where the job
-  holds its node whole (Aurora's jobs and swarms do), so "GPU idle while billed" fires there as it does for NVIDIA's.
+  holds its node whole (Aurora's jobs and swarms do), so "GPU idle while billed" fires there as it does for NVIDIA's;
+  a job sharing an Intel node starts no dump and reads its GPUs unknown, whatever its environment names (review round
+  1: CUDA's `CUDA_VISIBLE_DEVICES` "" had read as "holds none").
   Where GPUs stay unread (no xpu-smi, another job's view of a node, a whole GPU node whose samples list none) the
-  summary line says "idle while billed now: can't tell (GPUs unread)", or names them among the unknowns ("idle
+  summary line says "idle while billed now: can't tell (GPUs unread on 4 nodes)", or names them among the unknowns ("idle
   unknown: 1 node not sampled, GPUs unread on 2 nodes"), never "nothing idle while billed now". The dump's format is
   checked against Intel's docs and source (xpu-smi 1.2.44, 1.3.8, 2.4.1), not yet on a real node. The node program's
   install command for the login shape grows to ~74.8 KB, so its spare-room cap `node_install.MAX_CMD_BYTES` goes

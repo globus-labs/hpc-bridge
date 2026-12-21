@@ -134,7 +134,7 @@ state on your machine only: it reaches no facility, and changes nothing.
 - **Flags:** ◐ GPU (or CPU) idle while billed — every GPU under 10 % (or the job's CPUs under 5 %, its GPUs quiet) for
   5 samples in a row; ▲ memory at or above 90 % of the job's limit; ✕ an OOM kill. GPUs that cannot be read (Intel's,
   on Aurora where `xpu-smi` cannot be found) are unknown, shown "?", so a job feeding them from a few CPU cores is
-  never called CPU idle; the summary line then says "can't tell (GPUs unread)", never "nothing idle".
+  never called CPU idle; the summary line then says "can't tell (GPUs unread on N nodes)", never "nothing idle".
 
 ## Facilities with no outbound network
 

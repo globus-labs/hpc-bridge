@@ -364,22 +364,26 @@ def test_a_whole_node_job_s_samples_carry_every_intel_gpu(tmp_path):
     assert got["gpus"] == WANT and "gpu" not in got["unknown"], got
 
 
-@pytest.mark.parametrize("env", [{}, {"SLURM_JOB_ID": "4242", "SLURM_JOB_GPUS": "0,1"},
-                                 {"CUDA_VISIBLE_DEVICES": "0"}], ids=["none-named", "slurm-names-two", "cuda-names"])
-def test_a_job_sharing_its_node_gets_none_of_the_dump_s_gpus(tmp_path, env):
+@pytest.mark.parametrize("env", [
+    {}, {"SLURM_JOB_ID": "4242", "SLURM_JOB_GPUS": "0,1"}, {"SLURM_JOB_ID": "4242", "SLURM_JOB_GPUS": ""},
+    {"CUDA_VISIBLE_DEVICES": "0"}, {"CUDA_VISIBLE_DEVICES": ""}, {"CUDA_VISIBLE_DEVICES": "-1"},
+], ids=["none-named", "slurm-names-two", "slurm-names-none", "cuda-names", "cuda-hidden-empty", "cuda-hidden-minus-1"])
+def test_a_job_sharing_an_intel_node_reads_its_gpus_unknown_and_starts_no_dump(tmp_path, env):
     """Its own cgroup, but not the node whole: a dump reads every GPU of the node by xpu-smi's own ids, which no
-    scheduler's list is matched to — unknown, never another job's GPUs."""
+    scheduler's list is matched to — so its GPUs are unknown, as before xpu-smi, whatever its environment says, and no
+    dump is started for a reading that could never count. Review round 1 of #411, C1: rows matched to the job's list
+    took CUDA's `CUDA_VISIBLE_DEVICES` "" or "-1" for "holds none" — no GPUs, nothing unknown — on a node whose GPUs
+    are Intel's, and "CPU idle while billed" could fire on a job feeding them (P4: a dump every period, thrown away)."""
     s, po, clock = _intel(tmp_path, env=env)
-    _read(s, po, clock)
+    first = s.sample(JOB_PID, 60.0)
+    for d in po.started:                                      # (were one started, it reads six busy GPUs)
+        d.end(DUMP_1_3.replace("0.00", "97.00"))
+    clock.t += 60
+    s._gpus = None
     got = s.sample(JOB_PID, 60.0)
-    assert got["gpus"] is None and "gpu" in got["unknown"], got
-
-
-def test_a_job_its_scheduler_says_holds_no_gpu_has_none(tmp_path):
-    s, po, clock = _intel(tmp_path, env={"SLURM_JOB_ID": "4242", "SLURM_JOB_GPUS": ""})
-    _read(s, po, clock)
-    got = s.sample(JOB_PID, 60.0)
-    assert got["gpus"] is None and "gpu" not in got["unknown"], got
+    for g in (first, got):
+        assert g["gpus"] is None and "gpu" in g["unknown"], g
+    assert po.started == []
 
 
 @pytest.mark.parametrize("cards", [{}, {"card0": ASPEED}, {"card0": ASPEED, "card1": AMD}],

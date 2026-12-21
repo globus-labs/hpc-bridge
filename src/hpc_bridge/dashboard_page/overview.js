@@ -37,11 +37,12 @@ function summaryLine(tot, win) {
       tot.rateUnknown ? ` (and ${tot.rateUnknown} more at a rate not known here)` : ""));
     // what idles while billed now — and, where nodes are not sampled or silent, or their GPUs unread, that their
     // idleness is unknown: never "nothing idle" beside nodes nothing is known of. Every node reporting, only GPUs
-    // unread (Aurora's, with no xpu-smi): "can't tell (GPUs unread)"
+    // unread (Aurora's, with no xpu-smi): "can't tell (GPUs unread on 4 nodes)"
     const idle = Object.keys(tot.waste).length, unknown = idleUnknownWords(tot);
     const onlyGpus = unknown && !tot.notSampled && !tot.quiet;
     parts.push(sep(), idle ? el("span", {class: "fl-waste"}, icon("waste"), " idle while billed now ", ...perUnit(tot.waste, "/h"))
-      : onlyGpus ? el("span", {class: "muted"}, icon("unknown"), " idle while billed now: can't tell (GPUs unread)")
+      : onlyGpus ? el("span", {class: "muted"}, icon("unknown"), " idle while billed now: can't tell (GPUs unread on "
+          + plural(tot.gpuUnread, "node") + ")")
         : unknown ? el("span", {class: "muted"}, icon("unknown"), " idle unknown: " + unknown)
           : el("span", {class: "muted", text: "nothing idle while billed now"}));
     if (idle && unknown) parts.push(sep(), el("span", {class: "muted"}, icon("unknown"), " idle unknown: " + unknown));

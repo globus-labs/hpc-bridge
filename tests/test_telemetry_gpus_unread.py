@@ -5,7 +5,8 @@ Before: where a job's GPUs could not be read — Aurora's Intel GPUs with no xpu
 whole-node job on a GPU partition whose samples list none (`gpus_expected`) — every node reporting, the summary line
 said "nothing idle while billed now", though nothing could tell whether those GPUs idled. Now:
 
-- the summary line says "idle while billed now: can't tell (GPUs unread)" there, never "nothing idle while billed now";
+- the summary line says "idle while billed now: can't tell (GPUs unread on N nodes)" there, never "nothing idle while
+  billed now";
   beside nodes not sampled or silent, "idle unknown: …, GPUs unread on N nodes";
 - a whole-node job whose samples carry Intel GPUs (xpu-smi's: utilisation and memory used, no memory size) is
   GPU-billed as any whole-node job whose node lists GPUs (#395), and "GPU idle while billed" fires as it does for
@@ -38,26 +39,27 @@ PROBE = """
             waste: sums.map((s) => s.wasteNow.length), gpuWaste: sums.some((s) => s.flagKeys.includes("gpu"))};"""
 
 
-def _job(tmp_path, *, nodes: int = 1, node_gpus: int | None = 6, whole: bool = True, gpus: int | None = None):
+def _job(tmp_path, *, nodes: int = 1, node_gpus: int | None = 6, whole: bool = True, gpus: int | None = None,
+         ref: str = REF, led=None, now: float | None = None):
     """A job running for an hour on `nodes` nodes (whole, of a partition whose entry says `node_gpus` a node)."""
-    now = time.time() // 60 * 60 + 30   # mid-minute: each sample lands in its own minute
-    led = _bled(tmp_path, now)
-    led.reserve_job(ENV, REF, session="s1", worst_case=8.0, nodes=nodes, rate=float(nodes), state="running",
-                    whole_node=1 if whole else 0, node_gpus=node_gpus, gpus=gpus, native_id="7700002",
+    now = now or time.time() // 60 * 60 + 30   # mid-minute: each sample lands in its own minute
+    led = led or _bled(tmp_path, now)
+    led.reserve_job(ENV, ref, session="s1", worst_case=8.0, nodes=nodes, rate=float(nodes), state="running",
+                    whole_node=1 if whole else 0, node_gpus=node_gpus, gpus=gpus, native_id="77" + ref[-5:],
                     partition="capacity", walltime_s=4 * HOUR, no_requeue=1, now=now - HOUR)
-    led.update_job(REF, sched_state="RUNNING", meter_source="qstat", metered_at=now - 60, live_seen_at=now - 60)
+    led.update_job(ref, sched_state="RUNNING", meter_source="qstat", metered_at=now - 60, live_seen_at=now - 60)
     return led, now
 
 
 def _samples(led, now: float, *, gpus, unknown=(), cpu: float = 50.0, minutes: int = 10,
-             host: str = "x9999c0s0b0n0") -> None:
+             host: str = "x9999c0s0b0n0", ref: str = REF) -> None:
     """A steward of the job heard start and sampling once a minute for `minutes`, up to now: its job using `cpu` % of
     its 208 CPUs, its GPUs `gpus` (None: none listed), `unknown` the parts it could not read."""
     agent = str(uuid.uuid4())
-    if led.steward_box("job", REF) is None:
-        led.add_steward_box("job", REF, mailbox=str(uuid.uuid4()), why_none=None,
+    if led.steward_box("job", ref) is None:
+        led.add_steward_box("job", ref, mailbox=str(uuid.uuid4()), why_none=None,
                             exchange="https://exchange.example.invalid/v1", now=now - 2 * HOUR)
-    led.hear("job", REF, {"v": 1, "kind": "started", "agent": agent, "seq": 1, "t": now - minutes * 60 - 30,
+    led.hear("job", ref, {"v": 1, "kind": "started", "agent": agent, "seq": 1, "t": now - minutes * 60 - 30,
                           "host": host, "job": "7700002", "task": None, "scheduler": "pbs"}, now - minutes * 60 - 30)
     rows = [(telemetry.clean_sample({"v": 1, "kind": "sample", "agent": agent, "seq": 2 + i, "host": host,
                                      "t": now - (minutes - i) * 60 + 5, "period_s": 60.0,
@@ -65,8 +67,8 @@ def _samples(led, now: float, *, gpus, unknown=(), cpu: float = 50.0, minutes: i
                                      "job_mem_limit_mb": None, "job_oom_kills": 0, "gpus": gpus,
                                      "unknown": list(unknown)}), now - (minutes - i) * 60 + 6)
             for i in range(minutes)]
-    led.add_samples("job", REF, rows)
-    led.read_result("job", REF, ok=True, now=now - 5)
+    led.add_samples("job", ref, rows)
+    led.read_result("job", ref, ok=True, now=now - 5)
 
 
 # ---- GPUs unread: can't tell ---------------------------------------------------------------------------------------
@@ -76,7 +78,7 @@ def test_a_whole_gpu_node_whose_samples_list_no_gpu_says_can_t_tell(tmp_path):
     led, now = _job(tmp_path)
     _samples(led, now, gpus=None)
     got = _page_js(telemetry.timeline(led, now), PROBE)
-    assert "idle while billed now: can't tell (GPUs unread)" in got["line"], got
+    assert "idle while billed now: can't tell (GPUs unread on 1 node)" in got["line"], got
     assert "nothing idle while billed now" not in got["line"] and got["gpuUnread"] == 1
 
 
@@ -85,8 +87,20 @@ def test_a_sample_that_says_its_gpus_are_unknown_says_can_t_tell(tmp_path):
     led, now = _job(tmp_path, node_gpus=None, whole=False, gpus=4)
     _samples(led, now, gpus=None, unknown=["gpu"])
     got = _page_js(telemetry.timeline(led, now), PROBE)
-    assert "idle while billed now: can't tell (GPUs unread)" in got["line"], got
+    assert "idle while billed now: can't tell (GPUs unread on 1 node)" in got["line"], got
     assert "nothing idle while billed now" not in got["line"]
+
+
+@pytest.mark.parametrize(("second", "words"), [(None, "GPUs unread on 2 nodes"), (INTEL_BUSY, "GPUs unread on 1 node")],
+                         ids=["both-unread", "one-read-busy"])
+def test_the_headline_counts_the_nodes_whose_gpus_are_unread(tmp_path, second, words):
+    """Review round 1 of #411, W2: one node unread among read ones, and every node unread, read alike without it."""
+    led, now = _job(tmp_path)
+    _job(tmp_path, ref="job-00000000ab03", led=led, now=now)
+    _samples(led, now, gpus=None, host="x9999c0s0b0n0")
+    _samples(led, now, gpus=second, host="x9999c0s0b0n1", ref="job-00000000ab03")
+    got = _page_js(telemetry.timeline(led, now), PROBE)
+    assert f"idle while billed now: can't tell ({words})" in got["line"], got
 
 
 def test_beside_nodes_not_sampled_the_gpus_unread_are_one_of_the_unknowns(tmp_path):
