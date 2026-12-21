@@ -210,6 +210,37 @@ def test_the_slurm_lookup_by_name_carries_squeues_exit(tmp_path):
     assert swarm_sched._parse_named("slurm", _run(swarm_sched._named_cmd("slurm"), env)) is None
 
 
+def test_the_sweepers_pbs_read_survives_another_job_finishing_between_qselect_and_qstat(tmp_path):
+    """Review round 1 of the PR (R2, a regression it had made): one of the user's OTHER jobs finishes between the
+    qselect and the qstat. PBS's `qstat -f` (no -x) of several ids then prints the others' JSON, says "Job has finished,
+    use -x or -H …" for that one and exits non-zero — the whole look had been dropped, the swarm's own live job in it.
+    With `-x` (as `meter.pbs_cmd`) the finished job is listed (F) and the read stands. Emulation: qselect lists the
+    finished job too (it was live when qselect ran); qstat without -x answers for it as PBS does."""
+    from hpc_bridge import swarm_sched
+
+    sched = FakeSched(tmp_path / "sched", scheduler="pbs", user="u")
+    jid = sched.add_job(state="RUNNING", start_time=1.0, name="hpcb-swm-0123456789ab")
+    other = sched.add_job(state="COMPLETED", start_time=1.0, name="short")    # just finished
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "qselect").write_text("#!/bin/sh\n"
+                                   f'"{sched.bin / "qselect"}" "$@"; rc=$?\n'
+                                   f'echo "{other}.pbsserver"\n'
+                                   "exit $rc\n")
+    (stubs / "qstat").write_text("#!/bin/sh\n"
+                                 f'case " $* " in *" -x "*) exec "{sched.bin / "qstat"}" "$@";; esac\n'
+                                 f'"{sched.bin / "qstat"}" "$@"\n'
+                                 f'echo "qstat: {other}.pbsserver Job has finished, use -x or -H to obtain historical '
+                                 'job information" >&2; exit 35\n')
+    for n in ("qselect", "qstat"):
+        (stubs / n).chmod(0o755)
+    env = {**os.environ, **sched.env()}
+    env["PATH"] = f"{stubs}:{env['PATH']}"
+    out = _run(swarm_sched._named_cmd("pbs"), env)
+    got = swarm_sched._parse_named("pbs", out)
+    assert got is not None and got.get(f"{jid}.pbsserver") == ("hpcb-swm-0123456789ab", "R"), (got, out)
+
+
 async def test_the_sweeper_never_closes_an_undecided_submit_on_a_failed_listing(tmp_path, monkeypatch):
     """A swarm whose qsub landed but never answered (its receipt lost) reaches its deadline undecided while PBS's
     qselect fails: the sweeper's listing is not read, so nothing is decided — on bfab500a it read "no job of its name"
@@ -324,16 +355,66 @@ async def test_a_refused_qdel_of_a_job_already_ending_is_not_sent_again(tmp_path
     assert w.sched.calls("qdel") == [["qdel", native]]    # never sent again
 
 
+async def test_a_stop_whose_qdel_failed_never_says_the_swarm_ended(tmp_path, monkeypatch):
+    """Review round 1 of the PR (R1, on main): `stop_endpoint(swarms="cancel")` dropped end_job's words and said
+    "Swarm(s) … ended (qdel of the job)" for a qdel PBS refused, the job still RUNNING. It names the swarm as not ended,
+    with the qdel still owed and the qdel to run."""
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    out = await _running(w, g, monkeypatch)
+    sid, native = out.swarm.swarm_id, out.job.native_id
+    _outage(w, "qdel", words="qdel: Server busy").write_text("")
+    st = await _as(w.app, COORD, "stop_endpoint", swarms="cancel")
+    assert swarm_job(w)["state"] == "RUNNING"                   # nothing ended it
+    assert _ledger().swarm(sid)["stop"] == "qdel_due"
+    notice = st.notice or ""
+    assert "ended (qdel of the job)" not in notice and st.status != "down", (st.status, notice)
+    assert f"Not ended: swarm {sid} — `qdel {native}` was not taken by the scheduler" in notice, notice
+    assert f"run `qdel {native}` on the facility" in notice, notice
+
+
+async def test_a_teardown_whose_qdel_failed_never_says_the_swarm_ended(tmp_path, monkeypatch):
+    from hpc_bridge import server, swarm_sched
+    from hpc_bridge.models import EndpointStatus
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    out = await _running(w, g, monkeypatch)
+    sid, native = out.swarm.swarm_id, out.job.native_id
+    monkeypatch.setattr(swarm_sched, "GONE_WAIT_S", 0.3)
+    monkeypatch.setattr(swarm_sched, "GONE_POLL_S", 0.01)
+    _outage(w, "qdel", words="qdel: Server busy").write_text("")   # refused on every try of the teardown's wait
+
+    async def delete(app, jobs=None, handoffs=None, campaigns=None, **kw):
+        return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
+
+    monkeypatch.setattr(server, "_teardown_endpoint_rest", delete)
+    st = await server._teardown_endpoint(w.app, swarms="cancel")
+    assert swarm_job(w)["state"] == "RUNNING"
+    notice = st.notice or ""
+    assert "ended (qdel of the job)" not in notice and st.status != "down", (st.status, notice)
+    assert f"Not ended: swarm {sid} — `qdel {native}` was not taken" in notice, notice
+
+
 def test_a_qdel_taken_with_its_listing_unread_counts_as_sent():
     """Its own exit 0 is the scheduler taking it, whatever the listing after it said."""
     from hpc_bridge import swarm_sched
 
-    assert swarm_sched._qdel_answer("HPCB_QDEL_RC=0\nHPCB_QSTAT_BEGIN\nHPCB_QSTAT_END 1\n") == (0, "")
-    assert swarm_sched._qdel_answer("scancel: error: Kill job error on job id 7: Unable to contact slurm controller "
-                                    "(connect failure)\nHPCB_QDEL_RC=1\n")[0] == 1
+    assert swarm_sched._qdel_answer("HPCB_QDEL_BEGIN\nHPCB_QDEL_RC=0\nHPCB_QSTAT_BEGIN\nHPCB_QSTAT_END 1\n") == (0, "")
+    assert swarm_sched._qdel_answer("HPCB_QDEL_BEGIN\nscancel: error: Kill job error on job id 7: Unable to contact "
+                                    "slurm controller (connect failure)\nHPCB_QDEL_RC=1\n")[0] == 1
     assert swarm_sched._qdel_answer("") == (None, "")                       # no evidence it ran
-    words = swarm_sched.end_words("qdel", "7", True, None, "HPCB_QDEL_RC=0\n", owed=False)
+    words = swarm_sched.end_words("qdel", "7", True, None, "HPCB_QDEL_BEGIN\nHPCB_QDEL_RC=0\n", owed=False)
     assert words.startswith("`qdel 7` sent") and "could not be read" in words, words
+
+
+def test_a_qdel_that_fails_silently_quotes_nothing_printed_before_it():
+    """Review round 1 of the PR: only the qdel's own words are quoted — never a line the login session printed first."""
+    from hpc_bridge import swarm_sched
+
+    out = "a line the login session printed\nHPCB_QDEL_BEGIN\nHPCB_QDEL_RC=2\nHPCB_QSTAT_BEGIN\n"
+    assert swarm_sched._qdel_answer(out) == (2, "")
+    assert swarm_sched.qdel_failed("qdel", "7", out) == "`qdel 7` failed (exit 2)"
 
 
 def test_the_scancel_line_carries_its_own_exit(tmp_path):

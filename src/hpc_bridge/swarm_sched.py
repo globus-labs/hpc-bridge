@@ -807,20 +807,22 @@ def _undecided_at_deadline(led: Ledger, sid: str, now: float) -> None:
 # ---- ending ----------------------------------------------------------------------------------------------------------
 
 def _end_cmd(sched: str, native: str, *, qdel: bool, since: float | None = None) -> str:
-    """The qdel (scancel) with its own exit (`HPCB_QDEL_RC=`: `_qdel_answer`), then the job's listing."""
+    """The qdel (scancel) between its markers, with its own exit (`HPCB_QDEL_RC=`: `_qdel_answer`), then the job's
+    listing."""
     q = shlex.quote(native)
-    kill = (f'{"qdel" if sched == "pbs" else "scancel"} {q} 2>&1; echo "HPCB_QDEL_RC=$?"; ') if qdel else ""
+    kill = (f'echo HPCB_QDEL_BEGIN; {"qdel" if sched == "pbs" else "scancel"} {q} 2>&1; echo "HPCB_QDEL_RC=$?"; '
+            if qdel else "")
     return kill + _listing_cmd(sched, [native], since)
 
 
 def _qdel_answer(out: str) -> tuple[int | None, str]:
-    """The qdel's (scancel's) own exit and its last line, from what `_end_cmd` printed: (None, "") when no answer of
-    it came back (no evidence it ran)."""
-    m = re.search(r"HPCB_QDEL_RC=(\d+)", out)
+    """The qdel's (scancel's) own exit and its last line, from what `_end_cmd` printed between its markers — never a
+    line printed before it: (None, "") when no answer of it came back (no evidence it ran)."""
+    m = re.search(r"HPCB_QDEL_BEGIN\n(.*?)HPCB_QDEL_RC=(\d+)", out, re.S)
     if m is None:
         return None, ""
-    said = [ln.strip() for ln in out[:m.start()].splitlines() if ln.strip()]
-    return int(m.group(1)), (said[-1][-200:] if said else "")
+    said = [ln.strip() for ln in m.group(1).splitlines() if ln.strip()]
+    return int(m.group(2)), (said[-1][-200:] if said else "")
 
 
 def begin_end(led: Ledger, sid: str, why: str) -> tuple[str | None, str | None, bool]:
@@ -1019,11 +1021,12 @@ async def until_gone(app: AppCtx, sid: str, why: str) -> bool:
 
 
 def _unconfirmed(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, native: str) -> None:
-    """A closing swarm whose job cannot be read (its endpoint gone) and that cannot be running any more — past its
-    deadline (its counterparts end it there) plus its walltime: closed, unconfirmed, naming the qdel to run."""
+    """A closing swarm whose job cannot be read (its endpoint gone, or the scheduler refusing every listing) and that
+    cannot be running any more — past its deadline (its counterparts end it there) plus its walltime: closed,
+    unconfirmed, naming the qdel to run."""
     word = "qdel" if _terms(row).scheduler == "pbs" else "scancel"
     led.update_swarm(row["id"], close_reason=(
-        f"{row.get('close_reason') or 'closing'}; closed unconfirmed: its endpoint could not be read after its "
+        f"{row.get('close_reason') or 'closing'}; closed unconfirmed: its job could not be read after its "
         f"deadline and walltime had passed. If the scheduler still lists job {native}, run `{word} {native}` on the "
         "facility")[:600])
     _finished(led, led.swarm(row["id"]) or row, j)
@@ -1108,12 +1111,15 @@ def _named_cmd(sched: str) -> str:
     ONE line — the SDK keeps only a stream's last runner.SNIPPET_LINES lines, and a few dozen live jobs' pretty-printed
     `qstat -f -F json` had lost the listing's head: PBS's JSON reduced on the login node to each job's name and state
     (`meter.pbs_one_line`, the meter's own reduction); squeue's rows joined by RS, which `str.splitlines` splits on and
-    the SDK's cut does not. The end marker carries the read's exit (qselect's, then qstat's; squeue's)."""
+    the SDK's cut does not. The end marker carries the read's exit (qselect's, then qstat's; squeue's). qstat reads
+    with `-x`, as `meter.pbs_cmd` does: one of the user's jobs that finished between the qselect and the qstat is listed
+    (F, which `sweep` skips) — without it PBS says "Job has finished" for that one and exits non-zero, and the whole
+    look would go unread (PR #414's review round 1)."""
     u = '"${USER:-$(id -un)}"'
     if sched == "pbs":
         one_line = meter.pbs_one_line("__q", ("Job_Name", "job_state"), {})
         return (f'echo HPCB_NAMES_BEGIN; ids=$(qselect -u {u} 2>/dev/null); __rc=$?; '
-                f'if [ "$__rc" -eq 0 ] && [ -n "$ids" ]; then __q=$(qstat -f -F json $ids 2>/dev/null); __rc=$?; '
+                f'if [ "$__rc" -eq 0 ] && [ -n "$ids" ]; then __q=$(qstat -x -f -F json $ids 2>/dev/null); __rc=$?; '
                 f'{one_line}; fi; echo "HPCB_NAMES_END $__rc"')
     return (f'echo HPCB_NAMES_BEGIN; squeue -h -u {u} -o "%i|%j|%T" 2>/dev/null | tr "\\n" "{meter._JOIN_OCTAL}"; '
             '__rc=${PIPESTATUS[0]}; echo; echo "HPCB_NAMES_END $__rc"')

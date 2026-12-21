@@ -2750,6 +2750,17 @@ def _short_swarms(rows: list[dict], agent: Agent, why: str) -> str:
             + 'stop_endpoint(swarms="cancel") ends it.')
 
 
+def _qdel_owed(app: AppCtx, row: dict) -> str:
+    """The words for a swarm a stop or teardown asked to end whose qdel the scheduler did not take — it failed, or no
+    answer of it came back (`swarm_sched.after_end` left it owed; PR #414's review round 1: the answer had said
+    "ended")."""
+    word = "qdel" if swarm_sched._terms(row).scheduler == "pbs" else "scancel"
+    q = f"`{word} {_swarm_native(app, row) or '<its job id>'}`"
+    return (f"Not ended: swarm {row['id']} — {q} was not taken by the scheduler (it failed, or no answer of it came "
+            "back), so its job can still bill. hpc-bridge sends it again on its next look while its endpoint can be "
+            f"reached; else run {q} on the facility. ")
+
+
 def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: list[dict],
                   short: list[dict] | None = None, agent: Agent = IMPLICIT) -> EndpointStatus:
     led = batch.ledger_of(app)
@@ -2767,12 +2778,15 @@ def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: 
     if cancelled:
         rows = [led.swarm(r["id"]) or r for r in cancelled]
         st.swarms = named(rows)
-        left = [r["id"] for r in rows if r["state"] != "closed"]
-        if left and st.status == "down":
+        # a qdel the scheduler did not take (it failed, or no answer of it came back) is still owed: never "ended"
+        owed = {r["id"] for r in rows if r["state"] != "closed" and r.get("stop") == "qdel_due"}
+        sent = [r for r in rows if r["id"] not in owed]
+        left = [r["id"] for r in sent if r["state"] != "closed"]
+        if (owed or left) and st.status == "down":
             st.status, st.spend_stopped = "draining", None
-        st.notice = ((f"Swarm(s) {', '.join(r['id'] for r in rows)} ended (qdel of the job)"
-                      + (f"; still listed: {', '.join(left)} — call again to confirm. " if left else ". "))
-                     + (st.notice or ""))
+        said = ((f"Swarm(s) {', '.join(r['id'] for r in sent)} ended (qdel of the job)"
+                 + (f"; still listed: {', '.join(left)} — call again to confirm. " if left else ". ")) if sent else "")
+        st.notice = said + "".join(_qdel_owed(app, r) for r in rows if r["id"] in owed) + (st.notice or "")
     if short:   # not reached in the stop's time: named, never down (the branch's review round 3)
         rows = [led.swarm(r["id"]) or r for r in short]
         st.swarms = named(rows)
