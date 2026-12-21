@@ -75,6 +75,13 @@ class NetworkFilesystemError(LedgerError):
     """The state dir is on a network filesystem."""
 
 
+class LedgerBusy(LedgerError):
+    """A transaction gave up waiting for the ledger's write lock (SQLite's "database is locked": another hpc-bridge
+    server's write held it past BUSY_TIMEOUT_MS). Nothing of the transaction was written; the same call made again
+    works once that write is done. A `LedgerError`, so the callers' handlers know it (RV4 F3: a bare
+    sqlite3.OperationalError had escaped them all)."""
+
+
 class NotLeaseHolder(LedgerError):
     """This process does not hold the batch's lease: it may read the batch, never admit or collect for it."""
 
@@ -290,6 +297,14 @@ class Owner:
     def here(cls) -> Owner:
         return cls(socket.gethostname(), os.getpid(), proc_start(os.getpid()))
 
+    def same_as(self, host: str, pid: int, started: str | None) -> bool:
+        """Whether the holder on record (`host`, `pid`, `started`) is this process: the same host and pid, and its
+        start, when on record, this process's. A pid the OS handed on to another process (a restarted container replays
+        its pids under the same hostname) is another owner: it takes a lease or a swarm over as any new server does,
+        never refreshes the dead one's (review round 2; RV4 F1: the refresh had kept the dead process's start, so a
+        third server read the live holder as gone and took its lease). `started` stays out of `==`."""
+        return (host, pid) == (self.host, self.pid) and started in (None, self.started)
+
     def __str__(self) -> str:
         return f"pid {self.pid} on {self.host}"
 
@@ -323,6 +338,12 @@ class Reserved(list[TaskRow]):
 def window_for(workers: int | None) -> int:
     """A block's window: its workers less one kept for interactive work; 1 when the count is unknown or 1."""
     return max(1, (workers or 1) - 1)
+
+
+def _waiting(peer: Any, at: float) -> bool:
+    """Whether a peer batch on the block waits for a slot (`reserve`'s fairness): it has a backlog, and the block's rows
+    refused it within WANT_FRESH_S."""
+    return bool(peer["backlogged"] and peer["want_at"] is not None and float(peer["want_at"]) >= at - WANT_FRESH_S)
 
 
 def _need(b: Any) -> tuple[int, int, int]:
@@ -1065,8 +1086,9 @@ class Ledger:
         return True
 
     def take_lease(self, batch_id: str, owner: Owner, *, now: float | None = None) -> Lease:
-        """Take or refresh the batch's lease: refreshed by its holder; taken over only when the holder's heartbeat is
-        stale AND the holder is gone (`holder_alive`)."""
+        """Take or refresh the batch's lease: refreshed by its holder (`Owner.same_as`: a process handed the holder's
+        pid is not it), the row then naming the holder's start; taken over only when the holder's heartbeat is stale
+        AND the holder is gone (`holder_alive`)."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             r = c.execute("select owner_host, owner_pid, owner_start, heartbeat from batch where id = ?",
@@ -1075,8 +1097,8 @@ class Ledger:
                 raise UnknownBatch(batch_id)
             held = Owner(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
             beat = float(r["heartbeat"] or 0.0)
-            if held == owner:
-                c.execute("update batch set heartbeat = ? where id = ?", (at, batch_id))
+            if owner.same_as(held.host, held.pid, held.started):
+                c.execute("update batch set heartbeat = ?, owner_start = ? where id = ?", (at, owner.started, batch_id))
                 return Lease(True, owner, at)
             stale = at - beat > self.lease_stale_s
             if not (stale and not self.holder_alive(held)):
@@ -1088,9 +1110,11 @@ class Ledger:
             return Lease(True, owner, at)
 
     def heartbeat(self, batch_id: str, owner: Owner) -> bool:
+        """Refresh the lease `owner` holds (`Owner.same_as`, in SQL): False when another process holds it."""
         with self._tx() as c:
-            cur = c.execute("update batch set heartbeat = ? where id = ? and owner_host = ? and owner_pid = ?",
-                            (time.time(), batch_id, owner.host, owner.pid))
+            cur = c.execute("update batch set heartbeat = ? where id = ? and owner_host = ? and owner_pid = ? and "
+                            "(owner_start is null or owner_start = ?)",
+                            (time.time(), batch_id, owner.host, owner.pid, owner.started))
             return cur.rowcount == 1
 
     # -- the task groups a batch's runners were minted ------------------------------------------------------------
@@ -1132,7 +1156,7 @@ class Ledger:
         when its start time, if on record, is the caller's (review round 2: a restarted server handed the dead one's
         pid had taken that server's rows for its own, and held them for good)."""
         key = (str(row["owner_host"] or ""), int(row["owner_pid"] or 0), row["owner_start"])
-        if owner is not None and key[:2] == (owner.host, owner.pid) and key[2] in (None, owner.started):
+        if owner is not None and owner.same_as(*key):
             return True
         if key not in seen:
             seen[key] = self.holder_alive(Owner(*key))
@@ -1218,6 +1242,56 @@ class Ledger:
                                      by_sender=by_sender)
         holds.pop(batch_id, None)
         return holds
+
+    def _held_by(self, c: sqlite3.Connection, bid: str, owner: Owner, seen: dict[tuple[str, int, str | None], bool],
+                 *, at: float, margin_s: float, by_sender: bool) -> int:
+        """A batch's own window (`reserve`): its rows out, wherever they went — but not one a server that is GONE sent
+        (in flight or presumed lost) past task_walltime_s + `margin_s` since its admission: the wrapper's own end, so
+        it holds no worker any more, whoever holds the lease now (the restart block review, item 6: the killed
+        server's three rows, uncollectable through a Globus outage, held the resumed batch's whole window). A submit
+        of unknown fate always holds; a row recorded before its sender was, too; and on a facility endpoint
+        (`by_sender` False) every row out."""
+        hold = ",".join("?" * len(HOLDING))
+        tw = c.execute("select task_walltime_s from batch where id = ?", (bid,)).fetchone()
+        bound = float((tw[0] if tw is not None else 0.0) or 0.0) + margin_s
+        n = 0
+        for t in c.execute(f"select state, coalesce(admitted_at, unknown_since, 0) as sent_at, sent_host, sent_pid, "
+                           f"sent_start from task where batch_id = ? and state in ({hold})", (bid, *HOLDING)):
+            if (by_sender and t["state"] != "submit_unknown" and t["sent_pid"] is not None
+                    and at - float(t["sent_at"] or 0.0) >= bound
+                    and not self._alive({"owner_host": t["sent_host"], "owner_pid": t["sent_pid"],
+                                         "owner_start": t["sent_start"]}, owner, seen)):
+                continue
+            n += 1
+        return n
+
+    def _peers(self, c: sqlite3.Connection, batch_id: str, endpoint_id: str | None, uec_hash: str, owner: Owner,
+               seen: dict[tuple[str, int, str | None], bool]) -> list[sqlite3.Row]:
+        """The OTHER batches admitting on this block's config whose lease holder still runs (`reserve`), each with the
+        time it last admitted (`last`) and whether it has a backlog (`backlogged`)."""
+        return [r for r in c.execute(
+            "select o.*, (select max(admitted_at) from task where batch_id = o.id) as last, exists (select 1 from "
+            "task where batch_id = o.id and state = 'backlog') as backlogged from batch o where o.id != ? and "
+            "o.endpoint_id is ? and o.uec_hash = ? and o.state = 'admitting'",
+            (batch_id, endpoint_id, uec_hash)) if self._alive(r, owner, seen)]
+
+    def _liveness(self, batch_id: str, owner: Owner, *, uec_hash: str, at: float, block_job: str | None,
+                  margin_s: float, by_sender: bool) -> dict[tuple[str, int, str | None], bool]:
+        """Whether each server `reserve` judges still runs (`holder_alive`), read BEFORE its write transaction by the
+        reads it makes there (RV4 F3: `holder_alive` may run `ps` — 0.04-0.4 s each on macOS — and inside BEGIN
+        IMMEDIATE, once per live holder, it held every other server's write past its busy timeout). As fresh as a read
+        inside: a process can die mid-transaction either way. A holder these reads did not see (a batch or a row
+        another server wrote in between) is judged inside, as before (`_alive`)."""
+        seen: dict[tuple[str, int, str | None], bool] = {}
+        b = self._con.execute("select endpoint_id from batch where id = ?", (batch_id,)).fetchone()
+        if b is None:
+            return seen
+        self._on_block_use(self._con, b["endpoint_id"], uec_hash, block_job, at, margin_s, owner, seen,
+                           by_sender=by_sender)
+        peers = self._peers(self._con, batch_id, b["endpoint_id"], uec_hash, owner, seen)
+        for bid in [batch_id] + [str(r["id"]) for r in peers if _waiting(r, at)]:
+            self._held_by(self._con, bid, owner, seen, at=at, margin_s=margin_s, by_sender=by_sender)
+        return seen
 
     # -- the block's worker count, as a task on it reported it ------------------------------------------------------
     def learn_workers(self, endpoint_id: str | None, uec_hash: str, block_job: str | None, workers: int, *,
@@ -1318,41 +1392,24 @@ class Ledger:
         the block, then the one that admitted less recently, then the lower id: one order whoever reads it, so two
         waiters never defer to each other. The answer carries the other batches holding the block (`holders`).
         `by_sender` False — a facility endpoint, where a dead server's row can still be delivered late and run: every
-        row out holds, a gone sender's too, and a row's liveness is its batch's lease holder's (`_on_block`)."""
+        row out holds, a gone sender's too, and a row's liveness is its batch's lease holder's (`_on_block`).
+        The holders' liveness is read before the transaction (`_liveness`: never `ps` inside the write lock)."""
         at = time.time() if now is None else now
+        seen = self._liveness(batch_id, owner, uec_hash=uec_hash, at=at, block_job=block_job, margin_s=margin_s,
+                              by_sender=by_sender)
         with self._tx(immediate=True) as c:
             b = c.execute("select * from batch where id = ?", (batch_id,)).fetchone()
             if b is None:
                 raise UnknownBatch(batch_id)
-            if (str(b["owner_host"] or ""), int(b["owner_pid"] or 0)) != (owner.host, owner.pid):
+            if not owner.same_as(str(b["owner_host"] or ""), int(b["owner_pid"] or 0), b["owner_start"]):
                 raise NotLeaseHolder(f"{batch_id} is held by pid {b['owner_pid']} on {b['owner_host']}")
             why = c.execute("select why from retired where endpoint_id = ? and uec_hash = ?",
                             (b["endpoint_id"], uec_hash)).fetchone()
             if why is not None:
                 raise RetiredConfig(str(why[0] or "this block's config was retired"))
-            hold = ",".join("?" * len(HOLDING))
-            seen: dict[tuple[str, int, str | None], bool] = {}
 
             def held_by(bid: str) -> int:
-                """A batch's own window: its rows out, wherever they went — but not one a server that is GONE sent
-                (in flight or presumed lost) past task_walltime_s + `margin_s` since its admission: the wrapper's own
-                end, so it holds no worker any more, whoever holds the lease now (the restart block review, item 6:
-                the killed server's three rows, uncollectable through a Globus outage, held the resumed batch's whole
-                window). A submit of unknown fate always holds; a row recorded before its sender was, too; and on a
-                facility endpoint (`by_sender` False) every row out."""
-                tw = c.execute("select task_walltime_s from batch where id = ?", (bid,)).fetchone()
-                bound = float((tw[0] if tw is not None else 0.0) or 0.0) + margin_s
-                n = 0
-                for t in c.execute(f"select state, coalesce(admitted_at, unknown_since, 0) as sent_at, sent_host, "
-                                   f"sent_pid, sent_start from task where batch_id = ? and state in ({hold})",
-                                   (bid, *HOLDING)):
-                    if (by_sender and t["state"] != "submit_unknown" and t["sent_pid"] is not None
-                            and at - float(t["sent_at"] or 0.0) >= bound
-                            and not self._alive({"owner_host": t["sent_host"], "owner_pid": t["sent_pid"],
-                                                 "owner_start": t["sent_start"]}, owner, seen)):
-                        continue
-                    n += 1
-                return n
+                return self._held_by(c, bid, owner, seen, at=at, margin_s=margin_s, by_sender=by_sender)
 
             held = held_by(batch_id)
             holds, out, use = self._on_block_use(c, b["endpoint_id"], uec_hash, block_job, at, margin_s, owner, seen,
@@ -1360,15 +1417,10 @@ class Ledger:
             mine_on = holds.pop(batch_id, 0)
             mine_use = use.pop(batch_id, [0, 0, 0])
             others = sum(holds.values())
-            peers = [r for r in c.execute(
-                "select o.*, (select max(admitted_at) from task where batch_id = o.id) as last, exists (select 1 from "
-                "task where batch_id = o.id and state = 'backlog') as backlogged from batch o where o.id != ? and "
-                "o.endpoint_id is ? and o.uec_hash = ? and o.state = 'admitting'",
-                (batch_id, b["endpoint_id"], uec_hash)) if self._alive(r, owner, seen)]
+            peers = self._peers(c, batch_id, b["endpoint_id"], uec_hash, owner, seen)
             backlog = int(c.execute("select count(*) from task where batch_id = ? and state = 'backlog' and "
                                     "(not_before is null or not_before <= ?)", (batch_id, at)).fetchone()[0])
-            waiting = [r for r in peers if r["backlogged"] and r["want_at"] is not None
-                       and float(r["want_at"]) >= at - WANT_FRESH_S]
+            waiting = [r for r in peers if _waiting(r, at)]
             rank = {str(r["id"]): (out.get(str(r["id"]), 0), float(r["last"] or 0.0), str(r["id"])) for r in waiting}
             measure = self._measure_of(c, b["endpoint_id"], uec_hash, block_job) if b["cores"] is not None else None
             if measure is None:   # rows a worker each: the block's window (PR 1)
@@ -2241,7 +2293,7 @@ class Ledger:
             r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
             if r is None:
                 return False
-            mine = r["owner_host"] == owner.host and int(r["owner_pid"] or 0) == owner.pid
+            mine = owner.same_as(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
             if not mine:
                 held = Owner(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
                 beat = float(r["heartbeat"] or 0.0)
@@ -2687,26 +2739,46 @@ class Ledger:
                           ((error or "the read failed")[:300], kind, ref))
 
 
+def _busy(exc: BaseException) -> LedgerBusy | None:
+    """The `LedgerBusy` for a wait for the write lock given up — SQLITE_BUSY, any of its extended codes ("database is
+    locked") — else None: every other error goes on as it is."""
+    if not (isinstance(exc, sqlite3.OperationalError)
+            and (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF == sqlite3.SQLITE_BUSY):
+        return None
+    return LedgerBusy(f"hpc-bridge's ledger is busy: another hpc-bridge server's write held it for over "
+                      f"{BUSY_TIMEOUT_MS / 1000:g} s ({exc}). Nothing of this step was written; call it again.")
+
+
 class _Tx:
     """A transaction on an autocommit connection: BEGIN (IMMEDIATE when asked) … COMMIT, ROLLBACK on error — and when
     the COMMIT itself fails (a full disk, an I/O error), so the connection is never left inside a transaction that
-    holds the write lock."""
+    holds the write lock. A wait for the write lock given up — at BEGIN IMMEDIATE, at a deferred transaction's first
+    write, at COMMIT — is rolled back and raised as `LedgerBusy` (`_busy`)."""
 
     def __init__(self, con: sqlite3.Connection, immediate: bool) -> None:
         self._con, self._immediate = con, immediate
 
     def __enter__(self) -> sqlite3.Connection:
-        self._con.execute("begin immediate" if self._immediate else "begin")
+        try:
+            self._con.execute("begin immediate" if self._immediate else "begin")
+        except sqlite3.OperationalError as exc:
+            if (busy := _busy(exc)) is not None:
+                raise busy from exc
+            raise
         return self._con
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if exc_type is not None:
-            self._rollback()   # and the error that got here goes on
+            self._rollback()   # and the error that got here goes on (a busy wait as LedgerBusy)
+            if (busy := _busy(exc)) is not None:
+                raise busy from exc
             return
         try:
             self._con.execute("commit")
-        except BaseException:
+        except BaseException as err:
             self._rollback()
+            if (busy := _busy(err)) is not None:
+                raise busy from err
             raise
 
     def _rollback(self) -> None:

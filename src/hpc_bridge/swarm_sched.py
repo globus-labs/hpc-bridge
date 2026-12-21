@@ -97,8 +97,10 @@ def _coordinator(row: dict[str, Any]) -> str:
 
 
 def _owner_is_me(app: AppCtx, row: dict[str, Any]) -> bool:
-    me = batch.owner_of(app)
-    return row.get("owner_host") == me.host and int(row.get("owner_pid") or 0) == me.pid
+    """Whether this process owns the swarm: `Owner.same_as`, the ledger's `take_swarm` rule (RV4 F1: a process handed
+    the owner's pid is not it)."""
+    return batch.owner_of(app).same_as(str(row.get("owner_host") or ""), int(row.get("owner_pid") or 0),
+                                       row.get("owner_start"))
 
 
 def deadline_of(led: Ledger, row: dict[str, Any]) -> float | None:
