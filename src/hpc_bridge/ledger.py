@@ -2239,9 +2239,9 @@ class Ledger:
         For a stop of its endpoint: nothing more starts there (PR #413 review round 4, P2)."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
-            r = c.execute("select state, job_id from swarm where id = ?", (swarm_id,)).fetchone()
-            if r is None or r["state"] not in ("requested", "open") or r["job_id"]:
-                return False
+            r = c.execute("select state, job_id, sweep from swarm where id = ?", (swarm_id,)).fetchone()
+            if r is None or r["state"] not in ("requested", "open") or r["job_id"] or r["sweep"]:
+                return False   # (`sweep`: an undecided submit mid-close — its qsub may have run: PR #413 r5, C2)
             self._close_swarm(c, swarm_id, reason, at)
             return True
 

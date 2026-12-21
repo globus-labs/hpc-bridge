@@ -3035,6 +3035,7 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
         # with theirs (`also`) even when no endpoint can be reached, ended or kept after (the branch's review round 1:
         # each endpoint's stop had ended the caller's swarm again, and one reached nowhere was never asked about)
         rows = _cold_swarms(app, agent)
+        stops = earlier.stop_endpoints(app)   # read before the stop: its release closes their records (PR #413 r5, C1)
         # each endpoint's stop within one budget that starts once the setup is done — the setup itself at most
         # STOP_COLD_SETUP_S (the branch's review round 4: the budget had started before it, so a slow setup left the
         # ask's and the Jobs-mode step's reads no time); the setups run side by side (round 5: one after another, a
@@ -3052,8 +3053,7 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
                     return q
                 if kept or cancelled or short:
                     cold = _after_swarms(app, cold, kept, cancelled, short, agent)
-                cold = _after_waiting(cold, swarm_sched.close_waiting(app, earlier.stop_endpoints(app), "stop"), agent,
-                                      "stop")
+                cold = _after_waiting(cold, swarm_sched.close_waiting(app, stops, "stop"), agent, "stop")
             # the session's own detached blocks, too — but never while the answer only ASKS: that stop pauses batches
             # (review round 2: a question had changed state)
             if (cold.status != "needs_confirmation" and not _has_login_shape(app) and warmth._prune_left(app)):

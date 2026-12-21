@@ -1446,7 +1446,10 @@ def close_waiting(app: AppCtx, eids: set[str], op: str) -> list[dict[str, Any]]:
             continue
         if led.close_unsubmitted(r["id"], reason=f"closed by {op}_endpoint before its job was submitted", now=_now()):
             app.swarms.pop(r["id"], None)
-            closed.append(led.swarm(r["id"]) or r)
+            now_row = dict(led.swarm(r["id"]) or r)
+            # confirmed: collected (opened), or the user's confirmation on record though none collected it yet (r5, M1)
+            now_row["_confirmed"] = bool(now_row.get("opened_at")) or deadline_of(led, now_row) is not None
+            closed.append(now_row)
     return closed
 
 
@@ -1455,7 +1458,7 @@ def closed_waiting_words(rows: list[dict[str, Any]], agent: Agent, op: str) -> s
     another session's with its coordinator; nothing of them was submitted or bills; a later collect answers closed."""
     def one(r: dict[str, Any]) -> str:
         whose = "yours" if callers(agent, r) else f"another session's, coordinator {_coordinator(r) or '?'}"
-        how = "confirmed, its job not submitted yet" if r.get("opened_at") else "asked for, not confirmed"
+        how = "confirmed, its job not submitted yet" if r.get("_confirmed") else "asked for, not confirmed"
         return f"{r['id']} ({whose}, {how})"
 
     named = ", ".join(one(r) for r in rows)
