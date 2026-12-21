@@ -49,8 +49,9 @@ START_UP_WORDS = (f"each node's counterpart takes about {START_UP_MIN[0]}–{STA
 #   drain_due  a drain is owed (D15), counted from `stop_at`: TERM every command once — or, nothing running, qdel_due
 #   draining   the TERM went out (`stop_step_at`); after the grace the lead is asked to exit
 #   lead_exit  the lead was asked to exit: the job ends with it (read until the scheduler lists it no more)
-#   qdel_due   `qdel <its id>` is owed: sent until the scheduler's listing comes back after it
-#   qdel_sent  sent with that evidence (`stop_step_at`): read until the scheduler lists it no more
+#   qdel_due   `qdel <its id>` is owed: sent again on each look until the scheduler took it (`after_end`)
+#   qdel_sent  the scheduler took it — the qdel exited 0, or its listing shows the job ending or gone
+#              (`stop_step_at`): read until the scheduler lists it no more
 STOPS = ("none", "drain_due", "draining", "lead_exit", "qdel_due", "qdel_sent")
 
 # O3, settled live on Aurora (job 9153546, 2026-12-02): the job's head node starts each other host's counterpart over
@@ -321,12 +322,13 @@ def _listing_cmd(sched: str, natives: list[str], since: float | None = None) -> 
     """The jobs' listing, run under TZ=UTC0 (the repo's idiom, as for sacct and scontrol): the scheduler prints its
     times in UTC, read as UTC (`meter.utc_epoch`) — never in the login node's zone (Aurora's), nor the laptop's. The
     same text is Jobs mode's meter reading (`_meter`): PBS's qstat as its markers say it; on Slurm, with `since`, the
-    meter's own sacct and squeue after the listing."""
+    meter's own sacct and squeue after the listing. The scheduler's own error words come back in the listing (`2>&1`),
+    so a job it no longer knows is told apart from a scheduler that did not answer (`_parse_listing`)."""
     ids = " ".join(shlex.quote(n) for n in natives)
     if sched == "pbs":
-        return (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 qstat -x -f -F json {ids} 2>/dev/null; __rc=$?; '
+        return (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 qstat -x -f -F json {ids} 2>&1; __rc=$?; '
                 'echo "HPCB_QSTAT_END $__rc"; echo "HPCB_QSTAT_RC=$__rc"')
-    listing = (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 squeue -h -o "%i|%T|%S" -j {",".join(natives)} 2>/dev/null; '
+    listing = (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 squeue -h -o "%i|%T|%S" -j {",".join(natives)} 2>&1; '
                'echo "HPCB_QSTAT_END $?"')
     if since is None:
         return listing
@@ -347,16 +349,26 @@ class Listed(NamedTuple):
     end: float | None = None
 
 
+# The scheduler's words for a job it does not know (any more): PBS's qstat once the job left its history (`-x`), Slurm's
+# squeue once slurmctld purged it. The only failed listing that means the job is gone.
+_UNKNOWN_JOB = re.compile(r"Unknown Job Id|Invalid job id specified", re.I)
+
+
 def _parse_listing(sched: str, out: str) -> dict[str, Listed] | None:
-    """{base id: Listed} of the jobs listed; None when the read failed."""
+    """{base id: Listed} of the jobs listed; None when the read failed. A listing the scheduler refused (its exit not
+    0) lists nothing only when its words say it does not know the job (`_UNKNOWN_JOB`: the listing asks for one job);
+    any other refusal — its server unreachable, a timeout — is not read: never "the job is gone" (RV1 C1: it had
+    closed a swarm whose job ran on, billing)."""
     m = re.search(r"HPCB_QSTAT_BEGIN\n(.*?)HPCB_QSTAT_END (\d+)", out, re.S)
     if m is None:
         return None
     body = m.group(1)
+    if m.group(2) != "0":
+        return {} if _UNKNOWN_JOB.search(body) else None
     got: dict[str, Listed] = {}
     if sched == "pbs":
-        try:
-            data = json.loads(body[body.index("{"):]) if "{" in body else {"Jobs": {}}
+        try:   # (a word of the scheduler's on stderr may come before or after its JSON)
+            data = json.loads(body[body.index("{"):body.rindex("}") + 1]) if "{" in body else {"Jobs": {}}
         except ValueError:
             return None
         for jid, rec in (data.get("Jobs") or {}).items():
@@ -381,6 +393,7 @@ def _parse_listing(sched: str, out: str) -> dict[str, Listed] | None:
 _SLURM_STARTED = {"RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED"}   # squeue states whose %S is a real start
 _GONE = {"F", "COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "BOOT_FAIL", "NODE_FAIL", "OUT_OF_MEMORY", "DEADLINE",
          "PREEMPTED"}
+_ENDING = {"E", "COMPLETING", "STAGE_OUT"}   # still listed, on its way out (PBS exiting; Slurm's meter._LEAVING)
 
 
 def _job_row(led: Ledger, row: dict[str, Any]) -> dict[str, Any] | None:
@@ -554,6 +567,9 @@ async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float) -> Su
 
 
 SUBMITTING: set[str] = set()   # the swarms whose submit THIS process is making (its tick never settles their claim)
+# What this process's last try of each swarm's qdel said, while the scheduler has not taken it (`end_job`: cleared
+# as each try starts, so a try that raises leaves none): a stop's answer, `server._qdel_owed`, quotes it
+QDEL_SAID: dict[str, str] = {}
 
 
 class _Ids:
@@ -798,15 +814,28 @@ def _undecided_at_deadline(led: Ledger, sid: str, now: float) -> None:
 # ---- ending ----------------------------------------------------------------------------------------------------------
 
 def _end_cmd(sched: str, native: str, *, qdel: bool, since: float | None = None) -> str:
+    """The qdel (scancel) between its markers, with its own exit (`HPCB_QDEL_RC=`: `_qdel_answer`), then the job's
+    listing."""
     q = shlex.quote(native)
-    kill = (f"qdel {q} 2>&1; " if sched == "pbs" else f"scancel {q} 2>&1; ") if qdel else ""
+    kill = (f'echo HPCB_QDEL_BEGIN; {"qdel" if sched == "pbs" else "scancel"} {q} 2>&1; echo "HPCB_QDEL_RC=$?"; '
+            if qdel else "")
     return kill + _listing_cmd(sched, [native], since)
+
+
+def _qdel_answer(out: str) -> tuple[int | None, str]:
+    """The qdel's (scancel's) own exit and its words — all its lines, joined, their last 200 characters (a site's
+    wrapper may print a line after the scheduler's error) — from what `_end_cmd` printed between its markers, never a
+    line printed before it: (None, "") when no answer of it came back (no evidence it ran)."""
+    m = re.search(r"HPCB_QDEL_BEGIN\n(.*?)HPCB_QDEL_RC=(\d+)", out, re.S)
+    if m is None:
+        return None, ""
+    return int(m.group(2)), "; ".join(ln.strip() for ln in m.group(1).splitlines() if ln.strip())[-200:]
 
 
 def begin_end(led: Ledger, sid: str, why: str) -> tuple[str | None, str | None, bool]:
     """The first half of ending a swarm's job (every close path's, the user's `hpc-bridge close` too): the swarm
     `closing` (closed when it never had a job), its handles retired. Returns (the command to run on the login shape —
-    the qdel, until one was sent with evidence it ran, then the scheduler's listing —, the job's id, whether the
+    the qdel, until the scheduler took one (`after_end`), then the scheduler's listing —, the job's id, whether the
     command carries the qdel), or (None, None, False) when there is nothing to end or to read."""
     row = led.swarm(sid)
     if row is None or row["state"] == "closed":
@@ -826,38 +855,51 @@ def begin_end(led: Ledger, sid: str, why: str) -> tuple[str | None, str | None, 
 
 
 def after_end(led: Ledger, sid: str, out: str, *, sent: bool) -> bool | None:
-    """The second half: the listing read. None when it did not come back — no evidence the command ran (a busy
-    login session, a failed task, an empty answer): the stop stays `qdel_due` and the qdel is sent again. Else the
-    qdel counts as sent (`qdel_sent`), and the swarm closes (its envelope and job too) once the scheduler lists the
-    job no more: True when it is gone."""
+    """The second half: what came back, read. The qdel counts as sent (`qdel_sent`) only once the scheduler took it:
+    its own exit 0, or the listing after it shows the job ending or gone. Otherwise — the qdel failed (the scheduler
+    busy or unreachable), or nothing came back (a busy login session, a failed task) — the stop stays `qdel_due` and
+    the qdel is sent again on the next look (RV1 C2: a qdel that ran but failed had counted as sent, and was never
+    sent again). Returns None when the listing was not read (`_parse_listing`), False while the scheduler lists the
+    job, True once it is gone: the swarm closed, its envelope and job too."""
     row = led.swarm(sid)
     if row is None:
         return True
     got = _parse_listing(_terms(row).scheduler, out)
+    native = str((_job_row(led, row) or {}).get("native_id") or "")
+    st = got.get(native.split(".")[0]) if got is not None and native else None
+    seen_ending = got is not None and bool(native) and (st is None or st.state in _GONE or st.state in _ENDING)
+    if sent and (_qdel_answer(out)[0] == 0 or seen_ending):
+        led.update_swarm(sid, stop="qdel_sent", stop_step_at=_now())
     if got is None:
         return None
-    if sent:
-        led.update_swarm(sid, stop="qdel_sent", stop_step_at=_now())
     _meter(led, row, out)
-    j = _job_row(led, row)
-    native = str((j or {}).get("native_id") or "")
     if not native:
         return False
-    st = got.get(native.split(".")[0])
-    if st is not None and st[0] not in _GONE:
+    if st is not None and st.state not in _GONE:
         return False
-    _finished(led, row, j, st)
+    _finished(led, row, _job_row(led, row), st)
     return True
 
 
-def end_words(word: str, native: str, sent: bool, gone: bool | None) -> str:
-    """What an answer says of a qdel: sent (with evidence it ran), or not sent yet — never that it ran."""
+def qdel_failed(word: str, native: str, out: str) -> str:
+    """What an answer says of a qdel the scheduler did not take (`after_end` left it owed): not sent yet (no answer
+    of it came back), or failed, in the scheduler's own words — never that it ran."""
+    rc, said = _qdel_answer(out)
+    if rc is None:
+        return f"`{word} {native}` could not be sent yet (the login node gave no answer)"
+    return f"`{word} {native}` failed ({said or f'exit {rc}'})"
+
+
+def end_words(word: str, native: str, sent: bool, gone: bool | None, out: str = "", *, owed: bool = False) -> str:
+    """What an answer says of a qdel: sent (the scheduler took it), or — still `owed` after this look — not sent yet
+    or failed (`qdel_failed`), and sent again on the next look; never that it ran."""
     if not sent:
         return ""
-    if gone is None:
-        return (f"`{word} {native}` could not be sent yet (the login node gave no answer); hpc-bridge sends it again "
-                "on its next look")
-    return f"`{word} {native}` sent"
+    if owed:   # "again" only after a qdel that ran: one that could not be sent yet is sent, not sent again
+        again = "" if _qdel_answer(out)[0] is None else " again"
+        return f"{qdel_failed(word, native, out)}; hpc-bridge sends it{again} on its next look"
+    return f"`{word} {native}` sent" + ("; the scheduler's listing after it could not be read yet" if gone is None
+                                        else "")
 
 
 # The exits a stop of hpc-bridge's own explains (a drain, a cancel, the deadline: the swarm's `stop` is set): the lead
@@ -939,7 +981,7 @@ def _duration(s: float) -> str:
 
 async def end_job(app: AppCtx, sid: str, why: str) -> str:
     """THE way a swarm's job ends, whichever path closes the swarm: `qdel <its id>` over the swarm's own endpoint's
-    login shape (never `-u`), until it was sent with evidence it ran, then the scheduler's listing; the swarm
+    login shape (never `-u`), until the scheduler took one (`after_end`), then the scheduler's listing; the swarm
     `closing` until the job is listed no more. Returns what an answer says of the qdel (`end_words`; "" when none was
     sent by this call)."""
     led = _led(app)
@@ -949,8 +991,16 @@ async def end_job(app: AppCtx, sid: str, why: str) -> str:
     cmd, native, sent = begin_end(led, sid, why)
     if cmd is None:
         return ""
-    gone = after_end(led, sid, await _login_run(app, cmd, row), sent=sent)
-    return end_words("qdel" if _terms(row).scheduler == "pbs" else "scancel", str(native), sent, gone)
+    QDEL_SAID.pop(sid, None)   # a try that raises or is cancelled leaves no words: never an earlier try's (#414 r3)
+    out = await _login_run(app, cmd, row)
+    gone = after_end(led, sid, out, sent=sent)
+    owed = (led.swarm(sid) or {}).get("stop") == "qdel_due"
+    word = "qdel" if _terms(row).scheduler == "pbs" else "scancel"
+    if owed and sent:
+        QDEL_SAID[sid] = qdel_failed(word, str(native), out)
+    elif not owed:
+        QDEL_SAID.pop(sid, None)
+    return end_words(word, str(native), sent, gone, out, owed=owed)
 
 
 async def run_stops(app: AppCtx) -> None:
@@ -985,11 +1035,12 @@ async def until_gone(app: AppCtx, sid: str, why: str) -> bool:
 
 
 def _unconfirmed(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, native: str) -> None:
-    """A closing swarm whose job cannot be read (its endpoint gone) and that cannot be running any more — past its
-    deadline (its counterparts end it there) plus its walltime: closed, unconfirmed, naming the qdel to run."""
+    """A closing swarm whose job cannot be read (its endpoint gone, or the scheduler refusing every listing) and that
+    cannot be running any more — past its deadline (its counterparts end it there) plus its walltime: closed,
+    unconfirmed, naming the qdel to run."""
     word = "qdel" if _terms(row).scheduler == "pbs" else "scancel"
     led.update_swarm(row["id"], close_reason=(
-        f"{row.get('close_reason') or 'closing'}; closed unconfirmed: its endpoint could not be read after its "
+        f"{row.get('close_reason') or 'closing'}; closed unconfirmed: its job could not be read after its "
         f"deadline and walltime had passed. If the scheduler still lists job {native}, run `{word} {native}` on the "
         "facility")[:600])
     _finished(led, led.swarm(row["id"]) or row, j)
@@ -1074,23 +1125,29 @@ def _named_cmd(sched: str) -> str:
     ONE line — the SDK keeps only a stream's last runner.SNIPPET_LINES lines, and a few dozen live jobs' pretty-printed
     `qstat -f -F json` had lost the listing's head: PBS's JSON reduced on the login node to each job's name and state
     (`meter.pbs_one_line`, the meter's own reduction); squeue's rows joined by RS, which `str.splitlines` splits on and
-    the SDK's cut does not."""
+    the SDK's cut does not. The end marker carries the read's exit (qselect's, then qstat's; squeue's). qstat reads
+    with `-x`, as `meter.pbs_cmd` does: one of the user's jobs that finished between the qselect and the qstat is listed
+    (F, which `sweep` skips) — without it PBS says "Job has finished" for that one and exits non-zero, and the whole
+    look would go unread (PR #414's review round 1)."""
     u = '"${USER:-$(id -un)}"'
     if sched == "pbs":
         one_line = meter.pbs_one_line("__q", ("Job_Name", "job_state"), {})
-        return (f'echo HPCB_NAMES_BEGIN; ids=$(qselect -u {u} 2>/dev/null); if [ -n "$ids" ]; then '
-                f'__q=$(qstat -f -F json $ids 2>/dev/null); {one_line}; fi; echo "HPCB_NAMES_END"')
+        return (f'echo HPCB_NAMES_BEGIN; ids=$(qselect -u {u} 2>/dev/null); __rc=$?; '
+                f'if [ "$__rc" -eq 0 ] && [ -n "$ids" ]; then __q=$(qstat -x -f -F json $ids 2>/dev/null); __rc=$?; '
+                f'{one_line}; fi; echo "HPCB_NAMES_END $__rc"')
     return (f'echo HPCB_NAMES_BEGIN; squeue -h -u {u} -o "%i|%j|%T" 2>/dev/null | tr "\\n" "{meter._JOIN_OCTAL}"; '
-            'echo; echo "HPCB_NAMES_END"')
+            '__rc=${PIPESTATUS[0]}; echo; echo "HPCB_NAMES_END $__rc"')
 
 
 def _parse_named(sched: str, out: str) -> dict[str, tuple[str, str]] | None:
-    """{job id: (name, state)} of the listing; None when it did not come back. Raises meter.Cut when the SDK's line
-    cut took its head: not read — never "no job of that name"."""
+    """{job id: (name, state)} of the listing; None when it did not come back, or the scheduler refused the read (its
+    exit not 0: qselect's server unreachable read as "no job of that name", and the sweeper closed a swarm whose job
+    had landed, saying none appeared — RV1 C1, the sweeper's listing). Raises meter.Cut when the SDK's line cut took
+    its head: not read — never "no job of that name"."""
     if meter._cut(out, "HPCB_NAMES_BEGIN", "HPCB_NAMES_END"):
         raise meter.Cut(f"the user's live jobs by name: {meter.CUT_WORDS}")
-    m = re.search(r"HPCB_NAMES_BEGIN\n(.*?)HPCB_NAMES_END", out, re.S)
-    if m is None:
+    m = re.search(r"HPCB_NAMES_BEGIN\n(.*?)HPCB_NAMES_END (\d+)", out, re.S)
+    if m is None or m.group(2) != "0":
         return None
     body, got = m.group(1), dict[str, tuple[str, str]]()
     if sched == "pbs":

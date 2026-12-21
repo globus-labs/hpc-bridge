@@ -255,7 +255,7 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
         raise SwarmRefusal("invalid", str(exc)) from None
     # one job: its nodes × max(walltime, the queue's minimum) × rate, in spec_of's unit (resources.rate_of: node-hours
     # on a PBS queue with no charge weights — ALCF's — as for Jobs mode)
-    unit = spec.unit if spec.unit == jobs.NODE_HOURS else (app.charge_unit or jobs.UNIT)
+    unit = spec.unit   # Jobs mode's: a swarm and a submit_job envelope fit one ceiling (never Anvil's "SU": RV1 C3)
     job_cost = spec.per_task
     worst = jobs._up(n_jobs * job_cost)
     if cap is None:
