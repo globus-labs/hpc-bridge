@@ -3,3 +3,10 @@
 # forth.
 src/hpc_bridge/counterpart.py text eol=lf
 src/hpc_bridge/node_constraints.txt text eol=lf
+
+# Run by a POSIX shell or `#!/usr/bin/env python3` on every OS (the plugin's hooks, its `bin/` launcher, the scripts
+# shipped to nodes): a CRLF checkout (Windows with core.autocrlf) makes `#!/bin/sh\r` a missing interpreter and every
+# line end a stray `\r`, so they stay LF everywhere (tests/test_swarm_findings_20261220.py).
+*.sh text eol=lf
+bin/* text eol=lf
+hooks/*.py text eol=lf

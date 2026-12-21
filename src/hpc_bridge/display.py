@@ -279,6 +279,8 @@ def _shell(out: ShellOutcome, call: Call) -> str:
         head, more = "nothing ran — its environment is still building", None
     elif p == "refused":
         head, more = "refused", _reason(out.reason)
+    elif p == "no_answer":
+        head, more = "no answer from the node in time — the command's state is unknown", None
     else:   # failed
         head, more = f"{tool} failed", _reason(out.reason)
     return _join(where, head, more, _spend(out))

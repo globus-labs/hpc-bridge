@@ -110,9 +110,12 @@ function deriveFlags(nd) {
   if (h.billsGpu) runs(idleG, B_WG);
   runs(idleC, B_WC);
   for (let t = nd.t0; t <= nd.t1; t++) {
-    if (!present(t)) { fl[t] |= B_MISS; continue; }
-    // near its limit: never where the job's cgroup sets none (its memory is then a share of the node's)
+    // near its limit: never where the job's cgroup sets none (its memory is then a share of the node's) — judged on
+    // every minute with a memory reading, as the "Memory peak" column reads them, CPU or not (the first sample of a
+    // steward's run, or one after a gap, has memory and no CPU: its CPU is a delta of two readings; review round 1 of
+    // #412)
     if (nd.mem[t] !== NA && nd.mem[t] >= MEM_NEAR && !(nd.memSrc === "job" && nd.memLimit == null)) fl[t] |= B_MEM;
+    if (!present(t)) fl[t] |= B_MISS;
   }
   for (const o of nd.oom) { fl[o] |= B_OOM; for (let t = o; t <= nd.t1; t++) fl[t] |= B_OOMA; }
   let lastP = -1;
@@ -250,36 +253,51 @@ function nodeNowValue(nd, metric) {
   return metric === "gpu" && !nd.g ? -1 : NA;
 }
 
+/* A node's memory near its limit in a window: its first minute at or above MEM_NEAR there (the B_MEM bit, never where
+   its job sets no limit) and its highest share then, or null. */
+function memNearIn(nd, win) {
+  let start = -1, pct = 0;
+  for (let t = Math.max(win.start, nd.t0); t <= Math.min(T - 1, nd.t1); t++) {
+    if (nd.fl[t] & B_MEM) { if (start < 0) start = t; pct = Math.max(pct, nd.mem[t]); }
+  }
+  return start < 0 ? null : {start, pct};
+}
+
 /* ---------- per-holder summary for a window ---------- */
 function holderSummary(h, win) {
-  const s = {h, n: h.nodes.length, silent: [], wasteNow: [], memNow: [], ooms: [], wasteAcc: 0,
+  const s = {h, win, n: h.nodes.length, silent: [], wasteNow: [], memNear: [], ooms: [], wasteAcc: 0,
              wasteSince: null, memSince: null, memMax: 0, flagged: false, worst: 9};
   for (const nd of h.nodes) {
     const now = nd.now;
     s.wasteAcc += nodeWaste(nd, win);
     if (now.silent && h.live) s.silent.push(nd);   // (a record that bills no more: its quiet nodes are no flag)
     if (now.waste) { s.wasteNow.push(nd); s.wasteSince = s.wasteSince == null ? now.waste.start : Math.min(s.wasteSince, now.waste.start); }
-    if (now.mem) { s.memNow.push(nd); s.memSince = s.memSince == null ? now.mem.start : Math.min(s.memSince, now.mem.start); s.memMax = Math.max(s.memMax, now.mem.pct); }
+    // memory near its limit at any minute of the window — the figure the overview's "Memory peak" shows (its highest
+    // there), so the flag fires on what the row shows (the Aurora S2b run: "Memory peak 92 %" beside an empty flag
+    // column, the flag then judged on the newest minute alone). An event, as an OOM kill is.
+    const mem = memNearIn(nd, win);
+    if (mem) { s.memNear.push(nd); s.memSince = s.memSince == null ? mem.start : Math.min(s.memSince, mem.start); s.memMax = Math.max(s.memMax, mem.pct); }
     if (now.oom) s.ooms.push({nd, at: now.oom.at});
   }
   s.ooms.sort((a, b) => b.at - a.at);
   s.wasteRate = s.wasteNow.length * h.wPerNode;
   s.silentSince = s.silent.length ? Math.min(...s.silent.map((nd) => nd.now.lastP + 1)) : null;
-  s.flagged = !!(s.wasteNow.length || s.memNow.length || s.ooms.length || s.silent.length);
+  s.flagged = !!(s.wasteNow.length || s.memNear.length || s.ooms.length || s.silent.length);
   const gpuWaste = s.wasteNow.some((nd) => nd.now.waste.bit === B_WG);
   // worst: 0 waste (GPU), 1 waste (CPU), 2 failure, 3 risk, 4 unknown, 9 none — the attention order
-  s.worst = s.wasteNow.length ? (gpuWaste ? 0 : 1) : s.ooms.length ? 2 : s.memNow.length ? 3 : s.silent.length ? 4 : 9;
+  s.worst = s.wasteNow.length ? (gpuWaste ? 0 : 1) : s.ooms.length ? 2 : s.memNear.length ? 3 : s.silent.length ? 4 : 9;
   s.flagKeys = [];
   if (s.wasteNow.length) s.flagKeys.push(gpuWaste ? "gpu" : "cpu");
   if (s.ooms.length) s.flagKeys.push("oom");
-  if (s.memNow.length) s.flagKeys.push("mem");
+  if (s.memNear.length) s.flagKeys.push("mem");
   if (s.silent.length) s.flagKeys.push("silent");
   return s;
 }
 
 /* A holder's figures now, as the overview's columns show them: the CPU and GPU utilisation of its nodes reporting now
    (one node: its value; more: their median, and the lowest and highest), whether its GPUs are unknown, and its memory's
-   highest share in the window (of the job's limit, or of the node where its cgroup was unread). */
+   highest share in the window — of the job's limit, the figure the memory flag judges (`holderSummary`); or a share of
+   the node's memory (`memPeakNode` says why: its cgroup unread, or its job sets no limit — then no limit is near). */
 function holderNow(h, win) {
   const on = h.nodes.filter((nd) => !nd.now.ended && !nd.now.silent);
   const stat = (m) => {
@@ -287,11 +305,18 @@ function holderNow(h, win) {
     return v.length ? {v: v[Math.floor((v.length - 1) / 2)], lo: v[0], hi: v[v.length - 1], n: v.length} : null;
   };
   const gpuUnknown = on.some((nd) => nd.now.lastP >= 0 && (nd.fl[nd.now.lastP] & B_GUNK));
-  let memPeak = null;
+  let memPeak = null, memPeakNode = null;
   for (const nd of h.nodes) {
-    for (let t = win.start; t < T; t++) { const v = valueAt(nd, "mem", t); if (v >= 0 && v !== NA) memPeak = Math.max(memPeak ?? 0, v); }
+    for (let t = win.start; t < T; t++) {
+      const v = valueAt(nd, "mem", t);
+      if (v >= 0 && v !== NA && (memPeak == null || v > memPeak)) {
+        memPeak = v;
+        memPeakNode = nd.memSrc !== "job" ? "node-wide: the job's own cgroup could not be read"
+          : nd.memLimit == null ? "a share of the node's memory: its job sets no memory limit, so none is near" : null;
+      }
+    }
   }
-  return {cpu: stat("cpu"), gpu: h.g ? stat("gpu") : null, gpuUnknown, memPeak, reporting: on.length};
+  return {cpu: stat("cpu"), gpu: h.g ? stat("gpu") : null, gpuUnknown, memPeak, memPeakNode, reporting: on.length};
 }
 
 /* Per-bucket roll-up of a holder: median/min/max of reporting nodes, the share of its held nodes in a waste state, at

@@ -165,7 +165,7 @@ function nodeFlagNow(nd) {
 function holderChip(s) {
   if (s.wasteNow.length) { const k = s.flagKeys.includes("gpu") ? "gpu" : "cpu"; return chip(k, null, dur(T - 1 - s.wasteSince)); }
   if (s.ooms.length) return chip("oom", null, ago(T - 1 - s.ooms[0].at));
-  if (s.memNow.length) return chip("mem", "Memory " + s.memMax + " %", null);
+  if (s.memNear.length) return chip("mem", "Memory " + s.memMax + " %", null);
   if (s.silent.length) return chip("silent", null, ago(T - s.silentSince));
   return null;
 }

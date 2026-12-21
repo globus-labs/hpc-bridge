@@ -104,13 +104,13 @@ async def test_a_node_that_does_not_answer_names_the_bound_and_what_is_known_of_
     monkeypatch.setattr(w.app.exchange, "call", silent)
     got = await _on(w, W1, h, "hostname")
     notice = got.notice or ""
-    assert got.phase == "failed" and "()" not in notice, notice
+    assert got.phase == "no_answer" and "()" not in notice, notice           # missed, never failed (2026-12-20)
     assert f"{swarm_sched.CALL_TIMEOUT_S:g} s" in notice and "TimeoutError" in notice, notice
     w.clock.advance(swarm_nodes.SILENT_S + 1)                                  # no heartbeat since: lost
     await swarm_nodes.tick(w.app)
     lost = await _on(w, W1, h, "hostname")
     notice = lost.notice or ""
-    assert lost.phase == "failed" and "lost" in notice and "Send it again" not in notice, notice
+    assert lost.phase == "no_answer" and "lost" in notice and "Send it again" not in notice, notice
     assert f"{swarm_nodes.SILENT_S:g} s" in notice, notice
 
 

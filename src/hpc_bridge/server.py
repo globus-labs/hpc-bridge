@@ -5750,7 +5750,8 @@ _RUN_SHELL_REACH_DOC = """
 
     In a swarm, `node` is a node handle ("hnd-…", from assign_node): the command runs on that node of the swarm's job,
     in `session_id`'s shell there, through the node's counterpart (never a block); a long one is polled with
-    poll_task("hnd-….n"). The node is your own: give it back with cancel("hnd-…")."""
+    poll_task("hnd-….n"). phase="no_answer": the node's answer did not come back in time, so what the command did is
+    unknown (not failed) — the notice says what to do. The node is your own: give it back with cancel("hnd-…")."""
 
 
 @_fills_spend
@@ -5787,7 +5788,7 @@ async def poll_task(task_id: str, ctx: Context, wait: float = 0.0) -> ShellOutco
     stopped/repointed). One with no result past its ceiling still reads phase="running" — it may only be queued
     behind a relaunching block — and its notice says how to abandon it instead. A swarm node's command (a task_id
     "hnd-….n") waits at most 60 s a call (the node's own cap): a longer `wait` is cut to 60, and a running answer
-    says so — poll again."""
+    says so — poll again; phase="no_answer" is an answer that did not come back in time (unknown, not failed)."""
     try:
         if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
             return await swarm_nodes.poll(ctx.request_context.lifespan_context, resolve_agent(ctx), task_id, wait)

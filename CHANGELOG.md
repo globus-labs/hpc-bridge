@@ -125,6 +125,31 @@ installed plugin only when that version changes); git tags mark releases.
     agents share, `assign_node`, `run_shell(node=…)`, `cancel("hnd-…")`, a released node bills until the swarm ends,
     the user's own confirmation, the deadline from that sign-in with the queue wait, the dead-man switch, other billed
     paths refused.
+- **The small findings of the Aurora swarm runs S2b and S3** (2026-12-20; vault `Planned/Agent swarms.md` §13
+  "Phase 7", `Modules/telemetry.md`, `dashboard.md`, `batch.md`, `jobs.md`, `swarm_nodes.md`, `models.md`,
+  `Planned/Node telemetry.md` §3, `Reference/Plugin packaging.md`; proof `tests/test_swarm_findings_20261220.py`,
+  each written failing first). Old → new:
+  - **A finished job said what it "holds"** (a COMPLETED job's page: "holds 2.61 node-hours") → a job the scheduler
+    says ended says what it billed: "billed 2.61 node-hours: charged by the scheduler's accounting", or, never read by
+    the meter (ended by its cancel's own listing before any reading included), "billed up to …: its worst case"; a
+    refused one "billed nothing"; its ids table says "what it billed". A running job, or one ended only by the page's
+    walltime bound (the meter still holds it), still holds.
+  - **`status()` understated envelopes the tick never reads**: it showed the envelope's `spent` / `committed`
+    columns, which only an envelope tick writes, and a swarm's envelope is never ticked — a closed swarm's envelope
+    read "spent 0.0" where `status("swm-…")` said 2.6078, an open one "committed 0" while its job held its worst case →
+    the listing shows `status(id)`'s own figures, read from the envelope's job rows (`jobs.envelope_spend`).
+  - **A node whose answer was missed read phase `failed`** ("No answer from node 0's counterpart within 70 s
+    (TimeoutError) … do not run it again", and the next poll found the command fine; six times under full CPU load)
+    → a new `ShellOutcome` phase, **`no_answer`**: what the command did is unknown, not failed; the notice is
+    unchanged. reach.md says it.
+  - **"Memory peak 92 %" beside an empty flag column**: the overview's column is the window's highest, while the
+    memory flag was judged on the newest minute alone → a holder's memory flag is judged on the same window (a node at
+    or above 90 % of its limit at any minute of it with a memory reading, CPU reading or not — said "reached 90 % or
+    more of its limit in the last 1 h (highest 92 %, first at 14:05)"), so it fires on what the row shows; a peak that is a share of the node's memory (its job
+    sets no limit, so none is near; or its cgroup unread) is marked "node". A node's own flag, beside "Memory now",
+    stays on its newest minute.
+  - **A Windows checkout with `core.autocrlf` broke the hook launchers** (`#!/bin/sh\r`) → `.gitattributes` keeps
+    every `*.sh`, `bin/*` and `hooks/*.py` LF on every OS.
 - **The served dashboard keeps its view when it refreshes** (the maintainer's report: "when it updates, it closes the
   open view for a job"; vault `Modules/dashboard.md`; proof `tests/test_dashboard_keep_view.py`). Old → new: the
   page's `<meta>` refresh reloaded the URL first loaded, dropping the hash that holds the job open, its node and
@@ -135,7 +160,7 @@ installed plugin only when that version changes); git tags mark releases.
 
 Ledger: `job` gains `node_gpus`, `swarm` gains `read_at` (added on open; nothing migrates). The swarm's terms gain two
 fields (`deadline_counts`, `start_up`): a swarm asked for before this signs terms without them, and is confirmed as it
-was asked.
+was asked. `ShellOutcome.phase` gains `no_answer` (a swarm node's missed answer, `failed` before).
 
 ## 0.1.37 — 2026-12-17 — the Academy consent is optional; a truthful, legible dashboard; catch-up on connect; steward hardening; job-state fixes
 

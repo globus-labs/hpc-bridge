@@ -567,7 +567,7 @@ async def test_a_deduplicated_retry_says_it_is_the_earlier_runs_outcome(tmp_path
     got = await _assign(w, sid, "w1")
     w.exchange.lose_answer.add(w.exchange.by_node(got.node.node).id)
     m = tmp_path / "ran"
-    assert (await _on(w, W1, got.handle, f"echo once >> {m}")).phase == "failed"
+    assert (await _on(w, W1, got.handle, f"echo once >> {m}")).phase == "no_answer"
     retry = await _on(w, W1, got.handle, f"echo once >> {m}")
     assert retry.phase in ("complete", "running"), retry
     assert "same request" in (retry.notice or "") and "once" in (retry.notice or ""), retry.notice

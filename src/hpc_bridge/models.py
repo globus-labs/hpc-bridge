@@ -696,8 +696,11 @@ class ShellOutcome(_OmitsNullReason):
     # the login node (free); the same command can be sent again once it is ready.
     # refused (swarm phase 2): nothing ran — `reason` says why (swarm_worker: a swarm is open and this call's
     # confirm_spend is a spend only its coordinator may start).
+    # no_answer (a swarm node's command): its counterpart did not answer in time, so what the command did is unknown —
+    # not a failure; `notice` says what is known and what to do (poll it again; or send the same command to the same
+    # node, which runs it once).
     phase: Literal["complete", "cold_start", "failed", "needs_confirmation", "needs_account", "running", "env_building",
-                   "refused"]
+                   "refused", "no_answer"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
     exit_code: int | None = None
     stdout: str = ""

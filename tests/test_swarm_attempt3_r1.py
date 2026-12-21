@@ -110,7 +110,7 @@ async def test_a_lost_node_whose_answer_is_lost_may_have_run_the_command(tmp_pat
     marker = tmp_path / "it-ran.txt"
     got = await _on(w, W1, h, f"echo ran > {marker}")
     notice = got.notice or ""
-    assert got.phase == "failed" and "may or may not have run" in notice, notice
+    assert got.phase == "no_answer" and "may or may not have run" in notice, notice
     assert "did not run" not in notice and "another node" not in notice, notice
     assert "lost" in notice, notice
 
@@ -130,7 +130,7 @@ async def test_a_command_with_a_ticket_started_and_is_polled_not_moved(tmp_path,
     monkeypatch.setattr(w.app.exchange, "call", call)
     got = await _on(w, W1, h, "sleep 1; echo hi")
     notice = got.notice or ""
-    assert got.phase == "failed" and "started" in notice and f'poll_task("{h}.1")' in notice, notice
+    assert got.phase == "no_answer" and "started" in notice and f'poll_task("{h}.1")' in notice, notice
     assert "did not run" not in notice and "another node" not in notice, notice
 
 
