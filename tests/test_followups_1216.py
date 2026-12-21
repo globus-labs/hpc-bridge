@@ -207,7 +207,7 @@ def test_b_on_slurm_the_lookup_of_thousands_of_rows_comes_back_whole(tmp_path):
 def test_b_a_cut_lookup_by_name_says_it_was_cut_never_none_found():
     with pytest.raises(meter.Cut, match="came back cut"):
         swarm_sched._parse_named("pbs", '"job_state": "R"\n    }\n}\nHPCB_NAMES_END\n')
-    assert swarm_sched._parse_named("pbs", "HPCB_NAMES_BEGIN\nHPCB_NAMES_END\n") == {}   # truly none: empty
+    assert swarm_sched._parse_named("pbs", "HPCB_NAMES_BEGIN\nHPCB_NAMES_END 0\n") == {}   # truly none: empty
 
 
 # ---- (c) a tick carries the facility and endpoint it began with ---------------------------------------------------------

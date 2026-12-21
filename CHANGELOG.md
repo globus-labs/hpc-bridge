@@ -69,6 +69,25 @@ installed plugin only when that version changes); git tags mark releases.
   one-agent session is unchanged.
 
 ### Fixed
+- **A swarm's job is never taken as ended, nor its qdel as done, on a scheduler read that failed** (the swarm review of
+  2026-12-20, RV1 C1–C3; vault `Planned/Agent swarms.md` §13, `Modules/swarm_sched.md`, `confirm.md`; proof
+  `tests/test_swarm_review_rv1.py`, each written failing first against bfab500a, but the guards). Old → new:
+  - **A failed qstat or squeue read as the job gone** (`2>/dev/null`, its exit never read): one look during a PBS or
+    Slurm hiccup closed an open swarm — its envelope, nodes and in-flight commands —, stopped its renewals while the
+    job billed on to its dead-man time, unrecorded, and an abort during the outage answered "down … Nothing of it
+    bills" → the listing keeps the scheduler's words and exit; a refusal means gone only when the scheduler says it
+    does not know the job (PBS `Unknown Job Id`, Slurm `Invalid job id specified`), else the look is not read and the
+    next one tries again. The sweeper's lookup by name had the same flaw — a failed qselect read as "no job of its name
+    ever appeared", closing an undecided submit whose job had landed —; its end marker now carries the read's exit
+    (`HPCB_NAMES_END <rc>`).
+  - **A qdel that ran but failed counted as sent**, so the loop, a later `cancel("swm-…")` and the user's `hpc-bridge
+    close` never sent it again (and the close's "hpc-bridge sends it on its next look" was untrue) → it counts as sent
+    only once the scheduler took it — its own exit 0 (`HPCB_QDEL_RC=`), or the listing after it shows the job ending
+    or gone; otherwise it stays owed and is sent again, and the answer says "`qdel N` failed (its words); hpc-bridge
+    sends it again on its next look".
+  - **A swarm's terms labelled billing units with the allocation listing's unit** (Anvil's "SU") while Jobs mode says
+    "billing units" for the same figure, so with `HPC_BRIDGE_ENVELOPE_MAX` set on Anvil every swarm (or every
+    submit_job envelope) was refused → a swarm counts in Jobs mode's unit.
 - **GPUs nvidia-smi cannot read are unknown, never "none"** (gap 1 of the Aurora scale scenarios; vault `Planned/Node
   telemetry.md` §1, §3, §7). Old → new: the sampler asked only `nvidia-smi`, so a node with GPUs and none of it —
   Aurora's six Intel GPUs a node — read "no GPUs", and "CPU idle while billed" took them for quiet: a job keeping its
