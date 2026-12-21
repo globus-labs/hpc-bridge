@@ -1,0 +1,443 @@
+"""A confirmed swarm survives a failure before its submission (the overnight S5 run, 2026-12-20; synthetic numbers).
+
+Found live: the user confirmed a swarm in their own terminal (a fresh Globus sign-in); the coordinator's
+open_swarm(swarm_id=…) then failed BEFORE the qsub — laying the counterpart down on the login node came back
+`cold_start` (the login worker, busy with another swarm's agents, had not answered a 21 s check: transient) — and
+hpc-bridge CLOSED the swarm ("Nothing was submitted … The swarm is closed"). The user's signed confirmation was used up
+by a transient; the coordinator had to ask for a new swarm, and the user to sign in again.
+
+The line (swarm_sched, above `_not_sent`): the qsub is the submit's LAST step. Before it, nothing of the swarm's can
+have reached the scheduler — every earlier step is the ledger's, the exchange's, or a login-shape command that submits
+nothing — and the same holds for a qsub with POSITIVE evidence it never reached a login worker (`jobs._sent_nothing`:
+its login check unanswered, cold_start). Such a failure is undone and the swarm stays open on the user's confirmation:
+the next open_swarm(swarm_id=…) submits it, once, until the swarm's deadline. Any other qsub outcome may have reached
+the scheduler: it is decided by its receipt or its job's full name and is NEVER sent again.
+
+What it pins (1–5 written failing first against bfab500a; 6–7 guards, green there too):
+1. S5's case: the install came back cold_start → refused `not_submitted`, the swarm open with nothing held, the
+   confirmation kept; the retry submits once, with no new sign-in.
+2. Each step before the qsub, the same way: an install lost twice, the venv build failing, the token's write raising,
+   job.sh's write unanswered, the qsub's own login check unanswered.
+3. While it stays open the coordinator's other billed paths stay refused; cancel ends it, nothing submitted.
+4. The retry window ends at the swarm's deadline (counted from the sign-in, as before).
+5. A swarm closed while its submit was failing (a cancel) is finished closed, never reopened by the release.
+6. A qsub sent whose answer was lost, its job not yet found: the claim stays; the next collect never sends a second.
+7. A qsub that failed with no evidence it was not sent (an exception, a timeout) is decided by its name — none listed:
+   closed, its name swept — and is never sent again.
+
+And RV4's F2 (the ledger review of the same night), on the same line — a qsub that may have run: decided without
+evidence (no job id, no job of its name listed yet), its job had been `refused` (holding 0) and its envelope closed, so
+for up to the swarm's deadline neither counted against HPC_BRIDGE_ENVELOPE_MAX while the job could be running; and
+`reopen_to_end` reopened the envelope `open`, with no ceiling check, once the sweeper found the job. (8–10 written
+failing first against bfab500a.)
+8. Undecided, the job stays `submit_unknown` (its worst case held) and its envelope `draining`: another envelope that
+   would pass the ceiling with it is refused; the answer never says "nothing bills".
+9. Found by the sweeper, the envelope goes back to `draining` (admits nothing, counted), never `open`.
+10. No job of its name by the swarm's deadline: the hold ends (job refused, envelope closed), and the share is free.
+"""
+from __future__ import annotations
+
+import pytest
+
+from tests.swarm_world import pbs_world
+from tests.test_swarm_laydown import INSTALL, _confirmed, _install_never_runs
+from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _rows
+from tests.test_swarm_phase3 import _as
+from tests.test_swarm_phase3 import pytestmark as _phase3_marks
+
+pytestmark = _phase3_marks
+
+COLD = ("bringing up the login node: the check sent 21 s ago has not been answered — Globus Compute lists it as "
+        "pending (task 00000000-0000-4000-8000-000000000021), looked up by its task id")
+
+
+def _cold():
+    from hpc_bridge.models import ShellOutcome
+
+    return ShellOutcome(phase="cold_start", block_state="cold", est_wait_s=60, notice=COLD)
+
+
+def _qsubs(w) -> list:
+    return w.sched.calls("qsub")
+
+
+def _held(sid: str) -> tuple[list[dict], list[dict]]:
+    """The swarm's envelopes still open, and its job rows still reserved or queued: what it holds against caps."""
+    envs = [e for e in _rows("envelope", approved_by=sid) if e["state"] != "closed"]
+    jobs = [j for j in _rows("job", source="swarm", approved_by=sid) if j["state"] not in ("refused",)]
+    return envs, jobs
+
+
+def _left_open(out, sid: str) -> None:
+    """A failure before the qsub: refused `not_submitted`, the swarm open and claimable, nothing held, and the answer
+    says so — nothing reached the scheduler, call open_swarm(swarm_id) again, no new confirmation, cancel to give up."""
+    assert out.phase == "refused" and out.reason == "not_submitted", out
+    assert out.swarm is not None and out.swarm.state == "open", out
+    words = " ".join((out.notice or "").split())
+    for said in ("Nothing was submitted", "nothing reached the scheduler", f'open_swarm(swarm_id="{sid}") again',
+                 "no new confirmation", f'cancel("{sid}")'):
+        assert said in words, (said, words)
+    assert "The swarm is closed" not in words, words
+    row = _ledger().swarm(sid)
+    assert row["state"] == "open" and row["job_id"] is None and row["envelope_id"] is None, row
+    assert _held(sid) == ([], []), _held(sid)
+
+
+async def _submits_once(w, sid: str, signed: int, g) -> None:
+    """The retry: the same swarm, the same confirmation (no new sign-in), ONE qsub, one open envelope holding it."""
+    again = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert again.phase == "open" and again.job is not None and again.job.native_id, again
+    assert len(_qsubs(w)) == 1, _qsubs(w)
+    assert len(g.sign_ins) == signed, g.sign_ins                              # the user signed in once
+    envs, jobs = _held(sid)
+    assert len(envs) == 1 and len(jobs) == 1 and jobs[0]["envelope_id"] == envs[0]["id"], (envs, jobs)
+    assert _ledger().swarm(sid)["envelope_id"] == envs[0]["id"]
+    third = await _as(w.app, COORD, "open_swarm", swarm_id=sid)               # and a later collect sends nothing
+    assert third.phase == "open" and third.job is not None and len(_qsubs(w)) == 1, third
+
+
+# ---- 1. S5's case ----------------------------------------------------------------------------------------------------
+
+async def test_the_install_coming_back_cold_start_keeps_the_confirmed_swarm_and_the_retry_submits_once(tmp_path,
+                                                                                                     monkeypatch):
+    from hpc_bridge import swarm_sched
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    signed = len(g.sign_ins)
+    real = swarm_sched._login_shell
+    cold = {"left": 1}
+
+    async def busy_login(app, cmd, session):   # the login worker busy elsewhere: its check unanswered, nothing sent
+        if INSTALL in cmd and cold["left"]:
+            cold["left"] -= 1
+            return _cold()
+        return await real(app, cmd, session)
+
+    monkeypatch.setattr(swarm_sched, "_login_shell", busy_login)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    _left_open(out, sid)
+    assert "the counterpart could not be laid down on the login node" in (out.notice or "")
+    assert "cold_start" in (out.notice or "") and "21 s" in (out.notice or ""), out.notice   # the outcome's words
+    assert _qsubs(w) == []
+    assert any(r["id_token"] for r in _rows("swarm_confirm", swarm_id=sid))   # the confirmation is kept
+    await _submits_once(w, sid, signed, g)
+
+
+# ---- 2. every step before the qsub ------------------------------------------------------------------------------------
+
+def _fail_once(step: str, w, monkeypatch) -> None:
+    """Step `step` of the submit fails the first time it is reached, then works."""
+    from hpc_bridge import jobs, swarm_sched
+
+    if step == "install_lost_twice":     # its dispatch never ran, nor the one resend (`install`)
+        _install_never_runs(monkeypatch, 2, notice="Dispatch error: the endpoint went quiet")
+    elif step == "venv_build":           # HPCB_CP_FAILED: no route to PyPI and no node_proxy — then a route again
+        flag = w.home / ".pypi_needs_proxy"
+        flag.write_text("")
+        real_uv = swarm_sched.lay_down
+
+        async def heal_after(app, ex, tok, sid):
+            got = await real_uv(app, ex, tok, sid)
+            flag.unlink(missing_ok=True)
+            return got
+
+        monkeypatch.setattr(swarm_sched, "lay_down", heal_after)
+    elif step == "credential_write":     # the token's function task: the endpoint went away
+        real_fn = w.login.submit_function
+        left = {"n": 1}
+
+        def gone_once(fn, *a, **kw):
+            if left["n"]:
+                left["n"] -= 1
+                raise RuntimeError("the endpoint went away")
+            return real_fn(fn, *a, **kw)
+
+        w.login.submit_function = gone_once
+    elif step == "job_sh_unanswered":    # the vault's logged follow-up of 2026-12-15: LoginUnanswered at the write
+        real_write = jobs.write_job_script
+        left = {"n": 1}
+
+        async def unanswered_once(app, job_id, text, **kw):
+            if left["n"]:
+                left["n"] -= 1
+                raise jobs.LoginUnanswered("hpc-bridge's login channel did not answer (it is still running in "
+                                           "hpc-bridge's login session, past its wait)")
+            return await real_write(app, job_id, text, **kw)
+
+        monkeypatch.setattr(jobs, "write_job_script", unanswered_once)
+    elif step == "qsub_check_unanswered":   # the qsub's own login check unanswered: cold_start, never handed on
+        real_qsub = swarm_sched._qsub
+        left = {"n": 1}
+
+        async def cold_once(*a, **kw):
+            if left["n"]:
+                left["n"] -= 1
+                return _cold()
+            return await real_qsub(*a, **kw)
+
+        monkeypatch.setattr(swarm_sched, "_qsub", cold_once)
+    else:
+        raise AssertionError(step)
+
+
+@pytest.mark.parametrize("step", ["install_lost_twice", "venv_build", "credential_write", "job_sh_unanswered",
+                                  "qsub_check_unanswered"])
+async def test_a_failure_before_the_qsub_leaves_the_swarm_open_and_the_retry_submits_once(tmp_path, monkeypatch,
+                                                                                         step):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    signed = len(g.sign_ins)
+    _fail_once(step, w, monkeypatch)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    _left_open(out, sid)
+    assert _qsubs(w) == [], _qsubs(w)
+    await _submits_once(w, sid, signed, g)
+
+
+# ---- 3. still open: its roles hold; cancel ends it ---------------------------------------------------------------------
+
+async def test_while_it_stays_open_other_billed_paths_stay_refused_and_cancel_ends_it_with_nothing_submitted(
+        tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    _fail_once("credential_write", w, monkeypatch)
+    _left_open(await _as(w.app, COORD, "open_swarm", swarm_id=sid), sid)
+    held = await _as(w.app, COORD, "submit_job", command="echo hi", walltime="00:10:00", partition="capacity",
+                     confirm_spend=True, envelope={"deadline_hours": 1, "cap": 10})
+    assert getattr(held, "reason", None) == "swarm_open", held                # the swarm's budget is the confirmed one
+    gone = await _as(w.app, COORD, "cancel", id=sid)
+    assert gone.status == "down", gone
+    assert _ledger().swarm(sid)["state"] == "closed" and _qsubs(w) == []
+    after = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert after.phase == "refused" and after.reason == "closed" and _qsubs(w) == [], after
+    free = await _as(w.app, COORD, "submit_job", command="echo hi", walltime="00:10:00", partition="capacity",
+                     confirm_spend=True, envelope={"deadline_hours": 1, "cap": 10})
+    assert getattr(free, "reason", None) != "swarm_open", free                # the coordinator is free again
+
+
+# ---- 4. until the deadline ---------------------------------------------------------------------------------------------
+
+async def test_the_retry_window_ends_at_the_swarms_deadline(tmp_path, monkeypatch):
+    import time
+
+    from hpc_bridge import swarm
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    _fail_once("credential_write", w, monkeypatch)
+    _left_open(await _as(w.app, COORD, "open_swarm", swarm_id=sid), sid)
+    monkeypatch.setattr(swarm, "_deadline", lambda claims, terms: time.time() - 1)   # its time is up
+    late = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert late.phase == "refused" and late.reason == "closed", late
+    assert "deadline" in (late.notice or ""), late.notice
+    assert _ledger().swarm(sid)["state"] == "closed" and _qsubs(w) == []
+
+
+# ---- 5. closed meanwhile: finished, never reopened --------------------------------------------------------------------
+
+async def test_a_swarm_cancelled_while_its_counterpart_was_laid_down_is_closed_not_reopened(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_sched
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    real = swarm_sched._login_shell
+
+    async def closed_meanwhile(app, cmd, session):   # the user's `hpc-bridge close` lands while the install is out
+        if INSTALL in cmd:
+            _ledger().close_swarm(sid, reason="closed by the user")
+            return _cold()
+        return await real(app, cmd, session)
+
+    monkeypatch.setattr(swarm_sched, "_login_shell", closed_meanwhile)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase == "refused" and out.reason == "closed", out
+    assert "closed by the user" in (out.notice or ""), out.notice
+    row = _ledger().swarm(sid)
+    assert row["state"] == "closed" and row["job_id"] is None, row
+    again = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert again.phase == "refused" and again.reason == "closed" and _qsubs(w) == [], again
+
+
+# ---- 6. and 7. the qsub may have run: never sent again ----------------------------------------------------------------
+
+async def test_a_qsub_whose_answer_was_lost_is_never_sent_again_while_its_job_is_looked_for(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_sched
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    real_qsub, real_lookup = swarm_sched._qsub, swarm_sched.lookup
+    unread = {"n": 1}
+
+    async def lost(*a, **kw):
+        await real_qsub(*a, **kw)                                              # the qsub went through…
+        raise ConnectionError("the answer was lost")                           # …and its answer never came back
+
+    async def lookup(app, sched, name, row=None):
+        if unread["n"]:                                                        # its job cannot be looked up yet
+            unread["n"] -= 1
+            return "unknown", "qselect: cannot connect to server"
+        return await real_lookup(app, sched, name, row)
+
+    monkeypatch.setattr(swarm_sched, "_qsub", lost)
+    monkeypatch.setattr(swarm_sched, "lookup", lookup)
+    first = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert first.job is None and first.reason != "not_submitted", first        # undecided, never released
+    assert _ledger().swarm(sid)["job_id"] == "submitting" and len(_qsubs(w)) == 1
+    again = await _as(w.app, COORD, "open_swarm", swarm_id=sid)                # found by its full name now
+    assert again.phase == "open" and again.job is not None, again
+    assert len(_qsubs(w)) == 1, _qsubs(w)                                     # one qsub, ever
+
+
+@pytest.mark.parametrize("how", ["exception", "timeout"])
+async def test_a_qsub_with_no_evidence_it_was_not_sent_is_decided_by_its_name_never_retried(tmp_path, monkeypatch,
+                                                                                            how):
+    from hpc_bridge import swarm_sched
+    from hpc_bridge.models import ShellOutcome
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+
+    async def unknown(*a, **kw):   # it may have run: a dispatch that raised, or one that timed out (exit 124)
+        if how == "exception":
+            raise ConnectionError("the result stream broke")
+        return ShellOutcome(phase="failed", block_state="warm", exit_code=124, notice="the command timed out")
+
+    monkeypatch.setattr(swarm_sched, "_qsub", unknown)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase == "refused" and out.reason == "submit_failed", out      # no job of its name: closed, not retried
+    row = _ledger().swarm(sid)
+    assert row["state"] == "closed" and row["sweep"] == 1, row                # its name swept until its deadline
+    again = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert again.phase == "refused" and again.reason == "closed", again
+    assert _qsubs(w) == []                                                    # never sent by the real path either
+
+
+# ---- 8.–10. RV4 F2: an undecided submit keeps its worst case held until the sweep decides ------------------------------
+
+def _swarm_rows(sid: str) -> tuple[dict, dict, dict]:
+    led = _ledger()
+    row = led.swarm(sid)
+    env = led.envelope(row["envelope_id"])
+    job = next(j for j in led.jobs(envelope_id=env["id"]) if j.get("source") == "swarm")
+    return row, env, job
+
+
+def _another_envelope(env: dict, cap: float = 5.0) -> None:
+    """Another session opens an envelope on the swarm's facility and account, checked against the ceiling as every
+    envelope is (`jobs.ceiling()`)."""
+    import time
+
+    from hpc_bridge import jobs
+    from hpc_bridge.ledger import Owner
+
+    _ledger().add_envelope("env-0000000000ab", facility=env["facility"], account=env.get("account"), unit=env["unit"],
+                           cap=cap, deadline=time.time() + 3600, approved_by="another-session", owner=Owner.here(),
+                           ceiling=jobs.ceiling(), ceiling_unit=jobs.ceiling_unit())
+
+
+async def _undecided(tmp_path, monkeypatch):
+    """A confirmed swarm whose qsub answers with no job id while no job of its name is listed (the fake PBS's
+    `lost_submit`), under a ceiling of 10 (the swarm's worst case and cap: 8)."""
+    from tests.test_swarm_phase3 import _clocked
+
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "10")
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    sid = await _confirmed(w, g)
+    w.sched.knob(lost_submit=True)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase == "refused" and out.reason == "submit_failed", out
+    return w, sid, out
+
+
+async def test_an_undecided_submit_keeps_its_worst_case_held_against_the_ceiling(tmp_path, monkeypatch):
+    from hpc_bridge.ledger import EnvelopeCeiling
+
+    w, sid, out = await _undecided(tmp_path, monkeypatch)
+    words = " ".join((out.notice or "").split())
+    assert "nothing bills" not in words and "held against your caps" in words, words
+    assert "never sent again" in words, words
+    row, env, job = _swarm_rows(sid)
+    assert row["state"] == "closed" and row["sweep"] == 1, row                 # closed: the coordinator is free
+    assert job["state"] == "submit_unknown" and job["worst_case"] == pytest.approx(8.0), job   # it may be running
+    assert env["state"] == "draining", env                                     # counted, admitting nothing
+    with pytest.raises(EnvelopeCeiling):                                       # 8 held + 5 > 10
+        _another_envelope(env)
+    assert len(_qsubs(w)) == 1                                                 # and never sent again
+
+
+async def test_a_job_the_sweeper_finds_reopens_its_envelope_draining_never_open(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
+    from hpc_bridge.ledger import Ledger
+
+    w, sid, _out = await _undecided(tmp_path, monkeypatch)
+    seen: list[str] = []
+    real = Ledger.reopen_to_end
+
+    def spy(self, swarm_id):
+        real(self, swarm_id)
+        seen.append(self.envelope(self.swarm(swarm_id)["envelope_id"])["state"])
+
+    monkeypatch.setattr(Ledger, "reopen_to_end", spy)
+    late = w.sched.add_job(name=f"hpcb-{sid}", state="PENDING", nodes=4)      # the qsub landed after all
+    await swarm_nodes.tick(w.app)                                              # the sweeper finds it, ends it by id
+    assert seen == ["draining"], seen                                          # never `open`: it admits nothing
+    assert [c[1].split(".")[0] for c in w.sched.calls("qdel")] == [str(late)]
+    _row, env, job = _swarm_rows(sid)
+    assert str(job["native_id"]).split(".")[0] == str(late), job
+    assert env["state"] in ("draining", "closed"), env
+
+
+def test_reopen_to_end_reopens_a_closed_swarms_envelope_draining(tmp_path):
+    import time
+
+    from hpc_bridge.ledger import Ledger, Owner
+
+    led = Ledger.open(tmp_path / "state")
+    me, now = Owner.here(), time.time()
+    sid = "swm-00000000000f"
+    led.ask_swarm(sid, facility="fac-x", endpoint_id="eid-x", root_id=None, coordinator="agent-1", identity="id-1",
+                  terms={"deadline_hours": 2}, digest="d1", owner=me, now=now)
+    led.add_swarm_confirm(sid, digest="d1", identity="id-1", nonce="n", id_token="idt-synthetic", iat=now, now=now)
+    led.open_swarm(sid, now=now)
+    assert led.claim_swarm_submit(sid, me, now=now) == "claimed"
+    led.add_envelope("env-00000000000f", facility="fac-x", account="acct-x", unit="node-hours", cap=6.0,
+                     deadline=now + 3600, approved_by=sid, owner=me)
+    led.reserve_job("env-00000000000f", "job-00000000000f", session=sid, worst_case=6.0, source="swarm")
+    led.update_swarm(sid, envelope_id="env-00000000000f", job_id=None)
+    led.finish_swarm(sid, reason="closed meanwhile", now=now)                  # closed, its envelope with it
+    assert led.envelope("env-00000000000f")["state"] == "closed"
+    led.update_job("job-00000000000f", native_id="9000001", state="queued")    # then its job is found on the scheduler
+    led.update_swarm(sid, job_id="job-00000000000f")
+    led.reopen_to_end(sid)
+    assert led.swarm(sid)["state"] == "closing"
+    assert led.envelope("env-00000000000f")["state"] == "draining"            # never `open`: it admits nothing
+
+
+async def test_an_undecided_submits_hold_ends_at_the_swarms_deadline_with_no_job_found(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
+    from hpc_bridge.ledger import EnvelopeCeiling
+
+    w, sid, _out = await _undecided(tmp_path, monkeypatch)
+    _row, env, _job = _swarm_rows(sid)
+    with pytest.raises(EnvelopeCeiling):                                       # held before its deadline
+        _another_envelope(env)
+    await swarm_nodes.tick(w.app)                                              # looked for, not found: still held
+    assert _swarm_rows(sid)[1]["state"] == "draining"
+    w.clock.advance(4 * 3600 + 60)                                             # past its deadline (4 h from sign-in)
+    await swarm_nodes.tick(w.app)
+    row, env, job = _swarm_rows(sid)
+    assert row["sweep"] == 0, row
+    assert job["state"] == "refused" and "deadline" in (job["reason"] or ""), job
+    assert env["state"] == "closed", env
+    _another_envelope(env)                                                     # the share is free now
+    assert w.sched.calls("qdel") == []

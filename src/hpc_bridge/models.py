@@ -1618,7 +1618,8 @@ class SwarmResult(_OmitsNullReason):
     confirmation_invalid — one was found that does not prove the user's fresh yes to these terms) | open (`swarm`,
     and its `job`: the one scheduler job the swarm's nodes are) | refused (`reason`: swarm_worker, invalid,
     no_facility, no_login_shape, no_login, unknown_swarm, one_agent, other_facility, envelope_ceiling, no_exchange,
-    submit_failed, closed).
+    submit_failed, not_submitted — a step before its qsub failed: nothing reached the scheduler, the swarm stays open
+    and the next open_swarm(swarm_id=…) submits it, until its deadline —, closed).
     `notice` says what to do next."""
 
     phase: Literal["needs_confirmation", "open", "refused"]
