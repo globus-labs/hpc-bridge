@@ -2767,15 +2767,16 @@ def _submit_undecided(row: dict) -> str:
     answer lost): no qdel can go without its job's id; the loop reads its qsub's answer when it comes
     (`swarm_sched.settle_claim`), or finds a job of its name (`sweep`), and ends it by its id (PR #414's review round
     2: it had said a qdel "was not taken" when none was sent; round 3: never "its answer was lost" of a task on its
-    way)."""
+    way). In the scheduler's own commands: sbatch and scancel on Slurm (round 4, W1)."""
     name = f"hpcb-{row['id']}"
     pbs = swarm_sched._terms(row).scheduler == "pbs"
     look = f"`qselect -N {name}`" if pbs else f"`squeue -h -n {name} -o %i`"
-    return (f"Not ended: swarm {row['id']} — its submit is not decided yet (no job id has come back from its qsub: "
-            "still on its way, or lost), so a job of it may be queued or running, billing; no qdel can be sent without "
-            f"its id. hpc-bridge reads its qsub's answer, or looks for a job named `{name}`, on each look and ends it "
-            f"by its id while its endpoint can be reached; else look that name up on the facility ({look}) and "
-            f"`{'qdel' if pbs else 'scancel'}` what it lists. ")
+    sub, kill = ("qsub", "qdel") if pbs else ("sbatch", "scancel")
+    return (f"Not ended: swarm {row['id']} — its submit is not decided yet (no job id has come back from its {sub}: "
+            f"still on its way, or lost), so a job of it may be queued or running, billing; no {kill} can be sent "
+            f"without its id. hpc-bridge reads its {sub}'s answer, or looks for a job named `{name}`, on each look and "
+            f"ends it by its id while its endpoint can be reached; else look that name up on the facility ({look}) and "
+            f"`{kill}` what it lists. ")
 
 
 def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: list[dict],
@@ -2805,11 +2806,12 @@ def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: 
             elif r.get("stop") == "qdel_due":
                 not_ended[r["id"]] = _qdel_owed(r, nid)
         sent = [r for r in rows if r["id"] not in not_ended]
-        left = [r["id"] for r in sent if r["state"] != "closed"]
+        left = [r["id"] for r in sent if r["state"] != "closed"]   # listed after the qdel, or its listing unread
         if (not_ended or left) and st.status == "down":
             st.status, st.spend_stopped = "draining", None
         said = ((f"Swarm(s) {', '.join(r['id'] for r in sent)} ended (qdel of the job)"
-                 + (f"; still listed: {', '.join(left)} — call again to confirm. " if left else ". ")) if sent else "")
+                 + (f"; still listed, or not read yet: {', '.join(left)} — call again to confirm. " if left else ". "))
+                if sent else "")
         st.notice = said + "".join(not_ended.values()) + (st.notice or "")
     if short:   # not reached in the stop's time: named, never down (the branch's review round 3)
         rows = [led.swarm(r["id"]) or r for r in short]

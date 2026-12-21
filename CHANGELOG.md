@@ -89,7 +89,8 @@ installed plugin only when that version changes); git tags mark releases.
     ended (qdel of the job)" for such a swarm: they name it as not ended, in the scheduler's words, and the qdel to
     run — and a swarm whose submit is not decided yet (no job id has come back from its qsub: still on its way, or
     lost; no id to qdel) as not ended, with the job name hpc-bridge looks for and ends by its id, and how to look it
-    up (`qselect -N` / `squeue -n`).
+    up (`qselect -N` / `squeue -n`), in sbatch's and scancel's words on Slurm. A swarm whose qdel was taken but whose
+    listing after it could not be read is "still listed, or not read yet", never "still listed".
   - **A swarm's terms labelled billing units with the allocation listing's unit** (Anvil's "SU") while Jobs mode says
     "billing units" for the same figure, so with `HPC_BRIDGE_ENVELOPE_MAX` set on Anvil every swarm (or every
     submit_job envelope) was refused → a swarm counts in Jobs mode's unit.

@@ -537,8 +537,8 @@ async def test_a_stop_on_a_mix_of_swarms_names_each_as_it_is(tmp_path, monkeypat
     notice = st.notice or ""
     assert st.status == "draining", st.status
     head = notice.partition("Not ended")[0]
-    assert head == ("Swarm(s) swm-aaaaaaaaaaaa, swm-bbbbbbbbbbbb ended (qdel of the job); still listed: "
-                    "swm-bbbbbbbbbbbb — call again to confirm. "), head
+    assert head == ("Swarm(s) swm-aaaaaaaaaaaa, swm-bbbbbbbbbbbb ended (qdel of the job); still listed, or not read "
+                    "yet: swm-bbbbbbbbbbbb — call again to confirm. "), head
     assert f"Not ended: swarm {sid} — `qdel {native}` failed (qdel: Server busy), so its job can still bill." in notice
     assert (f"Not ended: swarm swm-dddddddddddd — `qdel {native}` was not taken by the scheduler (it failed, or no "
             "answer of it came back), so its job can still bill.") in notice, notice
@@ -607,3 +607,37 @@ def test_a_swarm_counts_the_unit_jobs_mode_counts_for_the_same_figure(tmp_path, 
     assert terms.unit == spec.unit == jobs.UNIT, (terms.unit, spec.unit)    # …in the same unit
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "1000000")                # a bare number: billing units
     assert swarm_sched.ceiling_refusal(w.app, terms) is None
+
+
+# ---- the PR's review round 4, wording (W1, W2; folded in by the train) -----------------------------------------------
+
+def test_an_undecided_slurm_submit_is_worded_in_slurms_own_commands():
+    """W1: a Slurm swarm whose submit is not decided yet names sbatch and scancel, never PBS's qsub, qdel or qselect."""
+    from hpc_bridge import server
+    from hpc_bridge.models import SwarmTerms
+
+    terms = SwarmTerms(scheduler="slurm", agents=1, jobs=1, nodes_per_job=1, walltime="00:10:00", request="sbatch",
+                       hours_per_agent=0.2, deadline_hours=1.0, cap=1.0, rate=1.0, worst_case=1.0)
+    row = {"id": "swm-00000000abcd", "terms": terms.model_dump_json(), "job_id": "submitting"}
+    words = server._submit_undecided(row)
+    assert "no job id has come back from its sbatch" in words and "reads its sbatch's answer" in words, words
+    assert "no scancel can be sent without its id" in words, words
+    assert "`squeue -h -n hpcb-swm-00000000abcd -o %i`" in words and "`scancel` what it lists" in words, words
+    assert not any(w in words for w in ("qsub", "qdel", "qselect")), words
+
+
+async def test_a_stop_whose_qdel_was_taken_with_its_listing_unread_never_says_still_listed(tmp_path, monkeypatch):
+    """W2: the qdel exits 0 (taken), then the listing after it fails (qstat's server busy). The stop counts the qdel as
+    sent and says the job may be still listed or not read yet — never "still listed", a listing it did not read."""
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    out = await _running(w, g, monkeypatch)
+    sid = out.swarm.swarm_id
+    _outage(w, "qstat", words="qstat: Server busy").write_text("")
+    st = await _as(w.app, COORD, "stop_endpoint", swarms="cancel")
+    notice = st.notice or ""
+    row = _ledger().swarm(sid)
+    assert row["stop"] == "qdel_sent" and row["state"] == "closing", row
+    assert st.status != "down", st.status
+    assert f"still listed: {sid}" not in notice, notice
+    assert f"still listed, or not read yet: {sid} — call again to confirm." in notice, notice
