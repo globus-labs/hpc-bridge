@@ -438,7 +438,10 @@ def test_sf5_a_render_child_whose_server_died_ends_by_itself():
     finally:
         parent.kill()
         if child is not None and child.is_running():
-            child.kill()
+            try:
+                child.kill()
+            except psutil.NoSuchProcess:   # it ended between the look and the kill (CI, 2026-12-20): what we wanted
+                pass
 
 
 # ---- SF7. the endpoint's environment or the user's identity ------------------------------------------------------------
