@@ -600,9 +600,12 @@ def test_the_shipped_file_still_imports_only_the_standard_library_at_import(tmp_
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc and cgroups are Linux's")
 def test_on_linux_the_real_proc_and_cgroup_are_read():
     s = cp.NodeSampler(which=lambda _n: None)
-    x = 0
-    for i in range(200_000):
-        x += i
+    # node CPU % is a difference of two /proc/stat readings: spin for wall time, not a count, so at least a few clock
+    # ticks (10 ms each) pass between them — a 200 000-step loop took under one tick on a fast CI runner and the
+    # difference was 0 (node_cpu_pct None; CI, 2026-12-20)
+    x, until = 0, time.monotonic() + 0.1
+    while time.monotonic() < until:
+        x += 1
     got = s.sample(os.getpid(), 60)
     assert "node" not in got["unknown"], got
     assert got["ncpu"] and got["mem_total_mb"]
