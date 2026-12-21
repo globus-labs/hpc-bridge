@@ -30,6 +30,7 @@ from .catalog.entry import (
     scheduler_options_problem,
     scheduler_terms_directive,
     scheduler_terms_kind,
+    scratch_root_problem,
     select_advice,
     select_options_problem,
 )
@@ -635,9 +636,18 @@ def _entry_from_details(facility: str, details: FacilityDetails) -> CatalogEntry
     return _entry_from_written(facility, _directive_details(details)[0])
 
 
+class ScratchRootError(ValueError):
+    """A configuration given with details= (or cached in facilities.json) whose scratch_root would not land where it
+    reads (`catalog.entry.scratch_root_problem`)."""
+
+
 def _entry_from_written(facility: str, details: FacilityDetails) -> CatalogEntry:
     """`_entry_from_details` for details whose scheduler_options `_directive_details` has already written (a connect
-    writes them once, and says each rewrite back): they are not written again."""
+    writes them once, and says each rewrite back): they are not written again. A scratch_root with a variable the
+    session shell would not expand is refused here, where a brought cluster's configuration enters (`ScratchRootError`),
+    never when a recorded entry is read back."""
+    if (why := scratch_root_problem(details.scratch_root)) is not None:
+        raise ScratchRootError(why)
     if details.env_setup is None:
         raise ValueError("env_setup is missing and there is no proposal to take it from: call connect_facility with "
                          "ssh_host=… (no details) for a proposed config, or give env_setup")
@@ -669,6 +679,7 @@ def _entry_from_written(facility: str, details: FacilityDetails) -> CatalogEntry
             interface=details.interface,
             env_setup=details.env_setup,
             scratch_root=details.scratch_root,
+            venv_dir=details.venv_dir,
             endpoint_name=ep_name,
             amqp_port=details.amqp_port,
             scheduler_options=details.scheduler_options,

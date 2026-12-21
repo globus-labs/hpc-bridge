@@ -341,8 +341,9 @@ _REMOTE_TOKEN = ("a Globus token store already exists on login (~/.globus_comput
                  "connect_facility again. Nothing was started or billed.")
 _NO_TOOLS = ("no uv, no curl and no python3 on the login node, so hpc-bridge cannot build its endpoint venv (Python 3.13) "
              "there. Make uv or python3 available (a site `module load …` before hpc-bridge's line in env_setup), or "
-             "prepare a venv with globus-compute-endpoint at HPC_BRIDGE_REMOTE_VENV, then connect_facility again. "
-             "Nothing was started or billed.")
+             "prepare a venv with globus-compute-endpoint at <venv_dir>/gce-venv (the facility's venv_dir, else "
+             "$HOME/hpc-bridge) or at HPC_BRIDGE_REMOTE_VENV, then connect_facility again. Nothing was started or "
+             "billed.")
 
 # (the exception as the code raises it, how the explanation opens, does it drop a details= config?)
 EXPLAINED = [
