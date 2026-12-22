@@ -3784,7 +3784,7 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
                    "them ended", call="submit_job", done="submitted",
                 tail=" If it keeps answering this, the accounting is down: tell the user (they may raise the cap "
                      "instead)." + close_words(e)))
-        led.update_envelope(e["id"], state="exhausted")
+        led.exhaust_envelope(e["id"])
         info = envelope_info(app, led.envelope(e["id"]) or e)
         if not math.isfinite(exc.held):   # the ledger failed closed on a hold it cannot read: said, never a figure
             return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=info,
@@ -5091,7 +5091,7 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
         info = envelope_info(app, led.envelope(e["id"]) or e)
         over = info.remaining < 0
         if over:
-            led.update_envelope(e["id"], state="exhausted")
+            led.exhaust_envelope(e["id"])
         res.notes.append(
             f"Adopted into envelope {e['id']} — jobs that appeared while your approved command ran: "
             f"{'; '.join(words)}. No envelope deadline is applied to them (they run to their own walltime); if one is "

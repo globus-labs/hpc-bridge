@@ -120,7 +120,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   2026-12-22). A draining envelope admits nothing more and never reopens, so the rest of its cap is never spent, yet it
   took room from new budgets until its last job or block ended. Jobs-mode, campaign and swarm envelopes alike. An open
   or exhausted one still counts its cap (or what it holds, when more), and a stored cap that is not a finite number
-  still fails closed.
+  still fails closed. And draining is final: a hand submit adopted past the cap of an envelope another call drained
+  while the approved command ran no longer marks it `exhausted`, which would have let it admit again.
 
 ## 0.1.39 — 2026-12-21 — the swarm, ledger and counterpart review fixes; Intel GPUs via xpu-smi; a sampler on every node; venv_dir; a flat 3 min charge allowance; commands past 128 KiB; a safer issue report
 

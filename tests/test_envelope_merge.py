@@ -470,6 +470,28 @@ async def test_a_draining_envelope_counts_what_it_holds_against_the_ceiling_neve
     assert opens("env-0000000000a1", 10.0) == "env-0000000000a1"
 
 
+async def test_a_hand_submit_adopted_past_the_cap_never_reopens_an_envelope_drained_meanwhile(world, monkeypatch):
+    """A draining envelope never admits again, which counting it at its hold rests on (G2): one another call drained
+    while the user's approved command ran stays `draining` though its adopted jobs pass its cap. Red on 566cf015: it
+    was marked `exhausted`, which admits again once a job ends."""
+    from hpc_bridge import server
+    from hpc_bridge.ledger import Ledger
+    from tests.test_batch_phase2a import _hand_script
+
+    first = await _confirmed(world.app, command="sleep 60", partition="main", envelope={"cap": 10})
+    eid, reserve = first.envelope.envelope_id, Ledger.reserve_job
+
+    def drained_meanwhile(self, envelope_id, *a, **kw):
+        self.update_envelope(envelope_id, state="draining")
+        return reserve(self, envelope_id, *a, **kw)
+
+    monkeypatch.setattr(Ledger, "reserve_job", drained_meanwhile)
+    script = _hand_script(world, "#!/bin/bash\n#SBATCH -t 10:00:00\n#SBATCH -p main\nsleep 300\n")
+    await server._run_shell(world.app, f"sbatch {script}", shape="login", agent_call=True, confirm_spend=True)
+    assert world.app.ledger.envelope_held(eid) == pytest.approx(44.4)            # adopted: 4.2 + 40.2, past 10
+    assert world.app.ledger.envelope(eid)["state"] == "draining"
+
+
 async def test_under_abort_a_hand_submitted_job_with_no_limit_is_ended_at_the_deadline(world, monkeypatch):
     from hpc_bridge import jobs
 

@@ -1750,6 +1750,13 @@ class Ledger:
         with self._tx(immediate=True) as c:
             c.execute(f"update envelope set {cols} where id = ?", (*fields.values(), envelope_id))
 
+    def exhaust_envelope(self, envelope_id: str) -> None:
+        """Mark an `open` envelope `exhausted`: what it holds is at its cap. One draining or closed meanwhile (another
+        call's cancel or stop) stays so: it never admits again, which counting it at its hold rests on
+        (`ceiling_share`)."""
+        with self._tx(immediate=True) as c:
+            c.execute("update envelope set state = 'exhausted' where id = ? and state = 'open'", (envelope_id,))
+
     def set_cap(self, envelope_id: str, cap: float, *, ceiling: float | None = None,
                 ceiling_unit: str | None = None) -> None:
         """The user's yes to a new cap, checked against the ceiling in the same transaction."""
