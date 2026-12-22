@@ -490,12 +490,12 @@ def _pool_bound(rate: float, walltime_s: int, horizon_s: float, min_charge_h: fl
     --deadline reaches its blocks): one block back to back until the deadline, plus two walltimes past it, each block
     billed the 3 min a facility may bill past its end. Its idle release is taken as the engine's default, the shortest
     life a block can have (the allowance weighs most on the shortest block). Rounded up to the hundredth as the
-    product's terms round it (jobs._up)."""
-    from hpc_bridge import jobs, pool
+    product's terms round it (sched_channel._up)."""
+    from hpc_bridge import pool, sched_channel
 
-    return float(jobs._up(pool.worst_case(max_blocks=1, rate=rate, walltime_s=walltime_s, idle_s=pool.ENGINE_IDLE_S,
-                                          min_charge_h=min_charge_h, horizon_s=horizon_s, scheduler="slurm", after=2),
-                          2))
+    return float(sched_channel._up(pool.worst_case(max_blocks=1, rate=rate, walltime_s=walltime_s, idle_s=pool.ENGINE_IDLE_S,
+                                                   min_charge_h=min_charge_h, horizon_s=horizon_s, scheduler="slurm", after=2),
+                                   2))
 
 
 def _footprint_line(p: Plan) -> str:

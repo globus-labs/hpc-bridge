@@ -44,20 +44,20 @@ def _envelopes_of(sid: str) -> list[dict]:
 # ---- 1. the loop never settles this process's own claim in flight ----------------------------------------------------
 
 async def test_the_owners_own_loop_never_settles_its_submit_in_flight(tmp_path, monkeypatch):
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     _loop(w.app, monkeypatch)                                                  # the loop runs, as it does live
     sid = (await _ask(w)).swarm.swarm_id
     assert _user_confirms(g, sid).ok
-    real = jobs.write_job_script
+    real = sched_jobs.write_job_script
 
     async def slow(*a, **kw):                                                  # the rate-limited login tasks of Aurora
         await asyncio.sleep(1.0)
         return await real(*a, **kw)
 
-    monkeypatch.setattr(jobs, "write_job_script", slow)
+    monkeypatch.setattr(sched_jobs, "write_job_script", slow)
     try:
         out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
         assert out.phase == "open" and out.job is not None, out

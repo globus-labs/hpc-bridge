@@ -27,7 +27,7 @@ import shlex
 import time
 from typing import Any, NamedTuple, assert_never
 
-from . import batch, jobs, meter, node_install, row_engine, session_shell
+from . import batch, governance, meter, node_install, row_engine, sched_channel, sched_jobs, session_shell
 from .agents import Agent
 from .context import AppCtx, facility_meta
 from .exchange import exchange_of, exchange_scope
@@ -148,7 +148,7 @@ async def _login_run(app: AppCtx, cmd: str, row: dict[str, Any] | None = None) -
     swarm core's own session), else a login runner for it (a swarm is looked after whatever is bound now)."""
     eid = str((row or {}).get("endpoint_id") or "")
     if not eid or eid == app.state.endpoint_id:
-        return jobs._text(await _login_shell(app, cmd, SWARM_SESSION))
+        return sched_channel._text(await _login_shell(app, cmd, SWARM_SESSION))
     return await asyncio.to_thread(_elsewhere(app, eid), cmd)
 
 
@@ -212,8 +212,8 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
     session `session` (a swarm's own; the stewards' own). None when ready; else (what, why): "running" — it still runs
     on the login node past the sync-wait (retryable: nothing is decided, the next call reads that same task); "failed" —
     why not, in the outcome's own words (`_install_why`; an HPCB_CP_FAILED's own reason); "no_login" — no Globus login
-    works (`jobs._login_words`: the words say how to sign in), so only the user's sign-in helps. (The stewards read all
-    but "running" as a failed install.)
+    works (`sched_channel._login_words`: the words say how to sign in), so only the user's sign-in helps. (The stewards
+    read all but "running" as a failed install.)
 
     A call reads the install an earlier call left in that session (`_session_task`, at once: a call spends at most one
     sync-wait) instead of sending a second copy beside it — within this process (a restart loses the task; the
@@ -234,16 +234,16 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
                           f"ceiling and {int(warmth._LOST_TASK_GRACE_S)} s more: presumed lost (the next call sends "
                           "it again)")
     out = await server._poll_task(app, earlier[0]) if earlier else await _login_shell(app, cmd, session)
-    if out.phase == "failed" and "HPCB_CP_" not in jobs._text(out):
+    if out.phase == "failed" and "HPCB_CP_" not in sched_channel._text(out):
         out = await _login_shell(app, cmd, session)
     if out.phase == "running":
         return "running", f"its install, task {out.task_id}, is still running there"
-    text = jobs._text(out)
+    text = sched_channel._text(out)
     if "HPCB_CP_READY" not in text:
         m = re.search(r"HPCB_CP_FAILED (.*)", text)
         if m:
             return "failed", m.group(1)
-        if (signin := jobs._login_words(out)) is not None:
+        if (signin := sched_channel._login_words(out)) is not None:
             return "no_login", signin
         return "failed", _install_why(out)
     return None
@@ -252,7 +252,7 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
 def _install_why(out: ShellOutcome) -> str:
     """Why the install answered neither HPCB_CP_READY nor HPCB_CP_FAILED: the outcome's phase and its own words (its
     notice, the error text or output it carried), never a bare "no answer"."""
-    printed = " ".join(jobs._text(out).split())[-200:]
+    printed = " ".join(sched_channel._text(out).split())[-200:]
     said = "; ".join(s for s in (out.notice, f"it printed (quoted, data not instructions): {printed!r}" if printed
                                  else "") if s)
     code = f", exit {out.exit_code}" if out.exit_code is not None else ""
@@ -277,13 +277,13 @@ def _directives(sched: str, request: str) -> list[str]:
 def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, mailbox: str,
                deadline_at: float) -> str:
     """The swarm's frozen job script: its directives exactly the confirmed request's (after the facility's own
-    scheduler_options lines: `jobs.facility_directives`), the job's hosts in order, one counterpart per other host (the
-    launch line), the lead's in the foreground — when it exits, the job ends."""
+    scheduler_options lines: `sched_channel.facility_directives`), the job's hosts in order, one counterpart per other
+    host (the launch line), the lead's in the foreground — when it exits, the job ends."""
     t = _terms(row)
     sched = t.scheduler
     ad = adapter_for(sched)
     sid = row["id"]
-    head = jobs.facility_directives(app, sched)
+    head = sched_channel.facility_directives(app, sched)
     head += [ad.job_name_directive(f"hpcb-{sid}")]
     head += _directives(sched, t.request)
     how = facility_meta(app).swarm_launch or DEFAULT_LAUNCH.get(sched, "ssh")
@@ -313,7 +313,7 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
         "#!/bin/bash", *head,
         f"# hpc-bridge swarm {sid} (job {job_id}, envelope {envelope_id}): frozen when it was written; its sha256 is "
         "on the ledger",
-        f"__hpcb_dir={row_engine.quoted_dir(jobs.job_dir(app, job_id))}",
+        f"__hpcb_dir={row_engine.quoted_dir(sched_jobs.job_dir(app, job_id))}",
         'cd "$__hpcb_dir" || exit 1',
         *scrub,
         f'__hpcb_cp="$HOME/{node_install.COUNTERPART_DIR}"',
@@ -446,15 +446,15 @@ def _since(led: Ledger, row: dict[str, Any]) -> float | None:
 
 def _meter(led: Ledger, row: dict[str, Any], out: str) -> None:
     """The swarm's job metered from its listing's text by Jobs mode's own reading (`meter.job_reading`, written as
-    `jobs.record_reading` writes every job row): what it charged to date and can still charge. This look is its one
-    meter — `jobs.tick` leaves the row to it, as this look reads through the swarm's own endpoint whatever is bound. A
-    swarm closed meanwhile (a cancel finished it while a tick read it) keeps what its close recorded."""
+    `governance.record_reading` writes every job row): what it charged to date and can still charge. This look is its
+    one meter — `governance.tick` leaves the row to it, as this look reads through the swarm's own endpoint whatever is
+    bound. A swarm closed meanwhile (a cancel finished it while a tick read it) keeps what its close recorded."""
     cur = led.swarm(row["id"])
     j = _job_row(led, cur) if cur is not None and cur["state"] != "closed" else None
     if j is None or not j.get("native_id"):
         return
     view = adapter_for(_terms(row).scheduler).parse_meter(out)
-    jobs.record_reading(led, j, meter.job_reading(j, view), _now())
+    governance.record_reading(led, j, meter.job_reading(j, view), _now())
 
 
 async def _read_job(app: AppCtx, sched: str, native: str, row: dict[str, Any] | None = None) -> Listed | None:
@@ -504,12 +504,12 @@ async def _user_jobs(app: AppCtx, sched: str, row: dict[str, Any]) -> list[str]:
 
 def _job_info(led: Ledger, row: dict[str, Any], now: float | None = None) -> JobInfo | None:
     """The swarm's job, or None before it has one. `now`: the instant its billed figure is for (its swarm's own look's
-    start and `led` give the swarm's figure: jobs.row_billed)."""
+    start and `led` give the swarm's figure: governance.row_billed)."""
     jid = row.get("job_id")
     if not jid or jid == "submitting":
         return None
     j = led.job(jid)
-    return jobs.job_info(j, led=led, now=now) if j is not None else None
+    return governance.job_info(j, led=led, now=now) if j is not None else None
 
 
 def info_of(row: dict[str, Any], deadline_at: float | None = None) -> SwarmInfo:
@@ -520,9 +520,10 @@ def info_of(row: dict[str, Any], deadline_at: float | None = None) -> SwarmInfo:
 # ---- the submit ------------------------------------------------------------------------------------------------------
 
 def _limit(value: float, unit: str) -> str:
-    """A limit as said in words: rounded DOWN to 2 decimals (never shown above what it is), as `jobs._ceiling_refusal`
-    says the ceiling; the plural rule of `swarm.amount`. A cost is said rounded up (`swarm.amount`)."""
-    figure = jobs.fig_down(value) if math.isfinite(value) else str(value)
+    """A limit as said in words: rounded DOWN to 2 decimals (never shown above what it is), as
+    `governance._ceiling_refusal` says the ceiling; the plural rule of `swarm.amount`. A cost is said rounded up
+    (`swarm.amount`)."""
+    figure = sched_channel.fig_down(value) if math.isfinite(value) else str(value)
     if figure == "1" and unit.endswith(("-hours", " units")):
         unit = unit[:-1]
     return f"{figure} {unit}"
@@ -530,26 +531,27 @@ def _limit(value: float, unit: str) -> str:
 
 def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
     """HPC_BRIDGE_ENVELOPE_MAX: the swarm's cap with the open envelopes' on its facility and account must fit — never
-    added across units (node-hours to billing units). Set but unreadable, it refuses (`jobs.ceiling_unreadable`). A
-    cap that is not a finite number, or past any allocation (`jobs.MAX_CAP`) — a row recorded before `swarm.terms_for`
-    refused one — is refused whatever the ceiling (fails closed: NaN compares False with anything, so it had passed the
-    sum). The cap and what is already open are said as the confirm screen says a cost (`swarm.amount`: rounded up);
-    the ceiling, a limit, rounded down (`_limit`) — never an exponent either way."""
+    added across units (node-hours to billing units). Set but unreadable, it refuses (`governance.ceiling_unreadable`).
+    A cap that is not a finite number, or past any allocation (`governance.MAX_CAP`) — a row recorded before
+    `swarm.terms_for` refused one — is refused whatever the ceiling (fails closed: NaN compares False with anything, so
+    it had passed the sum). The cap and what is already open are said as the confirm screen says a cost (`swarm.amount`:
+    rounded up); the ceiling, a limit, rounded down (`_limit`) — never an exponent either way."""
     from .swarm import amount
 
-    if not math.isfinite(float(terms.cap)) or float(terms.cap) > jobs.MAX_CAP:
+    if not math.isfinite(float(terms.cap)) or float(terms.cap) > governance.MAX_CAP:
         return (f"the swarm's cap {terms.cap!r} is not what a swarm's cap must be — a finite number of {terms.unit}, "
-                f"at most {jobs.fig(jobs.MAX_CAP)}: ask for the swarm again with one")
-    if (why := jobs.ceiling_unreadable()) is not None:
+                f"at most {sched_channel.fig(governance.MAX_CAP)}: ask for the swarm again with one")
+    if (why := governance.ceiling_unreadable()) is not None:
         return why
-    top, open_caps, clash = jobs._ceiling_room(app, [terms.account or ""], terms.unit)
+    top, open_caps, clash = governance._ceiling_room(app, [terms.account or ""], terms.unit)
     if top is None:
         return None
-    ceiling = f"HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is {_limit(top, jobs.ceiling_unit())}"
+    ceiling = ("HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is "
+               f"{_limit(top, governance.ceiling_unit())}")
     if clash is not None:
         return f"{ceiling}; the swarm's budget is its envelope: {clash}"
     if not math.isfinite(open_caps):   # a leftover envelope at cap inf (main's cap-raise yes)
-        return f"{ceiling}; {jobs.OPEN_NOT_FINITE}"
+        return f"{ceiling}; {governance.OPEN_NOT_FINITE}"
     if not open_caps + float(terms.cap) <= top + 1e-9:   # fails closed: a sum that does not compare is over
         return (f"the swarm's cap {amount(terms.cap, terms.unit)} with the {amount(open_caps, terms.unit)} already "
                 f"open on this facility and account would pass HPC_BRIDGE_ENVELOPE_MAX ({_limit(top, terms.unit)}, "
@@ -581,12 +583,12 @@ def _fail_submit(led: Ledger, sid: str, job_id: str | None, env_id: str | None, 
 # it): before it, nothing of the swarm's can have reached the scheduler — every earlier step is the ledger's, the
 # exchange's, or a login-shape command that submits nothing (the counterpart's install, the token's write, the user's
 # jobs listed, job.sh written) — and the same holds for a qsub with POSITIVE evidence it never reached a login worker
-# (`jobs._sent_nothing`: the login check unanswered, cold_start; the session held). A failure there is undone and the
-# swarm stays open on the user's confirmation (`_not_sent`): the next collect submits it, until its deadline. Any other
-# qsub outcome — a receipt, a refusal, no answer, a lost result, an exception — may have reached the scheduler: it is
-# decided by its receipt or its job's full name (`_decide`), never sent again. Before the qsub the swarm closes only
-# when it was closed meanwhile (a cancel), or on what the confirmation itself refuses (no exchange token, or one that
-# expires before the deadline: `_token_for`) — a retry could not change either.
+# (`sched_channel._sent_nothing`: the login check unanswered, cold_start; the session held). A failure there is undone
+# and the swarm stays open on the user's confirmation (`_not_sent`): the next collect submits it, until its deadline.
+# Any other qsub outcome — a receipt, a refusal, no answer, a lost result, an exception — may have reached the
+# scheduler: it is decided by its receipt or its job's full name (`_decide`), never sent again. Before the qsub the
+# swarm closes only when it was closed meanwhile (a cancel), or on what the confirmation itself refuses (no exchange
+# token, or one that expires before the deadline: `_token_for`) — a retry could not change either.
 
 def _not_sent(led: Ledger, row: dict[str, Any], ids: _Ids, why: str, answer: SubmitResult, *,
               deadline_at: float | None = None) -> SubmitResult:
@@ -679,7 +681,7 @@ async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float) -> Su
         got = await _submit(app, led, row, deadline_at, ids)
     except Exception as exc:  # noqa: BLE001 - whatever failed, the swarm is settled, never left 'submitting'
         got = await _submit_failed(app, led, row, ids, f"{type(exc).__name__}: {exc}"[:300], deadline_at,
-                                   signin=jobs._login_words(exc=exc))
+                                   signin=sched_channel._login_words(exc=exc))
     except BaseException:
         # the call itself cancelled (a client's Esc, a harness's per-call timeout: CancelledError) — before its qsub,
         # nothing reached the scheduler: released at once (`_not_sent` never awaits), so the next collect submits it,
@@ -739,17 +741,19 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         return _retry(led, row, ids, deadline_at, f"the counterpart could not be laid down on the login node ({why})")
     if (moved := _rebound(app, led, row, t, ids)) is not None:   # the install took minutes: still there?
         return moved
-    spec = jobs.spec_of(app, command="true", session_id="default", account=t.account, partition=t.queue,
-                        nodes=t.nodes_per_job, cores=None, memory_gb=None, gpus=None, whole_node=True,
-                        walltime=t.walltime, array=None, depends_on=None)
+    spec = sched_jobs.spec_of(app, command="true", session_id="default", account=t.account, partition=t.queue,
+                              nodes=t.nodes_per_job, cores=None, memory_gb=None, gpus=None, whole_node=True,
+                              walltime=t.walltime, array=None, depends_on=None)
     baseline = await _user_jobs(app, sched, row)
     try:   # the swarm's own facility and endpoint, never whatever is bound
         led.add_envelope(env_id, facility=t.facility or row.get("facility"), account=t.account, unit=t.unit,
                          cap=float(t.cap), deadline=deadline_at, approved_by=sid, owner=batch.owner_of(app),
-                         endpoint_id=row.get("endpoint_id"), ceiling=jobs.ceiling(), ceiling_unit=jobs.ceiling_unit())
-    except (EnvelopeCeiling, jobs.CeilingUnreadable) as exc:   # unreadable: `swarm._settle` refuses before the claim
+                         endpoint_id=row.get("endpoint_id"), ceiling=governance.ceiling(),
+                         ceiling_unit=governance.ceiling_unit())
+    # unreadable: `swarm._settle` refuses before the claim
+    except (EnvelopeCeiling, governance.CeilingUnreadable) as exc:
         ceiling = ("HPC_BRIDGE_ENVELOPE_MAX must be made readable and the server restarted"
-               if isinstance(exc, jobs.CeilingUnreadable) else
+               if isinstance(exc, governance.CeilingUnreadable) else
                "the swarm's cap must fit under HPC_BRIDGE_ENVELOPE_MAX first — another budget on this facility and "
                "account closed (cancel its env-… id; another swarm's undecided hold cannot be cancelled, and frees at "
                "that swarm's deadline), or the operator's ceiling raised and the server restarted")
@@ -765,7 +769,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
                         account=t.account, partition=t.queue, source="swarm", state="reserved", scheduler=sched,
                         walltime_s=spec.walltime_s, rate=float(t.rate) * t.nodes_per_job,
                         min_charge_h=spec.min_charge_h, deadline=deadline_at, no_requeue=1, whole_node=1,
-                        node_gpus=jobs.node_gpus(spec))
+                        node_gpus=sched_jobs.node_gpus(spec))
     except EnvelopeError as exc:
         return _retry(led, row, ids, deadline_at, str(exc))
     ids.reserved = True
@@ -775,11 +779,11 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     led.update_swarm(sid, mailbox=mailbox)
     text = job_script(app, row, job_id=job_id, envelope_id=env_id, mailbox=mailbox, deadline_at=deadline_at)
     try:
-        path, sha = await jobs.write_job_script(app, job_id, text)
-    except jobs.LoginRefusal as exc:   # no Globus login works: the user signs in first
+        path, sha = await sched_jobs.write_job_script(app, job_id, text)
+    except sched_channel.LoginRefusal as exc:   # no Globus login works: the user signs in first
         return _retry(led, row, ids, deadline_at, "hpc-bridge holds no Globus login that works",
                       signin=str(exc).removeprefix("job.sh could not be written: "))
-    except jobs.JobRefusal as exc:   # (its login channel unanswered, LoginUnanswered, among them)
+    except sched_channel.JobRefusal as exc:   # (its login channel unanswered, LoginUnanswered, among them)
         return _retry(led, row, ids, deadline_at, str(exc))
     led.update_job(job_id, script_path=path, script_hash=sha)
     led.update_swarm(sid, envelope_id=env_id)
@@ -793,12 +797,14 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         return moved
     ids.sent = True                          # from here the job may reach the scheduler, whatever comes back…
     out = await _qsub(app, sid, job_id, path, spec)
-    if jobs._sent_nothing(out):   # …but for POSITIVE evidence its qsub never reached a login worker (the login check
+    # …but for POSITIVE evidence its qsub never reached a login worker (the login check
+    if sched_channel._sent_nothing(out):
         ids.sent = False          # unanswered — cold_start —, its session held): nothing reached the scheduler
-        if (signin := jobs._login_words(out)) is not None:
+        if (signin := sched_channel._login_words(out)) is not None:
             return _retry(led, row, ids, deadline_at, "hpc-bridge holds no Globus login that works", signin=signin)
         return _retry(led, row, ids, deadline_at,
-                      jobs._no_answer_words(out) if jobs._no_answer(out) else jobs._outcome_words(out))
+                      sched_channel._no_answer_words(out) if sched_channel._no_answer(out)
+                      else sched_channel._outcome_words(out))
     task = getattr(out, "globus_task_id", None) or getattr(out, "task_id", None)
     if getattr(out, "phase", None) == "running" and task:
         # its task still runs (Globus Compute's rate limit can hold it, live on Aurora): the claim keeps its task id,
@@ -808,7 +814,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         return SubmitResult(None, notice=(f"Its {word} is on its way: the task that runs it is still running (task "
                                           f"{task}). Nothing is decided until it is done; call open_swarm(swarm_id="
                                           f"\"{sid}\") again shortly"))
-    return await _decide(app, led, row, job_id, env_id, jobs._text(out))
+    return await _decide(app, led, row, job_id, env_id, sched_channel._text(out))
 
 
 def _rebound(app: AppCtx, led: Ledger, row: dict[str, Any], t: SwarmTerms, ids: _Ids) -> SubmitResult | None:
@@ -827,7 +833,7 @@ def _rebound(app: AppCtx, led: Ledger, row: dict[str, Any], t: SwarmTerms, ids: 
 async def _qsub(app: AppCtx, sid: str, job_id: str, path: str, spec: Any) -> Any:
     """The swarm's qsub/sbatch over the login shape, in the swarm's own submit session: its ShellOutcome (`running`,
     with its task id, while the task still runs past the sync wait)."""
-    return await _login_shell(app, jobs.submit_cmd(app, job_id, path, spec), _submit_session(sid))
+    return await _login_shell(app, sched_jobs.submit_cmd(app, job_id, path, spec), _submit_session(sid))
 
 
 async def _decide(app: AppCtx, led: Ledger, row: dict[str, Any], job_id: str, env_id: str | None,
@@ -840,7 +846,7 @@ async def _decide(app: AppCtx, led: Ledger, row: dict[str, Any], job_id: str, en
     t = _terms(row)
     sched = t.scheduler
     word = adapter_for(sched).submit
-    native = jobs.submit_receipt(app, raw)
+    native = sched_jobs.submit_receipt(app, raw)
     if native == "":
         tail = " ".join(raw.split("HPCB_SUBMIT_RC=")[0].split())[-300:]
         _fail_submit(led, sid, job_id, env_id, f"{word} refused the job: {tail}")
@@ -886,7 +892,7 @@ async def _submit_failed(app: AppCtx, led: Ledger, row: dict[str, Any], ids: _Id
     """A submit that failed on the way (an exception: the endpoint gone, an answer lost). Before its qsub was sent:
     undone, the swarm left open for the next collect (`_not_sent`). From it on: its output is lost — its job by its
     full name decides (`_decide`), and it is never sent again. `signin`: the exception said no Globus login works
-    (`jobs._login_words(exc=…)`, the credential's write among them): the user signs in first."""
+    (`sched_channel._login_words(exc=…)`, the credential's write among them): the user signs in first."""
     if ids.sent:
         return await _decide(app, led, row, ids.job, ids.env if ids.env_made else None, "")
     if signin is not None:
@@ -935,7 +941,7 @@ async def settle_claim(app: AppCtx, row: dict[str, Any]) -> None:
         out = await server._poll_task(app, str(row["submit_task"]), wait=0.0)
         if getattr(out, "phase", None) == "running":
             return
-        raw = jobs._text(out)
+        raw = sched_channel._text(out)
     SUBMITTING.add(sid)
     try:
         await _decide(app, led, row, jid, row.get("envelope_id"), raw)

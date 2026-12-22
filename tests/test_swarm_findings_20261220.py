@@ -8,7 +8,7 @@ hosts and figures only). Each written failing first, against bfab500a.
    not confirmed, still holds.
 2. The listing understated a swarm's envelope: `status()` read the envelope's `spent` / `committed` columns, which only
    an envelope tick writes — a swarm's loop meters its job's row alone — so a closed swarm's envelope read "spent 0.0"
-   where `status("swm-…")` said 2.6078 → the listing reads the same figures `status(id)` does (`jobs.envelope_spend`:
+   where `status("swm-…")` said 2.6078 → the listing reads the same figures `status(id)` does (`governance.envelope_spend`:
    from its job rows), never less.
 3. A counterpart that does not answer in time was phase `failed`, though the next poll found the command fine → phase
    `no_answer`: the answer was missed and the command's state is unknown; the notice is unchanged.
@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import dashboard, display, jobs, telemetry
+from hpc_bridge import dashboard, display, governance, sched_channel, telemetry
 from hpc_bridge.ledger import Ledger, Owner
 from tests.swarm_world import BASH, pbs_world
 from tests.test_dashboard import NODE, _run_page_js
@@ -78,14 +78,14 @@ def test_a_finished_job_the_meter_never_read_says_it_billed_up_to_its_worst_case
 
 
 def test_a_job_its_cancel_s_listing_ended_before_any_reading_billed_up_to_its_worst_case(tmp_path):
-    """Review round 1 of #412, C1: `jobs._end_unlisted` marks such a job `meter_source` "unlisted" though nothing read
+    """Review round 1 of #412, C1: `governance._end_unlisted` marks such a job `meter_source` "unlisted" though nothing read
     it (nothing charged, its worst case held) — never "billed 0 …: charged by the scheduler's accounting"."""
     now = time.time()
     led = Ledger.open(tmp_path)
     _env(led, now)
     led.reserve_job(ENV, JOB, session="s1", worst_case=3.0, nodes=4, rate=4.0, state="running", native_id="5001",
                     walltime_s=0.75 * HOUR, no_requeue=1, now=now - HOUR)
-    jobs._end_unlisted(led, [led.job(JOB)], listed=set())                  # its cancel's listing lists it no more
+    governance._end_unlisted(led, [led.job(JOB)], listed=set())                  # its cancel's listing lists it no more
     j = led.job(JOB)
     assert j["state"] == "ended" and j["meter_source"] == "unlisted" and float(j["charged"] or 0) == 0.0, j
     rec = telemetry._record(led, "job", JOB, now)
@@ -115,7 +115,7 @@ def test_a_job_the_page_ends_without_the_scheduler_s_word_still_holds(tmp_path):
                     partition="cpu", walltime_s=3 * HOUR, no_requeue=1, now=now - 2 * 86400)
     led.update_job(JOB, sched_state="RUNNING", meter_source="sacct", charged=1.0, committed=5.0,
                    metered_at=now - 86400, live_seen_at=now - 86400)
-    jobs.end_ran_out(led, [led.job(JOB)], now)
+    governance.end_ran_out(led, [led.job(JOB)], now)
     rec = telemetry._record(led, "job", JOB, now)
     assert rec["phase"] == "unconfirmed" and rec["billing"].startswith("holds 6 node-hours"), rec
 
@@ -132,16 +132,16 @@ async def test_the_listing_shows_a_swarm_envelope_s_figures_as_status_of_it_does
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     led = _ledger()
     eid, jid = str(led.swarm(sid)["envelope_id"]), str(led.swarm(sid)["job_id"])
-    at = jobs._now()   # one instant for the two reads: its running job's figure is its clock's, which runs between them
-    monkeypatch.setattr(jobs, "_now", lambda: at)
+    at = sched_channel._now()   # one instant for the two reads: its running job's figure is its clock's, which runs between them
+    monkeypatch.setattr(sched_channel, "_now", lambda: at)
 
     # (no envelope tick in between: a swarm's envelope is never ticked — its loop meters its job's row — and the S3
-    # session read `status()` and `status("swm-…")`, whose envelope is `jobs.envelope_info`'s, a read of the job rows)
+    # session read `status()` and `status("swm-…")`, whose envelope is `governance.envelope_info`'s, a read of the job rows)
     def listed():
         return next(e for e in jobs_listing(w) if e.id == eid)
 
     # running, never metered: it holds its worst case — committed, as status(id) says it, never 0
-    entry, info = listed(), jobs.envelope_info(w.app, led.envelope(eid))
+    entry, info = listed(), governance.envelope_info(w.app, led.envelope(eid))
     assert info.committed > 0, info
     assert (entry.spent, entry.committed) == (info.spent, info.committed), (entry, info)
     # its job ended and was metered by the swarm's loop (its job row only), its envelope closed: the listing reads the
@@ -150,7 +150,7 @@ async def test_the_listing_shows_a_swarm_envelope_s_figures_as_status_of_it_does
                    committed=0.0, ended_at=w.clock.t)
     led.update_envelope(eid, state="closed", closed_at=w.clock.t)
     assert float(led.envelope(eid)["spent"] or 0.0) == 0.0                   # the tick-only column: never written
-    entry, info = listed(), jobs.envelope_info(w.app, led.envelope(eid))
+    entry, info = listed(), governance.envelope_info(w.app, led.envelope(eid))
     assert info.spent == pytest.approx(2.6078) and info.committed == 0, info
     assert (entry.spent, entry.committed) == (info.spent, info.committed), (entry, info)
     swarm = await _as(w.app, COORD, "status", id=sid)                         # what S3's status("swm-…") said

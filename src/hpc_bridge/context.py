@@ -75,10 +75,10 @@ class Block:
     # that block answers again, its clock resumes from here, so the gap is billed (cost._bank_warm_interval records it;
     # warmth._provision resumes it).
     clock_stopped_at: float | None = None
-    # The envelope's reservation made for THIS block (jobs.block_admission, bound by server._ensure_up_once once the
-    # confirmation's terms are applied): the only one its job is linked to (jobs._link_block). A reap, a rejection or a
-    # switch starts a fresh Block, so a reservation never stands for a later block (review round 3 of the 2026-12-06
-    # sweep fix: a closed envelope's was moved onto one).
+    # The envelope's reservation made for THIS block (governance.block_admission, bound by server._ensure_up_once once
+    # the confirmation's terms are applied): the only one its job is linked to (governance._link_block). A reap, a
+    # rejection or a switch starts a fresh Block, so a reservation never stands for a later block (review round 3 of the
+    # 2026-12-06 sweep fix: a closed envelope's was moved onto one).
     reservation: str | None = None
     # Our work out on THIS block: calls still inside their sync-wait (`waiting`, counted with ShapeRuntime.inflight)
     # and batch rows (`rows`, with ShapeRuntime.batch_inflight). Only these vouch for it without a check
@@ -865,10 +865,10 @@ class AppCtx:
     # answer's `block_job_id`), keyed (endpoint id, job): this session's compute blocks before any worker answered on
     # them, so the envelope's meter counts each as the session's block, never as a job hpc-bridge did not start that
     # the user could exclude (sweep 2026-12-06, P1). Never dated (job_seen_since dates a block from its first proof) and
-    # never dropped: read for the bound endpoint only (jobs.session_blocks), so another endpoint's never matches.
+    # never dropped: read for the bound endpoint only (governance.session_blocks), so another endpoint's never matches.
     session_pilots: set[tuple[str | None, str]] = field(default_factory=set)
-    # Per shape: the reservation jobs.block_admission just made for the block this ensure_endpoint_up confirms, until
-    # server._ensure_up_once binds it to that block (`Block.reservation`) in the same call.
+    # Per shape: the reservation governance.block_admission just made for the block this ensure_endpoint_up confirms,
+    # until server._ensure_up_once binds it to that block (`Block.reservation`) in the same call.
     block_reserved: dict[str, str] = field(default_factory=dict)
     # Per endpoint id: the tasks of ours its compute user endpoints may still hold (SentCheck), taken from each compute
     # runner as it is retired (a stop, a switch, a rebuild, a re-bind: warmth._retire_runner), from a command whose
@@ -935,8 +935,9 @@ class AppCtx:
     # at the tool boundary (server._install_recent); in memory only, never written.
     recent_calls: deque[RecentCall] = field(default_factory=lambda: deque(maxlen=RECENT_KEPT), repr=False,
                                             compare=False)
-    # Batch phase 2a (hpc_bridge.jobs): this server's session — minted once per server lifespan, it is what an envelope
-    # belongs to (a later session, a restarted server included, asks again); and the Jobs-mode meter's last reading.
+    # Batch phase 2a (hpc_bridge.governance): this server's session — minted once per server lifespan, it is what an
+    # envelope belongs to (a later session, a restarted server included, asks again); and the Jobs-mode meter's last
+    # reading.
     session_token: str = field(default_factory=lambda: secrets.token_hex(8))
     jobs_meter_at: float = 0.0
     # job ids this process is admitting right now (reserved, not yet submitted): a stop or cancel meanwhile asks the
@@ -948,12 +949,14 @@ class AppCtx:
     # was for another facility (server._ensure_endpoint_up). Cleared once those terms are stated to that agent, and by a
     # re-bind or a teardown (warmth._drop_all_shapes)
     ask_again_on: dict[str, str] = field(default_factory=dict)
-    # The re-bind guard (jobs.rebind_guard): every bound tool call in flight and the re-bind under way (jobs.InFlight,
-    # by an entry's own key) — connect_facility and teardown_endpoint answer busy while one runs, and a bound call that
-    # starts during a re-bind does too. Shared by every agent of this server: they share the session's binding.
+    # The re-bind guard (sched_channel.rebind_guard): every bound tool call in flight and the re-bind under way
+    # (sched_channel.InFlight, by an entry's own key) — connect_facility and teardown_endpoint answer busy while one
+    # runs, and a bound call that starts during a re-bind does too. Shared by every agent of this server: they share the
+    # session's binding.
     calls_in_flight: dict[object, Any] = field(default_factory=dict)
-    # A re-bind refused for a call in flight (jobs.InFlight, `waiting`): new counted calls are held off for
-    # jobs.REBIND_WAIT_S after its last try, so overlapping calls cannot keep it out for ever. None: no re-bind waits.
+    # A re-bind refused for a call in flight (sched_channel.InFlight, `waiting`): new counted calls are held off for
+    # sched_channel.REBIND_WAIT_S after its last try, so overlapping calls cannot keep it out for ever. None: no re-bind
+    # waits.
     rebind_waiting: Any = None
     # consent key (`Agent.consent`) -> the facility (its key, and its route: an endpoint of the user's own or not) a
     # block yes of theirs was
@@ -962,8 +965,8 @@ class AppCtx:
     # across the re-bind, which clears `ask_again_on`; dropped once a connect states the terms to that agent, and by
     # a teardown.
     yes_for: dict[str, tuple[str, bool]] = field(default_factory=dict)
-    # the envelopes this session proposed and the user has not yet said yes to (jobs._proposal_key -> the cap shown,
-    # what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
+    # the envelopes this session proposed and the user has not yet said yes to (sched_jobs._proposal_key -> the cap
+    # shown, what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
     jobs_proposals: dict[tuple, dict] = field(default_factory=dict)
     # Batch phase 3a (hpc_bridge.pool): this process's live part of each campaign it admits for (by id) — its pool's
     # runner and the chunks it has out; the campaign itself is the ledger's — and the proposals this session made and
@@ -988,12 +991,12 @@ class AppCtx:
     swarm_loop: Any = None
     swarm_ticks: int = 0
     swarm_logins: dict[str, Any] = field(default_factory=dict)
-    # Catch up on connect (jobs.ensure_catch_up): this process's latest catch-up of each facility, by facility key
-    # (`jobs.CatchUp`: its task, when its read went out, what came of it) — one at a time per facility, and none again
-    # within jobs.CATCH_UP_EVERY_S of a read.
+    # Catch up on connect (governance.ensure_catch_up): this process's latest catch-up of each facility, by facility key
+    # (`governance.CatchUp`: its task, when its read went out, what came of it) — one at a time per facility, and none
+    # again within governance.CATCH_UP_EVERY_S of a read.
     catch_ups: dict[str, Any] = field(default_factory=dict)
-    # An `abort` at an envelope's deadline that a tick carried out (jobs.abort_words), by envelope id: said ONCE, by the
-    # next status of the envelope or of a job of it — a catch-up's tick is no call the agent made.
+    # An `abort` at an envelope's deadline that a tick carried out (governance.abort_words), by envelope id: said ONCE,
+    # by the next status of the envelope or of a job of it — a catch-up's tick is no call the agent made.
     deadline_aborts: dict[str, str] = field(default_factory=dict)
     # …and the envelopes whose abort waits for a reading whose live listing answers, said once by their status
     abort_waits_said: set[str] = field(default_factory=set)

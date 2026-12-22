@@ -639,7 +639,7 @@ other test change is the tool count, 17 → 18, in `test_handoff_phase2b`.
 - **The yes with no proposal before it** ~~opens at this campaign's own worst case when nothing else is held~~ —
   reversed in fix round 1: it is `needs_confirmation`, phase 2a's rule (the stage-A test now asks first).
 - **The abort settles nothing on absence too early** — tightened in fix round 1, below.
-- **Jobs mode's view** (`jobs.RESERVATIONS`): a campaign's reservation, like a confirmed block's, is never listed,
+- **Jobs mode's view** (`governance.RESERVATIONS`): a campaign's reservation, like a confirmed block's, is never listed,
   metered, cancelled or asked about as a job, and keeps its envelope `draining` until the campaign closes.
 - **Phase 1's stop** (`batch._ledger_batch_ids`) leaves a campaign's batches to the campaign's own stop.
 - **The stop sits behind a narrow interface** (the coordinator's constraint, after a discussion with the user: the
@@ -666,7 +666,7 @@ stage-A tests changed: the yes now asks first, and the minimum-charge worst case
 - **A yes never opens at a cap the user was not shown:** with no proposal before it, or with what is held grown past the
   proposal's cap, it is proposed again. The envelope's consented limits govern; a call may only narrow them, and
   `max_concurrent_blocks` is checked inside the reservation's transaction.
-- **An envelope's cancel reaches its campaigns** (`jobs.cancel("env-…")`): drain or abort each, never "nothing can
+- **An envelope's cancel reaches its campaigns** (`sched_jobs.cancel("env-…")`): drain or abort each, never "nothing can
   bill" while a pool can; `reserve_chunk` admits only while the envelope is open, and an open campaign whose envelope
   is not is drained.
 - **`campaigns="keep"`** never makes the release refuse: a keep scope whose block requests name no user endpoint spares

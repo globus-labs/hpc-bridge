@@ -266,7 +266,7 @@ def test_checkpoint_goes_to_the_payloads_processes_never_a_wrapper_the_job_scrip
 
 
 def _job_sh(tmp_path: Path, payload: str) -> tuple[Path, Path]:
-    """A job script shaped as jobs.job_script writes it: the payload in a subshell, its exit code written after."""
+    """A job script shaped as sched_jobs.job_script writes it: the payload in a subshell, its exit code written after."""
     import base64
 
     job = tmp_path / "job"

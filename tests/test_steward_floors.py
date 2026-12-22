@@ -156,15 +156,15 @@ async def _expanse(monkeypatch, tmp_path, *, drop_memory: bool = False):
 @pytest.mark.parametrize("partition", ["shared", "debug"])
 async def test_expanse_a_one_core_job_may_carry_its_nodes_steward_process(monkeypatch, tmp_path, partition):
     """SDSC's Expanse user guide, Job Charge Considerations: "Each standard node core will be allocated 1 GB of
-    memory" — 1000 MB in the seed. The job's own spec (jobs.spec_of, as submit_job builds it) then holds a known
+    memory" — 1000 MB in the seed. The job's own spec (sched_jobs.spec_of, as submit_job builds it) then holds a known
     memory, and its footprint passes the carrier floor; without it the memory was unknown, and counted as small."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     for drop, ok in ((False, True), (True, False)):
         app = await _expanse(monkeypatch, tmp_path, drop_memory=drop)
-        spec = jobs.spec_of(app, command="true", session_id="default", account=ACCOUNT, partition=partition,
-                            nodes=None, cores=1, memory_gb=None, gpus=None, whole_node=None, walltime="00:05:00",
-                            array=None, depends_on=None)
+        spec = sched_jobs.spec_of(app, command="true", session_id="default", account=ACCOUNT, partition=partition,
+                                  nodes=None, cores=1, memory_gb=None, gpus=None, whole_node=None, walltime="00:05:00",
+                                  array=None, depends_on=None)
         assert stewards.footprint_ok(whole_node=spec.whole_node, memory_gb=spec.memory_gb, cores=spec.cores,
                                      shape=spec.shape) is ok, (drop, spec)
 

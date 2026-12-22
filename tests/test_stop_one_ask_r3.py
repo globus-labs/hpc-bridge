@@ -21,9 +21,8 @@ import time
 
 import pytest
 
-from hpc_bridge import jobs as jobmode
 from hpc_bridge import pool as poolmode
-from hpc_bridge import server, swarm_sched
+from hpc_bridge import sched_channel, sched_jobs, server, swarm_sched
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import SshLeft
 from hpc_bridge.ledger import Ledger
@@ -40,8 +39,8 @@ pytestmark = pytest.mark.skipif(_BASH is None, reason="needs bash")
 def _failed(ids, lines, rc) -> dict[str, str]:
     """What a cancel's answer fails, id by id, as the stop reads it: an id whose answer is only that its job had already
     ended (`_BENIGN`) went."""
-    out = jobmode._said_by_id(ids, lines, rc)
-    return {i: w for i, w in out.items() if not any(b in w for b in jobmode._BENIGN)}
+    out = sched_channel._said_by_id(ids, lines, rc)
+    return {i: w for i, w in out.items() if not any(b in w for b in sched_channel._BENIGN)}
 
 
 # ---- A. a cancel the bound killed is never read as sent ------------------------------------------------------------
@@ -105,7 +104,7 @@ def test_pin_c_an_array_whose_every_subjob_had_finished_went():
 
 def _slow(monkeypatch, *, abort_s: float, login_s: float = 0.0) -> list[str]:
     """The campaign abort takes `abort_s`, each Jobs-mode login call `login_s`; returns the scancels sent."""
-    real_abort, real_login = poolmode.cancel_campaign, jobmode._login
+    real_abort, real_login = poolmode.cancel_campaign, sched_channel._login
     sent: list[str] = []
 
     async def abort(a, cid, mode="drain"):
@@ -119,7 +118,7 @@ def _slow(monkeypatch, *, abort_s: float, login_s: float = 0.0) -> list[str]:
         return await real_login(a, cmd)
 
     monkeypatch.setattr(poolmode, "cancel_campaign", abort)
-    monkeypatch.setattr(jobmode, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     return sent
 
 
@@ -206,9 +205,9 @@ async def test_red_d7_a_cancel_that_did_not_finish_in_its_share_is_named_and_nev
 
     async def hung(app, rows):
         await asyncio.sleep(12.0)
-        return jobmode.StopCancel(rows=rows)
+        return sched_jobs.StopCancel(rows=rows)
 
-    monkeypatch.setattr(jobmode, "cancel_for_stop", hung)
+    monkeypatch.setattr(sched_jobs, "cancel_for_stop", hung)
     st = await server._stop_endpoint(world.app, jobs="cancel")
     assert st.status == "draining" and st.spend_stopped is False and [j.job_id for j in st.jobs] == [JID], st
     assert "Not confirmed ended" in st.notice and f"cancel('{JID}', 'abort')" in st.notice, st.notice
@@ -242,8 +241,8 @@ async def test_red_e_a_refusal_names_an_earlier_servers_block_on_the_endpoint(mo
     _s1, n = await _session_1(monkeypatch, fac)               # block job 40 on EID, its server gone
     s2 = _server(monkeypatch, fac)
     await _connect(s2, _listing(n=n))
-    assert jobmode.session_block(s2, EID) == {"block_state": "warm", "block_job_id": "40"}
-    st = jobmode.cancel_refused(s2, jobmode.StopCancel(rows=[], failed={"job-x": "x"}, error="x"), eid=EID)
+    assert sched_jobs.session_block(s2, EID) == {"block_state": "warm", "block_job_id": "40"}
+    st = sched_jobs.cancel_refused(s2, sched_jobs.StopCancel(rows=[], failed={"job-x": "x"}, error="x"), eid=EID)
     assert (st.block_state, st.block_job_id) == ("warm", "40"), st
 
 
@@ -251,7 +250,7 @@ def test_red_e2_a_refusal_names_the_block_a_rebind_left_on_the_endpoint_it_asked
     app = world.app
     app.ssh_left[CAMP_EID] = SshLeft(up=True, job="777")      # the re-bind left the block up, idling out
     app.state.endpoint_id = OTHER
-    assert jobmode.session_block(app, CAMP_EID) == {"block_state": "warm", "block_job_id": "777"}
+    assert sched_jobs.session_block(app, CAMP_EID) == {"block_state": "warm", "block_job_id": "777"}
 
 
 # ---- F. a re-bind mid swarm loop: the swarm never reached is named ----------------------------------------------

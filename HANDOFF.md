@@ -15,6 +15,8 @@ lives in `docs/hpc-bridge-vault/`; this file is the live state + how-to-run + go
 
 **Consolidation Stage 3 (PR 0b, #425; vault `Planned/Consolidation blueprint 2026-12.md`):** `export_handoff` is deleted (loam retired) with its `handoffs=` stop/teardown answer, `EndpointStatus.handoffs` and the three handoff scenarios — 20 tools with `HPC_BRIDGE_REACH=1`, 15 without; the `export_handoff` mentions further down are history.
 
+**Consolidation Stage 6 (PR 1b; vault `Modules/jobs.md` maps it):** `hpc_bridge.jobs` is split, with no behaviour change, into `sched_channel` (the login channel, the re-bind guard, SSH rides, the cancel and request reads, directives, pricing), `governance` (envelopes and ceilings, the meter's ledger side, reservations) and `sched_jobs` (submit_job, D2, the stop's Jobs-mode step), each importing only the ones below it; a `jobs.X` further down is the same name in one of them. A test patches the layer whose code reads the name (`tests/test_sched_layers.py` checks it).
+
 ## TL;DR
 
 **A stranger with zero configuration can drive hpc-bridge end to end:** `list_facilities` reads the public registry

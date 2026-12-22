@@ -524,12 +524,12 @@ def _hold_words(j: Mapping[str, Any], unit: str, *, ended: bool, billed: Billed 
     `ended` (the page's phase "ended": the scheduler says it ended), what it BILLED: a finished job holds nothing (the
     Aurora S3 run, 2026-12-20: a COMPLETED job read "holds 2.61 node-hours"). Read by the meter: what it charged by the
     scheduler's accounting (and what it may still bill, if any is left, at the status figures' 4 places); never read —
-    or ended by its cancel's own listing before any reading (`jobs._end_unlisted`'s "unlisted": nothing charged, its
-    worst case held, review round 1 of #412) — up to its worst case; refused, nothing. While it runs, what it has
-    billed so far beside it (`billed`, its ONE figure: jobs.row_billed — the scheduler's reading, or its clock since
-    where that says more), as its envelope's `spent` counts it — nothing of one that neither says (a swarm's job not
-    started yet: 0, and no accounting read). (When the meter last read it is the page's `lastRead`,
-    said in the reader's own time.)"""
+    or ended by its cancel's own listing before any reading (`governance._end_unlisted`'s "unlisted": nothing charged,
+    its worst case held, review round 1 of #412) — up to its worst case; refused, nothing. While it runs, what it has
+    billed so far beside it (`billed`, its ONE figure: governance.row_billed — the scheduler's reading, or its clock
+    since where that says more), as its envelope's `spent` counts it — nothing of one that neither says (a swarm's job
+    not started yet: 0, and no accounting read). (When the meter last read it is the page's `lastRead`, said in the
+    reader's own time.)"""
     hold = job_hold(dict(j))
     metered = (j.get("meter_source") or "none") != "none"
     if (billed is not None and not ended and billed.amount is not None
@@ -556,8 +556,8 @@ def _hold_words(j: Mapping[str, Any], unit: str, *, ended: bool, billed: Billed 
 
 
 def _tasks_now(j: Mapping[str, Any]) -> tuple[int, str]:
-    """How many of job `j`'s tasks may bill now — never fewer (an array's rate is per task: jobs.Spec.rate) — and the
-    words for it: one job, 1; an array, as many as may run at once — its throttle, else every task — less the tasks
+    """How many of job `j`'s tasks may bill now — never fewer (an array's rate is per task: sched_jobs.Spec.rate) — and
+    the words for it: one job, 1; an array, as many as may run at once — its throttle, else every task — less the tasks
     the meter's count says ENDED (at least 1 while the job runs). Only the ended count is taken from the meter: it only
     grows, so a stale count can only overstate; its RUNNING and PENDING counts are not (the review's round 2: a count
     read 10 minutes before, 1 running and 9 pending, showed 2.0/h where up to 20/h may bill — and the meter counts a
@@ -589,12 +589,12 @@ NOT_NOW = ("unconfirmed", "unread")   # the page's phases of a job the ledger sa
 
 def page_seen_at(j: Mapping[str, Any]) -> tuple[float | None, str]:
     """When something last saw ledger job `j` running, for the page, and what: the meter's latest sighting
-    (jobs._seen_at: "reading") — or, for a job adopted while running, its adoption's OWN scheduler read
-    (`jobs._adopt_row` ledgers it state running from that read, after the call's tick, so the row's `created_at` is
-    when it was seen running: "adoption"), whichever is later. (None, ""): nothing ever saw it running."""
-    from . import jobs
+    (governance._seen_at: "reading") — or, for a job adopted while running, its adoption's OWN scheduler read
+    (`sched_jobs._adopt_row` ledgers it state running from that read, after the call's tick, so the row's `created_at`
+    is when it was seen running: "adoption"), whichever is later. (None, ""): nothing ever saw it running."""
+    from . import governance
 
-    seen, by = jobs._seen_at(dict(j)), "reading"
+    seen, by = governance._seen_at(dict(j)), "reading"
     born = j.get("created_at")
     if (j.get("source") == "adopt" and j.get("state") == "running" and isinstance(born, int | float)
             and (seen is None or float(born) > seen)):
@@ -604,16 +604,16 @@ def page_seen_at(j: Mapping[str, Any]) -> tuple[float | None, str]:
 
 def page_ran_out_at(j: Mapping[str, Any]) -> float | None:
     """When ledger job `j`, last seen running, can no longer be running BY THE PAGE'S RULE — the page only; or None.
-    The meter's bound's arithmetic (jobs.ran_out_at, #368): one time limit (the larger of its walltime and the
+    The meter's bound's arithmetic (governance.ran_out_at, #368): one time limit (the larger of its walltime and the
     scheduler's as last read) plus the scheduler's kill grace after the latest sighting (`page_seen_at`: a reading's,
     or an adoption's own read). Never for a job that is not running by the ledger, an array (its tasks may start after
     the sighting), one whose scheduler state is an end state (as the meter's), one nothing ever saw running — nor an
-    adopted job with no time limit of its own: its `walltime_s` is its envelope's horizon (`jobs._adopt_row`,
-    `unheld` 0), no limit the scheduler holds it to, which is why jobs.ran_out_at skips adopted jobs. Unlike the
+    adopted job with no time limit of its own: its `walltime_s` is its envelope's horizon (`sched_jobs._adopt_row`,
+    `unheld` 0), no limit the scheduler holds it to, which is why governance.ran_out_at skips adopted jobs. Unlike the
     meter's, it covers an adopted job WITH a limit and one that may rerun: the meter never ends those, as a stop must
     still ask for them; the page says only what can be running now, so it shows them ended, not confirmed — "may have
     re-run" — and in no figure of now. (Whether the page and the meter should differ is the maintainer's call.)"""
-    from . import jobs
+    from . import governance
 
     word = (str(j.get("sched_state") or "").split() or [""])[0]
     if (j.get("state") != "running" or int(j.get("tasks") or 1) > 1 or j.get("array_spec")
@@ -624,7 +624,7 @@ def page_ran_out_at(j: Mapping[str, Any]) -> float | None:
     limit = max(float(j.get("walltime_s") or 0.0), float(j.get("limit_s") or 0.0))
     if seen is None or limit <= 0:
         return None
-    return seen + limit + jobs.RAN_OUT_GRACE_S
+    return seen + limit + governance.RAN_OUT_GRACE_S
 
 
 def _node_word(n: Mapping[str, Any]) -> str:
@@ -667,19 +667,19 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
     understates: a job's hold as its envelope counts it (`ledger.job_hold`: its worst case until the meter reads it),
     a campaign's from its envelope's job rows (as `ledger.ceiling_share` reads them), a block's time held. And its rate
     now (`rate`, the whole record's, an hour, in `unit`; None: not known here) and one node's (`per_node`): a job's
-    rate is per task (jobs.Spec.rate), so the record's is that times the tasks billing now (`_tasks_now`) and a node's
-    is it over the task's nodes; a block bills each of its nodes (the ledger's node count) a node-hour an hour.
+    rate is per task (sched_jobs.Spec.rate), so the record's is that times the tasks billing now (`_tasks_now`) and a
+    node's is it over the task's nodes; a block bills each of its nodes (the ledger's node count) a node-hour an hour.
 
     And what the page says of it in plain words: `phase` (running, queued, ended — or `unconfirmed`: a job last read
     running whose walltime has run out since, by `page_ran_out_at`: not live, never in what bills now — or `unread`: a
     job the ledger says runs that no reading has ever read, said so, never "running", in no figure of now either),
-    `last_read` (when a reading last saw it, jobs._seen_at), `ran_out` (when the bound passed), `may_rerun` and
+    `last_read` (when a reading last saw it, governance._seen_at), `ran_out` (when the bound passed), `may_rerun` and
     `adopted`, `since` / `since_what` (submitted, adopted, up), its ids, and `whole_node` (it holds its nodes alone:
     every GPU the sampler lists there is its own, so it bills GPUs where its node has some — `view`); a job's
     `node_gpus` (its nodes' GPUs by its partition's entry, `job.node_gpus`) and, a swarm's job, `swarm`
     (`_swarm_facts`: its id, queue, nodes, and each node's host, worker and state)."""
     if kind == "job":
-        from . import jobs
+        from . import governance
 
         j = led.job(ref) or {}
         e = led.envelope(str(j.get("envelope_id"))) if j.get("envelope_id") else None
@@ -689,7 +689,8 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
         rate = None if per_task is None else per_task * n_tasks
         bound = page_ran_out_at(j) if j else None
         ran_out = bound if bound is not None and now > bound else None
-        if j.get("meter_source") == jobs.RAN_OUT:   # the bound already ended it in the ledger (jobs.end_ran_out)
+        # the bound already ended it in the ledger (governance.end_ran_out)
+        if j.get("meter_source") == governance.RAN_OUT:
             ran_out = j.get("ended_at") or now
         state = str(j.get("state") or "")
         adopted = j.get("source") == "adopt"
@@ -698,8 +699,9 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
         unread = state == "running" and seen is None and ran_out is None
         phase = ("unconfirmed" if ran_out is not None else "unread" if unread
                  else "running" if state == "running" else "ended" if state in JOB_ENDED else "queued")
-        # its ONE billed figure, as its envelope's `spent` counts it (jobs.row_billed; step 1 of the one spend system)
-        bill = jobs.row_billed(led, j, now) if j else None
+        # its ONE billed figure, as its envelope's `spent` counts it (governance.row_billed; step 1 of the one
+        # spend system)
+        bill = governance.row_billed(led, j, now) if j else None
         return {"unit": unit, "rate": rate, "per_task": per_task,
                 "per_node": None if per_task is None else per_task / max(1, int(j.get("nodes") or 1)),
                 "rate_words": "" if rate is None else (f"{_num(rate)} {unit} an hour now" + (
@@ -1125,12 +1127,12 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
             hd["why"] = hd["why"] or "its steward reported its end; the ledger says it still bills"
     # every record the ledger says bills now, heard or not — no steward at all (a facility whose nodes cannot reach
     # the exchange, one placed with stewards off) included: what bills now counts it by its own rate, never as 0
-    # …and every job the meter's own bound ended (jobs.end_ran_out: state ended, unconfirmed) that it still holds
+    # …and every job the meter's own bound ended (governance.end_ran_out: state ended, unconfirmed) that it still holds
     # against its cap until the accounting lists it: the page's "ended, not confirmed", with its hold (round 4)
-    from . import jobs as jobs_mod
+    from . import governance
 
     bound_ended = [("job", str(j["id"])) for j in led.jobs(states=("ended",))
-                   if j.get("meter_source") == jobs_mod.RAN_OUT and j.get("source") not in jobs_mod.RESERVATIONS
+                   if j.get("meter_source") == governance.RAN_OUT and j.get("source") not in governance.RESERVATIONS
                    and job_hold(j) > 0]
     for kind, ref in [*live_list, *bound_ended]:
         if (kind, ref) in holders:

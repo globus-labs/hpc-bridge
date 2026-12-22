@@ -260,19 +260,19 @@ async def test_r3_3_a_job_sacct_does_not_list_yet_is_counted_and_named(world):
 # ---- 4. a stop with an admission already past move_job reads the ledger again before it answers ----------------------
 
 async def test_r3_4_a_stop_with_an_admission_past_move_job_rereads_before_answering(world, monkeypatch):
-    from hpc_bridge import jobs, server
+    from hpc_bridge import sched_jobs, server
 
     async def body():
         await _confirmed(world.app, command="sleep 30", envelope={"cap": 20})
         entered, gate = asyncio.Event(), asyncio.Event()
-        real_submit = jobs._submit_script
+        real_submit = sched_jobs._submit_script
 
         async def slow_submit(app, job_id, path, spec):      # past write and move_job: the sbatch is in flight
             entered.set()
             await gate.wait()
             return await real_submit(app, job_id, path, spec)
 
-        monkeypatch.setattr(jobs, "_submit_script", slow_submit)
+        monkeypatch.setattr(sched_jobs, "_submit_script", slow_submit)
         sub = asyncio.create_task(_submit(world.app, command="sleep 61"))
         await entered.wait()
         deny = world.sched.bin / "scancel"                   # the scheduler refuses every cancel now
@@ -297,12 +297,12 @@ async def test_r3_4_a_stop_with_an_admission_past_move_job_rereads_before_answer
 # ---- 5. a stop has ONE deadline; past it, it answers draining and says what it could not confirm ----------------------
 
 async def test_r3_5_a_stop_is_bounded_and_says_what_it_could_not_confirm(world, monkeypatch):
-    from hpc_bridge import jobs, server
+    from hpc_bridge import sched_jobs, server
 
     async def body():
         await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
         monkeypatch.setattr(server, "STOP_BUDGET_S", 3.0)
-        real = jobs.billing_jobs
+        real = sched_jobs.billing_jobs
         calls = []
 
         async def slow(app, *a, **k):
@@ -311,7 +311,7 @@ async def test_r3_5_a_stop_is_bounded_and_says_what_it_could_not_confirm(world, 
                 await asyncio.sleep(30)                      # the second read hangs
             return await real(app, *a, **k)
 
-        monkeypatch.setattr(jobs, "billing_jobs", slow)
+        monkeypatch.setattr(sched_jobs, "billing_jobs", slow)
         t0 = time.monotonic()
         st = await server._stop_endpoint(world.app, jobs="cancel")
         assert time.monotonic() - t0 < 10, time.monotonic() - t0

@@ -35,7 +35,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import config, jobs, login, node_install, server, stewards, swarm_sched
+from hpc_bridge import config, governance, login, node_install, sched_jobs, server, stewards, swarm_sched
 from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.profile import Profile
@@ -634,16 +634,16 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
     """R3: the flag-on script, its steward lines taken out, is byte for byte the flag-off script (the same job id and
     spec): stewards change nothing else."""
     w = _world(tmp_path, on=True)
-    spec = jobs.spec_of(w.app, command="sleep 30; exit 3", session_id="default", account=None, partition="main",
-                        nodes=None, cores=None, memory_gb=None, gpus=None, whole_node=None, walltime="00:05:00",
-                        array=None, depends_on=None)
+    spec = sched_jobs.spec_of(w.app, command="sleep 30; exit 3", session_id="default", account=None, partition="main",
+                              nodes=None, cores=None, memory_gb=None, gpus=None, whole_node=None, walltime="00:05:00",
+                              array=None, depends_on=None)
     kw = {"job_id": "job-0123456789ab", "envelope_id": "env-0123456789ab", "spec": spec, "deadline": time.time()}
-    off = jobs.job_script(w.app, **kw)
-    assert off == jobs.job_script(w.app, **kw, steward=None)
+    off = sched_jobs.job_script(w.app, **kw)
+    assert off == sched_jobs.job_script(w.app, **kw, steward=None)
     box = str(uuid.uuid4())
-    with_sw = jobs.job_script(w.app, **kw, steward=box)
-    first, start, wait = jobs.steward_lines("job-0123456789ab", box, spec.walltime_s,
-                                            whole_node=bool(spec.whole_node))
+    with_sw = sched_jobs.job_script(w.app, **kw, steward=box)
+    first, start, wait = sched_jobs.steward_lines("job-0123456789ab", box, spec.walltime_s,
+                                                  whole_node=bool(spec.whole_node))
     added = [first, *start, *wait]
     assert [ln for ln in with_sw.split("\n") if ln not in added] == off.split("\n")
     assert len(with_sw.split("\n")) == len(off.split("\n")) + len(added) == len(off.split("\n")) + 7
@@ -660,12 +660,12 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
             and '--batch "$1" --host-ok' in keeper)
     # a whole-node job (this partition's): its attach says so in its environment, so its sampler counts the node's
     # GPUs as its own (#395); never a flag, which an older node program would refuse
-    assert spec.whole_node and f'{jobs.WHOLE_NODE_VAR}=1 "$__hpcb_nh/venv/bin/python"' in keeper
+    assert spec.whole_node and f'{sched_jobs.WHOLE_NODE_VAR}=1 "$__hpcb_nh/venv/bin/python"' in keeper
     from hpc_bridge import counterpart
 
-    assert jobs.WHOLE_NODE_VAR == counterpart.WHOLE_NODE_VAR and "--whole-node" not in keeper
-    sliced = jobs.steward_lines("job-0123456789ab", box, 300.0, whole_node=False)
-    assert jobs.WHOLE_NODE_VAR not in "\n".join(sliced[1])
+    assert sched_jobs.WHOLE_NODE_VAR == counterpart.WHOLE_NODE_VAR and "--whole-node" not in keeper
+    sliced = sched_jobs.steward_lines("job-0123456789ab", box, 300.0, whole_node=False)
+    assert sched_jobs.WHOLE_NODE_VAR not in "\n".join(sliced[1])
 
 
 async def test_a_submitted_job_sh_with_a_steward_parses_and_holds_no_token(on):
@@ -786,15 +786,15 @@ async def test_job_sh_runs_the_payload_where_the_node_program_is_not_installed(o
     assert not (on.home / "steward.argv").exists()
 
 
-WAIT_S = 2   # the tests' bound for job.sh's wait for a steward's report (the product's: jobs.STEWARD_WAIT_S, 15 s)
+WAIT_S = 2   # the tests' bound for job.sh's wait for a steward's report (the product's: sched_jobs.STEWARD_WAIT_S, 15 s)
 
 
 def _short_wait(monkeypatch) -> None:
     """job.sh's wait for a steward that never reports, bounded at WAIT_S instead of 15 s: the bound is written into the
-    script when it is rendered (jobs.steward_lines), so the script waits the same way, only shorter. It is read by
+    script when it is rendered (sched_jobs.steward_lines), so the script waits the same way, only shorter. It is read by
     `date +%s`, whole seconds: the wait ends between WAIT_S - 1 and WAIT_S seconds after it began."""
-    assert jobs.STEWARD_WAIT_S == 15                                      # the product's own bound, unchanged
-    monkeypatch.setattr(jobs, "STEWARD_WAIT_S", WAIT_S)
+    assert sched_jobs.STEWARD_WAIT_S == 15                                      # the product's own bound, unchanged
+    monkeypatch.setattr(sched_jobs, "STEWARD_WAIT_S", WAIT_S)
 
 
 @pytest.mark.slow
@@ -1145,21 +1145,21 @@ async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, s
 
 async def test_a_job_the_scheduler_lists_running_is_asked_while_the_ledger_still_says_queued(on, monkeypatch):
     """Live on Anvil (2026-12-14): a reading only squeue gave — the accounting lagging ~4 min — moved `sched_state` to
-    RUNNING and left the ledger's state `queued` (jobs._state_of), so no `status()` was asked and no answer said the
+    RUNNING and left the ledger's state `queued` (governance._state_of), so no `status()` was asked and no answer said the
     job runs. The steward is asked on the scheduler's own word too."""
     monkeypatch.setattr(stewards, "ASK_S", 0.3)
     out = await _submit(on.app, command="sleep 60")
     jid, native = out.job.job_id, out.job.native_id
     sw = on.exchange.steward(_box(on, jid)["mailbox"], host="a017", job=native, record=jid)
     sw.started()
-    led = jobs._ledger(on.app)
+    led = governance._ledger(on.app)
     led.update_job(jid, state="queued", sched_state="RUNNING")             # as an squeue-only reading leaves it
-    said = await jobs._steward_words(on.app, led.job(jid))
+    said = await sched_jobs._steward_words(on.app, led.job(jid))
     assert "Its steward answered just now: running on a017" in said, said
     assert sw.asked == [("status", {})]
     led.update_job(jid, state="queued", sched_state="PENDING")             # listed queued: never asked
     sw.asked.clear()
-    said = await jobs._steward_words(on.app, led.job(jid))
+    said = await sched_jobs._steward_words(on.app, led.job(jid))
     assert "running on" not in said and sw.asked == [], said
 
 

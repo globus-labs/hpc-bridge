@@ -114,13 +114,13 @@ async def _ours_ten_minutes_ago(pbs, *, recorded_before_s: float = 5.0):  # noqa
 async def test_a_job_of_ours_does_not_prove_the_zone_with_nothing_running_nothing_is_cut(pbs):  # noqa: F811
     """A qstat printing US Central, hpc-bridge's own job in the read, nothing running: nothing shows the zone, and
     nothing is cut. Red on d973b68 (the job that ran after the open was cut)."""
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
     eid, led, opened = await _ours_ten_minutes_ago(pbs)
     pbs.sched.knob(qstat_tz="CST6")
     quick = pbs.sched.add_job(name="quick", state="FAILED", queue="workq", timelimit_min=60, start_time=opened + 30,
                               end_time=opened + 90)
-    t = await jobs.tick(pbs.app, envelope_ids=[eid])
+    t = await governance.tick(pbs.app, envelope_ids=[eid])
     assert t.ok, t.error
     assert quick in [u["native_id"] for u in json.loads(led.envelope(eid)["unledgered"])]
 
@@ -132,13 +132,13 @@ async def test_a_job_of_ours_with_a_late_or_recycled_ctime_proves_nothing(pbs, r
     reused; a qstat printing US Central; nothing running. Its `ctime`, read 6 h early, still lies after the record, and
     round 2's `vouch` took the read for UTC. Nothing may be cut. Red on 0aee8f5 (the job that ran after the open was
     cut)."""
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
     eid, led, opened = await _ours_ten_minutes_ago(pbs, recorded_before_s=recorded_before_s)
     pbs.sched.knob(qstat_tz="CST6")
     quick = pbs.sched.add_job(name="quick", state="FAILED", queue="workq", timelimit_min=60, start_time=opened + 30,
                               end_time=opened + 90)
-    t = await jobs.tick(pbs.app, envelope_ids=[eid])
+    t = await governance.tick(pbs.app, envelope_ids=[eid])
     assert t.ok, t.error
     assert quick in [u["native_id"] for u in json.loads(led.envelope(eid)["unledgered"])]
 

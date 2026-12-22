@@ -140,6 +140,22 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   for the bound scheduler everywhere (the profile's, else the facility's): the stop's release command
   (`scheduler_ops._release_cmd_for`) and the pilot query had read the profile's alone (else Slurm), a facility pool's
   plan and `terms.queue_word` the facility's first; every facility class gives the same answer either way.
+- **`jobs.py` split in three** (consolidation Stage 6, PR 1b; an internal refactor, no behaviour change; vault
+  `Modules/sched_channel.md`, `Modules/governance.md`, `Modules/sched_jobs.md`). `hpc_bridge.jobs` (6.3k lines) is
+  gone; every statement of it moved, unchanged, into one of three modules, each importing only the ones below it:
+  `hpc_bridge.sched_channel` (the login channel bound to the call's endpoint, the re-bind guard, an SSH connection
+  already open, the scheduler's cancel and the read of jobs' requests, the facility's directives, pricing and figures),
+  `hpc_bridge.governance` (the budget envelope and its ceiling, the meter's ledger side — `tick`, `record_reading`, the
+  walltime bound, catch up on connect — and the reservations held against an envelope) and `hpc_bridge.sched_jobs`
+  (`submit_job`, arrays, dependencies, the frozen job.sh, `status` / `cancel` of job- and env- ids, D2's gate and
+  adopt, the stop's and teardown's Jobs-mode step). No facade is left: every importer (the server, pool, swarms,
+  telemetry, tests, the agentic tier) names the module a name lives in now, and every test patch names the layer whose
+  code reads it. A name tests patch that a higher layer uses (`_login`, `_now`, `_scancel`, `_read_requests`, …) is
+  read through its module there (`sched_channel._login(…)`), so one patch still reaches every caller. All three are
+  strict under mypy. `tests/test_sched_layers.py` holds it: each layer imports alone in a fresh interpreter, none
+  imports one above it, every `<layer>.<name>` the source cites exists, and no patch names a layer that neither
+  defines nor reads the name, or a name another module copied with `from … import`. Public tool names and fields are
+  unchanged.
 
 ## 0.1.39 — 2026-12-21 — the swarm, ledger and counterpart review fixes; Intel GPUs via xpu-smi; a sampler on every node; venv_dir; a flat 3 min charge allowance; commands past 128 KiB; a safer issue report
 

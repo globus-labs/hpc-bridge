@@ -3,7 +3,7 @@
 
 The cancel's qdel and the meter's read ride an SSH connection already open when hpc-bridge's login channel cannot run
 them. This drives the product's own code — `SlurmFacility.open_master` / `over_open_master` (the literal socket from
-`ssh -G`, `ssh -O check` on it, then `ssh -F /dev/null … ControlMaster=no ProxyCommand=false`), `jobs._scancel` (the
+`ssh -G`, `ssh -O check` on it, then `ssh -F /dev/null … ControlMaster=no ProxyCommand=false`), `sched_channel._scancel` (the
 cancel tool's path: a cold login channel, then the open connection) and `meter.pbs_cmd` / `parse_pbs` (the reduction on
 the node's own python3) — over a ControlMaster this script opens as the "user", and checks that a master which closes
 between the check and the run never causes a login (sshd's own log). Free: no Globus, nothing billed.
@@ -31,7 +31,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 
-from hpc_bridge import jobs, meter  # noqa: E402
+from hpc_bridge import meter, sched_channel  # noqa: E402
 from hpc_bridge.facility.remote import SlurmFacility, SshTarget  # noqa: E402
 from hpc_bridge.models import ShellOutcome  # noqa: E402
 
@@ -111,12 +111,12 @@ async def main() -> int:
     async def cold(_app, _cmd):
         return ShellOutcome(phase="cold_start", block_state="cold", est_wait_s=60, notice="allocating nodes…")
 
-    jobs._login = cold
-    jobs.SSH_RIDES.set([])   # (this script is one "tool call": its rides are collected here)
-    said = await jobs._scancel(app, [native], listing=True, ssh=True)
-    rides = list(jobs.SSH_RIDES.get() or [])
+    sched_channel._login = cold
+    sched_channel.SSH_RIDES.set([])   # (this script is one "tool call": its rides are collected here)
+    said = await sched_channel._scancel(app, [native], listing=True, ssh=True)
+    rides = list(sched_channel.SSH_RIDES.get() or [])
     results.append(("the cancel went over the open connection", said.unrun is None
-                    and rides == [jobs.Ride("cancel", "127.0.0.1", "done")], rides))
+                    and rides == [sched_channel.Ride("cancel", "127.0.0.1", "done")], rides))
     results.append(("the scheduler no longer lists it as current", said.listed is not None
                     and native.split(".")[0] not in said.listed, sorted(said.listed or [])))
     got = await run(meter.pbs_cmd(), timeout=60)

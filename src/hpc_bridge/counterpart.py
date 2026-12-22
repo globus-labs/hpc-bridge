@@ -3328,12 +3328,12 @@ def run_steward(argv: list[str]) -> int:   # pragma: no cover
 # ================================================================================================================
 # The sampler role: a multi-node job's other nodes (#395; vault `Planned/Node telemetry.md` §1c)
 # ================================================================================================================
-# job.sh starts one on EVERY node of a multi-node job by its scheduler's own launcher (hpc_bridge.jobs.sampler_lines),
-# so the scheduler ends it with the job. It samples its node as a steward does (`swarm_samples` over a `JobNode`) into
-# the job's mailbox, naming the steward it stands beside (`lead`, from steward.state). With telemetry off it ends at
-# once. The one on the steward's node, and a second one on any node, idles. Its other ends (`JobEnd`): its launcher's
-# death (PDEATHSIG), the payload's exit code, the steward's report or silence, the walltime. Otherwise it idles, never
-# gone early (a launcher may end a step when one task exits).
+# job.sh starts one on EVERY node of a multi-node job by its scheduler's own launcher
+# (hpc_bridge.sched_jobs.sampler_lines), so the scheduler ends it with the job. It samples its node as a steward does
+# (`swarm_samples` over a `JobNode`) into the job's mailbox, naming the steward it stands beside (`lead`, from
+# steward.state). With telemetry off it ends at once. The one on the steward's node, and a second one on any node,
+# idles. Its other ends (`JobEnd`): its launcher's death (PDEATHSIG), the payload's exit code, the steward's report or
+# silence, the walltime. Otherwise it idles, never gone early (a launcher may end a step when one task exits).
 
 LEAD_SILENT_S = 300.0     # its job's steward silent this long (steward.state unchanged), by this node's clock: it ends
 SAMPLER_LOOK_S = 5.0      # how often it looks at its job's end

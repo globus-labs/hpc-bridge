@@ -121,11 +121,11 @@ async def test_a_batch_switching_to_its_next_block_banks_the_old_ones_rest_and_t
 # ---- a block admitted against an envelope --------------------------------------------------------------------------------
 
 def test_a_block_admitted_against_an_envelope_reserves_its_walltime_and_the_allowance(world):
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
-    p = jobs._priced(world.app, {"compute": True, "partition": "main"}, 3600.0)
+    p = sched_channel._priced(world.app, {"compute": True, "partition": "main"}, 3600.0)
     assert p is not None and p.worst == pytest.approx(4.2)            # 4 an hour × 1.05 h
-    pre = jobs._priced(world.app, {"compute": True, "partition": "preempt"}, 3600.0)
+    pre = sched_channel._priced(world.app, {"compute": True, "partition": "preempt"}, 3600.0)
     assert pre is not None and pre.worst == pytest.approx(8.0)        # its 2 h minimum stands over 1.05 h
 
 
@@ -294,21 +294,21 @@ async def test_the_block_a_batchs_switch_left_is_named_until_its_rest_and_the_al
 
 
 def test_a_job_and_a_swarms_job_bill_until_their_deadline_and_the_allowance(tmp_path):
-    from hpc_bridge import jobs, swarm_nodes
+    from hpc_bridge import sched_channel, sched_jobs, swarm_nodes
     from hpc_bridge.ledger import Ledger, Owner
 
     deadline = 1_800_000_000.0
-    assert jobs.job_bill_until(deadline) == jobs.iso_utc(deadline + 180) and jobs.job_bill_until(None) is None
-    (row,) = jobs._left([{"id": "job-aaaaaaaaaaaa", "native_id": "77", "deadline": deadline, "state": "running",
-                          "worst_case": 1.0, "unit": "node-hours"}])
-    assert row.bill_until == jobs.iso_utc(deadline + 180), row
+    assert sched_jobs.job_bill_until(deadline) == sched_channel.iso_utc(deadline + 180) and sched_jobs.job_bill_until(None) is None
+    (row,) = sched_jobs._left([{"id": "job-aaaaaaaaaaaa", "native_id": "77", "deadline": deadline, "state": "running",
+                                "worst_case": 1.0, "unit": "node-hours"}])
+    assert row.bill_until == sched_channel.iso_utc(deadline + 180), row
     led = Ledger.open(tmp_path)
     led.add_envelope("env-0123456789ab", facility="f", account=None, unit="node-hours", cap=50.0,
                      deadline=deadline, approved_by="s1", owner=Owner.here())
     led.reserve_job("env-0123456789ab", "job-bbbbbbbbbbbb", session="s1", worst_case=1.0, native_id="88",
                     deadline=deadline, source="swarm")
     (sw,) = swarm_nodes._left(led, {"id": "swm-0123456789ab", "job_id": "job-bbbbbbbbbbbb"})
-    assert sw.bill_until == jobs.iso_utc(deadline + 180), sw
+    assert sw.bill_until == sched_channel.iso_utc(deadline + 180), sw
 
 
 def test_an_earlier_sessions_block_is_named_billing_until_its_walltime_and_the_allowance():

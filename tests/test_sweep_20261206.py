@@ -5,7 +5,7 @@ P1 (spend honesty). hermes job_promote_track_cancel 1796544341: ensure_endpoint_
    `provisioning, block_job_id "95"` — the pilot the cold-block probe named — but nothing recorded it, so submit_job's
    proposal called job 95 "not started by hpc-bridge" and the envelope offered to exclude it ("never counted again"):
    a yes would have stopped counting a whole-node block that bills. The probed pilot is now one of the session's own
-   blocks (`AppCtx.session_pilots`, `jobs.session_blocks`), and exclude_jobs refuses any session block, naming why.
+   blocks (`AppCtx.session_pilots`, `governance.session_blocks`), and exclude_jobs refuses any session block, naming why.
 P2. hermes endpoint_upgrade_reuse 1796543843: connect_facility with no ssh_host ignored HPC_BRIDGE_SSH_HOST when it
    looked up facilities.json, so it probed again; probing THROUGH an endpoint an earlier plugin started, discovery
    proposed that endpoint's own (unkeyed) venv as a foreign `source …/activate` line, and the confirm then said "this
@@ -19,7 +19,7 @@ import time
 
 import pytest
 
-from hpc_bridge import binding, connect, jobs, scheduler_ops, server
+from hpc_bridge import binding, connect, governance, scheduler_ops, server
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fakes import FakeCatalog, FakeFacility
@@ -61,7 +61,7 @@ async def test_p1_the_pilot_the_probe_names_is_a_session_block_never_offered_for
     """Red on 80057b6: job 95's proposal said "not started by hpc-bridge" and invited exclude_jobs."""
     jid = _probed_block(world, monkeypatch)
     await _probe(world, jid)
-    assert jid in jobs.session_blocks(world.app)
+    assert jid in governance.session_blocks(world.app)
     ask = await _submit(world.app, command="sleep 60")
     assert ask.phase == "needs_confirmation" and ask.reason == "envelope_needed", ask
     mine = [u for u in ask.envelope.unledgered if u.native_id == jid]
@@ -116,13 +116,13 @@ def test_p1_the_other_unit_refusal_never_offers_the_sessions_block_for_exclusion
     """Red on 80057b6: a session block on a queue counted in another unit was offered "exclude_jobs=[its id]" — a way
     out exclude_jobs now refuses. Another job of the user's beside it keeps that way out."""
     own = {"native_id": "95", "name": _PILOT, "unit": "node-hours", "session_block": True}
-    words = jobs._other_unit_words([own], "billing units", call="submit_job")
+    words = governance._other_unit_words([own], "billing units", call="submit_job")
     assert "95 (" in words and "the session's compute block" in words and "exclude_jobs" not in words, words
     # review round 1: no way out it cannot keep (the block may have ended) — said plainly
     assert "hpc-bridge did not start" not in words and "is counted, and is never excluded" in words, words
     assert "stop_endpoint" not in words, words
     theirs = {"native_id": "96", "name": "mine", "unit": "node-hours"}
-    words = jobs._other_unit_words([own, theirs], "billing units", call="submit_job")
+    words = governance._other_unit_words([own, theirs], "billing units", call="submit_job")
     assert "call submit_job again with exclude_jobs=[its id]" in words and "never excluded" in words, words
 
 
@@ -132,7 +132,7 @@ def test_p1_a_probed_pilot_is_a_session_block_on_its_own_endpoint_only():
     app.state.endpoint_id = "eid-a"
     app.session_pilots.add(("eid-a", "95"))
     app.session_pilots.add(("eid-b", "96"))
-    assert jobs.session_blocks(app) == {"95"}
+    assert governance.session_blocks(app) == {"95"}
 
 
 # ---- P2: the cached config by HPC_BRIDGE_SSH_HOST, and hpc-bridge's own venv through the endpoint -----------------
@@ -277,7 +277,7 @@ async def test_r1_s1_a_pilot_no_probe_named_yet_is_taken_for_the_starting_block(
     assert jid in {u.native_id for u in env.envelope.unledgered}, env.envelope.unledgered   # still counted
     assert f"job {jid} ({_PILOT}, PENDING: {_TAKEN}" in (env.notice or ""), env.notice
     # a stored exclusion never stops counting it either (a yes no reading came before: the read keeps it)
-    jobs._ledger(world.app).exclude_jobs(yes.envelope.envelope_id, [jid])
+    governance._ledger(world.app).exclude_jobs(yes.envelope.envelope_id, [jid])
     env = await server._status(world.app, yes.envelope.envelope_id)
     assert jid in {u.native_id for u in env.envelope.unledgered}, env.envelope.unledgered
     again = await _submit(world.app, command="sleep 61", confirm_spend=True, exclude_jobs=[jid])
@@ -289,9 +289,9 @@ def test_r1_s1_once_the_blocks_job_is_known_another_parsl_job_is_not_taken_for_i
     is a job hpc-bridge did not start, as before (review B1)."""
     _starting_block(world)
     rows = [{"native_id": "7", "name": _PILOT, "state": "PENDING"}]
-    assert jobs._mark_session_blocks(world.app, [dict(r) for r in rows])[0].get("taken_for_block") is True
+    assert governance._mark_session_blocks(world.app, [dict(r) for r in rows])[0].get("taken_for_block") is True
     server._shape_runtime(world.app, "compute").block.job = "6"
-    got = jobs._mark_session_blocks(world.app, [dict(r) for r in rows])[0]
+    got = governance._mark_session_blocks(world.app, [dict(r) for r in rows])[0]
     assert not got.get("session_block") and not got.get("taken_for_block"), got
 
 
@@ -309,7 +309,7 @@ async def test_r1_s2_an_earlier_sessions_block_survives_a_restart_as_hpc_bridges
     earlier.record_request(world.app, rt)          # as warmth._provision records the confirmed request
     earlier.record_up(world.app, rt, jid, time.monotonic() - 300)
     app2 = _new_session(world)
-    assert jid not in jobs.session_blocks(app2)
+    assert jid not in governance.session_blocks(app2)
     ask = await _submit(app2, command="sleep 60")
     assert ask.phase == "needs_confirmation", ask
     mine = [u for u in ask.envelope.unledgered if u.native_id == jid]
@@ -330,9 +330,9 @@ def test_r1_s2_a_pilot_the_earlier_read_found_is_an_earlier_sessions_block(world
     b = EarlierBlock(endpoint_id=eid, request="3", facility="fakehpc", partition="main", account=None, uec_hash=None,
                      scheduler="slurm", confirmed_at=time.time() - 60, jobs=(("41", "W", "Priority", "PENDING"),))
     world.app.earlier[eid] = EarlierView(at=time.monotonic(), blocks=(b,))
-    row = jobs._mark_session_blocks(world.app, [{"native_id": "41", "name": _PILOT, "state": "PENDING"}])[0]
+    row = governance._mark_session_blocks(world.app, [{"native_id": "41", "name": _PILOT, "state": "PENDING"}])[0]
     assert row.get("other_session_block") is True and not row.get("session_block"), row
-    assert f"job 41 {_ANOTHER_OWN}" in (jobs.own_block_refusal(world.app, ["41"]) or "")
+    assert f"job 41 {_ANOTHER_OWN}" in (governance.own_block_refusal(world.app, ["41"]) or "")
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -509,7 +509,7 @@ async def test_r2_sa_a_block_up_without_a_known_job_says_so_and_a_later_check_na
     st = await server._ensure_endpoint_up(app, "compute")
     assert st.status == "up" and rt.block.job == jid
     assert any(r.get("job") == jid for r in app.ledger.open_blocks(app.state.endpoint_id))   # on its record
-    row = jobs._mark_session_blocks(app, [{"native_id": "77", "name": _PILOT, "state": "PENDING"}])[0]
+    row = governance._mark_session_blocks(app, [{"native_id": "77", "name": _PILOT, "state": "PENDING"}])[0]
     assert not row.get("session_block") and not row.get("taken_for_block"), row   # no longer a guess
 
 
@@ -544,17 +544,17 @@ def test_r2_fs2_a_live_sessions_block_is_another_sessions_never_an_earlier_ones(
     from tests.test_batch_phase2a import _new_session
 
     eid = world.app.state.endpoint_id
-    led = jobs._ledger(world.app)
+    led = governance._ledger(world.app)
     led.record_block(eid, "7", facility="fakehpc", entry=None, mep=False, scheduler="slurm", uec_hash=None,
                      partition="main", account=None, walltime_s=3600, session=world.app.session_token,
                      owner_host="h", owner_pid=os.getpid(), owner_start=None)
     led.block_up(eid, "7", "88")
     app2 = _new_session(world, owner_gone=False)   # the first server is still running
-    row = jobs._mark_session_blocks(app2, [{"native_id": "88", "name": _PILOT, "state": "RUNNING"}])[0]
+    row = governance._mark_session_blocks(app2, [{"native_id": "88", "name": _PILOT, "state": "RUNNING"}])[0]
     assert row.get("other_session_block") is True and not row.get("session_block"), row
-    assert jobs._block_words(row) == "another hpc-bridge session's block"
+    assert governance._block_words(row) == "another hpc-bridge session's block"
     assert "job 88 is another hpc-bridge session's block: it is counted, and is never excluded" in (
-        jobs.own_block_refusal(app2, ["88"]) or "")
+        governance.own_block_refusal(app2, ["88"]) or "")
 
 
 # ---- review round 3 (0333b2a) ----------------------------------------------------------------------------------------
@@ -670,7 +670,7 @@ async def _ended_with_its_block_up(world, monkeypatch, how: str, *, state: str =
     if how == "cancel":
         c = await server._cancel(world.app, e1, "abort")
     else:
-        jobs._ledger(world.app).update_envelope(e1, deadline=time.time() - 1)
+        governance._ledger(world.app).update_envelope(e1, deadline=time.time() - 1)
         await server._status(world.app, e1)
     assert world.app.ledger.envelope(e1)["state"] in ("closed", "draining")   # it admits no more
     return e1, j, c
@@ -688,7 +688,7 @@ async def test_r4_a_block_left_running_after_its_envelope_ends_is_counted_by_the
         assert "Nothing of it can bill now" not in (c.notice or ""), c.notice
         assert f"the session's compute block it admitted (job {j}) is still running and billing" in c.notice, c.notice
         assert "stop_endpoint releases it" in c.notice, c.notice
-    before = jobs._ledger(world.app).envelope(e1)
+    before = governance._ledger(world.app).envelope(e1)
     world.sched.set(j, elapsed=1800)   # the block keeps billing
     ask = await _submit(world.app, command="sleep 60")
     assert ask.phase == "needs_confirmation" and f"job {j} ({_PILOT}, RUNNING, the session's compute block" in (
@@ -701,7 +701,7 @@ async def test_r4_a_block_left_running_after_its_envelope_ends_is_counted_by_the
     assert e2.spent + e2.committed >= 4 + 4 - 1e-6, (e2.spent, e2.committed)
     out = await _submit(world.app, command="sleep 61", confirm_spend=True, exclude_jobs=[j])
     assert out.phase == "refused" and "it is counted, and is never excluded" in (out.notice or ""), out
-    after = jobs._ledger(world.app).envelope(e1)
+    after = governance._ledger(world.app).envelope(e1)
     assert after["state"] == before["state"] and j not in after["unledgered"], after   # E1 counts j by R1 only
     assert (after["spent"], after["committed"]) == (before["spent"], before["committed"]), (before, after)
 

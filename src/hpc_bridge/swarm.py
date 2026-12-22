@@ -44,10 +44,10 @@ import time
 from pathlib import Path
 from typing import Any, assert_never
 
-from . import batch, jobs, resources
+from . import batch, governance, resources, sched_channel, sched_jobs
 from .agents import MAIN_PREFIX, Agent
 from .config import _parse_hhmmss
-from .context import AppCtx, _no_facility_bound, facility_caps
+from .context import AppCtx, _no_facility_bound, facility_caps, facility_key, scheduler_of
 from .ledger import SWARM_MAX_HOURS, Ledger
 from .models import JobInfo, SwarmInfo, SwarmResult, SwarmTerms
 from .notices.phrases import personal_route_pointer
@@ -254,16 +254,16 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                            f"walltime or a later deadline_hours (at most {MAX_DEADLINE_H:g})")
     n_jobs, per_job = 1, n_agents * per_agent   # one job the agents share
     try:
-        spec = jobs.spec_of(app, command="true", session_id="default", account=account, partition=queue,
-                            nodes=per_job, cores=None, memory_gb=None, gpus=None, whole_node=True, walltime=wt,
-                            array=None, depends_on=None)
-    except jobs.JobRefusal as exc:
+        spec = sched_jobs.spec_of(app, command="true", session_id="default", account=account, partition=queue,
+                                  nodes=per_job, cores=None, memory_gb=None, gpus=None, whole_node=True, walltime=wt,
+                                  array=None, depends_on=None)
+    except sched_channel.JobRefusal as exc:
         raise SwarmRefusal("invalid", str(exc)) from None
     # one job: its nodes × max(walltime + the charge allowance, the queue's minimum) × rate (resources.billed_hours), in
     # spec_of's unit (resources.rate_of: node-hours on a PBS queue with no charge weights — ALCF's — as for Jobs mode)
     unit = spec.unit   # Jobs mode's: a swarm and a submit_job envelope fit one ceiling (never Anvil's "SU": RV1 C3)
     job_cost = spec.per_task
-    worst = jobs._up(n_jobs * job_cost)
+    worst = sched_channel._up(n_jobs * job_cost)
     if cap is None:
         cap_v = worst
     else:
@@ -272,17 +272,17 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
         except (TypeError, ValueError):
             raise SwarmRefusal("invalid", f"cap {cap!r} must be a number in {unit}") from None
         one = worst / n_jobs   # what the envelope reserves for one job, rounded up (swarm_sched: worst_case / jobs)
-        allowed = (f"the most the swarm may bill, in {unit}, at least {jobs.fig_up(one)} (one job's worst case) and at "
-                   f"most {jobs.fig(jobs.MAX_CAP)}")
+        allowed = (f"the most the swarm may bill, in {unit}, at least {sched_channel.fig_up(one)} (one job's worst "
+                   f"case) and at most {sched_channel.fig(governance.MAX_CAP)}")
         if not math.isfinite(cap_v):   # NaN compares False with anything, so it passed the check below and the ceiling
             raise SwarmRefusal("invalid", f"cap {cap!r} is not a finite number: {allowed}")
-        if cap_v > jobs.MAX_CAP:   # no allocation is that large (1e307 overflowed every display: review round 1)
+        if cap_v > governance.MAX_CAP:   # no allocation is that large (1e307 overflowed every display: review round 1)
             raise SwarmRefusal("invalid", f"cap {cap!r} is more than any allocation holds: {allowed}")
         if cap_v < one - 1e-9:
-            raise SwarmRefusal("invalid", f"cap {cap_v:g} is below one job's worst case ({jobs.fig_up(one)} {unit}, "
-                               "what the swarm's envelope reserves for it): no job could ever start under it — ask "
-                               f"for a cap of at least {jobs.fig_up(one)} {unit}, or for fewer nodes or a shorter "
-                               "walltime")
+            raise SwarmRefusal("invalid", f"cap {cap_v:g} is below one job's worst case ({sched_channel.fig_up(one)} "
+                               f"{unit}, what the swarm's envelope reserves for it): no job could ever start under it "
+                               f"— ask for a cap of at least {sched_channel.fig_up(one)} {unit}, or for fewer nodes or "
+                               "a shorter walltime")
     rate = spec.rate / per_job
     billed_h = resources.billed_hours(wall_s, spec.min_charge_h)
     basis = (f"{n_jobs} job{'' if n_jobs == 1 else 's'} × {per_job} node{'' if per_job == 1 else 's'} × {rate:g} per "
@@ -292,10 +292,10 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
 
     line = cost_line(app, billing_cost(worst, unit, basis, spec.shape), spec.shape)   # the one writer
 
-    return SwarmTerms(facility=jobs.facility_key(app), scheduler=jobs.scheduler_of(app), coordinator=coordinator,
+    return SwarmTerms(facility=facility_key(app), scheduler=scheduler_of(app), coordinator=coordinator,
                       agents=n_agents, nodes_per_agent=per_agent, jobs=n_jobs,
                       nodes_per_job=per_job, walltime=wt, queue=spec.partition, account=spec.account,
-                      request=_request_line(jobs.scheduler_of(app), per_job, wt, spec.partition, spec.account,
+                      request=_request_line(scheduler_of(app), per_job, wt, spec.partition, spec.account,
                                             gpus=spec.gpus),
                       hours_per_agent=per_agent * billed_h, deadline_hours=deadline, cap=cap_v,
                       unit=unit, rate=rate, worst_case=worst, basis=basis, binds=BINDS,
@@ -588,9 +588,10 @@ def _when(t: float) -> str:
 def amount(value: float, unit: str) -> str:
     """`1 node-hour`, `2.5 node-hours`, `3 SU`: a cost as the user approves it on the confirm screen and as the agent is
     told it — the same figure in both — never below what it is: rounded UP to 2 decimals, never in exponent notation
-    (`jobs.fig_up`). A unit written as a plural (node-hours, billing units) is singular when the figure is 1. A figure
-    that is not finite is written as it is (`terms_for` refuses one; a row recorded before it did may hold one)."""
-    figure = jobs.fig_up(value) if math.isfinite(value) else str(value)
+    (`sched_channel.fig_up`). A unit written as a plural (node-hours, billing units) is singular when the figure is
+    1. A figure that is not finite is written as it is (`terms_for` refuses one; a row recorded before it did may
+    hold one)."""
+    figure = sched_channel.fig_up(value) if math.isfinite(value) else str(value)
     if figure == "1" and unit.endswith(("-hours", " units")):
         unit = unit[:-1]
     return f"{figure} {unit}"
@@ -634,7 +635,7 @@ def _bound_elsewhere(app: AppCtx, row: dict[str, Any], terms: SwarmTerms) -> str
     """Why this server may not submit the swarm's job now: the swarm was asked for — and the user confirmed it — on
     another facility (its signed terms name it) or through another endpoint (its row's) than the one bound now. A
     submit takes the bound one's login shape, so it would land on a machine the user never confirmed. None: the same."""
-    here, eid = jobs.facility_key(app), app.state.endpoint_id
+    here, eid = facility_key(app), app.state.endpoint_id
     if terms.facility == here and row.get("endpoint_id") == eid:
         return None
     sid = row["id"]
@@ -696,7 +697,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
             return SwarmResult(phase="refused", reason="envelope_ceiling", swarm=_info(row, as_requested=True),
                                notice=f"Not opened, nothing was submitted: {over}.")
         row = led.open_swarm(sid)
-    elif not row.get("job_id") and (unread := jobs.ceiling_unreadable()) is not None:
+    elif not row.get("job_id") and (unread := governance.ceiling_unreadable()) is not None:
         # open, its submit not begun: the submit opens its budget, so an unreadable ceiling refuses it here — before its
         # claim and its lay_down — and the swarm stays open (the user's confirmation is not used up)
         return SwarmResult(phase="refused", reason="envelope_ceiling", swarm=_info(row), notice=(
@@ -745,7 +746,8 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
     if _no_facility_bound(app):
         return SwarmResult(phase="refused", reason="no_facility", notice=(
             "No facility is connected: connect_facility first, then ask for the swarm again. Nothing was recorded."))
-    if not jobs._can_reach(app):   # its counterpart is laid down, and its job submitted and read, over the login shape
+    # its counterpart is laid down, and its job submitted and read, over the login shape
+    if not sched_channel._can_reach(app):
         why, then = (("a facility's multi-user endpoint has none", personal_route_pointer(app))
                      if not facility_caps(app).has_login_channel else
                      ("this endpoint's is not up yet", "Or bring it up (connect_facility) and ask again."))
@@ -771,7 +773,7 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
             "hpc-bridge holds no Globus login to bind the swarm's confirmation to: run authenticate (or "
             "connect_facility, which logs in), then ask for the swarm again. Nothing was recorded."))
     dumped = terms.model_dump(mode="json")
-    row = led.ask_swarm(f"swm-{secrets.token_hex(6)}", facility=jobs.facility_key(app),
+    row = led.ask_swarm(f"swm-{secrets.token_hex(6)}", facility=facility_key(app),
                         endpoint_id=app.state.endpoint_id, root_id=agent.root, coordinator=agent.name,
                         identity=identity, terms=dumped, digest=terms_digest(dumped), owner=batch.owner_of(app))
     return await _settle(app, led, row, collect=False)   # the swarms the ask swept: the loop ends their jobs

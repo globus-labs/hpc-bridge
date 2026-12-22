@@ -27,7 +27,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-from . import binding, config, earlier, jobs, login_gate, reach, stewards, warmth
+from . import binding, config, earlier, login_gate, reach, sched_channel, stewards, warmth
 from .catalog.entry import CatalogEntry, facility_id_problem, route_limits, shown
 from .catalog.parsers import PARSERS
 from .context import (
@@ -495,7 +495,7 @@ def would_rebind(app: AppCtx, facility: str, ssh_host: str | None, details: Faci
     (`binding.local_catalog_entry`) and the BYO cache — never a registry read, which can take 11–22 s in an outage. A
     miss is no marker: at worst some starvation, never a safety matter. It can say yes for a connect that then refuses
     before it re-binds (a bad details=, a host it rejects, a login it waits for) — that holds the other calls off for at
-    most REBIND_WAIT_S (logged, vault jobs.md)."""
+    most REBIND_WAIT_S (logged, vault `Modules/sched_channel.md`)."""
     if route is not None and route not in ROUTES:
         return False
     if details is not None:   # a configuration of the user's own: one route, personal
@@ -618,8 +618,9 @@ async def _connect(
             notice=f"hpc-bridge error: {type(exc).__name__}: {exc}"[:500],
         )
     # switch facilities: drop the old shapes/endpoint, bind the new one — under app.lock, taken for the re-bind
-    # (jobs.rebind_lock: its guard entry kept while it waits, bounded by its bring-up from when it holds the lock)
-    async with jobs.rebind_lock(app):
+    # (sched_channel.rebind_lock: its guard entry kept while it waits, bounded by its bring-up from when it holds
+    # the lock)
+    async with sched_channel.rebind_lock(app):
         if resolved.session_scoped and app.session_facilities.get(facility) is not entry:
             # another connect changed this session's config for the facility while this one waited for the lock (it
             # dropped a failed one, or a details= replaced it): nothing is touched, and the connect resolves again

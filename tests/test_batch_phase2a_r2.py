@@ -127,11 +127,11 @@ async def test_r2_2_a_yes_with_its_own_cap_that_cannot_hold_what_is_held_asks_na
 # ---- 3. probe A ---------------------------------------------------------------------------------------------------------
 
 def test_r2_3_a_stepped_throttled_array_reads_back_as_every_task():
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
     line = ("JobId=3 ArrayJobId=3 ArrayTaskId=0-98:2%4 JobName=x JobState=PENDING Reason=JobHeldUser "
             "TimeLimit=00:05:00 NumNodes=1-1 NumCPUs=1 ReqTRES=cpu=1,mem=4000M,node=1,billing=1 AllocTRES=(null)")
-    r = jobs._slurm_request("3", line)
+    r = sched_channel._slurm_request("3", line)
     assert r is not None and r.tasks == 50, r
 
 

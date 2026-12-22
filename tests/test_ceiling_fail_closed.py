@@ -76,21 +76,21 @@ def world(tmp_path):
     ("100\tbilling units", 100.0, "billing units"),
 ])
 def test_a_valid_ceiling_still_reads(monkeypatch, value, figure, unit):
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
     monkeypatch.setenv(VAR, value)
-    assert jobs.ceiling() == figure and jobs.ceiling_unit() == unit
+    assert governance.ceiling() == figure and governance.ceiling_unit() == unit
 
 
 @pytest.mark.parametrize("value", [None, "", "   "])
 async def test_unset_or_empty_is_no_ceiling(world, monkeypatch, value):
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
     if value is None:
         monkeypatch.delenv(VAR, raising=False)
     else:
         monkeypatch.setenv(VAR, value)
-    assert jobs.ceiling() is None
+    assert governance.ceiling() is None
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10_000})   # any cap: nothing bounds it
     assert out.envelope.cap == 10_000
 
@@ -176,7 +176,7 @@ async def test_jobs_a_rebind_naming_its_own_cap_is_its_own_cap(world, monkeypatc
 async def test_jobs_a_refused_cap_change_records_nothing(world, monkeypatch, value):
     """The ceiling's refusal of a new cap comes before anything is written: neither the yes's exclude_jobs nor another
     agent's yes is recorded (both were, before the cap was checked)."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})    # opened with no ceiling set
     eid = first.envelope.envelope_id
@@ -186,9 +186,9 @@ async def test_jobs_a_refused_cap_change_records_nothing(world, monkeypatch, val
                         exclude_jobs=["424242"])
     assert out.phase == "refused" and out.reason == "envelope_ceiling", out
     assert "Nothing was submitted" in (out.notice or ""), out
-    other = await jobs.submit_job(world.app, command="sleep 62", partition="main", walltime="01:00:00",
-                                  envelope={"cap": 50}, confirm_spend=True, exclude_jobs=["434343"],
-                                  agent_id="agent-b")
+    other = await sched_jobs.submit_job(world.app, command="sleep 62", partition="main", walltime="01:00:00",
+                                        envelope={"cap": 50}, confirm_spend=True, exclude_jobs=["434343"],
+                                        agent_id="agent-b")
     assert other.phase == "refused" and other.reason == "envelope_ceiling", other
     row = world.app.ledger.envelope(eid)
     assert world.app.ledger.excluded_jobs(eid) == [] and row["agents"] == agents, row
@@ -198,7 +198,7 @@ async def test_jobs_a_refused_cap_change_records_nothing(world, monkeypatch, val
 # ---- the message -------------------------------------------------------------------------------------------------------
 
 async def test_the_refusal_names_every_form_the_parser_reads_and_only_those(world, monkeypatch):
-    from hpc_bridge import jobs
+    from hpc_bridge import governance, sched_channel
 
     monkeypatch.setenv(VAR, "100 SU")
     notice = _refused_for(await _submit(world.app, command="sleep 60"), "100 SU")
@@ -207,10 +207,10 @@ async def test_the_refusal_names_every_form_the_parser_reads_and_only_those(worl
     units = set()
     for form in forms:                                                       # every form it names reads…
         monkeypatch.setenv(VAR, form.replace("N", "7", 1))
-        assert jobs.ceiling() == 7.0, form
-        units.add(jobs.ceiling_unit())
-    assert units == {jobs.UNIT, jobs.NODE_HOURS}, forms
-    for written, _unit in jobs.CEILING_FORMS:                                # …and every form the parser reads is named
+        assert governance.ceiling() == 7.0, form
+        units.add(governance.ceiling_unit())
+    assert units == {sched_channel.UNIT, sched_channel.NODE_HOURS}, forms
+    for written, _unit in governance.CEILING_FORMS:                                # …and every form the parser reads is named
         assert f"N {written}".strip() in forms, (written, forms)
 
 

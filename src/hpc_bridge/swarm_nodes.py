@@ -24,11 +24,11 @@ import shlex
 import time
 from typing import Any, Literal, NamedTuple
 
-from . import batch, jobs, meter, scheduler_ops
+from . import batch, governance, meter, sched_channel, sched_jobs, scheduler_ops
 from .agents import Agent
 from .context import AppCtx
 from .exchange import exchange_of
-from .ledger import Ledger
+from .ledger import JOB_LIVE, Ledger
 from .models import (
     BatchStatus,
     BlockLeft,
@@ -508,7 +508,7 @@ def _left(led: Ledger, row: dict[str, Any]) -> list[BlockLeft]:
     j = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
     if not j or not j.get("native_id"):
         return []
-    return [BlockLeft(job_id=str(j["native_id"]), bill_until=jobs.job_bill_until(j.get("deadline")),
+    return [BlockLeft(job_id=str(j["native_id"]), bill_until=sched_jobs.job_bill_until(j.get("deadline")),
                       how_to_end=f"cancel(\"{row['id']}\") ends the swarm's job; its walltime ends it at the latest")]
 
 
@@ -714,7 +714,8 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
         mine = {h["handle"] for h in handles if h.get("agent_id") == agent.name and agent.name}
         nodes = [n for n in nodes if n.get("handle") in mine]
     job = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
-    now = _now()   # one instant for its bill, its job's and its envelope's (one figure: jobs.row_billed)
+    now = _now()   # one instant for its bill, its job's and its envelope's (one figure:
+    # governance.row_billed)
     bill = _bill(row, job, len(led.swarm_nodes(swarm_id)), now)
     billed = bill.total
     workers: dict[str, SwarmWorker] = {}
@@ -740,7 +741,7 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
     phase = {"requested": "waiting", "open": "open", "closing": "draining", "closed": "closed"}[row["state"]]
     queued = _queued_words(row, job, t, deadline)
     return BatchStatus(kind="swarm", phase=phase, swarm=sw,  # type: ignore[arg-type]
-                       envelope=jobs.envelope_info(app, env, now=now) if env else None, notice=(
+                       envelope=governance.envelope_info(app, env, now=now) if env else None, notice=(
                            f"Swarm {swarm_id}: {row['state']}; {len(nodes)} node(s) shown, "
                            + _bill_words(bill, job, env)
                            + queued
@@ -773,9 +774,9 @@ class Bill(NamedTuple):
 
 def _bill(row: dict[str, Any], job: dict[str, Any] | None, nodes: int, now: float | None = None) -> Bill:
     """What the swarm's job has billed, in node-hours: its envelope's ONE figure for it (`meter.billed`, the figure its
-    envelope's `spent` counts in its unit: `jobs.row_billed`), at its nodes over its rate. Ended: its meter's reading
-    — None ("not known yet", never 0) until its end is read (`_unknown_why`). Live: the larger of the meter's last
-    reading (`_meter`, each of the loop's looks: a look behind, and PBS's own count lags) and its nodes × the time
+    envelope's `spent` counts in its unit: `governance.row_billed`), at its nodes over its rate. Ended: its meter's
+    reading — None ("not known yet", never 0) until its end is read (`_unknown_why`). Live: the larger of the meter's
+    last reading (`_meter`, each of the loop's looks: a look behind, and PBS's own count lags) and its nodes × the time
     since its start — to its walltime (it is never requeued), at least the queue's minimum (`meter.billed_s`). 0 while
     nothing of it can have run; None when it may have run and nothing says how long. Both figures are kept, so the
     answer can name each with its source (S2 of the Aurora scale scenarios: 0.371 by the clock beside the envelope's
@@ -790,7 +791,7 @@ def _bill(row: dict[str, Any], job: dict[str, Any] | None, nodes: int, now: floa
 
     reading = nh(b.reading)
     read_at = b.read_at if reading is not None else None
-    if job.get("state") not in jobs.JOB_LIVE:   # its end read (nothing more committed), or not known
+    if job.get("state") not in JOB_LIVE:   # its end read (nothing more committed), or not known
         return Bill(nh(b.amount) if b.final else None, None, reading, read_at, b.basis, b.amount)
     if b.amount == 0.0 and b.reading is None:   # nothing of it can have run
         return Bill(0.0, None, None, None, b.basis, 0.0)
@@ -804,12 +805,13 @@ def _clock_time(t: float) -> str:
 def _bill_words(bill: Bill, job: dict[str, Any] | None, env: dict[str, Any] | None) -> str:
     """The bill as the notice says it: one figure and its source, or both with theirs — never two unexplained
     numbers. The billed figure (the larger, while the job runs) is the one its envelope's `spent` counts, in its own
-    unit (`jobs.row_billed`: one figure for both)."""
+    unit (`governance.row_billed`: one figure for both)."""
     if bill.total is None:
         return f"node-hours billed: not known yet ({_unknown_why(job)})."
-    unit = str((env or {}).get("unit") or jobs.NODE_HOURS)
+    unit = str((env or {}).get("unit") or sched_channel.NODE_HOURS)
     units = bill.units if bill.units is not None else float((job or {}).get("charged") or 0.0)
-    spent = "its envelope's `spent`" + ("" if unit == jobs.NODE_HOURS else f": {jobs.fig(units)} {unit}")
+    spent = "its envelope's `spent`" + ("" if unit == sched_channel.NODE_HOURS
+                                        else f": {sched_channel.fig(units)} {unit}")
     at = _clock_time(bill.read_at) if bill.read_at is not None else None
     when = f", read {at}," if at else ""
     if bill.clock is None:
@@ -1277,6 +1279,6 @@ def ensure_loop(app: AppCtx) -> None:
             await asyncio.sleep(LOOP_S)
 
     try:
-        app.swarm_loop = asyncio.get_running_loop().create_task(run(), context=jobs.detached_context())
+        app.swarm_loop = asyncio.get_running_loop().create_task(run(), context=sched_channel.detached_context())
     except RuntimeError:   # no running loop (a synchronous caller): the next async call starts it
         app.swarm_loop = None

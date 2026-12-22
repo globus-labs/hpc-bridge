@@ -263,16 +263,16 @@ def test_g4_pbs_and_a_facility_template_get_what_they_take():
 
 
 def test_g4_a_job_script_asks_for_megabytes_and_the_terms_never_round_down():
-    from hpc_bridge import jobs, resources
+    from hpc_bridge import resources, sched_jobs
     from hpc_bridge.context import AppCtx
     from hpc_bridge.profile import Profile
     from tests.fakes import FakeFacility
 
     app = AppCtx(facility=FakeFacility(), profile=Profile())
-    spec = jobs.Spec(command="true", session_id="default", account=None, partition=None, nodes=1, whole_node=False,
-                     cores=2, memory_gb=1.5, gpus=None, walltime_s=60, tasks=1, throttle=None, array=None, depends=[],
-                     rate=1.0, per_task=1.0, worst_case=1.0, basis="", min_charge_h=None, shape=None)
-    script = jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
+    spec = sched_jobs.Spec(command="true", session_id="default", account=None, partition=None, nodes=1, whole_node=False,
+                           cores=2, memory_gb=1.5, gpus=None, walltime_s=60, tasks=1, throttle=None, array=None, depends=[],
+                           rate=1.0, per_task=1.0, worst_case=1.0, basis="", min_charge_h=None, shape=None)
+    script = sched_jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
     assert "#SBATCH --mem=1536M" in script, script[:600]
     words = resources.size_words(nodes=1, whole_node=False, cores=2, memory_gb=12.5, memory_default=False, gpus=None)
     assert "12.5 GB" in words, words

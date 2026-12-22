@@ -118,9 +118,9 @@ def world(tmp_path):
 def _unlimited(monkeypatch):
     """The fake prints TimeLimit as HH:MM:SS: rewritten to Slurm's UNLIMITED on the way back to jobs' own reader — on
     scontrol's own output, before `_req_cmd` joins its records onto one line (`| tr`)."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
-    real = jobs._req_cmd
+    real = sched_channel._req_cmd
     sed = " | sed 's/TimeLimit=[^ ]*/TimeLimit=UNLIMITED/'"
 
     def cmd(sched: str) -> str:
@@ -128,13 +128,13 @@ def _unlimited(monkeypatch):
         assert sched == "pbs" or " | tr " in out, out   # never a silent no-op if the read's shape changes
         return out.replace(" | tr ", f"{sed} | tr ", 1)
 
-    monkeypatch.setattr(jobs, "_req_cmd", cmd)
+    monkeypatch.setattr(sched_channel, "_req_cmd", cmd)
 
 
 async def test_2_adopting_a_job_with_no_time_limit_never_frees_envelope_room(world, monkeypatch):
     """Round 1 held it to the envelope's deadline; round 2 (item 1) refuses it — either way the room it holds as a job
     hpc-bridge did not start is never given back."""
-    from hpc_bridge import jobs, server
+    from hpc_bridge import sched_jobs, server
 
     out = await _confirmed(world.app, command="sleep 60", partition="main", envelope={"cap": 400})
     eid = out.envelope.envelope_id
@@ -143,31 +143,31 @@ async def test_2_adopting_a_job_with_no_time_limit_never_frees_envelope_room(wor
                               partition="main", reason="None")
     before = await server._status(world.app, eid)
     _unlimited(monkeypatch)
-    await jobs.submit_job(world.app, adopt=nid, confirm_spend=True)
+    await sched_jobs.submit_job(world.app, adopt=nid, confirm_spend=True)
     after = await server._status(world.app, eid)
     # (0.01: the fake's elapsed stands still while the real clock moves between the two reads; the bug freed 96)
     assert after.envelope.remaining <= before.envelope.remaining + 0.01, (before.envelope, after.envelope)
 
 
 async def test_6_an_adopted_job_carries_no_envelope_deadline_and_is_never_cancelled_by_it(world, monkeypatch):
-    from hpc_bridge import jobs
+    from hpc_bridge import governance, sched_channel, sched_jobs
 
     out = await _confirmed(world.app, command="sleep 60", partition="main",
                            envelope={"cap": 400, "deadline_hours": 2, "at_deadline": "abort"})
     eid = out.envelope.envelope_id
     nid = world.sched.add_job(name="mine", state="PENDING", reason="Priority", billing=4, timelimit_min=60,
                               partition="main")
-    ad = await jobs.submit_job(world.app, adopt=nid, confirm_spend=True)
+    ad = await sched_jobs.submit_job(world.app, adopt=nid, confirm_spend=True)
     row = next(j for j in world.app.ledger.jobs(envelope_id=eid) if j.get("native_id") == nid)
     assert row["deadline"] is None and row["unheld"], row            # the truth: it carries no --deadline
     assert "no envelope deadline" in (ad.notice or "").lower(), ad.notice
-    real_now = jobs._now
-    monkeypatch.setattr(jobs, "_now", lambda: real_now() + 2 * 3600 + 3700)   # past the deadline and its walltime
+    real_now = sched_channel._now
+    monkeypatch.setattr(sched_channel, "_now", lambda: real_now() + 2 * 3600 + 3700)   # past the deadline and its walltime
     world.app.machine = "otherhpc"                                   # (b) a stop bound to another facility
-    listed = [j["native_id"] for j in await jobs.billing_jobs(world.app)]
+    listed = [j["native_id"] for j in await sched_jobs.billing_jobs(world.app)]
     world.app.machine = "fakehpc"
     assert nid in listed, listed                                      # it can still bill: it is still listed
-    await jobs.tick(world.app, envelope_ids=[eid])                    # (a) the deadline's abort
+    await governance.tick(world.app, envelope_ids=[eid])                    # (a) the deadline's abort
     assert world.sched.job(nid)["state"] == "PENDING", world.sched.calls("scancel")   # the user's job runs on
     assert [nid] not in [c[1:] for c in world.sched.calls("scancel")]
 
@@ -387,7 +387,7 @@ def test_9_a_hung_qstat_cannot_hold_the_canary(tmp_path):
 # ---- item 1: a job with no time limit is not adopted (the envelope cannot bound it) ----------------------------------
 
 async def test_r2_1_a_job_with_no_time_limit_is_refused_and_the_answer_says_how_to_bound_it(world, monkeypatch):
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     out = await _confirmed(world.app, command="sleep 60", partition="main",
                            envelope={"cap": 400, "deadline_hours": 2, "at_deadline": "abort"})
@@ -396,7 +396,7 @@ async def test_r2_1_a_job_with_no_time_limit_is_refused_and_the_answer_says_how_
                               partition="main", reason="None")
     _unlimited(monkeypatch)
     for yes in (False, True):
-        ad = await jobs.submit_job(world.app, adopt=nid, confirm_spend=yes)
+        ad = await sched_jobs.submit_job(world.app, adopt=nid, confirm_spend=yes)
         notice = ad.notice or ""
         assert ad.phase == "refused" and ad.reason == "unbounded", ad
         assert "could not be read" in notice and f"scontrol update JobId={nid} TimeLimit=" in notice, notice
@@ -406,17 +406,17 @@ async def test_r2_1_a_job_with_no_time_limit_is_refused_and_the_answer_says_how_
 
 
 async def test_r2_1_on_pbs_the_answer_names_qalter(pbs, monkeypatch):
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel, sched_jobs
 
     await _confirmed(pbs.app, command="sleep 60", partition="workq", envelope={"cap": 50})
 
     async def _no_walltime(app, natives):
-        return {n: jobs._Request(native=n, rate=4.0, walltime_s=0.0, tasks=1, nodes=1, partition="workq",
-                                 account=None, held=False, name="mine", state="RUNNING", elapsed_s=600.0)
+        return {n: sched_channel._Request(native=n, rate=4.0, walltime_s=0.0, tasks=1, nodes=1, partition="workq",
+                                          account=None, held=False, name="mine", state="RUNNING", elapsed_s=600.0)
                 for n in natives}
 
-    monkeypatch.setattr(jobs, "_read_requests", _no_walltime)
-    ad = await jobs.submit_job(pbs.app, adopt="4242", confirm_spend=True)
+    monkeypatch.setattr(sched_channel, "_read_requests", _no_walltime)
+    ad = await sched_jobs.submit_job(pbs.app, adopt="4242", confirm_spend=True)
     assert ad.phase == "refused" and ad.reason == "unbounded", ad
     assert "qalter -l walltime=" in (ad.notice or "") and "qdel 4242" in (ad.notice or ""), ad.notice
 
@@ -852,7 +852,7 @@ def test_r3_6_an_env_build_is_still_killed_at_its_walltime(tmp_path, monkeypatch
 # ---- item 7: a hand-submitted job with no time limit keeps the envelope's deadline ----------------------------------
 
 async def test_r3_7_a_hand_submitted_job_with_no_time_limit_is_bounded_by_the_envelopes_deadline(world, monkeypatch):
-    from hpc_bridge import jobs, server
+    from hpc_bridge import governance, sched_channel, server
     from tests.test_batch_phase2a import _hand_script
 
     first = await _confirmed(world.app, command="sleep 60", partition="main",
@@ -868,9 +868,9 @@ async def test_r3_7_a_hand_submitted_job_with_no_time_limit_is_bounded_by_the_en
     assert row["deadline"] is None and not row["unheld"], row
     assert row["walltime_s"] >= deadline - time.time() - 120 and row["worst_case"] > 0, row
     assert "no time limit" in (out.notice or "") and "deadline" in (out.notice or ""), out.notice
-    real_now = jobs._now
-    monkeypatch.setattr(jobs, "_now", lambda: real_now() + 2 * 3600 + 60)
-    await jobs.tick(world.app, envelope_ids=[eid])
+    real_now = sched_channel._now
+    monkeypatch.setattr(sched_channel, "_now", lambda: real_now() + 2 * 3600 + 60)
+    await governance.tick(world.app, envelope_ids=[eid])
     assert world.sched.job(row["native_id"])["state"] == "CANCELLED", world.sched.calls("scancel")
 
 

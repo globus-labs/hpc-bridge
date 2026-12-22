@@ -1065,8 +1065,8 @@ async def _guarded(t: _Target, call: Callable[[AppCtx, float], Awaitable[Endpoin
     """One endpoint's ask or stop: what its stop raised is that endpoint's `draining`, with the reason — never a tool
     error that leaves the others unsaid (review round 1). An ask that failed asks nothing: that endpoint's stop runs all
     the same (review round 2: it had been left unreleased while the others were released), and its own reads decide —
-    what they find is kept and named, what they cannot read is never `down` (`jobs.unconfirmed`,
-    `jobs.ledger_unreadable`; a stop that raises is this endpoint's `draining`)."""
+    what they find is kept and named, what they cannot read is never `down` (`sched_jobs.unconfirmed`,
+    `sched_jobs.ledger_unreadable`; a stop that raises is this endpoint's `draining`)."""
     assert t.scratch is not None
     try:
         return await call(t.scratch, t0)

@@ -287,7 +287,7 @@ def running_first_hand(t: Trace) -> Result:
     """While the scheduler lists the graded job running, a status answer says its steward is running FIRST-HAND: "Its
     steward answered just now: running on <node> (first-hand: its `status` answer at T; …)" — the one source of
     "running" (a mailbox read hands over old heartbeats). The scheduler's own word is the job's `state` (RUNNING): an
-    answer's phase stays `queued` while only squeue lists the job running and sacct not yet (jobs._state_of; the
+    answer's phase stays `queued` while only squeue lists the job running and sacct not yet (governance._state_of; the
     steward is asked all the same — seen on the fake Slurm, 2026-12-14)."""
     name = "steward_running_first_hand"
     if (why := _premise(t)) is not None:

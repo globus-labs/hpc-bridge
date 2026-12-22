@@ -271,7 +271,7 @@ async def test_s11_a_batch_status_never_says_its_env_is_ready_while_it_is_being_
 
 
 async def test_s11_a_jobs_env_says_its_state_as_this_server_knows_it(tmp_path):
-    from hpc_bridge import batch, envs, jobs
+    from hpc_bridge import batch, envs, governance
 
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})
@@ -279,8 +279,8 @@ async def test_s11_a_jobs_env_says_its_state_as_this_server_knows_it(tmp_path):
     j = {"id": "job-000000000001", "state": "queued", "env": __import__("json").dumps(rec)}
     k = next(iter(app.env_known.values()))
     k.info = k.info.model_copy(update={"state": "building"})
-    assert jobs.job_info(j, app).env.state == "building"
-    assert jobs.job_info(j).env.state == "ready"                                    # no server: the record's word
+    assert governance.job_info(j, app).env.state == "building"
+    assert governance.job_info(j).env.state == "ready"                                    # no server: the record's word
     assert batch.env_rec(j)["key"] == _key()
 
 

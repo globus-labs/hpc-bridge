@@ -8,7 +8,7 @@
   never summed across units. A job the page calls ended that the meter still holds reads as both, plainly; and one line
   says how it clears (the next connect to that facility reads it, or a stop).
 
-A job the meter's own bound ended (`jobs.end_ran_out`: state ended, still held until the accounting lists it) is in
+A job the meter's own bound ended (`governance.end_ran_out`: state ended, still held until the accounting lists it) is in
 that group too, with its hold, though no steward witnessed it.
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import dashboard, jobs, telemetry
+from hpc_bridge import dashboard, governance, telemetry
 from hpc_bridge.ledger import Ledger, Owner, job_hold
 from tests.test_dashboard_legible import DAY, HOUR, build_r2
 
@@ -47,8 +47,8 @@ def build_r4(state: Path, now: float) -> dict[str, str]:
                     native_id="6602", partition="cpu", walltime_s=3 * HOUR, no_requeue=1, now=now - DAY - HOUR)
     led.update_job(b, sched_state="RUNNING", meter_source="sacct", charged=1.0, committed=5.0,
                    metered_at=now - DAY, live_seen_at=now - DAY)
-    jobs.end_ran_out(led, [led.job(b)], now)
-    assert led.job(b)["state"] == "ended" and led.job(b)["meter_source"] == jobs.RAN_OUT
+    governance.end_ran_out(led, [led.job(b)], now)
+    assert led.job(b)["state"] == "ended" and led.job(b)["meter_source"] == governance.RAN_OUT
     led.close()
     return {**refs, **R4}
 

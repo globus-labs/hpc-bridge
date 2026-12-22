@@ -1,6 +1,6 @@
 """PR #416 (RV4 F1, F3), review round 1, test-first.
 
-- R1: a stop's or a teardown's close of admission (`jobs.close_admission`) never swallows a busy ledger
+- R1: a stop's or a teardown's close of admission (`governance.close_admission`) never swallows a busy ledger
   (`LedgerBusy`): the stop is not `down`, saying nothing, while its envelope still admits, and the teardown says its
   admission was not closed.
 - P1: a swarm submit's interactive-task record that met a busy ledger is written again on the next look: the claim

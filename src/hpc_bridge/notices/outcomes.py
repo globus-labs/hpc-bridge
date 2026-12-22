@@ -242,7 +242,8 @@ def _released_under_outcome(app: AppCtx, out: ShellOutcome | None, ceiling_s: fl
 
 def _never_sent_outcome(app: AppCtx) -> ShellOutcome:
     """The SDK cancelled the task before sending it: its runner was closed under the call. Nothing ran — marked so
-    (`_sent_nothing`: positive evidence nothing was sent, jobs._sent_nothing; the follow-up PR's review round 6)."""
+    (`_sent_nothing`: positive evidence nothing was sent, sched_channel._sent_nothing; the follow-up PR's review
+    round 6)."""
     out = ShellOutcome(
         phase="failed", block_state="cold", exit_code=None,
         notice=("this command never reached the endpoint: its runner was closed while the call waited (a teardown or "

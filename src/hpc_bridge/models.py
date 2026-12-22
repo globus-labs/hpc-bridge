@@ -775,10 +775,12 @@ class ShellOutcome(_OmitsNullReason):
     # it ran the command) — a liveness proof, so warmth must not void the block's confirmation for it.
     _worker_answered: bool = PrivateAttr(default=False)
     # The command was never handed to a worker: the call gave up or refused before readying its session (a cold check,
-    # a refusal) — positive evidence that nothing ran (jobs._sent_nothing: only then may a cancel be sent another way)
+    # a refusal) — positive evidence that nothing ran (sched_channel._sent_nothing: only then may a cancel be
+    # sent another way)
     _sent_nothing: bool = PrivateAttr(default=False)
     # The command was refused where it was dispatched (under app.lock): the session's endpoint is not the one its tool
-    # call started on (jobs.CALL_ENDPOINT) — nothing was sent anywhere (jobs._login raises EndpointChanged on it)
+    # call started on (sched_channel.CALL_ENDPOINT) — nothing was sent anywhere (sched_channel._login raises
+    # EndpointChanged on it)
     _endpoint_changed: bool = PrivateAttr(default=False)
 
 
@@ -897,7 +899,7 @@ class EndpointStatus(_OmitsNullReason):
     # running (its tool, age and the most it can still block named: call again when it ends); or a block's admission
     # while a connect_facility or a teardown is under way or waiting, a stop while one is under way (where it takes the
     # session named: once it has run, check where the session is bound before repeating — a block's yes then states the
-    # terms of a facility it moved to first; a stop after a teardown answers down) (jobs.rebind_guard).
+    # terms of a facility it moved to first; a stop after a teardown answers down) (sched_channel.rebind_guard).
     status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                     "refused", "busy"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
@@ -1161,7 +1163,7 @@ class CancelResult(ToolAnswer):
     # Internal, never serialized: what became of this campaign cancel's end, in the three states (pool.Ended.went):
     # "sent" (its end marker came back, or a steward accepted it), "maybe" (it may have run: no answer came back),
     # "none" (positive evidence it was never sent). An envelope's cancel says its campaigns "were sent their abort"
-    # only on "sent" (jobs.cancel; the follow-up PR's review rounds 4–6)
+    # only on "sent" (sched_jobs.cancel; the follow-up PR's review rounds 4–6)
     _went: str = PrivateAttr(default="none")
 
     @model_serializer(mode="wrap")
@@ -1536,7 +1538,7 @@ class ConnectFacilityResult(_OmitsNullReason):   # (its `login_footprint` too: _
     # says what each can do and needs; propose one from what the user wants, ask once, then call again with route=.
     # busy: nothing was done, the session's binding unchanged — `reason` call_in_flight: another tool call on the
     # session is still running (the notice names its tool and age, never its arguments); call again when it ends
-    # (jobs.rebind_guard). unsupported/failed: see notice.
+    # (sched_channel.rebind_guard). unsupported/failed: see notice.
     phase: Literal[
         "needs_account",
         "provisioning",

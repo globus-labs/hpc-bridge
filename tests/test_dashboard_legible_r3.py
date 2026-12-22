@@ -1,11 +1,11 @@
 """The node telemetry page, the review of #397 (round 3; made-up ids only). Each case was a confirmed repro:
 
-1. A job adopted while RUNNING — `jobs._adopt_row` ledgers it from its OWN scheduler read, after the call's tick, so
+1. A job adopted while RUNNING — `sched_jobs._adopt_row` ledgers it from its OWN scheduler read, after the call's tick, so
    the row has no `metered_at` / `live_seen_at` until the next tick — read "never read" and dropped out of billed now
    two minutes after adoption with 12 h left. The adoption's read is a sighting (`telemetry.page_seen_at`).
 2. A hand-adopted job with no time limit of its own carries its envelope's horizon as its walltime (`unheld` 0): the
-   page's bound must never end it on that horizon (the real reason jobs.ran_out_at skips adopted jobs).
-3. A job the METER's bound already ended (jobs.end_ran_out: state ended) whose steward sampled a minute ago read
+   page's bound must never end it on that horizon (the real reason governance.ran_out_at skips adopted jobs).
+3. A job the METER's bound already ended (governance.end_ran_out: state ended) whose steward sampled a minute ago read
    "ended, not confirmed": a fresh sample beats the bound — live, counted, said so.
 4. The reverse of 1: an adopted job whose one tick failed (`meter_source` missing, `sched_state` UNKNOWN, no sighting
    time) read running forever. Its adoption is its sighting, so its walltime bound applies from it.
@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import dashboard, earlier, jobs, telemetry
+from hpc_bridge import dashboard, earlier, governance, telemetry
 from hpc_bridge.ledger import Ledger, Owner
 
 HOUR, DAY = 3600.0, 86400.0
@@ -45,7 +45,7 @@ def _by(p: dict, ref: str) -> dict:
 
 
 def _adopted(led: Ledger, ref: str, now: float, *, ago: float, walltime_s: float, nodes: int, unheld: int, **kw):
-    """Exactly the fields jobs._adopt_row writes for a job its own read saw RUNNING."""
+    """Exactly the fields sched_jobs._adopt_row writes for a job its own read saw RUNNING."""
     led.reserve_job(ENV, ref, session="s1", worst_case=nodes * walltime_s / HOUR, tasks=1, nodes=nodes, account=None,
                     partition="workq", source="adopt", native_id=f"{ref[-4:]}.pbs01", state="running",
                     scheduler="pbs", walltime_s=walltime_s, rate=float(nodes), min_charge_h=None, deadline=None,
@@ -106,8 +106,8 @@ def test_a_job_the_meter_ended_on_its_bound_whose_steward_samples_now_is_live(tm
                     partition="cpu", walltime_s=HOUR, no_requeue=1, now=now - 3 * HOUR)
     led.update_job(ref, sched_state="RUNNING", meter_source="sacct", metered_at=now - 2.5 * HOUR,
                    live_seen_at=now - 2.5 * HOUR)
-    led.update_job(ref, state="ended", sched_state="ENDED", meter_source=jobs.RAN_OUT, ended_at=now - HOUR,
-                   reason=jobs.RAN_OUT_REASON)
+    led.update_job(ref, state="ended", sched_state="ENDED", meter_source=governance.RAN_OUT, ended_at=now - HOUR,
+                   reason=governance.RAN_OUT_REASON)
     _sampling(led, ref, now)
     p = telemetry.timeline(led, now, minutes=180)
     h = _by(p, ref)
@@ -172,7 +172,7 @@ def test_the_page_says_what_was_seen(tmp_path):
     ref = "job-00000000ad05"
     led.reserve_job(ENV, ref, session="s1", worst_case=2.0, nodes=1, rate=1.0, state="ended", native_id="7700001",
                     partition="cpu", walltime_s=HOUR, no_requeue=1, now=now - 3 * HOUR)
-    led.update_job(ref, sched_state="ENDED", meter_source=jobs.RAN_OUT, metered_at=now - 2.5 * HOUR,
+    led.update_job(ref, sched_state="ENDED", meter_source=governance.RAN_OUT, metered_at=now - 2.5 * HOUR,
                    live_seen_at=now - 2.5 * HOUR, ended_at=now - HOUR)
     _sampling(led, ref, now)
     p = telemetry.timeline(led, now, minutes=180)

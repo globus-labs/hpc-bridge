@@ -183,7 +183,7 @@ async def test_the_envelope_ceiling_holds_across_two_spellings_of_one_pin(world,
     """Review round 3 (N6): HPC_BRIDGE_ENVELOPE_MAX caps the caps of every open envelope per facility. A server pinned by
     the machine's id holds one of 6 under a ceiling of 10; one pinned by its subject asked for 8 and got it (14 open),
     and could not see the first one's envelope at all."""
-    from hpc_bridge import context, jobs
+    from hpc_bridge import context, governance
     from tests.test_batch_phase2a import _confirmed, _new_session, _submit
 
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "10")
@@ -196,7 +196,7 @@ async def test_the_envelope_ceiling_holds_across_two_spellings_of_one_pin(world,
     second.machine, second.facility.name, second.pinned_machine = None, "anvil", "anvil"
     out = await _submit(second, command="sleep 61", account="hpcb", envelope={"cap": 8}, confirm_spend=True)
     assert out.phase not in ("queued", "running"), out
-    assert sum(float(e["cap"]) for e in jobs._ledger(second).envelopes(states=("open",))) <= 10
+    assert sum(float(e["cap"]) for e in governance._ledger(second).envelopes(states=("open",))) <= 10
     assert context.facility_key(second) == context.facility_key(first) == "anvil"
 
 
@@ -218,7 +218,7 @@ async def test_a_pin_rewrites_nothing_another_server_recorded(monkeypatch):
     same state dir, then found its own envelope no more, and its ceiling summed past HPC_BRIDGE_ENVELOPE_MAX. Nothing is
     rewritten: new records are keyed by the catalog id, and read by it alone (the user's word: older records under
     another spelling are not this version's concern)."""
-    from hpc_bridge import context, jobs, ledger
+    from hpc_bridge import context, governance, ledger
 
     led = ledger.Ledger.open()
     led.add_envelope("env-old", facility="glabs-gc", account="hpcb", unit="node-hours", cap=6.0,
@@ -227,7 +227,7 @@ async def test_a_pin_rewrites_nothing_another_server_recorded(monkeypatch):
     led.close()
     _globus1_pin(monkeypatch)
     async with server.lifespan(server.mcp) as app:
-        led = jobs._ledger(app)
+        led = governance._ledger(app)
         assert context.facility_key(app) == "globus1"
         assert [e["id"] for e in led.envelopes(facility="glabs-gc")] == ["env-old"]        # still the older server's
         assert [h["token"] for h in led.hands(facility="glabs-gc")] == ["tok-old"]
@@ -545,7 +545,7 @@ async def test_a_cold_stop_reaches_this_versions_records_by_the_catalog_id(monke
     """N3 (R6F, R6F2): the block record named the pin's spelling (`app.machine or pin`) and the cold stop's context was
     keyed by it, while envelopes, hand submits and jobs are keyed by the catalog id: that stop missed the session's
     open hand submits, told the agent to connect to the facility it was reaching, and jobs="cancel" cancelled none."""
-    from hpc_bridge import binding, context, earlier, jobs
+    from hpc_bridge import binding, context, earlier, sched_jobs
     from hpc_bridge.ledger import Owner
     from tests.fakes import fake_entry
 
@@ -565,7 +565,7 @@ async def test_a_cold_stop_reaches_this_versions_records_by_the_catalog_id(monke
                                cap=10.0, deadline=time.time() + 3600, approved_by="user", owner=Owner.here())
         led.reserve_job(env, "job-n3", session=app.session_token, worst_case=1.0, native_id="777", state="running",
                         ignore_owner=True)
-        words = jobs._jobs_words(t.scratch, [led.job("job-n3")])
+        words = sched_jobs._jobs_words(t.scratch, [led.job("job-n3")])
         assert "777" in words and "connect_facility to it" not in words, words
     finally:
         if t.scratch is not None:

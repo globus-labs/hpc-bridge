@@ -387,14 +387,14 @@ async def test_a_hand_submitted_job_with_no_limit_stays_listed_on_another_facili
     """Merge item 6: BEFORE, such a job carried the envelope's deadline, and a stop bound to another facility dropped it
     from what can still bill once that deadline and its held walltime had passed — as if Slurm had enforced a deadline
     it never carried. AFTER it carries none (the truth) and stays listed until a read shows it ended."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel, sched_jobs
 
     _eid, row, _out = await _hand_unlimited(world, monkeypatch, "drain")
     assert row["deadline"] is None and not row["unheld"], row
-    real_now = jobs._now
-    monkeypatch.setattr(jobs, "_now", lambda: real_now() + 2 * 3600 + float(row["walltime_s"]) + 60)
+    real_now = sched_channel._now
+    monkeypatch.setattr(sched_channel, "_now", lambda: real_now() + 2 * 3600 + float(row["walltime_s"]) + 60)
     world.app.machine = "otherhpc"
-    listed = [j["native_id"] for j in await jobs.billing_jobs(world.app)]
+    listed = [j["native_id"] for j in await sched_jobs.billing_jobs(world.app)]
     assert row["native_id"] in listed, listed
     _ = time
 
@@ -403,17 +403,17 @@ async def test_under_drain_a_hand_submitted_job_with_no_limit_is_never_called_bo
     """Merge item 6: with at_deadline "drain" nothing ends such a job, so no answer calls its figure "at most": the
     adoption says it is counted only to the envelope's deadline and is no bound past it, and the stop's question names
     it as having no time limit of its own. It is never cancelled by hpc-bridge (D2): the user's job runs on."""
-    from hpc_bridge import jobs
+    from hpc_bridge import governance, sched_channel, sched_jobs
 
     eid, row, out = await _hand_unlimited(world, monkeypatch, "drain")
     notice = out.notice or ""
     assert "no bound after it" in notice and f"at most {row['worst_case']:g}" not in notice, notice
     assert "a drain does not end it" in notice, notice
-    st = jobs.stop_question(world.app, await jobs.billing_jobs(world.app))
+    st = sched_jobs.stop_question(world.app, await sched_jobs.billing_jobs(world.app))
     assert "no time limit of its own" in (st.notice or ""), st.notice
-    real_now = jobs._now
-    monkeypatch.setattr(jobs, "_now", lambda: real_now() + 2 * 3600 + 60)
-    await jobs.tick(world.app, envelope_ids=[eid])                  # the deadline passes: a drain ends nothing
+    real_now = sched_channel._now
+    monkeypatch.setattr(sched_channel, "_now", lambda: real_now() + 2 * 3600 + 60)
+    await governance.tick(world.app, envelope_ids=[eid])                  # the deadline passes: a drain ends nothing
     assert world.sched.job(row["native_id"])["state"] != "CANCELLED", world.sched.calls("scancel")
 
 
@@ -421,15 +421,15 @@ async def test_an_envelope_held_past_its_cap_counts_what_it_holds_against_the_ce
     """Merge item 6: a hand submit's jobs are reserved even past the cap (and one with no time limit bills on past a
     drain's deadline), so an envelope can hold more than its cap. BEFORE, HPC_BRIDGE_ENVELOPE_MAX summed caps alone,
     and the excess was room another session could open; AFTER an envelope counts its cap or what it holds, if more."""
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})   # holds 4.2 (1 h + 3 min)
     eid = out.envelope.envelope_id
     world.app.ledger.reserve_job(eid, "job-0000000000ad", session="s", worst_case=25.8, source="adopt",
                                  ignore_owner=True)                       # held past its cap of 10: 30
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "35")
-    assert jobs._over_ceiling(world.app, [""], "billing units", 10.0) is not None   # 30 + 10 > 35 (caps alone: 20)
-    assert jobs._over_ceiling(world.app, [""], "billing units", 5.0) is None
+    assert governance._over_ceiling(world.app, [""], "billing units", 10.0) is not None   # 30 + 10 > 35 (caps alone: 20)
+    assert governance._over_ceiling(world.app, [""], "billing units", 5.0) is None
 
 
 async def test_a_draining_envelope_counts_what_it_holds_against_the_ceiling_never_its_dead_headroom(
@@ -438,7 +438,7 @@ async def test_a_draining_envelope_counts_what_it_holds_against_the_ceiling_neve
     never spent — against HPC_BRIDGE_ENVELOPE_MAX it counts what it holds, in the proposal's check and in the
     transaction's own; an open or exhausted one still counts its cap, and a stored cap that is not a finite number
     still fails closed. Red on c6fdee72: it counted its whole cap, and refused budgets that fit."""
-    from hpc_bridge import batch, jobs
+    from hpc_bridge import batch, governance, sched_channel
     from hpc_bridge.ledger import EnvelopeCeiling
 
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 30})   # holds 4.2 (1 h + 3 min)
@@ -446,20 +446,20 @@ async def test_a_draining_envelope_counts_what_it_holds_against_the_ceiling_neve
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "35")
 
     def opens(new: str, cap: float) -> str:
-        return led.add_envelope(new, facility=jobs.facility_key(world.app), account=None, unit="billing units",
+        return led.add_envelope(new, facility=sched_channel.facility_key(world.app), account=None, unit="billing units",
                                 cap=cap, deadline=time.time() + 3600, approved_by="another",
                                 owner=batch.owner_of(world.app), ceiling=35.0)
 
     for state in ("open", "exhausted"):                                            # its cap: 30 + 10 > 35
         led.update_envelope(eid, state=state)
         assert led.ceiling_share(led.envelope(eid)) == 30.0, state
-        assert jobs._over_ceiling(world.app, [""], "billing units", 10.0) is not None, state
+        assert governance._over_ceiling(world.app, [""], "billing units", 10.0) is not None, state
         with pytest.raises(EnvelopeCeiling):
             opens("env-0000000000a1", 10.0)
     led.update_envelope(eid, state="draining")                                     # what it holds: 4.2 + 10 <= 35
     assert led.ceiling_share(led.envelope(eid)) == pytest.approx(4.2)
-    assert jobs._over_ceiling(world.app, [""], "billing units", 10.0) is None
-    assert jobs._over_ceiling(world.app, [""], "billing units", 31.0) is not None  # 4.2 + 31 > 35: its hold counts
+    assert governance._over_ceiling(world.app, [""], "billing units", 10.0) is None
+    assert governance._over_ceiling(world.app, [""], "billing units", 31.0) is not None  # 4.2 + 31 > 35: its hold counts
     with pytest.raises(EnvelopeCeiling):
         opens("env-0000000000a1", 31.0)
     led.update_envelope(eid, cap=float("inf"))
@@ -493,11 +493,11 @@ async def test_a_hand_submit_adopted_past_the_cap_never_reopens_an_envelope_drai
 
 
 async def test_under_abort_a_hand_submitted_job_with_no_limit_is_ended_at_the_deadline(world, monkeypatch):
-    from hpc_bridge import jobs
+    from hpc_bridge import governance, sched_channel
 
     eid, row, out = await _hand_unlimited(world, monkeypatch, "abort")
     assert "cancels it" in (out.notice or ""), out.notice
-    real_now = jobs._now
-    monkeypatch.setattr(jobs, "_now", lambda: real_now() + 2 * 3600 + 60)
-    await jobs.tick(world.app, envelope_ids=[eid])
+    real_now = sched_channel._now
+    monkeypatch.setattr(sched_channel, "_now", lambda: real_now() + 2 * 3600 + 60)
+    await governance.tick(world.app, envelope_ids=[eid])
     assert world.sched.job(row["native_id"])["state"] == "CANCELLED", world.sched.calls("scancel")

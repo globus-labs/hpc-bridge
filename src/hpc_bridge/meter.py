@@ -584,8 +584,8 @@ class Reading:
     # a job of one task running at the read: how long its current run has run by the scheduler (`ran_s`: Slurm's
     # elapsed; PBS's the larger of its used walltime and the time since its stime on qstat's own clock, where the read
     # shows its times true — `SchedView.verified`) and the run time this reading charged (`counted_s`: its elapsed —
-    # PBS's used walltime lags its stime by minutes). None otherwise. jobs.record_reading keeps them as the row's start
-    # (meter.billed's clock, D4)
+    # PBS's used walltime lags its stime by minutes). None otherwise. governance.record_reading keeps them as the
+    # row's start (meter.billed's clock, D4)
     ran_s: float | None = None
     counted_s: float | None = None
 
@@ -710,7 +710,7 @@ SCHEDULER = "scheduler"
 CLOCK = "clock"
 WORST_CASE = "worst_case"
 # the `meter_source` of a reservation charged its whole worst case at its close, never read (a campaign's: pool.py; a
-# block's whose job was never read: jobs.close_admission)
+# block's whose job was never read: governance.close_admission)
 RESERVATION = "reservation"
 
 
@@ -744,7 +744,7 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
         return Billed(charged, WORST_CASE, final=True)
     read_at = float(j["metered_at"]) if j.get("metered_at") else None
     reading = charged if read_at is not None else None   # the accounting's figure as last read (a later unread
-    if j.get("state") not in JOB_LIVE:                   # reading keeps it: jobs.record_reading)
+    if j.get("state") not in JOB_LIVE:                   # reading keeps it: governance.record_reading)
         if reading is None:   # ended with no reading (its cancel's listing, the walltime bound): not known
             return Billed(None, WORST_CASE)
         return Billed(reading, SCHEDULER, read_at, reading, final=float(j.get("committed") or 0.0) <= 1e-9)
@@ -766,8 +766,8 @@ def _clock(j: Mapping[str, Any], now: float, *, start: float | None, start_read:
     (`billed_s`), never above what the row holds (`job_hold`):
     - a swarm's job: its rate × the time since the `start` its own look read;
     - a job of one task the accounting last read running: from the start that reading reported (`run_started_at`, with
-      the run time it charged, `run_counted_s`: jobs.record_reading) — what it charged plus its rate × the run time it
-      had not counted (PBS's used walltime lags its stime) and the whole minutes since the reading;
+      the run time it charged, `run_counted_s`: governance.record_reading) — what it charged plus its rate × the run
+      time it had not counted (PBS's used walltime lags its stime) and the whole minutes since the reading;
     - an array, or a row read with no start: what it charged then plus its rate × the tasks running then × the whole
       minutes since (over, never under: a job still inside its queue's minimum bills no more until it passes it)."""
     rate = float(j.get("rate") or 0.0)
@@ -783,8 +783,8 @@ def _clock(j: Mapping[str, Any], now: float, *, start: float | None, start_read:
         tasks = max(1, int(j.get("tasks") or 1))
         started, counted = j.get("run_started_at"), j.get("run_counted_s")
         if tasks == 1 and started is not None and counted is not None:
-            # from the start the scheduler reported (the reading that read it running: jobs.record_reading), to its
-            # walltime: what the reading charged plus the run time it had not counted — PBS's used walltime lags its
+            # from the start the scheduler reported (the reading that read it running: governance.record_reading), to
+            # its walltime: what the reading charged plus the run time it had not counted — PBS's used walltime lags its
             # stime by minutes (the Aurora S2 gap) — and, past the reading, the whole minutes since (within the minute
             # a reading was taken it stands, so an answer read again at once says the same figure)
             ran = (read_at - float(started)) + (max(0.0, now - read_at) // 60) * 60
@@ -823,11 +823,11 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
     """Every job in the tick that is not a ledger job's and not one the user excluded (both matched by base id, however
     the id was written: `base_id`), on one of the envelope's accounts when the row says one: what it charged and can
     still charge per hour, and in what `unit` — its own billing where the scheduler states one, else `rate_of`
-    (jobs.held_rate: the one rate rule; PBS states none). What it can still charge runs to its time limit and the charge
-    allowance past it (`resources.CHARGE_ALLOWANCE_S`), as a ledger job's does. A job with no time limit (UNLIMITED)
-    holds the whole time left to `horizon_s` (the envelope's deadline), and the allowance, never nothing; an array's
-    pending tasks — in squeue only — count too, and an array no task of which has started (no sacct row at all) is
-    counted from squeue's limit and CPUs (review r2).
+    (sched_channel.held_rate: the one rate rule; PBS states none). What it can still charge runs to its time limit and
+    the charge allowance past it (`resources.CHARGE_ALLOWANCE_S`), as a ledger job's does. A job with no time limit
+    (UNLIMITED) holds the whole time left to `horizon_s` (the envelope's deadline), and the allowance, never nothing; an
+    array's pending tasks — in squeue only — count too, and an array no task of which has started (no sacct row at all)
+    is counted from squeue's limit and CPUs (review r2).
 
     `since`: the envelope's open on the scheduler's clock, less a margin (`window`; None: no window). Only what
     may have run while it was open counts: a run (a job, a task, a requeued run) the scheduler says ended before

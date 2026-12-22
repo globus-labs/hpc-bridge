@@ -21,8 +21,7 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, config, server, swarm_sched, warmth
-from hpc_bridge import jobs as jobmode
+from hpc_bridge import batch, config, sched_channel, sched_jobs, server, swarm_sched, warmth
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import EndpointStatus, ShellOutcome
@@ -80,7 +79,7 @@ def _then(monkeypatch, mod, name: str, after) -> None:
 async def test_red_n1_a_teardown_not_done_tears_nothing_down(world, monkeypatch):  # noqa: F811
     app = world.app
     _running(world)
-    _then(monkeypatch, jobmode, "cancel_for_stop", lambda a: _a_swarm(a, CAMP_EID, coordinator="someone-else"))
+    _then(monkeypatch, sched_jobs, "cancel_for_stop", lambda a: _a_swarm(a, CAMP_EID, coordinator="someone-else"))
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel", agent=Agent(id="coord"))
     assert claimed == [] and "TEARDOWN NOT DONE" in st.notice, (claimed, st.notice)
@@ -93,7 +92,7 @@ async def test_red_n2_a_rebind_during_the_cancel_aborts_nothing_of_the_new_endpo
     c, _b = await _with_rows(world, 4)                        # a campaign on CAMP_EID
     _running(world)
     app.state.endpoint_id = OTHER                             # the teardown is asked of OTHER (no campaign there)
-    _then(monkeypatch, jobmode, "cancel_for_stop", lambda a: setattr(a.state, "endpoint_id", CAMP_EID))
+    _then(monkeypatch, sched_jobs, "cancel_for_stop", lambda a: setattr(a.state, "endpoint_id", CAMP_EID))
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel", campaigns="cancel")
     assert Ledger.open().campaign(c.campaign_id)["state"] not in ("aborting", "closed"), "aborted unasked"
@@ -103,7 +102,7 @@ async def test_red_n2_a_rebind_during_the_cancel_aborts_nothing_of_the_new_endpo
 async def test_red_n2b_a_rebind_before_the_cancel_sends_no_cancel(world, monkeypatch):  # noqa: F811
     app = world.app
     native = _running(world)
-    _then(monkeypatch, jobmode, "reconcile_pending", lambda a: setattr(a.state, "endpoint_id", OTHER))
+    _then(monkeypatch, sched_jobs, "reconcile_pending", lambda a: setattr(a.state, "endpoint_id", OTHER))
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert not _cancelled(world, native), world.sched.calls("scancel")     # the cancel of what was asked never rode
@@ -113,7 +112,7 @@ async def test_red_n2b_a_rebind_before_the_cancel_sends_no_cancel(world, monkeyp
 async def test_red_n2d_a_rebind_during_the_cancels_read_sends_no_cancel(world, monkeypatch):  # noqa: F811
     app = world.app
     native = _running(world)
-    real = jobmode.billing_jobs
+    real = sched_jobs.billing_jobs
 
     async def read_then_rebind(a, **kw):
         out = await real(a, **kw)
@@ -121,7 +120,7 @@ async def test_red_n2d_a_rebind_during_the_cancels_read_sends_no_cancel(world, m
             a.state.endpoint_id = OTHER
         return out
 
-    monkeypatch.setattr(jobmode, "billing_jobs", read_then_rebind)
+    monkeypatch.setattr(sched_jobs, "billing_jobs", read_then_rebind)
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert not _cancelled(world, native) and claimed == [], world.sched.calls("scancel")
@@ -132,14 +131,14 @@ async def test_red_n2d_a_rebind_during_the_cancels_read_sends_no_cancel(world, m
 
 def _answers(monkeypatch, said: str) -> None:
     """The login channel answers the cancel with `said` (the scheduler's words, as _scancel prints them)."""
-    real = jobmode._login
+    real = sched_channel._login
 
     async def login(ap, cmd):
         if "scancel" in cmd or "qdel" in cmd:
             return ShellOutcome(phase="complete", exit_code=0, block_state="warm", stdout=said)
         return await real(ap, cmd)
 
-    monkeypatch.setattr(jobmode, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     monkeypatch.setattr(server, "JOBS_GONE_S", 1.0)
     monkeypatch.setattr(server, "JOBS_GONE_POLL_S", 0.2)
 
@@ -188,19 +187,19 @@ async def test_pin_n3c_an_answer_no_id_owns_fails_every_id(world, monkeypatch): 
 async def test_red_n3d_qdel_answers_are_read_id_by_id(world, monkeypatch):  # noqa: F811
     from hpc_bridge.sched_adapter import PBS
 
-    monkeypatch.setattr(jobmode, "scheduler_of", lambda a: "pbs")   # the listing's scheduler
-    monkeypatch.setattr(jobmode, "sched_of", lambda a: PBS)          # the cancel's
+    monkeypatch.setattr(sched_channel, "scheduler_of", lambda a: "pbs")   # the listing's scheduler
+    monkeypatch.setattr(sched_channel, "sched_of", lambda a: PBS)          # the cancel's
     _answers(monkeypatch, "HPCB_CAN_RC=1\nHPCB_CAN_SAID qdel: Unknown Job Id 1001.pbs\nHPCB_CAN_SAID qdel: Unauthorized "
                           "Request  1002.pbs\nHPCB_CANCEL_END\n")
-    answer = jobmode._login
+    answer = sched_channel._login
     sent: list[str] = []
 
     async def login(ap, cmd):
         sent.append(cmd)
         return await answer(ap, cmd)
 
-    monkeypatch.setattr(jobmode, "_login", login)
-    said = await jobmode._scancel(world.app, ["1001.pbs", "1002.pbs"])
+    monkeypatch.setattr(sched_channel, "_login", login)
+    said = await sched_channel._scancel(world.app, ["1001.pbs", "1002.pbs"])
     assert len(sent) == 1 and "__hb_bound qdel 1001.pbs 1002.pbs" in sent[0] and "scancel" not in sent[0], sent
     assert "Unauthorized" in said.failed.get("1002.pbs", ""), said
     assert "Unauthorized" not in said.failed.get("1001.pbs", ""), said
@@ -220,9 +219,9 @@ async def test_red_n4_a_refused_cancel_names_the_warm_block(world, monkeypatch):
     _running(world)
 
     async def boom(ap, natives, **kw):
-        return jobmode.Cancelled(failed=dict.fromkeys(natives, "x"), error="RuntimeError: login dropped")
+        return sched_channel.Cancelled(failed=dict.fromkeys(natives, "x"), error="RuntimeError: login dropped")
 
-    monkeypatch.setattr(jobmode, "_scancel", boom)
+    monkeypatch.setattr(sched_channel, "_scancel", boom)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert "TEARDOWN NOT DONE" in st.notice and (st.block_state, st.block_job_id) == ("warm", "777"), st
 
@@ -231,7 +230,7 @@ async def test_red_n4b_late_work_refusal_names_the_warm_block(world, monkeypatch
     app = world.app
     _warm(app)
     _running(world)
-    _then(monkeypatch, jobmode, "cancel_for_stop", lambda a: _a_swarm(a, CAMP_EID, coordinator="someone-else"))
+    _then(monkeypatch, sched_jobs, "cancel_for_stop", lambda a: _a_swarm(a, CAMP_EID, coordinator="someone-else"))
     _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel", agent=Agent(id="coord"))
     assert "TEARDOWN NOT DONE" in st.notice and (st.block_state, st.block_job_id) == ("warm", "777"), st
@@ -394,7 +393,7 @@ async def test_red_budget_the_stops_ask_reads_within_its_one_budget(world, monke
         await asyncio.sleep(60)
         return []
 
-    monkeypatch.setattr(jobmode, "hand_results", hung)
+    monkeypatch.setattr(sched_jobs, "hand_results", hung)
     t0 = time.monotonic()
     await server._stop_endpoint(world.app)
     assert time.monotonic() - t0 < 10.0, f"the ask read for {time.monotonic() - t0:.0f} s"
@@ -406,7 +405,7 @@ async def test_pin_a_rebind_refusal_says_what_the_teardown_did(world, monkeypatc
     """The jobs cancel went, then the session was re-bound: the refusal names the cancel (never "Nothing was done")."""
     app = world.app
     native = _running(world)
-    _then(monkeypatch, jobmode, "cancel_for_stop", lambda a: setattr(a.state, "endpoint_id", OTHER))
+    _then(monkeypatch, sched_jobs, "cancel_for_stop", lambda a: setattr(a.state, "endpoint_id", OTHER))
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert claimed == [] and "TEARDOWN NOT DONE" in st.notice and JID in st.notice, st.notice
@@ -420,7 +419,7 @@ async def test_red_n2c_a_rebind_between_the_swarms_and_the_jobs_cancels_no_job(w
     ended = _swarm_ends(monkeypatch)
     _then(monkeypatch, server, "_swarms_for_stop", lambda a: setattr(a.state, "endpoint_id", OTHER))
     adopted: list[str | None] = []
-    _then(monkeypatch, jobmode, "reconcile_pending", lambda a: adopted.append(a.state.endpoint_id))
+    _then(monkeypatch, sched_jobs, "reconcile_pending", lambda a: adopted.append(a.state.endpoint_id))
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel", swarms="cancel", agent=Agent(id="coord"))
     assert ended == [sid] and not _cancelled(world, native), world.sched.calls("scancel")

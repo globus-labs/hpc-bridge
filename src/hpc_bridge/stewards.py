@@ -1961,10 +1961,10 @@ def _tied(e: Evidence, ended_as: str | None, exit_code: int | None, ended_at: fl
     """Is this steward's `exit` or `ending` the end of the run the scheduler says ended? The ledger holds no start time
     of the scheduler's current run, so the tie is read from the end itself, and both must hold:
     - WHEN: the event's time (the steward's own clock) is within TIE_WINDOW_S before the job row's `ended_at` (our
-      clock when the end was first read, jobs.record_reading: at or after the real end), or at most TIE_SKEW_S after
-      it (two clocks). A requeued job's earlier run's end, hours before, never ties (review round 3: run 1 preempted
-      on a001, run 2 with no steward cancelled now, read as "cancelled … on a001"). An end first read long after it
-      happened (no status for hours) does not tie either: said neutrally — the safe direction;
+      clock when the end was first read, governance.record_reading: at or after the real end), or at most TIE_SKEW_S
+      after it (two clocks). A requeued job's earlier run's end, hours before, never ties (review round 3: run 1
+      preempted on a001, run 2 with no steward cancelled now, read as "cancelled … on a001"). An end first read long
+      after it happened (no status for hours) does not tie either: said neutrally — the safe direction;
     - WHAT: an `exit` whose code is the scheduler's exit code; an `ending` whose reason is the scheduler's end
       (walltime: TIMEOUT; a SIGTERM before it, or its own cancel: CANCELLED); `script_exited` whatever the end.
     Anything else — a requeued job whose later run had no steward, a reading that lags, an `exit` rc 143 beside a

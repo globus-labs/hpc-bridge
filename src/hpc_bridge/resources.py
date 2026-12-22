@@ -982,7 +982,7 @@ def node_hours(shape: PartitionShape | None, scheduler: str) -> bool:
 
 def rate_of(size: Size, shape: PartitionShape | None, scheduler: str) -> tuple[float, str, str] | None:
     """THE rate rule — a job's task and a pool's block are each costed by it, and the meter counts
-    by it (jobs.node_hours): (the billing an hour, its unit, how it is reached).
+    by it (node_hours): (the billing an hour, its unit, how it is reached).
     1. The partition's charge weights, where they are known (`charge`), in billing units — read exactly: `charge`
        rounds its own figure to cents, which on a rate could read below the bill. Where the weights are known but an
        amount one weighs is not (a slice's memory on a partition that bills memory), the most it can be: a whole

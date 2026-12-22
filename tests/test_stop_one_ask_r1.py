@@ -20,12 +20,11 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, server
-from hpc_bridge import jobs as jobmode
+from hpc_bridge import batch, sched_channel, sched_jobs, server
 from hpc_bridge.agents import Agent
-from hpc_bridge.jobs import HandResult
 from hpc_bridge.ledger import EnvelopeClosed, Ledger
 from hpc_bridge.models import EndpointStatus
+from hpc_bridge.sched_jobs import HandResult
 from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _with_rows, world  # noqa: F401 - `world` is the fixture
 from tests.test_campaign_phase3b import _opened, _polaris
@@ -56,7 +55,7 @@ async def _torn(app):
 
 def _flaky(monkeypatch) -> None:
     """The ask's first Jobs-mode read times out (a slow login channel); every later read is the real one."""
-    real = jobmode.hand_results
+    real = sched_jobs.hand_results
     n = {"calls": 0}
 
     async def flaky(app, **kw):
@@ -65,7 +64,7 @@ def _flaky(monkeypatch) -> None:
             raise TimeoutError
         return await real(app, **kw)
 
-    monkeypatch.setattr(jobmode, "hand_results", flaky)
+    monkeypatch.setattr(sched_jobs, "hand_results", flaky)
 
 
 async def _asked_nothing(*_a, **_k):
@@ -89,7 +88,7 @@ async def _open_hand(monkeypatch):
     fac = _Slurm()
     s1, _n = await _session_1(monkeypatch, fac)
     env = _an_envelope(s1, EID)
-    Ledger.open().add_hand("hand-0123", envelope_id=env, facility=jobmode.facility_key(s1),
+    Ledger.open().add_hand("hand-0123", envelope_id=env, facility=sched_channel.facility_key(s1),
                            session=s1.session_token, mark_path="/nonexistent/mark")
     monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
@@ -177,14 +176,14 @@ async def test_red_3_a_teardown_whose_cancel_does_not_reach_the_scheduler_tears_
     app = world.app
     native = world.sched.add_job(state="RUNNING", name=f"hpcb-{JID}")
     jid = _a_job(app, _an_envelope(app, CAMP_EID), native)
-    real = jobmode._login
+    real = sched_channel._login
 
     async def login(a, cmd):
         if "scancel" in cmd:
             raise RuntimeError("the login channel dropped")
         return await real(a, cmd)
 
-    monkeypatch.setattr(jobmode, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert claimed == [] and app.state.endpoint_id == CAMP_EID, claimed
@@ -201,7 +200,7 @@ async def test_red_3_m8_a_cancel_that_raises_is_never_said_done(world, monkeypat
     async def boom(a, rows):
         raise RuntimeError("scheduler unreachable")
 
-    monkeypatch.setattr(jobmode, "cancel_for_stop", boom)
+    monkeypatch.setattr(sched_jobs, "cancel_for_stop", boom)
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert claimed == [] and st.status == "up" and st.spend_stopped is False, (claimed, st)
@@ -295,14 +294,14 @@ async def test_red_4_a_rebind_during_the_teardowns_cancel_claims_nothing(world, 
     app = world.app
     native = world.sched.add_job(state="RUNNING", name=f"hpcb-{JID}")
     _a_job(app, _an_envelope(app, CAMP_EID), native)
-    real = jobmode.cancel_for_stop
+    real = sched_jobs.cancel_for_stop
 
     async def cancel_and_rebind(a, rows):
         out = await real(a, rows)
         a.state.endpoint_id = OTHER   # a parallel connect_facility bound another endpoint meanwhile
         return out
 
-    monkeypatch.setattr(jobmode, "cancel_for_stop", cancel_and_rebind)
+    monkeypatch.setattr(sched_jobs, "cancel_for_stop", cancel_and_rebind)
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert claimed == [], f"asked to tear down {CAMP_EID}, it claimed {claimed}"
@@ -366,7 +365,7 @@ async def test_pin_7_m6_the_stops_ask_asks_about_an_approved_command_still_runni
         adopted.append(adopt)
         return [({"token": "hand-0123", "envelope_id": "env-0123456789ab"}, HandResult(running=True))]
 
-    monkeypatch.setattr(jobmode, "hand_results", hands)
+    monkeypatch.setattr(sched_jobs, "hand_results", hands)
     st = await server._stop_endpoint(world.app)
     assert st.status == "needs_confirmation", st
     assert "an approved hand-submit command is still running" in st.notice, st.notice
@@ -395,7 +394,7 @@ async def test_pin_7_m5_a_teardown_cancel_adopts_what_a_hand_submit_left_then_ca
                                   native_id=native, state="running", ignore_owner=True, walltime_s=3600.0, rate=4.0)
         return [f"Adopted into envelope {env}: {native}."]
 
-    monkeypatch.setattr(jobmode, "reconcile_pending", reconcile)
+    monkeypatch.setattr(sched_jobs, "reconcile_pending", reconcile)
     monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert order == ["adopt"] and _cancelled(world, native), (order, world.sched.calls("scancel"))
@@ -407,7 +406,7 @@ async def test_pin_7_m4_a_teardown_cancel_admits_nothing_before_it_cancels(world
     env = _an_envelope(app, CAMP_EID)
     native = world.sched.add_job(state="RUNNING", name=f"hpcb-{JID}")
     _a_job(app, env, native)
-    real = jobmode.cancel_for_stop
+    real = sched_jobs.cancel_for_stop
     refused: list[bool] = []
 
     async def cancel(a, rows):
@@ -419,7 +418,7 @@ async def test_pin_7_m4_a_teardown_cancel_admits_nothing_before_it_cancels(world
             refused.append(True)
         return await real(a, rows)
 
-    monkeypatch.setattr(jobmode, "cancel_for_stop", cancel)
+    monkeypatch.setattr(sched_jobs, "cancel_for_stop", cancel)
     monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)
     await server._teardown_endpoint(app, jobs="cancel")
     assert refused == [True], refused

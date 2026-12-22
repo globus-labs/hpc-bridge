@@ -200,7 +200,7 @@ async def test_3_after_the_yes_an_offline_endpoint_is_brought_up_once_then_read(
 
 
 async def test_4_a_failed_ask_still_releases_that_endpoint_and_answers_unconfirmed(monkeypatch):
-    from hpc_bridge import jobs as jobmode
+    from hpc_bridge import sched_jobs
 
     fac = _Slurm()
     await _session_1(monkeypatch, fac)
@@ -209,7 +209,7 @@ async def test_4_a_failed_ask_still_releases_that_endpoint_and_answers_unconfirm
     async def slow(app, budget_s=20.0, adopt=True):
         raise TimeoutError
 
-    monkeypatch.setattr(jobmode, "hand_results", slow)
+    monkeypatch.setattr(sched_jobs, "hand_results", slow)
     log = _scripted_login(monkeypatch, releases=["released 40\n"])
     st = await _stop_endpoint(s2)
     assert [k for k, _c in log] == ["release"] and "released 40" in st.notice
@@ -220,7 +220,7 @@ async def test_4_a_failed_ask_still_releases_that_endpoint_and_answers_unconfirm
 
 
 async def test_5_a_cold_question_runs_no_other_stop_and_keeps_its_jobs(monkeypatch):
-    from hpc_bridge import jobs as jobmode
+    from hpc_bridge import sched_jobs
 
     fac = _Slurm()
     await _session_1(monkeypatch, fac)
@@ -239,10 +239,10 @@ async def test_5_a_cold_question_runs_no_other_stop_and_keeps_its_jobs(monkeypat
 
     asked = EndpointStatus(status="needs_confirmation", block_state="cold", notice="choose",
                            jobs=[JobInfo(job_id="job-1")])
-    monkeypatch.setattr(jobmode, "billing_jobs", live)
-    monkeypatch.setattr(jobmode, "hand_results", hands)
-    monkeypatch.setattr(jobmode, "cancellable", lambda a, rows: rows)   # the recorded facility's: a cancel reaches it
-    monkeypatch.setattr(jobmode, "stop_question", lambda a, rows, h, **kw: asked.model_copy())
+    monkeypatch.setattr(sched_jobs, "billing_jobs", live)
+    monkeypatch.setattr(sched_jobs, "hand_results", hands)
+    monkeypatch.setattr(sched_jobs, "cancellable", lambda a, rows: rows)   # the recorded facility's: a cancel reaches it
+    monkeypatch.setattr(sched_jobs, "stop_question", lambda a, rows, h, **kw: asked.model_copy())
     st = await _stop_endpoint(app)
     assert st.status == "needs_confirmation" and paused == [], "the question changed state (a batch paused)"
     assert [j.job_id for j in st.jobs] == ["job-1"]

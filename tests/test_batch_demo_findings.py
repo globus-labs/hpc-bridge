@@ -672,13 +672,13 @@ async def test_D_an_adopted_job_reports_no_exit_code_while_running_or_once_cance
 
 
 def test_D_a_ledger_row_an_earlier_build_wrote_shows_no_exit_code_for_a_live_job():
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
     row = {"id": "job-0000000000aa", "native_id": "42", "source": "adopt", "state": "running",
            "sched_state": "RUNNING", "exit_code": 0, "worst_case": 1.0, "charged": 0.1, "committed": 0.5,
            "meter_source": "sacct", "tasks": 1}
-    assert jobs.job_info(row).exit_code is None
-    assert jobs.job_info({**row, "state": "done", "sched_state": "COMPLETED"}).exit_code == 0
+    assert governance.job_info(row).exit_code is None
+    assert governance.job_info({**row, "state": "done", "sched_state": "COMPLETED"}).exit_code == 0
 
 
 # ---- E: an array's counts sum to its tasks ----------------------------------------------------------------------------
@@ -720,17 +720,17 @@ def test_E_a_requeued_jobs_earlier_run_is_no_task_of_its_own():
 
 async def test_F_what_still_bills_leaves_out_ended_jobs_with_nothing_committed(world):
     """Red before: a CANCELLED job of the user's was listed under "What still bills" with "+ 0"."""
-    from hpc_bridge import jobs, server
+    from hpc_bridge import governance, server
 
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
     eid = out.envelope.envelope_id
     stray = world.sched.add_job(name="bypass", state="RUNNING", elapsed=600, timelimit_min=60, billing=4)
     env = await server._status(world.app, eid)
-    assert stray in jobs._bills_note(env.envelope), env.notice
+    assert stray in governance._bills_note(env.envelope), env.notice
     world.sched.set(stray, state="CANCELLED", elapsed=900)
     world.sched.set(out.job.native_id, state="CANCELLED", elapsed=60)
     env = await server._status(world.app, eid)
-    assert jobs._bills_note(env.envelope) == "nothing", env.notice
+    assert governance._bills_note(env.envelope) == "nothing", env.notice
     assert "What still bills: nothing." in (env.notice or ""), env.notice
     assert env.envelope.spent >= 4 * 900 / 3600 - 1e-6, env.envelope              # what it billed is still counted
 
