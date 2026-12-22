@@ -755,7 +755,8 @@ def test_an_old_endpoints_relaunched_block_may_bill_to_its_walltime():
 async def test_the_ssh_stop_backstop_names_the_user_endpoints_exit(monkeypatch):
     """Red on main: "No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block ~10 min after
     its last task." (the cold release channel's backstop)."""
-    from hpc_bridge.context import Block, EndpointState, ShapeRuntime
+    from hpc_bridge.context import Block, ShapeRuntime
+    from hpc_bridge.lifecycle import EndpointState
     from hpc_bridge.server import _stop_endpoint
     from tests.support.runners import _FakeRunner, _Res
     from tests.support.sessions import _scripted_login

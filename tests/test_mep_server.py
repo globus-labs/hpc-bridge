@@ -571,7 +571,8 @@ async def test_account_is_applied_on_a_strict_schema_mep(monkeypatch):
     """The live miss: with `compute` filtered out of the runtime dict, ensure_endpoint_up(account=…) never
     applied the account and Anvil charged the default association."""
     from hpc_bridge import warmth
-    from hpc_bridge.context import AppCtx, EndpointState
+    from hpc_bridge.context import AppCtx
+    from hpc_bridge.lifecycle import EndpointState
     from hpc_bridge.profile import Profile
 
     fac = MEPFacility.from_entry(fake_mep_entry(account_required=True), client_factory=lambda: _Meta(ANVIL_SCHEMA))

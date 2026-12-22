@@ -486,7 +486,8 @@ async def test_bootstrap_persists_the_seeded_flag_even_without_a_routable_pin(tm
 
 async def test_teardown_tool_notice_reflects_the_report(monkeypatch):
     from hpc_bridge import server
-    from hpc_bridge.context import AppCtx, EndpointState, ShapeRuntime
+    from hpc_bridge.context import AppCtx, ShapeRuntime
+    from hpc_bridge.lifecycle import EndpointState
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.profile import Profile
     from tests.fakes import FakeFacility
