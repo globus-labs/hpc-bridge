@@ -29,11 +29,12 @@ def test_an_earlier_block_beside_this_one_and_beside_a_campaigns_pool():
         "block of this endpoint, both included. ")
     assert _earlier_beside_note([_earlier("40")], pool=True) == (
         "An earlier hpc-bridge session's block job 40 still bills on this endpoint, beside the blocks this campaign's "
-        "pool starts: stop_endpoint cancels every block of this endpoint (say it to the user with these terms). ")
+        "pool starts: stop_endpoint cancels it, and the pool's blocks too unless it keeps the campaign "
+        "(campaigns=\"keep\"); say it to the user with these terms. ")
     assert _earlier_beside_note([_earlier("40", "41")], pool=True) == (
         "An earlier hpc-bridge session's block jobs 40, 41 still bill on this endpoint, beside the blocks this "
-        "campaign's pool starts: stop_endpoint cancels every block of this endpoint (say it to the user with these "
-        "terms). ")
+        "campaign's pool starts: stop_endpoint cancels them, and the pool's blocks too unless it keeps the campaign "
+        "(campaigns=\"keep\"); say it to the user with these terms. ")
 
 
 def test_run_shells_spend_question_is_ensure_endpoint_ups_but_for_what_ran():

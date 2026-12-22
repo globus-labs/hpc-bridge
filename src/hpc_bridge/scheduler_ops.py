@@ -123,7 +123,7 @@ def _scoped_release_cmd(scheduler: str, eid: str, *, keep: Scope | None, only: S
     # the session's own block billed on). One that names nothing to look for cannot tell theirs from the session's.
     if only is not None:
         return (_scope_sh(eid, scope) + 'if [ -z "$(printf %s "$x" | tr -d " ")" ]; then '
-                'echo "release failed: the handoff\'s user endpoint could not be found"; else ' + run + "; fi")
+                'echo "release failed: the campaign\'s user endpoint could not be found"; else ' + run + "; fi")
     looks = any(UUID.fullmatch(u or "") for u in scope[0]) or (
         UUID.fullmatch(eid or "") is not None and any(block_number(b) is not None for b in scope[1]))
     return _scope_sh(eid, scope) + run if looks else f'echo "{SCOPE_UNTOLD}"'

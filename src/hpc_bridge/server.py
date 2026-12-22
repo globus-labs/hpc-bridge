@@ -3531,12 +3531,13 @@ _UNCONFIRMED: dict[str, str] = {
     "out_of_time": ("Spend is NOT confirmed stopped: the cancel did not finish within this call — the login node or "
                     "the scheduler is slow. Call stop_endpoint again in a little while to confirm.{backstop} The login "
                     "endpoint stays online for reuse."),
-    # the stop keeps a campaign's user endpoint it has no id or block request for: nothing was released
-    "scope_untold": ("Spend is NOT confirmed stopped: nothing was released — this stop keeps a campaign's user "
-                     "endpoint running that it has neither an id nor a block request for, so it cannot tell that user "
-                     "endpoint's blocks from the session's own, and a release could cancel the very pool it keeps. "
-                     "stop_endpoint(campaigns=\"cancel\") releases them all.{backstop} The login endpoint stays online "
-                     "for reuse."),
+    # the stop keeps a campaign's pool that nothing it knows can find on this endpoint (no user endpoint id recorded,
+    # and a block request it cannot look up here: scheduler_ops.SCOPE_UNTOLD): nothing was released
+    "scope_untold": ("Spend is NOT confirmed stopped: nothing was released — this stop keeps a campaign's pool "
+                     "running, and nothing it knows of that pool (no user endpoint id recorded, and a block request it "
+                     "cannot look up on this endpoint) tells the pool's blocks from the session's own, so a release "
+                     "could cancel the very pool it keeps. stop_endpoint(campaigns=\"cancel\") releases them all."
+                     "{backstop} The login endpoint stays online for reuse."),
     # a command of ours still out on an endpoint that reads offline: nothing was released (`_offline_with_commands`)
     "offline_commands": ("Spend is NOT confirmed stopped, and nothing was released: the login endpoint reads OFFLINE, "
                          "so no cancel can be dispatched through it, and {what} may still be running on a block "

@@ -4,8 +4,9 @@ decisions of 2026-12-03 and 2026-12-04, from the 2026-12 code review and its rev
 Off, the default: the server does not register the tools that start a batch, a job, a campaign or a swarm (run_batch,
 submit_job, open_campaign, open_swarm, assign_node), and run_shell takes neither a swarm's `node` nor an envelope's
 `confirm_spend` — a call that names one is refused, saying why. The tools that MANAGE reach work stay, so any session
-can see and end what bills: status, cancel, and the stop's and teardown's jobs= / campaigns= / swarms= answers. Reach work another session left open is named by connect_facility, stop_endpoint and
-teardown_endpoint, with those tools. On, every tool is as before.
+can see and end what bills: status, cancel, and the stop's and teardown's jobs= / campaigns= / swarms= answers. Reach
+work another session left open is named by connect_facility, stop_endpoint and teardown_endpoint, with those tools.
+On, every tool is as before.
 
 The unit tier's own `server.mcp` starts with reach on (conftest.py); these tests build servers of their own.
 """

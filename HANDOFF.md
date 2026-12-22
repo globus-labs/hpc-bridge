@@ -13,6 +13,8 @@ _Snapshot: 2026-12-21. `main` carries **plugin 0.1.39** (train #421). It brings 
 The move to Academy's next release, which drops the listen stopgap, is issue #274. Releases are tagged (annotated, on each release commit): **`v0.1.21`–`v0.1.38`**, and **`v0.1.39`** on this release's commit once it merges; before them, `v0.1.20-beta.1`. 0.1.32 carried facility routes (#305), the submit reading's fixes (#304), the swarm give-back (#302) and the deflaked unit tier (#303). The repository is **`globus-labs/hpc-bridge`**. Design rationale
 lives in `docs/hpc-bridge-vault/`; this file is the live state + how-to-run + gotchas on top._
 
+**Consolidation Stage 3 (PR 0b, #425; vault `Planned/Consolidation blueprint 2026-12.md`):** `export_handoff` is deleted (loam retired) with its `handoffs=` stop/teardown answer, `EndpointStatus.handoffs` and the three handoff scenarios — 20 tools with `HPC_BRIDGE_REACH=1`, 15 without; the `export_handoff` mentions further down are history.
+
 ## TL;DR
 
 **A stranger with zero configuration can drive hpc-bridge end to end:** `list_facilities` reads the public registry

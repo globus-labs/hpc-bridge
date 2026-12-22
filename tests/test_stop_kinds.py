@@ -639,3 +639,74 @@ async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(
     st = await server._teardown_endpoint(s1, jobs="keep", agent=Agent(id="coord"))
     assert order and order[0] == "claim" and "read" in order, order
     assert [j.job_id for j in st.jobs] == [JID] and st.status == "draining", st
+
+
+# ---- G. a campaign on the endpoint: the stop asks, and a keep never releases its pool (PR #425's review) -------------
+#
+# The endpoint handoff's cold-stop tests (deleted with it in consolidation Stage 3) were the only end-to-end pins that a
+# stop with nothing bound gives a recorded endpoint the bound stop's question and keep scope. These pin the same for a
+# campaign: asked first, nothing released; kept, the release is scoped around its pool — here the world's endpoint id
+# is not a UUID, so nothing can tell the pool's blocks from the session's (scheduler_ops.SCOPE_UNTOLD) and nothing is
+# released, never `down`.
+
+CID = "camp-0123456789ab"
+
+
+def _a_campaign(app, eid: str, token: int = 4343) -> str:
+    """A campaign of endpoint `eid` that can still bill (open), as the ledger holds one another session opened."""
+    led = batch.ledger_of(app)
+    led.add_campaign(CID, facility="mine", endpoint_id=eid, scheduler="slurm", session="gone",
+                     owner=batch.owner_of(app), uec={"partition": "main", "hpcb_pool": token}, uec_hash="h",
+                     pool={"max_blocks": 2}, terms={}, task_walltime_s=60.0, walltime_s=3600.0, max_blocks=2, nodes=1,
+                     workers_per_node=None, drain_period_s=60.0, max_idletime_s=120.0, deadline=time.time() + 3600,
+                     at_deadline="drain", envelope_id=None, job_id=None, block_request=token)
+    return CID
+
+
+def _scoped_login(monkeypatch) -> list[str]:
+    """The login channel: a scope that cannot be told apart answers its own refusal, a release `released 40`."""
+    sent: list[str] = []
+
+    async def run(a, command, session_id="default", shape="compute"):
+        sent.append(command)
+        if command.startswith('echo "release failed: nothing tells'):
+            out = command[len('echo "'):-1] + "\n"
+        elif "scancel" in command or "squeue" in command:
+            out = "released 40\n"
+        else:
+            out = ""
+        return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
+
+    monkeypatch.setattr(server, "_run_shell", run)
+    return sent
+
+
+async def test_g_a_cold_stop_asks_about_a_campaign_then_keeps_its_pool(monkeypatch):
+    fac = _Slurm()
+    await _session_1(monkeypatch, fac)                       # an earlier server's block (job 40) on EID
+    s2 = _server(monkeypatch, fac, bound=False)              # nothing bound
+    _a_campaign(s2, EID)
+    sent = _scoped_login(monkeypatch)
+    ask = await server._stop_endpoint(s2, agent=Agent(id="coord"))
+    assert ask.status == "needs_confirmation" and CID in (ask.notice or ""), ask
+    assert "campaigns=" in (ask.notice or "") and "handoff" not in (ask.notice or "").lower(), ask.notice
+    assert not [c for c in sent if "scancel" in c], sent      # asked: nothing released
+    assert len(_open(EID)) == 1
+    kept = await server._stop_endpoint(s2, campaigns="keep", agent=Agent(id="coord"))
+    assert kept.status == "draining" and kept.spend_stopped is not True, kept
+    assert CID in kept.notice and "handoff" not in kept.notice.lower(), kept.notice
+    assert any(c.startswith('echo "release failed: nothing tells') for c in sent), sent   # never an unscoped release
+    assert not [c for c in sent if "scancel" in c], sent
+    assert "nothing was released" in kept.notice and 'stop_endpoint(campaigns="cancel")' in kept.notice, kept.notice
+
+
+async def test_g_a_bound_stop_whose_keep_tells_nothing_apart_releases_nothing_and_pauses_the_campaign(monkeypatch):
+    fac = _Slurm()
+    s1, _n = await _session_1(monkeypatch, fac)
+    _a_campaign(s1, EID)
+    sent = _scoped_login(monkeypatch)
+    st = await server._stop_endpoint(s1, campaigns="keep", agent=Agent(id="coord"))
+    assert st.status == "draining" and st.spend_stopped is not True, st
+    assert "nothing was released" in st.notice and 'stop_endpoint(campaigns="cancel")' in st.notice, st.notice
+    assert not [c for c in sent if "scancel" in c], sent
+    assert Ledger.open().campaign(CID)["state"] == "paused"

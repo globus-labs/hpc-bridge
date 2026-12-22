@@ -1,7 +1,7 @@
 """Block environments (PR 3; vault `Planned/Block environments.md`, module `Modules/envs.md`): point work at a software
 environment — one that exists on the facility (`activate`: a shell line) or one built from a requirements list
-(`requirements`) — for interactive commands, batch rows and Jobs-mode jobs (and the endpoint handoff, until consolidation
-Stage 3 deleted it). Written failing first (a strict
+(`requirements`) — for interactive commands, batch rows and Jobs-mode jobs (and the endpoint handoff, until
+consolidation Stage 3 deleted it). Written failing first (a strict
 xfail module at stage A, 2026-11-05); green with the build.
 
 Where a built env is built, and how it is used (the user's decisions 1-3, 2026-11-04, and the checkpoint's rulings,

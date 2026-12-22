@@ -135,9 +135,10 @@ def _earlier_beside_note(blocks: list[EarlierBlock], *, pool: bool = False) -> s
     `pool`, beside the blocks a campaign's pool starts."""
     jobs = [j for b in blocks for j in b.job_ids]
     which = f"block job {jobs[0]} still bills" if len(jobs) == 1 else f"block jobs {', '.join(jobs)} still bill"
-    if pool:
+    if pool:   # a stop that keeps the campaign (campaigns="keep") spares its pool, never the earlier block
         return (f"An earlier hpc-bridge session's {which} on this endpoint, beside the blocks this campaign's pool "
-                "starts: stop_endpoint cancels every block of this endpoint (say it to the user with these terms). ")
+                f"starts: stop_endpoint cancels {'it' if len(jobs) == 1 else 'them'}, and the pool's blocks too unless "
+                "it keeps the campaign (campaigns=\"keep\"); say it to the user with these terms. ")
     return (f"An earlier hpc-bridge session's {which} beside this one: stop_endpoint cancels every block of this "
             "endpoint, both included. ")
 

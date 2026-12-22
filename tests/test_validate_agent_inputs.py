@@ -3,8 +3,8 @@ against cd3a33d; the tests that pin a check main already made say so in their ow
 
 1. A number that is not finite (NaN, inf, -inf) is refused at every place an agent's number enters: open_swarm's cap,
    deadline_hours and dead_man_minutes; open_campaign's envelope and pool; submit_job's envelope and size; run_batch's
-   task_walltime_s and size; ensure_endpoint_up's size; (the endpoint handoff's, deleted since); a bring-your-own facility's
-   partition figures. `float("nan") < x` is False, so a NaN cap passed both the swarm's cap check and the operator's
+   task_walltime_s and size; ensure_endpoint_up's size; (the endpoint handoff's, deleted since); a bring-your-own
+   facility's partition figures. `float("nan") < x` is False, so a NaN cap passed both the swarm's cap check and the operator's
    ceiling (HPC_BRIDGE_ENVELOPE_MAX) and the user's screen said `cap nan node-hours`. On main a first yes with an
    envelope cap of NaN or inf raised and stored nothing (`envelope.cap` is NOT NULL), but a yes that raised an open
    envelope's cap to inf stored it, and that envelope then admitted every job. Where caps are compared (the swarm's
