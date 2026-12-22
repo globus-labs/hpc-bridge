@@ -1009,7 +1009,7 @@ async def test_a_teardown_closes_a_waiting_swarm_on_its_endpoint(tmp_path, monke
     async def deleted(app, jobs=None, campaigns=None, **kw):   # the endpoint's own deletion: not here
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 
-    monkeypatch.setattr(server, "_teardown_endpoint_rest", deleted)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_rest", deleted)
     st = await server._teardown_endpoint(w.app)
     assert "Closed by this teardown" in _words(st) and sid in _words(st), st
     row = _ledger().swarm(sid)

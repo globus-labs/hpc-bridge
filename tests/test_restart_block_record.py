@@ -148,7 +148,7 @@ async def test_a_teardown_closes_its_endpoints_records(monkeypatch):
     fac = _Slurm()
     s1, _n = await _session_1(monkeypatch, fac)
     assert _open(EID)
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _scripted_login(monkeypatch, releases=["released 40\n"])
     assert (await _teardown_endpoint(s1)).status == "down"
     assert _open(EID) == []

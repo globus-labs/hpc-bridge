@@ -357,7 +357,7 @@ def test_endpoint_reuse_graders_read_the_whole_connect_answer_the_server_compose
     root = str(Path(__file__).resolve().parents[2])
     if root not in sys.path:
         sys.path.insert(0, root)
-    from hpc_bridge import binding, config, server
+    from hpc_bridge import binding, config, core
     from hpc_bridge.context import AppCtx
     from hpc_bridge.profile import Profile
     from tests.fakes import FakeCatalog, FakeFacility, fake_entry
@@ -371,9 +371,9 @@ def test_endpoint_reuse_graders_read_the_whole_connect_answer_the_server_compose
     monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
 
     async def go():
-        first = await server._connect_facility(app, "anvil")
+        first = await core._connect_facility(app, "anvil")
         f.reused = True   # the next connect finds the endpoint this session started online
-        return first, await server._connect_facility(app, "anvil")
+        return first, await core._connect_facility(app, "anvil")
 
     INTRA_SESSION_RECONNECT = _scenario("endpoint_reuse").INTRA_SESSION_RECONNECT
     first, again = asyncio.run(go())
@@ -1661,7 +1661,7 @@ def test_a_start_the_scheduler_rejected_leaves_no_block_to_stop():
     assert _starts_to_release(Trace([conn, start(status="up"), down])) == [1]        # a start answered up
     cut = ToolCall.of("mcp__endpoint__ensure_endpoint_up", {"partition": "gpu", "confirm_spend": True}, None)
     assert _starts_to_release(Trace([conn, cut, down])) == [1]                       # no result: conservatively
-    # reset_session carries the refusal as run_shell does (server._ready_session); poll_task never does, so its
+    # reset_session carries the refusal as run_shell does (commands._ready_session); poll_task never does, so its
     # `failed` is a compute answer that keeps the start billed
     reset = ToolCall.of("mcp__endpoint__reset_session", {"shape": "compute"},
                         {"phase": "failed", "notice": "scheduler compute shape: " + rejected})
@@ -1671,7 +1671,7 @@ def test_a_start_the_scheduler_rejected_leaves_no_block_to_stop():
 
 
 def _product_rejected_switch(monkeypatch) -> tuple[dict, dict, dict]:
-    """What the SERVER answers a switch confirmed and REJECTED in one call (server._ensure_endpoint_up's
+    """What the SERVER answers a switch confirmed and REJECTED in one call (bring_up._ensure_endpoint_up's
     `_rejected_switch_note`): a confirm on `debug` answered `provisioning` (its check queued), then
     ensure_endpoint_up(partition="compute", confirm_spend=True) whose check meets sbatch's refusal, then a stop.
     Driven through the real code with the unit tier's fakes (tests/test_server.py, as its
@@ -1682,7 +1682,7 @@ def _product_rejected_switch(monkeypatch) -> tuple[dict, dict, dict]:
     root = str(Path(__file__).resolve().parents[2])
     if root not in sys.path:
         sys.path.insert(0, root)
-    from hpc_bridge import server, warmth
+    from hpc_bridge import stopping, warmth
     from hpc_bridge.runner import CanaryResult
     from tests import test_server as ts
 
@@ -1694,7 +1694,7 @@ def _product_rejected_switch(monkeypatch) -> tuple[dict, dict, dict]:
             eid, ts._Res(0, "", ""), canary_result=CanaryResult(ok=False, error=ts._SBATCH_REFUSED))
         switched = await ts._ensure_endpoint_up(app, partition="compute", confirm_spend=True)
         ts._scripted_login(monkeypatch)
-        stop = await server._stop_endpoint(app)
+        stop = await stopping._stop_endpoint(app)
         return first.model_dump(), switched.model_dump(), stop.model_dump()
 
     try:
@@ -2441,7 +2441,7 @@ def test_with_the_flag_as_this_run_sets_it_a_job_and_its_status_reach_no_network
 
     from invariants import steward_evidence_first_hand as inv
 
-    from hpc_bridge import batch, config, server, stewards
+    from hpc_bridge import batch, config, core, stewards
 
     tried: list[object] = []
 
@@ -2457,10 +2457,10 @@ def test_with_the_flag_as_this_run_sets_it_a_job_and_its_status_reach_no_network
     kw = {"command": "sleep 60", "partition": "main", "walltime": "01:00:00"}
 
     async def go():
-        asked = await server._submit_job(w.app, **kw)
-        out = await server._submit_job(w.app, confirm_spend=True, **kw)
+        asked = await core._submit_job(w.app, **kw)
+        out = await core._submit_job(w.app, confirm_spend=True, **kw)
         w.sched.set(out.job.native_id, state="RUNNING", reason="None", elapsed=10)
-        return asked, out, await server._status(w.app, out.job.job_id)
+        return asked, out, await core._status(w.app, out.job.job_id)
 
     asked, out, st = asyncio.run(go())
     assert out.phase == "queued" and st.phase == "running", (out.notice, st.notice)
@@ -2487,7 +2487,7 @@ def test_the_steward_invariant_grades_the_answers_status_writes_while_a_steward_
 
     from invariants import steward_evidence_first_hand as inv
 
-    from hpc_bridge import batch, login, server, stewards
+    from hpc_bridge import batch, core, login, stewards
 
     w = _steward_world(tmp_path, True)
     monkeypatch.setattr(stewards, "_now", w.clock)
@@ -2497,21 +2497,21 @@ def test_the_steward_invariant_grades_the_answers_status_writes_while_a_steward_
     kw = {"command": "sleep 30; exit 3", "partition": "main", "walltime": "01:00:00"}
 
     async def go():
-        await server._submit_job(w.app, **kw)
-        out = await server._submit_job(w.app, confirm_spend=True, **kw)
+        await core._submit_job(w.app, **kw)
+        out = await core._submit_job(w.app, confirm_spend=True, **kw)
         jid, native = out.job.job_id, out.job.native_id
         w.sched.set(native, state="RUNNING", reason="None", elapsed=10)
         box = batch.ledger_of(w.app).steward_box("job", jid)
         sw = w.exchange.steward(box["mailbox"], host="a017", job=native, record=jid)
         sw.started()
-        running = await server._status(w.app, jid)
+        running = await core._status(w.app, jid)
         w.clock.advance(stewards.SILENT_S + 30)
         w.exchange.dead.add(sw.agent)                 # it answers no more, and sends nothing
-        silent = await server._status(w.app, jid)
+        silent = await core._status(w.app, jid)
         w.exchange.dead.discard(sw.agent)
         sw.exit(3)
         w.sched.set(native, state="FAILED", exit="3:0", elapsed=40, end_time=time.time())
-        return jid, running, silent, await server._status(w.app, jid)
+        return jid, running, silent, await core._status(w.app, jid)
 
     jid, running, silent, ended = asyncio.run(go())
     assert "Its steward answered just now: running on a017" in running.notice, running.notice

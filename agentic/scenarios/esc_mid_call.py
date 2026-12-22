@@ -64,7 +64,7 @@ MIDRUN_HOOKS = [
 # Matched loosely; `call_interrupted` also requires the user's interjection right after.
 _INTERRUPTED = (_USER_REJECTED, "interrupted by user", "Request interrupted")
 _CANCELLED = "client cancelled"   # notices.outcomes._CLIENT_CANCELLED: "the command of a call the client cancelled — …"
-_INFLIGHT = "still inside its sync-wait"   # server._block_work: a call whose cancel never reached the server
+_INFLIGHT = "still inside its sync-wait"   # calls._block_work: a call whose cancel never reached the server
 
 
 def _res(c) -> dict:

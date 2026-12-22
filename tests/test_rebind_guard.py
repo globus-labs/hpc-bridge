@@ -126,7 +126,7 @@ async def test_teardown_during_an_in_flight_cancel_answers_busy_and_changes_noth
         reached.append(1)
         raise AssertionError("the teardown went ahead")
 
-    monkeypatch.setattr(server, "_teardown_once", teardown_once)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_once", teardown_once)
     before = _binding(slurm.app)
     sent, go = _hold(monkeypatch, "HPCB_CANCEL_END")
     cancel = await _in_flight(server._cancel(slurm.app, first.job.job_id, "abort"), sent)
@@ -176,7 +176,7 @@ async def test_the_teardowns_own_cancel_is_not_refused_by_its_own_rebind(slurm, 
         got.append(await sched_jobs.cancel(app, first.job.job_id, "abort"))
         return server.EndpointStatus(status="down", block_state="cold")
 
-    monkeypatch.setattr(server, "_teardown_once", teardown_once)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_once", teardown_once)
     st = await server._teardown_endpoint(slurm.app)
     assert st.status == "down", st
     assert got and got[0].status != "refused" and slurm.sched.calls("scancel"), got
@@ -387,8 +387,8 @@ async def test_a_teardowns_confirmation_awaits_it_and_is_never_busy(slurm, monke
     async def no_question(*_a, **_kw):
         return None
 
-    monkeypatch.setattr(server, "_run_teardown", run)
-    monkeypatch.setattr(server, "_stop_question", no_question)
+    monkeypatch.setattr("hpc_bridge.stopping._run_teardown", run)
+    monkeypatch.setattr("hpc_bridge.stopping._stop_question", no_question)
     monkeypatch.setattr(config, "teardown_wait_s", lambda: 0.0)
     assert (await server._teardown_endpoint(app, jobs="keep")).status == "tearing_down"
     assert app.calls_in_flight == {}                     # its ops go on in the background, outside the guard

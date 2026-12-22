@@ -22,7 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import batch, connect, governance, sched_channel, sched_jobs, server, stewards, swarm_nodes
+from hpc_bridge import batch, commands, connect, governance, sched_channel, sched_jobs, server, stewards, swarm_nodes
 from hpc_bridge.models import ConnectFacilityResult, PartitionShape
 from tests.fake_sched import FakeSched
 from tests.test_batch_phase2a import _app, _confirmed
@@ -369,14 +369,14 @@ async def test_the_catch_up_never_sends_while_a_cancel_is_in_flight(pbs, binds, 
     reads nothing again."""
     _env, (a, _b) = await _still_open(pbs)
     app = _later_session(pbs)
-    idle = batch.login_idle
-    monkeypatch.setattr(batch, "login_idle", lambda ap: False)     # an agent's command on the login worker, for now
+    idle = commands.LoginWorker.idle
+    monkeypatch.setattr(commands.LoginWorker, "idle", lambda self, ap: False)     # an agent's command on the login worker, for now
     await server._connect_facility(app, FACILITY)
     c = app.catch_ups[sched_channel.facility_key(app)]
     sent, go = _hold_cancel(monkeypatch)
     cancel = asyncio.ensure_future(sched_jobs.cancel(app, a, "abort"))
     await asyncio.wait_for(sent.wait(), 30)
-    monkeypatch.setattr(batch, "login_idle", idle)                 # the worker idle: only the cancel is in the way
+    monkeypatch.setattr(commands.LoginWorker, "idle", idle)                 # the worker idle: only the cancel is in the way
     reads = _reads(pbs)
     await asyncio.sleep(0.3)                                       # the catch-up polls ~30 times meanwhile
     assert c.read_at is None and not c.task.done() and _reads(pbs) == reads, c

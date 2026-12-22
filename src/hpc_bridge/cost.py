@@ -187,7 +187,7 @@ def spend_words(spent: float, unit: str) -> str:
 
 def with_session_spend(app: AppCtx, out: Answer) -> Answer:
     """THE place an answer's `session_spend` and `session_spend_unit` are set, at the tool boundary
-    (server._fills_spend): the session's spend (`_total_session_spend`) and what it counts (`spend_unit`), together.
+    (calls._fills_spend): the session's spend (`_total_session_spend`) and what it counts (`spend_unit`), together.
     Answers do not carry them by hand: 69 of 111 had relied on the model's default, 0.0, which read as free beside a
     billed block (the modelling review of 2026-12, M2 C1); the default is now None, "not known", with no unit claimed.
     Nothing needs a figure of its own any more: a teardown's or a detach's binding reset keeps the session's total

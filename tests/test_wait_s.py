@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
-from hpc_bridge import connect, server, warmth
+from hpc_bridge import bring_up, connect, queues, server, warmth
 from hpc_bridge.context import AppCtx
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
@@ -29,7 +29,7 @@ _COLD = CanaryResult(ok=False, error="timeout")
 
 @pytest.fixture(autouse=True)
 def _quick(monkeypatch):
-    monkeypatch.setattr(server, "_WAIT_POLL_S", 0.01)
+    monkeypatch.setattr("hpc_bridge.bring_up._WAIT_POLL_S", 0.01)
 
 
 # What a test makes happen DURING a wait (a check landing, a teardown, a logout…), queued by `_soon` and started at the
@@ -41,7 +41,7 @@ _DURING_THE_WAIT: list[tuple[float, object]] = []
 @pytest.fixture(autouse=True)
 def _events_start_with_the_wait(monkeypatch):
     _DURING_THE_WAIT.clear()
-    real = server._wait_sleep
+    real = bring_up._wait_sleep
 
     async def sleep(s: float) -> None:
         loop = asyncio.get_running_loop()
@@ -50,7 +50,7 @@ def _events_start_with_the_wait(monkeypatch):
             loop.call_later(delay, fn)  # type: ignore[arg-type]
         await real(s)
 
-    monkeypatch.setattr(server, "_wait_sleep", sleep)
+    monkeypatch.setattr("hpc_bridge.bring_up._wait_sleep", sleep)
     yield
     _DURING_THE_WAIT.clear()
 
@@ -79,13 +79,13 @@ def _cold_app(pilots: str = "", *, compute: bool = True) -> tuple[AppCtx, list[_
 def _spy(monkeypatch) -> list[dict]:
     """Every `_ensure_endpoint_up` call the tool makes, with its arguments and whether it ran under a wait's watch."""
     calls: list[dict] = []
-    real = server._ensure_endpoint_up
+    real = bring_up._ensure_endpoint_up
 
     async def spy(app, shape="compute", *args, **kwargs):
         calls.append({"args": args, "watched": warmth.WATCH.get() is not None, **kwargs})
         return await real(app, shape, *args, **kwargs)
 
-    monkeypatch.setattr(server, "_ensure_endpoint_up", spy)
+    monkeypatch.setattr("hpc_bridge.bring_up._ensure_endpoint_up", spy)
     return calls
 
 
@@ -170,15 +170,15 @@ async def test_a_failed_check_offers_no_wait_at_all(monkeypatch):
 async def test_a_wait_is_capped_and_still_coming_up_says_so(monkeypatch):
     app, built = _cold_app()
     calls = _spy(monkeypatch)
-    real = server._wait_for_block
+    real = bring_up._wait_for_block
 
     async def capped(app_, shape, first, *, started, wait_s, **kw):
         # the cap counts from the call's start: set as the wait begins, so the wait itself has 0.3 s of it whatever the
         # first pass took (a fixed 0.3 s was spent by a slow first pass under a loaded test run: nothing was waited for)
-        monkeypatch.setattr(server, "_WAIT_MAX_S", time.monotonic() - started + 0.3)
+        monkeypatch.setattr("hpc_bridge.bring_up._WAIT_MAX_S", time.monotonic() - started + 0.3)
         return await real(app_, shape, first, started=started, wait_s=wait_s, **kw)
 
-    monkeypatch.setattr(server, "_wait_for_block", capped)
+    monkeypatch.setattr("hpc_bridge.bring_up._wait_for_block", capped)
     t0 = time.monotonic()
     st = await server.ensure_endpoint_up(_Ctx(app), confirm_spend=True, wait_s=10_000)
     assert time.monotonic() - t0 < 30
@@ -246,15 +246,15 @@ async def test_a_look_that_cannot_be_made_in_time_answers_within_the_margin(monk
     await server._ensure_endpoint_up(app, confirm_spend=True)
     first = await server._ensure_endpoint_up(app)
     assert first._waits
-    real = server._ensure_endpoint_up
+    real = bring_up._ensure_endpoint_up
 
     async def stuck(*a, **k):
         if warmth.WATCH.get() is not None:
             await asyncio.sleep(3600)
         return await real(*a, **k)
 
-    monkeypatch.setattr(server, "_ensure_endpoint_up", stuck)
-    monkeypatch.setattr(server, "_WAIT_MARGIN_S", 0.2)
+    monkeypatch.setattr("hpc_bridge.bring_up._ensure_endpoint_up", stuck)
+    monkeypatch.setattr("hpc_bridge.bring_up._WAIT_MARGIN_S", 0.2)
     _soon(lambda: _land(built[-1], _UP), 0.02)
     t0 = time.monotonic()
     st = await server._wait_for_block(app, "compute", first, started=t0, wait_s=0.5)
@@ -289,13 +289,13 @@ async def test_a_login_gone_during_the_wait_is_said_as_such(monkeypatch):
 async def test_a_wait_never_confirms_a_block_whose_yes_is_gone(monkeypatch):
     app, built = _cold_app()
     under_watch: list[bool] = []
-    real = server.queues.before_submit
+    real = queues.before_submit
 
     async def estimate(*a, **k):
         under_watch.append(warmth.WATCH.get() is not None)
         return await real(*a, **k)
 
-    monkeypatch.setattr(server.queues, "before_submit", estimate)
+    monkeypatch.setattr(queues, "before_submit", estimate)
 
     def reaped_then_landed():
         _shape_runtime(app, "compute").spend_confirmed = False   # a reap or a rejection voided the yes meanwhile
@@ -404,7 +404,7 @@ def _real_app() -> tuple[AppCtx, list[_Ex]]:
 @pytest.fixture
 def _short_checks(monkeypatch):
     monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 0.05)
-    monkeypatch.setattr(server, "_WAIT_POLL_S", 0.3)
+    monkeypatch.setattr("hpc_bridge.bring_up._WAIT_POLL_S", 0.3)
 
 
 async def test_the_real_runner_reads_only_the_watched_check_once_and_sends_none():
@@ -469,21 +469,21 @@ async def test_two_waits_on_one_check_do_not_reap_the_block(monkeypatch, _short_
     app, exs = _real_app()
     await server._ensure_endpoint_up(app, confirm_spend=True)
     seen: list[bool] = []
-    real = server.queues.before_submit
+    real = queues.before_submit
 
     async def spy(*a, **k):
         seen.append(warmth.WATCH.get() is not None)
         return await real(*a, **k)
 
-    monkeypatch.setattr(server.queues, "before_submit", spy)
+    monkeypatch.setattr(queues, "before_submit", spy)
     waiting: set[asyncio.Task] = set()
-    real_sleep = server._wait_sleep
+    real_sleep = bring_up._wait_sleep
 
     async def sleep(s: float) -> None:   # a call in its wait: its first pass answered, offering the wait
         waiting.add(asyncio.current_task())
         await real_sleep(s)
 
-    monkeypatch.setattr(server, "_wait_sleep", sleep)
+    monkeypatch.setattr("hpc_bridge.bring_up._wait_sleep", sleep)
     t1 = asyncio.create_task(server.ensure_endpoint_up(_Ctx(app), wait_s=60))
     t2 = asyncio.create_task(server.ensure_endpoint_up(_Ctx(app), wait_s=60))
     end = time.monotonic() + 30
@@ -507,7 +507,7 @@ async def test_a_check_another_call_reads_while_this_answer_is_finished_is_still
     a block already up, with no wait, as when the check was looked up again after the probe (none was out by then)."""
     app, exs = _real_app()
     await server._ensure_endpoint_up(app, confirm_spend=True)   # the block's check: out
-    real = server._probe_cold_block
+    real = bring_up._probe_cold_block
     other: list = []
 
     async def probe(*a, **k):
@@ -518,7 +518,7 @@ async def test_a_check_another_call_reads_while_this_answer_is_finished_is_still
             other[0] = await server._ensure_endpoint_up(app)
         return got
 
-    monkeypatch.setattr(server, "_probe_cold_block", probe)
+    monkeypatch.setattr("hpc_bridge.bring_up._probe_cold_block", probe)
     st = await server.ensure_endpoint_up(_Ctx(app), wait_s=60)
     rt = app.shapes["compute"]
     assert other[0].status == "up"
@@ -556,7 +556,7 @@ async def test_a_check_another_call_read_as_failed_meanwhile_is_offered_no_wait(
     still watches it and says the failure that call recorded — never a wait on a check known to have failed."""
     app, exs = _real_app()
     await server._ensure_endpoint_up(app, confirm_spend=True)
-    real = server._probe_cold_block
+    real = bring_up._probe_cold_block
     other: list = []
 
     async def probe(*a, **k):
@@ -567,7 +567,7 @@ async def test_a_check_another_call_read_as_failed_meanwhile_is_offered_no_wait(
             other[0] = await server._ensure_endpoint_up(app)   # another call reads the failure first
         return got
 
-    monkeypatch.setattr(server, "_probe_cold_block", probe)
+    monkeypatch.setattr("hpc_bridge.bring_up._probe_cold_block", probe)
     st = await server.ensure_endpoint_up(_Ctx(app), wait_s=wait_s)
     assert app.shapes["compute"].runner_stale and "Executor is shutdown" in (other[0].notice or "")
     assert "waits for it in one call" not in st.notice, st.notice

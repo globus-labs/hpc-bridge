@@ -93,10 +93,13 @@ def main(argv: list[str]) -> int:
         return 3
 
     from hpc_bridge import config
+    from hpc_bridge.bring_up import _ensure_endpoint_up
+    from hpc_bridge.core import _connect_facility
     from hpc_bridge.endpoint import EndpointCLI
     from hpc_bridge.facility.local import LocalFacility
     from hpc_bridge.profile import Profile
-    from hpc_bridge.server import AppCtx, _connect_facility, _ensure_endpoint_up, _shape_runtime, _teardown_endpoint
+    from hpc_bridge.server import AppCtx, _shape_runtime
+    from hpc_bridge.stopping import _teardown_endpoint
 
     async def run() -> int:
         app = AppCtx(facility=LocalFacility(EndpointCLI(user_dir=fresh / "globus_compute")), profile=Profile(),

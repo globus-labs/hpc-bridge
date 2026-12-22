@@ -232,14 +232,14 @@ def release_backoff_s() -> float:
     return max(0.0, backoff) if math.isfinite(backoff) else 6.0
 
 
-# How long a stop waits for our checks still queued on a FRESH compute user endpoint to resolve (server._stop_endpoint):
-# once it has cancelled that endpoint's first pilot (or one died before it connected), parsl reads the job as MISSING
-# at its next scheduler status poll (at most every 60 s for Slurm and PBS — `status_polling_interval`, parsl 2026.4.20
-# to 2026.10.12), on its JobStatusPoller tick (`strategy_period: 5` in hpc-bridge's templates), trips its block-error
-# handler (bad state) and fails every task it holds — our check among them. 60 + 5 s, plus 25 s for the failure to
-# reach the web service and for our task lookups: 90 s, so one stop usually ends `down` instead of a second call. It
-# bounds the call; a check still queued at the end is said as such (`draining`), never presumed gone. Read at each
-# stop; 0 turns the wait off.
+# How long a stop waits for our checks still queued on a FRESH compute user endpoint to resolve
+# (stopping._stop_endpoint): once it has cancelled that endpoint's first pilot (or one died before it connected),
+# parsl reads the job as MISSING at its next scheduler status poll (at most every 60 s for Slurm and PBS —
+# `status_polling_interval`, parsl 2026.4.20 to 2026.10.12), on its JobStatusPoller tick (`strategy_period: 5` in
+# hpc-bridge's templates), trips its block-error handler (bad state) and fails every task it holds — our check among
+# them. 60 + 5 s, plus 25 s for the failure to reach the web service and for our task lookups: 90 s, so one stop
+# usually ends `down` instead of a second call. It bounds the call; a check still queued at the end is said as such
+# (`draining`), never presumed gone. Read at each stop; 0 turns the wait off.
 STOP_CHECK_WAIT_S = 90.0
 _STOP_CHECK_WAIT_MAX_S = 120.0
 # The most one stop_endpoint call takes, its releases and task lookups included: under the 300 s a tool call may run in

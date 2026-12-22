@@ -113,20 +113,6 @@ _ID = re.compile(r"^batch-[0-9a-f]{12}$")
 _LOST =re.compile(r"ManagerLost|WorkerLost|lost its worker|worker died|manager .*lost", re.I)
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
-# Set by the server at import (no import cycle): the free login-shape channel (`server._login_runner`), for the
-# CANCELLED marker and the block's job state on an SSH endpoint.
-login_runner: Callable[[AppCtx], Callable[[str], Awaitable[ShellOutcome]]] | None = None
-# ...and a read on that channel that never provisions (`server._login_reader`: bound to the endpoint given, else the
-# one bound when it is made; only on a login shape already up and idle), which a queued Job's estimated start rides.
-login_reader: Callable[[AppCtx, str | None], Callable[[str], Awaitable[ShellOutcome]]] | None = None
-# ...and the task id of a scheduler command of hpc-bridge's own still running on that channel (its internal login
-# session: the next one would fail at once as busy), else None — what Jobs mode's admission reads wait for.
-login_busy: Callable[[AppCtx], str | None] | None = None
-# ...and whether the bound endpoint's login shape is up with its one worker running nothing (`server._login_idle`): what
-# a catch-up on connect waits for before its read (governance.catch_up), so the read goes out at once, queued
-# behind nothing.
-login_idle: Callable[[AppCtx], bool] | None = None
-
 
 def _now() -> float:
     return time.time()
@@ -548,7 +534,7 @@ def shared_worker_note(app: AppCtx, rt: ShapeRuntime | None) -> str | None:
 
 # ---- the run_batch / status / cancel seams ---------------------------------------------------------------------------
 
-# ensure_up(app, confirm_spend, size=None): the compute block's spend floor (server._batch_ensure_up); `size` a block
+# ensure_up(app, confirm_spend, size=None): the compute block's spend floor (core._batch_ensure_up); `size` a block
 # derived from a batch's rows (sizing.DerivedBlock), asked for in the same call
 EnsureUp = Callable[..., Awaitable[EndpointStatus]]
 
@@ -1483,8 +1469,8 @@ async def write_cancel_marker(app: AppCtx, run: _Run, results_dir: str, *,
     cmd = (f"mkdir -p {row_engine.quoted_dir(results_dir)} && touch {row_engine.quoted_dir(results_dir)}/"
            f"{row_engine.CANCEL_MARKER} && echo HPCB_MARKED")
     try:
-        if facility_caps(app).has_login_channel and login_runner is not None:
-            out = await login_runner(app)(cmd)
+        if facility_caps(app).has_login_channel:
+            out = await app.login_channel.runner(app)(cmd)
             if "HPCB_MARKED" in (out.stdout or ""):
                 return True, ""
             return False, "the login shape did not answer for it"
@@ -2683,7 +2669,7 @@ async def _release_old_uep(app: AppCtx, run: _Run) -> None:
     endpoint's config is retired and nothing of ours runs there any more (the batch and the interactive shape wait for
     the user's yes, which asks for a fresh one), so its pilots are cancelled, by its own `uep.<eid>.<uep id>` marker —
     never the endpoint-wide one, which would take the new block too."""
-    if (not run.old_uep or _now() > run.old_uep_until or login_runner is None
+    if (not run.old_uep or _now() > run.old_uep_until
             or not facility_caps(app).can_cancel_blocks
             or _now() - run.last_release < RELEASE_EVERY_S):
         return
@@ -2698,7 +2684,7 @@ async def _release_old_uep(app: AppCtx, run: _Run) -> None:
     cmd = (f"ids=$(squeue -h -u \"$USER\" -o '%i|%o' 2>/dev/null | awk -F'|' -v m={mark} 'index($2,m){{print $1}}'); "
            '[ -n "$ids" ] && scancel $ids 2>/dev/null; echo "HPCB_RELEASED $ids"')
     try:
-        res = await login_runner(app)(cmd)
+        res = await app.login_channel.runner(app)(cmd)
     except Exception:  # noqa: BLE001 - try again next pass
         return
     m = re.search(r"HPCB_RELEASED ?(.*)", res.stdout or "")
@@ -2717,7 +2703,7 @@ async def _unknown_evidence(app: AppCtx, run: _Run) -> None:
     left pending at the service does not start a user endpoint again; only a new submit with its config would (spike
     S5). Counted from the failure (`unknown_since`), never the admission: the POST is long over by then. The row stays
     what it was in the ledger (its fate is still unknown), with that evidence (`unheld`)."""
-    if not facility_caps(app).can_meter_scheduler or login_runner is None or app.state.endpoint_id is None:
+    if not facility_caps(app).can_meter_scheduler or app.state.endpoint_id is None:
         return
     now = _now()
     if now - run.last_unknown_look < EVIDENCE_EVERY_S:
@@ -2744,7 +2730,7 @@ async def _unknown_evidence(app: AppCtx, run: _Run) -> None:
                "echo \"HPCB_UEPX $u $(printf '%s\\n' \"$a\" | grep -cF \"$u\") "
                "$(printf '%s\\n' \"$b\" | grep -cF \"$u\") $q ${#a} ${#b}\"; fi")
         try:
-            res = await login_runner(app)(cmd)
+            res = await app.login_channel.runner(app)(cmd)
         except Exception:  # noqa: BLE001 - no evidence this pass
             continue
         m = re.search(r"HPCB_UEPX (uep\.[0-9a-f-]{36}\.[0-9a-f-]{36}) (\d+) (\d+) (\d+) (\d+) (\d+)", res.stdout or "")
@@ -2767,7 +2753,7 @@ async def _evidence(app: AppCtx, run: _Run) -> None:
     the scheduler says has ended settles the tasks out on it `lost`, on that evidence (a reaped block: sacct says
     CANCELLED). The rows are the ledger's — a dead server's too — and each one's job is the one it was sent to (this
     process's record, else the ledger's `sent_job`, else the last block the batch saw)."""
-    if not facility_caps(app).can_meter_scheduler or login_runner is None:
+    if not facility_caps(app).can_meter_scheduler:
         return
     now = _now()
     led = ledger_of(app)
@@ -2799,9 +2785,8 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
            f"u=$(sacct -X -n -P -j {q} -o SubmitLine%800 2>/dev/null | grep -o 'uep\\.[0-9a-f.-]*' | head -n 1); "
            f"p=$(qstat -x -f {q} 2>/dev/null | sed -n 's/^ *job_state = //p' | head -n 1); "
            'echo "HPCB_JOB_STATE squeue=$s sacct=$a pbs=$p uep=$u"')
-    assert login_runner is not None
     try:
-        res = await login_runner(app)(cmd)
+        res = await app.login_channel.runner(app)(cmd)
     except Exception:  # noqa: BLE001 - no evidence this pass
         return
     m = re.search(r"HPCB_JOB_STATE squeue=(\S*) sacct=(\S*) pbs=(\S*) uep=(\S*)", res.stdout or "")
@@ -3259,7 +3244,7 @@ async def _session_result(app: AppCtx, it: dict[str, Any]) -> _Kept | None:
     """An interactive task's rc and output tail from its session dir, read over the free login shape (an SSH
     endpoint's; a facility MEP has no free channel to read it): None when there is none, or no channel."""
     key, root, sid = it.get("result_key"), it.get("state_dir"), it.get("session_id") or "default"
-    if not key or not root or login_runner is None or not facility_caps(app).has_login_channel:
+    if not key or not root or not facility_caps(app).has_login_channel:
         return None
     try:
         d = f"{session_shell.Session(str(sid), str(root)).quoted_state_dir()}/results/{shlex.quote(str(key))}"
@@ -3269,7 +3254,7 @@ async def _session_result(app: AppCtx, it: dict[str, Any]) -> _Kept | None:
            f'if [ -f {d}/until ]; then echo "HPCB_UNTIL $(cat {d}/until) $(date +%s)"; fi; '
            f'if [ -f {d}/tail ]; then echo "HPCB_TAIL $(base64 < {d}/tail 2>/dev/null | tr -d \'\\n\')"; fi')
     try:
-        res = await login_runner(app)(cmd)
+        res = await app.login_channel.runner(app)(cmd)
     except Exception:  # noqa: BLE001 - no answer from the files either
         return None
     text = res.stdout or ""

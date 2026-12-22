@@ -893,10 +893,10 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     """stop_endpoint with no endpoint bound (a fresh server's first call, a startup pin before its first block): the
     blocks the record names — this server's, and earlier servers' that are gone — are reached again, each endpoint on a
     scratch context bound to it for this call alone (nothing stays bound here), and get the WHOLE stop a bound endpoint
-    gets (`stop`: server._stop_endpoint_rest with every answer the call carries — jobs=, campaigns= — its campaigns
+    gets (`stop`: stopping._stop_endpoint_rest with every answer the call carries — jobs=, campaigns= — its campaigns
     and their release scope, its Jobs-mode keep/cancel, its busy refusal; review round 1's blocker: the block release
     alone had cancelled a pool unasked). What any of them would ASK
-    (`ask`: server._stop_question, read only, with the same answers: every kind of each in one question) is asked
+    (`ask`: stopping._stop_question, read only, with the same answers: every kind of each in one question) is asked
     first, for all of them, as ONE question (`questions`), and then nothing is changed anywhere; an ask that fails still
     lets that endpoint's stop run (review round 2), and that stop's own reads decide, as a bound stop's do: `down` only
     when they read nothing of ours billing, what they find kept and named, never ended unasked (the branch's review
@@ -906,7 +906,7 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     new block released under them. None: nothing on record, or an endpoint got bound meanwhile (the caller's bound
     stop). `down` with spend_stopped true only when every endpoint's stop said so.
 
-    `also`: a question the caller asks itself, outside any one endpoint (its swarms: server._cold_swarms), asked with
+    `also`: a question the caller asks itself, outside any one endpoint (its swarms: stopping._cold_swarms), asked with
     theirs — even when none can be reached — before anything is changed anywhere.
 
     `stop` and `ask` get the scratch and when this stop's budget starts: once its setup is done — the session's lock,
@@ -1099,7 +1099,7 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
     an answer `draining` for the work it kept (a job, a campaign) never says otherwise of the block (review
     round 1: it had added "NOT confirmed stopped for the block on record" right after "released 40"). Its
     `spend_stopped` is then unknown (None), unless the stop said false: a task of ours still pending there (an offline
-    endpoint's `draining`, server._orphaned_stop) keeps it false."""
+    endpoint's `draining`, stopping._orphaned_stop) keeps it false."""
     if st is None or t.failed:
         return t.part
     blocks = [_block(r, verified=False) for r in t.recs]
@@ -1128,10 +1128,10 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
 
 
 def questions(qs: list[EndpointStatus]) -> EndpointStatus:
-    """Several stop questions as ONE, asked before anything is changed anywhere — several kinds' (server._stop_question)
-    or several recorded endpoints' (`stop_cold`): every one's words, its jobs and swarms, and the answers each
-    asks for (server._whole_call then names the one call that carries them all), and the endpoint and block job each
-    names when they all name the same one. One question is returned as it is."""
+    """Several stop questions as ONE, asked before anything is changed anywhere — several kinds'
+    (stopping._stop_question) or several recorded endpoints' (`stop_cold`): every one's words, its jobs and swarms,
+    and the answers each asks for (stopping._whole_call then names the one call that carries them all), and the
+    endpoint and block job each names when they all name the same one. One question is returned as it is."""
     if len(qs) == 1:
         return qs[0]
     notices_ = list(dict.fromkeys((q.notice or "").strip() for q in qs))
@@ -1147,7 +1147,7 @@ def questions(qs: list[EndpointStatus]) -> EndpointStatus:
 
 
 def _asked(parts: list[EndpointStatus]) -> tuple[str, ...]:
-    """The answers every part asks for, each once (the whole call is named from them: server._whole_call)."""
+    """The answers every part asks for, each once (the whole call is named from them: stopping._whole_call)."""
     return tuple(dict.fromkeys(k for p in parts for k in p._asks))
 
 

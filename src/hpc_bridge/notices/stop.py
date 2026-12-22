@@ -123,9 +123,9 @@ def _check_pending_notice(app: AppCtx, pending: Collection[SentCheck], *, releas
 
 
 def _lost_checks_words(app: AppCtx, lost: Collection[tuple[SentCheck, str, str]]) -> str:
-    """Why a check the service still lists as queued can never start a block (server._settle_by_evidence): its own user
-    endpoint received it and went into bad state, which failed it, then stopped for good — and why the service does not
-    know: that endpoint's report of the failure was lost on its own side (a globus-compute-endpoint race)."""
+    """Why a check the service still lists as queued can never start a block (stopping._settle_by_evidence): its own
+    user endpoint received it and went into bad state, which failed it, then stopped for good — and why the service
+    does not know: that endpoint's report of the failure was lost on its own side (a globus-compute-endpoint race)."""
     what, plural = _check_words([c for c, _, _ in lost], queue_word(app))
     they, them = ("they", "them") if plural else ("it", "it")
     ueps = list(dict.fromkeys(u for _, u, _ in lost))
@@ -150,7 +150,7 @@ def _stop_down_notice(app: AppCtx, detail: str, *, rejected: Rejection | None,
     rejected submission (`rejected`: `ShapeRuntime.rejection`; nothing was created), a check the endpoint gave
     up once its pilot was cancelled or died (naming a dead pilot), a check whose user endpoint is gone for good although
     the service lists it as queued (`lost`: (check, user endpoint, when its bad state was logged);
-    server._settle_by_evidence), a block that came up for a check during the stop and was cancelled — never more than
+    stopping._settle_by_evidence), a block that came up for a check during the stop and was cancelled — never more than
     happened."""
     if rejected is not None and detail == "released none" and not ran:  # the check the endpoint gave up IS that one
         return _rejected_stop_notice(f" {_lost_checks_words(app, lost)}." if lost else "", cause=rejected.cause,

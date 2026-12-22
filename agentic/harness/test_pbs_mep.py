@@ -454,7 +454,7 @@ async def _drive(tmp_path, monkeypatch, *, stdout=f"JOB={JOB} QUEUE=debug\nhpcbm
     """connect -> a confirmed start on the default queue charged to hpcb -> one run -> stop, through hpc-bridge's
     real server paths against the profile's catalog entry (the HPC_BRIDGE_CATALOG_FILE seam) and template. Returns the
     trace of the tools' answers and the config each runner was built with (what went over the wire)."""
-    from hpc_bridge import binding, config, server
+    from hpc_bridge import binding, bring_up, commands, config, core, stopping
     from hpc_bridge.context import AppCtx
     from hpc_bridge.facility.mep import MEPFacility
     from hpc_bridge.profile import Profile
@@ -478,15 +478,15 @@ async def _drive(tmp_path, monkeypatch, *, stdout=f"JOB={JOB} QUEUE=debug\nhpcbm
 
     app.runner_factory = factory
     calls = []
-    res = await server._connect_facility(app, "fake-pbs-mep")
+    res = await core._connect_facility(app, "fake-pbs-mep")
     calls.append(_call("connect_facility", {"facility": "fake-pbs-mep"}, res))
     start = {"shape": "compute", "account": "hpcb", "confirm_spend": True, **({"partition": partition} if partition else {})}
-    res = await server._ensure_endpoint_up(app, **start)
+    res = await bring_up._ensure_endpoint_up(app, **start)
     calls.append(_call("ensure_endpoint_up", start, res))
     cmd = "echo JOB=$PBS_JOBID QUEUE=$PBS_QUEUE; whoami; hostname"
-    res = await server._run_shell(app, cmd, shape="compute", agent_call=True)
+    res = await commands._run_shell(app, cmd, shape="compute", agent_call=True)
     calls.append(_call("run_shell", {"shape": "compute", "command": cmd}, res))
-    res = await server._stop_endpoint(app)
+    res = await stopping._stop_endpoint(app)
     calls.append(_call("stop_endpoint", {}, res))
     return calls, wire
 

@@ -492,14 +492,13 @@ def test_a_job_on_a_whole_node_partition_asks_the_node_not_cores():
 
 
 def test_the_jobs_yes_is_refused_at_run_time_without_its_own_budget_check(monkeypatch):
-    from hpc_bridge import server
 
     reached: list[dict] = []
 
     async def fake(app: Any, **kw: Any) -> None:
         reached.append(kw)
 
-    monkeypatch.setattr(server, "_submit_job", fake)
+    monkeypatch.setattr("hpc_bridge.core._submit_job", fake)
     app = _App()
     billed = runs.Billed()
     runs.approve(app, runs.Approval("anvil", "personal", "SU", 0.25, 0.5))   # the block's check is not the job's

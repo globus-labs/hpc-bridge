@@ -5,7 +5,7 @@ Flow: bring up compute → ONE long run_shell on the compute shape (outlives the
 that run_shell's `running` answer fires the hook (stop this run's endpoint manager where it runs, as the pool user —
 #226: it used to fire on the first poll_task that found the task running, which an agent whose one long poll waited
 the task out never sent) → the manager deregisters, the web reports it offline → the next poll_task must be
-phase=failed with "ORPHANED" (server._poll_task via warmth._endpoint_gone) → the agent reports it once, after that
+phase=failed with "ORPHANED" (commands._poll_task via warmth._endpoint_gone) → the agent reports it once, after that
 answer, calls stop_endpoint (which answers OFFLINE/ORPHANED, down) and finishes. Before hooks (review 2026-09-05, N6)
 this verdict existed only hermetically.
 """

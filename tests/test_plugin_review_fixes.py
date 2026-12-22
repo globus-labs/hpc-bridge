@@ -364,7 +364,7 @@ async def test_ssh_teardown_stops_the_compute_clock_before_the_login_node_ops(mo
             seen["compute_still_bound"] = "compute" in app.shapes
 
     app = _ssh_app(_F(), warm_hours=1.0)
-    monkeypatch.setattr(server, "_run_shell", _released)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released)
     res = await server._teardown_endpoint(app)
     assert res.status == "down" and seen["compute_still_bound"] is False
     assert res.session_spend == pytest.approx(HOUR, rel=0.01)
@@ -380,7 +380,7 @@ async def test_two_parallel_teardowns_run_the_login_node_ops_once(monkeypatch):
             await gate.wait()
 
     app = _ssh_app(_F())
-    monkeypatch.setattr(server, "_run_shell", _released)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released)
     first = asyncio.create_task(server._teardown_endpoint(app))
     second = asyncio.create_task(server._teardown_endpoint(app))
     await asyncio.sleep(0.05)
@@ -404,7 +404,7 @@ async def test_a_connect_during_teardown_is_refused_and_cannot_retarget_it(monke
 
     old = _Old()
     app = _ssh_app(old)
-    monkeypatch.setattr(server, "_run_shell", _released)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="expanse", facility_key="sdsc")]))
     monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: _New())
     tear = asyncio.create_task(server._teardown_endpoint(app))
@@ -449,7 +449,7 @@ async def test_mep_detach_does_not_wipe_a_connect_that_queued_behind_it(monkeypa
 async def test_a_resumed_teardown_still_counts_the_released_blocks_spend(monkeypatch, tmp_path):
     fac = _MfaFac(tmp_path)
     app = _ssh_app(fac, warm_hours=1.0)
-    monkeypatch.setattr(server, "_run_shell", _released)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released)
     alive = {"v": False}
     monkeypatch.setattr(connect, "_master_alive", lambda t: alive["v"])
     first = await server._teardown_endpoint(app)
@@ -469,7 +469,7 @@ async def test_tearing_down_does_not_claim_a_release_that_has_not_happened(monke
         await gate.wait()
         return await _released(a, command)
 
-    monkeypatch.setattr(server, "_run_shell", slow_release)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", slow_release)
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", "0.05")
     res = await server._teardown_endpoint(app)
     gate.set()
@@ -487,7 +487,7 @@ async def test_a_stale_gate_result_is_not_replayed_after_the_code(monkeypatch, t
         await gate.wait()
         return await _released(a, command)
 
-    monkeypatch.setattr(server, "_run_shell", slow_release)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", slow_release)
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", "0.05")
     alive = {"v": False}
     monkeypatch.setattr(connect, "_master_alive", lambda t: alive["v"])
@@ -509,7 +509,7 @@ async def test_a_finished_teardown_is_not_replayed_for_a_new_endpoint(monkeypatc
             await gate.wait()
 
     app = _ssh_app(_F())
-    monkeypatch.setattr(server, "_run_shell", _released)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released)
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", "0.05")
     assert (await server._teardown_endpoint(app)).status == "tearing_down"
     gate.set()
@@ -522,12 +522,12 @@ async def test_a_finished_teardown_is_not_replayed_for_a_new_endpoint(monkeypatc
 
 async def test_an_exception_after_the_release_keeps_the_spend(monkeypatch):
     app = _ssh_app(FakeFacility(), warm_hours=1.0)
-    monkeypatch.setattr(server, "_run_shell", _released)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released)
 
     async def boom(*a, **k):
         raise RuntimeError("probe")
 
-    monkeypatch.setattr(server, "_teardown_preauth_gate", boom)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", boom)
     res = await server._teardown_endpoint(app)
     assert res.status == "up" and res.session_spend == pytest.approx(HOUR, rel=0.01)
 
@@ -539,7 +539,7 @@ async def test_a_code_gate_after_a_cold_release_says_it_is_unconfirmed(monkeypat
     async def cold(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="cold_start", block_state="cold", notice="allocating nodes…")
 
-    monkeypatch.setattr(server, "_run_shell", cold)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", cold)
     monkeypatch.setattr(connect, "_master_alive", lambda t: False)
     res = await server._teardown_endpoint(app)
     assert res.status == "up" and "NOT confirmed" in res.notice
@@ -691,7 +691,7 @@ async def test_a_down_is_not_replayed_for_a_restarted_endpoint_with_the_same_id(
             await gate.wait()
 
     app = _ssh_app(_F())
-    monkeypatch.setattr(server, "_run_shell", _released)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released)
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", "0.05")
     assert (await server._teardown_endpoint(app)).status == "tearing_down"
     gate.set()

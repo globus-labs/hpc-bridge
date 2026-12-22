@@ -13,10 +13,10 @@ from __future__ import annotations
 import asyncio
 import secrets
 from collections import deque
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from . import config as _config
 from .catalog.entry import CatalogEntry
@@ -34,7 +34,7 @@ from .facility.base import (
 from .issue_report import RECENT_KEPT, RecentCall
 from .lifecycle import EndpointState
 from .login import LoginFlow
-from .models import FacilityDetails, Submission, TermsOrigin
+from .models import FacilityDetails, ShellOutcome, Submission, TermsOrigin
 from .profile import Profile
 from .runner import CanaryResult, GlobusRunner
 from .sched_adapter import SchedulerAdapter, adapter_for
@@ -75,7 +75,7 @@ class Block:
     # that block answers again, its clock resumes from here, so the gap is billed (cost._bank_warm_interval records it;
     # warmth._provision resumes it).
     clock_stopped_at: float | None = None
-    # The envelope's reservation made for THIS block (governance.block_admission, bound by server._ensure_up_once once
+    # The envelope's reservation made for THIS block (governance.block_admission, bound by bring_up._ensure_up_once once
     # the confirmation's terms are applied): the only one its job is linked to (governance._link_block). A reap, a
     # rejection or a switch starts a fresh Block, so a reservation never stands for a later block (review round 3 of the
     # 2026-12-06 sweep fix: a closed envelope's was moved onto one).
@@ -94,7 +94,7 @@ class Block:
     own_endpoint: bool = False
     # The failed check of THIS block whose submit command may have queued its job — it exited 0, printed a job receipt
     # or timed out (runner.may_have_queued; #212): the confirmation stands for that job and no further check is sent on
-    # it (warmth._confirm_worker: another would submit another job); the answers say so (server._cold_verdict). A stop
+    # it (warmth._confirm_worker: another would submit another job); the answers say so (bring_up._cold_verdict). A stop
     # (the shape goes) or a switch (a fresh Block) ends it.
     may_be_queued: CanaryResult | None = None
     # D9's clock (warmth._billed_behind): where it was started, at the confirmation (set once: a clock banked and
@@ -143,7 +143,7 @@ class LeftBehind:
     job: str | None = None       # the block's scheduler job, when known
     scheduler: str = "slurm"
     # no stop of ours ends it: let go of on a facility endpoint (no cancel channel), or its endpoint torn down since
-    # with the release not confirmed (server._finish_teardown; review round 6)
+    # with the release not confirmed (stopping._finish_teardown; review round 6)
     no_stop: bool = False
 
 
@@ -202,7 +202,7 @@ class Presumed:
 @dataclass(frozen=True)
 class Rejection:
     """A shape's block submission that failed (one block; `ShapeRuntime.rejection`, set by warmth._void_rejected). The
-    re-ask says why (notices.spend._reask_prefix), and a stop expects no pilot from it (server._stop_endpoint)."""
+    re-ask says why (notices.spend._reask_prefix), and a stop expects no pilot from it (stopping._stop_endpoint)."""
 
     cause: str
     partition: str | None   # the terms it was on
@@ -252,7 +252,7 @@ class ShapeRuntime:
     # Swarm phase 2 (hpc_bridge.agents): WHERE that yes was said — the conversations (`Agent.consent`: `root:<root>`,
     # else the agent's id; "" the implicit agent) whose confirm_spend covers this block, reset by the confirmation that
     # follows a cleared `spend_confirmed`. A yes covers every agent of its conversation, never another conversation's
-    # (server._agent_not_covered, agents.yes_covers). Empty with `spend_confirmed` set: the implicit agent's (a yes set
+    # (calls._agent_not_covered, agents.yes_covers). Empty with `spend_confirmed` set: the implicit agent's (a yes set
     # directly, as before agents were told apart).
     confirmed_by: set[str] = field(default_factory=set)
     # The current block: its age, job, last proof of life and stopped spend clock (`Block`).
@@ -280,10 +280,10 @@ class ShapeRuntime:
     # template was known differs from what the spend question named (warmth._provision). Cleared by a confirmation.
     resized: str | None = None
     # What the block held (resources.Size.key) as the user last saw it — the last spend question's terms, or the terms a
-    # confirming call named itself (server._ensure_endpoint_up): the confirmation covers that size and no other.
+    # confirming call named itself (bring_up._ensure_endpoint_up): the confirmation covers that size and no other.
     question_size: tuple[Any, ...] | None = None
     # A pilot of this shape that ran and died before any worker answered: the pilot probe reported it FINISHED with an
-    # exit status of its own (scheduler_ops.PilotProbe.dead; recorded by server._ensure_endpoint_up). Cleared when a
+    # exit status of its own (scheduler_ops.PilotProbe.dead; recorded by bring_up._ensure_endpoint_up). Cleared when a
     # worker answers a check (warmth._check_resolved) or the scheduler rejects a submission; a switch hands it to the
     # endpoint's pilot watch (warmth._repoint). NOT cleared by a fresh confirm_spend: a confirmation is the user's
     # assent, not news about the endpoint — the check those pilots were started for is still queued (the runner waits
@@ -296,15 +296,15 @@ class ShapeRuntime:
     # so the confirmation's age the probe compares with the scheduler's submit times is the larger of the two.
     confirmed_wall: float | None = None
     # The pilots the last provisioning probe listed live for this endpoint (scheduler_ops.PilotProbe.live; recorded by
-    # server._ensure_endpoint_up on the block request it was for): so a switch or a reconnect can say what of it is
+    # bring_up._ensure_endpoint_up on the block request it was for): so a switch or a reconnect can say what of it is
     # still queued or HELD — a held pilot never starts on its own, so it runs no task and never idle-releases. The
     # block's own pilot leaves it once a worker answers on it, and again when that block is found gone (a reap).
     pilots: SeenPilots | None = None
     # What the last pilot probe past the cold-start grace added to a still-cold block's answer, as (the block it was
     # about, when — time.monotonic() —, the words; "" when it could not tell, whether they quoted a refusal of these
     # terms — scheduler_ops.PilotProbe.refused — whose look with the stop's evidence is still owed: cleared once a look
-    # comes back or is cut off, server._spend_look): run_shell's cold answer reuses it for a while rather than probing
-    # on every call (server._cold_answer). Good only for that block (`Block`: a switch, a reap and a rejection each
+    # comes back or is cut off, bring_up._spend_look): run_shell's cold answer reuses it for a while rather than probing
+    # on every call (commands._cold_answer). Good only for that block (`Block`: a switch, a reap and a rejection each
     # start another) and the cold spell it was taken in (after its `cold_since`).
     probe_said: tuple[Block, float, str, bool] | None = None
     # The block an earlier hpc-bridge server left running that this confirmation took over, on the same terms
@@ -464,14 +464,14 @@ class TaskHandle:
     # so it is tracked like any running task; the flag makes the notices say where a task id the agent never saw came
     # from. On the login shape hpc-bridge stops it too (`stop`).
     client_cancelled: bool = False
-    # A client-cancelled login-shape command's stop (server._stop_cancelled; the pilot of 2026-12-16): None — none asked
-    # (any other task); "sending" — on its way; else what the stop said: "stopped", "queued" (it had not started: it
-    # ends, having run nothing, when it does), "ended" (it had ended by itself), "gone", or "failed: <why>" — and
-    # "unsent: <why>" when the stop could not be sent, "unknown: <why>" when it went and no verdict came back. The
-    # command's own result still comes back through the task as any does.
+    # A client-cancelled login-shape command's stop (commands._stop_cancelled; the pilot of 2026-12-16): None — none
+    # asked (any other task); "sending" — on its way; else what the stop said: "stopped", "queued" (it had not
+    # started: it ends, having run nothing, when it does), "ended" (it had ended by itself), "gone", or "failed:
+    # <why>" — and "unsent: <why>" when the stop could not be sent, "unknown: <why>" when it went and no verdict came
+    # back. The command's own result still comes back through the task as any does.
     stop: str | None = None
-    # That stop, while on its way (server._start_stop): the answer that claims the command's result waits for its
-    # verdict first (server._stop_verdict_first — the stop KILLs the wrapper last, so the result can come back first).
+    # That stop, while on its way (commands._start_stop): the answer that claims the command's result waits for its
+    # verdict first (commands._stop_verdict_first — the stop KILLs the wrapper last, so the result can come back first).
     stop_task: asyncio.Task[Any] | None = field(default=None, repr=False, compare=False)
     # The shape runtime it was dispatched on. A stop can release the block (and drop that runtime) while a sent task
     # still runs; its result is then noted nowhere — never on a rebuilt or newer runtime. None: the shape's current one.
@@ -588,7 +588,7 @@ class SentCheck:
     # the block request a check was sent for (`hpcb_block`, warmth._fresh_block), as its runner read it at the send: the
     # one thing on the login node that names its compute user endpoint — that endpoint's own log carries it from its
     # start (the template's endpoint_setup line) — so a stop can read that endpoint's fate when the service cannot say
-    # (server._settle_by_evidence). None: not known (a command, an endpoint of an earlier plugin, an older record).
+    # (stopping._settle_by_evidence). None: not known (a command, an endpoint of an earlier plugin, an older record).
     block: int | None = None
     # when this process first saw its task id (wall clock): the service had taken it by then — never earlier than it did
     # (runner.GlobusRunner.taken_at). What the stop's evidence dates a check by; None: not seen (or an older record).
@@ -602,6 +602,36 @@ class SentCheck:
         """Its task id: the one recorded, else the future's once the web service registered it."""
         got = self.task_id or getattr(self.future, "task_id", None)
         return str(got) if got else None
+
+
+LoginRun = Callable[[str], Awaitable[ShellOutcome]]   # one command on the login shape, and its outcome
+
+
+class LoginChannel(Protocol):
+    """hpc-bridge's own commands on the bound endpoint's free login shape (the scheduler reads, a stop's cancels, the
+    batches' markers), each on the endpoint of the `AppCtx` it is given. The server's is commands.LoginWorker: they run
+    as run_shell's do, in the login shape's internal session."""
+
+    def runner(self, app: AppCtx) -> LoginRun:
+        """The channel itself: it brings the login shape up if it is not."""
+
+    def reader(self, app: AppCtx, on: str | None = None) -> LoginRun:
+        """For a read that never provisions: sent only while endpoint `on` (default: the one bound now) is still bound
+        and its login shape is up and idle."""
+
+    def busy(self, app: AppCtx) -> str | None:
+        """The task id of a command of hpc-bridge's own still running there (the next would fail at once as busy)."""
+
+    def idle(self, app: AppCtx) -> bool:
+        """The login shape is up and runs nothing: a read goes out at once, queued behind nothing."""
+
+
+def _login_worker() -> LoginChannel:
+    """A session's login channel, unless it is given one: looked up as the session is made, since the module that sends
+    commands builds on this one."""
+    from .commands import LoginWorker
+
+    return LoginWorker()
 
 
 @dataclass
@@ -623,8 +653,8 @@ class AppCtx:
     task_seq: int = 0  # monotonic task-id counter (bumped under app.lock)
     # The agent sessions (by session id: a session's files are the same for every shape) with a run_shell /
     # reset_session still inside its sync-wait: it holds no poll handle yet, but the session's cwd and env are its own
-    # until it returns (server._ready_session refuses a second agent command there; server._dispatch_counted hands it
-    # back, or server._uncount when something raised before the dispatch).
+    # until it returns (commands._ready_session refuses a second agent command there; commands._dispatch_counted hands
+    # it back, or commands._uncount when something raised before the dispatch).
     sessions_waiting: set[str] = field(default_factory=set)
     # Session-local facilities the agent supplied for machines NOT in the catalog (the Socratic
     # fallback) — keyed by the id passed to connect_facility. Never written to the shared index.
@@ -743,6 +773,8 @@ class AppCtx:
     # one clears it (warmth._confirm_worker): a slow cold start, or a manager the bring-up started again under that id.
     ghost_endpoints: set[str] = field(default_factory=set)
     runner_factory: Callable[..., GlobusRunner] = GlobusRunner
+    # hpc-bridge's own commands on the login shape (LoginChannel)
+    login_channel: LoginChannel = field(default_factory=_login_worker, repr=False, compare=False)
     # The in-terminal Globus login (login.py). None ⇒ no login gating (hermetic tests / unbound dev);
     # lifespan installs the real one, which rides the Compute SDK's own client id + token storage.
     login_flow: LoginFlow | None = None
@@ -765,20 +797,21 @@ class AppCtx:
     # teardown_endpoint when the teardown gate asked (it is the one post-bootstrap op that must SSH).
     preauth_resume: str | None = None
     # A shared connection (ControlMaster) this session went over to a PINNED login node, by the ssh alias it belongs to
-    # (server._login_gate records the teardown's): a bring-up on that alias rides it while it is open, instead of
+    # (stopping._login_gate records the teardown's): a bring-up on that alias rides it while it is open, instead of
     # asking the user to sign in again for the alias itself — whose socket is another (`%C` hashes the HostName).
     pinned_masters: dict[str, Any] = field(default_factory=dict)
     # A teardown whose login-node ops (gce stop + delete over SSH) outlived one tool call's wait: the ops run on in
-    # this task; the next teardown_endpoint call reports its result (or waits again). See server._teardown_endpoint.
+    # this task; the next teardown_endpoint call reports its result (or waits again). See stopping._teardown_endpoint.
     teardown_task: asyncio.Task[Any] | None = None
-    # The stops of client-cancelled login-shape commands still on their way (server._start_stop): kept so none is
+    # The stops of client-cancelled login-shape commands still on their way (commands._start_stop): kept so none is
     # garbage-collected mid-flight, each removed when it ends.
     stop_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
-    # The last read of hpc-bridge's own footprint on the login node (server._login_footprint): (endpoint id,
+    # The last read of hpc-bridge's own footprint on the login node (commands._login_footprint): (endpoint id,
     # time.monotonic() of the read, the LoginFootprint — None for a read that failed) — reused for FOOTPRINT_REUSE_S,
     # so a status polled often sends one read a minute at most.
     footprint: tuple[str, float, Any] | None = None
-    # A footprint read started for the next answer (server._footprint_soon: status never waits for one); one at a time.
+    # A footprint read started for the next answer (commands._footprint_soon: status never waits for one); one at a
+    # time.
     footprint_task: asyncio.Task[Any] | None = None
     # The endpoint `teardown_task` was started for, and how its block release went (None = still releasing,
     # True = confirmed, False = dispatched but NOT confirmed) — a finished result is replayed only for the endpoint
@@ -786,7 +819,7 @@ class AppCtx:
     teardown_eid: str | None = None
     teardown_release: bool | None = None
     # The finished teardown asked for a one-time code (its gate, or a denial that offered a second factor): never
-    # replayed to a later call, since the code may have been entered since (server._replayable_teardown).
+    # replayed to a later call, since the code may have been entered since (stopping._replayable_teardown).
     teardown_asked_code: bool = False
     # Node-hours of blocks this session has already RELEASED, on any binding: their shapes are gone from `shapes`, so
     # without this every later result (a teardown resumed after its one-time code, a retry) under-reported the session.
@@ -802,7 +835,7 @@ class AppCtx:
     billed_on: set[str] = field(default_factory=set)
     # Compute runtimes dropped (a teardown's release step, a re-bind) while a dispatch was still inside its sync-wait on
     # them: the dispatch's command is on the endpoint, so a stop must still see it — while that endpoint is the bound
-    # one (warmth._retain_inflight; server._block_work).
+    # one (warmth._retain_inflight; calls._block_work).
     released_inflight: list[ShapeRuntime] = field(default_factory=list)
     # Rows of batches another server took over, still out (batch._let_go; pruned once ended: warmth._let_go_out).
     let_go_rows: list[LetGoRow] = field(default_factory=list)
@@ -861,14 +894,14 @@ class AppCtx:
     # often a switch, a stop or a reconnect let go of it and it answered again (warmth._answering_block_since).
     # Bounded; kept for the endpoint a reconnect binds again, like `billed_to`, and dropped by a bind to another one.
     job_seen_since: dict[tuple[str | None, str], float] = field(default_factory=dict)
-    # Every pilot a cold-block probe named as a billed block's own while it provisioned (server._probe_cold_block: the
+    # Every pilot a cold-block probe named as a billed block's own while it provisioned (bring_up._probe_cold_block: the
     # answer's `block_job_id`), keyed (endpoint id, job): this session's compute blocks before any worker answered on
     # them, so the envelope's meter counts each as the session's block, never as a job hpc-bridge did not start that
     # the user could exclude (sweep 2026-12-06, P1). Never dated (job_seen_since dates a block from its first proof) and
     # never dropped: read for the bound endpoint only (governance.session_blocks), so another endpoint's never matches.
     session_pilots: set[tuple[str | None, str]] = field(default_factory=set)
     # Per shape: the reservation governance.block_admission just made for the block this ensure_endpoint_up confirms,
-    # until server._ensure_up_once binds it to that block (`Block.reservation`) in the same call.
+    # until bring_up._ensure_up_once binds it to that block (`Block.reservation`) in the same call.
     block_reserved: dict[str, str] = field(default_factory=dict)
     # Per endpoint id: the tasks of ours its compute user endpoints may still hold (SentCheck), taken from each compute
     # runner as it is retired (a stop, a switch, a rebuild, a re-bind: warmth._retire_runner), from a command whose
@@ -880,7 +913,7 @@ class AppCtx:
     # resolved (warmth._persist_checks writes only on a change, and again after a failed write).
     persisted_checks: dict[str, tuple[frozenset[str], frozenset[str]]] = field(default_factory=dict)
     # Task id -> how it resolved ("ok" / "failed"; "unsent"; "lost": its user endpoint is gone for good, read on the
-    # login node by a stop, server._settle_by_evidence), as seen this session: never asked again, and removed from the
+    # login node by a stop, stopping._settle_by_evidence), as seen this session: never asked again, and removed from the
     # record on disk by this process (warmth._check_states, _settle_checks, _persist_checks). Bounded
     # (warmth._trim_resolved).
     resolved_checks: dict[str, str] = field(default_factory=dict)
@@ -946,8 +979,8 @@ class AppCtx:
     # consent key (`Agent.consent`: a conversation's; else an agent's id) -> the facility (its key) whose next
     # ensure_endpoint_up(confirm_spend=True) from that conversation on a billed
     # shape states that facility's terms first: the agent's block admission met a re-bind to it, so the yes it carried
-    # was for another facility (server._ensure_endpoint_up). Cleared once those terms are stated to that agent, and by a
-    # re-bind or a teardown (warmth._drop_all_shapes)
+    # was for another facility (bring_up._ensure_endpoint_up). Cleared once those terms are stated to that agent, and
+    # by a re-bind or a teardown (warmth._drop_all_shapes)
     ask_again_on: dict[str, str] = field(default_factory=dict)
     # The re-bind guard (sched_channel.rebind_guard): every bound tool call in flight and the re-bind under way
     # (sched_channel.InFlight, by an entry's own key) — connect_facility and teardown_endpoint answer busy while one
@@ -961,7 +994,7 @@ class AppCtx:
     # consent key (`Agent.consent`) -> the facility (its key, and its route: an endpoint of the user's own or not) a
     # block yes of theirs was
     # for, held off (busy, call_in_flight) while a re-bind was under way: their next billed ensure_endpoint_up on
-    # another facility or route states its terms first, as `ask_again_on` does (server._ensure_endpoint_up). Kept
+    # another facility or route states its terms first, as `ask_again_on` does (bring_up._ensure_endpoint_up). Kept
     # across the re-bind, which clears `ask_again_on`; dropped once a connect states the terms to that agent, and by
     # a teardown.
     yes_for: dict[str, tuple[str, bool]] = field(default_factory=dict)

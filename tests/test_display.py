@@ -297,7 +297,7 @@ async def test_the_hook_puts_the_headline_first_in_the_answer_once_and_keeps_the
     async def fake_poll(app, task_id, wait):
         return answer.model_copy(deep=True)
 
-    monkeypatch.setattr(server, "_poll_task", fake_poll)
+    monkeypatch.setattr("hpc_bridge.commands._poll_task", fake_poll)
     srv = _server()
     tool = srv._tool_manager.get_tool("poll_task")   # the answer as FastMCP converts it, with no hook
     content, structured = await tool.run({"task_id": "compute-1"}, context=_Ctx(SimpleNamespace()),
@@ -320,7 +320,7 @@ async def test_a_list_answer_keeps_every_block_after_the_headline(monkeypatch):
     async def two(query=""):
         return items
 
-    monkeypatch.setattr(server, "_list_facilities", two)
+    monkeypatch.setattr("hpc_bridge.core._list_facilities", two)
     srv = _server()
     content, structured = await srv._tool_manager.get_tool("list_facilities").run({}, convert_result=True)
     async with create_connected_server_and_client_session(srv._mcp_server) as client:
@@ -343,7 +343,7 @@ async def test_a_call_for_the_raw_answer_passes_straight_through(monkeypatch):
     async def fake_poll(app, task_id, wait):
         return answer
 
-    monkeypatch.setattr(server, "_poll_task", fake_poll)
+    monkeypatch.setattr("hpc_bridge.commands._poll_task", fake_poll)
     srv = _server()
     ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=SimpleNamespace()))
     raw = await srv._tool_manager.call_tool("poll_task", {"task_id": "compute-1"}, context=ctx)
@@ -357,7 +357,7 @@ async def test_the_journal_still_records_the_structured_answer(tmp_path, monkeyp
     async def fake_poll(app, task_id, wait):
         return answer.model_copy(deep=True)
 
-    monkeypatch.setattr(server, "_poll_task", fake_poll)
+    monkeypatch.setattr("hpc_bridge.commands._poll_task", fake_poll)
     srv = _server()
     server._install_journal(srv)
     async with create_connected_server_and_client_session(srv._mcp_server) as client:
@@ -376,7 +376,7 @@ async def test_the_headline_names_the_bound_facility_and_the_shape(monkeypatch):
     async def fake_run(app_, command, session_id, shape, *, agent_call=False, confirm_spend=False, agent=None):
         return ShellOutcome(phase="complete", block_state="warm", exit_code=0)
 
-    monkeypatch.setattr(server, "_run_shell", fake_run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run)
     srv = _server(app=app)
     async with create_connected_server_and_client_session(srv._mcp_server) as client:
         login = await client.call_tool("run_shell", {"command": "hostname", "shape": "login"})

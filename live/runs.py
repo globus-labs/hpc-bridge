@@ -149,39 +149,39 @@ class Billed(HpcBridge):
 
     async def terms(self, app: Any, **kw: Any) -> Any:
         """ensure_endpoint_up without a spend confirmation: `needs_confirmation` with the block's terms."""
-        from hpc_bridge import server
+        from hpc_bridge import bring_up
 
-        return await server._ensure_endpoint_up(app, shape="compute", confirm_spend=False, **kw)
+        return await bring_up._ensure_endpoint_up(app, shape="compute", confirm_spend=False, **kw)
 
     async def start_block(self, app: Any, **kw: Any) -> Any:
         _require_approval(app)
-        from hpc_bridge import server
+        from hpc_bridge import bring_up
 
-        return await server._ensure_endpoint_up(app, shape="compute", confirm_spend=True, **kw)
+        return await bring_up._ensure_endpoint_up(app, shape="compute", confirm_spend=True, **kw)
 
     async def run_compute(self, app: Any, command: str) -> Any:
         _require_approval(app)
-        from hpc_bridge import server
+        from hpc_bridge import commands
 
-        return await server._run_shell(app, command, shape="compute")
+        return await commands._run_shell(app, command, shape="compute")
 
     async def stop(self, app: Any) -> Any:
-        from hpc_bridge import server
+        from hpc_bridge import stopping
 
-        return await server._stop_endpoint(app)
+        return await stopping._stop_endpoint(app)
 
     async def job_terms(self, app: Any, **kw: Any) -> Any:
         """The stewards sweep's job (live/steward_checks.py): submit_job without a spend confirmation — the spend
         question with its terms (the runner's app has no envelope of its own open before it: nothing is submitted)."""
-        from hpc_bridge import server
+        from hpc_bridge import core
 
-        return await server._submit_job(app, confirm_spend=False, **kw)
+        return await core._submit_job(app, confirm_spend=False, **kw)
 
     async def submit_job_yes(self, app: Any, **kw: Any) -> Any:
         _require_approval(app, job=True)
-        from hpc_bridge import server
+        from hpc_bridge import core
 
-        return await server._submit_job(app, confirm_spend=True, **kw)
+        return await core._submit_job(app, confirm_spend=True, **kw)
 
     def session_spend(self, app: Any, st: Any) -> tuple[float | None, str | None]:
         """The session's spend as hpc-bridge states it on an answer (`with_session_spend`: THE place it is set), and

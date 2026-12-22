@@ -116,7 +116,7 @@ async def test_red_a_teardown_with_a_live_job_asks_first_and_changes_nothing(mon
     s1, _n = await _session_1(monkeypatch, fac)
     env = _an_envelope(s1, EID)
     jid = _a_job(s1, env, "4242")
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     sent = _login(monkeypatch)
     st = await server._teardown_endpoint(s1)
     assert st.status == "needs_confirmation" and [j.job_id for j in st.jobs] == [jid], st
@@ -130,7 +130,7 @@ async def test_red_teardown_jobs_keep_tears_down_and_names_the_jobs_that_bill_on
     s1, _n = await _session_1(monkeypatch, fac)
     env = _an_envelope(s1, EID)
     jid = _a_job(s1, env, "4242")
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
     st = await server._teardown_endpoint(s1, jobs="keep")
     assert s1.state.endpoint_id is None and "torn down" in st.notice, st
@@ -152,7 +152,7 @@ async def test_red_teardown_jobs_cancel_ends_them_before_the_endpoint_goes_and_i
         order.append("claim:" + ("cancelled" if _cancelled(world, native) else "not cancelled"))
         return await _torn(a)
 
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", torn)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", torn)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert order == ["claim:cancelled"], order
     assert Ledger.open().job(jid)["state"] not in JOB_LIVE, Ledger.open().job(jid)
@@ -166,8 +166,8 @@ async def test_red_teardown_jobs_cancel_unconfirmed_is_never_down(world, monkeyp
     native = world.sched.add_job(state="RUNNING", name=f"hpcb-{JID}")
     jid = _a_job(world.app, _an_envelope(world.app, CAMP_EID), native)
     world.sched.knob(cancel_lag=1000)
-    monkeypatch.setattr(server, "JOBS_GONE_S", 0.0)
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)
+    monkeypatch.setattr("hpc_bridge.stopping.JOBS_GONE_S", 0.0)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", _torn)
     st = await server._teardown_endpoint(world.app, jobs="cancel")
     assert _cancelled(world, native), world.sched.calls("scancel")
     assert st.status == "draining" and st.spend_stopped is None and [j.job_id for j in st.jobs] == [jid], st
@@ -176,7 +176,7 @@ async def test_red_teardown_jobs_cancel_unconfirmed_is_never_down(world, monkeyp
 
 async def test_red_a_teardown_with_a_campaign_and_a_job_asks_about_both_at_once(world, monkeypatch):  # noqa: F811
     cid, jid, native = await _campaign_and_job(world)
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", _torn)
     st = await server._teardown_endpoint(world.app)
     assert st.status == "needs_confirmation" and cid in st.notice and [j.job_id for j in st.jobs] == [jid], st
     assert 'teardown_endpoint(jobs=…, campaigns="cancel")' in st.notice, st.notice

@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import footprint, server
+from hpc_bridge import footprint, server, shapes
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.models import BatchStatus, EndpointStatus, LoginFootprint
 from hpc_bridge.profile import Profile
@@ -268,8 +268,8 @@ async def test_a_dropped_or_slow_read_says_nothing(monkeypatch):
     async def slow(*a, **k):
         await asyncio.sleep(5)
 
-    monkeypatch.setattr(server, "_run_shell", slow)
-    monkeypatch.setattr(server, "FOOTPRINT_WAIT_S", 0.5)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", slow)
+    monkeypatch.setattr("hpc_bridge.commands.FOOTPRINT_WAIT_S", 0.5)
     t0 = time.monotonic()
     assert await server._login_footprint(app, fresh=True) is None
     assert time.monotonic() - t0 < 2.0
@@ -286,7 +286,7 @@ async def test_with_every_login_worker_busy_nothing_is_sent_and_nothing_waits():
     app, runner = _app()
     await _warm(app)
     login = app.shapes["login"]
-    login.inflight = server.LOGIN_WORKERS          # both workers are running commands
+    login.inflight = shapes.LOGIN_WORKERS          # both workers are running commands
     try:
         t0 = time.monotonic()
         assert await server._login_footprint(app) is None
@@ -332,7 +332,7 @@ async def test_the_stop_tool_says_what_it_leaves_and_keeps_to_its_budget(monkeyp
     assert st.login_footprint is not None and "Left on the login node: hpc-bridge's endpoint runs 11" in st.notice
     reads = _reads(runner)
     app.footprint = None
-    monkeypatch.setattr(server, "STOP_BUDGET_S", 3.0)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_BUDGET_S", 3.0)
     st = await server.stop_endpoint(_Ctx(app))
     assert _reads(runner) == reads and st.login_footprint is None
     assert "What the stop leaves on the login node: not read" in st.notice

@@ -620,7 +620,7 @@ async def test_a_switch_from_a_block_seen_up_leaves_no_check_queued(monkeypatch)
         slept.append(s)
 
     monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    monkeypatch.setattr(server, "_sleep", sleep, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping._sleep", sleep, raising=False)
     stop = await _stop_endpoint(app)
     assert stop.status == "down" and stop.spend_stopped is True and slept == []
 
@@ -638,7 +638,7 @@ async def test_a_voided_confirmation_of_a_block_seen_up_does_not_make_the_stop_w
         slept.append(s)
 
     monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    monkeypatch.setattr(server, "_sleep", sleep, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping._sleep", sleep, raising=False)
     stop = await _stop_endpoint(app)
     assert stop.status == "down" and slept == []
 

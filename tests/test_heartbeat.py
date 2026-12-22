@@ -99,7 +99,7 @@ async def test_run_shell_goes_through_the_heartbeat(monkeypatch):
         request_context = _Req()
 
     monkeypatch.setattr(server, "_heartbeat", fake_heartbeat)
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     out = await server.run_shell("hostname", _C())
     assert out.stdout == "hostname" and seen == ["run_shell"]
 
@@ -208,7 +208,7 @@ async def test_the_journal_records_each_call_and_redacts_codes(tmp_path, monkeyp
     async def no_facilities(query=""):
         return []
 
-    monkeypatch.setattr(server, "_list_facilities", no_facilities)
+    monkeypatch.setattr("hpc_bridge.core._list_facilities", no_facilities)
     await server.mcp.call_tool("list_facilities", {"query": "delta"})
     with pytest.raises(Exception):  # noqa: B017 - no request context here; the point is what was recorded
         await server.mcp.call_tool("complete_preauth", {"code": "123456"})
@@ -226,6 +226,6 @@ async def test_no_journal_unless_asked(tmp_path, monkeypatch):
     async def no_facilities(query=""):
         return []
 
-    monkeypatch.setattr(server, "_list_facilities", no_facilities)
+    monkeypatch.setattr("hpc_bridge.core._list_facilities", no_facilities)
     assert await server.mcp.call_tool("list_facilities", {}) is not None
     assert list(tmp_path.iterdir()) == []

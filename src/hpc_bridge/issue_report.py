@@ -1387,7 +1387,7 @@ def _local_host() -> str:
 
 @dataclass(frozen=True)
 class Setting:
-    """What the server knows of the session beside its records (server._report_setting): the bound facility's key
+    """What the server knows of the session beside its records (core._report_setting): the bound facility's key
     (None: none bound) and whether the registry published it (`public`: shown as it is; else `<facility>`), the login
     hostnames the registry publishes for it, the route in words, its scheduler, each block's state as last known, and
     the two start flags."""

@@ -78,7 +78,7 @@ def _read_at_the_boundary(mp) -> list[tuple[object, float]]:
             reads.append((out, cost._total_session_spend(app)))
         return fill(app, out)
 
-    mp.setattr(server, "with_session_spend", reading)
+    mp.setattr("hpc_bridge.calls.with_session_spend", reading)
     return reads
 
 
@@ -182,7 +182,7 @@ async def _tool_error(app, mp):
     async def boom(*_a, **_k):
         raise RuntimeError("boom")
 
-    mp.setattr(server, "_ready_session", boom)
+    mp.setattr("hpc_bridge.commands._ready_session", boom)
     out = await server.run_shell("true", _Ctx(app))       # the tool itself: its own error answer
     assert out.phase == "failed" and "boom" in (out.notice or "")
     return out

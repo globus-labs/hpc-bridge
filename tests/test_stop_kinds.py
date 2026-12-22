@@ -30,7 +30,7 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, earlier, meter, reach, sched_channel, sched_jobs, server, swarm_sched
+from hpc_bridge import batch, earlier, meter, reach, sched_channel, sched_jobs, server, stopping, swarm_sched
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import EnvelopeClosed, Ledger, LedgerError
 from hpc_bridge.models import EndpointStatus, ShellOutcome
@@ -106,7 +106,7 @@ def _login(monkeypatch, releases=("released 40\n",)) -> list[str]:
         out = queue.pop(0) if queue else "released none\n"
         return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     return sent
 
 
@@ -141,20 +141,20 @@ async def test_b_a_cold_stop_asks_about_a_swarm_once_and_its_cancel_ends_it_once
 async def test_b_the_cold_stop_hands_every_answer_to_where_it_is_settled(monkeypatch):
     """The guard for the cold stop's calls: whatever answers a stop with nothing bound is given, each recorded
     endpoint's stop and ask get every answer of theirs (jobs=, campaigns=), and the cold stop's own swarm
-    step gets swarms= and the caller (it settles the swarms once: `server._cold_swarms`)."""
+    step gets swarms= and the caller (it settles the swarms once: `stopping._cold_swarms`)."""
     fac = _Slurm()
     await _session_1(monkeypatch, fac)
     s2 = _server(monkeypatch, fac, bound=False)
     _scripted_login(monkeypatch, releases=["released 40\n"])
     seen: list[tuple[str, dict]] = []
     for name in ("_stop_endpoint_rest", "_stop_question", "_swarms_for_stop"):
-        real = getattr(server, name)
+        real = getattr(stopping, name)
 
         async def spy(app, *a, _real=real, _name=name, **kw):
             seen.append((_name, dict(inspect.signature(_real).bind(app, *a, **kw).arguments) | {"scratch": app is not s2}))
             return await _real(app, *a, **kw)
 
-        monkeypatch.setattr(server, name, spy)
+        monkeypatch.setattr(stopping, name, spy)
     answers = {k: "keep" for k in KINDS}
     me = Agent(id="coord")
     st = await server._stop_endpoint(s2, **answers, agent=me)
@@ -228,7 +228,7 @@ async def test_c_a_teardown_with_a_live_job_names_it_is_never_down_and_closes_it
     s1, _n = await _session_1(monkeypatch, fac)
     env = _an_envelope(s1, EID)
     jid = _a_job(s1, env, "4242")
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
     st = await server._teardown_endpoint(s1, jobs="keep")   # it asks first (test_stop_one_ask): the user keeps them
     assert s1.state.endpoint_id is None and "torn down" in st.notice, st   # the teardown itself went through
@@ -257,7 +257,7 @@ async def test_c_a_teardown_under_way_names_the_job_on_every_call_and_never_read
     fac = _Slow()
     s1, _n = await _session_1(monkeypatch, fac)
     jid = _a_job(s1, _an_envelope(s1, EID), "4242")
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", "0.05")
     sent = _login(monkeypatch)
     first = await server._teardown_endpoint(s1, jobs="keep")
@@ -275,7 +275,7 @@ async def test_c_a_teardown_under_way_names_the_job_on_every_call_and_never_read
 async def test_c_a_teardown_whose_jobs_cannot_be_read_is_never_down(monkeypatch):
     fac = _Slurm()
     s1, _n = await _session_1(monkeypatch, fac)
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
 
     async def unreadable(app, **kw):
@@ -295,7 +295,7 @@ async def test_c_a_teardown_whose_ledger_is_there_but_will_not_open_is_never_dow
     s1, _n = await _session_1(monkeypatch, fac)
     _a_job(s1, _an_envelope(s1, EID), "4242")
     s1.ledger = None                                          # not opened by this server yet
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
 
     def will_not_open(cls, state_dir=None):
@@ -320,7 +320,7 @@ async def test_c_a_single_agents_teardown_with_no_ledger_never_makes_one(monkeyp
     s1.ledger = None
     os.remove(os.path.join(os.environ["HPC_BRIDGE_STATE_DIR"], "ledger.sqlite3"))
     monkeypatch.setattr(ledger, "fs_type", lambda p: "nfs")
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
     st = await server._teardown_endpoint(s1)
     assert st.status == "down" and not st.jobs, st
@@ -397,7 +397,7 @@ async def test_d_every_list_of_the_kinds_covers_them_all(world, monkeypatch):  #
     async def torn(a):                                       # the login-node ops of the teardown (SSH): not here
         return EndpointStatus(status="down", block_state="cold", endpoint_id=CAMP_EID, notice="endpoint torn down")
 
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", torn)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", torn)
     covered: dict[str, set[str]] = {}
     # read only: the cold stop's asks — each recorded endpoint's (_stop_question, as the cold stop calls it: its swarms
     # settled by the cold stop itself) and its own of the swarms (`_cold_swarms`) — their merges, and reach's open work
@@ -539,7 +539,7 @@ async def test_f3_a_teardown_whole_call_names_only_what_a_teardown_takes(world, 
     async def torn(a):
         return EndpointStatus(status="down", block_state="cold", endpoint_id=CAMP_EID, notice="endpoint torn down")
 
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", torn)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", torn)
     sent, last = await _worded(lambda **kw: server._teardown_endpoint(app, **kw, agent=Agent(id="coord")), "teardown")
     assert sent[-1] == {"campaigns": "cancel", "swarms": "keep"}, sent
     assert last.status == "draining", last
@@ -584,7 +584,7 @@ async def test_f6_a_teardown_says_which_envelopes_still_admit(monkeypatch):
                              deadline=time.time() + 86400, approved_by=s1.session_token, owner=batch.owner_of(s1),
                              endpoint_id=OTHER_EID)
     _a_job(s1, there, "777", jid="job-feedfacefeed")
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
     st = await server._teardown_endpoint(s1, jobs="keep", agent=Agent(id="coord"))
     assert {j.job_id for j in st.jobs} == {JID, "job-feedfacefeed"}, st
@@ -620,7 +620,7 @@ async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(
     fac = _Slurm()
     s1, _n = await _session_1(monkeypatch, fac)
     _a_job(s1, _an_envelope(s1, EID), "4242")
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
     order: list[str] = []
     claim, read = server._teardown_endpoint_blocks, sched_jobs.billing_jobs
@@ -633,7 +633,7 @@ async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(
         order.append("read")
         return await read(app, **kw)
 
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", claiming)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", claiming)
     monkeypatch.setattr(sched_jobs, "billing_jobs", reading)
     st = await server._teardown_endpoint(s1, jobs="keep", agent=Agent(id="coord"))
     assert order and order[0] == "claim" and "read" in order, order
@@ -676,7 +676,7 @@ def _scoped_login(monkeypatch) -> list[str]:
             out = ""
         return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     return sent
 
 

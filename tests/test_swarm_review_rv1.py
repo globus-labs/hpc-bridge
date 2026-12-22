@@ -399,7 +399,7 @@ async def test_a_teardown_whose_qdel_failed_never_says_the_swarm_ended(tmp_path,
     async def delete(app, jobs=None, campaigns=None, **kw):
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 
-    monkeypatch.setattr(server, "_teardown_endpoint_rest", delete)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_rest", delete)
     st = await server._teardown_endpoint(w.app, swarms="cancel")
     assert swarm_job(w)["state"] == "RUNNING"
     notice = st.notice or ""
@@ -507,7 +507,7 @@ async def test_a_teardown_whose_tries_never_reach_the_login_node_quotes_no_earli
     async def delete(app, jobs=None, campaigns=None, **kw):
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 
-    monkeypatch.setattr(server, "_teardown_endpoint_rest", delete)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_rest", delete)
     st = await server._teardown_endpoint(w.app, swarms="cancel")
     notice = st.notice or ""
     assert tries and _ledger().swarm(sid)["stop"] == "qdel_due"

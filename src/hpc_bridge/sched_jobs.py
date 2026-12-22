@@ -16,7 +16,7 @@ bill (consolidation Stage 6, out of the former `jobs.py`; vault `Modules/sched_j
   admission, said by how much), named as jobs that appeared while the approved command ran, with no envelope deadline
   applied. hpc-bridge never cancels them on its own: the stop asks about them by name. The `hand` ledger row is written
   before the command is sent, so whatever its outcome the next call (or the stop) adopts what it submitted.
-- **A stop** (server._stop_endpoint) with jobs of ours that can still bill — on any facility — or an approved hand
+- **A stop** (stopping._stop_endpoint) with jobs of ours that can still bill — on any facility — or an approved hand
   submit not yet accounted for asks `jobs="cancel"|"keep"` and changes nothing (`stop_question`); proceeding it closes
   admission first, adopts, cancels on "cancel" (`cancel_for_stop`) and reads again before it answers (`after_stop`),
   all under one deadline.
@@ -1365,10 +1365,10 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
         if info.state == "PENDING" and info.reason and site_limit(info.reason):
             note += _limit_words(info.reason, ident)
         elif (info.state == "PENDING" and row.get("native_id") and t.ok and _can_reach(app)
-              and batch.login_reader is not None
               # still queued on the bound facility: the scheduler's planned start, said as an estimate (free, capped,
               # never provisioning; skipped while the login worker is busy)
-              and (estimate := await queues.while_queued(app, str(row["native_id"]), batch.login_reader(app, bound),
+              and (estimate := await queues.while_queued(app, str(row["native_id"]),
+                                                         app.login_channel.reader(app, bound),
                                                          array=bool(row.get("array_spec"))))):
             note += " " + estimate.strip()
         # the accounting the meter reads for THIS job: its own scheduler, whatever is bound now (#368; review r1, K)
@@ -2433,7 +2433,7 @@ def hand_words(results: list[tuple[dict[str, Any], HandResult]]) -> str:
 
 
 def session_block(app: AppCtx, eid: str | None) -> dict[str, Any]:
-    """A refusal's block fields for endpoint `eid`, by the busy refusal's rule (server._busy_block_refusal): the
+    """A refusal's block fields for endpoint `eid`, by the busy refusal's rule (calls._busy_block_refusal): the
     session's compute block, warm with its job while there is one (the branch's review round 2: refusals had said
     cold while it ran) — else a block that may still bill there (review round 3: an earlier server's, or one a re-bind
     left, had read cold): what a re-bind left up (`app.ssh_left`), a block a stop or switch left (`left_blocks`), or a
@@ -2556,7 +2556,7 @@ def stop_question(app: AppCtx, rows: list[dict[str, Any]],
 @dataclass
 class StopCancel:
     """What jobs="cancel" did (`cancel_for_stop`), job by job — the teardown tears down only once the cancel went to
-    every job of ours this facility runs (server._teardown_cancel_jobs; the branch's review round 1: it had said "the
+    every job of ours this facility runs (stopping._teardown_cancel_jobs; the branch's review round 1: it had said "the
     cancel went before the endpoint did" when none went, and torn down anyway). `rows`: the jobs it was asked to end;
     `sent`: the ids the scheduler took the cancel for (or answered that the job had already ended); `failed`: id → why
     no cancel went to it (no channel here, the scheduler's refusal, the login call failing); `elsewhere`: another
@@ -2836,7 +2836,7 @@ def unconfirmed(st: EndpointStatus, what: str) -> EndpointStatus:
 
 
 def cancel_cut_short(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]]) -> EndpointStatus:
-    """jobs="cancel" whose cancel did not finish within the stop's share of its budget (server._stop_endpoint_jobs):
+    """jobs="cancel" whose cancel did not finish within the stop's share of its budget (stopping._stop_endpoint_jobs):
     never `down` — `rows`, every job of ours that can still bill, each named with how it ends: one the cancel was for
     as not confirmed ended (the branch's review round 3), one no cancel from here reaches as `after_stop` names it
     (`_no_cancel_here`; round 4: those had gone unnamed)."""
@@ -2913,10 +2913,10 @@ def after_teardown(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]], 
                    choice: str | None = None, cancel: StopCancel | None = None, no_cancel: str = "",
                    open_hands: int = 0, reach: bool = True, sched: str = "slurm") -> EndpointStatus:
     """A teardown's answer, honest about our Jobs-mode jobs (`rows`: what can still bill, read once it claimed its
-    endpoint by server._teardown_jobs; `unread`: why they could not be read). `choice`, the user's jobs= answer:
+    endpoint by stopping._teardown_jobs; `unread`: why they could not be read). `choice`, the user's jobs= answer:
     "cancel" sent ONE cancel of this facility's before the endpoint went (`cancel`: what it did, job by job —
-    server._teardown_cancel_jobs; None: none was sent, `no_cancel` saying why), "keep" left them running. Each that can
-    still bill is named (`jobs`) with how to end it; the answer is never `down` while one bills, nor when they could
+    stopping._teardown_cancel_jobs; None: none was sent, `no_cancel` saying why), "keep" left them running. Each that
+    can still bill is named (`jobs`) with how to end it; the answer is never `down` while one bills, nor when they could
     not be read, nor while an approved hand submit is still open (`open_hands`, counted before the claim: the jobs it
     submits are adopted by nothing now) — the stop's own rule (`after_stop`). `spend_stopped`: False for jobs known to
     bill on (kept, or never cancelled), None for a cancel the scheduler had not confirmed, or an open hand submit.

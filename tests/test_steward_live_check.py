@@ -203,8 +203,8 @@ def _sim(tmp_path, monkeypatch, *, fail_first_status: bool = False):
     async def torn_down(app, *a, **k):
         return SimpleNamespace(status="down", notice="torn down")
 
-    monkeypatch.setattr(server, "_connect_facility", connected)
-    monkeypatch.setattr(server, "_teardown_endpoint", torn_down)
+    monkeypatch.setattr("hpc_bridge.core._connect_facility", connected)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint", torn_down)
     real_status, order, calls, sw = server._status, [], {}, {}
 
     async def status(app, jid, *a, **k):   # the node's side, as each status call finds it
@@ -229,7 +229,7 @@ def _sim(tmp_path, monkeypatch, *, fail_first_status: bool = False):
             sw[jid].ending("signal")
         return await real_status(app, jid, *a, **k)
 
-    monkeypatch.setattr(server, "_status", status)
+    monkeypatch.setattr("hpc_bridge.core._status", status)
     secrets = mod.Secrets()
     secrets.add(TOKEN)
     secrets.mask(ACCOUNT, "<account>")
@@ -350,8 +350,8 @@ def _sim_block(tmp_path, monkeypatch, *, fail_run_shell: bool = False, small: bo
     async def job_placed(self, which, command, *, cancel_when_running):   # the jobs' steps stand aside
         return {"placement": {"mailbox": "job-1's"}}
 
-    monkeypatch.setattr(server, "_connect_facility", connected)
-    monkeypatch.setattr(server, "_teardown_endpoint", torn_down)
+    monkeypatch.setattr("hpc_bridge.core._connect_facility", connected)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint", torn_down)
     monkeypatch.setattr(mod.Check, "prepare", no_prepare)
     monkeypatch.setattr(mod.Check, "run_job", job_placed)
     log: list = []
@@ -378,7 +378,7 @@ def _sim_block(tmp_path, monkeypatch, *, fail_run_shell: bool = False, small: bo
         log.append(("release", command))
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 40\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run_shell)
     secrets = mod.Secrets()
     secrets.add(TOKEN)
     secrets.mask(ACCOUNT, "<account>")
@@ -400,7 +400,6 @@ def test_the_jobs_envelope_leaves_room_for_the_block(tmp_path, monkeypatch, bloc
     import asyncio
     from types import SimpleNamespace
 
-    from hpc_bridge import server
 
     mod = _module()
     sent: dict = {}
@@ -409,7 +408,7 @@ def test_the_jobs_envelope_leaves_room_for_the_block(tmp_path, monkeypatch, bloc
         sent.update(kw)
         raise RuntimeError("captured")
 
-    monkeypatch.setattr(server, "_submit_job", submit_job)
+    monkeypatch.setattr("hpc_bridge.core._submit_job", submit_job)
     plan = mod.Plan(entry=SimpleNamespace(id="anvil-personal"), ssh_host="login", partition="debug", cores=3,
                     walltime="00:05:00", walltime_s=300, jobs=2, su_job=0.4, su_total=1.2, cpu_weight=1.0,
                     mem_gb=5.5, steward_ok=True, state_dir=tmp_path, academy_home=tmp_path / "academy",

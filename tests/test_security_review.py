@@ -494,7 +494,7 @@ async def test_teardown_tool_notice_reflects_the_report(monkeypatch):
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 1\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
 
     for report, expect in (({"deleted": True, "credentials_wiped": True}, ("deleted", "removed")),
                            ({"deleted": False, "credentials_wiped": False}, ("DELETE FAILED", "no token store of ours")),

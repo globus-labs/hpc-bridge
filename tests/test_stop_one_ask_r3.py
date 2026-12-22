@@ -22,7 +22,7 @@ import time
 import pytest
 
 from hpc_bridge import pool as poolmode
-from hpc_bridge import sched_channel, sched_jobs, server, swarm_sched
+from hpc_bridge import sched_channel, sched_jobs, server, stopping, swarm_sched
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import SshLeft
 from hpc_bridge.ledger import Ledger
@@ -127,7 +127,7 @@ async def test_red_d_a_slow_campaign_abort_leaves_the_jobs_cancel_its_own_time(w
     await _with_rows(world, 2)
     native = _running(world)
     sent = _slow(monkeypatch, abort_s=1.2, login_s=0.6)
-    monkeypatch.setattr(server, "STOP_PRE_S", 1.0)             # the ask's reads: what it took had starved the cancel
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_PRE_S", 1.0)             # the ask's reads: what it took had starved the cancel
     st = await server._stop_endpoint(world.app, jobs="cancel", campaigns="cancel")
     assert sent and _cancelled(world, native), (st.status, st.notice)
 
@@ -136,7 +136,7 @@ def _small_budget(monkeypatch) -> float:
     """The stop's one budget, scaled down: 8 s, of which the steps after the swarms and campaigns keep 5.5 s."""
     for name, value in (("STOP_BUDGET_S", 8.0), ("STOP_JOBS_SHARE_S", 2.5), ("STOP_RELEASE_SHARE_S", 2.0),
                         ("STOP_AFTER_SHARE_S", 1.0)):
-        monkeypatch.setattr(server, name, value, raising=False)
+        monkeypatch.setattr(f"hpc_bridge.stopping.{name}", value)
     return 8.0
 
 
@@ -146,13 +146,13 @@ async def test_red_d2_campaigns_past_their_share_are_named_and_the_jobs_and_bloc
     budget = _small_budget(monkeypatch)
     sent = _slow(monkeypatch, abort_s=12.0)
     released: list[float] = []
-    real_blocks = server._stop_endpoint_blocks
+    real_blocks = stopping._stop_endpoint_blocks
 
     async def blocks(a, **kw):
         released.append(time.monotonic())
         return await real_blocks(a, **kw)
 
-    monkeypatch.setattr(server, "_stop_endpoint_blocks", blocks)
+    monkeypatch.setattr("hpc_bridge.stopping._stop_endpoint_blocks", blocks)
     t0 = time.monotonic()
     st = await server._stop_endpoint(world.app, jobs="cancel", campaigns="cancel")
     took = time.monotonic() - t0
@@ -184,13 +184,13 @@ async def test_red_d3_a_swarm_past_its_share_is_named_not_ended(world, monkeypat
 @pytest.mark.slow
 async def test_red_d6_the_release_takes_only_what_is_left_of_the_stops_budget(world, monkeypatch):  # noqa: F811
     budget = _small_budget(monkeypatch)
-    real = server._release_until_settled
+    real = stopping._release_until_settled
 
     async def slow(app, eid, checks, wait_s, deadline, **kw):   # a release that takes all the time it is given
         await asyncio.sleep(max(0.0, min(12.0, deadline - time.monotonic())))
         return await real(app, eid, checks, wait_s, deadline, **kw)
 
-    monkeypatch.setattr(server, "_release_until_settled", slow)
+    monkeypatch.setattr("hpc_bridge.stopping._release_until_settled", slow)
     t0 = time.monotonic()
     st = await server._stop_endpoint(world.app)
     took = time.monotonic() - t0
@@ -200,8 +200,8 @@ async def test_red_d6_the_release_takes_only_what_is_left_of_the_stops_budget(wo
 
 async def test_red_d7_a_cancel_that_did_not_finish_in_its_share_is_named_and_never_stopped(world, monkeypatch):  # noqa: F811
     _running(world)
-    monkeypatch.setattr(server, "STOP_PRE_S", 2.0)
-    monkeypatch.setattr(server, "STOP_JOBS_S", 2.0, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_PRE_S", 2.0)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_JOBS_S", 2.0, raising=False)
 
     async def hung(app, rows):
         await asyncio.sleep(12.0)
@@ -229,7 +229,7 @@ async def test_red_d5_a_stop_whose_release_refused_still_says_what_it_did_to_its
         return server.EndpointStatus(status="up", block_state="warm", endpoint_id=a.state.endpoint_id,
                                      spend_stopped=False, notice="can't stop yet: a command of ours is running.")
 
-    monkeypatch.setattr(server, "_stop_endpoint_blocks", busy)
+    monkeypatch.setattr("hpc_bridge.stopping._stop_endpoint_blocks", busy)
     st = await server._stop_endpoint(world.app, campaigns=answer)
     assert st.status == "up" and f"{said}" in st.notice and c.campaign_id in st.notice, st.notice
 

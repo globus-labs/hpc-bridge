@@ -45,7 +45,7 @@ This module, for Jobs-mode jobs on SSH routes:
   credential; placed only where the template renders it as an added line (else `not_rendered`).
 - `lay_down_soon`: the credential and the install by ONE function task the user's yes covers, on the block itself,
   once its first worker answered, sent only at an idle moment decided under app.lock at the send; it returns at once.
-- `end_facility`: a facility stop's `end()` (server._stop_mep, once drained) to each record's newest steward only; a
+- `end_facility`: a facility stop's `end()` (stopping._stop_mep, once drained) to each record's newest steward only; a
   facility pool's stop is `pool.StewardChannel`.
 
 …and step 6 (vault `Planned/Stewards.md` §15):
@@ -578,7 +578,7 @@ async def _credential(app: AppCtx, tok: str, *, wait_s: float) -> None:
 #   (`ensure_rotation`: every ROTATE_TICK_S while a record is open), only while the login shape is up (it never brings
 #   it up);
 # - a facility endpoint (no login shape): a function task to the session's block, riding at most ROTATE_RIDE_S behind
-#   the block's own answer to a command of ours (`rotate_soon`, from server._dispatch_counted): the block is up then
+#   the block's own answer to a command of ours (`rotate_soon`, from commands._dispatch_counted): the block is up then
 #   (it starts none), the task returns at once (it holds none), and the block's idle release moves by those seconds at
 #   most, once a day. A facility POOL sends no task of its own: nothing rotates for it (its `token_short`, `_cover`).
 
@@ -607,7 +607,7 @@ def _needs_token() -> bool:
 
 
 def _login_up(app: AppCtx, eid: str) -> bool:
-    """The free login shape is up on endpoint `eid` (as server._not_up_for_read reads it): a rotation never brings it
+    """The free login shape is up on endpoint `eid` (as commands._not_up_for_read reads it): a rotation never brings it
     up."""
     rt = app.shapes.get("login")
     return (app.state.endpoint_id == eid and rt is not None and rt.runner is not None and not rt.runner_stale
@@ -683,7 +683,7 @@ def ensure_rotation(app: AppCtx) -> None:
 
 
 def rotate_soon(app: AppCtx, shape: str, rt: Any) -> None:
-    """A facility endpoint's block just answered a command of ours (server._dispatch_counted, under app.lock): with
+    """A facility endpoint's block just answered a command of ours (commands._dispatch_counted, under app.lock): with
     stewards on, a steward key in its config, its lay-down answered (`lay_down_done`: nothing of ours queued there) and
     the home's credential due (`rotation_due`), a fresh token goes to the block as ONE function task
     (counterpart.write_secret: the credential and its expiry), sent only if the block is idle within ROTATE_RIDE_S of
@@ -1249,7 +1249,7 @@ ENDING_GRACE_S = 60.0   # after a steward accepted end(): its block's cancel run
 
 
 def mark_ending(app: AppCtx, refs: Iterable[str]) -> None:
-    """A facility stop is about to send `end()` to the stewards of these block records (server._stop_mep, under
+    """A facility stop is about to send `end()` to the stewards of these block records (stopping._stop_mep, under
     app.lock, before it lets go of the lock): until it knows the answer, no new block request takes their key
     (`facility_reattach`), so a confirmation meanwhile goes to another user endpoint, never to the block being ended."""
     for r in refs:
@@ -1369,7 +1369,7 @@ def lay_down_soon(app: AppCtx, shape: str, rt: Any) -> None:
     ahead of the command a run_shell's own provisioning step is about to submit — that one is counted (`inflight`)
     before the lock is let go, and the lay-down waits for the next idle moment. It returns at once (the install runs on
     in the background, counterpart.lay_down). A stop sends no `end()` while it is out (`lay_down_done`,
-    server._facility_drained): a task still queued would make the user endpoint start another block (A4). A block with
+    stopping._facility_drained): a task still queued would make the user endpoint start another block (A4). A block with
     no key because it was too small to build the venv (`small_install`) gets a check-only task instead
     (`_check_home_soon`)."""
     if not app.stewards or shape == "login" or facility_caps(app).has_login_channel:
@@ -1566,7 +1566,7 @@ def facility_box(app: AppCtx, eid: str, uec: Mapping[str, Any]) -> str | None:
 
 async def end_facility(app: AppCtx, refs: Iterable[str], *,
                        budget_s: float = STOP_READ_S + STOP_END_S) -> dict[str, tuple[str, float]]:
-    """A facility stop's `end()` (server._stop_mep, off app.lock, once drained: server._facility_drained): each
+    """A facility stop's `end()` (stopping._stop_mep, off app.lock, once drained: stopping._facility_drained): each
     record's mailbox read, then `end()` to its CURRENT steward only — the newest one heard to start, if it is current
     (`current`): one mailbox serves a session's successive blocks on the same terms, and an earlier block's steward is
     never called (its block ended, or is not the one this stop leaves). Returns, for each `end()` accepted, the job it

@@ -721,7 +721,7 @@ async def test_nothing_else_ever_goes_over_it(pbs, monkeypatch):
     await server._submit_job(pbs.app, command="echo hi", partition="workq", walltime="01:00:00")
     assert ssh.scripts and all(meter.QSTAT_MARK in s and "qsub" not in s and "job.sh" not in s for s in ssh.scripts)
     n = len(ssh.scripts)
-    monkeypatch.setattr(server, "_ensure_warm_runner", _cold_runner)
+    monkeypatch.setattr("hpc_bridge.commands._ensure_warm_runner", _cold_runner)
     out = await server._run_shell(pbs.app, "qdel 1", shape="login", agent_call=True)
     assert out.phase == "cold_start" and len(ssh.scripts) == n
 

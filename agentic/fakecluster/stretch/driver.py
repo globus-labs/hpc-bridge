@@ -86,7 +86,7 @@ async def main() -> int:
     # stewards and node telemetry are on by default (2026-12-16); this driver was proven with them off (the fake cluster
     # has no exchange), so they are off here whatever the environment says (as live/run.py PINNED)
     os.environ["HPC_BRIDGE_STEWARDS"] = "0"
-    from hpc_bridge import config, server
+    from hpc_bridge import bring_up, commands, config, core, server, stopping
     from hpc_bridge.profile import Profile
     from tests.fakes import FakeFacility
 
@@ -95,7 +95,7 @@ async def main() -> int:
     app = server.AppCtx(facility=FakeFacility(), profile=Profile(), stewards=config.stewards(),
                         telemetry=config.telemetry())
     say(f"connect_facility({facility!r}, ssh_host={ssh_host!r}) — discovery probe over SSH")
-    r = await server._connect_facility(app, facility, ssh_host=ssh_host)
+    r = await core._connect_facility(app, facility, ssh_host=ssh_host)
     show("connect#1", r)
     if r.phase != "proposed_facility_details" or r.proposed_details is None:
         say("FAIL: expected proposed_facility_details")
@@ -106,7 +106,7 @@ async def main() -> int:
     # race ("could not find endpoint … in list output") and the retry succeeds — retry a few times.
     for attempt in range(1, 6):
         say(f"connect_facility(details=…) attempt {attempt}")
-        r = await server._connect_facility(app, facility, details=details)
+        r = await core._connect_facility(app, facility, details=details)
         show(f"connect#details/{attempt}", r)
         if r.phase in ("needs_account", "provisioning"):
             break
@@ -118,7 +118,7 @@ async def main() -> int:
     # Login shape: the free LocalProvider worker on the login container.
     deadline = time.monotonic() + 600
     while True:
-        s = await server._ensure_endpoint_up(app, shape="login")
+        s = await bring_up._ensure_endpoint_up(app, shape="login")
         show("login status", s)
         if s.status == "up":
             break
@@ -127,13 +127,13 @@ async def main() -> int:
             await diag(app)
             return 1
         await asyncio.sleep(10)
-    out = await server._run_shell(app, "hostname; whoami; sinfo -h -o '%P %T %D'", shape="login")
+    out = await commands._run_shell(app, "hostname; whoami; sinfo -h -o '%P %T %D'", shape="login")
     show("run_shell[login]", out)
 
     # Compute shape: a real sbatch'd block on c1/c2 whose worker phones home to the login node.
     deadline = time.monotonic() + 900
     while True:
-        s = await server._ensure_endpoint_up(app, shape="compute", partition="main", confirm_spend=True)
+        s = await bring_up._ensure_endpoint_up(app, shape="compute", partition="main", confirm_spend=True)
         show("compute status", s)
         if s.status == "up":
             break
@@ -146,7 +146,7 @@ async def main() -> int:
             await diag(app)
             return 1
         await asyncio.sleep(10)
-    out = await server._run_shell(
+    out = await commands._run_shell(
         app, "hostname; echo SLURM_JOB_ID=$SLURM_JOB_ID; squeue -u \"$USER\" -h -o '%i %T %N %j'",
         shape="compute",
     )
@@ -157,19 +157,19 @@ async def main() -> int:
         await diag(app)
 
     # Second call on the same block must be a warm hit, and the session shell must persist cwd.
-    out2 = await server._run_shell(app, "cd /tmp && export FOO=bar && pwd", shape="compute")
+    out2 = await commands._run_shell(app, "cd /tmp && export FOO=bar && pwd", shape="compute")
     show("run_shell[compute]#2", out2)
-    out3 = await server._run_shell(app, "pwd; echo FOO=$FOO; hostname", shape="compute")
+    out3 = await commands._run_shell(app, "pwd; echo FOO=$FOO; hostname", shape="compute")
     show("run_shell[compute]#3 (session persistence)", out3)
 
-    st = await server._stop_endpoint(app)
+    st = await stopping._stop_endpoint(app)
     show("stop_endpoint", st)
     if st.status == "draining":  # channel was cold: re-stop confirms (the agent's prescribed move)
         await asyncio.sleep(5)
-        st = await server._stop_endpoint(app)
+        st = await stopping._stop_endpoint(app)
         show("stop_endpoint#2", st)
     # Leave nothing registered under this identity: full teardown (gce stop + delete over SSH).
-    td = await server._teardown_endpoint(app)
+    td = await stopping._teardown_endpoint(app)
     show("teardown_endpoint", td)
     rc, sq, _ = await app.facility.login_exec("squeue -h -o '%i %T %N %j'; echo ---; sacct -X -n -o JobID,State,NodeList")
     say(f"world after teardown — squeue/sacct:\n{sq.strip()}")

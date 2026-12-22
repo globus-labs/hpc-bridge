@@ -37,6 +37,7 @@ from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _shape_runtime
 from tests.fakes import FakeFacility
 from tests.support.runners import _FakeRunner, _PendingFuture, _Res
+from tests.support.sessions import _login_through
 
 _BASH = shutil.which("bash")
 
@@ -670,7 +671,7 @@ async def test_poll_task_by_uuid_falls_back_to_the_session_dir_once_rest_cannot_
         if (root / "sessions/default/results/k1/tail").exists():
             break
         time.sleep(0.05)
-    monkeypatch.setattr(batch, "login_runner", _local_login(tmp_path))
+    _login_through(monkeypatch, _local_login(tmp_path))
     app, _rt, _runner = await _batch_app()
     tid = str(uuid.uuid4())
     batch.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
@@ -732,7 +733,7 @@ def test_the_wrapper_ends_its_command_on_the_cancel_marker(tmp_path):
 
 
 def _local_login(tmp: Path):
-    """batch.login_runner for a test: the free login shape, as this machine's bash (the results dir is local)."""
+    """The login channel for a test (`_login_through`): the free login shape, as this machine's bash (the results dir is local)."""
     def runner_for(_app):
         async def run(cmd):
             p = subprocess.run([_BASH, "-c", cmd], capture_output=True, text=True, timeout=30,
@@ -750,9 +751,9 @@ async def test_cancel_abort_ends_what_is_in_flight(tmp_path, monkeypatch):
     those rows settle `cancelled` with the marker as their evidence."""
     import asyncio
 
-    from hpc_bridge import batch, server
+    from hpc_bridge import server
 
-    monkeypatch.setattr(batch, "login_runner", _local_login(tmp_path))
+    _login_through(monkeypatch, _local_login(tmp_path))
     runner = _BashRunner(tmp_path, live=True, canary=_canary())
     app, _rt, _ = await _batch_app(runner=runner)                      # capacity 2
     out = await server._run_batch(app, command="sleep 60; echo late {x}", rows=[{"x": i} for i in range(6)],
@@ -992,7 +993,7 @@ async def test_reap_evidence_settles_only_the_reaped_blocks_tasks_and_releases_i
             return SimpleNamespace(stdout="HPCB_RELEASED 14\n")
         return run
 
-    monkeypatch.setattr(batch, "login_runner", runner_for)
+    _login_through(monkeypatch, runner_for)
     app, _rt, _runner = await _batch_app(workers=4)                   # capacity 3
     out = await _start(app, n=6)
     run = app.batches[out.batch_id]
@@ -1059,7 +1060,7 @@ _UEP = "uep." + "1" * 8 + "-1111-1111-1111-" + "1" * 12 + "." + "2" * 8 + "-2222
 
 
 def _login_fake(cmds: list[str], *, sacct: str = "CANCELLED", uep: str = _UEP, released: str = "14"):
-    """batch.login_runner for a test: the block's job state (`sacct`), a release of the reaped user endpoint's pilots
+    """The login channel for a test (`_login_through`): the block's job state (`sacct`), a release of the reaped user endpoint's pilots
     (`released`), and the cancel marker — every command recorded."""
     def runner_for(_app):
         async def run(cmd):
@@ -1195,7 +1196,7 @@ async def test_a_stop_with_an_unknown_submit_is_draining_and_names_it(monkeypatc
     async def fake_run_shell(a, command, session_id="default", shape="compute", **_kw):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 101\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     st = await server._stop_endpoint(app)
     assert st.status == "draining" and out.batch_id in (st.notice or "") and not st.spend_stopped, st
 
@@ -1240,7 +1241,7 @@ async def test_reap_release_never_cancels_the_new_confirmed_block_on_the_same_us
     from hpc_bridge import batch, server
 
     cmds: list[str] = []
-    monkeypatch.setattr(batch, "login_runner", _login_fake(cmds, released="20"))
+    _login_through(monkeypatch, _login_fake(cmds, released="20"))
     clock = [10_000.0]
     monkeypatch.setattr(batch, "_now", lambda: clock[0])
     app, rt, _runner = await _batch_app(workers=3)
@@ -1268,7 +1269,7 @@ async def test_the_reaped_user_endpoint_is_released_without_a_status_call(monkey
     from hpc_bridge import batch
 
     cmds: list[str] = []
-    monkeypatch.setattr(batch, "login_runner", _login_fake(cmds))
+    _login_through(monkeypatch, _login_fake(cmds))
     monkeypatch.setattr(batch, "TICK_S", 0.01)
     monkeypatch.setattr(batch, "IDLE_TICK_S", 0.01)
     monkeypatch.setattr(batch, "RELEASE_EVERY_S", 0.0)
@@ -1618,7 +1619,7 @@ async def test_ssh_restart_before_the_first_answer_does_not_wedge_rows_in_flight
     from hpc_bridge import batch, server
 
     cmds: list[str] = []
-    monkeypatch.setattr(batch, "login_runner", _login_fake(cmds, sacct="RUNNING"))
+    _login_through(monkeypatch, _login_fake(cmds, sacct="RUNNING"))
     clock = [1000.0]
     monkeypatch.setattr(batch, "_now", lambda: clock[0])
     app, _rt, _ = await _batch_app(workers=3, runner=_NoIdYet(canary=_canary()))
@@ -1640,7 +1641,7 @@ async def test_ssh_evidence_after_a_restart_settles_rows_this_process_never_sent
     from hpc_bridge import batch, server
 
     cmds: list[str] = []
-    monkeypatch.setattr(batch, "login_runner", _login_fake(cmds, sacct="CANCELLED"))
+    _login_through(monkeypatch, _login_fake(cmds, sacct="CANCELLED"))
     clock = [1000.0]
     monkeypatch.setattr(batch, "_now", lambda: clock[0])
     app, _rt, _runner = await _batch_app(workers=3)
@@ -1990,7 +1991,7 @@ async def _ssh_unknown_after_a_stop(monkeypatch, *, ps: str = "0 0", queued: str
             return SimpleNamespace(stdout="")
         return run
 
-    monkeypatch.setattr(batch, "login_runner", runner_for)
+    _login_through(monkeypatch, runner_for)
     clock = [10_000.0]
     monkeypatch.setattr(batch, "_now", lambda: clock[0])
     app, _rt, runner = await _batch_app(workers=3)
@@ -2001,7 +2002,7 @@ async def _ssh_unknown_after_a_stop(monkeypatch, *, ps: str = "0 0", queued: str
     async def fake_run_shell(a, command, session_id="default", shape="compute", **_kw):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 101\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     st = await server._stop_endpoint(app)                    # retires the block's config
     assert st.status == "draining" and out.batch_id in (st.notice or "")
     return app, out, clock, cmds

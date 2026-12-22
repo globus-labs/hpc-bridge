@@ -15,7 +15,7 @@ THE CLAIM (main at 7ae46c2):
   call answers `provisioning`, and the canary stays QUEUED on the endpoint (warmth._check_queued).
 - `stop_endpoint` on an SSH endpoint cancels the pilot over the login shape (scancel by the `uep.<eid>` marker,
   scheduler_ops._release_cmd) and answers `down`, `spend_stopped=True`: the canary is no task handle of ours, so nothing
-  holds the stop (server._block_work).
+  holds the stop (calls._block_work).
 - But a Globus Compute task cannot be cancelled once registered (the SDK's Executor.shutdown docstring); parsl's
   HTEX.outstanding() counts it; and a cancelled job reads CANCELLED (Slurm) or COMPLETED (PBS), which does not trip
   parsl's error handler. So parsl's strategy (parsl/jobs/strategy.py, case 2b: no active block, work outstanding)

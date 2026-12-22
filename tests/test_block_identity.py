@@ -32,6 +32,7 @@ from hpc_bridge.context import Block, Reap
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _poll_task, _run_shell
 from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _login_through
 from tests.test_cancel_stop_honesty import _app, _Ctx, _until, released  # noqa: F401  (a fixture: a stop's release)
 from tests.test_spend_gate_holes import _ok, _warm
 
@@ -895,7 +896,7 @@ async def test_word_that_an_earlier_blocks_job_ended_leaves_the_confirmed_block_
             return SimpleNamespace(stdout="")
         return run
 
-    monkeypatch.setattr(batch, "login_runner", runner_for)
+    _login_through(monkeypatch, runner_for)
     app, rt, runner = await _batch_app()
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     out = await _start(app, n=2)
@@ -930,7 +931,7 @@ async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monke
             return SimpleNamespace(stdout="")
         return run
 
-    monkeypatch.setattr(batch, "login_runner", runner_for)
+    _login_through(monkeypatch, runner_for)
     app, rt, _runner = await _batch_app()
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     assert rt.block.job == "101"

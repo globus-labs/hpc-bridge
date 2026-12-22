@@ -320,11 +320,11 @@ class CommandUnread(Exception):
 async def hand_submit(command: str, *, inside_job: bool) -> str | None:
     """The scheduler submit a command runs by hand, read as the node guard reads it (`_node_submit`): one reading for
     a node's command (`inside_job`) and for a login-node command at a billed call's door while a swarm is open
-    (run_shell's login shape, login_shell: `server._swarm_door`). Off the event loop. Only a swarm's doors read it, so
+    (run_shell's login shape, login_shell: `calls._swarm_door`). Off the event loop. Only a swarm's doors read it, so
     a reading that fails — the executor shutting down, a lexer surprise — or cannot finish (`scheduler_ops.
     Unanalysable`: nested too deep to read, or commands a shell reads from a pipe) fails closed: it raises
     `CommandUnread`, and the door refuses the command, saying it could not be read (review round 2). Outside a swarm
-    run_shell's own reading stands (`server._detect_submission`, #176), where either reads as no submit."""
+    run_shell's own reading stands (`commands._detect_submission`, #176), where either reads as no submit."""
     try:
         return await asyncio.to_thread(_node_submit, command or "", inside_job=inside_job)
     except scheduler_ops.Unanalysable as exc:   # sent again it reads the same: the agent writes it more simply

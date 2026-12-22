@@ -43,7 +43,6 @@ def _scripted_login(monkeypatch, releases=(), probes=()):
     """Script the login channel the release and the pilot probe ride (server._run_shell): each release attempt answers
     the next of `releases` (its stdout; None: a cold channel; when they run out, `released none`), each pilot probe the
     next of `probes` (its stdout; None: unreadable; when they run out, nothing listed). Returns the log of calls."""
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
 
     releases, probes, log = list(releases), list(probes), []
@@ -57,7 +56,7 @@ def _scripted_login(monkeypatch, releases=(), probes=()):
             return ShellOutcome(phase="cold_start", block_state="cold", notice="allocating nodes…")
         return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     return log
 
 
@@ -100,12 +99,11 @@ def _queued_app(monkeypatch, *, pbs=False, fresh=False):
 
 def _settle_clock(monkeypatch, skew):
     """The stop's settle loop sleeps on this: advance the fake clock instead of waiting."""
-    from hpc_bridge import server
 
     async def sleep(s):
         skew[0] += s
 
-    monkeypatch.setattr(server, "_sleep", sleep, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping._sleep", sleep, raising=False)
 
 
 async def _none():
@@ -159,3 +157,10 @@ def _wait_for_the_ops(monkeypatch) -> None:
     its thread, which a slow runner took past that wait (`tearing_down` where `down` was due: CI, 2026-11-11). The
     calls before `release` keep 0.05 s — the ops are held, so they cannot finish whatever the machine's speed."""
     monkeypatch.delenv("HPC_BRIDGE_TEARDOWN_WAIT_S")
+
+
+def _login_through(monkeypatch, runner_for):
+    """Every session's login channel (context.LoginChannel) runs hpc-bridge's own commands through `runner_for(app)`."""
+    from hpc_bridge import commands
+
+    monkeypatch.setattr(commands.LoginWorker, "runner", lambda self, app: runner_for(app))

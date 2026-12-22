@@ -24,7 +24,7 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from hpc_bridge import config, server, swarm
+from hpc_bridge import batch, config, server, swarm
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Owner
 from hpc_bridge.models import ShellOutcome
@@ -171,7 +171,7 @@ async def test_reach_off_a_starting_tool_called_anyway_is_refused_naming_the_fla
 
 def _stale_pbs_job_elsewhere(app) -> str:
     """An earlier session's Jobs-mode job on ANOTHER facility, which no reach-off server reads again."""
-    led = server.batch.ledger_of(app)
+    led = batch.ledger_of(app)
     led.add_envelope("env-0000000000bb", facility="polaris", account=None, unit="node-hours", cap=10.0,
                      deadline=time.time() + 3600, approved_by="an-earlier-session", owner=Owner.here())
     led.reserve_job("env-0000000000bb", "job-0000000000bb", session="an-earlier-session", worst_case=1.0,
@@ -238,7 +238,7 @@ async def test_reach_off_teardown_names_open_reach_work_too(world, monkeypatch):
     async def torn(app, *a, **k):
         return server.EndpointStatus(status="down", block_state="cold", notice="Torn down.")
 
-    monkeypatch.setattr(server, "_teardown_endpoint", torn)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint", torn)
     st = await server.teardown_endpoint(_Ctx(later))
     assert st.notice.startswith("Torn down.") and "job-" in st.notice and "status()" in st.notice, st.notice
 
@@ -280,7 +280,7 @@ async def test_reach_off_connect_with_no_reach_work_says_nothing_of_reach(monkey
 
 
 def _open_swarm_of(app, coordinator: str) -> str:
-    led = server.batch.ledger_of(app)
+    led = batch.ledger_of(app)
     sid = "swm-0000000000aa"
     led.ask_swarm(sid, facility="polaris", endpoint_id=None, root_id=None, coordinator=coordinator, identity="me",
                   terms={"coordinator": coordinator}, digest="d", owner=Owner.here())

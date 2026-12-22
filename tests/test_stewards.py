@@ -1453,7 +1453,7 @@ async def test_a_stop_spends_at_most_its_close_budget_on_stewards(on, monkeypatc
         await asyncio.sleep(3600)
 
     monkeypatch.setattr(_ProcessClient, "end_mailbox", hang)
-    monkeypatch.setattr(server, "STEWARD_CLOSE_S", 1.0)
+    monkeypatch.setattr("hpc_bridge.calls.STEWARD_CLOSE_S", 1.0)
     calls = []
     real = stewards.close_ended
 

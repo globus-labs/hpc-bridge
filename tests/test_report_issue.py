@@ -313,7 +313,7 @@ async def test_the_recent_calls_are_named_by_their_summaries_and_a_raised_call_t
     async def no_facilities(query: str = ""):
         return []
 
-    monkeypatch.setattr(server, "_list_facilities", no_facilities)
+    monkeypatch.setattr("hpc_bridge.core._list_facilities", no_facilities)
     async with create_connected_server_and_client_session(_mcp(app)._mcp_server) as client:
         await client.call_tool("list_facilities", {})
         refused = await client.call_tool("run_batch", {"command": f"echo {REMOTE_USER}"})   # reach off: refused

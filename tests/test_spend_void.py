@@ -12,7 +12,7 @@ confirmation; a block after it needs the user's yes again. A submit command that
 """
 import pytest
 
-from hpc_bridge import server
+from hpc_bridge import commands
 from hpc_bridge.runner import _failed_canary, _scheduler_refused, queued_cause, submit_answer
 from hpc_bridge.server import _ensure_endpoint_up, _run_shell, _stop_endpoint
 from tests.support.runners import _FakeRunner, _Res
@@ -108,12 +108,12 @@ async def test_a_submit_that_may_have_queued_holds_its_confirmation_sends_no_sec
     assert out.phase == "failed" and _HELD in out.notice and "REJECTED" not in out.notice
     assert _checks(built) == 1 and all(r.commands == [] for r in built)
     # the stop releases the endpoint's blocks: never "nothing to cancel … REJECTED … no block was created"
-    real = server._run_shell
-    monkeypatch.setattr(server, "_run_shell", _released_none)
+    real = commands._run_shell
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released_none)
     stop = await _stop_endpoint(app)
     assert stop.status == "down" and "REJECTED" not in stop.notice and "no block was created" not in stop.notice
     # …and ends the confirmation: a block after it is the user's yes again, a new block request
-    monkeypatch.setattr(server, "_run_shell", real)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", real)
     assert (await _ensure_endpoint_up(app)).status == "needs_confirmation"
     await _ensure_endpoint_up(app, confirm_spend=True)
     assert app.shapes["compute"].user_endpoint_config["hpcb_block"] != request and _checks(built) == 2

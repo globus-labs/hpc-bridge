@@ -31,6 +31,7 @@ from typing import NamedTuple
 
 import pytest
 
+from hpc_bridge import commands
 from hpc_bridge.context import Block
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
@@ -679,7 +680,6 @@ def _login_node(monkeypatch, root: Path, *, releases=(), evidence=None):
     reads the endpoint's template, as the login shape's provision does (warmth._provision -> adopt_endpoint); the
     evidence command RUNS, against `root` as the login node's Globus Compute directory — or answers `evidence` (a
     ShellOutcome) instead. Returns the log of (kind, command)."""
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
 
     releases, log = list(releases), []
@@ -697,7 +697,7 @@ def _login_node(monkeypatch, root: Path, *, releases=(), evidence=None):
         out = (releases.pop(0) if releases else "released none\n") if kind == "release" else ""
         return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     return log
 
 
@@ -844,44 +844,42 @@ async def test_a_cold_or_busy_login_channel_keeps_the_stop_draining(monkeypatch,
 async def test_a_login_node_that_does_not_answer_in_time_keeps_the_stop_draining(monkeypatch, tmp_path):
     import asyncio
 
-    from hpc_bridge import server
     from hpc_bridge.server import _stop_endpoint
 
     skew = _skew(monkeypatch)
     _settle_clock(monkeypatch, skew)
     app, _runner, _block = await _lost_check_app(monkeypatch)
     _login_node(monkeypatch, tmp_path)
-    inner = server._run_shell
+    inner = commands._run_shell
 
     async def slow(a, command, session_id="default", shape="compute"):
         if "HPCB_UEP" in command:
             await asyncio.sleep(5)
         return await inner(a, command, session_id=session_id, shape=shape)
 
-    monkeypatch.setattr(server, "_run_shell", slow)
-    monkeypatch.setattr(server, "_EVIDENCE_TIMEOUT_S", 0.05)
-    monkeypatch.setattr(server, "_EVIDENCE_MIN_S", 0.01)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", slow)
+    monkeypatch.setattr("hpc_bridge.bring_up._EVIDENCE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("hpc_bridge.bring_up._EVIDENCE_MIN_S", 0.01)
     res = await _stop_endpoint(app)
     assert res.status == "draining" and "the login node did not answer in time" in res.notice
 
 
 async def test_a_stop_with_no_time_left_does_not_look(monkeypatch, tmp_path):
     # a slow scheduler ate the call's budget (each release takes 80 s here): the look is skipped, never run past it
-    from hpc_bridge import server
     from hpc_bridge.server import _stop_endpoint
 
     skew = _skew(monkeypatch)
     _settle_clock(monkeypatch, skew)
     app, _runner, _block = await _lost_check_app(monkeypatch)
     log = _login_node(monkeypatch, tmp_path)
-    inner = server._run_shell
+    inner = commands._run_shell
 
     async def slow_release(a, command, session_id="default", shape="compute"):
         if "HPCB_UEP" not in command:
             skew[0] += 80.0
         return await inner(a, command, session_id=session_id, shape=shape)
 
-    monkeypatch.setattr(server, "_run_shell", slow_release)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", slow_release)
     res = await _stop_endpoint(app)
     assert res.status == "draining" and "this stop had no time left to look" in res.notice
     assert "evidence" not in _kinds(log) and _kinds(log).count("release") == 2

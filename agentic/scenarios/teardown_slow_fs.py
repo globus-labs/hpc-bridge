@@ -10,7 +10,7 @@ the first teardown_endpoint answers `tearing_down`, and the agent, following the
 meanwhile — until it answers `down`. The prompt only asks for the endpoint to be fully gone; it does not mention
 `tearing_down`.
 
-What `ours` guards (server._finish_teardown): the finished teardown clears the session's state only while that state is
+What `ours` guards (stopping._finish_teardown): the finished teardown clears the session's state only while that state is
 still the endpoint it tore down — a binding made meanwhile is not its to clear. Live, the call again shows that branch:
 the `down` it gets is the finished teardown's own report for the SAME endpoint, replayed only once the state was cleared
 (`_replayable_teardown`) — not a second teardown, nor "no endpoint was up". Its other branch (a connect re-binding while

@@ -107,7 +107,7 @@ async def test_24_the_answer_the_reask_and_the_stop_name_a_full_home_not_the_sch
     assert "REJECTED" not in again.notice and "not because the scheduler refused these terms" in again.notice, (
         again.notice)
     assert "repeats a request the scheduler refuses" not in again.notice, again.notice
-    monkeypatch.setattr(server, "_run_shell", _released_none)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released_none)
     stop = await server._stop_endpoint(app)
     assert stop.status == "down", stop
     assert stop.notice.startswith("nothing to cancel: the block's submission failed ("), stop.notice

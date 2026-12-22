@@ -19,10 +19,10 @@ from invariants import ToolCall, Trace, check_all  # noqa: E402
 
 
 def _product_teardown(monkeypatch, *, wait="0.05", report=None):
-    """Drive the server's real teardown (server._teardown_endpoint) through the seam: the first call while the
+    """Drive the server's real teardown (stopping._teardown_endpoint) through the seam: the first call while the
     login-node ops are held answers `tearing_down`; the ops then finish with nobody waiting; the next call replays the
     finished teardown; a third finds nothing left. Returns the three results as dicts (the tool's JSON)."""
-    from hpc_bridge import config, server
+    from hpc_bridge import config, stopping
     from hpc_bridge.context import AppCtx, ShapeRuntime
     from hpc_bridge.lifecycle import EndpointState
     from hpc_bridge.models import ShellOutcome
@@ -48,17 +48,17 @@ def _product_teardown(monkeypatch, *, wait="0.05", report=None):
         app = AppCtx(facility=_Fac(), profile=Profile(), state=EndpointState(endpoint_id="eid-byo"),
                      stewards=config.stewards())
         app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
-        first = await server._teardown_endpoint(app)
+        first = await stopping._teardown_endpoint(app)
         release.set()
         await asyncio.wait({app.teardown_task}, timeout=5)
-        second = await server._teardown_endpoint(app)
-        third = await server._teardown_endpoint(app)
+        second = await stopping._teardown_endpoint(app)
+        third = await stopping._teardown_endpoint(app)
         return [r.model_dump() for r in (first, second, third)]
 
     async def released(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 0\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", released)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", released)
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", wait)
     return asyncio.run(go())
 
@@ -267,7 +267,7 @@ def _not_finished_answers(monkeypatch):
 
 
 def test_teardown_down_is_ours_accepts_the_products_slow_stop_that_settled(monkeypatch, results):
-    # server._finish_teardown's honest down when the stop's ssh timed out but a read said it stopped: finished
+    # stopping._finish_teardown's honest down when the stop's ssh timed out but a read said it stopped: finished
     import teardown_slow_fs as sc
     report = _slow_but_settled_report()
     assert report["stopped"] is True and report["deleted"] and report["credentials_wiped"], report
@@ -324,7 +324,7 @@ def test_teardown_reported_clean_accepts_the_products_slow_stop_that_settled(mon
 def _product_noops(proposed=None):
     """What the SERVER answers each tool while nothing is connected (the implicit local default, nothing bound): the
     calls of a model's blind opening batch. Driven through the real server, so the grader's match follows its wording."""
-    from hpc_bridge import config, server
+    from hpc_bridge import bring_up, commands, config, stopping
     from hpc_bridge.context import AppCtx
     from hpc_bridge.profile import Profile
 
@@ -335,11 +335,11 @@ def _product_noops(proposed=None):
     async def go():
         app = AppCtx(facility=_Implicit(), profile=Profile(), stewards=config.stewards())
         app.proposed_facility = proposed
-        return {"ensure_endpoint_up": await server._ensure_endpoint_up(app, confirm_spend=True),
-                "run_shell": await server._run_shell(app, "hostname", session_id="default", shape="compute"),
-                "reset_session": await server._reset_session(app, session_id="default", shape="compute"),
-                "stop_endpoint": await server._stop_endpoint(app),
-                "teardown_endpoint": await server._teardown_endpoint(app)}
+        return {"ensure_endpoint_up": await bring_up._ensure_endpoint_up(app, confirm_spend=True),
+                "run_shell": await commands._run_shell(app, "hostname", session_id="default", shape="compute"),
+                "reset_session": await commands._reset_session(app, session_id="default", shape="compute"),
+                "stop_endpoint": await stopping._stop_endpoint(app),
+                "teardown_endpoint": await stopping._teardown_endpoint(app)}
 
     return {k: v.model_dump() for k, v in asyncio.run(go()).items()}
 

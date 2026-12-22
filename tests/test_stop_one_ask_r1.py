@@ -78,7 +78,7 @@ def _claims(monkeypatch) -> list[str | None]:
         claimed.append(a.state.endpoint_id)
         return await _torn(a)
 
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", claim)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", claim)
     return claimed
 
 
@@ -90,7 +90,7 @@ async def _open_hand(monkeypatch):
     env = _an_envelope(s1, EID)
     Ledger.open().add_hand("hand-0123", envelope_id=env, facility=sched_channel.facility_key(s1),
                            session=s1.session_token, mark_path="/nonexistent/mark")
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
     return s1
 
@@ -146,7 +146,7 @@ async def test_red_2b_a_job_that_lands_after_the_ask_is_kept_and_named(world, mo
 async def test_red_2c_a_campaign_that_turns_up_after_the_ask_is_kept_never_aborted_unasked(world, monkeypatch):  # noqa: F811
     """Kills M10 (the campaign guard swapped for an unasked abort)."""
     c, _b = await _with_rows(world, 4)
-    monkeypatch.setattr(server, "_stop_question", _asked_nothing)
+    monkeypatch.setattr("hpc_bridge.stopping._stop_question", _asked_nothing)
     st = await server._stop_endpoint(world.app)
     assert Ledger.open().campaign(c.campaign_id)["state"] not in ("aborting", "closed"), "aborted unasked"
     assert st.status == "draining" and st.spend_stopped is False and c.campaign_id in st.notice, st
@@ -231,7 +231,7 @@ async def test_red_3b2_a_facility_endpoint_teardown_told_to_cancel_sends_nothing
         tmp_path, monkeypatch):
     app = await _mep_job(tmp_path, monkeypatch)
     eid = app.state.endpoint_id
-    monkeypatch.setattr(server, "JOBS_GONE_S", 5.0)
+    monkeypatch.setattr("hpc_bridge.stopping.JOBS_GONE_S", 5.0)
     t0 = time.monotonic()
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert time.monotonic() - t0 < 4.0, "it waited for a cancel that never went"
@@ -261,7 +261,7 @@ async def _elsewhere(app) -> str:
 
 async def test_red_3d_another_facilitys_job_is_never_asked_about_and_is_named_with_its_way_out(world, monkeypatch):  # noqa: F811
     jid = await _elsewhere(world.app)
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", _torn)
     st = await server._teardown_endpoint(world.app)
     assert st.status == "draining" and st.spend_stopped is False and [j.job_id for j in st.jobs] == [jid], st
     assert "on elsewhere: connect_facility to it to cancel it" in st.notice, st.notice
@@ -269,7 +269,7 @@ async def test_red_3d_another_facilitys_job_is_never_asked_about_and_is_named_wi
 
 async def test_red_3d2_another_facilitys_job_is_never_said_cancelled(world, monkeypatch):  # noqa: F811
     jid = await _elsewhere(world.app)
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", _torn)
     st = await server._teardown_endpoint(world.app, jobs="cancel")
     assert st.spend_stopped is False and [j.job_id for j in st.jobs] == [jid], st
     assert "not cancelled" in st.notice, st.notice
@@ -280,9 +280,9 @@ async def test_red_3e_a_lagging_cancel_names_no_other_facility(world, monkeypatc
     native = world.sched.add_job(state="RUNNING", name=f"hpcb-{JID}")
     _a_job(app, _an_envelope(app, CAMP_EID), native)
     world.sched.knob(cancel_lag=1000)
-    monkeypatch.setattr(server, "JOBS_GONE_S", 1.0)
-    monkeypatch.setattr(server, "JOBS_GONE_POLL_S", 0.2)
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)
+    monkeypatch.setattr("hpc_bridge.stopping.JOBS_GONE_S", 1.0)
+    monkeypatch.setattr("hpc_bridge.stopping.JOBS_GONE_POLL_S", 0.2)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", _torn)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert _cancelled(world, native) and st.status == "draining" and st.spend_stopped is None, st
     assert "another facility" not in st.notice and "NOT confirmed stopped" in st.notice, st.notice
@@ -313,10 +313,10 @@ async def test_red_5_the_teardowns_cancel_and_its_wait_share_one_deadline(world,
     native = world.sched.add_job(state="RUNNING", name=f"hpcb-{JID}")
     _a_job(app, _an_envelope(app, CAMP_EID), native)
     world.sched.knob(cancel_lag=1000)                                # still listed, however long it is read
-    monkeypatch.setattr(server, "TEARDOWN_ACT_S", 1.5, raising=False)
-    monkeypatch.setattr(server, "JOBS_GONE_S", 10.0)
-    monkeypatch.setattr(server, "JOBS_GONE_POLL_S", 0.2)
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)
+    monkeypatch.setattr("hpc_bridge.stopping.TEARDOWN_ACT_S", 1.5, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping.JOBS_GONE_S", 10.0)
+    monkeypatch.setattr("hpc_bridge.stopping.JOBS_GONE_POLL_S", 0.2)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", _torn)
     t0 = time.monotonic()
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert time.monotonic() - t0 < 6.0, "the wait outran the teardown's one deadline"
@@ -351,7 +351,7 @@ async def test_red_6b_a_cold_ask_that_raised_lets_the_stops_own_reads_decide(mon
     async def raised(*_a, **_k):
         raise RuntimeError("the record of campaigns could not be read")
 
-    monkeypatch.setattr(server, "_stop_question", raised)
+    monkeypatch.setattr("hpc_bridge.stopping._stop_question", raised)
     st = await server._stop_endpoint(s2, agent=Agent(id="coord"))
     assert st.status == "down" and st.spend_stopped is True, st          # its own reads found nothing that bills
 
@@ -395,7 +395,7 @@ async def test_pin_7_m5_a_teardown_cancel_adopts_what_a_hand_submit_left_then_ca
         return [f"Adopted into envelope {env}: {native}."]
 
     monkeypatch.setattr(sched_jobs, "reconcile_pending", reconcile)
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", _torn)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert order == ["adopt"] and _cancelled(world, native), (order, world.sched.calls("scancel"))
     assert st.status == "down", st
@@ -419,7 +419,7 @@ async def test_pin_7_m4_a_teardown_cancel_admits_nothing_before_it_cancels(world
         return await real(a, rows)
 
     monkeypatch.setattr(sched_jobs, "cancel_for_stop", cancel)
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", _torn)
     await server._teardown_endpoint(app, jobs="cancel")
     assert refused == [True], refused
 

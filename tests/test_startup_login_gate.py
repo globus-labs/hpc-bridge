@@ -341,7 +341,7 @@ async def test_a_stop_whose_step_meets_no_login_answers_in_structure(sdk_login, 
     async def step(*a, **k):   # the stop's own check passed; the login left before one of its steps reached Globus
         raise login.LoginNeededError(login.NO_LOGIN)
 
-    monkeypatch.setattr(server, "_stop_once", step)
+    monkeypatch.setattr("hpc_bridge.stopping._stop_once", step)
     st = await server._stop_endpoint(app)
     assert st.status == "draining" and st.notice.startswith("The stop could not release anything"), st
     assert st.endpoint_id == app.state.endpoint_id and sdk_login == []

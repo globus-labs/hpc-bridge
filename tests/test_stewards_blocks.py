@@ -743,7 +743,7 @@ async def test_a_stop_sends_end_first_and_answers_as_with_no_steward(monkeypatch
 
 
 async def test_a_teardown_sends_end_first_and_answers_as_with_no_steward(monkeypatch, hub, no_login):
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     answers = {}
     for on in (False, True):
         Ledger.open()._con.execute("delete from block")
@@ -769,7 +769,7 @@ async def test_a_stop_sends_no_end_while_a_task_of_ours_may_be_queued(monkeypatc
         released.append(len(steward.asked))
         return server._Settled(True, "released 40", ["pending" for _c in checks], False, time.monotonic())
 
-    monkeypatch.setattr(server, "_release_until_settled", settle)
+    monkeypatch.setattr("hpc_bridge.stopping._release_until_settled", settle)
     st = await _stop_endpoint(app)
     assert released == [0] and steward.asked == []                    # no end(): a queued task makes a new block (A4)
     assert st.status != "down"

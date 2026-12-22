@@ -27,7 +27,7 @@ from pydantic import (
 # tier; cost._MIN_BILLED_S); one still starting is not counted yet, so a 0 is never "nothing billed" (review round 1:
 # a pilot of ours RUNNING, its worker still starting, read 0 beside those words). It is the SESSION's, on every
 # facility it was bound to: a re-bind, a teardown or a detach keeps it (it had started a new binding at 0). Set in ONE
-# place, at the tool boundary (server._fills_spend → cost.with_session_spend), never by the answer's builder; the
+# place, at the tool boundary (calls._fills_spend → cost.with_session_spend), never by the answer's builder; the
 # default None is what an answer the boundary missed would say: not known, never free (the modelling review of
 # 2026-12, M2 C1: 69 of 111 constructions had relied on a default of 0.0). It counts the session's own compute blocks
 # (the REPL's: run_shell, run_batch) only: a submit_job job, a campaign or a swarm bills on its own envelope or job,
@@ -968,20 +968,20 @@ class EndpointStatus(_OmitsNullReason):
     _nothing_set: bool = PrivateAttr(default=False)
     # (not on the wire) a stop's or teardown's needs_confirmation: the answers it asks for (`jobs`, `campaigns`,
     # `swarms`; several, from the one ask's merge, earlier.questions), so the whole call can be named
-    # (server._whole_call) — never read from the notice's words
+    # (stopping._whole_call) — never read from the notice's words
     _asks: tuple[str, ...] = PrivateAttr(default=())
     # (not on the wire) a `provisioning` answer a wait can help — a check sent to the block still out (or landed, its
     # answer unread) when the answer was decided under the session's lock (`_watch`), no verdict that ends the polling
-    # (server._cold_verdict), no login the user must open (`preauth_command`), no facility endpoint reading offline or
+    # (bring_up._cold_verdict), no login the user must open (`preauth_command`), no facility endpoint reading offline or
     # past its five-minute notice, and no pilot the probe read as held, likely rejected or finished: what
-    # ensure_endpoint_up's `wait_s` watches (server._wait_for_block). Never read from the notice's words
+    # ensure_endpoint_up's `wait_s` watches (bring_up._wait_for_block). Never read from the notice's words
     _waits: bool = PrivateAttr(default=False)
     # (not on the wire) with `_waits`: the check this call's own pass left out (warmth.Watch), taken under the lock —
     # never looked up again after it, when another call may have read it meanwhile (the answer would lose its wait) or
     # sent another
     _watch: Any = PrivateAttr(default=None)
     # (not on the wire) a stop's release the scheduler confirmed: its own `released …` line — nothing of the
-    # endpoint's blocks is listed but what its keep scope spared (server._stop_endpoint_blocks). What a kept pool's
+    # endpoint's blocks is listed but what its keep scope spared (stopping._stop_endpoint_blocks). What a kept pool's
     # words rest on (the branch's review round 4: they said "spared by the release" of a release that never went) —
     # never read from the notice's words
     _released: str | None = PrivateAttr(default=None)

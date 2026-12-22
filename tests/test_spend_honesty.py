@@ -32,6 +32,7 @@ from hpc_bridge.models import EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
+from tests.support.sessions import _login_through
 from tests.test_batch_phase2a import WORKQ, _app, _confirmed, _new_session
 
 _BASH = shutil.which("bash")
@@ -610,7 +611,7 @@ async def test_r2_5_past_its_window_a_cut_command_ends_with_its_cause(tmp_path, 
     d.mkdir(parents=True)
     (d / "tail").write_text("step 1\nstep 2\n")
     (d / "until").write_text(f"{int(time.time()) - 5}\n")             # it can no longer be running
-    monkeypatch.setattr(batch, "login_runner", _local_login(tmp_path))
+    _login_through(monkeypatch, _local_login(tmp_path))
     app, _rt, _runner = await _batch_app()
     tid = str(uuid.uuid4())
     batch.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",

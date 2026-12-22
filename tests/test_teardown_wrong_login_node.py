@@ -209,7 +209,7 @@ def _app(fac, monkeypatch) -> AppCtx:
     app = AppCtx(facility=fac, profile=Profile(), state=EndpointState(endpoint_id=EID))
     app.machine = "perlmutter"
     app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
-    monkeypatch.setattr(server, "_run_shell", _released)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released)
     return app
 
 

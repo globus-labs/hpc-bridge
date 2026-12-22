@@ -315,7 +315,7 @@ def ensure_reads(app: AppCtx) -> None:
     telemetry on it lives with the process (with nothing live a pass is one ledger query); with it off it runs only
     while the ledger still keeps samples — so they expire — and ends once none is left. `batch_autoloop` off (tests
     drive `read_once` and `housekeep` themselves): never started. It reads the exchange only: it never reaches a block.
-    Cancelled at the server's shutdown (server._shutdown)."""
+    Cancelled at the server's shutdown (core._shutdown)."""
     from . import batch, stewards
 
     if not app.batch_autoloop:

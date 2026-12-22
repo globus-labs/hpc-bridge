@@ -109,7 +109,7 @@ def mep_identity_mapped(t: Trace) -> Result:
 
 
 def _refused_for_work(c) -> bool:
-    """A stop the server REFUSED because our work still held the block (server._busy_block_refusal / the lost-result
+    """A stop the server REFUSED because our work still held the block (calls._busy_block_refusal / the lost-result
     refusal): status `up`, "can't stop yet: …", spend_stopped false. It let nothing go and claimed nothing."""
     r = c.result or {}
     return str(r.get("status")) == "up" and str(r.get("notice") or "").startswith("can't stop yet")

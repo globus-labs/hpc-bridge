@@ -1381,17 +1381,18 @@ def sweep_world(tmp_path, monkeypatch):
     violations: list[str] = []
     real = {name: getattr(server, name) for name in ("_connect_facility", "_run_shell", "_teardown_endpoint",
                                                      "_ensure_endpoint_up", "_stop_endpoint")}
-    monkeypatch.setattr(server, "_connect_facility",
+    monkeypatch.setattr("hpc_bridge.core._connect_facility",
                         _guard(violations, "_connect_facility", server._connect_facility, hpcb.connect))
-    monkeypatch.setattr(server, "_run_shell", _guard(violations, "_run_shell", server._run_shell, hpcb.run_shell,
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _guard(violations, "_run_shell", server._run_shell, hpcb.run_shell,
                                                      _login_only))
-    monkeypatch.setattr(server, "_teardown_endpoint",
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint",
                         _guard(violations, "_teardown_endpoint", server._teardown_endpoint, hpcb.teardown,
                                lambda args: "an answer given unasked" if any(
                                    args.get(k) for k in ("jobs", "campaigns", "swarms")) else None))
     for name in ("_ensure_endpoint_up", "_run_batch", "_submit_job", "_open_campaign", "_batch_ensure_up",
                  "_stop_endpoint"):
-        monkeypatch.setattr(server, name, _guard(violations, name, getattr(server, name)))
+        fn = getattr(server, name)   # patched in the module that defines it, where its callers look it up
+        monkeypatch.setattr(f"{fn.__module__}.{name}", _guard(violations, name, fn))
     monkeypatch.setattr(swarm, "open_swarm", _guard(violations, "open_swarm", swarm.open_swarm))
     monkeypatch.setattr(pool, "open_campaign", _guard(violations, "open_campaign", pool.open_campaign))
     monkeypatch.setattr(run, "globus_state", lambda: {"login": ("works", None)})   # never the real token store
@@ -1528,7 +1529,6 @@ def test_a_second_sweep_that_is_skipped_leaves_the_tile_as_it_was(sweep_world, m
     out = w["tmp"] / "results"
     before = (out / "tile.svg").read_text()
     # the next day the key login is refused: a sign-in problem, so `skipped`
-    from hpc_bridge import server
     from hpc_bridge.models import ConnectFacilityResult
 
     async def refused(app, facility, ssh_host=None, details=None, route=None):
@@ -1536,7 +1536,7 @@ def test_a_second_sweep_that_is_skipped_leaves_the_tile_as_it_was(sweep_world, m
             return ConnectFacilityResult(phase="needs_account", facility=facility)
         return ConnectFacilityResult(phase="failed", facility=facility, notice="NO SSH ACCESS to anvil as zqremote")
 
-    monkeypatch.setattr(server, "_connect_facility", refused)
+    monkeypatch.setattr("hpc_bridge.core._connect_facility", refused)
     run.main(w["args"] + ["--only", "anvil"], ask=lambda p: "", clock=lambda: NOW + dt.timedelta(days=1))
     assert (out / "tile.svg").read_text() == before
     assert "| your own endpoint over SSH | 2026-12-11 | ✓ connects |" in (out / "STATUS.md").read_text()
@@ -3317,7 +3317,6 @@ def runs_world(sweep_world, monkeypatch):
     the registry seed a copy (a pass writes into it); no real waiting."""
     import shutil
 
-    from hpc_bridge import server
     from live import runs
 
     w = sweep_world
@@ -3330,15 +3329,15 @@ def runs_world(sweep_world, monkeypatch):
         return "an answer given unasked" if any(args.get(k) for k in ("jobs", "campaigns", "swarms")) \
             else None
 
-    monkeypatch.setattr(server, "_connect_facility", _guard(violations, "_connect_facility", real["_connect_facility"],
+    monkeypatch.setattr("hpc_bridge.core._connect_facility", _guard(violations, "_connect_facility", real["_connect_facility"],
                                                             hpcb.connect))
-    monkeypatch.setattr(server, "_ensure_endpoint_up", _guard(violations, "_ensure_endpoint_up",
+    monkeypatch.setattr("hpc_bridge.bring_up._ensure_endpoint_up", _guard(violations, "_ensure_endpoint_up",
                                                               real["_ensure_endpoint_up"], hpcb.ensure, _billed_ok))
-    monkeypatch.setattr(server, "_run_shell", _guard(violations, "_run_shell", real["_run_shell"], hpcb.run_shell,
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _guard(violations, "_run_shell", real["_run_shell"], hpcb.run_shell,
                                                      _shell_ok))
-    monkeypatch.setattr(server, "_stop_endpoint", _guard(violations, "_stop_endpoint", real["_stop_endpoint"],
+    monkeypatch.setattr("hpc_bridge.stopping._stop_endpoint", _guard(violations, "_stop_endpoint", real["_stop_endpoint"],
                                                          hpcb.stop, unasked))
-    monkeypatch.setattr(server, "_teardown_endpoint", _guard(violations, "_teardown_endpoint",
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint", _guard(violations, "_teardown_endpoint",
                                                              real["_teardown_endpoint"], hpcb.teardown, unasked))
     fingerprints = []
 
@@ -3465,7 +3464,6 @@ def test_a_runs_sweep_refuses_a_route_over_its_cap_or_the_month_before_anything_
 
 @SWEEP
 def test_runs_waits_for_connects_and_a_corrupt_ledger_stops_it_before_anything(runs_world, monkeypatch, capsys):
-    from hpc_bridge import server
     from hpc_bridge.models import ConnectFacilityResult
 
     p = _public()
@@ -3477,7 +3475,7 @@ def test_runs_waits_for_connects_and_a_corrupt_ledger_stops_it_before_anything(r
             return ConnectFacilityResult(phase="failed", facility=facility, notice="CANNOT REACH anvil")
         return await real(app, facility, ssh_host, details, route)
 
-    monkeypatch.setattr(server, "_connect_facility", personal_down)
+    monkeypatch.setattr("hpc_bridge.core._connect_facility", personal_down)
     assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW) == 1
     doc = json.loads((w["tmp"] / "results" / "facilities" / "anvil.json").read_text())
     assert doc["routes"]["personal"]["runs"]["skipped"]["reason"] == p.CONNECTS_FIRST
@@ -3580,17 +3578,17 @@ def test_at_connects_nothing_bills_even_with_runs_configured(runs_world):
 
 
 def test_a_billed_call_without_a_passed_budget_check_is_refused_at_run_time(monkeypatch):
-    from hpc_bridge import server
+    from hpc_bridge import bring_up, server
 
     r = _runs()
     reached = []
-    real = server._ensure_endpoint_up
+    real = bring_up._ensure_endpoint_up
 
     async def anything(*a, **kw):
         reached.append(a)
 
     for name in ("_ensure_endpoint_up", "_run_shell"):
-        monkeypatch.setattr(server, name, anything)
+        monkeypatch.setattr(f"{getattr(server, name).__module__}.{name}", anything)
     app = _App()
     with pytest.raises(r.BudgetNotPassed):
         asyncio.run(r.Billed().start_block(app, account="x"))

@@ -17,7 +17,7 @@ from concurrent.futures import Future
 
 import pytest
 
-from hpc_bridge import scheduler_ops, server, warmth
+from hpc_bridge import commands, scheduler_ops, server, warmth
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -93,7 +93,7 @@ def _held_sync_wait(monkeypatch, runner) -> asyncio.Event:
     (a re-bind, a stop) outlasted a 0.3 s sync-wait under a loaded test run, and the call had already handed back a
     poll handle (logged flaky 2026-12-14, fixed 2026-12-16). Later waits are the real ones."""
     out = asyncio.Event()
-    real = server.wait_result
+    real = commands.wait_result
 
     async def held(fut, timeout):
         if runner.futures and fut is runner.futures[0] and not out.is_set():
@@ -101,7 +101,7 @@ def _held_sync_wait(monkeypatch, runner) -> asyncio.Event:
             return fut.result(timeout=0)   # still pending: TimeoutError, as the real sync-wait ends
         return await real(fut, timeout)
 
-    monkeypatch.setattr(server, "wait_result", held)
+    monkeypatch.setattr(commands, "wait_result", held)
     return out
 
 

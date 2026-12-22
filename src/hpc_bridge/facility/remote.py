@@ -1607,7 +1607,7 @@ class RemoteEndpointCLI:
 # under `debug: true`; endpoint.json holds only its own id), but it logs its `endpoint_setup` command at its start
 # ("running endpoint_setup command: …"). So the line below — a no-op, `true` with the number as its argument, rendered
 # `| int` so only digits ever reach that shell — names the block request in its log, and a stop can find the user
-# endpoint a check of ours went to (server._settle_by_evidence; `logs_block_requests`). A template without it (an
+# endpoint a check of ours went to (stopping._settle_by_evidence; `logs_block_requests`). A template without it (an
 # endpoint configured before this change) leaves the stop with nothing to match: it stays `draining` there.
 # A block's size (hpc_bridge.resources, 2026-10-24): the Slurm template renders parsl's `cores_per_node` and
 # `mem_per_node` (--cpus-per-task with one task per node, --mem=<GB>g) beside `exclusive`; a block of more than one node
@@ -1906,7 +1906,7 @@ class SlurmFacility:
         self.logs_block_requests = False
         # The `init_blocks` a compute user endpoint starts with by default (0 in batch mode, 1 in interactive), read
         # with the rest; None: unknown. With 1, ANY new life of a user endpoint submits a block, task or not, so a stop
-        # does not settle a check by its user endpoint's fate there (server._settle_by_evidence).
+        # does not settle a check by its user endpoint's fate there (stopping._settle_by_evidence).
         self.compute_init_blocks: int | None = None
         # Said at connect when the profile carries select_options and the running endpoint's template does not render
         # them (`takes_select_options`): its blocks would get parsl's bare select, and only a fresh configure fixes it.

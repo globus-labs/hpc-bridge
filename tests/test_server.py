@@ -275,7 +275,7 @@ async def test_poll_task_and_reset_session_tools_hand_the_agent_the_marked_end(m
     async def fake(app, *a, **k):
         return server.ShellOutcome(phase="complete", exit_code=0, stdout=long, block_state="warm")
 
-    monkeypatch.setattr(server, impl, fake)
+    monkeypatch.setattr(f"hpc_bridge.commands.{impl}", fake)
     from types import SimpleNamespace
 
     # what the swarm roles read at reset_session's door on the block's shape (the Aurora pilot, 2026-12-08): no swarm
@@ -457,7 +457,6 @@ async def test_stop_releases_block_over_login_and_keeps_endpoint(monkeypatch):
     # Option A: stop `scancel`s the block over the LOGIN shape (AMQP, no SSH) and LEAVES the manager
     # online for reuse — it must NOT call the facility teardown / gce stop, and must keep the
     # endpoint_id + login shape so a reconnect is zero-SSH.
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, _stop_endpoint
 
@@ -478,7 +477,7 @@ async def test_stop_releases_block_over_login_and_keeps_endpoint(monkeypatch):
         seen["shape"], seen["cmd"] = shape, command
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 123\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     res = await _stop_endpoint(app)
     assert seen["shape"] == "login"  # the scancel rode AMQP, not SSH
     assert "scancel" in seen["cmd"] and "uep.eid-1" in seen["cmd"]
@@ -496,7 +495,6 @@ async def test_stop_is_honest_when_release_channel_is_cold(monkeypatch):
     # ("allocating nodes…"), so the cancel is NOT confirmed. stop_endpoint must NOT then claim
     # status="down" (an agent reading that walks away while the block keeps burning). It reports the
     # honest status="draining" and says spend is not confirmed stopped — idle-release backstops it.
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, _stop_endpoint
 
@@ -512,7 +510,7 @@ async def test_stop_is_honest_when_release_channel_is_cold(monkeypatch):
         calls["n"] += 1  # login worker never warms -> every dispatch is a cold_start (not complete)
         return ShellOutcome(phase="cold_start", block_state="cold", notice="allocating nodes…")
 
-    monkeypatch.setattr(server, "_run_shell", cold_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", cold_run_shell)
     res = await _stop_endpoint(app)
     assert res.status == "draining"  # honest: NOT "down" while the cancel is unconfirmed
     assert res.status not in ("down", "stopped")
@@ -534,7 +532,6 @@ async def test_stop_during_provisioning_is_draining_not_down(monkeypatch):
     # CONFIRMED running, and the scancel finds no job yet ("released none"). Our check is still queued on the endpoint,
     # which can start a block for it after this stop: claiming "down" would leak that pilot (live 2026-10-16,
     # queued_check_relaunch), so the stop says `draining` — from the check, not from a clock.
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, _stop_endpoint
 
@@ -552,7 +549,7 @@ async def test_stop_during_provisioning_is_draining_not_down(monkeypatch):
     async def released_nothing(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", released_nothing)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", released_nothing)
     res = await _stop_endpoint(app)
     assert res.status == "draining" and res.spend_stopped is not True
     assert "is still queued on the endpoint" in (res.notice or "") and "only teardown_endpoint does" in (res.notice or "")
@@ -576,7 +573,7 @@ async def test_stop_during_provisioning_is_draining_not_down(monkeypatch):
     async def lands_then_cancelled(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout=seq.pop(0) if seq else "released none\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", lands_then_cancelled)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", lands_then_cancelled)
     res3 = await _stop_endpoint(app3)
     assert res3.status == "down" and "released 12345" in (res3.notice or "")  # caught the late pilot in ONE stop call
 
@@ -587,14 +584,13 @@ async def test_stop_during_provisioning_is_draining_not_down(monkeypatch):
         spend_confirmed=True, block=Block(warm_confirmed_at=1.0),  # was confirmed running
     )
     app2.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
-    monkeypatch.setattr(server, "_run_shell", released_nothing)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", released_nothing)
     assert (await _stop_endpoint(app2)).status == "down"
 
 
 async def test_stop_retries_cold_channel_then_confirms(monkeypatch):
     # The first dispatch wakes the cold login worker (returns cold_start); a bounded retry catches
     # it once warm and CONFIRMS the cancel -> honest "down". This is the common, recoverable case.
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, _stop_endpoint
 
@@ -610,7 +606,7 @@ async def test_stop_retries_cold_channel_then_confirms(monkeypatch):
             return ShellOutcome(phase="cold_start", block_state="cold", notice="allocating nodes…")
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 456\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", warming_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", warming_run_shell)
     res = await _stop_endpoint(app)
     assert res.status == "down"  # ... confirmed on retry
     assert calls["n"] == 2 and "online for reuse" in (res.notice or "")
@@ -783,7 +779,6 @@ async def test_a_check_that_ran_on_a_block_that_came_up_during_the_stop_gets_tha
 async def test_a_check_sent_while_the_stop_released_is_counted_as_queued(monkeypatch):
     # the release runs off the lock: a concurrent ensure_endpoint_up can send a new check meanwhile, which this stop
     # never looked at — not a `down`
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import _stop_endpoint
 
@@ -798,7 +793,7 @@ async def test_a_check_sent_while_the_stop_released_is_counted_as_queued(monkeyp
         return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n" if "HPCB_ERR" not in command
                             else "", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     res = await _stop_endpoint(app)
     assert busy["ensure"].status == "provisioning" and [c.task_id for c in runner.checks] == ["check-1", "check-2"]
     assert res.status == "draining" and "(task check-2) is still queued on the endpoint" in res.notice
@@ -974,7 +969,6 @@ async def test_a_switch_then_a_rejection_says_what_exists_and_the_stop_names_the
 async def test_a_probe_that_races_a_switch_never_records_the_old_terms_dead_pilot_on_the_new_terms(monkeypatch):
     # Review R5: the provisioning probe runs off the lock; a switch meanwhile — the old terms' check (with its terms)
     # is the endpoint's to keep, not the new shape's dead pilot to name
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
 
     app, _runner = _queued_app(monkeypatch)
@@ -986,7 +980,7 @@ async def test_a_probe_that_races_a_switch_never_records_the_old_terms_dead_pilo
             return ShellOutcome(phase="complete", exit_code=0, stdout="F 12 42 FAILED\n", block_state="warm")
         return ShellOutcome(phase="complete", exit_code=0, stdout="", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
     assert switched["r"].status == "needs_confirmation" and app.shapes["compute"].dead_pilot is None
     assert [c.terms for c in app.sent_checks[app.state.endpoint_id]] == [("A", None)]
@@ -1016,7 +1010,6 @@ async def test_a_reconnect_to_the_same_endpoint_keeps_our_queued_check(monkeypat
 
 
 async def test_a_teardown_stopped_at_its_code_gate_keeps_our_check_and_a_finished_one_drops_it(monkeypatch):
-    from hpc_bridge import server
     from hpc_bridge.models import EndpointStatus
     from hpc_bridge.server import _stop_endpoint, _teardown_endpoint
 
@@ -1026,13 +1019,13 @@ async def test_a_teardown_stopped_at_its_code_gate_keeps_our_check_and_a_finishe
     async def gate(a, e, **kw):   # the one-time-code facility: the teardown asks for a code after its release step
         return EndpointStatus(status="up", block_state="cold", endpoint_id=e, notice="needs a one-time code")
 
-    monkeypatch.setattr(server, "_teardown_preauth_gate", gate)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", gate)
     _scripted_login(monkeypatch)
     assert (await _teardown_endpoint(app)).status == "up"
     assert [getattr(c.future, "task_id", None) for c in app.sent_checks[eid]] == ["check-1"]   # kept by the drop
     _scripted_login(monkeypatch)
     assert (await _stop_endpoint(app)).status == "draining"
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _scripted_login(monkeypatch)
     assert (await _teardown_endpoint(app)).status == "down" and eid not in app.sent_checks
 
@@ -1141,7 +1134,6 @@ async def test_an_offline_stop_with_a_check_whose_state_cannot_be_read_is_draini
 async def test_an_offline_stop_counts_a_check_sent_while_its_release_ran(monkeypatch):
     # Review round 1 (mutant M6 passed every stop test): a check another call sent while the release ran (`late`) was
     # not looked at, and is pending: never `down`.
-    from hpc_bridge import server
     from hpc_bridge.context import SentCheck
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import _stop_endpoint
@@ -1154,7 +1146,7 @@ async def test_an_offline_stop_counts_a_check_sent_while_its_release_ran(monkeyp
             a.sent_checks["fake-eid"] = [SentCheck(future=None, task_id="late-1", sent_at=time.time())]
         return ShellOutcome(phase="cold_start", block_state="cold", notice="allocating nodes…")
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     st = await _stop_endpoint(app)
     notice = st.notice or ""
     assert st.status == "draining" and st.spend_stopped is False, st
@@ -1318,7 +1310,6 @@ async def test_a_dead_pilot_after_a_check_failed_with_an_error_is_recorded_and_n
 async def test_a_slow_probe_never_reads_this_blocks_dead_pilot_as_an_earlier_sessions(monkeypatch, pbs):
     # Review r2, S3: the confirmation's age was read BEFORE the probe, the login clock while it ran — a probe that
     # waited ~100 s for the login worker moved the cutoff past a pilot submitted 20 s after the confirmation
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
 
     skew = _skew(monkeypatch)
@@ -1336,7 +1327,7 @@ async def test_a_slow_probe_never_reads_this_blocks_dead_pilot_as_an_earlier_ses
         rows = f"F 12 42 FAILED\nHPCB_SUB 12 {base + 20}\n" if "late" in t0 else ""
         return ShellOutcome(phase="complete", exit_code=0, stdout=f"HPCB_NOW {login_now}\n{rows}", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     t0["t"] = time.monotonic()
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
     skew[0] += 30.0
@@ -1684,7 +1675,7 @@ async def test_a_restart_with_no_client_to_ask_is_draining_not_down(monkeypatch)
 
 
 async def test_a_teardown_removes_the_endpoints_file(monkeypatch):
-    from hpc_bridge import server, warmth
+    from hpc_bridge import warmth
     from hpc_bridge.server import _teardown_endpoint
     from hpc_bridge.state import SentCheckStore
 
@@ -1693,7 +1684,7 @@ async def test_a_teardown_removes_the_endpoints_file(monkeypatch):
     eid = app.state.endpoint_id
     await warmth._flush_all(app)
     assert SentCheckStore().load(eid)
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _scripted_login(monkeypatch)
     assert (await _teardown_endpoint(app)).status == "down"
     await warmth._flush_all(app)
@@ -1784,7 +1775,7 @@ async def test_the_whole_stop_call_is_bounded(monkeypatch):
     # Review: the call must end well inside a client's 300 s tool timeout, a slow release and slow lookups included
     import asyncio
 
-    from hpc_bridge import config, server, warmth
+    from hpc_bridge import config, warmth
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import _stop_endpoint
 
@@ -1796,7 +1787,7 @@ async def test_the_whole_stop_call_is_bounded(monkeypatch):
         await asyncio.sleep(30)
         return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", stuck)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", stuck)
     t0 = time.monotonic()
     res = await _stop_endpoint(app)
     assert time.monotonic() - t0 < 3 and res.status == "draining"
@@ -1813,7 +1804,6 @@ async def test_the_whole_stop_call_is_bounded(monkeypatch):
 
 async def test_a_block_that_answered_a_check_after_the_last_cancel_is_not_down(monkeypatch):
     # Review: a check (another call's) answered by a block that came up after this stop's last cancel: up now
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import _stop_endpoint
 
@@ -1831,7 +1821,7 @@ async def test_a_block_that_answered_a_check_after_the_last_cancel_is_not_down(m
             assert (await _ensure_endpoint_up(app)).status == "up"
         return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     rt = app.shapes["compute"]
     res = await _stop_endpoint(app)
     assert calls["release"] == 2 and res.status == "draining" and res.spend_stopped is not True
@@ -1891,7 +1881,6 @@ async def test_a_client_cancel_mid_wait_leaves_the_shape_and_checks_for_the_next
     # (from the review: passes) a client that times out mid-wait cancels the call: nothing dropped, the next stop works
     import asyncio
 
-    from hpc_bridge import server
     from hpc_bridge.server import _stop_endpoint
 
     app, runner = _queued_app(monkeypatch, fresh=True)
@@ -1903,7 +1892,7 @@ async def test_a_client_cancel_mid_wait_leaves_the_shape_and_checks_for_the_next
         entered.set()
         await asyncio.sleep(3600)
 
-    monkeypatch.setattr(server, "_sleep", sleep)
+    monkeypatch.setattr("hpc_bridge.stopping._sleep", sleep)
     _scripted_login(monkeypatch)
     task = asyncio.ensure_future(_stop_endpoint(app))
     await entered.wait()
@@ -2067,7 +2056,7 @@ async def test_a_failed_write_is_said_and_tried_again(monkeypatch, capsys):
 
 async def test_an_unreadable_record_fails_closed_and_is_kept_aside(monkeypatch):
     # Review r2: a corrupt record read as empty, so a check an earlier session sent went unseen and the stop said `down`
-    from hpc_bridge import server, warmth
+    from hpc_bridge import warmth
     from hpc_bridge.server import _stop_endpoint, _teardown_endpoint
     from hpc_bridge.state import SentCheckStore
 
@@ -2084,7 +2073,7 @@ async def test_an_unreadable_record_fails_closed_and_is_kept_aside(monkeypatch):
     assert len(aside) == 1 and aside[0].read_text() == "{half a record"        # kept, not deleted
     _scripted_login(monkeypatch)
     assert (await _stop_endpoint(app)).status == "draining"                    # still said, call after call
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _scripted_login(monkeypatch)
     assert (await _teardown_endpoint(app)).status == "down"
     await warmth._flush_all(app)
@@ -2154,18 +2143,18 @@ def test_every_unconfirmed_notice_call_passes_exactly_its_templates_words():
     import ast
     import string
 
-    from hpc_bridge import server
+    from hpc_bridge import stopping
 
-    tree = ast.parse(Path(server.__file__).read_text())
+    tree = ast.parse(Path(stopping.__file__).read_text())
     calls = [n for n in ast.walk(tree)
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_unconfirmed_notice"]
     assert calls
     for call in calls:
         reason = call.args[0]
-        assert isinstance(reason, ast.Constant) and reason.value in server._UNCONFIRMED, ast.unparse(call)
-        wanted = {field for _, field, _, _ in string.Formatter().parse(server._UNCONFIRMED[reason.value]) if field}
+        assert isinstance(reason, ast.Constant) and reason.value in stopping._UNCONFIRMED, ast.unparse(call)
+        wanted = {field for _, field, _, _ in string.Formatter().parse(stopping._UNCONFIRMED[reason.value]) if field}
         assert {k.arg for k in call.keywords} == wanted, f"line {call.lineno}: {ast.unparse(call)}"
-    assert {c.args[0].value for c in calls} == set(server._UNCONFIRMED)
+    assert {c.args[0].value for c in calls} == set(stopping._UNCONFIRMED)
 
 
 async def test_the_budget_covers_the_liveness_check(monkeypatch):
@@ -2655,13 +2644,13 @@ async def test_a_busy_release_channel_with_a_check_queued_names_it_not_idle_rele
 
     app, _runner = _queued_app(monkeypatch)
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    monkeypatch.setattr(server, "_busy_session", lambda a, shape, sid: "login-9" if sid == server._INTERNAL_SESSION
+    monkeypatch.setattr("hpc_bridge.commands._busy_session", lambda a, shape, sid: "login-9" if sid == server._INTERNAL_SESSION
                         else None)
 
     async def busy(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="failed", block_state="warm", notice="session busy")
 
-    monkeypatch.setattr(server, "_run_shell", busy)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", busy)
     res = await _stop_endpoint(app)
     assert res.status == "draining" and "could not be sent" in res.notice and "idle-release does not end that" in res.notice
     assert "is the backstop" not in res.notice
@@ -2795,7 +2784,6 @@ async def test_stop_dispatches_pbs_release_cmd_when_facility_scheduler_is_pbs(mo
     # missed by a Slurm-only command.
     from types import SimpleNamespace
 
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, _stop_endpoint
 
@@ -2813,7 +2801,7 @@ async def test_stop_dispatches_pbs_release_cmd_when_facility_scheduler_is_pbs(mo
         seen["cmd"] = command
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 123\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     await _stop_endpoint(app)
     assert "qstat -f" in seen["cmd"] and "qdel" in seen["cmd"]
     assert "scancel" not in seen["cmd"] and "squeue" not in seen["cmd"]
@@ -2840,7 +2828,6 @@ async def test_stop_after_a_dead_pbs_pilot_is_draining_naming_it(monkeypatch):
 async def test_teardown_endpoint_stops_manager_and_clears_state(monkeypatch):
     # teardown_endpoint (the explicit "destroy it") releases the block, calls the facility teardown
     # (gce stop + delete), and clears ALL shape/state so a stray run_shell can't revive a stale endpoint.
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, _teardown_endpoint
 
@@ -2860,7 +2847,7 @@ async def test_teardown_endpoint_stops_manager_and_clears_state(monkeypatch):
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 1\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     res = await _teardown_endpoint(app)
     assert torn == ["eid-1"]  # the facility teardown (gce stop + delete) was invoked
     assert wiped == [True]  # and the seeded Globus token copy on the login node goes with it (review 2026-09-04, B-03)
@@ -2873,7 +2860,7 @@ async def test_teardown_on_a_one_time_code_facility_asks_for_the_code_before_any
     # Teardown is the one post-bootstrap op that must SSH the login node. On an mfa-otp facility with no shared
     # connection open it must ask for the code FIRST (the connect handoff), not let stop/delete fail their
     # BatchMode logins and then report "DELETE FAILED" about an endpoint that is still running.
-    from hpc_bridge import connect, server
+    from hpc_bridge import connect
     from hpc_bridge.facility.remote import SshTarget
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, _teardown_endpoint
@@ -2901,7 +2888,7 @@ async def test_teardown_on_a_one_time_code_facility_asks_for_the_code_before_any
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 1\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     monkeypatch.setattr(connect, "_master_alive", lambda t: False)
     res = await _teardown_endpoint(app)
     assert torn == []  # no SSH op was attempted
@@ -2926,7 +2913,6 @@ async def test_teardown_hands_back_tearing_down_when_the_login_node_ops_outlive_
     # `tearing_down`; the next call reports the finished result and the state is cleared only then.
     import asyncio
 
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, _teardown_endpoint
 
@@ -2945,7 +2931,7 @@ async def test_teardown_hands_back_tearing_down_when_the_login_node_ops_outlive_
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 0\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", "0.05")
     res = await _teardown_endpoint(app)
     assert res.status == "tearing_down" and res.endpoint_id == "eid-1" and "call teardown_endpoint again" in res.notice.lower()
@@ -2964,7 +2950,6 @@ async def test_finished_teardown_does_not_clear_a_facility_bound_meanwhile(monke
     # the agent was told not to connect meanwhile; if it does anyway, the late teardown must not wipe the NEW binding
     import asyncio
 
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, _teardown_endpoint
 
@@ -2981,7 +2966,7 @@ async def test_finished_teardown_does_not_clear_a_facility_bound_meanwhile(monke
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 0\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", "0.05")
     assert (await _teardown_endpoint(app)).status == "tearing_down"
     app.state = EndpointState(endpoint_id="eid-2")  # a connect_facility meanwhile bound a fresh endpoint
@@ -3066,7 +3051,6 @@ async def test_a_short_teardown_wait_hands_back_tearing_down_and_the_next_call_t
     # `down` for the same endpoint — the state cleared by the `ours` branch — and starts no second teardown
     import asyncio
 
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, _teardown_endpoint
 
@@ -3085,7 +3069,7 @@ async def test_a_short_teardown_wait_hands_back_tearing_down_and_the_next_call_t
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 0\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", "0.05")
     first = await asyncio.wait_for(_teardown_endpoint(app), 5)   # the 60 s default would time this out
     assert first.status == "tearing_down" and first.endpoint_id == "eid-1" and torn == []
@@ -3117,7 +3101,6 @@ def _ssh_fake_facility(teardown_report=None, *, auth_method="ssh-key", torn=None
 
 
 async def _teardown_app(monkeypatch, fac):
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime
 
@@ -3128,7 +3111,7 @@ async def _teardown_app(monkeypatch, fac):
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 0\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     return app
 
 
@@ -3136,7 +3119,7 @@ async def test_teardown_ssh_failure_is_reported_as_failed_and_keeps_the_endpoint
     # review 2026-09-05 Fix-now #1: a BYO MFA facility whose shared connection expired used to be reported
     # "down … token copy removed" from booleans nobody measured, and the record was deleted. Now: the master
     # is dead, the probe's denial offers a second factor -> the one-time-code handoff, nothing torn down.
-    from hpc_bridge import connect, server
+    from hpc_bridge import connect
     from hpc_bridge.server import _teardown_endpoint
 
     torn = []
@@ -3149,7 +3132,7 @@ async def test_teardown_ssh_failure_is_reported_as_failed_and_keeps_the_endpoint
     async def denied(t):
         return 255, "u@login02.example.edu: Permission denied (gssapi-with-mic,keyboard-interactive,hostbased)."
 
-    monkeypatch.setattr(server, "_probe_login_node", denied)
+    monkeypatch.setattr("hpc_bridge.stopping._probe_login_node", denied)
     res = await _teardown_endpoint(app)
     assert torn == [] and res.status == "up" and "STILL RUNNING" in res.notice and "complete_preauth" in res.notice
     assert app.pending_preauth == ("byo-mfa", target) and app.preauth_resume == "teardown_endpoint()"
@@ -3160,7 +3143,7 @@ async def test_teardown_ssh_failure_is_reported_as_failed_and_keeps_the_endpoint
     async def down(t):
         return 255, "ssh: connect to host login02.example.edu port 22: Connection timed out"
 
-    monkeypatch.setattr(server, "_probe_login_node", down)
+    monkeypatch.setattr("hpc_bridge.stopping._probe_login_node", down)
     res = await _teardown_endpoint(app)
     assert torn == [] and res.status == "up" and res.notice.startswith("TEARDOWN FAILED") and "CANNOT REACH" in res.notice
     assert app.pending_preauth is None and app.state.endpoint_id == "eid-1"
@@ -3168,7 +3151,7 @@ async def test_teardown_ssh_failure_is_reported_as_failed_and_keeps_the_endpoint
     async def ok(t):  # the key works: no gate, teardown proceeds and finishes
         return 0, ""
 
-    monkeypatch.setattr(server, "_probe_login_node", ok)
+    monkeypatch.setattr("hpc_bridge.stopping._probe_login_node", ok)
     res = await _teardown_endpoint(app)
     assert torn == ["eid-1"] and res.status == "down" and "shared SSH connection was left open" in res.notice
 
@@ -3287,7 +3270,7 @@ async def test_a_stop_that_never_signalled_the_manager_is_still_a_failed_teardow
 
 async def test_teardown_on_a_key_facility_never_gates(monkeypatch):
     # ssh-key facilities (the default) tear down straight away — no master check, no handoff
-    from hpc_bridge import connect, server
+    from hpc_bridge import connect
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, _teardown_endpoint
 
@@ -3303,7 +3286,7 @@ async def test_teardown_on_a_key_facility_never_gates(monkeypatch):
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 0\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     monkeypatch.setattr(connect, "_master_alive", lambda t: (_ for _ in ()).throw(AssertionError("must not probe")))
     res = await _teardown_endpoint(app)
     assert torn == ["eid-1"] and res.status == "down"
@@ -3778,7 +3761,6 @@ async def test_server_registers_login_shell_tool():
 async def test_stop_keeps_login_node_pin_for_reuse(tmp_path, monkeypatch):
     # Option A: stop leaves the endpoint online, so the login-node pin MUST survive — a reconnect
     # rebinds straight to the pinned node (zero SSH). Stop never removes it.
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import _stop_endpoint
     from hpc_bridge.state import EndpointRecord, LoginNodeStore
@@ -3798,7 +3780,7 @@ async def test_stop_keeps_login_node_pin_for_reuse(tmp_path, monkeypatch):
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     app = AppCtx(facility=_Fac(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
     await _stop_endpoint(app)
     rec = store.get(alias="anvil.x", name="hpc-bridge")
@@ -3962,7 +3944,6 @@ async def test_partition_change_rejected_while_task_running():
 async def test_stop_endpoint_drains_task_registry(monkeypatch):
     # A close site (stop_endpoint here) drops the released block's poll handles so no dead future is
     # polled; poll_task then reports the task ended.
-    from hpc_bridge import server
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, TaskHandle, _poll_task, _stop_endpoint
 
@@ -3981,7 +3962,7 @@ async def test_stop_endpoint_drains_task_registry(monkeypatch):
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     # 2026-09-05 (fake-cluster chaos): a stop under a RUNNING task no longer drains it — releasing the block does not
     # end the task, the endpoint relaunches a block for it. The stop REFUSES and the handle stays pollable.
     res = await _stop_endpoint(app)
@@ -4186,7 +4167,6 @@ async def test_ssh_stop_refuses_while_a_task_runs_and_keeps_its_handle(monkeypat
     # task was gone. Releasing a block does not end the task it hosts. Refuse, like the facility-endpoint stop.
     from concurrent.futures import Future
 
-    from hpc_bridge import server
     from hpc_bridge.context import TaskHandle
     from hpc_bridge.server import ShapeRuntime, _stop_endpoint
 
@@ -4203,7 +4183,7 @@ async def test_ssh_stop_refuses_while_a_task_runs_and_keeps_its_handle(monkeypat
         released.append(eid)
         return True, "released 7"
 
-    monkeypatch.setattr(server.scheduler_ops, "_release_blocks_over_login", fake_release)
+    monkeypatch.setattr("hpc_bridge.scheduler_ops._release_blocks_over_login", fake_release)
     res = await _stop_endpoint(app)
     assert res.status == "up" and res.block_state == "warm"
     assert "can't stop yet" in res.notice and "compute-1" in res.notice and "poll_task" in res.notice and "teardown_endpoint" in res.notice

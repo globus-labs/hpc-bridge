@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import queues, scheduler_ops, server, terms
+from hpc_bridge import commands, queues, scheduler_ops, server, terms
 from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import CatalogEntry, quick_partition_raw_problems
 from hpc_bridge.facility import remote
@@ -433,7 +433,7 @@ async def _delta_personal(monkeypatch, answer: str | None = None, *, delay: floa
             return ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout=answer)
         return ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="")
 
-    monkeypatch.setattr(server, "_run_shell", run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run_shell)
     return app, sent
 
 
@@ -520,7 +520,7 @@ async def test_a_teardown_or_rebind_during_the_read_never_brings_an_endpoint_up(
     app.facility.provision, app.facility.bootstrap = provision, bootstrap
     login_runner = app.shapes["login"].runner
     before = len(login_runner.commands)
-    real_detect = server._detect_submission
+    real_detect = commands._detect_submission
 
     async def detect(command, shape):
         if "sbatch --test-only" in command:   # a teardown, or a connect to another facility, lands here
@@ -530,7 +530,7 @@ async def test_a_teardown_or_rebind_during_the_read_never_brings_an_endpoint_up(
                     app.state.endpoint_id = "another-facilitys-endpoint"
         return await real_detect(command, shape)
 
-    monkeypatch.setattr(server, "_detect_submission", detect)
+    monkeypatch.setattr("hpc_bridge.commands._detect_submission", detect)
     assert queues._reachable(app)
     said = await queues.before_submit(app, _uec(app), server._login_reader(app))
     assert said == "" and calls == [], (said, calls)
@@ -562,7 +562,7 @@ async def test_a_busy_login_worker_is_never_queued_behind(monkeypatch, busy):
     if busy == "inflight":
         rt.inflight += 1
     else:
-        monkeypatch.setattr(server, "_live_task_handles", lambda app_, shape: [("login-9", object())])
+        monkeypatch.setattr("hpc_bridge.commands._live_task_handles", lambda app_, shape: [("login-9", object())])
     t0 = time.monotonic()
     assert await queues.before_submit(app, _uec(app), server._login_reader(app)) == ""
     assert time.monotonic() - t0 < 5 and len(rt.runner.commands) == before
@@ -592,7 +592,7 @@ async def test_the_provisioning_answer_says_when_the_queued_pilot_is_planned_to_
     async def probe(app_, shape, rt_, eid, elapsed):
         return "pilot 4242 is queued (Priority).", _probe("P")
 
-    monkeypatch.setattr(server, "_probe_cold_block", probe)
+    monkeypatch.setattr("hpc_bridge.bring_up._probe_cold_block", probe)
     planned = int(time.time()) + 45 * 60
 
     async def run_shell(app_, cmd, session_id="default", shape="compute", **_kw):
@@ -600,7 +600,7 @@ async def test_the_provisioning_answer_says_when_the_queued_pilot_is_planned_to_
         return ShellOutcome(phase="complete", block_state="warm", exit_code=0,
                             stdout=f"HPCB_NOW {int(time.time())} +0100\nHPCB_START {planned}\n")
 
-    monkeypatch.setattr(server, "_run_shell", run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run_shell)
     st = server.EndpointStatus(status="provisioning", block_state="provisioning", endpoint_id=app.state.endpoint_id,
                                notice="allocating nodes on 'gpuA40x4'…")
     applied = server._Applied(named=set(), partition="gpuA40x4", account=DELTA_ACCOUNT, receipt="",

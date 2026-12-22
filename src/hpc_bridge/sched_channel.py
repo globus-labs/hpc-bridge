@@ -309,7 +309,7 @@ def _base(native: Any) -> str:
 # `binds_call_endpoint` on submit_job, status, cancel, open_campaign and cancel_campaign; the stop's and the teardown's
 # Jobs-mode step; a meter tick outside any call binds itself). `_login` refuses before it sends when the session's
 # endpoint is not that one now, and the server refuses again under app.lock where the command is dispatched
-# (server._ready_locked) — the step a connect_facility, which holds the lock, cannot slip past. Nothing is sent then,
+# (commands._ready_locked) — the step a connect_facility, which holds the lock, cannot slip past. Nothing is sent then,
 # and the caller is told (`EndpointChanged`): it writes nothing for the endpoint that went, releases what it reserved,
 # and answers busy, reason endpoint_changed. A background task a call starts gets no binding (`detached_context`): it
 # behaves as before — a tick it runs binds itself for its own length. Since 2026-12-16 this is the backstop: the
@@ -665,11 +665,9 @@ async def _login(app: AppCtx, cmd: str) -> ShellOutcome:
     """One command on hpc-bridge's login channel — inside a bound call, only on the endpoint the call started on
     (`CALL_ENDPOINT`): refused before it is sent when the session's endpoint changed, and refused again by the server
     under app.lock where it is dispatched. Raises EndpointChanged then: nothing was sent."""
-    if batch.login_runner is None:
-        raise RuntimeError("no login-shape channel")
     if (refused := call_changed(app)) is not None:
         raise refused
-    out = await batch.login_runner(app)(cmd)
+    out = await app.login_channel.runner(app)(cmd)
     if getattr(out, "_endpoint_changed", False):
         raise call_changed(app) or EndpointChanged(app, CALL_ENDPOINT.get())
     if getattr(out, "_sent_nothing", False) and (refused := call_changed(app)) is not None:
@@ -694,7 +692,7 @@ def _text(out: Any) -> str:
 
 
 def _can_reach(app: AppCtx) -> bool:
-    return facility_caps(app).has_login_channel and app.state.endpoint_id is not None and batch.login_runner is not None
+    return facility_caps(app).has_login_channel and app.state.endpoint_id is not None
 
 
 # A scheduler command of hpc-bridge's own that outlived its sync-wait (a slow sacct under load) holds the internal login
@@ -708,11 +706,8 @@ _LOGIN_BUSY_POLL_S = 0.25
 async def _login_free(app: AppCtx, wait_s: float) -> str | None:
     """None once no scheduler command of hpc-bridge's own holds the login channel, waiting for one (off the lock) at
     most `wait_s`; else the task id of the one still running."""
-    busy = batch.login_busy
-    if busy is None:
-        return None
     deadline = time.monotonic() + max(0.0, wait_s)
-    while (tid := busy(app)) is not None:
+    while (tid := app.login_channel.busy(app)) is not None:
         left = deadline - time.monotonic()
         if left <= 0:
             return tid

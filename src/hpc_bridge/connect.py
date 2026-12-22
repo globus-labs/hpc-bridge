@@ -13,9 +13,9 @@ bring-up failed on the login node before that, so a connect without details reso
 running it again; `_drop_cached_config` drops a config read from the cache whose bring-up failed or handed off, so the
 next connect reads it afresh; `_drop_dead_pin` forgets a login-node pin whose host is unreachable.
 
-The login-shape channel is INJECTED (`run_login`), as in scheduler_ops: `server._connect_facility` is a
-thin wrapper that supplies `server._login_runner(app)`, so tests that call `server._connect_facility` and
-patch `server._run_shell` keep working. Tests that patch the probe patch `connect.discover_facility_details`
+The login-shape channel is INJECTED (`run_login`), as in scheduler_ops: `core._connect_facility` is a
+thin wrapper that supplies `commands._login_runner(app)`, so tests that call `core._connect_facility` and
+patch `commands._run_shell` keep working. Tests that patch the probe patch `connect.discover_facility_details`
 / `connect._propose_or_ask`.
 """
 from __future__ import annotations
@@ -328,10 +328,10 @@ def _master_alive(target) -> bool:
 
 async def _ride_pinned_master(app: AppCtx, fac, target) -> bool:
     """A bring-up on an alias with no shared connection of its own: ride the one this session went over to a pinned
-    login node of the SAME alias, user and socket directory (`AppCtx.pinned_masters`, kept by server._login_gate when a
-    teardown rode it), while it is still open — never a new login. A bring-up may land on any login node, and this one
-    is the user's own sign-in, its host key checked against the alias's (HostKeyAlias). The bring-up then pins the node
-    it ran on, as any does. True when it rides one (the facility's CLI now targets it)."""
+    login node of the SAME alias, user and socket directory (`AppCtx.pinned_masters`, kept by stopping._login_gate
+    when a teardown rode it), while it is still open — never a new login. A bring-up may land on any login node, and
+    this one is the user's own sign-in, its host key checked against the alias's (HostKeyAlias). The bring-up then
+    pins the node it ran on, as any does. True when it rides one (the facility's CLI now targets it)."""
     alias = str(getattr(target, "ssh_alias", None) or getattr(target, "host", None) or "")
     kept = app.pinned_masters.get(alias) if alias else None
     ssh = ssh_of(fac)
@@ -1043,7 +1043,7 @@ async def _bring_up_login(
 def _coming_up_words(app: AppCtx, entry: CatalogEntry) -> str:
     """What a connect whose login node is still coming up tells the agent to do: call it again shortly — or, where the
     check sent to the login node is still out, wait for it in one call with ensure_endpoint_up(shape='login',
-    wait_s=60), which only watches that check (server._wait_for_block), then connect again."""
+    wait_s=60), which only watches that check (bring_up._wait_for_block), then connect again."""
     then = " to read your allocations" if entry.allocation is not None else ""
     if warmth.check_out(app, "login") is None:
         return f"bringing up the login node; call connect_facility again shortly{then}."

@@ -399,7 +399,7 @@ async def test_a_bind_to_another_endpoint_forgets_the_left_blocks(monkeypatch):
     assert app.left_blocks and app.worker_user == "hpcbmep"
     other = FakeFacility()
     monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: other)
-    monkeypatch.setattr(server.warmth, "_provision", _no_provision)
+    monkeypatch.setattr("hpc_bridge.warmth._provision", _no_provision)
     await server._connect_facility(app, "globus1")
     assert app.left_blocks == [] and app.worker_user is None
 
@@ -872,7 +872,7 @@ async def test_a_bind_elsewhere_drops_the_marks(monkeypatch, clock):
     await _reconnect(app)
     assert list(app.billed_to) == [(MEP_UUID, "100")]  # the same endpoint: kept
     monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: FakeFacility())
-    monkeypatch.setattr(server.warmth, "_provision", _no_provision)
+    monkeypatch.setattr("hpc_bridge.warmth._provision", _no_provision)
     await server._connect_facility(app, "globus1")
     assert app.billed_to == {}
 
