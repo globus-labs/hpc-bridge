@@ -64,9 +64,8 @@ def name_on(app: AppCtx, st: EndpointStatus) -> EndpointStatus:
     """A stop's or a teardown's answer with what it did not touch: the session's other facilities (`held`)."""
     if found := held(app):
         st.elsewhere = found
-        st.notice = (f"{st.notice or ''} This answer is for {facility_key(app)} alone. Still up on this session's "
-                     f"other facilities: {'; '.join(_words(h) for h in found)}. "
-                     f"{' and '.join(h.stop for h in found)} stops it there.").strip()
+        st.notice = (f"{st.notice or ''} The session's other facilities are as they were, still up there: "
+                     f"{'; '.join(_words(h) for h in found)}. {' and '.join(h.stop for h in found)} stops it.").strip()
     return st
 
 

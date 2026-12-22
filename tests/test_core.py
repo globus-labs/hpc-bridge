@@ -163,3 +163,16 @@ async def test_close_ends_every_facility_s_work(monkeypatch):
     await session.close()
     assert sorted(closed) == ["anvil", "delta"] and sorted(written) == ["ep-anvil", "ep-delta"]
     assert ran.cancelled() and not any(c.tasks for c in bound.values())
+
+
+# ---- which facility an answer is about ---------------------------------------------------------------------------------
+
+async def test_an_answer_for_another_facility_than_the_default_says_to_name_it():
+    session, bound = _facilities("anvil", "delta")
+    for context in bound.values():                                  # no yes yet: each asks for one
+        context.shapes.clear()
+    asked = await session.call(facility="anvil").ensure_endpoint_up()
+    assert asked.status == "needs_confirmation" and asked.notice.endswith("facility='anvil'.")
+    # the default's own answer, named or not, says nothing of it: a call that names none is for it
+    for call in (session.call(), session.call(facility="delta")):
+        assert "facility=" not in (await call.ensure_endpoint_up()).notice

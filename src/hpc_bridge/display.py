@@ -230,8 +230,8 @@ def _stopped(st: EndpointStatus, call: Call) -> str:
     if s == "down":
         if st.spend_stopped is False:   # a facility endpoint's detach: its block bills on
             head = "detached — a block may still bill"
-        elif stop:   # its own facility's spend: another facility's jobs are named apart (#368)
-            here = " here" if st.jobs_elsewhere else ""
+        elif stop:   # its own facility's spend: what another facility still runs is named apart (#368)
+            here = " here" if st.jobs_elsewhere or st.elsewhere else ""
             head = f"stopped — spend stopped{here}" if st.spend_stopped else "stopped"
         else:
             head = "endpoint torn down"
@@ -249,7 +249,8 @@ def _stopped(st: EndpointStatus, call: Call) -> str:
         head = f"{'stop' if stop else 'teardown'}: {s.replace('_', ' ')}"
     n = len(st.jobs_elsewhere)
     away = f"{n} job{'s' if n != 1 else ''} elsewhere still counted" if n else None
-    return _join(fac, head, f"job {job}" if job else None, away, _spend(st))
+    others = ", ".join(filter(None, (_slug(e.facility) for e in st.elsewhere)))
+    return _join(fac, head, f"job {job}" if job else None, away, f"{others} still up" if others else None, _spend(st))
 
 
 def _shell(out: ShellOutcome, call: Call) -> str:

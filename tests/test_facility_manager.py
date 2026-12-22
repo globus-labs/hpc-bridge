@@ -8,22 +8,23 @@ import shutil
 from types import SimpleNamespace
 
 import pytest
+from mcp.server.fastmcp import FastMCP
 
-from hpc_bridge import batch, binding, connect, core, earlier, login_gate, sched_channel
+from hpc_bridge import batch, binding, connect, core, display, earlier, login_gate, sched_channel, server
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import AppCtx, PendingPreauth, ask_preauth, preauths
 from hpc_bridge.core import Core
 from hpc_bridge.facility.base import EndpointHandle, ssh_of
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.facility.remote import SshTarget
-from hpc_bridge.facility_manager import FacilityContext, FacilityManager
+from hpc_bridge.facility_manager import FacilityContext, FacilityManager, UnknownFacility
 from hpc_bridge.models import ConnectFacilityResult, EnvelopeRequest
 from hpc_bridge.profile import Profile
 from hpc_bridge.warmth import _shape_runtime
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
 from tests.support.runners import _FakeRunner, _Res
-from tests.support.sessions import _facilities, _scripted_login, _unbound_app
+from tests.support.sessions import _Ctx, _facilities, _scripted_login, _unbound_app
 from tests.test_batch_phase2a import _app as _sched_app
 from tests.test_restart_block_record_r1 import _rec
 
@@ -320,6 +321,8 @@ async def test_a_stop_names_what_the_other_facility_still_has_up(monkeypatch):
     assert (kept.facility, kept.endpoint_id, kept.commands) == ("delta", "ep-delta", 1), kept
     assert kept.block_state != "cold" and kept.stop == "stop_endpoint(facility='delta')"
     assert bound["delta"].tasks and not pending.closed                      # untouched
+    line = display.headline(stopped, display.Call("stop_endpoint", facility="anvil"))
+    assert "stopped here · delta still up" in line, line
     # …and once nothing is left up there, the answer has no `elsewhere` at all
     session.app.on(bound["delta"]).tasks.clear()
     bound["delta"].shapes.clear()
@@ -352,3 +355,17 @@ def test_a_stop_with_no_endpoint_here_goes_to_no_other_connected_facility():
     assert goes_to(session.call(facility="anvil")) == {"ep-old"}                       # named: that facility's alone
     session.app.default_of[""] = bound["anvil"]
     assert goes_to(session.call()) == {"ep-old", "ep-far"}                            # never the connected delta's
+
+
+async def test_every_tool_that_acts_on_a_facility_takes_its_name():
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    mcp = FastMCP("reach")
+    server._register_tools(mcp, reach=True)
+    takes = {t.name for t in await mcp.list_tools() if "facility" in t.inputSchema["properties"]}
+    assert takes >= {"ensure_endpoint_up", "run_shell", "poll_task", "reset_session", "login_shell", "stop_endpoint",
+                     "teardown_endpoint", "run_batch", "submit_job", "open_campaign", "open_swarm", "complete_preauth",
+                     "cancel"}
+    for tool in await mcp.list_tools():   # optional everywhere but on the connect: a call made before it was, stands
+        assert "facility" not in tool.inputSchema.get("required", []) or tool.name == "connect_facility", tool.name
+    with pytest.raises(UnknownFacility):   # (FastMCP answers it as an error result: nothing ran)
+        await server.run_shell("hostname", _Ctx(app), facility="delta")

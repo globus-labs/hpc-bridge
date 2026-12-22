@@ -352,7 +352,7 @@ describe('the band above the prompt: the bound facility, the compute block while
     return { band, bands, answer, row }
   }
 
-  test('follows each answer; an error leaves it; another facility\'s connect drops the block', async ($, on) => {
+  test('follows each answer; an error leaves it; another facility\'s connect keeps the block of the first', async ($, on) => {
     const { answer, row } = await session($, on)
     const rows = [await row()]
     for (const [name, output] of [['connectNeedsAccount'], ['ensureProvisioning'], ['ensureUp'], ['submitRefused'],
@@ -367,9 +367,39 @@ describe('the band above the prompt: the bound facility, the compute block while
       'hpc-bridge · polaris · compute block warm · session 0.42 NH',
       'hpc-bridge · polaris · compute block warm · session 0.42 NH', // an error leaves it
       'hpc-bridge · polaris · compute block warm · session 0.42 NH', // the same facility again: its block stands
-      'hpc-bridge · anvil · session 0.42 NH', // the session's spend is the session's, across facilities
-      'hpc-bridge · anvil · compute block warm · session 0.42 NH',
-      'hpc-bridge · anvil · session 0.42 NH',
+      // the session's spend is the session's, across facilities, and polaris still has its block
+      'hpc-bridge · anvil · polaris: block warm · session 0.42 NH',
+      'hpc-bridge · anvil · compute block warm · polaris: block warm · session 0.42 NH',
+      'hpc-bridge · anvil · compute block warm · session 0.42 NH', // the stop answered for polaris (its summary's lead)
+    ])
+  })
+
+  test('each facility has its own block: a call for one, named or by a task\'s id, never changes another\'s', async ($, on) => {
+    const { answer } = await session($, on)
+    const on_ = (name: Name, facility: string, fields: Record<string, unknown> = {}) =>
+      changed(name, { summary: `${facility} · an answer`, session_spend: null, ...fields })
+    const rows = []
+    for (const [name, output, input] of [
+      ['connectNeedsAccount'], // polaris
+      ['connectAnvil'],
+      ['ensureUp', on_('ensureUp', 'polaris'), { facility: 'polaris' }], // named: polaris's block, anvil stays bound
+      ['ensureProvisioning', on_('ensureProvisioning', 'anvil'), {}], // names none: anvil's
+      ['pollRunning', on_('pollRunning', 'polaris', { block_state: 'cold' }), { task_id: 'compute-3' }], // by its id
+      ['ensureUp', on_('ensureUp', 'delta'), { facility: 'delta' }], // connected before the mod was loaded
+      ['stopDown', on_('stopDown', 'not one of ours'), { facility: 'elsewhere' }], // cannot be placed: nothing changes
+      ['stopDown', on_('stopDown', 'anvil'), {}],
+    ] as [Name, string?, Record<string, unknown>?][]) {
+      rows.push((await answer(name, output, input)).row)
+    }
+    expect(rows).toEqual([
+      'hpc-bridge · polaris',
+      'hpc-bridge · anvil',
+      'hpc-bridge · anvil · polaris: block warm',
+      'hpc-bridge · anvil · compute block provisioning · polaris: block warm',
+      'hpc-bridge · anvil · compute block provisioning',
+      'hpc-bridge · anvil · compute block provisioning · delta: block warm',
+      'hpc-bridge · anvil · compute block provisioning · delta: block warm',
+      'hpc-bridge · anvil · delta: block warm',
     ])
   })
 

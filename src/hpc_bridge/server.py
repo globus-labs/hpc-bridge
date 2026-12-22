@@ -10,11 +10,12 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Annotated, Any, Literal, TypeVar
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import TextContent, ToolAnnotations
+from pydantic import Field
 
 from . import (
     config,
@@ -287,6 +288,12 @@ def _core(ctx: Any) -> Core | None:
     except (AttributeError, ValueError):
         return None
     return found if isinstance(found, Core) else None
+
+
+# `facility=` of every tool that acts on one connected facility (status's filters its listing, report_issue's is said).
+_OnFacility = Annotated[str | None, Field(description=(
+    "The connected facility this call is for. Default: the one an id given here is on, else the one this conversation "
+    "connected last."))]
 
 
 def _call(ctx: Context, facility: str | None = None) -> core.ToolCall:
@@ -652,7 +659,7 @@ async def ensure_endpoint_up(
     walltime: str | None = None,
     env: EnvRequest | None = None,
     wait_s: float = 0.0,
-    facility: str | None = None,
+    facility: _OnFacility = None,
 ) -> EndpointStatus:
     """Ensure the personal HPC endpoint is up; report whether its pilot block is warm.
 
@@ -746,7 +753,7 @@ async def complete_login(code: str, ctx: Context, stewards: bool | None = None) 
     return await _call(ctx).complete_login(code, stewards)
 
 
-async def complete_preauth(code: str, ctx: Context, facility: str | None = None) -> PreauthStatus:
+async def complete_preauth(code: str, ctx: Context, facility: _OnFacility = None) -> PreauthStatus:
     """Open the shared SSH connection to a facility that asked for a ONE-TIME CODE (TOTP / Duo passcode) — the
     FALLBACK after connect_facility returned needs_preauth with preauth_code_ok=true: the user's own terminal comes
     first (the preauth_command); use this only if they cannot run it. Ask the USER for the current code from their
@@ -836,6 +843,10 @@ async def connect_facility(
     and before reasoning about SSH/Duo yourself): it decides whether SSH is even needed. Don't
     pre-check for an SSH master or assume a password/Duo is required — call this and let it tell you.
 
+    **A session can hold several facilities at once.** Connecting another adds it: the ones connected before keep their
+    blocks, commands and jobs, and the notice names them. Calls that name no `facility` are for the one connected last;
+    give any other its name (`facility=`).
+
     **Reconnecting to a facility you've used before? Pass its `ssh_host`.** connect_facility resolves
     the config from the LOCAL cache (a previously-confirmed BYO facility) with **no SSH probe**, then
     reuses the still-online endpoint over the web (`reused: true`) — a **fully zero-SSH reconnect, no
@@ -864,7 +875,7 @@ async def connect_facility(
 
 
 async def stop_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: core.Ending = None,
-                        swarms: core.Ending = None, facility: str | None = None) -> EndpointStatus:
+                        swarms: core.Ending = None, facility: _OnFacility = None) -> EndpointStatus:
     """Stop spending on the HPC compute block. On an endpoint hpc-bridge stood up over SSH it cancels the billed
     scheduler block over the login endpoint (no SSH) and **leaves the login-node endpoint online** so a later
     reconnect reuses it with zero SSH — "stop" means stop spending, not tear the endpoint down; `down` (with
@@ -878,7 +889,8 @@ async def stop_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: core.
     the user runs to end it now — relay those; do not check from here afterwards. Call when you're done with a
     compute block. In a new session with nothing connected yet it still works: it releases the blocks an earlier
     session of hpc-bridge left running (from hpc-bridge's own record, checked against the scheduler), with the same
-    `down` / `draining` meaning.
+    `down` / `draining` meaning. It stops one facility's spend: what the session still has up on its others is in
+    `elsewhere`, each with the call that stops it.
 
     Jobs (submit_job's, or hand submits it adopted) that can still bill make a stop ASK first: it answers
     `needs_confirmation`, names each job (`jobs`) and does nothing. Ask the user, then call stop_endpoint(jobs="cancel")
@@ -899,7 +911,7 @@ async def stop_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: core.
 
 
 async def teardown_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: core.Ending = None,
-                            swarms: core.Ending = None, facility: str | None = None) -> EndpointStatus:
+                            swarms: core.Ending = None, facility: _OnFacility = None) -> EndpointStatus:
     """FULLY tear down the login-node endpoint (gce stop + delete over SSH) — the rare 'destroy it'
     operation. **Normally do NOT call this.** The login endpoint is DESIGNED to stay online for
     zero-SSH reuse and costs nothing (a free login-node process, no allocation); `stop_endpoint`
@@ -923,7 +935,7 @@ async def teardown_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: c
                             state=_doing("tearing down the endpoint"))
 
 
-async def login_shell(command: str, ctx: Context, facility: str | None = None) -> LoginShellResult:
+async def login_shell(command: str, ctx: Context, facility: _OnFacility = None) -> LoginShellResult:
     """Run a READ-ONLY command on the HPC login node over a FRESH SSH connection — the
     cold-start discovery escape hatch (`sinfo`, `sacctmgr`, `echo $SCRATCH`) for when no
     endpoint exists yet. It provisions nothing and costs no allocation — unless the command itself
@@ -940,7 +952,7 @@ async def login_shell(command: str, ctx: Context, facility: str | None = None) -
 
 
 async def run_shell(command: str, ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE,
-                    facility: str | None = None) -> ShellOutcome:
+                    facility: _OnFacility = None) -> ShellOutcome:
     """Run a shell command on the warm HPC compute block.
 
     `shape` picks the execution target on the same endpoint: "compute" runs on a
@@ -975,14 +987,14 @@ _RUN_SHELL_REACH_DOC = """
 
 async def run_shell_reach(
     command: str, ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE, confirm_spend: bool = False,
-    node: str | None = None, facility: str | None = None,
+    node: str | None = None, facility: _OnFacility = None,
 ) -> ShellOutcome:
     call = _call(ctx, facility)
     return await _heartbeat(ctx, call.run_shell(command, session_id, shape, confirm_spend, node), "run_shell",
                             state=lambda t: _command_words(call.app, shape, t))
 
 
-async def poll_task(task_id: str, ctx: Context, wait: float = 0.0, facility: str | None = None) -> ShellOutcome:
+async def poll_task(task_id: str, ctx: Context, wait: float = 0.0, facility: _OnFacility = None) -> ShellOutcome:
     """Retrieve the result of a long task that run_shell returned as phase="running" (with a task_id).
 
     Returns phase="complete" (exit_code, stdout, stderr) once the task finishes, or phase="running"
@@ -1000,7 +1012,7 @@ async def poll_task(task_id: str, ctx: Context, wait: float = 0.0, facility: str
 
 
 async def reset_session(
-    ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE, facility: str | None = None,
+    ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE, facility: _OnFacility = None,
 ) -> ShellOutcome:
     """Clear a session's persisted working directory and environment (fresh slate). Like run_shell, a reset still
     waiting past the sync-wait (queued behind other work on the block) comes back phase="running" with a task_id."""
@@ -1014,7 +1026,7 @@ async def run_batch(
     results_dir: str | None = None, session_id: str = "default", shape: str = DEFAULT_SHAPE, idempotent: bool = False,
     confirm_spend: bool = False, batch_id: str | None = None, cores: int | None = None, memory_gb: float | None = None,
     gpus: int | None = None, concurrency: int | None = None, pin: bool | None = None, pilot: int = 0,
-    env: EnvRequest | None = None, campaign_id: str | None = None, facility: str | None = None,
+    env: EnvRequest | None = None, campaign_id: str | None = None, facility: _OnFacility = None,
 ) -> BatchStatus:
     """Run ONE command once per row, many rows, on the session's confirmed compute block — instead of a run_shell
     per row. hpc-bridge keeps the backlog and sends rows as the block's slots free; a durable ledger records every row,
@@ -1078,7 +1090,7 @@ async def submit_job(
     gpus: int | None = None, whole_node: bool | None = None, walltime: str | None = None, array: str | None = None,
     depends_on: list[str] | None = None, adopt: str | None = None, envelope: EnvelopeRequest | None = None,
     confirm_spend: bool = False, exclude_jobs: list[str] | None = None, env: EnvRequest | None = None,
-    facility: str | None = None,
+    facility: _OnFacility = None,
 ) -> JobStatus:
     """Run `command` as a SCHEDULER JOB that outlives any endpoint (long walltime, arrays, dependencies) — SSH
     facilities only. The job carries the session's cwd and env (`session_id`); hpc-bridge writes it a frozen job.sh
@@ -1137,7 +1149,7 @@ async def status_tool(ctx: Context, id: str | None = None, detail: str = "summar
 
 
 async def cancel_tool(ctx: Context, id: str, mode: str = "drain",  # noqa: A002
-                      facility: str | None = None) -> CancelResult:
+                      facility: _OnFacility = None) -> CancelResult:
     """Stop a batch. mode="drain": admit nothing more, let the tasks in flight finish, keep the backlog (resumable with
     run_batch(batch_id=…, confirm_spend=True)). mode="abort": cancel the backlog and end the tasks in flight (each is
     killed within a few seconds, rc 143, when the notice says the marker was written). status="draining" while any
@@ -1155,7 +1167,7 @@ async def cancel_tool(ctx: Context, id: str, mode: str = "drain",  # noqa: A002
 
 async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope: EnvelopeRequest | None = None,
                         confirm_spend: bool = False, campaign_id: str | None = None,
-                        exclude_jobs: list[str] | None = None, facility: str | None = None) -> CampaignResult:
+                        exclude_jobs: list[str] | None = None, facility: _OnFacility = None) -> CampaignResult:
     """Open a CAMPAIGN: a pool of blocks of its own (its own user endpoint), for many rows over hours — run_batch(…,
     campaign_id=…) sends rows to it. The pool starts with NO block (init_blocks 0) and holds none when idle
     (min_blocks 0): its first block starts with the first row, and it runs up to max_blocks one-node blocks at once.
@@ -1211,7 +1223,7 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
 async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | None = None, nodes_per_agent: int = 1,
                      queue: str | None = None, account: str | None = None, cap: float | None = None,
                      deadline_hours: float | None = None, dead_man_minutes: int = 60,
-                     swarm_id: str | None = None, facility: str | None = None) -> SwarmResult:
+                     swarm_id: str | None = None, facility: _OnFacility = None) -> SwarmResult:
     """Ask for a swarm: several agents of this harness, each holding its own nodes of ONE job they share, on the
     facility bound now, under one budget the user confirms in their own terminal (a fresh Globus sign-in), never
     through this chat.

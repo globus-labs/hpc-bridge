@@ -18,7 +18,8 @@ import contextvars
 import functools
 import sys
 import time
-from typing import Any, Literal, TypeVar
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal, TypeVar, cast
 
 from . import (
     batch,
@@ -53,6 +54,7 @@ from .context import (
     DEFAULT_SHAPE,
     AppCtx,
     _no_facility_bound,
+    default_facility,
     facility_caps,
     facility_key,
     facility_ssh,
@@ -90,6 +92,7 @@ from .reach import with_open_work
 from .stewards import bind_facility
 
 _Said = TypeVar("_Said", BatchStatus, JobStatus)   # what `_say_env` adds to
+_Tool = TypeVar("_Tool", bound=Callable[..., Awaitable[Any]])
 
 # A stop's or teardown's answer about work that can still bill: end it, leave it running, or not said (it then asks)
 Ending = Literal["cancel", "keep"] | None
@@ -441,6 +444,20 @@ def _home_of(app: AppCtx, ident: str) -> FacilityContext | None:
                 next((v.here for v in views if key and facility_key(v) == key), None))
 
 
+def _says_its_facility(tool: _Tool) -> _Tool:
+    """A ToolCall method whose notice ends by naming the facility it is for, when a call of this conversation that names
+    none is for another: the calls a notice suggests are written without `facility=`, and one made as it is written — a
+    confirm_spend=True among them — would go to that other one."""
+    @functools.wraps(tool)
+    async def answered(self: ToolCall, *args: Any, **kwargs: Any) -> Any:
+        res = await tool(self, *args, **kwargs)
+        if res.notice and self.app.call.named is not None and default_facility(self.app) is not self.app.here:
+            key = facility_key(self.app)
+            res.notice += f" This is about {key}: give each call it suggests facility={key!r}."
+        return res
+    return cast("_Tool", answered)
+
+
 class ToolCall:
     """One tool call, whichever transport brought it: who makes it (`agent`), and the session as the call sees it
     (`app`), on one facility from its entry to its end. Each method is one tool: its arguments, and the answer an agent
@@ -481,6 +498,7 @@ class ToolCall:
 
     # -- the endpoint and its blocks
 
+    @_says_its_facility
     @calls._fills_spend
     async def ensure_endpoint_up(
         self, shape: str = DEFAULT_SHAPE, partition: str | None = None, confirm_spend: bool = False,
@@ -507,6 +525,7 @@ class ToolCall:
         st = with_open_work(self.app, await self._stopped(jobs, campaigns, swarms))
         return elsewhere.name_on(self.app, st)
 
+    @_says_its_facility
     async def _stopped(self, jobs: Ending, campaigns: Ending, swarms: Ending) -> EndpointStatus:
         app = self.app
         t0, began = time.monotonic(), time.time()
@@ -525,14 +544,20 @@ class ToolCall:
     @calls._fills_spend
     async def teardown_endpoint(self, jobs: Ending = None, campaigns: Ending = None,
                                 swarms: Ending = None) -> EndpointStatus:
-        st = await stopping._teardown_endpoint(self.app, jobs, campaigns, swarms, agent=self.agent)
-        return elsewhere.name_on(self.app, with_open_work(self.app, st))
+        st = with_open_work(self.app, await self._torn_down(jobs, campaigns, swarms))
+        return elsewhere.name_on(self.app, st)
+
+    @_says_its_facility
+    async def _torn_down(self, jobs: Ending, campaigns: Ending, swarms: Ending) -> EndpointStatus:
+        return await stopping._teardown_endpoint(self.app, jobs, campaigns, swarms, agent=self.agent)
 
     # -- commands
 
+    @_says_its_facility
     async def login_shell(self, command: str) -> LoginShellResult:
         return dispatch.for_agent(await commands._login_shell(self.app, command, self.agent))
 
+    @_says_its_facility
     @calls._fills_spend
     async def run_shell(self, command: str, session_id: str = "default", shape: str = DEFAULT_SHAPE,
                         confirm_spend: bool = False, node: str | None = None) -> ShellOutcome:
@@ -551,6 +576,7 @@ class ToolCall:
         except Exception as exc:  # noqa: BLE001
             return _error_outcome(exc)
 
+    @_says_its_facility
     @calls._fills_spend
     async def poll_task(self, task_id: str, wait: float = 0.0) -> ShellOutcome:
         try:
@@ -560,6 +586,7 @@ class ToolCall:
         except Exception as exc:  # noqa: BLE001
             return _error_outcome(exc)
 
+    @_says_its_facility
     @calls._fills_spend
     async def reset_session(self, session_id: str = "default", shape: str = DEFAULT_SHAPE) -> ShellOutcome:
         app, agent = self.app, self.agent
@@ -576,6 +603,7 @@ class ToolCall:
 
     # -- batches, jobs, campaigns and swarms
 
+    @_says_its_facility
     @calls._fills_spend
     async def run_batch(
         self, command: str | None = None, rows: list[Any] | None = None, task_walltime_s: float | None = None,
@@ -598,6 +626,7 @@ class ToolCall:
             return BatchStatus(phase="refused", reason=f"{type(exc).__name__}: {exc}",
                                notice=f"run_batch failed: {type(exc).__name__}: {exc}")
 
+    @_says_its_facility
     async def submit_job(
         self, command: str | None = None, session_id: str = "default", account: str | None = None,
         partition: str | None = None, nodes: int | None = None, cores: int | None = None,
@@ -637,6 +666,7 @@ class ToolCall:
         except Exception as exc:  # noqa: BLE001
             return CancelResult(id=str(id), status="refused", notice=f"cancel failed: {type(exc).__name__}: {exc}")
 
+    @_says_its_facility
     async def open_campaign(self, pool: CampaignPool | None = None, envelope: EnvelopeRequest | None = None,
                             confirm_spend: bool = False, campaign_id: str | None = None,
                             exclude_jobs: list[str] | None = None) -> CampaignResult:
@@ -652,6 +682,7 @@ class ToolCall:
             return CampaignResult(phase="refused", reason=f"{type(exc).__name__}"[:80],
                                   notice=f"open_campaign failed: {type(exc).__name__}: {exc}"[:400])
 
+    @_says_its_facility
     async def open_swarm(self, **request: Any) -> SwarmResult:
         try:
             return await swarm.open_swarm(self._on(request.get("swarm_id")), self.agent, **request)
@@ -737,7 +768,7 @@ class Core:
         that name none (`SessionState.default_of`), which another conversation's connect_facility never moves. Raises
         UnknownFacility for one that is not connected: nothing ran."""
         manager, who = self.app.facility_manager, agent.consent
-        context = self.app.default_of.get(who, manager.default) if facility is None else manager.find(facility)
+        context = default_facility(self.app.for_call(who)) if facility is None else manager.find(facility)
         if facility is None and not context.implicit:   # (nothing chosen yet: the first connect's, whoever makes it)
             self.app.default_of[who] = context
         call = ToolCall(self.app.for_call(who, context), agent)

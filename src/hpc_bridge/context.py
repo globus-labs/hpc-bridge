@@ -991,6 +991,11 @@ def forget_preauth(app: AppCtx, facility: str) -> None:
     """This conversation's one-time login to `facility` is made, or no longer needed."""
     app.pending_preauth.pop((app.call.agent_scope, facility), None)
 
+def default_facility(app: AppCtx) -> FacilityContext:
+    """The facility of this conversation's calls that name none (`SessionState.default_of`)."""
+    return app.default_of.get(app.call.agent_scope, app.facility_manager.default)
+
+
 def _no_facility_bound(app: AppCtx) -> bool:
     """Nothing is bound: the facility is the server's IMPLICIT local default (no machine pinned or connected, local
     dev not opted into — binding._default_local_facility marks it). Read from that mark, never from the facility's

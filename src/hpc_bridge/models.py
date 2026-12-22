@@ -718,8 +718,8 @@ class JobStatus(_OmitsNullReason):
     would fit once the jobs it could not read just now are read as ended — their worst case is all that refuses it;
     endpoint_changed: the session's endpoint changed while the envelope was read (re-bound, torn down or rebuilt), so
     nothing was reserved or sent; the same call again shortly, no new yes; call_in_flight: a connect_facility or a
-    teardown_endpoint is under way or waiting, so nothing was sent — the notice says where it takes the session: once it
-    has run, check where the session is bound before repeating, the yes was for the facility the call was for) |
+    teardown_endpoint of this facility is under way or waiting, so nothing was sent — make the call again once it has
+    run: its answer states the block's terms, and a yes given before was for the old ones) |
     queued | running |
     done | failed | cancelled (the job, submitted)."""
 
@@ -916,9 +916,9 @@ class EndpointStatus(_OmitsNullReason):
     # open envelope bills in another unit than it).
     # busy: nothing was done — `reason` call_in_flight: teardown_endpoint while another counted tool call is still
     # running (its tool, age and the most it can still block named: call again when it ends); or a block's admission
-    # while a connect_facility or a teardown is under way or waiting, a stop while one is under way (where it takes the
-    # session named: once it has run, check where the session is bound before repeating — a block's yes then states the
-    # terms of a facility it moved to first; a stop after a teardown answers down) (sched_channel.rebind_guard).
+    # while a connect_facility or a teardown of its facility is under way or waiting, a stop while one is under way
+    # (made again once it has run, the call states the block's terms as they are then; a stop after a teardown answers
+    # down) (sched_channel.rebind_guard).
     status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                     "refused", "busy"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
@@ -1317,8 +1317,8 @@ class CampaignResult(_OmitsNullReason):
     (`reason` login_channel_busy | meter_unread | deadline_unread | endpoint_changed | call_in_flight: nothing opened
     and nothing refused — the envelope's first admission waits for one reading of what else the user runs, and the
     deadline said in the cluster's local time; the session's endpoint changed while it was read; the same call again
-    shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint is under way or waiting, and
-    the notice says where it takes the session: check where it is bound before repeating) | open (`campaign`: opened
+    shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint of this facility is under
+    way or waiting; made again once it has run, the call states its terms afresh) | open (`campaign`: opened
     — or resumed — with NO block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase
