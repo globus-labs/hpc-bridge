@@ -8,7 +8,7 @@
 A campaign on Anvil's multi-user endpoint (2026-12-08) could not be managed. It could not list or cancel its pool's blocks. The cause is the route, not the campaign:
 
 - **Every facility multi-user endpoint we know is compute-only, by design.** The facility's schema refuses a `LocalProvider` block, because its user endpoints run on the login node with no memory limit ([[facility-mep]]: `supported_shapes = ("compute",)`). With no login shape ([[context]] `_has_login_shape`):
-  - Jobs mode is refused (`jobs.submit_job`, reason `mep`).
+  - Jobs mode is refused (`sched_jobs.submit_job`, reason `mep`).
   - A campaign's pool is drain-only: nothing can read or end its blocks (`pool._facility_plan`, `pool.channel_for`).
   - A swarm can't start (`swarm.open_swarm`, `no_login_shape`).
   - Discovery that is free elsewhere (`sinfo`, balances) runs on a billed block.

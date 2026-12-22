@@ -24,7 +24,7 @@ How an agent waits at `main` today:
 | A `run_shell` command past the sync-wait | `poll_task(task_id, wait≤600)` | Nothing on the facility: it waits on the Globus Compute future in memory, and the result arrives over AMQP. This is already push. |
 | A batch's rows | `status("batch-…", wait_s≤60)` ([[batch]] `status`, `_wait_for_change`) | The ledger and the Compute results. This is already push. |
 | A block coming up | `ensure_endpoint_up(wait_s≤90)` ([[server]] `_wait_for_block`) | An in-memory read of the check it watches. |
-| **A `submit_job` job** | **`status("job-…")` with no wait at all**: `server._status` passes `wait_s` only to batches, and [[jobs]] `status(app, ident)` takes none | One meter read (`jobs.tick`: `sacct`/`squeue` or `qstat`, as a task on the login shape's one worker). While PENDING, a second read (`queues.while_queued`: `squeue --start` or `qstat -f`). Then up to 6 s on the steward (`stewards.look`). And one model turn. |
+| **A `submit_job` job** | **`status("job-…")` with no wait at all**: `server._status` passes `wait_s` only to batches, and [[sched_jobs]] `status(app, ident)` takes none | One meter read (`governance.tick`: `sacct`/`squeue` or `qstat`, as a task on the login shape's one worker). While PENDING, a second read (`queues.while_queued`: `squeue --start` or `qstat -f`). Then up to 6 s on the steward (`stewards.look`). And one model turn. |
 | A job watched by hand | `run_shell("sleep N; squeue …", shape="login")`, then `poll_task` | The login shape's only worker, held for the whole sleep. In the pilot this made a cancel queue behind the loop (finding 1, branch `fix/pilot-findings`). |
 
 So the one wait that matters for long work, a scheduler job, is the one with no wait. An agent has to poll it, and every poll costs a model turn and a scheduler query on a shared login node. The value pilot's token audit (2026-12-16; the maintainer's working copy is `.claude/worktrees/_live/value-study/token-audit.md`, §4) measured the cost. In T4-B (the long-job task), polls through `poll_task`/`status` took 3.5 requests and about 256k tokens per run, and `squeue` polls through a shell took 4.5 requests and about 316k. Each hpc-bridge poll re-reads a whole context (about 70k tokens), against about 23k for the SSH arm. An agent with plain SSH has no better option: it polls, or it blocks in `srun`.
@@ -41,7 +41,7 @@ The steward already has what is missing. Stewards are designed in [[Stewards]] a
 - queued → running;
 - running → ended: the current run's steward `exit` or `ending` is read, or the scheduler says the job left `JOB_LIVE`;
 - a requeue: an `ending`, then a newer steward's `started`, or the scheduler listing the job queued again;
-- PENDING under a site limit (`jobs.site_limit`). The skill already says to tell the user rather than wait that out;
+- PENDING under a site limit (`governance.site_limit`). The skill already says to tell the user rather than wait that out;
 - the envelope's deadline passing, or the session's endpoint changing (`tick`'s `rebound`);
 - the bound.
 
@@ -49,7 +49,7 @@ The steward already has what is missing. Stewards are designed in [[Stewards]] a
 
 | Steward | During the wait | At the end |
 |---|---|---|
-| **Heard** (its `started` read, no `exit`/`ending`, events within `SILENT_S`) | Listen on the job's mailbox (§6.4). Each event is kept in the ledger as it is read (`Ledger.hear`). No scheduler reads. | A short settle after a terminal event, then **one** meter read (`jobs.tick`). The settle is at most 20 s: job.sh waits up to `jobs.STEWARD_WAIT_S` (15 s) for the report, then the scheduler records its own end. So the read usually finds the job ended. |
+| **Heard** (its `started` read, no `exit`/`ending`, events within `SILENT_S`) | Listen on the job's mailbox (§6.4). Each event is kept in the ledger as it is read (`Ledger.hear`). No scheduler reads. | A short settle after a terminal event, then **one** meter read (`governance.tick`). The settle is at most 20 s: job.sh waits up to `sched_jobs.STEWARD_WAIT_S` (15 s) for the report, then the scheduler records its own end. So the read usually finds the job ended. |
 | **Silent** mid-wait (nothing for `SILENT_S` = 90 s after a read that succeeded) | Switch to the scheduler-paced row from that moment. Keep listening: a steward heard again counts again. | As below. |
 | **None**, unread, or on another exchange | One meter read per fallback interval (proposed: 60 s, never under 30 s). | One meter read. |
 
@@ -157,7 +157,7 @@ Hosts without Tasks get level 1. Codex and Hermes can still get the interim wake
 1. **A long listen.** `Exchange.listen_events(mailbox, keep, *, until, stop)`: `read_events` without the 1 s idle exit, run in slices of 30 s at most. Each slice keeps events through `Ledger.hear`. After each slice the wait checks the ledger for the current run's terminal event (`Ledger.stewards_of`, `_newest`), so an event a concurrent `status` took still ends it.
 2. **The token across hours.** `stewards._token` is called between slices, and a level-2 watcher refreshes it from the stored login as `place` does.
 3. **Cuts and sleeps.** `guard_listen` reconnects; events sent meanwhile wait in the mailbox. A message lost in a cut is covered by the twice-sent terminal events and, in the end, by the confirming scheduler read. Correctness never rests on an event arriving.
-4. **No `app.lock`.** The listen touches only the exchange client, which has its own `_building` lock, and the ledger (SQLite, its own locking). `jobs.tick` does not take `app.lock`. It waits for the login channel (`_login_free`) for one short read and gives it back. So a listen can back a task, or a level-1 wait, without holding `app.lock`. Neither the steward path nor the meter path needs it.
+4. **No `app.lock`.** The listen touches only the exchange client, which has its own `_building` lock, and the ledger (SQLite, its own locking). `governance.tick` does not take `app.lock`. It waits for the login channel (`_login_free`) for one short read and gives it back. So a listen can back a task, or a level-1 wait, without holding `app.lock`. Neither the steward path nor the meter path needs it.
 5. **Closing.** A cancelled wait closes its transport in `finally`, as `read_events` does. Academy's listen route notices a gone client only between messages, which is the residual loss the twice-send covers.
 6. **Scale.** Each wait is one SSE stream on the user's one exchange client. That is fine for the handful of jobs a session waits on: A5 ran 5,000 stewards on one exchange ([[Job stewards]]).
 7. **Level 2 only.** The watcher registry (one asyncio task per waited record, found again from the ledger after a restart) and the `tasks/get` handler (a ledger read).
