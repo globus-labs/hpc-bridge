@@ -128,9 +128,9 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   `tests/test_typed_seams.py` hold it: no `getattr` / `hasattr` / `setattr` on a facility outside `facility/base.py`
   (104 calls on `app.facility` before, 86 more on a facility held in a local), no `_has_login_shape` (105 calls
   before), and the remaining `== "pbs"` / `== "slurm"` comparisons (111 → 18) at a per-module ceiling. One precedence
-  for the bound scheduler everywhere (the profile's, else the facility's): the stop's release and the pilot query had
-  read the profile's alone, a facility pool the facility's alone; every facility class gives the same answer either
-  way.
+  for the bound scheduler everywhere (the profile's, else the facility's): the stop's release command
+  (`scheduler_ops._release_cmd_for`) and the pilot query had read the profile's alone (else Slurm), a facility pool's
+  plan and `terms.queue_word` the facility's first; every facility class gives the same answer either way.
 
 ## 0.1.39 — 2026-12-21 — the swarm, ledger and counterpart review fixes; Intel GPUs via xpu-smi; a sampler on every node; venv_dir; a flat 3 min charge allowance; commands past 128 KiB; a safer issue report
 
