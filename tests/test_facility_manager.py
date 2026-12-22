@@ -14,7 +14,19 @@ from types import SimpleNamespace
 import pytest
 from mcp.server.fastmcp import FastMCP
 
-from hpc_bridge import batch, binding, connect, core, display, earlier, login_gate, sched_channel, server, swarm_nodes
+from hpc_bridge import (
+    batch,
+    binding,
+    config,
+    connect,
+    core,
+    display,
+    earlier,
+    login_gate,
+    sched_channel,
+    server,
+    swarm_nodes,
+)
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import AppCtx, PendingPreauth, ask_preauth, preauths
 from hpc_bridge.core import Core
@@ -356,12 +368,42 @@ async def test_a_stop_names_the_block_an_earlier_server_left_on_another_facility
     _rec(led, "ep-delta", "8", facility="delta", job="4343", up_at=time.time(), walltime_s=36000,
          owner_pid=os.getpid(), owner_start=earlier._me().started)              # a server that runs: its own to stop
     _scripted_login(monkeypatch)
-    session.app.default_of[""] = bound["anvil"]
+    session.app.facility_manager.bind(bound["anvil"])                         # connected last
     for tool in ("stop_endpoint", "teardown_endpoint"):
         st = await getattr(session.call(), tool)()
         (kept,) = st.elsewhere
         assert (kept.facility, kept.block_state, kept.earlier_blocks) == ("delta", "cold", ["4242"]), kept
         assert "4242" in st.notice and "stop_endpoint(facility='delta')" in st.notice, st.notice
+
+
+async def test_a_stop_with_nothing_here_names_a_running_servers_block_on_a_connected_facility(monkeypatch):
+    """Another server that runs has a block there: not this session's to stop, and not `down` with nothing said."""
+    session, bound = _facilities("anvil", "delta")
+    for context in bound.values():
+        context.shapes.clear()
+    bound["anvil"].state.endpoint_id = None                                  # torn down
+    session.app.facility_manager.bind(bound["anvil"])
+    _rec(batch.ledger_of(session.app), "ep-delta", "8", facility="delta", job="4343", up_at=time.time(),
+         walltime_s=36000, owner_pid=os.getpid(), owner_start=earlier._me().started)
+    log = _scripted_login(monkeypatch)
+    for tool in ("stop_endpoint", "teardown_endpoint"):
+        st = await getattr(session.call(), tool)()
+        assert st.status == "draining" and st.spend_stopped is not True and "4343" in st.notice, st
+    assert not log                                                           # named, and left alone
+
+
+async def test_a_stop_that_was_not_confirmed_is_named_by_the_next_one_elsewhere(monkeypatch):
+    session, bound = _facilities("anvil", "delta")
+    assert (await session.call(facility="anvil").run_shell("hostname")).phase == "complete"
+    bound["anvil"].shapes["compute"].block.job = "4242"
+    monkeypatch.setattr(config, "release_backoff_s", lambda: 0.0)
+    _scripted_login(monkeypatch, releases=[None] * 9)                        # a cold channel: not confirmed
+    assert (await session.call(facility="anvil").stop_endpoint()).status == "draining"
+    _scripted_login(monkeypatch)                                             # it answers again
+    (kept,) = (await session.call(facility="delta").stop_endpoint()).elsewhere
+    assert (kept.facility, kept.block_state, kept.block_job_id) == ("anvil", "warm", "4242"), kept
+    assert (await session.call(facility="anvil").stop_endpoint()).status == "down"
+    assert "elsewhere" not in (await session.call(facility="delta").stop_endpoint()).model_dump()
 
 
 async def test_a_stop_names_a_swarm_on_another_facility_whoever_asked_for_it(tmp_path, monkeypatch):
@@ -461,13 +503,13 @@ def test_a_stop_with_no_endpoint_here_goes_to_no_other_connected_facility():
     bound["anvil"].state.endpoint_id = None          # torn down: its stop is for what earlier servers left, by record
     led = batch.ledger_of(session.app)
     for eid, facility in (("ep-delta", "delta"), ("ep-old", "anvil"), ("ep-far", "polaris")):
-        _rec(led, eid, "1", facility=facility)
+        _rec(led, eid, "1", facility=facility, owner_pid=_gone_pid())
 
     def goes_to(call) -> set[str]:
         return {r["endpoint_id"] for r in earlier._to_stop(call.app)[0]}
 
     assert goes_to(session.call(facility="anvil")) == {"ep-old"}                       # named: that facility's alone
-    session.app.default_of[""] = bound["anvil"]
+    session.app.facility_manager.bind(bound["anvil"])                         # connected last
     assert goes_to(session.call()) == {"ep-old", "ep-far"}                            # never the connected delta's
 
 

@@ -156,6 +156,16 @@ def test_a_connect_by_an_agent_nobody_named_moves_every_call():
     assert session.call(main).app.here is bound["delta"] and session.call().app.here is bound["delta"]
 
 
+def test_a_call_by_an_agent_nobody_named_is_for_the_facility_connected_last():
+    """…whoever connected it. A call that missed its stamp had kept every later one on the facility of that moment."""
+    session, bound = _facilities("anvil", "delta")
+    main = Agent(root="chat", main=True)
+    _connect(session, IMPLICIT, bound["anvil"])
+    assert session.call().app.here is bound["anvil"]
+    _connect(session, main, bound["delta"])
+    assert session.call().app.here is bound["delta"]             # the next yes to miss its stamp starts delta's block
+
+
 def test_a_facility_that_is_not_connected_is_refused_before_anything_runs():
     session, _bound = _facilities("anvil", "delta")
     with pytest.raises(UnknownFacility) as told:

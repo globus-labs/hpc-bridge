@@ -1896,10 +1896,10 @@ def _came_up(rt: ShapeRuntime) -> bool:
 
 def _ssh_left(rt: ShapeRuntime | None) -> SshLeft | None:
     """What a re-bind leaves of an SSH endpoint's compute shape, to say (connect._left_checks_note): nothing cancels a
-    block on a re-bind. The block, if it came up (it idle-releases after its last task), and the pilots the last probe
-    saw live other than that block's own job (a block's pilot leaves the record once a worker answers on it, and when
-    the block is found gone), and a held block's cause (#212: its submit may have queued a job). None: nothing of it
-    is known in the scheduler."""
+    block on a re-bind. A stop whose cancel was not confirmed leaves the same. The block, if it came up (it
+    idle-releases after its last task), and the pilots the last probe saw live other than that block's own job (a
+    block's pilot leaves the record once a worker answers on it, and when the block is found gone), and a held block's
+    cause (#212: its submit may have queued a job). None: nothing of it is known in the scheduler."""
     if rt is None or not _billable(rt):
         return None
     up = rt.spend_confirmed and _came_up(rt)

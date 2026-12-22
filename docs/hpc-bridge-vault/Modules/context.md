@@ -7,7 +7,7 @@
 - `app.on(context)` — the same call seen from another facility; `app.views()` — one view per facility; `app.for_call(scope, context)` — a tool call's own view.
 - `app.call` (`Call`) — what belongs to one tool call: its conversation (`agent_scope`), its agent (`agent`), the facility it named (`named`) or bound (`bound`), and the note of a Globus login that landed during it.
 - `app.login_channel` (`LoginChannel`, a protocol) — hpc-bridge's own commands on the free login shape: `runner`, `reader`, `busy` and `idle`, each on the endpoint of the view it is given. The server's is `commands.LoginWorker`; a test gives a session another. It replaced four callbacks on [[batch]] that the server had set at import.
-- `default_facility(app)` — the facility of this agent's calls that name none (`SessionState.default_of`): its own, else its conversation's, else the session's. `connected(app)` sets it, for a connect.
+- `default_facility(app)` — the facility of this agent's calls that name none (`SessionState.default_of`): its own, else its conversation's, else the session's (the last one connected; always that for a call nothing names the agent of). `connected(app)` sets it, for a connect.
 - `view_of(app, endpoint_id, facility)` — the session seen from the facility a record names, for work found by its record (an id, a swarm).
 - `ask_preauth`, `preauths`, `forget_preauth` — the one-time logins waited for, kept per (conversation, facility) as `PendingPreauth` (the ssh target, and the call to make again).
 

@@ -51,8 +51,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
     binding of X" (they had said "moving the session from A").
   - **`EndpointStatus.elsewhere`** (new, left out when empty): what the session still has up on its other facilities,
     a block an earlier server left there and any swarm included, on a stop's and a teardown's answer, each with the
-    call that stops it. The headline says it too: "stopped — spend
-    stopped here · delta still up".
+    call that stops it. The headline says it too: "stopped — spend stopped here · delta still up". A block whose own
+    stop was not confirmed stays listed.
   - **An answer for a facility other than the agent's default** ends with "This is about X: give each call it
     suggests facility='X'.", so a `confirm_spend=True` never reaches the wrong machine.
   - **One-time logins** are waited for per conversation and facility: `complete_preauth(code)` needs no name while one

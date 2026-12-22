@@ -771,7 +771,8 @@ class Core:
         chat, who = agent.consent, agent.name or agent.consent
         context = (default_facility(self.app.for_call(chat, agent=who)) if facility is None
                    else self.app.facility_manager.find(facility))
-        if facility is None and not context.implicit:   # (nothing chosen yet: the first connect's, whoever makes it)
+        # (nothing chosen yet: the first connect's, whoever makes it; an agent nobody named: always the last connect's)
+        if facility is None and who and not context.implicit:
             self.app.default_of[who] = context
             self.app.default_of.setdefault(chat, context)
         call = ToolCall(self.app.for_call(chat, context, agent=who), agent)

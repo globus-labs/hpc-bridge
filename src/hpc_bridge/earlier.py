@@ -869,13 +869,15 @@ def _to_stop(app: AppCtx) -> tuple[list[dict], dict, str | None]:
     """The open records a stop with nothing bound goes to, and whose each is (`_whose`) — this server's own
     facility-endpoint blocks aside: they are its `left_blocks` (a detach keeps them; their walltime prunes them) —, and
     those on an endpoint the session is connected to as another facility: a stop there ends them, and this one's answer
-    names them (hpc_bridge.elsewhere). A call that names its facility goes to that one's records alone.
+    names them (hpc_bridge.elsewhere). A running server's there stay: no stop of this session's ends them, so this one
+    names them. A call that names its facility goes to that one's records alone.
     (rows, whose, why the record could not be read)."""
     rows, problem = _records(app)
     connected = {c.state.endpoint_id for c in app.facility_manager.contexts if c is not app.here}
-    rows = [r for r in rows if r["endpoint_id"] not in connected
-            and (app.call.named is None or r.get("facility") == app.call.named)]
-    whose = {(r["endpoint_id"], r["request"]): _whose(app, r) for r in rows}
+    whose = {(r["endpoint_id"], r["request"]): _whose(app, r) for r in rows
+             if app.call.named is None or r.get("facility") == app.call.named}
+    rows = [r for r in rows if (w := whose.get((r["endpoint_id"], r["request"]))) is not None
+            and (w == "live" or r["endpoint_id"] not in connected)]
     return [r for r in rows if not (r.get("mep") and whose[(r["endpoint_id"], r["request"])] == "mine")], whose, problem
 
 

@@ -830,7 +830,7 @@ class SessionState:
     # The facility of the calls that name none (`default_facility`), by agent (`Call.agent`) and by conversation
     # (`Call.agent_scope`): the one it connected last (`connected`), else the one its first such call found
     # (core.Core.call). Another agent's connect_facility never moves an agent's own, so neither a command nor a yes of
-    # theirs lands on a facility they did not mean.
+    # theirs lands on a facility they did not mean. An agent nobody named has none: its calls are the last connect's.
     default_of: dict[str, FacilityContext] = field(default_factory=dict)
     # the envelopes this session proposed and the user has not yet said yes to (sched_jobs._proposal_key -> the cap
     # shown, what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
@@ -999,7 +999,7 @@ def forget_preauth(app: AppCtx, facility: str) -> None:
 
 def default_facility(app: AppCtx) -> FacilityContext:
     """The facility of this agent's calls that name none (`SessionState.default_of`): its own, else its
-    conversation's, else the session's."""
+    conversation's, else the session's, the last one connected — always that where nothing says which agent it is."""
     own, chat = app.default_of.get(app.call.agent), app.default_of.get(app.call.agent_scope)
     return own or chat or app.facility_manager.default
 
@@ -1008,9 +1008,11 @@ def connected(app: AppCtx) -> None:
     of its conversation's agents that have made none yet. Where nothing says which agent it is (a harness that names
     none, or whose hook failed for this one call), everyone's are: it may be any agent's, and with one agent it is
     that one's."""
-    if not app.call.agent:
-        app.default_of.clear()
-    app.default_of[app.call.agent] = app.default_of[app.call.agent_scope] = app.call.bound = app.here
+    if app.call.agent:
+        app.default_of[app.call.agent] = app.default_of[app.call.agent_scope] = app.here
+    else:
+        app.default_of.clear()   # …the session's default, which the bind made this one
+    app.call.bound = app.here
 
 def view_of(app: AppCtx, endpoint_id: str | None, facility: str | None) -> AppCtx | None:
     """The session seen from the facility something of ours is on, by the endpoint and the facility its record names:

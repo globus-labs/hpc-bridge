@@ -78,9 +78,10 @@ class FacilityContext:
     # endpoint over SSH beside it. The limit a facility endpoint states names it
     # (notices.phrases.personal_route_pointer). None: no such route, or another binding.
     personal_route: str | None = None
-    # What a re-bind left of an SSH endpoint's compute shape (warmth._ssh_left), by endpoint id: a later re-bind of the
-    # same endpoint finds no compute shape to read and names this instead. Dropped by a confirmation there (the probe
-    # then lists the endpoint's pilots itself), a stop (it cancels them) and a teardown.
+    # What a re-bind, or a stop whose cancel was not confirmed, left of an SSH endpoint's compute shape
+    # (warmth._ssh_left), by endpoint id: a later re-bind of the same endpoint finds no compute shape to read and names
+    # this instead, as does a stop of another facility (elsewhere). Dropped by a confirmation there (the probe then
+    # lists the endpoint's pilots itself), a confirmed stop (it cancels them) and a teardown.
     ssh_left: dict[str, SshLeft] = field(default_factory=dict)
     # What the login shape's checks taught about an endpoint's login node, by endpoint id (`LoginLearning`): the wait
     # its runner learnt, when the worker it talked to last answered, and that runner's config (its user endpoint). Kept

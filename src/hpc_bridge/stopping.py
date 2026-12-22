@@ -957,12 +957,15 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # the block's scheduler job, read before its shape goes: an offline endpoint's answer names it
         rt_now = app.shapes.get(DEFAULT_SHAPE)
         job_before = rt_now.block.job if rt_now is not None else None
+        kept = None if confirmed and not up_late else warmth._ssh_left(rt_now)   # what a cancel did not confirm ended
         # its spend stays in the session total (to its latest end where the block may still be up), its checks with
         # the endpoint
         warmth._drop_compute_shape_locked(app, released=confirmed and not up_late)
         if confirmed:  # the release cancelled every pilot of this endpoint: a re-bind names none (an unconfirmed one —
             app.ssh_left.pop(eid, None)  # a cold channel, a refused qdel, out of time — may have left a held one)
             warmth._end_left_behind(app, eid)   # …and a block left there behind earlier work ended with them
+        if kept is not None:   # may bill on: a re-bind, a stop of another facility and a refusal here name it
+            app.ssh_left[eid] = kept
         warmth._settle_checks(app, eid, checks, states)
         # a check sent while the release ran (a concurrent ensure_endpoint_up), or a command on the record that no live
         # handle holds since (`warmth._unheld_commands`: its result lost, never polled), was not looked at: what its
