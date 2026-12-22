@@ -153,7 +153,7 @@ async def _cold(monkeypatch, *, setup_s: float, slow_s: float = 0.0):
     _a_job(s1, _an_envelope(s1, EID), "4242")
     s2 = _server(monkeypatch, fac, bound=False)
     sent = kinds_login(monkeypatch)
-    real_run, real_target = server._run_shell, earlier._target
+    real_run, real_target = commands._run_shell, earlier._target
 
     async def slow_run(*a, **k):
         await asyncio.sleep(slow_s)

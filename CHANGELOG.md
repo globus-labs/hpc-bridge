@@ -37,6 +37,34 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Changed
 
+- **A session holds several facilities at once** (consolidation Stage 7, PR 1c; vault `Concepts/Several facilities at
+  once.md`). Until now a server had one binding, shared by every agent, and `connect_facility` moved it. Now each
+  connected facility keeps its own state, and a second connect leaves the first as it is.
+  - **`facility=`** (optional) on the tools that work on a facility: `ensure_endpoint_up`, `run_shell`, `poll_task`,
+    `reset_session`, `login_shell`, `stop_endpoint`, `teardown_endpoint`, `cancel`, `complete_preauth` and, with reach
+    on, `run_batch`, `submit_job`, `open_campaign`, `open_swarm`. Left out, a call is for the facility its conversation
+    connected last; another conversation's connect never moves it. A task, batch, job, envelope, campaign or swarm id
+    finds its own facility. A name that is not connected is an error that lists what is, and nothing runs. `status` and
+    `report_issue` keep the `facility` they had.
+  - **One lock and one re-bind guard per facility:** a bring-up on one never holds up a command on another, and a
+    connect waits only for the calls in flight on the facility it renews. The busy words say "renewing the session's
+    binding of X" (they had said "moving the session from A").
+  - **`EndpointStatus.elsewhere`** (new, left out when empty): what the session still has up on its other facilities,
+    on a stop's and a teardown's answer, each with the call that stops it. The headline says it too: "stopped — spend
+    stopped here · delta still up".
+  - **An answer for a facility other than the conversation's default** ends with "This is about X: give each call it
+    suggests facility='X'.", so a `confirm_spend=True` never reaches the wrong machine.
+  - **One-time logins** are waited for per conversation and facility: `complete_preauth(code)` needs no name while one
+    waits, and asks which when two do.
+  - Claude Code's band above the prompt shows every connected facility's block (`hooks/answer.ts`).
+  - A connect to a second facility no longer drops the first one's task handles, shapes or choices, nor banks its
+    block. A new Globus login, and a laptop's sleep, are noted on every facility.
+- **hpc-bridge without MCP: `hpc_bridge.core`** (same stage; no behaviour change of its own). `Core` is one session
+  (`start`, `call`, `close`) and `ToolCall` has one method per tool; `server.py` registers the tools and passes each
+  call on (6,400 lines → 1,400). The work it held is in `bring_up`, `commands`, `stopping` and `calls`; every
+  background task is started and ended by one `reconciler.Reconciler`. `facility_manager`, `core`, `reconciler` and
+  the new modules are strict under mypy, and tests hold that only `server.py` imports MCP and that no other module
+  starts a task of its own. A test that patches a moved name patches its new module.
 - **A fast unit-test loop: `python -m pytest -m "not slow" -q -n auto`** (consolidation Stage 1, PR 0.0; vault
   `Planned/Consolidation blueprint 2026-12.md`). A `slow` marker (pyproject's `markers`) is on the 143 test functions
   (161 of 9,342 items) that took 3 s or more in a full `-n auto` run and still 1 s or more with 4 workers: real bash,

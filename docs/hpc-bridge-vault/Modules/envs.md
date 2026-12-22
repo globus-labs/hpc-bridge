@@ -100,7 +100,7 @@ The full check reads each RECORD as csv, with the env's own Python (`-I`), so a 
 
 **The fields:**
 - `env_spec`: the session's env.
-- `env_pending`: a new built env still being built (S4). It becomes the session's once it is ready, and `env_note` says what became of it, once. One whose build failed is also `env_failed` (its info), which the answer that says it carries as `env_failed` (`take_failed`; review G1: the failure had been only words in a later notice, beside the session's unchanged `env`) — ensure_endpoint_up's, run_shell's, run_batch's or submit_job's, whichever comes first (review round 1: the last two's own ensure-ups had taken it and dropped it; they pass `say_env=False` now and their answers take it, `server._say_env`).
+- `env_pending`: a new built env still being built (S4). It becomes the session's once it is ready, and `env_note` says what became of it, once. One whose build failed is also `env_failed` (its info), which the answer that says it carries as `env_failed` (`take_failed`; review G1: the failure had been only words in a later notice, beside the session's unchanged `env`) — ensure_endpoint_up's, run_shell's, run_batch's or submit_job's, whichever comes first (review round 1: the last two's own ensure-ups had taken it and dropped it; they pass `say_env=False` now and their answers take it, `core._say_env`).
 - `env_known`: what this server knows of each env. Each is a `_Known` keyed `root\0key` (or `activate\0key`), holding:
   - its info (no name: a name is its owner's, U8);
   - a build or check out, with when it was sent and to which endpoint;

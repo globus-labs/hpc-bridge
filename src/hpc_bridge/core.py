@@ -498,8 +498,8 @@ class ToolCall:
 
     # -- the endpoint and its blocks
 
-    @_says_its_facility
     @calls._fills_spend
+    @_says_its_facility
     async def ensure_endpoint_up(
         self, shape: str = DEFAULT_SHAPE, partition: str | None = None, confirm_spend: bool = False,
         account: str | None = None, cores: int | None = None, memory_gb: float | None = None, gpus: int | None = None,
@@ -557,8 +557,8 @@ class ToolCall:
     async def login_shell(self, command: str) -> LoginShellResult:
         return dispatch.for_agent(await commands._login_shell(self.app, command, self.agent))
 
-    @_says_its_facility
     @calls._fills_spend
+    @_says_its_facility
     async def run_shell(self, command: str, session_id: str = "default", shape: str = DEFAULT_SHAPE,
                         confirm_spend: bool = False, node: str | None = None) -> ShellOutcome:
         app, agent = self.app, self.agent
@@ -576,8 +576,8 @@ class ToolCall:
         except Exception as exc:  # noqa: BLE001
             return _error_outcome(exc)
 
-    @_says_its_facility
     @calls._fills_spend
+    @_says_its_facility
     async def poll_task(self, task_id: str, wait: float = 0.0) -> ShellOutcome:
         try:
             if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
@@ -586,8 +586,8 @@ class ToolCall:
         except Exception as exc:  # noqa: BLE001
             return _error_outcome(exc)
 
-    @_says_its_facility
     @calls._fills_spend
+    @_says_its_facility
     async def reset_session(self, session_id: str = "default", shape: str = DEFAULT_SHAPE) -> ShellOutcome:
         app, agent = self.app, self.agent
         try:
@@ -603,8 +603,8 @@ class ToolCall:
 
     # -- batches, jobs, campaigns and swarms
 
-    @_says_its_facility
     @calls._fills_spend
+    @_says_its_facility
     async def run_batch(
         self, command: str | None = None, rows: list[Any] | None = None, task_walltime_s: float | None = None,
         results_dir: str | None = None, session_id: str = "default", shape: str = DEFAULT_SHAPE,

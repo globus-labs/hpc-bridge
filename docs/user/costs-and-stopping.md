@@ -128,6 +128,9 @@ instead.
 
 "Stop" means stop spending, not tear everything down.
 
+A session can be connected to several facilities at once. A stop is for one of them, and its answer names what the
+session still has up on the others, so ask the agent to stop each one.
+
 - **SSH-bootstrap facility:** the agent cancels the block through the scheduler and confirms it is
   gone. The stop also waits for hpc-bridge's own check (the small task it sends to see whether a block
   is up) to be dropped, since the endpoint could start a block to run it; until then it says spend is
