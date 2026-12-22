@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import dashboard, display, governance, telemetry
+from hpc_bridge import dashboard, display, governance, sched_channel, telemetry
 from hpc_bridge.ledger import Ledger, Owner
 from tests.swarm_world import BASH, pbs_world
 from tests.test_dashboard import NODE, _run_page_js
@@ -132,6 +132,8 @@ async def test_the_listing_shows_a_swarm_envelope_s_figures_as_status_of_it_does
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     led = _ledger()
     eid, jid = str(led.swarm(sid)["envelope_id"]), str(led.swarm(sid)["job_id"])
+    at = sched_channel._now()   # one instant for the two reads: its running job's figure is its clock's, which runs between them
+    monkeypatch.setattr(sched_channel, "_now", lambda: at)
 
     # (no envelope tick in between: a swarm's envelope is never ticked — its loop meters its job's row — and the S3
     # session read `status()` and `status("swm-…")`, whose envelope is `governance.envelope_info`'s, a read of the job rows)

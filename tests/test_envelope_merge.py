@@ -432,6 +432,66 @@ async def test_an_envelope_held_past_its_cap_counts_what_it_holds_against_the_ce
     assert governance._over_ceiling(world.app, [""], "billing units", 5.0) is None
 
 
+async def test_a_draining_envelope_counts_what_it_holds_against_the_ceiling_never_its_dead_headroom(
+        world, monkeypatch):
+    """G2 (the user's decision, 2026-12-22): a draining envelope admits nothing more, so what is left of its cap is
+    never spent — against HPC_BRIDGE_ENVELOPE_MAX it counts what it holds, in the proposal's check and in the
+    transaction's own; an open or exhausted one still counts its cap, and a stored cap that is not a finite number
+    still fails closed. Red on c6fdee72: it counted its whole cap, and refused budgets that fit."""
+    from hpc_bridge import batch, governance, sched_channel
+    from hpc_bridge.ledger import EnvelopeCeiling
+
+    out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 30})   # holds 4.2 (1 h + 3 min)
+    eid, led = out.envelope.envelope_id, world.app.ledger
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "35")
+
+    def opens(new: str, cap: float) -> str:
+        return led.add_envelope(new, facility=sched_channel.facility_key(world.app), account=None, unit="billing units",
+                                cap=cap, deadline=time.time() + 3600, approved_by="another",
+                                owner=batch.owner_of(world.app), ceiling=35.0)
+
+    for state in ("open", "exhausted"):                                            # its cap: 30 + 10 > 35
+        led.update_envelope(eid, state=state)
+        assert led.ceiling_share(led.envelope(eid)) == 30.0, state
+        assert governance._over_ceiling(world.app, [""], "billing units", 10.0) is not None, state
+        with pytest.raises(EnvelopeCeiling):
+            opens("env-0000000000a1", 10.0)
+    led.update_envelope(eid, state="draining")                                     # what it holds: 4.2 + 10 <= 35
+    assert led.ceiling_share(led.envelope(eid)) == pytest.approx(4.2)
+    assert governance._over_ceiling(world.app, [""], "billing units", 10.0) is None
+    assert governance._over_ceiling(world.app, [""], "billing units", 31.0) is not None  # 4.2 + 31 > 35: its hold counts
+    with pytest.raises(EnvelopeCeiling):
+        opens("env-0000000000a1", 31.0)
+    led.update_envelope(eid, cap=float("inf"))
+    assert led.ceiling_share(led.envelope(eid)) == float("inf")
+    with pytest.raises(EnvelopeCeiling):
+        opens("env-0000000000a1", 1.0)
+    led.update_envelope(eid, cap=30.0)
+    assert opens("env-0000000000a1", 10.0) == "env-0000000000a1"
+
+
+async def test_a_hand_submit_adopted_past_the_cap_never_reopens_an_envelope_drained_meanwhile(world, monkeypatch):
+    """A draining envelope never admits again, which counting it at its hold rests on (G2): one another call drained
+    while the user's approved command ran stays `draining` though its adopted jobs pass its cap. Red on 566cf015: it
+    was marked `exhausted`, which admits again once a job ends."""
+    from hpc_bridge import server
+    from hpc_bridge.ledger import Ledger
+    from tests.test_batch_phase2a import _hand_script
+
+    first = await _confirmed(world.app, command="sleep 60", partition="main", envelope={"cap": 10})
+    eid, reserve = first.envelope.envelope_id, Ledger.reserve_job
+
+    def drained_meanwhile(self, envelope_id, *a, **kw):
+        self.update_envelope(envelope_id, state="draining")
+        return reserve(self, envelope_id, *a, **kw)
+
+    monkeypatch.setattr(Ledger, "reserve_job", drained_meanwhile)
+    script = _hand_script(world, "#!/bin/bash\n#SBATCH -t 10:00:00\n#SBATCH -p main\nsleep 300\n")
+    await server._run_shell(world.app, f"sbatch {script}", shape="login", agent_call=True, confirm_spend=True)
+    assert world.app.ledger.envelope_held(eid) == pytest.approx(44.4)            # adopted: 4.2 + 40.2, past 10
+    assert world.app.ledger.envelope(eid)["state"] == "draining"
+
+
 async def test_under_abort_a_hand_submitted_job_with_no_limit_is_ended_at_the_deadline(world, monkeypatch):
     from hpc_bridge import governance, sched_channel
 

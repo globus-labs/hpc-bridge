@@ -390,8 +390,11 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float,
     word = (str(r.state or "").split() or [""])[0]
     state = ("queued" if word == "PENDING" else "running") if revived else _state_of(r, j)
     upd = {"charged": r.charged, "committed": r.committed, "meter_source": r.source, "sched_state": r.state,
-           "array_counts": json.dumps(r.counts), "state": state, "reason": r.reason}
+           "state": state, "reason": r.reason}
     if r.source not in ("missing", "squeue"):   # read: its exit code only once it ended with one (None until)
+        # its tasks by state, as last READ: an unread tick counts none, and its clock (D4) runs on the tasks last read
+        # running (`meter._clock`), so it never overwrites them with none
+        upd["array_counts"] = json.dumps(r.counts)
         upd["exit_code"] = r.exit_code
         # when the meter last READ it: a reading that did not list it (a failed one makes every job `missing`) never
         # moves it, so a stale view says its true age (`_last_read`, #368)
@@ -1022,9 +1025,11 @@ def _hms(secs: float | None) -> str | None:
     return f"{d}-{out}" if d else out
 
 
-def job_info(j: dict[str, Any], app: AppCtx | None = None) -> JobInfo:
+def job_info(j: dict[str, Any], app: AppCtx | None = None, *, led: Ledger | None = None,
+             now: float | None = None) -> JobInfo:
     """A ledger job, as an answer states it. `app`: this server, so the job's env says its state as known here (review
-    S11) — without it, as its record says."""
+    S11) — without it, as its record says. `led`: the ledger its billed figure is read with (`row_billed`: a swarm's
+    job counts from its swarm's start), where the caller has no `app` to give; `now`: the instant that figure is for."""
     held = job_hold(j)
     charged = float(j.get("charged") or 0.0)
     state = str(j.get("sched_state") or "") or {"reserved": "RESERVED", "submit_unknown": "SUBMIT_UNKNOWN",
@@ -1035,7 +1040,7 @@ def job_info(j: dict[str, Any], app: AppCtx | None = None) -> JobInfo:
     # an exit code only for a job that ended with one (a ledger an earlier build wrote may hold sacct's 0:0 for a live
     # or cancelled job: the demo of 2026-11-03)
     code = j.get("exit_code") if (state.split() or [""])[0] in meter._EXIT_CODED else None
-    b = row_billed(app.ledger if app is not None else None, j)
+    b = row_billed(led if led is not None else app.ledger if app is not None else None, j, now)
     return JobInfo(job_id=j["id"], native_id=j.get("native_id"), source=j.get("source") or "submit_job",
                    state=state, exit_code=code, reason=j.get("reason"), charged=round(charged, 4),
                    committed=round(max(0.0, held - charged), 4), worst_case=_up(float(j.get("worst_case") or 0)),
@@ -1124,16 +1129,17 @@ def envelope_spend(app: AppCtx, e: dict[str, Any]) -> tuple[float, float]:
 
 def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None,
                   now: float | None = None) -> EnvelopeInfo:
-    """Envelope `e` as an answer states it. `now`: the instant its rows' billed figures are for (`_spend_of`)."""
+    """Envelope `e` as an answer states it. `now`: the one instant its `spent` and its jobs' billed figures are for."""
     jobs, un = _envelope_rows(app, e)
-    s = _spend_of(app, e, jobs, un, now=now)
+    at = sched_channel._now() if now is None else now
+    s = _spend_of(app, e, jobs, un, now=at)
     spent, held = s.spent, s.held
     cap = float(e["cap"])
     return EnvelopeInfo(
         envelope_id=e["id"], state=state or e["state"], facility=e.get("facility"), account=e.get("account"),  # type: ignore[arg-type]
         unit=e.get("unit") or UNIT, cap=round(cap, 4), spent=round(spent, 4), committed=round(held - spent, 4),
         remaining=_down(cap - held), max_jobs=e.get("max_jobs"),
-        jobs=[job_info(j, app) for j in jobs if j.get("source") not in RESERVATIONS],
+        jobs=[job_info(j, app, now=at) for j in jobs if j.get("source") not in RESERVATIONS],
         tasks=sum(int(j.get("tasks") or 1) for j in jobs),
         max_nodes_per_block=e.get("max_nodes_per_block"), accounts=json.loads(e.get("accounts") or "[]"),
         partitions=json.loads(e.get("partitions") or "[]"), deadline=iso_utc(float(e["deadline"])) or "",
@@ -1551,9 +1557,10 @@ def _a_swarms(app: AppCtx, e: dict[str, Any]) -> bool:
 def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str | None = None
                   ) -> tuple[float | None, float, str | None]:
     """(the ceiling, the most that is open on this facility on any of `accounts` — every account an envelope admits
-    counts (review B7), each at its cap or what it holds when more (`Ledger.ceiling_share`, read from its jobs) —,
-    without `except_id`; and why a cap in `unit` cannot be added to it at all — the ceiling or an open envelope counts
-    another unit (`unit_clash`) — else None). The transaction that opens or widens checks it again (the race)."""
+    counts (review B7), each at its cap or what it holds when more, a draining one at what it holds
+    (`Ledger.ceiling_share`, read from its jobs) —, without `except_id`; and why a cap in `unit` cannot be added to it
+    at all — the ceiling or an open envelope counts another unit (`unit_clash`) — else None). The transaction that
+    opens or widens checks it again (the race)."""
     top = ceiling()
     if top is None:
         return None, 0.0, None

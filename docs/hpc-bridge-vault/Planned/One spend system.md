@@ -114,8 +114,8 @@ Each step is shippable alone, tested hermetically and on the fake cluster. No st
 
 > [!note] Ratified 2026-12-21: D1 = A, D2 = B, D3 = B, D4 = A; D5 moot (the handoff is gone); D6 sequenced — steps 1–3 in consolidation Stage 4, steps 4–5 in its Stage 8 ([[Consolidation blueprint 2026-12]] Part 2, item 5).
 
-> [!question] Open after Stage 4 (for the user)
-> - **G2.** An envelope whose deadline passes while its compute block runs now stays `draining` (`governance.keeps_open`) for the rest of the block's life, and `HPC_BRIDGE_ENVELOPE_MAX` counts a draining envelope at its cap (`ledger.ceiling_share`: the larger of its cap and what it holds), though it admits nothing more — so a new envelope may be refused where it was admitted before. The option: count a `draining` envelope at what it holds, not its cap (that changes the rule for Jobs-mode drains too). Left as it is until the user decides.
+> [!note] After Stage 4
+> - **G2, decided 2026-12-22 (the user): a `draining` envelope counts what it holds against `HPC_BRIDGE_ENVELOPE_MAX`, not its cap** (`ledger.ceiling_share`; Jobs-mode drains too). An envelope whose deadline passes while its compute block runs stays `draining` (`governance.keeps_open`) for the rest of the block's life; it admits nothing more and never reopens, so the rest of its cap is never spent, and it must not refuse the blocks step 4 opens envelopes for. An open or exhausted one still counts its cap (or what it holds, when more); a stored cap that is not a finite number still fails closed, in any state.
 > - *Logged, not changed (n1):* a running PBS job's start comes from its `stime` only on a read whose times are shown true (`meter.SchedView.verified`, which every running job of the user's decides); a verified read and then an unverified one move its billed figure from its clock back to the lagging used walltime — never below the reading, and what the base said.
 
 - **D1. What a compute block's yes opens when no envelope is open.**

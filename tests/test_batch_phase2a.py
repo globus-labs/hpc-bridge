@@ -897,6 +897,38 @@ async def test_the_envelope_spends_its_rows_billed_figures_labelled_and_says_whe
     assert (j.billed, j.billed_basis, j.charged) == (pytest.approx(3.0), "clock", pytest.approx(1.0)), j
     assert e.spent == pytest.approx(3.0) and e.spent_clock == pytest.approx(2.0), e
     assert e.spent + e.committed + e.remaining == pytest.approx(e.cap), e
+    # for an instant the caller names, its jobs' figures are for that instant too: they sum to its spent (red on
+    # c6fdee72: each job's was for now)
+    e = governance.envelope_info(world.app, batch.ledger_of(world.app).envelope(out.envelope.envelope_id), now=later - 900)
+    assert e.spent == pytest.approx(2.0) and [j.billed for j in e.jobs] == [pytest.approx(e.spent)], e
+
+
+async def test_an_unread_tick_never_stops_a_running_array_s_clock(world, monkeypatch):
+    """A tick the accounting did not answer (`missing`), or where only squeue lists the job (`squeue`), counts no
+    task: it keeps the array's counts as last read, as it keeps what it charged and when it was read — so its clock
+    (D4: the tasks running at the last reading) runs on. Red on c6fdee72: the counts were overwritten with none, the
+    clock stopped, and `spent` fell back to the last reading's figure."""
+    from hpc_bridge import batch, governance, meter, sched_channel, server
+
+    out = await _confirmed(world.app, command="sleep 3600", array="0-3", envelope={"cap": 100})
+    native = out.job.native_id
+    tasks = world.sched.job(native)["tasks"]
+    for i in range(4):
+        tasks["state"][str(i)], tasks["elapsed"][str(i)] = "RUNNING", 900
+    world.sched.set(native, tasks=tasks, billing=4)
+    first = (await server._status(world.app, out.job.job_id)).job
+    assert first.billed == pytest.approx(4.0) and first.array_counts == {"RUNNING": 4}, first      # 4 × 4/h × 0.25 h
+    led = batch.ledger_of(world.app)
+    at = time.time() + 1800
+    monkeypatch.setattr(sched_channel, "_now", lambda: at)
+    for view in (meter.SchedView(source="sacct", error="the accounting did not answer"),
+                 meter.SchedView(source="sacct", ok=True, live_read=True, live={native: "RUNNING"})):
+        row = led.job(out.job.job_id)
+        r = meter.job_reading(row, view)
+        assert governance.record_reading(led, row, r, at) and r.source in ("missing", "squeue"), r
+        j = governance.job_info(led.job(out.job.job_id), world.app)
+        assert j.meter_source == r.source and j.array_counts == {"RUNNING": 4}, j
+        assert (j.billed, j.billed_basis) == (pytest.approx(12.0), "clock"), j       # 4.0 + 4 × 4/h × 0.5 h
 
 
 async def _block_in_envelope(world, monkeypatch, *, linked: bool):

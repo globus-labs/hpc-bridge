@@ -189,11 +189,11 @@ def _cap_not_finite(envelope_id: str) -> str:
 
 def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Iterable[str], cap: float, unit: str,
                    ceiling: float | None, ceiling_unit: str | None = None, except_id: str | None = None) -> None:
-    """Inside the caller's transaction: the new cap plus the caps of every other envelope still open on the facility
-    that admits one of `accounts` stays within the ceiling (review B7: every account an envelope admits counts) — and
-    every one of them counts the same unit (`unit_clash`). A cap that is not a finite number is never written, ceiling
-    or not (ValueError): NaN compares False with anything, so it passed this sum, and SQLite refused it only as a NULL
-    in a NOT NULL column; inf passed and was written (main's cap-raise yes)."""
+    """Inside the caller's transaction: the new cap plus what every other envelope not yet closed on the facility that
+    admits one of `accounts` counts (`ceiling_share`) stays within the ceiling (review B7: every account an envelope
+    admits counts) — and every one of them counts the same unit (`unit_clash`). A cap that is not a finite number is
+    never written, ceiling or not (ValueError): NaN compares False with anything, so it passed this sum, and SQLite
+    refused it only as a NULL in a NOT NULL column; inf passed and was written (main's cap-raise yes)."""
     if not math.isfinite(float(cap)):
         raise ValueError(f"an envelope's cap must be a finite number, not {cap!r}: nothing was opened or changed")
     if ceiling is None:
@@ -214,11 +214,17 @@ def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Ite
 
 
 def ceiling_share(c: sqlite3.Connection, e: dict[str, Any]) -> float:
-    """What an open envelope counts against HPC_BRIDGE_ENVELOPE_MAX: its cap — or what it holds, when more (a hand
-    submit's jobs are reserved past the cap, and one with no time limit bills on past a drain's deadline). What it
-    holds is read from its jobs on `c` (`envelope_hold`), never the spent / committed columns only a tick writes: a
-    hand submit's adoption reserves after its tick (review 2026-12, round 1)."""
-    return max(float(e["cap"]), envelope_hold(c, e["id"])[0])
+    """What an envelope not yet closed counts against HPC_BRIDGE_ENVELOPE_MAX: its cap — or what it holds, when more (a
+    hand submit's jobs are reserved past the cap, and one with no time limit bills on past a drain's deadline). A
+    `draining` one counts what it holds alone: it admits nothing more and never reopens, so what is left of its cap is
+    never spent (G2, the user's decision of 2026-12-22). A stored cap that is not a finite number fails closed in any
+    state (inf). What it holds is read from its jobs on `c` (`envelope_hold`), never the spent / committed columns only
+    a tick writes: a hand submit's adoption reserves after its tick (review 2026-12, round 1)."""
+    cap = float(e["cap"])
+    if not math.isfinite(cap):
+        return math.inf
+    held = envelope_hold(c, e["id"])[0]
+    return held if e["state"] == "draining" else max(cap, held)
 
 
 def envelope_hold(c: sqlite3.Connection, envelope_id: str) -> tuple[float, int]:
@@ -1745,6 +1751,13 @@ class Ledger:
         cols = ", ".join(f"{k} = ?" for k in fields)
         with self._tx(immediate=True) as c:
             c.execute(f"update envelope set {cols} where id = ?", (*fields.values(), envelope_id))
+
+    def exhaust_envelope(self, envelope_id: str) -> None:
+        """Mark an `open` envelope `exhausted`: what it holds is at its cap. One draining or closed meanwhile (another
+        call's cancel or stop) stays so: it never admits again, which counting it at its hold rests on
+        (`ceiling_share`)."""
+        with self._tx(immediate=True) as c:
+            c.execute("update envelope set state = 'exhausted' where id = ? and state = 'open'", (envelope_id,))
 
     def set_cap(self, envelope_id: str, cap: float, *, ceiling: float | None = None,
                 ceiling_unit: str | None = None) -> None:

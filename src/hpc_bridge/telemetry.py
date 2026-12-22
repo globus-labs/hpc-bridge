@@ -41,7 +41,7 @@ from typing import Any
 
 from .context import AppCtx
 from .ledger import JOB_ENDED, Ledger, job_hold
-from .meter import CLOCK, WORST_CASE, Billed
+from .meter import CLOCK, Billed
 from .node_install import TELEMETRY_S
 
 READ_EVERY_S = 60.0      # with telemetry on, every live record's mailbox is read this often
@@ -527,11 +527,13 @@ def _hold_words(j: Mapping[str, Any], unit: str, *, ended: bool, billed: Billed 
     or ended by its cancel's own listing before any reading (`governance._end_unlisted`'s "unlisted": nothing charged,
     its worst case held, review round 1 of #412) — up to its worst case; refused, nothing. While it runs, what it has
     billed so far beside it (`billed`, its ONE figure: governance.row_billed — the scheduler's reading, or its clock
-    since where that says more), as its envelope's `spent` counts it. (When the meter last read it is the page's
-    `lastRead`, said in the reader's own time.)"""
+    since where that says more), as its envelope's `spent` counts it — nothing of one that neither says (a swarm's job
+    not started yet: 0, and no accounting read). (When the meter last read it is the page's `lastRead`, said in the
+    reader's own time.)"""
     hold = job_hold(dict(j))
     metered = (j.get("meter_source") or "none") != "none"
-    if billed is not None and not ended and billed.amount is not None and billed.basis != WORST_CASE:
+    if (billed is not None and not ended and billed.amount is not None
+            and (billed.basis == CLOCK or billed.reading is not None)):   # by its clock, or by a reading: never neither
         # while it runs: what it has billed so far beside what it holds — the figure its envelope's `spent` counts
         # (meter.billed: the scheduler's last reading, or its clock since where that says more — the user's D4)
         so_far = (f"; billed {_num(billed.amount)} {unit} so far, by its own clock (the scheduler's accounting lags)"
@@ -1130,7 +1132,8 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
     from . import governance
 
     bound_ended = [("job", str(j["id"])) for j in led.jobs(states=("ended",))
-                   if j.get("meter_source") == governance.RAN_OUT and j.get("source") != "campaign" and job_hold(j) > 0]
+                   if j.get("meter_source") == governance.RAN_OUT and j.get("source") not in governance.RESERVATIONS
+                   and job_hold(j) > 0]
     for kind, ref in [*live_list, *bound_ended]:
         if (kind, ref) in holders:
             continue

@@ -714,7 +714,8 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
         mine = {h["handle"] for h in handles if h.get("agent_id") == agent.name and agent.name}
         nodes = [n for n in nodes if n.get("handle") in mine]
     job = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
-    now = _now()   # one instant for its bill and its envelope's (one figure: governance.row_billed)
+    now = _now()   # one instant for its bill, its job's and its envelope's (one figure:
+    # governance.row_billed)
     bill = _bill(row, job, len(led.swarm_nodes(swarm_id)), now)
     billed = bill.total
     workers: dict[str, SwarmWorker] = {}
@@ -728,7 +729,7 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
         w.held_node_hours = round(w.held_node_hours + _hours(h.get("held_s")), 6)
     env = led.envelope(row["envelope_id"]) if row.get("envelope_id") else None
     deadline = deadline_of(led, row)
-    sw = SwarmStatus(swarm_id=swarm_id, state=row["state"], job=_job_info(led, row),
+    sw = SwarmStatus(swarm_id=swarm_id, state=row["state"], job=_job_info(led, row, now),
                      nodes=[_node_info(n) for n in nodes], workers=list(workers.values()),
                      billed_node_hours=(round(billed, 6) if billed is not None else None) if coord else round(sum(
                          _node_info(n).busy_node_hours + _node_info(n).held_node_hours for n in nodes), 6),
