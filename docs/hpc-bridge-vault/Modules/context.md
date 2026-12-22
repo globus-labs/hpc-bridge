@@ -6,6 +6,7 @@
 **A view, not a holder (consolidation Stage 7; [[Several facilities at once]]).** An `AppCtx` holds no state of its own. It reads and writes one `FacilityContext` (`app.here`) for what is a facility's, and the shared `SessionState` for the rest, so `app.shapes`, `app.lock` or `app.tasks` are always those of the facility the call is for. The fields named `AppCtx.x` below are on one of those two.
 - `app.on(context)` — the same call seen from another facility; `app.views()` — one view per facility; `app.for_call(scope, context)` — a tool call's own view.
 - `app.call` (`Call`) — what belongs to one tool call: its conversation (`agent_scope`), the facility it named (`named`) or bound (`bound`), and the note of a Globus login that landed during it.
+- `app.login_channel` (`LoginChannel`, a protocol) — hpc-bridge's own commands on the free login shape: `runner`, `reader`, `busy` and `idle`, each on the endpoint of the view it is given. The server's is `commands.LoginWorker`; a test gives a session another. It replaced four callbacks on [[batch]] that the server had set at import.
 - `default_facility(app)` — the facility of this conversation's calls that name none (`SessionState.default_of`).
 - `ask_preauth`, `preauths`, `forget_preauth` — the one-time logins waited for, kept per (conversation, facility) as `PendingPreauth` (the ssh target, and the call to make again).
 
