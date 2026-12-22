@@ -11,7 +11,16 @@ import time
 from typing import Any
 
 from .. import config, queues, resources
-from ..context import AppCtx, LeftBlock, SeenPilots, ShapeRuntime, _has_login_shape
+from ..context import (
+    AppCtx,
+    LeftBlock,
+    SeenPilots,
+    ShapeRuntime,
+    facility_caps,
+    facility_meta,
+    facility_ssh,
+    facility_uep,
+)
 from ..models import BlockTerms
 from ..terms import block_key, block_terms, queue_word, size_key, size_moved, walltime_moved, wire_keys
 from .phrases import _ago, _idle_window_text, _left_block_clause, _partition_account, _skipped_end, more_cpus_clause
@@ -24,7 +33,7 @@ def _dropped_term_notice(app: AppCtx, key: str, value: str) -> str | None:
     if key in wire_keys(app, {key: value, "compute": True}):
         return None
     word = "account" if key == "account" else queue_word(app)
-    wire = (getattr(app.facility, "key_map", None) or {}).get(key, key)
+    wire = facility_uep(app).key_map.get(key, key)
     return (f"this facility's endpoint takes no {word}: its published template has no `{wire}` setting, so "
             f"{value!r} would be dropped on the way and the facility's own default used. Nothing in this call was set "
             f"or started: leave {key}= out and send the rest of it again (the account, confirm_spend, as it was), "
@@ -63,11 +72,11 @@ def _terms_line(app: AppCtx, t: BlockTerms, *, compute_note: bool = True, lead: 
     word = queue_word(app)
     where = (f"{word} '{t.queue}' ({_QUEUE_FROM.get(t.queue_source, t.queue_source)})" if t.queue
              else f"the facility's default {word} (hpc-bridge sends none)")
-    profile = getattr(app.facility, "profile", None)
-    if not t.queue and getattr(profile, "partition", None) == "":
+    ssh = facility_ssh(app)
+    if not t.queue and ssh.partition == "":
         # partition "" (a facility brought with details=): no partition is sent and the scheduler routes the block —
         # by the node type a constraint names, on a site like NERSC, not to the starred default; a GPU type says so
-        opts = getattr(profile, "scheduler_options", None)
+        opts = ssh.scheduler_options
         types = [m.group(1) for ln in (opts if isinstance(opts, str) else "").splitlines() if ln.strip().startswith("#")
                  for m in re.finditer(r"(?:^|\s)(?:--constraint[= ]|-C\s*)(\S+)", ln.strip())]
         where = f"no {word}: the scheduler routes the block" + "".join(
@@ -108,7 +117,7 @@ def _quick_sentence(app: AppCtx, t: BlockTerms) -> str:
     it, and hpc-bridge never switches the queue by itself."""
     if not t.quick_partition or not t.queue:
         return ""
-    line = queues.quick_start(t.queue, {t.queue: t.quick_partition}, getattr(app.facility, "partitions", None),
+    line = queues.quick_start(t.queue, {t.queue: t.quick_partition}, facility_meta(app).partitions,
                               word=queue_word(app))
     return f"{line} " if line else ""
 
@@ -123,7 +132,7 @@ def _size_sentence(app: AppCtx, t: BlockTerms) -> str:
                 "user to confirm it or to say what the work needs (cores=, memory_gb=, gpus=, nodes=; whole_node=True "
                 "for whole nodes). ")
     elif t.size_source == "partition" and t.queue:
-        shape = resources.shape_of(getattr(app.facility, "partitions", None), t.queue)
+        shape = resources.shape_of(facility_meta(app).partitions, t.queue)
         why = f" ({shape.why})" if shape is not None and shape.why else ""
         out += f"Whole nodes: {word} '{t.queue}' hands out only whole nodes{why}. "
     elif t.size_why and "predates block sizes" in t.size_why and t.queue:
@@ -182,7 +191,7 @@ def _memory_cores_sentence(app: AppCtx, t: BlockTerms) -> str:
     if t.cores_asked is not None and t.cores_per_node and t.memory_share_mb:
         if "memory share" in basis:
             return ""
-        shape = resources.shape_of(getattr(app.facility, "partitions", None), t.queue)
+        shape = resources.shape_of(facility_meta(app).partitions, t.queue)
         size = resources.Size(cores=t.cores_per_node, memory_gb=t.memory_gb, cores_asked=t.cores_asked,
                               share_mb=t.memory_share_mb)
         return resources.memory_cores_words(size, shape, word, billed=t.whole_node is False) + ". "
@@ -360,7 +369,7 @@ def _switch_fate(app: AppCtx, left: LeftBlock | None, *, confirmed: bool, rt: Sh
     every block of the endpoint by its marker (the new choice survives the stop). A facility endpoint's `left` block is
     named as a reconnect names one (`_left_block_clause`); None: no block of ours was known there. `confirmed`: the new
     block is already confirmed (a stop now ends it too)."""
-    if _has_login_shape(app):
+    if facility_caps(app).can_cancel_blocks:
         fate, held = _ssh_block_fate(app, rt.switch.left_up if rt is not None else None,
                                      rt.switch.left_pilots if rt is not None else None)
         if confirmed:
@@ -371,7 +380,7 @@ def _switch_fate(app: AppCtx, left: LeftBlock | None, *, confirmed: bool, rt: Sh
                 f"{queue_word(app)}, account and size for the next one. ")
     if left is None:
         return ""
-    clause = _left_block_clause(left, getattr(app.facility, "scheduler", None), subject="that block")
+    clause = _left_block_clause(left, facility_meta(app).scheduler, subject="that block")
     return clause[:1].upper() + clause[1:] + "; stop_endpoint names it. "
 
 def _switch_receipt(app: AppCtx, rt: ShapeRuntime) -> str:
@@ -433,7 +442,7 @@ def _spend_floor_guidance(app: AppCtx | None, terms: BlockTerms | None = None) -
         ask = "Ask the user, naming these terms, then call ensure_endpoint_up(confirm_spend=True)"
     if terms is not None and terms.size_source == "proposed":
         ask += " — with cores=/memory_gb=/gpus=/nodes= in the same call if they want another size"
-    if app is not None and not _has_login_shape(app):
+    if app is not None and not facility_caps(app).has_login_channel:
         return f"No free login shape here (the facility's login nodes are outside this channel). {ask}."
     return (f"{ask} (with the allocation balance where the facility's balance tool shows one: it runs free on "
             "shape='login'). Login-node work (shape='login') needs no confirmation.")
@@ -470,7 +479,7 @@ def _needs_account_notice(app: AppCtx, terms: BlockTerms | None = None) -> str:
     account). Names what an account is NOT (a login name — the live confusion) and where the real one comes from: on a
     facility with a login shape (SSH), connect_facility's allocations or the facility's own tool run free there. The
     ACCESS remark is a fallback for an entry with no hint: ALCF and NCSA accounts are not ACCESS ids."""
-    if _has_login_shape(app):
+    if facility_caps(app).has_login_channel:
         source = ("connect_facility's allocations when it listed some, the facility's allocation tool, which runs free "
                   "on the login shape with run_shell(…, shape='login'), or its portal")
     else:

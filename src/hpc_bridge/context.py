@@ -1,5 +1,6 @@
 """The server's runtime state (split step 1, 2026-09-03): data plus the derived reads on it
-(`_supported_shapes`, `_has_login_shape`, `_no_facility_bound`, `_idle_release_s`).
+(`_supported_shapes`, `_no_facility_bound`, `_idle_release_s`) — and the bound facility read through its typed seams
+(`facility_caps`, `facility_meta`, `facility_uep`, `facility_ssh`, `sched_of`: facility.base, sched_adapter).
 
 `AppCtx` is the one object every tool call shares (installed by the server's lifespan); a `ShapeRuntime`
 per resource shape carries that shape's Executor, warmth/canary state and spend clock; a `TaskHandle`
@@ -19,15 +20,25 @@ from typing import Any, Literal
 
 from . import config as _config
 from .catalog.entry import CatalogEntry
-from .facility.base import Facility
+from .facility.base import (
+    Facility,
+    FacilityCapabilities,
+    FacilityMeta,
+    SshGateway,
+    UepContract,
+    capabilities_of,
+    meta_of,
+    ssh_of,
+    uep_of,
+)
 from .issue_report import RECENT_KEPT, RecentCall
 from .lifecycle import EndpointState
 from .login import LoginFlow
 from .models import FacilityDetails, Submission, TermsOrigin
 from .profile import Profile
 from .runner import CanaryResult, GlobusRunner
+from .sched_adapter import SchedulerAdapter, adapter_for
 from .session_shell import Guard
-from .shapes import SHAPES
 
 DEFAULT_SHAPE = "compute"
 
@@ -988,28 +999,48 @@ class AppCtx:
     abort_waits_said: set[str] = field(default_factory=set)
 
 
+def facility_caps(app: AppCtx) -> FacilityCapabilities:
+    """What the bound facility's route lets hpc-bridge do (facility.base.FacilityCapabilities)."""
+    return capabilities_of(app.facility)
+
+def facility_meta(app: AppCtx) -> FacilityMeta:
+    """What the registry or the binding says of the bound facility, read now (facility.base.FacilityMeta)."""
+    return meta_of(app.facility)
+
+def facility_uep(app: AppCtx) -> UepContract:
+    """The bound facility's user endpoint template contract (facility.base.UepContract)."""
+    return uep_of(app.facility)
+
+def facility_ssh(app: AppCtx) -> SshGateway:
+    """The bound facility's SSH side, empty where it has none (facility.base.SshGateway)."""
+    return ssh_of(app.facility)
+
 def _facility_shapes(facility: object) -> tuple[str, ...]:
     """The shapes `facility` can serve (bound or not): its `supported_shapes`, else every shape."""
-    return tuple(getattr(facility, "supported_shapes", None) or SHAPES)
+    return capabilities_of(facility).shapes
 
 def _supported_shapes(app: AppCtx) -> tuple[str, ...]:
     """The shapes the bound facility can serve. Default: every shape (a personal endpoint renders
     our own template, which has both). A facility-run multi-user endpoint declares
     `supported_shapes=("compute",)` — its schema REJECTS the LocalProvider login shape — and the
-    server derives the rest from that single fact: no login shape ⇒ no free channel for the
+    server derives the rest from that single fact (`facility_caps`): no login shape ⇒ no free channel for the
     allocation listing / the pilot query / the scancel release ⇒ stop is draining-only, teardown is
     a no-op, every shape is billed."""
-    return _facility_shapes(app.facility)
+    return facility_caps(app).shapes
 
 def _has_login_shape(app: AppCtx) -> bool:
-    return "login" in _supported_shapes(app)
+    """(the readers not yet on `facility_caps`: the next commit moves them and removes this)"""
+    return facility_caps(app).has_login_channel
 
 def scheduler_of(app: AppCtx) -> str:
     """The bound facility's batch scheduler, by one precedence (review 2026-12: two readers had read it in opposite
     orders): its profile's (an SSH facility's; `RemoteFacility.scheduler` reads the same), else the facility's
     own (a facility endpoint's registry entry: `MEPFacility.scheduler`, Polaris is PBS), else Slurm."""
-    return str(getattr(getattr(app.facility, "profile", None), "scheduler", None)
-               or getattr(app.facility, "scheduler", None) or "slurm")
+    return facility_meta(app).scheduler or "slurm"
+
+def sched_of(app: AppCtx) -> SchedulerAdapter:
+    """The bound facility's batch scheduler, as the commands and readings hpc-bridge uses on it (sched_adapter)."""
+    return adapter_for(scheduler_of(app))
 
 def facility_key(app: AppCtx) -> str:
     """The bound facility, as the envelopes (jobs) and the session's spend (cost) key it: the catalog id of the entry
@@ -1020,14 +1051,14 @@ def facility_key(app: AppCtx) -> str:
     nothing rewrites them (review round 5: a rewrite stranded a live older server's records). An SSH pin's key is the
     one it always had: its facility's name is that id."""
     connected = app.bound_entry.id if app.bound_entry is not None else app.machine
-    return str(connected or app.pinned_machine or getattr(app.facility, "name", None) or app.state.endpoint_id
+    return str(connected or app.pinned_machine or facility_meta(app).name or app.state.endpoint_id
                or "local")
 
 def _no_facility_bound(app: AppCtx) -> bool:
     """Nothing is bound: the facility is the server's IMPLICIT local default (no machine pinned or connected, local
     dev not opted into — binding._default_local_facility marks it). Read from that mark, never from the facility's
     type: an explicitly chosen LocalFacility (local dev, the tests) is bound and works as before."""
-    return getattr(app.facility, "implicit", False) is True
+    return facility_meta(app).implicit
 
 def _idle_release_s(app: AppCtx) -> int | None:
     """The block's idle-release window in seconds, or None when it is the FACILITY's and unknown.
@@ -1036,12 +1067,13 @@ def _idle_release_s(app: AppCtx) -> int | None:
     (review 2026-09-05 #6a). Every other facility runs the template we wrote, so the profile value is the truth.
     One source — the warm-block bounds note and the MEP stop notice used to read different ones. A facility endpoint's
     template is rendered for the compute config sent (`idle_release_s`): its window can hang on the queue."""
-    window = getattr(app.facility, "idle_release_s", None)
-    if callable(window):
+    uep = facility_uep(app)
+    window = uep.idle_release_s
+    if window is not None:
         rt = app.shapes.get("compute")
         got = window(rt.user_endpoint_config if rt is not None else {})
         return int(got) if isinstance(got, int | float) and not isinstance(got, bool) and got else None
-    if hasattr(app.facility, "max_idletime_s"):
-        val = app.facility.max_idletime_s
+    if uep.declares_idle_release:
+        val = uep.max_idletime_s
         return int(val) if val else None
     return int(app.profile.max_idletime_s)

@@ -6,7 +6,15 @@ from __future__ import annotations
 import math
 import time
 
-from ..context import AppCtx, DroppedConfigError, LeftBlock, _has_login_shape, _idle_release_s
+from ..context import (
+    AppCtx,
+    DroppedConfigError,
+    LeftBlock,
+    _idle_release_s,
+    facility_caps,
+    facility_meta,
+    facility_uep,
+)
 from ..login import LOGIN_EXPIRED, LoginExpiredError, LoginNeededError, login_expired
 
 # How the busy-session refusal (notices.outcomes._busy_session_outcome) starts: nothing ran, because another command
@@ -31,14 +39,14 @@ def _uep_exit_s(app: AppCtx) -> int | None:
     earlier plugin's endpoint, a template that sets none)."""
     from .. import template_render, uep_template
 
-    fac = app.facility
-    if not _has_login_shape(app):   # the request MEPFacility._render_ahead makes at connect: kept
-        got = uep_template.uep_exit_of(getattr(fac, "template_text", None), {},
+    uep = facility_uep(app)
+    if not facility_caps(app).owns_template:   # the request MEPFacility._render_ahead makes at connect: kept
+        got = uep_template.uep_exit_of(uep.template_text, {},
                                        runtime=template_render.client_runtime(),
-                                       endpoint_version=getattr(fac, "endpoint_version", None))
+                                       endpoint_version=uep.endpoint_version)
         return got[2] if got else None
     hb = int(getattr(app.profile, "uep_idle_heartbeats", 0) or 0)
-    if getattr(fac, "fresh_ueps", False) is True and hb > 0:
+    if uep.fresh_ueps and hb > 0:
         return math.ceil((hb + 2) * uep_template.HEARTBEAT_S)
     return None
 
@@ -142,14 +150,13 @@ def more_cpus_clause(app: AppCtx, n: int, partition: str | None, *, whole: bool,
     from .. import resources
     from ..terms import queue_word
 
-    fac = app.facility
-    parts = getattr(fac, "partitions", None) or ()
+    parts = facility_meta(app).partitions
     shape = resources.shape_of(parts, partition)
     word = queue_word(app)
     if shape is not None and shape.max_cores_per_node == n:
         return f"{word} '{partition}' lets a job use at most {n} CPUs of a node (MaxCPUsPerNode)"
-    takes = getattr(fac, "takes_size_key", None)
-    if callable(takes) and not takes(resources.CORES):
+    takes = facility_uep(app).takes_size_key
+    if takes is not None and not takes(resources.CORES):
         return "the facility's template sets that count itself, and hpc-bridge cannot send another"
     gpu_work = gpus or (shape is not None and bool(shape.node_gpus))
     sized = [p.name for p in parts if p.cores and p.name != partition and bool(p.node_gpus) == gpu_work]
