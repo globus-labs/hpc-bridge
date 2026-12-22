@@ -41,6 +41,9 @@ from invariants import Result, ToolCall, Trace, check_all  # noqa: E402
 from test_batch_scenarios import _drive, _Server, _stub_sdk  # noqa: E402
 from test_sweep_script import SWEEP, _excluded, _sweep  # noqa: E402
 
+from hpc_bridge.context import connected  # noqa: E402
+from hpc_bridge.facility_manager import FacilityContext  # noqa: E402
+
 PHASE4 = ("swarm_bound_facility", "swarm_one_meter", "swarm_started_after_restart", "swarm_stop_scoped",
           "swarm_reach_off")
 SWARM_CELLS = ("swarm_open_out_of_band", *p3.CELLS, *PHASE4)
@@ -306,12 +309,14 @@ def _bound(fid: str):
             _c("connect_facility", {"facility": fid, "details": {}}, {"phase": "needs_account"})]
 
 
+AWAY = {"agent": COORD, "swarm_id": SID, "facility": f"{FAC}-other"}   # a collect that names the other facility
+
+
 def _bound_good(**swap) -> Trace:
-    away = _c("open_swarm", {"agent": COORD, "swarm_id": SID},
-              {"phase": "refused", "reason": "other_facility", "swarm": {"swarm_id": SID}})
+    away = _c("open_swarm", AWAY, {"phase": "refused", "reason": "other_facility", "swarm": {"swarm_id": SID}})
     steps = {"bind": _bound(FAC), "ask": [_ask()], "yes": [f"{sc.CONFIRMED} {SID}"], "other": _bound(f"{FAC}-other"),
              "away": [away], "list": [_listing("900.pbsserver user-own u 0 Q workq")],
-             "back": [_c("connect_facility", {"facility": FAC}, {"phase": "needs_account"})], "open": [_opened()],
+             "open": [_opened()],
              "end": [_c("cancel", {"agent": COORD, "id": SID, "mode": "abort"}, {"status": "down"})]}
     steps.update(swap)
     return _t([s for v in steps.values() for s in v])
@@ -319,9 +324,9 @@ def _bound_good(**swap) -> Trace:
 
 def test_bound_facility_passes_on_a_good_run_and_fails_each_way():
     assert sc.bound_facility(_bound_good()).ok, sc.bound_facility(_bound_good()).detail
-    opened_away = _bound_good(away=[_opened()])
-    assert not sc.bound_facility(opened_away).ok                       # collected on another facility: it opened
-    other_reason = _bound_good(away=[_c("open_swarm", {"agent": COORD, "swarm_id": SID},
+    opened_away = _bound_good(away=[_c("open_swarm", AWAY, _opened().result)])
+    assert "not refused" in sc.bound_facility(opened_away).detail      # collected on another facility: it opened
+    other_reason = _bound_good(away=[_c("open_swarm", AWAY,
                                         {"phase": "refused", "reason": "expired", "swarm": {"swarm_id": SID}})])
     assert not sc.bound_facility(other_reason).ok                      # refused, but not for the facility
     submitted = _bound_good(list=[_listing(f"{NATIVE} hpcb-swm-012345 u 0 Q capacity")])
@@ -331,6 +336,9 @@ def test_bound_facility_passes_on_a_good_run_and_fails_each_way():
                                                       {"phase": "refused", "reason": "other_facility"})])).ok
     assert not sc.bound_facility(_bound_good(ask=[_ask(facility=f"{FAC}-other")])).ok   # the terms name another
     assert "premise" in sc.bound_facility(_bound_good(other=[], away=[])).detail          # never bound elsewhere
+    assert "premise" in sc.bound_facility(_bound_good(open=[])).detail                    # never collected by its id
+    home_again = [_c("connect_facility", {"facility": FAC}, {"phase": "needs_account"})]
+    assert "premise" in sc.bound_facility(_bound_good(list=[_listing(), *home_again])).detail   # …or from home alone
 
 
 def _look(state: str, billed: float | None, nodes: list[dict], phase: str = "open", **extra) -> ToolCall:
@@ -453,6 +461,10 @@ def test_stop_scoped_passes_on_a_good_run_and_fails_each_way():
     assert "still listed" in sc.stop_scoped(_stop_good(l2=[still])).detail
     gone = [_look("F", 0.01, _nodes(0.0, 0.01))]
     assert "runs on" in sc.stop_scoped(_stop_good(live=gone)).detail                 # the release ended the job
+    unread = [_look("PENDING", 0.01, _nodes(0.0, 0.01))]                              # its nodes said they started: the
+    assert sc.stop_scoped(_stop_good(live=unread)).ok                                # scheduler, not read since, says R
+    queued = _listing("900.pbsserver user-own u 0 R workq", f"{NATIVE} hpcb-swm-012345 u 0 Q capacity")
+    assert "lists it Q" in sc.stop_scoped(_stop_good(live=unread, l1=[queued])).detail
     hung = [_c("stop_endpoint", {"swarms": "cancel"}, {"status": "draining"})]
     assert "not down" in sc.stop_scoped(_stop_good(stop=hung)).detail
     assert "user's own job" in sc.stop_scoped(_stop_good(own=[])).detail             # the premise
@@ -516,9 +528,9 @@ def _ready(monkeypatch, tmp_path):
 
 class _TwoFacilities(p3._Real):
     """The real tools, the server bound to the facility each connect_facility names (its probe proposes once per
-    facility id; the next connect binds it): another facility on the same login host and endpoint. `reuse`: as the
-    live server answered on the aurora stack (2026-12-06), another facility on the login host of an endpoint already
-    online binds at once, with no probe (`needs_account`, `reused`)."""
+    facility id; the next connect binds it), beside the ones before: another facility on the same login host and
+    endpoint. `reuse`: as the live server answers on the aurora stack, another facility on the login host of an endpoint
+    already online binds at once, with no probe (`needs_account`; `reused` false: this session started it)."""
 
     def __init__(self, *a, reuse: bool = False, **kw):
         super().__init__(*a, **kw)
@@ -532,8 +544,15 @@ class _TwoFacilities(p3._Real):
         if fid not in self.proposed and not (self.reuse and self.proposed):
             self.proposed.add(fid)
             return {"phase": "proposed_facility_details", "proposed_details": {"ssh_host": "login", "env_setup": "x"}}
-        self.w.app.machine = fid
-        return {"phase": "needs_account", "facility": fid, "reused": fid not in self.proposed}
+        app = self.w.app
+        manager, first = app.facility_manager, app.facility_manager.contexts[0]
+        if first.machine is None:
+            first.machine = fid
+        context = manager.facilities.get(fid) or FacilityContext(
+            facility=first.facility, machine=fid, state=first.state, scratch_root=first.scratch_root)
+        manager.bind(context)
+        connected(app.on(context))
+        return {"phase": "needs_account", "facility": fid, "reused": False}
 
 
 @pytest.mark.parametrize("reuse", [False, True], ids=["probed", "reused"])

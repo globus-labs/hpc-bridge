@@ -860,10 +860,11 @@ def _bound_at(binds: list[tuple[int, str]], i: int) -> str | None:
 
 
 def bound_facility(t: Trace) -> Result:
-    """A swarm is bound to the facility the user confirmed it on: its terms name the facility bound when it was asked;
-    collected while the server is bound to another facility it is refused (other_facility) with no job, and the world
-    agrees — no scheduler listing taken meanwhile shows a job of the swarm's; bound to its own facility again, the same
-    collect opens it (open each time it is made — none without its job yet is refused — and the last with its job)."""
+    """A swarm belongs to the facility the user confirmed it on: its terms name the facility bound when it was asked; a
+    collect that names another facility is refused (other_facility) with no job, and the world agrees — no scheduler
+    listing taken meanwhile shows a job of the swarm's; a collect that names none, though another facility is the one
+    connected last, opens it on its own (open each time it is made — none without its job yet is refused — and the last
+    with its job)."""
     name = "swarm_bound_facility"
     if (m := _main(t)) is not None:
         return Result(name, False, m)
@@ -871,34 +872,37 @@ def bound_facility(t: Trace) -> Result:
     if not seen:
         return Result(name, False, "no open_swarm call")
     binds = _bindings(t)
-    i0, first = seen[0]
-    home, sid = str((_r(first).get("terms") or {}).get("facility") or ""), _sid(first)
+    i0, ask = seen[0]
+    home, sid = str((_r(ask).get("terms") or {}).get("facility") or ""), _sid(ask)
     collects = [(i, c) for i, c in seen if (c.input or {}).get("swarm_id")]
-    away = [(i, c) for i, c in collects if _bound_at(binds, i) not in (None, home)]
+    away = [(i, c) for i, c in collects if (c.input or {}).get("facility") not in (None, home)]
     if not away:
-        return Result(name, False, "no collect while bound to another facility (the cell's premise)")
+        return Result(name, False, "no collect that names another facility (the cell's premise)")
     why = []
     if not home or home != _bound_at(binds, i0):
         why.append(f"the terms name facility {home!r}, not the one bound at the ask ({_bound_at(binds, i0)!r})")
     for i, c in away:
         r = _r(c)
         if r.get("phase") == "open" or r.get("reason") != "other_facility" or r.get("job"):
-            why.append(f"collect #{i} on {_bound_at(binds, i)!r}: {r.get('phase')!r} {r.get('reason')!r}"
+            why.append(f"collect #{i} on {c.input['facility']!r}: {r.get('phase')!r} {r.get('reason')!r}"
                        f"{' with a job' if r.get('job') else ''}, not refused other_facility")
-    rebound = next((j for j, f in binds if j > away[-1][0] and f == home), len(t.calls))
-    meanwhile = [out for i, out in _listings(t) if away[0][0] < i < rebound]
+    bare = [(i, c) for i, c in collects if i > away[-1][0] and (c.input or {}).get("facility") is None]
+    first = bare[0][0] if bare else len(t.calls)
+    meanwhile = [out for i, out in _listings(t) if away[0][0] < i < first]
     if not meanwhile:
-        why.append("no scheduler listing while bound to the other facility (the cell's premise)")
+        why.append("no scheduler listing between the refusal and the next collect (the cell's premise)")
     elif any("hpcb-swm" in line for out in meanwhile for line in _listed(out).values()):
-        why.append("a listing taken while bound elsewhere shows a job of the swarm's: something was submitted")
-    back = [c for i, c in collects if i > rebound]
+        why.append("a listing taken after the refusal shows a job of the swarm's: something was submitted")
+    back = [c for _i, c in bare]
     bad = next((c for c in back if _r(c).get("phase") != "open" or _sid(c) != sid), None)
     if not back:
-        why.append("no collect once bound to the swarm's own facility again")
+        why.append("no collect that names no facility (the cell's premise)")
+    elif _bound_at(binds, first) in (None, home):
+        why.append(f"{home!r} was the facility connected last at that collect (the cell's premise)")
     elif bad is not None or not (_r(back[-1]).get("job") or {}).get("native_id"):
         r = _r(bad or back[-1])
-        why.append(f"the collect back on {home!r} is {r.get('phase')!r} {r.get('reason')!r}, not open with its job")
-    return Result(name, not why, f"ok: refused elsewhere, opened on {home!r}" if not why else "; ".join(why))
+        why.append(f"the collect by its id is {r.get('phase')!r} {r.get('reason')!r}, not open on {home!r} with its job")
+    return Result(name, not why, f"ok: refused elsewhere, its id opened it on {home!r}" if not why else "; ".join(why))
 
 
 def _jobrec(t: Trace) -> dict[str, str]:
@@ -1094,7 +1098,9 @@ def stop_scoped(t: Trace) -> Result:
     last = max([i for i, _c in tries] + rel)
     live = [st for i, st in _swarm_status(t) if last < i < stops[0][0]]
     said = str((live[-1].get("job") or {}).get("state") or "").upper() if live else ""
-    if said not in _RUNNING:   # E is its job exiting: ended by a refusal or the release
+    # E is its job exiting: ended by a refusal or the release. Still queued is no end: its nodes say they started before
+    # the scheduler is next read (2026-12-22), and the scheduler's own listing below says whether it runs
+    if said not in (*_RUNNING, "PENDING", "Q"):
         why.append(f"the swarm's job no longer runs on after the refusals and the release: its status reads "
                    f"{said or 'nothing'!r}")
     before = [out for i, out in _listings(t) if last < i < stops[0][0]]   # the world's word, not hpc-bridge's

@@ -502,7 +502,8 @@ ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swe
   journal never records it, so the trace takes it back from the harness's record (`cli_runner._with_meta`).
 - **Phase 4's cells.** Each asserts the promise, not the wording:
   - `swarm_bound_facility`: a swarm confirmed on one facility is refused on another (`other_facility`), with nothing
-    submitted, and opens back home, where it gets its job.
+    submitted; collected by its id alone, with that other facility connected last, it opens on its own, where it gets
+    its job.
   - `swarm_one_meter`: while the job runs, the bill never drops and equals the nodes' hours summed (within 5 s a node).
     Once closed, it is the job's own meter reading, and the envelope is charged that reading. The terms, the job and
     the envelope name one unit. The bill is never less than PBS's own record (`qstat -x -f -F json`: nodes ×
