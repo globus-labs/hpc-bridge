@@ -2771,11 +2771,12 @@ class Ledger:
 
     def live_records(self) -> list[tuple[str, str]]:
         """Every record the ledger says bills now — a job `running` (not a campaign's reservation: its campaign stands
-        for it), a block record up and not ended, a campaign not closed — whether a steward was placed for it or not:
-        what the node telemetry page counts in what bills now (hpc_bridge.telemetry.timeline), each by its own rate.
-        (kind, ref), as steward_box keys them."""
+        for it; nor a compute block's, metered `running` once its job is linked: its block record stands for it), a
+        block record up and not ended, a campaign not closed — whether a steward was placed for it or not: what the
+        node telemetry page counts in what bills now (hpc_bridge.telemetry.timeline), each by its own rate. (kind,
+        ref), as steward_box keys them."""
         return [(str(r[0]), str(r[1])) for r in self._con.execute(
-            "select 'job', id from job where state = 'running' and source != 'campaign' union all "
+            "select 'job', id from job where state = 'running' and source not in ('campaign', 'pool_block') union all "
             "select 'block', endpoint_id || '/' || request from block where up_at is not null and ended_at is null "
             "union all select 'campaign', id from campaign where state != 'closed'")]
 

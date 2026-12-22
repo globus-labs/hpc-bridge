@@ -130,11 +130,18 @@ async def test_the_status_names_both_spend_figures_each_with_its_source(tmp_path
         assert sw.accounting_node_hours == pytest.approx(0.15) and sw.accounting_read_at == pytest.approx(read_at)
         assert sw.clock_node_hours is not None and sw.clock_node_hours > 0.39, sw
         assert sw.billed_node_hours == pytest.approx(max(sw.clock_node_hours, 0.15), abs=1e-6), sw
+        # one figure (step 1 of the one spend system, the user's D4): the envelope's `spent` counts the swarm's billed
+        # figure in its own unit, labelled — red on 6e32375 (it counted the accounting's 0.15 alone, unlabelled)
+        assert sw.billed_basis == "clock", sw
+        e, rate = st.envelope, float(job["rate"])
+        assert e.spent == pytest.approx(sw.billed_node_hours * rate / nodes, abs=1e-4), (e, sw)
+        assert e.spent_clock == pytest.approx(e.spent - 0.15 * rate / nodes, abs=1e-4), e
+        assert e.read_at is not None, e
         said = _flat(st.notice)
         assert (f"{sw.clock_node_hours:.3g} node-hours billed by its own clock since the job started (its nodes × the "
                 "time since the scheduler's start)") in said, said
-        assert f"the scheduler's accounting, read {_hhmm(read_at)}, says 0.15 so far (its envelope's `spent`" in said
-        assert "the two agree once the job ends" in said, said
+        assert f"the scheduler's accounting, read {_hhmm(read_at)}, says 0.15 so far" in said, said
+        assert "the two agree once the job ends, and the billed figure is the larger (its envelope's `spent`" in said
         worker = (await _as(w.app, W1, "status", id=sid)).swarm
         assert (worker.clock_node_hours, worker.accounting_node_hours) == (None, None), worker   # the coordinator's
     finally:
@@ -148,7 +155,8 @@ def test_the_bill_s_words_never_give_two_unexplained_numbers():
     env = {"unit": "node-hours"}
     both = sn._bill_words(sn.Bill(0.371, 0.371, 0.1489, t), {"charged": 0.1489}, env)
     assert both.startswith("0.371 node-hours billed by its own clock since the job started"), both
-    assert f"the scheduler's accounting, read {_hhmm(t)}, says 0.149 so far (its envelope's `spent`)" in both, both
+    assert f"the scheduler's accounting, read {_hhmm(t)}, says 0.149 so far" in both, both
+    assert both.endswith("and the billed figure is the larger (its envelope's `spent`)."), both   # the one it counts
     ended = sn._bill_words(sn.Bill(0.88, None, 0.88, t), {"charged": 0.88, "ended_at": t}, env)
     assert ended == f"0.88 node-hours billed, by the scheduler's accounting (read {_hhmm(t)}: its envelope's `spent`).", \
         ended

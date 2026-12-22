@@ -299,3 +299,36 @@ def test_the_600_node_demo_page_runs_with_no_error(tmp_path):
     demo.build_fleet(tmp_path, now)
     out = _run_page(tmp_path, dashboard.page(tmp_path, hours=3.0, now=now))
     assert "billed now" in out["fleetline"] and len(out["holders"]) == 30
+
+
+# ---- the one spend system, steps 1 and 2 (vault `Planned/One spend system.md` §6) ------------------------------------
+
+def test_a_running_job_s_record_carries_its_one_billed_figure_and_its_basis(tmp_path):
+    """Step 1: the page reads the figure its envelope's `spent` counts (meter.billed, via jobs.row_billed) — while the
+    job runs past the accounting's last reading, its clock (D4), labelled — beside what it holds. Red on 6e32375 (no
+    such figure on the page: only the hold)."""
+    from hpc_bridge import jobs
+
+    now = time.time()
+    led = _ledger(tmp_path, now)
+    led.reserve_job(ENV, "job-eeeeeeeeeeee", session="s1", worst_case=2.1, nodes=1, rate=2.0, state="running",
+                    walltime_s=HOUR, now=now - HOUR)
+    led.update_job("job-eeeeeeeeeeee", sched_state="RUNNING", meter_source="sacct", charged=1.0, committed=1.1,
+                   metered_at=now - 30 * 60, live_seen_at=now - 30 * 60)
+    led.add_steward_box("job", "job-eeeeeeeeeeee", mailbox=None, why_none="unreachable", exchange=None, now=now - HOUR)
+    [h] = telemetry.timeline(led, now)["holders"]
+    assert h["billedBasis"] == "clock" and h["billed"] == pytest.approx(2.0), h     # 1.0 read + 2.0/h × 30 min
+    e = jobs.row_billed(led, led.job("job-eeeeeeeeeeee"), now)
+    assert h["billed"] == pytest.approx(e.amount), (h, e)                            # the envelope's own figure
+    assert "billed 2 so far, by its own clock" in h["billing"], h["billing"]
+
+
+def test_a_compute_block_s_metered_reservation_is_its_block_s_never_a_holder_of_its_own(tmp_path):
+    """Step 2: a block's reservation, metered `running` once its job is linked, is not a record of its own on the page —
+    its block record stands for it (else the block would bill twice in what bills now). Red on 6e32375 (live_records
+    excluded only a campaign's reservation)."""
+    now = time.time()
+    led = _ledger(tmp_path, now)
+    led.reserve_job(ENV, "job-ffffffffffff", session="s1", worst_case=4.2, state="running", source="pool_block",
+                    native_id="5001", now=now - HOUR)
+    assert ("job", "job-ffffffffffff") not in led.live_records()

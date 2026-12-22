@@ -54,7 +54,15 @@ so a `MachineProfile` holding it stays hashable. `unit_for(shape)`: `gpu` where 
 (its `node_gpus`; a GPU billing weight only where those are not known: a known `gpus: 0` is a CPU partition), `cpu` on
 any other, None where that kind has no name. `BlockTerms`'
 `max_charge` is in it where [[terms]] converts (`charge_unit` then names it), else in the listing's unit or billing
-units.
+units. Since consolidation Stage 4 (step 3 of [[One spend system]]) `JobTerms`, `CampaignTerms` and `SwarmTerms` carry
+the same three fields (`max_charge`, `charge_unit`, `charge_basis`), written by the same writer ([[terms]]
+`cost_line`): their worst case in the allocation's own unit; words only — `worst_case` in `unit` is what their
+envelope counts.
+
+**One billed figure per row** (Stage 4, step 1; the user's D4). `BilledBasis` = `scheduler` | `clock` | `worst_case`
+([[meter]] `billed`). `JobInfo.billed` (None: not read yet), `billed_basis`, `read_at` (ISO UTC);
+`EnvelopeInfo.spent_clock`, `spent_worst_case`, `read_at` (`spent` sums the rows' billed figures); and
+`SwarmStatus.billed_basis`. All added; nothing renamed or removed.
 
 ## `EndpointStatus.preauth_command` (2026-10-30)
 Set while a block is `provisioning` and a repair of the endpoint's broken environment needs an SSH login the user

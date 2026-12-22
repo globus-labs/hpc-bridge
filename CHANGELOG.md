@@ -60,6 +60,43 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   `SSH_UEC`) moved out of `tests/test_handoff_phase2b.py` and `tests/test_handoff_phase2b_r1.py` into `tests/support/`
   (`facility_world.py`, `handoff_calls.py`); no test was added, dropped or changed in what it asserts. Vault:
   `Modules/uep_template.md`.
+- **One labelled billed figure per row** (consolidation Stage 4, PR 0c: step 1 of vault `Planned/One spend
+  system.md`; the user's D4 of 2026-12-21). One function gives a ledger row's billed figure and where it comes from
+  (`meter.billed`, read through `jobs.row_billed`): once the row ended, the scheduler's reading; while it runs, the
+  larger of the scheduler's last reading and its clock — a swarm's from the start its own look read, any other's from
+  that reading on (its rate × the tasks running then × the whole minutes since), never past its walltime nor above what
+  it holds; a row nothing has read is not known (its worst case held); a reservation charged its worst case at its
+  close says so. The envelope's `spent`, a swarm's status and the node telemetry page all read it, so a swarm's status
+  and its envelope no longer disagree mid-run (the Aurora S2 run: 0.371 by the clock beside the envelope's 0.149).
+  New fields, none renamed: `JobInfo.billed`, `billed_basis` (`scheduler` | `clock` | `worst_case`) and `read_at`;
+  `EnvelopeInfo.spent_clock` (how much of `spent` is running jobs' clocks past the accounting's reading),
+  `spent_worst_case` (reservations charged their worst case) and `read_at` (when the meter last read the accounting);
+  `SwarmStatus.billed_basis`; the telemetry page's `billed` and `billedBasis`. Changed figure: an envelope's `spent`
+  now counts a running job's clock past a reading at least a minute old (it was the accounting's alone); `committed`
+  is what is held beyond it, so `spent + committed + remaining = cap` still. Changed words: `status("env-…")` says when
+  the meter last read the accounting and how much of `spent` is clocks or worst cases; a swarm's status says its
+  billed figure is the one its envelope's `spent` counts (it had said that of the accounting's); a running job's
+  billing words on the page add what it has billed so far.
+- **A compute block's reservation is metered** (step 2). A block confirmed inside an open envelope is a `pool_block`
+  reservation; once its block's own scheduler job is linked to it (`jobs._link_block`), the meter's tick reads it as it
+  reads a job (`jobs.ticked`): the envelope says what the block billed, and its hold follows the scheduler's reading.
+  A stop no longer charges a read reservation its worst case: it is left to the meter, and the stop's own last read,
+  after the release, settles it at what the scheduler says the block ran. One never read (no job linked, or no reading
+  of it) is still charged its worst case at the stop (`meter_source` `reservation`): never understated. Such a block's
+  job is bounded by its walltime as a job is (`jobs.ran_out_at`), a bind's catch-up reads its envelope, a refusal
+  counts it at what it charged when it asks whether a reading could make room (`busy`, not `envelope_exhausted`), and
+  the telemetry page no longer lists a metered reservation as a record of its own (`Ledger.live_records`: its block
+  record stands for it).
+- **One cost-line writer for every terms model** (step 3; the user's D3: the allocation's own unit). `terms.cost_line`
+  writes the cost line of `BlockTerms` (unchanged), and now of `JobTerms`, `CampaignTerms` and `SwarmTerms`, which
+  gain `max_charge`, `charge_unit` and `charge_basis`: a Job's, a campaign pool's or a swarm's worst case in the
+  allocation's own unit where the registry states one (Delta: GPU-hours on its GPU partitions, core-hours on `cpu`,
+  billing ÷ 1000 rounded up to the cent, its billing in the basis), else the allocation listing's unit (Anvil's SU) or
+  billing units; empty where nothing is in billing units (a PBS queue's node-hours). Words only: the envelope still
+  counts `worst_case` in `unit`. The proposals and receipts of submit_job, open_campaign and open_swarm say it beside
+  their worst case ("(= 1.05 GPU-hours, the allocation's own unit: 1050 billing units, 1000 per GPU-hour)"). A swarm's
+  signed terms carry the new fields from now on (its digest is over the terms as stored, so a swarm asked before the
+  upgrade keeps its own, without them).
 
 ## 0.1.39 — 2026-12-21 — the swarm, ledger and counterpart review fixes; Intel GPUs via xpu-smi; a sampler on every node; venv_dir; a flat 3 min charge allowance; commands past 128 KiB; a safer issue report
 

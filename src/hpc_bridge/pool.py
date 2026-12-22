@@ -44,7 +44,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from . import batch, jobs, resources, row_engine, session_shell, stewards, warmth
+from . import batch, jobs, meter, resources, row_engine, session_shell, stewards, warmth
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound, scheduler_of
 from .facility.remote import BLOCK_MAX, BLOCK_REQUEST_LOG, block_number
@@ -77,7 +77,7 @@ from .models import (
 )
 from .notices.phrases import _skipped_end, more_cpus_clause, personal_route_pointer
 from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
-from .terms import block_size, gpu_line_refusal, queue_word, with_default_gpus
+from .terms import billing_cost, block_size, cost_line, cost_words, gpu_line_refusal, queue_word, with_default_gpus
 
 CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
 STATES = ("open", "paused", "aborting", "closed")
@@ -742,7 +742,7 @@ def _close_reservation(app: AppCtx, camp: dict[str, Any]) -> None:
     j = led.job(camp.get("job_id") or "")
     if j is not None and j.get("state") in ("reserved", "queued", "running"):
         led.update_job(j["id"], state="done", charged=float(j.get("worst_case") or 0.0), committed=0.0,
-                       meter_source="reservation", ended_at=_now())
+                       meter_source=meter.RESERVATION, ended_at=_now())
 
 
 def _refresh(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
@@ -893,6 +893,7 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
              f"plus {after}, each charged {last}")
     partition = uec.get("partition")
     account = uec.get("account") or None
+    line = cost_line(app, billing_cost(worst, unit, basis, shape), shape)   # the one writer (terms.cost_line)
     terms = CampaignTerms(
         facility=jobs.facility_key(app), scheduler=sched, account=account, partition=partition, nodes_per_block=1,
         max_blocks=spec.max_blocks, init_blocks=0, min_blocks=0, cores_per_node=size.cores,
@@ -901,7 +902,8 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
         unit=unit, min_charge_h=min_h, worst_case=worst, basis=basis, deadline=iso_utc(deadline) or "",
         binds=jobs.BINDS + (" Every pool block carries the deadline (Slurm --deadline)." if sched != "pbs" else
                             " PBS has no --deadline: a pool block's own walltime is its end."),
-        site_backstop=backstop or "none")
+        site_backstop=backstop or "none", max_charge=line.max_charge, charge_unit=line.charge_unit,
+        charge_basis=line.charge_basis)
     shown = getattr(app.facility, "dispatch_uec", lambda d: d)(dict(uec))
     return _Plan(spec, uec, terms, float(rate), min_h, idle, workers, account, partition, deadline, unit=unit,
                  shown=shown)
@@ -1169,6 +1171,7 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
              "cannot read or end this pool's blocks — a drain stops admission and each block ends by itself; "
              + _drain_words(fit.drain_s) + ". " + personal_route_pointer(app))
     account = fit.runtime.get("account") or None
+    line = cost_line(app, billing_cost(worst, unit, basis, shape), shape)   # the one writer (terms.cost_line)
     terms = CampaignTerms(
         facility=jobs.facility_key(app), scheduler=fit.scheduler, account=account, partition=partition,
         nodes_per_block=1, max_blocks=spec.max_blocks, init_blocks=0, min_blocks=0, cores_per_node=size.cores,
@@ -1176,7 +1179,8 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
         usable_cpus=fit.usable_cpus, walltime=spec.walltime, task_walltime_s=spec.task_walltime_s,
         drain_period_s=fit.drain_s,
         row_walltime_check=fit.drain_s == 0, max_idletime_s=fit.idle_s, rate=rate, unit=unit, min_charge_h=min_h,
-        worst_case=worst, basis=basis, deadline=iso_utc(deadline) or "", binds=binds, site_backstop=backstop or "none")
+        worst_case=worst, basis=basis, deadline=iso_utc(deadline) or "", binds=binds, site_backstop=backstop or "none",
+        max_charge=line.max_charge, charge_unit=line.charge_unit, charge_basis=line.charge_basis)
     return _Plan(spec, fit.runtime, terms, rate, min_h, fit.idle_s, fit.workers, account, partition, deadline,
                  unit=unit, shown=fit.wire, facility=True)
 
@@ -1421,7 +1425,8 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                                   p.words
                                   + f"This campaign needs the user's yes to a budget envelope first — nothing was "
                                   f"opened or started. The pool: {plan.terms.basis} = at most "
-                                  f"{jobs.fig_up(plan.terms.worst_case)} {plan.unit}; init_blocks 0 (no block starts "
+                                  f"{jobs.fig_up(plan.terms.worst_case)} {plan.unit}"
+                                  f"{cost_words(plan.terms, plan.unit)}; init_blocks 0 (no block starts "
                                   f"before a row is admitted), min_blocks 0, up to {spec.max_blocks} block(s) of "
                                   f"{spec.walltime}; {_pool_life(app, plan)}. It would send {_shown(plan.shown)}, "
                                   f"and {_token_words(plan)} on the yes. The envelope: a cap of {jobs.fig_up(p.cap)} "
@@ -1609,7 +1614,8 @@ async def _record_open(app: AppCtx, e: dict[str, Any], plan: _Plan, cid: str, to
                           user_endpoint_config=dict(wire), notice=(
         f"{cid} is open in envelope {e['id']} with NO block started: its pool's first block starts with the first row "
         f"admitted. Its own user endpoint, up to {plan.spec.max_blocks} block(s) of {plan.spec.walltime} "
-        f"({terms.basis}: at most {jobs.fig_up(terms.worst_case)} {plan.unit}); {_pool_life(app, plan)}. "
+        f"({terms.basis}: at most {jobs.fig_up(terms.worst_case)} {plan.unit}{cost_words(terms, plan.unit)}); "
+        f"{_pool_life(app, plan)}. "
         f"Send rows with run_batch(command, rows, "
         f"task_walltime_s ≤ {plan.spec.task_walltime_s:g}, campaign_id='{cid}'); follow it with status('{cid}'); "
         f"{ends}."))

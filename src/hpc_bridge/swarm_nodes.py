@@ -734,11 +734,12 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
                      clock_node_hours=_r6(bill.clock) if coord else None,
                      accounting_node_hours=_r6(bill.reading) if coord else None,
                      accounting_read_at=bill.read_at if coord else None,
-                     dead_man_minutes=t.dead_man_minutes, deadline_at=deadline)
+                     dead_man_minutes=t.dead_man_minutes, deadline_at=deadline,
+                     billed_basis=bill.basis if coord else None)  # type: ignore[arg-type]
     phase = {"requested": "waiting", "open": "open", "closing": "draining", "closed": "closed"}[row["state"]]
     queued = _queued_words(row, job, t, deadline)
     return BatchStatus(kind="swarm", phase=phase, swarm=sw,  # type: ignore[arg-type]
-                       envelope=jobs.envelope_info(app, env) if env else None, notice=(
+                       envelope=jobs.envelope_info(app, env, now=_now()) if env else None, notice=(
                            f"Swarm {swarm_id}: {row['state']}; {len(nodes)} node(s) shown, "
                            + _bill_words(bill, job, env)
                            + queued
@@ -757,41 +758,42 @@ class Bill(NamedTuple):
     """What a swarm's job has billed, in node-hours (`_bill`): `total` (never below what it has run; None: not known
     yet), and the two figures it comes from, each with its source — `clock` (its nodes × the time since the
     scheduler's start, to its walltime, at least the queue's minimum: None before a start was read, or once it ended)
-    and `reading` (the scheduler's accounting as the meter last read it, `read_at`: None before it was read)."""
+    and `reading` (the scheduler's accounting as the meter last read it, `read_at`: None before it was read) — and
+    `basis`, which of them `total` is (meter.billed's: scheduler, clock or worst_case), and `units`: `total` in its
+    job's own unit, the figure its envelope's `spent` counts (None: not known, or the job's `charged`)."""
 
     total: float | None
     clock: float | None = None
     reading: float | None = None
     read_at: float | None = None
+    basis: str = meter.SCHEDULER
+    units: float | None = None
 
 
 def _bill(row: dict[str, Any], job: dict[str, Any] | None, nodes: int) -> Bill:
-    """What the swarm's job has billed, in node-hours, never below what it has run. Ended: its meter's reading (its
-    charge at its rate, per node). Live: the larger of the meter's last reading (`_meter`, each of the loop's looks: a
-    look behind, and PBS's own count lags) and its nodes × the time since its start — to its walltime (it is never
-    requeued), at least the queue's minimum (`meter.billed_s`). 0 while nothing of it can have run. None ("not known
-    yet", never 0) when it may have run and nothing says how long (`_unknown_why`). Both figures are kept, so the
+    """What the swarm's job has billed, in node-hours: its envelope's ONE figure for it (`meter.billed`, the figure its
+    envelope's `spent` counts in its unit: `jobs.row_billed`), at its nodes over its rate. Ended: its meter's reading
+    — None ("not known yet", never 0) until its end is read (`_unknown_why`). Live: the larger of the meter's last
+    reading (`_meter`, each of the loop's looks: a look behind, and PBS's own count lags) and its nodes × the time
+    since its start — to its walltime (it is never requeued), at least the queue's minimum (`meter.billed_s`). 0 while
+    nothing of it can have run; None when it may have run and nothing says how long. Both figures are kept, so the
     answer can name each with its source (S2 of the Aurora scale scenarios: 0.371 by the clock beside the envelope's
     0.1489, unexplained)."""
-    from .config import _parse_hhmmss
-
     if job is None:
         return Bill(0.0)
     rate = float(job.get("rate") or 0.0)
-    reading = (nodes * float(job.get("charged") or 0.0) / rate
-               if (job.get("meter_source") or "none") in ("qstat", "sacct") and rate > 0 else None)
-    read_at = float(job["metered_at"]) if reading is not None and job.get("metered_at") else None
-    if job.get("ended_at"):   # its end read (nothing more committed), or not known
-        done = reading is not None and float(job.get("committed") or 0.0) <= 1e-9
-        return Bill(reading if done else None, None, reading, read_at)
-    start, now = row.get("started_at"), _now()
-    if start is not None and now >= float(start):
-        ran = now - float(start)
-        if limit := _parse_hhmmss(_terms(row).walltime):
-            ran = min(ran, float(limit))
-        clock = nodes * meter.billed_s(ran, job.get("min_charge_h")) / 3600.0
-        return Bill(max(clock, reading or 0.0), clock, reading, read_at)
-    return Bill(reading if reading is not None else (None if start is not None else 0.0), None, reading, read_at)
+    b = meter.billed(job, _now(), start=row.get("started_at"), start_read=True)
+
+    def nh(v: float | None) -> float | None:   # the job's unit at its rate, to node-hours on its nodes
+        return nodes * v / rate if v is not None and rate > 0 else None
+
+    reading = nh(b.reading)
+    read_at = b.read_at if reading is not None else None
+    if job.get("state") not in jobs.JOB_LIVE:   # its end read (nothing more committed), or not known
+        return Bill(nh(b.amount) if b.final else None, None, reading, read_at, b.basis, b.amount)
+    if b.amount == 0.0 and b.reading is None:   # nothing of it can have run
+        return Bill(0.0, None, None, None, b.basis, 0.0)
+    return Bill(nh(b.amount), nh(b.clock), reading, read_at, b.basis, b.amount)
 
 
 def _clock_time(t: float) -> str:
@@ -800,12 +802,13 @@ def _clock_time(t: float) -> str:
 
 def _bill_words(bill: Bill, job: dict[str, Any] | None, env: dict[str, Any] | None) -> str:
     """The bill as the notice says it: one figure and its source, or both with theirs — never two unexplained
-    numbers. The scheduler's accounting is the figure the envelope's `spent` shows (in its own unit)."""
+    numbers. The billed figure (the larger, while the job runs) is the one its envelope's `spent` counts, in its own
+    unit (`jobs.row_billed`: one figure for both)."""
     if bill.total is None:
         return f"node-hours billed: not known yet ({_unknown_why(job)})."
     unit = str((env or {}).get("unit") or jobs.NODE_HOURS)
-    spent = "its envelope's `spent`" + ("" if unit == jobs.NODE_HOURS else
-                                         f": {jobs.fig(float((job or {}).get('charged') or 0.0))} {unit}")
+    units = bill.units if bill.units is not None else float((job or {}).get("charged") or 0.0)
+    spent = "its envelope's `spent`" + ("" if unit == jobs.NODE_HOURS else f": {jobs.fig(units)} {unit}")
     at = _clock_time(bill.read_at) if bill.read_at is not None else None
     when = f", read {at}," if at else ""
     if bill.clock is None:
@@ -816,11 +819,11 @@ def _bill_words(bill: Bill, job: dict[str, Any] | None, env: dict[str, Any] | No
     clock = (f"{bill.clock:.3g} node-hours billed by its own clock since the job started (its nodes × the time since "
              "the scheduler's start)")
     if bill.reading is None:
-        return f"{clock}; the scheduler's accounting has not read it yet."
+        return f"{clock}, {spent}; the scheduler's accounting has not read it yet."
     if abs(bill.clock - bill.reading) < 0.0005:
         return f"{clock}; the scheduler's accounting{when} says the same ({spent})."
-    return (f"{clock}; the scheduler's accounting{when} says {bill.reading:.3g} so far ({spent}): it updates later, "
-            "the two agree once the job ends, and the billed figure is the larger.")
+    return (f"{clock}; the scheduler's accounting{when} says {bill.reading:.3g} so far: it updates later, the two "
+            f"agree once the job ends, and the billed figure is the larger ({spent}).")
 
 
 def _queued_words(row: dict[str, Any], job: dict[str, Any] | None, t: SwarmTerms, deadline: float | None) -> str:

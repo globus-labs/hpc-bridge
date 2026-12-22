@@ -3,8 +3,9 @@ holds and what it may cost (`BlockTerms`), whether a size request is refused, an
 The notices say these; this module only works them out."""
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Mapping
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from . import config, queues, resources
 from .config import _parse_hhmmss
@@ -125,18 +126,10 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         secs = size.walltime_s
         walltime = _hhmmss(secs) if secs else None
         walltime_source = "default" if secs else None   # the facility's own line (walltime= is refused over it)
-    # the most it can bill runs past the walltime by the charge allowance (a facility may bill a job past it)
+    # the most it can bill runs past the walltime by the charge allowance (a facility may bill a job past it), in the
+    # allocation's own unit where the registry states one (`cost_line`, the one writer every terms model shares)
     billed = resources.bill_bound_s(secs) if secs > 0 else 0
-    cost = resources.charge(size, shape, billed) if nodes is not None else None
-    # the cost in the allocation's own unit where the registry states one for this partition's kind (Delta's GPU-hours,
-    # billing ÷ 1000); else billing units — or, on a facility stating no allocation units, the allocation listing's
-    # unit (Anvil's SU, which a billing unit is there). So a registry unit's name on a charge always means the terms
-    # converted it (the live runner reads its factor so), never a listing's label on a raw figure.
-    units = getattr(app.facility, "allocation_units", None)
-    charge_unit = (getattr(app, "charge_unit", None) if units is None else None) or resources.BILLING_UNITS
-    name = units.unit_for(shape) if cost is not None and units is not None else None
-    if cost is not None and units is not None and name:
-        cost, charge_unit = resources.in_units(cost, name, units.billing_per_unit), name
+    line = cost_line(app, resources.charge(size, shape, billed) if nodes is not None else None, shape)
     size_source: SizeSource
     if size.proposed:   # its cores are hpc-bridge's proposal, whatever else this call named (the node count)
         size_source = "proposed"
@@ -167,10 +160,66 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         cores_asked=size.cores_asked, memory_share_mb=resources.enforced_share_mb(shape),
         memory_share_known=not resources.share_unknown(shape),
         size_why=_size_why(size, app),
-        max_charge=cost[0] if cost else None, charge_basis=cost[1] if cost else None,
-        charge_unit=charge_unit if cost else None,
+        max_charge=line.max_charge, charge_basis=line.charge_basis, charge_unit=line.charge_unit,
         quick_partition=quick_partition(app, queue),
     )
+
+
+class CostLine(NamedTuple):
+    """THE cost line of every terms model — BlockTerms, JobTerms, CampaignTerms and SwarmTerms (`cost_line`): the most
+    it can be charged, `max_charge` in `charge_unit` and how that is reached (`charge_basis`) — all None where the
+    partition's charge weights are not known: nothing here is in the scheduler's billing to convert."""
+
+    max_charge: float | None = None
+    charge_unit: str | None = None
+    charge_basis: str | None = None
+
+
+def cost_line(app: AppCtx, cost: tuple[float, str] | None, shape: PartitionShape | None) -> CostLine:
+    """`cost` — the most a block, a job, a campaign's pool or a swarm can bill in Slurm's billing units, and how that
+    is reached (resources.charge; a job's, pool's or swarm's worst case and basis: `billing_cost`) — as every terms
+    model states it (step 3 of the one spend system, vault `Planned/One spend system.md` §6; the user's D3): in the
+    allocation's own unit where the registry states one for the partition's kind (AllocationUnits: Delta's GPU-hours,
+    billing ÷ 1000, rounded up to the cent, its billing said in the basis); else billing units — or, on a facility
+    stating no allocation units, the allocation listing's unit (Anvil's SU, which a billing unit is there). So a
+    registry unit's name on a charge always means the terms converted it (the live runner reads its factor so), never a
+    listing's label on a raw figure. None: an empty line."""
+    if cost is None:
+        return CostLine()
+    units = getattr(app.facility, "allocation_units", None)
+    charge_unit = (getattr(app, "charge_unit", None) if units is None else None) or resources.BILLING_UNITS
+    name = units.unit_for(shape) if units is not None else None
+    if units is not None and name:
+        cost, charge_unit = resources.in_units(cost, name, units.billing_per_unit), name
+    return CostLine(cost[0], charge_unit, cost[1])
+
+
+def billing_cost(worst: float, unit: str, basis: str, shape: PartitionShape | None) -> tuple[float, str] | None:
+    """A job's, a campaign pool's or a swarm's worst case as `cost_line` reads it: (`worst`, `basis`) where it is in
+    the scheduler's billing units on a partition whose charge weights are known — as a block's cost is
+    (resources.charge) — else None (node-hours on a PBS queue with no weights: already the allocation's unit; Slurm's
+    default billing of a partition whose weights are not known: no unit to convert it to)."""
+    if unit != resources.BILLING_UNITS or shape is None or not shape.billing:
+        return None
+    return float(worst), basis
+
+
+# how a basis converted to an allocation's own unit ends (resources.in_units): "= 525 billing units, 1000 per GPU-hour"
+_CONVERTED = re.compile(r" = (\S+ billing units, \S+ per .+)$")
+
+
+def cost_words(t: Any, unit: str) -> str:
+    """Terms `t`'s cost line (`max_charge`, `charge_unit`, `charge_basis`: any terms model) as a proposal says it beside
+    its worst case in `unit`, where it says more: " (= 0.53 GPU-hours, the allocation's own unit: 525 billing units,
+    1000 per GPU-hour)", or " (= 4.2 SU, as the facility's allocation listing counts it)" — "" where the line is empty
+    or in `unit` itself."""
+    charge, name = getattr(t, "max_charge", None), getattr(t, "charge_unit", None)
+    basis = getattr(t, "charge_basis", None)
+    if charge is None or not name or name == unit:
+        return ""
+    if (m := _CONVERTED.search(str(basis or ""))) is not None:
+        return f" (= {charge:g} {name}, the allocation's own unit: {m.group(1)})"
+    return f" (= {charge:g} {name}, as the facility's allocation listing counts it)"
 
 
 def quick_partition(app: AppCtx, queue: str | None) -> str | None:
