@@ -7,7 +7,7 @@ the samplers (`srun --overlap`). Free: no Globus, no facility, no hpc-bridge ser
 What it drives, as the product does but without a server: the node program's install exactly as hpc-bridge writes it
 (`node_install.install_cmd`, run as a pool user on the login node: the shipped counterpart.py, its venv, counterpart.json
 with `telemetry_s`); Academy's own exchange server (no auth), run on the login node from that venv; the record's mailbox;
-and a 2-node whole-node job whose script is `jobs.job_script`'s, its steward placed (`steward=<the mailbox>`), submitted
+and a 2-node whole-node job whose script is `sched_jobs.job_script`'s, its steward placed (`steward=<the mailbox>`), submitted
 with sbatch / qsub as that user. Each case reads every node's processes (`ps`, never `pgrep -f`, which matches itself)
 until each node has its sampler, checks the job's other node samples into the mailbox naming the job's steward, ends the
 job its way, and then reads every node again: no `--role sampler` process may be left.
@@ -40,7 +40,7 @@ import time
 import uuid
 from types import SimpleNamespace
 
-from hpc_bridge import jobs, node_install
+from hpc_bridge import node_install, sched_jobs
 
 USER = "hpcbridge-test-07"
 HOME = f"/home/{USER}"
@@ -189,14 +189,14 @@ class Cell:
         app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler=self.sched,
                                                                                scheduler_options=None)),
                               scratch_root=CELL)
-        spec = jobs.Spec(command=command, session_id="default", account=None,
-                         partition="workq" if self.sched == "pbs" else "main", nodes=2, whole_node=True, cores=4,
-                         memory_gb=None, gpus=None, walltime_s=walltime_s, tasks=1, throttle=None, array=None,
-                         depends=[], rate=2.0, per_task=2.0, worst_case=2.0, basis="", min_charge_h=None, shape=None)
-        text = jobs.job_script(app, job_id=job_id, envelope_id="env-0123456789ab", spec=spec,
-                               deadline=time.time() + 86400, steward=self.box, steward_host=True)
+        spec = sched_jobs.Spec(command=command, session_id="default", account=None,
+                               partition="workq" if self.sched == "pbs" else "main", nodes=2, whole_node=True, cores=4,
+                               memory_gb=None, gpus=None, walltime_s=walltime_s, tasks=1, throttle=None, array=None,
+                               depends=[], rate=2.0, per_task=2.0, worst_case=2.0, basis="", min_charge_h=None, shape=None)
+        text = sched_jobs.job_script(app, job_id=job_id, envelope_id="env-0123456789ab", spec=spec,
+                                     deadline=time.time() + 86400, steward=self.box, steward_host=True)
         # the deadline, in the cluster's local time (UTC here), as write_job_script says it
-        return text.replace(jobs.DEADLINE_MARK, time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 86400)))
+        return text.replace(sched_jobs.DEADLINE_MARK, time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 86400)))
 
     def submit(self, job_id: str, text: str) -> str:
         d = f"{CELL}/jobs/{job_id}"

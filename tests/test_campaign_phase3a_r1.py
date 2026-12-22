@@ -108,14 +108,14 @@ async def test_admission_refuses_while_the_envelope_is_not_open(world):
 # ---- 2 and 9. a yes opens only at a figure an answer showed -----------------------------------------------------------
 
 async def test_a_yes_after_what_is_held_grew_is_proposed_again(world, monkeypatch):
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
     held: list[dict] = []
 
     async def fake_held(app, accts, exclude, horizon, wait_s=0):
         return True, list(held), ""
 
-    monkeypatch.setattr(jobs, "_held_now", fake_held)
+    monkeypatch.setattr(governance, "_held_now", fake_held)
     ask = await _open(world.app)
     held.append({"native_id": "999", "name": "x", "state": "RUNNING", "charged": 0.0, "committed": 150.0})
     yes = await _open(world.app, confirm_spend=True)

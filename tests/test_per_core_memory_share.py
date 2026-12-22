@@ -178,17 +178,17 @@ async def test_r1_a_derived_block_of_default_memory_rows_crossing_the_share_by_i
 # =====================================================================================================================
 
 def test_r1_a_jobs_request_asks_for_the_raised_cores_and_its_rate_counts_them():
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     app = _app(walltime="00:15:00")
-    spec = jobs.spec_of(app, command="true", session_id="default", account=None, partition="shared", nodes=None,
-                        cores=8, memory_gb=15.5, gpus=None, whole_node=None, walltime="00:15:00", array=None,
-                        depends_on=None)
+    spec = sched_jobs.spec_of(app, command="true", session_id="default", account=None, partition="shared", nodes=None,
+                              cores=8, memory_gb=15.5, gpus=None, whole_node=None, walltime="00:15:00", array=None,
+                              depends_on=None)
     assert spec.cores == 9 and spec.rate == 9.0, spec
     assert "15.5 GB needs 9 cores' memory share" in spec.basis, spec.basis
-    script = jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
+    script = sched_jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
     assert "#SBATCH --cpus-per-task=9" in script and "#SBATCH --mem=15872M" in script, script[:600]
-    terms = jobs.terms_of(app, spec, deadline=time.time() + 600, backstop=None)
+    terms = sched_jobs.terms_of(app, spec, deadline=time.time() + 600, backstop=None)
     assert terms.cores_per_node == 9
 
 
@@ -574,17 +574,17 @@ def test_review2_derive_block_checks_maxcpuspernode_beside_a_qos_cap():
 
 @pytest.mark.parametrize("cap", [{"max_cores_per_node": 8}, {"max_cores_per_job": 8}])
 def test_review2_a_jobs_raised_cores_meet_every_cap(cap):
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel, sched_jobs
 
     app = _app(partitions=(SHARED.model_copy(update=cap),))
-    with pytest.raises(jobs.JobRefusal) as exc:
-        jobs.spec_of(app, command="true", session_id="default", account=None, partition="shared", nodes=None,
-                     cores=8, memory_gb=15.5, gpus=None, whole_node=None, walltime="00:15:00", array=None,
-                     depends_on=None)
+    with pytest.raises(sched_channel.JobRefusal) as exc:
+        sched_jobs.spec_of(app, command="true", session_id="default", account=None, partition="shared", nodes=None,
+                           cores=8, memory_gb=15.5, gpus=None, whole_node=None, walltime="00:15:00", array=None,
+                           depends_on=None)
     msg = str(exc.value)
     assert "9" in msg and ("MaxCPUsPerNode" in msg or "per job" in msg) and "less memory" in msg, msg
     # and the unraised count meets them too (it had checked a node's cores only)
-    with pytest.raises(jobs.JobRefusal):
-        jobs.spec_of(app, command="true", session_id="default", account=None, partition="shared", nodes=None,
-                     cores=9, memory_gb=None, gpus=None, whole_node=None, walltime="00:15:00", array=None,
-                     depends_on=None)
+    with pytest.raises(sched_channel.JobRefusal):
+        sched_jobs.spec_of(app, command="true", session_id="default", account=None, partition="shared", nodes=None,
+                           cores=9, memory_gb=None, gpus=None, whole_node=None, walltime="00:15:00", array=None,
+                           depends_on=None)

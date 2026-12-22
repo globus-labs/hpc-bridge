@@ -74,7 +74,7 @@ async def test_the_ceiling_counts_a_hand_submits_jobs_before_any_later_tick(worl
     """BEFORE: ledger.ceiling_share read the envelope row's spent / committed, written only by a tick; the hand submit's
     adoption ticks BEFORE it reserves, so an envelope of cap 10 holding 44 still counted 10 against a ceiling of 60,
     and an envelope of 20 elsewhere was admitted (64 > 60). AFTER: its holds, read from its jobs."""
-    from hpc_bridge import batch, jobs, server
+    from hpc_bridge import batch, governance, sched_channel, server
     from hpc_bridge.ledger import EnvelopeCeiling
 
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "60")
@@ -83,12 +83,12 @@ async def test_the_ceiling_counts_a_hand_submits_jobs_before_any_later_tick(worl
     # 10 h × 4 = 40, and 4 × the 3 min a facility may bill past the walltime: 40.2
     script = _hand_script(world, "#!/bin/bash\n#SBATCH -t 10:00:00\n#SBATCH -p main\nsleep 300\n")
     await server._run_shell(world.app, f"sbatch {script}", shape="login", agent_call=True, confirm_spend=True)
-    held = jobs.envelope_info(world.app, world.app.ledger.envelope(eid))
+    held = governance.envelope_info(world.app, world.app.ledger.envelope(eid))
     assert held.committed + held.spent == pytest.approx(44.4), held                  # 4.2 + 40.2
-    assert jobs._over_ceiling(world.app, [""], "billing units", 20.0) is not None    # 44.4 + 20 > 60
-    assert jobs._over_ceiling(world.app, [""], "billing units", 15.6) is None        # 44.4 + 15.6 = 60
+    assert governance._over_ceiling(world.app, [""], "billing units", 20.0) is not None    # 44.4 + 20 > 60
+    assert governance._over_ceiling(world.app, [""], "billing units", 15.6) is None        # 44.4 + 15.6 = 60
     with pytest.raises(EnvelopeCeiling):   # the transaction's own check: the same count
-        world.app.ledger.add_envelope("env-0000000000aa", facility=jobs.facility_key(world.app), account=None,
+        world.app.ledger.add_envelope("env-0000000000aa", facility=sched_channel.facility_key(world.app), account=None,
                                       unit="billing units", cap=20.0, deadline=time.time() + 3600,
                                       approved_by="another", owner=batch.owner_of(world.app), ceiling=60.0)
 
@@ -99,10 +99,10 @@ async def test_a_campaign_yes_while_the_login_channel_is_busy_answers_busy_and_k
     """BEFORE: the deadline's local-time read ran before the first reading and did not wait for the channel, so the
     yes answered refused / invalid ("could not say the deadline in its own local time"). AFTER: busy, naming the
     channel, the envelope open with the yes on it; the same call admits once the channel frees."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
     from tests.test_campaign_phase3a import _open
 
-    monkeypatch.setattr(jobs, "LOGIN_BUSY_WAIT_S", 0.3, raising=False)
+    monkeypatch.setattr(sched_channel, "LOGIN_BUSY_WAIT_S", 0.3, raising=False)
     ask = await _open(camp.app)
     assert ask.phase == "needs_confirmation", ask
     fut = _internal_command_still_running(camp.app)
@@ -118,16 +118,16 @@ async def test_a_campaign_yes_while_the_login_channel_is_busy_answers_busy_and_k
 async def test_a_campaign_whose_deadline_the_login_node_did_not_say_answers_busy(camp, monkeypatch):
     """The local-time read failing with the channel free (the login node did not answer it just now) is transient
     too: busy, `deadline_unread`, the yes kept — the same call opens once it is said."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
     from tests.test_campaign_phase3a import _open
 
-    real = jobs.local_time_sh
-    monkeypatch.setattr(jobs, "local_time_sh", lambda t: "__dl=")
+    real = sched_channel.local_time_sh
+    monkeypatch.setattr(sched_channel, "local_time_sh", lambda t: "__dl=")
     await _open(camp.app)
     yes = await _open(camp.app, confirm_spend=True)
     assert yes.phase == "busy" and yes.reason == "deadline_unread", yes
     assert "local time" in (yes.notice or "") and "no new yes is needed" in (yes.notice or ""), yes.notice
-    monkeypatch.setattr(jobs, "local_time_sh", real)
+    monkeypatch.setattr(sched_channel, "local_time_sh", real)
     again = await _open(camp.app, confirm_spend=True)
     assert again.phase == "open", again
 
@@ -136,10 +136,10 @@ async def test_a_jobs_script_write_waits_for_a_busy_channel_and_answers_busy(wor
     """A later job of a metered envelope: the reading may fail as busy (it has been read before, so it goes on), and
     the script's write then met the held channel — BEFORE refused ("job.sh could not be written"); AFTER busy, its
     reservation released, and the same call admits once the channel frees."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
     await _confirmed(world.app, command="sleep 60", envelope={"cap": 100})
-    monkeypatch.setattr(jobs, "LOGIN_BUSY_WAIT_S", 0.3, raising=False)
+    monkeypatch.setattr(sched_channel, "LOGIN_BUSY_WAIT_S", 0.3, raising=False)
     fut = _internal_command_still_running(world.app)
     out = await _submit(world.app, command="sleep 61")
     assert out.phase == "busy" and out.reason == "login_channel_busy", out

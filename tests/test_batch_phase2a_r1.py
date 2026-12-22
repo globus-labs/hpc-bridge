@@ -74,12 +74,12 @@ async def test_A1_squeue_after_a_hand_sbatch_does_not_cancel_an_unrelated_job(wo
 def test_A1_a_receipt_is_read_only_from_the_submit_calls_own_output_and_never_a_number_or_an_address():
     """The receipts come from the shim's mark file (what the REAL sbatch/qsub printed, per call), never the command's
     stdout; and a PBS receipt is `<seq>[[]].<server>` — never `3.14` or `10.0.0.1`."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
-    assert jobs._receipts_in("pbs", "3.14\n10.0.0.1\n42\n") == []
-    assert jobs._receipts_in("pbs", "1001.pbsserver\n1002[].polaris-pbs-01.hsn\n") == ["1001.pbsserver",
+    assert sched_jobs._receipts_in("pbs", "3.14\n10.0.0.1\n42\n") == []
+    assert sched_jobs._receipts_in("pbs", "1001.pbsserver\n1002[].polaris-pbs-01.hsn\n") == ["1001.pbsserver",
                                                                                      "1002[].polaris-pbs-01.hsn"]
-    assert jobs._receipts_in("slurm", "4242\nSubmitted batch job 17\n4243;cluster\n") == ["4242", "17", "4243"]
+    assert sched_jobs._receipts_in("slurm", "4242\nSubmitted batch job 17\n4243;cluster\n") == ["4242", "17", "4243"]
 
 
 # A2: a receipt captured by $(…): the job is adopted all the same (by the snapshot diff, never by the receipt)
@@ -226,20 +226,20 @@ async def test_A5_a_hand_pbs_array_is_reserved_for_every_task(pbs):
 
 
 def test_A5_a_stepped_slurm_array_counts_every_task():
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
     line = ("JobId=7 ArrayJobId=7 ArrayTaskId=0-98:2 JobName=x JobState=PENDING Reason=JobHeldUser "
             "TimeLimit=01:00:00 NumNodes=1 NumCPUs=4 TRES=cpu=4,node=1,billing=4")
-    r = jobs._slurm_request("7", line)
+    r = sched_channel._slurm_request("7", line)
     assert r is not None and r.tasks == 50, r
 
 
 def test_A5_slurm_23_req_tres_billing_is_read():
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
     line = ("JobId=8 JobName=x JobState=PENDING Reason=JobHeldUser TimeLimit=01:00:00 NumNodes=1 NumCPUs=4 "
             "ReqTRES=cpu=4,mem=16G,node=1,billing=64,gres/gpu=1 AllocTRES=(null)")
-    r = jobs._slurm_request("8", line)
+    r = sched_channel._slurm_request("8", line)
     assert r is not None and r.rate == pytest.approx(64.0), r
 
 
@@ -396,13 +396,13 @@ async def test_B3_the_first_job_of_a_new_envelope_counts_unledgered_jobs(world):
 
 
 def test_B4_scontrol_23_11_billing_is_read():
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
     line = ("JobId=7 JobName=hand UserId=u(1000) GroupId=u(1000) Priority=1 Account=hpcb QOS=normal "
             "JobState=PENDING Reason=JobHeldUser Dependency=(null) TimeLimit=01:00:00 Partition=gpu "
             "NumNodes=1-1 NumCPUs=1 NumTasks=1 CPUs/Task=1 ReqTRES=cpu=1,mem=4000M,node=1,billing=8,gres/gpu=2 "
             "AllocTRES=(null) Deadline=N/A")
-    r = jobs._slurm_request("7", line)
+    r = sched_channel._slurm_request("7", line)
     assert r is not None and r.rate == pytest.approx(8.0), r
 
 
@@ -415,18 +415,18 @@ async def test_B4_adopt_reserves_at_least_the_queues_minimum(world):
 
 
 async def test_B2_a_stop_is_not_down_while_a_job_it_raced_is_submitted(world, monkeypatch):
-    from hpc_bridge import jobs, server
+    from hpc_bridge import sched_jobs, server
 
     await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
     gate, entered = asyncio.Event(), asyncio.Event()
-    real = jobs.write_job_script
+    real = sched_jobs.write_job_script
 
     async def slow(app, job_id, text, **kw):
         entered.set()
         await gate.wait()
         return await real(app, job_id, text, **kw)
 
-    monkeypatch.setattr(jobs, "write_job_script", slow)
+    monkeypatch.setattr(sched_jobs, "write_job_script", slow)
     sub = asyncio.create_task(_submit(world.app, command="sleep 61"))
     await entered.wait()
     st = await server._stop_endpoint(world.app, jobs="cancel")
@@ -536,12 +536,12 @@ async def test_B8_cancelled_is_said_only_for_what_the_scheduler_cancelled(world)
 
 
 async def test_B8_an_unreadable_ledger_never_makes_a_stop_down(world, monkeypatch):
-    from hpc_bridge import jobs, server
+    from hpc_bridge import sched_jobs, server
 
     async def broken(app):
         raise OSError("database disk image is malformed")
 
-    monkeypatch.setattr(jobs, "billing_jobs", broken)
+    monkeypatch.setattr(sched_jobs, "billing_jobs", broken)
     st = await server._stop_endpoint(world.app)
     assert st.status != "down" and "ledger" in (st.notice or ""), st
 

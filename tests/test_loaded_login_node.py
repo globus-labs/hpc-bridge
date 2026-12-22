@@ -218,7 +218,7 @@ def test_the_login_check_notice_says_the_node_answers_slowly_when_the_wait_grew(
 
 from types import SimpleNamespace  # noqa: E402
 
-from hpc_bridge import jobs  # noqa: E402
+from hpc_bridge import governance, sched_channel, sched_jobs  # noqa: E402
 from hpc_bridge.models import ShellOutcome  # noqa: E402
 from tests.fake_sched import FakeSched  # noqa: E402
 from tests.test_batch_phase2a import WORKQ, _app, _confirmed  # noqa: E402
@@ -241,14 +241,14 @@ def slurm(tmp_path):
 def _login_answers(monkeypatch, answer, *, only=None):
     """hpc-bridge's login channel answers `answer` (a ShellOutcome) to every command — or only to those containing
     `only` — instead of running it: what a cold or busy login worker hands back."""
-    real = jobs._login
+    real = sched_channel._login
 
     async def fake(app, cmd):
         if only is None or only in cmd:
             return answer
         return await real(app, cmd)
 
-    monkeypatch.setattr(jobs, "_login", fake)
+    monkeypatch.setattr(sched_channel, "_login", fake)
 
 
 async def _queued_pbs(pbs):
@@ -259,7 +259,7 @@ async def _queued_pbs(pbs):
 async def test_a_cancel_the_cold_login_channel_never_ran_says_nothing_was_sent_and_how_to_end_it(pbs, monkeypatch):
     job, native = await _queued_pbs(pbs)
     _login_answers(monkeypatch, _COLD)
-    res = await jobs.cancel(pbs.app, job, "abort")
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     words = res.notice or ""
     assert res.status == "draining", res
     # (the channel named once: the follow-up PR's review round 2, item 7)
@@ -273,7 +273,7 @@ async def test_a_cancel_the_cold_login_channel_never_ran_says_nothing_was_sent_a
 async def test_on_slurm_the_same_answer_names_scancel(slurm, monkeypatch):
     out = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     _login_answers(monkeypatch, _COLD)
-    res = await jobs.cancel(slurm.app, out.job.job_id, "abort")
+    res = await sched_jobs.cancel(slurm.app, out.job.job_id, "abort")
     assert f"`scancel {out.job.native_id}`" in (res.notice or "") and "nothing was sent" in (res.notice or "")
 
 
@@ -281,7 +281,7 @@ async def test_a_cancel_still_running_past_its_wait_says_it_may_have_reached_the
     job, _native = await _queued_pbs(pbs)
     _login_answers(monkeypatch, ShellOutcome(phase="running", block_state="warm", task_id="login-7",
                                              notice="still running"), only="HPCB_CANCEL_END")
-    res = await jobs.cancel(pbs.app, job, "abort")
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     words = res.notice or ""
     assert "gave no answer to the cancel" in words and "may or may not have reached" in words, words
     assert "nothing was sent" not in words and "cut short" not in words, words
@@ -291,11 +291,11 @@ async def test_a_queued_pbs_job_qdeld_reads_cancelled_never_failed_and_the_cance
     """OpenPBS ends a queued job a qdel deletes as `F` with no Exit_status and no stime (the fake cluster's own image,
     2026-12-15): it was read FAILED — "had already ended (not cancelled)"."""
     job, native = await _queued_pbs(pbs)
-    res = await jobs.cancel(pbs.app, job, "abort")
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     words = res.notice or ""
     assert res.status == "down", res
     assert f"cancelled: {native}" in words and "had already ended" not in words, words
-    row = jobs._ledger(pbs.app).job(job)
+    row = governance._ledger(pbs.app).job(job)
     assert row["state"] == "cancelled" and row["sched_state"] == "CANCELLED", row
 
 
@@ -304,17 +304,17 @@ async def test_a_pbs_job_the_server_lists_no_more_after_the_qdel_has_ended(pbs):
     still current (no -x) no longer lists it: it has ended."""
     job, native = await _queued_pbs(pbs)
     pbs.sched.knob(no_history=True)
-    res = await jobs.cancel(pbs.app, job, "abort")
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     assert res.status == "down", res
     assert native in (res.notice or "") and "lists it no more" in (res.notice or ""), res.notice
-    row = jobs._ledger(pbs.app).job(job)
+    row = governance._ledger(pbs.app).job(job)
     assert row["state"] == "ended" and row["meter_source"] == "unlisted", row   # how it ended: not known (r1, I)
 
 
 async def test_on_slurm_a_job_squeue_lists_no_more_after_the_scancel_has_ended(slurm):
     out = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     slurm.sched.knob(hide_sacct=[out.job.native_id])          # slurmdbd has not recorded the cancel yet
-    res = await jobs.cancel(slurm.app, out.job.job_id, "abort")
+    res = await sched_jobs.cancel(slurm.app, out.job.job_id, "abort")
     assert res.status == "down" and "lists it no more" in (res.notice or ""), res
 
 
@@ -322,10 +322,10 @@ async def test_a_job_still_exiting_after_the_qdel_is_said_listed_and_one_unread_
     job, native = await _queued_pbs(pbs)
     pbs.sched.set(native.split(".")[0], state="RUNNING", elapsed=60, start_time=time.time() - 60)
     pbs.sched.knob(cancel_lag=5)                              # exiting (E) for a while after the qdel
-    res = await jobs.cancel(pbs.app, job, "abort")
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     assert res.status == "draining" and f"cancel sent, still listed by the scheduler: {native}" in (res.notice or "")
     pbs.sched.knob(qselect_fail=True)                         # the scheduler cannot be read after the next qdel
-    again = await jobs.cancel(pbs.app, job, "abort")
+    again = await sched_jobs.cancel(pbs.app, job, "abort")
     words = again.notice or ""
     assert again.status == "draining" and "still listed by the scheduler" not in words, words
     assert "not known" in words and native in words, words
@@ -335,7 +335,7 @@ async def test_a_job_still_exiting_after_the_qdel_is_said_listed_and_one_unread_
 
 def _metered_long_ago(app, job_id, seconds):
     """The job's (and its envelope's) last reading that worked as if made `seconds` ago."""
-    led = jobs._ledger(app)
+    led = governance._ledger(app)
     row = led.job(job_id)
     led.update_job(job_id, metered_at=time.time() - seconds)
     led.update_envelope(row["envelope_id"], metered_at=time.time() - seconds)
@@ -343,14 +343,14 @@ def _metered_long_ago(app, job_id, seconds):
 
 async def test_a_job_the_meter_cannot_read_names_qstat_on_pbs_and_says_how_old_the_view_is(pbs, monkeypatch):
     job, _native = await _queued_pbs(pbs)
-    await jobs.status(pbs.app, job)                           # read once
+    await sched_jobs.status(pbs.app, job)                           # read once
     _metered_long_ago(pbs.app, job, 3000)
     pbs.sched.knob(qselect_fail=True)                         # a reading that fails: the job is "missing" since
-    await jobs.status(pbs.app, job)
-    assert jobs._ledger(pbs.app).job(job)["meter_source"] == "missing"
+    await sched_jobs.status(pbs.app, job)
+    assert governance._ledger(pbs.app).job(job)["meter_source"] == "missing"
     pbs.sched.knob(qselect_fail=False)
     _login_answers(monkeypatch, _COLD)                        # and now the login channel is cold
-    st = await jobs.status(pbs.app, job)
+    st = await sched_jobs.status(pbs.app, job)
     words = st.notice or ""
     assert "sacct" not in words and "qstat" in words, words
     assert "this is the ledger's last view, last read 50 m ago" in words, words   # the last reading that WORKED
@@ -360,17 +360,17 @@ async def test_a_job_the_meter_cannot_read_names_qstat_on_pbs_and_says_how_old_t
 async def test_on_slurm_the_note_names_sacct(slurm):
     out = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     slurm.sched.knob(hide_sacct=[out.job.native_id], hide_squeue=[out.job.native_id])
-    st = await jobs.status(slurm.app, out.job.job_id)
+    st = await sched_jobs.status(slurm.app, out.job.job_id)
     assert "sacct did not list it" in (st.notice or "") and "qstat" not in (st.notice or "")
 
 
 async def test_an_envelope_the_meter_cannot_read_says_it_is_the_ledgers_last_view_and_how_old(pbs, monkeypatch):
     job, _native = await _queued_pbs(pbs)
-    await jobs.status(pbs.app, job)
+    await sched_jobs.status(pbs.app, job)
     _metered_long_ago(pbs.app, job, 2 * 3600 + 5 * 60)
     _login_answers(monkeypatch, _COLD)
-    env = jobs._ledger(pbs.app).job(job)["envelope_id"]
-    st = await jobs.status(pbs.app, env)
+    env = governance._ledger(pbs.app).job(job)["envelope_id"]
+    st = await sched_jobs.status(pbs.app, env)
     words = st.notice or ""
     assert "Not read just now" in words and "last read 2 h 5 m ago" in words, words
     assert "allocating" not in words, words
@@ -379,7 +379,7 @@ async def test_an_envelope_the_meter_cannot_read_says_it_is_the_ledgers_last_vie
 async def test_the_meters_error_never_relays_the_cold_login_shapes_allocating_words(pbs, monkeypatch):
     await _queued_pbs(pbs)
     _login_answers(monkeypatch, _COLD)
-    t = await jobs.tick(pbs.app)
+    t = await governance.tick(pbs.app)
     assert not t.ok and "allocating" not in t.error and "login channel is still starting" in t.error, t.error
 
 
@@ -389,21 +389,21 @@ async def test_a_job_that_fits_once_unread_jobs_are_read_is_busy_meter_unread_no
     read (nothing): busy, meter_unread — the yes kept, call again — never envelope_exhausted (a new spend question)."""
     first = await _confirmed(pbs.app, command="sleep 3600", partition="workq", walltime="02:00:00",
                              envelope={"cap": 10})
-    await jobs.status(pbs.app, first.job.job_id)               # read: queued, holding its 8
+    await sched_jobs.status(pbs.app, first.job.job_id)               # read: queued, holding its 8
     _login_answers(monkeypatch, _COLD)
     from hpc_bridge import server
 
     out = await server._submit_job(pbs.app, command="echo hi", partition="workq", walltime="01:00:00")
     assert out.phase == "busy" and out.reason == "meter_unread", (out.phase, out.reason, out.notice)
     assert "worst case" in (out.notice or "") and "no new yes" in (out.notice or ""), out.notice
-    env = jobs._ledger(pbs.app).envelope(first.envelope.envelope_id)
+    env = governance._ledger(pbs.app).envelope(first.envelope.envelope_id)
     assert env["state"] != "exhausted", env
 
 
 async def test_a_job_that_would_not_fit_even_then_is_envelope_exhausted(pbs, monkeypatch):
     first = await _confirmed(pbs.app, command="sleep 3600", partition="workq", walltime="02:00:00",
                              envelope={"cap": 10})
-    await jobs.status(pbs.app, first.job.job_id)
+    await sched_jobs.status(pbs.app, first.job.job_id)
     _login_answers(monkeypatch, _COLD)
     from hpc_bridge import server
 
@@ -414,7 +414,7 @@ async def test_a_job_that_would_not_fit_even_then_is_envelope_exhausted(pbs, mon
 async def test_a_job_refused_while_the_meter_reads_fine_is_envelope_exhausted(pbs):
     first = await _confirmed(pbs.app, command="sleep 3600", partition="workq", walltime="02:00:00",
                              envelope={"cap": 10})
-    await jobs.status(pbs.app, first.job.job_id)
+    await sched_jobs.status(pbs.app, first.job.job_id)
     from hpc_bridge import server
 
     out = await server._submit_job(pbs.app, command="echo hi", partition="workq", walltime="01:00:00")
@@ -682,7 +682,7 @@ async def test_a_cancel_the_cold_login_channel_cannot_run_goes_over_the_users_op
     job, native = await _queued_pbs(pbs)
     ssh = _users_ssh(pbs)
     _login_answers(monkeypatch, _COLD)
-    res = await jobs.cancel(pbs.app, job, "abort")
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     words = res.notice or ""
     assert res.status == "down" and f"cancelled: {native}" in words, words
     assert "The cancel was sent over an SSH connection already open to polaris.alcf.anl.gov" in words, words
@@ -694,7 +694,7 @@ async def test_with_no_open_connection_nothing_is_sent_and_the_answer_is_todays(
     job, _native = await _queued_pbs(pbs)
     ssh = _users_ssh(pbs, open_=False)
     _login_answers(monkeypatch, _COLD)
-    res = await jobs.cancel(pbs.app, job, "abort")
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     assert res.status == "draining" and "nothing was sent" in (res.notice or "") and ssh.scripts == []
     assert pbs.sched.calls("qdel") == []
 
@@ -703,7 +703,7 @@ async def test_the_meters_read_goes_over_the_open_connection_and_says_so(pbs, mo
     job, _native = await _queued_pbs(pbs)
     _users_ssh(pbs)
     _login_answers(monkeypatch, _COLD)
-    st = await jobs.status(pbs.app, job)
+    st = await sched_jobs.status(pbs.app, job)
     words = st.notice or ""
     assert "Not read just now" not in words, words
     assert "The scheduler was read over an SSH connection already open to polaris.alcf.anl.gov" in words, words
@@ -713,7 +713,7 @@ async def test_nothing_else_ever_goes_over_it(pbs, monkeypatch):
     """A cold login shape with the user's connection open: submit_job's write and qsub never go over it — only the
     meter's reads do; and an agent's run_shell on the login shape answers cold as before."""
     first = await _confirmed(pbs.app, command="sleep 60", partition="workq", envelope={"cap": 20})
-    await jobs.status(pbs.app, first.job.job_id)
+    await sched_jobs.status(pbs.app, first.job.job_id)
     ssh = _users_ssh(pbs)
     _login_answers(monkeypatch, _COLD)
     from hpc_bridge import server
@@ -736,8 +736,8 @@ async def test_a_stops_cancel_of_our_jobs_never_goes_over_it(pbs, monkeypatch):
     job, _native = await _queued_pbs(pbs)
     ssh = _users_ssh(pbs)
     _login_answers(monkeypatch, _COLD, only="HPCB_CANCEL_END")
-    rows = [jobs._ledger(pbs.app).job(job)]
-    out = await jobs.cancel_for_stop(pbs.app, rows)
+    rows = [governance._ledger(pbs.app).job(job)]
+    out = await sched_jobs.cancel_for_stop(pbs.app, rows)
     assert out.failed and not any("qdel" in c for c in ssh.scripts) and pbs.sched.calls("qdel") == []
 
 
@@ -752,12 +752,12 @@ async def test_r1_h_a_job_the_cancel_finds_gone_keeps_what_it_could_bill_never_d
     """A job never metered (its worst case is its hold) that the cancel's read lists no more, while the meter's read
     after the cancel gives no answer: it had dropped to a hold of 0 — an understated spend."""
     job, native = await _queued_pbs(pbs)
-    led = jobs._ledger(pbs.app)
+    led = governance._ledger(pbs.app)
     before = job_hold(led.job(job))
     pbs.sched.set(native.split(".")[0], state="COMPLETED", elapsed=1200, start_time=time.time() - 1300, exit_code=0)
     pbs.sched.knob(no_history=True)
     _login_answers(monkeypatch, _RUNNING, only="HPCB_METER_END")
-    await jobs.cancel(pbs.app, job, "abort")
+    await sched_jobs.cancel(pbs.app, job, "abort")
     row = led.job(job)
     assert before > 0 and job_hold(row) == pytest.approx(before), (before, job_hold(row), row)
 
@@ -770,13 +770,13 @@ async def test_r1_i_a_job_that_ended_by_itself_is_never_called_cancelled(slurm):
     slurm.sched.set(out.job.native_id.split(".")[0], state="COMPLETED", elapsed=60, start_time=time.time() - 70,
                     exit_code=0)
     slurm.sched.knob(hide_sacct=[out.job.native_id])
-    res = await jobs.cancel(slurm.app, out.job.job_id, "abort")
-    row = jobs._ledger(slurm.app).job(out.job.job_id)
+    res = await sched_jobs.cancel(slurm.app, out.job.job_id, "abort")
+    row = governance._ledger(slurm.app).job(out.job.job_id)
     assert row["state"] == "ended" and row["sched_state"] != "CANCELLED", row
     words = res.notice or ""
     assert res.status == "down" and "cancelled:" not in words, words
     assert "not known whether the cancel or the job itself ended it" in words, words
-    st = await jobs.status(slurm.app, out.job.job_id)
+    st = await sched_jobs.status(slurm.app, out.job.job_id)
     assert st.phase == "ended" and st.job.state == "ENDED", (st.phase, st.job.state)
 
 
@@ -820,11 +820,11 @@ async def test_r2_r1_a_check_unanswered_at_a_learnt_wait_halves_it_toward_the_ba
 async def test_r1_k_the_note_names_the_jobs_own_scheduler(pbs, monkeypatch):
     job, _native = await _queued_pbs(pbs)
     pbs.sched.knob(qselect_fail=True)
-    await jobs.status(pbs.app, job)                        # read and failed: "missing"
+    await sched_jobs.status(pbs.app, job)                        # read and failed: "missing"
     pbs.sched.knob(qselect_fail=False)
     pbs.app.facility.profile.scheduler = "slurm"           # the session bound to a Slurm facility since
     _login_answers(monkeypatch, _COLD)
-    st = await jobs.status(pbs.app, job)
+    st = await sched_jobs.status(pbs.app, job)
     assert "Until qstat lists it" in (st.notice or "") and "sacct" not in (st.notice or ""), st.notice
 
 
@@ -889,7 +889,7 @@ async def test_r1_b_a_cancel_the_login_channel_may_have_run_is_never_sent_again(
     job, _native = await _queued_pbs(pbs)
     ssh = _users_ssh(pbs)
     _login_answers(monkeypatch, _RUNNING)                    # the login channel's qdel is still running: it WAS sent
-    res = await jobs.cancel(pbs.app, job, "abort")
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     assert not any("qdel" in s for s in ssh.scripts), ssh.scripts
     assert "may or may not have reached the scheduler" in (res.notice or ""), res.notice
 
@@ -898,7 +898,7 @@ async def test_r1_b_nor_a_read_it_may_have_run(pbs, monkeypatch):
     job, _native = await _queued_pbs(pbs)
     ssh = _users_ssh(pbs)
     _login_answers(monkeypatch, ShellOutcome(phase="failed", block_state="warm", exit_code=124, notice="timed out"))
-    await jobs.status(pbs.app, job)
+    await sched_jobs.status(pbs.app, job)
     assert ssh.scripts == []
 
 
@@ -916,11 +916,11 @@ async def test_r1_c_a_rebind_during_the_login_wait_sends_nothing_anywhere_and_sa
         app.state.endpoint_id = "other-eid"
         return _COLD
 
-    monkeypatch.setattr(jobs, "_login", rebound)
-    res = await jobs.cancel(pbs.app, job, "abort")
+    monkeypatch.setattr(sched_channel, "_login", rebound)
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     assert other_sched.calls("qdel") == [] and other.over_open_master.scripts == [] and mine.scripts == []
     assert "the session moved to otherhpc" in (res.notice or ""), res.notice   # (the follow-up PR's one answer)
-    assert jobs._ledger(pbs.app).job(job)["state"] in ("queued", "held"), jobs._ledger(pbs.app).job(job)["state"]
+    assert governance._ledger(pbs.app).job(job)["state"] in ("queued", "held"), governance._ledger(pbs.app).job(job)["state"]
 
 
 async def test_r1_e_a_proposal_read_over_it_says_so(pbs, monkeypatch):
@@ -956,11 +956,11 @@ async def test_r1_e_a_stops_question_read_over_it_says_so(pbs, monkeypatch):
 
 async def test_r1_e_a_cancel_by_name_alone_says_its_qdel_went_over_it(pbs, monkeypatch):
     out = await _confirmed(pbs.app, command="sleep 60", partition="workq", envelope={"cap": 20})
-    led = jobs._ledger(pbs.app)
+    led = governance._ledger(pbs.app)
     led.update_job(out.job.job_id, native_id=None, state="submit_unknown")   # its submit's fate unknown: by name
     _users_ssh(pbs)
     _login_answers(monkeypatch, _COLD)
-    res = await jobs.cancel(pbs.app, out.job.job_id, "abort")
+    res = await sched_jobs.cancel(pbs.app, out.job.job_id, "abort")
     words = res.notice or ""
     assert "The cancel was sent over an SSH connection already open" in words, words
     # …and the main sentence says the cancel by name was sent — never "nothing was cancelled" (review round 3, T2)
@@ -987,14 +987,14 @@ def test_r2_s1_a_ride_goes_only_on_positive_evidence_that_nothing_was_sent():
            dispatch.failure_outcome(_TaskExecutionFailed("MaxResultSizeExceeded(12000000, 10485760)"), "warm"),
            ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="cut"),     # no end marker
            _RUNNING, ShellOutcome(phase="failed", block_state="warm", exit_code=124)]
-    assert all(jobs._sent_nothing(o) for o in [*never, marked])
-    assert not any(jobs._sent_nothing(o) for o in may)
+    assert all(sched_channel._sent_nothing(o) for o in [*never, marked])
+    assert not any(sched_channel._sent_nothing(o) for o in may)
 
 
 async def test_r2_s1_a_cancel_whose_login_task_ran_before_its_stream_broke_is_never_sent_again(pbs, monkeypatch):
     job, native = await _queued_pbs(pbs)
     ssh = _users_ssh(pbs)
-    real = jobs._login
+    real = sched_channel._login
 
     async def ran_then_stream_broke(app, cmd):
         if "HPCB_CANCEL_END" in cmd:
@@ -1002,8 +1002,8 @@ async def test_r2_s1_a_cancel_whose_login_task_ran_before_its_stream_broke_is_ne
             return dispatch.failure_outcome(RuntimeError("SDK thread quit unexpectedly."), "warm")
         return await real(app, cmd)
 
-    monkeypatch.setattr(jobs, "_login", ran_then_stream_broke)
-    res = await jobs.cancel(pbs.app, job, "abort")
+    monkeypatch.setattr(sched_channel, "_login", ran_then_stream_broke)
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     assert not any("qdel" in s for s in ssh.scripts) and len(pbs.sched.calls("qdel")) == 1, pbs.sched.calls("qdel")
     assert native in (res.notice or "")
 
@@ -1016,11 +1016,11 @@ class _RanThenExpired(_UsersSsh):
 
 async def test_r2_s2_a_cancel_by_name_whose_ride_expired_says_it_may_have_reached_the_scheduler(pbs, monkeypatch):
     out = await _confirmed(pbs.app, command="sleep 60", partition="workq", envelope={"cap": 20})
-    jobs._ledger(pbs.app).update_job(out.job.job_id, native_id=None, state="submit_unknown")
+    governance._ledger(pbs.app).update_job(out.job.job_id, native_id=None, state="submit_unknown")
     pbs.app.facility.over_open_master = _RanThenExpired(pbs.sched, pbs.tmp)
     pbs.app.facility.cli = SimpleNamespace(target=_alias_t())
     _login_answers(monkeypatch, _COLD)
-    res = await jobs.cancel(pbs.app, out.job.job_id, "abort")
+    res = await sched_jobs.cancel(pbs.app, out.job.job_id, "abort")
     words = res.notice or ""
     assert "may or may not have reached the scheduler" in words and "nothing was cancelled" not in words, words
     assert (f"The cancel was tried over an SSH connection already open to {_ALIAS}" in words
@@ -1045,12 +1045,12 @@ async def test_r2_s5_a_ride_is_said_by_what_came_of_it_never_sent_beside_not_bac
     job, _native = await _queued_pbs(pbs)
     pbs.app.facility.over_open_master = _ClosedBeforeRun(pbs.sched, pbs.tmp)
     _login_answers(monkeypatch, _COLD)
-    res = await jobs.cancel(pbs.app, job, "abort")
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     words = res.notice or ""
     assert "nothing was sent" in words and "could not go over an SSH connection already open" in words, words
     assert "may or may not" not in words and "was sent over" not in words, words
     pbs.app.facility.over_open_master = _RanNoMarker(pbs.sched, pbs.tmp)
-    again = await jobs.cancel(pbs.app, job, "abort")
+    again = await sched_jobs.cancel(pbs.app, job, "abort")
     words = again.notice or ""
     assert "may or may not have reached the scheduler" in words and "did not come back (exit 1" in words, words
     assert not ("was sent over" in words and "did not come back" in words), words
@@ -1069,12 +1069,12 @@ async def test_r2_s3_held_now_reads_its_facility_before_its_busy_wait(pbs, monke
         app.facility, app.machine = other, "otherhpc"         # connect_facility(B) lands while the read waits its turn
         app.state.endpoint_id = "other-eid"
 
-    monkeypatch.setattr(jobs, "_login_free", busy_then_rebound)
+    monkeypatch.setattr(sched_channel, "_login_free", busy_then_rebound)
     _login_answers(monkeypatch, _COLD)
-    jobs.SSH_RIDES.set([])                                    # (inside a tool call)
+    sched_channel.SSH_RIDES.set([])                                    # (inside a tool call)
     # never a question for an endpoint that went: raised, for the tool's entry to answer busy (follow-up PR, round 2)
-    with pytest.raises(jobs.EndpointChanged, match="endpoint changed meanwhile"):
-        await jobs._held_now(pbs.app, ["acct"], [], 3600.0, wait_s=30.0)
+    with pytest.raises(sched_channel.EndpointChanged, match="endpoint changed meanwhile"):
+        await governance._held_now(pbs.app, ["acct"], [], 3600.0, wait_s=30.0)
     assert mine.scripts == [] and other.over_open_master.scripts == []
 
 
@@ -1091,11 +1091,11 @@ async def test_r2_s4_a_background_task_rides_nothing(pbs, monkeypatch):
     seen = {}
 
     async def background():                                   # what batch's loop does on a next-block switch
-        seen["rides"] = jobs.SSH_RIDES.get()
+        seen["rides"] = sched_channel.SSH_RIDES.get()
         seen["st"] = await server._batch_ensure_up(pbs.app, True)
 
-    await asyncio.get_running_loop().create_task(background(), context=jobs.detached_context())
-    assert seen["rides"] is jobs.DETACHED and ssh.scripts == [], (seen["rides"], len(ssh.scripts))
+    await asyncio.get_running_loop().create_task(background(), context=sched_channel.detached_context())
+    assert seen["rides"] is sched_channel.DETACHED and ssh.scripts == [], (seen["rides"], len(ssh.scripts))
     assert "SSH connection" not in (seen["st"].notice or ""), seen["st"].notice
 
 
@@ -1106,7 +1106,7 @@ def test_r2_s4_the_loops_a_call_starts_are_detached(monkeypatch):
 
     for fn in (batch._start_loop, swarm_nodes.ensure_loop, server._teardown_endpoint_blocks):
         assert "detached_context()" in inspect.getsource(fn), fn
-    assert "create_task(_loop(app, cid), context=jobs.detached_context())" in inspect.getsource(pool)
+    assert "create_task(_loop(app, cid), context=sched_channel.detached_context())" in inspect.getsource(pool)
 
 
 async def test_r2_s7_the_run_goes_through_exactly_the_socket_its_check_asked(monkeypatch):
@@ -1197,12 +1197,12 @@ def test_r2_r1_the_learning_state_has_one_lock():
 
 async def test_r2_r2_an_ended_job_waiting_for_a_reading_counts_at_its_last_charge(pbs):
     out = await _confirmed(pbs.app, command="sleep 3600", partition="workq", envelope={"cap": 20})
-    led = jobs._ledger(pbs.app)
+    led = governance._ledger(pbs.app)
     row = led.job(out.job.job_id)
     e = led.envelope(row["envelope_id"])
     need = float(e["cap"]) - float(row["worst_case"]) + 0.5   # fits only if the job holds its last charge (0)
-    jobs._end_unlisted(led, [row], listed=set())
-    assert jobs._fits_at_last_charge(led, led.envelope(e["id"]), need)
+    governance._end_unlisted(led, [row], listed=set())
+    assert governance._fits_at_last_charge(led, led.envelope(e["id"]), need)
 
 
 async def test_r2_r3_an_ended_job_is_never_said_to_be_still_billing(slurm):
@@ -1210,13 +1210,13 @@ async def test_r2_r3_an_ended_job_is_never_said_to_be_still_billing(slurm):
     slurm.sched.set(out.job.native_id.split(".")[0], state="COMPLETED", elapsed=60, start_time=time.time() - 70,
                     exit_code=0)
     slurm.sched.knob(hide_sacct=[out.job.native_id])
-    await jobs.cancel(slurm.app, out.job.job_id, "abort")
-    env_id = jobs._ledger(slurm.app).job(out.job.job_id)["envelope_id"]
-    st = await jobs.status(slurm.app, env_id)
+    await sched_jobs.cancel(slurm.app, out.job.job_id, "abort")
+    env_id = governance._ledger(slurm.app).job(out.job.job_id)["envelope_id"]
+    st = await sched_jobs.status(slurm.app, env_id)
     words = st.notice or ""
     assert f"{out.job.job_id} ({out.job.native_id}) has ended; up to" in words, words
     assert "held until the accounting lists it" in words and "ENDED, 0 charged" not in words, words
-    js = await jobs.status(slurm.app, out.job.job_id)
+    js = await sched_jobs.status(slurm.app, out.job.job_id)
     assert "has ended" in (js.notice or "") and "up to" in (js.notice or "") and "more." not in (js.notice or ""), \
         js.notice
 
@@ -1226,7 +1226,7 @@ async def test_r2_r3_a_submit_its_ended_jobs_block_says_to_wait_for_a_reading(sl
     slurm.sched.set(out.job.native_id.split(".")[0], state="COMPLETED", elapsed=60, start_time=time.time() - 70,
                     exit_code=0)
     slurm.sched.knob(hide_sacct=[out.job.native_id])
-    await jobs.cancel(slurm.app, out.job.job_id, "abort")      # ended, held until the accounting lists it
+    await sched_jobs.cancel(slurm.app, out.job.job_id, "abort")      # ended, held until the accounting lists it
     from hpc_bridge import server
 
     again = await server._submit_job(slurm.app, command="sleep 3600", partition="main", walltime="01:00:00")   # 4 more
@@ -1251,7 +1251,7 @@ async def test_r3_t3_nothing_was_sent_only_when_no_start_marker_came_back(pbs, m
     job, _native = await _queued_pbs(pbs)
     pbs.app.facility.over_open_master = _DiedAfterStart(pbs.sched, pbs.tmp)
     _login_answers(monkeypatch, _COLD)
-    res = await jobs.cancel(pbs.app, job, "abort")
+    res = await sched_jobs.cancel(pbs.app, job, "abort")
     words = res.notice or ""
     assert "no answer came to the cancel (hpc-bridge's login channel" in words, words      # the main sentence: "may"
     assert "The cancel was tried over an SSH connection already open" in words, words
@@ -1279,7 +1279,7 @@ def _no_login_everywhere(monkeypatch):
         out._sent_nothing = True   # as server._run_shell marks every outcome `_ready_session` returned
         return out
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
 
 
 @pytest.mark.parametrize("master_open", [True, False])
@@ -1299,7 +1299,7 @@ async def test_train_f1_no_login_refuses_a_job_that_does_not_fit_before_any_cap_
     words = out.notice or ""
     assert out.phase == "refused" and out.reason == "no_login", (out.phase, out.reason, words)
     assert "call authenticate()" in words and "no new yes is needed" in words, words
-    env = jobs._ledger(pbs.app).envelope(first.envelope.envelope_id)
+    env = governance._ledger(pbs.app).envelope(first.envelope.envelope_id)
     assert env["state"] == "open", env                                  # never marked exhausted
     assert len(pbs.sched.calls("qsub")) == 1                            # only the first job's
     if master_open:

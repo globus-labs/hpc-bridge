@@ -407,7 +407,7 @@ def test_a_swarm_cap_is_checked_against_the_reserved_worst_case_and_the_named_ca
 
     w = pbs_world(tmp_path)
     t = swarm.terms_for(w.app, agents=1, walltime="00:20:00", queue="capacity")
-    # what the swarm's envelope reserves (jobs._up, 4 decimals): 20 min and the 3 a facility may bill past them
+    # what the swarm's envelope reserves (sched_channel._up, 4 decimals): 20 min and the 3 a facility may bill past them
     assert t.worst_case == 0.3834, t
     try:
         swarm.terms_for(w.app, agents=1, walltime="00:20:00", queue="capacity", cap=0.38334)
@@ -466,7 +466,7 @@ def _pbs_node_hours(tmp_path):
 
 
 async def test_a_slice_billed_as_a_whole_node_hour_is_not_named(tmp_path, monkeypatch):
-    from hpc_bridge import jobs, resources, terms
+    from hpc_bridge import resources, sched_channel, terms
 
     w = _pbs_node_hours(tmp_path)
     monkeypatch.setattr(terms, "size_refusal", lambda *_a, **_k: None)   # the price alone decides here
@@ -475,7 +475,7 @@ async def test_a_slice_billed_as_a_whole_node_hour_is_not_named(tmp_path, monkey
     assert st.status == "needs_confirmation" and "does not fit envelope" in (st.notice or ""), st
     assert "slice" not in (st.notice or ""), st.notice
     one = {"compute": True, "partition": "shared", resources.CORES: 1, resources.WHOLE: False}
-    assert jobs._priced(w.app, one, 3600.0).worst == 1.05                     # why: a slice bills a node-hour too
+    assert sched_channel._priced(w.app, one, 3600.0).worst == 1.05                     # why: a slice bills a node-hour too
 
 
 # ---- B. a config is proven only on the endpoint THIS facility id bootstrapped -----------------------------------------

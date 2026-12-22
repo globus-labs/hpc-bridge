@@ -30,8 +30,7 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, earlier, meter, reach, server, swarm_sched
-from hpc_bridge import jobs as jobmode
+from hpc_bridge import batch, earlier, meter, reach, sched_channel, sched_jobs, server, swarm_sched
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import EnvelopeClosed, Ledger, LedgerError
 from hpc_bridge.models import EndpointStatus, ShellOutcome
@@ -79,7 +78,7 @@ def _swarm_ends(monkeypatch) -> list[str]:
 
 def _an_envelope(app, eid: str) -> str:
     led = batch.ledger_of(app)
-    return led.add_envelope("env-0123456789ab", facility=jobmode.facility_key(app), account=None, unit="node-hours",
+    return led.add_envelope("env-0123456789ab", facility=sched_channel.facility_key(app), account=None, unit="node-hours",
                             cap=10.0, deadline=time.time() + 86400, approved_by=app.session_token,
                             owner=batch.owner_of(app), endpoint_id=eid)
 
@@ -282,7 +281,7 @@ async def test_c_a_teardown_whose_jobs_cannot_be_read_is_never_down(monkeypatch)
     async def unreadable(app, **kw):
         raise LedgerError("database is locked")
 
-    monkeypatch.setattr(jobmode, "billing_jobs", unreadable)
+    monkeypatch.setattr(sched_jobs, "billing_jobs", unreadable)
     st = await server._teardown_endpoint(s1)
     assert s1.state.endpoint_id is None, st
     assert st.status == "draining" and st.spend_stopped is None, st
@@ -624,7 +623,7 @@ async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(
     monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
     order: list[str] = []
-    claim, read = server._teardown_endpoint_blocks, jobmode.billing_jobs
+    claim, read = server._teardown_endpoint_blocks, sched_jobs.billing_jobs
 
     async def claiming(app):
         order.append("claim")
@@ -635,7 +634,7 @@ async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(
         return await read(app, **kw)
 
     monkeypatch.setattr(server, "_teardown_endpoint_blocks", claiming)
-    monkeypatch.setattr(jobmode, "billing_jobs", reading)
+    monkeypatch.setattr(sched_jobs, "billing_jobs", reading)
     st = await server._teardown_endpoint(s1, jobs="keep", agent=Agent(id="coord"))
     assert order and order[0] == "claim" and "read" in order, order
     assert [j.job_id for j in st.jobs] == [JID] and st.status == "draining", st

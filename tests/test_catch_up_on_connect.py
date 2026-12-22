@@ -22,8 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import batch, connect, server, stewards, swarm_nodes
-from hpc_bridge import jobs as jobmode
+from hpc_bridge import batch, connect, governance, sched_channel, sched_jobs, server, stewards, swarm_nodes
 from hpc_bridge.models import ConnectFacilityResult, PartitionShape
 from tests.fake_sched import FakeSched
 from tests.test_batch_phase2a import _app, _confirmed
@@ -81,7 +80,7 @@ def binds(monkeypatch):
     said = SimpleNamespace(answers=[])
 
     async def flow(app, facility, *_a, **_kw):
-        if jobmode.facility_caps(app).has_login_channel:
+        if sched_channel.facility_caps(app).has_login_channel:
             await server._login_runner(app)("true")
         res = ConnectFacilityResult(phase="needs_account", facility=facility,
                                     notice="login node is up; hpc-bridge reads no allocation listing here.")
@@ -95,13 +94,13 @@ def binds(monkeypatch):
     monkeypatch.setattr(swarm_nodes, "ensure_loop", lambda app: None)
     monkeypatch.setattr(stewards, "close_ended", nothing)
     monkeypatch.setattr(stewards, "ensure_rotation", lambda app: None)
-    monkeypatch.setattr(jobmode, "_CATCH_UP_POLL_S", 0.01, raising=False)
+    monkeypatch.setattr(governance, "_CATCH_UP_POLL_S", 0.01, raising=False)
     return said
 
 
 async def _caught_up(app):
     """The bound facility's catch-up, once it has ended (None: none was started)."""
-    c = getattr(app, "catch_ups", {}).get(jobmode.facility_key(app))
+    c = getattr(app, "catch_ups", {}).get(sched_channel.facility_key(app))
     if c is not None and c.task is not None:
         await asyncio.wait_for(asyncio.shield(c.task), 30)
     return c
@@ -116,7 +115,7 @@ def _reads(w) -> int:
 
 def _days_ago(app, env: str, days: float) -> None:
     """The envelope and its jobs as `days` ago: opened, read and last seen running then (its deadline long past)."""
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     d = days * DAY
     e = led.envelope(env)
     led.update_envelope(env, created_at=e["created_at"] - d, deadline=e["deadline"] - d,
@@ -127,8 +126,8 @@ def _days_ago(app, env: str, days: float) -> None:
 
 
 def _hold(app, env: str) -> float:
-    led = jobmode._ledger(app)
-    return sum(jobmode.job_hold(j) for j in led.jobs(envelope_id=env))
+    led = governance._ledger(app)
+    return sum(governance.job_hold(j) for j in led.jobs(envelope_id=env))
 
 
 def _forget(sched, native: str) -> None:
@@ -147,17 +146,17 @@ async def _crux(w) -> SimpleNamespace:
     env = first.envelope.envelope_id
     sched.set(first.job.native_id.split(".")[0], state="COMPLETED", start_time=time.time() - 120,
               end_time=time.time() - 60)
-    assert (await jobmode.status(app, first.job.job_id)).phase == "done"
+    assert (await sched_jobs.status(app, first.job.job_id)).phase == "done"
     t0 = time.time() - H
     hand = [sched.add_job(name=f"mine-{i}", state="RUNNING", start_time=t0, timelimit_min=wall * 60, nodes=nodes)
             for i, (nodes, wall) in enumerate(((1, 6), (1, 8), (2, 8)))]
     hand.append(sched.add_job(name="mine-3", state="PENDING", timelimit_min=6 * 60, nodes=1))
     adopted = []
     for nid in hand:
-        out = await jobmode.submit_job(app, adopt=f"{nid}.pbsserver", confirm_spend=True)
+        out = await sched_jobs.submit_job(app, adopt=f"{nid}.pbsserver", confirm_spend=True)
         assert out.phase == "queued" and out.job is not None, out
         adopted.append(out.job.job_id)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     rows = [led.job(j) for j in adopted]
     assert [r["state"] for r in rows] == ["running", "running", "running", "queued"], rows
     assert all(r["meter_source"] == "qstat" for r in rows[:3]) and rows[3]["meter_source"] in (None, "none"), rows
@@ -180,7 +179,7 @@ async def test_a_bind_reads_an_earlier_sessions_adopted_jobs_and_drops_every_hol
     none of them to ask about. The bind's answer is the flow's, and no read went out before it came back."""
     crux = await _crux(pbs)
     app = _later_session(pbs)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     # held at their worst: each walltime and the 3 min a facility may bill past it
     assert _hold(app, crux.env) == pytest.approx(1 * 6.05 + 1 * 8.05 + 2 * 8.05 + 1 * 6.05, abs=0.1)
     before = _reads(pbs)
@@ -199,8 +198,8 @@ async def test_a_bind_reads_an_earlier_sessions_adopted_jobs_and_drops_every_hol
     e = led.envelope(crux.env)
     assert e["state"] == "closed" and e["committed"] == pytest.approx(0.0), e
     assert _hold(app, crux.env) == pytest.approx(5 + 2 + 6 + 4 + 1 / 60, abs=0.01)   # (the first job's minute)
-    assert await jobmode.billing_jobs(app, fresh=False) == []                   # a stop asks about none of them
-    st = await jobmode.status(app, crux.adopted[1])                             # status: the new truth, nothing more
+    assert await sched_jobs.billing_jobs(app, fresh=False) == []                   # a stop asks about none of them
+    st = await sched_jobs.status(app, crux.adopted[1])                             # status: the new truth, nothing more
     assert st.phase == "failed" and st.job.state == "FAILED", (st.phase, st.job)
 
 
@@ -214,7 +213,7 @@ async def test_on_slurm_an_earlier_sessions_jobs_read_running_days_ago_read_as_s
     t0 = time.time() - H
     for out in (a, b):
         w.sched.set(out.job.native_id, state="RUNNING", elapsed=int(H), start_time=t0)
-        assert (await jobmode.status(w.app, out.job.job_id)).phase == "running"
+        assert (await sched_jobs.status(w.app, out.job.job_id)).phase == "running"
     _days_ago(w.app, env, 6)
     start = t0 - 6 * DAY
     w.sched.set(a.job.native_id, state="COMPLETED", elapsed=int(5 * H), start_time=start, end_time=start + 5 * H)
@@ -222,7 +221,7 @@ async def test_on_slurm_an_earlier_sessions_jobs_read_running_days_ago_read_as_s
                 end_time=start + 2 * H)
     w.app.ledger.close()
     app = _later_session(w)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     before = _reads(w)
 
     await server._connect_facility(app, FACILITY)
@@ -233,7 +232,7 @@ async def test_on_slurm_an_earlier_sessions_jobs_read_running_days_ago_read_as_s
     assert _reads(w) == before + 1
     assert ra["committed"] == pytest.approx(0.0) and rb["committed"] == pytest.approx(0.0), (ra, rb)
     assert led.envelope(env)["state"] == "closed"
-    assert await jobmode.billing_jobs(app, fresh=False) == []
+    assert await sched_jobs.billing_jobs(app, fresh=False) == []
 
 
 # ==== every rule of a reading holds ===================================================================================
@@ -243,8 +242,8 @@ async def test_a_failed_read_is_unread_and_drops_nothing(pbs, binds):
     no hold drops — each adopted job still held at what it was — and a stop still asks about all four."""
     crux = await _crux(pbs)
     app = _later_session(pbs)
-    led = jobmode._ledger(app)
-    held = {j: jobmode.job_hold(led.job(j)) for j in crux.adopted}
+    led = governance._ledger(app)
+    held = {j: governance.job_hold(led.job(j)) for j in crux.adopted}
     pbs.sched.knob(qselect_fail=True)
 
     await server._connect_facility(app, FACILITY)
@@ -253,8 +252,8 @@ async def test_a_failed_read_is_unread_and_drops_nothing(pbs, binds):
     assert c is not None and c.outcome.startswith("not read"), c
     rows = [led.job(j) for j in crux.adopted]
     assert [r["state"] for r in rows] == ["running", "running", "running", "queued"], rows
-    assert {j: jobmode.job_hold(led.job(j)) for j in crux.adopted} == pytest.approx(held)
-    assert sorted(j["id"] for j in await jobmode.billing_jobs(app, fresh=False)) == sorted(crux.adopted)
+    assert {j: governance.job_hold(led.job(j)) for j in crux.adopted} == pytest.approx(held)
+    assert sorted(j["id"] for j in await sched_jobs.billing_jobs(app, fresh=False)) == sorted(crux.adopted)
 
 
 async def _past_history(w) -> tuple[str, str]:
@@ -265,8 +264,8 @@ async def _past_history(w) -> tuple[str, str]:
     b = await _confirmed(w.app, command="sleep 3600", partition="workq", walltime="08:00:00")
     for out in (a, b):
         w.sched.set(out.job.native_id.split(".")[0], state="RUNNING", start_time=time.time() - H)
-        assert (await jobmode.status(w.app, out.job.job_id)).phase == "running"
-    led = jobmode._ledger(w.app)
+        assert (await sched_jobs.status(w.app, out.job.job_id)).phase == "running"
+    led = governance._ledger(w.app)
     led.update_job(a.job.job_id, no_requeue=0)                     # as 0.1.35 submitted it
     assert led.job(b.job.job_id)["no_requeue"] == 1
     _days_ago(w.app, a.envelope.envelope_id, 6)
@@ -282,16 +281,16 @@ async def test_past_pbs_history_and_its_walltime_a_job_reads_ended_whatever_its_
     that may rerun too, which #393 had kept live for ever — its 8 node-hours held, off the billing lists."""
     rerun, plain = await _past_history(pbs)
     app = _later_session(pbs)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     before = _reads(pbs)
     await server._connect_facility(app, FACILITY)
     c = await _caught_up(app)
     assert _reads(pbs) == before + 1 and c.outcome.startswith("read"), c
     for job in (rerun, plain):
         row = led.job(job)
-        assert (row["state"], row["meter_source"]) == ("ended", jobmode.RAN_OUT), row
-        assert jobmode.job_hold(row) == pytest.approx(8.05), row                         # kept, never lowered
-    assert await jobmode.billing_jobs(app, fresh=False) == []
+        assert (row["state"], row["meter_source"]) == ("ended", governance.RAN_OUT), row
+        assert governance.job_hold(row) == pytest.approx(8.05), row                         # kept, never lowered
+    assert await sched_jobs.billing_jobs(app, fresh=False) == []
 
 
 async def test_past_pbs_history_with_the_listing_failed_a_job_that_may_rerun_keeps_its_worst_case(pbs, binds):
@@ -300,15 +299,15 @@ async def test_past_pbs_history_with_the_listing_failed_a_job_that_may_rerun_kee
     bound alone, its hold kept."""
     rerun, plain = await _past_history(pbs)
     app = _later_session(pbs)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     pbs.sched.knob(qselect_fail=True)
     await server._connect_facility(app, FACILITY)
     c = await _caught_up(app)
     assert c.outcome.startswith("not read"), c
     r, p = led.job(rerun), led.job(plain)
-    assert r["state"] == "running" and jobmode.is_past(r) and jobmode.job_hold(r) == pytest.approx(8.05), r
-    assert p["state"] == "ended" and jobmode.job_hold(p) == pytest.approx(8.05), p
-    assert [j["id"] for j in await jobmode.billing_jobs(app, fresh=False)] == [rerun]
+    assert r["state"] == "running" and governance.is_past(r) and governance.job_hold(r) == pytest.approx(8.05), r
+    assert p["state"] == "ended" and governance.job_hold(p) == pytest.approx(8.05), p
+    assert [j["id"] for j in await sched_jobs.billing_jobs(app, fresh=False)] == [rerun]
 
 
 # ==== where it does not run ===========================================================================================
@@ -318,8 +317,8 @@ async def test_a_facility_endpoint_is_never_caught_up(tmp_path, binds):
     never spends. A bind there starts none and reads nothing, open jobs or not."""
     w = _pbs_world(tmp_path)
     app = _later_session(w, mep=True)
-    led = jobmode._ledger(app)
-    env = led.add_envelope("env-0a0a0a0a0a0a", facility=jobmode.facility_key(app), account=None, unit="node-hours",
+    led = governance._ledger(app)
+    env = led.add_envelope("env-0a0a0a0a0a0a", facility=sched_channel.facility_key(app), account=None, unit="node-hours",
                            cap=50.0, deadline=time.time() + DAY, approved_by="an-earlier-session",
                            owner=batch.owner_of(app), endpoint_id=app.state.endpoint_id)
     led.reserve_job(env, "job-0b0b0b0b0b0b", session="an-earlier-session", worst_case=6.0, partition="workq",
@@ -339,15 +338,15 @@ async def test_a_facility_endpoint_is_never_caught_up(tmp_path, binds):
 
 def _hold_cancel(monkeypatch):
     """The cancel's scancel/qdel waits for `go` before it is sent: the cancel stays in flight."""
-    real, sent, go = jobmode._login, asyncio.Event(), asyncio.Event()
+    real, sent, go = sched_channel._login, asyncio.Event(), asyncio.Event()
 
     async def login(app, cmd):
-        if jobmode.CANCEL_BEGIN in cmd and not sent.is_set():
+        if sched_channel.CANCEL_BEGIN in cmd and not sent.is_set():
             sent.set()
             await go.wait()
         return await real(app, cmd)
 
-    monkeypatch.setattr(jobmode, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     return sent, go
 
 
@@ -358,7 +357,7 @@ async def _still_open(w) -> tuple[str, list[str]]:
     b = await _confirmed(w.app, command="sleep 3600", partition="workq", walltime="48:00:00")
     for out in (a, b):
         w.sched.set(out.job.native_id.split(".")[0], state="RUNNING", start_time=time.time() - H)
-        await jobmode.status(w.app, out.job.job_id)
+        await sched_jobs.status(w.app, out.job.job_id)
     _days_ago(w.app, a.envelope.envelope_id, 1)
     w.app.ledger.close()
     return a.envelope.envelope_id, [a.job.job_id, b.job.job_id]
@@ -373,9 +372,9 @@ async def test_the_catch_up_never_sends_while_a_cancel_is_in_flight(pbs, binds, 
     idle = batch.login_idle
     monkeypatch.setattr(batch, "login_idle", lambda ap: False)     # an agent's command on the login worker, for now
     await server._connect_facility(app, FACILITY)
-    c = app.catch_ups[jobmode.facility_key(app)]
+    c = app.catch_ups[sched_channel.facility_key(app)]
     sent, go = _hold_cancel(monkeypatch)
-    cancel = asyncio.ensure_future(jobmode.cancel(app, a, "abort"))
+    cancel = asyncio.ensure_future(sched_jobs.cancel(app, a, "abort"))
     await asyncio.wait_for(sent.wait(), 30)
     monkeypatch.setattr(batch, "login_idle", idle)                 # the worker idle: only the cancel is in the way
     reads = _reads(pbs)
@@ -396,31 +395,31 @@ async def test_a_catch_up_read_in_flight_never_holds_a_cancel_or_a_stop(pbs, bin
     meanwhile — it holds no lock and is no call in flight — and a second bind starts no second catch-up."""
     _env, (a, b) = await _still_open(pbs)
     app = _later_session(pbs)
-    real, held, go = jobmode._login, asyncio.Event(), asyncio.Event()
+    real, held, go = sched_channel._login, asyncio.Event(), asyncio.Event()
 
     async def login(ap, cmd):
-        c = app.catch_ups.get(jobmode.facility_key(app))
+        c = app.catch_ups.get(sched_channel.facility_key(app))
         if c is not None and asyncio.current_task() is c.task:
             held.set()
             await go.wait()
         return await real(ap, cmd)
 
-    monkeypatch.setattr(jobmode, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     await server._connect_facility(app, FACILITY)
-    c = app.catch_ups[jobmode.facility_key(app)]
+    c = app.catch_ups[sched_channel.facility_key(app)]
     await asyncio.wait_for(held.wait(), 30)
-    out = await asyncio.wait_for(jobmode.cancel(app, a, "abort"), 30)
+    out = await asyncio.wait_for(sched_jobs.cancel(app, a, "abort"), 30)
     assert out.status in ("cancelled", "down", "draining"), out
     q = await asyncio.wait_for(server._stop_endpoint(app), 60)
     assert q.status == "needs_confirmation" and [j.job_id for j in q.jobs] == [b], q
     await server._connect_facility(app, FACILITY)
-    assert app.catch_ups[jobmode.facility_key(app)] is c and not c.task.done()    # one at a time
-    ended = jobmode._ledger(app).job(a)["state"]
-    assert ended not in jobmode.JOB_LIVE, ended
+    assert app.catch_ups[sched_channel.facility_key(app)] is c and not c.task.done()    # one at a time
+    ended = governance._ledger(app).job(a)["state"]
+    assert ended not in governance.JOB_LIVE, ended
     go.set()
     await _caught_up(app)
     assert c.read_at is not None, c
-    assert jobmode._ledger(app).job(a)["state"] == ended                          # the cancel's end stands
+    assert governance._ledger(app).job(a)["state"] == ended                          # the cancel's end stands
 
 
 # ==== an older snapshot never reopens what ended meanwhile (review round 1 of #398) ==================================
@@ -431,10 +430,10 @@ async def test_a_catch_up_read_in_flight_never_holds_a_cancel_or_a_stop(pbs, bin
 def _hold_catch_up(monkeypatch, app, *, after: bool = False):
     """The catch-up's read waits for `go`: before it is sent (`after` False), or once it has come back, before the
     tick sees it (`after`: the scheduler answered while the job still ran; what its ledger row says by then is newer)."""
-    real, held, go = jobmode._login, asyncio.Event(), asyncio.Event()
+    real, held, go = sched_channel._login, asyncio.Event(), asyncio.Event()
 
     async def login(ap, cmd):
-        c = app.catch_ups.get(jobmode.facility_key(app))
+        c = app.catch_ups.get(sched_channel.facility_key(app))
         if c is None or asyncio.current_task() is not c.task:
             return await real(ap, cmd)
         out = await real(ap, cmd) if after else None
@@ -442,7 +441,7 @@ def _hold_catch_up(monkeypatch, app, *, after: bool = False):
         await go.wait()
         return out if after else await real(ap, cmd)
 
-    monkeypatch.setattr(jobmode, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     return real, held, go
 
 
@@ -455,21 +454,21 @@ async def test_a_job_cancelled_while_the_read_is_out_is_never_reopened_by_the_ol
     real, held, go = _hold_catch_up(monkeypatch, app)
     await server._connect_facility(app, FACILITY)
     await asyncio.wait_for(held.wait(), 30)
-    out = await asyncio.wait_for(jobmode.cancel(app, a, "abort"), 30)
+    out = await asyncio.wait_for(sched_jobs.cancel(app, a, "abort"), 30)
     assert out.status in ("cancelled", "down", "draining"), out
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     before = led.job(a)
-    assert before["state"] not in jobmode.JOB_LIVE, before
+    assert before["state"] not in governance.JOB_LIVE, before
     _forget(pbs.sched, before["native_id"])            # no job history: `qstat -x` lists it no more
     go.set()
     await _caught_up(app)
     row = led.job(a)
     assert (row["state"], row["meter_source"]) == (before["state"], before["meter_source"]), row
-    monkeypatch.setattr(jobmode, "_login", real)
-    await jobmode.status(app, a)                        # the next reading
+    monkeypatch.setattr(sched_channel, "_login", real)
+    await sched_jobs.status(app, a)                        # the next reading
     row = led.job(a)
-    assert row["state"] not in jobmode.JOB_LIVE, row
-    assert a not in [j["id"] for j in await jobmode.billing_jobs(app, fresh=False)]
+    assert row["state"] not in governance.JOB_LIVE, row
+    assert a not in [j["id"] for j in await sched_jobs.billing_jobs(app, fresh=False)]
 
 
 async def test_a_reading_that_came_back_before_another_servers_cancel_never_reopens_it(pbs, binds, monkeypatch):
@@ -483,18 +482,18 @@ async def test_a_reading_that_came_back_before_another_servers_cancel_never_reop
     await asyncio.wait_for(held.wait(), 30)              # read, RUNNING; not yet written
     other = _later_session(pbs)                          # another server, the same ledger
     other.batch_autoloop = False
-    out = await asyncio.wait_for(jobmode.cancel(other, a, "abort"), 30)
+    out = await asyncio.wait_for(sched_jobs.cancel(other, a, "abort"), 30)
     assert out.status in ("cancelled", "down", "draining"), out
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     before = led.job(a)
-    assert before["state"] not in jobmode.JOB_LIVE, before
+    assert before["state"] not in governance.JOB_LIVE, before
     go.set()
     await _caught_up(app)
     assert led.job(a)["state"] == before["state"], led.job(a)
     _forget(pbs.sched, before["native_id"])
-    monkeypatch.setattr(jobmode, "_login", real)
-    await jobmode.status(app, a)
-    assert led.job(a)["state"] not in jobmode.JOB_LIVE, led.job(a)
+    monkeypatch.setattr(sched_channel, "_login", real)
+    await sched_jobs.status(app, a)
+    assert led.job(a)["state"] not in governance.JOB_LIVE, led.job(a)
 
 
 async def test_a_later_reading_that_lists_an_ended_job_running_still_revives_it(pbs, binds, monkeypatch):
@@ -502,9 +501,9 @@ async def test_a_later_reading_that_lists_an_ended_job_running_still_revives_it(
     RUNNING (requeued, say), is running again — the scheduler's later word wins."""
     _env, (a, _b) = await _still_open(pbs)
     app = _later_session(pbs)
-    led = jobmode._ledger(app)
-    led.update_job(a, state="ended", sched_state="ENDED", meter_source=jobmode.RAN_OUT, ended_at=time.time() - 60,
-                   reason=jobmode.RAN_OUT_REASON)
+    led = governance._ledger(app)
+    led.update_job(a, state="ended", sched_state="ENDED", meter_source=governance.RAN_OUT, ended_at=time.time() - 60,
+                   reason=governance.RAN_OUT_REASON)
     await server._connect_facility(app, FACILITY)
     await _caught_up(app)
     row = led.job(a)
@@ -524,16 +523,16 @@ async def test_a_facility_is_caught_up_at_most_once_in_a_while_by_any_server(pbs
     c = await _caught_up(app)
     assert _reads(pbs) == before + 1 and c.read_at is not None, c
     await server._connect_facility(app, FACILITY)
-    assert app.catch_ups[jobmode.facility_key(app)] is c and await _caught_up(app) is c
+    assert app.catch_ups[sched_channel.facility_key(app)] is c and await _caught_up(app) is c
     assert _reads(pbs) == before + 1
 
     other = _later_session(pbs)                         # a third server, the same ledger
     await server._connect_facility(other, FACILITY)
     assert await _caught_up(other) is None and _reads(pbs) == before + 1
 
-    c.read_at -= jobmode.CATCH_UP_EVERY_S               # later: nothing has read the envelope since
-    led = jobmode._ledger(app)
-    led.update_envelope(env, metered_at=led.envelope(env)["metered_at"] - jobmode.CATCH_UP_EVERY_S)
+    c.read_at -= governance.CATCH_UP_EVERY_S               # later: nothing has read the envelope since
+    led = governance._ledger(app)
+    led.update_envelope(env, metered_at=led.envelope(env)["metered_at"] - governance.CATCH_UP_EVERY_S)
     await server._connect_facility(app, FACILITY)
     again = await _caught_up(app)
     assert again is not c and _reads(pbs) == before + 2, again
@@ -542,10 +541,10 @@ async def test_a_facility_is_caught_up_at_most_once_in_a_while_by_any_server(pbs
 async def test_over_the_cap_the_stalest_envelopes_are_read_and_the_rest_named_unread(pbs, binds, monkeypatch):
     """More stale envelopes than CATCH_UP_MAX_ENVELOPES: the stalest are read, in one read; the rest are named
     (`skipped`, journaled) and keep their last view — never read as anything."""
-    monkeypatch.setattr(jobmode, "CATCH_UP_MAX_ENVELOPES", 1)
+    monkeypatch.setattr(governance, "CATCH_UP_MAX_ENVELOPES", 1)
     newer, _ = await _still_open(pbs)
     app = _later_session(pbs)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     old = led.add_envelope("env-0c0c0c0c0c0c", facility=FACILITY, account=None, unit="node-hours", cap=50.0,
                            deadline=time.time() + DAY, approved_by="another-session", owner=batch.owner_of(app),
                            endpoint_id=app.state.endpoint_id)
@@ -578,12 +577,12 @@ async def _adopted_running(w, *, read_ago_s: float) -> tuple[str, str, dict]:
     env = first.envelope.envelope_id
     sched.set(first.job.native_id.split(".")[0], state="COMPLETED", start_time=time.time() - 120,
               end_time=time.time() - 60)
-    await jobmode.status(app, first.job.job_id)
+    await sched_jobs.status(app, first.job.job_id)
     nid = sched.add_job(name="mine", state="RUNNING", start_time=time.time() - H, timelimit_min=6 * 60, nodes=1)
-    out = await jobmode.submit_job(app, adopt=f"{nid}.pbsserver", confirm_spend=True)
+    out = await sched_jobs.submit_job(app, adopt=f"{nid}.pbsserver", confirm_spend=True)
     job = out.job.job_id
-    await jobmode.status(app, job)
-    assert jobmode._ledger(app).job(job)["meter_source"] == "qstat"
+    await sched_jobs.status(app, job)
+    assert governance._ledger(app).job(job)["meter_source"] == "qstat"
     _days_ago(app, env, read_ago_s / DAY)
     record = sched.job(nid)
     _forget(sched, nid)
@@ -594,35 +593,35 @@ async def _adopted_running(w, *, read_ago_s: float) -> tuple[str, str, dict]:
 async def test_decision_1_an_adopted_job_past_history_and_its_bound_reads_ended_its_hold_kept(pbs, binds):
     _env, job, _nid = await _adopted_running(pbs, read_ago_s=6 * DAY)
     app = _later_session(pbs)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     await server._connect_facility(app, FACILITY)
     c = await _caught_up(app)
     row = led.job(job)
     assert c.outcome.startswith("read"), c
-    assert (row["state"], row["meter_source"]) == ("ended", jobmode.RAN_OUT), row
+    assert (row["state"], row["meter_source"]) == ("ended", governance.RAN_OUT), row
     assert "neither queued nor running" in (row["reason"] or ""), row["reason"]
-    assert jobmode.job_hold(row) == pytest.approx(6.05), row                # its worst case, kept
-    assert await jobmode.billing_jobs(app, fresh=False) == []                # off the billing lists
-    st = await jobmode.status(app, job)
+    assert governance.job_hold(row) == pytest.approx(6.05), row                # its worst case, kept
+    assert await sched_jobs.billing_jobs(app, fresh=False) == []                # off the billing lists
+    st = await sched_jobs.status(app, job)
     assert st.phase == "ended" and "has ended (unconfirmed)" in (st.notice or ""), st
 
 
 async def test_decision_1_with_the_live_listing_failed_nothing_changes(pbs, binds):
     _env, job, _nid = await _adopted_running(pbs, read_ago_s=6 * DAY)
     app = _later_session(pbs)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     pbs.sched.knob(qselect_fail=True)
     await server._connect_facility(app, FACILITY)
     await _caught_up(app)
     row = led.job(job)
-    assert row["state"] == "running" and jobmode.job_hold(row) == pytest.approx(6.05), row
-    assert [j["id"] for j in await jobmode.billing_jobs(app, fresh=False)] == [job]
+    assert row["state"] == "running" and governance.job_hold(row) == pytest.approx(6.05), row
+    assert [j["id"] for j in await sched_jobs.billing_jobs(app, fresh=False)] == [job]
 
 
 async def test_decision_1_within_its_bound_nothing_changes(pbs, binds):
     _env, job, _nid = await _adopted_running(pbs, read_ago_s=H)          # read an hour ago; a 6 h limit
     app = _later_session(pbs)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     await server._connect_facility(app, FACILITY)
     await _caught_up(app)
     assert led.job(job)["state"] == "running", led.job(job)
@@ -631,14 +630,14 @@ async def test_decision_1_within_its_bound_nothing_changes(pbs, binds):
 async def test_decision_1_a_later_sighting_revives_it(pbs, binds):
     _env, job, record = await _adopted_running(pbs, read_ago_s=6 * DAY)
     app = _later_session(pbs)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     await server._connect_facility(app, FACILITY)
     await _caught_up(app)
     assert led.job(job)["state"] == "ended"
     st = pbs.sched.load()                                     # the scheduler lists it again, running (rerun)
     st["jobs"][record["id"]] = {**record, "state": "RUNNING", "start_time": time.time() - 60, "end_time": None}
     pbs.sched._save(st)
-    s = await jobmode.status(app, job)
+    s = await sched_jobs.status(app, job)
     row = led.job(job)
     assert s.phase == "running" and row["state"] == "running" and row["ended_at"] is None, (s.phase, row)
 
@@ -651,25 +650,25 @@ async def test_decision_1_on_slurm_unlisted_by_sacct_and_an_answering_squeue_rea
     w = slurm
     a = await _confirmed(w.app, command="sleep 3600", walltime="06:00:00", envelope={"cap": 100})
     w.sched.set(a.job.native_id, state="RUNNING", elapsed=int(H), start_time=time.time() - H)
-    await jobmode.status(w.app, a.job.job_id)
-    led = jobmode._ledger(w.app)
+    await sched_jobs.status(w.app, a.job.job_id)
+    led = governance._ledger(w.app)
     led.update_job(a.job.job_id, no_requeue=0)                     # it may rerun: #393 had never ended it
     _days_ago(w.app, a.envelope.envelope_id, 6)
     w.sched.knob(hide_sacct=[a.job.native_id], hide_squeue=[a.job.native_id])
     w.app.ledger.close()
 
     app = _later_session(w)
-    real = jobmode._login
-    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(real))
+    real = sched_channel._login
+    monkeypatch.setattr(sched_channel, "_login", _squeue_timed_out(real))
     await server._connect_facility(app, FACILITY)
     await _caught_up(app)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     assert led.job(a.job.job_id)["state"] == "running", led.job(a.job.job_id)     # squeue unread: unchanged
-    monkeypatch.setattr(jobmode, "_login", real)                    # squeue answers, and lists it not
-    st = await jobmode.status(app, a.job.job_id)
+    monkeypatch.setattr(sched_channel, "_login", real)                    # squeue answers, and lists it not
+    st = await sched_jobs.status(app, a.job.job_id)
     row = led.job(a.job.job_id)
-    assert (row["state"], row["meter_source"]) == ("ended", jobmode.RAN_OUT), (st.phase, row)
-    assert jobmode.job_hold(row) == pytest.approx(row["worst_case"]), row
+    assert (row["state"], row["meter_source"]) == ("ended", governance.RAN_OUT), (st.phase, row)
+    assert governance.job_hold(row) == pytest.approx(row["worst_case"]), row
 
 
 # ==== the maintainer's decision 2 (2026-12-17): an abort at the deadline cancels only what the reading lists live ====
@@ -691,8 +690,8 @@ async def _abort_envelope(w) -> tuple[str, str, str, str, str]:
     env = a.envelope.envelope_id
     for out in (a, b):
         w.sched.set(out.job.native_id.split(".")[0], state="RUNNING", start_time=time.time() - H)
-        await jobmode.status(w.app, out.job.job_id)
-    led = jobmode._ledger(w.app)
+        await sched_jobs.status(w.app, out.job.job_id)
+    led = governance._ledger(w.app)
     led.update_envelope(env, deadline=time.time() - 60, metered_at=time.time() - 600)
     _forget(w.sched, b.job.native_id)
     w.app.ledger.close()
@@ -708,25 +707,25 @@ async def test_decision_2_a_background_abort_cancels_only_the_job_the_reading_li
     sent = pbs.sched.calls("qdel")
     assert any(na in " ".join(c) for c in sent), sent
     assert not any(nb in " ".join(c) for c in sent), sent            # never by number, a job it lists no more
-    st = await jobmode.status(app, env)
+    st = await sched_jobs.status(app, env)
     note = _abort_note(st.notice, env)
     assert f"sent the cancel of {ja} ({na}), which the scheduler lists no more" in note, note
     assert jb not in note and "cancelled" not in note, note           # what was seen, never the exit code's word
-    again = await jobmode.status(app, env)
+    again = await sched_jobs.status(app, env)
     assert "set to abort" not in (again.notice or ""), again.notice   # said once
 
 
 async def test_decision_2_with_the_live_listing_unread_nothing_is_cancelled_and_the_abort_waits(pbs, binds):
     env, ja, na, _jb, _nb = await _abort_envelope(pbs)
     app = _later_session(pbs)
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     pbs.sched.knob(qselect_fail=True)
     await server._connect_facility(app, FACILITY)
     await _caught_up(app)
     assert pbs.sched.calls("qdel") == []
     assert led.envelope(env)["state"] == "open"                       # not moved on: the next reading aborts
     pbs.sched.knob(qselect_fail=False)
-    st = await jobmode.status(app, env)
+    st = await sched_jobs.status(app, env)
     assert any(na in " ".join(c) for c in pbs.sched.calls("qdel"))
     assert f"sent the cancel of {ja} ({na})" in _abort_note(st.notice, env), st.notice
 
@@ -740,23 +739,23 @@ async def test_r2_c1_a_job_that_finished_on_its_own_is_never_said_cancelled_by_h
     ended, by the cancel or on its own, not known; the job reads ended at once, done once the accounting says so."""
     env, ja, na, _jb, _nb = await _abort_envelope(pbs)
     app = _later_session(pbs)
-    real = jobmode._scancel
+    real = sched_channel._scancel
 
     async def finishes_first(ap, natives, **kw):   # it completes on its own after the read, before the qdel
         pbs.sched.set(na.split(".")[0], state="COMPLETED", end_time=time.time() - 1)
         return await real(ap, natives, **kw)
 
-    monkeypatch.setattr(jobmode, "_scancel", finishes_first)
+    monkeypatch.setattr(sched_channel, "_scancel", finishes_first)
     await server._connect_facility(app, FACILITY)
     await _caught_up(app)
-    monkeypatch.setattr(jobmode, "_scancel", real)
-    led = jobmode._ledger(app)
+    monkeypatch.setattr(sched_channel, "_scancel", real)
+    led = governance._ledger(app)
     assert led.job(ja)["state"] == "ended" and led.job(ja)["meter_source"] == "unlisted", led.job(ja)
-    st = await jobmode.status(app, env)
+    st = await sched_jobs.status(app, env)
     note = _abort_note(st.notice, env)
     assert f"sent the cancel of {ja} ({na}), which the scheduler lists no more" in note, note
     assert "not known" in note and "cancelled" not in note, note
-    job = await jobmode.status(app, ja)
+    job = await sched_jobs.status(app, ja)
     assert job.phase == "done", job                                  # the scheduler: it completed by itself
 
 
@@ -769,9 +768,9 @@ async def test_r2_c1_on_slurm_a_job_squeue_lists_completing_is_never_sent_the_ab
     b = await _confirmed(w.app, command="sleep 3600", walltime="48:00:00")
     for out in (a, b):
         w.sched.set(out.job.native_id, state="RUNNING", elapsed=int(H), start_time=time.time() - H)
-        await jobmode.status(w.app, out.job.job_id)
+        await sched_jobs.status(w.app, out.job.job_id)
     w.sched.set(b.job.native_id, state="COMPLETING")
-    led = jobmode._ledger(w.app)
+    led = governance._ledger(w.app)
     led.update_envelope(a.envelope.envelope_id, deadline=time.time() - 60, metered_at=time.time() - 600)
     w.app.ledger.close()
     app = _later_session(w)
@@ -779,7 +778,7 @@ async def test_r2_c1_on_slurm_a_job_squeue_lists_completing_is_never_sent_the_ab
     await _caught_up(app)
     sent = [" ".join(c) for c in w.sched.calls("scancel")]
     assert any(a.job.native_id in c for c in sent) and not any(b.job.native_id in c for c in sent), sent
-    note = _abort_note((await jobmode.status(app, a.envelope.envelope_id)).notice, a.envelope.envelope_id)
+    note = _abort_note((await sched_jobs.status(app, a.envelope.envelope_id)).notice, a.envelope.envelope_id)
     assert a.job.job_id in note and b.job.job_id not in note, note
 
 
@@ -792,24 +791,24 @@ async def test_r2_c1_on_slurm_with_squeue_timed_out_and_sacct_ok_the_abort_waits
     a = await _confirmed(w.app, command="sleep 3600", walltime="48:00:00",
                          envelope={"cap": 400, "deadline_hours": 72, "at_deadline": "abort"})
     w.sched.set(a.job.native_id, state="RUNNING", elapsed=int(H), start_time=time.time() - H)
-    await jobmode.status(w.app, a.job.job_id)
+    await sched_jobs.status(w.app, a.job.job_id)
     env = a.envelope.envelope_id
-    jobmode._ledger(w.app).update_envelope(env, deadline=time.time() - 60, metered_at=time.time() - 600)
+    governance._ledger(w.app).update_envelope(env, deadline=time.time() - 60, metered_at=time.time() - 600)
     w.app.ledger.close()
     app = _later_session(w)
-    real = jobmode._login
-    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(real))
+    real = sched_channel._login
+    monkeypatch.setattr(sched_channel, "_login", _squeue_timed_out(real))
     await server._connect_facility(app, FACILITY)
     await _caught_up(app)
     assert w.sched.calls("scancel") == []
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     assert led.envelope(env)["state"] == "open", led.envelope(env)
-    first = await jobmode.status(app, env)
+    first = await sched_jobs.status(app, env)
     assert "its abort waits for a reading" in (first.notice or ""), first.notice
-    second = await jobmode.status(app, env)
+    second = await sched_jobs.status(app, env)
     assert "its abort waits for a reading" not in (second.notice or ""), second.notice    # said once
-    monkeypatch.setattr(jobmode, "_login", real)
-    st = await jobmode.status(app, env)
+    monkeypatch.setattr(sched_channel, "_login", real)
+    st = await sched_jobs.status(app, env)
     assert any(a.job.native_id in " ".join(c) for c in w.sched.calls("scancel"))
     assert f"sent the cancel of {a.job.job_id}" in _abort_note(st.notice, env), st.notice
 
@@ -822,14 +821,14 @@ async def test_r2_c2_a_job_that_ended_once_and_ran_again_is_never_reopened_by_an
     a = await _confirmed(w.app, command="sleep 3600", partition="workq", walltime="48:00:00",
                          envelope={"cap": 400, "deadline_hours": 72})
     nid, jid = a.job.native_id.split(".")[0], a.job.job_id
-    led = jobmode._ledger(w.app)
+    led = governance._ledger(w.app)
     w.sched.set(nid, state="RUNNING", start_time=time.time() - 2 * H)
-    await jobmode.status(w.app, jid)
+    await sched_jobs.status(w.app, jid)
     w.sched.set(nid, state="FAILED", end_time=time.time() - H)
-    await jobmode.status(w.app, jid)
+    await sched_jobs.status(w.app, jid)
     assert led.job(jid)["state"] == "failed" and led.job(jid)["ended_at"]
     w.sched.set(nid, state="RUNNING", start_time=time.time() - 60, end_time=None)     # rerun
-    await jobmode.status(w.app, jid)
+    await sched_jobs.status(w.app, jid)
     assert led.job(jid)["state"] == "running" and led.job(jid)["ended_at"] is None, led.job(jid)
     _days_ago(w.app, a.envelope.envelope_id, 1)
     w.app.ledger.close()
@@ -840,10 +839,10 @@ async def test_r2_c2_a_job_that_ended_once_and_ran_again_is_never_reopened_by_an
     await asyncio.wait_for(held.wait(), 30)              # read RUNNING; not yet written
     other = _later_session(w)
     other.batch_autoloop = False
-    await asyncio.wait_for(jobmode.cancel(other, jid, "abort"), 30)
-    led = jobmode._ledger(app)
+    await asyncio.wait_for(sched_jobs.cancel(other, jid, "abort"), 30)
+    led = governance._ledger(app)
     before = led.job(jid)
-    assert before["state"] not in jobmode.JOB_LIVE, before
+    assert before["state"] not in governance.JOB_LIVE, before
     go.set()
     await _caught_up(app)
     assert led.job(jid)["state"] == before["state"], (before["state"], led.job(jid)["state"])
@@ -856,7 +855,7 @@ async def test_r2_c3_a_rebind_while_the_deadline_cancel_is_out_keeps_its_note_an
     the envelope's move are written first."""
     env, ja, na, _jb, _nb = await _abort_envelope(pbs)
     app = _later_session(pbs)
-    real = jobmode._scancel
+    real = sched_channel._scancel
     eid = app.state.endpoint_id
 
     async def rebound_meanwhile(ap, natives, **kw):
@@ -864,14 +863,14 @@ async def test_r2_c3_a_rebind_while_the_deadline_cancel_is_out_keeps_its_note_an
         ap.state.endpoint_id = "eid-rebuilt-0000"       # the session's endpoint changed while it was out
         return said
 
-    monkeypatch.setattr(jobmode, "_scancel", rebound_meanwhile)
+    monkeypatch.setattr(sched_channel, "_scancel", rebound_meanwhile)
     await server._connect_facility(app, FACILITY)
     await _caught_up(app)
-    monkeypatch.setattr(jobmode, "_scancel", real)
+    monkeypatch.setattr(sched_channel, "_scancel", real)
     assert any(na in " ".join(c) for c in pbs.sched.calls("qdel"))
-    assert jobmode._ledger(app).envelope(env)["state"] in ("draining", "closed")
+    assert governance._ledger(app).envelope(env)["state"] in ("draining", "closed")
     app.state.endpoint_id = eid
-    st = await jobmode.status(app, env)
+    st = await sched_jobs.status(app, env)
     assert f"sent the cancel of {ja} ({na})" in _abort_note(st.notice, env), st.notice
 
 
@@ -882,18 +881,18 @@ def test_r2_decision_1_still_leaves_an_array_a_job_last_read_queued_and_an_adopt
     running = {"id": "job-0e0e0e0e0e0e", "state": "running", "source": "submit_job", "native_id": "4343",
                "meter_source": "missing", "sched_state": "RUNNING", "metered_at": old, "live_seen_at": old,
                "walltime_s": H, "tasks": 1}
-    assert jobmode.ran_out_at(running, unlisted=True) is not None
-    assert jobmode.ran_out_at({**running, "tasks": 4, "array_spec": "1-4"}, unlisted=True) is None
-    assert jobmode.ran_out_at({**running, "sched_state": "PENDING", "state": "queued"}, unlisted=True) is None
+    assert governance.ran_out_at(running, unlisted=True) is not None
+    assert governance.ran_out_at({**running, "tasks": 4, "array_spec": "1-4"}, unlisted=True) is None
+    assert governance.ran_out_at({**running, "sched_state": "PENDING", "state": "queued"}, unlisted=True) is None
     adopted = {**running, "source": "adopt"}
-    assert jobmode.ran_out_at({**adopted, "unheld": 1}, unlisted=True) is not None
-    assert jobmode.ran_out_at({**adopted, "unheld": 0, "walltime_s": 30 * DAY + H}, unlisted=True) is None
-    assert jobmode.ran_out_at({**adopted, "unheld": 1}, unlisted=False) is None          # only the listing ends it
+    assert governance.ran_out_at({**adopted, "unheld": 1}, unlisted=True) is not None
+    assert governance.ran_out_at({**adopted, "unheld": 0, "walltime_s": 30 * DAY + H}, unlisted=True) is None
+    assert governance.ran_out_at({**adopted, "unheld": 1}, unlisted=False) is None          # only the listing ends it
 
 
 def test_an_envelope_holding_a_metered_block_reservation_is_caught_up_an_unlinked_one_is_not(tmp_path):
     """Step 2 of the one spend system (vault `Planned/One spend system.md` §6): a compute block's reservation the meter
-    reads — its block's job linked to it (`jobs.ticked`) — is a job a bind's catch-up reads, so one a stop left live
+    reads — its block's job linked to it (`governance.ticked`) — is a job a bind's catch-up reads, so one a stop left live
     is settled there too; one with no job linked holds its worst case and is not read. Red on 6e32375 (a block
     reservation was never read)."""
     from hpc_bridge.ledger import Ledger, Owner
@@ -907,4 +906,4 @@ def test_an_envelope_holding_a_metered_block_reservation_is_caught_up_an_unlinke
                     native_id="5001", state="running", now=now - 3600)
     led.reserve_job("env-00000000000b", "job-00000000000b", session="s1", worst_case=4.2, source="pool_block",
                     now=now - 3600)
-    assert [e["id"] for e in jobmode._stale_envelopes(led, "fac", now)] == ["env-00000000000a"]
+    assert [e["id"] for e in governance._stale_envelopes(led, "fac", now)] == ["env-00000000000a"]

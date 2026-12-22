@@ -97,10 +97,10 @@ def test_a_requeued_jobs_next_run_is_committed():
 async def test_a_fast_laptop_drops_nothing_that_ran_after_the_open_on_pbs(pbs, monkeypatch):  # noqa: F811
     """This machine's clock 5 minutes fast; a 1-minute job of the user's ran 30 s after the open. Red on 6480e89 (the
     reviewer's P2: dropped)."""
-    from hpc_bridge import jobs
+    from hpc_bridge import governance, sched_channel
 
     fast, real = 300.0, time.time()
-    monkeypatch.setattr(jobs, "_now", lambda: time.time() + fast)
+    monkeypatch.setattr(sched_channel, "_now", lambda: time.time() + fast)
     opened = real - 600
     led = _envelope(pbs.app, opened=opened + fast, deadline=real + fast + 3600)
     quick = pbs.sched.add_job(name="quick", state="FAILED", queue="workq", timelimit_min=60, start_time=opened + 30,
@@ -110,24 +110,24 @@ async def test_a_fast_laptop_drops_nothing_that_ran_after_the_open_on_pbs(pbs, m
     # a job running shows the read's zone (review round 2: a PBS read with nothing to show it cuts nothing)
     running = pbs.sched.add_job(name="running", state="RUNNING", queue="workq", timelimit_min=120,
                                 start_time=real - 1800)
-    t = await jobs.tick(pbs.app, envelope_ids=[EID])
+    t = await governance.tick(pbs.app, envelope_ids=[EID])
     assert t.ok, t.error
     assert sorted(_listed(led)) == sorted([quick, running]), _listed(led)    # the old one is still left out
 
 
 async def test_a_fast_laptop_drops_nothing_that_ran_after_the_open_on_slurm(world, monkeypatch):  # noqa: F811
     """The same on Slurm: sacct's own -S was this machine's clock too. Red on 6480e89."""
-    from hpc_bridge import jobs
+    from hpc_bridge import governance, sched_channel
 
     fast, real = 300.0, time.time()
-    monkeypatch.setattr(jobs, "_now", lambda: time.time() + fast)
+    monkeypatch.setattr(sched_channel, "_now", lambda: time.time() + fast)
     opened = real - 600
     led = _envelope(world.app, opened=opened + fast, deadline=real + fast + 3600)
     quick = world.sched.add_job(name="quick", state="COMPLETED", elapsed=60, billing=4, timelimit_min=60,
                                 end_time=opened + 90)
     world.sched.add_job(name="old", state="COMPLETED", elapsed=60, billing=4, timelimit_min=60,
                         end_time=opened - 3600)
-    t = await jobs.tick(world.app, envelope_ids=[EID])
+    t = await governance.tick(world.app, envelope_ids=[EID])
     assert t.ok, t.error
     assert _listed(led) == [quick], _listed(led)
 
@@ -150,7 +150,7 @@ async def test_pbs_times_printed_west_of_utc_cut_nothing(pbs):  # noqa: F811
     """A site's qstat that prints its times in its own zone (UTC-6), whatever TZ says: every time reads 6 h early, so a
     job that ended after the open read as hours before it. A running job's start plus its used walltime then lies hours
     before qstat's own clock: that read cuts nothing. Red on 6480e89 (the job was dropped)."""
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
     real = time.time()
     opened = real - 600
@@ -160,7 +160,7 @@ async def test_pbs_times_printed_west_of_utc_cut_nothing(pbs):  # noqa: F811
                                 start_time=real - 3600)
     quick = pbs.sched.add_job(name="quick", state="FAILED", queue="workq", timelimit_min=60, start_time=opened + 30,
                               end_time=opened + 90)
-    t = await jobs.tick(pbs.app, envelope_ids=[EID])
+    t = await governance.tick(pbs.app, envelope_ids=[EID])
     assert t.ok, t.error
     assert sorted(_listed(led)) == sorted([running, quick]), _listed(led)
 
@@ -203,33 +203,33 @@ def test_a_pbs_job_that_ended_with_no_obittime_is_dated_by_its_mtime():
 # ---- 5. guards: a known or excluded `123` never hides `1234` (green on 6480e89 too) ----------------------------------
 
 def test_a_known_or_excluded_123_does_not_hide_1234_in_the_meter():
-    from hpc_bridge import jobs, meter
+    from hpc_bridge import governance, meter
 
     q = {"Job_Name": "j", "job_state": "Q", "queue": "q", "Resource_List": {"walltime": "01:00:00", "nodect": 1}}
     view = meter.parse_pbs(_pbs({"123.server": q, "1234.server": q}, timestamp=OPEN))
     for known, excluded in (({"123"}, set()), (set(), {"123.server"}), (set(), {"123"})):
         rows = meter.unledgered(view, known, excluded, horizon_s=3600, rate_of=lambda r: (1.0, "node-hours"))
         assert [u["native_id"] for u in rows] == ["1234"], (known, excluded, rows)
-    kept = jobs._less_excluded([{"native_id": "123"}, {"native_id": "1234"}], {"123.server"})
+    kept = governance._less_excluded([{"native_id": "123"}, {"native_id": "1234"}], {"123.server"})
     assert [u["native_id"] for u in kept] == ["1234"], kept
 
 
 async def test_a_known_or_excluded_123_does_not_hide_1234_in_a_hand_submits_adoption(pbs):  # noqa: F811
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     raw = ("HPCB_BEFORE_OK\nHPCB_AFTER_OK\nHPCB_CMD_ENDED\nHPCB_NEW_BEGIN\n123.pbs-0001.example.org\n"
            "1234.pbs-0001.example.org\nHPCB_NEW_END\nHPCB_REQ_END\n")
-    res = await jobs._adopt_from(pbs.app, {"token": "t1", "envelope_id": EID, "created_at": time.time()},
-                                 {"id": EID}, raw, jobs.HandResult(), final=True, adopt=False, known=set(),
-                                 excluded={"123.pbs-0001"})
+    res = await sched_jobs._adopt_from(pbs.app, {"token": "t1", "envelope_id": EID, "created_at": time.time()},
+                                       {"id": EID}, raw, sched_jobs.HandResult(), final=True, adopt=False, known=set(),
+                                       excluded={"123.pbs-0001"})
     assert res.pending == ["1234.pbs-0001.example.org"], res
 
 
 def test_the_login_nodes_filter_keeps_1234_when_123_is_known():
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     lines = ["123", "123.server", "123[].server", "123[2].server", "123_4", "1234", "1234.server", "12345_1"]
     words = " ".join(shlex.quote(x) for x in lines)
-    out = subprocess.run(["bash", "-c", f"printf '%s\\n' {words} | {jobs._skip_filter(['123'])}"],
+    out = subprocess.run(["bash", "-c", f"printf '%s\\n' {words} | {sched_jobs._skip_filter(['123'])}"],
                          capture_output=True, text=True, timeout=30)
     assert out.stdout.split() == ["1234", "1234.server", "12345_1"], out

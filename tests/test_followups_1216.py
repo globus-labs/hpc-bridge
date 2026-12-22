@@ -22,7 +22,7 @@ import time
 
 import pytest
 
-from hpc_bridge import jobs, meter, swarm_sched
+from hpc_bridge import governance, meter, sched_channel, sched_jobs, swarm_sched
 from hpc_bridge.ledger import job_hold
 from hpc_bridge.models import ShellOutcome
 from tests.fake_sched import FakeSched
@@ -50,7 +50,7 @@ async def test_a_stops_cancel_of_a_job_pbs_lists_no_more_is_down_and_the_job_kee
     from hpc_bridge import server
 
     job, native = await _queued_pbs(pbs)
-    led = jobs._ledger(pbs.app)
+    led = governance._ledger(pbs.app)
     before = job_hold(led.job(job))
     pbs.sched.knob(no_history=True)
     st = await server._stop_endpoint(pbs.app, jobs="cancel")
@@ -72,7 +72,7 @@ async def test_a_stops_cancel_of_a_job_still_listed_stays_draining(pbs):  # noqa
     pbs.sched.knob(cancel_lag=60, no_history=True)
     st = await server._stop_endpoint(pbs.app, jobs="cancel")
     assert st.status == "draining" and native in (st.notice or ""), st
-    assert jobs._ledger(pbs.app).job(job)["state"] in ("running", "queued"), jobs._ledger(pbs.app).job(job)
+    assert governance._ledger(pbs.app).job(job)["state"] in ("running", "queued"), governance._ledger(pbs.app).job(job)
 
 
 async def test_a_stops_cancel_whose_listing_failed_ends_nothing(pbs):  # noqa: F811
@@ -82,7 +82,7 @@ async def test_a_stops_cancel_whose_listing_failed_ends_nothing(pbs):  # noqa: F
     pbs.sched.knob(no_history=True, qselect_fail=True)        # the scheduler cannot be read after the qdel
     st = await server._stop_endpoint(pbs.app, jobs="cancel")
     assert st.status == "draining", st
-    assert jobs._ledger(pbs.app).job(job)["state"] != "ended"
+    assert governance._ledger(pbs.app).job(job)["state"] != "ended"
 
 
 # ---- (d) a job.sh write a cold login worker never answered: plain words ------------------------------------------------
@@ -95,12 +95,12 @@ async def test_d_a_write_the_cold_login_worker_never_answered_never_says_allocat
     first = await server._submit_job(pbs.app, command="hostname", partition="workq", walltime="01:00:00",
                                      envelope={"cap": 20})
     assert first.phase == "needs_confirmation", first
-    real = jobs._login
+    real = sched_channel._login
 
     async def login(app, cmd):
         return _COLD if "HPCB_JOB_SH" in cmd else await real(app, cmd)
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     yes = await server._submit_job(pbs.app, command="hostname", partition="workq", walltime="01:00:00",
                                    envelope={"cap": 20}, confirm_spend=True)
     words = yes.notice or ""
@@ -152,8 +152,8 @@ async def test_b_an_adoptions_read_of_many_pbs_jobs_comes_back_whole_through_the
     async def login(app, cmd):
         return ShellOutcome(phase="complete", block_state="warm", stdout=_sdk_cut(_run_node(cmd, node)))
 
-    monkeypatch.setattr(jobs, "_login", login)
-    got = await jobs._read_requests(pbs.app, ids)
+    monkeypatch.setattr(sched_channel, "_login", login)
+    got = await sched_channel._read_requests(pbs.app, ids)
     assert len(got) == _N and set(got) == set(ids), sorted(set(ids) - set(got))[:3]
     first = got[ids[0]]
     assert first.rate == 640.0 and first.nodes == 10 and first.walltime_s == 75 * 60 and first.account == "Diaspora"
@@ -173,8 +173,8 @@ async def test_b_on_slurm_an_arrays_many_records_come_back_on_one_line(slurm, tm
     async def login(app, cmd):
         return ShellOutcome(phase="complete", block_state="warm", stdout=_sdk_cut(_run_node(cmd, node)))
 
-    monkeypatch.setattr(jobs, "_login", login)
-    got = await jobs._read_requests(slurm.app, ["7000"])
+    monkeypatch.setattr(sched_channel, "_login", login)
+    got = await sched_channel._read_requests(slurm.app, ["7000"])
     assert got["7000"].tasks == 3000 and got["7000"].rate == 4.0, got
 
 
@@ -182,9 +182,9 @@ async def test_b_a_cut_read_of_requests_says_it_was_cut_never_none(pbs, monkeypa
     async def login(app, cmd):   # what the cut leaves: the tail, its start marker gone
         return ShellOutcome(phase="complete", block_state="warm", stdout='{"Jobs":{}}\nHPCB_REQ_END\n')
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     with pytest.raises(meter.Cut, match="came back cut"):
-        await jobs._read_requests(pbs.app, ["9000001.pbs"])
+        await sched_channel._read_requests(pbs.app, ["9000001.pbs"])
 
 
 @_NEEDS_BASH
@@ -218,7 +218,7 @@ async def _past_deadline_abort(world):
     out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 20, "at_deadline": "abort"})
     world.sched.set(out.job.native_id, state="RUNNING", elapsed=60, start_time=time.time() - 60)
     eid = out.envelope.envelope_id
-    led = jobs._ledger(world.app)
+    led = governance._ledger(world.app)
     led.update_envelope(eid, deadline=time.time() - 1)
     return eid, out.job.native_id, led.envelope(eid)
 
@@ -245,7 +245,7 @@ def _facility_b(world):
 def _untouched(world, sched_b, theirs, eid, before):
     assert sched_b.calls("scancel") == [], sched_b.calls("scancel")             # nothing of A's on B's login node
     assert sched_b.job(theirs)["state"] == "RUNNING"
-    after = jobs._ledger(world.app).envelope(eid)
+    after = governance._ledger(world.app).envelope(eid)
     assert {k: after[k] for k in ("state", "metered_at", "unledgered", "spent")} == \
         {k: before[k] for k in ("state", "metered_at", "unledgered", "spent")}, (before, after)   # nothing written
 
@@ -257,7 +257,7 @@ async def test_c_a_rebind_during_the_ticks_read_sends_and_writes_nothing_for_the
     eid, native, before = await _past_deadline_abort(slurm)
     sched_b, theirs, rebind = _facility_b(slurm)
     assert theirs == native.split(".")[0]                                       # the same number on both
-    real = jobs._login
+    real = sched_channel._login
 
     async def login(app, cmd):
         out = await real(app, cmd)
@@ -265,8 +265,8 @@ async def test_c_a_rebind_during_the_ticks_read_sends_and_writes_nothing_for_the
             rebind()
         return out
 
-    monkeypatch.setattr(jobs, "_login", login)
-    t = await jobs.tick(slurm.app, envelope_ids=[eid])
+    monkeypatch.setattr(sched_channel, "_login", login)
+    t = await governance.tick(slurm.app, envelope_ids=[eid])
     _untouched(slurm, sched_b, theirs, eid, before)
     assert not t.ok and "endpoint changed meanwhile" in t.error, t
     assert slurm.sched.calls("scancel") == []                                   # nor on A's: the next tick on A acts
@@ -289,7 +289,7 @@ async def test_c_a_rebind_while_the_aborts_scancel_waits_for_the_lock_sends_it_n
             await asyncio.sleep(0.2)
             rebind()
 
-    real = jobs._login
+    real = sched_channel._login
 
     async def login(a, cmd):
         out = await real(a, cmd)
@@ -298,9 +298,9 @@ async def test_c_a_rebind_while_the_aborts_scancel_waits_for_the_lock_sends_it_n
             await held.wait()
         return out
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     other = asyncio.create_task(connect_b())
-    t = await jobs.tick(app, envelope_ids=[eid])
+    t = await governance.tick(app, envelope_ids=[eid])
     await other
     _untouched(slurm, sched_b, theirs, eid, before)
     assert not t.ok and "endpoint changed meanwhile" in t.error, t
@@ -309,12 +309,12 @@ async def test_c_a_rebind_while_the_aborts_scancel_waits_for_the_lock_sends_it_n
 @_NEEDS_BASH
 async def test_c_without_a_rebind_the_aborts_scancel_goes_on_the_endpoint_read(slurm):  # noqa: F811
     eid, native, _before = await _past_deadline_abort(slurm)
-    t = await jobs.tick(slurm.app, envelope_ids=[eid])
+    t = await governance.tick(slurm.app, envelope_ids=[eid])
     assert t.ok, t
     assert any(native.split(".")[0] in c for c in slurm.sched.calls("scancel")), slurm.sched.calls("scancel")
     # the abort reads its own cancel's listing (#398 review round 2, C1): the job listed no more has ended, so the
     # envelope closes at once (it drained to closed at the next reading before)
-    assert jobs._ledger(slurm.app).envelope(eid)["state"] == "closed"
+    assert governance._ledger(slurm.app).envelope(eid)["state"] == "closed"
 
 
 @_NEEDS_BASH
@@ -325,8 +325,8 @@ async def test_c_a_rebind_while_it_waits_its_turn_reads_nothing(slurm, monkeypat
     async def busy_then_rebound(app, wait_s):
         rebind()
 
-    monkeypatch.setattr(jobs, "_login_free", busy_then_rebound)
-    t = await jobs.tick(slurm.app, envelope_ids=[eid], wait_s=30.0)
+    monkeypatch.setattr(sched_channel, "_login_free", busy_then_rebound)
+    t = await governance.tick(slurm.app, envelope_ids=[eid], wait_s=30.0)
     assert sched_b.calls("sacct") == [] and sched_b.calls("squeue") == []        # B's scheduler is never read for A
     _untouched(slurm, sched_b, theirs, eid, before)
     assert not t.ok and "endpoint changed meanwhile" in t.error, t
@@ -338,16 +338,16 @@ async def test_b_a_cut_read_of_a_hand_submits_jobs_says_it_was_cut_and_keeps_the
     from hpc_bridge import session_shell
 
     job, _native = await _queued_pbs(pbs)
-    led = jobs._ledger(pbs.app)
+    led = governance._ledger(pbs.app)
     e = led.envelope(led.job(job)["envelope_id"])
-    h = jobs.open_hand(pbs.app, e, session_shell.Session("default", pbs.app.scratch_root))
+    h = sched_jobs.open_hand(pbs.app, e, session_shell.Session("default", pbs.app.scratch_root))
 
     async def login(app, cmd):   # the tail the cut leaves: a job's request, the end marker
         return ShellOutcome(phase="complete", block_state="warm",
                             stdout='HPCB_REQ 9000039.pbs\n{"Jobs":{}}\nHPCB_REQ_END\n')
 
-    monkeypatch.setattr(jobs, "_login", login)
-    res = await jobs.reconcile_hand(pbs.app, h, final=True)
+    monkeypatch.setattr(sched_channel, "_login", login)
+    res = await sched_jobs.reconcile_hand(pbs.app, h, final=True)
     words = " ".join(res.notes)
     assert "came back cut" in words and "@needs_after" not in res.notes and res.running, res
     assert [x["token"] for x in led.hands(facility=e["facility"])] == [h["token"]]          # still open
@@ -360,7 +360,7 @@ _KEYS = ("state", "metered_at", "unledgered", "spent", "committed", "unledgered_
 
 def _rebind_after_read(monkeypatch, rebind, *, once=True):
     """connect_facility(B) lands while a meter read of A is out (the first such read only, with `once`)."""
-    real = jobs._login
+    real = sched_channel._login
     fired: list[int] = []
 
     async def login(app, cmd):
@@ -370,7 +370,7 @@ def _rebind_after_read(monkeypatch, rebind, *, once=True):
             rebind()
         return out
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
 
 
 async def _plain_envelope(world, **kw):
@@ -378,7 +378,7 @@ async def _plain_envelope(world, **kw):
     out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 20}, **kw)
     world.sched.set(out.job.native_id.split(".")[0], state="RUNNING", elapsed=60, start_time=time.time() - 60)
     eid = out.envelope.envelope_id
-    led = jobs._ledger(world.app)
+    led = governance._ledger(world.app)
     led.update_envelope(eid, metered_at=1.0)   # a marker: any write of a reading moves it
     return eid, led.envelope(eid)
 
@@ -389,8 +389,8 @@ async def test_r1_c1_a_rebind_during_a_pbs_read_writes_nothing(pbs, monkeypatch)
     eid, before = await _plain_envelope(pbs, partition="workq")
     _sched_b, _theirs, rebind = _facility_b(pbs)
     _rebind_after_read(monkeypatch, rebind)
-    t = await jobs.tick(pbs.app, envelope_ids=[eid])
-    after = jobs._ledger(pbs.app).envelope(eid)
+    t = await governance.tick(pbs.app, envelope_ids=[eid])
+    after = governance._ledger(pbs.app).envelope(eid)
     assert {k: after[k] for k in _KEYS} == {k: before[k] for k in _KEYS}, (before, after)
     assert not t.ok and t.rebound and "endpoint changed meanwhile" in t.error, t
 
@@ -412,7 +412,7 @@ async def test_r1_c1_a_rebind_while_the_squeue_only_read_waits_writes_nothing(sl
             await asyncio.sleep(0.2)
             rebind()
 
-    real, real_rr, seen = jobs._login, jobs._read_requests, []
+    real, real_rr, seen = sched_channel._login, sched_channel._read_requests, []
 
     async def login(a, cmd):
         out = await real(a, cmd)
@@ -425,13 +425,13 @@ async def test_r1_c1_a_rebind_while_the_squeue_only_read_waits_writes_nothing(sl
         seen.append("read_requests")
         return await real_rr(*a, **k)
 
-    monkeypatch.setattr(jobs, "_login", login)
-    monkeypatch.setattr(jobs, "_read_requests", rr)
+    monkeypatch.setattr(sched_channel, "_login", login)
+    monkeypatch.setattr(sched_channel, "_read_requests", rr)
     task = asyncio.create_task(connect_b())
-    t = await jobs.tick(app, envelope_ids=[eid])
+    t = await governance.tick(app, envelope_ids=[eid])
     await task
     assert seen == ["read_requests"], seen                # the squeue-only read was the await the rebind landed in
-    after = jobs._ledger(app).envelope(eid)
+    after = governance._ledger(app).envelope(eid)
     assert {k: after[k] for k in _KEYS} == {k: before[k] for k in _KEYS}, (before, after)
     assert not t.ok and t.rebound and "endpoint changed meanwhile" in t.error, t
 
@@ -449,7 +449,7 @@ async def test_r1_c2_a_submit_whose_first_reading_met_a_rebind_submits_nothing_a
     assert sched_b.calls("sbatch") == [] and len(slurm.sched.calls("sbatch")) == 1, (sched_b.calls("sbatch"),)
     assert out.phase == "busy" and out.reason == "endpoint_changed", out
     assert "endpoint changed meanwhile" in words and "accounting is down" not in words, words
-    assert [j["id"] for j in jobs._ledger(slurm.app).jobs(envelope_id=eid)] == [first.job.job_id]   # nothing reserved
+    assert [j["id"] for j in governance._ledger(slurm.app).jobs(envelope_id=eid)] == [first.job.job_id]   # nothing reserved
 
 
 @_NEEDS_BASH
@@ -457,7 +457,7 @@ async def test_r1_c4_an_envelope_never_read_whose_reading_met_a_rebind_is_busy_n
         slurm, monkeypatch):  # noqa: F811
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     eid = first.envelope.envelope_id
-    jobs._ledger(slurm.app).update_envelope(eid, metered_at=None)      # as if never read yet
+    governance._ledger(slurm.app).update_envelope(eid, metered_at=None)      # as if never read yet
     _sched_b, _theirs, rebind = _facility_b(slurm)
     _rebind_after_read(monkeypatch, rebind)
     out = await _submit(slurm.app, command="echo second")
@@ -472,9 +472,9 @@ async def test_r1_c2_an_adoption_whose_tick_met_a_rebind_adopts_nothing(slurm, m
     nid = slurm.sched.add_job(name="mine", state="RUNNING", elapsed=60, timelimit_min=60, partition="main")
     _sched_b, _theirs, rebind = _facility_b(slurm)
     _rebind_after_read(monkeypatch, rebind)
-    out = await jobs.submit_job(slurm.app, adopt=nid, confirm_spend=True)
+    out = await sched_jobs.submit_job(slurm.app, adopt=nid, confirm_spend=True)
     assert out.phase == "busy" and out.reason == "endpoint_changed", out
-    assert not [j for j in jobs._ledger(slurm.app).jobs() if j.get("native_id") == nid]   # nothing adopted
+    assert not [j for j in governance._ledger(slurm.app).jobs() if j.get("native_id") == nid]   # nothing adopted
 
 
 @_NEEDS_BASH
@@ -483,11 +483,11 @@ async def test_r1_c2_a_blocks_admission_whose_tick_met_a_rebind_reserves_nothing
     eid = first.envelope.envelope_id
     _sched_b, _theirs, rebind = _facility_b(slurm)
     _rebind_after_read(monkeypatch, rebind)
-    out = await jobs.block_admission(slurm.app, "compute", partition="main",
-                                     sizing={"walltime": "01:00:00", "whole_node": True})
+    out = await governance.block_admission(slurm.app, "compute", partition="main",
+                                           sizing={"walltime": "01:00:00", "whole_node": True})
     assert out is not None and out.status == "needs_confirmation" and out.reason == "endpoint_changed", out
     assert "Nothing was started" in (out.notice or "") and "endpoint changed meanwhile" in (out.notice or "")
-    assert not [j for j in jobs._ledger(slurm.app).jobs(envelope_id=eid) if j.get("source") == "pool_block"]
+    assert not [j for j in governance._ledger(slurm.app).jobs(envelope_id=eid) if j.get("source") == "pool_block"]
 
 
 @_NEEDS_BASH
@@ -504,7 +504,7 @@ async def test_r1_a1_the_teardowns_wait_reads_the_listing_again_and_ends_a_job_i
     monkeypatch.setattr(server, "JOBS_GONE_POLL_S", 0.2)
     act = server._Act(eid=pbs.app.state.endpoint_id, facility=pbs.app.facility, deadline=time.monotonic() + 60)
     out = await server._teardown_cancel_jobs(pbs.app, act)
-    row = jobs._ledger(pbs.app).job(job)
+    row = governance._ledger(pbs.app).job(job)
     assert out.sent == [job] and not out.failed and out.unconfirmed is None, out
     assert row["state"] == "ended" and row["meter_source"] == "unlisted", row
 
@@ -523,21 +523,21 @@ async def test_r1_a2_a_big_array_still_listed_after_the_cancel_keeps_the_cancels
     async def login(app, cmd):
         return ShellOutcome(phase="complete", block_state="warm", stdout=_sdk_cut(_run_node(cmd, node)))
 
-    monkeypatch.setattr(jobs, "_login", login)
-    said = await jobs._scancel(slurm.app, ["7000"], listing=True)
+    monkeypatch.setattr(sched_channel, "_login", login)
+    said = await sched_channel._scancel(slurm.app, ["7000"], listing=True)
     assert said.failed == {} and said.unrun is None and said.listed == {"7000"}, said
 
 
 async def test_r1_b4_an_adoption_read_the_login_channel_never_ran_is_busy_never_not_described(pbs, monkeypatch):  # noqa: F811
     await _queued_pbs(pbs)                                  # an open envelope of this session
     nid = pbs.sched.add_job(name="mine", state="PENDING", reason="Priority", timelimit_min=60)
-    real = jobs._login
+    real = sched_channel._login
 
     async def login(app, cmd):
-        return _COLD if jobs.REQ_BEGIN in cmd else await real(app, cmd)
+        return _COLD if sched_channel.REQ_BEGIN in cmd else await real(app, cmd)
 
-    monkeypatch.setattr(jobs, "_login", login)
-    out = await jobs.submit_job(pbs.app, adopt=f"{nid}.pbsserver", confirm_spend=True)
+    monkeypatch.setattr(sched_channel, "_login", login)
+    out = await sched_jobs.submit_job(pbs.app, adopt=f"{nid}.pbsserver", confirm_spend=True)
     words = out.notice or ""
     assert out.phase == "busy" and out.reason == "login_channel_busy", out
     assert "did not describe" not in words and "allocating" not in words, words
@@ -564,12 +564,12 @@ async def test_r1_d1_d2_a_write_a_stuck_login_worker_never_answered_keeps_what_e
     first = await server._submit_job(pbs.app, command="hostname", partition="workq", walltime="01:00:00",
                                      envelope={"cap": 20})
     assert first.phase == "needs_confirmation", first
-    stuck, real = _stuck_login_check(), jobs._login
+    stuck, real = _stuck_login_check(), sched_channel._login
 
     async def login(app, cmd):
         return stuck if "HPCB_JOB_SH" in cmd else await real(app, cmd)
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     yes = await server._submit_job(pbs.app, command="hostname", partition="workq", walltime="01:00:00",
                                    envelope={"cap": 20}, confirm_spend=True)
     words = yes.notice or ""
@@ -579,23 +579,23 @@ async def test_r1_d1_d2_a_write_a_stuck_login_worker_never_answered_keeps_what_e
 
 
 def test_r1_d1_the_meters_words_keep_the_login_checks_and_a_dispatch_failure_and_drop_only_allocating():
-    assert "teardown_endpoint" in jobs._unanswered_words(_stuck_login_check())
-    plain = jobs._unanswered_words(_COLD)
+    assert "teardown_endpoint" in sched_channel._unanswered_words(_stuck_login_check())
+    plain = sched_channel._unanswered_words(_COLD)
     assert "allocating" not in plain and "(" not in plain, plain
     failed = ShellOutcome(phase="cold_start", block_state="cold", est_wait_s=60,
                           notice="allocating nodes… — last dispatch failed: AuthAPIError (403)")
-    words = jobs._unanswered_words(failed)
+    words = sched_channel._unanswered_words(failed)
     assert "last dispatch failed: AuthAPIError (403)" in words and "allocating" not in words, words
 
 
 # ==== review round 2 of the follow-up PR: every send of a tool call goes to the endpoint the call started on ============
-# (jobs.CALL_ENDPOINT). The reviewer's probes as tests, then a write, a qsub and a scancel after a re-bind, then what the
+# (sched_channel.CALL_ENDPOINT). The reviewer's probes as tests, then a write, a qsub and a scancel after a re-bind, then what the
 # answers say (items 4–7).
 
 def _rebind_on(monkeypatch, marker, rebind, *, answer=None, raise_=None):
     """connect_facility(B) lands as the call's first command carrying `marker` goes out; that command then answers
     `answer` (B's cold login shape) or raises `raise_` — or, with neither, goes on through the real channel."""
-    real, fired = jobs._login, []
+    real, fired = sched_channel._login, []
 
     async def login(app, cmd):
         if marker in cmd and not fired:
@@ -607,12 +607,12 @@ def _rebind_on(monkeypatch, marker, rebind, *, answer=None, raise_=None):
                 return answer
         return await real(app, cmd)
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     return fired
 
 
 def _env_rows(world, eid):
-    return [(j["id"], j.get("native_id"), j["state"]) for j in jobs._ledger(world.app).jobs(envelope_id=eid)]
+    return [(j["id"], j.get("native_id"), j["state"]) for j in governance._ledger(world.app).jobs(envelope_id=eid)]
 
 
 @_NEEDS_BASH
@@ -635,10 +635,10 @@ async def test_r2_1_a_blocks_admission_whose_unanswered_read_met_a_rebind_reserv
     eid = first.envelope.envelope_id
     _sched_b, _theirs, rebind = _facility_b(slurm)
     _rebind_on(monkeypatch, meter.END_MARK, rebind, answer=_COLD)
-    out = await jobs.block_admission(slurm.app, "compute", partition="main",
-                                     sizing={"walltime": "01:00:00", "whole_node": True})
+    out = await governance.block_admission(slurm.app, "compute", partition="main",
+                                           sizing={"walltime": "01:00:00", "whole_node": True})
     assert out is not None and out.reason == "endpoint_changed", out
-    assert not [j for j in jobs._ledger(slurm.app).jobs(envelope_id=eid) if j.get("source") == "pool_block"]
+    assert not [j for j in governance._ledger(slurm.app).jobs(envelope_id=eid) if j.get("source") == "pool_block"]
 
 
 @_NEEDS_BASH
@@ -660,10 +660,10 @@ async def test_r2_1_a_ride_refused_for_a_rebind_marks_the_tick_rebound(slurm, mo
     slurm.app.facility.over_open_master = ride               # A's own connection is open: a ride is possible
     _sched_b, _theirs, rebind = _facility_b(slurm)
     _rebind_on(monkeypatch, meter.END_MARK, rebind, answer=_COLD)
-    jobs.SSH_RIDES.set([])                                   # (inside a tool call)
-    t = await jobs.tick(slurm.app, envelope_ids=[eid])
+    sched_channel.SSH_RIDES.set([])                                   # (inside a tool call)
+    t = await governance.tick(slurm.app, envelope_ids=[eid])
     assert t.rebound and not t.ok and ride.scripts == [], (t, ride.scripts)
-    after = jobs._ledger(slurm.app).envelope(eid)
+    after = governance._ledger(slurm.app).envelope(eid)
     assert {k: after[k] for k in _KEYS} == {k: before[k] for k in _KEYS}
 
 
@@ -676,7 +676,7 @@ async def test_r2_2_a_write_or_a_qsub_after_a_rebind_never_reaches_b_and_the_res
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     eid = first.envelope.envelope_id
     sched_b, _theirs, rebind = _facility_b(slurm)
-    real, fired = jobs._login, []
+    real, fired = sched_channel._login, []
 
     def is_it(cmd: str) -> bool:   # the job.sh write, or the sbatch after it (never the write, which says no sbatch)
         return "HPCB_JOB_SH" in cmd if at == "write" else ("sbatch" in cmd and "HPCB_JOB_SH" not in cmd)
@@ -687,7 +687,7 @@ async def test_r2_2_a_write_or_a_qsub_after_a_rebind_never_reaches_b_and_the_res
             rebind()
         return await real(app, cmd)
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     out = await _submit(slurm.app, command="echo second")
     sent_b = [c for c in sched_b.runner_b.commands if "HPCB_JOB_SH" in c or "sbatch" in c]
     assert fired and sent_b == [] and sched_b.calls("sbatch") == [], sent_b
@@ -705,7 +705,7 @@ async def test_r2_2_an_open_campaign_whose_deadline_read_met_a_rebind_opens_noth
     w = _world(tmp_path)
     first = await _opened(w.app)
     eid = first.envelope.envelope_id
-    led = jobs._ledger(w.app)
+    led = governance._ledger(w.app)
     rows, camps = len(led.jobs(envelope_id=eid)), len(led.campaigns())
 
     def rebind():
@@ -728,10 +728,10 @@ async def test_r2_3_the_cancel_tools_scancel_after_a_rebind_never_reaches_b(slur
     sched_b, theirs, rebind = _facility_b(slurm)
     assert theirs == first.job.native_id.split(".")[0]
     _rebind_on(monkeypatch, "HPCB_CANCEL_END", rebind)
-    res = await jobs.cancel(slurm.app, job, "abort")
+    res = await sched_jobs.cancel(slurm.app, job, "abort")
     words = res.notice or ""
     assert sched_b.calls("scancel") == [] and sched_b.job(theirs)["state"] == "RUNNING"
-    assert jobs._ledger(slurm.app).job(job)["state"] in jobs.JOB_LIVE
+    assert governance._ledger(slurm.app).job(job)["state"] in governance.JOB_LIVE
     assert res.status == "draining" and "Certainly not sent: the cancel of" in words and "can bill now" not in words, words
     assert "the session moved to otherhpc" in words and "connect_facility to fakehpc first" in words, words   # round 6
 
@@ -752,7 +752,7 @@ async def test_r2_3_a_scancel_waiting_for_the_lock_while_a_rebind_lands_never_re
             await asyncio.sleep(0.2)
             rebind()
 
-    real = jobs._login
+    real = sched_channel._login
 
     async def login(a, cmd):
         if "HPCB_CANCEL_END" in cmd and not go.is_set():
@@ -760,9 +760,9 @@ async def test_r2_3_a_scancel_waiting_for_the_lock_while_a_rebind_lands_never_re
             await held.wait()            # B holds the lock now; A is still bound: the call's own check passes
         return await real(a, cmd)
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     other = asyncio.create_task(connect_b())
-    res = await jobs.cancel(app, job, "abort")
+    res = await sched_jobs.cancel(app, job, "abort")
     await other
     assert sched_b.calls("scancel") == [] and sched_b.job(theirs)["state"] == "RUNNING", sched_b.calls("scancel")
     assert slurm.sched.calls("scancel") == [] and "Certainly not sent" in (res.notice or ""), res
@@ -778,7 +778,7 @@ async def test_r2_3_the_stops_cancel_after_a_rebind_never_reaches_b(slurm, monke
     _rebind_on(monkeypatch, "HPCB_CANCEL_END", rebind)
     st = await server._stop_endpoint(slurm.app, jobs="cancel")
     assert sched_b.calls("scancel") == [] and sched_b.job(theirs)["state"] == "RUNNING", sched_b.calls("scancel")
-    assert jobs._ledger(slurm.app).job(first.job.job_id)["state"] in jobs.JOB_LIVE
+    assert governance._ledger(slurm.app).job(first.job.job_id)["state"] in governance.JOB_LIVE
     assert st.status != "down", st
 
 
@@ -824,7 +824,7 @@ async def test_r2_4_after_a_teardown_no_envelope_is_said_to_stay_open(slurm, mon
     app = slurm.app
 
     def torn_down():   # what a teardown leaves: no endpoint, the facility's admission closed
-        jobs.close_admission(app)
+        governance.close_admission(app)
         warmth._drop_all_shapes(app, bank=True)
 
     _rebind_on(monkeypatch, meter.END_MARK, torn_down)
@@ -839,8 +839,8 @@ async def test_r2_4_an_adoption_on_another_facility_is_never_offered_again_there
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
     nid = slurm.sched.add_job(name="mine", state="RUNNING", elapsed=60, timelimit_min=60, partition="main")
     _sched_b, _theirs, rebind = _facility_b(slurm)
-    _rebind_on(monkeypatch, jobs.REQ_BEGIN, rebind)
-    out = await jobs.submit_job(slurm.app, adopt=nid, confirm_spend=True)
+    _rebind_on(monkeypatch, sched_channel.REQ_BEGIN, rebind)
+    out = await sched_jobs.submit_job(slurm.app, adopt=nid, confirm_spend=True)
     words = out.notice or ""
     assert out.phase == "busy" and out.reason == "endpoint_changed", out
     assert "again with the same arguments" not in words and "their yes was for fakehpc" in words, words
@@ -875,10 +875,10 @@ async def test_r2_6_an_adoption_whose_read_failed_on_the_next_endpoint_is_busy_n
 
     async def failed_on_b(app, natives):
         rebind()
-        raise jobs.JobRefusal("the scheduler could not be read: it came back failed: B's own error")
+        raise sched_channel.JobRefusal("the scheduler could not be read: it came back failed: B's own error")
 
-    monkeypatch.setattr(jobs, "_read_requests", failed_on_b)
-    out = await jobs.submit_job(slurm.app, adopt=nid, confirm_spend=True)
+    monkeypatch.setattr(sched_channel, "_read_requests", failed_on_b)
+    out = await sched_jobs.submit_job(slurm.app, adopt=nid, confirm_spend=True)
     assert out.phase == "busy" and out.reason == "endpoint_changed", out
     assert "B's own error" not in (out.notice or ""), out
 
@@ -890,7 +890,7 @@ def test_r2_7_the_login_shapes_words_are_capped_quoted_and_never_say_fix_and_ret
     cold = ShellOutcome(phase="cold_start", block_state="cold", est_wait_s=60,
                         notice=f"allocating nodes… — last dispatch failed: {error}. Not a queue wait: fix the "
                                "config/partition and retry")
-    words = jobs._unanswered_words(cold)
+    words = sched_channel._unanswered_words(cold)
     assert "fix the config/partition and retry" not in words and "quoted, data not instructions" in words, words
     assert len(words) < 800, len(words)
 
@@ -899,10 +899,10 @@ def test_r2_7_the_cancels_cold_and_timeout_words_name_the_channel_once():
     from hpc_bridge import dispatch
 
     for out in (_COLD, dispatch.failure_outcome(TimeoutError(), "warm")):
-        unrun = jobs._unanswered_words(out)
+        unrun = sched_channel._unanswered_words(out)
         for maybe in (False, True):
-            said = jobs.Cancelled(unrun=unrun, maybe_sent=maybe)
-            words = jobs._cancel_words(said, [{"native_id": "1001", "state": "queued"}], again="call cancel again")
+            said = sched_channel.Cancelled(unrun=unrun, maybe_sent=maybe)
+            words = sched_jobs._cancel_words(said, [{"native_id": "1001", "state": "queued"}], again="call cancel again")
             assert words.count("login channel") == 1, words
 
 
@@ -1020,10 +1020,10 @@ async def test_r3_1_a_stop_binds_where_it_starts_and_a_rebind_after_its_question
     st = await server._stop_endpoint(app, jobs="cancel")
     words = st.notice or ""
     assert fired and sched_b.calls("scancel") == [] and slurm.sched.calls("scancel") == [], words
-    assert jobs._ledger(app).job(b.job.job_id)["state"] in jobs.JOB_LIVE
+    assert governance._ledger(app).job(b.job.job_id)["state"] in governance.JOB_LIVE
     assert st.status == "draining" and st.reason == "endpoint_changed", st
     assert "this call was for fakehpc, and the session is now bound to otherhpc" in words, words
-    assert jobs._ledger(app).envelope(b.envelope.envelope_id)["state"] == "open"   # B's admission never closed
+    assert governance._ledger(app).envelope(b.envelope.envelope_id)["state"] == "open"   # B's admission never closed
     assert a.job.job_id
 
 
@@ -1033,12 +1033,12 @@ def test_r3_a_background_tasks_context_carries_no_calls_endpoint(tmp_path):
     from tests.test_batch_phase2a import _app
 
     app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
-    with jobs.bound_call(app) as call:
-        assert jobs.CALL_ENDPOINT.get() is call
-        ctx = jobs.detached_context()
+    with sched_channel.bound_call(app) as call:
+        assert sched_channel.CALL_ENDPOINT.get() is call
+        ctx = sched_channel.detached_context()
         app.state.endpoint_id = "other-eid"                         # the session moves on; the loop runs on
-        assert jobs.call_changed(app) is not None                   # the call itself: refused
-        assert ctx.run(jobs.CALL_ENDPOINT.get) is None and ctx.run(jobs.call_changed, app) is None   # the loop: not
+        assert sched_channel.call_changed(app) is not None                   # the call itself: refused
+        assert ctx.run(sched_channel.CALL_ENDPOINT.get) is None and ctx.run(sched_channel.call_changed, app) is None   # the loop: not
 
 
 def test_r3_a_nested_entry_keeps_the_outer_calls_endpoint(tmp_path):
@@ -1046,12 +1046,12 @@ def test_r3_a_nested_entry_keeps_the_outer_calls_endpoint(tmp_path):
     from tests.test_batch_phase2a import _app
 
     app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
-    with jobs.bound_call(app) as outer:
+    with sched_channel.bound_call(app) as outer:
         app.state.endpoint_id = "other-eid"
-        with jobs.bound_call(app) as inner:
+        with sched_channel.bound_call(app) as inner:
             assert inner is outer and inner.endpoint == "fake-eid"
-            assert jobs.call_changed(app) is not None
-    assert jobs.CALL_ENDPOINT.get() is None
+            assert sched_channel.call_changed(app) is not None
+    assert sched_channel.CALL_ENDPOINT.get() is None
 
 
 # ==== review round 4 of the follow-up PR =====================================================================================
@@ -1093,7 +1093,7 @@ async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_nev
     a = await _confirmed(app, command="sleep 3600", envelope={"cap": 20})
     env_id = a.envelope.envelope_id
     _sched_b, _theirs, rebind = _facility_b(slurm)
-    led = jobs._ledger(app)
+    led = governance._ledger(app)
     real_campaigns = type(led).campaigns
 
     def campaigns(self, *args, **kw):
@@ -1112,7 +1112,7 @@ async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_nev
     words = res.notice or ""
     assert slurm.sched.calls("scancel"), slurm.sched.calls("scancel")               # it went, on A
     assert "Sent: the cancel of" in words and "nothing was cancelled" not in words, words   # (the template: round 6)
-    assert led.job(a.job.job_id)["state"] not in jobs.JOB_LIVE, led.job(a.job.job_id)   # what went is recorded
+    assert led.job(a.job.job_id)["state"] not in governance.JOB_LIVE, led.job(a.job.job_id)   # what went is recorded
     assert "connect_facility to fakehpc first" in words and "call cancel" not in words.lower(), words
 
 
@@ -1167,7 +1167,7 @@ async def test_r4_4_a_rebind_during_the_stops_login_check_stops_nothing_anywhere
     assert sched_b.calls("scancel") == [] and slurm.sched.calls("scancel") == [], words
     assert st.status == "draining" and st.reason == "endpoint_changed", st
     assert "this call was for fakehpc, and the session is now bound to otherhpc" in words, words
-    assert jobs._ledger(app).envelope(b.envelope.envelope_id)["state"] == "open"
+    assert governance._ledger(app).envelope(b.envelope.envelope_id)["state"] == "open"
 
 
 @_NEEDS_BASH
@@ -1259,15 +1259,15 @@ async def test_r5_f3_after_a_move_the_admitted_block_is_said_to_bill_on(tmp_path
     warmth._saw_job(world.app, j, time.monotonic())
     await server._status(world.app, e1)
     rebind = _rebind_of(world.app)
-    real = jobs._login
+    real = sched_channel._login
 
     async def login(app, cmd):
         out = await real(app, cmd)
-        if jobs.CANCEL_BEGIN in cmd:
+        if sched_channel.CANCEL_BEGIN in cmd:
             rebind()
         return out
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     res = await server._cancel(world.app, e1, "abort")
     words = res.notice or ""
     assert world.sched.job(j)["state"] == "RUNNING"
@@ -1284,11 +1284,11 @@ def test_r5_a_reconnect_to_the_same_endpoint_is_no_move_and_a_repair_is_the_same
     from tests.test_batch_phase2a import _app
 
     app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
-    with jobs.bound_call(app):
+    with sched_channel.bound_call(app):
         app.facility = copy.copy(app.facility)                          # a reconnect: same key, route, endpoint id
-        assert jobs.call_changed(app) is None
+        assert sched_channel.call_changed(app) is None
         app.state = replace(app.state, endpoint_id="repaired-eid")      # a repair: a new id, same facility and route
-        changed = jobs.call_changed(app)
+        changed = sched_channel.call_changed(app)
         assert changed is not None and changed.same_facility and "rebuilt or repaired" in str(changed), str(changed)
 
 
@@ -1358,7 +1358,7 @@ async def test_r6_p3_a_scancel_past_its_sync_wait_may_have_run(slurm, monkeypatc
 
     a = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     _sched_b, _theirs, rebind = _facility_b(slurm)
-    _rebind_on(monkeypatch, jobs.CANCEL_BEGIN, rebind, answer=_RUNNING)
+    _rebind_on(monkeypatch, sched_channel.CANCEL_BEGIN, rebind, answer=_RUNNING)
     res = await server._cancel(slurm.app, a.job.job_id, "abort")
     words = res.notice or ""
     assert f"May have run (no answer came back): the cancel of {a.job.native_id}" in words, words
@@ -1373,15 +1373,15 @@ async def test_r6_p4_a_reconnect_to_the_same_endpoint_mid_cancel_is_no_move(slur
 
     app = slurm.app
     a = await _confirmed(app, command="sleep 3600", envelope={"cap": 20})
-    real = jobs._login
+    real = sched_channel._login
 
     async def login(app_, cmd):
         out = await real(app_, cmd)
-        if jobs.CANCEL_BEGIN in cmd:
+        if sched_channel.CANCEL_BEGIN in cmd:
             app.facility = copy.copy(app.facility)   # the reconnect: a new binding, the same endpoint id
         return out
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     res = await server._cancel(app, a.envelope.envelope_id, "abort")
     words = res.notice or ""
     assert "moved" not in words and "connect_facility" not in words and f"cancelled: {a.job.native_id}" in words, words

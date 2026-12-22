@@ -17,13 +17,13 @@ against cd3a33d; the tests that pin a check main already made say so in their ow
    facility in printable ASCII with its runs of spaces collapsed, so a row recorded before the rule cannot either.
 3. The agent is told the same figures the user approves: open_swarm's notices (and the endpoint handoff's proposal,
    deleted since) and the envelope a job or campaign proposes say each cost rounded UP to 2 decimals, never in exponent
-   notation (`jobs.fig_up`), as the confirm screen does.
+   notation (`sched_channel.fig_up`), as the confirm screen does.
 4. On a terminal whose encoding cannot print … ✔ ✘ or the box drawing, the confirm screen degrades to ASCII instead of
    crashing.
 
 Review round 1 (red on 2816d9c, its own section at the end): a figure too large for any allocation (a cap of 1e307, a
 billing weight of 1e300, a task walltime of 1e300 s) is refused or dropped where it enters, with the bound said, and
-no figure — huge, infinite or NaN — makes a display raise (`jobs._up`, `_down`, `fig`, `fig_up` are total); an
+no figure — huge, infinite or NaN — makes a display raise (`sched_channel._up`, `_down`, `fig`, `fig_up` are total); an
 envelope left with an infinite cap (a cap-raise yes on main) admits nothing, and says how to close it; a hold the
 ledger cannot read as a figure answers `envelope_exhausted` in words; a ceiling summed with such an envelope refuses in
 words; the reopened envelope's question rounds its cap up; the swarm's ceiling refusal never writes exponents; with
@@ -359,10 +359,10 @@ def test_a_partition_figure_that_is_not_finite_is_dropped_never_kept(v):
 @pytest.mark.parametrize("v", ["nan", "inf", "-inf", "NaN", "Infinity"])
 def test_the_operators_ceiling_set_to_a_figure_that_is_not_finite_fails_closed(monkeypatch, v):
     """HPC_BRIDGE_ENVELOPE_MAX already failed closed on these (#284); pinned."""
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", v)
-    why = jobs.ceiling_unreadable()
+    why = governance.ceiling_unreadable()
     assert why is not None and "finite" in why, why
 
 
@@ -592,7 +592,7 @@ def test_the_confirm_screen_degrades_on_a_terminal_that_cannot_print_its_charact
 # Review round 1 (each red on 2816d9c)
 # ================================================================================================================
 
-BOUND = "at most 1000000000"   # jobs.MAX_CAP as said: no allocation reaches a billion node-hours or billing units
+BOUND = "at most 1000000000"   # governance.MAX_CAP as said: no allocation reaches a billion node-hours or billing units
 WALL_BOUND = "at most 10000000"   # row_engine.MAX_TASK_WALLTIME_S as said, in seconds: about 116 days
 
 
@@ -600,13 +600,13 @@ WALL_BOUND = "at most 10000000"   # row_engine.MAX_TASK_WALLTIME_S as said, in s
                          ids=["1e306", "1e307", "1.7e308", "inf", "-inf", "nan"])
 def test_no_figure_makes_a_display_raise(v):
     """`math.ceil(x * 100)` overflowed above about 1.8e306 (and raised on inf and NaN), and every amount an agent or
-    the user is shown goes through it: `jobs._up`, `_down`, `fig`, `fig_up`, `fig_down` and `swarm.amount` never raise,
+    the user is shown goes through it: `sched_channel._up`, `_down`, `fig`, `fig_up`, `fig_down` and `swarm.amount` never raise,
     and never write an exponent. Red on 2816d9c for the huge and the non-finite ones."""
-    from hpc_bridge import jobs, swarm
+    from hpc_bridge import sched_channel, swarm
 
-    for f in (jobs._up, jobs._down):
+    for f in (sched_channel._up, sched_channel._down):
         assert isinstance(f(v), float)
-    for g in (jobs.fig, jobs.fig_up, jobs.fig_down):
+    for g in (sched_channel.fig, sched_channel.fig_up, sched_channel.fig_down):
         said = g(v)
         assert isinstance(said, str) and "e+" not in said, (g, said)
     assert "e+" not in swarm.amount(v, "node-hours")
@@ -657,13 +657,13 @@ def test_the_swarms_ceiling_refusal_never_writes_exponents(tmp_path, monkeypatch
     """`{open_caps:g}` and `{top:g}` wrote 2e+06 and 3e+06. Red on 2816d9c."""
     import time
 
-    from hpc_bridge import batch, jobs, swarm_sched
+    from hpc_bridge import batch, sched_channel, swarm_sched
     from hpc_bridge.ledger import Owner
     from tests.fake_sched import FakeSched
     from tests.test_batch_phase2a import _app
 
     app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
-    batch.ledger_of(app).add_envelope("env-0000000000aa", facility=jobs.facility_key(app), account=None,
+    batch.ledger_of(app).add_envelope("env-0000000000aa", facility=sched_channel.facility_key(app), account=None,
                                       unit="billing units", cap=2000000.25, deadline=time.time() + 3600,
                                       approved_by="s", owner=Owner.here())
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "3000000")

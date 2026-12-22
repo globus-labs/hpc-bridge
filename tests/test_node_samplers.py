@@ -4,7 +4,7 @@ page said "1 of 5 reporting", "its steward samples only the node its job script 
 
 What is pinned here (the node's side is tests/test_node_samplers_node.py; the lifetime on a real Slurm and a real
 OpenPBS is agentic/fakecluster/bin/node_samplers_cell.py):
-1. **job.sh starts them, with the scheduler's own launcher** (`jobs.sampler_lines`), for every job of several nodes
+1. **job.sh starts them, with the scheduler's own launcher** (`sched_jobs.sampler_lines`), for every job of several nodes
    whose steward was placed and which may carry a node process (the footprint rule) — at every size: Slurm's
    `srun --overlap --ntasks-per-node=1` (a step of the job, sharing every resource with the user's own steps); PBS's
    `mpiexec --ppn 1` where `mpiexec` is Cray PALS's, else `pbsdsh` — never OpenPBS's own mpiexec wrapper, never ssh
@@ -31,7 +31,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import jobs, login, stewards, telemetry
+from hpc_bridge import login, sched_jobs, stewards, telemetry
 from hpc_bridge.ledger import Ledger, Owner
 from tests.test_exchange_cut import _until
 from tests.test_steward_exchange import TapExchange, _close, _events, _gather, _home
@@ -47,7 +47,7 @@ def _spec(app, **kw):
     base = {"command": "srun -N3 hostname", "session_id": "default", "account": None, "partition": "main",
             "nodes": 3, "cores": None, "memory_gb": None, "gpus": None, "whole_node": None, "walltime": "01:00:00",
             "array": None, "depends_on": None}
-    return jobs.spec_of(app, **{**base, **kw})
+    return sched_jobs.spec_of(app, **{**base, **kw})
 
 
 @pytest.fixture
@@ -64,10 +64,10 @@ def on(tmp_path, monkeypatch):
 
 def test_a_multi_node_job_s_script_starts_its_samplers_after_its_steward_and_before_its_payload(on):
     spec = _spec(on.app)
-    text = jobs.job_script(on.app, job_id=JOB, envelope_id="env-0123456789ab", spec=spec, deadline=time.time(),
-                           steward=BOX)
+    text = sched_jobs.job_script(on.app, job_id=JOB, envelope_id="env-0123456789ab", spec=spec, deadline=time.time(),
+                                 steward=BOX)
     lines = text.split("\n")
-    added = jobs.sampler_lines(JOB, BOX, spec.walltime_s, sched="slurm", nodes=3, whole_node=True)
+    added = sched_jobs.sampler_lines(JOB, BOX, spec.walltime_s, sched="slurm", nodes=3, whole_node=True)
     start = lines.index(added[0])
     assert lines[start:start + len(added)] == added
     keeper = next(i for i, ln in enumerate(lines) if ln.startswith("__hpcb_keep()"))
@@ -81,7 +81,7 @@ def test_a_multi_node_job_s_script_starts_its_samplers_after_its_steward_and_bef
     # only where the node program is installed, counterpart.json names a sampling period (telemetry on) and the
     # installed counterpart.py has the sampler role; otherwise samplers.log says which
     assert added[2] == 'if [ -z "$__hpcb_sw" ]; then __hpcb_why="the node program is not installed here"'
-    assert "grep -q '\"telemetry_s\"'" in added[3] and f"grep -q '{jobs.SAMPLER_ROLE_MARK}'" in added[4]
+    assert "grep -q '\"telemetry_s\"'" in added[3] and f"grep -q '{sched_jobs.SAMPLER_ROLE_MARK}'" in added[4]
     p = subprocess.run([BASH, "-n"], input=text, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
 
@@ -90,14 +90,14 @@ def test_a_multi_node_job_s_script_starts_its_samplers_after_its_steward_and_bef
 def test_no_sampler_where_the_job_has_one_node_no_steward_or_may_not_carry_a_node_process(on, case):
     spec = _spec(on.app, nodes=1) if case == "one_node" else _spec(on.app)
     steward = None if case == "no_steward" else BOX
-    text = jobs.job_script(on.app, job_id=JOB, envelope_id="env-0123456789ab", spec=spec, deadline=time.time(),
-                           steward=steward, steward_host=case != "may_not_carry")
+    text = sched_jobs.job_script(on.app, job_id=JOB, envelope_id="env-0123456789ab", spec=spec, deadline=time.time(),
+                                 steward=steward, steward_host=case != "may_not_carry")
     assert "--role sampler" not in text and "srun --overlap" not in text
-    assert not jobs.samples_every_node(spec, steward, case != "may_not_carry")
+    assert not sched_jobs.samples_every_node(spec, steward, case != "may_not_carry")
 
 
 def test_a_gpu_job_s_samplers_share_its_gpus_and_an_array_task_s_carry_its_index():
-    gpu = jobs.sampler_lines(JOB, BOX, 3600, sched="slurm", nodes=2, gpus=4)
+    gpu = sched_jobs.sampler_lines(JOB, BOX, 3600, sched="slurm", nodes=2, gpus=4)
     [line] = [ln for ln in gpu if ln.strip().startswith("srun --overlap")]
     assert " --gres=gpu:4 " in line and "--whole-node" not in line
     assert '${__hpcb_task:+--task "$__hpcb_task"}' in line
@@ -124,12 +124,12 @@ def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile
     d.mkdir(exist_ok=True)
     (tmp / "nh").mkdir(exist_ok=True)
     shipped = Path(counterpart.__file__).read_text()
-    (tmp / "nh" / "counterpart.py").write_text(shipped if role else shipped.replace(jobs.SAMPLER_ROLE_MARK, ""))
+    (tmp / "nh" / "counterpart.py").write_text(shipped if role else shipped.replace(sched_jobs.SAMPLER_ROLE_MARK, ""))
     (tmp / "nh" / "counterpart.json").write_text(json.dumps({"exchange": "https://exchange.example.invalid",
                                                              **({"telemetry_s": 60} if telemetry else {})},
                                                             sort_keys=True))
     (tmp / "nodefile").write_text(nodefile)
-    lines = jobs.sampler_lines(JOB, BOX, 3600, sched=sched, nodes=3)
+    lines = sched_jobs.sampler_lines(JOB, BOX, 3600, sched=sched, nodes=3)
     script = "\n".join([f'__hpcb_sw={"1" if installed else ""}; __hpcb_nh="{tmp}/nh"; __hpcb_dir="{d}"; '
                         '__hpcb_t0=1700000000.5',
                         f'__hpcb_task="{task}"; __hpcb_s="${{__hpcb_task:+.$__hpcb_task}}"',
@@ -229,7 +229,7 @@ def test_the_shipped_node_program_carries_the_mark_job_sh_greps_for():
     from hpc_bridge import counterpart
 
     text = Path(counterpart.__file__).read_text()
-    assert text.count(jobs.SAMPLER_ROLE_MARK) == 1
+    assert text.count(sched_jobs.SAMPLER_ROLE_MARK) == 1
     assert "sampler" in counterpart.ROLES and counterpart.ROLES["sampler"] is counterpart.run_sampler
 
 

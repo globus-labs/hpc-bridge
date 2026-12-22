@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import counterpart, jobs, login, node_install, stewards
+from hpc_bridge import counterpart, login, node_install, sched_jobs, stewards
 from hpc_bridge.ledger import Ledger
 from tests.test_stewards import HOUR, TOKEN, _box, _led, _submit, _world
 from tests.test_stewards_mep import _landed, _mep, _yes
@@ -371,7 +371,7 @@ async def test_an_array_jobs_status_asks_no_steward_and_ties_no_task_to_the_jobs
     ssh.exchange.post(got.mailbox, _ev(1, "started", agent, "0", t=ssh.clock.t))
     row = {"id": "job-0123456789ab", "state": "running", "array_spec": "0-3", "sched_state": "RUNNING",
            "exit_code": None, "ended_at": None}
-    said = await jobs._steward_words(ssh.app, row)
+    said = await sched_jobs._steward_words(ssh.app, row)
     assert ssh.exchange.calls == []                                          # no task's steward asked
     assert "Its steward of task 0 last reported" in said, said
     assert _box(ssh, "job-0123456789ab")["read_at"] is not None and led.stewards_of("job", "job-0123456789ab")
@@ -561,10 +561,10 @@ def _keeper(tmp_path: Path, monkeypatch, *, stub: str, hostname: str | None, run
     (`stub`: its body after the note), a node process already named in nodes/<uname -n>/host.pid when `live_host`.
     `hostname`: an inherited HOSTNAME (sbatch's --export=ALL carries the login node's). STEWARD_KEEP_S is 1 s, and
     STEWARD_KEEP_MAX_S `max_s` when given. Returns each attach's (time from the script's start, its keeper's pid)."""
-    monkeypatch.setattr(jobs, "STEWARD_KEEP_S", 1)
+    monkeypatch.setattr(sched_jobs, "STEWARD_KEEP_S", 1)
     if max_s is not None:
-        monkeypatch.setattr(jobs, "STEWARD_KEEP_MAX_S", max_s)
-    t0, start, wait = jobs.steward_lines("job-0123456789ab", MAILBOX, 3600, host_ok=True)
+        monkeypatch.setattr(sched_jobs, "STEWARD_KEEP_MAX_S", max_s)
+    t0, start, wait = sched_jobs.steward_lines("job-0123456789ab", MAILBOX, 3600, host_ok=True)
     nh = tmp_path / "home" / ".hpc-bridge" / "counterpart"
     (nh / "venv" / "bin").mkdir(parents=True)
     count = tmp_path / "attaches"
@@ -618,7 +618,7 @@ def test_a_keeper_backs_off_while_its_attaches_leave_no_node_process_it_can_see(
 @pytest.mark.slow
 def test_an_attach_that_says_none_can_run_here_ends_the_keepers_looks(tmp_path, monkeypatch):
     stop = counterpart.ATTACH_STOP
-    assert stop == jobs.ATTACH_STOP
+    assert stop == sched_jobs.ATTACH_STOP
     assert len(_keeper(tmp_path, monkeypatch, stub=f"exit {stop}", hostname=None, live_host=False)) == 1
 
 

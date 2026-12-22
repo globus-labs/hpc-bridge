@@ -75,7 +75,7 @@ async def test_a_whole_node_multi_node_pbs_job_asks_one_chunk_per_host_and_is_co
 async def test_a_single_whole_node_pbs_job_asks_the_same_placement():
     """One chunk, scattered and exclusive, is one host with no other job on it: the same line for every whole-node job,
     whatever PBS counts as a node's CPUs (the Crux route's script: 128 cores, PBS counts 256)."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
     from hpc_bridge.catalog.bundled import BundledCatalog
     from hpc_bridge.facility.remote import profile_from_catalog_entry
 
@@ -83,12 +83,12 @@ async def test_a_single_whole_node_pbs_job_asks_the_same_placement():
     fac.profile = profile_from_catalog_entry((await BundledCatalog().get("crux")).route("personal"), user="x-u",
                                              account="")
     app = AppCtx(facility=fac, profile=Profile())
-    spec = jobs.Spec(command="true", session_id="default", account="MyProject", partition="debug", nodes=1,
-                     whole_node=True, cores=128, memory_gb=None, gpus=None, walltime_s=3600, tasks=1, throttle=None,
-                     array=None, depends=[], rate=1.0, per_task=1.0, worst_case=1.0, basis="", min_charge_h=None,
-                     shape=None)
-    heads = _pbs_heads(jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec,
-                                       deadline=0.0))
+    spec = sched_jobs.Spec(command="true", session_id="default", account="MyProject", partition="debug", nodes=1,
+                           whole_node=True, cores=128, memory_gb=None, gpus=None, walltime_s=3600, tasks=1, throttle=None,
+                           array=None, depends=[], rate=1.0, per_task=1.0, worst_case=1.0, basis="", min_charge_h=None,
+                           shape=None)
+    heads = _pbs_heads(sched_jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec,
+                                             deadline=0.0))
     assert {"#PBS -l select=1:ncpus=128", "#PBS -l place=scatter:excl"} <= set(heads), heads
 
 
@@ -246,9 +246,9 @@ def _failures() -> dict:
 
 def _silent_write(monkeypatch, answer):
     """The login channel answers every command but the one that writes job.sh as it does; that one gets `answer`."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
-    real = jobs._login
+    real = sched_channel._login
 
     async def login(app, cmd):
         if "HPCB_JOB_SH" in cmd:
@@ -257,7 +257,7 @@ def _silent_write(monkeypatch, answer):
             return answer
         return await real(app, cmd)
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     return real
 
 
@@ -267,7 +267,7 @@ async def test_a_write_the_login_channel_did_not_answer_is_busy_and_the_same_cal
     """BEFORE: refused / invalid, "job.sh could not be written: job.sh could not be written: no answer". AFTER: busy
     (login_channel_busy), the reservation released, the yes kept on the open envelope: the same call submits once the
     channel answers — with no new yes. The output the channel did return is said."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
     asked = await _submit(polaris.app, command="hostname", partition="debug-scaling")
     assert asked.phase == "needs_confirmation", asked
@@ -289,7 +289,7 @@ async def test_a_write_the_login_channel_did_not_answer_is_busy_and_the_same_cal
     led = polaris.app.ledger
     assert [j["state"] for j in led.jobs()] == ["refused"], led.jobs()          # the reservation released
     assert [e["state"] for e in led.envelopes()] == ["open"]                    # the yes stays on it
-    monkeypatch.setattr(jobs, "_login", real)
+    monkeypatch.setattr(sched_channel, "_login", real)
     again = await _submit(polaris.app, command="hostname", partition="debug-scaling")   # no confirm_spend
     assert again.phase in ("queued", "running"), again
     assert len(polaris.sched.calls("qsub")) == 1
@@ -339,24 +339,24 @@ async def test_a_write_into_an_unwritable_job_dir_says_why_never_that_job_sh_exi
     own message; "exists" only when job.sh is there."""
     import os
 
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel, sched_jobs
 
     jid = "job-0123456789ab"
-    d = jobs.job_dir(polaris.app, jid)
+    d = sched_jobs.job_dir(polaris.app, jid)
     os.makedirs(d)
     os.chmod(d, 0o500)
     try:
-        with pytest.raises(jobs.JobRefusal) as got:
-            await jobs.write_job_script(polaris.app, jid, "#!/bin/bash\necho hi\n")
+        with pytest.raises(sched_channel.JobRefusal) as got:
+            await sched_jobs.write_job_script(polaris.app, jid, "#!/bin/bash\necho hi\n")
     finally:
         os.chmod(d, 0o700)
     said = str(got.value)
-    assert not isinstance(got.value, jobs.LoginUnanswered), said
+    assert not isinstance(got.value, sched_channel.LoginUnanswered), said
     assert "exists" not in said and "Permission denied" in said, said
     assert said.count("job.sh could not be written") == 1, said
     (__import__("pathlib").Path(d) / "job.sh").write_text("#!/bin/bash\n")       # one there already: it exists
-    with pytest.raises(jobs.JobRefusal) as got:
-        await jobs.write_job_script(polaris.app, jid, "#!/bin/bash\necho hi\n")
+    with pytest.raises(sched_channel.JobRefusal) as got:
+        await sched_jobs.write_job_script(polaris.app, jid, "#!/bin/bash\necho hi\n")
     assert "exists" in str(got.value), got.value
 
 
@@ -369,7 +369,7 @@ async def test_a_write_the_disk_cut_short_says_why_and_leaves_no_partial_script(
     import os
     import subprocess
 
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel, sched_jobs
 
     shim = tmp_path / "shim"
     shim.mkdir()
@@ -383,25 +383,25 @@ async def test_a_write_the_disk_cut_short_says_why_and_leaves_no_partial_script(
         return ShellOutcome(phase="complete", block_state="warm", exit_code=p.returncode, stdout=p.stdout,
                             stderr_snippet=p.stderr)
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     jid = "job-0123456789ac"
-    with pytest.raises(jobs.JobRefusal) as got:
-        await jobs.write_job_script(polaris.app, jid, "#!/bin/bash\necho hi\n")
+    with pytest.raises(sched_channel.JobRefusal) as got:
+        await sched_jobs.write_job_script(polaris.app, jid, "#!/bin/bash\necho hi\n")
     said = str(got.value)
     assert "No space left on device" in said and "exists" not in said, said
-    assert not (__import__("pathlib").Path(jobs.job_dir(polaris.app, jid)) / "job.sh").exists()   # nothing partial
+    assert not (__import__("pathlib").Path(sched_jobs.job_dir(polaris.app, jid)) / "job.sh").exists()   # nothing partial
 
 
 def _no_login_anywhere(monkeypatch, answer):
     """Every command hpc-bridge sends on the login channel meets `answer` (no Globus login works)."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
     async def login(app, cmd):
         if isinstance(answer, BaseException):
             raise answer
         return answer
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
 
 
 def _logins() -> dict:
@@ -456,16 +456,16 @@ async def test_no_login_refuses_open_campaign_too(tmp_path, monkeypatch, which):
 
 def _login_down(monkeypatch):
     """The login worker down: every scheduler read hpc-bridge sends fails before it runs."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
     async def login(app, cmd):
         raise RuntimeError("the login worker is down")
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
 
 
 async def test_a_stale_job_and_envelope_reading_says_how_old_the_ledgers_last_view_is(polaris, monkeypatch):
-    from hpc_bridge import jobs, server
+    from hpc_bridge import sched_channel, server
 
     out = await _confirmed(polaris.app, command="hostname", partition="debug-scaling", envelope={"cap": 10})
     jid, eid = out.job.job_id, out.envelope.envelope_id
@@ -473,7 +473,7 @@ async def test_a_stale_job_and_envelope_reading_says_how_old_the_ledgers_last_vi
     assert "Not read just now" not in (read.notice or ""), read.notice
     led = polaris.app.ledger
     assert led.job(jid)["meter_source"] not in ("missing", "squeue", "none"), led.job(jid)
-    then = jobs._now() - (3600 + 24 * 60 + 5)
+    then = sched_channel._now() - (3600 + 24 * 60 + 5)
     led.update_job(jid, metered_at=then)
     led.update_envelope(eid, metered_at=then)
     _login_down(monkeypatch)
@@ -484,35 +484,35 @@ async def test_a_stale_job_and_envelope_reading_says_how_old_the_ledgers_last_vi
 
 
 def test_the_age_is_said_in_plain_units():
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
-    assert jobs._last_read(None, 100.0) == "nothing has read it yet"
-    assert jobs._last_read(100.0, 145.0) == "last read 45 s ago"
-    assert jobs._last_read(100.0, 100.0 + 12 * 60 + 9) == "last read 12 m ago"
-    assert jobs._last_read(100.0, 100.0 + 3600 + 24 * 60) == "last read 1 h 24 m ago"
-    assert jobs._last_read(100.0, 100.0 + 2 * 86400 + 3 * 3600 + 59) == "last read 2 d 3 h ago"
+    assert governance._last_read(None, 100.0) == "nothing has read it yet"
+    assert governance._last_read(100.0, 145.0) == "last read 45 s ago"
+    assert governance._last_read(100.0, 100.0 + 12 * 60 + 9) == "last read 12 m ago"
+    assert governance._last_read(100.0, 100.0 + 3600 + 24 * 60) == "last read 1 h 24 m ago"
+    assert governance._last_read(100.0, 100.0 + 2 * 86400 + 3 * 3600 + 59) == "last read 2 d 3 h ago"
 
 
 async def test_a_stale_reading_never_counts_the_envelopes_own_running_job_below_what_it_can_bill(polaris, monkeypatch):
     """The last view read one job RUNNING, half charged; then the login worker went down, and the job ended unread. Its
     hold stays charged + what it can still bill (its whole walltime's worth), so a second job that fits only if the
     first's remaining hour were dropped is not admitted: the stale view never admits past the cap."""
-    from hpc_bridge import jobs, server
+    from hpc_bridge import governance, sched_channel, server
 
     first = await _confirmed(polaris.app, command="sleep 3600", partition="debug-scaling", nodes=2,
                              walltime="02:00:00", envelope={"cap": 5})        # 2 nodes × (2 h + 3 min) = 4.1 of 5
     eid = first.envelope.envelope_id
     native = first.job.native_id
-    polaris.sched.set(native, state="RUNNING", start_time=jobs._now() - 3600)        # one of its two hours used
+    polaris.sched.set(native, state="RUNNING", start_time=sched_channel._now() - 3600)        # one of its two hours used
     read = await server._status(polaris.app, first.job.job_id)
     assert read.job.charged == pytest.approx(2.0, abs=0.05) and read.job.state == "RUNNING", read.job
-    polaris.sched.set(native, state="COMPLETED", end_time=jobs._now())               # it ends, unread
+    polaris.sched.set(native, state="COMPLETED", end_time=sched_channel._now())               # it ends, unread
     _login_down(monkeypatch)
-    held = jobs.envelope_info(polaris.app, polaris.app.ledger.envelope(eid))
+    held = governance.envelope_info(polaris.app, polaris.app.ledger.envelope(eid))
     assert held.spent + held.committed == pytest.approx(4.1, abs=0.05), held          # never less than it can bill
     out = await _submit(polaris.app, command="hostname", partition="debug-scaling", walltime="02:00:00")   # needs 2
     # not admitted. It would fit only at the unread job's last charge, so the answer is #372's for that case
-    # (`jobs._fits_at_last_charge`): busy, meter_unread, the yes kept — a reading that finds the first job ended makes
+    # (`governance._fits_at_last_charge`): busy, meter_unread, the yes kept — a reading that finds the first job ended makes
     # room — never envelope_exhausted, and never admitted past the cap (train 2026-12-16)
     assert out.phase == "busy" and out.reason == "meter_unread", out
     assert len(polaris.sched.calls("qsub")) == 1

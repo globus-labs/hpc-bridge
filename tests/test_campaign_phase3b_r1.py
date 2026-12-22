@@ -222,10 +222,11 @@ async def test_the_qdel_advice_carries_its_caveat_and_the_campaigns_own_schedule
     """Red on 924ec2a: "`qdel <job>` on the facility ends it now", unconditionally, in whatever scheduler the bound
     session has. Now: only once nothing is queued or running (a cancel while work is queued gets a replacement block),
     a block still pending cannot be named here, and the campaign's own scheduler's command."""
-    from hpc_bridge import jobs, server
+    from hpc_bridge import governance, sched_channel, sched_jobs, server
 
     app, cid = await _with_block_seen(tmp_path, monkeypatch)
-    monkeypatch.setattr(jobs, "scheduler_of", lambda _app: "slurm")   # the session bound elsewhere since
+    for mod in (sched_channel, governance, sched_jobs):   # (what the one jobs module's binding reached, Stage 6)
+        monkeypatch.setattr(mod, "scheduler_of", lambda _app: "slurm")   # the session bound elsewhere since
     r = await server._cancel(app, cid, "drain")
     how = r.blocks_left[0].how_to_end
     assert f"qdel {JOB}" in how and "scancel" not in how, how

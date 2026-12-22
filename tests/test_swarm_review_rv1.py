@@ -10,7 +10,7 @@ What it pins:
 - C2: a qdel (scancel) counts as sent only once the scheduler took it: its own exit 0 (`HPCB_QDEL_RC=`), or the
   listing after it shows the job ending or gone. A qdel that ran but failed stays owed (`qdel_due`), so the loop, the
   next cancel and the user's `hpc-bridge close` send it again; before, it was marked sent and never sent again.
-- C3: a swarm's terms count in Jobs mode's unit (`jobs.spec_of`'s), never the allocation listing's label (Anvil's
+- C3: a swarm's terms count in Jobs mode's unit (`sched_jobs.spec_of`'s), never the allocation listing's label (Anvil's
   "SU") on a figure in billing units: HPC_BRIDGE_ENVELOPE_MAX had refused every swarm, or every submit_job, on Anvil.
 
 The outage is a wrapper script in the test's tmp `stubs/` dir, ahead of the fake scheduler on the login PATH (or of
@@ -592,19 +592,19 @@ def test_the_scancel_line_carries_its_own_exit(tmp_path):
 
 def test_a_swarm_counts_the_unit_jobs_mode_counts_for_the_same_figure(tmp_path, monkeypatch):
     """Anvil after connect_facility: its allocation listing sets app.charge_unit "SU". The swarm's figure is
-    `jobs.spec_of`'s (billing units), labelled as Jobs mode labels it, so a bare-number HPC_BRIDGE_ENVELOPE_MAX (billing
+    `sched_jobs.spec_of`'s (billing units), labelled as Jobs mode labels it, so a bare-number HPC_BRIDGE_ENVELOPE_MAX (billing
     units) holds both — on bfab500a the swarm said "SU" and the ceiling refused it (two units never add)."""
-    from hpc_bridge import jobs, swarm, swarm_sched
+    from hpc_bridge import sched_channel, sched_jobs, swarm, swarm_sched
     from tests.test_campaign_phase3a import _world as slurm_world
 
     w = slurm_world(tmp_path)
     w.app.charge_unit = "SU"
-    spec = jobs.spec_of(w.app, command="true", session_id="default", account=None, partition=None, nodes=1,
-                        cores=None, memory_gb=None, gpus=None, whole_node=True, walltime="01:00:00", array=None,
-                        depends_on=None)
+    spec = sched_jobs.spec_of(w.app, command="true", session_id="default", account=None, partition=None, nodes=1,
+                              cores=None, memory_gb=None, gpus=None, whole_node=True, walltime="01:00:00", array=None,
+                              depends_on=None)
     terms = swarm.terms_for(w.app, agents=1, walltime="01:00:00", coordinator="c")
-    assert terms.worst_case == pytest.approx(jobs._up(spec.per_task))      # the same figure…
-    assert terms.unit == spec.unit == jobs.UNIT, (terms.unit, spec.unit)    # …in the same unit
+    assert terms.worst_case == pytest.approx(sched_channel._up(spec.per_task))      # the same figure…
+    assert terms.unit == spec.unit == sched_channel.UNIT, (terms.unit, spec.unit)    # …in the same unit
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "1000000")                # a bare number: billing units
     assert swarm_sched.ceiling_refusal(w.app, terms) is None
 

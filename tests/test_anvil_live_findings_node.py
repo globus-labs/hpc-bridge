@@ -425,7 +425,7 @@ def test_f4_an_unsized_row_too(tmp_path):
 
 
 def test_f4_a_job_script_never_installs_into_the_endpoint_venv(tmp_path):
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
     from hpc_bridge.context import AppCtx
     from hpc_bridge.profile import Profile
     from tests.fakes import FakeFacility
@@ -433,12 +433,12 @@ def test_f4_a_job_script_never_installs_into_the_endpoint_venv(tmp_path):
     venv = _endpoint_venv(tmp_path)
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.scratch_root = str(tmp_path / "scratch")
-    spec = jobs.Spec(command=_INSTALL, session_id="default", account=None, partition=None, nodes=1, whole_node=False,
-                     cores=1, memory_gb=None, gpus=None, walltime_s=60, tasks=1, throttle=None, array=None,
-                     depends=[], rate=1.0, per_task=1.0, worst_case=1.0, basis="", min_charge_h=None, shape=None)
+    spec = sched_jobs.Spec(command=_INSTALL, session_id="default", account=None, partition=None, nodes=1, whole_node=False,
+                           cores=1, memory_gb=None, gpus=None, walltime_s=60, tasks=1, throttle=None, array=None,
+                           depends=[], rate=1.0, per_task=1.0, worst_case=1.0, basis="", min_charge_h=None, shape=None)
     jid = "job-0123456789ab"
-    Path(jobs.job_dir(app, jid)).mkdir(parents=True)
-    script = jobs.job_script(app, job_id=jid, envelope_id="env-0123456789ab", spec=spec, deadline=time.time() + 600)
+    Path(sched_jobs.job_dir(app, jid)).mkdir(parents=True)
+    script = sched_jobs.job_script(app, job_id=jid, envelope_id="env-0123456789ab", spec=spec, deadline=time.time() + 600)
     p = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, timeout=60,
                        env={**_worker_env(tmp_path, venv), "HOME": str(tmp_path / "home")})
     assert _installed_into(venv) == [] and "VE=[]" in p.stdout, (p.stdout, p.stderr[-300:])

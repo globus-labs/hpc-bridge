@@ -24,8 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import batch, meter
-from hpc_bridge import jobs as jobmode
+from hpc_bridge import batch, governance, meter, sched_channel
 from hpc_bridge.ledger import envelope_hold
 from tests.fake_sched import FakeSched
 from tests.test_batch_phase2a import WORKQ, _app, _confirmed, _submit
@@ -58,7 +57,7 @@ def _users_job(sched: FakeSched, name: str, **kw) -> str:
 
 def _counted(led, env: str) -> tuple[set[str], float]:
     e = led.envelope(env)
-    return {u["native_id"] for u in jobmode.unledgered_rows(e)}, float(e["unledgered_hold"] or 0.0)
+    return {u["native_id"] for u in governance.unledgered_rows(e)}, float(e["unledgered_hold"] or 0.0)
 
 
 # ==== 1. a squeue that did not answer never drops what sacct lists ==================================================
@@ -70,11 +69,11 @@ async def test_r2_a_squeue_timeout_never_drops_a_job_sacct_lists_from_the_envelo
     env = out.envelope.envelope_id
     led = batch.ledger_of(app)
     first = _users_job(sched, "mine")
-    await jobmode.tick(app, envelope_ids=[env])                      # squeue answers: counted
+    await governance.tick(app, envelope_ids=[env])                      # squeue answers: counted
     assert _counted(led, env) == ({first}, pytest.approx(USERS_JOB))
     second = _users_job(sched, "mine2")                                # sacct lists it; this read's squeue times out
-    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(jobmode._login))
-    t = await jobmode.tick(app, envelope_ids=[env])
+    monkeypatch.setattr(sched_channel, "_login", _squeue_timed_out(sched_channel._login))
+    t = await governance.tick(app, envelope_ids=[env])
     assert t.ok                                                        # a good read: so it must count what sacct said
     assert _counted(led, env) == ({first, second}, pytest.approx(2 * USERS_JOB))
 
@@ -84,7 +83,7 @@ async def test_r2_a_new_envelopes_first_reading_with_squeue_timed_out_counts_wha
     """The first reading of an envelope (the one a first admission waits for, review B3) with squeue timing out."""
     app, sched = world.app, world.sched
     mine = _users_job(sched, "mine")
-    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(jobmode._login))
+    monkeypatch.setattr(sched_channel, "_login", _squeue_timed_out(sched_channel._login))
     out = await _confirmed(app, command="sleep 60", walltime="00:10:00", envelope={"cap": 400})
     assert _counted(batch.ledger_of(app), out.envelope.envelope_id) == ({mine}, pytest.approx(USERS_JOB))
 
@@ -98,7 +97,7 @@ async def test_r2_so_a_later_job_that_does_not_fit_beside_the_users_job_is_refus
     env = first.envelope.envelope_id
     assert first.job.worst_case == pytest.approx(4 * 13 / 60, abs=1e-3)   # 10 min + 3, at 4 an hour
     _users_job(sched, "mine")
-    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(jobmode._login))
+    monkeypatch.setattr(sched_channel, "_login", _squeue_timed_out(sched_channel._login))
     submitted = len(sched.submitted())
     out = await _submit(app, command="sleep 60", walltime="04:00:00")
     assert (out.phase, out.reason) == ("needs_confirmation", "envelope_exhausted"), (out.phase, out.reason,
@@ -118,12 +117,12 @@ async def test_r2_what_only_squeue_listed_stays_counted_beside_what_sacct_lists_
     led = batch.ledger_of(app)
     unrecorded = _users_job(sched, "not-recorded-yet")
     sched.knob(hide_sacct=[unrecorded])                                # squeue lists it, sacct does not yet
-    await jobmode.tick(app, envelope_ids=[env])
+    await governance.tick(app, envelope_ids=[env])
     ids, held = _counted(led, env)
     assert ids == {unrecorded} and held > 0, (ids, held)
     second = _users_job(sched, "mine2")
-    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(jobmode._login))
-    await jobmode.tick(app, envelope_ids=[env])
+    monkeypatch.setattr(sched_channel, "_login", _squeue_timed_out(sched_channel._login))
+    await governance.tick(app, envelope_ids=[env])
     assert _counted(led, env) == ({unrecorded, second}, pytest.approx(held + USERS_JOB))
 
 
@@ -136,15 +135,15 @@ async def test_r2_a_job_both_list_never_counts_below_its_last_reading_until_sque
     env = out.envelope.envelope_id
     led = batch.ledger_of(app)
     mine = _users_job(sched, "mine")
-    await jobmode.tick(app, envelope_ids=[env])
+    await governance.tick(app, envelope_ids=[env])
     assert _counted(led, env) == ({mine}, pytest.approx(USERS_JOB))
     sched.set(mine, state="COMPLETED", elapsed=3600, reason="")       # sacct: it ran 1 h and ended
-    real = jobmode._login
-    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(real))
-    await jobmode.tick(app, envelope_ids=[env])
+    real = sched_channel._login
+    monkeypatch.setattr(sched_channel, "_login", _squeue_timed_out(real))
+    await governance.tick(app, envelope_ids=[env])
     assert _counted(led, env) == ({mine}, pytest.approx(USERS_JOB))  # squeue unread: its last count, never less
-    monkeypatch.setattr(jobmode, "_login", real)
-    await jobmode.tick(app, envelope_ids=[env])
+    monkeypatch.setattr(sched_channel, "_login", real)
+    await governance.tick(app, envelope_ids=[env])
     assert _counted(led, env)[1] == pytest.approx(32 * 1.0)            # squeue answers: it ran 1 h, at billing 32
 
 
@@ -165,7 +164,7 @@ async def test_r2_a_pbs_array_is_submitted_rerunnable_and_recorded_so(pbs):
     lines = sub["script"].splitlines()
     assert "#PBS -J 0-3" in lines and "#PBS -r n" not in lines, sub["script"]
     assert sub["rerunable"] is True
-    assert jobmode._ledger(pbs.app).job(out.job.job_id)["no_requeue"] == 0   # it may rerun: the bound says so
+    assert governance._ledger(pbs.app).job(out.job.job_id)["no_requeue"] == 0   # it may rerun: the bound says so
 
 
 async def test_r2_a_pbs_job_of_one_task_still_asks_r_n(pbs):
@@ -173,7 +172,7 @@ async def test_r2_a_pbs_job_of_one_task_still_asks_r_n(pbs):
                            envelope={"cap": 100})
     sub = pbs.sched.submitted()[-1]
     assert "#PBS -r n" in sub["script"].splitlines() and sub["rerunable"] is False, sub["script"]
-    assert jobmode._ledger(pbs.app).job(out.job.job_id)["no_requeue"] == 1
+    assert governance._ledger(pbs.app).job(out.job.job_id)["no_requeue"] == 1
 
 
 def test_r2_the_fake_pbs_refuses_a_non_rerunable_array_as_qsub_does(tmp_path):

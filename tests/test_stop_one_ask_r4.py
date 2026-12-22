@@ -23,8 +23,7 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, earlier, scheduler_ops, server, swarm_sched, warmth
-from hpc_bridge import jobs as jobmode
+from hpc_bridge import batch, earlier, sched_jobs, scheduler_ops, server, swarm_sched, warmth
 from hpc_bridge import pool as poolmode
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Ledger
@@ -235,7 +234,7 @@ async def test_red_d_a_cancel_cut_short_names_the_jobs_no_cancel_here_reaches(wo
     async def hung(a, rows):
         await asyncio.sleep(12.0)
 
-    monkeypatch.setattr(jobmode, "cancel_for_stop", hung)
+    monkeypatch.setattr(sched_jobs, "cancel_for_stop", hung)
     st = await server._stop_endpoint(app, jobs="cancel")
     assert sorted(j.job_id for j in st.jobs) == sorted([JID, JID2]) and st.spend_stopped is False, st
     assert f"cancel('{JID}', 'abort')" in st.notice and "connect_facility to elsewhere" in st.notice, st.notice
@@ -248,7 +247,7 @@ async def test_red_e_a_refusal_never_names_another_live_sessions_block_as_this_o
     _s1, n = await _session_1(monkeypatch, fac)               # block job 40; its server still runs
     s2 = _server(monkeypatch, fac, earlier_dead=False)
     await _connect(s2, _listing(n=n))
-    assert jobmode.session_block(s2, EID) == {"block_state": "cold", "block_job_id": None}
+    assert sched_jobs.session_block(s2, EID) == {"block_state": "cold", "block_job_id": None}
 
 
 def test_pin_e_of_several_records_a_refusal_names_the_latest_whatever_their_order(world):  # noqa: F811
@@ -267,7 +266,7 @@ def test_pin_e_of_several_records_a_refusal_names_the_latest_whatever_their_orde
                              owner_host=me.host, owner_pid=4242, owner_start=None, owner_ns=earlier._me_ns(),
                              owner_machine=earlier._machine_id(), now=when)
             led.block_up(eid, request, job)
-    picks = [jobmode.session_block(world.app, eid)["block_job_id"] for eid in worlds]
+    picks = [sched_jobs.session_block(world.app, eid)["block_job_id"] for eid in worlds]
     assert picks[0] == picks[1] and picks[0] in ("41", "42") and picks[2] == "41", picks
 
 

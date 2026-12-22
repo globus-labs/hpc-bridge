@@ -820,7 +820,7 @@ SAMPLES_MAX = 300_000
 # still bill is LIVE (a reserved row has not reached the scheduler yet but may at any moment; a held hand submit is ours
 # until released or cancelled).
 JOB_LIVE = ("reserved", "submit_unknown", "held", "queued", "running")
-JOB_ENDED = ("done", "failed", "cancelled", "refused", "ended")   # ended: how not known (jobs._end_unlisted)
+JOB_ENDED = ("done", "failed", "cancelled", "refused", "ended")   # ended: how not known (governance._end_unlisted)
 ENVELOPE_ADMITTING = ("open", "exhausted")
 
 _TASK_FIELDS = ("rc", "tail", "stderr_tail", "stdout_path", "stdout_bytes", "truncated", "job_id", "host", "workers",
@@ -878,9 +878,10 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           ("hand", "text"),
                           ("env", "text"),   # block environments: the env its job.sh activates (as a batch's)
                           ("blocks", "integer"),   # batch phase 3a: a campaign's reservation, its pool's max_blocks
-                          # the walltime bound (jobs.ran_out_at, #368 review round 1): when any reading last saw it
-                          # running, the scheduler's own time limit as last read, whether its script asked no requeue,
-                          # and when squeue's listing revived a job the bound had ended (cleared by a sacct/qstat read)
+                          # the walltime bound (governance.ran_out_at, #368 review round 1): when any reading last saw
+                          # it running, the scheduler's own time limit as last read, whether its script asked no
+                          # requeue, and when squeue's listing revived a job the bound had ended (cleared by a
+                          # sacct/qstat read)
                           ("live_seen_at", "real"), ("limit_s", "real"), ("no_requeue", "integer default 0"),
                           ("revived_at", "real"),
                           # it holds its nodes alone (whole nodes: PBS place=excl, Slurm --exclusive): every GPU there
@@ -890,8 +891,8 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # nodes whole (null: not known, or a slice): a node that sampled none of them reads its GPUs
                           # unknown on the node telemetry page, never "none" (telemetry.view; Aurora's Intel GPUs)
                           ("node_gpus", "integer"),
-                          # its job.sh starts a sampler on each of its nodes (#395, jobs.samples_every_node): the page
-                          # says its nodes not sampled yet wait for those, not that only one node is ever sampled
+                          # its job.sh starts a sampler on each of its nodes (#395, sched_jobs.samples_every_node): the
+                          # page says its nodes not sampled yet wait for those, not that only one node is ever sampled
                           ("node_samplers", "integer default 0"),
                           # the one spend system, step 1 (meter.billed's clock, the user's D4): when its current run
                           # started on this machine's clock, by the reading that last read it running — Slurm's
@@ -899,8 +900,8 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # charged (PBS's used walltime lags its stime by minutes)
                           ("run_started_at", "real"), ("run_counted_s", "real"),
                           # a compute block's reservation a stop left to the meter: when that stop released its block
-                          # (jobs.close_admission) — it is ended a walltime and the grace past it at the latest
-                          # (jobs.end_ran_out), so nothing is held for ever
+                          # (governance.close_admission) — it is ended a walltime and the grace past it at the latest
+                          # (governance.end_ran_out), so nothing is held for ever
                           ("released_at", "real")],
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
@@ -1874,7 +1875,8 @@ class Ledger:
                                                                    "held_before": held})))
             return cols
 
-    # a job's unit is its envelope's (billing units; node-hours on a PBS queue with no charge weights: jobs.node_hours)
+    # a job's unit is its envelope's (billing units; node-hours on a PBS queue with no charge weights,
+    # resources.node_hours)
     _JOB = "select job.*, (select unit from envelope where envelope.id = job.envelope_id) as unit from job"
 
     def job(self, job_id: str) -> dict[str, Any] | None:

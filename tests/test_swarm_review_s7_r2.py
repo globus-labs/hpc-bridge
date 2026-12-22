@@ -439,7 +439,7 @@ async def test_on_a_network_filesystem_with_a_ledger_already_there_the_stop_stil
 
 
 async def test_jobs_modes_tick_reads_the_facilitys_other_jobs_and_leaves_the_swarms(tmp_path, monkeypatch):
-    from hpc_bridge import batch, jobs
+    from hpc_bridge import batch, governance
     from hpc_bridge.ledger import Ledger
     from tests.test_swarm_phase3 import _running
 
@@ -452,6 +452,6 @@ async def test_jobs_modes_tick_reads_the_facilitys_other_jobs_and_leaves_the_swa
                      deadline=time.time() + 3600, approved_by="s", owner=batch.owner_of(w.app))
     led.reserve_job("env-0000000000bb", "job-0000000000bb", session="s", worst_case=1.0, native_id=f"{other}.pbsserver",
                     state="running", ignore_owner=True)
-    t = await jobs.tick(w.app)
+    t = await governance.tick(w.app)
     assert t.ok and "job-0000000000bb" in t.readings, (t.ok, t.error, list(t.readings))   # it does read…
     assert led.swarm(sid)["job_id"] not in t.readings                         # …and leaves the swarm's job alone

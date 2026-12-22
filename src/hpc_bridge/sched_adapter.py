@@ -63,7 +63,7 @@ class SchedulerAdapter(Protocol):
     @property
     def states_billing(self) -> bool:
         """Whether the scheduler states what a job bills (Slurm's billing TRES, read by sacct); PBS never does, so a
-        job hpc-bridge did not cost is costed by the one rule (`jobs.held_rate`)."""
+        job hpc-bridge did not cost is costed by the one rule (`sched_channel.held_rate`)."""
         ...
     @property
     def accounting_misses_queued(self) -> bool:

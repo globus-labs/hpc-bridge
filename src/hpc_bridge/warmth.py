@@ -1135,7 +1135,7 @@ def _forget_presumed(rt: ShapeRuntime) -> None:
 def _learn_block_job(app: AppCtx, rt: ShapeRuntime, job: str, since: float) -> None:
     """A block that came up with no job named (first found warm by a task of ours, so no check ran: `_provision`
     dates it with no job) is named by the first check that answers on it since: its job, on the runtime and on its
-    record. Until then every Globus Compute pilot of the account is taken for it (jobs._block_job_unknown); after,
+    record. Until then every Globus Compute pilot of the account is taken for it (governance._block_job_unknown); after,
     only its own job is the session's (review round 2, S-a)."""
     rt.block.job = job
     earlier.record_up(app, rt, job, since)

@@ -642,10 +642,10 @@ async def test_login_shell_on_a_facility_endpoint_carries_the_pointer():
 
 
 async def test_submit_jobs_facility_refusal_carries_the_pointer_not_an_alcf_line():
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     for personal, check in (("globus1", _points_at_personal), (None, _points_at_your_own)):
-        out = await jobs.submit_job(_mep_app(personal), command="true")
+        out = await sched_jobs.submit_job(_mep_app(personal), command="true")
         assert out.phase == "refused" and out.reason == "mep", out
         check(out.notice)
         assert "ALCF" not in (out.notice or ""), out.notice
@@ -862,7 +862,7 @@ async def test_a_crux_job_carries_the_facility_filesystems_directive_before_its_
     """Crux (2026-12-10, the user's own session): submit_job's script named no filesystems, and Crux's qsub refused it
     ("Resource: filesystems is required to be set") — a block on the same route carries `#PBS -l filesystems=home`,
     and so must every job and swarm script. The facility's lines come first, so the job's own directives win."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
     from hpc_bridge.catalog.bundled import BundledCatalog
     from hpc_bridge.facility.remote import profile_from_catalog_entry
 
@@ -870,18 +870,18 @@ async def test_a_crux_job_carries_the_facility_filesystems_directive_before_its_
     fac = FakeFacility()
     fac.profile = profile_from_catalog_entry(p, user="x-u", account="")
     app = AppCtx(facility=fac, profile=Profile())
-    spec = jobs.Spec(command="true", session_id="default", account="MyProject", partition="debug", nodes=1,
-                     whole_node=True, cores=128, memory_gb=None, gpus=None, walltime_s=7200, tasks=1, throttle=None,
-                     array=None, depends=[], rate=1.0, per_task=2.0, worst_case=2.0, basis="", min_charge_h=None,
-                     shape=None)
-    script = jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
+    spec = sched_jobs.Spec(command="true", session_id="default", account="MyProject", partition="debug", nodes=1,
+                           whole_node=True, cores=128, memory_gb=None, gpus=None, walltime_s=7200, tasks=1, throttle=None,
+                           array=None, depends=[], rate=1.0, per_task=2.0, worst_case=2.0, basis="", min_charge_h=None,
+                           shape=None)
+    script = sched_jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
     head = [ln for ln in script.splitlines() if ln.startswith("#PBS ")]
     assert head[0] == "#PBS -l filesystems=home", head
     assert {"#PBS -l select=1:ncpus=128", "#PBS -l place=scatter:excl", "#PBS -q debug", "#PBS -A MyProject",
             "#PBS -l walltime=02:00:00"} <= set(head[1:]), head
     # a Slurm facility's own lines too (a details= cluster's constraint), never a shell line among them
     fac.profile = SimpleNamespace(scheduler="slurm", scheduler_options="#SBATCH --constraint=cpu\n# a comment")
-    script = jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
+    script = sched_jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
     head = [ln for ln in script.splitlines() if ln.startswith("#SBATCH ")]
     assert head[0] == "#SBATCH --constraint=cpu" and "# a comment" not in script.split("#SBATCH --job-name")[0], head
 
@@ -897,20 +897,20 @@ def _alcf_personal_routes() -> list[str]:
 async def test_every_alcf_route_that_takes_jobs_names_its_filesystems_in_a_job_script(fid):
     """Polaris, 2026-12-14 (a user's session on 0.1.34): qsub refused submit_job ("Resource: filesystems is required to
     be set") — #318 had fixed it, tested on Crux alone. Every ALCF PBS route a job can be submitted on (an endpoint over
-    SSH: Jobs mode and swarms are SSH-only, `jobs.submit_job`) names its filesystems first in a job's script."""
-    from hpc_bridge import jobs
+    SSH: Jobs mode and swarms are SSH-only, `sched_jobs.submit_job`) names its filesystems first in a job's script."""
+    from hpc_bridge import sched_jobs
     from hpc_bridge.catalog.bundled import BundledCatalog
     from hpc_bridge.facility.remote import profile_from_catalog_entry
 
     fac = FakeFacility()
     fac.profile = profile_from_catalog_entry((await BundledCatalog().get(fid)).route("personal"), user="x-u",
                                              account="")
-    spec = jobs.Spec(command="true", session_id="default", account="MyProject", partition="debug", nodes=1,
-                     whole_node=True, cores=32, memory_gb=None, gpus=None, walltime_s=600, tasks=1, throttle=None,
-                     array=None, depends=[], rate=1.0, per_task=2.0, worst_case=2.0, basis="", min_charge_h=None,
-                     shape=None)
-    script = jobs.job_script(AppCtx(facility=fac, profile=Profile()), job_id="job-0123456789ab",
-                             envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
+    spec = sched_jobs.Spec(command="true", session_id="default", account="MyProject", partition="debug", nodes=1,
+                           whole_node=True, cores=32, memory_gb=None, gpus=None, walltime_s=600, tasks=1, throttle=None,
+                           array=None, depends=[], rate=1.0, per_task=2.0, worst_case=2.0, basis="", min_charge_h=None,
+                           shape=None)
+    script = sched_jobs.job_script(AppCtx(facility=fac, profile=Profile()), job_id="job-0123456789ab",
+                                   envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
     head = [ln for ln in script.splitlines() if ln.startswith("#PBS ")]
     assert head[0].startswith("#PBS -l filesystems="), (fid, head)
 

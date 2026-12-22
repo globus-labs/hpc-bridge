@@ -34,7 +34,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import jobs, pool, row_engine, runner, session_shell
+from hpc_bridge import pool, row_engine, runner, sched_channel, sched_jobs, session_shell
 from hpc_bridge.runner import GlobusRunner
 from hpc_bridge.server import _INTERNAL_SESSION
 
@@ -223,19 +223,19 @@ def _job_sh_write(monkeypatch) -> str:
         sent.append(cmd)
         raise RuntimeError("captured, not sent")
 
-    monkeypatch.setattr(jobs, "_login", login)
+    monkeypatch.setattr(sched_channel, "_login", login)
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.scratch_root = "/home/user/.hpc-bridge/scratch"
-    spec = jobs.Spec(command=f": {_noise(52_000 - 2)}", session_id="default", account=None, partition=None, nodes=1,
-                     whole_node=False, cores=2, memory_gb=None, gpus=None, walltime_s=600, tasks=1, throttle=None,
-                     array=None, depends=[], rate=1.0, per_task=1.0, worst_case=1.0, basis="", min_charge_h=None,
-                     shape=None)
-    text = jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0,
-                           steward="00000000-0000-4000-8000-000000000354")
+    spec = sched_jobs.Spec(command=f": {_noise(52_000 - 2)}", session_id="default", account=None, partition=None, nodes=1,
+                           whole_node=False, cores=2, memory_gb=None, gpus=None, walltime_s=600, tasks=1, throttle=None,
+                           array=None, depends=[], rate=1.0, per_task=1.0, worst_case=1.0, basis="", min_charge_h=None,
+                           shape=None)
+    text = sched_jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0,
+                                 steward="00000000-0000-4000-8000-000000000354")
     assert len(spec.command) < row_engine.MAX_COMMAND
-    with pytest.raises(jobs.JobRefusal, match="captured, not sent"):
-        asyncio.run(jobs.write_job_script(app, "job-0123456789ab", text, session_id="default",
-                                          deadline=time.time() + 3600))
+    with pytest.raises(sched_channel.JobRefusal, match="captured, not sent"):
+        asyncio.run(sched_jobs.write_job_script(app, "job-0123456789ab", text, session_id="default",
+                                                deadline=time.time() + 3600))
     return session_shell.wrap(sent[0], session_shell.Session(_INTERNAL_SESSION, app.scratch_root),
                               guard=session_shell.Guard.new("4242"))
 

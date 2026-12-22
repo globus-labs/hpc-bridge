@@ -459,7 +459,7 @@ async def test_r5_the_personal_route_has_its_own_account_hint():
 #     needs no gpus=0 first; the login shape never carries it (`terms.default_gpus`);
 # Q2. a Job's slice is costed with the partition's default memory per core, and a partition whose billing weights are
 #     known is never costed at "its CPUs, the default billing" (Delta: 8 an hour, for a bill of 500 or 8000);
-# Q3. every figure of a cost rounds up to the cent: jobs.fig (a pool's, a Job's, a swarm's worst case),
+# Q3. every figure of a cost rounds up to the cent: sched_channel.fig (a pool's, a Job's, a swarm's worst case),
 #     BlockTerms.max_node_hours, and charge's tolerance holds a float's noise (1.1 × 3 h is 3.30);
 # Q4. a campaign on Delta's facility route refuses a partition with no GPUs, as the session does;
 # Q5. a whole node's terms say the GPUs it holds; the curator refuses `defaults.gpus_per_node` where nothing reads it.
@@ -473,12 +473,12 @@ def _pool_spec(**kw):
 
 
 def _job(app, **kw):
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
-    return jobs.spec_of(app, command="true", session_id="default", account=DELTA_ACCOUNT,
-                        partition=kw.get("partition"), nodes=None, cores=kw.get("cores"),
-                        memory_gb=kw.get("memory_gb"), gpus=kw.get("gpus"), whole_node=kw.get("whole_node"),
-                        walltime="00:30:00", array=None, depends_on=None)
+    return sched_jobs.spec_of(app, command="true", session_id="default", account=DELTA_ACCOUNT,
+                              partition=kw.get("partition"), nodes=None, cores=kw.get("cores"),
+                              memory_gb=kw.get("memory_gb"), gpus=kw.get("gpus"), whole_node=kw.get("whole_node"),
+                              walltime="00:30:00", array=None, depends_on=None)
 
 
 def test_q1_a_campaign_on_the_personal_route_gets_the_routes_gpu_where_its_partition_has_gpus():
@@ -504,12 +504,12 @@ def test_q1_a_campaign_on_the_personal_route_gets_the_routes_gpu_where_its_parti
 def test_q1_a_job_on_the_personal_route_gets_the_routes_gpu_where_its_partition_has_gpus():
     """Red on round 1's fix (and on main, 9c33c7e): a Job (`spec_of`, gpus=None) on `gpuA40x4` asked no GPU — sbatch refuses it — and its quote
     was 8 an hour. Now `#SBATCH --gres=gpu:1` and 500 an hour; on `cpu` none; gpus=0 clears it."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     app = _delta_personal()
     s = _job(app)
     assert (s.partition, s.gpus, s.rate) == ("gpuA40x4", 1, 500.0), s.basis
-    script = jobs.job_script(app, job_id="job-000000000001", envelope_id="env-1", spec=s, deadline=0.0)
+    script = sched_jobs.job_script(app, job_id="job-000000000001", envelope_id="env-1", spec=s, deadline=0.0)
     assert "#SBATCH --gres=gpu:1" in script, script
     cpu = _job(app, partition="cpu")
     assert cpu.gpus is None and cpu.rate == 8000.0, cpu.basis
@@ -550,12 +550,12 @@ def test_q2_a_job_slice_is_costed_with_the_partitions_default_memory_never_its_c
     """Red on round 1's fix (and on main, 9c33c7e): a Job's slice that asked no memory had none to cost, and a partition billing memory fell back to
     "its CPUs, the default billing": 8 an hour on Delta's `cpu`, where Slurm bills 8 cores × 1000. Now the memory the
     job gets (DefMemPerCPU × its cores, not sent) is costed: 8000. The job asks no memory it did not ask."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     app = _delta_personal()
     s = _job(app, partition="cpu", cores=8)
     assert s.rate == 8000.0 and "default billing" not in s.basis and s.memory_gb is None, s.basis
-    script = jobs.job_script(app, job_id="job-000000000002", envelope_id="env-1", spec=s, deadline=0.0)
+    script = sched_jobs.job_script(app, job_id="job-000000000002", envelope_id="env-1", spec=s, deadline=0.0)
     assert "--mem" not in script, script
     big = _job(app, cores=32)
     assert big.rate == 1000.0, big.basis   # its 32 cores outweigh its GPU
@@ -573,14 +573,14 @@ def test_q2_known_weights_are_never_costed_as_the_default_billing():
 
 
 def test_q3_every_cost_figure_rounds_up_to_the_cent():
-    """Red on round 1's fix (and on main, 9c33c7e): `jobs.fig` (a pool's, a Job's and a swarm's worst case) and `max_node_hours` rounded to the
+    """Red on round 1's fix (and on main, 9c33c7e): `sched_channel.fig` (a pool's, a Job's and a swarm's worst case) and `max_node_hours` rounded to the
     nearest cent: 132.8125 read 132.81, a 20-minute block 0.33 node-hours. Now up to the cent (0.39 for the 20 minutes and
     the 3 a facility may bill past them: 0.3833…); a float's own noise is not rounded up (1.1 × 3 h is 3.30, in
     `charge` too)."""
-    from hpc_bridge import jobs, terms, warmth
+    from hpc_bridge import sched_channel, terms, warmth
     from hpc_bridge.context import ShapeRuntime
 
-    assert jobs.fig(132.8125) == "132.82" and jobs.fig(3.3000000000000003) == "3.3" and jobs.fig(2.0) == "2"
+    assert sched_channel.fig(132.8125) == "132.82" and sched_channel.fig(3.3000000000000003) == "3.3" and sched_channel.fig(2.0) == "2"
     app = _delta_personal()
     uec = {**warmth._seed_uec(app, "compute"), "walltime": "00:20:00"}
     assert terms.block_terms(app, ShapeRuntime(user_endpoint_config=uec)).max_node_hours == 0.39

@@ -2,7 +2,7 @@
 real ledger, 2026-12-17: "it comes across very busy", "I see some jobs that seem dead / old").
 
 What it found, and what is pinned here, on one hermetic ledger (`build`):
-- a job last read RUNNING days ago, past its walltime since (jobs.ran_out_at, #368's one rule), was drawn live and
+- a job last read RUNNING days ago, past its walltime since (governance.ran_out_at, #368's one rule), was drawn live and
   counted in "billed now": now it is "ended, not confirmed" — not live, in no figure of now, in a collapsed group that
   says when it was last read;
 - a job still within its walltime but last read hours ago says so ("last read 5 h ago");
@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import dashboard, earlier, jobs, telemetry
+from hpc_bridge import dashboard, earlier, governance, telemetry
 from hpc_bridge.ledger import Ledger, Owner
 
 HOUR, DAY = 3600.0, 86400.0
@@ -124,7 +124,7 @@ def _by(p: dict, ref: str) -> dict:
 def test_a_job_past_its_walltime_since_its_last_reading_is_ended_not_confirmed_and_in_no_figure_of_now(page_data):
     _tmp, now, refs, p = page_data
     dead = _by(p, refs["dead"])
-    bound = now - 3 * DAY + 6 * HOUR + earlier.WALLTIME_GRACE_S           # jobs.ran_out_at: #368's one rule
+    bound = now - 3 * DAY + 6 * HOUR + earlier.WALLTIME_GRACE_S           # governance.ran_out_at: #368's one rule
     assert (dead["live"], dead["phase"]) == (False, "unconfirmed")
     assert dead["ranOut"] == pytest.approx(bound) and dead["lastRead"] == pytest.approx(now - 3 * DAY)
     assert dead["notSampled"] == 0 and dead["nodes"] == []
@@ -132,7 +132,7 @@ def test_a_job_past_its_walltime_since_its_last_reading_is_ended_not_confirmed_a
     # a submit_job job that asked no requeue: the page's bound (telemetry.page_ran_out_at) and the meter's agree
     led = Ledger.open(_tmp)
     try:
-        assert jobs.ran_out_at(led.job(refs["dead"])) == pytest.approx(bound)
+        assert governance.ran_out_at(led.job(refs["dead"])) == pytest.approx(bound)
     finally:
         led.close()
 
@@ -237,7 +237,7 @@ def test_the_page_in_jsdom_reads_plainly(tmp_path):
 
 # ---- round 2 (the coordinator's render of #397 from a real ledger, 2026-12-17) ------------------------------------------
 # What it found: adopted jobs last read RUNNING days ago, far past their walltime, still counted as running and billing
-# (the meter's bound, jobs.ran_out_at, skips adopted jobs on purpose); a job adopted and never read read "running ·
+# (the meter's bound, governance.ran_out_at, skips adopted jobs on purpose); a job adopted and never read read "running ·
 # not read yet" and counted too; a multi-node job that had just ended lost its "1 of 5 sampled" and its rows not
 # sampled. Shaped like those rows, made up: `build_r2`.
 
@@ -301,7 +301,7 @@ def test_an_adopted_job_read_running_long_past_its_walltime_is_ended_not_confirm
     assert a["ranOut"] == pytest.approx(now - 5 * DAY + 4 * HOUR + earlier.WALLTIME_GRACE_S)
     led = Ledger.open(tmp)
     try:
-        assert jobs.ran_out_at(led.job(refs["adopted"])) is None                 # the meter's rule: unchanged
+        assert governance.ran_out_at(led.job(refs["adopted"])) is None                 # the meter's rule: unchanged
     finally:
         led.close()
 

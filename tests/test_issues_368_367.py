@@ -36,8 +36,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import batch, display, meter, server
-from hpc_bridge import jobs as jobmode
+from hpc_bridge import batch, display, governance, meter, sched_channel, sched_jobs, server
 from hpc_bridge.earlier import WALLTIME_GRACE_S
 from hpc_bridge.models import PartitionShape, ShellOutcome
 from tests.fake_sched import FakeSched
@@ -101,14 +100,14 @@ def _update(led, job: str, **fields) -> None:
 
 def _aged(app, job: str, seconds: float) -> None:
     """The job's last sighting (its last reading, and the last time any reading saw it running) `seconds` ago."""
-    _update(jobmode._ledger(app), job, metered_at=time.time() - seconds, live_seen_at=time.time() - seconds)
+    _update(governance._ledger(app), job, metered_at=time.time() - seconds, live_seen_at=time.time() - seconds)
 
 
 def _cold(monkeypatch) -> None:
     async def cold(a, cmd):   # hpc-bridge's login channel answers cold_start: nothing is read
         return _COLD
 
-    monkeypatch.setattr(jobmode, "_login", cold)
+    monkeypatch.setattr(sched_channel, "_login", cold)
 
 
 def _squeue_timed_out(real):
@@ -138,9 +137,9 @@ async def test_7_crux_jobs_last_read_running_five_days_ago_read_past_their_wallt
                ran_s=1 * H)
     eight = _job(app, env, "job-c8c8c8c8c8c8", "1202", nodes=4, walltime_h=8, state="RUNNING", read_ago_s=5 * DAY,
                  ran_s=2 * H)
-    seen = jobmode.iso_utc(jobmode._ledger(app).job(eight)["metered_at"])
+    seen = sched_channel.iso_utc(governance._ledger(app).job(eight)["metered_at"])
 
-    st = await jobmode.status(app, eight)
+    st = await sched_jobs.status(app, eight)
     words = st.notice or ""
     assert st.phase == "running" and st.job.state == "RUNNING", (st.phase, st.job)
     assert f"past its walltime, unconfirmed: not read since {seen}" in words, words
@@ -148,11 +147,11 @@ async def test_7_crux_jobs_last_read_running_five_days_ago_read_past_their_wallt
     assert re.search(r"up to [\d.]+ more", words) is None, words
     assert f"cancel('{eight}', 'abort')" in words, words
     assert st.job.charged + st.job.committed == pytest.approx(32.0), st.job               # never less than its worst
-    six_st = await jobmode.status(app, six)
+    six_st = await sched_jobs.status(app, six)
     assert "up to 6 node-hours is held" in (six_st.notice or ""), six_st.notice
-    assert {j["id"] for j in await jobmode.billing_jobs(app)} == {six, eight}             # still counted
+    assert {j["id"] for j in await sched_jobs.billing_jobs(app)} == {six, eight}             # still counted
 
-    est = await jobmode.status(app, env)
+    est = await sched_jobs.status(app, env)
     assert est.envelope.remaining == pytest.approx(100.0 - 6.0 - 32.0), est.envelope       # the cap's room: unchanged
     assert "past its walltime, unconfirmed" in (est.notice or "") and "up to 32 held" in (est.notice or ""), \
         est.notice
@@ -166,14 +165,14 @@ async def test_7_a_job_submitted_no_requeue_past_its_time_limit_reads_ended(worl
     env = _envelope(app, "env-c0c0c0c0c0c0", CRUX, CRUX_EID, cap=100.0)
     eight = _job(app, env, "job-c8c8c8c8c8c8", "1202", nodes=4, walltime_h=8, state="RUNNING", read_ago_s=5 * DAY,
                  ran_s=2 * H, no_requeue=1)
-    st = await jobmode.status(app, eight)
+    st = await sched_jobs.status(app, eight)
     words = st.notice or ""
     assert st.phase == "ended" and st.job.state == "ENDED" and st.job.meter_source == "walltime", (st.phase, st.job)
     assert "has ended (unconfirmed)" in words and "last read 5 d 0 h ago" in words, words
     assert "up to 32 node-hours is held until the accounting lists it" in words, words
     assert re.search(r"up to [\d.]+ more", words) is None and "RUNNING" not in words, words
-    assert await jobmode.billing_jobs(app) == []
-    est = await jobmode.status(app, env)
+    assert await sched_jobs.billing_jobs(app) == []
+    est = await sched_jobs.status(app, env)
     assert est.envelope.remaining == pytest.approx(100.0 - 32.0), est.envelope
     assert "has ended (its time limit ran out since it was last seen running; unconfirmed)" in (est.notice or "")
 
@@ -184,7 +183,7 @@ async def test_7_a_job_within_one_walltime_of_its_reading_still_reads_running(wo
     env = _envelope(app, "env-c0c0c0c0c0c0", CRUX, CRUX_EID, cap=100.0)
     eight = _job(app, env, "job-c8c8c8c8c8c8", "1202", nodes=4, walltime_h=8, state="RUNNING",
                  read_ago_s=7 * H + 50 * 60, ran_s=2 * H, no_requeue=1)
-    st = await jobmode.status(app, eight)
+    st = await sched_jobs.status(app, eight)
     assert st.phase == "running" and st.job.state == "RUNNING", (st.phase, st.job)
     assert "up to 24 more" in (st.notice or ""), st.notice                                 # 4 × 8 − 8 charged
 
@@ -195,7 +194,7 @@ async def test_7_a_job_last_read_queued_has_no_such_bound(world):  # noqa: F811
     env = _envelope(app, "env-c0c0c0c0c0c0", CRUX, CRUX_EID, cap=100.0)
     q = _job(app, env, "job-c9c9c9c9c9c9", "1203", nodes=1, walltime_h=6, state="PENDING", read_ago_s=5 * DAY,
              no_requeue=1)
-    st = await jobmode.status(app, q)
+    st = await sched_jobs.status(app, q)
     assert st.phase == "queued" and st.job.state == "PENDING" and st.job.committed == pytest.approx(6.0), st.job
 
 
@@ -215,7 +214,7 @@ async def test_7_every_job_sh_asks_no_requeue_and_the_ledger_records_it(polaris,
                            walltime="01:00:00", envelope={"cap": 91})
     sub = polaris.sched.submitted()[-1]
     assert "#PBS -r n" in sub["script"] and sub["rerunable"] is False, sub["script"]
-    assert jobmode._ledger(polaris.app).job(out.job.job_id)["no_requeue"] == 1
+    assert governance._ledger(polaris.app).job(out.job.job_id)["no_requeue"] == 1
     sub = tmp_path / "slurm-world"
     sub.mkdir()
     sched = FakeSched(sub / "sched", user="u")
@@ -223,7 +222,7 @@ async def test_7_every_job_sh_asks_no_requeue_and_the_ledger_records_it(polaris,
     s_out = await _confirmed(app, command="sleep 60", walltime="01:00:00", envelope={"cap": 20})
     s_sub = sched.submitted()[-1]
     assert "#SBATCH --no-requeue" in s_sub["script"] and s_sub["requeue"] is False, s_sub["script"]
-    assert jobmode._ledger(app).job(s_out.job.job_id)["no_requeue"] == 1
+    assert governance._ledger(app).job(s_out.job.job_id)["no_requeue"] == 1
 
 
 async def test_7_polaris_debug_scaling_job_the_meter_cannot_read_ends_one_walltime_after_its_reading(polaris):
@@ -240,29 +239,29 @@ async def test_7_polaris_debug_scaling_job_the_meter_cannot_read_ends_one_wallti
     base = native.split(".")[0]
     start = time.time() - 25
     sched.set(base, state="RUNNING", start_time=start)
-    first = await jobmode.status(app, job)                                   # the last reading that works (15:01)
+    first = await sched_jobs.status(app, job)                                   # the last reading that works (15:01)
     assert first.job.state == "RUNNING" and first.job.charged == pytest.approx(10 * 25 / H, abs=0.01), first.job
-    led = jobmode._ledger(app)
+    led = governance._ledger(app)
     sched.knob(qselect_fail=True)                                            # from now on every read fails
 
     _aged(app, job, 49 * 60)                                                 # 15:50: 49 minutes after that reading
-    st = await jobmode.status(app, job)
+    st = await sched_jobs.status(app, job)
     assert st.phase == "running" and st.job.state == "RUNNING", (st.phase, st.job)
     assert "Not read just now" in (st.notice or "") and "last read 49 m ago" in (st.notice or ""), st.notice
 
     _aged(app, job, DAY)                                                     # a day after that reading
-    room = jobmode.envelope_info(app, led.envelope(out.envelope.envelope_id)).remaining
-    st = await jobmode.status(app, job)
+    room = governance.envelope_info(app, led.envelope(out.envelope.envelope_id)).remaining
+    st = await sched_jobs.status(app, job)
     words = st.notice or ""
     assert st.phase == "ended" and st.job.state == "ENDED" and st.job.meter_source == "walltime", (st.phase, st.job)
     assert "has ended (unconfirmed)" in words, words
     assert "up to 10.5 node-hours is held until the accounting lists it" in words, words
-    assert jobmode.envelope_info(app, led.envelope(out.envelope.envelope_id)).remaining == pytest.approx(room)
+    assert governance.envelope_info(app, led.envelope(out.envelope.envelope_id)).remaining == pytest.approx(room)
 
     # the read works again, and PBS's history has it: F, Exit_status 0, 00:41:46 used on 10 nodes
     sched.knob(qselect_fail=False)
     sched.set(base, state="COMPLETED", start_time=start, end_time=start + 41 * 60 + 46)
-    st = await jobmode.status(app, job)
+    st = await sched_jobs.status(app, job)
     assert st.phase == "done" and st.job.state == "COMPLETED", (st.phase, st.job)
     assert st.job.charged == pytest.approx(10 * (41 * 60 + 46) / H, abs=0.005) and st.job.committed == 0, st.job
 
@@ -275,13 +274,13 @@ async def test_7_the_bound_counts_from_the_schedulers_own_time_limit_an_extensio
                            envelope={"cap": 91})
     job, base = out.job.job_id, out.job.native_id.split(".")[0]
     sched.set(base, state="RUNNING", start_time=time.time() - 60, timelimit_min=120)
-    await jobmode.status(app, job)
-    assert jobmode._ledger(app).job(job)["limit_s"] == pytest.approx(2 * H)
+    await sched_jobs.status(app, job)
+    assert governance._ledger(app).job(job)["limit_s"] == pytest.approx(2 * H)
     sched.knob(qselect_fail=True)
     _aged(app, job, 1.5 * H)
-    assert (await jobmode.status(app, job)).phase == "running"
+    assert (await sched_jobs.status(app, job)).phase == "running"
     _aged(app, job, 2 * H + WALLTIME_GRACE_S + 60)
-    assert (await jobmode.status(app, job)).phase == "ended"
+    assert (await sched_jobs.status(app, job)).phase == "ended"
 
 
 async def test_7_a_read_that_finds_it_running_again_brings_it_back(polaris):
@@ -292,13 +291,13 @@ async def test_7_a_read_that_finds_it_running_again_brings_it_back(polaris):
                            envelope={"cap": 91})
     job, base = out.job.job_id, out.job.native_id.split(".")[0]
     sched.set(base, state="RUNNING", start_time=time.time() - 25)
-    await jobmode.status(app, job)
+    await sched_jobs.status(app, job)
     sched.knob(qselect_fail=True)
     _aged(app, job, DAY)
-    assert (await jobmode.status(app, job)).phase == "ended"
+    assert (await sched_jobs.status(app, job)).phase == "ended"
     sched.knob(qselect_fail=False)
     sched.set(base, state="RUNNING", start_time=time.time() - 60)
-    st = await jobmode.status(app, job)
+    st = await sched_jobs.status(app, job)
     assert st.phase == "running" and st.job.state == "RUNNING" and st.job.committed > 9.0, (st.phase, st.job)
 
 
@@ -309,7 +308,7 @@ async def _slurm_running(tmp_path):
     out = await _confirmed(app, command="sleep 3600", walltime="01:00:00", envelope={"cap": 20})
     job, native = out.job.job_id, out.job.native_id
     sched.set(native, state="RUNNING", elapsed=25, start_time=time.time() - 25)
-    await jobmode.status(app, job)
+    await sched_jobs.status(app, job)
     return sched, app, job, native
 
 
@@ -317,17 +316,17 @@ async def test_7_on_slurm_a_job_squeue_alone_lists_running_again_is_running_agai
     """The same on Slurm, where slurmdbd can lag: a job the bound ended that squeue lists RUNNING again (sacct not yet)
     is running again — its end cleared — and the bound does not end it again on squeue's word."""
     sched, app, job, native = await _slurm_running(tmp_path)
-    led = jobmode._ledger(app)
-    real = jobmode._login
+    led = governance._ledger(app)
+    real = sched_channel._login
     _cold(monkeypatch)
     _aged(app, job, DAY)
-    assert (await jobmode.status(app, job)).phase == "ended"
-    monkeypatch.setattr(jobmode, "_login", real)
+    assert (await sched_jobs.status(app, job)).phase == "ended"
+    monkeypatch.setattr(sched_channel, "_login", real)
     sched.knob(hide_sacct=[native])                                   # squeue lists it; the accounting does not yet
-    st = await jobmode.status(app, job)
+    st = await sched_jobs.status(app, job)
     assert st.phase == "running" and st.job.meter_source == "squeue", (st.phase, st.job)
     assert led.job(job)["ended_at"] is None, led.job(job)
-    assert (await jobmode.status(app, job)).phase == "running"     # and stays so
+    assert (await sched_jobs.status(app, job)).phase == "running"     # and stays so
 
 
 async def test_r1_p1_a_job_squeue_revived_is_never_ended_again_by_one_squeue_timeout(tmp_path, monkeypatch):
@@ -335,22 +334,22 @@ async def test_r1_p1_a_job_squeue_revived_is_never_ended_again_by_one_squeue_tim
     an OverTimeLimit), and ONE read whose squeue timed out ended it again from the same old sighting — while the
     scheduler still ran it. A revived job is never bound again until the accounting reads it."""
     sched, app, job, _native = await _slurm_running(tmp_path)
-    real = jobmode._login
+    real = sched_channel._login
     _cold(monkeypatch)
     _aged(app, job, DAY)
-    assert (await jobmode.status(app, job)).phase == "ended"
-    monkeypatch.setattr(jobmode, "_login", real)
+    assert (await sched_jobs.status(app, job)).phase == "ended"
+    monkeypatch.setattr(sched_channel, "_login", real)
     sched.knob(sacct_down=True)                                      # slurmdbd down; squeue lists it RUNNING
-    st = await jobmode.status(app, job)
+    st = await sched_jobs.status(app, job)
     assert st.phase == "running" and st.job.meter_source == "squeue", st
     _aged(app, job, DAY)                                             # and even a day on, with every read failing
-    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(real))
-    st = await jobmode.status(app, job)
+    monkeypatch.setattr(sched_channel, "_login", _squeue_timed_out(real))
+    st = await sched_jobs.status(app, job)
     assert st.phase == "running", (st.phase, st.job.meter_source, st.notice)
     sched.knob(sacct_down=False)                                     # the accounting reads it again: the bound may
-    monkeypatch.setattr(jobmode, "_login", real)                     # count from that reading
-    await jobmode.status(app, job)
-    assert jobmode._ledger(app).job(job)["revived_at"] is None
+    monkeypatch.setattr(sched_channel, "_login", real)                     # count from that reading
+    await sched_jobs.status(app, job)
+    assert governance._ledger(app).job(job)["revived_at"] is None
 
 
 async def test_r1_p1b_squeues_later_running_moves_the_bound(tmp_path, monkeypatch):
@@ -360,10 +359,10 @@ async def test_r1_p1b_squeues_later_running_moves_the_bound(tmp_path, monkeypatc
     sched, app, job, native = await _slurm_running(tmp_path)
     _aged(app, job, DAY)                                             # the last sacct reading: a day ago
     sched.knob(hide_sacct=[native])
-    st = await jobmode.status(app, job)                              # squeue lists it RUNNING now
+    st = await sched_jobs.status(app, job)                              # squeue lists it RUNNING now
     assert st.phase == "running" and st.job.meter_source == "squeue", st
-    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(jobmode._login))
-    st = await jobmode.status(app, job)
+    monkeypatch.setattr(sched_channel, "_login", _squeue_timed_out(sched_channel._login))
+    st = await sched_jobs.status(app, job)
     assert st.phase == "running", (st.phase, st.job.meter_source, st.notice)
 
 
@@ -373,8 +372,8 @@ async def test_r1_p1c_then_the_stop_asks_first_never_down(tmp_path, monkeypatch)
     sched, app, job, native = await _slurm_running(tmp_path)
     _aged(app, job, DAY)
     sched.knob(hide_sacct=[native])
-    assert (await jobmode.status(app, job)).phase == "running"
-    monkeypatch.setattr(jobmode, "_login", _squeue_timed_out(jobmode._login))
+    assert (await sched_jobs.status(app, job)).phase == "running"
+    monkeypatch.setattr(sched_channel, "_login", _squeue_timed_out(sched_channel._login))
     st = await server._stop_endpoint(app)
     assert st.status == "needs_confirmation" and [j.job_id for j in st.jobs] == [job], st
     assert not (st.status == "down" and st.spend_stopped is True), st
@@ -385,14 +384,14 @@ async def test_r1_p3_a_revive_on_a_pending_listing_is_queued_never_running(tmp_p
     """Review round 1, P3: a job the bound ended that squeue lists PENDING (requeued: queued again) read phase running
     beside state PENDING. Running only while squeue says it runs."""
     sched, app, job, native = await _slurm_running(tmp_path)
-    real = jobmode._login
+    real = sched_channel._login
     _cold(monkeypatch)
     _aged(app, job, DAY)
-    assert (await jobmode.status(app, job)).phase == "ended"
-    monkeypatch.setattr(jobmode, "_login", real)
+    assert (await sched_jobs.status(app, job)).phase == "ended"
+    monkeypatch.setattr(sched_channel, "_login", real)
     sched.set(native, state="PENDING", elapsed=0)
     sched.knob(hide_sacct=[native])
-    st = await jobmode.status(app, job)
+    st = await sched_jobs.status(app, job)
     assert st.phase == "queued" and st.job.state == "PENDING", (st.phase, st.job.state)
 
 
@@ -419,8 +418,8 @@ async def test_7_an_old_job_of_this_facility_past_its_walltime_keeps_the_stop_dr
                            envelope={"cap": 91})
     job, base = out.job.job_id, out.job.native_id.split(".")[0]
     sched.set(base, state="RUNNING", start_time=time.time() - 25)
-    await jobmode.status(app, job)
-    _update(jobmode._ledger(app), job, no_requeue=0)                 # as 0.1.35 submitted it
+    await sched_jobs.status(app, job)
+    _update(governance._ledger(app), job, no_requeue=0)                 # as 0.1.35 submitted it
     sched.knob(qselect_fail=True)
     _aged(app, job, DAY)
     q = await server._stop_endpoint(app)
@@ -489,14 +488,14 @@ async def test_8_the_anvil_stop_with_14_jobs_on_polaris_and_crux_is_down_for_anv
     words = st.notice or ""
     assert st.status == "down" and st.spend_stopped is True and st.jobs == [], st
     assert sorted(j.job_id for j in st.jobs_elsewhere) == sorted(queued + past), st.jobs_elsewhere
-    assert all(jobmode.is_past(j) for j in st.jobs_elsewhere if j.job_id in past), st.jobs_elsewhere
+    assert all(governance.is_past(j) for j in st.jobs_elsewhere if j.job_id in past), st.jobs_elsewhere
     assert words.count("past its walltime, unconfirmed") == 6, words
     assert f"connect_facility to {POLARIS}" in words and f"connect_facility to {CRUX}" in words, words
     led = batch.ledger_of(app)
     assert all(led.job(i)["state"] == "running" for i in past)                   # never ended on the bound
     # the holds never shrink: Polaris still holds 2 × 10 + 5 × 12.5 of its 91 — 8.5 left, as #368 read
     pol = led.envelope("env-a0a0a0a0a0a0")
-    assert jobmode.envelope_info(app, pol).remaining == pytest.approx(91.0 - 20.0 - 62.5), pol
+    assert governance.envelope_info(app, pol).remaining == pytest.approx(91.0 - 20.0 - 62.5), pol
 
 
 async def test_8_a_job_of_this_facility_still_keeps_the_stop_from_down(world):  # noqa: F811
@@ -531,4 +530,4 @@ def test_8_several_endpoints_stopped_as_one_keep_their_jobs_elsewhere():
 
 def test_the_grace_is_the_block_records_own():
     """One rule for "it cannot still run": a block's record closes past its walltime's end by WALLTIME_GRACE_S."""
-    assert jobmode.RAN_OUT_GRACE_S == WALLTIME_GRACE_S
+    assert governance.RAN_OUT_GRACE_S == WALLTIME_GRACE_S

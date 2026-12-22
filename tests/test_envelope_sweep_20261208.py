@@ -111,7 +111,7 @@ async def test_a_jobs_proposal_on_pbs_counts_none_of_the_users_history(pbs):  # 
 async def test_on_slurm_a_later_envelope_is_not_charged_for_a_job_that_ended_before_it_opened(world):  # noqa: F811
     """Slurm's sacct window starts at the EARLIEST envelope a reading covers. Red on aa1782e: a job of the user's that
     ended between two envelopes' opens was counted in the later one too."""
-    from hpc_bridge import batch, jobs
+    from hpc_bridge import batch, governance
     from hpc_bridge.ledger import Ledger
 
     led = Ledger.open()
@@ -121,7 +121,7 @@ async def test_on_slurm_a_later_envelope_is_not_charged_for_a_job_that_ended_bef
                          approved_by="s", owner=batch.owner_of(world.app), now=opened)
     theirs = world.sched.add_job(name="theirs", state="COMPLETED", elapsed=3600, billing=4, timelimit_min=60,
                                  end_time=now - 3600)
-    t = await jobs.tick(world.app, envelope_ids=["env-0000000000a1", "env-0000000000a2"])
+    t = await governance.tick(world.app, envelope_ids=["env-0000000000a1", "env-0000000000a2"])
     assert t.ok, t.error
     first, later = (json.loads((led.envelope(x) or {})["unledgered"]) for x in ("env-0000000000a1", "env-0000000000a2"))
     assert [u["native_id"] for u in first] == [theirs], first                  # it ran while the first was open
@@ -210,13 +210,13 @@ async def test_exclude_jobs_takes_a_pbs_job_by_its_full_id(pbs):  # noqa: F811
 
 async def test_a_hand_submits_job_excluded_by_another_spelling_of_its_id_is_not_adopted(pbs):  # noqa: F811
     """qselect prints the long id; the user excluded the short one. Red on aa1782e: it was still read as the command's."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     raw = ("HPCB_BEFORE_OK\nHPCB_AFTER_OK\nHPCB_CMD_ENDED\nHPCB_NEW_BEGIN\n4242.pbs-0001.example.org\n"
            "HPCB_NEW_END\nHPCB_REQ_END\n")
-    res = await jobs._adopt_from(pbs.app, {"token": "t0", "envelope_id": "env-0000000000c1", "created_at": time.time()},
-                                 {"id": "env-0000000000c1"}, raw, jobs.HandResult(), final=True, adopt=False,
-                                 known=set(), excluded={"4242.pbs-0001"})
+    res = await sched_jobs._adopt_from(pbs.app, {"token": "t0", "envelope_id": "env-0000000000c1", "created_at": time.time()},
+                                       {"id": "env-0000000000c1"}, raw, sched_jobs.HandResult(), final=True, adopt=False,
+                                       known=set(), excluded={"4242.pbs-0001"})
     assert res.pending == [], res
 
 
@@ -224,9 +224,9 @@ async def test_a_pbs_hand_submit_past_one_read_is_adopted_by_the_next(pbs, monke
     """"What one call cannot read (READ_BATCH) the next call adopts": on PBS the login node's filter compared the
     ledger's base ids with qselect's full ones, so the next call read the same jobs again and never the rest. Red on
     aa1782e."""
-    from hpc_bridge import jobs, server
+    from hpc_bridge import sched_channel, server
 
-    monkeypatch.setattr(jobs, "READ_BATCH", 2)
+    monkeypatch.setattr(sched_channel, "READ_BATCH", 2)
     first = await _submit(pbs.app, command="sleep 60", partition="workq", envelope={"cap": 40})
     first = await _submit(pbs.app, command="sleep 60", partition="workq", envelope={"cap": 40}, confirm_spend=True)
     assert first.phase in ("queued", "running"), first

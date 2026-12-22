@@ -587,13 +587,13 @@ async def test_a_5xx_never_puts_the_credential_in_a_swarm_counterparts_log(tmp_p
 
 def _mini_job(tmp_path: Path, home: Path, name: str, box: str, payload: str, env: dict[str, str], *,
               host_ok: bool, bin_: Path) -> tuple[subprocess.Popen[bytes], Path]:
-    """A job script made of job.sh's own steward lines (jobs.steward_lines) around `payload`, run as the scheduler
+    """A job script made of job.sh's own steward lines (sched_jobs.steward_lines) around `payload`, run as the scheduler
     runs a job: a process group of its own (its "allocation": killing the group is the scheduler ending the job)."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
 
     d = tmp_path / name
     d.mkdir()
-    first, start, wait = jobs.steward_lines("job-0123456789ab", box, 600, host_ok=host_ok)
+    first, start, wait = sched_jobs.steward_lines("job-0123456789ab", box, 600, host_ok=host_ok)
     text = "\n".join(["#!/bin/bash", first, f'__hpcb_dir="{d}"', '__hpcb_task="${SLURM_ARRAY_TASK_ID:-}"', *start,
                       f"( {payload} )", "__hpcb_rc=$?",
                       'echo "$__hpcb_rc" > "$__hpcb_dir/exit_code${__hpcb_task:+.$__hpcb_task}"', *wait,

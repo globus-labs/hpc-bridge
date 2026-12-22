@@ -91,7 +91,7 @@ async def test_control_pbs_first_admission_counts_the_bypass_job_when_the_server
 
 # ---- item 6 (P4): the 10-minute housekeeping refuses a confirmed block's reservation ----------------------------------
 async def test_stale_housekeeping_does_not_free_a_block_reservation(world):
-    from hpc_bridge import batch, jobs
+    from hpc_bridge import batch, governance
 
     async def body():
         out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 100})
@@ -99,7 +99,7 @@ async def test_stale_housekeeping_does_not_free_a_block_reservation(world):
         eid = out.envelope.envelope_id
         led.reserve_job(eid, "job-0000000000aa", session=world.app.session_token, worst_case=16.0, nodes=4,
                         source="pool_block", walltime_s=3600, rate=16.0, now=time.time() - 700)
-        await jobs.tick(world.app, envelope_ids=[eid])
+        await governance.tick(world.app, envelope_ids=[eid])
         row = led.job("job-0000000000aa")
         assert row["state"] != "refused", row
 
@@ -242,7 +242,7 @@ async def test_a_cancelled_hand_that_never_ran_does_not_sweep_in_later_jobs(worl
 
 # ---- item 8 (P5): another facility's PBS job carries no scheduler deadline --------------------------------------------
 async def test_other_facility_pbs_job_past_deadline_plus_walltime_still_counts(world):
-    from hpc_bridge import batch, jobs
+    from hpc_bridge import batch, sched_jobs
     from hpc_bridge.ledger import Owner
 
     async def body():
@@ -253,7 +253,7 @@ async def test_other_facility_pbs_job_past_deadline_plus_walltime_still_counts(w
         led.reserve_job("env-0000000000bb", "job-0000000000bb", session="s-old", worst_case=8, source="submit_job",
                         native_id="4242.pbsserver", state="queued", scheduler="pbs", walltime_s=3600,
                         deadline=now - 7200, now=now - 80000)
-        rows = await jobs.billing_jobs(world.app)
+        rows = await sched_jobs.billing_jobs(world.app)
         assert any(j["id"] == "job-0000000000bb" for j in rows), [j["id"] for j in rows]
 
     await _w(body())

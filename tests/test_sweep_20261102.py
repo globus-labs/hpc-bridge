@@ -106,8 +106,8 @@ def _internal_command_still_running(app) -> _PendingFuture:
 
 
 async def test_the_yes_waits_for_a_busy_login_channel_and_admits(world, monkeypatch):  # noqa: F811
-    from hpc_bridge import jobs
-    monkeypatch.setattr(jobs, "LOGIN_BUSY_WAIT_S", 10.0, raising=False)
+    from hpc_bridge import sched_channel
+    monkeypatch.setattr(sched_channel, "LOGIN_BUSY_WAIT_S", 10.0, raising=False)
     asked = await _submit(world.app, command="sleep 60")
     assert asked.phase == "needs_confirmation", asked
     fut = _internal_command_still_running(world.app)
@@ -118,8 +118,8 @@ async def test_the_yes_waits_for_a_busy_login_channel_and_admits(world, monkeypa
 
 
 async def test_a_login_channel_still_busy_answers_busy_and_the_same_call_admits_later(world, monkeypatch):  # noqa: F811
-    from hpc_bridge import jobs
-    monkeypatch.setattr(jobs, "LOGIN_BUSY_WAIT_S", 0.3, raising=False)
+    from hpc_bridge import sched_channel
+    monkeypatch.setattr(sched_channel, "LOGIN_BUSY_WAIT_S", 0.3, raising=False)
     await _submit(world.app, command="sleep 60")
     fut = _internal_command_still_running(world.app)
     out = await _submit(world.app, command="sleep 60", confirm_spend=True)

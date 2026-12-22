@@ -2,7 +2,7 @@
 2026-12-06), written failing first.
 
 A swarm's envelope is approved by its swarm id and owned by the server process that opened it. Once that server
-restarts, the owner is gone, and `jobs.find_envelope` — shared by submit_job and open_campaign — offered the envelope
+restarts, the owner is gone, and `governance.find_envelope` — shared by submit_job and open_campaign — offered the envelope
 to the next session as an orphan (`envelope_new_session`). The user's yes rebound it to that session (`approved_by`
 the session), so the swarm's close no longer closed it. And a server that took the swarm over (`Ledger.take_swarm`)
 moved the swarm row's owner, never its envelope's, so the envelope still read as an orphan. Spend was never
@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 import time
 
-from hpc_bridge import jobs
+from hpc_bridge import sched_channel
 from hpc_bridge.ledger import Ledger, Owner
 from tests.test_batch_phase2a import _submit, world  # noqa: F401 - the fixture, by name
 from tests.test_campaign_phase3a import POOL, _open
@@ -31,10 +31,10 @@ def _swarm_envelope(app, *, approved_by: str = SID) -> tuple[Ledger, Owner]:
     gone = Owner(host=Owner.here().host, pid=os.getpid() + 300_000)
     led.pid_alive = lambda pid: pid != gone.pid
     now = time.time()
-    led.ask_swarm(SID, facility=jobs.facility_key(app), endpoint_id=app.state.endpoint_id, root_id=None,
+    led.ask_swarm(SID, facility=sched_channel.facility_key(app), endpoint_id=app.state.endpoint_id, root_id=None,
                   coordinator="coord", identity="user@example.org", terms={"coordinator": "coord"}, digest="d",
                   owner=gone)
-    led.add_envelope(ENV, facility=jobs.facility_key(app), account=None, unit="billing units", cap=8.0,
+    led.add_envelope(ENV, facility=sched_channel.facility_key(app), account=None, unit="billing units", cap=8.0,
                      deadline=now + 3 * 3600, approved_by=approved_by, owner=gone, endpoint_id=app.state.endpoint_id)
     led.reserve_job(ENV, "job-5b5b5b5b5b5b", session=approved_by, worst_case=8.0, nodes=2, source="swarm",
                     state="running",

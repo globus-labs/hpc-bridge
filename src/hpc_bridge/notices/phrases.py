@@ -18,7 +18,7 @@ from ..context import (
 from ..login import LOGIN_EXPIRED, LoginExpiredError, LoginNeededError, login_expired
 
 # How the busy-session refusal (notices.outcomes._busy_session_outcome) starts: nothing ran, because another command
-# holds the session — no answer, so never a verdict (jobs._no_answer reads a login-shape outcome by them).
+# holds the session — no answer, so never a verdict (sched_channel._no_answer reads a login-shape outcome by them).
 BUSY_INTERNAL_HEAD = "the login channel is busy, not cold"
 BUSY_IN_CALL_HEAD = "Nothing was run: session "
 

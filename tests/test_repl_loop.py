@@ -449,14 +449,14 @@ async def test_18_a_locked_ledger_in_a_held_submit_never_wedges_the_session(monk
     """Probe test_p2b: the realistic trigger — _run_held writes its hand's ledger row after the count."""
     import sqlite3
 
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
     from hpc_bridge.server import _run_held, _run_shell
 
     app, _runners = _slow_app(timeout=0.05)
 
     def locked(app, e, session):
         raise sqlite3.OperationalError("database is locked")
-    monkeypatch.setattr(jobs, "open_hand", locked)
+    monkeypatch.setattr(sched_jobs, "open_hand", locked)
     with pytest.raises(sqlite3.OperationalError):
         await _run_held(app, "sbatch job.sh", "default", "compute", {"id": "env-x"})
     monkeypatch.undo()

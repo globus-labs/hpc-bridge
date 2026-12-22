@@ -2,7 +2,7 @@
 
 The review found four ways the page's billing figures fell short of the ledger's, against hpc-bridge's rule that spend
 is never understated:
-- an array: the product stores a job's rate PER TASK (jobs.Spec.rate), but the page showed it as the whole record's
+- an array: the product stores a job's rate PER TASK (sched_jobs.Spec.rate), but the page showed it as the whole record's
   (10 tasks running at 2.0/h showed "2.0/h", the truth 20) and a node's as that over every task's nodes;
 - a live record with no steward heard, or none at all (a facility whose nodes cannot reach the exchange), was left out
   of "billed now", or named only in the footer;
@@ -304,10 +304,10 @@ def test_the_600_node_demo_page_runs_with_no_error(tmp_path):
 # ---- the one spend system, steps 1 and 2 (vault `Planned/One spend system.md` §6) ------------------------------------
 
 def test_a_running_job_s_record_carries_its_one_billed_figure_and_its_basis(tmp_path):
-    """Step 1: the page reads the figure its envelope's `spent` counts (meter.billed, via jobs.row_billed) — while the
+    """Step 1: the page reads the figure its envelope's `spent` counts (meter.billed, via governance.row_billed) — while the
     job runs past the accounting's last reading, its clock (D4), labelled — beside what it holds. Red on 6e32375 (no
     such figure on the page: only the hold)."""
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
     now = time.time()
     led = _ledger(tmp_path, now)
@@ -318,7 +318,7 @@ def test_a_running_job_s_record_carries_its_one_billed_figure_and_its_basis(tmp_
     led.add_steward_box("job", "job-eeeeeeeeeeee", mailbox=None, why_none="unreachable", exchange=None, now=now - HOUR)
     [h] = telemetry.timeline(led, now)["holders"]
     assert h["billedBasis"] == "clock" and h["billed"] == pytest.approx(2.0), h     # 1.0 read + 2.0/h × 30 min
-    e = jobs.row_billed(led, led.job("job-eeeeeeeeeeee"), now)
+    e = governance.row_billed(led, led.job("job-eeeeeeeeeeee"), now)
     assert h["billed"] == pytest.approx(e.amount), (h, e)                            # the envelope's own figure
     assert "billed 2 node-hours so far, by its own clock" in h["billing"], h["billing"]
 

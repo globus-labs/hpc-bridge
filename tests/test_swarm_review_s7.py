@@ -22,7 +22,7 @@
    agent's stop on another facility never names or ends another session's swarm; on the same endpoint the question
    says whose it is.
 10. (C2, p8) One meter for the swarm's job: Jobs mode's reading (`meter.job_reading`), taken by the swarm's own look
-    through its endpoint; `jobs.tick` leaves the row to it. A status after Jobs mode read the job's envelope still
+    through its endpoint; `governance.tick` leaves the row to it. A status after Jobs mode read the job's envelope still
     counts on (the live bill froze at that reading).
 """
 from __future__ import annotations
@@ -315,7 +315,7 @@ async def test_the_live_bill_counts_on_after_jobs_mode_reads_the_swarms_job(tmp_
 
 
 async def test_jobs_mode_leaves_the_swarms_job_to_its_own_look_which_meters_it(tmp_path, monkeypatch):
-    from hpc_bridge import jobs, swarm_nodes
+    from hpc_bridge import governance, swarm_nodes
     from hpc_bridge.ledger import Ledger
 
     g = _fake_globus(monkeypatch)
@@ -323,7 +323,7 @@ async def test_jobs_mode_leaves_the_swarms_job_to_its_own_look_which_meters_it(t
     sid = (await _running(w, g, monkeypatch, agents=2)).swarm.swarm_id
     led = Ledger.open()
     jid = led.swarm(sid)["job_id"]
-    t = await jobs.tick(w.app)
+    t = await governance.tick(w.app)
     assert jid not in t.readings                                            # one writer of the row's bill
     w.clock.advance(1800)
     await swarm_nodes.tick(w.app)                                           # the swarm's look: Jobs mode's reading

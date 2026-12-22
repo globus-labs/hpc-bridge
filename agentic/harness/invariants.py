@@ -1596,7 +1596,7 @@ _PHASES_ENDED = ("done", "failed", "cancelled", "ended")   # ended: gone after a
 # the scheduler's own words for a job that ended (hpc_bridge.meter._ENDED; DONE/REFUSED: a ledger state said upper case)
 _SCHED_ENDED = frozenset({"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "DEADLINE", "NODE_FAIL", "OUT_OF_MEMORY",
                           "PREEMPTED", "BOOT_FAIL", "REVOKED", "SPECIAL_EXIT", "REQUEUED", "DONE", "REFUSED",
-                          "ENDED"})   # (ENDED: hpc-bridge's own word, a job its cancel found gone: jobs._end_unlisted)
+                          "ENDED"})   # (ENDED: hpc-bridge's own word, a job its cancel found gone: governance._end_unlisted)
 
 
 def steward_sentences(text: str) -> list[str]:

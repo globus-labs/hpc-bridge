@@ -150,13 +150,13 @@ async def test_open_campaign_refuses_a_malformed_exclude_list(pbs_camp):
 async def test_a_blocks_unit_refusal_names_only_what_is_true(mixed):
     """BEFORE: ensure_endpoint_up's refusal said "call again with exclude_jobs", which it does not take. AFTER: wait,
     cancel, or exclude it on the next submit_job / open_campaign yes; and how to close the envelope."""
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
 
     first = await _confirmed(mixed.app, command="sleep 60", partition="workq", envelope={"cap": 500})
     eid = first.envelope.envelope_id
     _other_job(mixed.sched, queue="plainq")
-    out = await jobs.block_admission(mixed.app, "compute", partition="workq",
-                                     sizing={"walltime": "01:00:00", "whole_node": True})
+    out = await governance.block_admission(mixed.app, "compute", partition="workq",
+                                           sizing={"walltime": "01:00:00", "whole_node": True})
     assert out is not None and out.status == "refused" and out.reason == "envelope_unit", out
     words = out.notice or ""
     assert "next submit_job or open_campaign" in words, words
@@ -180,13 +180,13 @@ async def test_an_exclude_yes_during_a_busy_tick_never_refuses_on_the_job_it_exc
     """BEFORE: the busy tick kept the last reading, which still listed the job, and `_other_unit` never read
     `excluded`: refused / envelope_unit naming the very job just excluded. AFTER: it is not judged; the write waits
     for the channel (busy), and the same call goes on once it frees."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
     await _confirmed(mixed.app, command="sleep 60", partition="workq", envelope={"cap": 500})
     native = _other_job(mixed.sched, name="notmine", queue="plainq")
     first = await _submit(mixed.app, command="sleep 61", partition="workq")
     assert first.phase == "refused" and first.reason == "envelope_unit", first
-    monkeypatch.setattr(jobs, "LOGIN_BUSY_WAIT_S", 0.3, raising=False)
+    monkeypatch.setattr(sched_channel, "LOGIN_BUSY_WAIT_S", 0.3, raising=False)
     fut = _internal_command_still_running(mixed.app)
     out = await _submit(mixed.app, command="sleep 61", partition="workq", exclude_jobs=[native], confirm_spend=True)
     assert out.reason != "envelope_unit", out
@@ -198,21 +198,21 @@ async def test_an_exclude_yes_during_a_busy_tick_never_refuses_on_the_job_it_exc
 
 
 def test_unit_refusal_skips_the_jobs_the_envelope_excludes():
-    from hpc_bridge import jobs
+    from hpc_bridge import governance, sched_channel
 
     row = {"native_id": "1002", "name": "x", "unit": "node-hours", "state": "RUNNING", "charged": 0, "committed": 1}
-    e = {"id": "env-000000000001", "unit": "billing units", "unledgered": jobs.json.dumps([row]), "excluded": "[]"}
-    assert jobs.unit_refusal(e, "billing units", call="submit_job") is not None
-    assert jobs.unit_refusal({**e, "excluded": '["1002"]'}, "billing units", call="submit_job") is None
+    e = {"id": "env-000000000001", "unit": "billing units", "unledgered": sched_channel.json.dumps([row]), "excluded": "[]"}
+    assert governance.unit_refusal(e, "billing units", call="submit_job") is not None
+    assert governance.unit_refusal({**e, "excluded": '["1002"]'}, "billing units", call="submit_job") is None
 
 
 # ---- S3. abort acts at the first reading after the deadline, and the words say so ------------------------------------
 
 async def test_the_abort_words_say_it_acts_at_the_first_reading_after_the_deadline(monkeypatch, tmp_path):
-    """BEFORE: "when hpc-bridge cancels it" — as if something watched the deadline. Only `jobs.tick` applies abort:
+    """BEFORE: "when hpc-bridge cancels it" — as if something watched the deadline. Only `governance.tick` applies abort:
     at hpc-bridge's first reading of the envelope after its deadline (the next tool call that reads it, from any
     session); with no call, nothing is cancelled."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_jobs
     from tests.test_envelope_merge import _hand_unlimited
 
     sched = FakeSched(tmp_path / "sched", user="u")
@@ -220,7 +220,7 @@ async def test_the_abort_words_say_it_acts_at_the_first_reading_after_the_deadli
     _eid, _row, out = await _hand_unlimited(world, monkeypatch, "abort")
     words = out.notice or ""
     assert "first reading" in words and "any session" in words and "until then it keeps billing" in words, words
-    adopted = jobs._adopted_words({"source": "adopt", "hand": 1, "unheld": 0})
+    adopted = sched_jobs._adopted_words({"source": "adopt", "hand": 1, "unheld": 0})
     assert "first reading" in adopted, adopted
 
 
@@ -229,12 +229,12 @@ async def test_the_abort_words_say_it_acts_at_the_first_reading_after_the_deadli
 def test_a_pbs_job_hpc_bridge_did_not_start_is_never_costed_below_its_own_ncpus(mixed):
     """BEFORE round 2: whole nodes only — a 1-node job asking ncpus=128 on a 64-core node was 64 an hour, below its own
     request (128 before round 1). AFTER: the larger of its whole nodes and its ncpus × the cpu weight."""
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
-    assert jobs.held_rate(mixed.app, "workq", 1, 8) == (64.0, "billing units")
-    assert jobs.held_rate(mixed.app, "workq", 1, 128) == (128.0, "billing units")
-    assert jobs.held_rate(mixed.app, "workq", 2, 64) == (128.0, "billing units")
-    assert jobs.held_rate(mixed.app, "plainq", 1, 128) == (1.0, "node-hours")
+    assert sched_channel.held_rate(mixed.app, "workq", 1, 8) == (64.0, "billing units")
+    assert sched_channel.held_rate(mixed.app, "workq", 1, 128) == (128.0, "billing units")
+    assert sched_channel.held_rate(mixed.app, "workq", 2, 64) == (128.0, "billing units")
+    assert sched_channel.held_rate(mixed.app, "plainq", 1, 128) == (1.0, "node-hours")
 
 
 # ---- N2. the reason lists, and how to close an envelope the yes opened -----------------------------------------------
@@ -248,12 +248,12 @@ def test_envelope_unit_is_in_the_answers_reason_lists():
 
 
 async def test_a_deadline_never_said_names_how_to_close_the_envelope(monkeypatch, tmp_path):
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
     from tests.test_campaign_phase3a import _open as open_
     from tests.test_campaign_phase3a import _world
 
     w = _world(tmp_path)
-    monkeypatch.setattr(jobs, "local_time_sh", lambda t: "__dl=")
+    monkeypatch.setattr(sched_channel, "local_time_sh", lambda t: "__dl=")
     await open_(w.app)
     yes = await open_(w.app, confirm_spend=True)
     assert yes.phase == "busy" and yes.reason == "deadline_unread", yes

@@ -509,7 +509,7 @@ async def _connect_twice(monkeypatch, *hosts):
 # ---- R1: the ids in the ledger's JSON columns ------------------------------------------------------------------------
 
 def test_r1_unledgered_and_excluded_job_ids_are_known_and_a_dependency_handle_is_not(fake_machine, tmp_path):
-    # jobs._unledgered_note shows each: "It counts job(s) hpc-bridge did not start: 9311190 (fakerun) — …"
+    # governance._unledgered_note shows each: "It counts job(s) hpc-bridge did not start: 9311190 (fakerun) — …"
     led = Ledger.open(tmp_path / "led")
     led._con.execute("insert into envelope (id, created_at, account, accounts, cap, deadline, state, unledgered, "
                      "excluded) values ('e1', 1, 'fakealloc9', '[]', 1, 2, 'open', ?, ?)",

@@ -388,7 +388,7 @@ def test_4_the_release_cancels_only_this_endpoints_blocks(tmp_path):
 
 async def test_4_a_jobs_mode_job_still_asks_first_on_a_cold_stop(monkeypatch):
     # a submit_job job keeps its own keep/cancel question: the cold stop asks it before releasing anything
-    from hpc_bridge import jobs as jobmode
+    from hpc_bridge import sched_jobs
 
     fac = _Slurm()
     await _session_1(monkeypatch, fac)
@@ -401,10 +401,10 @@ async def test_4_a_jobs_mode_job_still_asks_first_on_a_cold_stop(monkeypatch):
     async def hands(app, budget_s=20.0, adopt=True):
         return []
 
-    monkeypatch.setattr(jobmode, "billing_jobs", live)
-    monkeypatch.setattr(jobmode, "hand_results", hands)
-    monkeypatch.setattr(jobmode, "cancellable", lambda app, rows: rows)   # this facility's: a cancel reaches it
-    monkeypatch.setattr(jobmode, "stop_question", lambda app, rows, hands, **kw: asked)
+    monkeypatch.setattr(sched_jobs, "billing_jobs", live)
+    monkeypatch.setattr(sched_jobs, "hand_results", hands)
+    monkeypatch.setattr(sched_jobs, "cancellable", lambda app, rows: rows)   # this facility's: a cancel reaches it
+    monkeypatch.setattr(sched_jobs, "stop_question", lambda app, rows, hands, **kw: asked)
     log = _scripted_login(monkeypatch)
     assert await _stop_endpoint(s2) is asked and log == []
     assert len(_open(EID)) == 1

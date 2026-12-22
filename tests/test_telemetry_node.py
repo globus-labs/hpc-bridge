@@ -727,7 +727,7 @@ def test_a_whole_node_job_on_a_node_with_no_gpu_sends_none_and_a_failing_smi_is_
 
 
 def test_the_whole_node_word_rides_the_attach_s_request_to_the_node_s_steward(tmp_path):
-    """job.sh sets WHOLE_NODE_VAR in its attach's environment (jobs.steward_lines); the request carries it to the
+    """job.sh sets WHOLE_NODE_VAR in its attach's environment (sched_jobs.steward_lines); the request carries it to the
     node's shared process, whose agent samples with it. An environment word, so a node program from before it ignores
     it; and no word, no whole node."""
     kw = {"mailbox": MAILBOX, "record": "job-0123456789ab", "dir": str(tmp_path), "walltime_s": 600.0, "payload": True,

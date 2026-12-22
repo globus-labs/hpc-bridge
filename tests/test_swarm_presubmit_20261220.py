@@ -8,7 +8,7 @@ by a transient; the coordinator had to ask for a new swarm, and the user to sign
 
 The line (swarm_sched, above `_not_sent`): the qsub is the submit's LAST step. Before it, nothing of the swarm's can
 have reached the scheduler — every earlier step is the ledger's, the exchange's, or a login-shape command that submits
-nothing — and the same holds for a qsub with POSITIVE evidence it never reached a login worker (`jobs._sent_nothing`:
+nothing — and the same holds for a qsub with POSITIVE evidence it never reached a login worker (`sched_channel._sent_nothing`:
 its login check unanswered, cold_start). Such a failure is undone and the swarm stays open on the user's confirmation:
 the next open_swarm(swarm_id=…) submits it, once, until the swarm's deadline. Any other qsub outcome may have reached
 the scheduler: it is decided by its receipt or its job's full name and is NEVER sent again.
@@ -66,7 +66,7 @@ failing first against ffa39f21, round 2's commit:
 22. An exchange that answers 503 twice gets the one next step, and the third collect submits once.
 23. A dispatch error at job.sh's write (the real failure_outcome path) is never blamed on the facility.
 24. No Globus login, at the install as at the qsub: the user signs in first, then call again.
-25. M3-1 (on main): a cold, login-expired outcome — its notice capitalised — reads as no login (`jobs._login_words`,
+25. M3-1 (on main): a cold, login-expired outcome — its notice capitalised — reads as no login (`sched_channel._login_words`,
     case-insensitive), at the qsub too, with the sign-in words whole.
 Review round 4 of #413 (26–30 written failing first against 439e44fd, round 3's commit):
 26. P2: a stop of the endpoint while a confirmed swarm waits after `not_submitted` closes it, names it as the caller's
@@ -197,7 +197,7 @@ async def test_the_install_coming_back_cold_start_keeps_the_confirmed_swarm_and_
 
 def _fail_once(step: str, w, monkeypatch) -> None:
     """Step `step` of the submit fails the first time it is reached, then works."""
-    from hpc_bridge import jobs, swarm_sched
+    from hpc_bridge import sched_channel, sched_jobs, swarm_sched
 
     if step == "install_lost_twice":     # its dispatch never ran, nor the one resend (`install`)
         _install_never_runs(monkeypatch, 2, notice="Dispatch error: the endpoint went quiet")
@@ -224,17 +224,17 @@ def _fail_once(step: str, w, monkeypatch) -> None:
 
         w.login.submit_function = gone_once
     elif step == "job_sh_unanswered":    # the vault's logged follow-up of 2026-12-15: LoginUnanswered at the write
-        real_write = jobs.write_job_script
+        real_write = sched_jobs.write_job_script
         left = {"n": 1}
 
         async def unanswered_once(app, job_id, text, **kw):
             if left["n"]:
                 left["n"] -= 1
-                raise jobs.LoginUnanswered("hpc-bridge's login channel did not answer (it is still running in "
-                                           "hpc-bridge's login session, past its wait)")
+                raise sched_channel.LoginUnanswered("hpc-bridge's login channel did not answer (it is still running in "
+                                                    "hpc-bridge's login session, past its wait)")
             return await real_write(app, job_id, text, **kw)
 
-        monkeypatch.setattr(jobs, "write_job_script", unanswered_once)
+        monkeypatch.setattr(sched_jobs, "write_job_script", unanswered_once)
     elif step == "qsub_check_unanswered":   # the qsub's own login check unanswered: cold_start, never handed on
         real_qsub = swarm_sched._qsub
         left = {"n": 1}
@@ -401,15 +401,15 @@ def _swarm_rows(sid: str) -> tuple[dict, dict, dict]:
 
 def _another_envelope(env: dict, cap: float = 5.0) -> None:
     """Another session opens an envelope on the swarm's facility and account, checked against the ceiling as every
-    envelope is (`jobs.ceiling()`)."""
+    envelope is (`governance.ceiling()`)."""
     import time
 
-    from hpc_bridge import jobs
+    from hpc_bridge import governance
     from hpc_bridge.ledger import Owner
 
     _ledger().add_envelope("env-0000000000ab", facility=env["facility"], account=env.get("account"), unit=env["unit"],
                            cap=cap, deadline=time.time() + 3600, approved_by="another-session", owner=Owner.here(),
-                           ceiling=jobs.ceiling(), ceiling_unit=jobs.ceiling_unit())
+                           ceiling=governance.ceiling(), ceiling_unit=governance.ceiling_unit())
 
 
 async def _undecided(tmp_path, monkeypatch):
@@ -735,12 +735,12 @@ async def test_a_ledger_that_fails_the_release_never_replaces_the_cancel(tmp_pat
 
 
 async def test_a_login_channel_failure_at_the_write_is_never_blamed_on_the_facility(tmp_path, monkeypatch):
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = await _confirmed(w, g)
-    real = jobs._login
+    real = sched_channel._login
     left = [1]
 
     async def channel_fails(app, cmd):
@@ -749,7 +749,7 @@ async def test_a_login_channel_failure_at_the_write_is_never_blamed_on_the_facil
             raise RuntimeError("Task failed to execute: the worker was lost")
         return await real(app, cmd)
 
-    monkeypatch.setattr(jobs, "_login", channel_fails)
+    monkeypatch.setattr(sched_channel, "_login", channel_fails)
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     _left_open(out, sid)
     words = _words(out)
@@ -914,12 +914,12 @@ async def test_no_globus_login_at_the_install_or_the_qsub_says_the_user_signs_in
 
 
 def test_a_cold_login_expired_notice_reads_as_no_login():
-    from hpc_bridge import jobs
+    from hpc_bridge import sched_channel
     from hpc_bridge.notices.outcomes import _cold_outcome
     from hpc_bridge.runner import CanaryResult
 
     out = _cold_outcome("cold", CanaryResult(ok=False, login_expired=True, error="AuthAPIError (synthetic)"))
-    assert jobs._login_words(out) is not None, out.notice                      # "The stored Globus login…" (capital)
+    assert sched_channel._login_words(out) is not None, out.notice                      # "The stored Globus login…" (capital)
 
 
 async def test_a_cold_login_expired_qsub_says_the_user_signs_in_first_in_whole_words(tmp_path, monkeypatch):

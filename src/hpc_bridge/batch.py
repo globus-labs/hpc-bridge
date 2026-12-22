@@ -123,7 +123,8 @@ login_reader: Callable[[AppCtx, str | None], Callable[[str], Awaitable[ShellOutc
 # session: the next one would fail at once as busy), else None — what Jobs mode's admission reads wait for.
 login_busy: Callable[[AppCtx], str | None] | None = None
 # ...and whether the bound endpoint's login shape is up with its one worker running nothing (`server._login_idle`): what
-# a catch-up on connect waits for before its read (jobs.catch_up), so the read goes out at once, queued behind nothing.
+# a catch-up on connect waits for before its read (governance.catch_up), so the read goes out at once, queued
+# behind nothing.
 login_idle: Callable[[AppCtx], bool] | None = None
 
 
@@ -1581,9 +1582,10 @@ def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
 def _start_loop(app: AppCtx, run: _Run) -> None:
     if not app.batch_autoloop or (run.loop is not None and not run.loop.done()):
         return
-    from .jobs import detached_context  # (jobs imports this module)
+    from .sched_channel import detached_context  # (sched_channel imports this module)
 
-    # never the starting call's ride list: what the loop reads later is said by no answer (jobs.SSH_RIDES, r2 S4)
+    # never the starting call's ride list: what the loop reads later is said by no answer
+    # (sched_channel.SSH_RIDES, r2 S4)
     run.loop = asyncio.get_running_loop().create_task(_loop(app, run.batch_id), context=detached_context())
 
 
@@ -3095,7 +3097,7 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             created_at=_iso(float(b["created_at"])) or "", tasks=sum(c.values()), counts=counts,
             command=_preview(b.get("command")), stale=_batch_stale(app, led, b, now) if active else None,
             env=env_mod.label(env_rec(b)))))
-    from .jobs import envelope_spend  # (jobs imports this module)
+    from .governance import envelope_spend  # (governance imports this module)
 
     envs = {e["id"]: e for e in led.envelopes()}
     for e in envs.values():
