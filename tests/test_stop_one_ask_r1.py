@@ -350,7 +350,7 @@ async def test_red_6b_a_cold_ask_that_raised_lets_the_stops_own_reads_decide(mon
     _login(monkeypatch)
 
     async def raised(*_a, **_k):
-        raise RuntimeError("the record of handoffs could not be read")
+        raise RuntimeError("the record of campaigns could not be read")
 
     monkeypatch.setattr(server, "_stop_question", raised)
     st = await server._stop_endpoint(s2, agent=Agent(id="coord"))
@@ -467,7 +467,7 @@ async def test_red_10_the_merged_question_lists_the_kinds_in_the_calls_order(wor
 
 
 async def test_red_10b_a_teardown_refuses_an_invalid_answer_by_name(world):  # noqa: F811
-    for kind in ("jobs", "handoffs", "campaigns", "swarms"):
+    for kind in ("jobs", "campaigns", "swarms"):
         st = await server._teardown_endpoint(world.app, **{kind: "nuke"})
         assert f"{kind} must be \"cancel\" or \"keep\", not 'nuke'" in st.notice, (kind, st.notice)
         assert world.app.state.endpoint_id == CAMP_EID

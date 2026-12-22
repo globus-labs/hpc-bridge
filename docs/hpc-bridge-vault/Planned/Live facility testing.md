@@ -429,7 +429,7 @@ log's), `branch.py`, and the stdlib-only `status.py` (the results format, the ti
 (the tile's SVG, since L33), `public.py` (the allow-list, L14) and `recolour.py`. Tests: `tests/test_live_runner.py` (hermetic, in the unit tier): the end-to-end
 sweep runs behind runtime guards on every server entry point it can reach (L18), and a source scan fails if anything
 in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endpoint_up`, `submit_job`, `run_batch`,
-`open_campaign`, `open_swarm`, `export_handoff`). Since stage 2 the scan allows a block in `live/runs.py` alone, each
+`open_campaign`, `open_swarm`; `export_handoff` until consolidation Stage 3 deleted it). Since stage 2 the scan allows a block in `live/runs.py` alone, each
 billed call behind a passed budget check (L36).
 
 - **`connects`, facility route:** `connect_facility` (attach; `needs_account` is a pass), then `teardown_endpoint`

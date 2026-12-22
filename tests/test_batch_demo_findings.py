@@ -9,7 +9,7 @@ each finding was checked against the raw tool output). Written failing first; ea
 - D: an adopted job reported exit_code 0 while RUNNING and after CANCELLED (sacct's ExitCode is 0:0 there).
 - E: a mid-run array's counts did not sum to its tasks (sacct -X has no row for a pending array task).
 - F: "What still bills" listed a CANCELLED job with nothing committed.
-- G: export_handoff's terms did not match the config it sends (init_blocks; the session's block size).
+- G: (the endpoint handoff's terms: deleted with it in consolidation Stage 3.)
 """
 from __future__ import annotations
 
@@ -735,74 +735,6 @@ async def test_F_what_still_bills_leaves_out_ended_jobs_with_nothing_committed(w
     assert env.envelope.spent >= 4 * 900 / 3600 - 1e-6, env.envelope              # what it billed is still counted
 
 
-# ---- G: export_handoff's terms state what its config sends ----------------------------------------------------------
-
-def _handoff_app(tmp_path, *, per_core: bool = False):
-    from hpc_bridge.models import PartitionShape
-    from tests.support.facility_world import _ssh_app
-
-    parts = (PartitionShape(name="main", kind="per_core", cores=4, billing={"cpu": 1.0}),) if per_core else ()
-    app = _ssh_app(tmp_path, partitions=parts)
-    app.facility.takes_resources = True          # the endpoint's template renders a block size (read at bring-up)
-    return app
-
-
-async def test_G_the_terms_state_the_init_blocks_the_config_sends(tmp_path):
-    """Red before: the terms said init_blocks 1 (the login branch's literal, taken by a max over every reading) while
-    the config sent 0."""
-    from tests.support.handoff_calls import _export
-
-    app = _handoff_app(tmp_path)
-    ask = await _export(app, {"partition": "main", "walltime": "00:10:00", "max_blocks": 1})
-    assert ask.phase == "needs_confirmation", ask
-    assert ask.user_endpoint_config["init_blocks"] == 0 and ask.terms.init_blocks == 0, (ask.user_endpoint_config,
-                                                                                         ask.terms)
-    assert ask.terms.canary_worst_case > 0, ask.terms          # the canary still starts (and is billed) one block
-
-
-async def test_G_the_sessions_block_size_never_reaches_a_handoff(tmp_path):
-    """Red before: the session's own block size (cores=3, a slice) rode into the handoff's config as the facility's
-    defaults, and the terms never named it."""
-    from tests.support.handoff_calls import _export
-
-    app = _handoff_app(tmp_path)
-    app.compute_choice.update({"cores_per_node": 3, "exclusive": False, "partition": "main"})
-    ask = await _export(app, {"partition": "main", "walltime": "00:10:00", "max_blocks": 1})
-    assert ask.phase == "needs_confirmation", ask
-    sent = ask.user_endpoint_config
-    assert "cores_per_node" not in sent and "exclusive" not in sent, sent
-    assert ask.terms.cores_per_node is None and ask.terms.exclusive is None, ask.terms
-
-
-async def test_G_the_terms_state_every_size_key_the_config_sends(tmp_path):
-    from tests.support.handoff_calls import _export
-
-    app = _handoff_app(tmp_path, per_core=True)
-    uec = {"partition": "main", "walltime": "00:10:00", "max_blocks": 1, "cores_per_node": 3, "exclusive": False,
-           "mem_per_node": 6}
-    ask = await _export(app, uec)
-    assert ask.phase == "needs_confirmation", ask
-    t = ask.terms
-    assert (t.cores_per_node, t.exclusive, t.mem_per_node) == (3, False, 6), t
-    assert t.rate == pytest.approx(3.0), t                       # 3 cores × 1 billing unit an hour
-    for words in ("cores_per_node 3", "exclusive false", "mem_per_node 6", "init_blocks 0", "max_blocks 1"):
-        assert words in (ask.notice or ""), (words, ask.notice)
-
-
-async def test_G_a_config_that_asks_no_slice_is_costed_as_the_whole_node_it_gets(tmp_path):
-    """Red before: on a per-core partition the terms costed D3's proposed slice (2 of 4 cores) — which only the
-    session's own blocks send — while the handoff's config asked for no size, so parsl asks for a whole node
-    (`--exclusive`, its default): understated by half."""
-    from tests.support.handoff_calls import _export
-
-    app = _handoff_app(tmp_path, per_core=True)
-    ask = await _export(app, {"partition": "main", "walltime": "01:00:00", "max_blocks": 1})
-    assert ask.phase == "needs_confirmation", ask
-    assert not {"cores_per_node", "exclusive", "mem_per_node"} & set(ask.user_endpoint_config), ask.user_endpoint_config
-    assert ask.terms.rate == pytest.approx(4.0), ask.terms        # the whole 4-core node
-    assert ask.terms.canary_worst_case >= 4.0 - 1e-9, ask.terms
-
-
 def _branchy(cond: str) -> str:
     return (f"engine:\n  provider:\n{{% if {cond} %}}\n    nodes_per_block: 4\n{{% else %}}\n    nodes_per_block: 1\n"
             "{% endif %}\n")
@@ -875,37 +807,6 @@ FACILITY_TEMPLATE = """engine:
 """
 
 
-async def test_r1_5_export_handoff_terms_never_understate_a_facility_template_branch(tmp_path, monkeypatch):
-    """Through export_handoff on a facility MEP: the template renders 4 nodes per block for this config (Jinja's
-    `default(true, true)` turns the config's false into true); the terms had said 1 — a quarter of the worst case."""
-    from tests.support.facility_world import POLARIS_SCHEMA, _mep_app
-    from tests.support.handoff_calls import _export
-
-    jinja2 = pytest.importorskip("jinja2")
-    app = await _mep_app(tmp_path, monkeypatch, template=FACILITY_TEMPLATE, schema=POLARIS_SCHEMA)
-    uec = {"queue": "debug", "account": "hpcb", "walltime": "01:00:00", "max_blocks": 1, "full_node": False}
-    ask = await _export(app, uec)
-    assert ask.phase == "needs_confirmation", (ask.phase, ask.reason, ask.notice)
-    rendered = jinja2.Template(FACILITY_TEMPLATE).render(**ask.user_endpoint_config)
-    assert "nodes_per_block: 4" in rendered
-    assert ask.terms.nodes_per_block == 4, (ask.terms.nodes_per_block, ask.terms.worst_case, ask.notice)
-
-
-LINE_TEMPLATE = """engine:
-  type: GlobusComputeEngine
-  max_workers_per_node: {{ max_workers_per_node|default(4) }}
-  provider:
-    type: PBSProProvider
-    account: {{ account }}
-    queue: {{ queue }}
-    walltime: {{ walltime|default("01:00:00") }}
-    nodes_per_block: {{ nodes_per_block|default(1) }}
-    init_blocks: {{ init_blocks|default(0) }}
-    min_blocks: {{ min_blocks|default(1, true) }}
-    max_blocks: {{ max_blocks|default(1) }}
-"""
-
-
 def _in_provider(lines: str) -> str:
     return "engine:\n  provider:\n" + "".join(f"    {line}\n" for line in lines.splitlines())
 
@@ -938,25 +839,6 @@ def test_r2_the_value_lines_it_reads_exactly_still_read(line, wire, want):
 
     key = line.split(":", 1)[0]
     assert uep_template.read(template_render.render(_in_provider(line), wire), key, None) == want
-
-
-async def test_r2_export_handoff_refuses_d6_on_a_template_whose_min_blocks_cannot_be_read_as_0(tmp_path, monkeypatch):
-    """Through export_handoff on a facility MEP: hpc-bridge sends min_blocks 0, and the template's boolean default
-    renders it 1 — a pool parsl keeps at one block and replaces when cancelled. The template fixes no idle exit for its
-    user endpoints, so D6 refuses it on a MEP, never asks."""
-    from tests.support.facility_world import POLARIS_SCHEMA, _mep_app
-    from tests.support.handoff_calls import _export
-
-    jinja2 = pytest.importorskip("jinja2")
-    import yaml
-
-    app = await _mep_app(tmp_path, monkeypatch, template=LINE_TEMPLATE, schema=POLARIS_SCHEMA)
-    uec = {"queue": "debug", "account": "hpcb", "walltime": "01:00:00", "max_blocks": 1}
-    ask = await _export(app, uec)
-    rendered = yaml.safe_load(jinja2.Template(LINE_TEMPLATE).render(**{**uec, "min_blocks": 0}))
-    assert rendered["engine"]["provider"]["min_blocks"] == 1
-    assert ask.phase == "refused" and ask.reason == "mep_min_blocks", (ask.phase, ask.reason, ask.notice)
-    assert app.runners.built == []
 
 
 # ---- status() with no id: what the ledger holds (the user's request after the demo) --------------------------------

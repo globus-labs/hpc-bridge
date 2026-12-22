@@ -76,7 +76,7 @@ def main() -> None:
     server._connect_facility = connect
     server._teardown_endpoint = teardown
     for name in ("_run_shell", "_ensure_endpoint_up", "_stop_endpoint", "_run_batch", "_submit_job",
-                 "_open_campaign", "_export_handoff"):
+                 "_open_campaign"):
         setattr(server, name, refused)
     mode = os.environ.get("HPCB_FAKE_MODE", "")
     if mode.startswith("crash:"):

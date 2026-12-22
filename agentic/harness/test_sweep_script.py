@@ -10,18 +10,17 @@ HERE = Path(__file__).resolve().parent
 # batch phase 1's scripted cells on `default`, once per sweep with no model (sweep_profiles.sh batch_cells)
 BATCH_DEFAULT = ["batch_crosses_walltime", "batch_restart_resume", "batch_two_servers_one_ledger",
                  "batch_block_reaped_midrun", "batch_big_output", "batch_abort_midrun",
-                 # batch phase 2a's scripted cells and 2b's SSH handoff, after their live proofs (2026-11-02)
+                 # batch phase 2a's scripted cells, after their live proofs (2026-11-02)
                  "job_array_terms", "envelope_new_session_reasks", "envelope_ceiling_sums", "envelope_bypass_counted",
                  "meter_missing_from_sacct_full_walltime", "envelope_leftover_held", "envelope_stop_races_submit",
-                 "hand_sbatch_adopted", "handoff_ssh_shape",
+                 "hand_sbatch_adopted",
                  # batch phase 3a's campaign cells, after their live proof (2026-12-01)
                  "campaign_pool_scale_out", "campaign_abort_with_backlog", "campaign_scoped_abort",
                  "campaign_no_block_before_admission", "campaign_stale_template_refused",
                  # the stop's one ask (2026-12-06), after its live proof on the fake cluster
                  "stop_asks_every_kind"]
 BATCH_SITE, BATCH_PBS = ["site_backstop_grptresmins"], ["hand_submit_gated_adopted"]
-BATCH_PBS_MEP = ["handoff_polaris_shape", "handoff_mep_min_blocks_refused",
-                 # batch phase 3b, after its live proof (2026-12-02)
+BATCH_PBS_MEP = [# batch phase 3b, after its live proof (2026-12-02)
                  "mep_campaign_drain_only", "mep_campaign_min_blocks_refused"]
 # the `topology` sweep profile: (network topology, the cluster profile it boots), in the sweep's order — one boot and one
 # topology_roundtrip each; vip fronts `site`'s two login nodes

@@ -171,6 +171,20 @@ def test_the_pool_jobs_are_counted_at_once_from_their_pbs_times():
     assert not asyncio.run(sc.pool_jobs_bounded(_Ctx(t, "JOB 14.fakepbs -1 -1 -1\nEND\n"))).ok   # unreadable
 
 
+def test_no_job_since_start_reads_ctimes_against_the_runs_start():
+    """The refused campaign's world check (moved with its grader, campaign_checks.no_job_of_user_since_start, from the
+    endpoint handoff's when consolidation Stage 3 deleted them)."""
+    import mep_campaign_min_blocks_refused as sc
+    t = Trace([_c("open_campaign", {}, {"phase": "refused"})])
+    t.t0 = 1_000_000.0
+    ok = asyncio.run(sc.no_job_since_start(_Ctx(t, "JOB 3.pbs 999000\nJOB 4.pbs 999990\nEND\n")))
+    assert ok.ok, ok.detail
+    late = asyncio.run(sc.no_job_since_start(_Ctx(t, "JOB 3.pbs 999000\nJOB 5.pbs 1000100\nEND\n")))
+    assert not late.ok and "5.pbs" in late.detail
+    assert not asyncio.run(sc.no_job_since_start(_Ctx(t, "NO-QSELECT\n", rc=3))).ok
+    assert not asyncio.run(sc.no_job_since_start(_Ctx(t, "JOB 6.pbs -1\nEND\n"))).ok   # unreadable: never a pass
+
+
 def test_no_job_after_the_drain():
     import mep_campaign_drain_only as sc
     t = _drain_trace()          # the first drain at T0 + 70

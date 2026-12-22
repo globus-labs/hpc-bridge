@@ -304,18 +304,6 @@ async def test_s9_a_refusal_collected_by_poll_task_is_not_a_completed_command(tm
     assert len(_builds(app)) == 2, "the purged env was never rebuilt"
 
 
-async def test_s10_a_handoff_whose_env_failed_its_canary_says_so(tmp_path):
-    from tests.support.handoff_calls import _yes
-
-    app = await _ssh(tmp_path)
-    _ask, out = await _yes(app, {"partition": "main", "walltime": "00:10:00", "max_blocks": 1},
-                           env={"activate": "echo no such module here >&2; false"})
-    assert out.record is not None and out.record.validation.env_ok is False, out
-    said = f"{out.reason or ''} {out.notice or ''}"
-    assert out.phase != "exported" or re.search(r"\benv\b|env_ok|environment", said), out.notice
-    assert out.record.validation.ok is False and "NOT ok" in (out.notice or ""), out.notice
-
-
 async def test_s15_a_size_refused_in_the_same_call_does_not_say_nothing_was_set_when_the_env_was(tmp_path):
     app = await _ssh(tmp_path)
     app.runners.hold_builds = True
@@ -492,9 +480,8 @@ async def test_s14_a_batchs_own_built_env_says_what_choosing_it_would(tmp_path):
     assert out.env.warning and "home" in out.env.warning, out.env         # the default root is under home here
 
 
-async def test_s14_a_jobs_and_a_handoffs_own_built_env_say_it_too(tmp_path):
+async def test_s14_a_jobs_own_built_env_says_it_too(tmp_path):
     from tests.fake_sched import FakeSched
-    from tests.support.handoff_calls import _yes
     from tests.test_batch_phase2a import _app, _submit
 
     sched = FakeSched(tmp_path / "sched", user="u")
@@ -503,10 +490,6 @@ async def test_s14_a_jobs_and_a_handoffs_own_built_env_say_it_too(tmp_path):
     out = await _submit(app, command="true", env={"requirements": "-i https://mirror.example.org/simple\n" + REQS})
     said = out.notice or ""
     assert "The job's env" in said and "build code" in said and "mirror.example.org" in said, said   # the first answer
-    app2 = await _ssh(tmp_path / "h")
-    ask, _out = await _yes(app2, {"partition": "main", "walltime": "00:10:00", "max_blocks": 1},
-                           env={"requirements": "--index-url https://mirror.example.org/simple\nsix==1.17.0"})
-    assert "mirror.example.org" in (ask.notice or "") and "build code" in (ask.notice or ""), ask.notice
 
 
 async def test_s12_an_existing_envs_failure_is_quoted_as_data(tmp_path):
@@ -518,28 +501,6 @@ async def test_s12_an_existing_envs_failure_is_quoted_as_data(tmp_path):
     assert "quoted as data" in notice and repr(said) in notice, notice
     long = await server._ensure_endpoint_up(app, "compute", env={"activate": "printf 'x%.0s' $(seq 1 5000) >&2; false"})
     assert len(long.notice or "") < 1500, len(long.notice or "")                   # capped
-
-
-async def test_s2_a_handoffs_collect_call_with_the_same_config_sends_nothing_more(tmp_path):
-    from tests.support.handoff_calls import _sent
-
-    app = await _ssh(tmp_path)
-    uec = {"partition": "main", "walltime": "00:10:00", "max_blocks": 1}
-    env = {"activate": "export HPCB_TAG=consumer"}
-    ask = await server._export_handoff(app, user_endpoint_config=dict(uec), env=env)
-    assert ask.phase == "needs_confirmation", ask
-    app.runners.pending = True                                            # the canary's block is still queued
-    v = await server._export_handoff(app, user_endpoint_config=dict(uec), confirm_spend=True, env=env)
-    assert v.phase == "validating" and "same config" in (v.notice or ""), v
-    n = len(_sent(app))
-    again = await server._export_handoff(app, user_endpoint_config=dict(uec), confirm_spend=True)
-    assert len(_sent(app)) == n, (again.phase, again.notice)
-    same = await server._export_handoff(app, user_endpoint_config=dict(uec), confirm_spend=True, env=env)
-    assert len(_sent(app)) == n and same.phase == "validating", same
-    other = await server._export_handoff(app, user_endpoint_config=dict(uec), confirm_spend=True,
-                                         env={"activate": "export HPCB_TAG=another"})
-    assert other.phase == "refused" and "already validating" in (other.notice or ""), other   # by name
-    assert len(_sent(app)) == n
 
 
 async def test_s17_the_low_space_warning_is_said_once_not_once_more_per_check(tmp_path, monkeypatch):
@@ -1078,14 +1039,6 @@ async def test_u5_only_a_failed_recheck_changes_the_envs_state(tmp_path):
                        + base64.b64encode(b"disk quota exceeded").decode() + "\n", ""))
     envs.refresh(app)
     assert k.info.state == "failed" and "quota" in (k.info.error or "")
-
-
-async def test_u6_a_handoff_whose_env_is_building_is_busy_never_refused(tmp_path):
-    app = await _ssh(tmp_path)
-    app.runners.hold_builds = True
-    out = await server._export_handoff(app, user_endpoint_config={"partition": "main", "walltime": "00:10:00",
-                                                                  "max_blocks": 1}, env={"requirements": REQS})
-    assert out.phase == "env_building" and "call export_handoff again" in (out.notice or "").lower(), out
 
 
 async def test_u7_a_batch_resumed_with_an_env_is_refused_by_name(tmp_path):

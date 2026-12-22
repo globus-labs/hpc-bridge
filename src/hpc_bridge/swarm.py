@@ -488,7 +488,7 @@ def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
             f"which names no agent, is held to that. {_unnamed_way_on(sid)} Free login-shape commands still run.")
     return reason, (
         f"Refused, nothing was started: swarm {sid} is open, and while it is open only its coordinator — the agent "
-        "that asked for it — may start spend (a billed block, a job, a batch, a campaign, a handoff, another swarm). "
+        "that asked for it — may start spend (a billed block, a job, a batch, a campaign, another swarm). "
         f"Ask the coordinator. {_ends(sid)}")
 
 

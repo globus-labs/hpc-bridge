@@ -3,8 +3,8 @@ against cd3a33d; the tests that pin a check main already made say so in their ow
 
 1. A number that is not finite (NaN, inf, -inf) is refused at every place an agent's number enters: open_swarm's cap,
    deadline_hours and dead_man_minutes; open_campaign's envelope and pool; submit_job's envelope and size; run_batch's
-   task_walltime_s and size; ensure_endpoint_up's size; export_handoff's hours and config; a bring-your-own facility's
-   partition figures. `float("nan") < x` is False, so a NaN cap passed both the swarm's cap check and the operator's
+   task_walltime_s and size; ensure_endpoint_up's size; (the endpoint handoff's, deleted since); a bring-your-own
+   facility's partition figures. `float("nan") < x` is False, so a NaN cap passed both the swarm's cap check and the operator's
    ceiling (HPC_BRIDGE_ENVELOPE_MAX) and the user's screen said `cap nan node-hours`. On main a first yes with an
    envelope cap of NaN or inf raised and stored nothing (`envelope.cap` is NOT NULL), but a yes that raised an open
    envelope's cap to inf stored it, and that envelope then admitted every job. Where caps are compared (the swarm's
@@ -15,9 +15,9 @@ against cd3a33d; the tests that pin a check main already made say so in their ow
    probed or started, so a name padded with spaces can no longer fold into fake "worst case" / "cap" rows on the confirm
    screen. Every registry id and alias passes (a subject resolves through the registry first). The screen shows the
    facility in printable ASCII with its runs of spaces collapsed, so a row recorded before the rule cannot either.
-3. The agent is told the same figures the user approves: open_swarm's notices, a handoff's proposal and the envelope a
-   job or campaign proposes say each cost rounded UP to 2 decimals, never in exponent notation (`jobs.fig_up`), as the
-   confirm screen does.
+3. The agent is told the same figures the user approves: open_swarm's notices (and the endpoint handoff's proposal,
+   deleted since) and the envelope a job or campaign proposes say each cost rounded UP to 2 decimals, never in exponent
+   notation (`jobs.fig_up`), as the confirm screen does.
 4. On a terminal whose encoding cannot print … ✔ ✘ or the box drawing, the confirm screen degrades to ASCII instead of
    crashing.
 
@@ -337,23 +337,6 @@ async def test_ensure_endpoint_up_refuses_a_size_that_is_not_a_finite_number(arg
 
 
 # ================================================================================================================
-# 1. export_handoff
-# ================================================================================================================
-
-@pytest.mark.parametrize("v", NON_FINITE, ids=NON_FINITE_IDS)
-async def test_export_handoff_refuses_hours_or_a_config_figure_that_is_not_finite(tmp_path, monkeypatch, v):
-    """Main already refused these (`_hours`, `_check_value`); pinned."""
-    from tests.support.facility_world import LOAM_UEC, _mep_app
-    from tests.support.handoff_calls import _export
-
-    app = await _mep_app(tmp_path, monkeypatch)
-    hours = await _export(app, LOAM_UEC, expires_hours=v, confirm_spend=True)
-    assert hours.phase == "refused" and "expires_hours" in hours.notice, hours
-    idle = await _export(app, {**LOAM_UEC, "max_idletime": v}, confirm_spend=True)
-    assert idle.phase == "refused" and "max_idletime" in idle.notice, idle
-
-
-# ================================================================================================================
 # 1. connect_facility: a bring-your-own facility's partition figures
 # ================================================================================================================
 
@@ -561,23 +544,6 @@ def test_open_swarms_open_answer_says_the_cap_the_screen_says(worst, cap, shown)
            "requested_at": time.time(), "state": "open"}
     notice = swarm._open_answer(row, time.time() + 3600, None).notice
     assert f"cap {shown} node-hours" in notice and "e+" not in notice, notice
-
-
-@pytest.mark.parametrize("worst,canary,shown_worst,shown_canary", [(1234563.2001, 133.3334, "1234563.21", "133.34")])
-async def test_a_handoffs_question_says_its_costs_rounded_up(tmp_path, monkeypatch, worst, canary, shown_worst,
-                                                              shown_canary):
-    """`_ask_notice` formatted the pool's worst case and the canary's with `:g`. Red on main."""
-    from hpc_bridge import handoff
-    from tests.support.facility_world import LOAM_UEC, _mep_app
-    from tests.support.handoff_calls import _export
-
-    app = await _mep_app(tmp_path, monkeypatch)
-    ask = await _export(app, LOAM_UEC)
-    assert ask.phase == "needs_confirmation", ask
-    terms = ask.terms.model_copy(update={"worst_case": worst, "canary_worst_case": canary})
-    notice = handoff._ask_notice(terms, None)
-    assert f"up to {shown_canary} {terms.unit}" in notice and f"up to {shown_worst} {terms.unit}" in notice, notice
-    assert "e+" not in notice, notice
 
 
 async def test_a_jobs_proposed_envelope_says_its_cap_rounded_up(jobs_world):

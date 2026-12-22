@@ -1,9 +1,11 @@
-"""What the handoff and the campaign pool read from a facility's user-endpoint template, for the templates the tests use:
-ALCF's published Polaris template (`mep_fixtures/polaris-2026-11-30.json`), the Polaris-shaped one, the fake
-`pbs_mep` and `mep` facility endpoints, an Anvil-shaped one, hpc-bridge's own SSH templates (today's and 0.1.27's) and
-a template whose block size hangs on a boolean default.
+"""What hpc-bridge reads from a facility's user-endpoint template, for the templates the tests use: ALCF's published
+Polaris template (`mep_fixtures/polaris-2026-11-30.json`), the Polaris-shaped one, the fake `pbs_mep` and `mep` facility
+endpoints, an Anvil-shaped one, hpc-bridge's own SSH templates (today's and 0.1.27's) and a template whose block size
+hangs on a boolean default.
 
-`facts` is what `handoff._facts` gives a config (the figures the terms are built from); `UNSENT_IDLE` is the idle
+`facts` is what the template readers give a config rendered with no client runtime (`template_render.render`, then
+`uep_template`'s readers: the figures a block's terms are built from — the endpoint handoff's `_facts` read them the
+same way until consolidation Stage 3 deleted it); `UNSENT_IDLE` is the idle
 release the pool reads when it sends none (whether to send the queue's minimum charge); `UEP_EXIT_ANY` is the user
 endpoint's idle exit the notices read with no config; `RENDERED` is which config keys each template uses at all.
 
@@ -12,13 +14,14 @@ Every value that moved is marked `moved:` with why it is never lower than what t
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from hpc_bridge import handoff, template_render, uep_template
+from hpc_bridge import template_render, uep_template
 from hpc_bridge.facility import remote
 from hpc_bridge.profile import Profile
 
@@ -64,7 +67,7 @@ LEAST = {"queue": "debug", "account": "hpcb", "init_blocks": 0, "min_blocks": 0}
 POOL = {"queue": "debug", "account": "hpcb", "walltime": "00:20:00", "max_blocks": 2, "init_blocks": 0,
         "min_blocks": 0, "nodes_per_block": 1, "drain_period": 60, "max_idletime": 300, "hpcb_pool": 5}
 HELD = {**LOAM, "min_blocks": 1}
-# what a handoff on an endpoint hpc-bridge stood up sends: its template's defaults, init_blocks 0, a block request
+# what a config for an endpoint hpc-bridge stood up sends: its template's defaults, init_blocks 0, a block request
 SSH = {**_ssh("slurm")[1], "init_blocks": 0, "hpcb_block": 7}
 SSH_PBS = {**_ssh("pbs")[1], "init_blocks": 0, "hpcb_block": 7}
 SSH_POOL = {**SSH, "drain_period": 60, "max_idletime": 300, "max_blocks": 3}
@@ -104,18 +107,61 @@ PROBE_KEYS = ("queue", "partition", "account", "walltime", "nodes_per_block", "i
               "worker_init", "scheduler_options", "hpcb_block", "hpcb_pool", "compute", "full_node", "launcher_type")
 
 
-def facts(name: str, wire: dict[str, Any], scheduler: str, access: str) -> dict[str, Any]:
-    """`handoff._facts` for `wire` on template `name`: each figure, "unread" where the reader cannot tell it."""
-    return facts_of(TEMPLATES[name], wire, scheduler, access)
+@dataclasses.dataclass
+class Unread:
+    """Why a template's figures cannot be read for a config, in the readers' own words: `client_runtime` where it
+    decides on the client's runtime and `template_unknown` where it cannot be read otherwise (`notice`: the
+    TemplateUnread's words), `unbounded` where its own scheduler_options would move the block (`notice`:
+    uep_template.template_directive's clause)."""
+
+    reason: str
+    notice: str
 
 
-def facts_of(text: str, wire: dict[str, Any], scheduler: str = "pbs", access: str = "mep") -> dict[str, Any]:
-    plan = handoff.Plan(wire=dict(wire), hb=dict(wire), template=text, access=access, scheduler=scheduler)
+def read_config(text: str, wire: dict[str, Any], scheduler: str = "pbs") -> dict[str, Any] | Unread:
+    """The config the template renders for `wire` with no client runtime, or why it cannot be read for it."""
     try:
-        handoff._facts(plan)
-    except handoff.HandoffRefusal as e:
-        return {"refused": e.reason}
-    return {k: "unread" if plan.facts[k] is uep_template._UNSET else plan.facts[k] for k in FACT_KEYS}
+        cfg = template_render.render(text, wire)
+    except template_render.TemplateUnread as e:
+        return Unread("client_runtime" if e.name == template_render.RUNTIME else "template_unknown", str(e))
+    if (directive := uep_template.template_directive(cfg, wire, scheduler)) is not None:
+        return Unread("unbounded", directive)
+    return cfg
+
+
+def figures(cfg: dict[str, Any], scheduler: str) -> dict[str, Any]:
+    """The figures a block's terms stand on, as the readers give them (uep_template._UNSET where they cannot tell)."""
+    def positive(v: Any) -> Any:
+        return int(v) if isinstance(v, int | float) and not isinstance(v, bool) and v > 0 else None
+
+    drain = uep_template.read(cfg, "drain_period", None)
+    workers = uep_template.read(cfg, "max_workers_per_node", None)
+    return {
+        "min_blocks": uep_template.read(cfg, "min_blocks", 0),
+        "max_blocks": uep_template.read(cfg, "max_blocks", 1),
+        "init_blocks": uep_template.read(cfg, "init_blocks", 1),
+        "nodes_per_block": uep_template.read(cfg, "nodes_per_block", 1),
+        # parsl's PBSPro / Slurm providers' default walltime
+        "walltime": uep_template.walltime_of(cfg, scheduler, "00:20:00" if scheduler == "pbs" else "00:10:00"),
+        "max_idletime_s": positive(uep_template.read(cfg, "max_idletime", None)),
+        "drain_period_s": drain if drain is uep_template._UNSET else positive(drain),
+        "max_workers_per_node": None if workers is uep_template._UNSET else workers,
+        "available_accelerators": uep_template.read(cfg, "available_accelerators", None),
+        "uep_exit": uep_template.uep_exit(cfg),
+    }
+
+
+def facts(name: str, wire: dict[str, Any], scheduler: str, _access: str) -> dict[str, Any]:
+    """The figures for `wire` on template `name`: each one, "unread" where the reader cannot tell it."""
+    return facts_of(TEMPLATES[name], wire, scheduler)
+
+
+def facts_of(text: str, wire: dict[str, Any], scheduler: str = "pbs") -> dict[str, Any]:
+    got = read_config(text, dict(wire), scheduler)
+    if isinstance(got, Unread):
+        return {"refused": got.reason}
+    f = figures(got, scheduler)
+    return {k: "unread" if f[k] is uep_template._UNSET else f[k] for k in FACT_KEYS}
 
 
 def unsent_idle(name: str) -> Any:
@@ -257,13 +303,11 @@ def test_a_branch_is_read_as_jinja_renders_it_for_this_config(text, wire, key, w
 ], ids=["needs_a_name_not_sent", "does_not_parse", "include", "decides_on_user_runtime", "counts_on_GC_env"])
 def test_a_template_that_does_not_render_for_its_config_is_refused_naming_why(text, cause):
     """The endpoint's manager would refuse it too (StrictUndefined, no loader for an include), or it decides on what only
-    the endpoint knows when it renders (`_GC`), or on the client's runtime (`user_runtime`: a consumer's is not
-    hpc-bridge's — its own reason, round 2): refused, the cause named."""
-    plan = handoff.Plan(wire={**WIRE, "walltime": "00:10:00"}, hb={}, template=text, access="mep", scheduler="pbs")
-    with pytest.raises(handoff.HandoffRefusal) as e:
-        handoff._facts(plan)
+    the endpoint knows when it renders (`_GC`), or on the client's runtime (`user_runtime`, with none given — its own
+    reason, round 2): unread, the cause named."""
+    got = read_config(text, {**WIRE, "walltime": "00:10:00"})
     want = "client_runtime" if cause == "user_runtime" else "template_unknown"
-    assert e.value.reason == want and cause in e.value.notice, e.value.notice
+    assert isinstance(got, Unread) and got.reason == want and cause in got.notice, got
 
 
 def test_a_value_built_from_what_only_the_endpoint_knows_is_unread_and_elsewhere_ignored():

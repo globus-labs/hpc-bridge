@@ -1006,7 +1006,7 @@ async def test_a_teardown_closes_a_waiting_swarm_on_its_endpoint(tmp_path, monke
     _fail_once("credential_write", w, monkeypatch)
     _left_open(await _as(w.app, COORD, "open_swarm", swarm_id=sid), sid)
 
-    async def deleted(app, jobs=None, handoffs=None, campaigns=None, **kw):   # the endpoint's own deletion: not here
+    async def deleted(app, jobs=None, campaigns=None, **kw):   # the endpoint's own deletion: not here
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 
     monkeypatch.setattr(server, "_teardown_endpoint_rest", deleted)

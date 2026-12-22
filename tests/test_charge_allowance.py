@@ -9,7 +9,7 @@ its words; a REPL compute block's terms; the session spend's walltime bounds (a 
 leaves, a batch's switch to the next block); a block admitted against an envelope; submit_job's terms and envelope
 proposal, an array, an adopted job; the meter's committed (a ledger job's, a job hpc-bridge did not start); the
 operator's ceiling (HPC_BRIDGE_ENVELOPE_MAX); a campaign pool's worst case and its words (hpc-bridge's own endpoint and a
-facility's); an export_handoff's canary and pool; a swarm's terms, its cap check and the confirm screen; status() and
+facility's); a swarm's terms, its cap check and the confirm screen; status() and
 the dashboard's hold."""
 from __future__ import annotations
 
@@ -216,20 +216,6 @@ async def test_a_campaigns_terms_say_what_each_block_is_charged(tmp_path):
     assert t.worst_case == pytest.approx(2 * 4 * (24 * 2.5 + 1.05), abs=0.05), t
     assert f"is charged its run + {ALLOW}, so the" in t.basis and "2.5× their hours" in t.basis, t.basis
     assert "each charged 01:00:00 walltime + 3 min" in t.basis, t.basis
-
-
-# ---- an export_handoff ---------------------------------------------------------------------------------------------------
-
-async def test_a_handoffs_canary_and_pool_count_the_allowance(tmp_path, monkeypatch):
-    from tests.support.facility_world import LOAM_UEC, _mep_app
-    from tests.support.handoff_calls import _export
-
-    app = await _mep_app(tmp_path, monkeypatch)
-    t = (await _export(app, LOAM_UEC)).terms
-    assert t.canary_worst_case == pytest.approx(0.3), t               # 15 min + 3, one node-hour an hour
-    # 2 slots, blocks as short as its 240 s idle release billing 3 min more: 1.75× the 24 h, and the last 0.3 h
-    assert t.worst_case == pytest.approx(2 * (24 * 1.75 + 0.3)), t
-    assert f"charged its run + {ALLOW}" in t.basis and "00:15:00 walltime + 3 min" in t.basis, t.basis
 
 
 # ---- a swarm ---------------------------------------------------------------------------------------------------------------

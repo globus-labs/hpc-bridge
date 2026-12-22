@@ -154,12 +154,13 @@ HND = re.compile(r"^hnd-[0-9a-f]{12}$")
 SRC = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge"
 ENDED = ("COMPLETED", "CANCELLED", "FAILED")
 
-# the 19 tools of phase 2 and what each REQUIRES: phase 3 adds one tool and no requirement to any
-REQUIRED_19 = {"authenticate": [], "complete_login": ["code"], "complete_preauth": ["code"], "list_facilities": [],
-               "connect_facility": ["facility"], "ensure_endpoint_up": [], "stop_endpoint": [],
-               "teardown_endpoint": [], "login_shell": ["command"], "run_shell": ["command"], "poll_task": ["task_id"],
-               "reset_session": [], "run_batch": [], "submit_job": [], "status": [], "cancel": ["id"],
-               "export_handoff": ["user_endpoint_config"], "open_campaign": [], "open_swarm": []}
+# the tools of phase 2 and what each REQUIRES (less the endpoint handoff's, deleted in consolidation Stage 3): phase 3
+# adds one tool and no requirement to any
+REQUIRED_PHASE2 = {"authenticate": [], "complete_login": ["code"], "complete_preauth": ["code"], "list_facilities": [],
+                   "connect_facility": ["facility"], "ensure_endpoint_up": [], "stop_endpoint": [],
+                   "teardown_endpoint": [], "login_shell": ["command"], "run_shell": ["command"],
+                   "poll_task": ["task_id"], "reset_session": [], "run_batch": [], "submit_job": [], "status": [],
+                   "cancel": ["id"], "open_campaign": [], "open_swarm": []}
 
 
 # ---- calls, as a client sends them ------------------------------------------------------------------------------------
@@ -281,7 +282,7 @@ async def test_asking_for_a_swarm_still_submits_nothing(tmp_path, monkeypatch):
 def test_assign_node_is_the_one_new_tool_with_two_flat_arguments():
     tools = _tools()
     later = {"assign_node", "report_issue"}   # report_issue: the bug report (2026-12-15), not a swarm tool
-    assert set(tools) == set(REQUIRED_19) | later, sorted(set(tools) ^ (set(REQUIRED_19) | later))
+    assert set(tools) == set(REQUIRED_PHASE2) | later, sorted(set(tools) ^ (set(REQUIRED_PHASE2) | later))
     schema = tools["assign_node"].inputSchema
     assert set(schema["properties"]) == {"swarm_id", "worker"}               # any free node: no `node` argument
     assert sorted(schema.get("required", [])) == ["swarm_id", "worker"]
@@ -296,7 +297,7 @@ def test_assign_node_is_the_one_new_tool_with_two_flat_arguments():
 
 def test_run_shell_gains_node_open_swarm_dead_man_minutes_and_the_stops_swarms_nothing_else():
     tools = _tools()
-    for name, required in REQUIRED_19.items():
+    for name, required in REQUIRED_PHASE2.items():
         assert sorted(tools[name].inputSchema.get("required", [])) == sorted(required), name
     rs = tools["run_shell"].inputSchema["properties"]
     assert set(rs) == {"command", "session_id", "shape", "confirm_spend", "node"}
@@ -1963,7 +1964,6 @@ _SPEND = [
     ("open_campaign", {"pool": {"max_blocks": 1, "walltime": "01:00:00", "task_walltime_s": 300,
                                 "partition": "capacity", "whole_node": True},
                        "envelope": {"deadline_hours": 1, "cap": 100}, "confirm_spend": True}),
-    ("export_handoff", {"user_endpoint_config": {"partition": "capacity"}, "confirm_spend": True}),
     ("run_shell", {"command": "qsub job.sh", "shape": "login", "confirm_spend": True}),
 ]
 

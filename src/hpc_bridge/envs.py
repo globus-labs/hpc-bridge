@@ -33,8 +33,7 @@ The pieces, pure first:
   (per command: the root and the env this user's alone, the marker, then VIRTUAL_ENV and PATH — or the user's line, a
   line that ends the shell included; anything else prints ONE nonce-tagged `HPCB_ENV_REFUSED` line and exits
   `ENV_RC`, before the command; the shell's options and cwd as they were after it, its output on stderr), `refusal`
-  (reads that line back: the nonce is the dispatch's, so output cannot forge it), `activate_check_script`,
-  `canary_check`.
+  (reads that line back: the nonce is the dispatch's, so output cannot forge it), `activate_check_script`.
 
 Then the state this server keeps (AppCtx.env_*): `choose` (ensure_endpoint_up's `env` — a new built env is PENDING
 until it is ready, the session's own env serving meanwhile), `ensure_built`, `recheck`, `for_command` and `refused`
@@ -124,7 +123,7 @@ _ARCHIVE = re.compile(r"\.(whl|tar\.gz|tgz|tar\.bz2|tbz2?|tar\.xz|txz|tar|zip)$"
 _WHY = ("gone", "failed", "arch", "activate", "unsafe")
 _SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://\S")
 # An index URL's credentials (`https://user:token@host`): never said back — not in a notice, the terms, the ledger's
-# record, a status or a handoff record (review U3). The text sent to the node is the user's, unchanged.
+# record or a status (review U3). The text sent to the node is the user's, unchanged.
 _USERINFO = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
 
 
@@ -540,8 +539,8 @@ _ACTIVATE_LINE = (
     '[ -z "$__hb_etrap" ] || eval "$__hb_etrap"\n'
     'if [ "$__hb_erc" -ne 0 ]; then __hb_ew=activate; __hb_ex="rc=$__hb_erc"; __hb_erefuse; fi\n'
 )
-# The nonce of a check's own activation (the login node's check of an existing env, a handoff canary's look at its
-# env): never a dispatch's — its refusal line is read back by its exit status alone.
+# The nonce of a check's own activation (the login node's check of an existing env): never a dispatch's — its refusal
+# line is read back by its exit status alone.
 _CHECK_NONCE = "c" * 16
 
 
@@ -861,18 +860,6 @@ def activate_check_script(line: str) -> str:
             f"__hb_o=$(printf '%s\\n' \"$__hb_o\" | grep -v '^{REFUSED} ')\n"
             "printf 'HPCB_ENV_ACTIVATE rc=%s%s out_b64=%s\\n' \"$__hb_rc\" \"$__hb_nm\" "
             "\"$(printf '%s' \"$__hb_o\" | tail -c 2000 | base64 | tr -d '\\n')\"\n")
-
-
-def canary_check(rec: dict[str, Any]) -> str:
-    """A handoff canary's look at its env from inside the block: `HPCB_ENV_OK 1` when the very activation every command
-    runs (`activation_sh`, in a subshell) takes it — a built env's marker for this node, in a root and a directory the
-    user owns alone (review SS7), or an existing env's line under the same errexit and EXIT-trap rules (review R2-N7);
-    else `HPCB_ENV_OK 0`."""
-    act = activation_sh(activation_of(rec), _CHECK_NONCE)
-    # (the subshell stands alone, never on the left of `&&`: bash 4+ would ignore the line's errexit there; the endpoint
-    # venv scrubbed first, as every command's wrapper does)
-    return ('( \n' + session_shell.ENDPOINT_VENV_SCRUB + act + ') >/dev/null 2>&1\n'
-            'if [ "$?" -eq 0 ]; then echo "HPCB_ENV_OK 1"; else echo "HPCB_ENV_OK 0"; fi')
 
 
 @dataclass
@@ -1335,7 +1322,7 @@ INSTALL_SAID = "Installing runs each package's build code as you, on your alloca
 
 
 def built_notice(app: AppCtx, info: EnvInfo) -> str:
-    """What a built env's answer says — the session's, a batch's, a job's or a handoff's alike (review S14): the user's
+    """What a built env's answer says — the session's, a batch's or a job's alike (review S14): the user's
     own index lines (credentials redacted), the login node's own installer settings that applied (review U2), that
     installing runs build code (once a session: marked said only by the answer that carries it, `mark_said` — review
     R2-S10), and its root's warning."""
@@ -1718,7 +1705,7 @@ def nonce_for(rec: dict[str, Any], *parts: Any) -> str:
 
 
 def ready_for_billed(k: _Known) -> bool:
-    """A job's or a handoff's billed work goes only against an env known ready here (review SS6): never one that is
+    """A job's billed work goes only against an env known ready here (review SS6): never one that is
     unchecked — a build lost, a future its runner's close cancelled — taken as built."""
     return k.spec.kind == "activate" or (k.info.state == "ready" and (k.future is None or k.quiet))
 

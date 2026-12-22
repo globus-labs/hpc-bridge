@@ -225,25 +225,6 @@ async def test_r1_a_facility_endpoint_whose_share_is_unknown_says_more_cores_may
 
 
 # =====================================================================================================================
-# R1 — an exported handoff's config (it goes out as it is, its canary too)
-# =====================================================================================================================
-
-async def test_r1_a_handoff_config_whose_memory_is_above_its_cores_share_is_refused_before_any_canary(tmp_path):
-    from tests.support.facility_world import _ssh_app
-    from tests.support.handoff_calls import _export, _sent
-
-    shared = SHARED.model_copy(update={"name": "main"})
-    app = _ssh_app(tmp_path, partitions=(shared,))
-    out = await _export(app, {"partition": "main", "walltime": "00:30:00", "max_blocks": 1, "exclusive": False,
-                              "cores_per_node": 8, "mem_per_node": 16})
-    assert out.phase != "needs_confirmation" and _sent(app) == [], out
-    assert "16 GB needs 9 cores' memory share" in out.notice and "`cores_per_node`: 9" in out.notice, out.notice
-    ok = await _export(app, {"partition": "main", "walltime": "00:30:00", "max_blocks": 1, "exclusive": False,
-                             "cores_per_node": 9, "mem_per_node": 16})
-    assert ok.phase == "needs_confirmation" and ok.terms.cores_per_node == 9, ok
-
-
-# =====================================================================================================================
 # R1 — Slurm's own check, hermetic: the block script hpc-bridge's wire renders, run under a fake Slurm 23.11 that
 # raises the job's CPUs to cover its memory (as Anvil did) and a fake srun that refuses as parsl's launcher met it
 # =====================================================================================================================
@@ -510,7 +491,7 @@ def test_round2_pbs_raises_only_on_a_share_a_registry_entry_states():
 #    falls back to the cluster's own MaxMemPerCPU (slurm.conf) for a partition with none of its own, which
 #    `partition_info.c` prints as `MaxMemPerNode=UNLIMITED`. The probe reads the cluster's from `scontrol show config`.
 # 2. A raise past MaxCPUsPerNode (or a QOS per-job cap) is refused on every path, naming the cap and what to change.
-# 4. export_handoff never advises more cores than a node has.
+# 4. (The endpoint handoff never advised more cores than a node has: deleted with it in consolidation Stage 3.)
 # =====================================================================================================================
 
 _GLOBAL_LINE = ("PartitionName=shared QoS=part-shared OverSubscribe=NO State=UP TotalNodes=250 DefMemPerCPU=1896 "
@@ -607,15 +588,3 @@ def test_review2_a_jobs_raised_cores_meet_every_cap(cap):
         jobs.spec_of(app, command="true", session_id="default", account=None, partition="shared", nodes=None,
                      cores=9, memory_gb=None, gpus=None, whole_node=None, walltime="00:15:00", array=None,
                      depends_on=None)
-
-
-async def test_review4_a_handoff_memory_no_node_holds_is_refused_as_such(tmp_path):
-    from tests.support.facility_world import _ssh_app
-    from tests.support.handoff_calls import _export, _sent
-
-    app = _ssh_app(tmp_path, partitions=(SHARED.model_copy(update={"name": "main"}),))
-    out = await _export(app, {"partition": "main", "walltime": "00:30:00", "max_blocks": 1, "exclusive": False,
-                              "cores_per_node": 120, "mem_per_node": 240})
-    assert out.phase != "needs_confirmation" and _sent(app) == [], out
-    assert "`cores_per_node`: 130" not in out.notice, out.notice           # never advise more cores than a node has
-    assert "128 cores" in out.notice and "less memory" in out.notice, out.notice

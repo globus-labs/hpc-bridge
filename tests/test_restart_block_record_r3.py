@@ -23,7 +23,7 @@ from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.context import AppCtx
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.ledger import Ledger, Owner
-from hpc_bridge.models import EndpointStatus, HandoffRef, JobInfo
+from hpc_bridge.models import EndpointStatus, JobInfo
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
 from tests.fakes import fake_mep_entry
@@ -271,11 +271,10 @@ async def test_c_a_record_read_that_fails_in_the_cold_stop_is_draining_never_dow
 
 def test_d_combined_and_questions_keep_each_job_once_by_its_id():
     def part(status, *ids):
-        return EndpointStatus(status=status, block_state="cold", notice=status, jobs=[JobInfo(job_id=i) for i in ids],
-                              handoffs=[HandoffRef(handoff_id="h-" + status, state="exported")])
+        return EndpointStatus(status=status, block_state="cold", notice=status, jobs=[JobInfo(job_id=i) for i in ids])
 
     out = earlier.combined([part("down", "job-1"), part("draining", "job-1", "job-2")])
-    assert [j.job_id for j in out.jobs] == ["job-1", "job-2"] and len(out.handoffs) == 2
+    assert [j.job_id for j in out.jobs] == ["job-1", "job-2"]
     q = earlier.questions([part("needs_confirmation", "job-1"), part("needs_confirmation", "job-1", "job-2")])
     assert [j.job_id for j in q.jobs] == ["job-1", "job-2"]
 

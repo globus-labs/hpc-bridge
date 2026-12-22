@@ -24,7 +24,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from .catalog.entry import CatalogSummary
-from .handoff import HandoffResult
 from .models import (
     BatchStatus,
     BlockTerms,
@@ -74,7 +73,7 @@ def headline(result: Any, call: Call) -> str:
 # ---- the safe pieces ------------------------------------------------------------------------------------------------
 
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")                 # a facility id, a queue, an account-free name
-_OUR_ID = re.compile(r"(?:batch|job|env|camp|swm|hnd|hoff)-[0-9a-f]{12}")   # an id hpc-bridge gave a record
+_OUR_ID = re.compile(r"(?:batch|job|env|camp|swm|hnd)-[0-9a-f]{12}")   # an id hpc-bridge gave a record
 _TASK_ID = re.compile(r"(?:login|compute)-\d{1,9}")                     # a run_shell poll handle
 _REASON = re.compile(r"[a-z][a-z0-9_]{1,40}")                           # a reason the server names with a literal
 _WALLTIME = re.compile(r"(?:\d{1,3}-)?\d{1,3}:\d{2}(?::\d{2})?")
@@ -225,7 +224,7 @@ def _stopped(st: EndpointStatus, call: Call) -> str:
     s = st.status
     if s == "needs_confirmation":
         asked = [f"{len(xs)} {kind}{'s' if len(xs) != 1 else ''}"
-                 for kind, xs in (("job", st.jobs), ("handoff", st.handoffs), ("swarm", st.swarms)) if xs]
+                 for kind, xs in (("job", st.jobs), ("swarm", st.swarms)) if xs]
         head = f"{'stop' if stop else 'teardown'} asks first" + (f" about {', '.join(asked)}" if asked else "")
         return _join(fac, head, "nothing changed yet", _spend(st))
     if s == "down":
@@ -420,12 +419,6 @@ def _cancelled(res: CancelResult, call: Call) -> str:
     return _join(rid or "cancel", f"cancel ({res.mode}): {res.status}", more, left)
 
 
-def _handoff(res: HandoffResult, call: Call) -> str:
-    words = {"needs_confirmation": "needs your OK", "validating": "validating — its check is out",
-             "exported": "exported", "needs_account": "needs an account", "env_building": "environment building"}
-    return _join("handoff", words.get(res.phase, res.phase.replace("_", " ")), _reason(res.reason))
-
-
 def _campaign(res: CampaignResult, call: Call) -> str:
     cid = _our_id(res.campaign.campaign_id) if res.campaign is not None else None
     if res.phase == "needs_confirmation" and res.terms is not None:
@@ -480,7 +473,6 @@ _HEADLINES: tuple[tuple[type, Callable[[Any, Call], str]], ...] = (
     (BatchStatus, _batch),
     (JobStatus, _submitted),
     (CancelResult, _cancelled),
-    (HandoffResult, _handoff),
     (CampaignResult, _campaign),
     (SwarmResult, _swarm),
     (NodeResult, _node),

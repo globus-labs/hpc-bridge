@@ -2048,16 +2048,15 @@ class SlurmFacility:
         own = self.endpoint_worker_init if self.endpoint_worker_init is not None else self.profile.worker_init
         return stewards.into_wire(wire, steward, own_default=own)
 
-    def block_size(self, uec: dict, *, propose: bool = True) -> Any:
-        """What the compute config `uec` asks for gets on this facility (hpc_bridge.resources.effective). `propose`
-        False: `uec` is sent as it is (an export_handoff's config), never through `dispatch_uec`'s proposed slice."""
+    def block_size(self, uec: dict) -> Any:
+        """What the compute config `uec` asks for gets on this facility (hpc_bridge.resources.effective)."""
         from .. import resources
 
         shape = resources.shape_of(self.profile.partitions, uec.get("partition"))
         cpus = self.profile.cpus_per_node if self.profile.scheduler == "pbs" else None
         size = resources.effective(uec, shape, channel="ssh", takes=self.takes_resources, profile_cpus=cpus,
-                                   scheduler=self.profile.scheduler, propose=propose)
-        if self.block_memory and propose and self.takes_resources is True:   # stewards on (D1): as sent, as said
+                                   scheduler=self.profile.scheduler)
+        if self.block_memory and self.takes_resources is True:   # stewards on (D1): as sent, as said
             size = resources.with_block_memory(size, shape, self.profile.scheduler or "slurm")
         return size
 

@@ -3,7 +3,7 @@
 Beyond one command at a time, hpc-bridge has three ways to work. Ask for them in plain language; the agent picks the
 tool.
 
-> **Starting batches and jobs is opt-in.** The tools that start them, and campaigns, endpoint handoffs and swarms,
+> **Starting batches and jobs is opt-in.** The tools that start them, and campaigns and swarms,
 > are off by default. Set `HPC_BRIDGE_REACH=1` where hpc-bridge's server starts (Claude Code's `settings.json` `env`
 > block, or the server's environment on another host: [Install](install.md#optional-environment-variables)), then
 > restart. Environments need no flag, and neither does stopping: with the flag off, the agent can still list a batch
@@ -14,7 +14,7 @@ tool.
 |---|---|---|---|
 | **[Batch](#batches)** | the same command over many inputs | the session's block, several rows at once | as long as the block; its record outlives the session |
 | **[Job](#jobs)** | long work, arrays, work that waits on other work | its own scheduler job | its own walltime, after the session ends |
-| **[Environment](#environments)** | the software every command, row and job runs in | wherever they run | the session, and the jobs and handoffs that carry it |
+| **[Environment](#environments)** | the software every command, row and job runs in | wherever they run | the session, and the jobs that carry it |
 
 ## Batches
 

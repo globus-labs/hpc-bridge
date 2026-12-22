@@ -4,8 +4,8 @@ that pins a change is red on 0ff4260 for the reason its docstring names, and gre
 A. `user_runtime` is not the endpoint's: the SDK builds it on the submitting machine and sends it with each batch.
    Where hpc-bridge itself submits (the session, a campaign), the template is rendered with exactly what its SDK sends
    (`template_render.client_runtime`), so the live Delta, Anvil and stock 4.18 templates render as their endpoints
-   render them. A handoff is submitted by a consumer from its own runtime: there it stays unread, and a template that
-   decides on it is refused in words of its own (`client_runtime`). Every other endpoint name stays as strict as before.
+   render them. Rendered with no client runtime it stays unread, and a template that decides on it is unread in words
+   of its own (`client_runtime`). Every other endpoint name stays as strict as before.
 B1. A `{% block %}` printed a value only the endpoint knows as a marker, and `self.<block>()` read it back.
 B2. A block's slice was decided from the names the template looks up; it is decided from what the template renders.
 SF4. A template's own scheduler directives are checked against the allow-list a caller's are.
@@ -32,7 +32,7 @@ from typing import Any
 
 import pytest
 
-from hpc_bridge import handoff, template_render, uep_template
+from hpc_bridge import template_render, uep_template
 from tests.test_template_render import WIRE, _tmpl, facts_of
 from tests.test_template_render_r1 import _branch, _refusal
 
@@ -190,22 +190,21 @@ async def test_a_a_campaign_on_delta_anvil_or_the_stock_template_is_never_refuse
 
 @pytest.mark.parametrize("name, wire, scheduler, line", [
     ("ncsa-delta", SLURM_WIRE, "slurm", 57), ("anvil", SLURM_WIRE, "slurm", 8), ("stock-4.18", {}, "slurm", 39)])
-def test_a_a_handoff_on_a_template_that_decides_on_the_clients_runtime_is_refused_in_words_of_its_own(
+def test_a_with_no_runtime_given_a_template_that_decides_on_the_clients_runtime_is_unread_in_words_of_its_own(
         name, wire, scheduler, line):
-    """Red on 0ff4260: the refusal was `template_unknown`, "does not render for this config … a value only the
-    facility's endpoint knows", with no way on — neither is true of the client's runtime, which a consumer sends."""
+    """Red on 0ff4260: it was "does not render for this config … a value only the facility's endpoint knows" —
+    not true of the client's runtime, which the submitting client sends."""
     r = _refusal(_live(name), wire, scheduler=scheduler)
     assert r.reason == "client_runtime", r
     words = r.notice
     assert f"`user_runtime` (line {line})" in words, words
-    assert "Python, Globus Compute SDK and platform" in words and "nothing was sent or asked" in words, words
-    assert "run_shell" in words and "open_campaign" in words, words
+    assert "Python, Globus Compute SDK and platform" in words, words
     for never in ("its endpoint would refuse", "send "):
         assert never not in words, (never, words)
 
 
 def test_a_polaris_and_globus_cluster_read_as_before():
-    """Neither template uses the runtime: the figures a handoff reads are the same as on 0ff4260 (a pin)."""
+    """Neither template uses the runtime: the figures read with none given are the same as on 0ff4260 (a pin)."""
     polaris = facts_of(_live("alcf-polaris"), POLARIS_WIRE, scheduler="pbs")
     assert (polaris["max_blocks"], polaris["min_blocks"], polaris["walltime"], polaris["max_idletime_s"],
             polaris["uep_exit"]) == (1, 0, "01:00:00", 240, (10, 30.0, 360)), polaris
@@ -281,7 +280,7 @@ _BLOCK = ("# {% block b %}{{ _GC.env.N }}{% endblock %}\n"
           + _tmpl().replace("{{ max_blocks | default(1) }}", "{{ [self.b() | int, 1] | max }}"))
 
 
-@pytest.mark.parametrize("given", [False, True], ids=["handoff", "session"])
+@pytest.mark.parametrize("given", [False, True], ids=["no_runtime", "session"])
 def test_b1_a_block_read_back_through_self_is_refused(given):
     """Red on 0ff4260 (probe P1, "block+self"): the block's print became a marker, `self.b()` read it back and the
     template decided on it — `max_blocks` 1 here, where an endpoint with N=100 renders 100."""
@@ -329,29 +328,6 @@ def test_b2_the_slice_and_its_cores_are_the_ones_the_template_renders():
         assert _sized(unread, _SLICE).whole_node is not False, unread
 
 
-async def test_b2_a_handoffs_block_size_is_read_with_no_client_runtime_and_off_the_loop(tmp_path, monkeypatch):
-    """Red before this fix (the block size now renders): the handoff's terms read the block's size with hpc-bridge's
-    own client runtime — the consumer submits from its own — and on the event loop's thread."""
-    from tests.support.facility_world import LOAM_UEC, POLARIS_SCHEMA, POLARIS_TEMPLATE, _mep_app
-    from tests.support.handoff_calls import _export
-
-    app = await _mep_app(tmp_path, monkeypatch, template=POLARIS_TEMPLATE, schema=POLARIS_SCHEMA)
-    template_render._rendered.cache_clear()
-    main = _main_thread_renders(monkeypatch)
-    runtimes: list[Any] = []
-    real = template_render.render
-
-    def spy(text: str, wire: dict[str, Any], **kw: Any) -> dict[str, Any]:
-        runtimes.append(kw.get("runtime"))
-        return real(text, wire, **kw)
-
-    monkeypatch.setattr(template_render, "render", spy)
-    ask = await _export(app, LOAM_UEC)
-    assert ask.phase == "needs_confirmation", ask
-    assert runtimes and all(r is None for r in runtimes), runtimes
-    assert main and not any(main), main
-
-
 # ---- SF4. a template's own scheduler directives -----------------------------------------------------------------------
 
 @pytest.mark.parametrize("options, scheduler", [
@@ -380,10 +356,8 @@ def test_sf4_a_directive_the_config_sends_itself_is_counted_by_the_terms_not_ref
     """A line the config sends (hpc-bridge's own `--gpus-per-node`, a registry default) is in what the terms size the
     block from; only what the template adds is the template's."""
     text = _tmpl(provider="    scheduler_options: {{ scheduler_options | default() }}\n")
-    plan = handoff.Plan(wire={**WIRE, "scheduler_options": "#SBATCH --gpus-per-node=1"}, hb={}, template=text,
-                        access="mep", scheduler="slurm")
-    handoff._facts(plan)
-    assert plan.facts["max_blocks"] == 1
+    got = facts_of(text, {**WIRE, "scheduler_options": "#SBATCH --gpus-per-node=1"}, scheduler="slurm")
+    assert got["max_blocks"] == 1, got
 
 
 @pytest.mark.parametrize("name, wire, scheduler", [
@@ -450,12 +424,12 @@ def test_sf5_a_render_child_whose_server_died_ends_by_itself():
 
 # ---- SF7. the endpoint's environment or the user's identity ------------------------------------------------------------
 
-def test_sf7_a_handoff_on_a_template_that_decides_on_the_endpoints_environment_names_the_cause_and_the_way_on():
-    """Red on 0ff4260: "does not render for this config", which is not why, and no way on."""
+def test_sf7_a_template_that_decides_on_the_endpoints_environment_names_the_cause():
+    """Red on 0ff4260: "does not render for this config", which is not why."""
     r = _refusal(_branch("_GC.env.SMALL_SITE is defined", 1, 8))
     words = r.notice
     assert r.reason == "template_unknown" and "`_GC` (line" in words, words
-    assert "environment" in words and "run_shell" in words, words
+    assert "environment" in words, words
 
 
 # ---- N8–N14 -------------------------------------------------------------------------------------------------------------
@@ -466,28 +440,6 @@ def test_n8_a_literal_python_will_not_read_is_unread_never_an_internal_error():
     with pytest.raises(template_render.TemplateUnread):
         template_render.names(big)
     assert _refusal(big).reason == "template_unknown"
-
-
-async def test_n9_listing_a_canary_kept_by_an_earlier_version_renders_nothing(tmp_path, monkeypatch):
-    """Red on 0ff4260 (probe P3): `live()`, which a stop and status call on the event loop, rendered an earlier
-    version's pending canary to list it."""
-    from tests.support.facility_world import _ssh_app
-    from tests.support.handoff_calls import SSH_UEC, _yes
-
-    app = _ssh_app(tmp_path)
-    app.runners.pending = True
-    _ask, out = await _yes(app, SSH_UEC)
-    assert out.phase == "validating" and out.task_id, out
-    for p in handoff.handoffs_dir().glob("pending-*.json"):
-        raw = json.loads(p.read_text())
-        raw.pop("facts")
-        p.write_text(json.dumps(raw))
-    fresh = _ssh_app(tmp_path, block=app.runners.block)    # the server restarted: the canary is only on disk
-    fresh.handoff_meta = dict(app.handoff_meta)
-    template_render._rendered.cache_clear()
-    seen = _main_thread_renders(monkeypatch)
-    assert out.task_id in [lv.ref.task_id for lv in handoff.live(fresh)]
-    assert seen == [], seen
 
 
 def test_n10_a_process_that_could_not_be_started_is_never_kept(monkeypatch):
@@ -523,18 +475,6 @@ def test_n10_a_render_stopped_by_its_bound_is_tried_again_after_a_while(monkeypa
         template_render.render(text, WIRE)
     monkeypatch.setattr(template_render, "RETRY_S", 0.0)
     assert uep_template.read(template_render.render(text, WIRE), "max_blocks", 1) == 1
-
-
-async def test_n12_facility_values_quoted_in_the_build_refusals_are_capped(tmp_path, monkeypatch):
-    """Red on 0ff4260 (probe P5): the min_blocks refusal quoted the template's whole value."""
-    from tests.support.facility_world import POLARIS_SCHEMA, _mep_app
-    from tests.support.handoff_calls import _export
-    from tests.test_batch_demo_findings import FACILITY_TEMPLATE
-
-    text = FACILITY_TEMPLATE.replace("min_blocks: {{ min_blocks|default(0) }}", "min_blocks: " + "x" * 5000)
-    app = await _mep_app(tmp_path, monkeypatch, template=text, schema=POLARIS_SCHEMA)
-    ask = await _export(app, {"queue": "debug", "account": "hpcb", "walltime": "01:00:00", "max_blocks": 1})
-    assert ask.phase == "refused" and len(ask.notice or "") < 800, len(ask.notice or "")
 
 
 def test_n13_an_idle_window_not_read_is_never_said_to_be_one_the_template_does_not_set():

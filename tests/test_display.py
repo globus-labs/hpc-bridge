@@ -21,7 +21,6 @@ from pydantic import BaseModel
 from hpc_bridge import display, server
 from hpc_bridge.catalog.entry import CatalogSummary, RouteSummary
 from hpc_bridge.display import Call, headline
-from hpc_bridge.handoff import HandoffResult
 from hpc_bridge.models import (
     BatchCounts,
     BatchStatus,
@@ -131,8 +130,6 @@ SAMPLES: list[tuple[str, BaseModel, Call]] = [
                                                 terms=JobTerms.model_construct(worst_case=2.0, unit="node-hours")),
      Call("submit_job")),
     ("cancel", CancelResult(id="batch-0123456789ab", status="draining", in_flight=3, notice=NASTY), Call("cancel")),
-    ("export_handoff", HandoffResult(phase="refused", reason="mep_min_blocks", path="/home/alice/x", notice=NASTY),
-     Call("export_handoff")),
     ("open_campaign", CampaignResult(phase="needs_confirmation", terms=CampaignTerms.model_construct(
         max_blocks=4, worst_case=12.5, unit="node-hours"), notice=NASTY), Call("open_campaign")),
     ("open_campaign open", CampaignResult(phase="open", campaign=CampaignInfo(campaign_id="camp-0123456789ab",
@@ -407,7 +404,6 @@ FIRST_FOUR = {
     "BatchStatus": ("summary", "phase", "kind", "tasks"),
     "CancelResult": ("summary", "status", "mode", "in_flight"),
     "JobStatus": ("summary", "phase", "reason", "job"),
-    "HandoffResult": ("summary", "phase", "reason", "terms"),
     "CampaignResult": ("summary", "phase", "reason", "campaign"),
     "SwarmResult": ("summary", "phase", "reason", "confirm_command"),
     "NodeResult": ("summary", "phase", "reason", "handle"),
@@ -420,7 +416,6 @@ SHOWN_WITHOUT_REASON = {
     "ShellOutcome": ("summary", "phase", "exit_code", "stdout"),
     "ConnectFacilityResult": ("summary", "phase", "facility", "reused"),
     "JobStatus": ("summary", "phase", "job", "terms"),
-    "HandoffResult": ("summary", "phase", "terms", "path"),
     "CampaignResult": ("summary", "phase", "campaign", "terms"),
     "SwarmResult": ("summary", "phase", "confirm_command", "swarm"),
     "NodeResult": ("summary", "phase", "handle", "node"),
@@ -431,7 +426,7 @@ SHOWN_WITHOUT_CONSENT = {"LoginStatus": ("summary", "phase", "login_url", "login
 # but for the object an answer is about where its model has no scalar left to say it with — never an internal list or
 # config, an id, or the notice.
 THE_OBJECT = {("JobStatus", "job"), ("JobStatus", "terms"), ("CampaignResult", "campaign"),
-              ("CampaignResult", "terms"), ("HandoffResult", "terms"), ("SwarmResult", "swarm"), ("NodeResult", "node")}
+              ("CampaignResult", "terms"), ("SwarmResult", "swarm"), ("NodeResult", "node")}
 
 
 def _answer_tools(srv: FastMCP) -> list:
@@ -472,7 +467,7 @@ def test_every_tool_answer_leads_with_its_summary_then_what_a_person_needs():
 _ARGS = {"complete_login": {"code": "x"}, "complete_preauth": {"code": "x"}, "connect_facility": {"facility": "anvil"},
          "login_shell": {"command": "hostname"}, "run_shell": {"command": "hostname"},
          "poll_task": {"task_id": "compute-1"}, "cancel": {"id": "batch-0123456789ab"},
-         "export_handoff": {"user_endpoint_config": {}}, "assign_node": {"swarm_id": "swm-0123456789ab", "worker": "w"},
+         "assign_node": {"swarm_id": "swm-0123456789ab", "worker": "w"},
          "report_issue": {"doing": "x", "expected": "y", "happened": "z"}}
 
 
@@ -487,7 +482,7 @@ def _one_answer_per_tool() -> dict[str, BaseModel]:
         "run_shell": by["run_shell failed"], "poll_task": by["run_shell running"],
         "reset_session": ShellOutcome(phase="complete", block_state="warm"), "status": by["status batch"],
         "run_batch": by["status refused, free-text id"], "cancel": by["cancel"],
-        "submit_job": JobStatus(phase="queued", job=_job()), "export_handoff": by["export_handoff"],
+        "submit_job": JobStatus(phase="queued", job=_job()),
         "open_campaign": by["open_campaign open"], "open_swarm": by["open_swarm open"],
         "assign_node": by["assign_node"], "report_issue": by["report_issue drafted"],
     }

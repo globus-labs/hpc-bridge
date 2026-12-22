@@ -954,11 +954,6 @@ class AppCtx:
     # the envelopes this session proposed and the user has not yet said yes to (jobs._proposal_key -> the cap shown,
     # what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
     jobs_proposals: dict[tuple, dict] = field(default_factory=dict)
-    # Batch phase 2b (hpc_bridge.handoff): each endpoint handoff whose one billed canary is out, by the digest of the
-    # caller's own config and the endpoint (a later export_handoff with that config collects it, never sends another;
-    # also on disk, so a restart does too); and the published template each endpoint served this session (read once).
-    handoffs: dict[str, Any] = field(default_factory=dict)
-    handoff_meta: dict[str, dict] = field(default_factory=dict)
     # Batch phase 3a (hpc_bridge.pool): this process's live part of each campaign it admits for (by id) — its pool's
     # runner and the chunks it has out; the campaign itself is the ledger's — and the proposals this session made and
     # the user has not said yes to yet (the pool's key -> the cap shown and its deadline), as `jobs_proposals`.
@@ -1010,8 +1005,8 @@ def _has_login_shape(app: AppCtx) -> bool:
     return "login" in _supported_shapes(app)
 
 def scheduler_of(app: AppCtx) -> str:
-    """The bound facility's batch scheduler, by one precedence (review 2026-12: jobs and handoff had read it in
-    opposite orders): its profile's (an SSH facility's; `RemoteFacility.scheduler` reads the same), else the facility's
+    """The bound facility's batch scheduler, by one precedence (review 2026-12: two readers had read it in opposite
+    orders): its profile's (an SSH facility's; `RemoteFacility.scheduler` reads the same), else the facility's
     own (a facility endpoint's registry entry: `MEPFacility.scheduler`, Polaris is PBS), else Slurm."""
     return str(getattr(getattr(app.facility, "profile", None), "scheduler", None)
                or getattr(app.facility, "scheduler", None) or "slurm")

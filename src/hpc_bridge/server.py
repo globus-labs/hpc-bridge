@@ -32,7 +32,6 @@ from . import (
     earlier,
     envs,
     footprint,
-    handoff,
     issue_report,
     login_gate,
     queues,
@@ -393,7 +392,7 @@ def _server_instructions() -> str | None:
 # Keep in sync with the mcpServers key in .mcp.json — CC namespaces by that key, this name just mirrors it.
 mcp = FastMCP("endpoint", lifespan=lifespan, instructions=_server_instructions())
 
-# The tools that START reach work (batches, jobs and their envelope, the endpoint handoff, campaigns and swarms) are
+# The tools that START reach work (batches, jobs and their envelope, campaigns and swarms) are
 # opt-in, read ONCE here as the server starts (HPC_BRIDGE_REACH, config.reach): a change needs a restart. Off, the
 # default, the server registers the REPL tools and those that manage reach work (`_register_tools`, at the end).
 REACH = config.reach()
@@ -579,7 +578,7 @@ def _operations_guidance() -> str:
 
 def _reach_guidance() -> str:
     """The reach tools' guidance — sizing, spend and ending batches, scheduler jobs and their budget envelope,
-    campaigns and the endpoint handoff. Read it with the operations guidance before starting any of that work."""
+    and campaigns. Read it with the operations guidance before starting any of that work."""
     return _reach_guidance_text()
 
 
@@ -2162,7 +2161,6 @@ _TOOL_TITLES = {
     "cancel": "Cancel a batch, job or campaign",
     "run_batch": "Run a batch of tasks",
     "submit_job": "Submit a scheduler job",
-    "export_handoff": "Hand off the endpoint",
     "open_campaign": "Open a campaign",
     "open_swarm": "Open an agent swarm",
     "assign_node": "Assign a swarm node",
@@ -2644,9 +2642,8 @@ def _login_idle(app: AppCtx) -> bool:
 # release, the read after it — each within the budget, and each later step keeps a share no earlier one can take
 # (`_stop_by`). Round 2: the ask's reads had run outside it. Round 3: a slow campaign abort had used the time the
 # Jobs-mode step read and cancelled in, so the job's scancel was never sent, and the swarms' and campaigns' ends had
-# no bound at all. Round 4: the handoff's own release, last, had no share; and a stop with nothing bound counted its
-# budget from before its setup (STOP_COLD_SETUP_S). What a step did not reach in time is named as not ended, with how
-# to end it (never `down`).
+# no bound at all. Round 4: a stop with nothing bound counted its budget from before its setup (STOP_COLD_SETUP_S).
+# What a step did not reach in time is named as not ended, with how to end it (never `down`).
 STOP_BUDGET_S = 280.0
 STOP_PRE_S = 60.0             # the ask's reads, from the stop's start
 STOP_JOBS_S = 60.0            # the Jobs-mode step, from its own start: its reads, an adoption, the cancel…
@@ -2654,19 +2651,17 @@ STOP_JOBS_SHARE_S = 40.0      # …of which it keeps at least this, whatever the
 STOP_RELEASE_SHARE_S = 60.0   # the block release keeps at least this (and takes at most config.STOP_CALL_BUDGET_S)
 STOP_AFTER_SHARE_S = 20.0     # the read after the release keeps at least this…
 STOP_AFTER_S = 40.0           # …and takes at most this
-STOP_HANDOFF_SHARE_S = 20.0   # a handoff's own release (handoffs="cancel"), last, keeps at least this
 # A stop with nothing bound: the session's lock, then every recorded endpoint's setup (its facility, its login, a read
 # of another machine's records) side by side, at most this from its start — its budget starts after it
 # (earlier.stop_cold), so the call ends within this plus STOP_BUDGET_S, under the client's 300 s
 STOP_COLD_SETUP_S = 15.0
-_STOP_STEPS = ("ends", "jobs", "release", "after", "handoff")   # after the ask, in order
+_STOP_STEPS = ("ends", "jobs", "release", "after")   # after the ask, in order
 
 
 def _stop_by(t0: float, step: str) -> float:
     """When `step` of the stop that started at `t0` must be done: the end of its one budget, less the shares that the
     steps after it keep (`_STOP_STEPS`)."""
-    shares = {"jobs": STOP_JOBS_SHARE_S, "release": STOP_RELEASE_SHARE_S, "after": STOP_AFTER_SHARE_S,
-              "handoff": STOP_HANDOFF_SHARE_S}
+    shares = {"jobs": STOP_JOBS_SHARE_S, "release": STOP_RELEASE_SHARE_S, "after": STOP_AFTER_SHARE_S}
     return t0 + STOP_BUDGET_S - sum(shares[s] for s in _STOP_STEPS[_STOP_STEPS.index(step) + 1:])
 
 
@@ -2836,17 +2831,15 @@ def _after_waiting(st: EndpointStatus, rows: list[dict], agent: Agent, op: str) 
 
 
 # The kinds of billing work a stop and a teardown ask about, in the tools' argument order, and what each answer can be:
-# THE one list of them (every reader of a kind goes through `_stop_question`). A teardown ends a handoff's pool and a
-# campaign's with the endpoint, so it takes only "cancel" for those (it asks again on anything else; stop_endpoint is
-# what keeps them); our Jobs-mode jobs outlive the endpoint, so it asks jobs= as the stop does (the user's choice of
-# 2026-12-06, option b): "cancel" ends them before the endpoint goes, "keep" leaves them billing
+# THE one list of them (every reader of a kind goes through `_stop_question`). A teardown ends a campaign's pool with
+# the endpoint, so it takes only "cancel" for it (it asks again on anything else; stop_endpoint is what keeps one); our
+# Jobs-mode jobs outlive the endpoint, so it asks jobs= as the stop does (the user's choice of 2026-12-06, option b):
+# "cancel" ends them before the endpoint goes, "keep" leaves them billing
 _TAKES: dict[str, dict[str, tuple[str, ...]]] = {
-    "stop": {"jobs": ("cancel", "keep"), "handoffs": ("cancel", "keep"), "campaigns": ("cancel", "keep"),
-             "swarms": ("cancel", "keep")},
-    "teardown": {"jobs": ("cancel", "keep"), "handoffs": ("cancel",), "campaigns": ("cancel",),
-                 "swarms": ("cancel", "keep")},
+    "stop": {"jobs": ("cancel", "keep"), "campaigns": ("cancel", "keep"), "swarms": ("cancel", "keep")},
+    "teardown": {"jobs": ("cancel", "keep"), "campaigns": ("cancel",), "swarms": ("cancel", "keep")},
 }
-_KIND_WORDS = {"jobs": "Jobs-mode jobs", "handoffs": "a handoff", "campaigns": "campaigns", "swarms": "swarms"}
+_KIND_WORDS = {"jobs": "Jobs-mode jobs", "campaigns": "campaigns", "swarms": "swarms"}
 _ANSWERS = ("cancel", "keep")   # every answer either call is given; one a call cannot take is asked again (`_TAKES`)
 
 
@@ -2859,7 +2852,7 @@ def _bad_answer(app: AppCtx, op: str, given: dict[str, str | None]) -> EndpointS
     return None
 
 
-_ONE_CALL = re.compile(r"\b(stop|teardown)_endpoint\(((?:jobs|handoffs|campaigns|swarms)=(?:\"[a-z]+\"|…))\)")
+_ONE_CALL = re.compile(r"\b(stop|teardown)_endpoint\(((?:jobs|campaigns|swarms)=(?:\"[a-z]+\"|…))\)")
 
 
 def _answers_only(words: str, op: str) -> str:
@@ -2868,7 +2861,7 @@ def _answers_only(words: str, op: str) -> str:
     forever, its other answers dropped (the branch's review round 1). The other tool's call (a teardown's "to keep
     them, stop_endpoint(campaigns=\"keep\")") stays as it is."""
     words = _ONE_CALL.sub(lambda m: m.group(2) if m.group(1) == op else m.group(0), words)
-    return re.sub(r"\bthen call (?=(?:jobs|handoffs|campaigns|swarms)=)", "then answer ", words)
+    return re.sub(r"\bthen call (?=(?:jobs|campaigns|swarms)=)", "then answer ", words)
 
 
 def _whole_call(st: EndpointStatus, op: str, given: dict[str, str | None]) -> EndpointStatus:
@@ -2907,9 +2900,9 @@ async def _stop_question(app: AppCtx, op: Literal["stop", "teardown"], given: di
     2026-12-06; the modelling review's M4, as its skeptic corrected it): every kind of our billing work still live whose
     answer this call does not carry (`given`; an answer `op` cannot take counts as none: `_TAKES`), each in its own
     question's words — the swarms (`swarm_sched.for_stop`: the bound endpoint's and the caller's own; `swarms`: the
-    cold stop's, which settles them itself), an unexpired handoff and a campaign of an endpoint hpc-bridge stood up,
-    our Jobs-mode jobs (`_jobs_question`) — as ONE question (`earlier.questions`; `_whole_call` ends it with the one
-    call that carries every answer). None: nothing asks, and the stop acts on what it was given. A stop had asked one
+    cold stop's, which settles them itself), a campaign of an endpoint hpc-bridge stood up, our Jobs-mode jobs
+    (`_jobs_question`) — as ONE question (`earlier.questions`; `_whole_call` ends it with the one call that carries
+    every answer). None: nothing asks, and the stop acts on what it was given. A stop had asked one
     kind per call and acted between its questions: a campaign aborted, then the jobs question saying "Nothing was
     changed" (finding D7). The kinds' questions are merged in the tool's argument order (`_TAKES`). `deadline`: the
     stop's, which its reads take from (`STOP_PRE_S`)."""
@@ -2920,8 +2913,6 @@ async def _stop_question(app: AppCtx, op: Literal["stop", "teardown"], given: di
     if "swarms" in open_ and rows:
         qs["swarms"] = _swarm_question(app, rows, op, agent)
     ssh = _has_login_shape(app) and app.state.endpoint_id is not None
-    if ssh and "handoffs" in open_ and (items := handoff.live(app)):
-        qs["handoffs"] = handoff.question(app, items, op=op)
     if ssh and "campaigns" in open_ and (camps := poolmode.live(app)):
         qs["campaigns"] = poolmode.stop_question(app, camps, op=op)
     if "jobs" in open_ and (q := await _jobs_question(app, op, deadline=deadline)) is not None:
@@ -2973,19 +2964,18 @@ async def _jobs_question(app: AppCtx, op: Literal["stop", "teardown"], *,
 
 @_fills_spend
 @jobmode.counts_call("stop_endpoint", lambda exc, app, *_a, **_kw: _in_flight_status(app, exc, "Nothing was stopped"))
-async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
-                         campaigns: str | None = None, swarms: str | None = None,
-                         agent: Agent = IMPLICIT) -> EndpointStatus:
+async def _stop_endpoint(app: AppCtx, jobs: str | None = None, campaigns: str | None = None,
+                         swarms: str | None = None, agent: Agent = IMPLICIT) -> EndpointStatus:
     """stop_endpoint (`_stop_once`); a question it comes back with names the whole call (`_whole_call`). A step that
     reached Globus with no login stored (one that left during the stop) is answered as the stop's own check is. The
     whole call is counted in flight for the re-bind guard (jobs.counts_call): busy, nothing done, while a
     connect_facility or a teardown is under way or waiting."""
     try:
-        st = await _stop_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+        st = await _stop_once(app, jobs, campaigns, swarms, agent=agent)
     except LoginNeededError:
         return await _stop_without_login(app, app.state.endpoint_id)
     await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the stop ended: its stewards' mailboxes
-    return _whole_call(st, "stop", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
+    return _whole_call(st, "stop", {"jobs": jobs, "campaigns": campaigns, "swarms": swarms})
 
 
 def _standing_block(app: AppCtx, shape: str) -> Literal["warm", "cold", "provisioning"]:
@@ -3044,9 +3034,8 @@ async def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:
     return st
 
 
-async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
-                     campaigns: str | None = None, swarms: str | None = None,
-                     agent: Agent = IMPLICIT) -> EndpointStatus:
+async def _stop_once(app: AppCtx, jobs: str | None = None, campaigns: str | None = None,
+                     swarms: str | None = None, agent: Agent = IMPLICIT) -> EndpointStatus:
     """One stop: its answers checked; ONE read-only ask first (`_stop_question`: every kind still live with no answer,
     in one question, before anything is ended — with nothing bound, the recorded endpoints' stop asks it of each of
     them first, hpc_bridge.earlier, and of its own swarms, `_cold_swarms`); then the swarms (`swarm_sched.for_stop`:
@@ -3057,7 +3046,7 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
     # the facility and endpoint this stop is for, snapshotted as it starts (as a teardown's `_Act` does): its question,
     # its swarms, campaigns and jobs, `close_admission` and the release all act on them, or not at all (round 3, 1)
     facility, eid, name = app.facility, app.state.endpoint_id, facility_key(app)
-    given = {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms}
+    given = {"jobs": jobs, "campaigns": campaigns, "swarms": swarms}
     if (bad := _bad_answer(app, "stop", given)) is not None:
         return bad
     if (app.state.endpoint_id is not None and _has_login_shape(app) and app.login_flow is not None
@@ -3069,9 +3058,9 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
     if app.state.endpoint_id is None:
         # Nothing bound (a fresh server's first call, a startup pin before its first block): the blocks the record names
         # — an earlier server's, or this one's left by a re-bind — get THIS stop on a context bound to their endpoint
-        # for this call alone (hpc_bridge.earlier): its handoff question and scope, its campaigns, its Jobs-mode choice,
-        # its busy refusal; what any would ask is asked first, and nothing changes (review round 1: the block release
-        # alone had cancelled a handoff consumer's pool unasked). The swarms are this stop's own, settled once: asked
+        # for this call alone (hpc_bridge.earlier): its campaigns, its Jobs-mode choice, its busy refusal; what any
+        # would ask is asked first, and nothing changes (review round 1: the block release alone had cancelled another
+        # pool unasked). The swarms are this stop's own, settled once: asked
         # with theirs (`also`) even when no endpoint can be reached, ended or kept after (the branch's review round 1:
         # each endpoint's stop had ended the caller's swarm again, and one reached nowhere was never asked about)
         rows = _cold_swarms(app, agent)
@@ -3081,7 +3070,7 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
         # ask's and the Jobs-mode step's reads no time); the setups run side by side (round 5: one after another, a
         # slow one had left the rest none), and so do the stops
         cold = await earlier.stop_cold(
-            app, lambda s, t: _stop_endpoint_rest(s, jobs, handoffs, campaigns, t0=t),
+            app, lambda s, t: _stop_endpoint_rest(s, jobs, campaigns, t0=t),
             ask=lambda s, t: _stop_question(s, "stop", given, agent, swarms=[], deadline=t + STOP_PRE_S),
             login_of=_login_runner, also=_swarm_question(app, rows, "stop", agent) if rows and swarms is None else None,
             setup_s=STOP_COLD_SETUP_S)
@@ -3112,7 +3101,7 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
         if (moved := _stop_moved(app)) is not None:
             return moved
         waiting = swarm_sched.close_waiting(app, {eid} if eid else set(), "stop")   # nothing more starts there
-        st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
+        st = await _stop_endpoint_rest(app, jobs, campaigns, t0=t0)
         st = _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
         return _after_waiting(st, waiting, agent, "stop")
 
@@ -3142,22 +3131,15 @@ def _stop_moved(app: AppCtx) -> EndpointStatus | None:
                           notice=f"The stop is not done: {words}. What it was for can still bill.{again}")
 
 
-async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
-                              campaigns: str | None = None, *, t0: float | None = None) -> EndpointStatus:
-    """stop_endpoint, endpoint handoffs first (batch phase 2b), then Jobs mode (`_stop_endpoint_jobs`).
+async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, campaigns: str | None = None, *,
+                              t0: float | None = None) -> EndpointStatus:
+    """stop_endpoint, an endpoint's campaigns first (batch phase 3a), then Jobs mode (`_stop_endpoint_jobs`).
 
-    On an endpoint hpc-bridge stood up, a handoff of it that is unexpired (or still validating) makes a stop ASK and
-    change nothing: `handoffs="keep"` releases only this session's blocks — the consumer's user endpoint is spared by
-    the release — and answers `draining`, naming it; `handoffs="cancel"` releases its blocks too, ends the handoff, and
-    is `down` only once the scheduler lists nothing of its user endpoint (and no canary of it is still queued). A
-    separate argument from `jobs`: they are two consents about two owners' work, and one may be kept while the other
-    ends. On a facility endpoint the handoff's user endpoint is not ours to stop: the stop names it and its release,
-    nothing more.
-
-    A campaign of this endpoint that can still bill (batch phase 3a, hpc_bridge.pool) makes a stop ASK the same way,
-    after the handoff question: `campaigns="cancel"` aborts each (its pool's user endpoint and blocks, only its own)
-    before the usual stop; `campaigns="keep"` pauses each (nothing more is admitted after a stop) and the release spares
-    its pool's blocks, so what it has out runs on (`draining`, naming it).
+    A campaign of this endpoint that can still bill (hpc_bridge.pool) makes a stop ASK and change nothing:
+    `campaigns="cancel"` aborts each (its pool's user endpoint and blocks, only its own) before the usual stop;
+    `campaigns="keep"` pauses each (nothing more is admitted after a stop) and the release spares its pool's blocks, so
+    what it has out runs on (`draining`, naming it). A separate argument from `jobs`: one may be kept while the other
+    ends.
 
     The stop asks all of these first, in one question (`_stop_question`), and acts only on the call that carries every
     answer: nothing here asks. A kind with no answer here was not in that question — it turned up after it, or its
@@ -3166,10 +3148,8 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: st
     review round 1, D7 again). `t0`: when the stop started (one budget, its ask's read included). The campaigns' aborts
     take from the share before the Jobs-mode step (`_stop_by`): one not aborted in it is paused and named as not ended
     (`poolmode.stop_cancel`; the branch's review round 3). What a kept one spares costs no read here
-    (`poolmode.keep_scope`; round 4). A handoff's own release keeps the last share."""
-    # ONE budget for the whole stop, the handoff's own read included (review round 1, item 7)
-    t0 = time.monotonic() if t0 is None else t0
-    items = handoff.live(app)
+    (`poolmode.keep_scope`; round 4)."""
+    t0 = time.monotonic() if t0 is None else t0   # ONE budget for the whole stop (review round 1, item 7)
     ssh = _has_login_shape(app) and app.state.endpoint_id is not None
     camps = poolmode.live(app) if ssh else []
     fac_camps = poolmode.live(app) if not ssh else []   # a facility endpoint's: drained, no question (phase 3b)
@@ -3180,11 +3160,9 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: st
         aborted = await poolmode.stop_cancel(app, camps, deadline=_stop_by(t0, "ends"))
     elif camps:
         poolmode.stop_keep(app, camps)
-    # the scope rides THIS call's context (a concurrent stop has its own): never shared state (review round 1, item 2)
-    keep = handoff.scope_of(items) if ssh and items and handoffs != "cancel" else None
-    if camps and camps_as != "cancel":   # one with no user endpoint yet spares nothing (scheduler_ops: review round 1)
-        theirs = poolmode.keep_scope(camps)
-        keep = theirs if keep is None else (keep[0] + theirs[0], keep[1] + theirs[1])
+    # the scope rides THIS call's context (a concurrent stop has its own): never shared state (review round 1, item 2);
+    # a campaign with no user endpoint yet spares nothing (scheduler_ops: review round 1)
+    keep = poolmode.keep_scope(camps) if camps and camps_as != "cancel" else None
     scope_set = scheduler_ops.RELEASE_KEEP.set(keep)
     try:
         st = await _stop_endpoint_jobs(app, jobs, t0=t0)
@@ -3194,13 +3172,7 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: st
         st = poolmode.after_stop(st, camps, camps_as, aborted)
     if fac_camps:
         st = poolmode.after_stop_facility(app, st, fac_camps, campaigns)
-    if not items:
-        return st
-    if not ssh:
-        st.handoffs = [it.ref for it in items]
-        st.notice = f"{st.notice or ''} {handoff.mep_note(items)}".strip()
-        return st
-    return await _handoff_after_stop(app, st, items, handoffs or "late", deadline=_stop_by(t0, "handoff"))
+    return st
 
 
 def _cold_swarms(app: AppCtx, agent: Agent) -> list[dict]:
@@ -3210,79 +3182,6 @@ def _cold_swarms(app: AppCtx, agent: Agent) -> list[dict]:
     endpoints' stops each ended the caller's swarm)."""
     eids = earlier.stop_endpoints(app)
     return [r for r in swarm_sched.live(app) if r.get("endpoint_id") in eids or swarm_sched.callers(agent, r)]
-
-
-async def _handoff_after_stop(app: AppCtx, st: EndpointStatus, items: list, choice: str, *,
-                              deadline: float) -> EndpointStatus:
-    """The stop's answer with the endpoint's handoff(s) in it. Nothing to add while the stop itself only asked or
-    refused. `choice`: the user's answer, or `late` — not in the stop's question (it turned up after it, or its read
-    failed): kept as "keep" keeps it, and said so. The read of what is left of the consumer's pool runs within the
-    stop's last share (`_stop_by`); past it, the answer is `draining`, saying what was not confirmed.
-
-    The consumer's blocks are said cancelled, and the handoff ended (no later stop asks about it), only on a release
-    the scheduler confirmed: the stop's own (`st._released` — it spared nothing of the consumer's) or this one, of the
-    consumer's user endpoint alone. Neither confirmed: NOT confirmed cancelled, and the handoff stays live, so the
-    next stop asks again (the branch's review round 4: it had said "cancelled" and ended the record whatever the
-    releases said)."""
-    if st.status not in ("down", "draining"):
-        return st
-    st.handoffs = [it.ref for it in items]
-    if choice in ("keep", "late"):
-        if st.status == "down":
-            st.status, st.spend_stopped = "draining", None
-        if choice == "late":
-            st.spend_stopped = False
-        lead = ("Kept running, as asked: " if choice == "keep" else
-                "Not ended: this handoff was not in this stop's question (it turned up after it, or its read failed), "
-                "so it was kept — ")
-        spared = ("the consumer's user endpoint was spared by the release and keeps running" if st._released else
-                  "the consumer's user endpoint keeps running (this stop's release was not confirmed — below — and it "
-                  "never cancels its blocks)")
-        st.notice = (f"{lead}{handoff._named(items)} — {spared} under its record (hpc-bridge does not police it)"
-                     + ("; stop_endpoint(handoffs=\"cancel\") ends it" if choice == "late" else "") + ". "
-                     + (st.notice or ""))
-        return st
-    eid = app.state.endpoint_id
-    assert eid is not None
-    pending = [it for it in items if it.pending is not None]
-    handoff.drop_pending(app, items)
-    cmd = scheduler_ops._release_cmd(jobmode.scheduler_of(app), eid, only=handoff.scope_of(items))
-    last, why = "", "the stop's time ran out first"
-    if (room := deadline - time.monotonic()) > 0.5:
-        try:
-            out = await asyncio.wait_for(_login_runner(app)(cmd), timeout=room)
-            last = ((out.stdout or "").strip().splitlines() or [""])[-1].strip() if out.phase == "complete" else ""
-            why = last or out.phase
-        except TimeoutError:
-            pass
-    if not (st._released or last.startswith("released ")):
-        if st.status == "down":
-            st.status, st.spend_stopped = "draining", None
-        recorded = any(it.record is not None for it in items)
-        st.notice = (f"NOT confirmed cancelled: {handoff._named(items)} — neither this stop's release nor its cancel "
-                     f"of the consumer's user endpoint was confirmed ({why}), so the consumer's blocks can still bill. "
-                     + ("Its record stays live, so the next stop asks about it again: "
-                        "stop_endpoint(handoffs=\"cancel\") again ends it. " if recorded else "")
-                     + ("A handoff still validating is dropped (no record will be exported), but its canary task may "
-                        "still be queued, and its user endpoint starts a block to run it once. " if pending else "")
-                     + (st.notice or ""))
-        return st
-    handoff.end(items, "stop_endpoint(handoffs=\"cancel\")")
-    left: list[str] = []
-    if not last.startswith("released "):
-        left.append(f"whether anything of its user endpoint is still listed was not confirmed ({why})")
-    elif scheduler_ops._released_jobs(last):
-        left.append(f"its job(s) {' '.join(scheduler_ops._released_jobs(last))} were still listed and are cancelled "
-                    "now — call stop_endpoint again to confirm none is")
-    if pending:
-        left.append("its canary task may still be queued, and its user endpoint starts a block to run it once")
-    if left and st.status == "down":
-        st.status, st.spend_stopped = "draining", None
-    st.notice = ((f"Ended, as asked: {handoff._named(items)} — the consumer's blocks are cancelled"
-                  + (f", but {'; '.join(left)}." if left else ", and the scheduler lists nothing of it.")
-                  + " A submit from the consumer with that config would start its user endpoint again. ")
-                 + (st.notice or ""))
-    return st
 
 
 async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None = None) -> EndpointStatus:
@@ -3306,7 +3205,7 @@ async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None =
     release's and the last read's shares, and — whatever the swarms and campaigns took before it — at least
     STOP_JOBS_SHARE_S (the branch's review round 3: a slow campaign abort had left it 0.5 s floors, and the job's
     scancel was never sent). The release then takes what is left up to the last read's share, and that read what is
-    left up to a handoff's own release's (round 4)."""
+    left of the budget."""
     if jobs not in (None, "cancel", "keep"):
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=f"jobs must be \"cancel\" or \"keep\", not {jobs!r}. Nothing was done.")
@@ -3378,8 +3277,8 @@ async def _stop_endpoint_blocks(app: AppCtx, *, deadline: float | None = None) -
     endpoint|SSH-once]], #12). Fully pulling the endpoint down (`gce stop`, the facility's
     `teardown()`) is a separate, rarer operation, not done here. `deadline`: the stop's, for its release (`_stop_by`):
     it takes at most config.STOP_CALL_BUDGET_S, and never past it. The answer carries the release's own `released …`
-    line when the scheduler confirmed it (`_released`), whatever else it says — what a kept pool's and a handoff's
-    words rest on (the branch's review round 4)."""
+    line when the scheduler confirmed it (`_released`), whatever else it says — what a kept pool's words rest on (the
+    branch's review round 4)."""
     said: list[str] = []
     st = await _release_blocks(app, said, deadline=deadline)
     st._released = said[0] if said else None
@@ -3412,7 +3311,7 @@ def _drained(app: AppCtx, checks: list[SentCheck], problem: str | None) -> bool:
 
 
 def _kept_requests() -> tuple[int, ...]:
-    """The block requests this stop's release keeps (scheduler_ops.RELEASE_KEEP: a handed-off pool's), whose stewards
+    """The block requests this stop's release keeps (scheduler_ops.RELEASE_KEEP: a kept campaign's), whose stewards
     are never sent `end()` either."""
     keep = scheduler_ops.RELEASE_KEEP.get()
     return tuple(keep[1]) if keep is not None else ()
@@ -3632,12 +3531,13 @@ _UNCONFIRMED: dict[str, str] = {
     "out_of_time": ("Spend is NOT confirmed stopped: the cancel did not finish within this call — the login node or "
                     "the scheduler is slow. Call stop_endpoint again in a little while to confirm.{backstop} The login "
                     "endpoint stays online for reuse."),
-    # the stop keeps a handoff's user endpoint it has no id or block request for: nothing was released
-    "scope_untold": ("Spend is NOT confirmed stopped: nothing was released — this stop keeps a handoff's user endpoint "
-                     "running that it has neither an id nor a block request for, so it cannot tell that user "
-                     "endpoint's blocks from the session's own, and a release could cancel the very pool it keeps. "
-                     "stop_endpoint(handoffs=\"cancel\") releases them all.{backstop} The login endpoint stays online "
-                     "for reuse."),
+    # the stop keeps a campaign's pool that nothing it knows can find on this endpoint (no user endpoint id recorded,
+    # and a block request it cannot look up here: scheduler_ops.SCOPE_UNTOLD): nothing was released
+    "scope_untold": ("Spend is NOT confirmed stopped: nothing was released — this stop keeps a campaign's pool "
+                     "running, and nothing it knows of that pool (no user endpoint id recorded, and a block request it "
+                     "cannot look up on this endpoint) tells the pool's blocks from the session's own, so a release "
+                     "could cancel the very pool it keeps. stop_endpoint(campaigns=\"cancel\") releases them all."
+                     "{backstop} The login endpoint stays online for reuse."),
     # a command of ours still out on an endpoint that reads offline: nothing was released (`_offline_with_commands`)
     "offline_commands": ("Spend is NOT confirmed stopped, and nothing was released: the login endpoint reads OFFLINE, "
                          "so no cancel can be dispatched through it, and {what} may still be running on a block "
@@ -3993,7 +3893,6 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
 
 @_fills_spend
 async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = None,
-                        handoffs: Literal["cancel", "keep"] | None = None,
                         campaigns: Literal["cancel", "keep"] | None = None,
                         swarms: Literal["cancel", "keep"] | None = None) -> EndpointStatus:
     """Stop spending on the HPC compute block. On an endpoint hpc-bridge stood up over SSH it cancels the billed
@@ -4017,12 +3916,6 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
     endpoint's blocks and leave the jobs running under their envelope and deadline (`draining`, naming how to end
     them). Either way nothing new is admitted afterwards.
 
-    A handoff of this endpoint (export_handoff) that is unexpired makes a stop on an endpoint hpc-bridge stood up ASK
-    first too (`handoffs` names each, with its expiry): stop_endpoint(handoffs="cancel") cancels the consumer's blocks
-    as well and ends the handoff; stop_endpoint(handoffs="keep") releases only this session's block and leaves the
-    consumer's user endpoint running (`draining`, naming it). On a facility endpoint the stop only names the handoff
-    and its release.
-
     A campaign of this endpoint (open_campaign) that can still bill makes a stop ASK first too, naming each:
     stop_endpoint(campaigns="cancel") aborts each campaign (its own pool's user endpoint and blocks) and stops;
     stop_endpoint(campaigns="keep") releases only the session's block and leaves each campaign's pool running what it
@@ -4035,7 +3928,7 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
 
     async def stopped() -> EndpointStatus:
         t0, began = time.monotonic(), time.time()
-        st = await _stop_endpoint(app, jobs, handoffs, campaigns, swarms, agent=resolve_agent(ctx))
+        st = await _stop_endpoint(app, jobs, campaigns, swarms, agent=resolve_agent(ctx))
         if st.status not in ("down", "draining"):
             return st
         # what the stop LEAVES on the login node (the endpoint stays there for reuse), from one fresh read there: the
@@ -4052,25 +3945,24 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
 
 
 @_fills_spend
-async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
-                             campaigns: str | None = None, swarms: str | None = None,
-                             agent: Agent = IMPLICIT) -> EndpointStatus:
+async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, campaigns: str | None = None,
+                             swarms: str | None = None, agent: Agent = IMPLICIT) -> EndpointStatus:
     """teardown_endpoint (`_teardown_once`); a question it comes back with names the whole call (`_whole_call`).
     While another counted tool call is in flight it answers busy and changes nothing; from its check to its end, a
     counted call that starts is refused (jobs.rebind_guard) — except a call that only confirms a teardown already under
     way (`_awaits_teardown`: it awaits that task and starts nothing). Its own ops in the background are not counted:
     one that outlives its call's wait (`tearing_down`) clears the endpoint later, after the guard is released."""
     if _awaits_teardown(app):
-        st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+        st = await _teardown_once(app, jobs, campaigns, swarms, agent=agent)
     else:
         with jobmode.rebind_guard(app, "teardown_endpoint", "") as other:
             if other is not None:
                 if app.state.endpoint_id is not None:   # it would tear one down: new calls are held off meanwhile
                     jobmode.hold_new_calls(app, "teardown_endpoint", "")
                 return _in_flight_status(app, other, "Nothing was torn down")
-            st = await _teardown_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+            st = await _teardown_once(app, jobs, campaigns, swarms, agent=agent)
     await stewards.close_ended(app, budget_s=STEWARD_CLOSE_S)   # what the teardown ended: its stewards' mailboxes
-    return _whole_call(st, "teardown", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
+    return _whole_call(st, "teardown", {"jobs": jobs, "campaigns": campaigns, "swarms": swarms})
 
 
 def _torn_down(app: AppCtx) -> None:
@@ -4088,9 +3980,8 @@ def _awaits_teardown(app: AppCtx) -> bool:
     return task is not None and (not task.done() or _replayable_teardown(app, task))
 
 
-async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
-                         campaigns: str | None = None, swarms: str | None = None,
-                         agent: Agent = IMPLICIT) -> EndpointStatus:
+async def _teardown_once(app: AppCtx, jobs: str | None = None, campaigns: str | None = None,
+                         swarms: str | None = None, agent: Agent = IMPLICIT) -> EndpointStatus:
     """One teardown: its answers checked by name; a teardown under way is awaited, never asked about again — one that
     finished for another endpoint (or a code gate since answered: `_replayable_teardown`) is cleared and this call
     asks (the branch's review round 2: it had started a new teardown of what is bound now, unasked); with nothing
@@ -4099,16 +3990,16 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | N
     endpoint alone (`_Act`: that endpoint, one deadline for all it does before it claims it, and what it did): a
     re-bind since is refused (`_teardown_rebound`), a kind that turned up since the ask is asked about while nothing
     has been done (`_teardown_late`), then the swarms, then the rest (`_teardown_endpoint_rest`)."""
-    given = {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms}
+    given = {"jobs": jobs, "campaigns": campaigns, "swarms": swarms}
     if (bad := _bad_answer(app, "teardown", given)) is not None:
         return bad
     task = app.teardown_task
     if task is not None and task.done() and not _replayable_teardown(app, task):
         app.teardown_task = None   # a stale result no call saw: not this endpoint's, so never a reason to skip the ask
     if app.teardown_task is not None:
-        return await _teardown_endpoint_rest(app, jobs, handoffs, campaigns)   # awaits it, and starts nothing new
+        return await _teardown_endpoint_rest(app, jobs, campaigns)   # awaits it, and starts nothing new
     if app.state.endpoint_id is None:   # nothing to tear down: what can still bill, named; a store we seeded, removed
-        st = _teardown_unbound(app, await _teardown_endpoint_rest(app, jobs, handoffs, campaigns), agent)
+        st = _teardown_unbound(app, await _teardown_endpoint_rest(app, jobs, campaigns), agent)
         return await _teardown_seeded_store(app, st)
     if (_has_login_shape(app) and app.login_flow is not None
             and await asyncio.to_thread(app.login_flow.login_required)):
@@ -4127,7 +4018,7 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | N
         return ask   # nothing was changed: the one call that carries every answer tears down
     if act.moved(app):
         return _teardown_rebound(app, act)   # re-bound during the ask's read: nothing done, and nothing asked of it
-    if (late := _teardown_late(app, handoffs, campaigns)) is not None:
+    if (late := _teardown_late(app, campaigns)) is not None:
         return late   # it turned up during the ask's read: nothing has been done yet, so this is a question
     act.deadline = time.monotonic() + TEARDOWN_ACT_S
     q, kept, cancelled, act.short = await _swarms_for_stop(app, swarms, "teardown", agent, deadline=act.deadline,
@@ -4136,7 +4027,7 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | N
         return q   # a swarm that turned up since the ask: nothing has been done yet
     act.settled = {r["id"] for r in kept + cancelled}
     waiting = swarm_sched.close_waiting(app, {act.eid}, "teardown")   # nothing more starts there
-    st = await _teardown_endpoint_rest(app, jobs, handoffs, campaigns, act=act)
+    st = await _teardown_endpoint_rest(app, jobs, campaigns, act=act)
     st = _after_swarms(app, st, kept, cancelled) if (kept or cancelled) else st
     return _after_waiting(st, waiting, agent, "teardown")
 
@@ -4186,13 +4077,11 @@ _AWAIT_ONLY = "await"
 _TEARDOWN_OF: ContextVar[_Act | str | None] = ContextVar("hpc_bridge_teardown_of", default=None)
 
 
-def _teardown_late(app: AppCtx, handoffs: str | None, campaigns: str | None) -> EndpointStatus | None:
-    """A handoff or a campaign of this endpoint the teardown's answers do not end ("cancel") — one that turned up during
-    its ask's read — asked about before anything is done (its question's "Nothing was done" is true then)."""
+def _teardown_late(app: AppCtx, campaigns: str | None) -> EndpointStatus | None:
+    """A campaign of this endpoint the teardown's answers do not end ("cancel") — one that turned up during its ask's
+    read — asked about before anything is done (its question's "Nothing was done" is true then)."""
     if not _has_login_shape(app):
         return None
-    if handoffs != "cancel" and (items := handoff.live(app)):
-        return handoff.question(app, items, op="teardown")
     if campaigns != "cancel" and (camps := poolmode.live(app)):
         return poolmode.stop_question(app, camps, op="teardown")
     return None
@@ -4291,20 +4180,20 @@ async def _teardown_seeded_store(app: AppCtx, st: EndpointStatus) -> EndpointSta
     return st
 
 
-async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
-                                  campaigns: str | None = None, *, act: _Act | None = None) -> EndpointStatus:
+async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, campaigns: str | None = None, *,
+                                  act: _Act | None = None) -> EndpointStatus:
     """A teardown that acts (`act`: the endpoint it asked about, and its one deadline; None — nothing bound, or a
     teardown already under way — acts on nothing before the claim). It asked first, in one question
     (`_stop_question`), and acts only on the call that carries every answer. Our Jobs-mode jobs outlive the endpoint:
     jobs="cancel" ends them before it goes (`_teardown_cancel_jobs`: the cancel rides its login channel) — and when the
     cancel did not go to each of them, nothing is torn down (`jobs.cancel_refused`); jobs="keep" leaves them billing.
-    On an endpoint hpc-bridge stood up, handoffs="cancel" ends each unexpired handoff and campaigns="cancel" aborts
-    each campaign (a teardown ends their pools with the endpoint; "keep" is the stop's). A kind that turned up while it
+    On an endpoint hpc-bridge stood up, campaigns="cancel" aborts each campaign (a teardown ends their pools with the
+    endpoint; "keep" is the stop's). A kind that turned up while it
     acted — one its answers do not end — is never ended unasked, nor asked about as if nothing had been done: nothing is
     torn down, and the answer says what was done (`_teardown_not_done`). Each act checks first that the session is
     still bound to the endpoint it asked about (`_Act.check`: after every await, the claim's lock included), or it does
-    nothing more and says what it did (`_teardown_rebound`); what ends with no await before the claim — the handoffs,
-    a facility endpoint's campaigns drained — goes after the last check of late work, so a refusal there never follows
+    nothing more and says what it did (`_teardown_rebound`); what ends with no await before the claim — a facility
+    endpoint's campaigns drained — goes after the last check of late work, so a refusal there never follows
     it unsaid (the branch's review round 2). Then the claim, of the endpoint it asked about alone, and the answer
     names each job of ours that can still bill (`_teardown_jobs`, `jobs.after_teardown`; never `down` while one does,
     nor while an approved hand submit is still open). With no `act` it starts no teardown: it awaits the one under
@@ -4330,13 +4219,9 @@ async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs
                 except TimeoutError:   # its pool ends with the endpoint all the same: the teardown stops every UEP
                     print("hpc-bridge: the teardown's campaign abort did not finish in its time", file=sys.stderr)
                 act.did.append(f"campaign {c['id']} aborted")
-        if act is not None and (no := _teardown_not_done(app, act, handoffs, campaigns)) is not None:
+        if act is not None and (no := _teardown_not_done(app, act, campaigns)) is not None:
             return no
-        # no await from here to the claim: what ends now is ended on the endpoint the last check found bound
-        if act is not None and ssh and handoffs == "cancel" and (items := handoff.live(app)):
-            handoff.drop_pending(app, items)
-            handoff.end(items, "teardown_endpoint(handoffs=\"cancel\")")
-            act.did.append(f"handoff(s) {handoff._named(items)} ended")
+        # no await from here to the claim: what ends now is ended on the endpoint the last check found bound;
         # a facility endpoint's campaigns: drained before the detach, and named in its answer (phase 3b, fix round 1)
         fac_camps = poolmode.live(app) if act is not None and not ssh else []
         poolmode.stop_keep(app, fac_camps)
@@ -4362,9 +4247,9 @@ async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs
                                   open_hands=hands, reach=reach, sched=sched)
 
 
-def _teardown_not_done(app: AppCtx, act: _Act, handoffs: str | None, campaigns: str | None) -> EndpointStatus | None:
+def _teardown_not_done(app: AppCtx, act: _Act, campaigns: str | None) -> EndpointStatus | None:
     """Read again before the claim, with no await after it: work the teardown's answers do not end that turned up
-    while it acted (a swarm not settled, a handoff or a campaign with no "cancel"), or a session re-bound meanwhile to
+    while it acted (a swarm not settled, a campaign with no "cancel"), or a session re-bound meanwhile to
     another endpoint than the one it asked about (`act`: `_teardown_rebound`). Either way NOTHING is torn down — a
     teardown would end the late work unasked, or the wrong endpoint — and the answer says what this call did
     (`act.did`) and how to go on: never "Nothing was done" once it has acted (the branch's review round 1: a race guard
@@ -4377,8 +4262,6 @@ def _teardown_not_done(app: AppCtx, act: _Act, handoffs: str | None, campaigns: 
     ssh = _has_login_shape(app)
     if swarms_late := [r["id"] for r in swarm_sched.for_stop(app, act.agent) if r["id"] not in act.settled]:
         late.append(("swarms", f"swarm(s) {', '.join(swarms_late)}"))
-    if ssh and handoffs != "cancel" and (items := handoff.live(app)):
-        late.append(("handoffs", f"handoff(s) {handoff._named(items)}"))
     if ssh and campaigns != "cancel" and (camps := poolmode.live(app)):
         late.append(("campaigns", f"campaign(s) {'; '.join(c['id'] for c in camps)}"))
     if not late:
@@ -4912,7 +4795,6 @@ async def _login_gate(app: AppCtx, fac: Any, machine: str | None) -> tuple[str, 
 
 @_fills_spend
 async def teardown_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = None,
-                            handoffs: Literal["cancel", "keep"] | None = None,
                             campaigns: Literal["cancel", "keep"] | None = None,
                             swarms: Literal["cancel", "keep"] | None = None) -> EndpointStatus:
     """FULLY tear down the login-node endpoint (gce stop + delete over SSH) — the rare 'destroy it'
@@ -4925,11 +4807,9 @@ async def teardown_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None
     meanwhile. Where the login node's SSH asks for the user's own login (a one-time code, a password) and no shared
     connection is open, the first call instead hands that login to the user's own terminal (`preauth_command`;
     `complete_preauth` only as its fallback for a one-time code); once it is open, call teardown_endpoint again.
-    With an unexpired handoff (export_handoff) of this endpoint the first call asks and does nothing — a teardown ends
-    the consumer's user endpoint too: teardown_endpoint(handoffs="cancel") once the user agrees (to keep that pool,
-    stop_endpoint(handoffs="keep") instead). A campaign of this endpoint (open_campaign) that can still bill makes it
-    ask the same way: teardown_endpoint(campaigns="cancel") aborts each first (to keep one,
-    stop_endpoint(campaigns="keep") instead). A swarm whose job can still bill makes it ask the same way (swarms=).
+    A campaign of this endpoint (open_campaign) that can still bill makes the first call ask and do nothing — a
+    teardown ends its pool too: teardown_endpoint(campaigns="cancel") aborts each first once the user agrees (to keep
+    one, stop_endpoint(campaigns="keep") instead). A swarm whose job can still bill makes it ask the same way (swarms=).
     Jobs-mode jobs (submit_job's, or hand submits it adopted) that can still bill make it ask too, naming each (`jobs`):
     teardown_endpoint(jobs="cancel") cancels them before the endpoint goes (`down` only once the scheduler lists none);
     teardown_endpoint(jobs="keep") tears down and leaves them running under their envelope (`draining`, naming them and
@@ -4938,7 +4818,7 @@ async def teardown_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None
     is in: send them all in one call, as its notice names it."""
     app = ctx.request_context.lifespan_context
     # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
-    return with_open_work(app, await _heartbeat(ctx, _teardown_endpoint(app, jobs, handoffs, campaigns, swarms,
+    return with_open_work(app, await _heartbeat(ctx, _teardown_endpoint(app, jobs, campaigns, swarms,
                                                                         agent=resolve_agent(ctx)),
                                                 "teardown_endpoint", state=_doing("tearing down the endpoint")))
 
@@ -6195,68 +6075,6 @@ async def cancel_tool(ctx: Context, id: str, mode: str = "drain") -> CancelResul
         return CancelResult(id=str(id), status="refused", notice=f"cancel failed: {type(exc).__name__}: {exc}")
 
 
-# ---- batch phase 2b: export_handoff, the endpoint handoff (hpc_bridge.handoff; design §8) ----------------------------
-
-async def _export_handoff(app: AppCtx, user_endpoint_config: Any = None, expires_hours: Any = handoff.DEFAULT_EXPIRES_H,
-                          confirm_spend: bool = False, env: Any = None) -> handoff.HandoffResult:
-    if app.state.endpoint_id is not None:   # an earlier server's block still billing here: read before the canary
-        await earlier.refresh(app, app.state.endpoint_id, _login_runner(app) if _has_login_shape(app) else None)
-    out = await handoff.export(app, user_endpoint_config, expires_hours, confirm_spend, env=env)
-    if (out.phase == "needs_confirmation" or confirm_spend) and (beside := earlier.handoff_note(app)):
-        out.notice = beside + (out.notice or "")   # its billed canary starts a block beside it: named, as ensure does
-    envs.mark_said(app, out.notice)   # the install warning: said once, by the answer that carries it (R2-S10)
-    return out
-
-
-async def export_handoff(ctx: Context, user_endpoint_config: dict[str, Any], expires_hours: float = 24.0,
-                         confirm_spend: bool = False, env: EnvRequest | None = None) -> handoff.HandoffResult:
-    """Hand a Globus Compute endpoint to an orchestrator (the consumer) that runs its own work on it: validate the
-    consumer's EXACT user endpoint config with one billed canary, then export a data-only record (`hpc-bridge.handoff`
-    v1) the consumer reads.
-
-    `user_endpoint_config`: the consumer's config, in the facility template's own key names (queue, account, walltime,
-    nodes_per_block, max_blocks, min_blocks, max_workers_per_node, available_accelerators, scheduler_options,
-    worker_init, …) or hpc-bridge's (partition); the facility's defaults fill what it leaves out. Every value must be
-    data the template renders: a key the template does not use, or its schema refuses, is refused by name — never
-    dropped — and `scheduler_options` may carry only harmless directives (a job name, mail, filesystems): one that sets
-    the nodes, time, queue, account, GPUs, an array or the output path is refused; use the config's own key. The
-    `worker_init` value is the consumer's own code: it runs as shell in the canary's block and in every block of the
-    consumer's pool, by design. `expires_hours`: how long the record is good for, from the user's yes (default 24, at
-    most 168).
-
-    Spend: the first call answers phase="needs_confirmation" with `terms` and sends nothing — the canary's cost and the
-    pool's worst case until the record expires, in the facility's unit. Ask the user; on their yes call again with the
-    same config and confirm_spend=True: ONE canary is sent (phase="validating" while its block starts — call again with
-    the same config to collect it; nothing more is sent), then phase="exported" with the `record` and its `path`.
-    The terms say `enforced_by: "uec-bounds-only"`: once the consumer holds the record, hpc-bridge does not police that
-    endpoint — the config's own bounds (max_blocks × nodes × walltime) are all that limits it.
-
-    On a facility multi-user endpoint a pool with min_blocks >= 1 is allowed only where the facility's template fixes
-    its user endpoint's idle exit (Polaris's does): the held blocks stay while work moves and usually end with the user
-    endpoint a few minutes after the last result, at the latest at their walltime, which the terms count for each.
-    Elsewhere it is refused (nothing can stop a facility's user endpoint, and that exit is how such a pool usually
-    ends): send min_blocks 0. The record's `release` says how the pool really ends: stop submitting, then its blocks
-    idle-release after max_idletime — or, if that is skipped (as after an external cancel), when the user endpoint
-    exits, at the latest at their walltime (with min_blocks >= 1 they usually end with the user endpoint's idle exit,
-    at the latest at their walltime); with nothing queued, a block can be cancelled sooner. The record
-    names no consumer: the consumer maps its endpoint id, config, nodes and facility to its own settings, quoting each
-    value itself in any shell file it writes.
-
-    `env` (as ensure_endpoint_up's; omitted: none): an env the consumer runs its commands in. The record carries it
-    (`env`: a built one's path and bin, or an existing one's line) for the consumer to activate itself; the config is
-    unchanged, and the canary checks the env from inside the block (`validation.env_ok`; false makes validation.ok
-    false). phase="env_building": the env is still being built on the login node — nothing sent; call again."""
-    try:
-        app = ctx.request_context.lifespan_context
-        if (got := await _swarm_refusal(app, resolve_agent(ctx))) is not None:
-            return handoff.HandoffResult(phase="refused", reason=got[0], notice=got[1])
-        return await _heartbeat(ctx, _export_handoff(app, user_endpoint_config, expires_hours, confirm_spend, env),
-                                "export_handoff")
-    except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
-        return handoff.HandoffResult(phase="refused", reason=f"{type(exc).__name__}"[:80],
-                                     notice=f"export_handoff failed: {type(exc).__name__}: {exc}"[:400])
-
-
 # ---- batch phase 3a: open_campaign, campaign pools on an endpoint hpc-bridge stood up (hpc_bridge.pool; §7, §10) ---
 
 @jobmode.counts_call("open_campaign", lambda exc, app, *_a, **_kw: CampaignResult(
@@ -6268,7 +6086,7 @@ async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, co
         await earlier.refresh(app, app.state.endpoint_id, _login_runner(app))
     out = await poolmode.open_campaign(app, pool=pool, envelope=envelope, confirm_spend=confirm_spend,
                                       campaign_id=campaign_id, agent_id=agent.consent, exclude_jobs=exclude_jobs)
-    if out.phase == "needs_confirmation" and (beside := earlier.handoff_note(app)):
+    if out.phase == "needs_confirmation" and (beside := earlier.campaign_note(app)):
         out.notice = beside + (out.notice or "")
     if asked := login_gate.take_consent_note(app):   # its pool's placement asked the stewards' optional consent
         out.notice = f"{out.notice} {asked}" if out.notice else asked
@@ -6456,7 +6274,7 @@ def _report_setting(app: AppCtx) -> issue_report.Setting:
 # The tools that START reach work, and run_shell's arguments that do: registered only with reach on. A server without
 # them refuses a call that names one, saying why, rather than not know the tool or drop the argument unsaid (FastMCP
 # drops an argument its schema lacks), so nothing runs somewhere the agent did not mean.
-_REACH_STARTS = ("run_batch", "submit_job", "export_handoff", "open_campaign", "open_swarm", "assign_node")
+_REACH_STARTS = ("run_batch", "submit_job", "open_campaign", "open_swarm", "assign_node")
 _REACH_ARGUMENTS = {"run_shell": ("confirm_spend", "node")}
 
 
@@ -6471,7 +6289,7 @@ def _refuse_reach_starts(server: FastMCP) -> None:
         if name in _REACH_STARTS or given:
             what = f"{name}({', '.join(f'{a}=…' for a in given)})" if given else name
             raise ToolError(
-                f"Refused. Nothing ran: {what} starts batch, job, campaign, handoff or swarm work, which this "
+                f"Refused. Nothing ran: {what} starts batch, job, campaign or swarm work, which this "
                 "hpc-bridge server was started without. The user turns it on with HPC_BRIDGE_REACH=1 where "
                 "hpc-bridge starts, then restarts it. Without it, run_shell(command) runs on the session's own block, "
                 "and status() and cancel(id) still see and end such work.")
@@ -6483,8 +6301,8 @@ def _refuse_reach_starts(server: FastMCP) -> None:
 def _register_tools(server: FastMCP, *, reach: bool) -> None:
     """Every tool, on `server`, in one place. The REPL tools always: they connect one agent to compute. So do the tools
     that MANAGE reach work — status, cancel, and the stop's and teardown's answers about it — so any session can see and
-    end what bills. The tools that START reach work (batches, jobs and their envelope, the endpoint handoff, campaigns
-    and swarms) only with `reach` (HPC_BRIDGE_REACH=1, read once at start); without it they are not registered, and
+    end what bills. The tools that START reach work (batches, jobs and their envelope, campaigns and swarms) only with
+    `reach` (HPC_BRIDGE_REACH=1, read once at start); without it they are not registered, and
     run_shell takes neither a swarm's `node` nor an envelope's `confirm_spend` (`_refuse_reach_starts`); with it, their
     guidance (the skill's reach.md) is a resource too. Each tool gets its title and hints (`_shown`), and its docstring
     as its description through `inspect.cleandoc`: before Python 3.13 a docstring keeps its indentation, which every
@@ -6515,7 +6333,6 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     if reach:
         tool(run_batch)
         tool(submit_job)
-        tool(export_handoff)
         tool(open_campaign)
         tool(open_swarm)
         tool(assign_node)

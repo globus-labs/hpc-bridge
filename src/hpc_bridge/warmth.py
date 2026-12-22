@@ -131,7 +131,7 @@ def _shape_reject(app: AppCtx, shape: str) -> str | None:
 def _seed_uec(app: AppCtx, shape: str, *, session_size: bool = True) -> dict:
     """The user_endpoint_config a NEW runtime of `shape` starts with: the facility's defaults (SlurmFacility) merged
     with the shape's template vars, fitted to a facility MEP's schema, and — on the compute shape — the session's
-    partition, account and walltime choice and, unless `session_size` is False, its block size (an export_handoff's
+    partition, account and walltime choice and, unless `session_size` is False, its block size (a campaign pool's
     config is not the session's block: the demo of 2026-11-03 sent the session's cores_per_node with one). Builds
     nothing: connect_facility reads the next block's terms from it too."""
     defaults: dict = {}

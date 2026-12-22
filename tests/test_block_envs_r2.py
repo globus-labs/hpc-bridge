@@ -413,14 +413,12 @@ async def test_r2_s10_the_install_warning_is_said_once_not_spent_on_an_answer_th
     assert "build code" not in (later.notice or "")                               # and then never again
 
 
-@pytest.mark.parametrize("tool", ["ensure_endpoint_up", "run_batch", "submit_job", "export_handoff"])
+@pytest.mark.parametrize("tool", ["ensure_endpoint_up", "run_batch", "submit_job"])
 async def test_r2_s8_the_call_journal_never_stores_an_index_urls_credentials(tmp_path, monkeypatch, tool):
     journal = tmp_path / "journal.jsonl"
     monkeypatch.setenv("HPC_BRIDGE_JOURNAL", str(journal))
     env = {"requirements": "--index-url https://alice:s3cr3t-pa55@pypi.example.org/simple\nsix==1.17.0\n"}
     args: dict = {"env": env}
-    if tool == "export_handoff":
-        args["user_endpoint_config"] = {"partition": "main"}
     try:
         await server.mcp.call_tool(tool, args)
     except Exception:  # noqa: BLE001 - no request context here; the point is what was recorded
@@ -434,24 +432,6 @@ def test_r2_s8_an_activate_lines_credentials_are_redacted_in_the_journal_too():
     args = server._journal_args("ensure_endpoint_up", {"env": {"activate": "pip config set https://u:tok@h/x"},
                                                        "shape": "compute"})
     assert "tok@" not in json.dumps(args) and args["shape"] == "compute"
-
-
-async def test_r2_s9_a_restarted_server_collects_a_handoff_with_the_same_built_env(tmp_path, monkeypatch):
-    from hpc_bridge import envs
-
-    app = await _ssh(tmp_path)
-    uec = {"partition": "main", "walltime": "00:10:00", "max_blocks": 1}
-    env = {"requirements": REQS}
-    ask = await server._export_handoff(app, user_endpoint_config=dict(uec), env=env)
-    assert ask.phase == "needs_confirmation", ask
-    app.runners.pending = True                                   # the canary's block is still queued
-    v = await server._export_handoff(app, user_endpoint_config=dict(uec), confirm_spend=True, env=env)
-    assert v.phase == "validating", v
-    app.handoffs.clear()                                         # the server restarts (the canary is on disk)…
-    app.env_known.clear()
-    monkeypatch.setattr(envs, "default_python", lambda: "3.9")   # …under a client on another Python
-    same = await server._export_handoff(app, user_endpoint_config=dict(uec), confirm_spend=True, env=env)
-    assert same.phase != "refused", same.notice
 
 
 # ---- SS2: a job its env refused ---------------------------------------------------------------------------------------
@@ -568,36 +548,6 @@ async def test_ss6_a_job_never_runs_against_an_env_left_unchecked(tmp_path):
     out = await _submit(app, command="true", env={"requirements": REQS}, confirm_spend=True)
     assert out.phase == "busy" and out.reason == "env_building", out
     assert not sched.submitted()
-
-
-async def test_ss6_a_handoff_never_sends_its_canary_against_an_env_left_unchecked(tmp_path):
-    from hpc_bridge import envs
-    from tests.support.handoff_calls import _sent
-
-    app = await _ssh(tmp_path)
-    real = app.runner_factory
-    app.runner_factory = lambda eid, user_endpoint_config=None, **kw: (
-        _CancellingBuilder() if (user_endpoint_config or {}).get(envs.BUILD_UEC_KEY)
-        else real(eid, user_endpoint_config=user_endpoint_config, **kw))
-    n = len(_sent(app))
-    out = await server._export_handoff(app, user_endpoint_config={"partition": "main", "walltime": "00:10:00",
-                                                                  "max_blocks": 1},
-                                       env={"requirements": REQS}, confirm_spend=True)
-    assert out.phase == "env_building" and len(_sent(app)) == n, out
-
-
-def test_ss7_the_canary_never_passes_an_env_every_command_refuses(tmp_path):
-    from hpc_bridge import envs
-
-    _spec, key, root, _b, _p = _built(tmp_path)
-    rec = {"kind": "built", "how": "login", "key": key, "root": str(root), "arch": ARCH}
-    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path / "home"), "LANG": "C"}
-    assert "HPCB_ENV_OK 1" in _bash(envs.canary_check(rec), env).stdout
-    root.chmod(0o777)                                                               # not the user's alone
-    try:
-        assert "HPCB_ENV_OK 0" in _bash(envs.canary_check(rec), env).stdout
-    finally:
-        root.chmod(0o755)
 
 
 # =====================================================================================================================
@@ -954,8 +904,6 @@ def test_r2n7_the_login_nodes_check_never_passes_a_line_every_command_refuses(tm
     q = _bash(envs.activate_check_script(line), env)
     m = re.search(r"HPCB_ENV_ACTIVATE rc=(\d+)", q.stdout)
     assert m is not None and m.group(1) != "0", q.stdout
-    c = _bash(envs.canary_check({"kind": "activate", "key": "e" * 16, "line": line}), env)
-    assert "HPCB_ENV_OK 1" not in c.stdout, c.stdout
 
 
 def test_r2n7_a_line_that_works_passes_the_check_and_says_what_it_printed(tmp_path):

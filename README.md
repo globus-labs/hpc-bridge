@@ -95,7 +95,7 @@ job's worst case counted against it. Jobs need a facility hpc-bridge reaches ove
 
 ### Starting batches and jobs is opt-in
 
-Batches, jobs, campaigns, endpoint handoffs and swarms reach past one agent at its prompt, so the tools that start
+Batches, jobs, campaigns and swarms reach past one agent at its prompt, so the tools that start
 them are off by default. The tools that list and end them are always there, so any session can stop what bills. To
 turn them on, set `HPC_BRIDGE_REACH=1` in the `env` block of Claude Code's `settings.json` (or in the server's
 environment on another host) and restart; [Install](docs/user/install.md#optional-environment-variables) has each

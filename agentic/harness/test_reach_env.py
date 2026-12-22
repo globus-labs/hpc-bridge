@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 SCENARIOS_DIR = HERE.parent / "scenarios"
 # the tools a reach-off server does not register: those that START reach work (status and cancel, which manage it, are
 # always there; run_shell's hidden node= and confirm_spend= are too common a word to find this way)
-_REACH_TOOL = re.compile(r"\b(run_batch|submit_job|export_handoff|open_campaign|open_swarm|assign_node)\b")
+_REACH_TOOL = re.compile(r"\b(run_batch|submit_job|open_campaign|open_swarm|assign_node)\b")
 _DEFAULT_PATH = ("hand_batch_job", "mep_hand_batch_job", "mep_hand_batch_job_ask")   # a hand sbatch: the REPL path
 
 

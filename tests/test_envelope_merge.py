@@ -247,14 +247,6 @@ def test_the_pools_worst_case_on_the_slices_cases():
     assert nodrain == pytest.approx(146.6)
 
 
-def test_the_handoffs_worst_case_on_the_slices_case(tmp_path):
-    from tests.test_spend_honesty import _WIRE, _handoff_terms
-
-    t = _handoff_terms(tmp_path, {**_WIRE, "drain_period": 60})
-    assert t.worst_case == pytest.approx(11_568.2), (t.worst_case, t.basis)
-    assert "drain_period" in t.basis and "120×" in t.basis, t.basis
-
-
 def _cycle_max(*, life_s: int, wall_s: int, step_s: int, horizon_s: int, min_charge_h: float, after: int) -> float:
     """The true worst case of ONE slot, rate 1, by search (not the formula): blocks back to back, each living any
     multiple of `step_s` between `life_s` and its walltime, each billed max(its run, the minimum); every block that
@@ -311,7 +303,7 @@ def test_one_worst_case_never_below_the_cycle(wall, idle, drain, mc, horizon, af
     assert got <= round2 + 1e-9, (got, round2)
 
 
-# ---- 4. the rate: one rule for a job, a pool block and a handoff's block ---------------------------------------------
+# ---- 4. the rate: one rule for a job and a pool block ----------------------------------------------------------------
 
 async def test_jobs_rate_with_no_charge_weights_is_its_cpus_on_slurm(world):
     out = await _submit(world.app, command="sleep 60", partition="plain")
@@ -335,23 +327,6 @@ async def test_jobs_rate_is_exact(world):
 async def test_campaign_rate_with_no_charge_weights_is_its_cpus_on_slurm(camp):
     out = await _camp(camp.app, {**_pool(), "partition": "plain"})
     assert out.terms.rate == pytest.approx(4.0) and out.terms.unit == "billing units", out.terms
-
-
-def test_handoff_rate_with_no_charge_weights_is_its_cpus_on_slurm(tmp_path):
-    """Merge item 5: BEFORE, a handoff's block on a Slurm partition with no charge weights was stated in node-hours
-    (1 an hour), where a job and a pool block on the same partition were stated in billing units (its 4 CPUs, Slurm's
-    default billing). AFTER, the one rule for all three: its CPUs, in billing units."""
-    from hpc_bridge import handoff
-    from tests.test_spend_honesty import _DRAIN_TEMPLATE
-
-    app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"), partitions=[PLAIN])
-    wire = {"partition": "plain", "account": "a", "walltime": "01:00:00", "max_blocks": 1, "init_blocks": 0,
-            "min_blocks": 0, "max_idletime": 120}
-    plan = handoff.Plan(wire=wire, hb=wire, template=_DRAIN_TEMPLATE.replace("@@DRAIN@@", ""), access="mep",
-                        scheduler="slurm")
-    handoff._facts(plan)
-    t = handoff.terms_of(app, plan, 24.0)
-    assert t.unit == "billing units" and t.rate == pytest.approx(4.0), t
 
 
 def test_one_rate_rule():

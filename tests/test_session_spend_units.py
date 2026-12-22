@@ -603,19 +603,6 @@ async def test_a_campaigns_batch_is_recorded_under_the_facilitys_catalog_id(tmp_
     assert b.batch_id and batch.ledger_of(w.app).batch(b.batch_id)["facility"] == "anvil"
 
 
-def test_a_handoffs_key_is_one_under_any_spelling_of_one_facility():
-    """N3's sibling: a handoff is collected by its key (on disk too, by another life of the server), which hashed the
-    facility as typed: a server pinned by its subject never collected one a connect by its id sent."""
-    from hpc_bridge import handoff
-    from tests.fakes import fake_entry
-
-    pinned = AppCtx(facility=FakeFacility(), profile=Profile(), pinned_machine="anvil")
-    connected = AppCtx(facility=FakeFacility(), profile=Profile(), machine="access:anvil",
-                       bound_entry=fake_entry(id="anvil", facility_key="access"))
-    caller = {"partition": "debug", "account": "hpcb"}
-    assert handoff._key(pinned, "eid-1", caller) == handoff._key(connected, "eid-1", caller)
-
-
 @_FACTORS
 async def test_a_detach_says_the_sessions_total_and_so_does_every_answer_after_it(monkeypatch, factor, unit):
     app, _runner = await _warm(monkeypatch, "100")

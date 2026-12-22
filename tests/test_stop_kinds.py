@@ -1,4 +1,4 @@
-"""The kinds of billing work a stop and a teardown reckon with — jobs, handoffs, campaigns and swarms — and the places
+"""The kinds of billing work a stop and a teardown reckon with — jobs, campaigns and swarms — and the places
 that list them (the modelling review, slice M4, 2026-12-06: its table of where the list is written, and its spikes B
 and C). Each test here was written failing first against 80057b6.
 
@@ -14,10 +14,9 @@ C. A teardown never looked at Jobs-mode jobs (submit_job's). It answered `down` 
    the stop's own rule — and closes admission as a stop does. Since the one ask (test_stop_one_ask, the user's option
    (b) of 2026-12-06) it asks first and takes `jobs=` as the stop does; these tests answer jobs="keep", which is what
    a teardown did before the question.
-D. The guard: every place that lists the kinds covers all four, so the next kind cannot be dropped silently.
-   Deliberately not pinned here (each needs a decision, not a fix): status() lists no handoff, status(id) and
-   cancel(id) take no `hoff-` id (reach's note now says so), and EndpointStatus has no `campaigns` list (a campaign is
-   named in the words).
+D. The guard: every place that lists the kinds covers them all, so the next kind cannot be dropped silently (a fourth,
+   the endpoint handoff, was deleted in consolidation Stage 3). Deliberately not pinned here (it needs a decision, not
+   a fix): EndpointStatus has no `campaigns` list (a campaign is named in the words).
 E. An agent that does just what each question says (the verify, VP): each kind's question named only its own answer
    and answers are not kept between calls, so it was asked the others again, round and round. A question that comes
    back once some answers were given now names the whole call, those answers filled in.
@@ -31,7 +30,7 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, earlier, handoff, meter, reach, server, swarm_sched
+from hpc_bridge import batch, earlier, meter, reach, server, swarm_sched
 from hpc_bridge import jobs as jobmode
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import EnvelopeClosed, Ledger, LedgerError
@@ -41,11 +40,9 @@ from tests.test_campaign_phase3a import _with_rows, world  # noqa: F401 - `world
 from tests.test_restart_block_record import EID, _open, _server, _session_1, _Slurm
 from tests.test_server import _none, _scripted_login
 
-KINDS = ("swarms", "handoffs", "campaigns", "jobs")   # in the order the bound stop asks about them
+KINDS = ("swarms", "campaigns", "jobs")   # in the order the bound stop asks about them
 SID = "swm-0123456789ab"
-HID = "hoff-0123456789ab"
 JID = "job-0123456789ab"
-CONSUMER_UEP = "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a"
 OTHER_EID = "0f1e2d3c-4b5a-4968-8776-655443322110"      # an endpoint no stop here is bound to, nor has on record
 _BASH = shutil.which("bash")
 
@@ -78,21 +75,6 @@ def _swarm_ends(monkeypatch) -> list[str]:
 
     monkeypatch.setattr(swarm_sched, "end_job", end_job)
     return ended
-
-
-def _a_handoff(eid: str) -> str:
-    """An exported, unexpired handoff of endpoint `eid` (export_handoff's record on disk)."""
-    now = time.time()
-    rec = handoff.HandoffRecord(
-        handoff_id=HID, created_at=handoff._iso(now), expires_at=handoff._iso(now + 4 * 3600),
-        hpc_bridge_version="test",
-        facility=handoff.HandoffFacility(id="fakehpc", system="fakehpc", scheduler="slurm", access="ssh"),
-        endpoint=handoff.HandoffEndpoint(manager_id=eid, kind="hpc_bridge_ssh", uep_id_seen=CONSUMER_UEP),
-        user_endpoint_config={"partition": "main", "max_blocks": 1, "hpcb_block": 4343},
-        template=handoff.HandoffTemplate(), worker=handoff.HandoffWorker(), client_requirements=handoff.HandoffClient(),
-        terms=handoff.HandoffTerms(), validation=handoff.HandoffValidation(ok=True), release=handoff.HandoffRelease())
-    handoff._write(rec)
-    return HID
 
 
 def _an_envelope(app, eid: str) -> str:
@@ -159,7 +141,7 @@ async def test_b_a_cold_stop_asks_about_a_swarm_once_and_its_cancel_ends_it_once
 
 async def test_b_the_cold_stop_hands_every_answer_to_where_it_is_settled(monkeypatch):
     """The guard for the cold stop's calls: whatever answers a stop with nothing bound is given, each recorded
-    endpoint's stop and ask get every answer of theirs (jobs=, handoffs=, campaigns=), and the cold stop's own swarm
+    endpoint's stop and ask get every answer of theirs (jobs=, campaigns=), and the cold stop's own swarm
     step gets swarms= and the caller (it settles the swarms once: `server._cold_swarms`)."""
     fac = _Slurm()
     await _session_1(monkeypatch, fac)
@@ -346,16 +328,7 @@ async def test_c_a_single_agents_teardown_with_no_ledger_never_makes_one(monkeyp
     assert not os.path.exists(os.path.join(os.environ["HPC_BRIDGE_STATE_DIR"], "ledger.sqlite3"))
 
 
-# ---- reach's note: what status and cancel take ------------------------------------------------------------------------
-
-def test_reachs_note_says_a_handoff_ends_through_the_stop_never_by_its_id(world):  # noqa: F811 - the fixture
-    world.app.reach = False
-    hid = _a_handoff(CAMP_EID)
-    note = reach.open_work_note(world.app)
-    assert hid in note and "A handoff takes no id there" in note and 'handoffs="cancel"' in note, note
-
-
-# ---- D. the guard: every list of the kinds covers all four -----------------------------------------------------------
+# ---- D. the guard: every list of the kinds covers them all -----------------------------------------------------------
 
 def _answers(fn) -> set[str]:
     """The answers a call takes: its parameters but the context, the caller, and what is keyword-only (a stop's `t0`, a
@@ -375,8 +348,7 @@ def _asks(st: EndpointStatus, given=()) -> list[str]:
 
 def _named(st: EndpointStatus, ids: dict[str, str]) -> set[str]:
     """The kinds an answer carries: in its own list — a campaign has none (EndpointStatus), so in its words."""
-    lists = {"jobs": [j.job_id for j in st.jobs], "handoffs": [h.handoff_id for h in st.handoffs],
-             "swarms": [s.swarm_id for s in st.swarms]}
+    lists = {"jobs": [j.job_id for j in st.jobs], "swarms": [s.swarm_id for s in st.swarms]}
     return {k for k, i in ids.items() if (i in lists[k] if k in lists else i in (st.notice or ""))}
 
 
@@ -415,11 +387,11 @@ def test_d_the_stop_the_teardown_and_their_tools_take_one_answer_per_kind():
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
-async def test_d_every_list_of_the_kinds_covers_all_four(world, monkeypatch):  # noqa: F811 - the fixture
+async def test_d_every_list_of_the_kinds_covers_them_all(world, monkeypatch):  # noqa: F811 - the fixture
     app = world.app
     c, _b = await _with_rows(world, 4)                       # a campaign, its envelope and a batch of its rows
     native = world.sched.add_job(state="PENDING", name=f"hpcb-{JID}")
-    ids = {"swarms": _a_swarm(app, CAMP_EID), "handoffs": _a_handoff(CAMP_EID), "campaigns": c.campaign_id,
+    ids = {"swarms": _a_swarm(app, CAMP_EID), "campaigns": c.campaign_id,
            "jobs": _a_job(app, Ledger.open().campaign(c.campaign_id)["envelope_id"], native)}
     _swarm_ends(monkeypatch)
 
@@ -484,7 +456,7 @@ async def test_e_a_bound_stop_with_one_of_each_kind_ends_for_an_agent_that_does_
     app = world.app
     c, _b = await _with_rows(world, 4)
     native = world.sched.add_job(state="PENDING", name=f"hpcb-{JID}")
-    ids = {"swarms": _a_swarm(app, CAMP_EID), "handoffs": _a_handoff(CAMP_EID), "campaigns": c.campaign_id,
+    ids = {"swarms": _a_swarm(app, CAMP_EID), "campaigns": c.campaign_id,
            "jobs": _a_job(app, Ledger.open().campaign(c.campaign_id)["envelope_id"], native)}
     sent, last = await _worded(lambda **kw: server._stop_endpoint(app, **kw, agent=Agent(id="coord")))
     assert sent[-1] == {k: "keep" for k in KINDS}, sent      # every answer, in one call
@@ -637,9 +609,9 @@ async def test_f8_the_whole_call_is_in_the_tools_argument_order(monkeypatch):
     fac = _Slurm()
     s1, _n = await _session_1(monkeypatch, fac)
     _a_swarm(s1, EID)
-    _a_handoff(EID)
+    _a_job(s1, _an_envelope(s1, EID), "4242")
     st = await server._stop_endpoint(s1, swarms="keep", agent=Agent(id="coord"))
-    assert 'stop_endpoint(handoffs=…, swarms="keep")' in st.notice, st.notice
+    assert 'stop_endpoint(jobs=…, swarms="keep")' in st.notice, st.notice
 
 
 async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(monkeypatch):
@@ -667,3 +639,74 @@ async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(
     st = await server._teardown_endpoint(s1, jobs="keep", agent=Agent(id="coord"))
     assert order and order[0] == "claim" and "read" in order, order
     assert [j.job_id for j in st.jobs] == [JID] and st.status == "draining", st
+
+
+# ---- G. a campaign on the endpoint: the stop asks, and a keep never releases its pool (PR #425's review) -------------
+#
+# The endpoint handoff's cold-stop tests (deleted with it in consolidation Stage 3) were the only end-to-end pins that a
+# stop with nothing bound gives a recorded endpoint the bound stop's question and keep scope. These pin the same for a
+# campaign: asked first, nothing released; kept, the release is scoped around its pool — here the world's endpoint id
+# is not a UUID, so nothing can tell the pool's blocks from the session's (scheduler_ops.SCOPE_UNTOLD) and nothing is
+# released, never `down`.
+
+CID = "camp-0123456789ab"
+
+
+def _a_campaign(app, eid: str, token: int = 4343) -> str:
+    """A campaign of endpoint `eid` that can still bill (open), as the ledger holds one another session opened."""
+    led = batch.ledger_of(app)
+    led.add_campaign(CID, facility="mine", endpoint_id=eid, scheduler="slurm", session="gone",
+                     owner=batch.owner_of(app), uec={"partition": "main", "hpcb_pool": token}, uec_hash="h",
+                     pool={"max_blocks": 2}, terms={}, task_walltime_s=60.0, walltime_s=3600.0, max_blocks=2, nodes=1,
+                     workers_per_node=None, drain_period_s=60.0, max_idletime_s=120.0, deadline=time.time() + 3600,
+                     at_deadline="drain", envelope_id=None, job_id=None, block_request=token)
+    return CID
+
+
+def _scoped_login(monkeypatch) -> list[str]:
+    """The login channel: a scope that cannot be told apart answers its own refusal, a release `released 40`."""
+    sent: list[str] = []
+
+    async def run(a, command, session_id="default", shape="compute"):
+        sent.append(command)
+        if command.startswith('echo "release failed: nothing tells'):
+            out = command[len('echo "'):-1] + "\n"
+        elif "scancel" in command or "squeue" in command:
+            out = "released 40\n"
+        else:
+            out = ""
+        return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
+
+    monkeypatch.setattr(server, "_run_shell", run)
+    return sent
+
+
+async def test_g_a_cold_stop_asks_about_a_campaign_then_keeps_its_pool(monkeypatch):
+    fac = _Slurm()
+    await _session_1(monkeypatch, fac)                       # an earlier server's block (job 40) on EID
+    s2 = _server(monkeypatch, fac, bound=False)              # nothing bound
+    _a_campaign(s2, EID)
+    sent = _scoped_login(monkeypatch)
+    ask = await server._stop_endpoint(s2, agent=Agent(id="coord"))
+    assert ask.status == "needs_confirmation" and CID in (ask.notice or ""), ask
+    assert "campaigns=" in (ask.notice or "") and "handoff" not in (ask.notice or "").lower(), ask.notice
+    assert not [c for c in sent if "scancel" in c], sent      # asked: nothing released
+    assert len(_open(EID)) == 1
+    kept = await server._stop_endpoint(s2, campaigns="keep", agent=Agent(id="coord"))
+    assert kept.status == "draining" and kept.spend_stopped is not True, kept
+    assert CID in kept.notice and "handoff" not in kept.notice.lower(), kept.notice
+    assert any(c.startswith('echo "release failed: nothing tells') for c in sent), sent   # never an unscoped release
+    assert not [c for c in sent if "scancel" in c], sent
+    assert "nothing was released" in kept.notice and 'stop_endpoint(campaigns="cancel")' in kept.notice, kept.notice
+
+
+async def test_g_a_bound_stop_whose_keep_tells_nothing_apart_releases_nothing_and_pauses_the_campaign(monkeypatch):
+    fac = _Slurm()
+    s1, _n = await _session_1(monkeypatch, fac)
+    _a_campaign(s1, EID)
+    sent = _scoped_login(monkeypatch)
+    st = await server._stop_endpoint(s1, campaigns="keep", agent=Agent(id="coord"))
+    assert st.status == "draining" and st.spend_stopped is not True, st
+    assert "nothing was released" in st.notice and 'stop_endpoint(campaigns="cancel")' in st.notice, st.notice
+    assert not [c for c in sent if "scancel" in c], sent
+    assert Ledger.open().campaign(CID)["state"] == "paused"

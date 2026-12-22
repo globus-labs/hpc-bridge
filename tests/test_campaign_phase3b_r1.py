@@ -26,8 +26,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.facility_world import LOAM_UEC
-from tests.support.handoff_calls import _export
 from tests.test_campaign_phase3b import (
     JOB,
     PPOOL,
@@ -206,8 +204,8 @@ def _worst_floor(*, slots: int, rate: float, horizon_s: float, life_s: float, mi
 
 async def test_an_inline_idle_release_is_read_and_the_bound_counts_it(tmp_path, monkeypatch):
     """Red on 924ec2a: `job_status_kwargs: {max_idletime: 30, …}` (inline) read as no idle release, so 120 s, and the
-    worst case on a 1 h minimum-charge queue counted 4× too few blocks. Now it is read (30 s) — by the same template
-    reader the handoff uses — and the bound covers a block every 30 s."""
+    worst case on a 1 h minimum-charge queue counted 4× too few blocks. Now it is read (30 s) and the bound covers a
+    block every 30 s."""
     tmpl = REAL_TEMPLATE.replace(IDLE_LINES, "  job_status_kwargs: {max_idletime: 30, strategy_period: 5}\n")
     part = {**POLARIS_NODE, "billing": {"node": 1.0}, "min_charge_h": 1.0}
     app = await _polaris(tmp_path, monkeypatch, template=tmpl, entry=_entry_with(part))
@@ -216,8 +214,6 @@ async def test_an_inline_idle_release_is_read_and_the_bound_counts_it(tmp_path, 
     assert ask.phase == "needs_confirmation" and t.max_idletime_s == 30, (ask.phase, t and t.max_idletime_s)
     floor = _worst_floor(slots=2, rate=t.rate, horizon_s=4 * 3600, life_s=30, min_charge_h=1.0)
     assert t.worst_case >= floor - 1e-6, (t.worst_case, floor)
-    hand = await _export(app, {k: v for k, v in LOAM_UEC.items() if k != "available_accelerators"})
-    assert hand.terms.max_idletime_s == 30, hand.terms
 
 
 # ---- 5. the qdel advice ---------------------------------------------------------------------------------------------

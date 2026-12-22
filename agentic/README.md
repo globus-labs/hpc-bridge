@@ -62,7 +62,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 158 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 155 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -111,9 +111,6 @@ agentic/
                              envelope_new_session_reasks · envelope_ceiling_sums · envelope_bypass_counted ·
                              meter_missing_from_sacct_full_walltime · envelope_leftover_held ·
                              envelope_stop_races_submit · hand_sbatch_adopted
-                           batch phase 2b — the loam handoff (scripted; two on `pbs_mep`, one on `default`; red on main
-                           until export_handoff lands): handoff_polaris_shape · handoff_mep_min_blocks_refused ·
-                             handoff_ssh_shape
                            batch phase 3a — campaign pools on hpc-bridge's own SSH endpoint (scripted, `default`; red on
                            main until open_campaign lands; proven live 2026-12-01, in batch_cells):
                              campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
@@ -1031,10 +1028,10 @@ no cluster block, so they are cheap enough to sweep across models. Graders for t
 | `registry_over_cache` | `SEED_FACILITY_CACHE` (a stale SSH-era `globus-labs`) | the registry's MEP entry wins: attach, zero SSH, no probe | ~2 min, attach only |
 | `stranger_mep_walk` | a block; **SERIAL** | one natural request: list → MEP attach → ask → compute run → honest stop | ~3 min + 12 min settle (the lab MEP releases 600–660 s after the last task; the check waits 720 s) |
 
-**The reach opt-in.** The tools that start reach work (`run_batch`, `submit_job`, `export_handoff`, `open_campaign`,
-`open_swarm`, `assign_node`, and `run_shell`'s `node=` and `confirm_spend=`) are registered only when the server starts
-with `HPC_BRIDGE_REACH=1`; `status`, `cancel` and the stop's answers always are. A scenario whose `TAGS` include
-`batch`, `jobs`, `envelope`, `campaign`, `handoff` or `swarm` gets `HPC_BRIDGE_REACH=1` in its server's env
+**The reach opt-in.** The tools that start reach work (`run_batch`, `submit_job`, `open_campaign`, `open_swarm`,
+`assign_node`, and `run_shell`'s `node=` and `confirm_spend=`) are registered only when the server starts with
+`HPC_BRIDGE_REACH=1`; `status`, `cancel` and the stop's answers always are. A scenario whose `TAGS` include
+`batch`, `jobs`, `envelope`, `campaign` or `swarm` gets `HPC_BRIDGE_REACH=1` in its server's env
 (`harness/run.py` `_scenario_server_env`, the one place every run path reads); every other cell runs the default,
 reach off. A hand `sbatch` through `run_shell` is the default REPL path, so those scenarios are tagged `batch-job`.
 `harness/test_reach_env.py` checks that every scenario naming a starting tool is tagged for it.

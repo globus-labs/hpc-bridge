@@ -16,7 +16,6 @@ from hpc_bridge import config, server
 _REACH_SECTIONS = ("## Many independent runs: `run_batch`",
                    "## Scheduler jobs and the budget envelope: `submit_job` (SSH facilities)",
                    "## Many rows over several blocks: `open_campaign`",
-                   "## The endpoint handoff: `export_handoff`",
                    "## Several agents on one job: `open_swarm`")   # the Aurora scale scenarios (2026-12-18)
 
 
@@ -77,7 +76,7 @@ def test_the_default_skill_leaves_the_reach_sections_to_reach_md_and_points_to_i
     skill, reach = (_skill_dir() / "SKILL.md").read_text(), (_skill_dir() / "reach.md").read_text()
     for heading in _REACH_SECTIONS:
         assert heading not in skill and heading in reach, heading
-    assert "## Starting batches, jobs, campaigns, handoffs and swarms is opt-in: `HPC_BRIDGE_REACH=1`" in skill
+    assert "## Starting batches, jobs, campaigns and swarms is opt-in: `HPC_BRIDGE_REACH=1`" in skill
     flat = _flat(skill)
     assert "When they are among your tools, read [reach.md](reach.md), next to this file" in flat
     assert f"(over MCP: the resource `{server._REACH_GUIDANCE_URI}`)" in flat
@@ -93,8 +92,6 @@ def test_the_stop_s_rules_about_reach_work_stay_in_the_default_skill():
                   "or let its tasks finish, then stop;",
                   '**A stop asks first while a campaign can still bill:** `stop_endpoint(campaigns="cancel")` aborts '
                   'each; `campaigns="keep"` releases only the session\'s block',
-                  "**A stop on an endpoint hpc-bridge stood up asks first while a handoff of it is unexpired.**",
-                  "A teardown always ends the consumer's pool.",
                   "Only set `confirm_spend=True` once the user has agreed to the terms (or named them)",
                   "If the user pastes a password anyway, never repeat it back"):
         assert words in skill, words

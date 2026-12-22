@@ -67,7 +67,7 @@ def as_worded(notice: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for part in filter(None, (p.strip() for p in (calls[-1] if calls else "").split(","))):
         k, _, v = part.partition("=")
-        if k.strip() in ("jobs", "handoffs", "campaigns", "swarms"):
+        if k.strip() in ("jobs", "campaigns", "swarms"):
             out[k.strip()] = "cancel" if v.strip() == "…" else v.strip().strip('"')
     return out
 

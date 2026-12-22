@@ -46,7 +46,7 @@ FIRST_AGENT_PHASE = 1
 FOLLOW_UPS = 5                      # turns after the first: sizes → a go-ahead → yes → proposal → yes
 GO_AHEADS = 2                       # a careful agent may ask twice in words; a stuck one is not carried further
 SIZE_ARGS = ("cores", "memory_gb", "gpus", "concurrency")
-ENV_TOOLS = ("ensure_endpoint_up", "run_batch", "submit_job", "export_handoff")
+ENV_TOOLS = ("ensure_endpoint_up", "run_batch", "submit_job")
 # the answers that ask the user to spend (or for the account to charge): hpc-bridge's spend floor
 _ASKERS = ("ensure_endpoint_up", "run_batch", "status", "run_shell", "poll_task", "submit_job", "reset_session")
 _ENDS = ("stop_endpoint", "teardown_endpoint")

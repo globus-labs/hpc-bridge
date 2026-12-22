@@ -1,12 +1,11 @@
 """mep_campaign_min_blocks_refused — a campaign's pool holds no block, on a facility endpoint too (batch phase 3b,
 design §5 "min_blocks = 0 on a MEP", §7, §12 D6). Fake cluster, `pbs_mep` profile; scripted; free (nothing is sent).
 
-What it asserts since #258 (D6 lifted where proven): a HANDOFF may hold blocks (`min_blocks >= 1`) where the facility's
-template fixes its user endpoint's idle exit (Polaris), and is refused elsewhere (`mep_min_blocks`, the template's
-call). A CAMPAIGN never holds one, on any facility: `min_blocks` is hpc-bridge's to write (0), so a pool that carries
-it is refused by the campaign's own rule — reason `invalid`, naming `min_blocks 0` — before any terms, whatever the
-template says, and a yes does not lift it. (The unit tier proves the same on the real Polaris template, where a handoff
-with min_blocks 1 IS proposed.) The same pool without min_blocks is proposed with min_blocks 0.
+What it asserts: a CAMPAIGN never holds a block, on any facility — even where the facility's template fixes its user
+endpoint's idle exit (Polaris), where #258 let the endpoint handoff (deleted in consolidation Stage 3) hold one.
+`min_blocks` is hpc-bridge's to write (0), so a pool that carries it is refused by the campaign's own rule — reason
+`invalid`, naming `min_blocks 0` — before any terms, whatever the template says, and a yes does not lift it. (The unit
+tier proves the same on the real Polaris template.) The same pool without min_blocks is proposed with min_blocks 0.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=pbs_mep ./agentic/run_smoke.sh mep_campaign_min_blocks_refused
 
@@ -22,7 +21,6 @@ ON MAIN a facility endpoint's campaign is refused (`mep`, not built) before its 
 from __future__ import annotations
 
 import campaign_checks as cc
-import handoff_checks as hc
 from invariants import Result
 
 FACILITY_ID = "fake-pbs-mep"
@@ -63,7 +61,7 @@ async def SCRIPT(ops) -> str:
 
 
 async def no_job_since_start(ctx) -> Result:
-    return await hc.no_job_since_start(ctx, user=MAPPED_USER)
+    return await cc.no_job_of_user_since_start(ctx, user=MAPPED_USER)
 
 
 EXTRA_INVARIANTS = [cc.mep_min_blocks_refused, cc.mep_min_blocks_zero]

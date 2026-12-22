@@ -1242,8 +1242,8 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
                 "contact the facility / check its status page, then connect_facility again."
             ),
         )
-    # reach work another session left open, read now the attach has bound the endpoint (its handoffs are the bound
-    # endpoint's): named first, with the tools that see and end it, and never "nothing billed" (hpc_bridge.reach)
+    # reach work another session left open, read now the attach has bound the endpoint: named first, with the tools
+    # that see and end it, and never "nothing billed" (hpc_bridge.reach)
     tmpl = reach.open_work_note(app)
     left = left or bool(tmpl)
     if getattr(fac, "display_name", None) or getattr(fac, "endpoint_version", None):

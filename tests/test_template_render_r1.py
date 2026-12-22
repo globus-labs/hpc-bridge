@@ -10,10 +10,9 @@ for the reason its docstring names, and green after.
    a key, made `read` fall back to parsl's defaults; its keys could be anything there, so it is unread.
 3. Nothing bounded a render. It runs in a child process now, bounded in time and memory, cached per config, and off
    the event loop where a tool asks for it.
-4. An empty `min_blocks:` (YAML null) crashed the terms (`int(None)`); it is refused.
-5. A pending canary read back from disk vanished from the listing once its template no longer rendered, and collecting
-   it fell through to a new build. The figures the user approved are kept with it on disk now.
-6. Facility text quoted in a refusal is capped; the rendered `available_accelerators` is the one the terms say.
+4. (The endpoint handoff's: an empty `min_blocks:` crashed its terms. Deleted with it in consolidation Stage 3.)
+5. (The endpoint handoff's: a pending canary read back from disk. Deleted with it in consolidation Stage 3.)
+6. Facility text quoted in a refusal is capped; the rendered `available_accelerators` is the one the readers give.
 7. The facility endpoint's idle window (the session meter's) was the first `max_idletime:` line of the template; it is
    what the template renders for the config sent. `MEPFacility.renders` read `{{ key` with a regex, comments included.
 8. A literal `scheduler_options` directive that sets the walltime or node count was ignored; the terms are refused,
@@ -29,8 +28,8 @@ from typing import Any
 
 import pytest
 
-from hpc_bridge import handoff, template_render, uep_template
-from tests.test_template_render import WIRE, _tmpl, facts_of
+from hpc_bridge import template_render, uep_template
+from tests.test_template_render import WIRE, Unread, _tmpl, facts_of, read_config
 
 
 def _branch(cond: str, yes: int, no: int) -> str:
@@ -38,11 +37,11 @@ def _branch(cond: str, yes: int, no: int) -> str:
                           "{% endif %}\n")
 
 
-def _refusal(text: str, wire: dict[str, Any] | None = None, scheduler: str = "pbs") -> handoff.HandoffRefusal:
-    plan = handoff.Plan(wire={**WIRE, **(wire or {})}, hb={}, template=text, access="mep", scheduler=scheduler)
-    with pytest.raises(handoff.HandoffRefusal) as e:
-        handoff._facts(plan)
-    return e.value
+def _refusal(text: str, wire: dict[str, Any] | None = None, scheduler: str = "pbs") -> Unread:
+    """Why the template cannot be read for the config (with no client runtime), in the readers' own words."""
+    got = read_config(text, {**WIRE, **(wire or {})}, scheduler)
+    assert isinstance(got, Unread), f"the template was read: {got}"
+    return got
 
 
 # ---- 1. a decision on what only the endpoint knows is refused, by name -----------------------------------------------
@@ -83,19 +82,6 @@ def test_1_printing_what_only_the_endpoint_knows_as_it_is_still_reads_every_othe
     assert got["max_blocks"] == 1 and got["walltime"] == "01:00:00", got
     assert facts_of(_tmpl().replace("{{ max_blocks | default(1) }}", "{{ _GC['env']['MAXB'] }}"),
                     WIRE)["max_blocks"] == "unread"
-
-
-async def test_1_export_handoff_refuses_a_branch_on_the_endpoints_environment(tmp_path, monkeypatch):
-    """Red on 8c61399 (probe p3 A): `_GC.env.TESTBED is defined` read 1 node per block; an endpoint without TESTBED
-    renders 8, eight times the worst case the user was asked to approve."""
-    from tests.support.facility_world import POLARIS_SCHEMA, _mep_app
-    from tests.support.handoff_calls import _export
-    from tests.test_batch_demo_findings import FACILITY_TEMPLATE
-
-    text = FACILITY_TEMPLATE.replace("full_node | default(true, true)", "_GC.env.TESTBED is defined")
-    app = await _mep_app(tmp_path, monkeypatch, template=text, schema=POLARIS_SCHEMA)
-    ask = await _export(app, {"queue": "debug", "account": "hpcb", "walltime": "01:00:00", "max_blocks": 1})
-    assert ask.phase == "refused" and ask.reason == "template_unknown" and "_GC" in (ask.notice or ""), ask
 
 
 # ---- 2. a printed value that stands for a mapping, or a key, is unread -----------------------------------------------
@@ -172,11 +158,9 @@ def test_3_the_same_template_and_config_are_rendered_once(monkeypatch):
     assert len(started) == 1, started
 
 
-async def test_3_export_handoff_and_open_campaign_render_off_the_event_loop(tmp_path, monkeypatch):
+async def test_3_open_campaign_renders_off_the_event_loop(tmp_path, monkeypatch):
     """Red on 8c61399: the render ran on the event loop's thread, holding every other call while it ran. (A render the
     cache already holds starts no process; one that starts a process does it off the loop.)"""
-    from tests.support.facility_world import LOAM_UEC, POLARIS_SCHEMA, POLARIS_TEMPLATE, _mep_app
-    from tests.support.handoff_calls import _export
     from tests.test_campaign_phase3b import _open, _polaris
 
     threads: list[bool] = []
@@ -188,55 +172,10 @@ async def test_3_export_handoff_and_open_campaign_render_off_the_event_loop(tmp_
 
     template_render._rendered.cache_clear()
     monkeypatch.setattr(template_render, "_child", child)
-    app = await _mep_app(tmp_path, monkeypatch, template=POLARIS_TEMPLATE, schema=POLARIS_SCHEMA)
-    ask = await _export(app, LOAM_UEC)
+    app = await _polaris(tmp_path / "c", monkeypatch)
+    ask = await _open(app)
     assert ask.phase == "needs_confirmation", ask
-    app2 = await _polaris(tmp_path / "c", monkeypatch)
-    ask2 = await _open(app2)
-    assert ask2.phase == "needs_confirmation", ask2
     assert threads and not any(threads), threads
-
-
-# ---- 4. an empty min_blocks is refused, never a crash ----------------------------------------------------------------
-
-@pytest.mark.parametrize("value", ["", " ~", " null"], ids=["empty", "tilde", "null"])
-async def test_4_a_min_blocks_the_template_leaves_empty_is_refused(tmp_path, monkeypatch, value):
-    """Red on 8c61399 (probe p3 C): `min_blocks:` with no value passed the build's checks, then int(None) crashed the
-    terms (TypeError)."""
-    from tests.support.facility_world import POLARIS_SCHEMA, _mep_app
-    from tests.support.handoff_calls import _export
-    from tests.test_batch_demo_findings import FACILITY_TEMPLATE
-
-    text = FACILITY_TEMPLATE.replace("min_blocks: {{ min_blocks|default(0) }}", f"min_blocks:{value}")
-    app = await _mep_app(tmp_path, monkeypatch, template=text, schema=POLARIS_SCHEMA)
-    ask = await _export(app, {"queue": "debug", "account": "hpcb", "walltime": "01:00:00", "max_blocks": 1})
-    assert ask.phase == "refused" and ask.reason == "unbounded" and "min_blocks" in (ask.notice or ""), ask
-
-
-# ---- 5. a pending canary on disk is listed and collected with the figures approved -----------------------------------
-
-async def test_5_a_restarted_server_lists_and_collects_a_canary_whose_template_no_longer_renders(tmp_path):
-    """Red on 8c61399: the restarted server re-read the figures from the template; where it no longer rendered the
-    canary (out, and able to start a billed block) dropped out of the listing and the collect fell through to a new
-    build. The figures approved are kept with it on disk, so it is listed and collected as approved."""
-    from tests.support.facility_world import _ssh_app
-    from tests.support.handoff_calls import SSH_UEC, _export, _sent, _yes
-
-    app = _ssh_app(tmp_path)
-    app.runners.pending = True
-    _ask, out = await _yes(app, SSH_UEC)
-    assert out.phase == "validating" and out.task_id, out
-    fresh = _ssh_app(tmp_path, block=app.runners.block)
-    fresh.runners = app.runners
-    fresh.runner_factory = app.runners
-    fresh.meta.template = "{% include 'site.yaml' %}\n"          # the facility's template changed meanwhile
-    again = await _export(fresh, SSH_UEC, confirm_spend=True)
-    assert again.phase == "validating" and again.task_id == out.task_id, again
-    assert out.task_id in [lv.ref.task_id for lv in handoff.live(fresh)]
-    app.runners.run_pending()
-    done = await _export(fresh, SSH_UEC)
-    assert done.phase == "exported" and done.record.validation.task_id == out.task_id, done
-    assert done.record.terms.max_blocks == out.terms.max_blocks and len(_sent(app)) == 1
 
 
 # ---- 6. capped facility text; the rendered accelerators ---------------------------------------------------------------
@@ -247,12 +186,10 @@ def test_6_facility_text_quoted_in_a_refusal_is_capped():
     assert r.reason == "template_unknown" and len(r.notice) < 800, len(r.notice)
 
 
-def test_6_the_accelerators_the_terms_say_are_the_ones_the_template_renders():
+def test_6_the_accelerators_read_are_the_ones_the_template_renders():
     """Red on 8c61399: the terms took the accelerators sent (2), where the template renders its own (4)."""
-    plan = handoff.Plan(wire={**WIRE, "available_accelerators": 2}, hb={}, access="mep", scheduler="pbs",
-                        template=_tmpl(engine="  available_accelerators: 4\n"))
-    handoff._facts(plan)
-    assert plan.facts["available_accelerators"] == 4
+    cfg = read_config(_tmpl(engine="  available_accelerators: 4\n"), {**WIRE, "available_accelerators": 2})
+    assert not isinstance(cfg, Unread) and uep_template.read(cfg, "available_accelerators", None) == 4, cfg
 
 
 # ---- 7. the facility endpoint's idle window, and the keys it renders --------------------------------------------------

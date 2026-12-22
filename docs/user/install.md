@@ -115,7 +115,7 @@ The defaults are right for almost everyone. Set a variable where hpc-bridge's se
 
 | Variable | Use |
 |---|---|
-| `HPC_BRIDGE_REACH` | `1` turns on the tools that start [batches, jobs, campaigns, endpoint handoffs and swarms](batches-jobs-envs.md) (off by default; the tools that list and end them are always there) |
+| `HPC_BRIDGE_REACH` | `1` turns on the tools that start [batches, jobs, campaigns and swarms](batches-jobs-envs.md) (off by default; the tools that list and end them are always there) |
 | `HPC_BRIDGE_SSH_USER`, `HPC_BRIDGE_SSH_KEY` | SSH login name and key when `~/.ssh/config` can't provide them |
 | `HPC_BRIDGE_CHARGE_FACTOR` | your allocation's service-unit rate per node-hour, so the spend estimate is in your allocation's billing units, for one facility: a session that also runs blocks on another facility reads node-hours (unset by default: hpc-bridge does not know your facility's rate, and the estimate is in node-hours, never 0 once a block has been seen up; set `0` for a machine that does not meter) |
 | `HPC_BRIDGE_SYNC_WAIT_S` | how long a command blocks before it becomes a background task you can poll (default `120`) |

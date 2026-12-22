@@ -1,7 +1,7 @@
 # Batch and agent-swarm execution: design
 
 > [!abstract] In one line
-> Designed 2026-10-30. Phase 1 (the durable ledger and `run_batch` / `status` / `cancel` on the session's confirmed compute block) is MERGED (#238, 2026-11-01: [[batch]], [[ledger]]; "Phase 1 as built" below) and was live-checked on Anvil's facility endpoint the same day ("Phase 1, live" below). Phase 2a (the envelope, the meter, Jobs mode, D2) is BUILT on `feat/batch-phase2a` ([[jobs]], [[meter]]; "Phase 2a as built" below), with its live cells still to run. Phase 2b (`export_handoff`, the endpoint handoff) is BUILT on `feat/batch-phase2b` ([[handoff]]; "Phase 2b as built" below), with its live cells still to run. Phase 3a (campaign pools on SSH endpoints) is BUILT on `feat/batch-phase3a` ([[pool]]; "Phase 3a as built" below) and its five live cells passed on 2026-12-01 ("Phase 3a, live" below); phase 3b (facility endpoints: drain-only campaigns, Polaris's pinned pools) is BUILT on `feat/batch-phase3b` ("Phase 3b as built" below), its two live cells still to run; phase 4 is designed, not built. **Batch row sizing** (rows sized the sbatch way, pinned, killed at their memory; one slot pool per block) is BUILT on `feat/batch-row-sizing` (2026-11-04: [[sizing]], [[batch]], [[ledger]]; "Batch row sizing" below), with its live cells still to run.
+> Designed 2026-10-30. Phase 1 (the durable ledger and `run_batch` / `status` / `cancel` on the session's confirmed compute block) is MERGED (#238, 2026-11-01: [[batch]], [[ledger]]; "Phase 1 as built" below) and was live-checked on Anvil's facility endpoint the same day ("Phase 1, live" below). Phase 2a (the envelope, the meter, Jobs mode, D2) is BUILT on `feat/batch-phase2a` ([[jobs]], [[meter]]; "Phase 2a as built" below), with its live cells still to run. Phase 2b (`export_handoff`, the endpoint handoff) was built on `feat/batch-phase2b` ("Phase 2b as built" below) and deleted in consolidation Stage 3 (loam retired). Phase 3a (campaign pools on SSH endpoints) is BUILT on `feat/batch-phase3a` ([[pool]]; "Phase 3a as built" below) and its five live cells passed on 2026-12-01 ("Phase 3a, live" below); phase 3b (facility endpoints: drain-only campaigns, Polaris's pinned pools) is BUILT on `feat/batch-phase3b` ("Phase 3b as built" below), its two live cells still to run; phase 4 is designed, not built. **Batch row sizing** (rows sized the sbatch way, pinned, killed at their memory; one slot pool per block) is BUILT on `feat/batch-row-sizing` (2026-11-04: [[sizing]], [[batch]], [[ledger]]; "Batch row sizing" below), with its live cells still to run.
 
 _Design lead's draft, 2026-10-30. Code references are to `fix/perlmutter-report` at 74fd47d. Library behaviour is from the installed `mcp` 1.30.0, `globus-compute-sdk` 4.18.0 and `globus_sdk`, plus the Globus Compute and Parsl docs (via Context7). Inputs: the three research reports (working files of the design, not kept in the repo), the adversarial review ([[Batch design review 2026-10-30]]), the vault, `HANDOFF.md`, `SKILL.md`, and loam's `hpc-deployment` skill (`develop`). No product code. **Revised the same day with the phase-0 spike results** (S1, S2, S4, S5, S7, S8 on a fake cluster and, for S7, read-only on Delta and Anvil): [[Batch spikes 2026-10-30]] holds the evidence. **Revised again on 2026-11-30** with S3 and S6, run live on Polaris: [[Batch spikes Polaris 2026-11-30]] holds that evidence; D6 was lifted where proven and D4 deferred._
 
@@ -264,6 +264,8 @@ This avoids multi-node launchers (the resource-requests decision gives interacti
 
 ## 8. Python API and the loam handoff
 
+> The handoff (`export_handoff`) was deleted in consolidation Stage 3 (loam retired). Its text below is kept as history.
+
 **Python API (phase 4).** `hpc_bridge.api.Session` builds `AppCtx` as the lifespan does (`server.lifespan`). It logs in through paste mode and writes the same journal and ledger events. In code, `confirm_spend=True` is the caller's own consent.
 
 **`hpc-bridge.handoff`, version 1** (JSON), the serialised return value of the API:
@@ -417,7 +419,9 @@ Modules [[jobs]] and [[meter]], the [[ledger]]'s `envelope`, `job` and `meter_re
 
 #### Phase 2b as built (2026-11-02, branch `feat/batch-phase2b`): the endpoint handoff
 
-Module [[handoff]]; the tool in [[The MCP tools]]. **Consumer-neutral (the user's decision before #241 merged):** hpc-bridge is an agnostic tool, and loam — §8's motivating case — is one consumer. The record names no consumer: it carries the endpoint id, the wire-ready config, the nodes and the facility, and a consumer maps those to its own settings (the worked example for loam is in [[handoff]]). Built test-first:
+> Deleted in consolidation Stage 3 (loam retired): the tool, its module and its tests are gone. The text below is kept as history.
+
+Module `handoff.py` (deleted); the tool was in [[The MCP tools]]. **Consumer-neutral (the user's decision before #241 merged):** hpc-bridge is an agnostic tool, and loam — §8's motivating case — is one consumer. The record names no consumer: it carries the endpoint id, the wire-ready config, the nodes and the facility, and a consumer maps those to its own settings (the worked example for loam was in the module's note, deleted with it). Built test-first:
 - `tests/test_handoff_phase2b.py`: red on main at a00952b, green with the build. It uses the fake `pbs_mep` template and schema, a Polaris-shaped template, and hpc-bridge's own SSH template; the canary runs under real bash with a block's environment, and a fake Slurm sits on the login node.
 - `agentic/harness/handoff_checks.py` with `test_handoff_scenarios.py`, and three scripted scenarios:
   - `handoff_polaris_shape` and `handoff_mep_min_blocks_refused` (fake `pbs_mep`);
@@ -469,7 +473,7 @@ Where §8 left a choice open, or the checkpoint (the coordinator's decisions, 20
 - **Not built:**
   - The universal graders (`_billed_start_idxs`) do not learn `export_handoff`; all three cells are scripted.
   - A handoff from a phase-3 campaign.
-- **D6 lifted where proven (2026-11-30, after S3c; `tests/test_handoff_d6_polaris.py` on the real Polaris template):** a MEP handoff with `min_blocks ≥ 1` is exported where the template fixes the UEP's idle exit, its terms counting a full walltime for each held block after the last result (fix round 1; the idle exit is the usual end) ([[handoff]]).
+- **D6 lifted where proven (2026-11-30, after S3c; `tests/test_handoff_d6_polaris.py` on the real Polaris template):** a MEP handoff with `min_blocks ≥ 1` is exported where the template fixes the UEP's idle exit, its terms counting a full walltime for each held block after the last result (fix round 1; the idle exit is the usual end) (the endpoint handoff, deleted in consolidation Stage 3).
 
 #### Batch row sizing (designed and built 2026-11-04; PR 2 on `feat/batch-row-sizing`)
 
@@ -772,7 +776,7 @@ The review's findings, each test-first (`tests/test_campaign_phase3b_r1.py`, 18 
   job is recorded (status and the drain name it). An end that cannot be read (PBS with no readable stime, Slurm with
   neither SLURM_JOB_END_TIME nor squeue) starts the row, and status says so: never a bounce forever.
 - **The idle release is read in both forms**: an inline `job_status_kwargs: {max_idletime: N}` (`handoff.readings`, so
-  the handoff too; since the 2026-12 review the template is rendered and read as YAML, [[handoff]] step 2); the engine's 120 s only where the key is truly absent. An inline 30 s had been read as 120 s and the
+  the handoff too; since the 2026-12 review the template is rendered and read as YAML, step 2 of the endpoint handoff, deleted in consolidation Stage 3); the engine's 120 s only where the key is truly absent. An inline 30 s had been read as 120 s and the
   bound understated on a minimum-charge queue.
 - **The qdel advice** carries handoff's caveat (only once nothing is queued or running: a cancel while work is queued
   gets a replacement block), says a block still pending cannot be named, and uses the campaign's own scheduler.
