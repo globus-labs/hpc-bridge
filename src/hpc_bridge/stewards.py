@@ -83,7 +83,8 @@ from typing import Any
 
 from . import batch, exchange, login, node_install, telemetry
 from .config import _parse_hhmmss
-from .context import AppCtx, _has_login_shape
+from .context import AppCtx, facility_caps, facility_meta, facility_uep
+from .facility.base import UepContract, uep_of
 from .ledger import Ledger
 from .sizing import pool_mb
 
@@ -310,8 +311,7 @@ def bind_facility(fac: Any, on: bool) -> Any:
     #383) only with stewards on — the memory exists so a steward fits beside the block's pool; off, every block, its
     terms and its facility config are byte for byte what they were (review round 2, F6). The flag is read once, at
     server start (server.STEWARDS). Returns `fac`."""
-    if hasattr(fac, "block_memory"):
-        fac.block_memory = bool(on)
+    uep_of(fac).ask_block_memory(on)
     return fac
 
 
@@ -366,8 +366,7 @@ def footprint_ok(*, whole_node: bool | None, memory_gb: float | None, cores: int
 def _node_exchange(app: AppCtx) -> str | None:
     """The registry's `node_exchange` for the bound facility (an SSH route's profile, or a facility endpoint's own):
     direct | proxy | none; None unknown (try)."""
-    v = (getattr(getattr(app.facility, "profile", None), "node_exchange", None)
-         or getattr(app.facility, "node_exchange", None))
+    v = facility_meta(app).node_exchange
     return v if v in ("direct", "proxy", "none") else None
 
 
@@ -622,7 +621,7 @@ async def rotate(app: AppCtx) -> str:
     now (`down`: the login shape is not up; `no_exchange_consent`, `token_short`: no token to write; `failed`): tried
     again at the next look. Never under app.lock; never raises."""
     eid = app.state.endpoint_id
-    if not app.stewards or not eid or not _has_login_shape(app) or not _needs_token():
+    if not app.stewards or not eid or not facility_caps(app).has_login_channel or not _needs_token():
         return "none"
     try:
         led = batch.ledger_if_any(app)
@@ -690,7 +689,7 @@ def rotate_soon(app: AppCtx, shape: str, rt: Any) -> None:
     (counterpart.write_secret: the credential and its expiry), sent only if the block is idle within ROTATE_RIDE_S of
     that answer (`_send_when_idle`) — else at its next answer. Scheduled, never awaited here. One at a time per
     endpoint."""
-    if not app.stewards or shape == "login" or _has_login_shape(app) or not _needs_token():
+    if not app.stewards or shape == "login" or facility_caps(app).has_login_channel or not _needs_token():
         return
     uec = getattr(rt, "user_endpoint_config", None) or {}
     eid, job = app.state.endpoint_id, getattr(getattr(rt, "block", None), "job", None)
@@ -917,7 +916,7 @@ def block_footprint(app: AppCtx, uec: Mapping[str, Any]) -> bool:
 
 
 def _facility_eid(app: AppCtx) -> str | None:
-    eid = app.state.endpoint_id or getattr(app.facility, "endpoint_id", None)
+    eid = app.state.endpoint_id or facility_meta(app).endpoint_id
     return str(eid) if eid else None
 
 
@@ -996,9 +995,9 @@ async def prepare_block(app: AppCtx, shape: str, uec: Mapping[str, Any], *, conf
     if rt is not None and rt.spend_confirmed and not changes:
         return None
     walltime_s = float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S)
-    if not _has_login_shape(app):   # a facility endpoint: its session block's steward is keyed per session and terms
+    if not facility_caps(app).owns_template:   # a facility endpoint: its block's steward is keyed per session and terms
         return await _prepare_facility_block(app, uec, walltime_s)
-    if not (getattr(app.facility, "fresh_ueps", False) is True and app.state.endpoint_id):
+    if not (facility_uep(app).fresh_ueps and app.state.endpoint_id):
         return None
     got = await prepare(app, "block", walltime_s=walltime_s, footprint_ok=block_footprint(app, uec))
     return Prepared(got, exchange.exchange_of(app).url if got.mailbox else None)
@@ -1107,16 +1106,16 @@ def into_facility_wire(fac: Any, wire: dict[str, Any], steward: Any, *, walltime
     worker_init — or the snippet alone, where the config carries none (a template that appends its own init after it,
     Polaris's and Crux's; a placement makes sure of that: `facility_renders`). Nothing is added where the facility's
     schema is strict and takes no worker_init (the endpoint would refuse the config)."""
-    key, strict, props = _worker_init_key(fac)
+    key, strict, props = _worker_init_key(uep_of(fac))
     if strict and key not in props:
         return wire
     return into_wire(wire, steward, own_default=None, walltime=walltime, key=key, wait=True)
 
 
-def _worker_init_key(fac: Any) -> tuple[str, bool, dict[str, Any]]:
+def _worker_init_key(uep: UepContract) -> tuple[str, bool, dict[str, Any]]:
     """(the facility's name for worker_init, whether its schema is strict, the properties it lists)."""
-    key = str((getattr(fac, "key_map", None) or {}).get("worker_init", "worker_init"))
-    raw = getattr(fac, "schema", None)
+    key = str(uep.key_map.get("worker_init", "worker_init"))
+    raw = uep.schema
     schema: dict[str, Any] = raw if isinstance(raw, dict) else {}
     props = schema.get("properties")
     return key, schema.get("additionalProperties") is False, props if isinstance(props, dict) else {}
@@ -1127,10 +1126,10 @@ def _rendered_worker_init(app: AppCtx, wire: dict[str, Any]) -> Any:
     the facility endpoint's version). Raises TemplateUnread."""
     from . import template_render, uep_template
 
-    fac = app.facility
-    cfg = template_render.render(str(getattr(fac, "template_text", "")), dict(wire),
+    uep = facility_uep(app)
+    cfg = template_render.render(str(uep.template_text if uep.template_text is not None else ""), dict(wire),
                                  runtime=template_render.client_runtime(),
-                                 endpoint_version=getattr(fac, "endpoint_version", None))
+                                 endpoint_version=uep.endpoint_version)
     return uep_template.read(cfg, "worker_init", None)
 
 
@@ -1162,16 +1161,16 @@ def facility_renders(app: AppCtx, uec: Mapping[str, Any]) -> bool:
     template not read takes none. Renders: never under app.lock."""
     from . import template_render, uep_template
 
-    fac = app.facility
-    text = getattr(fac, "template_text", None)
+    uep = facility_uep(app)
+    text = uep.template_text
     if not isinstance(text, str) or not text.strip():
         return False
-    key, strict, props = _worker_init_key(fac)
+    key, strict, props = _worker_init_key(uep)
     if strict and key not in props:
         return False
-    dispatch = getattr(fac, "dispatch_uec", None)
-    if not callable(dispatch):
+    if not uep.dispatches:
         return False
+    dispatch = uep.dispatch_uec
     bare = {k: v for k, v in uec.items() if k != KEY}
     walltime_s = _parse_hhmmss(bare.get("walltime")) or UNKNOWN_WALLTIME_S
     probe = key_of(_PROBE, facility_label(_PROBE))
@@ -1192,8 +1191,8 @@ async def _prepare_facility_block(app: AppCtx, uec: Mapping[str, Any], walltime_
     """`prepare_block` on a facility endpoint: its template read first (once, best effort, bounded), then the placement
     with the facility's rule (`facility_renders`, off the loop): the record's mailbox, or why none. No install or
     credential here: both come by the block's own lay-down task once its first worker answered (`lay_down_soon`)."""
-    load = getattr(app.facility, "load_template", None)
-    if callable(load):
+    load = facility_uep(app).load_template
+    if load is not None:
         try:
             await asyncio.wait_for(_maybe(load()), FACILITY_TEMPLATE_S)
         except Exception:  # noqa: BLE001 - not read: `not_rendered`
@@ -1373,7 +1372,7 @@ def lay_down_soon(app: AppCtx, shape: str, rt: Any) -> None:
     server._facility_drained): a task still queued would make the user endpoint start another block (A4). A block with
     no key because it was too small to build the venv (`small_install`) gets a check-only task instead
     (`_check_home_soon`)."""
-    if not app.stewards or shape == "login" or _has_login_shape(app):
+    if not app.stewards or shape == "login" or facility_caps(app).has_login_channel:
         return
     uec = getattr(rt, "user_endpoint_config", None) or {}
     if not isinstance(uec.get(KEY), Mapping):
@@ -1544,7 +1543,7 @@ def lay_down_done(app: AppCtx, eid: str | None, job: str | None) -> bool:
 def _landed_covers(app: AppCtx, cover_s: float) -> bool:
     """This process's last lay-down on the bound facility endpoint landed (the install answered), with a credential
     good for `cover_s` more seconds (its expiry unknown: taken as good; no token needed: an exchange with no auth)."""
-    eid = app.state.endpoint_id or getattr(app.facility, "endpoint_id", None)
+    eid = app.state.endpoint_id or facility_meta(app).endpoint_id
     got = local(app).landed.get(str(eid))
     if got is None:
         return False

@@ -10,7 +10,7 @@ import re
 from .. import config
 from ..catalog.entry import CatalogEntry
 from ..context import AppCtx, SeenPilots, SshLeft
-from ..facility.base import _REMOTE_FS_REFUSED, END_CHARS, ConfigStepFailed, said_lines
+from ..facility.base import _REMOTE_FS_REFUSED, END_CHARS, ConfigStepFailed, meta_of, said_lines, ssh_of
 from ..login import LoginStart, login_expired
 from ..models import ConnectFacilityResult
 from ..scheduler_ops import _END_NOW, _pilot_fates
@@ -45,12 +45,12 @@ def _first_contact_note(fac) -> str:
     """What a fresh SSH bootstrap is about to trust, in the transcript: the login `user@host` and the shell
     line (`env_setup`) that will run there. A registry entry or a `details=` used to be executed unseen
     (security review 2026-09-04, A2/C-1)."""
-    cli = getattr(fac, "cli", None)
-    target = getattr(cli, "target", None)
+    ssh = ssh_of(fac)
+    target = ssh.target
     if target is None:
         return ""
     who = f"{target.user}@{target.host}" if getattr(target, "user", None) else str(target.host)
-    env_setup = getattr(cli, "env_setup", None) or "(none)"
+    env_setup = ssh.env_setup or "(none)"
     pinned = " (host pinned by HPC_BRIDGE_SSH_HOST)" if (config.ssh_host() or "") else ""
     return f"first contact over SSH: {who}{pinned}; env_setup run there: {env_setup!r}. "
 
@@ -69,9 +69,8 @@ def _explain_provision_error(exc: BaseException, fac=None, *, host: str | None =
     # By name along the class's line, so a subclass (EndpointVenvConfigError) is one too.
     if any(c.__name__ in ("RemoteTokenStoreExists", "EndpointVenvError") for c in type(exc).__mro__):
         return raw
-    cli = getattr(fac, "cli", None)
-    target = getattr(cli, "target", None) or getattr(cli, "_target", None)
-    host = host or getattr(target, "host", None) or getattr(fac, "alias", None) or "the login host"
+    target = ssh_of(fac).target
+    host = host or getattr(target, "host", None) or meta_of(fac).alias or "the login host"
     if isinstance(exc, ConfigStepFailed):
         # ssh got through and the login node ran the step. globus-compute-endpoint's own write refused on its
         # ~/.globus_compute (a read-only or full home, a permission): the remote filesystem's, as before — the

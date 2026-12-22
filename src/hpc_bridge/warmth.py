@@ -66,10 +66,13 @@ from .context import (
     SshLeft,
     Switch,
     TaskHandle,
-    _has_login_shape,
     _idle_release_s,
     _left_state,
     _supported_shapes,
+    facility_caps,
+    facility_meta,
+    facility_ssh,
+    facility_uep,
     scheduler_of,
 )
 from .cost import (
@@ -110,6 +113,7 @@ from .runner import (
     service_failure,
     stream_broke,
 )
+from .sched_adapter import adapter_for
 from .shapes import SHAPES, shape_config
 from .state import SentCheckStore
 from .terms import block_key, block_size, block_terms, queue_word, size_key, with_default_gpus
@@ -135,7 +139,7 @@ def _seed_uec(app: AppCtx, shape: str, *, session_size: bool = True) -> dict:
     config is not the session's block: the demo of 2026-11-03 sent the session's cores_per_node with one). Builds
     nothing: connect_facility reads the next block's terms from it too."""
     defaults: dict = {}
-    ct = getattr(app.facility, "config_template", None)
+    ct = facility_uep(app).config_template
     if ct is not None:
         result = ct(app.profile)
         if isinstance(result, tuple):  # SlurmFacility -> (template_str, defaults)
@@ -145,7 +149,7 @@ def _seed_uec(app: AppCtx, shape: str, *, session_size: bool = True) -> dict:
         defaults = {}
     uec = {**defaults, **shape_config(shape)}
     # a facility MEP fits the config to ITS published schema (drops keys it rejects, pins worker versions)
-    uec = getattr(app.facility, "sanitize_uec", lambda d: d)(uec)
+    uec = facility_uep(app).sanitize_uec(uec)
     if uec.get("compute"):  # the session's partition/account/size/walltime outlive a stop, as _repoint writes them
         for key, value in app.compute_choice.items():
             if not session_size and key in resources.SIZE_KEYS:
@@ -339,7 +343,7 @@ def _carry_behind(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
         app.left_behind.append(LeftBehind(since=rt.warm_since, nodes=_block_nodes(rt, app),
                                           work=list(blk.behind_held), idle=_idle_window(app),
                                           endpoint_id=app.state.endpoint_id, job=blk.job, scheduler=scheduler_of(app),
-                                          no_stop=not _has_login_shape(app)))
+                                          no_stop=not facility_caps(app).can_cancel_blocks))
     rt.warm_since = None
 
 def _settle_left_behind(app: AppCtx) -> None:
@@ -396,7 +400,7 @@ def _work_words(app: AppCtx, work: list[EarlierWork]) -> tuple[str, str]:
 def _cancel_words(job: str | None, scheduler: str) -> str:
     """The user's own way to end a block of ours where hpc-bridge has none (a facility endpoint): its job's cancel, run
     in their own terminal on the facility."""
-    cancel, listing = ("qdel", "qstat -u $USER") if scheduler == "pbs" else ("scancel", "squeue -u $USER")
+    cancel, listing = adapter_for(scheduler).cancel, adapter_for(scheduler).user_jobs_listing
     if job:
         return f"`{cancel} {job}` in their own terminal on the facility"
     return f"`{cancel} <job>` in their own terminal on the facility (its job is not known here: `{listing}` lists it)"
@@ -415,7 +419,7 @@ def _behind_note(app: AppCtx, *, stop_refused: Callable[[], bool]) -> str | None
     if (rt is not None and rt.warm_since is not None and rt.block.behind_from is not None and rt.block.since is None
             and (work := _earlier_block_work(app, DEFAULT_SHAPE, rt))):
         what, ends = _work_words(app, work)
-        if not _has_login_shape(app):
+        if not facility_caps(app).can_cancel_blocks:
             way = (f"hpc-bridge cannot end it on a facility endpoint (a stop lets the block go, still counted): the "
                    f"user can, with {_cancel_words(rt.block.job, scheduler_of(app))}, though this figure counts it "
                    "until that work ends")
@@ -647,7 +651,7 @@ def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
         ceiling_s = _task_ceiling_s(rt.user_endpoint_config)
         sync_wait_s = max(min(SYNC_WAIT_S, ceiling_s - TASK_CEILING_MARGIN_S), 5.0)
         rt.runner = app.runner_factory(
-            eid, user_endpoint_config=getattr(app.facility, "dispatch_uec", lambda d: d)(rt.user_endpoint_config),
+            eid, user_endpoint_config=facility_uep(app).dispatch_uec(rt.user_endpoint_config),
             walltime=ceiling_s, timeout=sync_wait_s
         )
         # the block's idle window: a check sent within it of the worker's last answer measures the node, not a start
@@ -698,7 +702,7 @@ def _terminal_failure(rt: ShapeRuntime) -> bool:
 
 def _kicked_release_note(app: AppCtx) -> str:
     """What happens to a block a check started if the user declines it."""
-    return ("stop_endpoint releases it if the user declines" if _has_login_shape(app) else
+    return ("stop_endpoint releases it if the user declines" if facility_caps(app).can_cancel_blocks else
             "nothing can cancel it on this facility endpoint, so it idles out after the facility's idle window if no "
             "work is sent")
 
@@ -924,7 +928,7 @@ def _bill_end(since: float, wall: float) -> float:
 def _idle_window(app: AppCtx) -> int | None:
     """The idle-release window the clock may presume from: None when it is unknown, or when the facility holds its
     block warm (local dev's min_blocks=1) and nothing idle-releases."""
-    keeps = getattr(app.facility, "keeps_block_warm", None)
+    keeps = facility_uep(app).keeps_block_warm
     if keeps is not None and keeps(app.profile):
         return None
     return _idle_release_s(app)
@@ -1241,7 +1245,7 @@ def _template_reads(app: AppCtx) -> None:
 async def warm_template_reads(app: AppCtx) -> None:
     """Render `_template_reads` off the event loop, so the reads on the loop that follow (the meter, the terms) find it
     kept. Nothing for a facility whose template is hpc-bridge's own."""
-    if callable(getattr(app.facility, "idle_release_s", None)):
+    if facility_uep(app).idle_release_s is not None:
         await asyncio.to_thread(_template_reads, app)
 
 
@@ -1294,7 +1298,7 @@ async def _provision(
         # so it read "allocating nodes…" for five minutes. Every channel carries the flag (an SSH facility in its
         # profile), and the account read is the one the block would be charged to: this session's choice or the
         # facility's configured default (the startup pin's), both in the shape's config.
-        if getattr(app.facility, "account_required", False) and not rt.user_endpoint_config.get("account"):
+        if facility_meta(app).account_required and not rt.user_endpoint_config.get("account"):
             return "needs_account"  # spend stays unconfirmed: the re-call with account= re-gates cleanly
         if earlier.must_ask(app, rt):
             # a block an EARLIER server left bills on this endpoint, this yes would not reuse it, and no spend question
@@ -1329,7 +1333,7 @@ async def _provision(
     unbound = app.state.endpoint_id is None   # this call finds or starts the endpoint (below)
     stamped = False   # a bootstrap below stamps its own fresh start at once
     if app.state.endpoint_id is None:
-        bootstrap = getattr(app.facility, "bootstrap", None)
+        bootstrap = facility_ssh(app).bootstrap
         if bootstrap is not None:
             # A bootstrap may copy the stored login to the login node: never one Globus refuses to renew (a startup
             # pin or a call after a teardown reaches here without connect's gate). Forced, so a refresh token revoked
@@ -1355,7 +1359,7 @@ async def _provision(
             app.check_learning.pop(app.state.endpoint_id, None)
         # Before the first runner for this endpoint exists: learn the worker_init the endpoint was configured with, so
         # its tasks carry that one (an SSH facility; once per endpoint id). Every path to an endpoint id passes here.
-        adopt = getattr(app.facility, "adopt_endpoint", None)
+        adopt = facility_uep(app).adopt_endpoint
         if app.state.endpoint_id and inspect.iscoroutinefunction(adopt):
             await adopt(app.state.endpoint_id)
         if new_request and earlier.unread(app, app.state.endpoint_id):
@@ -1516,7 +1520,7 @@ async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: B
         # a repair waiting on the user's login is tried again whatever this check met (c08: the call after the user
         # opened the connection met a TRANSIENT conflict, and the repair, keyed on the import failure alone, waited on)
         cause = app.env_repair_handoff[eid][2]
-    repair = getattr(app.facility, "repair_endpoint_env", None)
+    repair = facility_ssh(app).repair_endpoint_env
     if eid is None:
         return block
     task = app.env_repair_tasks.get(eid)   # one a cancelled call left running: read here
@@ -1662,7 +1666,7 @@ def _repair_handoff(app: AppCtx, shape: str, eid: str, cause: str, said: str) ->
     True when it was handed off (kept in `AppCtx.env_repair_handoff`; the repair is tried again on the next check)."""
     from .facility.remote import is_interactive_auth_failure, key_accepted_second_factor_pending, offers_one_time_code
 
-    target = getattr(getattr(app.facility, "cli", None), "target", None)
+    target = facility_ssh(app).target
     if target is None or not getattr(target, "control_dir", None) or not (
             key_accepted_second_factor_pending(said) or is_interactive_auth_failure(255, said)):
         return False
@@ -1695,7 +1699,7 @@ def _stale_size(app: AppCtx, rt: ShapeRuntime) -> str | None:
     validation refuses such a call up front once the template is known (terms.size_refusal); this is the one path
     that learns it only at the bring-up — a size asked of a startup pin before its bootstrap reused an older
     endpoint."""
-    if not rt.user_endpoint_config.get("compute") or getattr(app.facility, "takes_resources", None) is not False:
+    if not rt.user_endpoint_config.get("compute") or facility_uep(app).takes_resources is not False:
         return None
     asked = resources.needs_new_template(app.compute_choice)
     if not asked:
@@ -1942,7 +1946,8 @@ def _retire_runner(app: AppCtx, rt: ShapeRuntime) -> None:
     if eid is not None and getattr(runner, "learns_wait", False) is True and callable(getattr(runner, "learnt", None)):
         wait, proof = runner.learnt()   # the next login runner on this endpoint starts from it (#379)
         app.check_learning[eid] = LoginLearning(wait, proof, _login_key(runner))
-    if _billable(rt) and eid is not None and _has_login_shape(app):  # (a facility endpoint's stop never looks)
+    # (a facility endpoint's stop never looks)
+    if _billable(rt) and eid is not None and facility_caps(app).can_cancel_blocks:
         sent: list[tuple[Any, Any, float]] = getattr(runner, "sent_checks", list)()
         if sent:
             _keep_checks(app, eid, [SentCheck(future=f, client=client, terms=_runner_terms(runner, rt),
@@ -1978,7 +1983,7 @@ def _persist_checks(app: AppCtx, eid: str) -> None:
     resolved), so another process's rows on the same endpoint are kept. Written when that changed, or when the last
     write failed (said on stderr, and tried again on the next change). Only for an SSH endpoint: a facility endpoint's
     stop never looks. Callers hold app.lock."""
-    if not _has_login_shape(app):
+    if not facility_caps(app).can_cancel_blocks:
         return
     rt = app.shapes.get(DEFAULT_SHAPE)
     current = _current_checks(app, rt) if getattr(getattr(rt, "runner", None), "endpoint_id", None) == eid else []
@@ -2188,7 +2193,7 @@ def _note_checks_sent(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     evidence, the current runner's included, to disk — a server that restarts before this runner is retired must still
     see it — and watch for its task id. Callers hold app.lock."""
     eid = app.state.endpoint_id
-    if eid is not None and shape == DEFAULT_SHAPE and _has_login_shape(app):
+    if eid is not None and shape == DEFAULT_SHAPE and facility_caps(app).can_cancel_blocks:
         _persist_checks(app, eid)
         _watch_ids(app, eid)
 
@@ -2197,7 +2202,7 @@ def _note_command_sent(app: AppCtx, shape: str, rt: ShapeRuntime, fut: Any, clie
     still sees it (its stop then asks the service, and refuses while it is running). Only for a billed shape on an SSH
     endpoint."""
     eid = app.state.endpoint_id
-    if eid is None or shape != DEFAULT_SHAPE or not _billable(rt) or not _has_login_shape(app):
+    if eid is None or shape != DEFAULT_SHAPE or not _billable(rt) or not facility_caps(app).can_cancel_blocks:
         return
     at = time.time()
     app.commands_sent.setdefault(eid, []).append(
@@ -2376,7 +2381,8 @@ def _keep_lost_command(app: AppCtx, shape: str, rt: ShapeRuntime | None, fut: An
     (`AppCtx.resolved_checks`: review round 7, N1 — a poll after the stop that found it kept it again). Only for a
     billed shape on an SSH endpoint. Callers hold app.lock."""
     eid = app.state.endpoint_id
-    if eid is None or rt is None or not _billable(rt) or not _has_login_shape(app) or shape != DEFAULT_SHAPE:
+    if (eid is None or rt is None or not _billable(rt) or not facility_caps(app).can_cancel_blocks
+            or shape != DEFAULT_SHAPE):
         return
     if not _lives_on(fut) or str(fut.task_id) in app.resolved_checks:
         return
@@ -2578,14 +2584,14 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     abandon it). `stewards.facility_send_key` is the one answer to which key that is; must_ask reads it too."""
     from . import stewards
 
-    if not _has_login_shape(app):
+    if not facility_caps(app).owns_template:
         if _billable(rt) and rt.user_endpoint_config.get("compute"):
             before = rt.user_endpoint_config.get(stewards.KEY)
             stewards.use_facility_block(app, shape, rt)
             if rt.user_endpoint_config.get(stewards.KEY) != before:
                 rt.runner_stale = True
         return
-    if not (getattr(app.facility, "fresh_ueps", False) is True and _billable(rt)):
+    if not (facility_uep(app).fresh_ueps and _billable(rt)):
         return
     if rt.block.since is not None or rt.inflight or _live_task_handles(app, shape):
         return
@@ -2769,7 +2775,7 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     confirmed = _billable(rt) and rt.spend_confirmed
     sized = any(k in resources.SIZE_KEYS for k in updates)
     timed = "walltime" in updates
-    if _has_login_shape(app):  # an SSH endpoint: a block idles out — banked to that latest end, not named
+    if facility_caps(app).can_cancel_blocks:  # an SSH endpoint: a block idles out — banked to its latest end, unnamed
         _leave_block(app, shape, rt, how="switch", remember=False)
     elif (left := _leave_switched(app, shape, rt)) is not None:  # a facility endpoint: it bills on, and is named
         rt.switch.left = left
@@ -2789,7 +2795,7 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     # old runner is retired NOW, before the terms change, and the endpoint keeps its checks (`_retire_runner`) — with
     # the old terms and the pilot that died there, if one did — so a stop still sees, cancels and names them. (A switch
     # is refused while our work is on the block, so no task of ours is cut off by it.)
-    if _has_login_shape(app):
+    if facility_caps(app).can_cancel_blocks:
         _retire_runner(app, rt)
         rt.runner = None
     _bank_warm_interval(rt, app)  # (a no-op once the block was left)

@@ -153,6 +153,12 @@ class MEPFacility:
         # stewards on — the binding sets it from the server's flag (stewards.bind_facility).
         self.block_memory = False
 
+    @property
+    def user_opts(self) -> dict:
+        """The compute config's defaults from the catalog entry (`base.UepContract.user_opts`): what a block gets for a
+        key the config leaves out."""
+        return self._user_opts
+
     def block_size(self, uec: dict) -> Any:
         """What a block of the compute config `uec` holds here, read from what this facility RECEIVES (`dispatch_uec`,
         its key_map undone) as its template renders it (`_rendered_size`): a slice only where the template renders

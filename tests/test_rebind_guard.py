@@ -703,11 +703,11 @@ async def test_a_yes_held_off_then_terms_stated_by_the_connect_counts_on_b(slurm
 async def test_a_held_off_yes_is_asked_again_on_the_facilitys_other_route(slurm, monkeypatch, same_route):  # noqa: F811
     """F3: the route is part of the comparison, as #376's same_facility: the yes counts on the facility and route it
     was for, and is asked again on the other route."""
-    from hpc_bridge.context import _has_login_shape, facility_key
+    from hpc_bridge.context import facility_caps, facility_key
 
     await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 400})
     app = slurm.app
-    route = _has_login_shape(app) if same_route else not _has_login_shape(app)
+    route = facility_caps(app).personal_route if same_route else not facility_caps(app).personal_route
     app.yes_for[""] = (facility_key(app), route)
     out = await server._ensure_endpoint_up(app, "compute", confirm_spend=True, partition="main", walltime="01:00:00")
     assert ("for another facility" in (out.notice or "")) is not same_route, out

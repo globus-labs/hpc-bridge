@@ -168,7 +168,7 @@ def test_block_words_name_the_login_node_the_endpoint_set_up_and_a_browser_sign_
 
 def test_a_facility_endpoint_has_no_login_node_to_name(monkeypatch):
     app, _rt = _warm()
-    monkeypatch.setattr(server, "_has_login_shape", lambda a: False)
+    monkeypatch.setattr(app.facility, "supported_shapes", ("compute",), raising=False)   # a facility endpoint
     assert server._block_words(app, "login", 30.0) is None
 
 

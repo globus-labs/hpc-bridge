@@ -31,7 +31,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from .context import AppCtx
+from .context import AppCtx, facility_meta
 
 COUNTERPART_DIR = ".hpc-bridge/counterpart"   # in the facility home
 ACADEMY = "academy-py==1.0.0"
@@ -83,8 +83,7 @@ def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
     `Planned/Node telemetry.md`). A setting of the facility home, as the node it samples is shared: never a job's or a
     block's, so no job script and no block's config changes with it. Off, the file is what it was."""
     cfg: dict[str, Any] = {"exchange": exchange_url}
-    if (proxy := getattr(getattr(app.facility, "profile", None), "node_proxy", None)
-            or getattr(app.facility, "node_proxy", None)):   # (a facility endpoint's: its catalog entry's own)
+    if proxy := facility_meta(app).node_proxy:   # (the profile's, else a facility endpoint's: its catalog entry's own)
         cfg["proxy"] = str(proxy)
     if getattr(app, "stewards", False) and getattr(app, "telemetry", False):
         cfg["telemetry_s"] = TELEMETRY_S

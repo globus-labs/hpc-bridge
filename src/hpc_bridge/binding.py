@@ -36,9 +36,10 @@ from .catalog.entry import (
 )
 from .config import _env_endpoint_id, _require_env
 from .endpoint import EndpointCLI
-from .facility.base import Facility
+from .facility.base import Facility, meta_of
 from .facility.local import LocalFacility
 from .models import DefaultSource, FacilityDetails, TermsOrigin, validate_host
+from .sched_adapter import adapter_for
 from .state import FacilityStore
 
 # The facility_key of an entry built from a user's own details (`_entry_from_details`): a bring-your-own facility.
@@ -369,7 +370,7 @@ def _resolve_scratch_root(facility) -> str:
     the exact bug a bound facility's scratch is meant to avoid. A `~/`/`$HOME/` root is instead
     expanded on the WORKER by `Session.quoted_state_dir()`, which is also what lets a multi-user
     endpoint (whose local username we can't know client-side) use a `$HOME`-relative scratch."""
-    root = config.scratch() or getattr(facility, "scratch_root", None) or "~/.hpc-bridge"
+    root = config.scratch() or meta_of(facility).scratch_root or "~/.hpc-bridge"
     return os.path.expanduser(root) if isinstance(facility, LocalFacility) else root
 
 def _make_search_client(_app_factory=None):
@@ -479,7 +480,8 @@ def _select_words(line: str, scheduler: str | None) -> str:
     as a line of their own (`select_advice`). On any other scheduler (sbatch translates a #PBS line): an #SBATCH
     directive — select_options is PBS only."""
     adv = select_advice(line)
-    if scheduler != "pbs":  # the GPUs the line names, whatever select_advice makes of it (two chunks, a walltime too)
+    # the GPUs the line names, whatever select_advice makes of it (two chunks, a walltime too)
+    if not adapter_for(scheduler).has_select:
         gpus = re.search(r"(?<![\w])ngpus=(\d+)", line, re.I)
         return ("take it out — on Slurm a chunk's GPUs are ensure_endpoint_up(gpus="
                 f"{gpus.group(1) if gpus else '<n>'}) and its cores and memory cores=/memory_gb= (select_options is "
@@ -512,7 +514,7 @@ def _terms_refusal(line: str, was: str | None, scheduler: str | None = None) -> 
         return (head + "; #SBATCH -A/--account/-p/--partition, #PBS -A/-q): take it out — give the partition as "
                 "details' `partition` and the account to ensure_endpoint_up(account=…), so the spend question names "
                 "what the block charges")
-    if kind == "select" and scheduler != "pbs":
+    if kind == "select" and not adapter_for(scheduler).has_select:
         return (head + "): sbatch reads a #PBS line as its own, and a select there would size the block behind "
                 f"hpc-bridge's node count — {_select_words(line, scheduler)}")
     if kind == "select":
@@ -551,7 +553,7 @@ def _directive_details(details: FacilityDetails) -> tuple[FacilityDetails, list[
     — read AFTER the prefix, so "-A x" is the directive it becomes (`TermsDirectiveError`). `select_options` (PBS) must
     be chunk resources only (`select_options_problem`)."""
     if details.select_options is not None:
-        if details.scheduler != "pbs":
+        if not adapter_for(details.scheduler).has_select:
             raise SchedulerOptionsError("select_options is PBS only: on Slurm a block's GPUs, cores and memory are "
                                         "ensure_endpoint_up(gpus=…, cores=…, memory_gb=…)")
         if why := select_options_problem(details.select_options):
@@ -591,7 +593,7 @@ def _accepted_details(details: FacilityDetails) -> tuple[FacilityDetails, list[s
             dropped.append(f"{other[0][:120]!r} (not a directive of this scheduler)")
         elif written and (line := scheduler_terms_directive(written)):
             kind = scheduler_terms_kind(line) or "account"
-            adv = select_advice(line) if kind == "select" and details.scheduler == "pbs" else None
+            adv = select_advice(line) if kind == "select" and adapter_for(details.scheduler).has_select else None
             if adv is not None:
                 offered = []
                 if adv.options and details.select_options is None and "select_options" not in update:

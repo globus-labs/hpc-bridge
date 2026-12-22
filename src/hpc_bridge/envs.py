@@ -991,9 +991,9 @@ class _Known:
 
 def access_of(app: AppCtx) -> str:
     """ssh — an endpoint hpc-bridge stood up (it has a login node to build on) — or mep, a facility's endpoint."""
-    from .context import _has_login_shape
+    from .context import facility_caps
 
-    return "ssh" if _has_login_shape(app) else "mep"
+    return "ssh" if facility_caps(app).has_login_channel else "mep"
 
 
 def _known(app: AppCtx, spec: EnvSpec) -> _Known:
@@ -1044,11 +1044,12 @@ def _runner(app: AppCtx) -> Any:
     if eid is None:
         raise RuntimeError("no endpoint is up yet to build on")
     from . import warmth
+    from .context import facility_uep
 
     # ONE worker, as before the login shape took two (review round 1 of #386, W2): a build is one task at a time, and
     # this config is then the one an endpoint stood up earlier already runs a build user endpoint for — no second one
     uec = {**warmth._seed_uec(app, "login"), BUILD_UEC_KEY: True, "max_workers_per_node": 1}
-    uec = getattr(app.facility, "dispatch_uec", lambda d: d)(uec)
+    uec = facility_uep(app).dispatch_uec(uec)
     want = (str(eid), json.dumps(uec, sort_keys=True, default=str))
     if app.env_runner is not None and app.env_runner_key == want:
         return app.env_runner

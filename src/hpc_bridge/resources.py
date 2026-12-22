@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from .models import PartitionShape
+from .sched_adapter import adapter_for
 
 # The runtime config's keys for a block's size (hpc-bridge's names; parsl's for Slurm); nodes_per_block was always
 # there.
@@ -555,7 +556,8 @@ def _sized(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: Cha
     whole = uec.get(WHOLE)
     if channel == "other":
         return Size(nodes=nodes)
-    opts = options_size(uec.get("scheduler_options"), uec.get("select_options") if scheduler == "pbs" else None)
+    opts = options_size(uec.get("scheduler_options"),
+                        uec.get("select_options") if adapter_for(scheduler).has_select else None)
     gpus = _int(uec.get(GPUS)) or opts.gpus
     kind = shape.kind if shape is not None else None
     if whole is True or kind == "whole_node" or opts.whole:
@@ -975,7 +977,7 @@ NODE_HOURS = "node-hours"
 def node_hours(shape: PartitionShape | None, scheduler: str) -> bool:
     """Whether a queue is counted in node-hours: a PBS queue that states no charge weights (ALCF's allocations are
     node-hours, and its cores would be a made-up rate: 208 a node-hour on Aurora)."""
-    return scheduler == "pbs" and not (shape is not None and shape.billing)
+    return not adapter_for(scheduler).states_billing and not (shape is not None and shape.billing)
 
 
 def rate_of(size: Size, shape: PartitionShape | None, scheduler: str) -> tuple[float, str, str] | None:

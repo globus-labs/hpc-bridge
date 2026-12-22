@@ -1272,18 +1272,19 @@ def _session_values(app: AppCtx, known: Known) -> None:
         known.hosts.add(resume.group(2) or "")
         if not _public(resume.group(2) or ""):
             known.facilities.add(resume.group(1))
+    from .facility.base import meta_of, ssh_of, uep_of
+
     fac = app.facility
-    target = getattr(getattr(fac, "cli", None), "target", None)
+    ssh = ssh_of(fac)
+    target = ssh.target
     if target is not None:
         known.users.add(_text(getattr(target, "user", None)))
         for attr in ("host", "ssh_alias", "host_key_alias", "ssh_hostname"):
             known.hosts.add(_text(getattr(target, attr, None)))
-    known.hosts.add(_text(getattr(getattr(fac, "cli", None), "login_node", None)))   # the node its manager runs on
-    known.hosts.add(_text(getattr(fac, "alias", None)))
-    known.accounts.add(_text(getattr(getattr(fac, "profile", None), "account", None)))
-    opts = getattr(fac, "_user_opts", None)   # a facility endpoint's template defaults (facility.mep)
-    if isinstance(opts, dict):
-        known.accounts.add(_text(opts.get("account")))
+    known.hosts.add(_text(ssh.login_node))   # the node its manager runs on
+    known.hosts.add(_text(meta_of(fac).alias))
+    known.accounts.add(_text(ssh.account))
+    known.accounts.add(_text(uep_of(fac).user_opts.get("account")))   # a facility endpoint's template defaults
     known.accounts.add(_text(app.compute_choice.get("account")))
     for rt in list(app.shapes.values()):
         known.accounts.add(_text(rt.user_endpoint_config.get("account")))

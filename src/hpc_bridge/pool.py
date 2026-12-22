@@ -42,11 +42,11 @@ import sys
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, assert_never
 
 from . import batch, jobs, meter, resources, row_engine, session_shell, stewards, warmth
 from .config import _parse_hhmmss
-from .context import AppCtx, _has_login_shape, _no_facility_bound, scheduler_of
+from .context import AppCtx, _no_facility_bound, facility_caps, facility_meta, facility_uep, sched_of, scheduler_of
 from .facility.remote import BLOCK_MAX, BLOCK_REQUEST_LOG, block_number
 from .jobs import fig, iso_utc
 from .ledger import (
@@ -76,6 +76,7 @@ from .models import (
     EnvelopeRequest,
 )
 from .notices.phrases import _skipped_end, more_cpus_clause, personal_route_pointer
+from .sched_adapter import adapter_for
 from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
 from .terms import billing_cost, block_size, cost_line, cost_words, gpu_line_refusal, queue_word, with_default_gpus
 
@@ -250,7 +251,7 @@ def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float
     walltime), horizon + after × walltime + n × minimum), n = ⌈horizon ÷ life⌉ + after, which it replaces.)"""
     hours = max(0.0, float(horizon_s)) / 3600
     if after is None:   # a facility endpoint's blocks never carry --deadline: two there (the caller says so)
-        after = 2 if scheduler == "pbs" else 1
+        after = adapter_for(scheduler).pool_overrun_blocks
     factor = slot_factor(shortest_life_s(idle_s, drain_s, walltime_s), min_charge_h)
     return float(max_blocks) * float(rate) * (hours * factor + after * resources.billed_hours(walltime_s,
                                                                                               min_charge_h))
@@ -318,15 +319,20 @@ def listing_cmd(scheduler: str, eid: str, token: Any) -> str:
     could not be read; `HPCB_POOL_NOUEP` when no user endpoint of it was ever started)."""
     n = _checked(eid, token)
     m = shlex.quote(f"uep.{eid}")
-    if scheduler == "pbs":
-        query = "qstat -f"
-        prog = ('BEGIN{RS="Job Id: "; k=split(x,X," ")} index($0,m){h=0; for(i=1;i<=k;i++) '
-                'if(index($0, X[i] "/")) h=1; if(h) print $1}')
-        pick = f"sed ':a;N;$!ba;s/\\n\\t//g' | awk -v m={m} -v x=\"$x\" {shlex.quote(prog)}"
-    else:
-        query = 'squeue -u "$USER" -h -O "JobID:30,StdOut:1024"'
-        prog = 'BEGIN{k=split(x,X," ")} index($0,m){h=0; for(i=1;i<=k;i++) if(index($0, X[i] "/")) h=1; if(h) print $1}'
-        pick = f"awk -v m={m} -v x=\"$x\" {shlex.quote(prog)}"
+    ad = adapter_for(scheduler)
+    match ad.name:
+        case "pbs":
+            query = "qstat -f"
+            prog = ('BEGIN{RS="Job Id: "; k=split(x,X," ")} index($0,m){h=0; for(i=1;i<=k;i++) '
+                    'if(index($0, X[i] "/")) h=1; if(h) print $1}')
+            pick = f"sed ':a;N;$!ba;s/\\n\\t//g' | awk -v m={m} -v x=\"$x\" {shlex.quote(prog)}"
+        case "slurm":
+            query = 'squeue -u "$USER" -h -O "JobID:30,StdOut:1024"'
+            prog = ('BEGIN{k=split(x,X," ")} index($0,m){h=0; for(i=1;i<=k;i++) if(index($0, X[i] "/")) h=1; '
+                    'if(h) print $1}')
+            pick = f"awk -v m={m} -v x=\"$x\" {shlex.quote(prog)}"
+        case _:
+            assert_never(ad.name)
     core = shlex.quote(f"========== Core Endpoint begins: {eid}")
     js = shlex.quote(f'"endpoint_id": "{eid}"')
     return ('pl=$(ps -ww -U "$(id -u)" -o args= 2>/dev/null); '
@@ -803,12 +809,12 @@ def _size_refusal(app: AppCtx, spec: PoolSpec, uec: dict[str, Any]) -> None:
     `wholenode` was accepted, and the 8 dropped at the wire). `gpus` is a size on hpc-bridge's own SSH template only
     (its `--gpus-per-node`); on a facility endpoint it pins workers, and `_facility_plan` checks it against the node's
     GPUs. Raises PoolRefusal."""
-    ssh = _has_login_shape(app)
+    ssh = facility_caps(app).owns_template
     words = ("cores", "memory_gb", "whole_node", "gpus") if ssh else ("cores", "memory_gb", "whole_node")
     named = {resources.ARG_KEYS[w] for w in words if getattr(spec, w) is not None}
     if not named:
         return
-    parts = getattr(app.facility, "partitions", None) or ()
+    parts = facility_meta(app).partitions
     why = resources.refusal(uec, resources.shape_of(parts, uec.get("partition")), named=named, word=queue_word(app),
                             partitions=parts, channel="ssh" if ssh else "mep")
     if why is not None:
@@ -864,7 +870,7 @@ class _Plan:
 def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) -> _Plan:
     """The pool's config and terms: the block's size and rate as the facility gives them, the idle release raised to a
     queue's minimum charge, the worst case to `deadline`. A facility endpoint's: `_facility_plan`."""
-    if not _has_login_shape(app):
+    if not facility_caps(app).owns_template:
         return _facility_plan(app, spec, deadline, backstop)
     probe = _pool_uec(app, spec, workers=None, idle_s=POOL_IDLE_S)
     _size_refusal(app, spec, probe)
@@ -884,7 +890,7 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
     worst = worst_case(max_blocks=spec.max_blocks, rate=float(rate), walltime_s=spec.walltime_s, idle_s=idle,
                        min_charge_h=min_h, horizon_s=horizon, drain_s=spec.drain_period_s, scheduler=sched)
     worst = jobs._up(worst, 2)
-    after = "two more (PBS has no --deadline)" if sched == "pbs" else "one more"
+    after = "one more" if adapter_for(sched).has_deadline else "two more (PBS has no --deadline)"
     life = shortest_life_s(idle, spec.drain_period_s, spec.walltime_s)
     charged, last = slot_words(life, min_h, spec.walltime)
     basis = (f"{spec.max_blocks} block slot(s) × {fig(float(rate))} {unit}/h, each slot's blocks back to back: "
@@ -900,11 +906,12 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
         memory_gb=size.memory_gb, gpus_per_node=size.gpus, workers_per_node=workers, walltime=spec.walltime,
         task_walltime_s=spec.task_walltime_s, drain_period_s=spec.drain_period_s, max_idletime_s=idle, rate=float(rate),
         unit=unit, min_charge_h=min_h, worst_case=worst, basis=basis, deadline=iso_utc(deadline) or "",
-        binds=jobs.BINDS + (" Every pool block carries the deadline (Slurm --deadline)." if sched != "pbs" else
+        binds=jobs.BINDS + (" Every pool block carries the deadline (Slurm --deadline)."
+                            if adapter_for(sched).has_deadline else
                             " PBS has no --deadline: a pool block's own walltime is its end."),
         site_backstop=backstop or "none", max_charge=line.max_charge, charge_unit=line.charge_unit,
         charge_basis=line.charge_basis)
-    shown = getattr(app.facility, "dispatch_uec", lambda d: d)(dict(uec))
+    shown = facility_uep(app).dispatch_uec(dict(uec))
     return _Plan(spec, uec, terms, float(rate), min_h, idle, workers, account, partition, deadline, unit=unit,
                  shown=shown)
 
@@ -961,8 +968,8 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
     (stewards.KEY), which the facility's dispatch_uec turns into the first line of worker_init."""
     from . import template_render, uep_template
 
-    fac = app.facility
-    text = getattr(fac, "template_text", None)
+    uep = facility_uep(app)
+    text = uep.template_text
     if not isinstance(text, str) or not text.strip():
         raise PoolRefusal(_MEP_UNREAD, reason="mep")
     try:
@@ -970,13 +977,13 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
     except template_render.TemplateUnread as e:
         raise PoolRefusal(f"this facility endpoint's template cannot be read — {e} — so what a pool there would render "
                           "is not known; use run_batch on the session's block", reason="mep") from None
-    raw_schema = getattr(fac, "schema", None)
+    raw_schema = uep.schema
     schema: dict[str, Any] = raw_schema if isinstance(raw_schema, dict) else {}
     raw_props = schema.get("properties")
     props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else {}
     strict = schema.get("additionalProperties") is False
-    kmap = dict(getattr(fac, "key_map", None) or {})
-    sched = str(getattr(fac, "scheduler", None) or "slurm")
+    kmap = dict(uep.key_map)
+    sched = scheduler_of(app)
 
     def wk(k: str) -> str:
         return str(kmap.get(k, k))
@@ -989,7 +996,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
 
     # the size words: only where the facility's own template takes them (`gpus` is the pin, below)
     for word, key in (("cores", resources.CORES), ("memory_gb", resources.MEM), ("whole_node", resources.WHOLE)):
-        if getattr(spec, word) is not None and not getattr(fac, "takes_size_key", lambda _k: False)(key):
+        if getattr(spec, word) is not None and not (uep.takes_size_key is not None and uep.takes_size_key(key)):
             raise not_rendered(key, f"the facility's endpoint sets the block size — leave {word}= out")
     rt = warmth._seed_uec(app, "compute", session_size=False)   # the facility's compute defaults, fitted to its schema
     for k in (*resources.SIZE_KEYS, resources.WORKERS, "hpcb_block", "hpcb_pool", "max_idletime", "drain_period",
@@ -1013,7 +1020,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
         rt["max_idletime"] = round(max(float(spec.max_idletime), float(min_charge_h or 0.0) * 3600))
     elif min_charge_h and renders("max_idletime"):   # never below the queue's minimum charge (§7)
         held = uep_template.unsent_value(text, "max_idletime", runtime=template_render.client_runtime(),
-                                         endpoint_version=getattr(fac, "endpoint_version", None))
+                                         endpoint_version=uep.endpoint_version)
         if not isinstance(held, int | float) or held < min_charge_h * 3600:
             rt["max_idletime"] = math.ceil(min_charge_h * 3600)
     if spec.gpus:   # a pinned pool: one worker per GPU, each its own device (parsl's available_accelerators; A9)
@@ -1046,7 +1053,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
                           "run_batch on the session's block", reason="not_rendered")
     if steward is not None:
         stewards.set_key(rt, steward)
-    wire = dict(getattr(fac, "dispatch_uec", lambda d: d)(dict(rt)))
+    wire = dict(uep.dispatch_uec(dict(rt)))
     for k in list(wire):   # not rendered: not sent — the template's own value stands (read below)
         if k in ("compute", "interface") or (k != "hpcb_pool" and not template_render.renders(text, k)):
             wire.pop(k)   # (compute, interface: hpc-bridge's own markers, never a facility template's keys)
@@ -1063,7 +1070,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
         raise PoolRefusal(f"the facility's schema requires {missing_keys}", reason="schema")
     try:   # submitted by hpc-bridge: rendered with the runtime its SDK sends, as the endpoint's version passes it
         cfg = template_render.render(text, wire, runtime=template_render.client_runtime(),
-                                     endpoint_version=getattr(fac, "endpoint_version", None))
+                                     endpoint_version=uep.endpoint_version)
     except template_render.TemplateUnread as e:
         if e.name is not None:
             raise PoolRefusal(f"this facility's template cannot be read here — {e} — so what a pool there would "
@@ -1094,7 +1101,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
             raise unread(key)
         if got != want:
             raise fixed(key, got, want, fix)
-    wall = uep_template.walltime_of(cfg, sched, "00:20:00" if sched == "pbs" else "00:10:00")
+    wall = uep_template.walltime_of(cfg, sched, adapter_for(sched).default_block_walltime)
     if not isinstance(wall, str) or not _parse_hhmmss(wall):
         raise unread("walltime")
     if float(_parse_hhmmss(wall)) != spec.walltime_s:
@@ -1127,10 +1134,10 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
     facility's blocks); the idle release as the usual end, the walltime as the sure one (#258, S6)."""
     from . import uep_template
 
-    fac = app.facility
+    parts = facility_meta(app).partitions
     seed = warmth._seed_uec(app, "compute", session_size=False)
     partition = spec.partition or seed.get("partition")
-    shape = resources.shape_of(getattr(fac, "partitions", None), partition)
+    shape = resources.shape_of(parts, partition)
     if (why := gpu_line_refusal(app, seed, shape)) is not None:   # the entry's own GPU line, on a GPU-less partition
         raise PoolRefusal(why)
     min_h = shape.min_charge_h if shape is not None else None
@@ -1332,7 +1339,7 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
             return _refused("invalid", "Refused, nothing was resumed: exclude_jobs goes with a new campaign's open, "
                                        "not a resume (campaign_id), which counts nothing new")
         return await _resume(app, campaign_id, confirm_spend=confirm_spend, agent_id=agent_id)
-    facility = not _has_login_shape(app)   # a facility endpoint: drain-only, shaped by its template (phase 3b)
+    facility = facility_caps(app).facility_endpoint   # a facility endpoint: drain-only, shaped by its template (3b)
     eid = app.state.endpoint_id
     if eid is None:
         return _refused("no_facility", "No endpoint is up: connect_facility first. Nothing was opened.")
@@ -1340,20 +1347,20 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
         spec = parse_pool(pool)
     except PoolRefusal as exc:
         return _refused(exc.reason, f"Refused, nothing was opened: {exc}")
-    load = getattr(app.facility, "load_template", None)
-    if facility and getattr(app.facility, "template_text", None) is None and callable(load):
+    load = facility_uep(app).load_template
+    if facility and facility_uep(app).template_text is None and load is not None:
         try:   # the template not read yet: read before anything is offered
             await load()
         except Exception:  # noqa: BLE001 - not read: fit_facility_pool refuses by name (mep)
             pass
-    takes = True if facility else getattr(app.facility, "takes_pools", None)
-    adopt = getattr(app.facility, "adopt_endpoint", None)
-    if takes is None and callable(adopt):   # the template not read yet: read before anything is offered
+    takes = True if facility else facility_uep(app).takes_pools
+    adopt = facility_uep(app).adopt_endpoint
+    if takes is None and adopt is not None:   # the template not read yet: read before anything is offered
         try:
             await adopt(eid)
         except Exception:  # noqa: BLE001 - not read: said below
             pass
-        takes = getattr(app.facility, "takes_pools", None)
+        takes = facility_uep(app).takes_pools
     if takes is not True:
         if takes is False:
             return _refused("stale_template", (
@@ -1487,7 +1494,7 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
         return _refused("envelope_unit", f"Refused: the campaign: {why}. Nothing was opened.{jobs.close_words(e)}",
                         terms=plan.terms, envelope=jobs.envelope_info(app, e))
     local: str | None = None
-    if not plan.facility and scheduler_of(app) != "pbs":
+    if not plan.facility and sched_of(app).has_deadline:
         local, unsaid = await _deadline_local(app, plan.deadline)
         if unsaid is not None:
             return _busy(app, e, plan, (unsaid[0], jobs.wait_words(
@@ -1523,7 +1530,7 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
         prep = await stewards.prepare_pool(app, runtime, walltime_s=plan.spec.walltime_s)
         if prep is not None and prep.placement.mailbox:
             stewards.set_key(runtime, stewards.key_of(prep.placement.mailbox, cid))
-        wire = getattr(app.facility, "dispatch_uec", lambda d: d)(runtime)
+        wire = facility_uep(app).dispatch_uec(runtime)
     try:
         if (changed := jobs.call_changed(app)) is not None:   # nothing reserved or recorded for an endpoint that went
             return _changed_open(changed)
@@ -2303,7 +2310,7 @@ async def resume_batch(app: AppCtx, bid: str, *, confirm_spend: bool) -> BatchSt
 # ---- status and cancel of a campaign ---------------------------------------------------------------------------------
 
 def _left(app: AppCtx, jobs_: Iterable[str]) -> list[BlockLeft]:
-    cancel = "qdel" if scheduler_of(app) == "pbs" else "scancel"
+    cancel = sched_of(app).cancel
     return [BlockLeft(job_id=j, bill_until=None, how_to_end=f"{cancel} {j} (it is cancelled with the campaign's pool; "
                                                             "call cancel again to see it gone)") for j in jobs_]
 
@@ -2321,7 +2328,7 @@ def _left_facility(app: AppCtx, camp: dict[str, Any]) -> list[BlockLeft]:
             job, st = t.get("job_id"), t.get("started_at")
             if job and isinstance(st, int | float) and st > 0:
                 first[str(job)] = min(first.get(str(job), float(st)), float(st))
-    cancel = "qdel" if str(camp.get("scheduler") or "") == "pbs" else "scancel"   # the campaign's own facility's
+    cancel = adapter_for(str(camp.get("scheduler") or "")).cancel   # the campaign's own facility's
     out = []
     for j in json.loads(camp.get("blocks_seen") or "[]"):
         until = (first[str(j)] if str(j) in first else _now()) + resources.bill_bound_s(wall)
@@ -2467,7 +2474,8 @@ def channel_for(app: AppCtx, camp: dict[str, Any]) -> StopChannel | None:
     that endpoint is the bound one and has a login shape; a facility endpoint's pool with a steward placed in its blocks
     (its mailbox open), with stewards on: its stewards (`StewardChannel`, reached through the exchange); None otherwise
     (drain-only)."""
-    if _has_login_shape(app) and app.state.endpoint_id is not None and camp.get("endpoint_id") == app.state.endpoint_id:
+    if (facility_caps(app).has_login_channel and app.state.endpoint_id is not None
+            and camp.get("endpoint_id") == app.state.endpoint_id):
         return LoginShapeChannel()
     if app.stewards and _facility_pool(camp) and _steward_placed(app, camp):
         return StewardChannel()
@@ -2719,7 +2727,7 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
                  "started on. A campaign opened on your own endpoint can be aborted." if _facility_pool(camp) else "")
         here = camp.get("facility") == jobs.facility_key(app)
         lifted = (" " + personal_route_pointer(app)
-                  if _facility_pool(camp) and not _has_login_shape(app) and here else "")
+                  if _facility_pool(camp) and facility_caps(app).facility_endpoint and here else "")
         if jobs.call_changed(app) is not None:   # no channel because the session moved: THE answer (round 6)
             return _moved_campaign(app, cid, mode, "none", 0, 0)
         return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
@@ -2828,7 +2836,7 @@ def _aborted_facility(app: AppCtx, camp: dict[str, Any], holding: int, dropped: 
     from .notices.stop import _same_job, _steward_ended
 
     cid, said = camp["id"], set()
-    cancel = "qdel {job}" if str(camp.get("scheduler") or "") == "pbs" else "scancel {job}"
+    cancel = adapter_for(str(camp.get("scheduler") or "")).cancel + " {job}"
     left: list[BlockLeft] = []
     lines: list[str] = []
     accepted: set[str] = set()
@@ -2879,7 +2887,7 @@ async def cancel_batch(app: AppCtx, bid: str, mode: str = "drain") -> CancelResu
             led.update_batch(bid, state="cancelled", cancel_requested="abort")
         elif b["state"] == "admitting":
             led.update_batch(bid, state="needs_confirmation", pause_reason="drained")
-    if mode == "abort" and b.get("results_dir") and _has_login_shape(app):
+    if mode == "abort" and b.get("results_dir") and facility_caps(app).has_login_channel:
         d = row_engine.quoted_dir(row_engine.batch_dir(str(b["results_dir"]), bid))
         try:
             await _login(app, f"umask 077; mkdir -p {d} && : > {d}/{row_engine.CANCEL_MARKER}")

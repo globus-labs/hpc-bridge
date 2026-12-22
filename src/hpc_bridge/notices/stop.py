@@ -7,7 +7,7 @@ from __future__ import annotations
 import time
 from collections.abc import Collection
 
-from ..context import AppCtx, LeftBlock, Rejection, SentCheck, _left_state
+from ..context import AppCtx, LeftBlock, Rejection, SentCheck, _left_state, facility_meta
 from ..resources import ALLOWANCE_WORDS
 from ..terms import queue_word
 from .phrases import _PARSL_NAME_NOTE, _clock_time, _partition_account, _scheduler_cmds, _skipped_end, _wall_clock
@@ -217,7 +217,7 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
     the scheduler's accounting the confirmation, and the user's own cancel kept as the fallback if it is still listed;
     the answer then leads with that, since hpc-bridge still issued no cancel of its own. Everything else is said as
     before."""
-    cancel, check, by_user = _scheduler_cmds(getattr(app.facility, "scheduler", None))
+    cancel, check, by_user = _scheduler_cmds(facility_meta(app).scheduler)
     word = queue_word(app)
     if app.worker_user:
         find = f"`{by_user.format(user=app.worker_user)}`"

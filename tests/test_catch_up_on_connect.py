@@ -81,7 +81,7 @@ def binds(monkeypatch):
     said = SimpleNamespace(answers=[])
 
     async def flow(app, facility, *_a, **_kw):
-        if jobmode._has_login_shape(app):
+        if jobmode.facility_caps(app).has_login_channel:
             await server._login_runner(app)("true")
         res = ConnectFacilityResult(phase="needs_account", facility=facility,
                                     notice="login node is up; hpc-bridge reads no allocation listing here.")

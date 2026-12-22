@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, ParamSpec, TypeVar, cast
+from typing import Any, Literal, NamedTuple, ParamSpec, TypeVar, assert_never, cast
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -95,11 +95,14 @@ from .context import (  # noqa: F401 - re-exported: tools + tests import them fr
     SentCheck,
     ShapeRuntime,
     TaskHandle,
-    _has_login_shape,
     _idle_release_s,
     _no_facility_bound,
     _supported_shapes,
+    facility_caps,
     facility_key,
+    facility_meta,
+    facility_ssh,
+    facility_uep,
 )
 from .cost import (  # noqa: F401 - re-exported
     _bank_warm_interval,
@@ -110,6 +113,7 @@ from .cost import (  # noqa: F401 - re-exported
     spend_unit,
     with_session_spend,
 )
+from .facility.base import meta_of, ssh_of
 from .lifecycle import BlockState, EndpointState, ProvisionResult
 from .login import NO_LOGIN, LoginFlow, LoginMode, LoginNeededError
 from .login_gate import (  # noqa: F401 - re-exported for imports
@@ -209,6 +213,7 @@ from .runner import (
     stream_broke,
     wait_result,
 )
+from .sched_adapter import adapter_for
 from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH scheduler_ops.<name>
     _augment_provisioning_notice,
     _pilot_status_cmd,
@@ -686,7 +691,7 @@ async def _ensure_endpoint_up(
     PR's review rounds 2–3, item 5). Once stated, the user's yes starts the block."""
     start_key = facility_key(app)
     if (shape != "login" and (was := app.yes_for.pop(agent.consent, None)) is not None
-            and was != (start_key, _has_login_shape(app))):   # another facility, or its other route
+            and was != (start_key, facility_caps(app).personal_route)):   # another facility, or its other route
         app.ask_again_on[agent.consent] = start_key   # its yes was for `was`, held off while a re-bind moved it
     afresh = ""
     if confirm_spend and shape != "login" and app.ask_again_on.get(agent.consent) == start_key:
@@ -726,8 +731,8 @@ async def _ensure_endpoint_up(
         # the bring-up learnt an endpoint whose record no read of this process covers: read now (off the lock), and
         # this yes decided again — reused, asked about, or a fresh block (hpc_bridge.earlier.unread)
         unread.earlier_unread = False
-        await earlier.refresh(app, app.state.endpoint_id, _login_runner(app) if _has_login_shape(app) else None,
-                              force=True)
+        await earlier.refresh(app, app.state.endpoint_id,
+                              _login_runner(app) if facility_caps(app).has_login_channel else None, force=True)
         st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
                                    whole_node, recheck=recheck, workers=workers, walltime=walltime)
         if (again := app.shapes.get(shape)) is not None:
@@ -788,8 +793,8 @@ async def _ensure_endpoint_up(
     envs.mark_said(app, st.notice)
     now_key = facility_key(app)
     if st.reason == jobmode.CALL_IN_FLIGHT and confirm_spend:
-        app.yes_for[agent.consent] = (start_key, _has_login_shape(app))   # a re-bind held this yes off: one on another
-        # facility or route is asked again first
+        # a re-bind held this yes off: one on another facility or route is asked again first
+        app.yes_for[agent.consent] = (start_key, facility_caps(app).personal_route)
     if st.reason == "endpoint_changed" and now_key != start_key and app.state.endpoint_id is not None:
         app.ask_again_on[agent.consent] = now_key   # the yes was for start_key: now_key's terms said before one counts
     elif app.ask_again_on.get(agent.consent) == now_key and st.status == "needs_confirmation" and st.block is not None:
@@ -948,7 +953,7 @@ async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
             after[key] = value
     if rt is not None and rt.spend_confirmed and after == now:
         return None   # no new block request may be drawn (as prepare_block reads it): nothing more to ask
-    if getattr(app.facility, "account_required", False) and not after.get("account"):
+    if facility_meta(app).account_required and not after.get("account"):
         return None   # warmth._provision answers needs_account first
     if rt is not None and rt.reap.why is not None and not rt.reap.told:
         return None   # …or the spend question the reap's finding asks
@@ -967,7 +972,8 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
         # a spend question or a new block may follow: what an EARLIER server left billing on this endpoint, read from
         # the scheduler again when the last read is stale (off the lock: the read rides the login shape); no endpoint id
         # yet, its facility's records are only named — warmth._provision reads them once the bring-up knows the id
-        await earlier.refresh(app, earlier.bound_eid(app), _login_runner(app) if _has_login_shape(app) else None)
+        await earlier.refresh(app, earlier.bound_eid(app),
+                              _login_runner(app) if facility_caps(app).has_login_channel else None)
     async with app.lock:  # serialize provisioning/state mutation across concurrent tool calls
         if (watch := warmth.WATCH.get()) is not None and not watch.holds(app, shape):
             # a wait's look, after a stop, a teardown, a connect or a rebuild: nothing is created, bootstrapped or sent
@@ -1071,10 +1077,10 @@ async def _checked_args(
     if login_only:
         sizing = {}
     elif workers is not None and not bad_size:
-        takes_key = getattr(app.facility, "takes_size_key", None)
-        if _has_login_shape(app):
+        takes_key = facility_uep(app).takes_size_key
+        if facility_caps(app).owns_template:
             sizing[resources.WORKERS] = workers
-        elif callable(takes_key) and takes_key("max_workers_per_node"):
+        elif takes_key is not None and takes_key("max_workers_per_node"):
             sizing["max_workers_per_node"] = workers
     # (a size asked alone keeps a derived block's worker count only while it IS that block — its own size restated, the
     # same block (review R2-H); any real switch drops it: warmth._repoint, review F1 / R2-E)
@@ -1123,18 +1129,18 @@ async def _template_refusal(app: AppCtx, shape: str, partition: str | None, acco
     (`terms.walltime_refusal`). On a facility endpoint whose template takes it, a slice gets `exclusive: false` in
     `sizing` here (parsl's default is the whole node)."""
     # A startup-pinned facility endpoint has not read its template yet (that happens at its first block): read it first.
-    load = getattr(app.facility, "load_template", None)
+    load = facility_uep(app).load_template
     if inspect.iscoroutinefunction(load):
         await load()
-    if (sizing or walltime is not None) and not login_only and getattr(app.facility, "unread_for_login", False):
+    if (sizing or walltime is not None) and not login_only and facility_uep(app).unread_for_login:
         # a size or walltime is checked against what the facility's template renders, which could not be read for want
         # of a Globus login: never refused on facts no one could read — the call asks for the login instead (its link),
         # and the pass after it reads the template (review round 2 of the login gate). A call naming neither needs it.
         raise LoginNeededError(NO_LOGIN)
     dropped = next((n for k, v in (("partition", partition), ("account", account))
                     if v is not None and (n := _dropped_term_notice(app, k, v))), None)  # all or nothing
-    takes_key = getattr(app.facility, "takes_size_key", None)
-    if (not _has_login_shape(app) and callable(takes_key) and sizing.get(resources.WHOLE, False) is None
+    takes_key = facility_uep(app).takes_size_key
+    if (not facility_caps(app).owns_template and takes_key is not None and sizing.get(resources.WHOLE, False) is None
             and (sizing.get(resources.CORES) or sizing.get(resources.MEM)) and takes_key(resources.WHOLE)):
         # on a facility endpoint a slice is only a slice when `exclusive: false` reaches its template (parsl's
         # default is the whole node): cores= / memory_gb= send it where the template takes the key
@@ -1317,11 +1323,11 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         if rt.block.cold_since is None:  # start the grace clock on the first cold poll
             rt.block.cold_since = time.monotonic()
         elapsed = time.monotonic() - rt.block.cold_since
-        stale = getattr(app.facility, "stale_worker_note", lambda: None)()
+        stale = (note() if (note := facility_uep(app).stale_worker_note) is not None else None)
         job, verified = warmth._known_block_job(app, rt)
-        notice = _allocating_notice(applied.partition, elapsed, facility_mep=not _has_login_shape(app),
+        notice = _allocating_notice(applied.partition, elapsed, facility_mep=facility_caps(app).facility_endpoint,
                                     stale=stale, job=job, job_verified=verified,
-                                    scheduler=getattr(app.facility, "scheduler", None), user=app.worker_user)
+                                    scheduler=facility_meta(app).scheduler, user=app.worker_user)
         if shape == "login":   # no allocation on a login node: what the service says of its check, once looked up
             notice = _login_check_notice(rt.last_canary) or notice
         held_off = rt.last_canary is not None and rt.last_canary.error == HANDLES_UNREAD
@@ -1330,7 +1336,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         if (verdict := _cold_verdict(app, rt, state, applied, repaired, eid=eid,
                                      receipt_terms=receipt_terms)) is not None:
             return verdict
-        offline = not _has_login_shape(app) and rt.last_canary is None
+        offline = facility_caps(app).facility_endpoint and rt.last_canary is None
         if offline:
             # On a MEP a canary runs on EVERY poll whose manager gate passes (and is recorded even
             # when it fails), so "provisioning with no canary ever recorded" means the manager
@@ -1431,7 +1437,7 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     st = pending.status
     notice, eid = st.notice, st.endpoint_id
     probe: scheduler_ops.PilotProbe | None = None
-    if (st.status == "provisioning" and pending.billable and eid and _has_login_shape(app)
+    if (st.status == "provisioning" and pending.billable and eid and facility_caps(app).can_meter_scheduler
             and warmth.WATCH.get() is None):
         block = rt.block   # the block the probe reads (read before it, as the probe reads it)
         found, probe = await _probe_cold_block(app, shape, rt, eid, pending.elapsed)
@@ -1458,7 +1464,7 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     # under the lock (`pending.watch`), never looked up again here: another call may have read it while the probe above
     # ran off the lock, and the wait's look then answers from the state that call left (up), where looking again found
     # nothing out and this answer said "allocating nodes…" of a block already up, with no wait (test_wait_s, 2026-12-16)
-    unseen = not _has_login_shape(app) and pending.elapsed >= MEP_UNSEEN_S
+    unseen = facility_caps(app).facility_endpoint and pending.elapsed >= MEP_UNSEEN_S
     st._waits = (st.status == "provisioning" and st.preauth_command is None and not pending.offline and not unseen
                  and (probe is None or probe.category in ("unknown", "starting", "queued"))
                  and pending.watch is not None)
@@ -1525,9 +1531,9 @@ async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: s
     one may be sent again, and a cheap condition, which touches no login node, spends nothing. Bounded: the record's
     flush and read at 5 s each, the look at `_EVIDENCE_TIMEOUT_S`; the look is read-only, so a cancelled answer leaves
     nothing behind."""
-    fac = app.facility
-    if not (getattr(fac, "fresh_ueps", False) is True and getattr(fac, "logs_block_requests", False) is True
-            and getattr(fac, "compute_init_blocks", None) == 0):
+    uep = facility_uep(app)
+    if not (uep.fresh_ueps and uep.logs_block_requests
+            and uep.compute_init_blocks == 0):
         return None
     # the record of our tasks on disk too, as the stop reads it (after this process's own pending writes; off the loop):
     # one that cannot be read may hide a check of that block request, so nothing is voided (fail closed)
@@ -1754,7 +1760,7 @@ def _block_words(app: AppCtx, shape: str, elapsed_s: float) -> str | None:
     took = display.ago(elapsed_s)
     if app.login_flow is not None and app.login_flow.status() == "waiting":
         return f"waiting for the Globus sign-in in the browser — {took}"
-    if not _has_login_shape(app):
+    if facility_caps(app).facility_endpoint:
         if shape == "login":
             return None
     elif app.state.endpoint_id is None:
@@ -2286,7 +2292,7 @@ def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:
     there a task presumed lost (`warmth._overdue`) does not hold it. Returns (`what`, `action`): what holds it, and the
     steps that end with "call {then}"."""
     rt = app.shapes.get(DEFAULT_SHAPE)
-    mep = not _has_login_shape(app)
+    mep = facility_caps(app).facility_endpoint
     now = time.monotonic()
     live = [(tid, h) for tid, h in _live_task_handles(app, DEFAULT_SHAPE) if not (mep and warmth._overdue(h, now))]
     # calls in their sync-wait: on the shape's runtime, or on one dropped under them (a teardown's release, a re-bind)
@@ -2359,12 +2365,13 @@ def _busy_block_refusal(app: AppCtx, eid: str, *, op: Literal["stop", "detach"] 
             status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
             block_job_id=rt.block.job if rt is not None else None, spend_stopped=False,
             notice=(f"can't {op} yet: {held}. Releasing the block now would not end that work"
-                    + ("" if not _has_login_shape(app) else " — the endpoint would relaunch a block to run it") + "."))
+                    + ("" if facility_caps(app).facility_endpoint else
+                       " — the endpoint would relaunch a block to run it") + "."))
     work = _block_work(app, then="stop_endpoint" if op == "stop" else "teardown_endpoint")
     if work is None:
         return None
     what, action = work
-    why = ("" if not _has_login_shape(app) else
+    why = ("" if facility_caps(app).facility_endpoint else
            ". Releasing the block now would not end that work — the endpoint would relaunch a block to run it and "
            "spend would continue after a false 'down'")
     return EndpointStatus(  # "cold" when the shape holding the work was already released under it
@@ -2749,7 +2756,7 @@ def _qdel_owed(row: dict, native: str) -> str:
     """The words for a swarm a stop or teardown asked to end whose qdel the scheduler did not take — it failed, or no
     answer of it came back (`swarm_sched.after_end` left it owed; PR #414's review round 1: the answer had said
     "ended"): in the scheduler's own words where this process's last try had them (`swarm_sched.QDEL_SAID`)."""
-    q = f"`{'qdel' if swarm_sched._terms(row).scheduler == 'pbs' else 'scancel'} {native}`"
+    q = f"`{adapter_for(swarm_sched._terms(row).scheduler).cancel} {native}`"
     said = swarm_sched.QDEL_SAID.get(row["id"]) or (f"{q} was not taken by the scheduler (it failed, or no answer of "
                                                    "it came back)")
     return (f"Not ended: swarm {row['id']} — {said}, so its job can still bill. hpc-bridge sends it on its next look "
@@ -2764,9 +2771,15 @@ def _submit_undecided(row: dict) -> str:
     2: it had said a qdel "was not taken" when none was sent; round 3: never "its answer was lost" of a task on its
     way). In the scheduler's own commands: sbatch and scancel on Slurm (round 4, W1)."""
     name = f"hpcb-{row['id']}"
-    pbs = swarm_sched._terms(row).scheduler == "pbs"
-    look = f"`qselect -N {name}`" if pbs else f"`squeue -h -n {name} -o %i`"
-    sub, kill = ("qsub", "qdel") if pbs else ("sbatch", "scancel")
+    ad = adapter_for(swarm_sched._terms(row).scheduler)
+    match ad.name:
+        case "pbs":
+            look = f"`qselect -N {name}`"
+        case "slurm":
+            look = f"`squeue -h -n {name} -o %i`"
+        case _:
+            assert_never(ad.name)
+    sub, kill = ad.submit, ad.cancel
     return (f"Not ended: swarm {row['id']} — its submit is not decided yet (no job id has come back from its {sub}: "
             f"still on its way, or lost), so a job of it may be queued or running, billing; no {kill} can be sent "
             f"without its id. hpc-bridge reads its {sub}'s answer, or looks for a job named `{name}`, on each look and "
@@ -2912,7 +2925,7 @@ async def _stop_question(app: AppCtx, op: Literal["stop", "teardown"], given: di
     rows = swarm_sched.for_stop(app, agent) if swarms is None else swarms
     if "swarms" in open_ and rows:
         qs["swarms"] = _swarm_question(app, rows, op, agent)
-    ssh = _has_login_shape(app) and app.state.endpoint_id is not None
+    ssh = facility_caps(app).can_cancel_blocks and app.state.endpoint_id is not None
     if ssh and "campaigns" in open_ and (camps := poolmode.live(app)):
         qs["campaigns"] = poolmode.stop_question(app, camps, op=op)
     if "jobs" in open_ and (q := await _jobs_question(app, op, deadline=deadline)) is not None:
@@ -3049,7 +3062,7 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, campaigns: str | None
     given = {"jobs": jobs, "campaigns": campaigns, "swarms": swarms}
     if (bad := _bad_answer(app, "stop", given)) is not None:
         return bad
-    if (app.state.endpoint_id is not None and _has_login_shape(app) and app.login_flow is not None
+    if (app.state.endpoint_id is not None and facility_caps(app).can_cancel_blocks and app.login_flow is not None
             and await asyncio.to_thread(app.login_flow.login_required)):
         # its release rides Globus Compute: done what needs none, said the rest (a facility endpoint's stop is local
         # and runs as ever; nothing bound: the cold stop names it per record)
@@ -3085,7 +3098,8 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, campaigns: str | None
                 cold = _after_waiting(cold, swarm_sched.close_waiting(app, stops, "stop"), agent, "stop")
             # the session's own detached blocks, too — but never while the answer only ASKS: that stop pauses batches
             # (review round 2: a question had changed state)
-            if (cold.status != "needs_confirmation" and not _has_login_shape(app) and warmth._prune_left(app)):
+            if (cold.status != "needs_confirmation" and facility_caps(app).facility_endpoint
+                    and warmth._prune_left(app)):
                 cold = earlier.combined([cold, await _stop_mep(app, None)])
             return cold   # its session_spend is the session's: the boundary fills it (`_fills_spend`), not a scratch's
     with jobmode.bound_call(app, facility=facility, endpoint=eid, name=name, given=True):
@@ -3150,7 +3164,7 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, campaigns: s
     (`poolmode.stop_cancel`; the branch's review round 3). What a kept one spares costs no read here
     (`poolmode.keep_scope`; round 4)."""
     t0 = time.monotonic() if t0 is None else t0   # ONE budget for the whole stop (review round 1, item 7)
-    ssh = _has_login_shape(app) and app.state.endpoint_id is not None
+    ssh = facility_caps(app).can_cancel_blocks and app.state.endpoint_id is not None
     camps = poolmode.live(app) if ssh else []
     fac_camps = poolmode.live(app) if not ssh else []   # a facility endpoint's: drained, no question (phase 3b)
     poolmode.stop_keep(app, fac_camps)
@@ -3290,13 +3304,13 @@ def _seeded_store_kept(app: AppCtx) -> str:
     store (a first bring-up that failed after seeding it: #219): kept — a stop keeps what the next connect reuses, as it
     keeps the store of an endpoint that came up — and named, with the call that removes it (`_teardown_seeded_store`).
     Read from the local record only, no SSH; one that cannot be read names nothing."""
-    seeded = getattr(app.facility, "seeded_store", None)
+    seeded = facility_ssh(app).seeded_store
     try:
         if seeded is None or not seeded():
             return ""
     except OSError:
         return ""
-    host = getattr(app.facility, "alias", None) or "the login node"
+    host = facility_meta(app).alias or "the login node"
     return (f". The Globus token copy hpc-bridge placed on {host} is still there: a stop keeps it for the next "
             "connect_facility; teardown_endpoint removes it")
 
@@ -3327,11 +3341,11 @@ def _steward_share(deadline: float) -> float:
 async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | None) -> EndpointStatus:
     """`_stop_endpoint_blocks`: `said` gets the release's line when the scheduler confirmed it."""
     eid = app.state.endpoint_id
-    if eid is None and not _has_login_shape(app) and warmth._prune_left(app):
+    if eid is None and facility_caps(app).facility_endpoint and warmth._prune_left(app):
         return await _stop_mep(app, None)  # detached, but a block it left may still bill: name it again (#178)
     if eid is None:
         return EndpointStatus(status="down", block_state="cold", notice="no endpoint was up" + _seeded_store_kept(app))
-    if not _has_login_shape(app):  # a facility MEP: no release channel exists — drain honestly
+    if not facility_caps(app).can_cancel_blocks:  # a facility MEP: no release channel exists — drain honestly
         return await _stop_mep(app, eid)
     # The whole call is bounded (config.STOP_CALL_BUDGET_S): under the tool timeouts of the clients that drive it —
     # the waits for the lock, the releases, the lookups and the liveness check included.
@@ -3371,7 +3385,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # On a fresh compute user endpoint (warmth._fresh_block) a cancelled or dead first pilot makes parsl give our
         # check up (bad state) within one scheduler status poll: worth waiting for, so one call usually ends `down`. An
         # endpoint of an earlier plugin keeps one user endpoint, where a cancel is followed by another block instead.
-        fresh = getattr(app.facility, "fresh_ueps", False) is True
+        fresh = facility_uep(app).fresh_ueps
         wait = config.stop_check_wait_s() if fresh else 0.0
         # an earlier scheduler command of ours already occupying the internal login session (the cancel would wait)
         internal_before = _busy_session(app, "login", _INTERNAL_SESSION)
@@ -3400,14 +3414,14 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
     # follow. `looked`: why the evidence did not settle it, for the `draining`.
     # The endpoint's template is known by now even after a restart: the release rode the login shape, whose provision
     # read it (warmth._provision -> adopt_endpoint).
-    fresh = fresh or getattr(app.facility, "fresh_ueps", False) is True
+    fresh = fresh or facility_uep(app).fresh_ueps
     evidence: dict[str, scheduler_ops.UepEvidence] = {}
     looked: str | None = None
     # Only where a new life of a user endpoint starts no block by itself (`init_blocks` 0: batch mode, the default):
     # with 1 (interactive) any restart bills, task or not, and that the Globus Compute service never restarts a user
     # endpoint it thinks still holds a pending task cannot be shown from here. Unknown: not either.
-    if (confirmed and fresh and not store_problem and getattr(app.facility, "logs_block_requests", False) is True
-            and getattr(app.facility, "compute_init_blocks", None) == 0):
+    if (confirmed and fresh and not store_problem and facility_uep(app).logs_block_requests
+            and facility_uep(app).compute_init_blocks == 0):
         states, evidence, looked = await _settle_by_evidence(app, eid, checks, states, call_deadline)
     if not await _acquire_within(app, call_deadline):
         return _lock_busy_status(app, eid, released=detail if confirmed else None)
@@ -4001,7 +4015,7 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, campaigns: str | 
     if app.state.endpoint_id is None:   # nothing to tear down: what can still bill, named; a store we seeded, removed
         st = _teardown_unbound(app, await _teardown_endpoint_rest(app, jobs, campaigns), agent)
         return await _teardown_seeded_store(app, st)
-    if (_has_login_shape(app) and app.login_flow is not None
+    if (facility_caps(app).teardown_deletes_endpoint and app.login_flow is not None
             and await asyncio.to_thread(app.login_flow.login_required)):
         # no Globus login stored: its release and its reads ride Globus Compute — so admission stops, and nothing else
         # is done (never a manager stopped and deleted behind a block release that could not be sent). A facility
@@ -4080,7 +4094,7 @@ _TEARDOWN_OF: ContextVar[_Act | str | None] = ContextVar("hpc_bridge_teardown_of
 def _teardown_late(app: AppCtx, campaigns: str | None) -> EndpointStatus | None:
     """A campaign of this endpoint the teardown's answers do not end ("cancel") — one that turned up during its ask's
     read — asked about before anything is done (its question's "Nothing was done" is true then)."""
-    if not _has_login_shape(app):
+    if not facility_caps(app).can_cancel_blocks:
         return None
     if campaigns != "cancel" and (camps := poolmode.live(app)):
         return poolmode.stop_question(app, camps, op="teardown")
@@ -4128,11 +4142,11 @@ async def _teardown_seeded_store(app: AppCtx, st: EndpointStatus) -> EndpointSta
     (`_login_gate`): on a one-time-code facility with its sign-in closed, the user's own terminal first, and no login is
     sent. Under the session's lock, as a bring-up runs: none can seed or reuse the store meanwhile. Nothing bills either
     way, so the status is the teardown's."""
-    remove = getattr(app.facility, "remove_seeded_store", None)
-    seeded = getattr(app.facility, "seeded_store", None)
+    remove = facility_ssh(app).remove_seeded_store
+    seeded = facility_ssh(app).seeded_store
     if remove is None or seeded is None or st.status not in ("down", "draining"):
         return st
-    host = getattr(app.facility, "alias", None) or "the login node"
+    host = facility_meta(app).alias or "the login node"
     report: dict | None
     async with app.lock:
         if app.state.endpoint_id is not None or app.teardown_task is not None:
@@ -4199,7 +4213,7 @@ async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, campaign
     nor while an approved hand submit is still open). With no `act` it starts no teardown: it awaits the one under
     way, or tears nothing down (`_AWAIT_ONLY`)."""
     cancel: jobmode.StopCancel | None = None
-    ssh = _has_login_shape(app)
+    ssh = facility_caps(app).can_cancel_blocks
     try:
         if act is not None:
             act.check(app)   # re-bound since its swarms were settled
@@ -4259,7 +4273,7 @@ def _teardown_not_done(app: AppCtx, act: _Act, campaigns: str | None) -> Endpoin
         return _teardown_rebound(app, act)
     done = (" This call had already done this: " + "; ".join(act.did) + "." if act.did else "")
     late = []
-    ssh = _has_login_shape(app)
+    ssh = facility_caps(app).can_cancel_blocks
     if swarms_late := [r["id"] for r in swarm_sched.for_stop(app, act.agent) if r["id"] not in act.settled]:
         late.append(("swarms", f"swarm(s) {', '.join(swarms_late)}"))
     if ssh and campaigns != "cancel" and (camps := poolmode.live(app)):
@@ -4429,12 +4443,12 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             # re-bound meanwhile (review round 1), or a call that asked nothing and found the teardown it would await
             # finished (review round 2): claimed by nothing, its answer saying what it did (`_teardown_rebound`)
             raise _Rebound
-        if task is None and eid is None and not _has_login_shape(app) and warmth._prune_left(app):
+        if task is None and eid is None and facility_caps(app).facility_endpoint and warmth._prune_left(app):
             # already detached, but a block it left may still bill: say so again, never a bare 'down' (#178)
             return _left_blocks_status(app, None, None, "", op="detach")
         if task is None and eid is None:
             return EndpointStatus(status="down", block_state="cold", notice="no endpoint was up")
-        if task is None and not _has_login_shape(app):
+        if task is None and not facility_caps(app).teardown_deletes_endpoint:
             # A facility MEP is NOT ours to destroy (and there's no release channel): detach — drop our
             # shapes/state so nothing of ours lingers — and say exactly that. The facility's endpoint
             # stays online; a block we left is reclaimed by its idle-release (see _stop_mep).
@@ -4570,7 +4584,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
     released = ("block released" if app.teardown_release is not False else
                 "block release dispatched but NOT confirmed — the facility's idle-release is the backstop")
     notice = f"endpoint fully torn down ({released}; manager gce-stopped + deleted)"
-    teardown = getattr(fac, "teardown", None)
+    teardown = ssh_of(fac).teardown
     report: Any = None
     if teardown is not None:
         try:
@@ -4599,8 +4613,8 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                             f"stopped is not known: {report['state_unknown']}"
                             + (f". The stop said: {said}" if said else ""), fac=fac, unconfirmed=True)
                     if report.get("stuck"):   # signalled on an earlier call too, and still running past both waits
-                        node = getattr(getattr(fac, "cli", None), "login_node", None)
-                        name = getattr(getattr(fac, "profile", None), "endpoint_name", None) or "<endpoint>"
+                        node = ssh_of(fac).login_node
+                        name = ssh_of(fac).endpoint_name or "<endpoint>"
                         return _teardown_failed(
                             app, eid, "the manager was told to stop on two teardown calls and still reported running "
                             f"{waited or 0:.0f} s after the second: it is not shutting down by itself. Stop its "
@@ -4674,7 +4688,7 @@ def _teardown_failed(app: AppCtx, eid: str, why: str, *, ssh_denial: bool = Fals
     from .facility.remote import key_accepted_second_factor_pending
 
     fac = fac if fac is not None else app.facility
-    target = getattr(getattr(fac, "cli", None), "target", None)
+    target = ssh_of(fac).target
     facility = app.machine or "the facility"
     head = ("TEARDOWN NOT CONFIRMED — nothing was removed: the manager may or may not have stopped, so its endpoint "
             "and any token copy hpc-bridge placed there are still in place. "
@@ -4767,16 +4781,16 @@ async def _login_gate(app: AppCtx, fac: Any, machine: str | None) -> tuple[str, 
     no second factor."""
     from .connect import _master_alive
 
-    ride = getattr(fac, "ride_master_on_node", None)
+    ride = ssh_of(fac).ride_master_on_node
     if ride is not None:
         await ride()
-    target = getattr(getattr(fac, "cli", None), "target", None)
+    target = ssh_of(fac).target
     if target is None or not getattr(target, "control_dir", None):
         return None
     if await asyncio.to_thread(_master_alive, target):
         _keep_pinned_master(app, target)   # a bring-up after this teardown rides it too, while it stays open
         return None  # the shared connection is open: every op rides it
-    if getattr(fac, "auth_method", None) != "mfa-otp":
+    if meta_of(fac).auth_method != "mfa-otp":
         # Not flagged as a one-time-code facility — but the flag exists only on curated entries. Ask the login
         # node itself, once: a key that works means proceed; a denial that offers a second factor is the same
         # handoff; anything else is the caller's failure to report.
@@ -4825,8 +4839,8 @@ async def teardown_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None
 
 async def _login_shell(app: AppCtx, command: str, agent: Agent = IMPLICIT) -> LoginShellResult:
     # No lock: read-only login-node command, independent of the provision/runner state machine.
-    login_exec = getattr(app.facility, "login_exec", None)
-    if login_exec is None and not _has_login_shape(app):
+    login_exec = facility_ssh(app).login_exec
+    if login_exec is None and not facility_caps(app).has_login_channel:
         return LoginShellResult(
             exit_code=1,
             notice="This facility is a compute-only multi-user endpoint: there is no SSH and no login "
@@ -5003,7 +5017,8 @@ async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockSt
     if out.phase == "cold_start" and shape == "login" and (words := _login_check_notice(rt.last_canary)):
         out.notice = words   # no allocation on a login node: what the service says of its check, once looked up
     eid = app.state.endpoint_id
-    if out.phase != "cold_start" or not eid or not _billable(rt) or not rt.spend_confirmed or not _has_login_shape(app):
+    if (out.phase != "cold_start" or not eid or not _billable(rt) or not rt.spend_confirmed
+            or not facility_caps(app).can_meter_scheduler):
         return out
     async with app.lock:
         if app.shapes.get(shape) is not rt or app.state.endpoint_id != eid:
@@ -5310,7 +5325,7 @@ def _footprint_eligible(app: AppCtx) -> str | None:
     None (no read, and nothing said)."""
     eid = app.state.endpoint_id
     rt = app.shapes.get("login")
-    if (eid is None or getattr(app.facility, "login_exec", None) is None or not _has_login_shape(app) or rt is None
+    if (eid is None or facility_ssh(app).login_exec is None or not facility_caps(app).has_login_channel or rt is None
             or rt.runner is None or rt.runner_stale or rt.block.warm_confirmed_at is None):
         return None
     return eid
@@ -5617,7 +5632,7 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
     block: Literal["warm", "cold"] = "warm" if warmth._same_block(current, handle.block) else "cold"
     if still is not None and warmth._past_ceiling(still):
         return _past_ceiling_outcome(app, task_id, ceiling_s, shape=still.shape, session_id=still.session_id,
-                                     facility_mep=not _has_login_shape(app), block_state=block,
+                                     facility_mep=facility_caps(app).facility_endpoint, block_state=block,
                                      lost_in=still.ceiling_s + warmth._LOST_TASK_GRACE_S
                                      - (time.monotonic() - still.submitted_at))
     return _running_outcome(app, task_id, ceiling_s, client_cancelled=cancelled, reset=reset, block_state=block,
@@ -5881,13 +5896,13 @@ async def _submit_job(
 ) -> JobStatus:
     if _no_facility_bound(app):
         return JobStatus(phase="refused", reason="no facility connected", notice=_no_facility_notice(app))
-    if app.state.endpoint_id is None and _has_login_shape(app):
+    if app.state.endpoint_id is None and facility_caps(app).supports_direct_jobs:
         # the free login shape the job is written and sent over (the env's note is this tool's answer's: `_say_env`)
         st = await _ensure_endpoint_up(app, "login", say_env=False)
         if st.status not in ("up", "provisioning") or app.state.endpoint_id is None:
             down = f"The login shape is not up ({st.status}): {st.notice or ''}".strip()
             return _say_env(app, JobStatus(phase="refused", reason="login shape", notice=down))
-    if app.state.endpoint_id is not None and _has_login_shape(app):
+    if app.state.endpoint_id is not None and facility_caps(app).can_meter_scheduler:
         # an earlier server's blocks, read before the meter names what it counts (as open_campaign does): each is
         # hpc-bridge's own, never "not started by hpc-bridge" (review round 1, S2); a ledger read when none is open
         await earlier.refresh(app, app.state.endpoint_id, _login_runner(app))
@@ -6082,7 +6097,8 @@ async def cancel_tool(ctx: Context, id: str, mode: str = "drain") -> CancelResul
 async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
                          campaign_id: str | None = None, exclude_jobs: Any = None, *,
                          agent: Agent = IMPLICIT) -> CampaignResult:
-    if app.state.endpoint_id is not None and _has_login_shape(app):   # an earlier server's blocks: read before
+    # an earlier server's blocks: read before
+    if app.state.endpoint_id is not None and facility_caps(app).can_meter_scheduler:
         await earlier.refresh(app, app.state.endpoint_id, _login_runner(app))
     out = await poolmode.open_campaign(app, pool=pool, envelope=envelope, confirm_spend=confirm_spend,
                                       campaign_id=campaign_id, agent_id=agent.consent, exclude_jobs=exclude_jobs)
@@ -6256,9 +6272,9 @@ def _report_setting(app: AppCtx) -> issue_report.Setting:
     else:
         public = app.pinned_machine is not None and key not in byo
     hosts = (str(entry.ssh_host),) if public and entry is not None and entry.ssh_host else ()
-    if not _has_login_shape(app):
+    if facility_caps(app).facility_endpoint:
         route = "the facility's own endpoint, compute only"
-    elif getattr(getattr(app.facility, "cli", None), "target", None) is not None:
+    elif facility_ssh(app).target is not None:
         route = "an endpoint hpc-bridge stood up over SSH"
     else:
         route = "a local endpoint"

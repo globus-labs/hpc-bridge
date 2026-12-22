@@ -23,7 +23,7 @@ from typing import NamedTuple
 from . import config
 from .catalog.entry import DIRECTIVE_PREFIX
 from .config import PROVISION_GRACE_S
-from .context import AppCtx, _has_login_shape
+from .context import AppCtx, facility_caps, facility_ssh, facility_uep, scheduler_of
 from .facility.endpoint_venv import WORKER_SAID
 from .facility.remote import BLOCK_REQUEST_LOG, block_number
 from .models import UUID, ShellOutcome, Submission
@@ -136,7 +136,7 @@ def _release_cmd_for(app: AppCtx, eid: str) -> str:
     Facility protocol. A stop that keeps a campaign's pool running (`RELEASE_KEEP`, set for that stop's own call)
     spares its user endpoints' blocks."""
     keep = RELEASE_KEEP.get()
-    return _release_cmd(getattr(getattr(app.facility, "profile", None), "scheduler", "slurm"), eid, keep=keep)
+    return _release_cmd(scheduler_of(app), eid, keep=keep)
 
 async def _release_blocks_over_login(app: AppCtx, eid: str, run_login: LoginRunner) -> tuple[bool, str]:
     """Cancel this endpoint's scheduler block(s) by running the scheduler's cancel (scancel/qdel)
@@ -288,13 +288,13 @@ def _user_endpoint_logs(app: AppCtx | None, block: object = None, eid: str | Non
     (`logs_block_requests`, as the stop's evidence requires) — else among all of this endpoint's user endpoint logs. A
     phrase for a notice, with the login-shape command that finds it; None without a login shape (a facility's own
     endpoint: no channel to its logs) or a UUID endpoint id."""
-    if app is None or not _has_login_shape(app):
+    if app is None or not facility_caps(app).has_login_channel:
         return None
     eid = eid or getattr(getattr(app, "state", None), "endpoint_id", None)
     if not (isinstance(eid, str) and UUID.fullmatch(eid)):
         return None
     logs = f"{_GC_DIR}/uep.{eid}.*/endpoint.log"
-    if (n := block_number(block)) is not None and getattr(app.facility, "logs_block_requests", False) is True:
+    if (n := block_number(block)) is not None and facility_uep(app).logs_block_requests:
         return (f"the user endpoint log on the login node that names block request {n}: "
                 f"run_shell(\"grep -l 'hpcb_block={n}$' {logs}\", shape='login') finds it once that user endpoint has "
                 "started, free")
@@ -928,8 +928,8 @@ async def _probe_pilots_over_login(app: AppCtx, eid: str, elapsed_s: float, run_
     worker's cut of a long listing past its lookup lines), every live pilot whose user endpoint names no other request
     may be this block's (the newest decides), and `confirmed_at` / `confirmed_wall` (when the block's spend was
     confirmed, on each clock) leave out a pilot that FINISHED before that, by its submit time."""
-    scheduler = getattr(getattr(app.facility, "profile", None), "scheduler", "slurm")
-    request = block if getattr(app.facility, "logs_block_requests", False) is True else None
+    scheduler = scheduler_of(app)
+    request = block if facility_uep(app).logs_block_requests else None
     out = await run_login(_pilot_status_cmd(scheduler, eid, block if elapsed_s >= PROVISION_GRACE_S else None,
                                             request=request))
     # The confirmation's age, read once the probe is BACK: its login-node clock (HPCB_NOW) was read while it ran, at
@@ -1014,8 +1014,8 @@ async def _augment_provisioning(app: AppCtx, eid: str, notice: str, elapsed_s: f
     except Exception:  # noqa: BLE001 - the pilot probe is advisory; never fail provisioning on it
         return notice, None
     suffix = probe.suffix if probe else ""
-    note = getattr(app.facility, "worker_init_note", "")
-    if probe and probe.category == "finished" and isinstance(note, str) and note:
+    note = facility_ssh(app).worker_init_note
+    if probe and probe.category == "finished" and note:
         # a worker that died on a REUSED endpoint whose env_setup was edited: its blocks run the endpoint's own one, so
         # editing it again changes nothing — say so (only for a pilot that ran and died, not for a queue wait)
         suffix += " " + note.rstrip()

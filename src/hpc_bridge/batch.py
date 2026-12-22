@@ -43,7 +43,17 @@ from . import dispatch, resources, row_engine, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
-from .context import AppCtx, Block, LetGoRow, ShapeRuntime, _has_login_shape, facility_key
+from .context import (
+    AppCtx,
+    Block,
+    LetGoRow,
+    ShapeRuntime,
+    facility_caps,
+    facility_key,
+    facility_meta,
+    facility_ssh,
+    facility_uep,
+)
 from .ledger import (
     HOLDING,
     JOB_LIVE,
@@ -362,7 +372,7 @@ def _batch_runner(app: AppCtx, rt: ShapeRuntime) -> Any:
     consumes (S1). A COPY of the config: the shape's own changes with the next confirmation (a fresh `hpcb_block`)."""
     eid = app.state.endpoint_id
     ceiling = _task_ceiling_s(rt.user_endpoint_config)
-    uec = copy.deepcopy(getattr(app.facility, "dispatch_uec", lambda d: d)(rt.user_endpoint_config))
+    uec = copy.deepcopy(facility_uep(app).dispatch_uec(rt.user_endpoint_config))
     return app.runner_factory(eid, user_endpoint_config=uec, walltime=ceiling, timeout=5.0)
 
 
@@ -507,7 +517,7 @@ def unknown_note(app: AppCtx) -> str | None:
     user endpoint gone with nothing queued) or its copy's result came back; absence from the groups we know is no
     evidence. A stop is never `down` while one holds it — this names them. None when there is none."""
     parts = []
-    ssh = _has_login_shape(app)
+    ssh = facility_caps(app).can_meter_scheduler
     for bid in _ledger_batch_ids(app):
         try:
             rows = ledger_of(app).unknown_holding(bid)
@@ -588,18 +598,17 @@ def _partition_shape(app: AppCtx) -> Any:
 
     rt = app.shapes.get("compute")
     uec = rt.user_endpoint_config if rt is not None else warmth._seed_uec(app, "compute")
-    fac = app.facility
-    parts = getattr(fac, "partitions", None) or getattr(getattr(fac, "profile", None), "partitions", None)
+    parts = facility_meta(app).partitions or facility_ssh(app).profile_partitions
     return resources.shape_of(parts, uec.get("partition"))
 
 
 def _fixed_workers(app: AppCtx) -> int | None:
     """A facility endpoint's own worker count where its template fixes it (Delta 4, Anvil 128), else None."""
-    if _has_login_shape(app):
+    if facility_caps(app).owns_template:
         return None
-    value = getattr(app.facility, "template_value", None)
+    value = facility_uep(app).template_value
     try:
-        w = value("max_workers_per_node") if callable(value) else None
+        w = value("max_workers_per_node") if value is not None else None
     except Exception:  # noqa: BLE001 - an unread template fixes nothing we know of
         return None
     return w if isinstance(w, int) and not isinstance(w, bool) and w > 0 else None
@@ -803,7 +812,8 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
                                  reason="a block derived from the rows needs a concurrency: how many rows at once",
                                  facts=facts_of(None, shape_, workers_fixed=fixed))
         try:
-            derived = sz.derive_block(asked, shape=shape_, workers_fixed=fixed, whole_gb=not _has_login_shape(app))
+            derived = sz.derive_block(asked, shape=shape_, workers_fixed=fixed,
+                                      whole_gb=facility_caps(app).whole_gb_memory)
         except sz.SizingRefusal as exc:
             return refused(str(exc))
     # a yes starts a block derived from the rows only when an answer of this process quoted exactly it (review round
@@ -1006,7 +1016,7 @@ def _rederive(app: AppCtx, b: dict[str, Any], pre: ShapeRuntime | None) -> tuple
                   gpus=int(base.get("gpus") or 0), concurrency=int(base["concurrency"]), pin=bool(b.get("pin", 1)))
     try:
         return sz.derive_block(s, shape=_partition_shape(app), workers_fixed=_fixed_workers(app),
-                               whole_gb=not _has_login_shape(app)), s
+                               whole_gb=facility_caps(app).whole_gb_memory), s
     except sz.SizingRefusal:
         return None
 
@@ -1050,7 +1060,7 @@ def _quote_key(app: AppCtx, d: sz.DerivedBlock) -> tuple[Any, ...]:
     partition (a yes after a re-bind started 65 CPUs on another account that no answer of that binding had named)."""
     rt = app.shapes.get("compute")
     uec = rt.user_endpoint_config if rt is not None else warmth._seed_uec(app, "compute")
-    return (app.machine or getattr(app.facility, "name", None), app.state.endpoint_id, uec.get("partition"),
+    return (app.machine or facility_meta(app).name, app.state.endpoint_id, uec.get("partition"),
             uec.get("account"), *_derived_key(d))
 
 
@@ -1472,7 +1482,7 @@ async def write_cancel_marker(app: AppCtx, run: _Run, results_dir: str, *,
     cmd = (f"mkdir -p {row_engine.quoted_dir(results_dir)} && touch {row_engine.quoted_dir(results_dir)}/"
            f"{row_engine.CANCEL_MARKER} && echo HPCB_MARKED")
     try:
-        if _has_login_shape(app) and login_runner is not None:
+        if facility_caps(app).has_login_channel and login_runner is not None:
             out = await login_runner(app)(cmd)
             if "HPCB_MARKED" in (out.stdout or ""):
                 return True, ""
@@ -1522,7 +1532,7 @@ def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
     left block's `until` carries it already, warmth._bill_end)."""
     out: list[BlockLeft] = []
     named: set[str] = set()
-    ssh = _has_login_shape(app)
+    ssh = facility_caps(app).can_cancel_blocks
     rt = app.shapes.get("compute")
     if rt is not None and rt.spend_confirmed:
         job = rt.block.job or run.block_job
@@ -1612,7 +1622,7 @@ def _still_settling(app: AppCtx, run: _Run) -> bool:
         return True
     try:
         c = _counts(ledger_of(app), run.batch_id)
-        holding = bool(_has_login_shape(app) and ledger_of(app).unknown_holding(run.batch_id))
+        holding = bool(facility_caps(app).personal_route and ledger_of(app).unknown_holding(run.batch_id))
     except LedgerError:
         return False
     return bool(c.get("in_flight", 0) + c.get("submit_unknown", 0)) or holding
@@ -1792,7 +1802,7 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
     try:
         # on a facility endpoint a gone server's row can still be delivered late and run: it holds its slot there
         rows = led.reserve(bid, owner_of(app), cap, uec_hash=uec_hash(rt), now=_now(), block_job=run.block_job,
-                           margin_s=HOLD_MARGIN_S, by_sender=_has_login_shape(app))
+                           margin_s=HOLD_MARGIN_S, by_sender=facility_caps(app).personal_route)
     except RetiredConfig as exc:
         pause(app, bid, f"the block's config was retired ({exc}): a new block needs the user's yes")
         return 0
@@ -1800,7 +1810,7 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
         _let_go(app, bid)
         return 0
     # refused slots its own window had room for: name the batches holding the block's, and the remedy
-    run.held_by = _held_by_note(led, rows.holders, ssh=_has_login_shape(app))
+    run.held_by = _held_by_note(led, rows.holders, ssh=facility_caps(app).personal_route)
     if run.held_by and not _held(led.counts(bid)):
         run.waiting = run.held_by
     names = {"index"}
@@ -2022,7 +2032,7 @@ def _env_nonce(bid: str, rec: dict[str, Any], index: int, attempt: int) -> str:
 def _fresh_ok(app: AppCtx) -> bool:
     """A new block can be asked for beside the one in front: an endpoint hpc-bridge stood up, whose each confirmation
     gets its own compute user endpoint (`fresh_ueps`); a facility MEP keeps one user endpoint, max_blocks 1."""
-    return _has_login_shape(app) and getattr(app.facility, "fresh_ueps", False) is True
+    return facility_caps(app).owns_template and facility_uep(app).fresh_ueps
 
 
 async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
@@ -2644,7 +2654,7 @@ def _presume(app: AppCtx, run: _Run) -> None:
     wall = float(led.batch(run.batch_id)["task_walltime_s"])
     seen = run.block_seen_at
     held = set(run.futures)
-    ssh = _has_login_shape(app)
+    ssh = facility_caps(app).can_meter_scheduler
     any_seen = bool(json.loads(led.batch(run.batch_id).get("blocks_seen") or "[]"))
     for t in led.tasks(run.batch_id, states=("in_flight",)):
         key = (int(t["idx"]), int(t["attempt"]))
@@ -2671,7 +2681,8 @@ async def _release_old_uep(app: AppCtx, run: _Run) -> None:
     endpoint's config is retired and nothing of ours runs there any more (the batch and the interactive shape wait for
     the user's yes, which asks for a fresh one), so its pilots are cancelled, by its own `uep.<eid>.<uep id>` marker —
     never the endpoint-wide one, which would take the new block too."""
-    if (not run.old_uep or _now() > run.old_uep_until or login_runner is None or not _has_login_shape(app)
+    if (not run.old_uep or _now() > run.old_uep_until or login_runner is None
+            or not facility_caps(app).can_cancel_blocks
             or _now() - run.last_release < RELEASE_EVERY_S):
         return
     cur = app.shapes.get("compute")
@@ -2704,7 +2715,7 @@ async def _unknown_evidence(app: AppCtx, run: _Run) -> None:
     left pending at the service does not start a user endpoint again; only a new submit with its config would (spike
     S5). Counted from the failure (`unknown_since`), never the admission: the POST is long over by then. The row stays
     what it was in the ledger (its fate is still unknown), with that evidence (`unheld`)."""
-    if not _has_login_shape(app) or login_runner is None or app.state.endpoint_id is None:
+    if not facility_caps(app).can_meter_scheduler or login_runner is None or app.state.endpoint_id is None:
         return
     now = _now()
     if now - run.last_unknown_look < EVIDENCE_EVERY_S:
@@ -2754,7 +2765,7 @@ async def _evidence(app: AppCtx, run: _Run) -> None:
     the scheduler says has ended settles the tasks out on it `lost`, on that evidence (a reaped block: sacct says
     CANCELLED). The rows are the ledger's — a dead server's too — and each one's job is the one it was sent to (this
     process's record, else the ledger's `sent_job`, else the last block the batch saw)."""
-    if not _has_login_shape(app) or login_runner is None:
+    if not facility_caps(app).can_meter_scheduler or login_runner is None:
         return
     now = _now()
     led = ledger_of(app)
@@ -2975,7 +2986,8 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
         if c.get(k):
             parts.append(f"{c[k]} {k.replace('_', ' ')}")
     text = "; ".join(parts) + "."
-    if c.get("presumed_lost") and c.get("backlog") and state not in ("done", "cancelled") and not _has_login_shape(app):
+    if (c.get("presumed_lost") and c.get("backlog") and state not in ("done", "cancelled")
+            and facility_caps(app).facility_endpoint):
         # by design (Ledger.reserve's by_sender): a facility endpoint can still deliver it late, and then it runs
         text += (" On a facility endpoint a presumed-lost row keeps its slot (a late delivery can still run it): while "
                  f"such rows fill this batch's window nothing more is admitted — cancel('{bid}') or stop_endpoint ends "
@@ -3245,7 +3257,7 @@ async def _session_result(app: AppCtx, it: dict[str, Any]) -> _Kept | None:
     """An interactive task's rc and output tail from its session dir, read over the free login shape (an SSH
     endpoint's; a facility MEP has no free channel to read it): None when there is none, or no channel."""
     key, root, sid = it.get("result_key"), it.get("state_dir"), it.get("session_id") or "default"
-    if not key or not root or login_runner is None or not _has_login_shape(app):
+    if not key or not root or login_runner is None or not facility_caps(app).has_login_channel:
         return None
     try:
         d = f"{session_shell.Session(str(sid), str(root)).quoted_state_dir()}/results/{shlex.quote(str(key))}"

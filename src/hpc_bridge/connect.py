@@ -37,15 +37,16 @@ from .context import (
     LeftBlock,
     ShapeRuntime,
     SshLeft,
-    _facility_shapes,
-    _has_login_shape,
     _supported_shapes,
+    facility_caps,
     facility_key,
+    facility_meta,
+    facility_ssh,
 )
 from .cost import spend_unit, spend_words
 from .discovery import discover_facility_details
 from .dispatch import for_agent
-from .facility.base import _failure_of_the_config
+from .facility.base import _failure_of_the_config, capabilities_of, meta_of, ssh_of, uep_of
 from .facility.remote import (
     NeedsPreauth,
     SshTarget,
@@ -135,8 +136,8 @@ def _reuse_runs(app: AppCtx, pending: tuple[str, dict]) -> bool:
         return False
     if stored is not None and _cache_serves(stored):
         return False
-    fac = app.facility
-    return getattr(fac, "endpoint_worker_init", None) is not None and not getattr(fac, "worker_init_note", "")
+    ssh = facility_ssh(app)
+    return ssh.endpoint_worker_init is not None and not ssh.worker_init_note
 
 
 def _cache_serves(stored: dict) -> bool:
@@ -306,7 +307,7 @@ def _reuse_note(app: AppCtx, reused: bool, fac) -> str:
 
 def _venv_note(fac) -> str:
     """What this bring-up did to hpc-bridge's endpoint venv, when it built one (a first build, or a repair)."""
-    res = getattr(getattr(fac, "cli", None), "venv_built", None)
+    res = ssh_of(fac).venv_built
     if res is None or not getattr(res, "built", False):
         return ""
     aside = f"; the broken one was moved to {res.moved_aside}" if getattr(res, "moved_aside", None) else ""
@@ -316,8 +317,7 @@ def _venv_note(fac) -> str:
 def _start_note(fac) -> str:
     """What this bring-up's start did beyond starting: it waited out a dead manager's pid file
     (`RemoteEndpointCLI.start_note`)."""
-    note = getattr(getattr(fac, "cli", None), "start_note", "")
-    return note if isinstance(note, str) else ""
+    return ssh_of(fac).start_note
 
 
 def _master_alive(target) -> bool:
@@ -334,13 +334,13 @@ async def _ride_pinned_master(app: AppCtx, fac, target) -> bool:
     it ran on, as any does. True when it rides one (the facility's CLI now targets it)."""
     alias = str(getattr(target, "ssh_alias", None) or getattr(target, "host", None) or "")
     kept = app.pinned_masters.get(alias) if alias else None
-    cli = getattr(fac, "cli", None)
-    if kept is None or cli is None or kept == target or not same_login(kept, target):
+    ssh = ssh_of(fac)
+    if kept is None or not ssh.has_cli or kept == target or not same_login(kept, target):
         return False
     if not await asyncio.to_thread(_master_alive, kept):
         app.pinned_masters.pop(alias, None)   # closed (or expired): nothing to ride
         return False
-    cli.target = kept
+    ssh.retarget(kept)
     return True
 
 
@@ -348,8 +348,8 @@ async def _online_endpoint(fac) -> str | None:
     """UUID of an online endpoint of ours at `fac`, asked of the Globus web service only — NO SSH. None when
     there is none, or the facility cannot say (no finder, no profile, a web error: `find_online_endpoint`
     already swallows those to None so the caller falls through to the path that surfaces them)."""
-    finder = getattr(fac, "find_online_endpoint", None)
-    name = getattr(getattr(fac, "profile", None), "endpoint_name", None)
+    ssh = ssh_of(fac)
+    finder, name = ssh.find_online_endpoint, ssh.endpoint_name
     if finder is None or not name:
         return None
     try:
@@ -371,9 +371,9 @@ def _drop_dead_pin(fac) -> bool:
     client-side outage and kept the dead pin (Perlmutter report 2026-10-29, #1); a port-forward's `localhost` probed
     on 22 instead of its 2222 did the same (2026-11-03). Through a ProxyJump/ProxyCommand no TCP probe reaches the
     far side: the failure the caller saw is then never read as the client's outage, and the pin goes."""
-    store, alias = getattr(fac, "store", None), getattr(fac, "alias", None)
-    target = getattr(getattr(fac, "cli", None), "target", None)
-    name = getattr(getattr(fac, "profile", None), "endpoint_name", None)
+    ssh = ssh_of(fac)
+    store, alias = ssh.store, meta_of(fac).alias
+    target, name = ssh.target, ssh.endpoint_name
     if store is None or not alias or target is None or not name or getattr(target, "host", alias) == alias:
         return False
     if _alias_answers(_ssh_route(alias)) is False:
@@ -396,7 +396,7 @@ def _discovered_partition(app: AppCtx, facility: str, entry: CatalogEntry) -> bo
 def _next_block_terms(app: AppCtx) -> BlockTerms | None:
     """The terms the bound facility's next billed block would start on — read from the config a new compute runtime
     would get (`warmth._seed_uec`); nothing is built or started. None if it cannot be read (the connect goes on)."""
-    if DEFAULT_SHAPE not in _facility_shapes(app.facility):
+    if DEFAULT_SHAPE not in _supported_shapes(app):
         return None
     try:
         return block_terms(app, ShapeRuntime(user_endpoint_config=warmth._seed_uec(app, DEFAULT_SHAPE)))
@@ -610,8 +610,7 @@ async def _connect(
     try:
         # off the loop: it may run `ssh -G` (a subprocess with a 10 s timeout) to read ~/.ssh/config
         fac = await asyncio.to_thread(binding._facility_from_entry, entry, account=(preset or ""))
-        if isinstance(getattr(fac, "ghosts", None), set):   # a ghost the reattach found is not re-adopted
-            setattr(fac, "ghosts", app.ghost_endpoints)  # noqa: B010 - an SSH facility's attribute, not the protocol's
+        ssh_of(fac).share_ghosts(app.ghost_endpoints)   # a ghost the reattach found is not re-adopted
     except Exception as exc:  # noqa: BLE001 - a facility that cannot be built (bad entry, store I/O) is a structured failure
         return ConnectFacilityResult(
             phase="failed",
@@ -634,7 +633,7 @@ async def _connect(
                         "teardown_endpoint to wait for it (it reports 'down' when done), then connect_facility again."),
             )
         old = await _rebind(app, facility, entry, fac, offer=offer)
-        if not _has_login_shape(app):  # a facility-run multi-user endpoint: attach, don't provision
+        if facility_caps(app).facility_endpoint:  # a facility-run multi-user endpoint: attach, don't provision
             checks_note = _left_checks_note(app, old.endpoint_id, old.queued, old.ssh_left)
             # blocks an EARLIER server left on it, from their records (no scheduler channel here): named, never billed
             mep_note = earlier.mep_left(app, old.here)
@@ -933,7 +932,8 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     # connection to it and tell the agent to re-connect there, dropping this facility (review 2026-09-05 #3).
     app.pending_preauth = None
     app.preauth_resume = None
-    compute, old_eid, old_mep = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id, not _has_login_shape(app)
+    compute, old_eid = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id
+    old_mep = facility_caps(app).facility_endpoint
     left = None
     if compute is not None and old_mep:
         # the old binding is a facility endpoint: nothing cancels its block, which bills on — remember it (#178)
@@ -943,7 +943,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
         # banked there, as a facility endpoint's is (review round 1: it was banked to now), and never named here:
         # `ssh_left` says what is left
         warmth._leave_block(app, DEFAULT_SHAPE, compute, how="reconnect", remember=False)
-    sched = getattr(app.facility, "scheduler", None)
+    sched = facility_meta(app).scheduler
     # an SSH endpoint's block and pilots: a re-bind cancels none of them (a stop does) — said, not "nothing billed"
     ssh_left = None if old_mep else warmth._ssh_left(compute)
     if ssh_left is None and not old_mep and old_eid is not None:
@@ -960,7 +960,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
         app, old_eid, await warmth._read_checks(old_eid, 2.0))
     # Blocks a facility stop, detach or switch left belong to THAT endpoint: a reconnect to it keeps them (the next
     # stop still names them); a bind to any other endpoint drops them, and the account its identity was mapped to.
-    here = None if "login" in _facility_shapes(fac) else getattr(fac, "endpoint_id", None)
+    here = meta_of(fac).endpoint_id if capabilities_of(fac).facility_endpoint else None
     app.left_blocks = [b for b in app.left_blocks if here is not None and b.endpoint_id == here]
     app.billed_to = {k: t for k, t in app.billed_to.items() if here is not None and k[0] == here}
     app.job_seen_since = {k: t for k, t in app.job_seen_since.items() if here is not None and k[0] == here}
@@ -995,7 +995,7 @@ async def _bring_up_login(
     # a bootstrap needs SSH: reuse asks the web service whether our endpoint is online and the login shape
     # runs over AMQP. So the reuse check comes first — live 2026-09-04 the code was requested, typed, and
     # then never used, because the very next step found the endpoint online (zero-SSH reconnect).
-    target = getattr(getattr(fac, "cli", None), "target", None)
+    target = ssh_of(fac).target
     if getattr(entry, "auth_method", None) == "mfa-otp" and target is not None \
             and not await asyncio.to_thread(_master_alive, target):
         online = await _online_endpoint(fac)
@@ -1059,10 +1059,10 @@ async def _finish(
     names what may still bill (what the re-bind left, `old`; reach work another session left open; blocks an earlier
     server left), so none says "nothing billed" while something may, then states the next block's terms. `lead`: the
     login, presets and directive notes, which open the reuse note. Called off the lock."""
-    wi_note = getattr(fac, "worker_init_note", "")  # an edited env_setup that a reused endpoint does not run
-    sel_note = getattr(fac, "select_note", "")  # select_options a reused endpoint's older template does not render
-    reuse_note = (lead + _reuse_note(app, app.state.reused, fac)
-                  + (wi_note if isinstance(wi_note, str) else "") + (sel_note if isinstance(sel_note, str) else "")
+    ssh = ssh_of(fac)
+    wi_note = ssh.worker_init_note  # an edited env_setup that a reused endpoint does not run
+    sel_note = ssh.select_note  # select_options a reused endpoint's older template does not render
+    reuse_note = (lead + _reuse_note(app, app.state.reused, fac) + wi_note + sel_note
                   + _venv_note(fac) + _start_note(fac))
     # `reused` in the RESULT means "reattached to an endpoint from before this session" — our own
     # just-started endpoint re-found online is not a reuse the agent should report as one (by its endpoint id)
@@ -1246,18 +1246,19 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
     # that see and end it, and never "nothing billed" (hpc_bridge.reach)
     tmpl = reach.open_work_note(app)
     left = left or bool(tmpl)
-    if getattr(fac, "display_name", None) or getattr(fac, "endpoint_version", None):
-        tmpl += (f"Facility endpoint: {getattr(fac, 'display_name', None) or 'unnamed'}"
-                 + (f" (v{fac.endpoint_version})" if getattr(fac, "endpoint_version", None) else "") + ". ")
+    uep = uep_of(fac)
+    if uep.display_name or uep.endpoint_version:
+        tmpl += (f"Facility endpoint: {uep.display_name or 'unnamed'}"
+                 + (f" (v{uep.endpoint_version})" if uep.endpoint_version else "") + ". ")
     # Read the terms first: fitting the config to the facility's schema notes what it drops (a key the schema has no
     # place for) and how the worker is pinned — said here, before any spend, with the facility's other notes. Off the
     # loop: the block's size is read from the facility's template, rendered (template_render; kept for later reads).
     terms = await asyncio.to_thread(_next_block_terms, app)
-    notes = list(getattr(fac, "template_notes", []) or [])
+    notes = list(uep.template_notes)
     if notes:
         tmpl += "; ".join(notes) + ". "
     where = ("Allocation names and balances come from the facility's own allocation tool/portal or your own SSH "
-             "session, not from here. " if getattr(fac, "account_required", True) else "")
+             "session, not from here. " if meta_of(fac).account_required else "")
     return ConnectFacilityResult(
         phase="needs_account",
         facility=facility,

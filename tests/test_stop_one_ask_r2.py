@@ -186,10 +186,22 @@ async def test_pin_n3c_an_answer_no_id_owns_fails_every_id(world, monkeypatch): 
 
 
 async def test_red_n3d_qdel_answers_are_read_id_by_id(world, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(jobmode, "scheduler_of", lambda a: "pbs")
+    from hpc_bridge.sched_adapter import PBS
+
+    monkeypatch.setattr(jobmode, "scheduler_of", lambda a: "pbs")   # the listing's scheduler
+    monkeypatch.setattr(jobmode, "sched_of", lambda a: PBS)          # the cancel's
     _answers(monkeypatch, "HPCB_CAN_RC=1\nHPCB_CAN_SAID qdel: Unknown Job Id 1001.pbs\nHPCB_CAN_SAID qdel: Unauthorized "
                           "Request  1002.pbs\nHPCB_CANCEL_END\n")
+    answer = jobmode._login
+    sent: list[str] = []
+
+    async def login(ap, cmd):
+        sent.append(cmd)
+        return await answer(ap, cmd)
+
+    monkeypatch.setattr(jobmode, "_login", login)
     said = await jobmode._scancel(world.app, ["1001.pbs", "1002.pbs"])
+    assert len(sent) == 1 and "__hb_bound qdel 1001.pbs 1002.pbs" in sent[0] and "scancel" not in sent[0], sent
     assert "Unauthorized" in said.failed.get("1002.pbs", ""), said
     assert "Unauthorized" not in said.failed.get("1001.pbs", ""), said
 

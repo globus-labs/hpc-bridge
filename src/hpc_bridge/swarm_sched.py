@@ -25,14 +25,15 @@ import re
 import secrets
 import shlex
 import time
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, assert_never
 
 from . import batch, jobs, meter, node_install, row_engine, session_shell
 from .agents import Agent
-from .context import AppCtx
+from .context import AppCtx, facility_meta
 from .exchange import exchange_of, exchange_scope
 from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
 from .models import JobInfo, ShellOutcome, SwarmInfo, SwarmTerms
+from .sched_adapter import adapter_for
 
 CALL_TIMEOUT_S = 10.0             # every call to a counterpart is bounded: a dead one never answers
 LOGIN_WAIT_S = 120.0              # a login-shape command on another facility's endpoint (the loop's reads there)
@@ -263,9 +264,14 @@ def _install_why(out: ShellOutcome) -> str:
 def _directives(sched: str, request: str) -> list[str]:
     """The request the user confirmed, as the script's directive lines (one per option)."""
     toks = request.split()[1:]
-    if sched == "pbs":
-        return [f"#PBS {toks[i]} {toks[i + 1]}" for i in range(0, len(toks) - 1, 2)]
-    return [f"#SBATCH {t}" for t in toks]
+    ad = adapter_for(sched)
+    match ad.name:
+        case "pbs":
+            return [f"#PBS {toks[i]} {toks[i + 1]}" for i in range(0, len(toks) - 1, 2)]
+        case "slurm":
+            return [f"#SBATCH {t}" for t in toks]
+        case _:
+            assert_never(ad.name)
 
 
 def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, mailbox: str,
@@ -275,23 +281,29 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
     launch line), the lead's in the foreground — when it exits, the job ends."""
     t = _terms(row)
     sched = t.scheduler
+    ad = adapter_for(sched)
     sid = row["id"]
     head = jobs.facility_directives(app, sched)
-    head += [f"#PBS -N hpcb-{sid}"] if sched == "pbs" else [f"#SBATCH --job-name=hpcb-{sid}"]
+    head += [ad.job_name_directive(f"hpcb-{sid}")]
     head += _directives(sched, t.request)
-    how = getattr(app.facility, "swarm_launch", None) or DEFAULT_LAUNCH.get(sched, "ssh")
-    hosts = ('awk \'!seen[$0]++\' "$PBS_NODEFILE" > nodes' if sched == "pbs"
-             else 'scontrol show hostnames "$SLURM_JOB_NODELIST" > nodes')
-    # the job's own scheduler variables for the commands on EVERY node (one reached over ssh has a login's
-    # environment): the agent's own mpiexec then finds its job from any node
-    job_env = (['cp "$PBS_NODEFILE" nodefile',
-                "printf 'PBS_JOBID=%s\\nPBS_NODEFILE=%s\\n' \"$PBS_JOBID\" \"$__hpcb_dir/nodefile\" > job.env"]
-               if sched == "pbs" else
-               ["printf 'SLURM_JOB_ID=%s\\nSLURM_JOBID=%s\\nSLURM_JOB_NODELIST=%s\\nSLURM_NODELIST=%s\\n"
-                "SLURM_JOB_NUM_NODES=%s\\nSLURM_NNODES=%s\\n' \"$SLURM_JOB_ID\" \"${SLURM_JOBID:-$SLURM_JOB_ID}\" "
-                "\"$SLURM_JOB_NODELIST\" \"${SLURM_NODELIST:-$SLURM_JOB_NODELIST}\" \"${SLURM_JOB_NUM_NODES:-}\" "
-                "\"${SLURM_NNODES:-}\" > job.env"])
-    native = '${PBS_JOBID:-}' if sched == "pbs" else '${SLURM_JOB_ID:-}'
+    how = facility_meta(app).swarm_launch or DEFAULT_LAUNCH.get(sched, "ssh")
+    # the job's hosts in order, and its own scheduler variables for the commands on EVERY node (one reached over ssh
+    # has a login's environment): the agent's own mpiexec then finds its job from any node
+    match ad.name:
+        case "pbs":
+            hosts = 'awk \'!seen[$0]++\' "$PBS_NODEFILE" > nodes'
+            job_env = ['cp "$PBS_NODEFILE" nodefile',
+                       "printf 'PBS_JOBID=%s\\nPBS_NODEFILE=%s\\n' \"$PBS_JOBID\" \"$__hpcb_dir/nodefile\" > job.env"]
+        case "slurm":
+            hosts = 'scontrol show hostnames "$SLURM_JOB_NODELIST" > nodes'
+            job_env = ["printf 'SLURM_JOB_ID=%s\\nSLURM_JOBID=%s\\nSLURM_JOB_NODELIST=%s\\nSLURM_NODELIST=%s\\n"
+                       "SLURM_JOB_NUM_NODES=%s\\nSLURM_NNODES=%s\\n' \"$SLURM_JOB_ID\" "
+                       "\"${SLURM_JOBID:-$SLURM_JOB_ID}\" \"$SLURM_JOB_NODELIST\" "
+                       "\"${SLURM_NODELIST:-$SLURM_JOB_NODELIST}\" \"${SLURM_JOB_NUM_NODES:-}\" \"${SLURM_NNODES:-}\" "
+                       "> job.env"]
+        case _:
+            assert_never(ad.name)
+    native = ad.job_id_env
     dm = int(t.dead_man_minutes) * 60
     cmd = (f"'$__hpcb_cp/venv/bin/python' '$__hpcb_cp/counterpart.py' --swarm {sid} --job {job_id} "
            f"--dir '$__hpcb_dir' --dead-man-s {dm} --deadline {int(deadline_at)} --mailbox {mailbox} "
@@ -337,14 +349,19 @@ def _listing_cmd(sched: str, natives: list[str], since: float | None = None) -> 
     meter's own sacct and squeue after the listing. The scheduler's own error words come back in the listing (`2>&1`),
     so a job it no longer knows is told apart from a scheduler that did not answer (`_parse_listing`)."""
     ids = " ".join(shlex.quote(n) for n in natives)
-    if sched == "pbs":
-        return (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 qstat -x -f -F json {ids} 2>&1; __rc=$?; '
-                'echo "HPCB_QSTAT_END $__rc"; echo "HPCB_QSTAT_RC=$__rc"')
-    listing = (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 squeue -h -o "%i|%T|%S" -j {",".join(natives)} 2>&1; '
-               'echo "HPCB_QSTAT_END $?"')
-    if since is None:
-        return listing
-    return f"{listing}; {meter.slurm_cmd(meter.sacct_since(since, _now()))}"
+    ad = adapter_for(sched)
+    match ad.name:
+        case "pbs":
+            return (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 qstat -x -f -F json {ids} 2>&1; __rc=$?; '
+                    'echo "HPCB_QSTAT_END $__rc"; echo "HPCB_QSTAT_RC=$__rc"')
+        case "slurm":
+            listing = (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 squeue -h -o "%i|%T|%S" -j {",".join(natives)} 2>&1; '
+                       'echo "HPCB_QSTAT_END $?"')
+            if since is None:
+                return listing
+            return f"{listing}; {ad.meter_cmd(since, _now())}"
+        case _:
+            assert_never(ad.name)
 
 
 class Listed(NamedTuple):
@@ -378,28 +395,34 @@ def _parse_listing(sched: str, out: str) -> dict[str, Listed] | None:
     if m.group(2) != "0":
         return {} if _UNKNOWN_JOB.search(body) else None
     got: dict[str, Listed] = {}
-    if sched == "pbs":
-        try:   # (a word of the scheduler's on stderr may come before or after its JSON)
-            data = json.loads(body[body.index("{"):body.rindex("}") + 1]) if "{" in body else {"Jobs": {}}
-        except ValueError:
-            return None
-        for jid, rec in (data.get("Jobs") or {}).items():
-            es = rec.get("Exit_status")
-            out_path = rec.get("Output_Path")
-            got[jid.split(".")[0]] = Listed(
-                str(rec.get("job_state") or "?"), meter.utc_epoch(rec.get("stime")),
-                es if isinstance(es, int) else None, meter._pbs_secs((rec.get("resources_used") or {}).get("walltime")),
-                str(out_path).split(":", 1)[-1] if out_path else None, listed=True,
-                end=meter.utc_epoch(rec.get("obittime")))
-        return got
-    for line in body.splitlines():
-        parts = line.strip().split("|")
-        if len(parts) >= 2 and parts[0]:
-            start = None   # squeue's %S is a pending job's EXPECTED start: a start only once the job has one
-            if len(parts) > 2 and parts[1] in _SLURM_STARTED and re.match(r"^\d{4}-\d{2}-\d{2}T", parts[2]):
-                start = meter.utc_epoch(parts[2][:19], "%Y-%m-%dT%H:%M:%S")
-            got[parts[0].split("_")[0]] = Listed(parts[1], start, listed=True)
-    return got
+    ad = adapter_for(sched)
+    match ad.name:
+        case "pbs":
+            try:   # (a word of the scheduler's on stderr may come before or after its JSON)
+                data = json.loads(body[body.index("{"):body.rindex("}") + 1]) if "{" in body else {"Jobs": {}}
+            except ValueError:
+                return None
+            for jid, rec in (data.get("Jobs") or {}).items():
+                es = rec.get("Exit_status")
+                out_path = rec.get("Output_Path")
+                got[jid.split(".")[0]] = Listed(
+                    str(rec.get("job_state") or "?"), meter.utc_epoch(rec.get("stime")),
+                    es if isinstance(es, int) else None,
+                    meter._pbs_secs((rec.get("resources_used") or {}).get("walltime")),
+                    str(out_path).split(":", 1)[-1] if out_path else None, listed=True,
+                    end=meter.utc_epoch(rec.get("obittime")))
+            return got
+        case "slurm":
+            for line in body.splitlines():
+                parts = line.strip().split("|")
+                if len(parts) >= 2 and parts[0]:
+                    start = None   # squeue's %S is a pending job's EXPECTED start: a start only once the job has one
+                    if len(parts) > 2 and parts[1] in _SLURM_STARTED and re.match(r"^\d{4}-\d{2}-\d{2}T", parts[2]):
+                        start = meter.utc_epoch(parts[2][:19], "%Y-%m-%dT%H:%M:%S")
+                    got[parts[0].split("_")[0]] = Listed(parts[1], start, listed=True)
+            return got
+        case _:
+            assert_never(ad.name)
 
 
 _SLURM_STARTED = {"RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED"}   # squeue states whose %S is a real start
@@ -430,7 +453,7 @@ def _meter(led: Ledger, row: dict[str, Any], out: str) -> None:
     j = _job_row(led, cur) if cur is not None and cur["state"] != "closed" else None
     if j is None or not j.get("native_id"):
         return
-    view = meter.parse_pbs(out) if _terms(row).scheduler == "pbs" else meter.parse_slurm(out)
+    view = adapter_for(_terms(row).scheduler).parse_meter(out)
     jobs.record_reading(led, j, meter.job_reading(j, view), _now())
 
 
@@ -453,10 +476,14 @@ async def _read_job(app: AppCtx, sched: str, native: str, row: dict[str, Any] | 
 async def lookup(app: AppCtx, sched: str, name: str, row: dict[str, Any] | None = None) -> tuple[str, str | None]:
     """A job by its FULL name (never a listing's truncated one): ("found", its id) | ("none", None) | ("unknown",
     why) when the lookup itself failed (rc ≠ 0: not the same as "not found")."""
-    if sched == "pbs":
-        cmd = f'qselect -N {shlex.quote(name)} 2>&1; echo "HPCB_RC=$?"'
-    else:
-        cmd = f'squeue -h -u "${{USER:-$(id -un)}}" -n {shlex.quote(name)} -o %i 2>&1; echo "HPCB_RC=$?"'
+    ad = adapter_for(sched)
+    match ad.name:
+        case "pbs":
+            cmd = f'qselect -N {shlex.quote(name)} 2>&1; echo "HPCB_RC=$?"'
+        case "slurm":
+            cmd = f'squeue -h -u "${{USER:-$(id -un)}}" -n {shlex.quote(name)} -o %i 2>&1; echo "HPCB_RC=$?"'
+        case _:
+            assert_never(ad.name)
     out = await _login_run(app, cmd, row)
     m = re.search(r"HPCB_RC=(\d+)", out)
     if m is None or m.group(1) != "0":
@@ -468,8 +495,7 @@ async def lookup(app: AppCtx, sched: str, name: str, row: dict[str, Any] | None 
 async def _user_jobs(app: AppCtx, sched: str, row: dict[str, Any]) -> list[str]:
     """The user's jobs listed now on the swarm's endpoint (the baseline: what the user runs before the swarm is never
     the swarm's)."""
-    cmd = ('qselect -u "${USER:-$(id -un)}" 2>/dev/null' if sched == "pbs"
-           else 'squeue -h -u "${USER:-$(id -un)}" -o %i 2>/dev/null')
+    cmd = adapter_for(sched).list_ids('"${USER:-$(id -un)}"') + " 2>/dev/null"
     out = await _login_run(app, cmd + "; true", row)
     return [ln.strip() for ln in out.splitlines() if re.match(r"^\d+", ln.strip())]
 
@@ -580,7 +606,7 @@ def _not_sent(led: Ledger, row: dict[str, Any], ids: _Ids, why: str, answer: Sub
         if deadline_at is None or deadline_at > _now():
             return answer
         led.close_swarm(sid, reason="its deadline passed", now=_now())   # no job: closed at once
-        word = "qsub" if _terms(row).scheduler == "pbs" else "sbatch"
+        word = adapter_for(_terms(row).scheduler).submit
         return SubmitResult(None, "closed", (
             f"Nothing was submitted: {why}. Its {word} was not sent, so nothing reached the scheduler and nothing "
             f"bills. Swarm {sid}'s deadline, {_when(deadline_at)}, has passed meanwhile, so it is closed: ask for a "
@@ -601,7 +627,7 @@ def _again(row: dict[str, Any], deadline_at: float, what: str, *, signin: str | 
     (`ceiling`: what must change). (The lead's decision after PR #413's review round 3: three rounds of advice chosen
     per cause had each misread some cause — a transient told to cancel, a stuck endpoint told to keep calling.)"""
     sid = row["id"]
-    word = "qsub" if _terms(row).scheduler == "pbs" else "sbatch"
+    word = adapter_for(_terms(row).scheduler).submit
     until = f"until {_when(deadline_at)} (its deadline, counted from the user's sign-in)"
     again = f"call open_swarm(swarm_id=\"{sid}\") again"
     if signin is not None:
@@ -778,7 +804,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         # its task still runs (Globus Compute's rate limit can hold it, live on Aurora): the claim keeps its task id,
         # and nothing is decided until that task is done — by the loop, or the coordinator's next collect
         led.update_swarm(sid, submit_task=str(task))
-        word = "qsub" if sched == "pbs" else "sbatch"
+        word = adapter_for(sched).submit
         return SubmitResult(None, notice=(f"Its {word} is on its way: the task that runs it is still running (task "
                                           f"{task}). Nothing is decided until it is done; call open_swarm(swarm_id="
                                           f"\"{sid}\") again shortly"))
@@ -813,7 +839,7 @@ async def _decide(app: AppCtx, led: Ledger, row: dict[str, Any], job_id: str, en
     sid = row["id"]
     t = _terms(row)
     sched = t.scheduler
-    word = "qsub" if sched == "pbs" else "sbatch"
+    word = adapter_for(sched).submit
     native = jobs.submit_receipt(app, raw)
     if native == "":
         tail = " ".join(raw.split("HPCB_SUBMIT_RC=")[0].split())[-300:]
@@ -848,7 +874,7 @@ async def _decide(app: AppCtx, led: Ledger, row: dict[str, Any], job_id: str, en
     if now_row["state"] != "open":          # it closed while its qsub ran: its job is ended by its id, with evidence
         led.reopen_to_end(sid)
         line = await end_job(app, sid, now_row.get("close_reason") or "closed while its job was submitted")
-        w2 = "qdel" if sched == "pbs" else "scancel"
+        w2 = adapter_for(sched).cancel
         return SubmitResult(_job_info(led, led.swarm(sid) or now_row), "closed", (
             f"Swarm {sid} closed while its job {native} was being submitted ({now_row.get('close_reason') or 'closed'})"
             f": {line or f'`{w2} {native}` could not be sent yet (hpc-bridge sends it on its next look)'}."))
@@ -939,7 +965,7 @@ def _end_cmd(sched: str, native: str, *, qdel: bool, since: float | None = None)
     """The qdel (scancel) between its markers, with its own exit (`HPCB_QDEL_RC=`: `_qdel_answer`), then the job's
     listing."""
     q = shlex.quote(native)
-    kill = (f'echo HPCB_QDEL_BEGIN; {"qdel" if sched == "pbs" else "scancel"} {q} 2>&1; echo "HPCB_QDEL_RC=$?"; '
+    kill = (f'echo HPCB_QDEL_BEGIN; {adapter_for(sched).cancel} {q} 2>&1; echo "HPCB_QDEL_RC=$?"; '
             if qdel else "")
     return kill + _listing_cmd(sched, [native], since)
 
@@ -1055,7 +1081,7 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: 
     if cur is None or cur["state"] == "closed":
         return
     row = cur
-    read = seen is not None and seen.listed and _terms(row).scheduler == "pbs"
+    read = seen is not None and seen.listed and adapter_for(_terms(row).scheduler).lists_ended_jobs
     start = row.get("started_at") or (seen.start if seen is not None else None)
     limit = _parse_hhmmss(_terms(row).walltime)
     if seen is not None and seen.end is not None:
@@ -1117,7 +1143,7 @@ async def end_job(app: AppCtx, sid: str, why: str) -> str:
     out = await _login_run(app, cmd, row)
     gone = after_end(led, sid, out, sent=sent)
     owed = (led.swarm(sid) or {}).get("stop") == "qdel_due"
-    word = "qdel" if _terms(row).scheduler == "pbs" else "scancel"
+    word = adapter_for(_terms(row).scheduler).cancel
     if owed and sent:
         QDEL_SAID[sid] = qdel_failed(word, str(native), out)
     elif not owed:
@@ -1160,7 +1186,7 @@ def _unconfirmed(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, nat
     """A closing swarm whose job cannot be read (its endpoint gone, or the scheduler refusing every listing) and that
     cannot be running any more — past its deadline (its counterparts end it there) plus its walltime: closed,
     unconfirmed, naming the qdel to run."""
-    word = "qdel" if _terms(row).scheduler == "pbs" else "scancel"
+    word = adapter_for(_terms(row).scheduler).cancel
     led.update_swarm(row["id"], close_reason=(
         f"{row.get('close_reason') or 'closing'}; closed unconfirmed: its job could not be read after its "
         f"deadline and walltime had passed. If the scheduler still lists job {native}, run `{word} {native}` on the "
@@ -1252,13 +1278,20 @@ def _named_cmd(sched: str) -> str:
     (F, which `sweep` skips) — without it PBS says "Job has finished" for that one and exits non-zero, and the whole
     look would go unread (PR #414's review round 1)."""
     u = '"${USER:-$(id -un)}"'
-    if sched == "pbs":
-        one_line = meter.pbs_one_line("__q", ("Job_Name", "job_state"), {})
-        return (f'echo HPCB_NAMES_BEGIN; ids=$(qselect -u {u} 2>/dev/null); __rc=$?; '
-                f'if [ "$__rc" -eq 0 ] && [ -n "$ids" ]; then __q=$(qstat -x -f -F json $ids 2>/dev/null); __rc=$?; '
-                f'{one_line}; fi; echo "HPCB_NAMES_END $__rc"')
-    return (f'echo HPCB_NAMES_BEGIN; squeue -h -u {u} -o "%i|%j|%T" 2>/dev/null | tr "\\n" "{meter._JOIN_OCTAL}"; '
-            '__rc=${PIPESTATUS[0]}; echo; echo "HPCB_NAMES_END $__rc"')
+    ad = adapter_for(sched)
+    match ad.name:
+        case "pbs":
+            one_line = meter.pbs_one_line("__q", ("Job_Name", "job_state"), {})
+            return (f'echo HPCB_NAMES_BEGIN; ids=$(qselect -u {u} 2>/dev/null); __rc=$?; '
+                    f'if [ "$__rc" -eq 0 ] && [ -n "$ids" ]; then '
+                    f'__q=$(qstat -x -f -F json $ids 2>/dev/null); __rc=$?; '
+                    f'{one_line}; fi; echo "HPCB_NAMES_END $__rc"')
+        case "slurm":
+            return (f'echo HPCB_NAMES_BEGIN; squeue -h -u {u} -o "%i|%j|%T" 2>/dev/null '
+                    f'| tr "\\n" "{meter._JOIN_OCTAL}"; '
+                    '__rc=${PIPESTATUS[0]}; echo; echo "HPCB_NAMES_END $__rc"')
+        case _:
+            assert_never(ad.name)
 
 
 def _parse_named(sched: str, out: str) -> dict[str, tuple[str, str]] | None:
@@ -1272,21 +1305,26 @@ def _parse_named(sched: str, out: str) -> dict[str, tuple[str, str]] | None:
     if m is None or m.group(2) != "0":
         return None
     body, got = m.group(1), dict[str, tuple[str, str]]()
-    if sched == "pbs":
-        if "{" not in body:
+    ad = adapter_for(sched)
+    match ad.name:
+        case "pbs":
+            if "{" not in body:
+                return got
+            try:
+                data = json.loads(body[body.index("{"):body.rindex("}") + 1])
+            except ValueError:
+                return None
+            for jid, rec in (data.get("Jobs") or {}).items():
+                got[str(jid)] = (str(rec.get("Job_Name") or ""), str(rec.get("job_state") or ""))
             return got
-        try:
-            data = json.loads(body[body.index("{"):body.rindex("}") + 1])
-        except ValueError:
-            return None
-        for jid, rec in (data.get("Jobs") or {}).items():
-            got[str(jid)] = (str(rec.get("Job_Name") or ""), str(rec.get("job_state") or ""))
-        return got
-    for line in body.splitlines():
-        parts = line.strip().split("|")
-        if len(parts) >= 3 and parts[0]:
-            got[parts[0]] = (parts[1], parts[2])
-    return got
+        case "slurm":
+            for line in body.splitlines():
+                parts = line.strip().split("|")
+                if len(parts) >= 3 and parts[0]:
+                    got[parts[0]] = (parts[1], parts[2])
+            return got
+        case _:
+            assert_never(ad.name)
 
 
 def _swept(led: Ledger, now: float) -> list[dict[str, Any]]:
@@ -1410,7 +1448,7 @@ async def _end_found(app: AppCtx, led: Ledger, r: dict[str, Any], native: str) -
     led.update_swarm(sid, job_id=jid, submit_task=None, sweep=0)   # found: ended by its id, with evidence
     led.reopen_to_end(sid)
     line = await end_job(app, sid, "a job of its name found by the sweeper")
-    word = "qdel" if _terms(r).scheduler == "pbs" else "scancel"
+    word = adapter_for(_terms(r).scheduler).cancel
     what = (("submit outcome unknown; its job " if r["state"] == "closing" else
              "a job of its name landed after it closed: ") + f"{native}, found by its name — "
             + (line or f"`{word} {native}` could not be sent yet (the next look sends it)"))

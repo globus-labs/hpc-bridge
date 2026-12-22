@@ -29,10 +29,11 @@ import shlex
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, assert_never
 
 from . import resources
 from .models import NAME, PartitionShape
+from .sched_adapter import adapter_for
 
 # ---- the quick-start queue ------------------------------------------------------------------------------------------
 
@@ -194,11 +195,15 @@ def queued_cmd(scheduler: str, job: str) -> str | None:
     job's (`_JOB`)."""
     if not isinstance(job, str) or not _JOB.fullmatch(job):
         return None
-    if scheduler == "pbs":
-        read = (f"$T qstat -f {job} 2>/dev/null | sed -n 's/^[[:space:]]*estimated\\.start_time = //p' "
-                "| head -n 1")
-    else:
-        read = f"SLURM_TIME_FORMAT=%s $T squeue --start -h -o %S -j {job} 2>/dev/null | head -n 1"
+    ad = adapter_for(scheduler)
+    match ad.name:
+        case "pbs":
+            read = (f"$T qstat -f {job} 2>/dev/null | sed -n 's/^[[:space:]]*estimated\\.start_time = //p' "
+                    "| head -n 1")
+        case "slurm":
+            read = f"SLURM_TIME_FORMAT=%s $T squeue --start -h -o %S -j {job} 2>/dev/null | head -n 1"
+        case _:
+            assert_never(ad.name)
     return _PREFIX + f"s=$({read}); {_NOW}; echo \"HPCB_START $s\""
 
 
@@ -281,9 +286,9 @@ def _reachable(app: Any) -> bool:
     (server._login_reader), which checks again — the same endpoint still bound, its login shape up and idle — in the
     dispatch's own locked step, so a teardown or a re-bind meanwhile sends nothing: an estimate never warms, starts or
     bootstraps anything (no SSH), and never reads another facility's login node."""
-    from .context import _has_login_shape
+    from .context import facility_caps
 
-    if not _has_login_shape(app) or getattr(getattr(app, "state", None), "endpoint_id", None) is None:
+    if not facility_caps(app).has_login_channel or getattr(getattr(app, "state", None), "endpoint_id", None) is None:
         return False
     login = getattr(app, "shapes", {}).get("login")
     return login is not None and login.runner is not None and login.block.warm_confirmed_at is not None
@@ -293,13 +298,13 @@ async def before_submit(app: Any, uec: Mapping[str, Any], run_login: LoginRunner
     """The terms' sentence for a block not yet submitted: Slurm's `sbatch --test-only` estimate for exactly the block
     `uec` (a compute config) would submit, through hpc-bridge's own template (`dispatch_uec`), or "" — not Slurm, no
     login shell, no estimate. PBS has no test submission."""
-    from .context import scheduler_of
+    from .context import facility_uep, sched_of
 
-    wire_of = getattr(app.facility, "dispatch_uec", None)
-    if not (_reachable(app) and scheduler_of(app) == "slurm" and callable(wire_of) and uec.get("compute")):
+    uep = facility_uep(app)
+    if not (_reachable(app) and sched_of(app).tests_a_submit and uep.dispatches and uec.get("compute")):
         return ""
     try:
-        cmd = test_only_cmd(wire_of(dict(uec)))
+        cmd = test_only_cmd(uep.dispatch_uec(dict(uec)))
     except Exception:  # noqa: BLE001 - a config that cannot be read as the wire: no estimate, never a failed answer
         return ""
     est = await _read(run_login, cmd, queued=False) if cmd else None
@@ -317,13 +322,13 @@ async def while_queued(app: Any, job: str, run_login: LoginRunner, *, what: str 
 
     scheduler = scheduler_of(app)
     if array:
-        if scheduler == "pbs":
+        if not adapter_for(scheduler).plans_array_starts:
             return ""
         what = "its first pending task"
     cmd = queued_cmd(scheduler, job) if _reachable(app) else None
     est = await _read(run_login, cmd, queued=True) if cmd else None
     if est is None:
         return ""
-    how = "its estimated.start_time (qstat -f)" if scheduler == "pbs" else "its backfill plan (squeue --start)"
+    how = adapter_for(scheduler).start_plan_words
     return (f"The scheduler estimates {what} will start {when_words(est)} — {how}, an estimate that moves with the "
             "queue, never a promise. ")

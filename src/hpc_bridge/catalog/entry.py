@@ -23,6 +23,7 @@ from ..models import (
     validate_host,
     validate_node_proxy,
 )
+from ..sched_adapter import adapter_for, scheduler_named
 from ..shapes import FACILITY_ENDPOINT_SHAPES, SHAPES
 
 
@@ -514,7 +515,7 @@ def read_as_directive(line: str, scheduler: str | None) -> bool:
     without a space): sbatch reads `#SBATCH` and `#SLURM` and translates `#PBS` and `#BSUB` lines; qsub reads `#PBS`
     alone — any other directive word is a comment to it."""
     m = _DIRECTIVE.match(line)
-    return m is not None and (scheduler != "pbs" or m.group(1) == "PBS")
+    return m is not None and (adapter_for(scheduler).reads_foreign_directives or m.group(1) == "PBS")
 
 
 def scheduler_terms_kind(line: str, *, size: bool = True) -> str | None:
@@ -632,6 +633,13 @@ def _extra_terms_keys(extra: dict | None, key_map: dict | None) -> list[str]:
     return sorted(k for k in (extra or {}) if k in names)
 
 
+def _route_gpus(scheduler: object) -> bool:
+    """Whether a route of `scheduler` sends its own default GPUs per node (hpc-bridge's Slurm template: the adapter's
+    `route_gpus_per_node`); an unknown scheduler sends none."""
+    ad = scheduler_named(scheduler)
+    return ad is not None and ad.route_gpus_per_node
+
+
 def defaults_extra_raw_problems(row: Any) -> list[str]:
     """The curator's check: a seed row's `defaults.extra` must not carry the account or the partition, and no
     `scheduler_options` (compute's, or extra's) may set them by directive (the client drops them on read, so they would
@@ -647,13 +655,13 @@ def defaults_extra_raw_problems(row: Any) -> list[str]:
     sel = (row.get("defaults") or {}).get("select_options") if isinstance(row.get("defaults"), dict) else None
     if sel is not None and (why := select_options_problem(str(sel))):  # the client drops it on read: never publish it
         problems.append(f"defaults.{why}")
-    elif sel is not None and (compute.get("scheduler") != "pbs" or row.get("compute_mep_uuid")):
+    elif sel is not None and (not adapter_for(compute.get("scheduler")).has_select or row.get("compute_mep_uuid")):
         # only hpc-bridge's own PBS template renders it: anywhere else it would be published only to be ignored
         problems.append("defaults.select_options is for an SSH entry on PBS (hpc-bridge's own PBS template writes it "
                         "into the block's select): a Slurm entry's resources are #SBATCH lines in "
                         "compute.scheduler_options, and a facility endpoint's template is its own")
     gpus = (row.get("defaults") or {}).get("gpus_per_node") if isinstance(row.get("defaults"), dict) else None
-    if gpus is not None and (compute.get("scheduler") != "slurm" or row.get("compute_mep_uuid")):
+    if gpus is not None and (not _route_gpus(compute.get("scheduler")) or row.get("compute_mep_uuid")):
         # only hpc-bridge's own Slurm template sends it (terms.with_default_gpus): anywhere else, ignored
         problems.append("defaults.gpus_per_node is for an SSH entry on Slurm (hpc-bridge's own Slurm template asks it "
                         "as --gpus-per-node): a facility endpoint's template is its own (its GPU line goes in "
@@ -1486,7 +1494,7 @@ class CatalogEntry(BaseModel):
             r = self.route(name)
             shapes = FACILITY_ENDPOINT_SHAPES if r.compute_mep_uuid else SHAPES
             quick = queues.quick_start(r.defaults.partition, r.defaults.quick_partition, r.defaults.partitions,
-                                       word="queue" if r.compute.scheduler == "pbs" else "partition")
+                                       word=adapter_for(r.compute.scheduler).queue_word)
             out.append(RouteSummary(route=name, can=route_can(shapes), needs=r._needs(), proven=self._proven(name),
                                     quick_start=quick))
         return out

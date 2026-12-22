@@ -52,13 +52,14 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, cast
+from typing import Any, Literal, assert_never, cast
 
 from . import batch, earlier, meter, node_install, queues, resources, row_engine, session_shell, stewards
 from . import envs as env_mod  # block environments
 from .agents import yes_covers
 from .config import SYNC_WAIT_S, _parse_hhmmss
-from .context import AppCtx, _has_login_shape, facility_key, scheduler_of
+from .context import AppCtx, facility_caps, facility_key, facility_meta, facility_ssh, sched_of, scheduler_of
+from .facility.base import ssh_of
 from .ledger import (
     ENVELOPE_ADMITTING,
     JOB_LIVE,
@@ -95,6 +96,7 @@ from .models import (
     UnledgeredJob,
 )
 from .notices.phrases import BUSY_IN_CALL_HEAD, BUSY_INTERNAL_HEAD, _hpc_bridge_error, personal_route_pointer
+from .sched_adapter import PBS, SLURM, SchedulerAdapter, SchedulerName, adapter_for
 from .terms import billing_cost, cost_line, cost_words
 
 JOB_ID = re.compile(r"^job-[0-9a-f]{12}$")
@@ -116,8 +118,8 @@ def held_rate(app: AppCtx, partition: str | None, nodes: float | None, cpus: flo
     — the most it can bill —, and its nodes in node-hours on a queue that states no charge weights; else its CPUs
     (Slurm's default billing) in billing units. One rule, so a figure in one unit never enters a count in the other
     (review 2026-12, round 1)."""
-    if scheduler_of(app) == "pbs":
-        shape = resources.shape_of(getattr(app.facility, "partitions", None), partition)
+    if not sched_of(app).states_billing:   # PBS: the one rule, below
+        shape = resources.shape_of(facility_meta(app).partitions, partition)
         got = resources.rate_of(resources.Size(nodes=max(1, int(nodes or 1))), shape, "pbs")
         if got is not None:
             per_cpu = float((shape.billing or {}).get("cpu") or 0.0) if shape is not None and got[1] == UNIT else 0.0
@@ -249,6 +251,7 @@ _ARRAY = re.compile(r"^\d{1,6}(-\d{1,6})?(,\d{1,6}(-\d{1,6})?){0,63}(%\d{1,5})?$
 # letter, so `3.14` or `10.0.0.1` is never a receipt (review A1).
 _SLURM_RECEIPT = re.compile(r"Submitted batch job (\d+)|^(\d+)(?:;\S+)?\s*$", re.M)
 _PBS_RECEIPT = re.compile(r"^\s*(\d+(?:\[\])?\.[A-Za-z][\w.-]*)\s*$", re.M)
+_RECEIPTS: dict[SchedulerName, re.Pattern[str]] = {"slurm": _SLURM_RECEIPT, "pbs": _PBS_RECEIPT}
 DEADLINE_MARK = "@@HPCB_DEADLINE@@"   # job.sh's --deadline, said in the cluster's local time by the call that writes it
 STALE_RESERVATION_S = 600.0           # a reservation no admission finished, that the scheduler never listed
 HAND_MAX_OPEN_S = 24 * 3600.0         # a hand submit's reconciliation ends with its envelope, or after this long
@@ -651,7 +654,8 @@ def bound_call(app: AppCtx, *, facility: Any = None, endpoint: str | None = None
         yield held
         return
     call = CallEndpoint(facility if given else app.facility, endpoint if given else app.state.endpoint_id,
-                        name if given and name is not None else facility_key(app), _has_login_shape(app), entry)
+                        name if given and name is not None else facility_key(app),
+                        facility_caps(app).personal_route, entry)
     with counts_in_flight(app, tool, call.name, call.endpoint):
         mark = CALL_ENDPOINT.set(call)
         try:
@@ -906,7 +910,8 @@ def endpoint_changed_words(app: AppCtx, was: CallEndpoint | None, *, done: str =
     if now != was.name:
         return (f"{ENDPOINT_CHANGED}: this call was for {was.name}, and the session is now bound to {now} — {done}. "
                 f"Do not repeat it on {now} without asking the user: their yes was for {was.name}")
-    if _has_login_shape(app) != was.route:   # the other route (a facility endpoint / an endpoint of the user's own)
+    # the other route (a facility endpoint / an endpoint of the user's own)
+    if facility_caps(app).personal_route != was.route:
         return (f"{ENDPOINT_CHANGED}: this call was for {was.name}'s endpoint {was.endpoint}, and the session is now "
                 f"bound to its other route (endpoint {app.state.endpoint_id}) — {done}. Do not repeat it there without "
                 "asking the user: their yes was for the endpoint the call started on")
@@ -921,7 +926,7 @@ class EndpointChanged(JobRefusal):
 
     def __init__(self, app: AppCtx, was: CallEndpoint | None) -> None:
         self.same_facility = (was is not None and app.state.endpoint_id is not None
-                              and facility_key(app) == was.name and _has_login_shape(app) == was.route)
+                              and facility_key(app) == was.name and facility_caps(app).personal_route == was.route)
         super().__init__(endpoint_changed_words(app, was))
 
 
@@ -991,7 +996,7 @@ def _text(out: Any) -> str:
 
 
 def _can_reach(app: AppCtx) -> bool:
-    return _has_login_shape(app) and app.state.endpoint_id is not None and batch.login_runner is not None
+    return facility_caps(app).has_login_channel and app.state.endpoint_id is not None and batch.login_runner is not None
 
 
 # A scheduler command of hpc-bridge's own that outlived its sync-wait (a slow sacct under load) holds the internal login
@@ -1146,7 +1151,7 @@ class ViaSsh:
 
 def _ssh_host(facility: Any) -> str:
     """The name a ride over `facility`'s connection is said with: its target's alias (or host), else "the facility"."""
-    t = getattr(getattr(facility, "cli", None), "target", None)
+    t = ssh_of(facility).target
     return str(getattr(t, "ssh_alias", None) or getattr(t, "host", None) or "the facility")
 
 
@@ -1161,7 +1166,7 @@ async def _over_users_ssh(app: AppCtx, cmd: str, *, kind: str, start: str, marke
     only when `marker` came back; nothing sent only when ssh failed (rc 255) AND the script's `start` marker — printed
     before any scheduler command — never came back (review round 3, T3: the master can die after the qdel ran); anything
     else — a bound that ran out included — may have run."""
-    run = getattr(facility, "over_open_master", None)
+    run = ssh_of(facility).over_open_master
     rides = SSH_RIDES.get()
     if run is None or not isinstance(rides, list):
         return None
@@ -1196,7 +1201,7 @@ CANCEL_BEGIN = "HPCB_CANCEL_BEGIN"
 def _read_start(sched: str) -> str:
     """The meter's read's first line, printed before any scheduler command: QSTAT_MARK / SACCT_MARK (`_over_users_ssh`'s
     `start`)."""
-    return meter.QSTAT_MARK if sched == "pbs" else meter.SACCT_MARK
+    return adapter_for(sched).meter_mark
 
 
 def _refused_ride(ssh: ViaSsh | None) -> str:
@@ -1541,7 +1546,7 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
     # what may have run since ITS open (`meter.window`)
     earliest = min([float(e["created_at"]) for e in envs] + [float(j["created_at"]) for j in jobs
                                                             if j["envelope_id"] in env_ids])
-    cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(meter.sacct_since(earliest, _now()))
+    cmd = adapter_for(sched).meter_cmd(earliest, _now())
     if wait_s > 0 and (held := await _login_free(app, wait_s)) is not None:
         return Tick(False, error=_busy_words(held, wait_s), busy=True)
     if _rebound(app, facility, endpoint):   # bound elsewhere while it waited its turn: nothing is read for it
@@ -1585,7 +1590,7 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
     all_envs = led.envelopes(facility=fac)
     envs = [e for e in all_envs if e["id"] in env_ids]
     jobs = led.jobs(envelope_ids=[e["id"] for e in all_envs])
-    view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
+    view = adapter_for(sched).parse_meter(raw)
     now = _now()
     t = Tick(True, login=signin)
     _link_block(app, led, jobs)
@@ -1610,7 +1615,7 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
     ended = _ended_blocks(jobs, all_envs, now)
     known = ({_base(j["native_id"]) for j in jobs if j.get("native_id")} - set(ended)) | {_base(x) for x in
                                                                                           (also_known or ())}
-    if view.ok and sched != "pbs":
+    if view.ok and adapter_for(sched).accounting_misses_queued:
         excluded_all = {x for e in envs for x in json.loads(e.get("excluded") or "[]")}
         await _fill_squeue_only(app, view, known | _not_own(app, excluded_all))
         if _rebound(app, facility, endpoint):   # bound elsewhere meanwhile: nothing more is written
@@ -1759,7 +1764,7 @@ def ensure_catch_up(app: AppCtx) -> CatchUp | None:
     if not app.batch_autoloop or eid is None:
         return None
     fac = facility_key(app)
-    if not _has_login_shape(app):
+    if not facility_caps(app).can_meter_scheduler:
         # a facility endpoint (MEP) has no free login channel: its every read rides a billed block, and a catch-up
         # never spends one. Skipped (a later step may read on the first billed block's own reading).
         batch.journal({"event": "meter.catch_up", "facility": fac, "outcome": "skipped: a facility endpoint has no "
@@ -2284,7 +2289,7 @@ def _releasable(app: AppCtx) -> set[str]:
     live block — its job, or the pilot a probe named while it starts. Never one that has ended, nor a facility
     endpoint's (hpc-bridge has no cancel channel there)."""
     rt = app.shapes.get("compute")
-    if rt is None or not rt.spend_confirmed or not _has_login_shape(app):
+    if rt is None or not rt.spend_confirmed or not facility_caps(app).can_cancel_blocks:
         return set()
     if rt.block.job:
         return {_base(rt.block.job)} if rt.reap.why is None else set()
@@ -2449,7 +2454,7 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
             if row is None or not row.get("native_id"):
                 raise JobRefusal(f"depends_on: {d} is not a submitted job in the ledger")
             depends.append(str(row["native_id"]).split(".")[0])
-    shape = resources.shape_of(getattr(app.facility, "partitions", None), part)
+    shape = resources.shape_of(facility_meta(app).partitions, part)
     n = int(nodes or 1)
     # the GPUs asked; none asked: the route's default for this partition (Delta's personal route asks 1 on a GPU
     # partition, which refuses a job that asks none; gpus=0 asks none — review round 2 of the Delta shapes)
@@ -2540,8 +2545,8 @@ def facility_directives(app: AppCtx, sched: str) -> list[str]:
     so the script's own directives, after them, win any option both set (sbatch and qsub take the last). They never set
     the terms anyway: an SSH entry's lines that would are dropped at read (`CatalogEntry._no_terms_in_extra`), and
     details= that would are refused (`binding._directive_details`)."""
-    prefix = "#PBS" if sched == "pbs" else "#SBATCH"
-    opts = getattr(getattr(app.facility, "profile", None), "scheduler_options", None) or ""
+    prefix = adapter_for(sched).directive
+    opts = facility_ssh(app).scheduler_options or ""
     return [ln.strip() for ln in str(opts).splitlines() if ln.strip().startswith(prefix + " ")]
 
 
@@ -2550,7 +2555,7 @@ def asks_no_requeue(sched: str, spec: Spec) -> bool:
     but a PBS array's: OpenPBS and PBS Pro refuse a non-rerunable array at qsub, in either order ("qsub:  cannot
     submit non-rerunable Array Job"; #393 review round 2), so one there stays rerunnable — a rerun may bill a second
     walltime past its worst case (vault `Modules/jobs.md`, Follow-ups). The walltime bound never ends an array."""
-    return not (sched == "pbs" and spec.array)
+    return not (adapter_for(sched).arrays_must_rerun and spec.array)
 
 
 def node_gpus(spec: Spec) -> int | None:
@@ -2574,53 +2579,58 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
     rule, stewards.footprint_ok)."""
     sched = scheduler_of(app)
     lines = ["#!/bin/bash", *facility_directives(app, sched)]
-    if sched == "pbs":
-        sel = f"{spec.nodes}:ncpus={spec.cores or 1}"
-        if spec.memory_gb and spec.whole_node is False:   # a fraction as the MB it is (review G4)
-            sel += (f":mem={int(spec.memory_gb)}gb" if float(spec.memory_gb).is_integer()
-                    else f":mem={resources.mem_mb(spec.memory_gb)}mb")
-        if spec.gpus:
-            sel += f":ngpus={spec.gpus}"
-        # never rerun (`-r n`, as a swarm's request): PBS's Rerunable defaults to y, and a rerun under the same id would
-        # bill a second walltime past the worst case the user confirmed (#368 review round 1) — but an array, which
-        # qsub refuses non-rerunable (`asks_no_requeue`)
-        lines += [f"#PBS -N hpcb-{job_id}", f"#PBS -l select={sel}", f"#PBS -l walltime={_hms(spec.walltime_s)}"]
-        if asks_no_requeue(sched, spec):
-            lines.append("#PBS -r n")
-        if spec.whole_node:   # one chunk per host, no other job there (resources.WHOLE_NODE_PLACE): PBS counts more
-            # CPUs on a node than the catalog's cores, so place=excl alone packed two chunks a host (a slice asks no
-            # place: a follow-up of its own, vault `Planned/Resource requests.md`)
-            lines.append(f"#PBS -l place={resources.WHOLE_NODE_PLACE}")
-        if spec.partition:
-            lines.append(f"#PBS -q {spec.partition}")
-        if spec.account:
-            lines.append(f"#PBS -A {spec.account}")
-        if spec.array:
-            lines.append(f"#PBS -J {spec.array}")
-        if spec.depends:
-            lines.append(f"#PBS -W depend=afterok:{':'.join(spec.depends)}")
-    else:
-        # never requeued (`--no-requeue`: Slurm's JobRequeue defaults to 1 — a node failure or a preemption reruns it)
-        lines += [f"#SBATCH --job-name=hpcb-{job_id}", f"#SBATCH --nodes={spec.nodes}",
-                  f"#SBATCH --time={_hms(spec.walltime_s)}", f"#SBATCH --deadline={DEADLINE_MARK}",
-                  "#SBATCH --no-requeue"]
-        if spec.partition:
-            lines.append(f"#SBATCH --partition={spec.partition}")
-        if spec.account:
-            lines.append(f"#SBATCH --account={spec.account}")
-        if spec.whole_node:
-            lines.append("#SBATCH --exclusive")
-        else:
-            lines += ["#SBATCH --ntasks-per-node=1", f"#SBATCH --cpus-per-task={spec.cores or 1}"]
-            if spec.memory_gb:   # a fraction as the MB it is (review G4: 1.5 GB had asked for 2)
-                lines.append(f"#SBATCH --mem={int(spec.memory_gb)}G" if float(spec.memory_gb).is_integer()
-                             else f"#SBATCH --mem={resources.mem_mb(spec.memory_gb)}M")
-        if spec.gpus:
-            lines.append(f"#SBATCH --gres=gpu:{spec.gpus}")
-        if spec.array:
-            lines.append(f"#SBATCH --array={spec.array}")
-        if spec.depends:
-            lines.append(f"#SBATCH --dependency=afterok:{':'.join(spec.depends)}")
+    ad = adapter_for(sched)
+    match ad.name:
+        case "pbs":
+            sel = f"{spec.nodes}:ncpus={spec.cores or 1}"
+            if spec.memory_gb and spec.whole_node is False:   # a fraction as the MB it is (review G4)
+                sel += (f":mem={int(spec.memory_gb)}gb" if float(spec.memory_gb).is_integer()
+                        else f":mem={resources.mem_mb(spec.memory_gb)}mb")
+            if spec.gpus:
+                sel += f":ngpus={spec.gpus}"
+            # never rerun (`-r n`, as a swarm's request): PBS's Rerunable defaults to y, and a rerun under the same id
+            # would bill a second walltime past the worst case the user confirmed (#368 review round 1) — but an array,
+            # which qsub refuses non-rerunable (`asks_no_requeue`)
+            lines += [f"#PBS -N hpcb-{job_id}", f"#PBS -l select={sel}", f"#PBS -l walltime={_hms(spec.walltime_s)}"]
+            if asks_no_requeue(sched, spec):
+                lines.append("#PBS -r n")
+            if spec.whole_node:   # one chunk per host, no other job there (resources.WHOLE_NODE_PLACE): PBS counts more
+                # CPUs on a node than the catalog's cores, so place=excl alone packed two chunks a host (a slice asks no
+                # place: a follow-up of its own, vault `Planned/Resource requests.md`)
+                lines.append(f"#PBS -l place={resources.WHOLE_NODE_PLACE}")
+            if spec.partition:
+                lines.append(f"#PBS -q {spec.partition}")
+            if spec.account:
+                lines.append(f"#PBS -A {spec.account}")
+            if spec.array:
+                lines.append(f"#PBS -J {spec.array}")
+            if spec.depends:
+                lines.append(f"#PBS -W depend=afterok:{':'.join(spec.depends)}")
+        case "slurm":
+            # never requeued (`--no-requeue`: Slurm's JobRequeue defaults to 1 — a node failure or a preemption reruns
+            # it)
+            lines += [f"#SBATCH --job-name=hpcb-{job_id}", f"#SBATCH --nodes={spec.nodes}",
+                      f"#SBATCH --time={_hms(spec.walltime_s)}", f"#SBATCH --deadline={DEADLINE_MARK}",
+                      "#SBATCH --no-requeue"]
+            if spec.partition:
+                lines.append(f"#SBATCH --partition={spec.partition}")
+            if spec.account:
+                lines.append(f"#SBATCH --account={spec.account}")
+            if spec.whole_node:
+                lines.append("#SBATCH --exclusive")
+            else:
+                lines += ["#SBATCH --ntasks-per-node=1", f"#SBATCH --cpus-per-task={spec.cores or 1}"]
+                if spec.memory_gb:   # a fraction as the MB it is (review G4: 1.5 GB had asked for 2)
+                    lines.append(f"#SBATCH --mem={int(spec.memory_gb)}G" if float(spec.memory_gb).is_integer()
+                                 else f"#SBATCH --mem={resources.mem_mb(spec.memory_gb)}M")
+            if spec.gpus:
+                lines.append(f"#SBATCH --gres=gpu:{spec.gpus}")
+            if spec.array:
+                lines.append(f"#SBATCH --array={spec.array}")
+            if spec.depends:
+                lines.append(f"#SBATCH --dependency=afterok:{':'.join(spec.depends)}")
+        case _:
+            assert_never(ad.name)
     b64 = shlex.quote(base64.b64encode(spec.command.encode()).decode())
     sw = (steward_lines(job_id, steward, spec.walltime_s, host_ok=steward_host, whole_node=bool(spec.whole_node))
           if steward is not None else None)
@@ -2819,31 +2829,40 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
            + (" --whole-node" if whole_node else ""))
     log = '"$__hpcb_dir/samplers$__hpcb_s.log"'
     out = f"</dev/null >>{log} 2>&1 & __hpcb_lp=$!"
-    if sched == "pbs":
-        launch = [
-            '  __hpcb_nn=$(( $(sort -u "$PBS_NODEFILE" | wc -l) )); __hpcb_px=',
-            '  __hpcb_mx=$(command -v mpiexec 2>/dev/null)',
-            '  case "$__hpcb_mx" in */pals/*) __hpcb_px=1;; ?*) [ -x "${__hpcb_mx%/*}/palstat" ] && __hpcb_px=1;; esac',
-            '  if [ -n "$__hpcb_px" ]; then',
-            f'    mpiexec -n "$__hpcb_nn" --ppn 1 {cmd} {out}',
-            "  elif command -v pbsdsh >/dev/null 2>&1; then",
-            f"    pbsdsh -- {cmd} {out}",
-            f'  else echo "no launcher (neither PALS mpiexec nor pbsdsh): no sampler on its other nodes" >>{log}; fi',
-        ]
-    else:
-        gres = f" --gres=gpu:{int(gpus)}" if gpus else ""
-        launch = [
-            # its Slurm's version: `srun --version` says `slurm 23.11.4` (or `slurm-wlm …`): major and minor
-            "  __hpcb_sv=$(srun --version 2>/dev/null | sed -n 's/^[^0-9]*\\([0-9][0-9]*\\)\\.\\([0-9][0-9]*\\).*/\\1 "
-            "\\2/p' | head -n 1); __hpcb_sa=${__hpcb_sv% *}; __hpcb_sb=${__hpcb_sv#* }",
-            '  if [ -n "$__hpcb_sv" ] && { [ "$__hpcb_sa" -gt 22 ] || { [ "$__hpcb_sa" -eq 22 ] && '
-            '[ "$__hpcb_sb" -ge 5 ]; }; }; then',
-            f"    srun --overlap --nodes={int(nodes)} --ntasks={int(nodes)} --ntasks-per-node=1 --cpus-per-task=1{gres}"
-            f" --kill-on-bad-exit=0 --input=none --output=/dev/null --job-name=hpcb-samplers {cmd} {out}",
-            '  else echo "Slurm ${__hpcb_sv:-of unknown version} is older than 22.05, whose --overlap overlaps only '
-            "steps that ask for it too (a sampler step could hold the job's own srun): no sampler on its other nodes"
-            f'" >>{log}; fi',
-        ]
+    ad = adapter_for(sched)
+    match ad.name:
+        case "pbs":
+            launch = [
+                '  __hpcb_nn=$(( $(sort -u "$PBS_NODEFILE" | wc -l) )); __hpcb_px=',
+                '  __hpcb_mx=$(command -v mpiexec 2>/dev/null)',
+                '  case "$__hpcb_mx" in */pals/*) __hpcb_px=1;; '
+                '?*) [ -x "${__hpcb_mx%/*}/palstat" ] && __hpcb_px=1;; esac',
+                '  if [ -n "$__hpcb_px" ]; then',
+                f'    mpiexec -n "$__hpcb_nn" --ppn 1 {cmd} {out}',
+                "  elif command -v pbsdsh >/dev/null 2>&1; then",
+                f"    pbsdsh -- {cmd} {out}",
+                '  else echo "no launcher (neither PALS mpiexec nor pbsdsh): no sampler on its other nodes" '
+                f'>>{log}; fi',
+            ]
+        case "slurm":
+            gres = f" --gres=gpu:{int(gpus)}" if gpus else ""
+            launch = [
+                # its Slurm's version: `srun --version` says `slurm 23.11.4` (or `slurm-wlm …`): major and minor
+                "  __hpcb_sv=$(srun --version 2>/dev/null | sed -n "
+                "'s/^[^0-9]*\\([0-9][0-9]*\\)\\.\\([0-9][0-9]*\\).*/\\1 "
+                "\\2/p' | head -n 1); __hpcb_sa=${__hpcb_sv% *}; __hpcb_sb=${__hpcb_sv#* }",
+                '  if [ -n "$__hpcb_sv" ] && { [ "$__hpcb_sa" -gt 22 ] || { [ "$__hpcb_sa" -eq 22 ] && '
+                '[ "$__hpcb_sb" -ge 5 ]; }; }; then',
+                f"    srun --overlap --nodes={int(nodes)} --ntasks={int(nodes)} --ntasks-per-node=1 "
+                f"--cpus-per-task=1{gres}"
+                f" --kill-on-bad-exit=0 --input=none --output=/dev/null --job-name=hpcb-samplers {cmd} {out}",
+                '  else echo "Slurm ${__hpcb_sv:-of unknown version} is older than 22.05, whose --overlap overlaps '
+                "only steps that ask for it too (a sampler step could hold the job's own srun): no sampler on its "
+                "other nodes"
+                f'" >>{log}; fi',
+            ]
+        case _:
+            assert_never(ad.name)
     return ["# a sampler on every node of this job (#395), started by its scheduler's own launcher as part of the job, "
             "so the scheduler ends them with it; never resources the job's own steps need; the one on this node idles",
             'rm -f "$__hpcb_dir/exit_code$__hpcb_s" "$__hpcb_dir/samplers$__hpcb_s.pid"; __hpcb_lp=; __hpcb_why=',
@@ -2948,7 +2967,7 @@ async def write_job_script(app: AppCtx, job_id: str, text: str, *, session_id: s
 def _receipts_in(sched: str, text: str) -> list[str]:
     """The job ids a REAL sbatch / qsub printed for the jobs it took, in order (`text`: that submit's own output — the
     hand submit's mark file, or the frozen job's sbatch — never a command's stdout)."""
-    pat = _PBS_RECEIPT if sched == "pbs" else _SLURM_RECEIPT
+    pat = _RECEIPTS[adapter_for(sched).name]
     out: list[str] = []
     for m in pat.finditer(text or ""):
         nid = next((g for g in m.groups() if g), None)
@@ -2961,10 +2980,15 @@ def submit_cmd(app: AppCtx, job_id: str, path: str, spec: Spec) -> str:
     """The login-shape command that sbatch's / qsub's the frozen script, its exit code marked."""
     d = row_engine.quoted_dir(job_dir(app, job_id))
     q = shlex.quote(path)
-    if scheduler_of(app) == "pbs":
-        return f"cd {d} && qsub -o {d}/pbs.out -j oe {q} 2>&1; echo \"HPCB_SUBMIT_RC=$?\""
-    pattern = "slurm-%A_%a.out" if spec.array else "slurm-%j.out"
-    return f"cd {d} && sbatch --parsable --output={d}/{pattern} {q} 2>&1; echo \"HPCB_SUBMIT_RC=$?\""
+    ad = sched_of(app)
+    match ad.name:
+        case "pbs":
+            return f"cd {d} && qsub -o {d}/pbs.out -j oe {q} 2>&1; echo \"HPCB_SUBMIT_RC=$?\""
+        case "slurm":
+            pattern = "slurm-%A_%a.out" if spec.array else "slurm-%j.out"
+            return f"cd {d} && sbatch --parsable --output={d}/{pattern} {q} 2>&1; echo \"HPCB_SUBMIT_RC=$?\""
+        case _:
+            assert_never(ad.name)
 
 
 def submit_receipt(app: AppCtx, raw: str) -> str | None:
@@ -3135,7 +3159,7 @@ async def _fill_squeue_only(app: AppCtx, view: meter.SchedView, skip: set[str]) 
         reqs = await _read_requests(app, bases)
     except Exception:  # noqa: BLE001 - the partition's weights stand in
         reqs = {}
-    parts = getattr(app.facility, "partitions", None)
+    parts = facility_meta(app).partitions
     for b in bases:
         r = reqs.get(b)
         if r is not None:
@@ -3169,7 +3193,7 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
     # (an ended envelope's block is no new envelope's to leave out: `_ended_blocks`)
     known = ({_base(j["native_id"]) for j in ledgered if j.get("native_id")}
              - set(_ended_blocks(ledgered, envs, _now())))
-    cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(meter.sacct_since(_now(), _now()))
+    cmd = adapter_for(sched).meter_cmd(_now(), _now())
     try:
         out = await _login(app, cmd)
     except EndpointChanged:   # not sent: no question is asked for an endpoint that went (the tool's entry answers)
@@ -3192,7 +3216,7 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
         raw = ssh.text
     if _rebound(app, facility, endpoint):
         raise call_changed(app) or EndpointChanged(app, None)
-    view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
+    view = adapter_for(sched).parse_meter(raw)
     read_at = _now()
     since = meter.window(view, read_at, read_at)   # the envelope opens now at the earliest: nothing ended before counts
     meter.journal_tick(envelope_id=None, jobs=0, sacct_calls=view.calls, source=view.source)
@@ -3495,7 +3519,7 @@ async def submit_job(app: AppCtx, *, command: Any = None, session_id: str = "def
                      gpus: Any = None, whole_node: Any = None, walltime: Any = None, array: Any = None,
                      depends_on: Any = None, adopt: Any = None, envelope: Any = None, confirm_spend: bool = False,
                      exclude_jobs: Any = None, env: Any = None, agent_id: str = "") -> JobStatus:
-    if not _has_login_shape(app):
+    if not facility_caps(app).supports_direct_jobs:
         return _refused("Jobs mode is SSH-only: a facility multi-user endpoint has no free status or cancel channel "
                         "for a scheduler job, so hpc-bridge could neither meter nor cancel it. Here, many tasks run "
                         "with run_batch on the confirmed block, or in a drain-only campaign (open_campaign). "
@@ -3562,7 +3586,7 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
                        exclude_jobs: Any, agent_id: str = "") -> JobStatus:
     """submit_job, its job checked (and its env resolved): the envelope it goes under, and its admission. `agent_id`
     (swarm phase 2): the caller — this session's envelope admits its job only when the agent's own yes covers it."""
-    if getattr(app.facility, "account_required", False) and not spec.account:
+    if facility_meta(app).account_required and not spec.account:
         return JobStatus(phase="needs_account", reason="account",
                          notice="The facility charges every job to an allocation account and none is set: pass "
                                 "account=… (a LOGIN NAME is not an account). Nothing was submitted.")
@@ -3995,7 +4019,7 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
                                                          array=bool(row.get("array_spec"))))):
             note += " " + estimate.strip()
         # the accounting the meter reads for THIS job: its own scheduler, whatever is bound now (#368; review r1, K)
-        tool = "qstat" if (row.get("scheduler") or scheduler_of(app)) == "pbs" else "sacct"
+        tool = adapter_for(row.get("scheduler") or scheduler_of(app)).accounting
         if not t.ok:
             # its row's metered_at: the last reading that listed it (one that did not never writes it: record_reading)
             note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
@@ -4024,7 +4048,8 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
             f"{_bills_note(einfo, inside=_holds_block(app, e), reserved=_metered_blocks(app, e))}."
             + ("" if einfo.owned else " Another session approved it: admitting more needs the user's yes again.")
             + _unledgered_note(einfo))
-    if not t.ok and (e.get("metered_at") or _has_login_shape(app)):   # (a facility endpoint's is never read)
+    # (a facility endpoint's is never read)
+    if not t.ok and (e.get("metered_at") or facility_caps(app).can_meter_scheduler):
         # its metered_at: the last reading that worked (a failed one never writes it)
         note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
                  f"{_last_read(e.get('metered_at'), _now())}.)")
@@ -4140,26 +4165,30 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
     facility, endpoint = app.facility, app.state.endpoint_id   # the ones this cancel is for (`_over_users_ssh`)
     # its first line, before any scheduler command: a ride that failed with it back may have run (review round 3, T3)
     cmd = f"{meter._bound()}set -f; echo {CANCEL_BEGIN}; "
-    if scheduler_of(app) == "pbs":
-        if ids and pending_only:
-            mine = "|".join(sorted({_base(i) for i in ids}))   # digits only (NATIVE_ID)
-            cmd += (f"__q=$(__hb_bound qselect -T -s QHW -u {_USER} 2>&1); __rc=$?; __r=''; "
-                    f"if [ \"$__rc\" -eq 0 ]; then __q=$(printf '%s\\n' \"$__q\" | grep -E '^({mine})(\\.|\\[)'); "
-                    "if [ -n \"$__q\" ]; then __r=$(__hb_bound qdel $__q 2>&1); __rc=$?; fi; else __r=$__q; fi; "
-                    'echo "HPCB_CAN_RC=$__rc"; ')
-        elif ids:
-            cmd += f"__r=$(__hb_bound qdel {' '.join(shlex.quote(i) for i in ids)} 2>&1); echo \"HPCB_CAN_RC=$?\"; "
-        sel = "-T -s QHW " if pending_only else ""   # a drain: only what has not started, its name's too
-        for n in by_name:
-            cmd += (f"for __j in $(__hb_bound qselect {sel}-u {_USER} -N hpcb-{n} 2>/dev/null); do __hb_bound qdel "
-                    "\"$__j\" >/dev/null 2>&1; done; ")
-    else:
-        verb = "scancel --state=PENDING" if pending_only else "scancel"
-        if ids:
-            words = " ".join(shlex.quote(i.split(".")[0]) for i in ids)
-            cmd += f"__r=$(__hb_bound {verb} {words} 2>&1); echo \"HPCB_CAN_RC=$?\"; "
-        for n in by_name:
-            cmd += f"__hb_bound {verb} --name=hpcb-{n} --user={_USER} >/dev/null 2>&1; "
+    ad = sched_of(app)
+    match ad.name:
+        case "pbs":
+            if ids and pending_only:
+                mine = "|".join(sorted({_base(i) for i in ids}))   # digits only (NATIVE_ID)
+                cmd += (f"__q=$(__hb_bound qselect -T -s QHW -u {_USER} 2>&1); __rc=$?; __r=''; "
+                        f"if [ \"$__rc\" -eq 0 ]; then __q=$(printf '%s\\n' \"$__q\" | grep -E '^({mine})(\\.|\\[)'); "
+                        "if [ -n \"$__q\" ]; then __r=$(__hb_bound qdel $__q 2>&1); __rc=$?; fi; else __r=$__q; fi; "
+                        'echo "HPCB_CAN_RC=$__rc"; ')
+            elif ids:
+                cmd += f"__r=$(__hb_bound qdel {' '.join(shlex.quote(i) for i in ids)} 2>&1); echo \"HPCB_CAN_RC=$?\"; "
+            sel = "-T -s QHW " if pending_only else ""   # a drain: only what has not started, its name's too
+            for n in by_name:
+                cmd += (f"for __j in $(__hb_bound qselect {sel}-u {_USER} -N hpcb-{n} 2>/dev/null); do __hb_bound qdel "
+                        "\"$__j\" >/dev/null 2>&1; done; ")
+        case "slurm":
+            verb = "scancel --state=PENDING" if pending_only else "scancel"
+            if ids:
+                words = " ".join(shlex.quote(i.split(".")[0]) for i in ids)
+                cmd += f"__r=$(__hb_bound {verb} {words} 2>&1); echo \"HPCB_CAN_RC=$?\"; "
+            for n in by_name:
+                cmd += f"__hb_bound {verb} --name=hpcb-{n} --user={_USER} >/dev/null 2>&1; "
+        case _:
+            assert_never(ad.name)
     if ids and listing:   # then which the scheduler still lists as current (no history): one it lists no more ended
         cmd += _listed_cmd(scheduler_of(app), ids)
     # each line the scheduler said, on its own (one per job it answered for: `_said_by_id` reads them id by id)
@@ -4202,7 +4231,7 @@ def _listed_cmd(sched: str, ids: list[str]) -> str:
     once (`sort -u`): an array of thousands of tasks still listed had pushed the cancel's own answer past the SDK's
     2,001-line cut, and the cancel read as cut short (review round 1, A2)."""
     mine = "|".join(sorted({_base(i) for i in ids}))
-    lister = f"qselect -u {_USER}" if sched == "pbs" else f"squeue -h -u {_USER} -o %i"
+    lister = adapter_for(sched).list_ids(_USER)
     return (f"__l=$(__hb_bound {lister} 2>/dev/null); __lrc=$?; "
             f"printf '%s\\n' \"$__l\" | grep -E '^({mine})([._[]|$)' | sed -E 's/^([0-9]+).*/\\1/' | sort -u "
             "| sed 's/^/HPCB_CAN_LISTED /'; "
@@ -4293,7 +4322,7 @@ def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool =
 
     if said.unrun is not None:
         ids = " ".join(nid(j) for j in after if j.get("state") in JOB_LIVE) or " ".join(nid(j) for j in after)
-        verb = "qdel" if sched == "pbs" else "scancel"
+        verb = adapter_for(sched).cancel
         manual = (f"to end it entirely the user can run `{verb} {ids}` on the facility" if drain else
                   f"the user can also end it with `{verb} {ids}` on the facility")
         named = LOGIN_CHANNEL in said.unrun   # the channel named once (review round 2, item 7)
@@ -4399,7 +4428,7 @@ def _admitted_block_words(app: AppCtx, rows: list[dict[str, Any]]) -> str | None
     job = f" (job {r['native_id']})" if r.get("native_id") else " (its job not known yet)"
     state = ("is still running and billing" if rt.block.since is not None
              else "is still starting, and bills while the scheduler runs it")
-    how = ("stop_endpoint releases it" if _has_login_shape(app)
+    how = ("stop_endpoint releases it" if facility_caps(app).can_cancel_blocks
            else "it ends when it idles out or reaches its walltime (hpc-bridge has no cancel channel there)")
     return f"the session's compute block it admitted{job} {state} — {how}"
 
@@ -4635,7 +4664,7 @@ def _submits(sub: Submission | None) -> bool:
 def gate_envelope(app: AppCtx, sub: Submission | None) -> dict[str, Any] | None:
     """The envelope a recognised hand sbatch / qsub must ask about (D2 (c)): this session's admitting envelope on this
     SSH facility. None: no gate (no envelope here, or the command submits no batch job — #176's advisory stands)."""
-    if not _submits(sub) or not _has_login_shape(app):
+    if not _submits(sub) or not facility_caps(app).supports_direct_jobs:
         return None
     try:
         envs = [e for e in _ledger(app).envelopes(facility=facility_key(app), states=ENVELOPE_ADMITTING)
@@ -4688,10 +4717,14 @@ def drop_hand(app: AppCtx, h: dict[str, Any], why: str) -> None:
 def _snap_fn(sched: str) -> str:
     """`__hpcb_snap FILE`: the user's job ids the scheduler lists now, one a line, into FILE — and FILE.ok when it
     could be read (bounded)."""
-    if sched == "pbs":
-        read, norm = f"__hb_bound qselect -u {_USER}", "sed -n '/./p'"
-    else:
-        read, norm = f"__hb_bound squeue -h -u {_USER} -o %i", "sed -n 's/_.*//;/./p'"
+    ad = adapter_for(sched)
+    match ad.name:
+        case "pbs":
+            read, norm = f"__hb_bound qselect -u {_USER}", "sed -n '/./p'"
+        case "slurm":
+            read, norm = f"__hb_bound squeue -h -u {_USER} -o %i", "sed -n 's/_.*//;/./p'"
+        case _:
+            assert_never(ad.name)
     return ('__hpcb_snap() { local __ids; rm -f "$1.ok"; '
             f'if __ids=$({read} 2>/dev/null); then printf \'%s\\n\' "$__ids" | {norm} | sort -u > "$1" && '
             ': > "$1.ok"; fi; }\n')
@@ -4809,7 +4842,14 @@ def _pbs_request(native: str, text: str) -> _Request | None:
 
 
 def _request(sched: str, native: str, text: str) -> _Request | None:
-    return _pbs_request(native, text) if sched == "pbs" else _slurm_request(native, text)
+    ad = adapter_for(sched)
+    match ad.name:
+        case "pbs":
+            return _pbs_request(native, text)
+        case "slurm":
+            return _slurm_request(native, text)
+        case _:
+            assert_never(ad.name)
 
 
 # What `_pbs_request` reads of a job: the login node keeps only these (`_req_cmd`).
@@ -4823,9 +4863,15 @@ def _req_cmd(sched: str) -> str:
     reduced on the login node to what `_pbs_request` reads (`meter.pbs_one_line`, the meter's own reduction); Slurm's
     records (`scontrol show job -o` prints one per array task it lists) joined by RS, which `str.splitlines` splits on
     and the SDK's cut does not."""
-    if sched == "pbs":
-        return f'__q=$(__hb_bound qstat -f -F json "$__j" 2>&1); {meter.pbs_one_line("__q", _REQ_KEEP, _REQ_KEEP_IN)}'
-    return f'__hb_bound env TZ=UTC0 scontrol show job -o "$__j" 2>&1 | tr "\\n" "{meter._JOIN_OCTAL}"; echo'
+    ad = adapter_for(sched)
+    match ad.name:
+        case "pbs":
+            return (f'__q=$(__hb_bound qstat -f -F json "$__j" 2>&1); '
+                    f'{meter.pbs_one_line("__q", _REQ_KEEP, _REQ_KEEP_IN)}')
+        case "slurm":
+            return f'__hb_bound env TZ=UTC0 scontrol show job -o "$__j" 2>&1 | tr "\\n" "{meter._JOIN_OCTAL}"; echo'
+        case _:
+            assert_never(ad.name)
 
 
 def _req_chunks(raw: str) -> dict[str, str]:
@@ -4872,7 +4918,7 @@ def _request_rate(app: AppCtx, r: _Request) -> tuple[float, str]:
     """A request's rate an hour and its unit: Slurm's own billing (its billing TRES, else its CPUs) in billing units;
     on PBS, which states none, the one rule (`held_rate`: node-hours on a queue with no charge weights) — never its
     ncpus called billing units (review 2026-12, round 1)."""
-    if scheduler_of(app) == "pbs":
+    if not sched_of(app).states_billing:
         return held_rate(app, r.partition, r.nodes, r.rate)
     return r.rate, UNIT
 
@@ -4881,7 +4927,7 @@ def _worst(app: AppCtx, r: _Request, rate: float, *, horizon_s: float = 0.0) -> 
     """(a request's worst case — every task, at `rate`, for its walltime and the charge allowance past it, never below
     the queue's minimum charge (review B4; resources.billed_hours); one with no walltime (UNLIMITED, a PBS job without
     one) for `horizon_s` and the allowance —, that minimum)."""
-    shape = resources.shape_of(getattr(app.facility, "partitions", None), r.partition)
+    shape = resources.shape_of(facility_meta(app).partitions, r.partition)
     min_h = shape.min_charge_h if shape is not None else None
     wall = r.walltime_s if r.walltime_s > 0 else horizon_s
     return r.tasks * rate * resources.billed_hours(wall, min_h), min_h
@@ -5078,7 +5124,7 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
         if reqs[_base(n)].walltime_s <= 0:
             unlimited.append(f"{job_id} ({n})")
     if apart:
-        end = "qdel" if sched == "pbs" else "scancel"
+        end = adapter_for(sched).cancel
         res.notes.append(
             f"Job(s) {', '.join(f'{x} (in {u})' for x, u in apart)} appeared while your approved command ran but were "
             f"not adopted: their queue counts another unit than envelope {e['id']}'s {unit}, and the two are never "
@@ -5206,9 +5252,15 @@ def _no_limit(app: AppCtx, native: str) -> JobStatus:
     PBS job without a walltime of its own — as a shrink-to-fit job before it starts): refused. An adopted job carries
     no envelope deadline (it has none), so nothing would bound what it bills — the review of this branch: a 2 h
     envelope's adopt answer said "at most 8.67", and 10 h later the job had charged 40.67. Conservative on purpose."""
-    pbs = scheduler_of(app) == "pbs"
-    give = f"qalter -l walltime=HH:MM:SS {native}" if pbs else f"scontrol update JobId={native} TimeLimit=HH:MM:SS"
-    end = f"qdel {native}" if pbs else f"scancel {native}"
+    ad = sched_of(app)
+    match ad.name:
+        case "pbs":
+            give = f"qalter -l walltime=HH:MM:SS {native}"
+        case "slurm":
+            give = f"scontrol update JobId={native} TimeLimit=HH:MM:SS"
+        case _:
+            assert_never(ad.name)
+    end = ad.end_command(native)
     return JobStatus(phase="refused", reason="unbounded", notice=(
         f"Job {native}'s time limit could not be read (unlimited, the partition's limit, or no walltime of its own "
         "yet), so what it can bill has no bound here and no envelope can hold it: nothing was adopted. Ask the user to "
@@ -5223,7 +5275,7 @@ def _adopt_refused(app: AppCtx, e: dict[str, Any], native: str, exc: EnvelopeErr
     so the ways out are the user's: cancel it, or leave it outside the envelope — and, for a cap it does not fit
     (`EnvelopeExhausted`), adopt it again once the envelope's jobs have ended. A limit (partition, account, nodes,
     max_jobs) or a closed envelope does not change by waiting, so it names no adoption later."""
-    end = f"qdel {native}" if scheduler_of(app) == "pbs" else f"scancel {native}"
+    end = sched_of(app).end_command(native)
     counted = ("Nothing was adopted. It runs on: the meter still counts it, to the envelope's deadline, as a job "
                "hpc-bridge did not start, and hpc-bridge never cancels it.")
     if isinstance(exc, EnvelopeExhausted):
@@ -5340,7 +5392,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     confirmation is admitted again. None: no envelope here (the 0.1.18 floor alone), or it fits."""
     from . import warmth
 
-    if shape != "compute" or not _has_login_shape(app):
+    if shape != "compute" or not facility_caps(app).can_meter_scheduler:
         return None
     rt = app.shapes.get(shape)
     named = partition is not None or account is not None or bool(sizing) or walltime is not None
@@ -5481,7 +5533,7 @@ def _cheaper_blocks(app: AppCtx, e: dict[str, Any], uec: dict[str, Any], p: _Pri
         tries.append(("for a slice of fewer cores", {resources.CORES: 1}))
     allowed = json.loads(e.get("partitions") or "[]")
     here = uec.get("partition")
-    for part in getattr(app.facility, "partitions", None) or []:
+    for part in facility_meta(app).partitions:
         if part.kind == "per_core" and (not allowed or part.name in allowed) and (
                 size.whole_node is not False or part.name != here):
             tries.append((f"for a slice on per-core partition {part.name!r}",   # with its own default memory
@@ -5556,7 +5608,7 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = Tru
         # aged out by deadline + walltime only where the scheduler enforces the deadline (Slurm): a PBS job carries
         # none, and stays until a read shows it ended (review r2)
         dl = j.get("deadline")
-        if (dl is None or j.get("scheduler") == "pbs"
+        if (dl is None or not adapter_for(j.get("scheduler")).has_deadline
                 or now < float(dl) + float(j.get("walltime_s") or 0.0)):
             out.append(j)
     return out
@@ -5659,14 +5711,24 @@ def user_cancel(rows: list[dict[str, Any]], sched: str = "slurm") -> str:
     """The user's own cancel of `rows` on the login node: `scancel 1 2` / `qdel 3.pbs` (by name for one not yet given
     its scheduler id) — each by its row's scheduler, else `sched`."""
     out = []
-    for word in ("scancel", "qdel"):
-        mine = [j for j in rows if ((j.get("scheduler") or sched) == "pbs") == (word == "qdel")]
+    for ad in (SLURM, PBS):
+        mine = [j for j in rows if adapter_for(j.get("scheduler") or sched) is ad]
         ids = [str(j["native_id"]) for j in mine if j.get("native_id")]
         if ids:
-            out.append(f"`{word} {' '.join(ids)}`")
-        out += [f"`scancel --name=hpcb-{j['id']}`" if word == "scancel" else f"`qdel $(qselect -N hpcb-{j['id']})`"
-                for j in mine if not j.get("native_id")]
+            out.append(f"`{ad.end_command(' '.join(ids))}`")
+        out += [f"`{_end_by_name(ad, 'hpcb-' + str(j['id']))}`" for j in mine if not j.get("native_id")]
     return " and ".join(out)
+
+
+def _end_by_name(ad: SchedulerAdapter, name: str) -> str:
+    """The user's own cancel of a job by its name (one not yet given its scheduler id)."""
+    match ad.name:
+        case "slurm":
+            return f"scancel --name={name}"
+        case "pbs":
+            return f"qdel $(qselect -N {name})"
+        case _:
+            assert_never(ad.name)
 
 
 def stop_question(app: AppCtx, rows: list[dict[str, Any]],

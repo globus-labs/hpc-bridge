@@ -122,6 +122,24 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   or exhausted one still counts its cap (or what it holds, when more), and a stored cap that is not a finite number
   still fails closed. And draining is final: a hand submit adopted past the cap of an envelope another call drained
   while the approved command ran no longer marks it `exhausted`, which would have let it admit again.
+- **Typed facility and scheduler seams** (consolidation Stage 5, PR 1a; an internal refactor, no behaviour change; vault
+  `Modules/facility-base.md`, `Modules/sched_adapter.md`). The server reads the bound facility through four seams in
+  `facility/base.py` instead of by attribute name: `FacilityCapabilities` (the route and what it lets hpc-bridge do —
+  `has_login_channel`, `can_cancel_blocks`, `can_meter_scheduler`, `supports_direct_jobs`, `owns_template`,
+  `teardown_deletes_endpoint`, `whole_gb_memory` — which `context._has_login_shape` had stood for all at once; that
+  function is gone, and each of its 105 call sites names the capability it needs), `FacilityMeta` (what the registry or
+  the binding says of a facility), `UepContract` (its user endpoint template) and `SshGateway` (its SSH side); readers
+  get them from `context.facility_caps` / `facility_meta` / `facility_uep` / `facility_ssh`. The scheduler's commands,
+  words and facts live in the new `hpc_bridge.sched_adapter` (`SlurmAdapter`, `PbsAdapter`; `context.sched_of`), and
+  code that differs whole per scheduler dispatches on the adapter's name exhaustively (`match` with
+  `typing.assert_never`). `MEPFacility.user_opts` is the public read of a facility endpoint's compute defaults (readers
+  had peeked at `_user_opts`). Both new modules and `facility/base.py` are strict under mypy. AST ratchets in
+  `tests/test_typed_seams.py` hold it: no `getattr` / `hasattr` / `setattr` on a facility outside `facility/base.py`
+  (104 calls on `app.facility` before, 86 more on a facility held in a local), no `_has_login_shape` (105 calls
+  before), and the remaining `== "pbs"` / `== "slurm"` comparisons (111 → 18) at a per-module ceiling. One precedence
+  for the bound scheduler everywhere (the profile's, else the facility's): the stop's release command
+  (`scheduler_ops._release_cmd_for`) and the pilot query had read the profile's alone (else Slurm), a facility pool's
+  plan and `terms.queue_word` the facility's first; every facility class gives the same answer either way.
 
 ## 0.1.39 — 2026-12-21 — the swarm, ledger and counterpart review fixes; Intel GPUs via xpu-smi; a sampler on every node; venv_dir; a flat 3 min charge allowance; commands past 128 KiB; a safer issue report
 

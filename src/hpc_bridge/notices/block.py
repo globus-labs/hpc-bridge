@@ -8,7 +8,7 @@ from collections.abc import Collection
 
 from .. import display
 from ..config import SYNC_WAIT_S, _parse_hhmmss, _task_ceiling_s, canary_timeout_s
-from ..context import AppCtx, SentCheck, ShapeRuntime, _has_login_shape
+from ..context import AppCtx, SentCheck, ShapeRuntime, facility_caps
 from ..facility.base import _REMOTE_FS_REFUSED
 from ..login import LOGIN_EXPIRED
 from ..runner import (
@@ -341,7 +341,7 @@ def _rejected_notice(app: AppCtx, rt: ShapeRuntime, canary: CanaryResult) -> str
     return _submit_rejected_notice(
         canary.error, submit=canary.submit, whole=canary.block_error, terms=_submitted_terms(app, rt),
         where=_user_endpoint_logs(app, rt.user_endpoint_config.get("hpcb_block")),
-        facility_endpoint=not _has_login_shape(app))
+        facility_endpoint=facility_caps(app).facility_endpoint)
 
 
 def _logged_refusal_notice(app: AppCtx, rt: ShapeRuntime, answer: SubmitAnswer,
