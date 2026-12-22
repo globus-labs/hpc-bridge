@@ -26,7 +26,7 @@ An answer about a facility other than the agent's default says so ("This is abou
 ## Connecting
 
 - **To another machine:** the new facility gets its own context, and the others stay as they are. The answer names them and what each has up ([[elsewhere]]).
-- **To the same machine again, or its other route:** a re-bind of that one facility ([[connect]] `_rebind`): its state is let go of, as it always was.
+- **To the same machine again, its other route, or its endpoint under another name:** a re-bind of that one facility ([[connect]] `_rebind`): its state is let go of, as it always was.
 - **Two first connects at once** each get their own context: the first takes the empty local default's place, at once, and gives it back if it binds nothing.
 
 ## What may run side by side
