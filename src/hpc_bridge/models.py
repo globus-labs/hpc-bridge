@@ -98,6 +98,10 @@ SizeSource = Literal["this_call", "earlier_call", "proposed", "partition", "faci
 # Where a block's walltime comes from (BlockTerms): ensure_endpoint_up(walltime=…) this call or an earlier one this
 # binding, or the route's default (the registry entry's, the facility details', or a facility endpoint's own).
 WalltimeSource = Literal["this_call", "earlier_call", "default"]
+# Where a row's billed figure comes from (meter.billed; vault `Planned/One spend system.md` §6 step 1, the user's D4):
+# the scheduler's accounting as last read, the row's own clock while it runs (more than that reading, which lags), or
+# nothing read (a reservation charged its worst case at its close, or a row no reading has read: its worst case held).
+BilledBasis = Literal["scheduler", "clock", "worst_case"]
 
 # The value checks of what reaches a scheduler's command line or a shell, in one place (jobs, pool and
 # scheduler_ops read them; review 2026-12): none of these lets a value become code.
@@ -498,7 +502,20 @@ class JobInfo(BaseModel):
     its walltime), unlisted (a job its cancel found the scheduler lists no more, with nothing in the accounting yet:
     state ENDED — whether the cancel or the job itself ended it is not known —, held as last read, or at its worst case
     when never read), walltime (a job submitted no-requeue, last seen running, whose time limit has run out since, with
-    no reading to say how it ended: state ENDED, unconfirmed, held as last read — #368), none (not read yet)."""
+    no reading to say how it ended: state ENDED, unconfirmed, held as last read — #368), reservation (a reservation
+    charged its whole worst case at its close, never read), released (a compute block's reservation a stop left to the
+    meter, ended unconfirmed — listed no more while last read queued, or its stop's time plus its walltime passed —
+    held as last read), none (not read yet).
+
+    `billed`: what it has billed, in `unit` — THE figure its envelope's `spent` counts (meter.billed; vault `Planned/One
+    spend system.md` §6 step 1), never below `charged`; None when not known yet (no reading has read it: its worst case
+    is held). `billed_basis`: where that figure comes from — scheduler (the accounting, as last read at `read_at`),
+    clock (it runs, and its clock — its rate × the time since the start the scheduler reported, to its walltime and
+    its hold — says more than that reading: the accounting lags) or worst_case (nothing read: `billed` None, not read
+    yet; a figure, a reservation charged its worst case at its close; 0, a refused job). `committed` stays the
+    scheduler's (its hold less `charged`); its envelope's `committed` is its hold less `spent`, so while a clock runs
+    the jobs' sum is more than the envelope's by the clocks (`EnvelopeInfo.spent_clock`). `read_at`: when the meter last
+    read the scheduler's accounting of it (ISO UTC; None: never)."""
 
     job_id: str
     native_id: str | None = None
@@ -527,6 +544,9 @@ class JobInfo(BaseModel):
     unheld: bool = False
     # block environments: the env its job.sh activates (frozen in the script, so in its hash)
     env: EnvInfo | None = None
+    billed: float | None = None
+    billed_basis: BilledBasis = "worst_case"
+    read_at: str | None = None
 
 
 class JobTerms(BaseModel):
@@ -534,7 +554,13 @@ class JobTerms(BaseModel):
     submitted it. `worst_case` = tasks × rate × max(walltime + the charge allowance, the queue's minimum charge)
     (resources.billed_hours): every task of an array, never the throttle's few. `binds`: the honest limit — what the
     envelope can and cannot bind. `site_backstop`: "none" unless the user named one (an sbank suballocation, a Slurm
-    GrpTRESMins)."""
+    GrpTRESMins).
+    `max_charge` / `charge_unit` / `charge_basis`: its worst case as every terms model states it (terms.cost_line, the
+    one writer BlockTerms shares; step 3 of the one spend system) — in the allocation's own unit where the registry
+    states one for the partition's kind (Delta's GPU-hours: billing ÷ 1000, rounded up to the cent, its billing said in
+    the basis), else the facility's allocation listing's unit (Anvil's SU) or billing units; all None where `unit` is
+    not the scheduler's billing on a partition whose charge weights are known (node-hours on a PBS queue: already the
+    allocation's unit). Words only: the envelope still counts `worst_case` in `unit`, never the two added."""
 
     facility: str | None = None
     scheduler: str = "slurm"
@@ -558,6 +584,9 @@ class JobTerms(BaseModel):
     binds: str
     site_backstop: str = "none"
     env: EnvInfo | None = None   # block environments: the env the job runs in
+    max_charge: float | None = None
+    charge_unit: str | None = None
+    charge_basis: str | None = None
 
 
 class EnvelopeInfo(BaseModel):
@@ -565,7 +594,15 @@ class EnvelopeInfo(BaseModel):
     hpc-bridge starts. `state`: proposed (asked, not open) | open | exhausted (nothing more fits; what is in flight runs
     on) | draining (closed to admission — a drain or a stop that kept its jobs — while a job can still bill) | closed.
     `spent` + `committed` + `remaining` = `cap`, in `unit`. `owned`: this server's session approved it (any other asks
-    again). `unledgered`: jobs it counts that hpc-bridge did not start."""
+    again). `unledgered`: jobs it counts that hpc-bridge did not start.
+
+    `spent` sums its rows' billed figures (each JobInfo's `billed`, a reservation's too, and the counted jobs' charges):
+    while a row runs, the larger of the scheduler's last reading and its own clock (the user's D4). `spent_clock`: how
+    much of `spent` is by those clocks — the accounting's own figure lags, and catches up by the job's end;
+    `spent_worst_case`: how much is reservations charged their whole worst case at their close, never read (a
+    campaign's pool; a compute block's whose job no reading read); the rest is the scheduler's accounting. `read_at`:
+    when the meter last read the scheduler's accounting for it (ISO UTC; None: never — a facility endpoint's is never
+    read)."""
 
     envelope_id: str
     state: Literal["proposed", "open", "exhausted", "draining", "closed"]
@@ -590,6 +627,9 @@ class EnvelopeInfo(BaseModel):
     job_ids: list[str] = Field(default_factory=list)
     unledgered: list[UnledgeredJob] = Field(default_factory=list)
     excluded: list[str] = Field(default_factory=list)
+    spent_clock: float = 0.0
+    spent_worst_case: float = 0.0
+    read_at: str | None = None
 
 
 class EnvelopeRequest(BaseModel):
@@ -1169,7 +1209,13 @@ class CampaignTerms(BaseModel):
     max(walltime + A, min_charge)), life = min(idle, drain_period, walltime) and A the charge allowance a facility may
     bill each block past its end (resources.CHARGE_ALLOWANCE_MIN): blocks back to back until the deadline, each charged
     at least the queue's minimum, plus the one straddling it (`after` 1; 2 on PBS and facility endpoints, which no
-    --deadline reaches) — `pool.worst_case`. `binds`: what the envelope can and cannot bind."""
+    --deadline reaches) — `pool.worst_case`. `binds`: what the envelope can and cannot bind.
+    `max_charge` / `charge_unit` / `charge_basis`: its worst case as every terms model states it (terms.cost_line, the
+    one writer BlockTerms shares; step 3 of the one spend system) — in the allocation's own unit where the registry
+    states one for the partition's kind (Delta's GPU-hours: billing ÷ 1000, rounded up to the cent, its billing said in
+    the basis), else the facility's allocation listing's unit (Anvil's SU) or billing units; all None where `unit` is
+    not the scheduler's billing on a partition whose charge weights are known (node-hours on a PBS queue: already the
+    allocation's unit). Words only: the envelope still counts `worst_case` in `unit`, never the two added."""
 
     facility: str | None = None
     scheduler: str = "slurm"
@@ -1201,6 +1247,9 @@ class CampaignTerms(BaseModel):
     deadline: str
     binds: str
     site_backstop: str = "none"
+    max_charge: float | None = None
+    charge_unit: str | None = None
+    charge_basis: str | None = None
 
 
 class CampaignInfo(BaseModel):
@@ -1591,7 +1640,13 @@ class SwarmTerms(BaseModel):
     past which the job gets less than its walltime. `start_up`: the billed time each node's counterpart takes after the
     job starts before it takes commands. `dead_man_minutes` (swarm phase 3, D19): how long the job runs on with no word
     from hpc-bridge before its counterparts end it. `binds`: what the swarm's budget can and cannot bind. The user
-    confirms exactly these terms (their digest)."""
+    confirms exactly these terms (their digest).
+    `max_charge` / `charge_unit` / `charge_basis`: its worst case as every terms model states it (terms.cost_line, the
+    one writer BlockTerms shares; step 3 of the one spend system) — in the allocation's own unit where the registry
+    states one for the partition's kind (Delta's GPU-hours: billing ÷ 1000, rounded up to the cent, its billing said in
+    the basis), else the facility's allocation listing's unit (Anvil's SU) or billing units; all None where `unit` is
+    not the scheduler's billing on a partition whose charge weights are known (node-hours on a PBS queue: already the
+    allocation's unit). Words only: the envelope still counts `worst_case` in `unit`, never the two added."""
 
     facility: str | None = None
     scheduler: str = "slurm"
@@ -1615,6 +1670,9 @@ class SwarmTerms(BaseModel):
     dead_man_minutes: int = 60
     deadline_counts: str = ""
     start_up: str = ""
+    max_charge: float | None = None
+    charge_unit: str | None = None
+    charge_basis: str | None = None
 
 
 class SwarmInfo(BaseModel):
@@ -1689,7 +1747,9 @@ class SwarmStatus(BaseModel):
     time since the scheduler's start (to its walltime, at least the queue's minimum charge); None before a start was
     read, or once the job ended. `accounting_node_hours`: the scheduler's accounting as last read
     (`accounting_read_at`, epoch seconds), the figure its envelope's `spent` shows; it updates later than the clock
-    (PBS's own count lags). None before it was read. `billed_node_hours` is the larger while the job runs."""
+    (PBS's own count lags). None before it was read. `billed_node_hours` is the larger while the job runs, and
+    `billed_basis` says which (meter.billed: scheduler | clock | worst_case — nothing read); the envelope's `spent`
+    counts the same figure, in its unit."""
 
     swarm_id: str
     state: Literal["requested", "open", "closing", "closed"]
@@ -1702,6 +1762,7 @@ class SwarmStatus(BaseModel):
     accounting_read_at: float | None = None
     dead_man_minutes: int = 60
     deadline_at: float | None = None
+    billed_basis: BilledBasis | None = None
 
 
 class NodeResult(_OmitsNullReason):

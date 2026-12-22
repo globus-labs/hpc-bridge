@@ -283,6 +283,9 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
     basis = (f"{n_jobs} job{'' if n_jobs == 1 else 's'} × {per_job} node{'' if per_job == 1 else 's'} × {rate:g} per "
              f"node-hour × {resources.hours_words(wall_s, spec.min_charge_h)}")
     from .swarm_sched import START_UP_WORDS
+    from .terms import billing_cost, cost_line
+
+    line = cost_line(app, billing_cost(worst, unit, basis, spec.shape), spec.shape)   # the one writer
 
     return SwarmTerms(facility=jobs.facility_key(app), scheduler=jobs.scheduler_of(app), coordinator=coordinator,
                       agents=n_agents, nodes_per_agent=per_agent, jobs=n_jobs,
@@ -292,7 +295,8 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                       hours_per_agent=per_agent * billed_h, deadline_hours=deadline, cap=cap_v,
                       unit=unit, rate=rate, worst_case=worst, basis=basis, binds=BINDS,
                       dead_man_minutes=int(dead_man_minutes), deadline_counts=deadline_words(deadline, wt),
-                      start_up=f"{START_UP_WORDS[0].upper()}{START_UP_WORDS[1:]}.")
+                      start_up=f"{START_UP_WORDS[0].upper()}{START_UP_WORDS[1:]}.",
+                      max_charge=line.max_charge, charge_unit=line.charge_unit, charge_basis=line.charge_basis)
 
 
 def _coordinator(row: dict[str, Any]) -> str | None:
@@ -597,12 +601,15 @@ def _question(row: dict[str, Any], *, reason: str = "out_of_band", why: str = ""
         if tree is not None else ""
     lead = f"{why} " if why else ""
     from .swarm_sched import START_UP_WORDS
+    from .terms import cost_words
 
     return SwarmResult(phase="needs_confirmation", reason=reason, swarm=_info(row, as_requested=True), terms=terms,
                        digest=row["digest"], confirm_command=cmd, notice=(
         f"{lead}Nothing is open or started. Show the user these terms — on {terms.facility}: {terms.request}, "
         f"{terms.jobs} job{'' if terms.jobs == 1 else 's'}, worst "
-        f"case {amount(terms.worst_case, terms.unit)}, cap {amount(terms.cap, terms.unit)}, deadline "
+        f"case {amount(terms.worst_case, terms.unit)}"
+        f"{cost_words(terms, terms.unit)}, "
+        f"cap {amount(terms.cap, terms.unit)}, deadline "
         f"{terms.deadline_hours:g} h from their sign-in, queue wait included ({_room_words(terms)}; a swarm lasts "
         f"{MAX_DEADLINE_H:g} h at most), and {START_UP_WORDS} — and ask "
         f"THEM to run, in their own terminal: {cmd}{alt}. It shows the terms and opens a Globus sign-in in their "

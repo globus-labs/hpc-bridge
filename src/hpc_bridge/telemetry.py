@@ -41,6 +41,7 @@ from typing import Any
 
 from .context import AppCtx
 from .ledger import JOB_ENDED, Ledger, job_hold
+from .meter import CLOCK, Billed
 from .node_install import TELEMETRY_S
 
 READ_EVERY_S = 60.0      # with telemetry on, every live record's mailbox is read this often
@@ -518,16 +519,28 @@ def flags_of(h: Holding, now: float) -> list[Flag]:
     return out
 
 
-def _hold_words(j: Mapping[str, Any], unit: str, *, ended: bool) -> str:
+def _hold_words(j: Mapping[str, Any], unit: str, *, ended: bool, billed: Billed | None = None) -> str:
     """What ledger job `j` holds against its envelope (`ledger.job_hold`, the figure `status` reads), in words — or,
     `ended` (the page's phase "ended": the scheduler says it ended), what it BILLED: a finished job holds nothing (the
     Aurora S3 run, 2026-12-20: a COMPLETED job read "holds 2.61 node-hours"). Read by the meter: what it charged by the
     scheduler's accounting (and what it may still bill, if any is left, at the status figures' 4 places); never read —
     or ended by its cancel's own listing before any reading (`jobs._end_unlisted`'s "unlisted": nothing charged, its
-    worst case held, review round 1 of #412) — up to its worst case; refused, nothing. (When the meter last read it is
-    the page's `lastRead`, said in the reader's own time.)"""
+    worst case held, review round 1 of #412) — up to its worst case; refused, nothing. While it runs, what it has
+    billed so far beside it (`billed`, its ONE figure: jobs.row_billed — the scheduler's reading, or its clock since
+    where that says more), as its envelope's `spent` counts it — nothing of one that neither says (a swarm's job not
+    started yet: 0, and no accounting read). (When the meter last read it is the page's `lastRead`,
+    said in the reader's own time.)"""
     hold = job_hold(dict(j))
     metered = (j.get("meter_source") or "none") != "none"
+    if (billed is not None and not ended and billed.amount is not None
+            and (billed.basis == CLOCK or billed.reading is not None)):   # by its clock, or by a reading: never neither
+        # while it runs: what it has billed so far beside what it holds — the figure its envelope's `spent` counts
+        # (meter.billed: the scheduler's last reading, or its clock since where that says more — the user's D4)
+        so_far = (f"; billed {_num(billed.amount)} {unit} so far, by its own clock (the scheduler's accounting lags)"
+                  if billed.basis == CLOCK else
+                  f"; billed {_num(billed.amount)} {unit} so far, by the scheduler's accounting")
+    else:
+        so_far = ""
     if ended:
         charged = float(j.get("charged") or 0.0)
         if j.get("state") == "refused":   # never submitted (`ledger.job_hold`: it holds nothing)
@@ -538,8 +551,8 @@ def _hold_words(j: Mapping[str, Any], unit: str, *, ended: bool) -> str:
         return f"billed {_num(charged)} {unit}: charged by the scheduler's accounting" + (
             f", and up to {_num(more)} more until it is read again" if more > 0 else "")
     if metered:
-        return f"holds {_num(hold)} {unit}: charged and committed by the scheduler's accounting"
-    return f"holds {_num(hold)} {unit}: its worst case, until the meter reads the scheduler's accounting"
+        return f"holds {_num(hold)} {unit}: charged and committed by the scheduler's accounting{so_far}"
+    return f"holds {_num(hold)} {unit}: its worst case, until the meter reads the scheduler's accounting{so_far}"
 
 
 def _tasks_now(j: Mapping[str, Any]) -> tuple[int, str]:
@@ -685,6 +698,8 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
         unread = state == "running" and seen is None and ran_out is None
         phase = ("unconfirmed" if ran_out is not None else "unread" if unread
                  else "running" if state == "running" else "ended" if state in JOB_ENDED else "queued")
+        # its ONE billed figure, as its envelope's `spent` counts it (jobs.row_billed; step 1 of the one spend system)
+        bill = jobs.row_billed(led, j, now) if j else None
         return {"unit": unit, "rate": rate, "per_task": per_task,
                 "per_node": None if per_task is None else per_task / max(1, int(j.get("nodes") or 1)),
                 "rate_words": "" if rate is None else (f"{_num(rate)} {unit} an hour now" + (
@@ -697,9 +712,12 @@ def _record(led: Ledger, kind: str, ref: str, now: float) -> dict[str, Any]:
                 "live": state == "running" and ran_out is None and not unread,
                 "ended": state in JOB_ENDED,
                 "state": " · ".join(str(x) for x in (j.get("state"), j.get("sched_state")) if x),
-                "billing": _hold_words(j, unit, ended=phase == "ended") if j else "",
+                "billing": _hold_words(j, unit, ended=phase == "ended", billed=bill) if j else "",
                 # what the spend meter holds for it against its envelope's cap (the figure `status` reads)
                 "held": job_hold(j) if j else None,
+                # what it has billed so far and where that figure comes from (meter.billed): the envelope's own
+                "billed": bill.amount if bill is not None else None,
+                "billed_basis": bill.basis if bill is not None else None,
                 "bills_gpu": bool(j.get("gpus")) or "gpu" in unit.lower(),
                 "phase": phase,
                 "outcome": state if state in JOB_ENDED else "", "last_read": seen, "seen_by": seen_by,
@@ -1074,7 +1092,8 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
                 "since": f.get("since"), "sinceWhat": f.get("since_what") or "", "native": f.get("native"),
                 "envelope": f.get("envelope"), "shell": f.get("shell"), "tasks": f.get("tasks") or 1,
                 "heard": 0, "notSampled": 0, "notSampledWhy": "", "seenBy": f.get("seen_by") or "",
-                "held": f.get("held"), "sampledPastBound": False, "sampledNeverRead": False,
+                "held": f.get("held"), "billed": f.get("billed"), "billedBasis": f.get("billed_basis") or "",
+                "sampledPastBound": False, "sampledNeverRead": False,
                 "nodeSamplers": bool(f.get("node_samplers")),
                 "swarm": _swarm_payload(f.get("swarm"))}
 
@@ -1111,7 +1130,8 @@ def timeline(led: Ledger, now: float, *, minutes: int = 180) -> dict[str, Any]:
     from . import jobs as jobs_mod
 
     bound_ended = [("job", str(j["id"])) for j in led.jobs(states=("ended",))
-                   if j.get("meter_source") == jobs_mod.RAN_OUT and j.get("source") != "campaign" and job_hold(j) > 0]
+                   if j.get("meter_source") == jobs_mod.RAN_OUT and j.get("source") not in jobs_mod.RESERVATIONS
+                   and job_hold(j) > 0]
     for kind, ref in [*live_list, *bound_ended]:
         if (kind, ref) in holders:
             continue

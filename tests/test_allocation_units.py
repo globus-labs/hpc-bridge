@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -645,3 +646,85 @@ async def test_r2_a_units_name_is_kept_without_stray_whitespace_so_the_terms_and
     assert (t.charge_basis or "").endswith(" = 150 billing units, 1000 per GPU-hour"), t.charge_basis
     price = _price(app, t, "GPU-hours")
     assert price is not None and (price.worst, price.per_unit) == (0.15, 1000.0), price
+
+
+# ---- the one spend system, step 3: one cost-line writer for every terms model (vault `Planned/One spend system.md`) --
+
+def _delta_job(app, partition: str, *, gpus: int | None):
+    from hpc_bridge import jobs
+
+    return jobs.spec_of(app, command="true", session_id="default", account=DELTA_ACCOUNT, partition=partition,
+                        nodes=None, cores=4, memory_gb=None, gpus=gpus, whole_node=None, walltime="01:00:00",
+                        array=None, depends_on=None)
+
+
+def test_a_job_s_a_campaign_s_and_a_swarm_s_terms_say_their_worst_case_in_the_allocation_s_own_unit():
+    """Step 3 (the user's D3): ONE cost-line writer (terms.cost_line) for BlockTerms, JobTerms, CampaignTerms and
+    SwarmTerms — so a Job, a campaign's pool and a swarm on Delta state their worst case in its allocation's own unit
+    (GPU-hours on a GPU partition, core-hours on `cpu`: billing ÷ 1000, rounded up to the cent, the billing in the
+    basis), as a block's terms already did. Words only: the envelope still counts `worst_case` in billing units. Red on
+    6e32375 (no such fields: only billing units)."""
+    from hpc_bridge import jobs, pool, swarm
+    from hpc_bridge.terms import cost_words
+
+    app = _ssh_app("delta", DELTA_ACCOUNT)
+    t = jobs.terms_of(app, _delta_job(app, "gpuA100x4", gpus=1), time.time() + 3600, None)
+    assert (t.worst_case, t.unit) == (1050.0, "billing units"), t                       # 1 A100 × 1.05 h, as before
+    assert (t.max_charge, t.charge_unit) == (1.05, "GPU-hours"), t
+    assert t.charge_basis == f"{t.basis} = 1050 billing units, 1000 per GPU-hour", t.charge_basis
+    said = " (= 1.05 GPU-hours, the allocation's own unit: 1050 billing units, 1000 per GPU-hour)"
+    assert cost_words(t, t.unit) == said, cost_words(t, t.unit)
+    cpu = jobs.terms_of(app, _delta_job(app, "cpu", gpus=None), time.time() + 3600, None)
+    assert (cpu.worst_case, cpu.max_charge, cpu.charge_unit) == (4200.0, 4.2, "core-hours"), cpu
+    spec = pool.PoolSpec(max_blocks=1, walltime="00:30:00", walltime_s=1800.0, task_walltime_s=60.0,
+                         drain_period_s=60, account=DELTA_ACCOUNT, partition="gpuA100x4")
+    camp = pool._plan(app, spec, time.time() + 3600, None).terms
+    assert camp.unit == "billing units" and camp.charge_unit == "GPU-hours", camp
+    assert camp.max_charge == math.ceil(camp.worst_case / 1000 * 100 - 1e-9) / 100, camp
+    assert (camp.charge_basis or "").startswith(camp.basis), camp.charge_basis
+    sw = swarm.terms_for(app, agents=1, walltime="01:00:00", queue="gpuA100x4", account=DELTA_ACCOUNT)
+    assert sw.unit == "billing units" and sw.charge_unit == "GPU-hours", sw
+    assert sw.max_charge == math.ceil(sw.worst_case / 1000 * 100 - 1e-9) / 100, sw
+    assert (sw.charge_basis or "").endswith(f" = {sw.worst_case:g} billing units, 1000 per GPU-hour"), sw
+
+
+def test_the_cost_line_is_empty_where_there_is_no_billing_to_convert_and_a_listing_s_unit_labels_the_figure():
+    """Step 3, the rest of the one writer's rule (as a block's terms): a PBS queue with no charge weights counts
+    node-hours — already the allocation's unit — so its line is empty; a facility stating no allocation units keeps
+    billing units, or its allocation listing's unit (Anvil's SU) on the same figure. Red on 6e32375 (no such fields)."""
+    from hpc_bridge import jobs
+    from hpc_bridge.terms import cost_words
+    from tests.test_issues_373_379_387 import _polaris_personal
+
+    pa = _polaris_personal()
+    spec = jobs.spec_of(pa, command="true", session_id="default", account="MyProject", partition="preemptable",
+                        nodes=1, cores=None, memory_gb=None, gpus=None, whole_node=True, walltime="01:00:00",
+                        array=None, depends_on=None)
+    t = jobs.terms_of(pa, spec, time.time() + 3600, None)
+    assert (t.unit, t.max_charge, t.charge_unit, t.charge_basis) == ("node-hours", None, None, None), t
+    assert cost_words(t, t.unit) == ""
+    aa = _ssh_app("anvil", ANVIL_ACCOUNT)
+    spec = jobs.spec_of(aa, command="true", session_id="default", account=ANVIL_ACCOUNT, partition="wide", nodes=1,
+                        cores=None, memory_gb=None, gpus=None, whole_node=True, walltime="01:00:00", array=None,
+                        depends_on=None)
+    t = jobs.terms_of(aa, spec, time.time() + 3600, None)
+    assert (t.max_charge, t.charge_unit) == (t.worst_case, "billing units") and cost_words(t, t.unit) == "", t
+    aa.charge_unit = "SU"   # Anvil's `mybalance` listing (connect sets it)
+    t = jobs.terms_of(aa, spec, time.time() + 3600, None)
+    assert (t.max_charge, t.charge_unit) == (t.worst_case, "SU"), t
+    assert cost_words(t, t.unit) == f" (= {t.worst_case:g} SU, as the facility's allocation listing counts it)"
+
+
+def test_the_cost_line_s_words_write_a_large_figure_out_in_full_never_rounded_to_six_figures():
+    """Review of #426, m1: the cost line's words wrote `:g` — 123456.12 SU read "123456", 2345678.5 read
+    "2.34568e+06". They write the figure rounded up to the cent, in full (resources.charge_fig)."""
+    from types import SimpleNamespace
+
+    from hpc_bridge.terms import cost_words
+
+    assert cost_words(SimpleNamespace(max_charge=123456.12, charge_unit="SU", charge_basis="x"), "billing units") \
+        == " (= 123456.12 SU, as the facility's allocation listing counts it)"
+    big = SimpleNamespace(max_charge=2345678.5, charge_unit="GPU-hours",
+                          charge_basis="x = 2345678500 billing units, 1000 per GPU-hour")
+    assert cost_words(big, "billing units") == (" (= 2345678.5 GPU-hours, the allocation's own unit: 2345678500 billing "
+                                                "units, 1000 per GPU-hour)")

@@ -844,4 +844,334 @@ def test_the_journal_records_one_meter_tick_per_status(tmp_path, monkeypatch):
     assert rows[-1]["event"] == "meter.tick" and rows[-1]["sacct_calls"] == 1, rows
 
 
+# ---- the one spend system, steps 1 and 2 (vault `Planned/One spend system.md` §6; the user's D4 of 2026-12-21) -------
+
+def test_one_billed_figure_per_row_says_where_it_comes_from():
+    """Step 1: ONE function gives a row's billed figure and its basis (meter.billed). Once a row ended, the scheduler's
+    reading; while it runs, the larger of that reading and its clock (D4), labelled — never past its walltime, never
+    above what it holds; a row nothing has read: not known, its worst case held; a reservation charged its worst case at
+    its close: that, labelled so. Red on 6e32375 (no meter.billed)."""
+    from hpc_bridge import meter
+
+    t0 = 1_800_000_000.0
+    run = {"state": "running", "rate": 4.0, "tasks": 1, "walltime_s": 3600, "charged": 1.0, "committed": 3.2,
+           "meter_source": "sacct", "metered_at": t0}
+    b = meter.billed(run, t0 + 30)                       # within the reading's minute: the reading stands
+    assert (b.amount, b.basis, b.read_at, b.reading) == (1.0, "scheduler", t0, 1.0), b
+    b = meter.billed(run, t0 + 1800)                     # 30 min on, unread: its clock — 1.0 + 4/h × 0.5 h
+    assert (b.amount, b.basis, b.reading) == (pytest.approx(3.0), "clock", 1.0), b
+    b = meter.billed(run, t0 + 5 * 3600)                 # never past its walltime: 4/h × 1 h
+    assert (b.amount, b.basis) == (pytest.approx(4.0), "clock"), b
+    done = {**run, "state": "done", "charged": 2.5, "committed": 0.0}
+    b = meter.billed(done, t0 + 5 * 3600)                # ended: the scheduler's word, final
+    assert (b.amount, b.basis, b.final) == (2.5, "scheduler", True), b
+    unread = {"state": "queued", "rate": 4.0, "worst_case": 4.2, "meter_source": "none"}
+    b = meter.billed(unread, t0)
+    assert (b.amount, b.basis) == (None, "worst_case"), b
+    res = {"state": "done", "charged": 4.2, "committed": 0.0, "meter_source": "reservation"}
+    b = meter.billed(res, t0)
+    assert (b.amount, b.basis, b.final) == (4.2, "worst_case", True), b
+    swarm = {"state": "running", "rate": 4.0, "walltime_s": 3600, "worst_case": 4.2, "meter_source": "none"}
+    assert meter.billed(swarm, t0, start=None, start_read=True).amount == 0.0    # its own look: not started
+    b = meter.billed(swarm, t0 + 900, start=t0, start_read=True)                 # 15 min since the start it read
+    assert (b.amount, b.basis) == (pytest.approx(1.0), "clock"), b
+
+
+async def test_the_envelope_spends_its_rows_billed_figures_labelled_and_says_when_the_meter_read(world, monkeypatch):
+    """Step 1: the envelope's `spent` sums its rows' ONE billed figures (each job's `billed`, with its basis) and says
+    when the meter last read the accounting; a job running past that reading counts its clock (D4) — `spent_clock` says
+    how much — and spent + committed + remaining stays the cap. Red on 6e32375 (spent was the accounting's alone, and
+    nothing said when it was read or which figure it was)."""
+    from hpc_bridge import batch, jobs, server
+
+    out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 20})
+    world.sched.set(out.job.native_id, state="RUNNING", elapsed=900, billing=4)
+    e = (await server._status(world.app, out.envelope.envelope_id)).envelope
+    assert e.read_at is not None and e.spent_clock == 0.0 and e.spent == pytest.approx(1.0), e   # 4/h × 0.25 h
+    [j] = e.jobs
+    assert (j.billed, j.billed_basis) == (pytest.approx(1.0), "scheduler") and j.read_at is not None, j
+    later = time.time() + 1800                                   # 30 min on, and nothing has read it since
+    monkeypatch.setattr(jobs, "_now", lambda: later)
+    e = jobs.envelope_info(world.app, batch.ledger_of(world.app).envelope(out.envelope.envelope_id))
+    [j] = e.jobs
+    assert (j.billed, j.billed_basis, j.charged) == (pytest.approx(3.0), "clock", pytest.approx(1.0)), j
+    assert e.spent == pytest.approx(3.0) and e.spent_clock == pytest.approx(2.0), e
+    assert e.spent + e.committed + e.remaining == pytest.approx(e.cap), e
+    # for an instant the caller names, its jobs' figures are for that instant too: they sum to its spent (red on
+    # c6fdee72: each job's was for now)
+    e = jobs.envelope_info(world.app, batch.ledger_of(world.app).envelope(out.envelope.envelope_id), now=later - 900)
+    assert e.spent == pytest.approx(2.0) and [j.billed for j in e.jobs] == [pytest.approx(e.spent)], e
+
+
+async def test_an_unread_tick_never_stops_a_running_array_s_clock(world, monkeypatch):
+    """A tick the accounting did not answer (`missing`), or where only squeue lists the job (`squeue`), counts no
+    task: it keeps the array's counts as last read, as it keeps what it charged and when it was read — so its clock
+    (D4: the tasks running at the last reading) runs on. Red on c6fdee72: the counts were overwritten with none, the
+    clock stopped, and `spent` fell back to the last reading's figure."""
+    from hpc_bridge import batch, jobs, meter, server
+
+    out = await _confirmed(world.app, command="sleep 3600", array="0-3", envelope={"cap": 100})
+    native = out.job.native_id
+    tasks = world.sched.job(native)["tasks"]
+    for i in range(4):
+        tasks["state"][str(i)], tasks["elapsed"][str(i)] = "RUNNING", 900
+    world.sched.set(native, tasks=tasks, billing=4)
+    first = (await server._status(world.app, out.job.job_id)).job
+    assert first.billed == pytest.approx(4.0) and first.array_counts == {"RUNNING": 4}, first      # 4 × 4/h × 0.25 h
+    led = batch.ledger_of(world.app)
+    at = time.time() + 1800
+    monkeypatch.setattr(jobs, "_now", lambda: at)
+    for view in (meter.SchedView(source="sacct", error="the accounting did not answer"),
+                 meter.SchedView(source="sacct", ok=True, live_read=True, live={native: "RUNNING"})):
+        row = led.job(out.job.job_id)
+        r = meter.job_reading(row, view)
+        assert jobs.record_reading(led, row, r, at) and r.source in ("missing", "squeue"), r
+        j = jobs.job_info(led.job(out.job.job_id), world.app)
+        assert j.meter_source == r.source and j.array_counts == {"RUNNING": 4}, j
+        assert (j.billed, j.billed_basis) == (pytest.approx(12.0), "clock"), j       # 4.0 + 4 × 4/h × 0.5 h
+
+
+async def _block_in_envelope(world, monkeypatch, *, linked: bool):
+    """A job's envelope open, then the compute block confirmed inside it: its `pool_block` reservation (4.2: 4/h × 1 h
+    and the 3 min a facility may bill past it) — and, `linked`, its block's own job known (a worker answered on it),
+    running 15 minutes, which the next reading links to the reservation (jobs._link_block). The block's job writes
+    under its user endpoint's directory (`uep.<endpoint id>…`), as Parsl's do, so a stop's real release finds and
+    cancels it (scheduler_ops._release_cmd)."""
+    from hpc_bridge import server
+    from tests.test_batch_phase2a_r1 import _capture_provision
+
+    out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 100})
+    rt = server._shape_runtime(world.app, "compute")
+    rt.user_endpoint_config["walltime"] = "01:00:00"
+    await _capture_provision(monkeypatch, world.app)
+    await server._ensure_endpoint_up(world.app, "compute", confirm_spend=True, partition="main")
+    rt.spend_confirmed = True
+    uep = f"/home/u/.globus_compute/uep.{world.app.state.endpoint_id}.0123/submit_scripts"
+    blk = world.sched.add_job(name="parsl.slurm.1", state="RUNNING", elapsed=900, timelimit_min=60, billing=4,
+                              stdout=f"{uep}/parsl.slurm.1.submit.stdout")
+    if linked:
+        rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), blk, time.monotonic()
+    return out, blk
+
+
+def _reservation(world) -> dict:
+    from hpc_bridge import batch
+
+    [r] = [j for j in batch.ledger_of(world.app).jobs() if j.get("source") == "pool_block"]
+    return r
+
+
+async def test_a_linked_block_reservation_is_metered_and_a_stop_charges_what_it_billed(world, monkeypatch):
+    """Step 2: once a block's job is linked to its reservation, the meter reads it as it reads a job — the envelope
+    says what the block billed — and a stop no longer charges its worst case: the stop's own last read, after the
+    release, settles it at what the scheduler says it ran. Red on 6e32375 (never read; its worst case, 4.2, charged at
+    the stop)."""
+    from hpc_bridge import server
+
+    out, blk = await _block_in_envelope(world, monkeypatch, linked=True)
+    e = (await server._status(world.app, out.envelope.envelope_id)).envelope
+    r = _reservation(world)
+    assert (r["native_id"], r["meter_source"], r["state"]) == (blk, "sacct", "running"), r
+    assert r["charged"] == pytest.approx(1.0) and e.spent == pytest.approx(1.0), (r, e)   # the block's 15 min; the
+    world.sched.set(blk, state="COMPLETED", elapsed=1200)                                 # job is still queued
+    st = await server._stop_endpoint(world.app, jobs="cancel")
+    assert st.status in ("down", "draining"), st
+    r = _reservation(world)
+    assert r["meter_source"] == "sacct" and r["state"] == "done", r                 # the scheduler's, never "reservation"
+    assert (r["charged"], r["committed"]) == (pytest.approx(4 * 1200 / 3600, abs=1e-4), 0.0), r
+    e = (await server._status(world.app, out.envelope.envelope_id)).envelope
+    assert e.spent == pytest.approx(4 * 1200 / 3600, abs=1e-3) and e.spent_worst_case == 0.0, e
+
+
+async def test_a_block_reservation_never_read_is_still_charged_its_worst_case_at_a_stop(world, monkeypatch):
+    """Step 2, the floor: a reservation whose block's job was never linked (or never read) says nothing of what its
+    block billed, so a stop charges its worst case, as before — labelled so (`spent_worst_case`): never understated."""
+    from hpc_bridge import server
+
+    out, _blk = await _block_in_envelope(world, monkeypatch, linked=False)
+    await server._stop_endpoint(world.app, jobs="cancel")
+    r = _reservation(world)
+    assert (r["state"], r["meter_source"], r["charged"]) == ("done", "reservation", pytest.approx(4.2)), r
+    e = (await server._status(world.app, out.envelope.envelope_id)).envelope
+    assert e.spent_worst_case == pytest.approx(4.2) and e.spent >= 4.2 - 1e-6, e
+
+
+async def test_after_a_stop_a_metered_block_reservation_keeps_its_envelope_draining_until_a_reading_settles_it(
+        world, monkeypatch):
+    """Review of #426, F2 (R2), on the stop's real release path: the release cancels the block's job (found by its user
+    endpoint's marker), and the stop's own last read still lists it on its way out (COMPLETING), so its reservation is
+    still live: its envelope stays `draining` — never `closed` while it holds a live reservation (`jobs.keeps_open`) —
+    and what still bills names it. A later reading that finds it ended settles it at what it ran, and the envelope
+    closes. Red on 6e32375 (its worst case charged at the stop, `closed`) and on 2c54d41 (`closed` while it ran)."""
+    from hpc_bridge import batch, server
+
+    out, blk = await _block_in_envelope(world, monkeypatch, linked=True)
+    await server._status(world.app, out.envelope.envelope_id)               # linked and read: running 15 min
+    world.sched.set(out.job.native_id, state="COMPLETED", elapsed=60)       # its job is over: the block is left
+    world.sched.knob(cancel_lag=3)                                          # a scancel'd job stays listed a while
+    await server._stop_endpoint(world.app, jobs="cancel")
+    assert any(blk in call for call in world.sched.calls("scancel")), world.sched.calls("scancel")   # released
+    led = batch.ledger_of(world.app)
+    r = _reservation(world)
+    assert (r["state"], r["sched_state"], r["meter_source"]) == ("running", "COMPLETING", "sacct"), r
+    assert led.envelope(out.envelope.envelope_id)["state"] == "draining"
+    st = await server._status(world.app, out.envelope.envelope_id)          # still on its way out
+    assert st.envelope.state == "draining" and r["id"] in (st.notice or "").split("What still bills: ")[-1], st
+    # the user's own cancel agrees (review of #426, n2): `draining`, naming the reservation — never `down`
+    c = await server._cancel(world.app, out.envelope.envelope_id, "drain")
+    assert c.status == "draining" and r["id"] in (c.notice or ""), c
+    assert "Nothing of it can bill now" not in (c.notice or ""), c.notice
+    for _ in range(4):                                                      # until a reading finds it ended
+        st = await server._status(world.app, out.envelope.envelope_id)
+        if st.envelope.state == "closed":
+            break
+    r = _reservation(world)
+    assert st.envelope.state == "closed" and (r["state"], r["committed"]) == ("cancelled", 0.0), (st.envelope, r)
+    assert r["charged"] == pytest.approx(1.0) and st.envelope.spent_worst_case == 0.0, r     # what it ran: 15 min
+
+
+def _pbs_block(app, sched, *, state: str, elapsed: int = 0):
+    """An envelope (cap 20 node-hours) on the fake PBS world holding a compute block's reservation (4.2) linked to its
+    block's job — PENDING (queued), or RUNNING `elapsed` seconds. (the ledger, the envelope's id, the job's, now)."""
+    from hpc_bridge import jobs
+    from hpc_bridge.ledger import Owner
+
+    led = jobs._ledger(app)
+    now = time.time()
+    eid = "env-0000000000a1"
+    led.add_envelope(eid, facility=jobs.facility_key(app), account=None, unit="node-hours", cap=20.0,
+                     deadline=now + 3600, approved_by=app.session_token, owner=Owner.here(),
+                     endpoint_id=app.state.endpoint_id, now=now - 60)
+    blk = sched.add_job(name="parsl.pbs.1", state=state, timelimit_min=60, elapsed=elapsed,
+                        **({"start_time": now - elapsed} if state == "RUNNING" else {}))
+    led.reserve_job(eid, "job-0000000000b1", session=app.session_token, worst_case=4.2, source="pool_block",
+                    native_id=blk, state="queued", walltime_s=3600, rate=4.0, now=now - 60)
+    return led, eid, blk, now
+
+
+async def test_a_queued_block_reservation_released_on_pbs_without_history_ends_and_its_envelope_closes(
+        pbs, monkeypatch):
+    """Review of #426, G1 (X1): a block linked while still queued, read queued, then released by a stop on a PBS server
+    that keeps no job history: every later reading finds it missing, and nothing ended it — its envelope stayed
+    `draining` for ever, every connect's catch-up read it again, and its whole cap counted against
+    HPC_BRIDGE_ENVELOPE_MAX. Now an OK reading whose live listing answered and lists it no more, its envelope admitting
+    no more, ends it (unconfirmed, `released`), its hold kept as last read (its worst case), and the envelope closes.
+    Red on 1f84576."""
+    from hpc_bridge import jobs
+    from hpc_bridge.ledger import job_hold
+
+    led, eid, blk, now = _pbs_block(pbs.app, pbs.sched, state="PENDING")
+    await jobs.tick(pbs.app)
+    r = led.job("job-0000000000b1")
+    assert (r["state"], r["meter_source"]) == ("queued", "qstat") and r["metered_at"], r
+    pbs.sched.knob(no_history=True)                       # the stop's release qdel's the queued pilot: gone for good
+    pbs.sched.set(blk, state="CANCELLED")
+    jobs.close_admission(pbs.app)
+    assert led.envelope(eid)["state"] == "draining"
+    monkeypatch.setattr(jobs, "_now", lambda: now + 300)  # five minutes on: well inside its walltime
+    assert (await jobs.tick(pbs.app)).ok
+    r = led.job("job-0000000000b1")
+    assert (r["state"], led.envelope(eid)["state"]) == ("ended", "closed"), (r, led.envelope(eid))
+    assert (r["meter_source"], r["reason"]) == ("released", jobs.RELEASED_GONE_REASON), r
+    assert job_hold(r) == pytest.approx(4.2), r           # its hold as last read: its worst case, never less
+    assert jobs._stale_envelopes(led, jobs.facility_key(pbs.app), now + 900) == []
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "25 node-hours")
+    assert jobs._ceiling_room(pbs.app, [""], "node-hours")[1] == 0.0
+
+
+async def test_the_users_cancel_of_an_envelope_holding_such_a_reservation_closes_it_and_says_so(pbs, monkeypatch):
+    """Review of #426, G1 (X1b) and n2: neither cancel(env, "drain") nor "abort" could close that envelope, and the
+    cancel answered `down`, "Nothing of it can bill now", while status named the reservation. Its cancel's own reading
+    now ends the reservation, the envelope closes, and the answer agrees. Red on 1f84576."""
+    from hpc_bridge import jobs
+
+    led, eid, blk, now = _pbs_block(pbs.app, pbs.sched, state="PENDING")
+    await jobs.tick(pbs.app)
+    pbs.sched.knob(no_history=True)
+    pbs.sched.set(blk, state="CANCELLED")
+    jobs.close_admission(pbs.app)
+    monkeypatch.setattr(jobs, "_now", lambda: now + 3 * 86400)
+    res = await jobs.cancel(pbs.app, eid, "abort")
+    assert led.envelope(eid)["state"] == "closed" and res.status == "down", (led.envelope(eid), res)
+    assert led.job("job-0000000000b1")["state"] == "ended"
+
+
+async def test_a_released_block_reservation_is_ended_by_its_stop_time_plus_walltime_whatever_is_read(
+        pbs, monkeypatch):
+    """Review of #426, G1, the bound: a reservation a stop left to the meter is ended (unconfirmed, `released`) at its
+    stop's time plus its walltime and the grace at the latest, whether or not any reading lands — a block the stop
+    released cannot run past that — so nothing keeps an envelope `draining`, nor its cap on the ceiling, for ever. Its
+    hold stays as last read. Red on 1f84576 (held, `draining`, until a reading settled it)."""
+    from hpc_bridge import jobs
+
+    led, eid, _blk, now = _pbs_block(pbs.app, pbs.sched, state="RUNNING", elapsed=600)
+    await jobs.tick(pbs.app)
+    assert led.job("job-0000000000b1")["state"] == "running"
+    jobs.close_admission(pbs.app)                          # the stop; from here no reading of the scheduler works
+    pbs.sched.knob(qselect_fail=True)
+    monkeypatch.setattr(jobs, "_now", lambda: now + 1800)  # inside its walltime: still held, still draining
+    await jobs.billing_jobs(pbs.app, reconcile=False)
+    assert led.job("job-0000000000b1")["state"] == "running" and led.envelope(eid)["state"] == "draining"
+    monkeypatch.setattr(jobs, "_now", lambda: now + 3600 + jobs.RAN_OUT_GRACE_S + 120)
+    await jobs.billing_jobs(pbs.app, reconcile=False)
+    r = led.job("job-0000000000b1")
+    assert (r["state"], led.envelope(eid)["state"]) == ("ended", "closed"), (r, led.envelope(eid))
+    assert (r["meter_source"], r["reason"]) == ("released", jobs.RELEASED_PAST_REASON), r
+    assert float(r["charged"]) + float(r["committed"]) >= 4.0, r   # its hold as last read, never less
+
+
+def test_a_running_pbs_job_s_clock_counts_from_its_stime_not_its_lagging_used_walltime(tmp_path):
+    """Review of #426, F1 (R1; the user's D4 as written: "nodes × the time since the start the scheduler reported"):
+    PBS's used walltime lags its stime by minutes (the Aurora S2 gap). One qstat read — stime 22 min ago, used walltime
+    9 min, 4/h — read through the meter's own parse and recorder: the row keeps the start (`run_started_at`, and the
+    run time the reading charged), so its billed figure is its clock from that start, 4/h × 22 min, labelled — not the
+    lagging 0.6 — as a swarm's job's is; capped at its walltime and its hold. Red on 6e32375 and 2c54d41 (0.6)."""
+    from hpc_bridge import jobs, meter
+    from hpc_bridge.ledger import Ledger, Owner
+
+    now = time.time()
+    stime = time.strftime(meter.PBS_TIME, time.gmtime(now - 22 * 60))
+    q = {"timestamp": int(now), "Jobs": {"5001.pbs": {
+        "Job_Name": "hpcb-job-000000000001", "job_state": "R", "queue": "workq", "stime": stime,
+        "Resource_List": {"walltime": "01:00:00", "nodect": 1, "ncpus": 4},
+        "resources_used": {"walltime": "00:09:00"}}}}
+    view = meter.parse_pbs(f"{meter.QSTAT_MARK}\n{json.dumps(q)}\nHPCB_QSTAT_RC=0\n{meter.END_MARK}\n")
+    led = Ledger.open(tmp_path)
+    led.add_envelope("env-00000000000d", facility="fac", account=None, unit="node-hours", cap=100.0,
+                     deadline=now + 3600, approved_by="s1", owner=Owner.here(), now=now - 3600)
+    led.reserve_job("env-00000000000d", "job-000000000001", session="s1", worst_case=4.2, rate=4.0, walltime_s=3600,
+                    native_id="5001", state="queued", now=now - 3600)
+    j = led.job("job-000000000001")
+    assert jobs.record_reading(led, j, meter.job_reading(j, view), now)
+    j = led.job("job-000000000001")
+    b = meter.billed(j, now + 30)
+    assert (b.amount, b.basis, b.reading) == (pytest.approx(4 * 22 / 60, abs=0.01), "clock", pytest.approx(0.6)), b
+    assert j["charged"] == pytest.approx(0.6) and j["run_started_at"] == pytest.approx(now - 22 * 60, abs=1.0), j
+    swarm = meter.billed(j, now + 30, start=now - 22 * 60, start_read=True)   # a swarm's job: the same figure
+    assert b.amount == pytest.approx(swarm.amount, abs=0.05), (b, swarm)
+    assert meter.billed(j, now + 5 * 3600).amount == pytest.approx(4.0)       # never past its walltime: 4/h × 1 h
+    led.update_job("job-000000000001", state="done", sched_state="COMPLETED", committed=0.0, charged=1.5)
+    assert meter.billed(led.job("job-000000000001"), now + 60).amount == pytest.approx(1.5)   # ended: the reading
+
+
+def test_a_metered_block_reservation_would_fit_at_what_it_charged_an_unlinked_one_at_its_worst_case(tmp_path):
+    """Step 2: whether a reading could make room (`jobs._fits_at_last_charge`: a transient `busy`, not
+    envelope_exhausted) counts a block reservation the meter reads at what it charged, as it counts a job — and one with
+    no job linked at its worst case. Red on 6e32375 (every block reservation at its worst case)."""
+    from hpc_bridge import jobs
+    from hpc_bridge.ledger import Ledger, Owner
+
+    now = time.time()
+    led = Ledger.open(tmp_path)
+    led.add_envelope("env-00000000000c", facility="fac", account=None, unit="billing units", cap=5.0,
+                     deadline=now + 3600, approved_by="s1", owner=Owner.here(), now=now - 3600)
+    led.reserve_job("env-00000000000c", "job-00000000000c", session="s1", worst_case=4.2, source="pool_block",
+                    now=now - 3600)
+    e = led.envelope("env-00000000000c")
+    assert not jobs._fits_at_last_charge(led, e, 3.5)                     # 4.2 + 3.5 over 5: no reading frees it
+    led.update_job("job-00000000000c", native_id="5001", state="running", sched_state="RUNNING", charged=1.0,
+                   committed=3.2, meter_source="sacct", metered_at=now)
+    assert jobs._fits_at_last_charge(led, e, 3.5)                         # 1.0 charged + 3.5: a reading may free it
+
+
 _ = (asyncio, re)

@@ -50,6 +50,9 @@ function fromPayload() {
                swarm: x.swarm || null,
                // what the spend meter holds for it against its envelope's cap (ledger.job_hold; `held` is nodes held)
                capHeld: Number.isFinite(x.held) ? x.held : null,
+               // what it has billed so far, the figure its envelope's `spent` counts, and where it comes from
+               // (meter.billed: scheduler | clock | worst_case); null: not known yet, or not a job
+               billed: Number.isFinite(x.billed) ? x.billed : null, billedBasis: x.billedBasis || "",
                // idle time is counted in the bill's unit where a node's rate is known, else in node-hours (never mixed)
                wunit: known ? x.unit : "node-hours", wPerNode: known ? x.perNode : 1};
     let g = 0, t0 = T;

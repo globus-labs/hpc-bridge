@@ -889,3 +889,22 @@ def test_r2_decision_1_still_leaves_an_array_a_job_last_read_queued_and_an_adopt
     assert jobmode.ran_out_at({**adopted, "unheld": 1}, unlisted=True) is not None
     assert jobmode.ran_out_at({**adopted, "unheld": 0, "walltime_s": 30 * DAY + H}, unlisted=True) is None
     assert jobmode.ran_out_at({**adopted, "unheld": 1}, unlisted=False) is None          # only the listing ends it
+
+
+def test_an_envelope_holding_a_metered_block_reservation_is_caught_up_an_unlinked_one_is_not(tmp_path):
+    """Step 2 of the one spend system (vault `Planned/One spend system.md` §6): a compute block's reservation the meter
+    reads — its block's job linked to it (`jobs.ticked`) — is a job a bind's catch-up reads, so one a stop left live
+    is settled there too; one with no job linked holds its worst case and is not read. Red on 6e32375 (a block
+    reservation was never read)."""
+    from hpc_bridge.ledger import Ledger, Owner
+
+    now = time.time()
+    led = Ledger.open(tmp_path)
+    for eid in ("env-00000000000a", "env-00000000000b"):
+        led.add_envelope(eid, facility="fac", account=None, unit="billing units", cap=100.0, deadline=now + 3600,
+                         approved_by="s1", owner=Owner.here(), now=now - 3600)
+    led.reserve_job("env-00000000000a", "job-00000000000a", session="s1", worst_case=4.2, source="pool_block",
+                    native_id="5001", state="running", now=now - 3600)
+    led.reserve_job("env-00000000000b", "job-00000000000b", session="s1", worst_case=4.2, source="pool_block",
+                    now=now - 3600)
+    assert [e["id"] for e in jobmode._stale_envelopes(led, "fac", now)] == ["env-00000000000a"]

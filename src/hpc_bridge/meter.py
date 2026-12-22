@@ -32,10 +32,11 @@ import json
 import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from .ledger import JOB_LIVE, job_hold
 from .resources import BILLING_UNITS, CHARGE_ALLOWANCE_S
 from .runner import SNIPPET_LINES
 
@@ -226,6 +227,8 @@ class Row:
     # when an ended job (or task) ended, as the scheduler says it (PBS's obittime, sacct's End); None while it is live,
     # or when no end can be read
     ended_at: float | None = None
+    # PBS: a running job's stime, on qstat's own clock (None: not running, or not read) — what its clock counts from
+    began: float | None = None
 
 
 def base_id(native: Any) -> str:
@@ -554,7 +557,8 @@ def parse_pbs(out: str) -> SchedView:
             reason=("held" if st == "H" else (str(j.get("comment") or "") or None)),
             cpus=float(ncpus) if isinstance(ncpus, int | float) else None,
             nodes=float(rl["nodect"]) if isinstance(rl.get("nodect"), int | float) else None,
-            started=bool(j.get("stime")) or elapsed > 0, ended_at=ended_at))
+            started=bool(j.get("stime")) or elapsed > 0, ended_at=ended_at,
+            began=utc_epoch(j.get("stime")) if st == "R" else None))
     if isinstance(data.get("timestamp"), int | float):   # qstat's own clock (an epoch: no zone in it)
         v.clock = float(data["timestamp"])
         # its times are shown to read as UTC only by a running job that passed: with none running, or one that did not,
@@ -577,6 +581,13 @@ class Reading:
     # the scheduler's own time limit for the job as this read lists it (sacct's TimelimitRaw, qstat's
     # Resource_List.walltime, squeue's %l) — an extension shows here first; None when it did not say
     limit_s: float | None = None
+    # a job of one task running at the read: how long its current run has run by the scheduler (`ran_s`: Slurm's
+    # elapsed; PBS's the larger of its used walltime and the time since its stime on qstat's own clock, where the read
+    # shows its times true — `SchedView.verified`) and the run time this reading charged (`counted_s`: its elapsed —
+    # PBS's used walltime lags its stime by minutes). None otherwise. jobs.record_reading keeps them as the row's start
+    # (meter.billed's clock, D4)
+    ran_s: float | None = None
+    counted_s: float | None = None
 
 
 def _phase_state(states: list[str]) -> str:
@@ -681,8 +692,125 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
         state = "COMPLETING" if listed in ("COMPLETING", "RUNNING") else listed   # cancelled, still on its way out
     live = bool(listed) or state in ("RUNNING", "PENDING", "COMPLETING")
     limits = [r.limit_s for r in rows if r.limit_s is not None]
+    ran = counted = None
+    running = [r for r in rows if r.state in ("RUNNING", "COMPLETING") and not r.pending_tasks]
+    if tasks == 1 and state in ("RUNNING", "COMPLETING") and len(running) == 1:   # its current run, and its start
+        counted = ran = float(running[0].elapsed_s)
+        if view.verified and view.clock is not None and running[0].began is not None:
+            ran = max(ran, view.clock - running[0].began)   # PBS: since its stime, on qstat's own clock
     return Reading(round(charged, 6), round(committed, 6), state, view.source, exit_code, reason, counts, live,
-                   limit_s=max(limits) if limits else None)
+                   limit_s=max(limits) if limits else None, ran_s=ran, counted_s=counted)
+
+
+# ---- one billed figure per row (vault `Planned/One spend system.md` §6, step 1; the user's D4 of 2026-12-21) --------
+# Where a row's billed figure comes from (`Billed.basis`): the scheduler's accounting as the meter last read it; the
+# row's own clock while it runs (the accounting lags: PBS's count by minutes); or nothing read — a reservation charged
+# its worst case at its close, or a row no reading has read yet (its worst case is held, its figure not known).
+SCHEDULER = "scheduler"
+CLOCK = "clock"
+WORST_CASE = "worst_case"
+# the `meter_source` of a reservation charged its whole worst case at its close, never read (a campaign's: pool.py; a
+# block's whose job was never read: jobs.close_admission)
+RESERVATION = "reservation"
+
+
+@dataclass(frozen=True)
+class Billed:
+    """What one ledger row has billed, in its own unit, and where the figure comes from (`billed`): THE figure an
+    envelope's `spent`, a swarm's status and the node telemetry page read. `amount`: None when it is not known yet (it
+    may have run and no reading has read it: its worst case is held). `basis`: SCHEDULER (the accounting, read at
+    `read_at`), CLOCK (it runs, and its clock says more than the accounting's last reading) or WORST_CASE (nothing was
+    read). `reading` and `clock`: the two figures a running row's comes from, each None where it does not exist.
+    `final`: the scheduler's last word — it ended, was read, and nothing more is committed."""
+
+    amount: float | None
+    basis: str
+    read_at: float | None = None
+    reading: float | None = None
+    clock: float | None = None
+    final: bool = False
+
+
+def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, start_read: bool = False) -> Billed:
+    """Ledger row `j`'s billed figure at `now`, in its unit (D4): once it ended, the scheduler's reading; while it runs,
+    the larger of the scheduler's last reading and its clock, saying which. Never below what the accounting read, never
+    above what the row holds (`ledger.job_hold`). `start`: when it started, where the caller reads that itself
+    (`start_read`: a swarm's own look reads its job's start, so None there means it has not started — nothing billed
+    yet); otherwise its clock runs on from the accounting's last reading (`_clock`)."""
+    charged = float(j.get("charged") or 0.0)
+    if j.get("state") == "refused":   # it never reached the scheduler, and holds nothing
+        return Billed(0.0, WORST_CASE, final=True)
+    if (j.get("meter_source") or "none") == RESERVATION:   # its worst case, charged at its close: never read
+        return Billed(charged, WORST_CASE, final=True)
+    read_at = float(j["metered_at"]) if j.get("metered_at") else None
+    reading = charged if read_at is not None else None   # the accounting's figure as last read (a later unread
+    if j.get("state") not in JOB_LIVE:                   # reading keeps it: jobs.record_reading)
+        if reading is None:   # ended with no reading (its cancel's listing, the walltime bound): not known
+            return Billed(None, WORST_CASE)
+        return Billed(reading, SCHEDULER, read_at, reading, final=float(j.get("committed") or 0.0) <= 1e-9)
+    if start_read and start is None and reading is None:   # its own look says it has not started
+        return Billed(0.0, SCHEDULER)
+    clock = _clock(j, now, start=start, start_read=start_read, read_at=read_at, reading=reading)
+    if clock is not None and (reading is None or clock > reading + 1e-9):
+        return Billed(clock, CLOCK, read_at, reading, clock)
+    if reading is None:
+        return Billed(None, WORST_CASE)
+    return Billed(reading, SCHEDULER, read_at, reading, clock)
+
+
+def _clock(j: Mapping[str, Any], now: float, *, start: float | None, start_read: bool, read_at: float | None,
+           reading: float | None) -> float | None:
+    """A live row's own clock, in its unit, or None (it is not running, or nothing says since when) — "nodes × the time
+    since the start the scheduler or a worker reported" (vault `Planned/One spend system.md` §3), to its walltime (the
+    larger of the one asked and the scheduler's own limit as last read), at least the queue's minimum charge
+    (`billed_s`), never above what the row holds (`job_hold`):
+    - a swarm's job: its rate × the time since the `start` its own look read;
+    - a job of one task the accounting last read running: from the start that reading reported (`run_started_at`, with
+      the run time it charged, `run_counted_s`: jobs.record_reading) — what it charged plus its rate × the run time it
+      had not counted (PBS's used walltime lags its stime) and the whole minutes since the reading;
+    - an array, or a row read with no start: what it charged then plus its rate × the tasks running then × the whole
+      minutes since (over, never under: a job still inside its queue's minimum bills no more until it passes it)."""
+    rate = float(j.get("rate") or 0.0)
+    if rate <= 0:
+        return None
+    limit = max(float(j.get("walltime_s") or 0.0), float(j.get("limit_s") or 0.0))
+    if start_read:
+        if start is None or now < float(start):
+            return None
+        ran = now - float(start)
+        clock = rate * billed_s(min(ran, limit) if limit > 0 else ran, j.get("min_charge_h")) / 3600
+    elif read_at is not None and reading is not None and j.get("state") == "running":
+        tasks = max(1, int(j.get("tasks") or 1))
+        started, counted = j.get("run_started_at"), j.get("run_counted_s")
+        if tasks == 1 and started is not None and counted is not None:
+            # from the start the scheduler reported (the reading that read it running: jobs.record_reading), to its
+            # walltime: what the reading charged plus the run time it had not counted — PBS's used walltime lags its
+            # stime by minutes (the Aurora S2 gap) — and, past the reading, the whole minutes since (within the minute
+            # a reading was taken it stands, so an answer read again at once says the same figure)
+            ran = (read_at - float(started)) + (max(0.0, now - read_at) // 60) * 60
+            if limit > 0:
+                ran = min(ran, limit)
+            more = billed_s(ran, j.get("min_charge_h")) - billed_s(float(counted), j.get("min_charge_h"))
+            return min(reading + rate * max(0.0, more) / 3600, job_hold(dict(j)))
+        if tasks == 1:
+            running = 1
+        else:
+            try:
+                counts = json.loads(j.get("array_counts") or "{}")
+            except (TypeError, ValueError):
+                counts = {}
+            running = sum(int(counts.get(s) or 0) for s in ("RUNNING", "COMPLETING")) if isinstance(counts, dict) \
+                else tasks
+        if running <= 0:
+            return None
+        # whole minutes since the reading: within the minute a reading was taken it stands (the accounting's own
+        # counts move by minutes — PBS's by more), so an answer read again at once says the same figure
+        clock = reading + rate * running * (max(0.0, now - read_at) // 60) * 60 / 3600
+        if limit > 0:
+            clock = min(clock, rate * tasks * billed_s(limit, j.get("min_charge_h")) / 3600)
+    else:
+        return None
+    return min(clock, job_hold(dict(j)))
 
 
 def _cpus(r: Row) -> tuple[float, str]:

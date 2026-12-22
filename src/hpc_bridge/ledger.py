@@ -188,11 +188,11 @@ def _cap_not_finite(envelope_id: str) -> str:
 
 def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Iterable[str], cap: float, unit: str,
                    ceiling: float | None, ceiling_unit: str | None = None, except_id: str | None = None) -> None:
-    """Inside the caller's transaction: the new cap plus the caps of every other envelope still open on the facility
-    that admits one of `accounts` stays within the ceiling (review B7: every account an envelope admits counts) — and
-    every one of them counts the same unit (`unit_clash`). A cap that is not a finite number is never written, ceiling
-    or not (ValueError): NaN compares False with anything, so it passed this sum, and SQLite refused it only as a NULL
-    in a NOT NULL column; inf passed and was written (main's cap-raise yes)."""
+    """Inside the caller's transaction: the new cap plus what every other envelope not yet closed on the facility that
+    admits one of `accounts` counts (`ceiling_share`) stays within the ceiling (review B7: every account an envelope
+    admits counts) — and every one of them counts the same unit (`unit_clash`). A cap that is not a finite number is
+    never written, ceiling or not (ValueError): NaN compares False with anything, so it passed this sum, and SQLite
+    refused it only as a NULL in a NOT NULL column; inf passed and was written (main's cap-raise yes)."""
     if not math.isfinite(float(cap)):
         raise ValueError(f"an envelope's cap must be a finite number, not {cap!r}: nothing was opened or changed")
     if ceiling is None:
@@ -213,11 +213,17 @@ def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Ite
 
 
 def ceiling_share(c: sqlite3.Connection, e: dict[str, Any]) -> float:
-    """What an open envelope counts against HPC_BRIDGE_ENVELOPE_MAX: its cap — or what it holds, when more (a hand
-    submit's jobs are reserved past the cap, and one with no time limit bills on past a drain's deadline). What it
-    holds is read from its jobs on `c` (`envelope_hold`), never the spent / committed columns only a tick writes: a
-    hand submit's adoption reserves after its tick (review 2026-12, round 1)."""
-    return max(float(e["cap"]), envelope_hold(c, e["id"])[0])
+    """What an envelope not yet closed counts against HPC_BRIDGE_ENVELOPE_MAX: its cap — or what it holds, when more (a
+    hand submit's jobs are reserved past the cap, and one with no time limit bills on past a drain's deadline). A
+    `draining` one counts what it holds alone: it admits nothing more and never reopens, so what is left of its cap is
+    never spent (G2, the user's decision of 2026-12-22). A stored cap that is not a finite number fails closed in any
+    state (inf). What it holds is read from its jobs on `c` (`envelope_hold`), never the spent / committed columns only
+    a tick writes: a hand submit's adoption reserves after its tick (review 2026-12, round 1)."""
+    cap = float(e["cap"])
+    if not math.isfinite(cap):
+        return math.inf
+    held = envelope_hold(c, e["id"])[0]
+    return held if e["state"] == "draining" else max(cap, held)
 
 
 def envelope_hold(c: sqlite3.Connection, envelope_id: str) -> tuple[float, int]:
@@ -891,7 +897,16 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           ("node_gpus", "integer"),
                           # its job.sh starts a sampler on each of its nodes (#395, jobs.samples_every_node): the page
                           # says its nodes not sampled yet wait for those, not that only one node is ever sampled
-                          ("node_samplers", "integer default 0")],
+                          ("node_samplers", "integer default 0"),
+                          # the one spend system, step 1 (meter.billed's clock, the user's D4): when its current run
+                          # started on this machine's clock, by the reading that last read it running — Slurm's
+                          # elapsed, PBS's stime where the read shows its times true — and the run time that reading
+                          # charged (PBS's used walltime lags its stime by minutes)
+                          ("run_started_at", "real"), ("run_counted_s", "real"),
+                          # a compute block's reservation a stop left to the meter: when that stop released its block
+                          # (jobs.close_admission) — it is ended a walltime and the grace past it at the latest
+                          # (jobs.end_ran_out), so nothing is held for ever
+                          ("released_at", "real")],
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
                   # last call, the job's start (stime), and where a
@@ -1734,6 +1749,13 @@ class Ledger:
         cols = ", ".join(f"{k} = ?" for k in fields)
         with self._tx(immediate=True) as c:
             c.execute(f"update envelope set {cols} where id = ?", (*fields.values(), envelope_id))
+
+    def exhaust_envelope(self, envelope_id: str) -> None:
+        """Mark an `open` envelope `exhausted`: what it holds is at its cap. One draining or closed meanwhile (another
+        call's cancel or stop) stays so: it never admits again, which counting it at its hold rests on
+        (`ceiling_share`)."""
+        with self._tx(immediate=True) as c:
+            c.execute("update envelope set state = 'exhausted' where id = ? and state = 'open'", (envelope_id,))
 
     def set_cap(self, envelope_id: str, cap: float, *, ceiling: float | None = None,
                 ceiling_unit: str | None = None) -> None:
@@ -2771,11 +2793,12 @@ class Ledger:
 
     def live_records(self) -> list[tuple[str, str]]:
         """Every record the ledger says bills now — a job `running` (not a campaign's reservation: its campaign stands
-        for it), a block record up and not ended, a campaign not closed — whether a steward was placed for it or not:
-        what the node telemetry page counts in what bills now (hpc_bridge.telemetry.timeline), each by its own rate.
-        (kind, ref), as steward_box keys them."""
+        for it; nor a compute block's, metered `running` once its job is linked: its block record stands for it), a
+        block record up and not ended, a campaign not closed — whether a steward was placed for it or not: what the
+        node telemetry page counts in what bills now (hpc_bridge.telemetry.timeline), each by its own rate. (kind,
+        ref), as steward_box keys them."""
         return [(str(r[0]), str(r[1])) for r in self._con.execute(
-            "select 'job', id from job where state = 'running' and source != 'campaign' union all "
+            "select 'job', id from job where state = 'running' and source not in ('campaign', 'pool_block') union all "
             "select 'block', endpoint_id || '/' || request from block where up_at is not null and ended_at is null "
             "union all select 'campaign', id from campaign where state != 'closed'")]
 
