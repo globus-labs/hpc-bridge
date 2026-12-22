@@ -95,7 +95,7 @@ warn_redundant_casts = true
 module = ["hpc_bridge.context", "hpc_bridge.config", "hpc_bridge.cost", "hpc_bridge.models",
           "hpc_bridge.shapes", "hpc_bridge.lifecycle", "hpc_bridge.profile", "hpc_bridge.resources",
           "hpc_bridge.template_render", "hpc_bridge.node_install", "hpc_bridge.stewards", "hpc_bridge.display",
-          "hpc_bridge.issue_report"]
+          "hpc_bridge.issue_report", "hpc_bridge.uep_template"]
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
 check_untyped_defs = true

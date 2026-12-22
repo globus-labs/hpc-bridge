@@ -740,7 +740,7 @@ again before the cells.
      release: 120 s — the engine's default; the template doesn't set it"); the worst case never depends on it.
   3. The wording wherever a text gives a min_blocks-0 block's idle release as its end (S6): "…or, if that is skipped
      (as after an external cancel), when its user endpoint exits, about N min after the last result, and at the latest
-     at its walltime" (`handoff.skipped_end`; N from the template's fixed idle exit, `handoff.uep_exit_of`), or, where
+     at its walltime" (`uep_template.skipped_end`; N from the template's fixed idle exit, `uep_template.uep_exit_of`), or, where
      nothing fixes that exit, "…at the latest at its walltime". In handoff's refusal and release, notices' block fates,
      the bounds note and an old endpoint's relaunched block, the SSH stop's backstop, and 3a's open and drain answers.
   4. A drained campaign on a facility endpoint answers "draining — reservation held until <deadline>" and closes then,

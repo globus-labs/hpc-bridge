@@ -32,7 +32,7 @@ from typing import Any
 
 import pytest
 
-from hpc_bridge import handoff, template_render
+from hpc_bridge import handoff, template_render, uep_template
 from tests.test_template_render import WIRE, _tmpl, facts_of
 from tests.test_template_render_r1 import _branch, _refusal
 
@@ -151,12 +151,13 @@ def test_a_where_hpc_bridge_submits_a_live_template_renders_as_its_endpoint_rend
 def test_a_the_idle_exit_the_notices_read_comes_from_delta_anvil_and_the_stock_template(name):
     """Red on 0ff4260: none of the three rendered, so the notices said nothing fixes their user endpoint's idle exit
     (each sets idle_heartbeats_soft: 10 at the engine's 30 s)."""
-    assert handoff.uep_exit_of(_live(name), {}, runtime=_rt(), endpoint_version=VERSION[name]) == (10, 30.0, 360)
+    assert uep_template.uep_exit_of(_live(name), {}, runtime=_rt(), endpoint_version=VERSION[name]) == (10, 30.0, 360)
 
 
 async def test_a_a_facility_session_reads_delta_s_idle_exit(tmp_path, monkeypatch):
     from hpc_bridge.notices.phrases import _uep_exit_s
-    from tests.test_handoff_phase2b import MEP_UUID, _mep_app
+    from tests.fakes import MEP_UUID
+    from tests.support.facility_world import _mep_app
     from tests.test_resource_review_r2 import _seed
 
     entry = _seed("ncsa-delta.yaml", "delta").model_copy(update={"compute_mep_uuid": MEP_UUID})
@@ -172,8 +173,8 @@ async def test_a_a_campaign_on_delta_anvil_or_the_stock_template_is_never_refuse
     """Red on 0ff4260: open_campaign answered `unbounded`, naming `_GC` or `user_runtime`, where the endpoint renders
     each template with the runtime hpc-bridge's own SDK sends. Now Anvil's pool is offered, and Delta's and the stock
     template's are refused for what they fix (a single block), named."""
+    from tests.fakes import MEP_UUID
     from tests.test_campaign_phase3b import _open, _polaris
-    from tests.test_handoff_phase2b import MEP_UUID
     from tests.test_resource_review_r2 import _seed
 
     seeds = {"ncsa-delta": ("ncsa-delta.yaml", "delta"), "anvil": ("anvil.yaml", "anvil")}
@@ -238,17 +239,18 @@ def test_a_with_the_runtime_given_the_template_may_decide_on_it_and_the_rest_sta
     for text in ("{% set _rt = _GC.user_runtime %}\n" + _branch(f"_rt.python.version_tuple[0] == {major}", 4, 1),
                  _branch(f"_GC['user_runtime'].python.version_tuple[0] == {major}", 4, 1),
                  _branch("user_runtime.globus_compute_sdk_version | length > 2", 4, 1)):
-        assert handoff.read(template_render.render(text, WIRE, runtime=_rt(), endpoint_version="4.18.0"),
-                            "nodes_per_block", 1) == 4, text
+        assert uep_template.read(template_render.render(text, WIRE, runtime=_rt(), endpoint_version="4.18.0"),
+                                 "nodes_per_block", 1) == 4, text
     printed = _tmpl().replace("{{ max_blocks | default(1) }}", "{{ _GC.env.MAXB }}")
-    assert handoff.read(template_render.render(printed, WIRE, runtime=_rt()), "max_blocks", 1) is handoff._UNSET
+    assert (uep_template.read(template_render.render(printed, WIRE, runtime=_rt()), "max_blocks", 1)
+            is uep_template._UNSET)
 
 
 async def test_a_what_the_session_reads_ahead_is_what_it_reads_later(tmp_path, monkeypatch):
     """Red on 0ff4260: the question's notice read the idle window on the event loop, a render the warm-up had not made.
     Now connect and the bring-up render ahead, off the loop, exactly what the terms and the meter read afterwards."""
     from hpc_bridge import server
-    from tests.test_handoff_phase2b import POLARIS_SCHEMA, POLARIS_TEMPLATE, _mep_app
+    from tests.support.facility_world import POLARIS_SCHEMA, POLARIS_TEMPLATE, _mep_app
 
     template_render._rendered.cache_clear()
     seen = _main_thread_renders(monkeypatch)
@@ -330,7 +332,8 @@ def test_b2_the_slice_and_its_cores_are_the_ones_the_template_renders():
 async def test_b2_a_handoffs_block_size_is_read_with_no_client_runtime_and_off_the_loop(tmp_path, monkeypatch):
     """Red before this fix (the block size now renders): the handoff's terms read the block's size with hpc-bridge's
     own client runtime — the consumer submits from its own — and on the event loop's thread."""
-    from tests.test_handoff_phase2b import LOAM_UEC, POLARIS_SCHEMA, POLARIS_TEMPLATE, _export, _mep_app
+    from tests.support.facility_world import LOAM_UEC, POLARIS_SCHEMA, POLARIS_TEMPLATE, _mep_app
+    from tests.support.handoff_calls import _export
 
     app = await _mep_app(tmp_path, monkeypatch, template=POLARIS_TEMPLATE, schema=POLARIS_SCHEMA)
     template_render._rendered.cache_clear()
@@ -388,7 +391,7 @@ def test_sf4_a_directive_the_config_sends_itself_is_counted_by_the_terms_not_ref
     ("globus-cluster", SLURM_WIRE, "slurm")])
 def test_sf4_no_live_template_s_own_default_is_refused(name, wire, scheduler):
     cfg = template_render.render(_live(name), wire, runtime=_rt(), endpoint_version=VERSION[name])
-    assert handoff.template_directive(cfg, wire, scheduler) is None
+    assert uep_template.template_directive(cfg, wire, scheduler) is None
 
 
 # ---- SF5. an orphaned render child ends itself -----------------------------------------------------------------------
@@ -468,8 +471,8 @@ def test_n8_a_literal_python_will_not_read_is_unread_never_an_internal_error():
 async def test_n9_listing_a_canary_kept_by_an_earlier_version_renders_nothing(tmp_path, monkeypatch):
     """Red on 0ff4260 (probe P3): `live()`, which a stop and status call on the event loop, rendered an earlier
     version's pending canary to list it."""
-    from tests.test_handoff_phase2b import _ssh_app, _yes
-    from tests.test_handoff_phase2b_r1 import SSH_UEC
+    from tests.support.facility_world import _ssh_app
+    from tests.support.handoff_calls import SSH_UEC, _yes
 
     app = _ssh_app(tmp_path)
     app.runners.pending = True
@@ -499,7 +502,7 @@ def test_n10_a_process_that_could_not_be_started_is_never_kept(monkeypatch):
     with pytest.raises(template_render.TemplateUnread):
         template_render.render(text, WIRE)
     monkeypatch.setattr(template_render.subprocess, "Popen", real)
-    assert handoff.read(template_render.render(text, WIRE), "max_blocks", 1) == 1
+    assert uep_template.read(template_render.render(text, WIRE), "max_blocks", 1) == 1
 
 
 def test_n10_a_render_stopped_by_its_bound_is_tried_again_after_a_while(monkeypatch):
@@ -519,13 +522,14 @@ def test_n10_a_render_stopped_by_its_bound_is_tried_again_after_a_while(monkeypa
     with pytest.raises(template_render.TemplateUnread):    # within RETRY_S: not tried again yet
         template_render.render(text, WIRE)
     monkeypatch.setattr(template_render, "RETRY_S", 0.0)
-    assert handoff.read(template_render.render(text, WIRE), "max_blocks", 1) == 1
+    assert uep_template.read(template_render.render(text, WIRE), "max_blocks", 1) == 1
 
 
 async def test_n12_facility_values_quoted_in_the_build_refusals_are_capped(tmp_path, monkeypatch):
     """Red on 0ff4260 (probe P5): the min_blocks refusal quoted the template's whole value."""
+    from tests.support.facility_world import POLARIS_SCHEMA, _mep_app
+    from tests.support.handoff_calls import _export
     from tests.test_batch_demo_findings import FACILITY_TEMPLATE
-    from tests.test_handoff_phase2b import POLARIS_SCHEMA, _export, _mep_app
 
     text = FACILITY_TEMPLATE.replace("min_blocks: {{ min_blocks|default(0) }}", "min_blocks: " + "x" * 5000)
     app = await _mep_app(tmp_path, monkeypatch, template=text, schema=POLARIS_SCHEMA)

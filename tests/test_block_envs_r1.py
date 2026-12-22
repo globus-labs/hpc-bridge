@@ -161,7 +161,7 @@ async def test_s8_an_env_chosen_before_the_endpoint_exists_is_never_sent_to_no_e
     from hpc_bridge import envs
     from hpc_bridge.facility.base import EndpointHandle
     from hpc_bridge.lifecycle import EndpointState
-    from tests.test_handoff_phase2b import SSH_EID
+    from tests.support.facility_world import SSH_EID
 
     app = await _ssh(tmp_path)
     app.state = EndpointState()                                  # as a teardown leaves it (or a startup pin)
@@ -305,7 +305,7 @@ async def test_s9_a_refusal_collected_by_poll_task_is_not_a_completed_command(tm
 
 
 async def test_s10_a_handoff_whose_env_failed_its_canary_says_so(tmp_path):
-    from tests.test_handoff_phase2b import _yes
+    from tests.support.handoff_calls import _yes
 
     app = await _ssh(tmp_path)
     _ask, out = await _yes(app, {"partition": "main", "walltime": "00:10:00", "max_blocks": 1},
@@ -494,8 +494,8 @@ async def test_s14_a_batchs_own_built_env_says_what_choosing_it_would(tmp_path):
 
 async def test_s14_a_jobs_and_a_handoffs_own_built_env_say_it_too(tmp_path):
     from tests.fake_sched import FakeSched
+    from tests.support.handoff_calls import _yes
     from tests.test_batch_phase2a import _app, _submit
-    from tests.test_handoff_phase2b import _yes
 
     sched = FakeSched(tmp_path / "sched", user="u")
     tbe._install_uv(sched.bin)
@@ -521,7 +521,7 @@ async def test_s12_an_existing_envs_failure_is_quoted_as_data(tmp_path):
 
 
 async def test_s2_a_handoffs_collect_call_with_the_same_config_sends_nothing_more(tmp_path):
-    from tests.test_handoff_phase2b import _sent
+    from tests.support.handoff_calls import _sent
 
     app = await _ssh(tmp_path)
     uec = {"partition": "main", "walltime": "00:10:00", "max_blocks": 1}

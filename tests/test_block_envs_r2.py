@@ -85,7 +85,7 @@ def _quick_gone_recheck(monkeypatch):
 
 async def _ssh_with_partitions(tmp: Path, partitions):
     """tbe._ssh, with the partition shapes discovery (or the registry) saw: `main` is the session's partition."""
-    from tests.test_handoff_phase2b import SSH_EID, _ssh_app
+    from tests.support.facility_world import SSH_EID, _ssh_app
 
     block = tbe._EnvBlock(tmp, SSH_EID, scheduler="slurm", job="4242", pin=None, workers=2)
     app = _ssh_app(tmp, block=block, partitions=partitions)
@@ -572,7 +572,7 @@ async def test_ss6_a_job_never_runs_against_an_env_left_unchecked(tmp_path):
 
 async def test_ss6_a_handoff_never_sends_its_canary_against_an_env_left_unchecked(tmp_path):
     from hpc_bridge import envs
-    from tests.test_handoff_phase2b import _sent
+    from tests.support.handoff_calls import _sent
 
     app = await _ssh(tmp_path)
     real = app.runner_factory

@@ -44,13 +44,13 @@ def template_idle_s(template: object, wire: dict, endpoint_version: object = Non
     None where it sets none, cannot be read, or does not render for that config. Feeds the session meter's idle window
     and the agent-facing "idle-releases after …" text, which must be the facility's number or say it is unknown
     (review 2026-09-05 #6a)."""
-    from .. import handoff, template_render
+    from .. import template_render, uep_template
 
     if not isinstance(template, str):
         return None
     try:
-        val = handoff.read(template_render.render(template, dict(wire), runtime=template_render.client_runtime(),
-                                                  endpoint_version=endpoint_version), "max_idletime", None)
+        val = uep_template.read(template_render.render(template, dict(wire), runtime=template_render.client_runtime(),
+                                                       endpoint_version=endpoint_version), "max_idletime", None)
     except template_render.TemplateUnread:
         return None
     return int(val) if isinstance(val, int | float) and not isinstance(val, bool) and val >= 1 else None
@@ -198,7 +198,7 @@ class MEPFacility:
         what this facility receives (the same render as `idle_release_s`'s: one, kept; `consumer`, a handoff's:
         rendered with no client runtime); whether a slice reaches the block — only where `exclusive` renders false;
         why it is the whole node where the template could not tell (`why_whole`); and the CPUs the block's worker gets
-        where the render sets them (`handoff.usable_cpus`: parsl's cores_per_node). A value the template fixes is
+        where the render sets them (`uep_template.usable_cpus`: parsl's cores_per_node). A value the template fixes is
         its own; one it renders as sent stays as sent (the terms say what raised it); its `scheduler_options` and
         `select_options` are the ones the block runs with (resources.options_size counts a whole node, GPUs, a node
         count and a walltime there). A `--mem` line of its own is the block's memory where it renders no
@@ -206,7 +206,7 @@ class MEPFacility:
         reads (a memory per CPU or GPU, a task count per node: "unsized") is the whole node it may be. No template
         read, a render that fails, or a value only the endpoint knows: no slice — the whole node is costed, never the
         slice ("account_first" where the account is the name the render needs and none is set yet)."""
-        from .. import handoff, resources, template_render
+        from .. import resources, template_render, uep_template
 
         if not isinstance(self.template_text, str):
             return sent, False, None, None
@@ -219,11 +219,11 @@ class MEPFacility:
             first = (self.account_required and not sent.get("account")
                      and e.missing == self.key_map.get("account", "account"))
             return sent, False, "account_first" if first else None, None
-        cpus = handoff.usable_cpus(cfg, self.scheduler)
+        cpus = uep_template.usable_cpus(cfg, self.scheduler)
         out = dict(sent)
         for key in (resources.WHOLE, resources.CORES, resources.MEM, "scheduler_options", "select_options"):
-            got = handoff.read(cfg, key, None)
-            if got is handoff._UNSET:
+            got = uep_template.read(cfg, key, None)
+            if got is uep_template._UNSET:
                 return sent, False, None, None
             if key == resources.WHOLE:
                 out[key] = got if isinstance(got, bool) else None   # none rendered: parsl's whole node
@@ -232,11 +232,11 @@ class MEPFacility:
                     out[key] = got
             elif got is not None and got != wire.get(self.key_map.get(key, key)):
                 out[key] = got
-        own = handoff.read(cfg, "scheduler_options", None)
+        own = uep_template.read(cfg, "scheduler_options", None)
         lines = resources.options_size(own if isinstance(own, str) else None)
         if lines.unsized:
             return out, False, "unsized", cpus
-        if lines.mem_gb and handoff.read(cfg, resources.MEM, None) is None:
+        if lines.mem_gb and uep_template.read(cfg, resources.MEM, None) is None:
             out[resources.MEM] = lines.mem_gb
         return out, out.get(resources.WHOLE) is False, None, cpus
 
@@ -256,11 +256,11 @@ class MEPFacility:
 
     def _render_ahead(self) -> None:
         """What the notices read from the template, rendered (and kept) before they ask: its user endpoint's idle exit
-        with no config — exactly the request `notices._uep_exit_s` makes (`handoff.uep_exit_of`)."""
-        from .. import handoff, template_render
+        with no config — exactly the request `notices._uep_exit_s` makes (`uep_template.uep_exit_of`)."""
+        from .. import template_render, uep_template
 
-        handoff.uep_exit_of(self.template_text, {}, runtime=template_render.client_runtime(),
-                            endpoint_version=self.endpoint_version)
+        uep_template.uep_exit_of(self.template_text, {}, runtime=template_render.client_runtime(),
+                                 endpoint_version=self.endpoint_version)
 
     def idle_release_s(self, uec: dict) -> int | None:
         """The idle-release window of a block of the compute config `uec`: the registry's own value where it states

@@ -595,8 +595,8 @@ async def test_q4_a_campaign_on_deltas_facility_route_refuses_a_partition_with_n
     that renders it stands in, so the check is the one met.)"""
     from hpc_bridge import server
     from tests.fakes import MEP_UUID
-    from tests.test_handoff_phase2b import _Block
-    from tests.test_handoff_phase2b import _mep_app as _world
+    from tests.support.facility_world import _Block
+    from tests.support.facility_world import _mep_app as _world
 
     assert DELTA_TEMPLATE.count("init_blocks: 1") == 1
     template = DELTA_TEMPLATE.replace("init_blocks: 1", "init_blocks: {{ init_blocks | default(1) }}")

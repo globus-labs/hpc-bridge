@@ -48,13 +48,13 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   template with it as the endpoint would (`template_render.render`, [[handoff]] step 2) — with hpc-bridge's own
   client runtime (`template_render.client_runtime`, as the endpoint's version passes it), since hpc-bridge submits
   the pool — and reads
-  the figures where parsl reads them (`handoff.read`): `max_blocks`, `min_blocks`, `init_blocks`, `nodes_per_block`
+  the figures where parsl reads them ([[uep_template]] `read`): `max_blocks`, `min_blocks`, `init_blocks`, `nodes_per_block`
   and `walltime` must come out as the pool needs (else `not_rendered`, naming the template's value and the fix; one
   built from what only the endpoint knows, a template that uses such a name other than to print it (named, with its
   line), a template that does not render for the pool's config, or a template `scheduler_options` that adds a
-  directive outside the list a config may carry (`handoff.template_directive`, on the rendered value, saying what the
-  scheduler takes it over; lines the config sent itself are skipped — only registry-curated lines and hpc-bridge's
-  own are ever sent, see [[handoff]] step 2 — and lines that move no figure, `--constraint` or `--exclude`, are
+  directive outside the list a config may carry ([[uep_template]] `template_directive`, on the rendered value, saying
+  what the scheduler takes it over; lines the config sent itself are skipped — only registry-curated lines and
+  hpc-bridge's own are ever sent, see [[uep_template]] — and lines that move no figure, `--constraint` or `--exclude`, are
   refused too, conservatively): `unbounded`, naming why; a template that does not parse or
   includes another file: `mep`). The gate and the plan
   run in a worker thread (`asyncio.to_thread`): the render is bounded ([[template_render]]) but never on the event
@@ -83,12 +83,12 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
 - **The terms** (`_facility_plan`): the one rate rule ([[resources]] `rate_of`); where it knows none (a whole node whose
   cores are not known), node-hours (the envelope in the same unit); `gpus` checked against the node's GPUs where the registry knows them (more, or any on a queue with none:
   refused by name; fewer on a whole node: the node's real count said); `binds` without the SSH-only sentence; `worst_case(…, after=2)`: no `--deadline` reaches a facility's blocks; the basis says the idle release is the
-  usual end and the walltime the sure one (`handoff.skipped_end`: S6's relaunched block was held past `max_idletime` to
+  usual end and the walltime the sure one ([[uep_template]] `skipped_end`: S6's relaunched block was held past `max_idletime` to
   its user endpoint's exit). What else the user runs cannot be read there, so the cap covers this campaign alone and the
   yes opens it. The ask carries `user_endpoint_config`: the template keys it would send. `workers_per_node` is what
-  parsl runs ([[handoff]] `workers_of`: the rendered max_workers_per_node, at most one per CPU its worker gets — the
+  parsl runs ([[uep_template]] `workers_of`: the rendered max_workers_per_node, at most one per CPU its worker gets — the
   field report's block ran 1 where the terms had said the template's 128), and `usable_cpus` the CPUs a row's
-  processes can use where the template sets them (`handoff.usable_cpus`); below the block's cores, the basis says so
+  processes can use where the template sets them (`uep_template.usable_cpus`); below the block's cores, the basis says so
   (`_usable_words`).
 - **Fewer than the terms said, at run time** (`_short_words`, in the campaign's status and its batches'): a block that
   reports fewer workers (`PARSL_WORKER_COUNT`, `workers_seen`) than `workers_per_node`, and the blocks where a row saw

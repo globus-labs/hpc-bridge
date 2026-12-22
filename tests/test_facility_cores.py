@@ -25,13 +25,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from hpc_bridge import handoff, server, template_render
+from hpc_bridge import server, template_render, uep_template
 from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.server import _ensure_endpoint_up
 from tests.fakes import MEP_UUID
-from tests.test_handoff_phase2b import _Block
-from tests.test_handoff_phase2b import _mep_app as _world
+from tests.support.facility_world import _Block
+from tests.support.facility_world import _mep_app as _world
 from tests.test_mep_server import _Templated
 from tests.test_spend_terms import _mep_app
 
@@ -67,7 +67,7 @@ def _render(wire: dict, template: str = ANVIL_TEMPLATE, version: str = "4.16.0")
 
 def _cpus_per_task(wire: dict, template: str = ANVIL_TEMPLATE, version: str = "4.16.0") -> object:
     """parsl's `cores_per_node` as the template renders it: the job's `--cpus-per-task`, the CPUs its worker gets."""
-    return handoff.read(_render(wire, template, version), "cores_per_node", None)
+    return uep_template.read(_render(wire, template, version), "cores_per_node", None)
 
 
 async def _session(monkeypatch, template: str = ANVIL_TEMPLATE, schema: dict | None = None, eid: str = "anvil",
@@ -108,7 +108,7 @@ async def test_the_default_session_block_on_shared_keeps_its_one_core_slice(monk
     up = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, confirm_spend=True)
     sent = app.built[-1]
     assert sent["cores_per_node"] == 1 and "exclusive" not in sent, sent
-    assert handoff.read(_render(sent), "exclusive", None) is False
+    assert uep_template.read(_render(sent), "exclusive", None) is False
     assert (up.block.whole_node, up.block.cores_per_node) == (False, 1)
 
 

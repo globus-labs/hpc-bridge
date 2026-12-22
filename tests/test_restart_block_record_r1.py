@@ -135,7 +135,8 @@ def test_a_migration_under_concurrent_opens(tmp_path):
 async def _cold_with_handoff(tmp_path, monkeypatch):
     """Session 1 confirmed a block and exported a handoff of its endpoint (the consumer's pool runs), then ended; a
     new server with nothing bound."""
-    from tests.test_handoff_phase2b import SSH_EID, _ssh_with_handoff
+    from tests.support.facility_world import SSH_EID
+    from tests.support.handoff_calls import _ssh_with_handoff
 
     app, sched, mine, loam, out = await _ssh_with_handoff(tmp_path)
     entry = fake_entry(id="fakehpc", facility_key="fakehpc")
@@ -469,7 +470,8 @@ async def test_nit_an_unreachable_record_is_named_as_such_with_the_users_own_can
 
 
 async def test_nit_export_handoff_names_the_earlier_block_still_billing(tmp_path, monkeypatch):
-    from tests.test_handoff_phase2b import SSH_EID, _export, _ssh_app
+    from tests.support.facility_world import SSH_EID, _ssh_app
+    from tests.support.handoff_calls import _export
 
     app = _ssh_app(tmp_path)
     app.ledger = Ledger.open()

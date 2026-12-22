@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from hpc_bridge import handoff, resources, template_render
+from hpc_bridge import resources, template_render, uep_template
 from tests.test_template_render_r1 import _refusal
 from tests.test_template_render_r2 import _SLICE, _SLURM_HEAD, _endpoint, _sized
 
@@ -33,11 +33,11 @@ def _rt() -> dict[str, Any]:
 def _ours(text: str, *, version: str | None = "4.18.0", strict: bool = True, wire: dict | None = None) -> Any:
     """hpc-bridge's max_blocks for `text`, submitted with its own runtime to an endpoint of `version`."""
     cfg = template_render.render(text, wire or {}, strict=strict, runtime=_rt(), endpoint_version=version)
-    return handoff.read(cfg, "max_blocks", 1)
+    return uep_template.read(cfg, "max_blocks", 1)
 
 
 def _theirs(text: str, version: str = "4.18.0") -> Any:
-    return handoff.read(_endpoint(text, {}, _rt(), version), "max_blocks", 1)
+    return uep_template.read(_endpoint(text, {}, _rt(), version), "max_blocks", 1)
 
 
 # ---- B1. a template's own user_runtime never stands for _GC.user_runtime --------------------------------------------
@@ -110,7 +110,7 @@ def test_sf2_where_the_endpoints_version_is_not_known_the_bare_name_is_only_prin
     assert "`user_runtime` (line 3)" in str(e.value) and "version" in str(e.value), e.value
     printed = P + "    max_blocks: 1\n    worker_init: pip install gce=={{ user_runtime.globus_compute_sdk_version }}\n"
     cfg = template_render.render(printed, {}, runtime=_rt(), endpoint_version=None)
-    assert handoff.read(cfg, "worker_init", None) is handoff._UNSET
+    assert uep_template.read(cfg, "worker_init", None) is uep_template._UNSET
     assert _ours(P + DECIDES, version=None) == 100
 
 
@@ -137,7 +137,7 @@ def test_sf3_a_scheduler_options_built_from_the_endpoints_own_values_costs_the_w
 # ---- N4. the sent lines the directive check skips --------------------------------------------------------------------
 
 def test_n4_every_line_a_registry_entry_or_hpc_bridge_sends_is_counted_or_harmless():
-    """The check skips the lines a config sends (handoff.template_directive). A pin that keeps the gap visible:
+    """The check skips the lines a config sends (uep_template.template_directive). A pin that keeps the gap visible:
     resources.options_size counts a whole node, GPUs and cores (since round 4 also a memory, a node count and a
     walltime, read for a template's own lines), never a task count or a memory per CPU or GPU — so every line sent
     today must be one it counts, one the size it was written from counts, or one that moves no figure. A new kind of
@@ -159,7 +159,7 @@ def test_n4_every_line_a_registry_entry_or_hpc_bridge_sends_is_counted_or_harmle
     moves_nothing = {"--deadline", "-l place"}            # an earlier end; a placement the size already says
     for line, sched in [*sent, *own.items()]:
         o = resources.options_size(line)
-        d = handoff._directive_problem(line, sched)
+        d = uep_template._directive_problem(line, sched)
         counted = o.whole or o.gpus is not None or o.cores is not None
         assert d is None or counted or d in sized_by_its_size | moves_nothing, (line, d)
 

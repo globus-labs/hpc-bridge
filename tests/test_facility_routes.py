@@ -678,8 +678,8 @@ async def test_the_connect_notice_on_a_facility_endpoint_says_the_limit_up_front
 async def _routes_mep_world(tmp, monkeypatch):
     """test_campaign_phase3b's Polaris world, bound through the real connect path to the facility route of an entry
     that offers a personal route too."""
+    from tests.support.facility_world import _Block, _Meta, _Runners
     from tests.test_campaign_phase3b import JOB, REAL_SCHEMA, REAL_TEMPLATE, _polaris_entry
-    from tests.test_handoff_phase2b import _Block, _Meta, _Runners
 
     base = _polaris_entry()
     entry = CatalogEntry.model_validate({**base.model_dump(mode="json"), "personal": {

@@ -195,7 +195,8 @@ async def test_an_ssh_pbs_handoffs_config_asks_one_chunk_per_host_too(tmp_path):
     (sent as it is, no wire mapping), so the config carries the placement itself — BEFORE none, and parsl's
     `select=<nodes>:ncpus=…` could share a host among the chunks while the terms counted every node. The terms are
     unchanged: N whole nodes, N node-hours an hour."""
-    from tests.test_handoff_phase2b import _export, _ssh_app
+    from tests.support.facility_world import _ssh_app
+    from tests.support.handoff_calls import _export
 
     app = _ssh_app(tmp_path, scheduler="pbs", partitions=(SCALING,))
     uec = {"partition": "debug-scaling", "walltime": "00:30:00", "nodes_per_block": 4, "max_blocks": 1}

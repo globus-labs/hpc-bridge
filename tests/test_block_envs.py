@@ -61,7 +61,7 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import row_engine, server
-from tests.test_handoff_phase2b import (
+from tests.support.facility_world import (
     FAKE_SCHEMA,
     FAKE_TEMPLATE,
     LOAM_UEC,
@@ -389,7 +389,7 @@ class _EnvRunners(_Runners):
 
 async def _ssh(tmp: Path):
     """hpc-bridge's own endpoint over SSH (its own template), bound, its compute block confirmed and up."""
-    from tests.test_handoff_phase2b import _ssh_app
+    from tests.support.facility_world import _ssh_app
 
     block = _EnvBlock(tmp, SSH_EID, scheduler="slurm", job="4242", pin=None, workers=2)
     app = _ssh_app(tmp, block=block)
@@ -404,7 +404,7 @@ async def _ssh(tmp: Path):
 async def _mep(tmp: Path, monkeypatch, *, template: str, schema: dict, confirm: bool = True):
     """A facility endpoint (the fake pbs_mep kind) bound through the real connect path; its block confirmed and up."""
     from tests.fakes import MEP_UUID
-    from tests.test_handoff_phase2b import _mep_app
+    from tests.support.facility_world import _mep_app
 
     block = _EnvBlock(tmp, MEP_UUID, scheduler="pbs")
     app = await _mep_app(tmp, monkeypatch, template=template, schema=schema, block=block)
@@ -1130,7 +1130,7 @@ async def test_mep_a_built_env_is_refused_by_name_and_changes_nothing(tmp_path, 
 # ---- 9. the handoff --------------------------------------------------------------------------------------------------
 
 async def test_a_handoff_on_ssh_carries_the_env_it_was_validated_with(tmp_path):
-    from tests.test_handoff_phase2b import _yes
+    from tests.support.handoff_calls import _yes
 
     app = await _ssh(tmp_path)
     e = (await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})).env
@@ -1144,7 +1144,7 @@ async def test_a_handoff_on_ssh_carries_the_env_it_was_validated_with(tmp_path):
 
 
 async def test_a_handoff_on_a_facility_endpoint_carries_an_existing_env_for_the_consumer(tmp_path, monkeypatch):
-    from tests.test_handoff_phase2b import _yes
+    from tests.support.handoff_calls import _yes
 
     app = await _mep(tmp_path, monkeypatch, template=FAKE_TEMPLATE, schema=FAKE_SCHEMA, confirm=False)
     line = "export HPCB_TAG=consumer"

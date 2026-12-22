@@ -739,7 +739,7 @@ async def test_F_what_still_bills_leaves_out_ended_jobs_with_nothing_committed(w
 
 def _handoff_app(tmp_path, *, per_core: bool = False):
     from hpc_bridge.models import PartitionShape
-    from tests.test_handoff_phase2b import _ssh_app
+    from tests.support.facility_world import _ssh_app
 
     parts = (PartitionShape(name="main", kind="per_core", cores=4, billing={"cpu": 1.0}),) if per_core else ()
     app = _ssh_app(tmp_path, partitions=parts)
@@ -750,7 +750,7 @@ def _handoff_app(tmp_path, *, per_core: bool = False):
 async def test_G_the_terms_state_the_init_blocks_the_config_sends(tmp_path):
     """Red before: the terms said init_blocks 1 (the login branch's literal, taken by a max over every reading) while
     the config sent 0."""
-    from tests.test_handoff_phase2b import _export
+    from tests.support.handoff_calls import _export
 
     app = _handoff_app(tmp_path)
     ask = await _export(app, {"partition": "main", "walltime": "00:10:00", "max_blocks": 1})
@@ -763,7 +763,7 @@ async def test_G_the_terms_state_the_init_blocks_the_config_sends(tmp_path):
 async def test_G_the_sessions_block_size_never_reaches_a_handoff(tmp_path):
     """Red before: the session's own block size (cores=3, a slice) rode into the handoff's config as the facility's
     defaults, and the terms never named it."""
-    from tests.test_handoff_phase2b import _export
+    from tests.support.handoff_calls import _export
 
     app = _handoff_app(tmp_path)
     app.compute_choice.update({"cores_per_node": 3, "exclusive": False, "partition": "main"})
@@ -775,7 +775,7 @@ async def test_G_the_sessions_block_size_never_reaches_a_handoff(tmp_path):
 
 
 async def test_G_the_terms_state_every_size_key_the_config_sends(tmp_path):
-    from tests.test_handoff_phase2b import _export
+    from tests.support.handoff_calls import _export
 
     app = _handoff_app(tmp_path, per_core=True)
     uec = {"partition": "main", "walltime": "00:10:00", "max_blocks": 1, "cores_per_node": 3, "exclusive": False,
@@ -793,7 +793,7 @@ async def test_G_a_config_that_asks_no_slice_is_costed_as_the_whole_node_it_gets
     """Red before: on a per-core partition the terms costed D3's proposed slice (2 of 4 cores) — which only the
     session's own blocks send — while the handoff's config asked for no size, so parsl asks for a whole node
     (`--exclusive`, its default): understated by half."""
-    from tests.test_handoff_phase2b import _export
+    from tests.support.handoff_calls import _export
 
     app = _handoff_app(tmp_path, per_core=True)
     ask = await _export(app, {"partition": "main", "walltime": "01:00:00", "max_blocks": 1})
@@ -827,10 +827,10 @@ def test_r1_5_a_branch_is_read_as_jinja_renders_it(cond, wire):
     `)`, so `x | default(true, true)` and `x | default(a) or (…)` were read as `x`, and the branch Jinja takes was
     dropped. The regex reader then kept both branches (their max); the render that replaced it (review 2026-12) reads
     the branch Jinja takes for this config."""
-    from hpc_bridge import handoff, template_render
+    from hpc_bridge import template_render, uep_template
 
     t = _branchy(cond)
-    assert (handoff.read(template_render.render(t, wire), "nodes_per_block", 1)
+    assert (uep_template.read(template_render.render(t, wire), "nodes_per_block", 1)
             == _provider_value(t, wire, "nodes_per_block"))
 
 
@@ -847,11 +847,11 @@ def test_r1_5_a_branch_on_a_call_the_config_cannot_make_is_refused():
     ("full_node | default(true)", {"full_node": False}, 1), ("full_node | default(true)", {}, 4),
     ("full_node is defined and full_node", {"full_node": True}, 4)])
 def test_r1_5_a_condition_it_can_tell_still_picks_the_branch_jinja_renders(cond, wire, want):
-    from hpc_bridge import handoff, template_render
+    from hpc_bridge import template_render, uep_template
 
     t = _branchy(cond)
     assert _provider_value(t, wire, "nodes_per_block") == want
-    assert handoff.read(template_render.render(t, wire), "nodes_per_block", 1) == want
+    assert uep_template.read(template_render.render(t, wire), "nodes_per_block", 1) == want
 
 
 FACILITY_TEMPLATE = """engine:
@@ -878,7 +878,8 @@ FACILITY_TEMPLATE = """engine:
 async def test_r1_5_export_handoff_terms_never_understate_a_facility_template_branch(tmp_path, monkeypatch):
     """Through export_handoff on a facility MEP: the template renders 4 nodes per block for this config (Jinja's
     `default(true, true)` turns the config's false into true); the terms had said 1 — a quarter of the worst case."""
-    from tests.test_handoff_phase2b import POLARIS_SCHEMA, _export, _mep_app
+    from tests.support.facility_world import POLARIS_SCHEMA, _mep_app
+    from tests.support.handoff_calls import _export
 
     jinja2 = pytest.importorskip("jinja2")
     app = await _mep_app(tmp_path, monkeypatch, template=FACILITY_TEMPLATE, schema=POLARIS_SCHEMA)
@@ -922,10 +923,10 @@ def test_r2_a_value_line_is_read_as_jinja_renders_it(line, key, wire):
     Jinja's boolean default turns a falsy one (the 0 hpc-bridge itself sends for init_blocks / min_blocks) into the
     default. The regex reader then called anything but `x | default(<one literal>)` unreadable; the render that replaced
     it (review 2026-12) reads what Jinja renders."""
-    from hpc_bridge import handoff, template_render
+    from hpc_bridge import template_render, uep_template
 
     t = _in_provider(line)
-    assert handoff.read(template_render.render(t, wire), key, 1) == _provider_value(t, wire, key)
+    assert uep_template.read(template_render.render(t, wire), key, 1) == _provider_value(t, wire, key)
 
 
 @pytest.mark.parametrize("line, wire, want", [
@@ -933,17 +934,18 @@ def test_r2_a_value_line_is_read_as_jinja_renders_it(line, key, wire):
     ("init_blocks: {{ init_blocks | default(0) | int }}", {"init_blocks": 2}, 2),
     ("max_blocks: {{ max_blocks }}", {"max_blocks": 3}, 3)])
 def test_r2_the_value_lines_it_reads_exactly_still_read(line, wire, want):
-    from hpc_bridge import handoff, template_render
+    from hpc_bridge import template_render, uep_template
 
     key = line.split(":", 1)[0]
-    assert handoff.read(template_render.render(_in_provider(line), wire), key, None) == want
+    assert uep_template.read(template_render.render(_in_provider(line), wire), key, None) == want
 
 
 async def test_r2_export_handoff_refuses_d6_on_a_template_whose_min_blocks_cannot_be_read_as_0(tmp_path, monkeypatch):
     """Through export_handoff on a facility MEP: hpc-bridge sends min_blocks 0, and the template's boolean default
     renders it 1 — a pool parsl keeps at one block and replaces when cancelled. The template fixes no idle exit for its
     user endpoints, so D6 refuses it on a MEP, never asks."""
-    from tests.test_handoff_phase2b import POLARIS_SCHEMA, _export, _mep_app
+    from tests.support.facility_world import POLARIS_SCHEMA, _mep_app
+    from tests.support.handoff_calls import _export
 
     jinja2 = pytest.importorskip("jinja2")
     import yaml

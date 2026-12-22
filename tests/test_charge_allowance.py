@@ -221,7 +221,8 @@ async def test_a_campaigns_terms_say_what_each_block_is_charged(tmp_path):
 # ---- an export_handoff ---------------------------------------------------------------------------------------------------
 
 async def test_a_handoffs_canary_and_pool_count_the_allowance(tmp_path, monkeypatch):
-    from tests.test_handoff_phase2b import LOAM_UEC, _export, _mep_app
+    from tests.support.facility_world import LOAM_UEC, _mep_app
+    from tests.support.handoff_calls import _export
 
     app = await _mep_app(tmp_path, monkeypatch)
     t = (await _export(app, LOAM_UEC)).terms

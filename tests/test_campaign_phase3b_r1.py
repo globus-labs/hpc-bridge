@@ -26,6 +26,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.facility_world import LOAM_UEC
+from tests.support.handoff_calls import _export
 from tests.test_campaign_phase3b import (
     JOB,
     PPOOL,
@@ -39,7 +41,6 @@ from tests.test_campaign_phase3b import (
     _sent,
     _until_done,
 )
-from tests.test_handoff_phase2b import LOAM_UEC, _export
 
 DRAIN_LINE = "  drain_period: {{ drain_period | default() }}\n"
 IDLE_LINES = "  job_status_kwargs:\n    max_idletime: {{ max_idletime | default(240) }}\n"
