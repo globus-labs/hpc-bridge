@@ -115,11 +115,6 @@ class FacilityContext:
     # import failure it repairs). Not a
     # repair done: the next check that meets the broken environment tries again, over the connection the user opened.
     env_repair_handoff: dict[str, tuple[str, str, str]] = field(default_factory=dict)   # + the import failure
-    # Endpoint ids a new laptop's reattach found listed online but whose login worker never answered (ghosts, #37):
-    # not used again this session — neither by that reattach nor by the bring-up the confirm that follows it starts
-    # (connect._probe_through_endpoint; SlurmFacility.find_online_endpoint skips them: `ghosts`). A check that passes on
-    # one clears it (warmth._confirm_worker): a slow cold start, or a manager the bring-up started again under that id.
-    ghost_endpoints: set[str] = field(default_factory=set)
     # A teardown whose login-node ops (gce stop + delete over SSH) outlived one tool call's wait: the ops run on in
     # this task; the next teardown_endpoint call reports its result (or waits again). See stopping._teardown_endpoint.
     teardown_task: asyncio.Task[Any] | None = None
@@ -221,6 +216,11 @@ class FacilityContext:
     # Cleared by a re-bind or a teardown (`warmth._drop_all_shapes`) and by any switch of the terms (`warmth._repoint`):
     # a quote is for the terms it showed (round 3); a stop keeps them, as it keeps `compute_choice`
     batch_quoted: set[Any] = field(default_factory=set)
+    # Batch phase 1 (hpc_bridge.batch): this process's live part of each batch it admits for on this facility's block,
+    # by id. Batch phase 3a (hpc_bridge.pool): the same of each campaign here — its pool's runner and the chunks it has
+    # out; the batches and campaigns themselves are the ledger's.
+    batches: dict[str, Any] = field(default_factory=dict)
+    campaigns: dict[str, Any] = field(default_factory=dict)
     # When the Jobs-mode meter last read this facility's accounting (hpc_bridge.governance)
     jobs_meter_at: float = 0.0
     # The re-bind guard (sched_channel.rebind_guard): every bound tool call in flight and the re-bind under way
@@ -301,8 +301,13 @@ class FacilityManager:
         self._default: FacilityContext | None = None
 
     @property
+    def contexts(self) -> tuple[FacilityContext, ...]:
+        """Every facility of the session, in the order they were bound."""
+        return tuple(self._bound)
+
+    @property
     def facilities(self) -> dict[str, FacilityContext]:
-        """Every bound facility by its key. Read afresh: a key follows what the facility is bound to."""
+        """Every facility of the session by its key. Read afresh: a key follows what the facility is bound to."""
         return {c.key: c for c in self._bound}
 
     @property
@@ -331,6 +336,8 @@ class FacilityManager:
             raise UnknownFacility(name, list(connected))
         return named[0]
 
-    def others(self, context: FacilityContext) -> list[FacilityContext]:
-        """The bound facilities beside `context`."""
-        return [c for c in self._bound if c is not context]
+    def drop(self, context: FacilityContext) -> None:
+        """Take `context` out of the session (never the default: something is always bound). The caller has let go of
+        what it held."""
+        if context is not self._default:
+            self._bound = [c for c in self._bound if c is not context]

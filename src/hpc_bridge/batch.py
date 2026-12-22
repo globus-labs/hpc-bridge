@@ -486,6 +486,20 @@ def in_flight_note(app: AppCtx, *, then: str = "call stop_endpoint again", pause
     return "; ".join(parts) or None
 
 
+def at_work(app: AppCtx) -> list[str]:
+    """The batches on this facility's block that admit rows or have some out."""
+    if (led := ledger_if_any(app)) is None:
+        return []
+    out = []
+    for bid in _ledger_batch_ids(app):
+        try:
+            if led.batch(bid)["state"] == "admitting" or _counts(led, bid).get("in_flight", 0):
+                out.append(bid)
+        except LedgerError:
+            continue
+    return out
+
+
 def _ledger_batch_ids(app: AppCtx) -> list[str]:
     ids = list(app.batches)
     if app.state.endpoint_id is not None:

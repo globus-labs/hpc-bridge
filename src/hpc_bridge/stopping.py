@@ -1443,10 +1443,8 @@ async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, campaigns: st
 
 def _torn_down(app: AppCtx) -> None:
     """A teardown's (or a facility endpoint's detach's) state clear: every shape dropped, its spend banked
-    (`_drop_all_shapes`), and the block yeses a re-bind held off (`AppCtx.yes_for`): nothing of the endpoint they were
-    for is left (review round 2 of #380, F3). Callers hold app.lock."""
+    (`_drop_all_shapes`). Callers hold app.lock."""
     _drop_all_shapes(app, bank=True)
-    app.yes_for.clear()
 
 
 def _awaits_teardown(app: AppCtx) -> bool:

@@ -406,13 +406,16 @@ async def test_a_connect_during_teardown_is_refused_and_cannot_retarget_it(monke
     old = _Old()
     app = _ssh_app(old)
     monkeypatch.setattr("hpc_bridge.commands._run_shell", _released)
-    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="expanse", facility_key="sdsc")]))
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog(
+        [fake_entry(id="anvil", facility_key="purdue"), fake_entry(id="expanse", facility_key="sdsc")]))
     monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: _New())
     tear = asyncio.create_task(server._teardown_endpoint(app))
     await asyncio.sleep(0.05)
-    res = await server._connect_facility(app, "expanse")
+    res = await server._connect_facility(app, "anvil")
     assert res.phase == "failed" and "teardown of the current endpoint is still running" in (res.notice or "")
     assert app.facility is old and app.machine == "anvil"
+    other = await server._connect_facility(app.on(app.here), "expanse")   # another facility: nothing of it is torn down
+    assert other.phase != "failed" and app.machine == "expanse"
     gate.set()
     assert (await tear).status == "down" and torn == [("old", "eid-1")]
 
@@ -436,7 +439,7 @@ async def test_mep_detach_does_not_wipe_a_connect_that_queued_behind_it(monkeypa
 
     h = asyncio.create_task(holder())
     await asyncio.sleep(0)
-    tear = asyncio.create_task(server._teardown_endpoint(app))
+    tear = asyncio.create_task(server._teardown_endpoint(app.for_call()))
     await asyncio.sleep(0.01)
     conn = asyncio.create_task(server._connect_facility(app, "anvil"))
     await asyncio.sleep(0.1)

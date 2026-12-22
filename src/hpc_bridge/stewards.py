@@ -173,7 +173,7 @@ class Local:
     (`landed`: the credential's expiry, and the install's answer), and the stewards whose `end()` was accepted
     (`ended`: never called again)."""
 
-    install: tuple[str, asyncio.Future[Any]] | None = None
+    install: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
     ready: set[str] = field(default_factory=set)
     token: tuple[str, float | None] | None = field(default=None, repr=False)
     laid: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
@@ -533,15 +533,15 @@ async def _install(app: AppCtx, deadline: float) -> str | None:
     loc = local(app)
     if eid in loc.ready:
         return None
-    if loc.install is None or loc.install[0] != eid:
-        call = app.reconciler.start("steward install", swarm_sched.install(app, exchange.exchange_of(app).url,
-                                                                           STEWARD_SESSION), key=eid, awaited=True)
-        loc.install = (eid, call)
-    task = loc.install[1]
+    task = loc.install.get(eid)
+    if task is None:
+        task = loc.install[eid] = app.reconciler.start(
+            "steward install", swarm_sched.install(app, exchange.exchange_of(app).url, STEWARD_SESSION),
+            key=eid, awaited=True)
     done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - time.monotonic()))
     if not done:
         return "installing"
-    loc.install = None
+    loc.install.pop(eid, None)
     try:
         laid = task.result()
     except Exception:  # noqa: BLE001 - the install call itself failed: nothing installed
@@ -658,10 +658,11 @@ def cancel_requested() -> bool:
 
 def ensure_rotation(app: AppCtx) -> None:
     """This process's SSH rotation loop — started by a placement that made a mailbox, and at bind (server
-    connect_facility): `rotate` every ROTATE_TICK_S (scaled by the test knob) until it answers `none` (nothing open to
-    rotate for; the next placement starts it again). Stewards off, or `batch_autoloop` off (tests drive `rotate`
-    themselves): never started. Its callers start the telemetry's reads too (`telemetry.ensure_reads`: with telemetry
-    on, every live record's mailbox read once a minute), on the same occasions."""
+    connect_facility): `rotate` on every facility of the session, every ROTATE_TICK_S (scaled by the test knob),
+    until each answers `none` (nothing open to rotate for; the next placement starts it again). Stewards off, or
+    `batch_autoloop` off (tests drive `rotate` themselves): never started. Its callers start the telemetry's reads too
+    (`telemetry.ensure_reads`: with telemetry on, every live record's mailbox read once a minute), on the same
+    occasions."""
     telemetry.ensure_reads(app)
     if not app.stewards or not app.batch_autoloop:
         return
@@ -671,11 +672,13 @@ def ensure_rotation(app: AppCtx) -> None:
 
     async def run() -> None:
         while True:
-            try:
-                how = await rotate(app)
-            except Exception:  # noqa: BLE001 - a failed look is the next one's
-                how = "failed"
-            if how == "none" or cancel_requested():
+            looks = []
+            for on in app.views():
+                try:
+                    looks.append(await rotate(on))
+                except Exception:  # noqa: BLE001 - a failed look is the next one's
+                    looks.append("failed")
+            if all(how == "none" for how in looks) or cancel_requested():
                 return
             await asyncio.sleep(max(1.0, ROTATE_TICK_S * _scale()))
 

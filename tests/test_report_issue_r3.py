@@ -116,10 +116,7 @@ def test_binding_keeps_the_hostname_its_own_ssh_g_resolved(fake_ssh, monkeypatch
     fac = binding._slurm_facility(_profile(), alias="fakebox7", user="qzmira")
     assert fac.cli.target.ssh_hostname == "fakebox7.fakelab.org"
     assert fake_ssh.read_text().count("\n") == calls                    # read from the answer kept, never again
-    known = report.known_values(SimpleNamespace(
-        worker_user=None, state=SimpleNamespace(endpoint_id=None), tasks={}, session_facilities={}, failed_details={},
-        pending_facility_cache={}, from_cache={}, bound_entry=None, facility=fac, compute_choice={}, shapes={},
-        ledger=None))
+    known = report.known_values(AppCtx(facility=fac, profile=Profile()))
     assert "fakebox7.fakelab.org" in known.hosts
 
 

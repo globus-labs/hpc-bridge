@@ -141,9 +141,6 @@ async def _ensure_endpoint_up(
     answered with those terms instead (`AppCtx.ask_again_on`, keyed by its conversation: `Agent.consent`; the follow-up
     PR's review rounds 2–3, item 5). Once stated, the user's yes starts the block."""
     start_key = facility_key(app)
-    if (shape != "login" and (was := app.yes_for.pop(agent.consent, None)) is not None
-            and was != (start_key, facility_caps(app).personal_route)):   # another facility, or its other route
-        app.ask_again_on[agent.consent] = start_key   # its yes was for `was`, held off while a re-bind moved it
     afresh = ""
     if confirm_spend and shape != "login" and app.ask_again_on.get(agent.consent) == start_key:
         confirm_spend = False
@@ -245,9 +242,6 @@ async def _ensure_endpoint_up(
         calls._said_landed(app, st)
     envs.mark_said(app, st.notice)
     now_key = facility_key(app)
-    if st.reason == sched_channel.CALL_IN_FLIGHT and confirm_spend:
-        # a re-bind held this yes off: one on another facility or route is asked again first
-        app.yes_for[agent.consent] = (start_key, facility_caps(app).personal_route)
     if st.reason == "endpoint_changed" and now_key != start_key and app.state.endpoint_id is not None:
         app.ask_again_on[agent.consent] = now_key   # the yes was for start_key: now_key's terms said before one counts
     elif app.ask_again_on.get(agent.consent) == now_key and st.status == "needs_confirmation" and st.block is not None:

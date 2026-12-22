@@ -85,10 +85,7 @@ def test_r3_an_angle_bracketed_value_is_scrubbed_and_a_kind_placeholder_kept():
 # ---- R4. binding keeps the HostName on every path ---------------------------------------------------------------------
 
 def _known_of(fac) -> Known:
-    return report.known_values(SimpleNamespace(
-        worker_user=None, state=SimpleNamespace(endpoint_id=None), tasks={}, session_facilities={}, failed_details={},
-        pending_facility_cache={}, from_cache={}, bound_entry=None, facility=fac, compute_choice={}, shapes={},
-        ledger=None))
+    return report.known_values(AppCtx(facility=fac, profile=Profile()))
 
 
 @pytest.mark.client_view

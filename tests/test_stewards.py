@@ -592,7 +592,8 @@ async def test_the_whole_placement_is_bounded(on, monkeypatch):
     t0 = time.monotonic()
     got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
     assert time.monotonic() - t0 < 2.0 and got.why_none == "installing"
-    stewards.local(on.app).install[1].cancel()
+    for task in stewards.local(on.app).install.values():
+        task.cancel()
 
 
 @pytest.mark.parametrize(("kw", "ok"), [

@@ -5,9 +5,10 @@ FIRST (`_route_step`: a facility with two routes and none named answers choose_r
 anonymously, as list_facilities reads it, before the login and any SSH; Planned/Facility routes), then the Globus login
 gate (`_login_gate`, before any other registry read and any SSH), then the resolution ladder (`_resolve_entry`) —
 explicit details this session → the registry → the local BYO cache → the SSH probe (`_propose_or_ask`, which proposes
-a config for the user to confirm) — then the route's own entry (`_settle_route`, `CatalogEntry.route`), the switch of
-shapes/state to the bound facility (`_rebind`), the attach (`_connect_mep`, identity-blind) or the bootstrap
-(`_bring_up_login`), and the allocation listing over the login shape (`_finish`). `_commit_proven_facility` writes a BYO
+a config for the user to confirm) — then the route's own entry (`_settle_route`, `CatalogEntry.route`), the facility's
+context (`_home`: the one the session already has, renewed, else a new one beside the others) and its binding
+(`_rebind`), the attach (`_connect_mep`, identity-blind) or the bootstrap (`_bring_up_login`), and the allocation
+listing over the login shape (`_finish`). `_commit_proven_facility` writes a BYO
 config to the local cache only once the login-shape canary has answered; `_drop_failed_details` drops one whose
 bring-up failed on the login node before that, so a connect without details resolves the facility afresh instead of
 running it again; `_drop_cached_config` drops a config read from the cache whose bring-up failed or handed off, so the
@@ -27,7 +28,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-from . import binding, config, earlier, login_gate, reach, sched_channel, stewards, warmth
+from . import binding, config, earlier, elsewhere, login_gate, reach, sched_channel, stewards, warmth
 from .catalog.entry import CatalogEntry, facility_id_problem, route_limits, shown
 from .catalog.parsers import PARSERS
 from .context import (
@@ -59,6 +60,7 @@ from .facility.remote import (
     offers_one_time_code,
     same_login,
 )
+from .facility_manager import FacilityContext
 from .lifecycle import EndpointState, ProvisionResult, ensure_warm
 from .models import (
     ROUTES,
@@ -487,20 +489,21 @@ def _settle_route(app: AppCtx, facility: str, entry: CatalogEntry, route: str | 
     return chosen
 
 
-def would_rebind(app: AppCtx, facility: str, ssh_host: str | None, details: FacilityDetails | None,
-                 route: str | None) -> bool:
-    """Whether this connect, once it runs, would re-bind the session — not only answer a question or a refusal (a route
-    to choose or refused, a facility it cannot resolve: a proposal, a request for details): the re-bind guard holds new
-    calls off only for a connect that will move the session (review round 2 of #380, F1: a typo held stops off for a
-    minute). Local data only, synchronous, no write (round 3, A): the session's config, the registry's offline copy
-    (`binding.local_catalog_entry`) and the BYO cache — never a registry read, which can take 11–22 s in an outage. A
-    miss is no marker: at worst some starvation, never a safety matter. It can say yes for a connect that then refuses
-    before it re-binds (a bad details=, a host it rejects, a login it waits for) — that holds the other calls off for at
-    most REBIND_WAIT_S (logged, vault `Modules/sched_channel.md`)."""
+def target_key(app: AppCtx, facility: str, ssh_host: str | None, details: FacilityDetails | None,
+               route: str | None) -> str | None:
+    """The key (`FacilityContext.key`) of the facility this connect binds once it runs — or None: it would only answer
+    a question or a refusal (a route to choose or refused, a facility it cannot resolve: a proposal, a request for
+    details), or this cannot be told from local data. The re-bind guard holds new calls off only for a connect whose
+    facility is known (review round 2 of #380, F1: a typo held stops off for a minute). Local data only, synchronous,
+    no write (round 3, A): the session's config, the registry's offline copy (`binding.local_catalog_entry`) and the
+    BYO cache — never a registry read, which can take 11–22 s in an outage. A miss is no marker: at worst some
+    starvation, never a safety matter. It can name one for a connect that then refuses before it re-binds (a bad
+    details=, a host it rejects, a login it waits for) — that holds the other calls off for at most REBIND_WAIT_S
+    (logged, vault `Modules/sched_channel.md`)."""
     if route is not None and route not in ROUTES:
-        return False
+        return None
     if details is not None:   # a configuration of the user's own: one route, personal
-        return route != "facility"
+        return facility if route != "facility" else None
     entry = app.session_facilities.get(facility)
     if entry is not None and ssh_host and ssh_host != entry.ssh_host:
         entry = None
@@ -512,12 +515,54 @@ def would_rebind(app: AppCtx, facility: str, ssh_host: str | None, details: Faci
             cached = binding._facility_store().get(host or facility)
         except Exception:  # noqa: BLE001 - an unreadable cache: the connect would probe, re-binding nothing yet
             cached = None
-        return (route != "facility" and cached is not None
-                and (not host or cached.get("ssh_host") == host))
+        known = route != "facility" and cached is not None and (not host or cached.get("ssh_host") == host)
+        return facility if known else None
     routes = entry.routes()
     kept = app.route_chosen.get(entry.id)
     chosen = route or (kept if kept in routes else None) or (routes[0] if len(routes) == 1 else None)
-    return chosen is not None and entry.route_problem(chosen) is None
+    return entry.route(chosen).id if chosen is not None and entry.route_problem(chosen) is None else None
+
+
+def renews(app: AppCtx, facility: str, route: str | None) -> FacilityContext | None:
+    """The facility of the session a connect of `facility` would renew, by its name and route alone (in memory: nothing
+    is read) — the only one that answers to both —, else the local default nothing chose, whose place the first connect
+    takes. None: one new to the session, or not to be told yet: a call in flight on another facility never holds this
+    connect off (`_home` finds the one it renews before it binds anything)."""
+    manager = app.facility_manager
+    asked = route or app.route_chosen.get(facility)
+    named = [c for c in manager.contexts if not c.implicit and facility in c.names
+             and asked in (None, "facility" if capabilities_of(c.facility).facility_endpoint else "personal")]
+    if len(named) == 1:
+        return named[0]
+    return manager.default if manager.default.implicit else None
+
+
+def _home(app: AppCtx, entry: CatalogEntry, fac) -> FacilityContext | None:
+    """The facility of the session this connect renews, now that `entry` and the facility built from it say which one:
+    the one bound under its key, else one bound to the very same endpoint under another name (one endpoint has one lock
+    and one guard), else the local default nothing chose. None: new to the session."""
+    manager = app.facility_manager
+    chosen = [c for c in manager.contexts if not c.implicit]
+    same = [c for c in chosen if c.key == entry.id] or [c for c in chosen if _one_endpoint(c.facility, fac)]
+    return same[0] if same else manager.default if manager.default.implicit else None
+
+
+def _one_endpoint(a, b) -> bool:
+    """Whether two facilities are one endpoint: a facility endpoint by its id, one of the user's own by the host it is
+    reached at and its name there."""
+    if capabilities_of(a).facility_endpoint != capabilities_of(b).facility_endpoint:
+        return False
+    one, two = meta_of(a), meta_of(b)
+    if capabilities_of(a).facility_endpoint:
+        return one.endpoint_id is not None and one.endpoint_id == two.endpoint_id
+    name = ssh_of(a).endpoint_name
+    return name is not None and one.alias is not None and (name, one.alias) == (ssh_of(b).endpoint_name, two.alias)
+
+
+def busy(facility: str, other: sched_channel.InFlight) -> ConnectFacilityResult:
+    """A connect refused by the re-bind guard: a call is in flight on the facility it would renew."""
+    return ConnectFacilityResult(phase="busy", reason=sched_channel.CALL_IN_FLIGHT, facility=facility,
+                                 notice=f"Nothing was changed: {sched_channel.in_flight_words(other)}.")
 
 
 async def _route_step(
@@ -563,11 +608,12 @@ async def _connect(
     *, run_login: LoginRunner, failed: FailedDetails | None, carried: str = "", step: _Route | None = None,
 ) -> ConnectFacilityResult | _Again:
     """The connect flow: the Globus login gate, the configuration to bring up (`_resolve_entry`) and its route
-    (`_settle_route`: `step` is what `_route_step` settled), the facility built from that route's entry, then, under the
-    lock, the re-bind (`_rebind`) and either the attach of a facility endpoint (`_connect_mep`) or the bring-up of the
-    login shape (`_bring_up_login`), and the answer (`_finish`). `_Again` when a connect without details= finds, once it
-    holds the lock, that the session's config it resolved is no longer the session's (`_connect_facility` then
-    resolves again). `carried`: the login note an earlier pass made."""
+    (`_settle_route`: `step` is what `_route_step` settled), the facility built from that route's entry, its context
+    (`_home`), then, on that one and under its lock (`_bind`), the re-bind (`_rebind`) and either the attach of a
+    facility endpoint (`_connect_mep`) or the bring-up of the login shape (`_bring_up_login`), and the answer
+    (`_finish`). `_Again` when a connect without details= finds, once it holds the lock, that the session's config it
+    resolved is no longer the session's (`_connect_facility` then resolves again). `carried`: the login note an earlier
+    pass made."""
     step = step or _Route(None)
     app.proposed_facility = None  # a draft belongs to the connect that made it: this one proposes again, or doesn't
     if ssh_host:
@@ -619,9 +665,40 @@ async def _connect(
             facility=facility,
             notice=f"hpc-bridge error: {type(exc).__name__}: {exc}"[:500],
         )
-    # switch facilities: drop the old shapes/endpoint, bind the new one — under app.lock, taken for the re-bind
-    # (sched_channel.rebind_lock: its guard entry kept while it waits, bounded by its bring-up from when it holds
-    # the lock)
+    # On its own context from here: the one it renews, or a new one beside the session's others. A new one, or the
+    # local default nothing chose, becomes this facility's at once: another connect to it finds it and waits for its
+    # lock, and a connect to another facility never takes the same one.
+    manager = app.facility_manager
+    home = _home(app, entry, fac)
+    placeholder = home.facility if home is not None and home.implicit else None
+    context = home or manager.bind(FacilityContext(facility=fac), default=False)
+    if home is None or placeholder is not None:
+        context.facility, context.machine, context.bound_entry = fac, facility, entry
+    view = app.on(context)
+    try:
+        with sched_channel.rebind_guard(view, "connect_facility", facility) as other:
+            if other is not None:
+                sched_channel.hold_new_calls(view, "connect_facility", facility)
+                return busy(facility, other)
+            return await _bind(view, facility, resolved, entry, fac, offer=offer, new=home is None, step=step,
+                               login_note=login_note, presets_note=presets_note, run_login=run_login)
+    finally:
+        if app.call.bound is not context:   # it never got to bind it
+            if placeholder is not None:
+                context.facility, context.machine, context.bound_entry = placeholder, None, None
+            elif home is None and not context.calls_in_flight:   # (another connect to it may be waiting)
+                manager.drop(context)
+
+
+async def _bind(
+    app: AppCtx, facility: str, resolved: _Resolved, entry: CatalogEntry, fac, *, offer: str | None, new: bool,
+    step: _Route, login_note: str, presets_note: str, run_login: LoginRunner,
+) -> ConnectFacilityResult | _Again:
+    """The connect's last steps, on the facility it binds (`app` is on it) and under its lock: the re-bind, the attach
+    or the bring-up, and the answer. `new`: the session was not bound to it before. The session's other facilities stay
+    as they are; the answer names them (`elsewhere.kept_words`)."""
+    # the lock is taken for the re-bind (sched_channel.rebind_lock: its guard entry kept while it waits, bounded by its
+    # bring-up from when it holds the lock)
     async with sched_channel.rebind_lock(app):
         if resolved.session_scoped and app.session_facilities.get(facility) is not entry:
             # another connect changed this session's config for the facility while this one waited for the lock (it
@@ -635,24 +712,24 @@ async def _connect(
                 notice=("a teardown of the current endpoint is still running on its login node. Call "
                         "teardown_endpoint to wait for it (it reports 'down' when done), then connect_facility again."),
             )
-        old = await _rebind(app, facility, entry, fac, offer=offer)
+        old = await _rebind(app, facility, entry, fac, offer=offer, new=new)
         if facility_caps(app).facility_endpoint:  # a facility-run multi-user endpoint: attach, don't provision
             checks_note = _left_checks_note(app, old.endpoint_id, old.queued, old.ssh_left)
             # blocks an EARLIER server left on it, from their records (no scheduler channel here): named, never billed
             mep_note = earlier.mep_left(app, old.here)
-            res = await _connect_mep(app, facility, fac, left=bool(checks_note or mep_note) or old.left is not None)
+            res = await _connect_mep(app, facility, fac, left=bool(checks_note or mep_note) or old.left is not None
+                                     or old.others_up)
             if res.phase == "needs_account":  # attached, on another config: the details= that failed is history
                 app.failed_details.pop(facility, None)
-            if old.spend != 0 or old.left is not None:  # the session's figure, and a block left billing
-                same = old.here is not None and old.here == old.endpoint_id
-                res.notice = old.prior_note(same=same) + (res.notice or "")
-            res.notice = login_note + presets_note + checks_note + mep_note + (res.notice or "")
-            return res
+            same = old.here is not None and old.here == old.endpoint_id
+            res.notice = (login_note + presets_note + checks_note + mep_note + old.prior_note(same=same)
+                          + (res.notice or ""))
+            return old.beside(res)
         block = await _bring_up_login(app, facility, entry, fac)
         if isinstance(block, ConnectFacilityResult):
-            return block
-    return await _finish(app, facility, entry, fac, block, old,
-                         lead=login_note + presets_note + resolved.directive_note, run_login=run_login)
+            return old.beside(block)
+    return old.beside(await _finish(app, facility, entry, fac, block, old, run_login=run_login,
+                                    lead=login_note + presets_note + resolved.directive_note))
 
 
 async def _login_gate(app: AppCtx, facility: str, carried: str) -> str | ConnectFacilityResult:
@@ -901,10 +978,11 @@ async def _ladder_entry(
 @dataclass(frozen=True)
 class _Rebound:
     """What the re-bind (`_rebind`) let go of, for the answer to name — a re-bind cancels nothing: the session spend so
-    far, a facility endpoint's block left billing (`left`, #178), the old binding's scheduler, endpoint id and kind, and
-    on an SSH endpoint its block and pilots (`ssh_left`) and our tasks it may still hold (`queued`, #24). `here`: the
-    new binding's endpoint id when it is a facility endpoint (None: an SSH facility, whose id comes with its
-    bring-up)."""
+    far, whether the facility is new to the session (`new`: then nothing was let go of), what the session's other
+    facilities have up (`others`, `others_up`: elsewhere.kept_words), a facility endpoint's block left billing (`left`,
+    #178), the old binding's scheduler, endpoint id and kind, and on an SSH endpoint its block and pilots (`ssh_left`)
+    and our tasks it may still hold (`queued`, #24). `here`: the new binding's endpoint id when it is a facility
+    endpoint (None: an SSH facility, whose id comes with its bring-up)."""
 
     spend: float                 # the session's spend after the re-bind, which keeps it (cost._total_session_spend)
     unit: SpendUnit              # …and what it counts (cost.spend_unit)
@@ -917,19 +995,35 @@ class _Rebound:
     here: str | None
     # the session's figure is priced by a charge factor for another facility: a block billed here turns it to node-hours
     factor_ends: bool = False
+    new: bool = False
+    others: str = ""
+    others_up: bool = False
 
     def prior_note(self, *, same: bool) -> str:
-        """What the re-bind did to the old binding's blocks, with the session spend so far (`_prior_note`)."""
+        """What the re-bind did to this facility's earlier blocks, with the session spend so far (`_prior_note`) — a
+        block left billing is named whatever the figure; nothing where nothing was spent, or this facility is new to
+        the session (`beside` says the spend then)."""
+        if self.new or (self.spend == 0 and self.left is None):
+            return ""
         return _prior_note(self.spend, self.unit, self.left, self.scheduler, same=same, old_mep=self.mep,
                            factor_ends=self.factor_ends)
 
+    def beside(self, res: ConnectFacilityResult) -> ConnectFacilityResult:
+        """The connect's answer, whatever came of it, ending with the session's other facilities (`others`)."""
+        if self.others:
+            res.notice = f"{res.notice or ''} {self.others}".strip()
+        return res
 
-async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer: str | None = None) -> _Rebound:
-    """Switch the session's binding to `fac`, built from `entry` (one route's): what the old binding left is remembered
-    (`_Rebound`), its shapes are dropped with their spend banked, a repair of it is unwound, the blocks other bindings
+
+async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer: str | None = None,
+                  new: bool = False) -> _Rebound:
+    """Bind the facility `app` is on to `fac`, built from `entry` (one route's): what its earlier binding left is
+    remembered (`_Rebound`), its shapes are dropped with their spend banked, a repair of it is unwound, the blocks it
     left are forgotten unless this binding is their endpoint again, and the new facility, entry, terms' origin,
-    session-shell root and personal route on offer (`offer`: `binding.offer_of`) are bound. A switch of route is a
-    re-bind like a switch of facility. Callers hold app.lock, once no teardown is running."""
+    session-shell root and personal route on offer (`offer`: `binding.offer_of`) are bound. From here on it is the
+    facility of a call that names none: this conversation's, and one's that has made no call yet. The session's other
+    facilities are left as they are. `new`: the session was not bound to this one, so nothing is let go of. Callers
+    hold app.lock, once no teardown is running."""
     app.teardown_task = None  # a FINISHED teardown's result belongs to the endpoint this connect replaces
     forget_preauth(app, facility)   # this connect got past the one-time login it was asked for, if any
     compute, old_eid = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id
@@ -980,7 +1074,14 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     # HPC_BRIDGE_CHARGE_FACTOR prices one facility's node-hours (cost._factor): a session priced on another one is told
     # what a block billed here does to its figure
     factor_ends = spend_unit(app) == "billing units" and bool(app.billed_on) and facility_key(app) not in app.billed_on
-    return _Rebound(spend=prior_spend, unit=spend_unit(app), left=left, scheduler=sched, endpoint_id=old_eid,
+    app.facility_manager.bind(app.here)
+    app.default_of[app.call.agent_scope] = app.call.bound = app.here
+    # (the spend: said by `prior_note` for a facility the session was bound to)
+    spent = spend_words(prior_spend, spend_unit(app)) if new and prior_spend else ""
+    others, others_up = elsewhere.kept_words(app, spent)
+    others += f" {_FACTOR_ENDS}" if new and factor_ends else ""
+    return _Rebound(new=new, others=others if new or others_up else "", others_up=others_up,
+                    spend=prior_spend, unit=spend_unit(app), left=left, scheduler=sched, endpoint_id=old_eid,
                     mep=old_mep, queued=queued_left, ssh_left=ssh_left, here=here, factor_ends=factor_ends)
 
 
@@ -1067,11 +1168,11 @@ async def _finish(
     # `reused` in the RESULT means "reattached to an endpoint from before this session" — our own
     # just-started endpoint re-found online is not a reuse the agent should report as one (by its endpoint id)
     reused = app.state.reused and not _ours(app)
-    if old.spend != 0 or old.left is not None:  # say what it cost, and name a block left billing, rather than lose them
-        reuse_note = old.prior_note(same=False) + reuse_note
+    reuse_note = old.prior_note(same=False) + reuse_note   # what it cost, and a block left billing: never lost
     checks_note = _left_checks_note(app, old.endpoint_id, old.queued, old.ssh_left)
     reuse_note = checks_note + reuse_note
-    still = bool(checks_note) or old.left is not None  # something of this session is still there: never nothing billed
+    # something of this session is still up, here or elsewhere: never "nothing billed"
+    still = bool(checks_note) or old.left is not None or old.others_up
     terms = _next_block_terms(app)
     rewrite_held = app.directive_notes.pop(facility, None)  # the result below carries it (bar a failed listing)
     if block != "warm":  # login node still coming up — nothing to read yet
@@ -1194,16 +1295,19 @@ def _left_checks_note(app: AppCtx, old_eid: str | None, queued: int, left: SshLe
     return _ssh_left_note(app, old_eid, same=app.state.endpoint_id == old_eid, queued=queued, left=left)
 
 
+_FACTOR_ENDS = ("HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of one facility, and this session has billed on another: "
+                "once a block bills here, session_spend counts the whole session in node-hours.")
+
+
 def _prior_note(spent: float, unit: str, left: LeftBlock | None, scheduler: str | None, *, same: bool,
                 old_mep: bool, factor_ends: bool = False) -> str:
-    """What a re-bind did to the previous binding's blocks, with the session spend so far, in its unit (the re-bind
-    keeps it: the next answers' session_spend says the same figure, or more). An SSH facility's shapes are
+    """What a re-bind did to the facility's previous binding's blocks, with the session spend so far, in its unit (the
+    re-bind keeps it: the next answers' session_spend says the same figure, or more). An SSH facility's shapes are
     closed (nothing is cancelled: `_left_checks_note` says what is left); a facility endpoint's block is NOT — nothing
     here cancels it (#178): it bills until that facility's idle-release, so the note names it (and a stop on the same
     endpoint names it again). `factor_ends`: the figure is priced by a charge factor of another facility, which never
     prices this one's node-hours (cost._factor) — said."""
-    factor = ("HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of one facility, and this session has billed on another: "
-              "once a block bills here, session_spend counts the whole session in node-hours. ") if factor_ends else ""
+    factor = f"{_FACTOR_ENDS} " if factor_ends else ""
     if not old_mep:
         return f"the previous facility's shapes were closed (session spend so far {spend_words(spent, unit)}). {factor}"
     where = "this endpoint" if same else "the previous facility's endpoint"

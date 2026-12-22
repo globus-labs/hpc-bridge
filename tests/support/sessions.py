@@ -5,6 +5,7 @@ import time
 from hpc_bridge.binding import _default_local_facility
 from hpc_bridge.context import AppCtx
 from hpc_bridge.core import Core
+from hpc_bridge.facility_manager import FacilityContext
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -30,6 +31,22 @@ class _Ctx:  # the slice of an MCP Context a tool wrapper reads: the session the
 def _unbound_app():
     """A session with no facility bound yet, as a server with no HPC_BRIDGE_MACHINE starts one."""
     return AppCtx(facility=_default_local_facility(unbound=True), profile=Profile())
+
+
+def _facilities(*machines: str) -> tuple[Core, dict[str, FacilityContext]]:
+    """A session bound to `machines`, in that order (the last is the default): each on its own endpoint `ep-<name>`,
+    where every worker answers and a command prints that name."""
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), machine=machines[0])
+    bound = {machines[0]: app.here}
+    for name in machines[1:]:
+        bound[name] = app.facility_manager.bind(FacilityContext(facility=FakeFacility(), machine=name))
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
+        eid, _Res(0, f"{eid.removeprefix('ep-')}\n", ""))
+    for name, context in bound.items():
+        context.facility.workers, context.state.endpoint_id = 1, f"ep-{name}"
+        _confirm_slurm(app.on(context))
+        assert context.key == name
+    return Core(app), bound
 
 
 def _warm_app(stdout, stderr="", rc=0):

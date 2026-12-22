@@ -1225,11 +1225,42 @@ def _text(v: object) -> str:
     return str(v) if isinstance(v, str | int) and not isinstance(v, bool) else ""
 
 
-def _session_values(app: AppCtx, known: Known) -> None:
+def _facility_values(app: AppCtx, known: Known) -> None:
+    """What the session holds of the one facility `app` is on."""
+    from .facility.base import meta_of, ssh_of, uep_of
+
     known.users.add(_text(app.worker_user))
     known.ids.add(_text(app.state.endpoint_id))
     for task in list(app.tasks.values()):
         known.ids.add(_text(getattr(task, "globus_task_id", None)))
+    entry = app.bound_entry
+    if entry is not None and getattr(entry, "facility_key", SESSION_KEY) == SESSION_KEY:
+        known.hosts.add(_text(getattr(entry, "ssh_host", None)))
+    fac = app.facility
+    ssh = ssh_of(fac)
+    target = ssh.target
+    if target is not None:
+        known.users.add(_text(getattr(target, "user", None)))
+        for attr in ("host", "ssh_alias", "host_key_alias", "ssh_hostname"):
+            known.hosts.add(_text(getattr(target, attr, None)))
+    known.hosts.add(_text(ssh.login_node))   # the node its manager runs on
+    known.hosts.add(_text(meta_of(fac).alias))
+    known.accounts.add(_text(ssh.account))
+    known.accounts.add(_text(uep_of(fac).user_opts.get("account")))   # a facility endpoint's template defaults
+    known.accounts.add(_text(app.compute_choice.get("account")))
+    for rt in list(app.shapes.values()):
+        known.accounts.add(_text(rt.user_endpoint_config.get("account")))
+        known.job_ids.add(_text(rt.block.job))
+        canary = rt.last_canary
+        if canary is not None:
+            known.hosts.add(_text(canary.worker_host))
+            known.job_ids.add(_text(canary.worker_job))
+            known.users.add(_text(canary.worker_user))
+
+
+def _session_values(app: AppCtx, known: Known) -> None:
+    for on in app.views():
+        _facility_values(on, known)
     # the facility names the user gave, and their hosts (held, proven, cached, failed or pending)
     for fid, held in list(app.session_facilities.items()):
         known.facilities.add(_text(fid))
@@ -1253,9 +1284,6 @@ def _session_values(app: AppCtx, known: Known) -> None:
     for fid, proposed in list(getattr(app, "proposed_drafts", {}).items()):
         known.facilities.add(_text(fid))
         known.hosts.add(_text(getattr(proposed, "ssh_host", None)))
-    entry = app.bound_entry
-    if entry is not None and getattr(entry, "facility_key", SESSION_KEY) == SESSION_KEY:
-        known.hosts.add(_text(getattr(entry, "ssh_host", None)))
     # a connect waiting for a one-time code: its facility and host (a registry facility's host is public, so its id is
     # too), and the call that resumes it (`connect_facility('lab', ssh_host='box')`)
     for (_scope, fid), pending in list(getattr(app, "pending_preauth", {}).items()):
@@ -1269,28 +1297,6 @@ def _session_values(app: AppCtx, known: Known) -> None:
             known.hosts.add(resume.group(2) or "")
             if not _public(resume.group(2) or phost):
                 known.facilities.add(resume.group(1))
-    from .facility.base import meta_of, ssh_of, uep_of
-
-    fac = app.facility
-    ssh = ssh_of(fac)
-    target = ssh.target
-    if target is not None:
-        known.users.add(_text(getattr(target, "user", None)))
-        for attr in ("host", "ssh_alias", "host_key_alias", "ssh_hostname"):
-            known.hosts.add(_text(getattr(target, attr, None)))
-    known.hosts.add(_text(ssh.login_node))   # the node its manager runs on
-    known.hosts.add(_text(meta_of(fac).alias))
-    known.accounts.add(_text(ssh.account))
-    known.accounts.add(_text(uep_of(fac).user_opts.get("account")))   # a facility endpoint's template defaults
-    known.accounts.add(_text(app.compute_choice.get("account")))
-    for rt in list(app.shapes.values()):
-        known.accounts.add(_text(rt.user_endpoint_config.get("account")))
-        known.job_ids.add(_text(rt.block.job))
-        canary = rt.last_canary
-        if canary is not None:
-            known.hosts.add(_text(canary.worker_host))
-            known.job_ids.add(_text(canary.worker_job))
-            known.users.add(_text(canary.worker_user))
     _ledger_values(app, known)
 
 

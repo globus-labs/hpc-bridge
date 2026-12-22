@@ -992,6 +992,7 @@ async def test_a_reconnect_to_the_same_endpoint_keeps_our_queued_check(monkeypat
     from tests.fakes import FakeCatalog, fake_entry
 
     app, _runner = await _dead_pilot_app(monkeypatch, pbs=True)
+    app.machine = "anvil"
     eid = app.state.endpoint_id
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
     monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: app.facility)
@@ -1830,13 +1831,15 @@ async def test_a_block_that_answered_a_check_after_the_last_cancel_is_not_down(m
     assert idle and cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app) >= idle
 
 
-async def test_a_connect_away_from_an_endpoint_with_a_check_queued_says_so(monkeypatch):
-    from hpc_bridge import connect
+async def test_a_connect_to_another_facility_keeps_one_with_a_check_queued(monkeypatch):
+    """The check of the first facility stays tracked where it is, and the answer names that facility as still up."""
+    from hpc_bridge import connect, elsewhere
     from hpc_bridge.facility.base import EndpointHandle
     from tests.fakes import FakeCatalog, fake_entry
 
     app, _runner = _queued_app(monkeypatch)
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
+    first = app.on(app.here)
 
     class _Other(FakeFacility):
         async def provision(self, profile):
@@ -1853,8 +1856,10 @@ async def test_a_connect_away_from_an_endpoint_with_a_check_queued_says_so(monke
 
     res = await connect._connect_facility(app, "anvil", run_login=run_login)
     assert app.state.endpoint_id == "other-eid"
-    assert ("On the endpoint this connect left (fake-eid), a check (or command) of hpc-bridge's not seen to finish may "
-            "still be queued") in res.notice and "teardown_endpoint there ends them" in res.notice
+    assert first.state.endpoint_id == "fake-eid" and first.shapes["compute"].spend_confirmed
+    (kept,) = elsewhere.held(app)
+    assert (kept.facility, kept.endpoint_id, kept.block_state) == ("fake", "fake-eid", "provisioning")
+    assert kept.stop in res.notice
 
 
 async def test_a_kick_met_before_a_switch_does_not_keep_the_old_user_endpoint(monkeypatch):

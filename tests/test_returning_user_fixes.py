@@ -921,7 +921,7 @@ async def test_a_connect_that_replaces_the_endpoint_settles_its_repair_first(mon
             events.append("cancelled")
             raise
         return "restarted", "old-eid"
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), machine="f-new")
     app.state = EndpointState(endpoint_id="old-eid")
     app.env_repair_tasks["old-eid"] = asyncio.ensure_future(repair())
     app.env_repair_tries["old-eid"] = 1

@@ -681,13 +681,16 @@ class _OmitsNullReason(ToolAnswer):
     def _omit_null_reason(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         out = handler(self)
         if isinstance(out, dict):   # (and the login footprint, where an answer has one: `_OmitsNullFootprint`)
-            out = {k: v for k, v in out.items() if not (k in _OMITTED_WHEN_NULL and v is None)}
+            out = {k: v for k, v in out.items()
+                   if not ((k in _OMITTED_WHEN_NULL and v is None) or (k in _OMITTED_WHEN_EMPTY and not v))}
         return cast("dict[str, Any]", out)
 
 
 # The fields an answer leaves out when they are None: a refusal's `reason` (_OmitsNullReason) and the login-node
 # footprint (_OmitsNullFootprint, the value-study pilot of 2026-12-16), so an answer that has neither carries neither.
 _OMITTED_WHEN_NULL = frozenset({"reason", "login_footprint"})
+# …when it is empty: what the session has up on its other facilities (EndpointStatus.elsewhere)
+_OMITTED_WHEN_EMPTY = frozenset({"elsewhere"})
 # …and a LoginStatus's stewards-consent fields (LoginStatus), so a login's own answer carries none of them
 _CONSENT_FIELDS = frozenset({"consent", "consent_stands", "oauth_error"})
 
@@ -868,6 +871,22 @@ class SizingProposal(BaseModel):
     evidence: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class Elsewhere(BaseModel):
+    """Another facility of this session that still has something of ours up or running, on a stop's or a teardown's
+    answer, which is for its own facility alone (`EndpointStatus.elsewhere`). As this process last knew it: nothing was
+    asked there. `block_state` and `block_job_id`: its compute block ("cold": none known). `commands`: commands of ours
+    still running on it. `batches`, `campaigns`: the ids of ours still at work. `stop`: the call that stops it."""
+
+    facility: str
+    endpoint_id: str | None = None
+    block_state: Literal["warm", "cold", "provisioning"]
+    block_job_id: str | None = None
+    commands: int = 0
+    batches: list[str] = Field(default_factory=list)
+    campaigns: list[str] = Field(default_factory=list)
+    stop: str
+
+
 class EndpointStatus(_OmitsNullReason):
     # needs_confirmation: a scheduler compute block was requested without an explicit spend
     # acknowledgement — nothing was provisioned; re-call with confirm_spend=True to proceed. (reason
@@ -947,6 +966,10 @@ class EndpointStatus(_OmitsNullReason):
     # stop's `status`, `spend_stopped` and `jobs` speak for its own facility alone: `down` with this list non-empty
     # means nothing of ours bills THERE, never that all spending stopped.
     jobs_elsewhere: list[JobInfo] = Field(default_factory=list)
+    # stop_endpoint / teardown_endpoint: this session's OTHER connected facilities with a block that may still bill, or
+    # commands, batches or campaigns of ours still at work — each with the call that stops it. Not touched by this call:
+    # `status`, `block_state` and `spend_stopped` speak for its own facility alone. Left out when there is none.
+    elsewhere: list[Elsewhere] = Field(default_factory=list)
     # stop_endpoint / teardown_endpoint while a swarm's job can still bill (swarm phase 3): each swarm.
     # needs_confirmation asks swarms="cancel"|"keep"; a stop that kept one names it (draining, never down).
     swarms: list[SwarmInfo] = Field(default_factory=list)

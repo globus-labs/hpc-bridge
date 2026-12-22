@@ -19,6 +19,7 @@ from hpc_bridge.runner import CanaryResult, GlobusRunner
 from hpc_bridge.server import AppCtx, _authenticate, _ensure_endpoint_up, _run_shell, _shape_runtime
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
 from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _unbound_app
 
 TOKEN_URL = "https://auth.globus.org/v2/oauth2/token"
 DEAD = LOGIN_EXPIRED.removeprefix("the ")  # what every notice names, mid-sentence or at its start
@@ -230,7 +231,7 @@ def test_check_stored_login_verdicts():
 
 
 def _app_with(flow):
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app = _unbound_app()
     app.login_flow = flow
     return app
 

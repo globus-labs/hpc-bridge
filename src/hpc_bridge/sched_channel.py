@@ -422,8 +422,15 @@ REBIND_WAIT_S = 60.0
 # one under way (review round 2 of #380, F1).
 SPEND_DOWN = frozenset({"stop_endpoint", "cancel"})
 
+
+@dataclass(frozen=True, eq=False)
+class Rebind:
+    """A re-bind's entry in the guard: the key of its InFlight, and the facility's `calls_in_flight` that holds it."""
+    calls: dict[object, Any]
+
+
 # This context's re-bind (connect_facility, teardown_endpoint): its own calls neither count nor wait for it.
-REBINDING: contextvars.ContextVar[object | None] = contextvars.ContextVar("hpcb_rebinding", default=None)
+REBINDING: contextvars.ContextVar[Rebind | None] = contextvars.ContextVar("hpcb_rebinding", default=None)
 # This tool call's own entry in the guard: a nested entry of the same call never counts again.
 COUNTED: contextvars.ContextVar[object | None] = contextvars.ContextVar("hpcb_counted", default=None)
 
@@ -445,9 +452,10 @@ def _still_blocks(c: InFlight, now: float) -> bool:
 
 def in_flight_words(c: InFlight, tool: str | None = None) -> str:
     """A busy answer's words: which call is in the way, on what, since when and until when at the latest; for a call
-    (`tool`) held off by a re-bind, where the re-bind is taking the session — and that a call for the facility it leaves
-    is not repeated where it lands without a look: the user's yes was for the first. A stop held off by a teardown is
-    told to call again: there is nothing left to stop once it has run."""
+    (`tool`) held off by a re-bind, which one, and what to do once it has run. A re-bind is of the facility the call is
+    on, which a connect renews: the call is made again, its terms looked at first (they may have changed, and a yes
+    was for the ones before). A stop held off by a teardown is told to call again: there is nothing left to stop once
+    it has run."""
     from .display import ago
 
     now = time.monotonic()
@@ -460,19 +468,16 @@ def in_flight_words(c: InFlight, tool: str | None = None) -> str:
                 "call again when it ends")
     if c.target == "":
         move = f"a teardown_endpoint of {on}"
-    elif c.target is not None and c.target != c.name:
-        move = f"a connect_facility to {c.target}, moving the session from {on},"
     else:
-        move = f"a connect_facility to {c.target or c.name}, renewing the session's binding ({on}),"
+        move = f"a connect_facility to {c.target or c.name}, renewing the session's binding of {on},"
     state = (f"is waiting for the calls in flight to end (asked {ago(now - c.started)} ago; it holds new calls {until})"
              if c.waiting else f"is under way (started {ago(now - c.started)} ago; it blocks {until})")
     if c.target == "" and tool == "stop_endpoint":
         return (f"{move} {state} — nothing was sent. Once it has run, call stop_endpoint again: with the endpoint torn "
                 "down it answers down")
     then = (f"this call needs connect_facility to {c.name} first" if c.target == "" else
-            "check which facility the session is bound to before repeating this call")
-    return (f"{move} {state} — nothing was sent. Once it has run, {then}: it was for {c.name}, and so was any yes the "
-            "user gave for it")
+            "make this call again: its answer states the block's terms, and a yes given before was for the old ones")
+    return f"{move} {state} — nothing was sent. Once it has run, {then}"
 
 
 class CallInFlight(Exception):
@@ -550,19 +555,24 @@ def counts_call(tool: str, waiting: Callable[..., Any], *, binds: bool = False,
 @contextlib.contextmanager
 def rebind_guard(app: AppCtx, tool: str, target: str) -> Iterator[InFlight | None]:
     """connect_facility's and teardown_endpoint's entry (`target`: where it takes the session — the facility asked for,
-    "" for a teardown): the counted call in flight that makes it busy (it then changes nothing; the caller holds new
-    calls off, `hold_new_calls`, only when it would re-bind), or None — and from that same step to its end, the re-bind
-    is in flight: a counted call that starts meanwhile is refused (`counts_in_flight`). Another re-bind is not: theirs
-    is app.lock's ordering, as before."""
-    if REBINDING.get() is not None:   # inside a re-bind's own call already
+    "" for a teardown): the counted call in flight on `app`'s facility that makes it busy (it then changes nothing; the
+    caller holds new calls off, `hold_new_calls`, only when it would re-bind), or None — and from that same step to its
+    end, the re-bind is in flight there: a counted call that starts meanwhile is refused (`counts_in_flight`). Another
+    re-bind is not: theirs is app.lock's ordering, as before. A connect enters it twice — once it is asked, for the
+    facility it expects to renew, and at its binding, for the one it does: on the same one the second is a no-op; on
+    another, the first is let go of (its calls were never in the way)."""
+    held = REBINDING.get()
+    if held is not None and held.calls is app.calls_in_flight:   # this re-bind's own call holds this facility already
         yield None
         return
     now = time.monotonic()
     if (other := _blocking(app, rebind=False)) is not None:
         yield other
         return
+    if held is not None:
+        held.calls.pop(held, None)
     app.rebind_waiting = None   # going ahead: under way now, it holds new calls off itself
-    key = object()
+    key = Rebind(app.calls_in_flight)
     app.calls_in_flight[key] = InFlight(tool, facility_key(app), app.state.endpoint_id, now, rebind=True,
                                         target=target)
     mark = REBINDING.set(key)

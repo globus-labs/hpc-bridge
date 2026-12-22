@@ -936,9 +936,9 @@ def test_r3_3_a_rebind_or_a_teardown_drops_an_owed_proposal(tmp_path):
     from tests.test_batch_phase2a import _app
 
     app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
-    app.ask_again_on["agent-x"] = "otherhpc"
+    app.ask_again_on.update({"agent-x": app.here.key, "agent-y": "another facility"})
     warmth._drop_all_shapes(app, bank=True)   # connect_facility's re-bind and a teardown both pass here
-    assert app.ask_again_on == {}
+    assert app.ask_again_on == {"agent-y": "another facility"}   # each facility's own
 
 
 @_NEEDS_BASH

@@ -31,6 +31,7 @@ from hpc_bridge.notices.connect import _explain_provision_error
 from hpc_bridge.notices.outcomes import _error_outcome
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry
+from tests.support.sessions import _unbound_app
 
 BAD = "module load gcc/10.2.0"   # the made-up line of 2026-10-16
 GOOD = "type module >/dev/null 2>&1 || . /etc/profile.d/lmod.sh; module load uv/0.12.9; . {venv}/bin/activate"
@@ -93,7 +94,7 @@ def _anvil():
 
 
 def _app() -> AppCtx:
-    return AppCtx(facility=FakeFacility(), profile=Profile())
+    return _unbound_app()   # as a server starts: nothing chosen yet
 
 
 def _details(env_setup: str | None = BAD, host: str = HOST) -> FacilityDetails:

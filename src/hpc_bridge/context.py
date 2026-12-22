@@ -653,6 +653,11 @@ class Call:
     # What a Globus login that landed while the call waited for it (login_gate._login_for) says — who it landed as — on
     # the call's own answer (login_gate.take_landed; "" once said)
     login_landed: str = ""
+    # The facility the call named (its key), with facility= or by the id of something of ours there; None: it named
+    # none, so it is on its conversation's default (`SessionState.default_of`)
+    named: str | None = None
+    # connect_facility: the facility this call bound; None until it does, and for one that bound nothing
+    bound: FacilityContext | None = None
 
 
 @dataclass
@@ -718,6 +723,11 @@ class SessionState:
     # (round 2): two facility ids on one host share one endpoint name, so one id, and the endpoint started for one
     # never ran the other's config.
     bootstrapped_endpoints: dict[str, str] = field(default_factory=dict)
+    # Endpoint ids a new laptop's reattach found listed online but whose login worker never answered (ghosts, #37):
+    # not used again this session — neither by that reattach nor by the bring-up the confirm that follows it starts
+    # (connect._probe_through_endpoint; SlurmFacility.find_online_endpoint skips them: `ghosts`). A check that passes on
+    # one clears it (warmth._confirm_worker): a slow cold start, or a manager the bring-up started again under that id.
+    ghost_endpoints: set[str] = field(default_factory=set)
     runner_factory: Callable[..., GlobusRunner] = GlobusRunner
     # hpc-bridge's own commands on the login shape (LoginChannel)
     login_channel: LoginChannel = field(default_factory=_login_worker, repr=False, compare=False)
@@ -777,10 +787,8 @@ class SessionState:
     # the result connections renewed. Said once.
     sleep_mark: float | None = None
     wake_note: str | None = None
-    # Batch phase 1 (hpc_bridge.batch): this process's live part of each batch it holds the lease of (by id), the
-    # durable ledger (opened on first use), this process's lease identity, and whether each batch gets a background
-    # admission/collection loop (tests drive `batch.tick` themselves).
-    batches: dict[str, Any] = field(default_factory=dict)
+    # Batch phase 1 (hpc_bridge.batch): the durable ledger (opened on first use), this process's lease identity, and
+    # whether each batch gets a background admission/collection loop (tests drive `batch.tick` themselves).
     ledger: Any = None
     batch_owner: Any = None
     batch_autoloop: bool = True
@@ -814,22 +822,17 @@ class SessionState:
     # ensure_endpoint_up(confirm_spend=True) from that conversation on a billed
     # shape states that facility's terms first: the agent's block admission met a re-bind to it, so the yes it carried
     # was for another facility (bring_up._ensure_endpoint_up). Cleared once those terms are stated to that agent, and
-    # by a re-bind or a teardown (warmth._drop_all_shapes)
+    # by a re-bind or a teardown of that facility (warmth._drop_all_shapes)
     ask_again_on: dict[str, str] = field(default_factory=dict)
-    # consent key (`Agent.consent`) -> the facility (its key, and its route: an endpoint of the user's own or not) a
-    # block yes of theirs was
-    # for, held off (busy, call_in_flight) while a re-bind was under way: their next billed ensure_endpoint_up on
-    # another facility or route states its terms first, as `ask_again_on` does (bring_up._ensure_endpoint_up). Kept
-    # across the re-bind, which clears `ask_again_on`; dropped once a connect states the terms to that agent, and by
-    # a teardown.
-    yes_for: dict[str, tuple[str, bool]] = field(default_factory=dict)
+    # consent key (`Agent.consent`: a conversation's) -> the facility of its calls that name none: the one it connected
+    # last, else the one its first such call found (core.Core.call). Another conversation's connect_facility never moves
+    # it, so neither a command nor a yes of theirs lands on a facility they did not mean.
+    default_of: dict[str, FacilityContext] = field(default_factory=dict)
     # the envelopes this session proposed and the user has not yet said yes to (sched_jobs._proposal_key -> the cap
     # shown, what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
     jobs_proposals: dict[tuple, dict] = field(default_factory=dict)
-    # Batch phase 3a (hpc_bridge.pool): this process's live part of each campaign it admits for (by id) — its pool's
-    # runner and the chunks it has out; the campaign itself is the ledger's — and the proposals this session made and
-    # the user has not said yes to yet (the pool's key -> the cap shown and its deadline), as `jobs_proposals`.
-    campaigns: dict[str, Any] = field(default_factory=dict)
+    # Batch phase 3a (hpc_bridge.pool): the campaigns this session proposed and the user has not said yes to yet (the
+    # pool's key -> the cap shown and its deadline), as `jobs_proposals`.
     campaign_proposals: dict[tuple, dict] = field(default_factory=dict)
     # Swarm phase 2 (hpc_bridge.swarm): the swarms THIS process opened (collected the user's confirmation for), by id:
     # {"coordinator": its agent id, "deadline_at": wall clock}. While one is before its deadline, every other agent is
@@ -900,6 +903,11 @@ class AppCtx(_Fields):
         view = self.on(context if context is not None else self.here)
         view.call = Call(agent_scope=agent_scope)
         return view
+
+    def views(self) -> list[AppCtx]:
+        """The session seen from each of its facilities in turn: for what concerns them all (its spend, a new Globus
+        login, a sleep of this machine)."""
+        return [self.on(context) for context in self.facility_manager.contexts]
 
     def __repr__(self) -> str:
         return f"<AppCtx on {self.here.key}{'' if self._here is not None else ' (the default)'}>"

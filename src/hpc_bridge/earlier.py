@@ -867,9 +867,14 @@ class _Target:
 
 def _to_stop(app: AppCtx) -> tuple[list[dict], dict, str | None]:
     """The open records a stop with nothing bound goes to, and whose each is (`_whose`) — this server's own
-    facility-endpoint blocks aside: they are its `left_blocks` (a detach keeps them; their walltime prunes them).
+    facility-endpoint blocks aside: they are its `left_blocks` (a detach keeps them; their walltime prunes them) —, and
+    those on an endpoint the session is connected to as another facility: a stop there ends them, and this one's answer
+    names them (hpc_bridge.elsewhere). A call that names its facility goes to that one's records alone.
     (rows, whose, why the record could not be read)."""
     rows, problem = _records(app)
+    connected = {c.state.endpoint_id for c in app.facility_manager.contexts if c is not app.here}
+    rows = [r for r in rows if r["endpoint_id"] not in connected
+            and (app.call.named is None or r.get("facility") == app.call.named)]
     whose = {(r["endpoint_id"], r["request"]): _whose(app, r) for r in rows}
     return [r for r in rows if not (r.get("mep") and whose[(r["endpoint_id"], r["request"])] == "mine")], whose, problem
 
@@ -1204,6 +1209,7 @@ def _scratch(app: AppCtx, fac: Any, eid: str | None, facility: str | None, **kw:
                   scratch_root=binding._resolve_scratch_root(fac), charge_factor=app.charge_factor,
                   runner_factory=app.runner_factory, login_flow=app.login_flow, ledger=app.ledger,
                   session_token=app.session_token, batch_autoloop=False, stewards=app.stewards,
+                  reconciler=app.reconciler,   # (a loop it starts ends with the server)
                   telemetry=app.telemetry, **kw)
 
 

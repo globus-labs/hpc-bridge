@@ -1,0 +1,87 @@
+"""What a session still has up or running on its OTHER facilities, for an answer about one of them.
+
+What it is: `held(app)` lists every other facility of the session (`FacilityManager`) that may still bill or still
+runs something of ours — a compute block, commands, batches, campaigns — and the words an answer says it in.
+
+How it works: a stop, a teardown and a connect act on ONE facility (`app.here`), and answer for that one alone. The
+rest is read from what this process knows, nothing is asked of any facility, and it is named beside the answer:
+`EndpointStatus.elsewhere` on a stop's or a teardown's (`name_on`), a sentence on a connect's (`kept_words`). Jobs-mode
+jobs on other facilities are the ledger's to know, whichever server submitted them (`EndpointStatus.jobs_elsewhere`,
+sched_jobs).
+"""
+from __future__ import annotations
+
+import time
+
+from . import batch, calls, warmth
+from . import pool as poolmode
+from .context import DEFAULT_SHAPE, AppCtx, facility_key
+from .models import Elsewhere, EndpointStatus
+
+
+def others(app: AppCtx) -> list[AppCtx]:
+    """The session seen from each of its other facilities (never the local default nothing chose)."""
+    return [view for view in app.views() if view.here is not app.here and not view.here.implicit]
+
+
+def _held(app: AppCtx) -> Elsewhere | None:
+    """What the facility `app` is on has up or running, as this process last knew it; None when nothing."""
+    now = time.monotonic()
+    rt, eid = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id
+    state, job = calls._standing_block(app, DEFAULT_SHAPE), calls._standing_job(rt)
+    left = warmth._prune_left(app, now)   # a facility endpoint's blocks a stop or a switch let go of
+    kept = app.ssh_left.get(eid) if eid is not None else None   # an SSH endpoint's, by a connect
+    if state == "cold" and left:
+        state, job = warmth._left_block_state(left, now), warmth._left_job(left, now)
+    if state == "cold" and kept is not None:
+        state, job = ("warm" if kept.up else "provisioning"), kept.job
+    commands = len(warmth._live_task_handles(app, DEFAULT_SHAPE))
+    commands += sum(r.inflight for r in ([rt] if rt is not None else []) + warmth._released_waiting(app))
+    batches = batch.at_work(app)
+    campaigns = [str(c["id"]) for c in poolmode.live(app)] if batch.ledger_if_any(app) is not None else []
+    if state == "cold" and not (commands or batches or campaigns):
+        return None
+    key = facility_key(app)
+    return Elsewhere(facility=key, endpoint_id=eid, block_state=state, block_job_id=job, commands=commands,
+                     batches=batches, campaigns=campaigns, stop=f"stop_endpoint(facility={key!r})")
+
+
+def held(app: AppCtx) -> list[Elsewhere]:
+    """What each other facility of the session has up or running (those with nothing are left out)."""
+    return [h for view in others(app) if (h := _held(view)) is not None]
+
+
+def _words(h: Elsewhere) -> str:
+    block = {"warm": "a compute block that may still bill", "provisioning": "a compute block coming up",
+             "cold": None}[h.block_state]
+    if block and h.block_job_id:
+        block += f" (job {h.block_job_id})"
+    commands = f"{h.commands} command{'s' if h.commands != 1 else ''} running" if h.commands else None
+    return f"{h.facility}: " + ", ".join(filter(None, (block, commands, *h.batches, *h.campaigns)))
+
+
+def name_on(app: AppCtx, st: EndpointStatus) -> EndpointStatus:
+    """A stop's or a teardown's answer with what it did not touch: the session's other facilities (`held`)."""
+    if found := held(app):
+        st.elsewhere = found
+        st.notice = (f"{st.notice or ''} This answer is for {facility_key(app)} alone. Still up on this session's "
+                     f"other facilities: {'; '.join(_words(h) for h in found)}. "
+                     f"{' and '.join(h.stop for h in found)} stops it there.").strip()
+    return st
+
+
+def kept_words(app: AppCtx, spent: str = "") -> tuple[str, bool]:
+    """What a connect says of the session's other facilities, which it leaves as they are: the session spend so far
+    (`spent`, where there is one), that each with an endpoint stays connected (one torn down, never brought up or still
+    coming up is not named), and what each has up — and whether any has something up (that answer then never says
+    nothing is billed)."""
+    parts = [f"The session spend so far is {spent}."] if spent else []
+    keys = [facility_key(view) for view in others(app) if view.state.endpoint_id is not None]
+    if keys:
+        one = len(keys) == 1
+        parts.append(f"{', '.join(keys)} {'stays' if one else 'stay'} connected: a tool that names no facility is for "
+                     f"{facility_key(app)} now, and facility={keys[-1]!r} names {'the other' if one else 'another'}.")
+    if found := held(app):
+        parts.append(f"Still up there: {'; '.join(_words(h) for h in found)} — "
+                     f"{' and '.join(h.stop for h in found)} stops it.")
+    return " ".join(parts), bool(found)

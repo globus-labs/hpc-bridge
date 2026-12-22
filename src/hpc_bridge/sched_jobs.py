@@ -2791,16 +2791,17 @@ def _said_elsewhere(app: AppCtx, st: EndpointStatus, away: list[dict[str, Any]])
 
 
 def _no_cancel_here(app: AppCtx, rows: list[dict[str, Any]]) -> str:
-    """How each of `rows` — jobs of ours no cancel from here reaches — is ended: another facility's through it
-    (connect_facility, then its cancel), one on a facility endpoint (no login channel) by the user on its login node."""
+    """How each of `rows` — jobs of ours no cancel from here reaches — is ended: another facility's through it (its
+    cancel, after a connect_facility where the session is not connected to it), one on a facility endpoint (no login
+    channel) by the user on its login node."""
     led, fac = _ledger(app), facility_key(app)
     cache: dict[str, str | None] = {}
     there = [j for j in rows if (_facility_of(led, j, cache) or fac) != fac]
     parts = []
     for where in sorted({str(_facility_of(led, j, cache)) for j in there}):
         mine = [j for j in there if _facility_of(led, j, cache) == where]
-        parts.append(f"connect_facility to {where}, then "
-                     + " and ".join(f"cancel('{j['id']}', 'abort')" for j in mine))
+        first = "" if where in app.facility_manager.facilities else f"connect_facility to {where}, then "
+        parts.append(first + " and ".join(f"cancel('{j['id']}', 'abort')" for j in mine))
     if (home := [j for j in rows if j not in there]) and (theirs := user_cancel(home, scheduler_of(app))):
         parts.append("no login channel here reaches their scheduler, so the user ends them on the login node — "
                      + theirs)

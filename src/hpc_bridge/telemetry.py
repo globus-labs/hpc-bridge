@@ -201,20 +201,22 @@ async def housekeep(app: AppCtx) -> None:
 
 
 def _to_read(app: AppCtx, led: Ledger) -> list[dict[str, Any]]:
-    """The boxes a pass reads: the live records of THIS process's bound endpoint (none bound: none) — never another
-    server's, whose exchange may differ —, on this process's exchange (a box on another is left alone, with no
-    `read_error` written for it), less those whose mailbox the exchange said is gone and those whose reads keep failing
-    (each waits READ_EVERY_S × 2^(failures-1), at most READ_BACKOFF_MAX_S); at most READ_BOXES_MAX, newest first."""
+    """The boxes a pass reads: the live records of THIS process's bound endpoints, on every facility of the session
+    (none bound: none) — never another server's, whose exchange may differ —, on this process's exchange (a box on
+    another is left alone, with no `read_error` written for it), less those whose mailbox the exchange said is gone and
+    those whose reads keep failing (each waits READ_EVERY_S × 2^(failures-1), at most READ_BACKOFF_MAX_S); at most
+    READ_BOXES_MAX, newest first."""
     from . import exchange, stewards
 
-    eid = app.state.endpoint_id
-    if not eid:
+    eids = dict.fromkeys(on.state.endpoint_id for on in app.views() if on.state.endpoint_id)
+    if not eids:
         return []
     loc = stewards.local(app)
     url = exchange.exchange_of(app).url
     mono = time.monotonic()
     out = []
-    for b in led.live_steward_boxes(endpoint_id=eid):
+    boxes = [box for eid in eids for box in led.live_steward_boxes(endpoint_id=eid)]
+    for b in sorted(boxes, key=lambda box: float(box["created_at"] or 0.0), reverse=True):
         key = (str(b["kind"]), str(b["ref"]))
         if (b.get("exchange") and b["exchange"] != url) or key in loc.read_gone:
             continue
@@ -311,11 +313,11 @@ async def read_once(app: AppCtx, *, budget_s: float = READ_BUDGET_S) -> int:
 def ensure_reads(app: AppCtx) -> None:
     """This process's telemetry loop — started with the stewards' rotation (a placement that made a mailbox, and at
     bind; a task scheduled, never awaited, so safe under app.lock): every READ_EVERY_S, `read_once` (telemetry on; when
-    its bound endpoint has live records) and `housekeep` (the prune, on its own hourly timer whatever is live). With
+    its bound endpoints have live records) and `housekeep` (the prune, on its own hourly timer whatever is live). With
     telemetry on it lives with the process (with nothing live a pass is one ledger query); with it off it runs only
     while the ledger still keeps samples — so they expire — and ends once none is left. `batch_autoloop` off (tests
     drive `read_once` and `housekeep` themselves): never started. It reads the exchange only: it never reaches a block.
-    Cancelled at the server's shutdown (core._shutdown)."""
+    Cancelled at the server's shutdown (core.Core.close)."""
     from . import batch, stewards
 
     if not app.batch_autoloop:

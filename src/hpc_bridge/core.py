@@ -13,6 +13,7 @@ Nothing here imports MCP (tests/test_core.py holds it): server.py registers the 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import sys
@@ -29,6 +30,7 @@ from . import (
     connect,
     dispatch,
     earlier,
+    elsewhere,
     envs,
     governance,
     issue_report,
@@ -58,7 +60,8 @@ from .context import (
     preauths,
     scheduler_of,
 )
-from .facility_manager import FacilityManager
+from .facility_manager import FacilityContext, FacilityManager
+from .ledger import LedgerError
 from .lifecycle import EndpointState
 from .login import LoginFlow, LoginMode
 from .models import (
@@ -164,7 +167,7 @@ async def _complete_preauth(app: AppCtx, code: str, facility: str | None = None)
 
 async def _connect_facility(
     app: AppCtx, facility: str, ssh_host: str | None = None, details: FacilityDetails | None = None,
-    route: str | None = None, *, agent: Agent = IMPLICIT,
+    route: str | None = None,
 ) -> ConnectFacilityResult:
     """The connect flow lives in connect.py; this wrapper injects the login-shape runner (resolved from
     this module at call time, so a test that patches commands._run_shell reaches the allocation listing). At bind, the
@@ -174,19 +177,30 @@ async def _connect_facility(
     stewards left are closed (stewards.close_ended), and the stewards' rotation starts (stewards.ensure_rotation: it
     ends at once with no open record to rotate for). A sleep
     since the last call renews the result streams first (warmth.note_wake; the next answer that carries session_spend
-    says it). While another tool call on the session is in flight it answers busy and changes nothing; from its check
-    to its end, a counted call that starts is refused (sched_channel.rebind_guard)."""
-    with sched_channel.rebind_guard(app, "connect_facility", facility) as other:
-        if other is not None:
-            if connect.would_rebind(app, facility, ssh_host, details, route):   # local, no await: never stale
-                sched_channel.hold_new_calls(app, "connect_facility", facility)
-            return ConnectFacilityResult(phase="busy", reason=sched_channel.CALL_IN_FLIGHT, facility=facility,
-                                         notice=f"Nothing was changed: {sched_channel.in_flight_words(other)}.")
+    says it). While another tool call is in flight on the facility it would renew it answers busy and changes nothing;
+    from its check to its end, a counted call that starts there is refused (sched_channel.rebind_guard). Calls on the
+    session's other facilities run on beside it."""
+    app.call.bound = None
+
+    def here() -> AppCtx:   # on the facility this call bound, once it has
+        return app.on(app.call.bound) if app.call.bound is not None else app
+
+    async def run_login(command: str) -> ShellOutcome:
+        return await commands._login_runner(here())(command)
+
+    renewed = connect.renews(app, facility, route)
+    guard = (sched_channel.rebind_guard(app.on(renewed), "connect_facility", facility) if renewed is not None
+             else contextlib.nullcontext())
+    with guard as other:
+        if other is not None and renewed is not None:
+            key = connect.target_key(app, facility, ssh_host, details, route)   # local, no await: never stale
+            if key is not None and (key == renewed.key or renewed.implicit):
+                sched_channel.hold_new_calls(app.on(renewed), "connect_facility", facility)
+            if key in (None, renewed.key) or renewed.implicit:   # (else for another one after all: it goes on)
+                return connect.busy(facility, other)
         warmth.note_wake(app)
-        res = await connect._connect_facility(app, facility, ssh_host, details, route=route,
-                                              run_login=commands._login_runner(app))
-        if getattr(res, "block", None) is not None:   # it states the facility's block terms to this agent: a yes
-            app.yes_for.pop(agent.consent, None)   # held off for the last one: not asked again (round 2 of #380, F3)
+        res = await connect._connect_facility(app, facility, ssh_host, details, route=route, run_login=run_login)
+        app = here()
         swarm_nodes.ensure_loop(app)
         if getattr(res, "phase", None) in ("needs_account", "provisioning"):   # bound, its login shape up or coming up
             governance.ensure_catch_up(app)   # every open job of this ledger here read once, in the background
@@ -396,6 +410,37 @@ def new_request() -> None:
     _CURRENT.set(None)
 
 
+def _home_of(app: AppCtx, ident: str) -> FacilityContext | None:
+    """The facility of the session that something of ours with this id is on: a task by the facility that holds its
+    handle, a batch, job, envelope, campaign or swarm by the endpoint and facility of its record. None: no such id, or
+    its facility is not connected."""
+    views = app.views()
+    for view in views:
+        if ident in view.tasks:
+            return view.here
+    led = batch.ledger_if_any(app)
+    if led is None:
+        return None
+    try:
+        rec: dict[str, Any] | None
+        if ident.startswith("camp-"):
+            rec = led.campaign(ident)
+        elif ident.startswith("swm-"):
+            rec = led.swarm(ident)
+        elif ident.startswith(("job-", "env-")):
+            job = led.job(ident) if ident.startswith("job-") else {"envelope_id": ident}
+            rec = led.envelope(str(job["envelope_id"])) if job is not None else None
+        else:
+            rec = led.batch(ident) if led.has_batch(ident) else None
+    except LedgerError:
+        return None
+    if rec is None:
+        return None
+    eid, key = rec.get("endpoint_id"), rec.get("facility")
+    return next((v.here for v in views if eid and v.state.endpoint_id == eid),
+                next((v.here for v in views if key and facility_key(v) == key), None))
+
+
 class ToolCall:
     """One tool call, whichever transport brought it: who makes it (`agent`), and the session as the call sees it
     (`app`), on one facility from its entry to its end. Each method is one tool: its arguments, and the answer an agent
@@ -404,6 +449,15 @@ class ToolCall:
     def __init__(self, app: AppCtx, agent: Agent) -> None:
         self.app = app
         self.agent = agent
+
+    def _on(self, ident: object) -> AppCtx:
+        """The session on the facility that `ident` (a task, batch, job, envelope, campaign or swarm id) is on, for a
+        call that named none: an id says which facility it means."""
+        if (self.app.call.named is None and isinstance(ident, str)
+                and (home := _home_of(self.app, ident)) is not None and home is not self.app.here):
+            self.app.call.named = home.key
+            self.app = self.app.on(home)
+        return self.app
 
     # -- signing in and connecting
 
@@ -420,8 +474,10 @@ class ToolCall:
     async def connect_facility(self, facility: str, ssh_host: str | None = None,
                                details: FacilityDetails | None = None,
                                route: str | None = None) -> ConnectFacilityResult:
-        return await _connect_facility(self.app, facility, ssh_host=ssh_host, details=details, route=route,
-                                       agent=self.agent)
+        res = await _connect_facility(self.app, facility, ssh_host=ssh_host, details=details, route=route)
+        if self.app.call.bound is not None:   # what is said around the answer is of the facility it bound
+            self.app = self.app.on(self.app.call.bound)
+        return res
 
     # -- the endpoint and its blocks
 
@@ -446,8 +502,10 @@ class ToolCall:
     @calls._fills_spend
     async def stop_endpoint(self, jobs: Ending = None, campaigns: Ending = None,
                             swarms: Ending = None) -> EndpointStatus:
-        # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
-        return with_open_work(self.app, await self._stopped(jobs, campaigns, swarms))
+        # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach),
+        # then what this session has up on its other facilities (hpc_bridge.elsewhere)
+        st = with_open_work(self.app, await self._stopped(jobs, campaigns, swarms))
+        return elsewhere.name_on(self.app, st)
 
     async def _stopped(self, jobs: Ending, campaigns: Ending, swarms: Ending) -> EndpointStatus:
         app = self.app
@@ -467,8 +525,8 @@ class ToolCall:
     @calls._fills_spend
     async def teardown_endpoint(self, jobs: Ending = None, campaigns: Ending = None,
                                 swarms: Ending = None) -> EndpointStatus:
-        return with_open_work(self.app, await stopping._teardown_endpoint(self.app, jobs, campaigns, swarms,
-                                                                          agent=self.agent))
+        st = await stopping._teardown_endpoint(self.app, jobs, campaigns, swarms, agent=self.agent)
+        return elsewhere.name_on(self.app, with_open_work(self.app, st))
 
     # -- commands
 
@@ -498,7 +556,7 @@ class ToolCall:
         try:
             if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
                 return await swarm_nodes.poll(self.app, self.agent, task_id, wait)
-            return dispatch.for_agent(await commands._poll_task(self.app, task_id, wait))
+            return dispatch.for_agent(await commands._poll_task(self._on(task_id), task_id, wait))
         except Exception as exc:  # noqa: BLE001
             return _error_outcome(exc)
 
@@ -526,7 +584,7 @@ class ToolCall:
         memory_gb: float | None = None, gpus: int | None = None, concurrency: int | None = None,
         pin: bool | None = None, pilot: int = 0, env: EnvRequest | None = None, campaign_id: str | None = None,
     ) -> BatchStatus:
-        app, agent = self.app, self.agent
+        app, agent = self._on(batch_id), self.agent
         try:
             if (got := await calls._swarm_refusal(app, agent)) is not None:
                 return BatchStatus(phase="refused", reason=got[0], notice=got[1])
@@ -567,14 +625,15 @@ class ToolCall:
                      limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                      active_only: bool = False) -> BatchStatus:
         try:
-            return await _status(self.app, id, detail, offset, limit, wait_s, facility, active_only, agent=self.agent)
+            return await _status(self._on(id), id, detail, offset, limit, wait_s, facility, active_only,
+                                 agent=self.agent)
         except Exception as exc:  # noqa: BLE001
             return BatchStatus(batch_id=id, phase="refused", reason=f"{type(exc).__name__}: {exc}",
                                notice=f"status failed: {type(exc).__name__}: {exc}")
 
     async def cancel(self, id: str, mode: str = "drain") -> CancelResult:  # noqa: A002
         try:
-            return await _cancel(self.app, id, mode, agent=self.agent)
+            return await _cancel(self._on(id), id, mode, agent=self.agent)
         except Exception as exc:  # noqa: BLE001
             return CancelResult(id=str(id), status="refused", notice=f"cancel failed: {type(exc).__name__}: {exc}")
 
@@ -582,10 +641,11 @@ class ToolCall:
                             confirm_spend: bool = False, campaign_id: str | None = None,
                             exclude_jobs: list[str] | None = None) -> CampaignResult:
         try:
-            if (got := await calls._swarm_refusal(self.app, self.agent)) is not None:
+            app = self._on(campaign_id)
+            if (got := await calls._swarm_refusal(app, self.agent)) is not None:
                 return CampaignResult(phase="refused", reason=got[0], notice=got[1])
             return await _open_campaign(
-                self.app, pool.model_dump(exclude_none=True) if pool is not None else None,
+                app, pool.model_dump(exclude_none=True) if pool is not None else None,
                 envelope.model_dump(exclude_none=True) if envelope is not None else None, confirm_spend, campaign_id,
                 exclude_jobs, agent=self.agent)
         except Exception as exc:  # noqa: BLE001
@@ -594,7 +654,7 @@ class ToolCall:
 
     async def open_swarm(self, **request: Any) -> SwarmResult:
         try:
-            return await swarm.open_swarm(self.app, self.agent, **request)
+            return await swarm.open_swarm(self._on(request.get("swarm_id")), self.agent, **request)
         except Exception as exc:  # noqa: BLE001
             return SwarmResult(phase="refused", reason=f"{type(exc).__name__}"[:80],
                                notice=f"open_swarm failed: {type(exc).__name__}: {exc}"[:400])
@@ -673,11 +733,15 @@ class Core:
         return cls(app)
 
     def call(self, agent: Agent = IMPLICIT, facility: str | None = None) -> ToolCall:
-        """A tool call's entry: `facility` as the call named it (default: the session's default facility). Raises
+        """A tool call's entry: on `facility` as the call named it — default: the facility of its conversation's calls
+        that name none (`SessionState.default_of`), which another conversation's connect_facility never moves. Raises
         UnknownFacility for one that is not connected: nothing ran."""
-        manager = self.app.facility_manager
-        context = manager.default if facility is None else manager.find(facility)
-        call = ToolCall(self.app.for_call(agent.consent, context), agent)
+        manager, who = self.app.facility_manager, agent.consent
+        context = self.app.default_of.get(who, manager.default) if facility is None else manager.find(facility)
+        if facility is None and not context.implicit:   # (nothing chosen yet: the first connect's, whoever makes it)
+            self.app.default_of[who] = context
+        call = ToolCall(self.app.for_call(who, context), agent)
+        call.app.call.named = context.key if facility is not None else None
         _CURRENT.set(call)
         return call
 
@@ -686,7 +750,7 @@ class Core:
         waited for (bounded) — a server that starts again must see it (#24) —, the background tasks end, then the
         runners close. What was sent runs on: the next server collects it from the ledger."""
         app = self.app
-        bound = [app.on(c) for c in app.facility_manager.facilities.values()]
+        bound = app.views()
         for view in bound:
             if view.state.endpoint_id is not None:
                 warmth._persist_checks(view, view.state.endpoint_id)
@@ -695,7 +759,7 @@ class Core:
         for view in bound:
             view.tasks.clear()  # drop any live poll handles — their blocks are going away with the process
         held = [rt.runner for view in bound for rt in view.shapes.values()]
-        held += [work.runner for work in (*app.batches.values(), *app.campaigns.values())]
+        held += [work.runner for view in bound for work in (*view.batches.values(), *view.campaigns.values())]
         for runner in held:
             if runner is not None:
                 runner.close()

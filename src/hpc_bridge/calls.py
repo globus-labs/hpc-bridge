@@ -85,7 +85,8 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
         # a block's admission, an adoption — is said in this answer (jobmode.says_ssh_rides; review round 1, E)
         out = await sched_channel.says_ssh_rides(tool)(*args, **kwargs)
         if isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus)) and (app := _app_of(args, kwargs)) is not None:
-            warmth._settle_left_behind(app)
+            for on in app.views():   # the figure is the session's, every facility's blocks
+                warmth._settle_left_behind(on)
             with_session_spend(app, out)
             outer = not any(isinstance(a, AppCtx) for a in (*args, *kwargs.values()))   # a ToolCall's own
             if (outer and (note := warmth._behind_note(app, stop_refused=lambda: _stop_would_refuse(app))) is not None

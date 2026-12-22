@@ -17,14 +17,12 @@ import pytest
 
 from hpc_bridge import core, warmth
 from hpc_bridge.agents import Agent
-from hpc_bridge.context import AppCtx, TaskHandle
+from hpc_bridge.context import TaskHandle
 from hpc_bridge.core import Core
-from hpc_bridge.facility_manager import FacilityContext, UnknownFacility
-from hpc_bridge.profile import Profile
+from hpc_bridge.facility_manager import UnknownFacility
 from hpc_bridge.warmth import _shape_runtime
-from tests.fakes import FakeFacility
-from tests.support.runners import _FakeRunner, _PendingFuture, _Res
-from tests.support.sessions import _confirm_slurm, _unbound_app
+from tests.support.runners import _PendingFuture
+from tests.support.sessions import _facilities, _unbound_app
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "hpc_bridge"
@@ -101,30 +99,14 @@ def test_no_patch_is_lost_on_a_name_server_only_re_exports():
 
 # ---- Core: a session, with no MCP server anywhere --------------------------------------------------------------------
 
-
-def _session(*machines: str) -> tuple[Core, dict[str, FacilityContext]]:
-    """A session bound to `machines`, in that order: every one's worker answers, and prints its own name."""
-    app = AppCtx(facility=FakeFacility(), profile=Profile(), machine=machines[0])
-    bound = {machines[0]: app.here}
-    for name in machines[1:]:
-        bound[name] = app.facility_manager.bind(FacilityContext(facility=FakeFacility(), machine=name))
-    for name, context in bound.items():
-        view = app.on(context)
-        view.facility.workers = 1
-        view.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "ok\n", ""))
-        _confirm_slurm(view)
-        assert context.key == name
-    return Core(app), bound
-
-
 async def test_a_session_runs_a_command_with_no_mcp_server():
-    session, _bound = _session("anvil")
+    session, _bound = _facilities("anvil")
     out = await session.call().run_shell("hostname")
-    assert (out.phase, out.exit_code, out.stdout) == ("complete", 0, "ok\n")
+    assert (out.phase, out.exit_code, out.stdout) == ("complete", 0, "anvil\n")
 
 
 def test_a_call_is_for_the_facility_it_names_else_the_one_connected_last():
-    session, bound = _session("anvil", "delta")
+    session, bound = _facilities("anvil", "delta")
     assert session.call().app.here is bound["delta"]
     assert session.call(facility="anvil").app.here is bound["anvil"]
     assert session.call().app.here is bound["delta"]          # naming one never moves the default
@@ -133,15 +115,17 @@ def test_a_call_is_for_the_facility_it_names_else_the_one_connected_last():
     assert core.current_call() is None
 
 
-def test_a_call_keeps_its_facility_when_the_default_moves():
-    session, bound = _session("anvil", "delta")
-    call = session.call()
-    session.app.facility_manager.bind(bound["anvil"])
-    assert call.app.here is bound["delta"] and session.call().app.here is bound["anvil"]
+def test_a_conversation_stays_on_its_facility_when_anothers_connect_moves_the_default():
+    session, bound = _facilities("anvil", "delta")
+    mine, theirs = Agent("mine"), Agent("theirs")
+    call = session.call(mine)
+    session.app.facility_manager.bind(bound["anvil"])          # what another conversation's connect_facility does
+    assert call.app.here is bound["delta"] and session.call(mine).app.here is bound["delta"]
+    assert session.call(theirs).app.here is bound["anvil"]     # one that has made no call yet: the one bound last
 
 
 def test_a_facility_that_is_not_connected_is_refused_before_anything_runs():
-    session, _bound = _session("anvil", "delta")
+    session, _bound = _facilities("anvil", "delta")
     with pytest.raises(UnknownFacility) as told:
         session.call(facility="polaris")
     assert (told.value.name, told.value.connected) == ("polaris", ["anvil", "delta"])
@@ -151,7 +135,7 @@ def test_a_facility_that_is_not_connected_is_refused_before_anything_runs():
 
 
 def test_two_calls_have_their_own_notes_and_agent():
-    session, _bound = _session("anvil", "delta")
+    session, _bound = _facilities("anvil", "delta")
     one = session.call(Agent("a1", "root"), "anvil")
     two = session.call(Agent("a2", "root"), "delta")
     one.app.call.login_landed = "signed in"
@@ -159,7 +143,7 @@ def test_two_calls_have_their_own_notes_and_agent():
 
 
 async def test_close_ends_every_facility_s_work(monkeypatch):
-    session, bound = _session("anvil", "delta")
+    session, bound = _facilities("anvil", "delta")
     closed, written = [], []
 
     class Runner:

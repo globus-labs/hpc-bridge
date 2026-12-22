@@ -71,6 +71,7 @@ from .context import (
     _supported_shapes,
     ask_preauth,
     facility_caps,
+    facility_key,
     facility_meta,
     facility_ssh,
     facility_uep,
@@ -548,22 +549,33 @@ def note_wake(app: AppCtx) -> float | None:
     """At each tool call's start (calls._fills_spend): if this machine slept since the last call (`sleep_counter` grew
     by `SLEEP_GAP_S` or more), the Executors' result streams may be dead without a word — their AMQP connections do not
     survive a sleep reliably, while a submit (a fresh HTTPS request) still works, so checks and commands ran and their
-    results never came back (Polaris, 2026-12-15). Every shape's runner, and the env-build runner, renews its Executor
-    before its next send (`GlobusRunner.renew`: nothing re-sent, nothing cancelled that was sent); anything still out
-    on the old streams is looked up by task id when it is next waited on. The next tool answer says so once
-    (`take_wake_note`). Returns the seconds slept, or None. Synchronous: no other call interleaves. The work in flight
-    across the sleep itself is the known limit (the spend clock, decisions of 2026-12-06); this is recovery after it."""
+    results never came back (Polaris, 2026-12-15). On every facility of the session (the sleep was the machine's, not
+    the call's facility's) every shape's runner, and the env-build runner, renews its Executor before its next send
+    (`GlobusRunner.renew`: nothing re-sent, nothing cancelled that was sent); anything still out on the old streams is
+    looked up by task id when it is next waited on. The next tool answer says so once (`take_wake_note`). Returns the
+    seconds slept, or None. Synchronous: no other call interleaves. The work in flight across the sleep itself is the
+    known limit (the spend clock, decisions of 2026-12-06); this is recovery after it."""
     now = sleep_counter()
     last, app.sleep_mark = app.sleep_mark, now
     if last is None or now - last < SLEEP_GAP_S:
         return None
     slept = now - last
-    renewed = 0
+    if any([_wake(on) for on in app.views()]):   # (a list: every facility's, never only up to the first)
+        app.wake_note = (f"This machine was asleep for about {display.ago(slept)} since the last call: hpc-bridge "
+                         "renewed its result connections to Globus Compute (a sleep can end them without a word), "
+                         "looks up by task id any result they missed, and checks each billed block again before its "
+                         "next command.")
+    return slept
+
+
+def _wake(app: AppCtx) -> bool:
+    """`note_wake` on one facility: whether anything there was renewed or is to be checked again."""
+    renewed = False
     for runner in [getattr(rt, "runner", None) for rt in app.shapes.values()] + [app.env_runner]:
         renew = getattr(runner, "renew", None)
         if callable(renew):
             renew("this machine slept")
-            renewed += 1
+            renewed = True
     # a login runner kept for a reconnect (#379): its worker may have idle-released in the sleep, which monotonic time
     # does not count — its proof of life carries over to none (review round 1 of #391, F2); the node's wait stands
     app.check_learning = {eid: replace(t, proof=None) for eid, t in app.check_learning.items()}
@@ -578,12 +590,7 @@ def note_wake(app: AppCtx) -> float | None:
     for name, rt in app.shapes.items():
         if _live_task_handles(app, name):
             rt.handles_unproven = True
-    if renewed or warm:
-        app.wake_note = (f"This machine was asleep for about {display.ago(slept)} since the last call: hpc-bridge "
-                         "renewed its result connections to Globus Compute (a sleep can end them without a word), "
-                         "looks up by task id any result they missed, and checks each billed block again before its "
-                         "next command.")
-    return slept
+    return renewed or bool(warm)
 
 
 async def _prove_handles(app: AppCtx, shape: str, runner: Any) -> bool:
@@ -880,7 +887,8 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     app.shapes.clear()
     app.compute_choice.clear()  # chosen for this binding: a stop keeps them, a new binding or a teardown does not
     app.batch_quoted.clear()  # so are the derived blocks its answers quoted (review round 3: a yes after a re-bind)
-    app.ask_again_on.clear()  # and a fresh proposal owed after a re-bind (bring_up._ensure_endpoint_up): this binding's
+    key = facility_key(app)   # and a fresh proposal owed here (bring_up._ensure_endpoint_up): this binding's
+    app.session.ask_again_on = {who: owed for who, owed in app.ask_again_on.items() if owed != key}
     # the session's env and what is known of its builds are the binding's too (block environments); a build still out
     # runs on to its end on the facility, and is found there by the next binding's own check (envs.ensure_built)
     app.env_spec = app.env_pending = app.env_note = None
@@ -3093,18 +3101,19 @@ def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
     return compute.spend_accrued
 
 def _forget_identity_verdicts(app: AppCtx) -> None:
-    """A new Globus login may be a different identity: drop every sticky no-account verdict and make the
-    runners rebuild (their Executors were built on the old credential)."""
+    """A new Globus login may be a different identity, on every facility of the session: drop every sticky no-account
+    verdict and make the runners rebuild (their Executors were built on the old credential)."""
     from .login import reset_identity_label
 
     reset_identity_label()  # the cached "who am I" may name the previous identity
-    app.worker_user = None  # ...and so may the local account the facility mapped it to
-    for rt in app.shapes.values():
-        if rt.no_account:
-            rt.no_account = None
-            rt.last_canary = None
-        rt.runner_stale = True
-    envs.drop_runner(app)   # the build runner's Executor too (block environments: review S7)
+    for on in app.views():
+        on.worker_user = None  # ...and so may the local account the facility mapped it to
+        for rt in on.shapes.values():
+            if rt.no_account:
+                rt.no_account = None
+                rt.last_canary = None
+            rt.runner_stale = True
+        envs.drop_runner(on)   # the build runner's Executor too (block environments: review S7)
 
 async def _ensure_warm_runner(app: AppCtx, shape: str) -> ProvisionResult | None:
     """Ensure a worker is live and the shape's runner is bound to it; returns the block state
