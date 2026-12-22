@@ -503,7 +503,9 @@ class JobInfo(BaseModel):
     state ENDED — whether the cancel or the job itself ended it is not known —, held as last read, or at its worst case
     when never read), walltime (a job submitted no-requeue, last seen running, whose time limit has run out since, with
     no reading to say how it ended: state ENDED, unconfirmed, held as last read — #368), reservation (a reservation
-    charged its whole worst case at its close, never read), none (not read yet).
+    charged its whole worst case at its close, never read), released (a compute block's reservation a stop left to the
+    meter, ended unconfirmed — listed no more while last read queued, or its stop's time plus its walltime passed —
+    held as last read), none (not read yet).
 
     `billed`: what it has billed, in `unit` — THE figure its envelope's `spent` counts (meter.billed; vault `Planned/One
     spend system.md` §6 step 1), never below `charged`; None when not known yet (no reading has read it: its worst case

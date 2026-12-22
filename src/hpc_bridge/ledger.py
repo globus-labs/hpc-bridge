@@ -896,7 +896,11 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # started on this machine's clock, by the reading that last read it running — Slurm's
                           # elapsed, PBS's stime where the read shows its times true — and the run time that reading
                           # charged (PBS's used walltime lags its stime by minutes)
-                          ("run_started_at", "real"), ("run_counted_s", "real")],
+                          ("run_started_at", "real"), ("run_counted_s", "real"),
+                          # a compute block's reservation a stop left to the meter: when that stop released its block
+                          # (jobs.close_admission) — it is ended a walltime and the grace past it at the latest
+                          # (jobs.end_ran_out), so nothing is held for ever
+                          ("released_at", "real")],
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
                   # last call, the job's start (stime), and where a

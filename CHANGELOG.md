@@ -89,9 +89,15 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   after the release, settles it at what the scheduler says the block ran. One never read (no job linked, or no reading
   of it) is still charged its worst case at the stop (`meter_source` `reservation`): never understated. A live metered
   reservation keeps its envelope `draining` — after a stop, a cancel or its deadline — until a reading settles it
-  (`jobs.keeps_open`; an envelope's deadline abort still never cancels the block), and `status("env-…")` names it in
-  what still bills. Such a block's
-  job is bounded by its walltime as a job is (`jobs.ran_out_at`), a bind's catch-up reads its envelope, a refusal
+  (`jobs.keeps_open`; an envelope's deadline abort still never cancels the block); `status("env-…")` names it in what
+  still bills, and `cancel("env-…")` answers `draining`, naming it, never `down` while one is live. A reservation a
+  stop left to the meter is ended (unconfirmed, `meter_source` `released`), its hold kept as last read, on the first
+  of: its envelope admitting no more, an OK reading whose live listing answered lists it no more while it was last
+  read queued (a PBS server with no job history otherwise read it `missing` for ever); and its stop's time plus its
+  walltime and the kill grace (`job.released_at`, `jobs.released_by`), whatever is read — so nothing is held, nor an
+  envelope kept `draining`, for ever. One last read running is also ended by the walltime bound a job has
+  (`jobs.ran_out_at`: last seen running plus its time limit and the grace). A later reading that lists it revives it.
+  A bind's catch-up reads its envelope, a refusal
   counts it at what it charged when it asks whether a reading could make room (`busy`, not `envelope_exhausted`), and
   the telemetry page no longer lists a metered reservation as a record of its own (`Ledger.live_records`: its block
   record stands for it).

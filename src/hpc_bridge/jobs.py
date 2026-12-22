@@ -1309,6 +1309,20 @@ GONE_REASON = ("its walltime ran out since it was last seen running, and the sch
                "running: it has ended (unconfirmed — its accounting lists it no more)")
 # …and the reason a job that may rerun is given instead (never ended on the bound)
 PAST_WALLTIME = "past its walltime, unconfirmed"
+# A compute block's reservation a stop left to the meter (`close_admission`) is ended (unconfirmed), its hold kept as
+# last read — a later reading that lists it revives it (`record_reading`) — on the first of (review of #426, G1: on a
+# PBS server with no job history, one read queued and then released was `missing` on every reading for ever, and kept
+# its envelope `draining`):
+# - its envelope admitting no more, an OK reading whose live listing answered lists it no more while it was last read
+#   queued: neither queued nor running, so it bills nothing now (`end_unlisted_blocks`; one last read running waits for
+#   the walltime bound, `ran_out_at`, as a job does);
+# - its stop's time plus its walltime and the grace (`released_by`), read or not: a block the stop released cannot run
+#   past it, so nothing is held for ever.
+RELEASED = "released"   # its `meter_source` once ended so
+RELEASED_GONE_REASON = ("its block was released, and the scheduler lists its job neither queued nor running: it has "
+                        "ended (unconfirmed — its accounting lists it no more)")
+RELEASED_PAST_REASON = ("its block was released a walltime and more ago: it has ended (unconfirmed — no reading has "
+                        "listed it since)")
 
 
 def ran_out_at(j: dict[str, Any], *, unlisted: bool = False) -> float | None:
@@ -1362,7 +1376,13 @@ def end_ran_out(led: Ledger, rows: list[dict[str, Any]], now: float, *, unlisted
     which ends it as above, an adopted job with a time limit too (GONE_REASON; the maintainer's decision of
     2026-12-17). Either keeps its hold as last read (what it charged plus what it could still bill: its full walltime),
     never less, until a reading that lists it settles it (`record_reading`: what it ran, or running again)."""
+    ended: set[str] = set()
     for j in rows:
+        rb = released_by(j)
+        if rb is not None and now > rb and j.get("state") in JOB_LIVE:   # a released block's: never held for ever
+            _end_block(led, j, now, RELEASED_PAST_REASON)
+            ended.add(str(j["envelope_id"]))
+            continue
         gone = unlisted is not None and j["id"] in unlisted
         by = ran_out_at(j, unlisted=gone)
         if by is None or now <= by:
@@ -1377,6 +1397,52 @@ def end_ran_out(led: Ledger, rows: list[dict[str, Any]], now: float, *, unlisted
             continue
         led.update_job(j["id"], **upd)
         j.update(upd)
+    close_settled(led, ended, now)
+
+
+def released_by(j: dict[str, Any]) -> float | None:
+    """When a compute block's reservation a stop left to the meter has certainly stopped billing (RELEASED): its stop's
+    time (`released_at`, `close_admission`) plus its walltime — the larger of the one asked and the scheduler's own
+    limit as last read — and the kill grace; None for any other row."""
+    at = j.get("released_at")
+    if j.get("source") != "pool_block" or at is None:
+        return None
+    return float(at) + max(float(j.get("walltime_s") or 0.0), float(j.get("limit_s") or 0.0)) + RAN_OUT_GRACE_S
+
+
+def _end_block(led: Ledger, j: dict[str, Any], now: float, why: str) -> None:
+    """Block reservation `j` ended (unconfirmed, RELEASED), its hold kept as last read — a row nothing ever read keeps
+    its worst case — so its envelope closes; a later reading that lists it is written over it (`record_reading`)."""
+    upd: dict[str, Any] = {"state": "ended", "sched_state": "ENDED", "meter_source": RELEASED, "ended_at": now,
+                           "exit_code": None, "reason": why}
+    charged = float(j.get("charged") or 0.0)
+    upd["committed"] = max(0.0, job_hold(j) - charged)   # the hold as it stands (a `none` row's is its worst case)
+    led.update_job(j["id"], **upd)
+    j.update(upd)
+
+
+def end_unlisted_blocks(led: Ledger, rows: list[dict[str, Any]], unlisted: set[str], now: float) -> None:
+    """The compute block reservations of `rows` (their envelopes admit no more) last read queued that an OK reading
+    whose live listing answered lists no more (`unlisted`): ended (unconfirmed, RELEASED_GONE_REASON), their hold kept
+    as last read — neither queued nor running, they bill nothing now; whether one ran between two readings its hold,
+    still its worst case, covers (review of #426, G1)."""
+    ended: set[str] = set()
+    for j in rows:
+        if (j.get("source") == "pool_block" and j["id"] in unlisted and j.get("native_id")
+                and j.get("state") in ("queued", "held", "reserved")):
+            _end_block(led, j, now, RELEASED_GONE_REASON)
+            ended.add(str(j["envelope_id"]))
+    close_settled(led, ended, now)
+
+
+def close_settled(led: Ledger, envelope_ids: set[str], now: float) -> None:
+    """Each `draining` envelope of `envelope_ids` with nothing left that keeps it open (`keeps_open`) is closed — the
+    tick's own rule, applied where a block reservation was ended outside a tick of its envelope (`billing_jobs`, a
+    status), so an envelope never stays `draining` for want of a reading of it."""
+    for eid in envelope_ids:
+        e = led.envelope(eid)
+        if e is not None and e["state"] == "draining" and not any(keeps_open(j) for j in led.jobs(envelope_id=eid)):
+            led.update_envelope(eid, state="closed", closed_at=now)
 
 
 def drop_block_reservation(app: AppCtx, rid: str, why: str) -> None:
@@ -1560,6 +1626,10 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
     gone = ({jid for jid, r in t.readings.items() if r.source == "missing" and not r.live}
             if view.ok and view.live_read else set())
     end_ran_out(led, [j for j in jobs if j["envelope_id"] in env_ids], now, unlisted=gone)
+    # a block reservation last read queued that this OK reading's live listing lists no more, its envelope admitting no
+    # more (a stop released it): ended, its hold kept (RELEASED; review of #426, G1)
+    shut = {e["id"] for e in all_envs if e["state"] not in ENVELOPE_ADMITTING or float(e["deadline"]) <= now}
+    end_unlisted_blocks(led, [j for j in jobs if j["envelope_id"] in env_ids and j["envelope_id"] in shut], gone, now)
     for e in envs:
         excluded = set(json.loads(e.get("excluded") or "[]"))
         # an ended envelope's block is its reservation there, and a job the meter finds everywhere else
@@ -4504,7 +4574,10 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
         what = ("drained: it admits nothing more" if mode == "drain" else
                 "no submitted job of it to cancel; its campaign(s) were sent their abort" if camp_sent else
                 "nothing was cancelled")
-    status_ = "draining" if still or camp_left or fac_left else "down"
+    # a block reservation the meter reads that still keeps the envelope draining (`metered`, read again after the
+    # cancel's own reading): said, and never `down` while one is live (review of #426, n2)
+    metered = [r for r in (led.job(j["id"]) or j for j in metered) if keeps_open(r)] if ENV_ID.match(ident) else []
+    status_ = "draining" if still or camp_left or fac_left or metered else "down"
     listed = ", ".join(str(j.get("native_id") or f"{j['id']} (not yet submitted)") for j in still)
     again = " (abort ends them)" if mode == "drain" else " until it says down"
     tail = (f" {len(still)} job(s) can still bill: {listed} — call cancel again{again}." if still else "")
@@ -4521,11 +4594,20 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
         tail += (f" Its campaign(s) on a facility endpoint are drained — {cannot}`draining` is final there (hpc-bridge "
                  "has no channel to that scheduler): " + " ".join(r.notice or r.id for r in fac_left))
     block = _admitted_block_words(app, rows) if ident.startswith("env-") else None
+    rt = app.shapes.get("compute")
+    current = rt.block.reservation if rt is not None and block is not None else None
+    # each other live block reservation of it (one a stop released, its job still to be read ended): what settles it
+    res = "; ".join(f"its compute block's reservation {r['id']} (job {r.get('native_id')}, "
+                    f"{r.get('sched_state') or str(r.get('state')).upper()} when last read) can still bill until a "
+                    f"reading finds it ended — status('{ident}') reads it" for r in metered if r["id"] != current)
     if not still and not camp_left and not fac_left:
-        tail = (" Nothing of it can bill now." if block is None else
-                f" Its jobs can bill no more, but {block}; any later envelope counts it.")
-    elif block is not None:
-        tail += f" Beside them, {block}."
+        if block is None and not res:
+            tail = " Nothing of it can bill now."
+        else:
+            tail = (" Its jobs can bill no more, but " + "; and ".join(w for w in (
+                f"{block}; any later envelope counts it" if block is not None else None, res or None) if w) + ".")
+    elif block is not None or res:
+        tail += " Beside them, " + "; ".join(w for w in (block, res or None) if w) + "."
     left = _left(still) + [b for r in camp_left + fac_left for b in r.blocks_left]
     return CancelResult(id=ident, status=status_, mode=mode,  # type: ignore[arg-type]
                         in_flight=len(still) + sum(r.in_flight for r in camp_left + fac_left),
@@ -5750,7 +5832,10 @@ def close_admission(app: AppCtx) -> None:
                 if j.get("native_id") and j.get("metered_at"):
                     # its block's job is linked and the accounting has read it: the meter settles it — the stop's own
                     # last read, after the release (`after_stop`: `billing_jobs` reads every envelope with a live row),
-                    # and every later reading — at what the block billed (step 2 of the one spend system)
+                    # and every later reading — at what the block billed (step 2 of the one spend system); at the
+                    # latest a walltime and the grace past this stop, read or not (`released_by`)
+                    if j.get("released_at") is None:
+                        led.update_job(j["id"], released_at=_now())
                     continue
                 # never read: nothing says what its block billed, so its worst case is charged — never less
                 led.update_job(j["id"], state="done", charged=float(j.get("worst_case") or 0.0), committed=0.0,
