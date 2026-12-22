@@ -217,9 +217,10 @@ def cost_words(t: Any, unit: str) -> str:
     basis = getattr(t, "charge_basis", None)
     if charge is None or not name or name == unit:
         return ""
+    said = resources.charge_fig(float(charge))
     if (m := _CONVERTED.search(str(basis or ""))) is not None:
-        return f" (= {charge:g} {name}, the allocation's own unit: {m.group(1)})"
-    return f" (= {charge:g} {name}, as the facility's allocation listing counts it)"
+        return f" (= {said} {name}, the allocation's own unit: {m.group(1)})"
+    return f" (= {said} {name}, as the facility's allocation listing counts it)"
 
 
 def quick_partition(app: AppCtx, queue: str | None) -> str | None:

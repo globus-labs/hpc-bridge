@@ -320,7 +320,7 @@ def test_a_running_job_s_record_carries_its_one_billed_figure_and_its_basis(tmp_
     assert h["billedBasis"] == "clock" and h["billed"] == pytest.approx(2.0), h     # 1.0 read + 2.0/h × 30 min
     e = jobs.row_billed(led, led.job("job-eeeeeeeeeeee"), now)
     assert h["billed"] == pytest.approx(e.amount), (h, e)                            # the envelope's own figure
-    assert "billed 2 so far, by its own clock" in h["billing"], h["billing"]
+    assert "billed 2 node-hours so far, by its own clock" in h["billing"], h["billing"]
 
 
 def test_a_compute_block_s_metered_reservation_is_its_block_s_never_a_holder_of_its_own(tmp_path):

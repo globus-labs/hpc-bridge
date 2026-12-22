@@ -891,7 +891,12 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           ("node_gpus", "integer"),
                           # its job.sh starts a sampler on each of its nodes (#395, jobs.samples_every_node): the page
                           # says its nodes not sampled yet wait for those, not that only one node is ever sampled
-                          ("node_samplers", "integer default 0")],
+                          ("node_samplers", "integer default 0"),
+                          # the one spend system, step 1 (meter.billed's clock, the user's D4): when its current run
+                          # started on this machine's clock, by the reading that last read it running — Slurm's
+                          # elapsed, PBS's stime where the read shows its times true — and the run time that reading
+                          # charged (PBS's used walltime lags its stime by minutes)
+                          ("run_started_at", "real"), ("run_counted_s", "real")],
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
                   # last call, the job's start (stime), and where a

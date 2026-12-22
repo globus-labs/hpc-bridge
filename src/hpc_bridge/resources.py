@@ -944,6 +944,13 @@ def _plain(x: float, places: int = 2) -> str:
     return f"{x:.{places}f}".rstrip("0").rstrip(".")
 
 
+def charge_fig(x: float) -> str:
+    """A charge as the terms' words say it (the cost line: `terms.cost_words`, the block's line): rounded UP to the cent
+    (`cents_up`) and written out in full (`_plain`) — never `:g`'s six significant figures, which read 123456.12 as
+    "123456" and 2345678.5 as "2.34568e+06" (review of #426, m1)."""
+    return _plain(cents_up(x))
+
+
 def cents_up(x: float) -> float:
     """`x` rounded UP to the cent — a cost, or node-hours, as the terms say it: never under the bill (review round 1 of
     the Delta shapes: half-to-even quoted 132.81 for 132.8125). A float's own noise, under 1e-9, is not rounded up

@@ -714,7 +714,8 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
         mine = {h["handle"] for h in handles if h.get("agent_id") == agent.name and agent.name}
         nodes = [n for n in nodes if n.get("handle") in mine]
     job = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
-    bill = _bill(row, job, len(led.swarm_nodes(swarm_id)))
+    now = _now()   # one instant for its bill and its envelope's (one figure: jobs.row_billed)
+    bill = _bill(row, job, len(led.swarm_nodes(swarm_id)), now)
     billed = bill.total
     workers: dict[str, SwarmWorker] = {}
     for h in handles:
@@ -739,7 +740,7 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
     phase = {"requested": "waiting", "open": "open", "closing": "draining", "closed": "closed"}[row["state"]]
     queued = _queued_words(row, job, t, deadline)
     return BatchStatus(kind="swarm", phase=phase, swarm=sw,  # type: ignore[arg-type]
-                       envelope=jobs.envelope_info(app, env, now=_now()) if env else None, notice=(
+                       envelope=jobs.envelope_info(app, env, now=now) if env else None, notice=(
                            f"Swarm {swarm_id}: {row['state']}; {len(nodes)} node(s) shown, "
                            + _bill_words(bill, job, env)
                            + queued
@@ -770,7 +771,7 @@ class Bill(NamedTuple):
     units: float | None = None
 
 
-def _bill(row: dict[str, Any], job: dict[str, Any] | None, nodes: int) -> Bill:
+def _bill(row: dict[str, Any], job: dict[str, Any] | None, nodes: int, now: float | None = None) -> Bill:
     """What the swarm's job has billed, in node-hours: its envelope's ONE figure for it (`meter.billed`, the figure its
     envelope's `spent` counts in its unit: `jobs.row_billed`), at its nodes over its rate. Ended: its meter's reading
     — None ("not known yet", never 0) until its end is read (`_unknown_why`). Live: the larger of the meter's last
@@ -782,7 +783,7 @@ def _bill(row: dict[str, Any], job: dict[str, Any] | None, nodes: int) -> Bill:
     if job is None:
         return Bill(0.0)
     rate = float(job.get("rate") or 0.0)
-    b = meter.billed(job, _now(), start=row.get("started_at"), start_read=True)
+    b = meter.billed(job, _now() if now is None else now, start=row.get("started_at"), start_read=True)
 
     def nh(v: float | None) -> float | None:   # the job's unit at its rate, to node-hours on its nodes
         return nodes * v / rate if v is not None and rate > 0 else None

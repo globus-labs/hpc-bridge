@@ -534,9 +534,9 @@ def _hold_words(j: Mapping[str, Any], unit: str, *, ended: bool, billed: Billed 
     if billed is not None and not ended and billed.amount is not None and billed.basis != WORST_CASE:
         # while it runs: what it has billed so far beside what it holds — the figure its envelope's `spent` counts
         # (meter.billed: the scheduler's last reading, or its clock since where that says more — the user's D4)
-        so_far = (f"; billed {_num(billed.amount)} so far, by its own clock since the scheduler's accounting last read "
-                  "it (that lags)" if billed.basis == CLOCK else
-                  f"; billed {_num(billed.amount)} so far, by the scheduler's accounting")
+        so_far = (f"; billed {_num(billed.amount)} {unit} so far, by its own clock (the scheduler's accounting lags)"
+                  if billed.basis == CLOCK else
+                  f"; billed {_num(billed.amount)} {unit} so far, by the scheduler's accounting")
     else:
         so_far = ""
     if ended:

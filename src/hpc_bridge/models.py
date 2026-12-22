@@ -508,8 +508,12 @@ class JobInfo(BaseModel):
     `billed`: what it has billed, in `unit` — THE figure its envelope's `spent` counts (meter.billed; vault `Planned/One
     spend system.md` §6 step 1), never below `charged`; None when not known yet (no reading has read it: its worst case
     is held). `billed_basis`: where that figure comes from — scheduler (the accounting, as last read at `read_at`),
-    clock (it runs, and its own clock since that reading says more: the accounting lags) or worst_case (nothing read).
-    `read_at`: when the meter last read the scheduler's accounting of it (ISO UTC; None: never)."""
+    clock (it runs, and its clock — its rate × the time since the start the scheduler reported, to its walltime and
+    its hold — says more than that reading: the accounting lags) or worst_case (nothing read: `billed` None, not read
+    yet; a figure, a reservation charged its worst case at its close; 0, a refused job). `committed` stays the
+    scheduler's (its hold less `charged`); its envelope's `committed` is its hold less `spent`, so while a clock runs
+    the jobs' sum is more than the envelope's by the clocks (`EnvelopeInfo.spent_clock`). `read_at`: when the meter last
+    read the scheduler's accounting of it (ISO UTC; None: never)."""
 
     job_id: str
     native_id: str | None = None

@@ -274,6 +274,15 @@ def ticked(j: dict[str, Any]) -> bool:
     return source not in NOT_TICKED or (source == "pool_block" and bool(j.get("native_id")))
 
 
+def keeps_open(j: dict[str, Any]) -> bool:
+    """Does ledger row `j` keep its envelope from `closed` (it stays `draining`): a live row that can still bill as
+    the ledger counts it — every live job, a campaign's reservation, a swarm's job, and a compute block's reservation
+    the meter reads (`ticked`), until a reading settles it (step 2 of the one spend system: a stop's envelope had
+    read `closed` while it still held a running reservation, review of #426, F2). Never a block reservation with no
+    job linked: a stop charges it its worst case, and nothing reads it."""
+    return j.get("state") in JOB_LIVE and (j.get("source") != "pool_block" or ticked(j))
+
+
 BINDS = ("The envelope binds what hpc-bridge starts: submit_job's jobs, the compute blocks confirmed while it is open, "
          "and — counted after the fact, with NO envelope deadline applied to them — the jobs that appear while a hand "
          "sbatch/qsub it gated runs. It cannot bind a shell or code it cannot see — an sbatch inside a script, "
@@ -1249,6 +1258,13 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float,
         upd["revived_at"] = None   # the accounting read it: the bound may count from this reading again
     if r.limit_s is not None:
         upd["limit_s"] = r.limit_s
+    if r.source not in ("missing", "squeue"):
+        # read: when its current run started (this machine's clock: the reading's own time less how long the scheduler
+        # says it has run) and what the reading charged of it — meter.billed's clock counts from there; neither when
+        # it was not read running (ended, or on its way out), so no clock pairs an old start with a newer charge
+        known = r.ran_s is not None and r.counted_s is not None
+        upd["run_started_at"] = now - float(r.ran_s or 0.0) if known else None
+        upd["run_counted_s"] = r.counted_s if known else None
     if r.source != "missing" and word in ("RUNNING", "COMPLETING"):
         upd["live_seen_at"] = now   # seen running, by whichever reading: the bound counts from the latest (r1, P1b)
     if revived:   # the bound was wrong for this job: never again until the accounting reads it (r1, P1)
@@ -1570,12 +1586,14 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
                                 "unledgered_hold": hold_un}
         if view.ok:
             upd2["metered_at"] = now
-        live = [j for j in mine if j.get("state") in JOB_LIVE and j.get("source") != "pool_block"]
+        # what keeps it draining (`keeps_open`: a metered block reservation too, until a reading settles it)
+        live = [j for j in mine if keeps_open(j)]
         # `abort` at the deadline cancels only what THIS reading's live listing lists, queued or running — never by
         # number a job the scheduler lists no more: that does nothing, and the number may be another job of the user's
         # by now. With that listing unread, the envelope waits for the next reading that reads it (the maintainer's
-        # decision of 2026-12-17, the catch-up on connect being a tick nobody asked for)
-        abort = ([j for j in live if j.get("native_id") and not j.get("unheld")]
+        # decision of 2026-12-17, the catch-up on connect being a tick nobody asked for). Never a compute block's
+        # reservation: an envelope's abort ends its jobs, never the block (a stop releases it)
+        abort = ([j for j in live if j.get("native_id") and not j.get("unheld") and j.get("source") != "pool_block"]
                  if e.get("at_deadline") == "abort" else [])
         if (float(e["deadline"]) <= now and e["state"] in ENVELOPE_ADMITTING   # its deadline: admit no more
                 and not (abort and not (view.ok and view.live_read))):
@@ -1923,9 +1941,12 @@ def spent_words(info: EnvelopeInfo, e: dict[str, Any], rows: list[dict[str, Any]
         return ""
     out = (f"Spent is the scheduler's accounting, {_last_read(at, _now())}" if at is not None
            else "The scheduler's accounting has not read it yet")
-    if info.spent_clock > 0:
+    if info.spent_clock > 0 and at is not None:
         out += (f", and {fig(info.spent_clock)} {info.unit} more by its running jobs' own clocks since (the accounting "
                 "lags; the two agree once a job ends, and spent counts the larger)")
+    elif info.spent_clock > 0:   # nothing read: what is spent is clocks alone (a swarm's, from the start it read)
+        out += (f"; {fig(info.spent_clock)} {info.unit} is by its running jobs' own clocks, from the start the "
+                "scheduler reported")
     if info.spent_worst_case > 0:
         out += (f"; {fig(info.spent_worst_case)} {info.unit} of it is reservations charged their worst case at their "
                 "close (never read)")
@@ -2032,10 +2053,11 @@ def _holds_block(app: AppCtx, e: dict[str, Any]) -> bool:
     return any(j.get("source") == "pool_block" for j in _ledger(app).jobs(envelope_id=e["id"]))
 
 
-def _bills_note(info: EnvelopeInfo, *, inside: bool = False) -> str:
+def _bills_note(info: EnvelopeInfo, *, inside: bool = False, reserved: list[dict[str, Any]] | None = None) -> str:
     """What still bills: every job that can — an ended one with nothing committed is counted in `spent`, not listed
-    here (the demo of 2026-11-03 listed a CANCELLED job "+ 0"). `inside`: the envelope holds a block reservation
-    (`_holds_block`), so a session block beside it was not confirmed before it opened."""
+    here (the demo of 2026-11-03 listed a CANCELLED job "+ 0") — and, `reserved`, each compute block's reservation the
+    meter reads that is still live (`_metered_blocks`: EnvelopeInfo.jobs lists no reservation). `inside`: the envelope
+    holds a block reservation (`_holds_block`), so a session block beside it was not confirmed before it opened."""
     live = [j for j in info.jobs if (j.committed > 0 or j.state in ("RUNNING", "PENDING", "HELD", "RESERVED"))
             and j.state != "ENDED"]
     # an ended job waiting for a reading bills nothing more: it is held, as last read, until the accounting lists it
@@ -2056,7 +2078,18 @@ def _bills_note(info: EnvelopeInfo, *, inside: bool = False) -> str:
                  "admitted while it bills)" if u.unit not in (None, info.unit) else
                  f", counted {fig(u.charged)} + {fig_up(u.committed)})")
               for u in info.unledgered if u.committed > 0 or not _ended(u.state)]
+    parts += [f"{j['id']} (the compute block's reservation, its job {j.get('native_id')}, "
+              f"{j.get('sched_state') or str(j.get('state')).upper()} when last read, "
+              f"{fig(float(j.get('charged') or 0.0))} charged, up to "
+              f"{fig_up(max(0.0, job_hold(j) - float(j.get('charged') or 0.0)))} more until a reading settles it)"
+              for j in reserved or []]
     return "; ".join(parts) or "nothing"
+
+
+def _metered_blocks(app: AppCtx, e: dict[str, Any]) -> list[dict[str, Any]]:
+    """Envelope `e`'s live compute block reservations the meter reads (`keeps_open`): what still bills beside its jobs
+    (`_bills_note`)."""
+    return [j for j in _ledger(app).jobs(envelope_id=e["id"]) if j.get("source") == "pool_block" and keeps_open(j)]
 
 
 def _unledgered_note(info: EnvelopeInfo) -> str:
@@ -3580,7 +3613,8 @@ async def offer_again(app: AppCtx, e: dict[str, Any], *, need: float, basis: str
                f"(envelope={{cap: …}}, at most {fig(MAX_CAP)}), or the user closes it: cancel('{e['id']}', 'drain').")
     return e, info, (f"Envelope {e['id']} was approved in an earlier session (a server that is gone): this session "
                      f"must ask the user again before it admits anything. {left}, "
-                     f"deadline {info.deadline}; what still bills: {_bills_note(info, inside=_holds_block(app, e))}. "
+                     f"deadline {info.deadline}; what still bills: "
+                     f"{_bills_note(info, inside=_holds_block(app, e), reserved=_metered_blocks(app, e))}. "
                      f"This {what} needs {fig_up(need)} ({basis}). {yes} {nothing}")
 
 
@@ -3694,7 +3728,8 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
                                  f"{info.unit} is held and this job needs {fig_up(exc.need)} ({spec.basis}); "
                                  f"{fig_down(info.remaining)} is left, so the cap would have to be at least "
                                  f"{fig_up(exc.held + exc.need)}. What still bills: "
-                                 f"{_bills_note(info, inside=_holds_block(app, e))}. Nothing was submitted. {ask}"
+                                 f"{_bills_note(info, inside=_holds_block(app, e), reserved=_metered_blocks(app, e))}. "
+                                 f"Nothing was submitted. {ask}"
                                  + _unledgered_note(info)))
     except EnvelopeNotOwned:
         return JobStatus(phase="needs_confirmation", reason="envelope_new_session", terms=terms,
@@ -3909,7 +3944,7 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
     note = (f"{ident}: {einfo.state}; {fig(einfo.spent)} spent + {fig(einfo.committed)} committed of "
             f"{fig(einfo.cap)} {einfo.unit} ({fig_down(einfo.remaining)} left), deadline {einfo.deadline}. "
             + spent_words(einfo, e, led.jobs(envelope_id=ident)) + "What still bills: "
-            f"{_bills_note(einfo, inside=_holds_block(app, e))}."
+            f"{_bills_note(einfo, inside=_holds_block(app, e), reserved=_metered_blocks(app, e))}."
             + ("" if einfo.owned else " Another session approved it: admitting more needs the user's yes again.")
             + _unledgered_note(einfo))
     if not t.ok and (e.get("metered_at") or _has_login_shape(app)):   # (a facility endpoint's is never read)
@@ -4443,7 +4478,11 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
         _end_unlisted(led, [j for j in rows if j["id"] in {t["id"] for t in targets}], said.listed)
     still = [j for j in rows if j.get("state") in JOB_LIVE and j.get("source") not in RESERVATIONS]
     e = led.envelope(eid)
-    if e is not None and e["state"] == "draining" and not still and not camp_left and ident.startswith("env-") \
+    # a block reservation the meter reads keeps it draining until a reading settles it (`keeps_open`; the block itself
+    # bills on: a cancel ends the envelope's jobs, never the block)
+    metered = [j for j in rows if j.get("source") == "pool_block" and keeps_open(j)]
+    if e is not None and e["state"] == "draining" and not still and not metered and not camp_left \
+            and ident.startswith("env-") \
             and not led.campaigns(envelope_id=ident, states=("open", "paused", "aborting")):
         led.update_envelope(eid, state="closed", closed_at=_now())
     what = _cancel_words(said, [j for j in rows if j["id"] in {t["id"] for t in targets} and j.get("native_id")],
@@ -5716,7 +5755,9 @@ def close_admission(app: AppCtx) -> None:
                 # never read: nothing says what its block billed, so its worst case is charged — never less
                 led.update_job(j["id"], state="done", charged=float(j.get("worst_case") or 0.0), committed=0.0,
                                meter_source=meter.RESERVATION)
-            live = [j for j in jobs if j.get("state") in JOB_LIVE and j.get("source") != "pool_block"]
+            # a metered block reservation left to the meter keeps it draining until a reading settles it (`keeps_open`)
+            live = [led.job(j["id"]) or j for j in jobs]
+            live = [j for j in live if keeps_open(j)]
             if not live:
                 led.update_envelope(e["id"], state="closed", closed_at=_now(), close_reason="stop_endpoint")
             elif e["state"] in ENVELOPE_ADMITTING:

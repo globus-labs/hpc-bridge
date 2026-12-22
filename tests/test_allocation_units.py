@@ -713,3 +713,18 @@ def test_the_cost_line_is_empty_where_there_is_no_billing_to_convert_and_a_listi
     t = jobs.terms_of(aa, spec, time.time() + 3600, None)
     assert (t.max_charge, t.charge_unit) == (t.worst_case, "SU"), t
     assert cost_words(t, t.unit) == f" (= {t.worst_case:g} SU, as the facility's allocation listing counts it)"
+
+
+def test_the_cost_line_s_words_write_a_large_figure_out_in_full_never_rounded_to_six_figures():
+    """Review of #426, m1: the cost line's words wrote `:g` — 123456.12 SU read "123456", 2345678.5 read
+    "2.34568e+06". They write the figure rounded up to the cent, in full (resources.charge_fig)."""
+    from types import SimpleNamespace
+
+    from hpc_bridge.terms import cost_words
+
+    assert cost_words(SimpleNamespace(max_charge=123456.12, charge_unit="SU", charge_basis="x"), "billing units") \
+        == " (= 123456.12 SU, as the facility's allocation listing counts it)"
+    big = SimpleNamespace(max_charge=2345678.5, charge_unit="GPU-hours",
+                          charge_basis="x = 2345678500 billing units, 1000 per GPU-hour")
+    assert cost_words(big, "billing units") == (" (= 2345678.5 GPU-hours, the allocation's own unit: 2345678500 billing "
+                                                "units, 1000 per GPU-hour)")

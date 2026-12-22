@@ -85,7 +85,7 @@ def _terms_line(app: AppCtx, t: BlockTerms, *, compute_note: bool = True, lead: 
     size = resources.size_words(nodes=t.nodes, whole_node=t.whole_node, cores=t.cores_per_node,
                                 memory_gb=t.memory_gb, memory_default=t.memory_default, gpus=t.gpus_per_node,
                                 why=t.size_why)
-    charged = (f"; at most {t.max_charge:g} {t.charge_unit or 'billing units'}: {t.charge_basis}"
+    charged = (f"; at most {resources.charge_fig(t.max_charge)} {t.charge_unit or 'billing units'}: {t.charge_basis}"
                if t.max_charge is not None and t.charge_basis else "")
     if t.walltime:
         nh = t.max_node_hours
