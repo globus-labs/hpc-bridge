@@ -2716,8 +2716,8 @@ async def _facility_block(monkeypatch, clock: list[float], walltime: str):
     from hpc_bridge.profile import Profile
     from hpc_bridge.runner import CanaryResult
     from tests.fakes import MEP_UUID, FakeCatalog, fake_mep_entry
+    from tests.support.runners import _FakeRunner, _Res
     from tests.test_mep_server import _Status
-    from tests.test_server import _FakeRunner, _Res
 
     entry = fake_mep_entry(defaults={"partition": "shared", "walltime": walltime, "init_blocks": 1})
     fac = MEPFacility.from_entry(entry, client_factory=lambda: _Status("online"))

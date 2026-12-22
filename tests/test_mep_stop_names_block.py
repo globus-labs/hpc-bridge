@@ -33,8 +33,8 @@ from hpc_bridge.server import (
 )
 from hpc_bridge.warmth import _IDLE_GRACE_S, _RELEASE_BOUND_S, _last_activity
 from tests.fakes import MEP_UUID, FakeCatalog, FakeFacility, fake_mep_entry
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_mep_server import _Status
-from tests.test_server import _FakeRunner, _Res
 
 IDLE = 600
 

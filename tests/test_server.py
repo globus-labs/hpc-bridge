@@ -1,4 +1,3 @@
-import concurrent.futures
 import time
 from pathlib import Path
 
@@ -12,208 +11,28 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _shape_runtime, mcp
 from tests.fakes import FakeFacility
+from tests.support.runners import _DoneFuture, _FakeRunner, _PendingFuture, _Res, _sdk_get_task
+from tests.support.sessions import (
+    _SBATCH_REFUSED,
+    _bash,
+    _confirm_slurm,
+    _Ctx,
+    _job_answer,
+    _none,
+    _queued_app,
+    _restarted_app,
+    _scripted_login,
+    _settle_clock,
+    _skew,
+    _ssh_app,
+    _stub_scheduler,
+    _wait_for_the_ops,
+    _warm_app,
+)
 
 # The Anvil SSH entry left the registry 2026-09-04 (Anvil is its multi-user endpoint there); the SSH startup-path
 # tests below keep using the retired entry as a fixture.
 _ANVIL_SSH_SEED = Path(__file__).parent / "catalog_fixtures" / "anvil-ssh.yaml"
-
-
-def _confirm_slurm(app):
-    """Acknowledge spend for the default billed (slurm) shape, as the budget gate would — so
-    run_shell/reset tests exercise dispatch rather than tripping the deterministic spend floor."""
-    _shape_runtime(app, "compute").spend_confirmed = True
-
-
-class _Res:
-    def __init__(self, rc, out, err):
-        self.returncode = rc
-        self.stdout = out
-        self.stderr = err
-
-
-class _DoneFuture:
-    """An already-resolved future — the fast-task path: _run_shell gets the result within the
-    sync-wait and returns 'complete'."""
-
-    def __init__(self, res=None, exc=None):
-        self._res, self._exc = res, exc
-
-    def done(self):
-        return True
-
-    def add_done_callback(self, fn):
-        fn(self)
-
-    def cancelled(self):
-        return False
-
-    def exception(self, timeout=None):
-        return self._exc
-
-    def result(self, timeout=None):
-        if self._exc is not None:
-            raise self._exc
-        return self._res
-
-
-class _PendingFuture(concurrent.futures.Future):
-    """A controllable future: starts not-done so result(timeout) raises TimeoutError (so _run_shell
-    hands back a poll handle once its runner's sync-wait is over). finish()/fail()/cancel() resolve it for a later
-    poll. A concurrent.futures.Future, as the SDK's is: the server waits on it with asyncio.wrap_future."""
-
-    def __init__(self):
-        super().__init__()
-        self._res = None
-        self._exc = None
-        self._done = False
-        self._cancelled = False
-        self._callbacks = []
-
-    def done(self):
-        return self._done or self._cancelled
-
-    def add_done_callback(self, fn):
-        if self.done():
-            fn(self)
-        else:
-            self._callbacks.append(fn)
-
-    def _resolved(self):
-        for fn in self._callbacks:
-            fn(self)
-        self._callbacks = []
-
-    def cancelled(self):
-        return self._cancelled
-
-    def exception(self, timeout=None):
-        if not self.done():
-            raise TimeoutError()
-        return None if self._cancelled else self._exc
-
-    def result(self, timeout=None):
-        if self._cancelled:
-            from concurrent.futures import CancelledError
-
-            raise CancelledError()
-        if not self._done:
-            raise TimeoutError()
-        if self._exc is not None:
-            raise self._exc
-        return self._res
-
-    def finish(self, res):
-        self._res, self._done = res, True
-        self._resolved()
-
-    def fail(self, exc):
-        self._exc, self._done = exc, True
-        self._resolved()
-
-    def cancel(self):
-        self._cancelled = True
-        self._resolved()
-
-
-class _FakeRunner:
-    check_prefix = "check"  # its checks' task ids: check-1, check-2, … (a test with several runners may set its own)
-
-    def __init__(
-        self, endpoint_id, res, *, canary_result=None, walltime=1780.0, timeout=0.05, pending=False
-    ):
-        self.endpoint_id = endpoint_id
-        self._res = res
-        self.walltime = walltime  # the per-task ceiling _run_shell records on a poll handle
-        # the client sync-wait _run_shell blocks for before handing a handle (a real wait: short, for a pending task)
-        self.timeout = timeout
-        self.pending = pending  # True -> submit() returns a not-done future (long task -> poll handle)
-        # default: a live worker (so existing warm-path tests stay warm); pass a not-ok
-        # canary_result to simulate the cold-start gap (manager up, no worker yet).
-        self._canary = canary_result or CanaryResult(
-            ok=True, worker_host="a070", worker_python="3.11.7", worker_dill="0.3.9"
-        )
-        self.closed = False
-        self.commands = []
-        self.futures = []
-        self.canaries = 0
-        # the checks this runner "sent" (as GlobusRunner.sent_checks): a canary that timed out stays queued on the
-        # endpoint (one at a time, reused while pending, as the real runner does); an answer resolves it, a failure
-        # fails it. `lookup` (task id -> {"pending", "status"}) stands in for the SDK client's get_task; None: unset.
-        self.checks = []
-        self.lookup = None
-
-    def submit(self, command):
-        self.commands.append(command)
-        fut = _PendingFuture() if self.pending else _DoneFuture(self._res)
-        self.futures.append(fut)
-        return fut
-
-    async def run(self, command):
-        self.commands.append(command)
-        return self._res
-
-    def pending_check(self):
-        """The check still out (as GlobusRunner.pending_check): the last one sent, not resolved."""
-        return self.checks[-1] if self.checks and not self.checks[-1].done() else None
-
-    def holds_check(self, check):
-        """`check` is the last one sent and its answer unread (as GlobusRunner.holds_check)."""
-        return bool(self.checks) and self.checks[-1] is check and id(check) not in self.__dict__.get("read", set())
-
-    def read_check(self, check):
-        """A wait's look (as GlobusRunner.read_check): the landed `check`'s answer, read once — None when it has not
-        landed, is not the last one sent, or another call read it already (`canary` hands a landed check back once)."""
-        read = self.__dict__.setdefault("read", set())
-        if not (self.checks and self.checks[-1] is check and check.done()) or id(check) in read:
-            return None
-        read.add(id(check))
-        self.reads = getattr(self, "reads", 0) + 1
-        return self._canary
-
-    async def canary(self, timeout=8.0):
-        self.canaries += 1
-        c = self._canary
-        live = self.checks[-1] if self.checks and not self.checks[-1].done() else None
-        if live is None and self.checks and self.checks[-1].done():
-            self.__dict__.setdefault("read", set()).add(id(self.checks[-1]))   # a landed check, handed back once
-        if not c.ok and live is None:  # a check that does not answer is a task sent: queued (timeout), or failed
-            live = _PendingFuture()
-            live.task_id = f"{self.check_prefix}-{len(self.checks) + 1}"
-            self.checks.append(live)
-        if live is not None and c.ok:
-            live.finish(_Res(0, "HPCB_CANARY", ""))  # a worker answered the check still queued
-        elif live is not None and c.error != "timeout":
-            live.fail(TaskExecutionFailed(c.error or "failed", "0"))  # the endpoint's verdict, as the SDK delivers it
-        return c
-
-    def _service(self, tid):
-        """The web service's view of one of this runner's tasks, as SDK 4.18's `Client.get_task` returns it: pending
-        while its future is (or failed on the client's side alone), RAISING TaskExecutionFailed once the endpoint failed
-        it, a success once it ran."""
-        fut = next((f for f in [*self.checks, *self.futures] if getattr(f, "task_id", None) == tid), None)
-        if fut is None or not fut.done() or fut.cancelled():
-            return {"pending": True, "status": "waiting-for-nodes"}
-        exc = fut.exception()
-        if isinstance(exc, TaskExecutionFailed):
-            raise exc
-        if exc is not None:
-            return {"pending": True, "status": "running"}
-        return {"pending": False, "status": "success", "task_id": tid, "result": fut.result()}
-
-    def task_client(self):
-        """The SDK Client stand-in: `get_task` late-bound (a test may change what the service answers after a retire, as
-        with the real client) — `lookup` when a test sets one, else `_service`."""
-        from types import SimpleNamespace
-
-        return SimpleNamespace(get_task=lambda tid: (self.lookup or self._service)(tid))
-
-    def sent_checks(self):
-        client = self.task_client()
-        return [(f, client, 0.0) for f in self.checks
-                if not (f.done() and not f.cancelled() and f.exception() is None)]
-
-    def close(self):
-        self.closed = True
 
 
 async def test_ensure_endpoint_up_reports_up_when_warm():
@@ -427,23 +246,6 @@ async def test_run_shell_warm_returns_complete_outcome():
     assert out.phase == "complete"
     assert out.exit_code == 0 and out.stdout == "hi\n"
     assert out.block_state == "warm"
-
-
-class _Ctx:  # the slice of an MCP Context a tool wrapper reads
-    def __init__(self, app):
-        self.request_context = type("_Req", (), {"lifespan_context": app})()
-
-    async def report_progress(self, *a, **k):
-        pass
-
-
-def _warm_app(stdout, stderr="", rc=0):
-    f = FakeFacility()
-    f.workers = 1
-    app = AppCtx(facility=f, profile=Profile())
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(rc, stdout, stderr))
-    _confirm_slurm(app)
-    return app
 
 
 async def test_run_shell_tool_hands_the_agent_the_marked_end_and_keeps_the_internal_result_whole():
@@ -820,72 +622,9 @@ async def test_stop_retries_cold_channel_then_confirms(monkeypatch):
 # 2026-10-16 (queued_check_relaunch): on main a stop answered `down` "released 4" while our check was still queued, and
 # the endpoint submitted job 5 for it 53 s later. Now a stop answers `down` only once every check of ours has resolved.
 
-_SBATCH_REFUSED = ("Failed to start block 1: Cannot launch job parsl.slurm.1: Could not read job ID from submit command "
-                   "standard output; recode=1, stderr='sbatch: error: Batch job submission failed: Invalid account or "
-                   "account/partition combination specified'")
-
-
-def _scripted_login(monkeypatch, releases=(), probes=()):
-    """Script the login channel the release and the pilot probe ride (server._run_shell): each release attempt answers
-    the next of `releases` (its stdout; None: a cold channel; when they run out, `released none`), each pilot probe the
-    next of `probes` (its stdout; None: unreadable; when they run out, nothing listed). Returns the log of calls."""
-    from hpc_bridge import server
-    from hpc_bridge.models import ShellOutcome
-
-    releases, probes, log = list(releases), list(probes), []
-
-    async def run(a, command, session_id="default", shape="compute"):
-        kind = "probe" if "HPCB_ERR" in command else "release"
-        log.append((kind, command))
-        queue = probes if kind == "probe" else releases
-        out = queue.pop(0) if queue else ("released none\n" if kind == "release" else "")
-        if out is None:
-            return ShellOutcome(phase="cold_start", block_state="cold", notice="allocating nodes…")
-        return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
-
-    monkeypatch.setattr(server, "_run_shell", run)
-    return log
-
 
 def _kinds(log):
     return [k for k, _ in log]
-
-
-class _PbsFacility(FakeFacility):
-    def __init__(self):
-        from types import SimpleNamespace
-
-        super().__init__()
-        self.profile = SimpleNamespace(scheduler="pbs")
-
-
-def _ssh_app(pbs=False):
-    f = _PbsFacility() if pbs else FakeFacility()
-    f.workers = 1
-    return AppCtx(facility=f, profile=Profile())
-
-
-def _job_answer(job):
-    return CanaryResult(ok=True, worker_host="b002", worker_python="3.11.7", worker_dill="0.3.9", worker_job=job)
-
-
-def _skew(monkeypatch):
-    """time.monotonic, shifted by skew[0] seconds — to let time pass between calls."""
-    real, skew = time.monotonic, [0.0]
-    monkeypatch.setattr(time, "monotonic", lambda: real() + skew[0])
-    return skew
-
-
-def _queued_app(monkeypatch, *, pbs=False, fresh=False):
-    """An SSH endpoint whose confirmed block never came up: its check (canary) timed out, so it is still queued on the
-    compute user endpoint — task "check-1" (the fake runner's). `fresh`: the endpoint's template gives each block
-    request its own user endpoint (this plugin's), so a stop waits for that check to be given up."""
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app(pbs)
-    app.facility.fresh_ueps = fresh
-    runner = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="timeout"))
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
-    return app, runner
 
 
 async def _dead_pilot_app(monkeypatch, *, pbs=False, fresh=False):
@@ -897,16 +636,6 @@ async def _dead_pilot_app(monkeypatch, *, pbs=False, fresh=False):
     res = await _ensure_endpoint_up(app, confirm_spend=True)
     assert res.status == "provisioning" and "already FINISHED (exit status 42)" in res.notice
     return app, runner
-
-
-def _settle_clock(monkeypatch, skew):
-    """The stop's settle loop sleeps on this: advance the fake clock instead of waiting."""
-    from hpc_bridge import server
-
-    async def sleep(s):
-        skew[0] += s
-
-    monkeypatch.setattr(server, "_sleep", sleep, raising=False)
 
 
 async def test_a_stop_that_cancelled_the_pilot_of_a_check_still_queued_is_not_down(monkeypatch):
@@ -1284,10 +1013,6 @@ async def test_a_reconnect_to_the_same_endpoint_keeps_our_queued_check(monkeypat
     _scripted_login(monkeypatch)
     stop = await _stop_endpoint(app)
     assert stop.status == "draining" and "Pilot 12.pbsserver FINISHED (exit status 42)" in stop.notice
-
-
-async def _none():
-    return None
 
 
 async def test_a_teardown_stopped_at_its_code_gate_keeps_our_check_and_a_finished_one_drops_it(monkeypatch):
@@ -1752,15 +1477,6 @@ async def test_a_facility_endpoint_never_gets_a_block_number(monkeypatch):
 # by bad state, by a REJECTED submission, by a dead first pilot); it returns {"pending": False, "status": "success", …}
 # for one that ran, and {"pending": True, "status": <state>} otherwise (sdk/client.py:_update_task_table).
 
-def _sdk_get_task(failed_ids=(), ok_ids=(), always_failed=False):
-    def get_task(tid):
-        if always_failed or tid in failed_ids:
-            raise TaskExecutionFailed("parsl.executors.errors.BadStateException: Executor is in bad state", "1")
-        if tid in ok_ids:
-            return {"pending": False, "status": "success", "task_id": tid, "result": object()}
-        return {"pending": True, "status": "waiting-for-nodes"}
-    return get_task
-
 
 @pytest.mark.parametrize("local", ["the service's verdict", "a client-side failure"])
 async def test_a_rejected_submission_stop_is_down_with_the_sdks_own_get_task(monkeypatch, local):
@@ -2205,18 +1921,6 @@ async def test_a_client_cancel_mid_wait_leaves_the_shape_and_checks_for_the_next
 
 
 # --- review round 2 of bfa4457: lookups that outlive their round, a record shared by processes, fail closed --------
-
-def _restarted_app(monkeypatch, eid, client):
-    """A server just restarted onto endpoint `eid` (no runner of its own yet): its login runner's client is `client`."""
-    from hpc_bridge.context import ShapeRuntime
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app()
-    app.state = EndpointState(endpoint_id=eid)
-    login = _FakeRunner(eid, _Res(0, "", ""))
-    login.task_client = lambda: client
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, runner=login)
-    return app
 
 
 async def test_a_lookup_round_that_runs_out_of_time_keeps_what_it_read_and_never_asks_it_again(monkeypatch):
@@ -2985,34 +2689,6 @@ def test_release_cmd_slurm_uses_squeue_and_scancel():
     assert "squeue" in cmd and "scancel" in cmd and "uep.abc-123" in cmd
 
 
-def _stub_scheduler(tmp_path, **cmds):
-    """A PATH whose scheduler commands are stand-ins: each name maps to (stdout, exit code); `date` answers `+%s` with
-    1000000 and `-d '<qstat time>' +%s` like GNU date (macOS's cannot). Returns an env for `bash -c`."""
-    import os
-    import sys
-
-    d = tmp_path / "bin"
-    d.mkdir(parents=True, exist_ok=True)
-    for name, (out, rc) in cmds.items():
-        (d / name).write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({out!r})\n"
-                              f"open({str(tmp_path / 'calls')!r}, 'a').write({name!r} + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n"
-                              f"sys.exit({rc})\n")
-    (d / "date").write_text(f"#!{sys.executable}\nimport sys, datetime\na = sys.argv[1:]\n"
-                            "if '-d' in a:\n"
-                            "    t = datetime.datetime.strptime(a[a.index('-d') + 1], '%a %b %d %H:%M:%S %Y')\n"
-                            "    print(int(t.replace(tzinfo=datetime.timezone.utc).timestamp()))\n"
-                            "else:\n    print(1000000)\n")
-    for f in d.iterdir():
-        f.chmod(0o755)
-    return {**os.environ, "PATH": f"{d}:/usr/bin:/bin", "USER": "u", "HOME": str(tmp_path)}
-
-
-def _bash(cmd, env):
-    import subprocess
-
-    return subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=30).stdout
-
-
 @pytest.mark.parametrize("scheduler,query,cancel", [("slurm", "squeue", "scancel"), ("pbs", "qstat", "qdel")])
 def test_the_release_says_a_failed_scheduler_command_never_released_none(tmp_path, scheduler, query, cancel):
     # `squeue … 2>/dev/null | …` turned an unreachable scheduler into an empty listing, i.e. "released none": a
@@ -3242,14 +2918,6 @@ async def test_teardown_on_a_one_time_code_facility_asks_for_the_code_before_any
     monkeypatch.setattr(connect, "_master_alive", lambda t: True)
     res = await _teardown_endpoint(app)
     assert torn == ["eid-1"] and res.status == "down" and app.state.endpoint_id is None
-
-
-def _wait_for_the_ops(monkeypatch) -> None:
-    """The next teardown_endpoint call waits for the ops' own end: the seam is unset, so the 60 s default is only a
-    ceiling. A call that must see the finish never gets 0.05 s: after `release` the task still writes the record on
-    its thread, which a slow runner took past that wait (`tearing_down` where `down` was due: CI, 2026-11-11). The
-    calls before `release` keep 0.05 s — the ops are held, so they cannot finish whatever the machine's speed."""
-    monkeypatch.delenv("HPC_BRIDGE_TEARDOWN_WAIT_S")
 
 
 async def test_teardown_hands_back_tearing_down_when_the_login_node_ops_outlive_the_wait(monkeypatch):

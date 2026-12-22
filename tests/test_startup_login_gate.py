@@ -156,7 +156,7 @@ async def test_a_pasted_code_says_to_make_the_call_that_asked_again(monkeypatch)
 def _fake_session(flow):
     """A bound facility whose endpoint answers (no SDK behind it), with `flow` as its Globus login."""
     from tests.fakes import FakeFacility
-    from tests.test_server import _FakeRunner, _Res
+    from tests.support.runners import _FakeRunner, _Res
 
     fac = FakeFacility()
     fac.workers = 1
@@ -182,7 +182,7 @@ def _lands(monkeypatch):
 
 
 async def test_a_login_that_lands_while_the_call_waits_carries_on_and_names_the_identity(sdk_login, monkeypatch):
-    from tests.test_server import _FakeRunner, _Res
+    from tests.support.runners import _FakeRunner, _Res
 
     app = _fake_session(_lands(monkeypatch))
     rt = warmth._shape_runtime(app, "login")

@@ -216,8 +216,8 @@ async def test_r2_a_row_whose_pipes_could_not_be_made_goes_back_and_the_batch_pa
     import base64
 
     from hpc_bridge import batch
+    from tests.support.runners import _Res
     from tests.test_batch_sizing_r2 import _app_with, _measure, _run
-    from tests.test_server import _Res
 
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=12, cores=1, memory_gb=0.5)
@@ -322,7 +322,7 @@ async def test_c2_a_late_result_never_overstates_the_blocks_remaining_walltime()
     """Probe e3: a result 850 s old said remaining_s=900 (measured when its row ENDED). The block has ~50 s left, under
     task_walltime_s 60 + the 30 s margin: the gate must not believe 900 s, and admits nothing."""
     from hpc_bridge import batch
-    from tests.test_server import _Res
+    from tests.support.runners import _Res
 
     app, _rt, runner = await _batch_app(workers=2)          # capacity 1: one row at a time
     out = await _start(app, n=3, walltime=60.0)
@@ -342,7 +342,7 @@ async def test_c2_a_fresh_result_still_admits_and_a_worker_clock_ahead_adds_no_t
     """The rule never understates a fresh result, and a worker clock ahead of ours (`ended` in our future) is read as
     now — never as extra walltime."""
     from hpc_bridge import batch
-    from tests.test_server import _Res
+    from tests.support.runners import _Res
 
     app, _rt, runner = await _batch_app(workers=2)
     out = await _start(app, n=3, walltime=60.0)

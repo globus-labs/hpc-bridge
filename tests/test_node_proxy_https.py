@@ -23,8 +23,8 @@ from hpc_bridge.catalog.entry import CatalogEntry, Compute
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import FacilityDetails, validate_node_proxy
 from tests import test_restart_block_record as rb
+from tests.support.sessions import _scripted_login
 from tests.test_failed_details import GOOD, HOST, World, _app
-from tests.test_server import _scripted_login
 
 PROXY = "https://proxy.example.invalid:3128"
 ROOT = Path(__file__).resolve().parents[1]

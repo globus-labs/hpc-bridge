@@ -28,9 +28,9 @@ from hpc_bridge import config, server, swarm
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Owner
 from hpc_bridge.models import ShellOutcome
+from tests.support.sessions import _Ctx
 from tests.test_batch_phase2a import _confirmed, _new_session, world  # noqa: F401 - `world` is a fixture
 from tests.test_restart_block_record import _connect, _server, _Slurm
-from tests.test_server import _Ctx
 
 REPL = {"ensure_endpoint_up", "authenticate", "complete_login", "complete_preauth", "list_facilities",
         "connect_facility", "stop_endpoint", "teardown_endpoint", "login_shell", "run_shell", "poll_task",

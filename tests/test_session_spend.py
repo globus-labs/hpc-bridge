@@ -39,7 +39,8 @@ from hpc_bridge.server import (
     _teardown_endpoint,
 )
 from tests.fakes import FakeFacility
-from tests.test_server import _Ctx, _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _Ctx
 
 
 def _app(runner=None, *, factor: float | None = None, billed: float = 0.0, **facility) -> AppCtx:

@@ -36,6 +36,8 @@ from hpc_bridge.models import ShellOutcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, ShapeRuntime, _ensure_endpoint_up, _reset_session, _run_shell, _stop_endpoint
 from hpc_bridge.state import SentCheckStore
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _settle_clock, _skew
 from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse fixture its cells need)
     _LIKELY,
     _QUOTED,
@@ -44,7 +46,6 @@ from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse 
     _short_gap,
     _stub_path,
 )
-from tests.test_server import _FakeRunner, _Res, _settle_clock, _skew
 from tests.test_uep_evidence import (
     REJECTED,
     _fixture,
@@ -386,7 +387,7 @@ def test_a_time_on_the_record_is_a_finite_number_or_unknown_and_reading_it_never
 def _restarted_on(monkeypatch, row: dict, client=None):
     """A server restarted onto endpoint "fake-eid" of this plugin (fresh user endpoints), whose record holds `row` alone
     (with the fields a row carries); `client`: what the service answers a lookup with."""
-    from tests.test_server import _restarted_app, _scripted_login
+    from tests.support.sessions import _restarted_app, _scripted_login
 
     _settle_clock(monkeypatch, _skew(monkeypatch))
     full = {"partition": None, "account": None, "what": "check", "ceiling_at": None, "block": 7, "taken_at": None,

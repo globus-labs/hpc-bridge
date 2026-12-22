@@ -20,7 +20,8 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _shape_runtime
 from tests.fakes import FakeFacility
-from tests.test_server import _Ctx, _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _Ctx
 
 _UP = CanaryResult(ok=True, worker_host="a070", worker_python="3.11.7", worker_dill="0.3.9")
 _COLD = CanaryResult(ok=False, error="timeout")

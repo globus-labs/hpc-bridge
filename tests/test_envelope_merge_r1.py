@@ -21,8 +21,8 @@ import pytest
 
 from hpc_bridge.models import PartitionShape
 from tests.fake_sched import FakeSched
+from tests.support.runners import _Res
 from tests.test_batch_phase2a import _app, _confirmed, _hand_script, _submit
-from tests.test_server import _Res
 from tests.test_sweep_20261102 import _internal_command_still_running
 
 _BASH = shutil.which("bash")

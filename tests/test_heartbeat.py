@@ -137,7 +137,7 @@ async def test_a_state_with_nothing_to_say_or_that_fails_is_the_plain_words(stat
 
 
 def _warm(shape="compute"):
-    from tests.test_server import _warm_app
+    from tests.support.sessions import _warm_app
 
     app = _warm_app("ok")
     app.state.endpoint_id = "eid"

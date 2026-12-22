@@ -299,10 +299,10 @@ def _sim_block(tmp_path, monkeypatch, *, fail_run_shell: bool = False, small: bo
     from hpc_bridge.facility.remote import SlurmFacility
     from hpc_bridge.models import PartitionShape, ShellOutcome
     from hpc_bridge.profile import Profile
+    from tests.support.runners import _FakeRunner, _Res
     from tests.swarm_world import FakeClock, FakeExchange
     from tests.test_resource_requests import _Sized
     from tests.test_restart_block_record import _answer
-    from tests.test_server import _FakeRunner, _Res
     from tests.test_stewards_blocks import _Steward
 
     mod = _module()
@@ -602,9 +602,9 @@ async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_
     import json
 
     from hpc_bridge import pool, stewards
+    from tests.support.runners import _DoneFuture, _Res
     from tests.swarm_world import FakeClock, FakeExchange
     from tests.test_facility_cores import ANVIL_SCHEMA, ANVIL_TEMPLATE
-    from tests.test_server import _DoneFuture, _Res
     from tests.test_stewards_blocks import _Steward
     from tests.test_stewards_mep import _mep
 

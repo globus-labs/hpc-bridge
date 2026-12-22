@@ -21,9 +21,9 @@ import pytest
 
 from hpc_bridge import row_engine
 from hpc_bridge.ledger import HOLDING
+from tests.support.runners import _Res
 from tests.test_batch_phase1 import _add, _batch_app, _ledger, _ok_report, _owner, _start
 from tests.test_batch_phase2a import _BASH, _confirmed, _hand_script, _submit, world
-from tests.test_server import _Res
 
 _FIXTURES = (world,)   # a pytest fixture, used by name as a test parameter below
 pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]

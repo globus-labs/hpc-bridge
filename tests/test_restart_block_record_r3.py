@@ -27,10 +27,10 @@ from hpc_bridge.models import EndpointStatus, JobInfo
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
 from tests.fakes import fake_mep_entry
+from tests.support.sessions import _scripted_login
 from tests.test_mep_server import _Status
 from tests.test_restart_block_record import EID, _listing, _open, _server, _session_1, _Slurm
 from tests.test_restart_block_record_r2 import _Counted, _pinned, _set
-from tests.test_server import _scripted_login
 
 # --- A. the record of the endpoint a bring-up learnt is read before its block --------------------------------------
 

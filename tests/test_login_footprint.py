@@ -30,7 +30,7 @@ from hpc_bridge.models import BatchStatus, EndpointStatus, LoginFootprint
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fakes import FakeFacility
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the login node is a POSIX shell")
 
@@ -169,7 +169,7 @@ class _Login(_FakeRunner):
 
     def submit(self, command):
         self.commands.append(command)
-        from tests.test_server import _DoneFuture
+        from tests.support.runners import _DoneFuture
         read = footprint.FOOTPRINT_MARK in _decoded(command)
         out = ("garbage\n" if getattr(self, "fail_reads", False) else _LINE) if read else "ok\n"
         fut = _DoneFuture(_Res(0, out, ""))
@@ -318,7 +318,7 @@ async def test_the_stop_tool_says_what_it_leaves_and_keeps_to_its_budget(monkeyp
     # review round 1, T3/F2 — through the real stop_endpoint tool: a down stop carries a fresh read ("Left on the
     # login node: …"); with its 280 s budget spent, no read goes out (what is held, or "not read just now")
     from hpc_bridge import scheduler_ops
-    from tests.test_server import _Ctx
+    from tests.support.sessions import _Ctx
 
     async def release(a, eid, *rest, **kw):
         return True, "released 1 block"
@@ -343,7 +343,7 @@ async def test_a_held_read_says_its_age_and_is_never_what_a_stop_left(monkeypatc
     # fresh read did not come back was said as what the stop left. Now the words carry the read's age, and a stop counts
     # only a read made during it
     from hpc_bridge import scheduler_ops
-    from tests.test_server import _Ctx
+    from tests.support.sessions import _Ctx
 
     async def release(a, eid, *rest, **kw):
         return True, "released 1 block"

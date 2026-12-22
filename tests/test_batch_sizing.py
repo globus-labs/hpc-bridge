@@ -56,8 +56,8 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _shape_runtime
 from tests.fakes import FakeFacility
+from tests.support.runners import _Res
 from tests.test_batch_phase1 import _BatchRunner, _owner, _row_of
-from tests.test_server import _Res
 
 _BASH = shutil.which("bash")
 _PY3 = shutil.which("python3")

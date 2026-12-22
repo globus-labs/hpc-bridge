@@ -25,7 +25,7 @@ from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fakes import MEP_UUID, FakeCatalog
-from tests.test_server import _DoneFuture, _FakeRunner, _PendingFuture
+from tests.support.runners import _DoneFuture, _FakeRunner, _PendingFuture
 
 _BASH = shutil.which("bash")
 

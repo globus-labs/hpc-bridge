@@ -36,7 +36,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _shape_runtime
 from tests.fakes import FakeFacility
-from tests.test_server import _FakeRunner, _PendingFuture, _Res
+from tests.support.runners import _FakeRunner, _PendingFuture, _Res
 
 _BASH = shutil.which("bash")
 

@@ -26,8 +26,8 @@ import time
 
 import pytest
 
+from tests.support.runners import _PendingFuture
 from tests.swarm_world import pbs_world, swarm_job
-from tests.test_server import _PendingFuture
 from tests.test_swarm_laydown import INSTALL, _installs
 from tests.test_swarm_phase2 import COORD, W1, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import _as, _ask, _assign, _on, _running

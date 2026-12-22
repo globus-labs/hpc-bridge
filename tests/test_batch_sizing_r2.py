@@ -17,6 +17,7 @@ import time
 import pytest
 
 from hpc_bridge import row_engine
+from tests.support.runners import _Res
 from tests.test_batch_phase1 import _login_fake, _owner, _row_of
 from tests.test_batch_sizing import (
     _app_with,
@@ -34,7 +35,6 @@ from tests.test_batch_sizing import (
     _yes,
 )
 from tests.test_batch_sizing_r1 import _ensure
-from tests.test_server import _Res
 
 _BASH = shutil.which("bash")
 _PY3 = shutil.which("python3")

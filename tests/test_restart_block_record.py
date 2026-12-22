@@ -33,8 +33,9 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint, _teardown_endpoint
 from tests.fakes import MEP_UUID, FakeCatalog, FakeFacility, fake_mep_entry
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _SBATCH_REFUSED, _bash, _none, _scripted_login, _stub_scheduler
 from tests.test_mep_server import _Status
-from tests.test_server import _SBATCH_REFUSED, _bash, _FakeRunner, _none, _Res, _scripted_login, _stub_scheduler
 
 EID = "fake-eid"
 UEP = "aaaaaaaa-0000-0000-0000-00000000000a"

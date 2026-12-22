@@ -71,7 +71,7 @@ from tests.support.facility_world import (
     _Runner,
     _Runners,
 )
-from tests.test_server import _PendingFuture, _Res
+from tests.support.runners import _PendingFuture, _Res
 
 _BASH = shutil.which("bash")
 _FLOCK = shutil.which("flock")

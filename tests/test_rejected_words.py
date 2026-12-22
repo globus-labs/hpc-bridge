@@ -35,7 +35,8 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult, _failed_canary, cut_tail, submit_answer
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _stop_endpoint
 from tests.fakes import fake_mep_entry
-from tests.test_server import _FakeRunner, _Res, _settle_clock, _skew
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _settle_clock, _skew
 from tests.test_uep_evidence import REJECTED, _lost_check_app, _put_cell, _run, _two_minutes_ago, _UuidFacility
 
 needs_posix_shell = pytest.mark.skipif(sys.platform == "win32", reason="the login node's shell: sh, awk")

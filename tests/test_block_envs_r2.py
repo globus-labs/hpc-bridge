@@ -29,6 +29,7 @@ import pytest
 
 from hpc_bridge import row_engine, server
 from tests import test_block_envs as tbe
+from tests.support.runners import _PendingFuture, _Res
 from tests.test_block_envs import (
     _BASH,
     ARCH,
@@ -46,7 +47,6 @@ from tests.test_block_envs import (
     _wrap_run,
     _writable,
 )
-from tests.test_server import _PendingFuture, _Res
 
 pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
 

@@ -16,6 +16,7 @@ from hpc_bridge import batch, server
 from hpc_bridge.runner import CanaryResult, _failed_canary
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
 from tests.fakes import MEP_UUID
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_batch_phase1 import _batch_app, _ok_report, _start
 from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse fixture its cells need)
     RECEIPT,
@@ -23,7 +24,6 @@ from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse 
     _short_gap,
 )
 from tests.test_restart_block_record import EID, _answer, _connect, _listing, _mep_server, _open, _server, _Slurm
-from tests.test_server import _FakeRunner, _Res
 
 _MAYBE = "may have queued a job"
 

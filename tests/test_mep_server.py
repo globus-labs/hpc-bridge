@@ -7,7 +7,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _stop_endpoint, _teardown_endpoint
 from tests.fakes import MEP_UUID, FakeCatalog, FakeFacility, fake_mep_entry
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 # The admin-verified globus1 UEC (+ the entry's pinned interface/worker_init): what the compute
 # shape must submit, and NOTHING login-shaped may ever be submitted.

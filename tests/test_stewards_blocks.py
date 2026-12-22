@@ -44,10 +44,10 @@ from hpc_bridge.ledger import Ledger
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint, _teardown_endpoint
 from hpc_bridge.shapes import shape_config
+from tests.support.sessions import _none, _scripted_login
 from tests.swarm_world import FakeClock, FakeExchange, FakeSteward
 from tests.test_remote_facility import _pbs_profile, _profile, _render
 from tests.test_restart_block_record import EID, _connect, _listing, _server, _Slurm
-from tests.test_server import _none, _scripted_login
 
 BASH = shutil.which("bash")
 MAILBOX = "0b5c3b8e-6a3e-4c55-9d0e-2f6d9a1c7e11"

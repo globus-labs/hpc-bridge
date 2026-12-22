@@ -264,7 +264,7 @@ async def test_connect_gates_on_login_before_any_ssh(monkeypatch):
 
 async def test_connect_proceeds_when_logged_in_and_when_ungated(monkeypatch):
     from hpc_bridge import server
-    from tests.test_server import _FakeRunner, _Res
+    from tests.support.runners import _FakeRunner, _Res
 
     for flow in (_StubFlow(required=False), None):
         f = FakeFacility()

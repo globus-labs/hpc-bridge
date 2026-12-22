@@ -17,7 +17,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult, GlobusRunner
 from hpc_bridge.server import AppCtx, _authenticate, _ensure_endpoint_up, _run_shell, _shape_runtime
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 TOKEN_URL = "https://auth.globus.org/v2/oauth2/token"
 DEAD = LOGIN_EXPIRED.removeprefix("the ")  # what every notice names, mid-sentence or at its start

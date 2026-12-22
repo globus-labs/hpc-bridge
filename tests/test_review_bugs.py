@@ -28,7 +28,7 @@ from hpc_bridge.server import (
     _task_ceiling_s,
 )
 from tests.fakes import FakeFacility, fake_entry, fake_mep_entry
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agentic" / "harness"))
 

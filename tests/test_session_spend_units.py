@@ -27,9 +27,10 @@ from hpc_bridge.context import AppCtx, ShapeRuntime
 from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeFacility
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _Ctx
 from tests.test_batch_phase2a import world  # noqa: F401  (a fixture: the envelope ceiling's world)
 from tests.test_mep_stop_names_block import _age, _reconnect, _warm
-from tests.test_server import _Ctx, _FakeRunner, _Res
 from tests.test_session_spend import _EARLY, _app, _filled_read, _read_at_the_boundary, _same
 
 

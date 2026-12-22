@@ -37,8 +37,8 @@ from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, _poll_task, _run_shell, _shape_runtime
 from tests.fakes import FakeFacility
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_cancel_stop_honesty import _BlockingRunner, _Ctx, _until
-from tests.test_server import _FakeRunner, _Res
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the login node is a POSIX shell")
 

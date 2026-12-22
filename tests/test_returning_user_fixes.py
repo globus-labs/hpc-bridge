@@ -21,7 +21,7 @@ from hpc_bridge.runner import CanaryResult, broken_endpoint_env
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
 from hpc_bridge.state import FacilityStore
 from tests.fakes import FakeFacility
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 NAME = "hpc-bridge-fake-1793372043-16534"
 EID = "85f323be-159c-4e62-a40a-aa74681fb602"
@@ -423,7 +423,7 @@ async def test_a_repair_waits_while_work_runs_on_the_endpoint_it_would_restart()
 async def test_conflicts_while_a_repaired_endpoint_starts_its_user_endpoints_are_not_a_streak():
     # c08 live (2026-10-31): right after the repair, the service answered RESOURCE_CONFLICT while the user endpoints
     # started again — counted with one from before the repair, three read "NO LONGER transient" and the block went down
-    from tests.test_server import _FakeRunner, _Res
+    from tests.support.runners import _FakeRunner, _Res
     busy = CanaryResult(ok=False, error="ComputeAPIError[RESOURCE_CONFLICT]: Endpoint x is already in use: possibly due "
                                         "to concurrent requests -- please try again")
     fac = _VenvGoneFacility()
@@ -480,7 +480,7 @@ async def test_a_cancelled_call_does_not_leave_the_repair_half_done():
 async def test_a_repair_whose_note_meets_a_refused_block_is_still_said():
     # review round 1: the note was marked said before the `down` answers (a refused submit, no account, an expired
     # login, the conflict limit) that then dropped it — the repair went unsaid
-    from tests.test_server import _FakeRunner, _Res
+    from tests.support.runners import _FakeRunner, _Res
     rej = ("parsl.providers.errors.SubmitException: Cannot launch job hpcb: Could not read job ID from submit command "
            "standard output; recode=1, stdout='', stderr='sbatch: error: Invalid qos specification'")
     fac = _VenvGoneFacility()

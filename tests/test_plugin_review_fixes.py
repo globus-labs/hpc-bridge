@@ -35,8 +35,9 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, ShapeRuntime, _idle_release_s
 from hpc_bridge.state import EndpointRecord, LoginNodeStore
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _wait_for_the_ops
 from tests.test_remote_facility import _BootstrapCLI, _no_endpoints, _profile
-from tests.test_server import _FakeRunner, _Res, _wait_for_the_ops
 
 ALIAS = "anvil.rcac.purdue.edu"
 HOUR = estimate_spend(3600, 1, 1.0)

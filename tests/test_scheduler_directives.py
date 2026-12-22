@@ -31,7 +31,8 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up
 from tests.fakes import fake_entry, fake_mep_entry
-from tests.test_server import _FakeRunner, _PbsFacility, _Res, _scripted_login
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _PbsFacility, _scripted_login
 
 BARE, WRITTEN = "-l filesystems=home:eagle", "#PBS -l filesystems=home:eagle"
 _PBS = dict(ssh_host="login.example.edu", interface="eth0", env_setup="module load x", scratch_root="/scratch/{user}",

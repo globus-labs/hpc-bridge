@@ -15,6 +15,7 @@ import pytest
 from hpc_bridge import server
 from hpc_bridge.runner import _failed_canary, _scheduler_refused, queued_cause, submit_answer
 from hpc_bridge.server import _ensure_endpoint_up, _run_shell, _stop_endpoint
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse fixture its cells need)
     _QUOTED,
     _SLURM,
@@ -25,7 +26,6 @@ from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse 
     _ssh_app,
     _task_failure,
 )
-from tests.test_server import _FakeRunner, _Res
 
 # sbatch printed its receipt and still exited 1 (a site's wrapper failing after the submit): the job may exist
 RECEIPT_RC1 = _task_failure(f"{_SLURM}; recode=1, stdout=Submitted batch job 12345\n, stderr=sbatch: wrapper failed\n")

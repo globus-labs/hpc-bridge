@@ -98,7 +98,7 @@ async def test_A2_a_captured_parsable_receipt_is_adopted(world):
 # sync-wait has its after-snapshot written when it ENDS, and the next call adopts
 async def test_A2_a_job_whose_command_outlived_the_sync_wait_is_adopted_by_the_next_call(world):
     from hpc_bridge import batch, server
-    from tests.test_server import _PendingFuture
+    from tests.support.runners import _PendingFuture
 
     first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
     script = _hand_script(world)

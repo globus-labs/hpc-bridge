@@ -30,8 +30,8 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _stop_endpoint
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_mep_server import _Status
-from tests.test_server import _FakeRunner, _Res
 
 SEEDS = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge" / "catalog" / "seed"
 

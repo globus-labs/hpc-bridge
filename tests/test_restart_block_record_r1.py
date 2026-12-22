@@ -42,6 +42,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
 from tests.fakes import fake_entry
+from tests.support.sessions import _scripted_login
 from tests.test_restart_block_record import (
     EID,
     _answer,
@@ -52,7 +53,6 @@ from tests.test_restart_block_record import (
     _session_1,
     _Slurm,
 )
-from tests.test_server import _scripted_login
 
 HERE = Path(__file__).resolve().parent
 
@@ -289,8 +289,8 @@ def test_5_an_invalid_job_id_or_an_empty_listing_is_gone_and_a_listed_job_is_not
 async def test_6_the_resume_on_the_dead_servers_own_block_admits_once_its_rows_cannot_still_run():
     from hpc_bridge import batch
     from hpc_bridge.ledger import Owner
+    from tests.support.runners import _FakeRunner, _Res
     from tests.test_batch_phase1 import _batch_app, _ok_report, _owner, _start
-    from tests.test_server import _FakeRunner, _Res
 
     app, _rt, runner = await _batch_app()                              # capacity 2
     out = await _start(app, n=6)

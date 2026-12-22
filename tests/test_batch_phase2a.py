@@ -55,7 +55,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
-from tests.test_server import _DoneFuture, _FakeRunner, _Res
+from tests.support.runners import _DoneFuture, _FakeRunner, _Res
 
 _BASH = shutil.which("bash")
 pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]

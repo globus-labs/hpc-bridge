@@ -21,9 +21,9 @@ import pytest
 from hpc_bridge import connect
 from hpc_bridge.facility.remote import NeedsPreauth, SshTarget
 from hpc_bridge.runner import CanaryResult
+from tests.support.runners import _PendingFuture, _Res
 from tests.test_batch_phase2a import _submit, world  # noqa: F401 - the fixture, by name
 from tests.test_returning_user_fixes import _NewLaptop
-from tests.test_server import _PendingFuture, _Res
 
 _MISS = "no endpoint of yours named hpc-bridge-login is online"
 

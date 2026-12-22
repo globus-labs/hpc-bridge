@@ -24,13 +24,13 @@ from hpc_bridge import connect, server
 from hpc_bridge.config import TASK_CEILING_MARGIN_S
 from hpc_bridge.server import _ensure_endpoint_up, _run_shell, _stop_endpoint
 from tests.fakes import fake_mep_entry
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_batch_phase2a import _confirmed, world  # noqa: F401 - the envelope world: a pytest fixture, by name
 from tests.test_batch_phase2a_r1 import _capture_provision
 from tests.test_mep_server import DELTA_SCHEMA, _Meta, _Templated
 from tests.test_rejected_words import _SLURM, _refusing, _ssh_app, _task_failure
 from tests.test_remote_facility import _render
 from tests.test_resource_requests import _app, _compute
-from tests.test_server import _FakeRunner, _Res
 from tests.test_spend_terms import _mep_app
 
 

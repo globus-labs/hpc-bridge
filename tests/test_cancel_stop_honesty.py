@@ -32,7 +32,7 @@ from hpc_bridge.server import (
     _teardown_endpoint,
 )
 from tests.fakes import FakeFacility
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 _TIMEOUT = CanaryResult(ok=False, error="timeout")
 

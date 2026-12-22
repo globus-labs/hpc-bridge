@@ -418,9 +418,9 @@ async def test_a_session_of_small_blocks_alone_reaches_ready_once_the_home_is_bu
     check finds it, the ledger says so for this build, and the next fresh placement — another block's terms — carries
     a steward. A new server (none of this process's memory) reads it from the ledger."""
     from hpc_bridge.ledger import Ledger
+    from tests.support.runners import _DoneFuture
     from tests.swarm_world import FakeClock, FakeExchange
     from tests.test_facility_cores import ANVIL_SCHEMA, ANVIL_TEMPLATE
-    from tests.test_server import _DoneFuture
     from tests.test_stewards_mep import _box, _mep, _ok, _stop_endpoint, _uec, _yes
 
     hub = FakeExchange(FakeClock())
@@ -609,8 +609,8 @@ async def test_an_ssh_restart_with_the_flag_flipped_names_the_earlier_block_and_
     from hpc_bridge import earlier, terms
     from hpc_bridge.ledger import Ledger
     from hpc_bridge.server import _ensure_endpoint_up
+    from tests.support.sessions import _scripted_login
     from tests.test_restart_block_record import EID, _answer, _connect, _listing
-    from tests.test_server import _scripted_login
 
     kw = dict(partition="gpuA40x4", cores=1, gpus=1)
     real1, real2 = (await _ssh_facility(monkeypatch, "delta", on=first)), (await _ssh_facility(monkeypatch, "delta", on=second))

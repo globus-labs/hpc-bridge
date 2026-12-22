@@ -41,7 +41,7 @@ from hpc_bridge.facility.remote import SlurmFacility
 from hpc_bridge.models import ShellOutcome
 from hpc_bridge.profile import Profile
 from tests.fakes import MEP_UUID, FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 SEED_DIR = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge" / "catalog" / "seed"
 ANVIL_SSH = Path(__file__).resolve().parent / "catalog_fixtures" / "anvil-ssh.yaml"

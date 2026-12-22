@@ -22,9 +22,9 @@ from hpc_bridge.context import SeenPilots, SshLeft
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.lifecycle import EndpointState
 from tests.fakes import fake_mep_entry
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_failed_details import BAD, GOOD, HOST, World, _app, _details
 from tests.test_mep_server import _Status
-from tests.test_server import _FakeRunner, _Res
 from tests.test_spend_terms import _ok
 
 BARE, WRITTEN = "--constraint=gpu", "#SBATCH --constraint=gpu"

@@ -40,7 +40,7 @@ def _others(world, first):
 
 def _defer_agent_commands(world):
     """The agent's command (session `default`) outlives the sync-wait: it is held back until `run()`."""
-    from tests.test_server import _PendingFuture
+    from tests.support.runners import _PendingFuture
 
     runner = world.app.test_runner
     real = runner.submit

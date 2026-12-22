@@ -25,11 +25,11 @@ from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import EnvelopeClosed, Ledger
 from hpc_bridge.models import EndpointStatus
 from hpc_bridge.sched_jobs import HandResult
+from tests.support.sessions import _none
 from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _with_rows, world  # noqa: F401 - `world` is the fixture
 from tests.test_campaign_phase3b import _opened, _polaris
 from tests.test_restart_block_record import EID, _server, _session_1, _Slurm
-from tests.test_server import _none
 from tests.test_stop_kinds import JID, _a_job, _a_swarm, _an_envelope, _login, _swarm_ends
 
 _BASH = shutil.which("bash")

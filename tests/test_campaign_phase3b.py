@@ -757,7 +757,8 @@ async def test_the_ssh_stop_backstop_names_the_user_endpoints_exit(monkeypatch):
     its last task." (the cold release channel's backstop)."""
     from hpc_bridge.context import Block, EndpointState, ShapeRuntime
     from hpc_bridge.server import _stop_endpoint
-    from tests.test_server import _FakeRunner, _Res, _scripted_login
+    from tests.support.runners import _FakeRunner, _Res
+    from tests.support.sessions import _scripted_login
 
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     app = _ssh_fake()

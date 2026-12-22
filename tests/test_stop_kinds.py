@@ -34,10 +34,10 @@ from hpc_bridge import batch, earlier, meter, reach, sched_channel, sched_jobs, 
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import EnvelopeClosed, Ledger, LedgerError
 from hpc_bridge.models import EndpointStatus, ShellOutcome
+from tests.support.sessions import _none, _scripted_login
 from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _with_rows, world  # noqa: F401 - `world` is the fixture
 from tests.test_restart_block_record import EID, _open, _server, _session_1, _Slurm
-from tests.test_server import _none, _scripted_login
 
 KINDS = ("swarms", "campaigns", "jobs")   # in the order the bound stop asks about them
 SID = "swm-0123456789ab"

@@ -49,7 +49,7 @@ from hpc_bridge.models import (
     ToolAnswer,
     _OmitsNullReason,
 )
-from tests.test_server import _Ctx
+from tests.support.sessions import _Ctx
 
 # What must never reach a headline: a path, a URL with its query, an address, an opaque string, a command, its output
 SECRET = "hunter2-AbCdEf0123456789AbCdEf0123456789"
@@ -368,7 +368,7 @@ async def test_the_journal_still_records_the_structured_answer(tmp_path, monkeyp
 
 async def test_the_headline_names_the_bound_facility_and_the_shape(monkeypatch):
     """The call's facility is the session's bound one (context.facility_key), its shape only one of the server's."""
-    from tests.test_server import _warm_app
+    from tests.support.sessions import _warm_app
 
     app = _warm_app("ok")
     app.machine = "anvil"
@@ -529,7 +529,7 @@ async def test_every_tool_answer_carries_its_headline_as_its_summary_and_nothing
 
 async def test_a_real_run_shell_answer_leads_with_its_summary():
     """The whole path, the tool's own body included: run_shell on a warm login node."""
-    from tests.test_server import _warm_app
+    from tests.support.sessions import _warm_app
 
     app = _warm_app("hello\n")
     app.machine = "anvil"

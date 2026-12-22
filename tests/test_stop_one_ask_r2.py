@@ -25,10 +25,10 @@ from hpc_bridge import batch, config, sched_channel, sched_jobs, server, swarm_s
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import EndpointStatus, ShellOutcome
+from tests.support.sessions import _none
 from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _with_rows, world  # noqa: F401 - `world` is the fixture
 from tests.test_campaign_phase3b import _polaris
-from tests.test_server import _none
 from tests.test_stop_kinds import JID, _a_job, _a_swarm, _an_envelope, _swarm_ends
 
 _BASH = shutil.which("bash")

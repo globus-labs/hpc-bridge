@@ -37,7 +37,8 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, ShapeRuntime, _ensure_endpoint_up
 from tests.fakes import FakeFacility
-from tests.test_server import _FakeRunner, _PbsFacility, _PendingFuture, _Res, _settle_clock, _skew
+from tests.support.runners import _FakeRunner, _PendingFuture, _Res
+from tests.support.sessions import _PbsFacility, _settle_clock, _skew
 
 _FIXTURES = Path(__file__).parent / "uep_log_fixtures"
 _STAMP = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{6})")

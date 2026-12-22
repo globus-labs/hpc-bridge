@@ -203,7 +203,7 @@ def _server():
 
     from hpc_bridge import server
     from tests import test_login_stop_on_cancel as stops
-    from tests.test_server import _Res
+    from tests.support.runners import _Res
     return SimpleNamespace(server=server, stops=stops, Res=_Res)
 
 

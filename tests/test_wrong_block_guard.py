@@ -31,7 +31,7 @@ from hpc_bridge.server import (
 )
 from hpc_bridge.session_shell import WRONG_BLOCK_MARKER
 from tests.fakes import FakeFacility, fake_mep_entry
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 _PBS_OLD = "4242.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov"
 _PBS_NEW = "4243.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov"

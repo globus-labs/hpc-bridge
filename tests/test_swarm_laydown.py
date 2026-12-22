@@ -18,8 +18,8 @@ What it pins (each written failing first: (a)-(c) against e6be57f, (d) as revise
 """
 from __future__ import annotations
 
+from tests.support.runners import _PendingFuture
 from tests.swarm_world import pbs_world
-from tests.test_server import _PendingFuture
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import _as, _ask
 from tests.test_swarm_phase3 import pytestmark as _phase3_marks

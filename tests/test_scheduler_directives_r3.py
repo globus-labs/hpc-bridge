@@ -21,8 +21,8 @@ from hpc_bridge.models import FacilityDetails
 from hpc_bridge.profile import Profile
 from hpc_bridge.shapes import shape_config
 from tests.fakes import fake_entry
+from tests.support.sessions import _none, _queued_app, _scripted_login
 from tests.test_scheduler_directives import _PBS, _SLURM, EID, UEP_A, UEP_B, _no_login, _probe_of, _refusal, _uep_app
-from tests.test_server import _none, _queued_app, _scripted_login
 
 # parsl 2026.10.19's PBSProProvider, as it writes a block's select (parsl/providers/pbspro/{pbspro,template}.py):
 #   template:  #PBS -l select=${nodes_per_block}:ncpus=${ncpus}${select_options}

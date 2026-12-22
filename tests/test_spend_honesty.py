@@ -684,7 +684,8 @@ async def test_r3_1_a_polled_cut_reaches_the_agent_as_a_cut(monkeypatch):
     """The review's probe: the only way a cut reaches the agent in production is a poll (the sync wait is shorter
     than any ceiling); the result carries the worker's marker."""
     from hpc_bridge.server import _ensure_endpoint_up, _poll_task, _run_shell
-    from tests.test_server import _FakeRunner, _job_answer, _PendingFuture, _Res, _skew, _ssh_app
+    from tests.support.runners import _FakeRunner, _PendingFuture, _Res
+    from tests.support.sessions import _job_answer, _skew, _ssh_app
 
     class _R(_FakeRunner):
         def submit(self, command):

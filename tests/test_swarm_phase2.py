@@ -71,7 +71,8 @@ from mcp.server.fastmcp import Context, FastMCP  # module level: FastMCP resolve
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fakes import FakeFacility
-from tests.test_server import _confirm_slurm, _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _confirm_slurm
 
 HERE = Path(__file__).resolve().parent
 FIX = HERE / "pool_fixtures"
