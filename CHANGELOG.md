@@ -69,9 +69,11 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   with the run time that reading charged, `run_counted_s`: Slurm's elapsed; PBS's stime where the read shows its times
   true, so a running PBS job's figure is no longer its lagging used walltime), the time past that reading counted in
   whole minutes (an answer read again at once says the same figure); an array, or a row read with no start, runs on
-  from its reading (its rate × the tasks running then × the whole minutes since). A row nothing has read is not known
-  (its worst case held); a reservation charged its worst case at its close says so. The envelope's `spent`, a swarm's status and the node telemetry page all read it, so a swarm's status
-  and its envelope no longer disagree mid-run (the Aurora S2 run: 0.371 by the clock beside the envelope's 0.149).
+  from its reading (its rate × the tasks running then × the whole minutes since; a tick the accounting did not answer
+  keeps the task counts last read, so it never stops an array's clock). A row nothing has read is not known
+  (its worst case held); a reservation charged its worst case at its close says so. The envelope's `spent`, a swarm's
+  status and its job's `billed`, and the node telemetry page all read it, at one instant in one answer, so a swarm's
+  status, its job and its envelope no longer disagree mid-run (the Aurora S2 run: 0.371 by the clock beside the envelope's 0.149).
   New fields, none renamed: `JobInfo.billed`, `billed_basis` (`scheduler` | `clock` | `worst_case`) and `read_at`;
   `EnvelopeInfo.spent_clock` (how much of `spent` is running jobs' clocks past the accounting's reading),
   `spent_worst_case` (reservations charged their worst case) and `read_at` (when the meter last read the accounting);
@@ -112,7 +114,13 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   figure rounded up to the cent and written out in full (`resources.charge_fig`; the block's line too: `:g` had read
   123456.12 as "123456" and 2345678.5 as "2.34568e+06"). A swarm's
   signed terms carry the new fields from now on (its digest is over the terms as stored, so a swarm asked before the
-  upgrade keeps its own, without them).
+  upgrade keeps its own, without them), and the user's own confirm screen says that figure beside the worst case, as
+  the agent's notice does.
+- **`HPC_BRIDGE_ENVELOPE_MAX` counts a `draining` envelope at what it holds, not its cap** (the user's decision of
+  2026-12-22). A draining envelope admits nothing more and never reopens, so the rest of its cap is never spent, yet it
+  took room from new budgets until its last job or block ended. Jobs-mode, campaign and swarm envelopes alike. An open
+  or exhausted one still counts its cap (or what it holds, when more), and a stored cap that is not a finite number
+  still fails closed.
 
 ## 0.1.39 — 2026-12-21 — the swarm, ledger and counterpart review fixes; Intel GPUs via xpu-smi; a sampler on every node; venv_dir; a flat 3 min charge allowance; commands past 128 KiB; a safer issue report
 

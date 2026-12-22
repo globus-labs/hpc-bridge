@@ -432,6 +432,44 @@ async def test_an_envelope_held_past_its_cap_counts_what_it_holds_against_the_ce
     assert jobs._over_ceiling(world.app, [""], "billing units", 5.0) is None
 
 
+async def test_a_draining_envelope_counts_what_it_holds_against_the_ceiling_never_its_dead_headroom(
+        world, monkeypatch):
+    """G2 (the user's decision, 2026-12-22): a draining envelope admits nothing more, so what is left of its cap is
+    never spent — against HPC_BRIDGE_ENVELOPE_MAX it counts what it holds, in the proposal's check and in the
+    transaction's own; an open or exhausted one still counts its cap, and a stored cap that is not a finite number
+    still fails closed. Red on c6fdee72: it counted its whole cap, and refused budgets that fit."""
+    from hpc_bridge import batch, jobs
+    from hpc_bridge.ledger import EnvelopeCeiling
+
+    out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 30})   # holds 4.2 (1 h + 3 min)
+    eid, led = out.envelope.envelope_id, world.app.ledger
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "35")
+
+    def opens(new: str, cap: float) -> str:
+        return led.add_envelope(new, facility=jobs.facility_key(world.app), account=None, unit="billing units",
+                                cap=cap, deadline=time.time() + 3600, approved_by="another",
+                                owner=batch.owner_of(world.app), ceiling=35.0)
+
+    for state in ("open", "exhausted"):                                            # its cap: 30 + 10 > 35
+        led.update_envelope(eid, state=state)
+        assert led.ceiling_share(led.envelope(eid)) == 30.0, state
+        assert jobs._over_ceiling(world.app, [""], "billing units", 10.0) is not None, state
+        with pytest.raises(EnvelopeCeiling):
+            opens("env-0000000000a1", 10.0)
+    led.update_envelope(eid, state="draining")                                     # what it holds: 4.2 + 10 <= 35
+    assert led.ceiling_share(led.envelope(eid)) == pytest.approx(4.2)
+    assert jobs._over_ceiling(world.app, [""], "billing units", 10.0) is None
+    assert jobs._over_ceiling(world.app, [""], "billing units", 31.0) is not None  # 4.2 + 31 > 35: its hold counts
+    with pytest.raises(EnvelopeCeiling):
+        opens("env-0000000000a1", 31.0)
+    led.update_envelope(eid, cap=float("inf"))
+    assert led.ceiling_share(led.envelope(eid)) == float("inf")
+    with pytest.raises(EnvelopeCeiling):
+        opens("env-0000000000a1", 1.0)
+    led.update_envelope(eid, cap=30.0)
+    assert opens("env-0000000000a1", 10.0) == "env-0000000000a1"
+
+
 async def test_under_abort_a_hand_submitted_job_with_no_limit_is_ended_at_the_deadline(world, monkeypatch):
     from hpc_bridge import jobs
 

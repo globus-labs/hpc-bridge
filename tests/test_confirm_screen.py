@@ -434,6 +434,40 @@ def test_the_screen_keeps_every_part_of_the_terms(tmp_path, monkeypatch):
         assert part in words, (part, words)
 
 
+def test_the_worst_case_says_the_allocation_s_own_unit_as_the_agent_s_notice_does(tmp_path, monkeypatch):
+    """The user's yes is given on this screen: its worst case says the allocation's own unit where the terms carry one
+    (terms.cost_words, the one writer the agent's notice uses), its text shown as the rest of the terms are. Red on
+    c6fdee72: the notice said it, this screen did not."""
+    from types import SimpleNamespace
+
+    from hpc_bridge import confirm
+    from hpc_bridge.terms import cost_words
+
+    over = dict(unit="billing units", worst_case=1050.0, cap=1050.0, max_charge=1.05, charge_unit="GPU-hours",
+                basis="1 job x 1.05 h", charge_basis="1 job x 1.05 h = 1050 billing units, 1000 per GPU-hour")
+    _asked(tmp_path, **over)
+    g = _Globus(monkeypatch)
+    res = confirm.confirm(SID, sign_in=g.sign_in(), ask=lambda q: "no", state_dir=tmp_path, say=lambda s: None)
+    said = cost_words(SimpleNamespace(**over), over["unit"])
+    assert "1.05 GPU-hours" in said and f"worst case 1050 billing units{said} (1 job x 1.05 h)" in _words(res.text), \
+        res.text
+
+
+def test_the_allocation_s_unit_on_the_screen_is_shown_never_obeyed(tmp_path, monkeypatch, capsys):
+    """The unit's name is a facility's listing's text: a character the screen would act on is written as its escape,
+    as every other part of the terms is."""
+    from hpc_bridge import confirm
+
+    _plain_stdout(monkeypatch)
+    _asked(tmp_path, unit="billing units", max_charge=3.0, charge_unit=f"S{chr(0x202E)}U{chr(27)}[2K",
+           charge_basis="x")
+    g = _Globus(monkeypatch)
+    res = confirm.confirm(SID, sign_in=g.sign_in(), ask=lambda q: "no", state_dir=tmp_path)
+    out = capsys.readouterr().out
+    for text in (out, res.text):
+        assert chr(0x202E) not in text and f"{chr(27)}[2K" not in text and "S\\u202eU\\x1b[2K" in _words(text), text
+
+
 def test_a_cost_is_never_shown_below_what_it_is_nor_in_exponent_notation(tmp_path, monkeypatch):
     from hpc_bridge import confirm
 

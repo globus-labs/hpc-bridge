@@ -323,12 +323,30 @@ def test_a_running_job_s_record_carries_its_one_billed_figure_and_its_basis(tmp_
     assert "billed 2 node-hours so far, by its own clock" in h["billing"], h["billing"]
 
 
+def test_a_job_nothing_has_read_yet_never_says_the_scheduler_s_accounting_billed_it(tmp_path):
+    """A swarm's job still queued: its swarm's own look says it has not started, so it billed 0 — but no accounting
+    was read, so its words never say one was. Red on c6fdee72 ("billed 0 … so far, by the scheduler's accounting")."""
+    from hpc_bridge import meter
+
+    j = {"state": "queued", "rate": 4.0, "walltime_s": HOUR, "worst_case": 4.2, "meter_source": "none"}
+    b = meter.billed(j, time.time(), start=None, start_read=True)
+    assert (b.amount, b.reading) == (0.0, None), b
+    said = telemetry._hold_words(j, "node-hours", ended=False, billed=b)
+    assert "so far" not in said and said.startswith("holds 4.2 node-hours: its worst case"), said
+
+
 def test_a_compute_block_s_metered_reservation_is_its_block_s_never_a_holder_of_its_own(tmp_path):
     """Step 2: a block's reservation, metered `running` once its job is linked, is not a record of its own on the page —
     its block record stands for it (else the block would bill twice in what bills now). Red on 6e32375 (live_records
     excluded only a campaign's reservation)."""
+    from hpc_bridge import jobs
+
     now = time.time()
     led = _ledger(tmp_path, now)
     led.reserve_job(ENV, "job-ffffffffffff", session="s1", worst_case=4.2, state="running", source="pool_block",
                     native_id="5001", now=now - HOUR)
     assert ("job", "job-ffffffffffff") not in led.live_records()
+    # …nor once the walltime bound ended it, its hold kept (red on c6fdee72: only a campaign's was left out there)
+    led.update_job("job-ffffffffffff", state="ended", meter_source=jobs.RAN_OUT, ended_at=now, charged=1.0,
+                   committed=3.2)
+    assert [h["ref"] for h in telemetry.timeline(led, now)["holders"]] == []

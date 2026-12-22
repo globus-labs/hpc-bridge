@@ -137,6 +137,8 @@ async def test_the_status_names_both_spend_figures_each_with_its_source(tmp_path
         assert e.spent == pytest.approx(sw.billed_node_hours * rate / nodes, abs=1e-4), (e, sw)
         assert e.spent_clock == pytest.approx(e.spent - 0.15 * rate / nodes, abs=1e-4), e
         assert e.read_at is not None, e
+        # its job says the same figure, at the same instant (red on c6fdee72: the accounting's 0.15, "scheduler")
+        assert (sw.job.billed, sw.job.billed_basis) == (pytest.approx(e.spent, abs=1e-4), "clock"), (sw.job, e)
         said = _flat(st.notice)
         assert (f"{sw.clock_node_hours:.3g} node-hours billed by its own clock since the job started (its nodes × the "
                 "time since the scheduler's start)") in said, said
