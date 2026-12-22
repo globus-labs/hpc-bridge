@@ -719,7 +719,8 @@ class JobStatus(_OmitsNullReason):
     endpoint_changed: the session's endpoint changed while the envelope was read (re-bound, torn down or rebuilt), so
     nothing was reserved or sent; the same call again shortly, no new yes; call_in_flight: a connect_facility or a
     teardown_endpoint of this facility is under way or waiting, so nothing was sent — make the call again once it has
-    run: its answer states the block's terms, and a yes given before was for the old ones) |
+    run, without confirm_spend first if that changed the route or the details: a yes given before was for the old
+    terms) |
     queued | running |
     done | failed | cancelled (the job, submitted)."""
 
@@ -874,16 +875,20 @@ class SizingProposal(BaseModel):
 class Elsewhere(BaseModel):
     """Another facility of this session that still has something of ours up or running, on a stop's or a teardown's
     answer, which is for its own facility alone (`EndpointStatus.elsewhere`). As this process last knew it: nothing was
-    asked there. `block_state` and `block_job_id`: its compute block ("cold": none known). `commands`: commands of ours
-    still running on it. `batches`, `campaigns`: the ids of ours still at work. `stop`: the call that stops it."""
+    asked there. `block_state` and `block_job_id`: its compute block ("cold": none known). `earlier_blocks`: blocks
+    another hpc-bridge server left there that may still bill, each by its scheduler job (its block request where no job
+    is known). `commands`: commands of ours still running on it. `batches`, `campaigns`, `swarms`: the ids of those
+    still at work. `stop`: the call that stops it."""
 
     facility: str
     endpoint_id: str | None = None
     block_state: Literal["warm", "cold", "provisioning"]
     block_job_id: str | None = None
     commands: int = 0
+    earlier_blocks: list[str] = Field(default_factory=list)
     batches: list[str] = Field(default_factory=list)
     campaigns: list[str] = Field(default_factory=list)
+    swarms: list[str] = Field(default_factory=list)
     stop: str
 
 

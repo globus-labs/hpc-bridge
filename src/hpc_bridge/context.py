@@ -650,11 +650,14 @@ class Call:
 
     # The conversation the call is from (`Agent.consent`; "" for the implicit agent's)
     agent_scope: str = ""
+    # The agent that makes it (`Agent.name`; its conversation where it has none): whose default facility it is on
+    # (`default_facility`). "": nothing says which agent it is
+    agent: str = ""
     # What a Globus login that landed while the call waited for it (login_gate._login_for) says — who it landed as — on
     # the call's own answer (login_gate.take_landed; "" once said)
     login_landed: str = ""
     # The facility the call named (its key), with facility= or by the id of something of ours there; None: it named
-    # none, so it is on its conversation's default (`SessionState.default_of`)
+    # none, so it is on its agent's default (`default_facility`)
     named: str | None = None
     # connect_facility: the facility this call bound; None until it does, and for one that bound nothing
     bound: FacilityContext | None = None
@@ -824,9 +827,10 @@ class SessionState:
     # was for another facility (bring_up._ensure_endpoint_up). Cleared once those terms are stated to that agent, and
     # by a re-bind or a teardown of that facility (warmth._drop_all_shapes)
     ask_again_on: dict[str, str] = field(default_factory=dict)
-    # consent key (`Agent.consent`: a conversation's) -> the facility of its calls that name none: the one it connected
-    # last, else the one its first such call found (core.Core.call). Another conversation's connect_facility never moves
-    # it, so neither a command nor a yes of theirs lands on a facility they did not mean.
+    # The facility of the calls that name none (`default_facility`), by agent (`Call.agent`) and by conversation
+    # (`Call.agent_scope`): the one it connected last (`connected`), else the one its first such call found
+    # (core.Core.call). Another agent's connect_facility never moves an agent's own, so neither a command nor a yes of
+    # theirs lands on a facility they did not mean.
     default_of: dict[str, FacilityContext] = field(default_factory=dict)
     # the envelopes this session proposed and the user has not yet said yes to (sched_jobs._proposal_key -> the cap
     # shown, what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
@@ -897,11 +901,13 @@ class AppCtx(_Fields):
         view._here = context
         return view
 
-    def for_call(self, agent_scope: str = "", context: FacilityContext | None = None) -> AppCtx:
+    def for_call(self, agent_scope: str = "", context: FacilityContext | None = None, *,
+                 agent: str | None = None) -> AppCtx:
         """The view of one tool call, made at its entry: on `context` (default: the session's default facility, as it
-        is now) to its end, for the conversation `agent_scope`, with notes of its own (`Call`)."""
+        is now) to its end, for the conversation `agent_scope` and its `agent` (default: the conversation's one), with
+        notes of its own (`Call`)."""
         view = self.on(context if context is not None else self.here)
-        view.call = Call(agent_scope=agent_scope)
+        view.call = Call(agent_scope=agent_scope, agent=agent_scope if agent is None else agent)
         return view
 
     def views(self) -> list[AppCtx]:
@@ -992,8 +998,28 @@ def forget_preauth(app: AppCtx, facility: str) -> None:
     app.pending_preauth.pop((app.call.agent_scope, facility), None)
 
 def default_facility(app: AppCtx) -> FacilityContext:
-    """The facility of this conversation's calls that name none (`SessionState.default_of`)."""
-    return app.default_of.get(app.call.agent_scope, app.facility_manager.default)
+    """The facility of this agent's calls that name none (`SessionState.default_of`): its own, else its
+    conversation's, else the session's."""
+    own, chat = app.default_of.get(app.call.agent), app.default_of.get(app.call.agent_scope)
+    return own or chat or app.facility_manager.default
+
+def connected(app: AppCtx) -> None:
+    """This call connected the facility it is on: this agent's calls that name none are for it from here on, and those
+    of its conversation's agents that have made none yet. Where nothing says which agent it is (a harness that names
+    none, or whose hook failed for this one call), everyone's are: it may be any agent's, and with one agent it is
+    that one's."""
+    if not app.call.agent:
+        app.default_of.clear()
+    app.default_of[app.call.agent] = app.default_of[app.call.agent_scope] = app.call.bound = app.here
+
+def view_of(app: AppCtx, endpoint_id: str | None, facility: str | None) -> AppCtx | None:
+    """The session seen from the facility something of ours is on, by the endpoint and the facility its record names:
+    the one of that name on that endpoint, else the one on that endpoint, else the one of that name (its endpoint was
+    replaced since). None: it is not connected."""
+    views = app.views()
+    there = [v for v in views if endpoint_id and v.state.endpoint_id == endpoint_id]
+    named = [v for v in views if facility and facility_key(v) == facility]
+    return next((v for v in there if any(n.here is v.here for n in named)), next(iter(there + named), None))
 
 
 def _no_facility_bound(app: AppCtx) -> bool:

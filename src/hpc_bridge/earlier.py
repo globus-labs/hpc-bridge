@@ -879,6 +879,16 @@ def _to_stop(app: AppCtx) -> tuple[list[dict], dict, str | None]:
     return [r for r in rows if not (r.get("mep") and whose[(r["endpoint_id"], r["request"])] == "mine")], whose, problem
 
 
+def left_here(app: AppCtx) -> list[str]:
+    """The blocks other servers left on the SSH endpoint `app` is on that may still bill, by the record: each by its
+    scheduler job, or its block request where no job is known. Not a running server's of this machine (its own stop
+    releases it), nor a facility endpoint's (a connect puts those with its `left_blocks`: `mep_left`)."""
+    if (eid := app.state.endpoint_id) is None:
+        return []
+    return [str(r["job"] or r["request"]) for r in _records(app, eid)[0]
+            if not r.get("mep") and _whose(app, r) in ("earlier", "elsewhere")]
+
+
 def stop_endpoints(app: AppCtx) -> set[str]:
     """The recorded endpoints a stop with nothing bound stops (`stop_cold`): none of whose records is held by a server
     that still runs or by another machine. Empty when the record cannot be read. (Records past their walltime close,

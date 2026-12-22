@@ -40,6 +40,7 @@ from .context import (
     SshLeft,
     _supported_shapes,
     ask_preauth,
+    connected,
     facility_caps,
     facility_key,
     facility_meta,
@@ -1021,7 +1022,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     remembered (`_Rebound`), its shapes are dropped with their spend banked, a repair of it is unwound, the blocks it
     left are forgotten unless this binding is their endpoint again, and the new facility, entry, terms' origin,
     session-shell root and personal route on offer (`offer`: `binding.offer_of`) are bound. From here on it is the
-    facility of a call that names none: this conversation's, and one's that has made no call yet. The session's other
+    facility of a call that names none: this agent's, and one's that has made no call yet. The session's other
     facilities are left as they are. `new`: the session was not bound to this one, so nothing is let go of. Callers
     hold app.lock, once no teardown is running."""
     app.teardown_task = None  # a FINISHED teardown's result belongs to the endpoint this connect replaces
@@ -1075,7 +1076,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     # what a block billed here does to its figure
     factor_ends = spend_unit(app) == "billing units" and bool(app.billed_on) and facility_key(app) not in app.billed_on
     app.facility_manager.bind(app.here)
-    app.default_of[app.call.agent_scope] = app.call.bound = app.here
+    connected(app)
     # (the spend: said by `prior_note` for a facility the session was bound to)
     spent = spend_words(prior_spend, spend_unit(app)) if new and prior_spend else ""
     others, others_up = elsewhere.kept_words(app, spent)

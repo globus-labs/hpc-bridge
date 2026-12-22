@@ -289,7 +289,7 @@ class UnknownFacility(ValueError):
         self.name, self.connected = name, connected
         have = f"Connected: {', '.join(connected)}." if connected else "No facility is connected."
         super().__init__(f"facility={name!r} is not connected, so nothing ran. {have} Call connect_facility({name!r}) "
-                         "first, or leave facility= out for the facility connected last.")
+                         "first, or leave facility= out for the facility you connected last.")
 
 
 class FacilityManager:

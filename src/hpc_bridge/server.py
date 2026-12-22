@@ -292,8 +292,8 @@ def _core(ctx: Any) -> Core | None:
 
 # `facility=` of every tool that acts on one connected facility (status's filters its listing, report_issue's is said).
 _OnFacility = Annotated[str | None, Field(description=(
-    "The connected facility this call is for. Default: the one an id given here is on, else the one this conversation "
-    "connected last."))]
+    "The connected facility this call is for. Default: the one an id given here is on, else the one you connected "
+    "last."))]
 
 
 def _call(ctx: Context, facility: str | None = None) -> core.ToolCall:
@@ -611,8 +611,8 @@ def _block_words(app: AppCtx, shape: str, elapsed_s: float) -> str | None:
     allocated (since its first cold poll, `Block.cold_since`) or its start. None once the block is up, or when nothing
     better than "still working" is known."""
     took = display.ago(elapsed_s)
-    if app.login_flow is not None and app.login_flow.status() == "waiting":
-        return f"waiting for the Globus sign-in in the browser — {took}"
+    if (signing_in := _sign_in_words(app, elapsed_s)) is not None:
+        return signing_in
     if facility_caps(app).facility_endpoint:
         if shape == "login":
             return None
@@ -629,6 +629,19 @@ def _block_words(app: AppCtx, shape: str, elapsed_s: float) -> str | None:
         where = f" on {queue!r}" if isinstance(queue, str) and queue else ""
         return f"allocating nodes{where} — {display.ago(time.monotonic() - rt.block.cold_since)}"
     return f"starting the compute block — {took}" if rt.spend_confirmed else None
+
+
+def _sign_in_words(app: AppCtx, elapsed_s: float) -> str | None:
+    if app.login_flow is not None and app.login_flow.status() == "waiting":
+        return f"waiting for the Globus sign-in in the browser — {display.ago(elapsed_s)}"
+    return None
+
+
+def _connect_words(app: AppCtx, elapsed_s: float) -> str | None:
+    """A connect_facility's heartbeat words: the login shape (`_block_words`) of the facility it binds, once it has one
+    — before that nothing of the facility the session was on, which it leaves as it is."""
+    bound = app.call.bound or (app.here if app.here.implicit else None)   # (nothing connected yet: the first bring-up)
+    return _block_words(app.on(bound), "login", elapsed_s) if bound is not None else _sign_in_words(app, elapsed_s)
 
 
 def _command_words(app: AppCtx, shape: str, elapsed_s: float) -> str | None:
@@ -844,8 +857,8 @@ async def connect_facility(
     pre-check for an SSH master or assume a password/Duo is required — call this and let it tell you.
 
     **A session can hold several facilities at once.** Connecting another adds it: the ones connected before keep their
-    blocks, commands and jobs, and the notice names them. Calls that name no `facility` are for the one connected last;
-    give any other its name (`facility=`).
+    blocks, commands and jobs, and the notice names them. Your calls that name no `facility` are for the one you
+    connected last; give any other its name (`facility=`).
 
     **Reconnecting to a facility you've used before? Pass its `ssh_host`.** connect_facility resolves
     the config from the LOCAL cache (a previously-confirmed BYO facility) with **no SSH probe**, then
@@ -871,7 +884,7 @@ async def connect_facility(
     terminal; never handle the secret. neither ssh_host nor details ⇒ needs_facility_details."""
     call = _call(ctx)
     return await _heartbeat(ctx, call.connect_facility(facility, ssh_host, details, route), "connect_facility",
-                            state=lambda t: _block_words(call.app, "login", t))
+                            state=lambda t: _connect_words(call.app, t))
 
 
 async def stop_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: core.Ending = None,

@@ -42,17 +42,18 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   connected facility keeps its own state, and a second connect leaves the first as it is.
   - **`facility=`** (optional) on the tools that work on a facility: `ensure_endpoint_up`, `run_shell`, `poll_task`,
     `reset_session`, `login_shell`, `stop_endpoint`, `teardown_endpoint`, `cancel`, `complete_preauth` and, with reach
-    on, `run_batch`, `submit_job`, `open_campaign`, `open_swarm`. Left out, a call is for the facility its conversation
-    connected last; another conversation's connect never moves it. A task, batch, job, envelope, campaign or swarm id
+    on, `run_batch`, `submit_job`, `open_campaign`, `open_swarm`. Left out, a call is for the facility its agent
+    connected last; another agent's connect never moves it. A task, batch, job, envelope, campaign or swarm id
     finds its own facility. A name that is not connected is an error that lists what is, and nothing runs. `status` and
     `report_issue` keep the `facility` they had.
   - **One lock and one re-bind guard per facility:** a bring-up on one never holds up a command on another, and a
     connect waits only for the calls in flight on the facility it renews. The busy words say "renewing the session's
     binding of X" (they had said "moving the session from A").
   - **`EndpointStatus.elsewhere`** (new, left out when empty): what the session still has up on its other facilities,
-    on a stop's and a teardown's answer, each with the call that stops it. The headline says it too: "stopped — spend
+    a block an earlier server left there and any swarm included, on a stop's and a teardown's answer, each with the
+    call that stops it. The headline says it too: "stopped — spend
     stopped here · delta still up".
-  - **An answer for a facility other than the conversation's default** ends with "This is about X: give each call it
+  - **An answer for a facility other than the agent's default** ends with "This is about X: give each call it
     suggests facility='X'.", so a `confirm_spend=True` never reaches the wrong machine.
   - **One-time logins** are waited for per conversation and facility: `complete_preauth(code)` needs no name while one
     waits, and asks which when two do.

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import os
 import shutil
+import subprocess
+import time
+import uuid
 from types import SimpleNamespace
 
 import pytest
 from mcp.server.fastmcp import FastMCP
 
-from hpc_bridge import batch, binding, connect, core, display, earlier, login_gate, sched_channel, server
+from hpc_bridge import batch, binding, connect, core, display, earlier, login_gate, sched_channel, server, swarm_nodes
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import AppCtx, PendingPreauth, ask_preauth, preauths
 from hpc_bridge.core import Core
@@ -18,15 +22,19 @@ from hpc_bridge.facility.base import EndpointHandle, ssh_of
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.facility.remote import SshTarget
 from hpc_bridge.facility_manager import FacilityContext, FacilityManager, UnknownFacility
-from hpc_bridge.models import ConnectFacilityResult, EnvelopeRequest
+from hpc_bridge.models import BatchStatus, ConnectFacilityResult, EnvelopeRequest
 from hpc_bridge.profile import Profile
 from hpc_bridge.warmth import _shape_runtime
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
 from tests.support.runners import _FakeRunner, _Res
 from tests.support.sessions import _Ctx, _facilities, _scripted_login, _unbound_app
+from tests.swarm_world import EID, pbs_world
 from tests.test_batch_phase2a import _app as _sched_app
 from tests.test_restart_block_record_r1 import _rec
+from tests.test_swarm_phase2 import _fake_globus
+from tests.test_swarm_phase3 import _open
+from tests.test_swarm_phase3_r5 import UUID, _collect_held
 
 
 def _app(machine: str = "a") -> AppCtx:
@@ -307,6 +315,13 @@ async def test_a_login_that_lands_and_a_consent_that_is_asked_are_said_by_their_
 
 # ---- what a stop leaves on the other facilities ----------------------------------------------------------------------
 
+def _gone_pid() -> int:
+    """The pid of a process that has ended: an hpc-bridge server that is gone."""
+    p = subprocess.Popen(["true"])
+    p.wait()
+    return p.pid
+
+
 async def test_a_stop_names_what_the_other_facility_still_has_up(monkeypatch):
     session, bound = _facilities("anvil", "delta")
     assert (await session.call(facility="anvil").run_shell("hostname")).phase == "complete"
@@ -329,6 +344,62 @@ async def test_a_stop_names_what_the_other_facility_still_has_up(monkeypatch):
     assert "elsewhere" not in (await session.call(facility="anvil").stop_endpoint()).model_dump()
 
 
+async def test_a_stop_names_the_block_an_earlier_server_left_on_another_facility(monkeypatch):
+    """The record's, which this process never started: a stop on anvil had answered down and said nothing of it."""
+    session, bound = _facilities("anvil", "delta")
+    for context in bound.values():
+        context.shapes.clear()
+    bound["anvil"].state.endpoint_id = None                                  # torn down
+    led = batch.ledger_of(session.app)
+    _rec(led, "ep-delta", "7", facility="delta", job="4242", up_at=time.time(), walltime_s=36000,
+         owner_pid=_gone_pid())
+    _rec(led, "ep-delta", "8", facility="delta", job="4343", up_at=time.time(), walltime_s=36000,
+         owner_pid=os.getpid(), owner_start=earlier._me().started)              # a server that runs: its own to stop
+    _scripted_login(monkeypatch)
+    session.app.default_of[""] = bound["anvil"]
+    for tool in ("stop_endpoint", "teardown_endpoint"):
+        st = await getattr(session.call(), tool)()
+        (kept,) = st.elsewhere
+        assert (kept.facility, kept.block_state, kept.earlier_blocks) == ("delta", "cold", ["4242"]), kept
+        assert "4242" in st.notice and "stop_endpoint(facility='delta')" in st.notice, st.notice
+
+
+async def test_a_stop_names_a_swarm_on_another_facility_whoever_asked_for_it(tmp_path, monkeypatch):
+    w = pbs_world(tmp_path)
+    sid = (await _open(w, _fake_globus(monkeypatch))).swarm.swarm_id
+    other = w.app.facility_manager.bind(FacilityContext(facility=FakeFacility(), machine="other"), default=False)
+    other.state.endpoint_id = "ep-other"
+    _scripted_login(monkeypatch)
+    st = await Core(w.app).call(Agent("stranger", root="another-conversation"), "other").stop_endpoint()
+    (kept,) = st.elsewhere
+    assert (kept.endpoint_id, kept.swarms) == (EID, [sid]) and sid in st.notice, st
+
+
+# ---- the swarms' loop: one for the session, each swarm on its own facility -------------------------------------------
+
+async def test_the_swarm_loop_reads_a_submit_on_the_facility_it_was_sent_on(tmp_path, monkeypatch):
+    """The loop runs on whichever facility first started it. A swarm elsewhere whose qsub is still on its way had been
+    closed, and its job deleted when it landed: its task was looked up on the loop's facility."""
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    other = w.app.facility_manager.bind(FacilityContext(facility=FakeFacility(), machine="other"), default=False)
+    other.state.endpoint_id = "ep-other"
+    sid, late = await _collect_held(w, g)
+    late[0].task_id = UUID
+    led = batch.ledger_of(w.app)
+    await swarm_nodes.tick(w.app.on(other))
+    assert led.swarm(sid)["state"] == "open", led.swarm(sid)["close_reason"]
+    assert (led.itask(UUID) or {}).get("endpoint_id") == EID          # recorded where it is, for a server to come
+    late[0].release()                                                 # the qsub reaches PBS
+    await swarm_nodes.reconcile(w.app.on(other))
+    await swarm_nodes.tick(w.app.on(other))
+    row = led.swarm(sid)
+    assert row["state"] == "open" and row["job_id"] not in (None, "submitting"), row
+    assert not w.sched.calls("qdel")
+
+
+# ---- an id says which facility -----------------------------------------------------------------------------------------
+
 async def test_an_id_takes_a_poll_to_the_facility_that_holds_it():
     session, bound = _facilities("anvil", "delta")
     runner = _FakeRunner("ep-anvil", None, pending=True)
@@ -340,6 +411,49 @@ async def test_an_id_takes_a_poll_to_the_facility_that_holds_it():
     assert (polled.phase, polled.stdout) == ("complete", "slept\n")
     lost = await session.call(facility="delta").poll_task(sent.task_id)     # a facility that is named is the one asked
     assert lost.phase != "complete"
+
+
+async def test_a_globus_task_id_takes_a_poll_there_too():
+    session, bound = _facilities("anvil", "delta")
+    runner = _FakeRunner("ep-anvil", None, pending=True)
+    _shape_runtime(session.app.on(bound["anvil"]), "compute").runner = runner
+    await session.call(facility="anvil").run_shell("sleep 60")
+    runner.futures[0].task_id = UUID
+    runner.futures[0].finish(_Res(0, "slept\n", ""))
+    polled = await session.call().poll_task(UUID)                            # the default is delta
+    assert (polled.phase, polled.stdout) == ("complete", "slept\n"), polled
+
+
+def test_a_task_the_ledger_knows_is_on_the_facility_of_its_record(monkeypatch):
+    """One no handle of this process holds: an earlier server's command, a batch's row."""
+    session, bound = _facilities("anvil", "delta")
+    led = batch.ledger_of(session.app)
+    led.record_itask(UUID, endpoint_id="ep-anvil", shape="compute", session_id="default", result_key=None,
+                     state_dir=None, handle="compute-1")
+    assert core._home_of(session.app, UUID) is bound["anvil"]
+    row = str(uuid.uuid4())
+    led.add_batch("batch-0123456789ab", command="true", rows=[{"i": 1}], task_walltime_s=60, capacity=1,
+                  results_dir="r", idempotent=False, endpoint_id="ep-anvil", uec_hash=None, session_id="default",
+                  owner=batch.owner_of(session.app), facility="anvil")
+    monkeypatch.setattr(type(led), "task_by_tid", lambda self, tid: self.task("batch-0123456789ab", 0) if tid == row
+                        else None)
+    assert core._home_of(session.app, row) is bound["anvil"]
+
+
+async def test_rows_for_a_campaign_go_to_the_campaigns_facility(monkeypatch):
+    session, bound = _facilities("anvil", "delta")
+    ran: list[str] = []
+
+    async def run_batch(app, *_a, **_kw):
+        ran.append(app.here.key)
+        return BatchStatus(phase="running")
+
+    monkeypatch.setattr(core, "_run_batch", run_batch)
+    monkeypatch.setattr(core, "_home_of", lambda app, ident: bound["anvil"] if ident == "camp-0123456789ab" else None)
+    # the batch id may be the caller's own, for a batch that is new: the campaign says where
+    await session.call().run_batch("true", [{"i": 1}], batch_id="batch-mine", campaign_id="camp-0123456789ab")
+    await session.call().run_batch("true", [{"i": 1}])
+    assert ran == ["anvil", "delta"]
 
 
 def test_a_stop_with_no_endpoint_here_goes_to_no_other_connected_facility():

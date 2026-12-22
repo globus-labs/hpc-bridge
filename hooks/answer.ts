@@ -227,9 +227,9 @@ export function groupLine(calls: readonly GroupCall[]): { summary: string; count
 type Block = 'warm' | 'provisioning'
 
 /**
- * What the line above the prompt says, kept between answers: the facility connected last (a call that names none is
- * for it), the compute block of each connected facility (undefined: none up), and the session's spend above 0 (the
- * session's, across facilities). A block seen before any connect was (the mod was reloaded) is under NOT_SEEN.
+ * What the line above the prompt says, kept between answers: the facility connected last, the compute block of each
+ * connected facility (undefined: none up), and the session's spend above 0 (the session's, across facilities). A block
+ * seen before any connect was (the mod was reloaded) is under NOT_SEEN.
  */
 export type Bound = { facility?: string; blocks?: Readonly<Record<string, Block | undefined>>; spend?: string }
 
@@ -270,13 +270,15 @@ function leadOf(answer: Answer): string | undefined {
 
 /**
  * Which facility's block an answer is about: the one its summary leads with, when that is a connected one or the one
- * the call named (a call names one with `facility`, or by the id of a task that ran there); else the one connected
+ * the call named, and for a call that named none once a connect was seen (from then on the server leads with it: one
+ * not seen here was connected before the mod was loaded, and a task's id says it ran there); else the one connected
  * last. Undefined for a call that named one this cannot place: its block is not taken for another's.
  */
 function facilityOf(bound: Bound, input: unknown, answer: Answer): string | undefined {
   const lead = leadOf(answer)
   const named = isObject(input) && typeof input.facility === 'string' ? input.facility : undefined
-  if (lead !== undefined && (lead === named || Object.hasOwn(bound.blocks ?? {}, lead))) {
+  const isPlaced = named === undefined ? bound.facility !== undefined : lead === named
+  if (lead !== undefined && (isPlaced || Object.hasOwn(bound.blocks ?? {}, lead))) {
     return lead
   }
   return named === undefined ? bound.facility ?? NOT_SEEN : undefined

@@ -386,6 +386,7 @@ describe('the band above the prompt: the bound facility, the compute block while
       ['ensureProvisioning', on_('ensureProvisioning', 'anvil'), {}], // names none: anvil's
       ['pollRunning', on_('pollRunning', 'polaris', { block_state: 'cold' }), { task_id: 'compute-3' }], // by its id
       ['ensureUp', on_('ensureUp', 'delta'), { facility: 'delta' }], // connected before the mod was loaded
+      ['pollRunning', on_('pollRunning', 'aces', { block_state: 'cold' }), { task_id: 'compute-9' }], // …so was this one
       ['stopDown', on_('stopDown', 'not one of ours'), { facility: 'elsewhere' }], // cannot be placed: nothing changes
       ['stopDown', on_('stopDown', 'anvil'), {}],
     ] as [Name, string?, Record<string, unknown>?][]) {
@@ -398,6 +399,7 @@ describe('the band above the prompt: the bound facility, the compute block while
       'hpc-bridge · anvil · compute block provisioning · polaris: block warm',
       'hpc-bridge · anvil · compute block provisioning',
       'hpc-bridge · anvil · compute block provisioning · delta: block warm',
+      'hpc-bridge · anvil · compute block provisioning · delta: block warm', // aces has none: anvil's stands
       'hpc-bridge · anvil · compute block provisioning · delta: block warm',
       'hpc-bridge · anvil · delta: block warm',
     ])

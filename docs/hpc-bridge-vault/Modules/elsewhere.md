@@ -3,7 +3,7 @@
 > [!abstract] Role
 > What the session has up or running on its OTHER facilities, for an answer about one of them. A stop, a teardown and a connect act on one facility; this module names the rest, so "stopped" is never read as "nothing is billing".
 
-- **`held(app)`** — each other facility with something up: its block's state and job, commands still running, batches, campaigns, and the call that stops it (`models.Elsewhere`). Read from what this process knows; no facility is asked.
+- **`held(app)`** — each other facility with something up: its block's state and job, the blocks another server left there ([[earlier]] `left_here`), commands still running, batches, campaigns, swarms, and the call that stops it (`models.Elsewhere`). Read from what this process knows and from the ledger, for what another server or conversation left there; no facility is asked.
 - **`name_on(app, status)`** — a stop's or teardown's answer with `EndpointStatus.elsewhere` filled and one sentence in its notice. The field is left out when there is nothing, so a session with one facility sees the answers it always saw.
 - **`kept_words(app, spent)`** — a connect's sentence: which facilities stay connected, how a call names one (`facility=`), what each still has up, and the session's spend so far.
 

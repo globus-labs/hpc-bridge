@@ -233,7 +233,7 @@ async def test_a_call_starting_while_connect_is_deciding_is_refused_and_sends_no
     # which re-bind, and that the terms a yes was for may be old ones once it has run
     assert "a connect_facility to fakehpc, renewing the session's binding of fakehpc (endpoint fake-eid), is under way" \
         in words
-    assert "make this call again" in words and "a yes given before was for the old ones" in words, words
+    assert "make this call again — without confirm_spend first if that connect changed" in words, words
     assert "it blocks for at most " in words and "call again when it ends" not in words, words
     assert {c: len(slurm.sched.calls(c)) for c in sent_before} == sent_before        # nothing was sent
     assert len(governance._ledger(slurm.app).jobs(envelope_id=eid)) == rows                # nothing was written

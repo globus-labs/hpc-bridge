@@ -29,7 +29,7 @@ from typing import Any, NamedTuple, assert_never
 
 from . import batch, governance, meter, node_install, row_engine, sched_channel, sched_jobs, session_shell
 from .agents import Agent
-from .context import AppCtx, facility_meta
+from .context import AppCtx, facility_meta, view_of
 from .exchange import exchange_of, exchange_scope
 from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
 from .models import JobInfo, ShellOutcome, SwarmInfo, SwarmTerms
@@ -143,9 +143,17 @@ async def _login_shell(app: AppCtx, cmd: str, session: str) -> Any:
     return await commands._run_shell(app, cmd, session_id=session, shape="login")
 
 
+def on_its_facility(app: AppCtx, row: dict[str, Any]) -> AppCtx:
+    """The session seen from swarm `row`'s own facility, where its tasks, its login shape and its scratch are — for the
+    loop, which is the session's one and looks after every swarm; as it was given when that one is not connected."""
+    return view_of(app, row.get("endpoint_id"), row.get("facility")) or app
+
+
 async def _login_run(app: AppCtx, cmd: str, row: dict[str, Any] | None = None) -> str:
-    """`cmd` on the login shape of the swarm's OWN endpoint (`row`'s): the bound one's channel when it is that one (the
-    swarm core's own session), else a login runner for it (a swarm is looked after whatever is bound now)."""
+    """`cmd` on the login shape of the swarm's OWN endpoint (`row`'s): its facility's channel while that is connected
+    (the swarm core's own session), else a login runner for it (a swarm is looked after whatever is connected now)."""
+    if row is not None:
+        app = on_its_facility(app, row)
     eid = str((row or {}).get("endpoint_id") or "")
     if not eid or eid == app.state.endpoint_id:
         return sched_channel._text(await _login_shell(app, cmd, SWARM_SESSION))
@@ -153,7 +161,7 @@ async def _login_run(app: AppCtx, cmd: str, row: dict[str, Any] | None = None) -
 
 
 def _elsewhere(app: AppCtx, eid: str) -> Any:
-    """A plain login-shape runner for endpoint `eid` (a swarm's, this process bound elsewhere): each command one
+    """A plain login-shape runner for endpoint `eid` (a swarm's, its facility not connected here): each command one
     task, its stdout and stderr the answer."""
     from .shapes import plain_login_config
 

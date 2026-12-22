@@ -16,8 +16,8 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import core, warmth
-from hpc_bridge.agents import Agent
-from hpc_bridge.context import TaskHandle
+from hpc_bridge.agents import IMPLICIT, Agent
+from hpc_bridge.context import TaskHandle, connected
 from hpc_bridge.core import Core
 from hpc_bridge.facility_manager import UnknownFacility
 from hpc_bridge.warmth import _shape_runtime
@@ -122,6 +122,38 @@ def test_a_conversation_stays_on_its_facility_when_anothers_connect_moves_the_de
     session.app.facility_manager.bind(bound["anvil"])          # what another conversation's connect_facility does
     assert call.app.here is bound["delta"] and session.call(mine).app.here is bound["delta"]
     assert session.call(theirs).app.here is bound["anvil"]     # one that has made no call yet: the one bound last
+
+
+def _connect(session: Core, agent: Agent, context) -> None:
+    """What a connect_facility of `agent`'s does to whose calls go where (connect._rebind)."""
+    call = session.call(agent)
+    call.app.facility_manager.bind(context)
+    connected(call.app.on(context))
+
+
+def test_each_agent_of_a_conversation_stays_on_the_facility_it_connected():
+    """Two sub-agents, two machines: one's yes had started the other's block, on the other's facility."""
+    session, bound = _facilities("anvil", "delta")
+    one, two, three = (Agent(name, root="chat") for name in ("one", "two", "three"))
+    main = Agent(root="chat", main=True)
+    _connect(session, one, bound["anvil"])
+    assert session.call(three).app.here is bound["anvil"]        # it connected nothing: its conversation's
+    _connect(session, two, bound["delta"])
+    assert session.call(one).app.here is bound["anvil"] and session.call(two).app.here is bound["delta"]
+    assert session.call(three).app.here is bound["anvil"]        # …which stays its own once it has made a call there
+    assert session.call(main).app.here is bound["delta"]         # its first call: the one connected last
+    _connect(session, one, bound["delta"])
+    assert session.call(one).app.here is bound["delta"]          # its own connect moves its own calls
+
+
+def test_a_connect_by_an_agent_nobody_named_moves_every_call():
+    """The stamp that names a call's agent was missed (its hook failed): the connect may be any agent's, so every call
+    that names no facility follows it, as when no agent is told apart. The next yes had gone to the old facility."""
+    session, bound = _facilities("anvil", "delta")
+    main = Agent(root="chat", main=True)
+    _connect(session, main, bound["anvil"])
+    _connect(session, IMPLICIT, bound["delta"])
+    assert session.call(main).app.here is bound["delta"] and session.call().app.here is bound["delta"]
 
 
 def test_a_facility_that_is_not_connected_is_refused_before_anything_runs():

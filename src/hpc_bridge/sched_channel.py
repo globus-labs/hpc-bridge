@@ -453,9 +453,9 @@ def _still_blocks(c: InFlight, now: float) -> bool:
 def in_flight_words(c: InFlight, tool: str | None = None) -> str:
     """A busy answer's words: which call is in the way, on what, since when and until when at the latest; for a call
     (`tool`) held off by a re-bind, which one, and what to do once it has run. A re-bind is of the facility the call is
-    on, which a connect renews: the call is made again, its terms looked at first (they may have changed, and a yes
-    was for the ones before). A stop held off by a teardown is told to call again: there is nothing left to stop once
-    it has run."""
+    on, which a connect renews: the call is made again, without a yes first where the connect may have changed the
+    terms that yes was for (its route, its details). A stop held off by a teardown is told to call again: there is
+    nothing left to stop once it has run."""
     from .display import ago
 
     now = time.monotonic()
@@ -476,7 +476,8 @@ def in_flight_words(c: InFlight, tool: str | None = None) -> str:
         return (f"{move} {state} — nothing was sent. Once it has run, call stop_endpoint again: with the endpoint torn "
                 "down it answers down")
     then = (f"this call needs connect_facility to {c.name} first" if c.target == "" else
-            "make this call again: its answer states the block's terms, and a yes given before was for the old ones")
+            "make this call again — without confirm_spend first if that connect changed the route or the details: a "
+            "yes given before was for the old terms, and the answer states the new ones")
     return f"{move} {state} — nothing was sent. Once it has run, {then}"
 
 

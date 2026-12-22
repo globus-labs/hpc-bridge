@@ -15,10 +15,10 @@ A test, or another front end, drives hpc-bridge with no MCP at all: `Core.start(
 
 `Core.call` settles it once, at the entry, and the call keeps it to its end:
 1. `facility=` names it (`FacilityManager.find`; a name that is not connected raises `UnknownFacility`, and nothing runs).
-2. Else an id does: `ToolCall._on` sends `poll_task`, `status`, `cancel`, and the calls that take a batch, campaign or swarm id to the facility that id is on (`_home_of`: a task by its handle, the rest by the ledger's record).
-3. Else the facility of this conversation's calls (`context.default_facility`): the one it connected last. Another conversation's connect never moves it.
+2. Else an id does: `ToolCall._on` sends `poll_task`, `status`, `cancel`, and the calls that take a batch, campaign or swarm id to the facility that id is on (`_home_of`: a task, by our id or Globus's, by its handle; the rest, and a task no handle holds, by the ledger's record and `context.view_of`).
+3. Else the facility of this agent's calls (`context.default_facility`): the one it connected last. Another agent's connect never moves it.
 
-`_says_its_facility` ends a notice with "This is about X: give each call it suggests facility='X'." when the call was for a facility other than its conversation's default: a notice writes the next call without `facility=`, and a `confirm_spend=True` copied from it would otherwise go to the wrong machine. The whole picture: [[Several facilities at once]].
+`_says_its_facility` ends a notice with "This is about X: give each call it suggests facility='X'." when the call was for a facility other than its agent's default: a notice writes the next call without `facility=`, and a `confirm_spend=True` copied from it would otherwise go to the wrong machine. The whole picture: [[Several facilities at once]].
 
 ## The tools' bodies kept here
 

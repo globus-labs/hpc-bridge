@@ -19,7 +19,7 @@ What each tool takes and answers: [[The MCP tools]].
 
 ## `facility=`
 
-Every tool that works on a facility takes an optional `facility` (`_OnFacility`: one description, shared, so every schema says the same). Left out, the call is for the facility its conversation connected last, so a session with one facility never needs it. A name that is not connected is a tool error that says what is connected. `status` and `report_issue` had a `facility` of their own before, with their own meaning, and keep it. See [[Several facilities at once]].
+Every tool that works on a facility takes an optional `facility` (`_OnFacility`: one description, shared, so every schema says the same). Left out, the call is for the facility its agent connected last, so a session with one facility never needs it. A name that is not connected is a tool error that says what is connected. `status` and `report_issue` had a `facility` of their own before, with their own meaning, and keep it. See [[Several facilities at once]].
 
 ## The tool surface
 

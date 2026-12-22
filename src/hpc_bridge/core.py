@@ -61,6 +61,7 @@ from .context import (
     forget_preauth,
     preauths,
     scheduler_of,
+    view_of,
 )
 from .facility_manager import FacilityContext, FacilityManager
 from .ledger import LedgerError
@@ -414,12 +415,11 @@ def new_request() -> None:
 
 
 def _home_of(app: AppCtx, ident: str) -> FacilityContext | None:
-    """The facility of the session that something of ours with this id is on: a task by the facility that holds its
-    handle, a batch, job, envelope, campaign or swarm by the endpoint and facility of its record. None: no such id, or
-    its facility is not connected."""
-    views = app.views()
-    for view in views:
-        if ident in view.tasks:
+    """The facility of the session that something of ours with this id is on: a task (by our id or Globus's) by the
+    facility that holds its handle, else, as a batch, job, envelope, campaign or swarm, by the endpoint and facility of
+    its record. None: no such id, or its facility is not connected."""
+    for view in app.views():
+        if ident in view.tasks or any(getattr(h.future, "task_id", None) == ident for h in view.tasks.values()):
             return view.here
     led = batch.ledger_if_any(app)
     if led is None:
@@ -433,20 +433,20 @@ def _home_of(app: AppCtx, ident: str) -> FacilityContext | None:
         elif ident.startswith(("job-", "env-")):
             job = led.job(ident) if ident.startswith("job-") else {"envelope_id": ident}
             rec = led.envelope(str(job["envelope_id"])) if job is not None else None
+        elif batch.is_task_uuid(ident):   # a Globus task id: a command's, or a batch row's
+            row = led.task_by_tid(ident)
+            rec = led.batch(str(row["batch_id"])) if row is not None else led.itask(ident)
         else:
             rec = led.batch(ident) if led.has_batch(ident) else None
     except LedgerError:
         return None
-    if rec is None:
-        return None
-    eid, key = rec.get("endpoint_id"), rec.get("facility")
-    return next((v.here for v in views if eid and v.state.endpoint_id == eid),
-                next((v.here for v in views if key and facility_key(v) == key), None))
+    home = view_of(app, rec.get("endpoint_id"), rec.get("facility")) if rec is not None else None
+    return home.here if home is not None else None
 
 
 def _says_its_facility(tool: _Tool) -> _Tool:
-    """A ToolCall method whose notice ends by naming the facility it is for, when a call of this conversation that names
-    none is for another: the calls a notice suggests are written without `facility=`, and one made as it is written — a
+    """A ToolCall method whose notice ends by naming the facility it is for, when a call of this agent that names none
+    is for another: the calls a notice suggests are written without `facility=`, and one made as it is written — a
     confirm_spend=True among them — would go to that other one."""
     @functools.wraps(tool)
     async def answered(self: ToolCall, *args: Any, **kwargs: Any) -> Any:
@@ -467,13 +467,14 @@ class ToolCall:
         self.app = app
         self.agent = agent
 
-    def _on(self, ident: object) -> AppCtx:
-        """The session on the facility that `ident` (a task, batch, job, envelope, campaign or swarm id) is on, for a
-        call that named none: an id says which facility it means."""
-        if (self.app.call.named is None and isinstance(ident, str)
-                and (home := _home_of(self.app, ident)) is not None and home is not self.app.here):
-            self.app.call.named = home.key
-            self.app = self.app.on(home)
+    def _on(self, *idents: object) -> AppCtx:
+        """The session on the facility that the first of `idents` we know (a task, batch, job, envelope, campaign or
+        swarm id) is on, for a call that named none: an id says which facility it means."""
+        if self.app.call.named is None:
+            home = next((h for i in idents if isinstance(i, str) and (h := _home_of(self.app, i)) is not None), None)
+            if home is not None and home is not self.app.here:
+                self.app.call.named = home.key
+                self.app = self.app.on(home)
         return self.app
 
     # -- signing in and connecting
@@ -612,7 +613,7 @@ class ToolCall:
         memory_gb: float | None = None, gpus: int | None = None, concurrency: int | None = None,
         pin: bool | None = None, pilot: int = 0, env: EnvRequest | None = None, campaign_id: str | None = None,
     ) -> BatchStatus:
-        app, agent = self._on(batch_id), self.agent
+        app, agent = self._on(batch_id, campaign_id), self.agent
         try:
             if (got := await calls._swarm_refusal(app, agent)) is not None:
                 return BatchStatus(phase="refused", reason=got[0], notice=got[1])
@@ -764,14 +765,16 @@ class Core:
         return cls(app)
 
     def call(self, agent: Agent = IMPLICIT, facility: str | None = None) -> ToolCall:
-        """A tool call's entry: on `facility` as the call named it — default: the facility of its conversation's calls
-        that name none (`SessionState.default_of`), which another conversation's connect_facility never moves. Raises
-        UnknownFacility for one that is not connected: nothing ran."""
-        manager, who = self.app.facility_manager, agent.consent
-        context = default_facility(self.app.for_call(who)) if facility is None else manager.find(facility)
+        """A tool call's entry: on `facility` as the call named it — default: the facility of its agent's calls that
+        name none (`default_facility`), which another agent's connect_facility never moves. Raises UnknownFacility for
+        one that is not connected: nothing ran."""
+        chat, who = agent.consent, agent.name or agent.consent
+        context = (default_facility(self.app.for_call(chat, agent=who)) if facility is None
+                   else self.app.facility_manager.find(facility))
         if facility is None and not context.implicit:   # (nothing chosen yet: the first connect's, whoever makes it)
             self.app.default_of[who] = context
-        call = ToolCall(self.app.for_call(who, context), agent)
+            self.app.default_of.setdefault(chat, context)
+        call = ToolCall(self.app.for_call(chat, context, agent=who), agent)
         call.app.call.named = context.key if facility is not None else None
         _CURRENT.set(call)
         return call

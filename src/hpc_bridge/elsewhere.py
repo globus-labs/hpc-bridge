@@ -1,10 +1,12 @@
 """What a session still has up or running on its OTHER facilities, for an answer about one of them.
 
 What it is: `held(app)` lists every other facility of the session (`FacilityManager`) that may still bill or still
-runs something of ours — a compute block, commands, batches, campaigns — and the words an answer says it in.
+runs something of ours — a compute block, one another server left, commands, batches, campaigns, swarms — and the words
+an answer says it in.
 
 How it works: a stop, a teardown and a connect act on ONE facility (`app.here`), and answer for that one alone. The
-rest is read from what this process knows, nothing is asked of any facility, and it is named beside the answer:
+rest is read from what this process knows and the ledger, nothing is asked of any facility, and it is named beside the
+answer:
 `EndpointStatus.elsewhere` on a stop's or a teardown's (`name_on`), a sentence on a connect's (`kept_words`). Jobs-mode
 jobs on other facilities are the ledger's to know, whichever server submitted them (`EndpointStatus.jobs_elsewhere`,
 sched_jobs).
@@ -13,7 +15,7 @@ from __future__ import annotations
 
 import time
 
-from . import batch, calls, warmth
+from . import batch, calls, earlier, swarm_sched, warmth
 from . import pool as poolmode
 from .context import DEFAULT_SHAPE, AppCtx, facility_key
 from .models import Elsewhere, EndpointStatus
@@ -25,7 +27,8 @@ def others(app: AppCtx) -> list[AppCtx]:
 
 
 def _held(app: AppCtx) -> Elsewhere | None:
-    """What the facility `app` is on has up or running, as this process last knew it; None when nothing."""
+    """What the facility `app` is on has up or running, as this process last knew it, and as the ledger has it for what
+    another server or conversation left there; None when nothing."""
     now = time.monotonic()
     rt, eid = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id
     state, job = calls._standing_block(app, DEFAULT_SHAPE), calls._standing_job(rt)
@@ -39,11 +42,14 @@ def _held(app: AppCtx) -> Elsewhere | None:
     commands += sum(r.inflight for r in ([rt] if rt is not None else []) + warmth._released_waiting(app))
     batches = batch.at_work(app)
     campaigns = [str(c["id"]) for c in poolmode.live(app)] if batch.ledger_if_any(app) is not None else []
-    if state == "cold" and not (commands or batches or campaigns):
+    before = earlier.left_here(app)
+    swarms = [str(r["id"]) for r in swarm_sched.live(app) if eid is not None and r.get("endpoint_id") == eid]
+    if state == "cold" and not (before or commands or batches or campaigns or swarms):
         return None
     key = facility_key(app)
-    return Elsewhere(facility=key, endpoint_id=eid, block_state=state, block_job_id=job, commands=commands,
-                     batches=batches, campaigns=campaigns, stop=f"stop_endpoint(facility={key!r})")
+    return Elsewhere(facility=key, endpoint_id=eid, block_state=state, block_job_id=job, earlier_blocks=before,
+                     commands=commands, batches=batches, campaigns=campaigns, swarms=swarms,
+                     stop=f"stop_endpoint(facility={key!r})")
 
 
 def held(app: AppCtx) -> list[Elsewhere]:
@@ -56,8 +62,9 @@ def _words(h: Elsewhere) -> str:
              "cold": None}[h.block_state]
     if block and h.block_job_id:
         block += f" (job {h.block_job_id})"
+    before = [f"a compute block another hpc-bridge server left, which may still bill ({b})" for b in h.earlier_blocks]
     commands = f"{h.commands} command{'s' if h.commands != 1 else ''} running" if h.commands else None
-    return f"{h.facility}: " + ", ".join(filter(None, (block, commands, *h.batches, *h.campaigns)))
+    return f"{h.facility}: " + ", ".join(filter(None, (block, *before, commands, *h.batches, *h.campaigns, *h.swarms)))
 
 
 def name_on(app: AppCtx, st: EndpointStatus) -> EndpointStatus:

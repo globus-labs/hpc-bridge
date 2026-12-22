@@ -65,6 +65,7 @@ from .swarm_sched import (
     end_job,
     end_mailboxes,
     live,
+    on_its_facility,
     reset_sessions,
     run_stops,
     settle_claim,
@@ -954,14 +955,15 @@ async def tick(app: AppCtx) -> None:
         if not led.take_swarm(row["id"], me, now=now, stale_s=STALE_S):
             continue
         row = led.swarm(row["id"]) or row
+        its = on_its_facility(app, row)
         try:
             if row["job_id"] == "submitting":
-                row = _record_task_id(app, row)
-                if not _submitting_here(app, row["id"]):
-                    await settle_claim(app, row)
+                row = _record_task_id(its, row)
+                if not _submitting_here(its, row["id"]):
+                    await settle_claim(its, row)
                 _undecided_at_deadline(led, row["id"], now)
                 continue
-            await _tick_one(app, row, now)
+            await _tick_one(its, row, now)
         except Exception:  # noqa: BLE001 - one swarm's failed look never skips the others'; its next tick tries again
             pass
     await sweep(app)
@@ -1236,9 +1238,10 @@ async def reconcile(app: AppCtx) -> None:
         if not row.get("job_id") or not led.take_swarm(row["id"], me, now=now, stale_s=STALE_S):
             continue
         row = led.swarm(row["id"]) or row
+        its = on_its_facility(app, row)
         if row["job_id"] == "submitting":
-            if not _submitting_here(app, row["id"]):   # never this process's own submit in flight (live, Aurora)
-                await settle_claim(app, row)
+            if not _submitting_here(its, row["id"]):   # never this process's own submit in flight (live, Aurora)
+                await settle_claim(its, row)
             _undecided_at_deadline(led, row["id"], now)
             continue
         dl = deadline_of(led, row)
@@ -1246,7 +1249,7 @@ async def reconcile(app: AppCtx) -> None:
             led.close_swarm(row["id"], reason="its deadline passed while no hpc-bridge was there (reconcile)",
                             drain_at=dl)
             continue
-        await _renew(app, row, now)
+        await _renew(its, row, now)
     await sweep(app)
     await run_stops(app)
     await reset_sessions(app)

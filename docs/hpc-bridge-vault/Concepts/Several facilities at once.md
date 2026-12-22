@@ -1,7 +1,7 @@
 # Several facilities at once
 
 > [!abstract] In one line
-> A session can be connected to several facilities, each with its own endpoint, blocks, commands and lock. A call says which one with `facility=`; one that names none is for the facility its conversation connected last.
+> A session can be connected to several facilities, each with its own endpoint, blocks, commands and lock. A call says which one with `facility=`; one that names none is for the facility its agent connected last.
 
 ## Why
 
@@ -16,10 +16,12 @@ Until consolidation Stage 7 a server had one binding, shared by every agent, and
 ## Which facility a call is for
 
 1. The one `facility=` names. Not connected: an error, and nothing ran.
-2. Else the one its id is on (`poll_task`, `status`, `cancel`, a batch, campaign or swarm id).
-3. Else the one this conversation connected last. Each conversation has its own; another's `connect_facility` never moves it.
+2. Else the one its id is on (`poll_task`, by our task id or Globus's; `status`, `cancel`; a batch, campaign or swarm id).
+3. Else the one its agent connected last, or first used. Each agent has its own ([[agents]]: a sub-agent and the main agent are two), and another agent's `connect_facility` never moves it: two sub-agents of one conversation can work on two machines. An agent that has made no call yet starts on the one its conversation connected last.
 
-An answer about a facility other than the conversation's default says so ("This is about polaris: give each call it suggests facility='polaris'."), because the calls a notice suggests are written without the name, and a `confirm_spend=True` must reach the machine its price was for.
+Where nothing says which agent connects (a harness that names none, or whose hook failed for that one call), everyone's default moves with it: the connect may be any agent's, and with one agent it is that one's.
+
+An answer about a facility other than the agent's default says so ("This is about polaris: give each call it suggests facility='polaris'."), because the calls a notice suggests are written without the name, and a `confirm_spend=True` must reach the machine its price was for.
 
 ## Connecting
 
@@ -34,10 +36,11 @@ An answer about a facility other than the conversation's default says so ("This 
 
 ## Stopping
 
-`stop_endpoint` and `teardown_endpoint` are for ONE facility. The answer's `elsewhere` lists what the session has up on the others, each with the call that stops it. The headline leads with it too: "stopped — spend stopped here · delta still up".
+`stop_endpoint` and `teardown_endpoint` are for ONE facility. The answer's `elsewhere` lists what the session has up on the others, each with the call that stops it — and, from the ledger, a block another server left there and any conversation's swarm: they can bill too. The headline leads with it too: "stopped — spend stopped here · delta still up".
 
 ## What stays the session's
 
+- **The swarms' loop is one** ([[swarm_nodes]] `ensure_loop`). It runs on whichever facility first started it, and looks at each swarm from that swarm's own (`swarm_sched.on_its_facility`), where its tasks and its login shape are.
 - **The Globus login is one.** A new one drops the old identity's verdicts and runners on every facility ([[warmth]] `_forget_identity_verdicts`). A laptop's sleep is noted on every facility too (`note_wake`).
 - **The spend figure is one** (`session_spend`), over every facility.
 - **A one-time code** is waited for per conversation and facility. `complete_preauth(code)` needs no name while one login waits. With two, it asks which.

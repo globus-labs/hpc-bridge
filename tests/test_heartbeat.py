@@ -7,7 +7,8 @@ import pytest
 
 from hpc_bridge import server
 from hpc_bridge.core import Core
-from tests.support.sessions import _unbound_app, _warm_app
+from hpc_bridge.warmth import _shape_runtime
+from tests.support.sessions import _facilities, _unbound_app, _warm_app
 
 
 class _Ctx:
@@ -164,6 +165,20 @@ def test_block_words_name_the_login_node_the_endpoint_set_up_and_a_browser_sign_
     assert server._block_words(app, "login", 30.0) == "setting up the endpoint — 30 s"
     app.login_flow = SimpleNamespace(status=lambda: "waiting")
     assert server._block_words(app, "login", 30.0) == "waiting for the Globus sign-in in the browser — 30 s"
+
+
+def test_a_second_connects_words_are_never_the_first_facilitys():
+    session, bound = _facilities("anvil", "delta")
+    bound["anvil"].state.endpoint_id = None
+    app = session.call().app.on(bound["anvil"])                          # where the session is as the connect starts
+    assert server._connect_words(app, 30.0) is None                      # not yet binding: "still working"
+    app.call.bound = bound["delta"]                                      # its own, from here on
+    _shape_runtime(app.on(bound["delta"]), "login").block.warm_confirmed_at = None
+    assert server._connect_words(app, 30.0) == "bringing up the login node — 30 s"
+    first = _unbound_app().for_call()
+    assert server._connect_words(first, 30.0) == "setting up the endpoint — 30 s"
+    first.login_flow = SimpleNamespace(status=lambda: "waiting")
+    assert server._connect_words(first, 30.0) == "waiting for the Globus sign-in in the browser — 30 s"
 
 
 def test_a_facility_endpoint_has_no_login_node_to_name(monkeypatch):
