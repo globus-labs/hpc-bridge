@@ -47,6 +47,7 @@ from rich.text import Text
 
 from . import swarm
 from .ledger import Ledger, SwarmTermsChanged
+from .sched_adapter import adapter_for
 
 # what the sign-in asks Globus for: the identity (the id_token) and — stage B round 3 — the exchange's scope, so the
 # same sign-in is the user's consent to the exchange and gives the swarm its exchange token; no refresh token
@@ -482,7 +483,7 @@ def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[
         if cmd is None:
             return done(False, f"Swarm {swarm_id} is closing: its job is still being submitted, and the server that "
                         "submits it ends it. Run `hpc-bridge close` again shortly.")
-        word = "qdel" if json.loads(row["terms"]).get("scheduler") == "pbs" else "scancel"
+        word = adapter_for(json.loads(row["terms"]).get("scheduler")).cancel
         dead_man = int(json.loads(row["terms"]).get("dead_man_minutes") or 60)
         yourself = (f"End its job yourself on the facility: {word} {native}. Otherwise hpc-bridge sends it on its next "
                     f"look, or its counterparts end it within {dead_man} minutes (its dead-man time) of hpc-bridge's "

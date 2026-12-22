@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, ParamSpec, TypeVar, cast
+from typing import Any, Literal, NamedTuple, ParamSpec, TypeVar, assert_never, cast
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -213,6 +213,7 @@ from .runner import (
     stream_broke,
     wait_result,
 )
+from .sched_adapter import adapter_for
 from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH scheduler_ops.<name>
     _augment_provisioning_notice,
     _pilot_status_cmd,
@@ -2755,7 +2756,7 @@ def _qdel_owed(row: dict, native: str) -> str:
     """The words for a swarm a stop or teardown asked to end whose qdel the scheduler did not take — it failed, or no
     answer of it came back (`swarm_sched.after_end` left it owed; PR #414's review round 1: the answer had said
     "ended"): in the scheduler's own words where this process's last try had them (`swarm_sched.QDEL_SAID`)."""
-    q = f"`{'qdel' if swarm_sched._terms(row).scheduler == 'pbs' else 'scancel'} {native}`"
+    q = f"`{adapter_for(swarm_sched._terms(row).scheduler).cancel} {native}`"
     said = swarm_sched.QDEL_SAID.get(row["id"]) or (f"{q} was not taken by the scheduler (it failed, or no answer of "
                                                    "it came back)")
     return (f"Not ended: swarm {row['id']} — {said}, so its job can still bill. hpc-bridge sends it on its next look "
@@ -2770,9 +2771,15 @@ def _submit_undecided(row: dict) -> str:
     2: it had said a qdel "was not taken" when none was sent; round 3: never "its answer was lost" of a task on its
     way). In the scheduler's own commands: sbatch and scancel on Slurm (round 4, W1)."""
     name = f"hpcb-{row['id']}"
-    pbs = swarm_sched._terms(row).scheduler == "pbs"
-    look = f"`qselect -N {name}`" if pbs else f"`squeue -h -n {name} -o %i`"
-    sub, kill = ("qsub", "qdel") if pbs else ("sbatch", "scancel")
+    ad = adapter_for(swarm_sched._terms(row).scheduler)
+    match ad.name:
+        case "pbs":
+            look = f"`qselect -N {name}`"
+        case "slurm":
+            look = f"`squeue -h -n {name} -o %i`"
+        case _:
+            assert_never(ad.name)
+    sub, kill = ad.submit, ad.cancel
     return (f"Not ended: swarm {row['id']} — its submit is not decided yet (no job id has come back from its {sub}: "
             f"still on its way, or lost), so a job of it may be queued or running, billing; no {kill} can be sent "
             f"without its id. hpc-bridge reads its {sub}'s answer, or looks for a job named `{name}`, on each look and "

@@ -8,15 +8,19 @@ default: an entry that names no scheduler, local dev and a test's double run Slu
 the strict one: None for a name that is neither. Code that must do something structurally different per scheduler
 dispatches on `adapter.name` exhaustively (`match` + `typing.assert_never`), never on the raw string.
 
+A leaf: it imports nothing of hpc_bridge at import time (the meter's command and parser are read when called), so the
+strict leaves (`uep_template`, `resources`) can read it too.
+
 Not here: `counterpart.py`'s own scancel / qdel — it is uploaded to the nodes and runs where hpc_bridge cannot be
 imported — and the scheduler-specific UEP templates (`facility.remote`), which hold Parsl's provider configuration.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Protocol, assert_never
+from typing import TYPE_CHECKING, Literal, Protocol, assert_never
 
-from . import meter
+if TYPE_CHECKING:
+    from .meter import SchedView
 
 SchedulerName = Literal["slurm", "pbs"]
 
@@ -57,6 +61,64 @@ class SchedulerAdapter(Protocol):
         block carries the deadline, two where none can (PBS) — the worst case counts them."""
         ...
     @property
+    def states_billing(self) -> bool:
+        """Whether the scheduler states what a job bills (Slurm's billing TRES, read by sacct); PBS never does, so a
+        job hpc-bridge did not cost is costed by the one rule (`jobs.held_rate`)."""
+        ...
+    @property
+    def accounting_misses_queued(self) -> bool:
+        """Whether its accounting read misses jobs only its queue lists (sacct has no row for an array's pending tasks:
+        squeue fills them in); PBS's qstat lists both."""
+        ...
+    @property
+    def arrays_must_rerun(self) -> bool:
+        """Whether an array job must stay rerunnable (qsub refuses a non-rerunable array job)."""
+        ...
+    @property
+    def has_select(self) -> bool:
+        """Whether a block's chunk is sized by a select statement of its own (PBS's `select_options`)."""
+        ...
+    @property
+    def bare_walltime_is_seconds(self) -> bool:
+        """Whether a rendered config's bare number for walltime is read as seconds (PBS; parsl's SlurmProvider cannot
+        read one)."""
+        ...
+    @property
+    def binds_worker_cpus(self) -> bool:
+        """Whether parsl's `cores_per_node` binds the worker to that many CPUs (Slurm's --cpus-per-task); on PBS whether
+        a chunk's ncpus binds is the site's."""
+        ...
+    @property
+    def lists_ended_jobs(self) -> bool:
+        """Whether its listing still shows a job that ended, with how it ended (PBS's `qstat -x`: its exit status and
+        obittime); Slurm's squeue lists only live jobs."""
+        ...
+    @property
+    def suffixes_array_tasks(self) -> bool:
+        """Whether an array task's own id is the array's with `_<task>` (Slurm); a PBS subjob's is `<job>[<task>]`."""
+        ...
+    @property
+    def reads_foreign_directives(self) -> bool:
+        """Whether its submit reads another scheduler's directive lines as its own (sbatch translates `#PBS` lines;
+        qsub reads only `#PBS`)."""
+        ...
+    @property
+    def default_block_walltime(self) -> str:
+        """The walltime parsl's provider for it gives a block whose config sets none."""
+        ...
+    @property
+    def tests_a_submit(self) -> bool:
+        """Whether it can estimate a block's start without submitting it (Slurm's sbatch --test-only)."""
+        ...
+    @property
+    def plans_array_starts(self) -> bool:
+        """Whether it plans a start for an array's first pending task (Slurm's squeue --start; PBS plans none)."""
+        ...
+    @property
+    def start_plan_words(self) -> str:
+        """Where its planned start comes from, in its own words."""
+        ...
+    @property
     def route_gpus_per_node(self) -> bool:
         """Whether a route's default GPUs per node is an option of its own (Slurm's --gpus-per-node); PBS asks GPUs
         inside a select chunk."""
@@ -79,7 +141,7 @@ class SchedulerAdapter(Protocol):
         listing of every job PBS still keeps."""
         ...
 
-    def parse_meter(self, raw: str) -> meter.SchedView:
+    def parse_meter(self, raw: str) -> SchedView:
         """What `meter_cmd`'s output says of the user's jobs."""
         ...
 
@@ -106,15 +168,37 @@ class SlurmAdapter:
     queue_word: str = "partition"
     has_deadline: bool = True
     pool_overrun_blocks: int = 1
+    states_billing: bool = True
+    accounting_misses_queued: bool = True
+    arrays_must_rerun: bool = False
+    has_select: bool = False
+    bare_walltime_is_seconds: bool = False
+    binds_worker_cpus: bool = True
+    lists_ended_jobs: bool = False
+    suffixes_array_tasks: bool = True
+    reads_foreign_directives: bool = True
+    default_block_walltime: str = "00:10:00"
+    tests_a_submit: bool = True
+    plans_array_starts: bool = True
+    start_plan_words: str = "its backfill plan (squeue --start)"
     route_gpus_per_node: bool = True
     job_id_env: str = "${SLURM_JOB_ID:-}"
-    meter_mark: str = meter.SACCT_MARK
     user_jobs_listing: str = "squeue -u $USER"
 
+    @property
+    def meter_mark(self) -> str:
+        from . import meter
+
+        return meter.SACCT_MARK
+
     def meter_cmd(self, since: float, now: float) -> str:
+        from . import meter
+
         return meter.slurm_cmd(meter.sacct_since(since, now))
 
-    def parse_meter(self, raw: str) -> meter.SchedView:
+    def parse_meter(self, raw: str) -> SchedView:
+        from . import meter
+
         return meter.parse_slurm(raw)
 
     def list_ids(self, user: str) -> str:
@@ -137,15 +221,37 @@ class PbsAdapter:
     queue_word: str = "queue"
     has_deadline: bool = False
     pool_overrun_blocks: int = 2
+    states_billing: bool = False
+    accounting_misses_queued: bool = False
+    arrays_must_rerun: bool = True
+    has_select: bool = True
+    bare_walltime_is_seconds: bool = True
+    binds_worker_cpus: bool = False
+    lists_ended_jobs: bool = True
+    suffixes_array_tasks: bool = False
+    reads_foreign_directives: bool = False
+    default_block_walltime: str = "00:20:00"
+    tests_a_submit: bool = False
+    plans_array_starts: bool = False
+    start_plan_words: str = "its estimated.start_time (qstat -f)"
     route_gpus_per_node: bool = False
     job_id_env: str = "${PBS_JOBID:-}"
-    meter_mark: str = meter.QSTAT_MARK
     user_jobs_listing: str = "qstat -u $USER"
 
+    @property
+    def meter_mark(self) -> str:
+        from . import meter
+
+        return meter.QSTAT_MARK
+
     def meter_cmd(self, since: float, now: float) -> str:
+        from . import meter
+
         return meter.pbs_cmd()
 
-    def parse_meter(self, raw: str) -> meter.SchedView:
+    def parse_meter(self, raw: str) -> SchedView:
+        from . import meter
+
         return meter.parse_pbs(raw)
 
     def list_ids(self, user: str) -> str:

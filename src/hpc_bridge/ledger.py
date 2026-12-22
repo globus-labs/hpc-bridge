@@ -37,6 +37,7 @@ from typing import Any
 
 import psutil
 
+from .sched_adapter import scheduler_named
 from .state import _state_dir
 
 SCHEMA_VERSION = 1
@@ -2619,7 +2620,8 @@ class Ledger:
         k = str(event["kind"])
         task = event.get("task")
         native = event.get("job")
-        if native is not None and task is not None and str(event.get("scheduler")) == "slurm":
+        ad = scheduler_named(event.get("scheduler"))
+        if native is not None and task is not None and ad is not None and ad.suffixes_array_tasks:   # Slurm
             native = f"{native}_{task}"
         elif native is not None and task is not None and "[]" in str(native):   # PBS: the subjob's own id
             native = str(native).replace("[]", f"[{task}]", 1)

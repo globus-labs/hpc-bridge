@@ -26,6 +26,7 @@ import shlex
 from typing import Any
 
 from . import template_render
+from .sched_adapter import adapter_for
 
 HEARTBEAT_S = 30            # globus-compute-endpoint's heartbeat period, where the template sets none
 MIN_HEARTBEAT_S = 5.0       # ... and its floor (endpoint config MINIMUM_HEARTBEAT): a shorter one runs at this
@@ -116,7 +117,7 @@ def template_directive(cfg: dict[str, Any], sent: dict[str, Any], scheduler: str
         return None
     mine = sent.get("scheduler_options")
     own = {ln.strip() for ln in mine.split("\n")} if isinstance(mine, str) else set()
-    prefix = "#PBS" if scheduler == "pbs" else "#SBATCH"
+    prefix = adapter_for(scheduler).directive
     for line in opts.split("\n"):
         s = line.strip()
         if s.upper().startswith(prefix) and s not in own and (d := _directive_problem(s, scheduler)) is not None:
@@ -124,7 +125,7 @@ def template_directive(cfg: dict[str, Any], sent: dict[str, Any], scheduler: str
             added = f"adds `{template_render.said(s)}` to scheduler_options"
             if what is None:
                 return f"{added}, a directive outside the list a config may carry"
-            tool = "qsub" if scheduler == "pbs" else "sbatch"
+            tool = adapter_for(scheduler).submit
             verb = "takes" if tool == "sbatch" and d in _WRITTEN_BEFORE else "may take"
             return f"{added}, and {tool} {verb} `{d}` over the config's own {what}"
     return None
@@ -137,7 +138,7 @@ def walltime_of(cfg: dict[str, Any], scheduler: str, absent: str) -> Any:
     v = read(cfg, "walltime", absent)
     if isinstance(v, bool) or not isinstance(v, int):
         return v
-    if scheduler != "pbs" or v <= 0:
+    if not adapter_for(scheduler).bare_walltime_is_seconds or v <= 0:
         return _UNSET
     return f"{v // 3600:02d}:{v % 3600 // 60:02d}:{v % 60:02d}"
 
@@ -148,7 +149,7 @@ def usable_cpus(cfg: dict[str, Any], scheduler: str) -> int | None:
     SrunLauncher's step, the worker pool, is bound to those C CPUs however many the job holds — an exclusive whole node
     too (the Anvil field report of 2026-12-09: 128 cores billed, every row on CPU 0). None where nothing sets them: no
     cores_per_node (the worker gets the job's CPUs), or PBS (whether a chunk's ncpus binds is the site's)."""
-    if scheduler == "pbs":
+    if not adapter_for(scheduler).binds_worker_cpus:
         return None
     c = read(cfg, "cores_per_node", None)
     return c if isinstance(c, int) and not isinstance(c, bool) and c >= 1 else None

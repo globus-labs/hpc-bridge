@@ -113,6 +113,7 @@ from .runner import (
     service_failure,
     stream_broke,
 )
+from .sched_adapter import adapter_for
 from .shapes import SHAPES, shape_config
 from .state import SentCheckStore
 from .terms import block_key, block_size, block_terms, queue_word, size_key, with_default_gpus
@@ -399,7 +400,7 @@ def _work_words(app: AppCtx, work: list[EarlierWork]) -> tuple[str, str]:
 def _cancel_words(job: str | None, scheduler: str) -> str:
     """The user's own way to end a block of ours where hpc-bridge has none (a facility endpoint): its job's cancel, run
     in their own terminal on the facility."""
-    cancel, listing = ("qdel", "qstat -u $USER") if scheduler == "pbs" else ("scancel", "squeue -u $USER")
+    cancel, listing = adapter_for(scheduler).cancel, adapter_for(scheduler).user_jobs_listing
     if job:
         return f"`{cancel} {job}` in their own terminal on the facility"
     return f"`{cancel} <job>` in their own terminal on the facility (its job is not known here: `{listing}` lists it)"
