@@ -1933,9 +1933,9 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             # a repair a cancelled call left running is cancelled here (no await: the claim stays one step) and the
             # teardown task waits for it to unwind before the login-node ops (review round 2, 2026-10-31)
             warmth._abandon_env_repairs(app)
-            task = app.teardown_task = asyncio.create_task(_run_teardown(app, app.facility, app.machine, eid),
-                                                           # (no rides: r2 S4)
-                                                           context=sched_channel.detached_context())
+            task = app.teardown_task = app.reconciler.start(
+                "teardown", _run_teardown(app, app.facility, app.machine, eid), key=eid, awaited=True,
+                context=sched_channel.detached_context())   # (no rides: r2 S4)
     return await _await_teardown(app, task)
 
 

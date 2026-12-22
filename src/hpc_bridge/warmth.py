@@ -1549,9 +1549,9 @@ async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: B
         # ended, and a call cancelled meanwhile, or a re-bind that drops the task unread (`_abandon_env_repairs`), never
         # reaches the stamp after it (review round 2 of #391, C1) — a proof of life from before carries over to none
         _workers_started(app, eid)
-        task = asyncio.ensure_future(repair(app.profile, eid, wanted=_still_bound(app, eid)))
+        task = app.reconciler.start("endpoint repair", repair(app.profile, eid, wanted=_still_bound(app, eid)), key=eid,
+                                    awaited=True)
         app.env_repair_tasks[eid] = task
-        task.add_done_callback(lambda t: t.cancelled() or t.exception())   # read, so an unread failure is not logged
     cause = cause or app.env_repair_causes.get(eid, "")
     app.env_repair_causes[eid] = cause
     try:
@@ -2053,18 +2053,19 @@ _STORE_POOL = _RecordThread("hpc-bridge-record")
 async def _on_record_thread(fn: Any, *args: Any) -> Any:
     return await asyncio.wrap_future(_STORE_POOL.submit(fn, *args))
 
+# The kinds of two of the reconciler's tasks, one of each per endpoint
+_FLUSH, _WATCH_IDS = "sent-check record write", "sent-check id watcher"
+
 def _schedule_flush(app: AppCtx, eid: str) -> None:
     """The file is written OFF the event loop (a thread), by one flusher per endpoint, latest state first: a lock
     service or a home directory that hangs (NFS) must never freeze the server. With no running loop (a synchronous
     caller), it is written here."""
+    if app.reconciler.running(_FLUSH, eid):
+        return
     try:
-        loop = asyncio.get_running_loop()
+        app.reconciler.start(_FLUSH, _flush_checks(app, eid), key=eid)
     except RuntimeError:
         _write_pending(app, eid)
-        return
-    task = app.check_flushers.get(eid)
-    if task is None or task.done():
-        app.check_flushers[eid] = loop.create_task(_flush_checks(app, eid))
 
 def _write_job(eid: str, job: _RecordJob, drop: frozenset[str]) -> bool:
     """One pending write, in the record's own directory as decided (`job.root`). Blocking."""
@@ -2139,8 +2140,7 @@ async def _flush_checks(app: AppCtx, eid: str) -> None:
 async def _flush_all(app: AppCtx, timeout: float = 10.0) -> None:
     """Wait — at most `timeout` — for every pending write of the record: at a teardown's end and the server's shutdown
     (and in tests)."""
-    tasks = [t for t in app.check_flushers.values() if not t.done()]
-    if tasks:
+    if tasks := app.reconciler.running(_FLUSH):
         await asyncio.wait(tasks, timeout=timeout)
 
 async def _read_checks(eid: str, timeout: float = 5.0) -> tuple[list[dict], str | None]:
@@ -2276,13 +2276,9 @@ def _note_command_done(app: AppCtx, fut: Any) -> None:
 def _watch_ids(app: AppCtx, eid: str) -> None:
     """Write a task's id to the record as soon as the SDK has it (it arrives from the Executor's submit thread, after
     the submit call returned): looked for every 50 ms, then less often, for two minutes at most."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    task = app.id_watchers.get(eid)
-    if task is None or task.done():
-        app.id_watchers[eid] = loop.create_task(_watch_ids_loop(app, eid))
+    if not app.reconciler.running(_WATCH_IDS, eid):
+        with contextlib.suppress(RuntimeError):   # no running loop (a synchronous caller)
+            app.reconciler.start(_WATCH_IDS, _watch_ids_loop(app, eid), key=eid)
 
 async def _watch_ids_loop(app: AppCtx, eid: str) -> None:
     delay, give_up = 0.05, time.monotonic() + 120.0

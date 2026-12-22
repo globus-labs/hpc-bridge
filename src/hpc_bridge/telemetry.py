@@ -348,7 +348,7 @@ def ensure_reads(app: AppCtx) -> None:
             await asyncio.sleep(READ_EVERY_S)
 
     try:
-        loc.telemetry = asyncio.get_running_loop().create_task(run())
+        loc.telemetry = app.reconciler.start("telemetry reads", run())
     except RuntimeError:   # no running loop (a synchronous caller): the next placement or bind starts it
         loc.telemetry = None
 

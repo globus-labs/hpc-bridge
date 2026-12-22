@@ -37,6 +37,7 @@ from .issue_report import RECENT_KEPT, RecentCall
 from .login import LoginFlow
 from .models import FacilityDetails, ShellOutcome, Submission
 from .profile import Profile
+from .reconciler import Reconciler
 from .runner import CanaryResult, GlobusRunner
 from .sched_adapter import SchedulerAdapter, adapter_for
 from .session_shell import Guard
@@ -738,9 +739,6 @@ class SessionState:
     # (stopping._login_gate records the teardown's): a bring-up on that alias rides it while it is open, instead of
     # asking the user to sign in again for the alias itself — whose socket is another (`%C` hashes the HostName).
     pinned_masters: dict[str, Any] = field(default_factory=dict)
-    # The stops of client-cancelled login-shape commands still on their way (commands._start_stop): kept so none is
-    # garbage-collected mid-flight, each removed when it ends.
-    stop_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     # Node-hours of blocks this session has already RELEASED, on any binding: their shapes are gone from `shapes`, so
     # without this every later result (a teardown resumed after its one-time code, a retry) under-reported the session.
     # A re-bind, a teardown or a detach adds the binding's blocks here (`warmth._drop_all_shapes`) and never clears it:
@@ -767,17 +765,13 @@ class SessionState:
     # record on disk by this process (warmth._check_states, _settle_checks, _persist_checks). Bounded
     # (warmth._trim_resolved).
     resolved_checks: dict[str, str] = field(default_factory=dict)
-    # The record writes still to do per endpoint (the latest only) and the task writing them off the event loop
-    # (warmth._schedule_flush).
+    # The record writes still to do per endpoint (the latest only), written off the event loop (warmth._schedule_flush)
     checks_pending: dict[str, Any] = field(default_factory=dict)  # warmth._RecordJob
-    check_flushers: dict[str, asyncio.Task] = field(default_factory=dict)
     # Per endpoint id: the commands of ours sent to its compute block and not finished yet, written to the record so a
-    # restarted server still sees one still running (warmth._note_command_sent); and the task that writes a check's or
-    # command's task id to the record as soon as the SDK has it (warmth._watch_ids).
+    # restarted server still sees one still running (warmth._note_command_sent).
     commands_sent: dict[str, list[SentCheck]] = field(default_factory=dict)
     # Per endpoint id: how many writes of its record failed in a row (warmth._done_job retries with a backoff).
     record_retries: dict[str, int] = field(default_factory=dict)
-    id_watchers: dict[str, asyncio.Task] = field(default_factory=dict)
     # The host-sleep counter as the last tool call read it (warmth.sleep_counter: seconds this machine has slept since
     # boot, as far as its clocks say), and what the next tool answer says of a sleep found since (warmth.note_wake):
     # the result connections renewed. Said once.
@@ -860,6 +854,8 @@ class SessionState:
     abort_waits_said: set[str] = field(default_factory=set)
     # The facilities this session is bound to, each with its own state, and the one a call naming none is for
     facility_manager: FacilityManager = field(default_factory=FacilityManager)
+    # The session's background tasks: every one is started through it, and it ends them with the server
+    reconciler: Reconciler = field(default_factory=Reconciler, repr=False, compare=False)
 
 
 if TYPE_CHECKING:

@@ -1279,6 +1279,6 @@ def ensure_loop(app: AppCtx) -> None:
             await asyncio.sleep(LOOP_S)
 
     try:
-        app.swarm_loop = asyncio.get_running_loop().create_task(run(), context=sched_channel.detached_context())
+        app.swarm_loop = app.reconciler.start("swarm loop", run(), context=sched_channel.detached_context())
     except RuntimeError:   # no running loop (a synchronous caller): the next async call starts it
         app.swarm_loop = None

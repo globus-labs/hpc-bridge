@@ -2138,7 +2138,7 @@ def _start_loop(app: AppCtx, cid: str) -> None:
     if live is None or not app.batch_autoloop or (live.loop is not None and not live.loop.done()):
         return
     try:
-        live.loop = asyncio.get_running_loop().create_task(_loop(app, cid), context=sched_channel.detached_context())
+        live.loop = app.reconciler.start("campaign", _loop(app, cid), key=cid, context=sched_channel.detached_context())
     except RuntimeError:
         live.loop = None
 

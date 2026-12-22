@@ -61,7 +61,7 @@ def test_views_share_the_session_and_not_the_facility():
 # ---- one-time logins: by conversation and facility -------------------------------------------------------------------
 
 def _target(host: str) -> SshTarget:
-    return SshTarget(host=host, user="u", control_dir="/tmp/cm")  # noqa: S108 - never opened
+    return SshTarget(host=host, user="u", control_dir="/tmp/cm")
 
 
 async def test_a_code_goes_to_the_facility_it_is_named_for(monkeypatch):

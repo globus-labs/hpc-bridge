@@ -276,7 +276,8 @@ async def _token(app: AppCtx, cover_s: float, *, wait_s: float) -> tuple[str | N
         got = _stand_in() if stand_in else None
         if not stand_in:
             if loc.refreshing is None or loc.refreshing.done():
-                loc.refreshing = asyncio.ensure_future(asyncio.to_thread(login.exchange_token))
+                loc.refreshing = app.reconciler.start("steward token refresh", asyncio.to_thread(login.exchange_token),
+                                                      awaited=True)
                 loc.refreshing.add_done_callback(lambda f: _keep_refreshed(loc, f))
             try:
                 got = await asyncio.wait_for(asyncio.shield(loc.refreshing), max(0.1, wait_s))
@@ -503,7 +504,8 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
         # placement the budget cuts short does not cut the ask short; its words then ride a later answer.
         from . import login_gate
 
-        await asyncio.shield(asyncio.ensure_future(login_gate.ask_exchange_consent(app)))
+        await asyncio.shield(app.reconciler.start("ask for the stewards' consent", login_gate.ask_exchange_consent(app),
+                                                  awaited=True))
     if why is not None:
         return Placement(None, why)
     if facility:
@@ -532,7 +534,8 @@ async def _install(app: AppCtx, deadline: float) -> str | None:
     if eid in loc.ready:
         return None
     if loc.install is None or loc.install[0] != eid:
-        call = asyncio.ensure_future(swarm_sched.install(app, exchange.exchange_of(app).url, STEWARD_SESSION))
+        call = app.reconciler.start("steward install", swarm_sched.install(app, exchange.exchange_of(app).url,
+                                                                           STEWARD_SESSION), key=eid, awaited=True)
         loc.install = (eid, call)
     task = loc.install[1]
     done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - time.monotonic()))
@@ -677,7 +680,7 @@ def ensure_rotation(app: AppCtx) -> None:
             await asyncio.sleep(max(1.0, ROTATE_TICK_S * _scale()))
 
     try:
-        loc.rotation = asyncio.get_running_loop().create_task(run())
+        loc.rotation = app.reconciler.start("steward rotation", run())
     except RuntimeError:   # no running loop (a synchronous caller): the next placement or bind starts it
         loc.rotation = None
 
@@ -702,7 +705,8 @@ def rotate_soon(app: AppCtx, shape: str, rt: Any) -> None:
     loc = local(app)
     loc.rotating.add(eid)
     until = time.monotonic() + ROTATE_RIDE_S   # from the block's answer: the ride never goes later than this
-    fut = asyncio.ensure_future(_rotate_facility(app, shape, rt, eid, str(job), until))
+    fut = app.reconciler.start("steward credential write",
+                               _rotate_facility(app, shape, rt, eid, str(job), until), key=eid)
     fut.add_done_callback(lambda _f: loc.rotating.discard(eid))
 
 
@@ -1385,7 +1389,8 @@ def lay_down_soon(app: AppCtx, shape: str, rt: Any) -> None:
     if f"{eid}/{job}" in loc.laid:
         return
     walltime_s = float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S)
-    loc.laid[f"{eid}/{job}"] = asyncio.ensure_future(_lay_down(app, shape, rt, eid, str(job), walltime_s))
+    loc.laid[f"{eid}/{job}"] = app.reconciler.start(
+        "steward lay-down", _lay_down(app, shape, rt, eid, str(job), walltime_s), key=f"{eid}/{job}")
 
 
 LAY_DOWN_SEND_S = 30.0     # the lay-down function's registration with the service, at most (off the lock)
@@ -1505,7 +1510,8 @@ def _check_home_soon(app: AppCtx, shape: str, rt: Any, uec: Mapping[str, Any]) -
     if row is None or row.get("why_none") != "small_install":
         return
     walltime_s = float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S)
-    loc.checked[f"{eid}/{job}"] = asyncio.ensure_future(_check_home(app, shape, rt, str(eid), str(job), walltime_s))
+    loc.checked[f"{eid}/{job}"] = app.reconciler.start(
+        "steward home check", _check_home(app, shape, rt, str(eid), str(job), walltime_s), key=f"{eid}/{job}")
 
 
 async def _check_home(app: AppCtx, shape: str, rt: Any, eid: str, job: str, walltime_s: float) -> str:

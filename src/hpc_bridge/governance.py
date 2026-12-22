@@ -917,7 +917,7 @@ def ensure_catch_up(app: AppCtx) -> CatchUp | None:
     ids = [e["id"] for e in stale]
     c = CatchUp(fac, eid, ids[:CATCH_UP_MAX_ENVELOPES], ids[CATCH_UP_MAX_ENVELOPES:])
     try:
-        c.task = asyncio.get_running_loop().create_task(catch_up(app, c), context=detached_context())
+        c.task = app.reconciler.start("catch-up", catch_up(app, c), key=fac, context=detached_context())
     except RuntimeError:   # no running loop (a synchronous caller): the next bind starts it
         return None
     app.catch_ups[fac] = c

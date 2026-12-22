@@ -1,0 +1,87 @@
+"""The server's background tasks and their one owner (hpc_bridge.reconciler)."""
+from __future__ import annotations
+
+import ast
+import asyncio
+from pathlib import Path
+
+import pytest
+
+import hpc_bridge
+from hpc_bridge.reconciler import Reconciler
+
+SRC = Path(hpc_bridge.__file__).parent
+
+# Who may start an asyncio task without the reconciler, and why:
+OWN_TASKS = {
+    "reconciler.py": "the owner itself",
+    "server.py": "_heartbeat awaits the tool call it runs, and cancels it with the call",
+    "warmth.py": "_check_states awaits the lookups it starts",
+    "counterpart.py": "the node program: it runs on a compute node, not in the server",
+}
+
+
+async def _forever() -> None:
+    await asyncio.Event().wait()
+
+
+async def test_a_task_is_kept_until_it_ends():
+    r, gate = Reconciler(), asyncio.Event()
+    task = r.start("read", gate.wait(), key="ep-1")
+    assert r.running() == r.running("read") == r.running("read", "ep-1") == [task]
+    assert r.running("read", "ep-2") == r.running("write") == []
+    gate.set()
+    await task
+    await asyncio.sleep(0)
+    assert r.running() == []
+
+
+async def test_closing_ends_every_task_and_starts_no_more():
+    r = Reconciler()
+    tasks = [r.start("loop", _forever(), key=str(i)) for i in range(3)]
+    await r.close()
+    assert all(t.cancelled() for t in tasks) and r.running() == []
+    with pytest.raises(RuntimeError):
+        r.start("loop", _forever())
+
+
+async def test_closing_never_waits_for_a_task_that_will_not_end():
+    r, release = Reconciler(), asyncio.Event()
+
+    async def stubborn() -> None:
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue
+
+    task = r.start("loop", stubborn())
+    await asyncio.sleep(0)
+    await asyncio.wait_for(r.close(wait_s=0.05), 2.0)
+    assert not task.done()
+    release.set()
+    await task
+
+
+async def test_a_failure_nobody_waits_for_is_logged(capsys):
+    async def fails() -> None:
+        raise OSError("disk full")
+
+    r = Reconciler()
+    await asyncio.wait({r.start("write", fails(), key="ep-1"), r.start("install", fails(), key="ep-2", awaited=True)})
+    await asyncio.sleep(0)
+    said = capsys.readouterr().err
+    assert "write of ep-1" in said and "ep-2" not in said
+
+
+def test_with_no_running_loop_nothing_is_started():
+    with pytest.raises(RuntimeError):
+        Reconciler().start("loop", _forever())
+
+
+def test_only_the_reconciler_starts_background_tasks():
+    """RATCHET: a task started elsewhere is one the shutdown does not end."""
+    found = {str(p.relative_to(SRC)) for p in SRC.rglob("*.py") for n in ast.walk(ast.parse(p.read_text()))
+             if isinstance(n, ast.Call) and getattr(n.func, "attr", getattr(n.func, "id", None))
+             in ("create_task", "ensure_future")}
+    assert found == set(OWN_TASKS)
