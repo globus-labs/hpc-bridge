@@ -132,6 +132,8 @@ async def test_the_listing_shows_a_swarm_envelope_s_figures_as_status_of_it_does
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     led = _ledger()
     eid, jid = str(led.swarm(sid)["envelope_id"]), str(led.swarm(sid)["job_id"])
+    at = jobs._now()   # one instant for the two reads: its running job's figure is its clock's, which runs between them
+    monkeypatch.setattr(jobs, "_now", lambda: at)
 
     # (no envelope tick in between: a swarm's envelope is never ticked — its loop meters its job's row — and the S3
     # session read `status()` and `status("swm-…")`, whose envelope is `jobs.envelope_info`'s, a read of the job rows)

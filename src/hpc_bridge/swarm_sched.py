@@ -502,12 +502,14 @@ async def _user_jobs(app: AppCtx, sched: str, row: dict[str, Any]) -> list[str]:
 
 # ---- the swarm and its job, as answers show them ---------------------------------------------------------------------
 
-def _job_info(led: Ledger, row: dict[str, Any]) -> JobInfo | None:
+def _job_info(led: Ledger, row: dict[str, Any], now: float | None = None) -> JobInfo | None:
+    """The swarm's job, or None before it has one. `now`: the instant its billed figure is for (its swarm's own look's
+    start and `led` give the swarm's figure: jobs.row_billed)."""
     jid = row.get("job_id")
     if not jid or jid == "submitting":
         return None
     j = led.job(jid)
-    return jobs.job_info(j) if j is not None else None
+    return jobs.job_info(j, led=led, now=now) if j is not None else None
 
 
 def info_of(row: dict[str, Any], deadline_at: float | None = None) -> SwarmInfo:

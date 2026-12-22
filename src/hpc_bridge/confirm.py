@@ -36,6 +36,7 @@ import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from rich import box
@@ -245,6 +246,8 @@ def _terms_screen(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> Panel
     subtitle: the terms' digest (the sign-in page shows it too), when they were asked for, and by which agent — its id
     last and at most _AGENT_SHOWN characters, so it never pushes the digest or the time out (a narrow terminal cuts
     the end of the line, marked …)."""
+    from .terms import cost_words
+
     n_jobs = terms["jobs"]
     job = Text(_shown(terms["request"]), style="cyan")
     if n_jobs != 1:
@@ -255,7 +258,9 @@ def _terms_screen(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> Panel
     sharing = "one job" if n_jobs == 1 else f"{_shown(n_jobs)} jobs"
     agents = Text(f"{_shown(terms['agents'])}, {_n(terms['nodes_per_agent'], 'node')} each, sharing {sharing}; "
                   f"{_amount(terms['hours_per_agent'], 'node-hours')} per agent")
+    # in the allocation's own unit too, where the terms say it, as the agent's notice does (swarm._question)
     worst = Text.assemble((_amount(terms["worst_case"], terms["unit"]), "bold yellow"),
+                          _shown(cost_words(SimpleNamespace(**terms), terms["unit"])),
                           (f"  ({_shown(terms['basis'])})", "dim"))
     dead_man = _shown(terms.get("dead_man_minutes", 60))
     # how the deadline counts (from the sign-in, queue wait included) and the billed start-up, as the terms say them
