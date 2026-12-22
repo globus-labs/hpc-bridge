@@ -415,7 +415,7 @@ async def test_silent_login_path_names_the_identity(monkeypatch):
     monkeypatch.setattr(login_gate, "_start_login_and_wait", landed)
     monkeypatch.setattr(login_gate, "_as_identity", ident)
     f = FakeFacility()
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
 
     async def provision(app, shape, **kw):
         return "provisioning"

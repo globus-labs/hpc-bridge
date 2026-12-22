@@ -222,7 +222,7 @@ def record_request(app: AppCtx, rt: ShapeRuntime) -> None:
     # the entry the binding was built from: connect's, else a startup pin's (review round 1: a pinned session's records
     # carried none, so a later cold stop could not reach them)
     bound = app.bound_entry if app.bound_entry is not None else (
-        binding._PINNED_ENTRY.get(pin) if app.machine is None else None)
+        _pinned_entry(app) if app.machine is None else None)
     entry = bound.model_dump_json() if bound is not None else None
     me, request = _me(), _request(app, uec)
     # the facility by its catalog id, as the envelopes, hand submits and jobs key it — never the spelling typed (review
@@ -524,10 +524,15 @@ def _of_session(app: AppCtx, r: dict) -> bool:
         return entry.subject == app.bound_entry.subject
     if app.machine is not None:
         return False
-    pinned = binding._PINNED_ENTRY.get(config.machine() or "")
-    if pinned is not None:
+    if (pinned := _pinned_entry(app)) is not None:
         return entry.subject == pinned.subject
     return binding._names_machine(entry)
+
+
+def _pinned_entry(app: AppCtx) -> CatalogEntry | None:
+    """The entry the startup pin's facility was built from (`FacilityManager.pin`)."""
+    pin = binding._current(app.facility_manager.pin)
+    return pin.entry if pin is not None else None
 
 
 def _unbound_key(app: AppCtx) -> str:

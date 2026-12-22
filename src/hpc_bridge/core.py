@@ -36,6 +36,8 @@ from .context import (
     facility_caps,
     facility_key,
     facility_ssh,
+    forget_preauth,
+    preauths,
     scheduler_of,
 )
 from .models import (
@@ -110,16 +112,26 @@ async def _list_facilities(query: str = "") -> list[CatalogSummary]:
         raise
 
 
-async def _complete_preauth(app: AppCtx, code: str) -> PreauthStatus:
+async def _complete_preauth(app: AppCtx, code: str, facility: str | None = None) -> PreauthStatus:
+    """The login this conversation was asked for (context.ask_preauth), opened with the user's one-time code:
+    `facility`'s, else the only one waiting. Two waiting and none named: asked which — a code sent to the wrong
+    facility is spent there, and counts as a failed login."""
     from . import preauth as _pre
     from .state import _state_dir
 
-    pending = app.pending_preauth
-    if pending is None:
-        return PreauthStatus(phase="failed",
-                             notice="no facility is waiting for a code — call connect_facility first (it reports "
-                                    "needs_preauth with the host).")
-    facility, target = pending
+    waiting = preauths(app)
+    if not waiting or (facility is not None and facility not in waiting):
+        others = f" (waiting for one: {', '.join(waiting)})" if waiting else ""
+        return PreauthStatus(phase="failed", waiting=list(waiting),
+                             notice=f"{facility or 'no facility'} is {'not ' if facility else ''}waiting for a "
+                                    f"code{others} — call connect_facility first (it reports needs_preauth with the "
+                                    "host).")
+    if facility is None and len(waiting) > 1:
+        return PreauthStatus(phase="failed", waiting=list(waiting),
+                             notice=f"more than one facility is waiting for a code: {', '.join(waiting)}. Nothing was "
+                                    "sent. Call complete_preauth again with facility= the one this code is for.")
+    facility = facility or next(iter(waiting))
+    target, resume = waiting[facility].target, waiting[facility].resume
     if not _pre.looks_like_code(code):
         return PreauthStatus(phase="failed", preauth_command=target.preauth_command(),
                              notice="that is not a one-time code (4–16 letters/digits). hpc-bridge never sends "
@@ -131,9 +143,7 @@ async def _complete_preauth(app: AppCtx, code: str) -> PreauthStatus:
     state.mkdir(parents=True, exist_ok=True)
     ok, why = await asyncio.to_thread(_pre.open_master_with_code, target, code, state_dir=state)
     if ok:
-        resume = app.preauth_resume or f"connect_facility({facility!r})"
-        app.pending_preauth = None
-        app.preauth_resume = None
+        forget_preauth(app, facility)
         return PreauthStatus(phase="opened",
                              notice=f"{why}. Call {resume} again — it rides this connection with no further auth.")
     if "PASSWORD" in why:

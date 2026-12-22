@@ -70,11 +70,11 @@ class FacilityContext:
     # place, while this binding came up, was cached as PROVEN without ever running).
     # Always ONE route's entry (CatalogEntry.route): a personal route's carries its own id (`<id>-personal`).
     bound_entry: CatalogEntry | None = None
-    # The catalog id the startup pin resolved to (HPC_BRIDGE_MACHINE by its id, its subject or an alias; set by lifespan
-    # from binding.pinned_id), the facility key of a pinned binding (`facility_key`). None: no pin, or one that failed.
+    # The catalog id the startup pin resolved to (`FacilityManager.pin`; HPC_BRIDGE_MACHINE by its id, its subject or an
+    # alias): the facility key of a pinned binding (`key`). None: no pin, or one that failed.
     pinned_machine: str | None = None
     # The facility id whose personal route the bound facility endpoint points at (connect's bind, or lifespan's from
-    # binding.pinned_offer): the bound route is that facility's own multi-user endpoint and the registry offers an
+    # `Pin.offer`): the bound route is that facility's own multi-user endpoint and the registry offers an
     # endpoint over SSH beside it. The limit a facility endpoint states names it
     # (notices.phrases.personal_route_pointer). None: no such route, or another binding.
     personal_route: str | None = None
@@ -194,6 +194,10 @@ class FacilityContext:
     # (connect_facility, the startup pin), read for every block's terms (terms.block_terms). None: unknown (local
     # dev).
     terms_origin: TermsOrigin | None = None
+    # What the one ask for the stewards' optional exchange consent says (login_gate.ask_exchange_consent), when a
+    # placement here asked it: said once, by the next answer that says such a note for this facility
+    # (login_gate.take_consent_note) — the placing call's own, or, where a background loop placed, the next call's.
+    exchange_note: str = ""
     # When each scheduler job on the bound endpoint was first proven up (a check or a command reporting it), keyed
     # (endpoint id, job): never moved later, so a block dated by its job keeps its real age (for its walltime) however
     # often a switch, a stop or a reconnect let go of it and it answered again (warmth._answering_block_since).
@@ -255,10 +259,24 @@ class FacilityContext:
         return meta_of(self.facility).implicit
 
 
+@dataclass(frozen=True)
+class Pin:
+    """What HPC_BRIDGE_MACHINE resolved to when the server started (binding.make_facility). The variable may name a
+    facility by its id, its subject or an alias, so the env presets follow what it resolved to (binding._names_machine),
+    not how it was spelled."""
+
+    machine: str           # the variable's value
+    entry: CatalogEntry    # the entry the facility was built from: one route's (CatalogEntry.route), never two
+    origin: TermsOrigin | None = None      # where its default terms came from
+    offer: str | None = None               # the facility id whose personal route it points at (binding.offer_of)
+    choice: tuple[str, str] | None = None  # (registry id, route), of a facility with two: the session's choice for it
+
+
 class FacilityManager:
     """The facilities one session is bound to, in the order they were bound."""
 
     def __init__(self) -> None:
+        self.pin: Pin | None = None   # the startup pin, once its facility was built; None: no pin, or one that failed
         self._bound: list[FacilityContext] = []
         self._default: FacilityContext | None = None
 

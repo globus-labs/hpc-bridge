@@ -105,7 +105,7 @@ async def test_the_facility_is_built_from_such_a_record_and_it_counts_as_the_ses
     raw = _with_proxy(rb._open(rb.EID)[0]["entry"])
     sentinel = object()
     app = rb._server(monkeypatch, fac, bound=False)
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: sentinel)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: sentinel)
     got, _entry, why = await earlier._facility(app, [{"entry": raw, "facility": "mine"}])
     assert got is sentinel and why is None
     app.bound_entry = CatalogEntry.model_validate_json(rb._open(rb.EID)[0]["entry"])   # bound again, no proxy named

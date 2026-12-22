@@ -289,7 +289,7 @@ async def test_379_a_reconnect_to_the_same_loaded_login_node_keeps_the_wait_its_
     app = _loaded_app(monkeypatch, 9.6 / SCALE)
     f = app.facility
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     first = await server._connect_facility(app, "anvil")
     assert first.phase == "provisioning", first             # a start: the first check is never learnt
     f.reused = True                                         # from here the endpoint is online: a connect reuses it
@@ -315,7 +315,7 @@ async def test_379_connect_then_the_offered_wait_then_connect_again_comes_throug
     app = _loaded_app(monkeypatch, 9.6 / SCALE)
     f = app.facility
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     phases = []
     for _round in range(3):
         got = await server._connect_facility(app, "anvil")

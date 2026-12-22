@@ -233,7 +233,7 @@ async def _mep_app(tmp: Path, monkeypatch, *, template: str = FAKE_TEMPLATE, sch
     app.runners = _Runners(block or _Block(tmp, MEP_UUID, scheduler=entry.compute.scheduler))
     app.runner_factory = app.runners
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
     res = await server._connect_facility(app, entry.id, route="facility")   # Anvil's seed offers a personal one too
     assert app.state.endpoint_id == MEP_UUID, res
     return app

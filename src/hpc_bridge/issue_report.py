@@ -1258,20 +1258,17 @@ def _session_values(app: AppCtx, known: Known) -> None:
         known.hosts.add(_text(getattr(entry, "ssh_host", None)))
     # a connect waiting for a one-time code: its facility and host (a registry facility's host is public, so its id is
     # too), and the call that resumes it (`connect_facility('lab', ssh_host='box')`)
-    pending = getattr(app, "pending_preauth", None)
-    if pending is not None:
-        fid, ptarget = pending
-        phost = _text(getattr(ptarget, "host", None))
-        known.users.add(_text(getattr(ptarget, "user", None)))
-        known.hosts |= {phost, _text(getattr(ptarget, "ssh_alias", None))}
+    for (_scope, fid), pending in list(getattr(app, "pending_preauth", {}).items()):
+        phost = _text(getattr(pending.target, "host", None))
+        known.users.add(_text(getattr(pending.target, "user", None)))
+        known.hosts |= {phost, _text(getattr(pending.target, "ssh_alias", None))}
         if not _public(phost):
             known.facilities.add(_text(fid))
-    resume = re.match(r"connect_facility\('([^']{1,128})'(?:, ssh_host='([^']{1,253})')?",
-                      getattr(app, "preauth_resume", None) or "")
-    if resume is not None:
-        known.hosts.add(resume.group(2) or "")
-        if not _public(resume.group(2) or ""):
-            known.facilities.add(resume.group(1))
+        resume = re.match(r"connect_facility\('([^']{1,128})'(?:, ssh_host='([^']{1,253})')?", pending.resume)
+        if resume is not None:
+            known.hosts.add(resume.group(2) or "")
+            if not _public(resume.group(2) or phost):
+                known.facilities.add(resume.group(1))
     from .facility.base import meta_of, ssh_of, uep_of
 
     fac = app.facility

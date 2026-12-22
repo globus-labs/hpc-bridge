@@ -149,7 +149,7 @@ async def test_p2_a_connect_without_ssh_host_reads_the_cached_config_for_HPC_BRI
     monkeypatch.setattr(connect, "_probe_through_endpoint", no_probe)
     seen = []
 
-    def stop(entry, *, account):
+    def stop(entry, *, account, **_):
         seen.append(entry)
         raise RuntimeError("stop here")
     monkeypatch.setattr(binding, "_facility_from_entry", stop)

@@ -7,6 +7,7 @@ import pytest
 
 from hpc_bridge import binding, connect
 from hpc_bridge.catalog.entry import CatalogEntry
+from hpc_bridge.facility_manager import FacilityManager
 from hpc_bridge.models import FacilityDetails
 from tests.fakes import FakeCatalog, fake_mep_entry
 from tests.test_facility_routes import _builder, _connect, _pin, _routes_app, _run_login, _two
@@ -44,7 +45,7 @@ async def test_probe_again_pass_after_a_login_reads_again(monkeypatch, tmp_path,
     app.login_flow = _StubFlow(required=True, wait_result="done")
     calls: list = []
 
-    def build(entry, *, account):
+    def build(entry, *, account, **_):
         calls.append(entry.id)
         if len(calls) == 1:
             app.session_facilities.pop("mycluster", None)   # another connect dropped this session's config meanwhile
@@ -75,10 +76,10 @@ def _failed_pin(monkeypatch, **kw):
 async def test_probe_failed_pin_presets(monkeypatch, machine, route, takes, said):
     _failed_pin(monkeypatch, machine=machine, route=route)
     with pytest.raises(RuntimeError):
-        await binding.make_facility()
+        await binding.make_facility(FacilityManager())
     got: list = []
 
-    def build(entry, *, account):
+    def build(entry, *, account, **_):
         got.append((entry.id, account))
         return _builder([])(entry, account=account)
 
@@ -102,14 +103,16 @@ async def test_probe_successful_pins_presets_and_notes(monkeypatch):
                                (None, "personal", "the facility route of")):
         monkeypatch.setattr(binding, "_facility_from_entry", orig)
         _pin(monkeypatch, route=route)
-        await binding.make_facility()
-        res, _ = await _connect(_routes_app(), monkeypatch, route=other)
+        app = _routes_app()
+        await binding.make_facility(app.facility_manager)
+        res, _ = await _connect(app, monkeypatch, route=other)
         assert f"applies only to {said} HPC_BRIDGE_MACHINE=anvil" in (res.notice or ""), res.notice
     # another facility entirely: no route named
     monkeypatch.setattr(binding, "_facility_from_entry", orig)
     _pin(monkeypatch, route="personal")
-    await binding.make_facility()
-    res, _ = await _connect(_routes_app(), monkeypatch, entries=[fake_mep_entry()], facility="globus1")
+    app = _routes_app()
+    await binding.make_facility(app.facility_manager)
+    res, _ = await _connect(app, monkeypatch, entries=[fake_mep_entry()], facility="globus1")
     assert "applies only to HPC_BRIDGE_MACHINE=anvil, so" in (res.notice or ""), res.notice
 
 
@@ -141,17 +144,18 @@ async def test_probe_one_route_ssh_facility_keeps_its_presets_under_route(monkey
     cat = _Counting([_expanse()], fail=1 if pin == "failed" else 0)
     cat._aliases = {"expanse": ["exp"]}
     monkeypatch.setattr(binding, "make_catalog", lambda: cat)
+    app = _routes_app()
     if pin == "failed":
         with pytest.raises(RuntimeError):
-            await binding.make_facility()
+            await binding.make_facility(app.facility_manager)
     else:
-        await binding.make_facility()
+        await binding.make_facility(app.facility_manager)
     got: list = []
 
-    def build(entry, *, account):
+    def build(entry, *, account, **_):
         got.append((entry.id, account))
         return _builder([])(entry, account=account)
 
     monkeypatch.setattr(binding, "_facility_from_entry", build)
-    await connect._connect_facility(_routes_app(), "expanse", run_login=_run_login)
+    await connect._connect_facility(app, "expanse", run_login=_run_login)
     assert got == [("expanse", "abc123456")], got

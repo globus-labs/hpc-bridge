@@ -295,7 +295,7 @@ async def test_7_a_facility_endpoints_record_is_named_as_possibly_ended(monkeypa
         runner = _FakeRunner("x", _Res(0, "ok", ""), canary_result=_answer("100"))
         app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
         monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry()]))
-        monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+        monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
         return app
 
     s1 = mep_server(dead=False)

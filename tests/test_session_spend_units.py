@@ -24,6 +24,7 @@ import pytest
 
 from hpc_bridge import connect, cost, scheduler_ops, server, warmth
 from hpc_bridge.context import AppCtx, ShapeRuntime
+from hpc_bridge.facility_manager import Pin
 from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeFacility
@@ -107,7 +108,7 @@ async def test_a_re_bind_to_another_facility_says_the_factor_prices_one():
     assert rebound.unit == "billing units"                       # nothing has billed here yet
 
 
-async def _pinned_warm(monkeypatch, spelling: str) -> AppCtx:
+async def _pinned_warm(monkeypatch, spelling: str, *, entry=None) -> AppCtx:
     """`test_spend_gate_holes._warm` on a server pinned at startup (HPC_BRIDGE_MACHINE=`spelling`) to the catalog
     machine `anvil`, recorded as lifespan records it (`AppCtx.pinned_machine`). The facility's own name is another: a
     facility endpoint's entry can name its endpoint (`compute.endpoint_name`)."""
@@ -118,6 +119,8 @@ async def _pinned_warm(monkeypatch, spelling: str) -> AppCtx:
     f.workers = 1
     app = AppCtx(facility=f, profile=Profile())
     app.pinned_machine = "anvil"
+    if entry is not None:
+        app.facility_manager.pin = Pin(machine=spelling, entry=entry)
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "ok", ""),
                                                                                   canary_result=_ok("112"))
     assert (await server._ensure_endpoint_up(app, partition="debug", account="hpcb", confirm_spend=True)).status == "up"
@@ -550,14 +553,13 @@ async def test_a_cold_stop_reaches_this_versions_records_by_the_catalog_id(monke
     from hpc_bridge.ledger import Owner
     from tests.fakes import fake_entry
 
-    monkeypatch.setitem(binding._PINNED_ENTRY, spelling, fake_entry(id="anvil", facility_key="access"))
-    app = await _pinned_warm(monkeypatch, spelling)
+    app = await _pinned_warm(monkeypatch, spelling, entry=fake_entry(id="anvil", facility_key="access"))
     eid = app.state.endpoint_id
     assert eid is not None
     led = earlier._ledger(app)
     recs = led.open_blocks(eid)
     assert recs and {r.get("facility") for r in recs} == {"anvil"}, [r.get("facility") for r in recs]
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: app.facility)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: app.facility)
     t = await earlier._target(app, earlier._Target(eid=eid, recs=recs), {(eid, r["request"]): "earlier" for r in recs},
                               None)
     try:

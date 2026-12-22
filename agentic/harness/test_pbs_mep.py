@@ -465,9 +465,7 @@ async def _drive(tmp_path, monkeypatch, *, stdout=f"JOB={JOB} QUEUE=debug\nhpcbm
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "state-dir"))
     monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(tmp_path / "plugin-data"))
     monkeypatch.setenv("HPC_BRIDGE_CATALOG_FILE", str(_catalog(tmp_path)))
-    monkeypatch.setattr(binding, "_PINNED", {})
-    monkeypatch.setattr(binding, "_PINNED_ORIGIN", {})
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, pinned_host=None:
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, pinned_host=None, **_:
                         MEPFacility.from_entry(e, account=account or None, client_factory=_Client))
     app = AppCtx(facility=None, profile=Profile(), stewards=config.stewards())
     wire = []

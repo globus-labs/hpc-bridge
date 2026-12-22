@@ -635,6 +635,25 @@ def _login_worker() -> LoginChannel:
     return LoginWorker()
 
 
+@dataclass(frozen=True)
+class PendingPreauth:
+    """A one-time login a call asked the user for (needs_preauth)."""
+
+    target: Any    # the SSH target complete_preauth(code) opens the shared connection to (facility.remote.SshTarget)
+    resume: str    # the call that asked, to make again once it is open: "connect_facility('x')", "teardown_endpoint()"
+
+
+@dataclass
+class Call:
+    """What belongs to one tool call and no other: every view the call takes of the session shares it."""
+
+    # The conversation the call is from (`Agent.consent`; "" for the implicit agent's)
+    agent_scope: str = ""
+    # What a Globus login that landed while the call waited for it (login_gate._login_for) says — who it landed as — on
+    # the call's own answer (login_gate.take_landed; "" once said)
+    login_landed: str = ""
+
+
 @dataclass
 class SessionState:
     """What is the session's own, whichever of its facilities a call is for. One per server; every `AppCtx` view of the
@@ -704,24 +723,17 @@ class SessionState:
     # The in-terminal Globus login (login.py). None ⇒ no login gating (hermetic tests / unbound dev);
     # lifespan installs the real one, which rides the Compute SDK's own client id + token storage.
     login_flow: LoginFlow | None = None
-    # What a Globus login that landed while a call waited for it (login_gate._login_for) says — who it landed as — on
-    # that call's answer (login_gate.take_landed; "" once said).
-    login_landed: str = ""
     # The OPTIONAL consent for the stewards' exchange (vault `Planned/Stewards.md` §8, B): a second login of its own
     # (LoginFlow(exchange=True)), never part of `login_flow`'s. Asked once per server, by the first placement that found
     # no exchange token (login_gate.ask_exchange_consent: `exchange_asked`), or by authenticate(stewards=True); what
-    # that ask says rides the answer of the call that placed (`exchange_note`, login_gate.take_consent_note; "" once
-    # said).
+    # that ask says waits on the facility of the placement (`FacilityContext.exchange_note`).
     # None ⇒ never asked (hermetic tests); lifespan installs the real one.
     exchange_flow: LoginFlow | None = None
     exchange_asked: bool = False
-    exchange_note: str = ""
-    # The SSH target a connect_facility just refused with needs_preauth (facility id, target): what
-    # complete_preauth(code) opens the shared connection for. Cleared once opened.
-    pending_preauth: tuple[str, Any] | None = None
-    # The call that asked for the code, for complete_preauth's "now call X again" — connect_facility by default;
-    # teardown_endpoint when the teardown gate asked (it is the one post-bootstrap op that must SSH).
-    preauth_resume: str | None = None
+    # The one-time logins the user was asked for, by (the conversation asked, `Call.agent_scope`; the facility): what
+    # complete_preauth(code) opens the shared connection for. Two conversations, or two facilities, never see each
+    # other's. Each cleared once opened, and by a connect that reaches that facility.
+    pending_preauth: dict[tuple[str, str], PendingPreauth] = field(default_factory=dict)
     # A shared connection (ControlMaster) this session went over to a PINNED login node, by the ssh alias it belongs to
     # (stopping._login_gate records the teardown's): a bring-up on that alias rides it while it is open, instead of
     # asking the user to sign in again for the alias itself — whose socket is another (`%C` hashes the HostName).
@@ -873,6 +885,7 @@ class AppCtx(_Fields):
         self.session = SessionState(profile=profile, **given)
         self.session.facility_manager.bind(FacilityContext(facility=facility, **of_facility))
         self._here: FacilityContext | None = None
+        self.call = Call()
 
     @property
     def here(self) -> FacilityContext:
@@ -883,6 +896,13 @@ class AppCtx(_Fields):
         """This session, seen from `context` and staying there."""
         view = copy.copy(self)
         view._here = context
+        return view
+
+    def for_call(self, agent_scope: str = "", context: FacilityContext | None = None) -> AppCtx:
+        """The view of one tool call, made at its entry: on `context` (default: the session's default facility, as it
+        is now) to its end, for the conversation `agent_scope`, with notes of its own (`Call`)."""
+        view = self.on(context if context is not None else self.here)
+        view.call = Call(agent_scope=agent_scope)
         return view
 
     def __repr__(self) -> str:
@@ -951,6 +971,21 @@ def sched_of(app: AppCtx) -> SchedulerAdapter:
 def facility_key(app: AppCtx) -> str:
     """The bound facility, as the envelopes (jobs) and the session's spend (cost) key it (FacilityContext.key)."""
     return app.here.key
+
+def ask_preauth(app: AppCtx, facility: str, target: Any, resume: str) -> None:
+    """The user is asked for a one-time login to `facility`'s `target` (needs_preauth): kept for this conversation's
+    complete_preauth(code), with the call to make again once it is open (`resume`). A later ask for the same facility
+    replaces it."""
+    app.pending_preauth.pop((app.call.agent_scope, facility), None)
+    app.pending_preauth[app.call.agent_scope, facility] = PendingPreauth(target, resume)
+
+def preauths(app: AppCtx) -> dict[str, PendingPreauth]:
+    """The one-time logins this conversation was asked for and has not made, by facility, the oldest ask first."""
+    return {fac: p for (scope, fac), p in app.pending_preauth.items() if scope == app.call.agent_scope}
+
+def forget_preauth(app: AppCtx, facility: str) -> None:
+    """This conversation's one-time login to `facility` is made, or no longer needed."""
+    app.pending_preauth.pop((app.call.agent_scope, facility), None)
 
 def _no_facility_bound(app: AppCtx) -> bool:
     """Nothing is bound: the facility is the server's IMPLICIT local default (no machine pinned or connected, local

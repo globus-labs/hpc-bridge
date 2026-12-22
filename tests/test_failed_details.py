@@ -65,7 +65,7 @@ class World:
         monkeypatch.setattr(warmth, "_provision", self._provision)
         monkeypatch.setattr(connect, "discover_facility_details", self._discover)
 
-    def _build(self, entry, *, account):
+    def _build(self, entry, *, account, **_):
         self.built.append(entry.compute.env_setup)
         fac = _Fac(entry.compute.env_setup)
         if self.target is not None:
@@ -229,7 +229,7 @@ async def test_a_one_time_code_handoff_keeps_the_details_for_its_resume(monkeypa
     w.target = SshTarget(host=HOST, control_dir="/tmp/cm")
     w.fail[GOOD] = RuntimeError("u@login: Permission denied (gssapi-with-mic,keyboard-interactive,hostbased).")
     res = await server._connect_facility(app, "byo", details=_details(GOOD))
-    assert res.phase == "needs_preauth" and app.preauth_resume == "connect_facility('byo')"
+    assert res.phase == "needs_preauth" and app.pending_preauth["", "byo"].resume == "connect_facility('byo')"
     assert "byo" in app.session_facilities and "byo" in app.pending_facility_cache
     del w.fail[GOOD]   # the code was given (complete_preauth): the resume, without details, runs the same config
     assert (await server._connect_facility(app, "byo")).phase == "needs_account" and w.brought_up == [GOOD, GOOD]
@@ -713,7 +713,7 @@ async def test_teardown_on_a_dropped_binding_removes_the_token_store_its_bring_u
     made = tmp_path / "t.db"
     made.write_bytes(b"db")
     monkeypatch.setattr(remote, "build_minimal_storage_db", lambda **kw: made)
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: SlurmFacility(
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: SlurmFacility(
         _profile(), cli=cli, client_factory=_no_endpoints, store=store, alias=HOST))
 
     async def bring_up(app_, shape, **kw):   # the real bootstrap: it seeds, records the seed, and fails at configure
@@ -772,7 +772,7 @@ async def test_a_seeded_store_on_a_one_time_code_facility_waits_for_the_users_si
         assert store.get(alias="mfa.example.edu", name="hpc-bridge").seeded_credentials is False
         return
     assert sent == [] and td.status == "down", td.notice   # no login attempted
-    assert app.pending_preauth is not None and app.preauth_resume == "teardown_endpoint()"
+    assert [p.resume for p in app.pending_preauth.values()] == ["teardown_endpoint()"]
     assert td.notice.startswith("no endpoint was up. The Globus token copy hpc-bridge placed on mfa.example.edu is "
                                 "still there: removing it needs an SSH connection to the login node, which is not "
                                 "open."), td.notice

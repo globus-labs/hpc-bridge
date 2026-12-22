@@ -81,7 +81,7 @@ def _server(monkeypatch, fac, *, job: str | None = "40", bound: bool = True, ear
         return app.compute if uec.get("compute") else login
 
     app.runner_factory = factory
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: fac)
     return app
 
 
@@ -424,7 +424,7 @@ def _mep_server(monkeypatch, *, job="100", earlier_dead=True, bound=True) -> App
     runner = _FakeRunner(MEP_UUID, _Res(0, "ok", ""), canary_result=_answer(job))
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry()]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
     return app
 
 

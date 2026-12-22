@@ -368,7 +368,7 @@ def test_endpoint_reuse_graders_read_the_whole_connect_answer_the_server_compose
     app = AppCtx(facility=FakeFacility(), profile=Profile(), stewards=config.stewards())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
 
     async def go():
         first = await core._connect_facility(app, "anvil")

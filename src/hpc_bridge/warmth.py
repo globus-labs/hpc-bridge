@@ -69,6 +69,7 @@ from .context import (
     _idle_release_s,
     _left_state,
     _supported_shapes,
+    ask_preauth,
     facility_caps,
     facility_meta,
     facility_ssh,
@@ -1671,10 +1672,9 @@ def _repair_handoff(app: AppCtx, shape: str, eid: str, cause: str, said: str) ->
     if target is None or not getattr(target, "control_dir", None) or not (
             key_accepted_second_factor_pending(said) or is_interactive_auth_failure(255, said)):
         return False
-    facility = app.machine or "the facility"
+    facility = app.machine or app.pinned_machine or "the facility"
     resume = f"ensure_endpoint_up(shape={shape!r})"
-    app.pending_preauth = (facility, target)
-    app.preauth_resume = resume
+    ask_preauth(app, facility, target, resume=resume)
     cmd = target.preauth_command()
     # the user's own terminal leads, as in every login handoff (`_needs_preauth_result`); the code in chat: a fallback
     code = (" (Only if they cannot run it and the facility takes a ONE-TIME CODE: the CURRENT code goes to "

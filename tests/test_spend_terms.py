@@ -23,6 +23,7 @@ from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import ACCOUNT_HINT_MAX, CatalogEntry
 from hpc_bridge.catalog.ingest import ingest
 from hpc_bridge.facility.mep import MEPFacility
+from hpc_bridge.facility_manager import FacilityManager
 from hpc_bridge.models import FacilityDetails, ShellOutcome
 from hpc_bridge.notices.outcomes import _needs_account_outcome
 from hpc_bridge.notices.spend import _terms_line
@@ -57,7 +58,7 @@ async def _mep_app(monkeypatch, entry: CatalogEntry | None = None, *, canary: Ca
     entry = entry or fake_mep_entry()
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
     monkeypatch.setattr(binding, "_facility_from_entry",
-                        lambda e, *, account: MEPFacility.from_entry(e, account=account or None, client_factory=_Status))
+                        lambda e, *, account, **_: MEPFacility.from_entry(e, account=account or None, client_factory=_Status))
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     _runners(app, canary)
     res = await server._connect_facility(app, entry.id, route="facility")   # Anvil's seed offers a personal one too
@@ -100,7 +101,7 @@ async def _ssh_connect(monkeypatch, entry: CatalogEntry, *, balance: str = "") -
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
     monkeypatch.setattr(binding, "_facility_from_entry",
-                        lambda e, *, account: _SshLike(_REAL_FROM_ENTRY(e, account=account)))
+                        lambda e, *, account, **_: _SshLike(_REAL_FROM_ENTRY(e, account=account)))
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     _runners(app)
 
@@ -309,7 +310,7 @@ async def test_a_details_connect_records_the_discovered_partition(monkeypatch):
                             scratch_root="/scratch/{user}", partition="batch")
     f = FakeFacility()
     f.workers = 1
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: f)
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     _runners(app)
     app.proposed_drafts["mine"] = draft
@@ -331,19 +332,22 @@ async def test_the_startup_pin_records_its_terms_origin(monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_PARTITION", "debug")
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
-    await binding.make_facility()
-    origin = binding._PINNED_ORIGIN["expanse"]
+    manager = FacilityManager()
+    await binding.make_facility(manager)
+    origin = manager.pin.origin
     assert (origin.partition, origin.account_needed, origin.account_hint) == ("env", True, "your Expanse project id")
     async with server.lifespan(server.mcp) as app:       # the pin's origin is bound with the facility
         assert app.terms_origin == origin
 
 
-def test_a_failed_pin_records_no_origin(monkeypatch):
-    entry = _ssh_entry()
+async def test_a_failed_pin_records_no_origin(monkeypatch):
+    entry, manager = _ssh_entry(), FacilityManager()
+    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "x")
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
     monkeypatch.setattr(binding, "_facility_from_entry", lambda e, **kw: (_ for _ in ()).throw(RuntimeError("bad")))
     with pytest.raises(RuntimeError):
-        binding._pinned_facility("expanse", entry, account="x")
-    assert binding._PINNED_ORIGIN == {} and binding._PINNED == {}
+        await binding._catalog_facility("expanse", manager)
+    assert manager.pin is None
 
 
 # --- PBS and facility-endpoint wording --------------------------------------------------------------------------------
@@ -461,7 +465,7 @@ async def test_a_warming_ssh_connect_states_the_defaults_and_promises_no_listing
     entry = _ssh_entry()
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
     monkeypatch.setattr(binding, "_facility_from_entry",
-                        lambda e, *, account: _SshLike(_REAL_FROM_ENTRY(e, account=account)))
+                        lambda e, *, account, **_: _SshLike(_REAL_FROM_ENTRY(e, account=account)))
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     _runners(app, CanaryResult(ok=False, error="timeout"))   # the login worker is still warming
 

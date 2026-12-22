@@ -352,7 +352,7 @@ async def test_a_cold_stop_still_reaches_a_block_an_older_plugin_recorded_with_s
     # round 3, R3-F1: the check ran on every read, so `earlier._facility` could not rebuild the facility from the
     # ledger's record ("Spend is NOT confirmed stopped") and `_of_session` left the record out of the spend question
     sentinel = object()
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: sentinel)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: sentinel)
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     fac, entry, why = await earlier._facility(app, [{"entry": _MAIN_BYO_ENTRY, "facility": "mine"}])
     assert fac is sentinel and why is None and entry.compute.scratch_root == "$SCRATCH/.hpc-bridge"

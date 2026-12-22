@@ -601,8 +601,10 @@ class _SshView:
         return cast("SshTarget | None", self._cli("target"))
 
     def retarget(self, target: SshTarget) -> None:
-        """Point its endpoint CLI at `target` (a pinned login node's open master the bring-up rides)."""
-        setattr(self._get("cli"), "target", target)  # noqa: B010 - the CLI's own attribute
+        """Point its endpoint CLI at `target` (a pinned login node's open master the bring-up rides). A facility with no
+        SSH side has none to point."""
+        if (cli := self._get("cli")) is not None:
+            cli.target = target
 
     @property
     def login_node(self) -> str | None:

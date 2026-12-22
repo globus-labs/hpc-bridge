@@ -172,6 +172,7 @@ from .cost import (  # noqa: F401 - re-exported
     spend_unit,
     with_session_spend,
 )
+from .facility_manager import FacilityManager
 from .lifecycle import EndpointState
 from .login import LoginFlow, LoginMode
 from .login_gate import (  # noqa: F401 - re-exported for imports
@@ -289,8 +290,9 @@ from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._pro
 
 @asynccontextmanager
 async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
+    manager = FacilityManager()
     try:
-        facility = await binding.make_facility()
+        facility = await binding.make_facility(manager)
         endpoint_id = _env_endpoint_id()  # HPC_BRIDGE_ENDPOINT_ID: dispatch to that endpoint, never provision one
     except Exception as exc:  # noqa: BLE001 - a config error must NOT brick the MCP server at boot
         # (a startup crash = the agent silently sees no tools). Start unbound and let the
@@ -303,7 +305,8 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         # Unbound means unbound: no facility AND no endpoint. HPC_BRIDGE_ENDPOINT_ID may be the very UUID the failed pin
         # refused (a MEP entry's conflict) — dispatching to it, or stop/teardown acting on it, would be a silent guess.
         facility, endpoint_id = binding._default_local_facility(unbound=True), None
-    scratch = binding._resolve_scratch_root(facility)
+        manager.pin = None
+    scratch, pin = binding._resolve_scratch_root(facility), manager.pin
     app = AppCtx(
         facility=facility,
         profile=Profile(mode=_env_mode(), uep_idle_heartbeats=config.uep_idle_heartbeats()),  # type: ignore[arg-type]
@@ -312,11 +315,14 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         charge_factor=config.charge_factor(),
         login_flow=LoginFlow(),
         exchange_flow=LoginFlow(exchange=True),   # the stewards' optional consent: asked once, never in the login
-        # the startup pin's default terms (registry or preset; recorded only by a pin that succeeded); None unpinned
-        terms_origin=binding._PINNED_ORIGIN.get(config.machine() or ""),
-        pinned_machine=binding.pinned_id(),   # its facility key, however HPC_BRIDGE_MACHINE spelled it
-        personal_route=binding.pinned_offer(),   # a pinned facility endpoint's personal route, where it has one
-        route_chosen=binding.pinned_choice(),    # the pinned route is the session's choice: a connect is not asked
+        facility_manager=manager,
+        # what a startup pin settled: its default terms (registry or preset), its facility key however
+        # HPC_BRIDGE_MACHINE spelled it, a facility endpoint's personal route where it has one, and its route as the
+        # session's choice (a connect is not asked). None unpinned, or for a pin that failed.
+        terms_origin=pin.origin if pin else None,
+        pinned_machine=pin.entry.id if pin else None,
+        personal_route=pin.offer if pin else None,
+        route_chosen={pin.choice[0]: pin.choice[1]} if pin and pin.choice else {},
         reach=REACH,
         stewards=STEWARDS,
         telemetry=TELEMETRY,

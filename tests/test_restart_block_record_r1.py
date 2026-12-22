@@ -36,6 +36,7 @@ from types import SimpleNamespace
 
 from hpc_bridge import binding, earlier, server
 from hpc_bridge.context import AppCtx
+from hpc_bridge.facility_manager import Pin
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import EndpointStatus
 from hpc_bridge.profile import Profile
@@ -165,9 +166,9 @@ async def test_2_a_pinned_sessions_record_carries_its_entry_so_a_later_cold_stop
     fac = _Slurm()
     entry = fake_entry(id="pinned", facility_key="pinned")
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "pinned")
-    monkeypatch.setitem(binding._PINNED_ENTRY, "pinned", entry)
     s1 = _server(monkeypatch, fac, earlier_dead=False)
-    s1.pinned_machine = binding.pinned_id()   # as lifespan records a pin: the record keys it by its catalog id
+    s1.facility_manager.pin = Pin(machine="pinned", entry=entry)
+    s1.pinned_machine = entry.id   # as lifespan records a pin: the record keys it by its catalog id
     s1.state.endpoint_id = EID
     assert (await _ensure_endpoint_up(s1, confirm_spend=True)).status == "up"
     (row,) = _open(EID)

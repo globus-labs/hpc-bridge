@@ -2728,7 +2728,7 @@ async def _facility_block(monkeypatch, clock: list[float], walltime: str):
     runner = _FakeRunner(MEP_UUID, _Res(0, "c1\n1\n", ""), canary_result=answer)
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: app.facility)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: app.facility)
     assert (await server._connect_facility(app, "globus1")).phase == "needs_account"
     assert (await server._ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     assert (await server._run_shell(app, "hostname; nproc")).phase == "complete"

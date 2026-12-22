@@ -35,6 +35,7 @@ from .context import (
     LeftBlock,
     SentCheck,
     ShapeRuntime,
+    ask_preauth,
     facility_caps,
     facility_key,
     facility_meta,
@@ -2153,15 +2154,14 @@ def _teardown_failed(app: AppCtx, eid: str, why: str, *, ssh_denial: bool = Fals
 
     fac = fac if fac is not None else app.facility
     target = ssh_of(fac).target
-    facility = app.machine or "the facility"
+    facility = app.machine or app.pinned_machine or "the facility"
     head = ("TEARDOWN NOT CONFIRMED — nothing was removed: the manager may or may not have stopped, so its endpoint "
             "and any token copy hpc-bridge placed there are still in place. "
             if unconfirmed else
             "TEARDOWN FAILED — nothing was removed: the login-node manager is STILL RUNNING and any token copy "
             "hpc-bridge placed there is still in place. ")
     if ssh_denial and target is not None and key_accepted_second_factor_pending(why):
-        app.pending_preauth = (facility, target)
-        app.preauth_resume = "teardown_endpoint()"
+        ask_preauth(app, facility, target, resume="teardown_endpoint()")
         app.teardown_asked_code = True
         handoff = _needs_preauth_result(facility, target, otp_ok=True, resume="teardown_endpoint")
         # the handoff itself says to call teardown_endpoint again once the user's own connection is open
@@ -2265,7 +2265,6 @@ async def _login_gate(app: AppCtx, fac: Any, machine: str | None) -> tuple[str, 
 
         if not key_accepted_second_factor_pending(err):
             return "denied", err or "ssh failed"
-    facility = machine or app.machine or "the facility"
-    app.pending_preauth = (facility, target)
-    app.preauth_resume = "teardown_endpoint()"
+    facility = machine or app.machine or app.pinned_machine or "the facility"
+    ask_preauth(app, facility, target, resume="teardown_endpoint()")
     return "code", _needs_preauth_result(facility, target, otp_ok=True, resume="teardown_endpoint").notice or ""

@@ -5,7 +5,8 @@ import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
 from hpc_bridge import binding
-from hpc_bridge.context import Block
+from hpc_bridge.context import Block, PendingPreauth
+from hpc_bridge.facility_manager import FacilityManager
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -996,7 +997,7 @@ async def test_a_reconnect_to_the_same_endpoint_keeps_our_queued_check(monkeypat
     app, _runner = await _dead_pilot_app(monkeypatch, pbs=True)
     eid = app.state.endpoint_id
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: app.facility)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: app.facility)
 
     async def run_login(cmd):
         from hpc_bridge.models import ShellOutcome
@@ -1847,7 +1848,7 @@ async def test_a_connect_away_from_an_endpoint_with_a_check_queued_says_so(monke
     other = _Other()
     other.workers = 1
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: other)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: other)
 
     async def run_login(cmd):
         from hpc_bridge.models import ShellOutcome
@@ -2899,7 +2900,7 @@ async def test_teardown_on_a_one_time_code_facility_asks_for_the_code_before_any
     notice = res.notice
     assert notice.index(target.preauth_command()) < notice.index("complete_preauth(code)"), notice
     assert "connect_facility again" not in notice and notice.count("call teardown_endpoint again") == 1, notice
-    assert app.pending_preauth == ("expanse", target) and app.preauth_resume == "teardown_endpoint()"
+    assert app.pending_preauth == {("", "expanse"): PendingPreauth(target, "teardown_endpoint()")}
     assert app.state.endpoint_id == "eid-1" and "login" in app.shapes  # nothing cleared: the endpoint is still up
     # with the connection open (the code went through) the same call finishes the job
     monkeypatch.setattr(connect, "_master_alive", lambda t: True)
@@ -3135,10 +3136,10 @@ async def test_teardown_ssh_failure_is_reported_as_failed_and_keeps_the_endpoint
     monkeypatch.setattr("hpc_bridge.stopping._probe_login_node", denied)
     res = await _teardown_endpoint(app)
     assert torn == [] and res.status == "up" and "STILL RUNNING" in res.notice and "complete_preauth" in res.notice
-    assert app.pending_preauth == ("byo-mfa", target) and app.preauth_resume == "teardown_endpoint()"
+    assert app.pending_preauth == {("", "byo-mfa"): PendingPreauth(target, "teardown_endpoint()")}
     assert app.state.endpoint_id == "eid-1" and "login" in app.shapes  # nothing cleared
     # a denial WITHOUT a second factor (key refused / host down) is a plain failed teardown, no code asked
-    app.pending_preauth = None
+    app.pending_preauth.clear()
 
     async def down(t):
         return 255, "ssh: connect to host login02.example.edu port 22: Connection timed out"
@@ -3146,7 +3147,7 @@ async def test_teardown_ssh_failure_is_reported_as_failed_and_keeps_the_endpoint
     monkeypatch.setattr("hpc_bridge.stopping._probe_login_node", down)
     res = await _teardown_endpoint(app)
     assert torn == [] and res.status == "up" and res.notice.startswith("TEARDOWN FAILED") and "CANNOT REACH" in res.notice
-    assert app.pending_preauth is None and app.state.endpoint_id == "eid-1"
+    assert not app.pending_preauth and app.state.endpoint_id == "eid-1"
 
     async def ok(t):  # the key works: no gate, teardown proceeds and finishes
         return 0, ""
@@ -3169,7 +3170,7 @@ async def test_teardown_report_ssh_failed_from_the_facility_is_honest(monkeypatc
     res = await _teardown_endpoint(app)
     assert res.status == "up" and res.notice.startswith("TEARDOWN FAILED") and "still in place" in res.notice
     assert app.state.endpoint_id == "eid-1" and "login" in app.shapes  # bound: a retry can finish it
-    assert app.pending_preauth is not None  # the denial offered a second factor -> the handoff is armed
+    assert app.pending_preauth  # the denial offered a second factor -> the handoff is armed
     # the handoff leads with the user's own terminal and says to call the teardown again, once (review round 1)
     notice = res.notice
     assert notice.index(_target.preauth_command()) < notice.index("complete_preauth(code)"), notice
@@ -3442,7 +3443,7 @@ async def test_make_facility_rejects_removed_facility_env(monkeypatch):
     monkeypatch.delenv("HPC_BRIDGE_MACHINE", raising=False)
     monkeypatch.setenv("HPC_BRIDGE_FACILITY", "anvil")
     with pytest.raises(RuntimeError, match="HPC_BRIDGE_FACILITY was removed"):
-        await make_facility()
+        await make_facility(FacilityManager())
 
 
 async def test_lifespan_boots_unbound_when_facility_setup_fails(monkeypatch, capsys):
@@ -3481,7 +3482,7 @@ async def test_make_facility_sources_ssh_user_from_config_when_env_absent(monkey
     monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "ACC")  # the one boot value still required (billing)
     for v in ("HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY", "HPC_BRIDGE_SSH_HOST"):
         monkeypatch.delenv(v, raising=False)
-    fac = await make_facility()
+    fac = await make_facility(FacilityManager())
     assert fac.name == "anvil"
     assert fac.cli.target.user == "cfg-user"  # login name from ssh_config, not an env var
     assert fac.cli.target.key_path is None  # key deferred to ~/.ssh/config IdentityFile
@@ -3521,7 +3522,7 @@ async def test_make_facility_defaults_local(monkeypatch):
 
     monkeypatch.delenv("HPC_BRIDGE_MACHINE", raising=False)
     monkeypatch.delenv("HPC_BRIDGE_FACILITY", raising=False)
-    assert (await make_facility()).name == "local"
+    assert (await make_facility(FacilityManager())).name == "local"
 
 
 async def test_make_facility_reconnects_to_pinned_login_node(monkeypatch):
@@ -3550,7 +3551,7 @@ async def test_make_facility_reconnects_to_pinned_login_node(monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "x-u")
     monkeypatch.setenv("HPC_BRIDGE_SSH_KEY", "/tmp/k")
     monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "ACC")
-    fac = await make_facility()
+    fac = await make_facility(FacilityManager())
     assert fac.cli.target.host == "login05.anvil.rcac.purdue.edu"  # rebound to pinned node
 
 
@@ -3576,7 +3577,7 @@ async def test_make_facility_builds_from_catalog_when_machine_set(monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "x-u")
     monkeypatch.setenv("HPC_BRIDGE_SSH_KEY", "/tmp/k")
     monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "ACC")
-    fac = await make_facility()
+    fac = await make_facility(FacilityManager())
     assert fac.name == "anvil"  # profile.name == entry.id
     assert fac.cli.target.host == "anvil.rcac.purdue.edu"  # from entry.ssh_host
     assert fac.cli.target.user == "x-u"
@@ -3596,7 +3597,7 @@ async def test_make_facility_catalog_unknown_machine_errors(monkeypatch):
     monkeypatch.setattr(binding, "make_catalog", lambda: BundledCatalog(_ANVIL_SSH_SEED))
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "nope:nope")
     with pytest.raises(RuntimeError, match="not found"):
-        await make_facility()
+        await make_facility(FacilityManager())
 
 
 def test_billing_banks_warm_interval_across_idle_release(monkeypatch):

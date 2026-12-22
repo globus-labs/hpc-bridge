@@ -98,7 +98,7 @@ async def test_a_facility_endpoint_attached_after_a_dropped_details_names_the_fa
     w, app = World(monkeypatch, catalog=[fake_mep_entry(id="byo")]), _app()
     built = binding._facility_from_entry
 
-    def build(entry, *, account):
+    def build(entry, *, account, **_):
         if entry.compute_mep_uuid:   # the registry's facility endpoint: a real MEPFacility, attached with no SSH
             return MEPFacility.from_entry(entry, account=account or None, client_factory=_Status)
         return built(entry, account=account)

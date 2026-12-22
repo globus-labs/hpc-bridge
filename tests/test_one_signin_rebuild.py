@@ -76,7 +76,7 @@ async def _bring_up(monkeypatch, app, *, alive):
             return entry if fid == "polaris" else None
 
     monkeypatch.setattr(binding, "make_catalog", lambda: _Cat())
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
     monkeypatch.setattr(connect, "_master_alive", lambda target: alive(target))
     provisioned = []
 
@@ -98,7 +98,7 @@ async def test_a_bring_up_after_the_teardown_rides_the_pinned_connection_without
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.pinned_masters[_ALIAS] = _pinned_target()
     res, _fac, provisioned = await _bring_up(monkeypatch, app, alive=lambda t: t == _pinned_target())
-    assert res.phase != "needs_preauth" and app.pending_preauth is None, res
+    assert res.phase != "needs_preauth" and not app.pending_preauth, res
     assert provisioned == [("login", _pinned_target())]                  # the bring-up went over it
 
 

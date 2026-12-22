@@ -38,10 +38,12 @@ from .context import (
     ShapeRuntime,
     SshLeft,
     _supported_shapes,
+    ask_preauth,
     facility_caps,
     facility_key,
     facility_meta,
     facility_ssh,
+    forget_preauth,
 )
 from .cost import spend_unit, spend_words
 from .discovery import discover_facility_details
@@ -266,8 +268,7 @@ def _preauth_handoff(app: AppCtx, facility: str, target, entry: CatalogEntry, *,
     """The bring-up was denied in a way an interactive login completes: hand it to the user (`_needs_preauth_result`),
     resumed by `connect_facility(<id>)`. A config read from facilities.json is re-read then (`_drop_cached_config`)."""
     _drop_cached_config(app, facility, entry)
-    app.pending_preauth = (facility, target)
-    app.preauth_resume = f"connect_facility({facility!r})"
+    ask_preauth(app, facility, target, resume=f"connect_facility({facility!r})")
     return _needs_preauth_result(facility, target, otp_ok=otp_ok)
 
 
@@ -602,14 +603,15 @@ async def _connect(
         return ConnectFacilityResult(phase="unsupported", facility=facility, notice=reason)
     # HPC_BRIDGE_ACCOUNT is the account of the facility HPC_BRIDGE_MACHINE names, never of another one; a connect where
     # a preset goes unused is told so in one clause
-    named = binding._names_machine(entry)
+    pin = app.facility_manager.pin
+    named = binding._names_machine(entry, pin)
     preset = config.account() if named else None
     presets_note = _unapplied_presets_note(named=named, facility_endpoint=entry.compute_mep_uuid is not None,
                                            own_partition=entry.facility_key == binding.SESSION_KEY,
-                                           route=binding.presets_route(entry))
+                                           route=binding.presets_route(entry, pin))
     try:
         # off the loop: it may run `ssh -G` (a subprocess with a 10 s timeout) to read ~/.ssh/config
-        fac = await asyncio.to_thread(binding._facility_from_entry, entry, account=(preset or ""))
+        fac = await asyncio.to_thread(binding._facility_from_entry, entry, account=(preset or ""), pin=pin)
         ssh_of(fac).share_ghosts(app.ghost_endpoints)   # a ghost the reattach found is not re-adopted
     except Exception as exc:  # noqa: BLE001 - a facility that cannot be built (bad entry, store I/O) is a structured failure
         return ConnectFacilityResult(
@@ -929,10 +931,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     session-shell root and personal route on offer (`offer`: `binding.offer_of`) are bound. A switch of route is a
     re-bind like a switch of facility. Callers hold app.lock, once no teardown is running."""
     app.teardown_task = None  # a FINISHED teardown's result belongs to the endpoint this connect replaces
-    # A pending one-time-code handoff belongs to the previous binding: complete_preauth must not open a
-    # connection to it and tell the agent to re-connect there, dropping this facility (review 2026-09-05 #3).
-    app.pending_preauth = None
-    app.preauth_resume = None
+    forget_preauth(app, facility)   # this connect got past the one-time login it was asked for, if any
     compute, old_eid = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id
     old_mep = facility_caps(app).facility_endpoint
     left = None
@@ -973,7 +972,8 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     app.dropped_binding = None  # a new facility object: what a dropped config's bring-up refused is behind it
     app.machine = facility   # (the records are keyed by the entry's catalog id, whichever spelling was typed)
     # where this binding's default partition and account come from, for every block's terms (BlockTerms)
-    app.terms_origin = binding._terms_origin(entry, discovered=_discovered_partition(app, facility, entry))
+    app.terms_origin = binding._terms_origin(entry, discovered=_discovered_partition(app, facility, entry),
+                                              pin=app.facility_manager.pin)
     # The session-shell root follows the bound facility — else run_shell would use the local
     # ~/.hpc-bridge path on the remote node (same resolution as lifespan's).
     app.scratch_root = binding._resolve_scratch_root(fac)
@@ -1001,8 +1001,7 @@ async def _bring_up_login(
             and not await asyncio.to_thread(_master_alive, target):
         online = await _online_endpoint(fac)
         if online is None and not await _ride_pinned_master(app, fac, target):
-            app.pending_preauth = (facility, target)
-            app.preauth_resume = f"connect_facility({facility!r})"
+            ask_preauth(app, facility, target, resume=f"connect_facility({facility!r})")
             return _needs_preauth_result(facility, target, otp_ok=True)
         if online is not None:
             app.state = EndpointState(endpoint_id=online, reused=True)  # _provision then skips the bootstrap
@@ -1319,10 +1318,9 @@ async def _propose_or_ask(
         draft, notes = await discover_facility_details(target)
     except NeedsPreauth as pre:  # host wants an interactive login (password/MFA) — hand off to the user
         if app is not None:
-            app.pending_preauth = (facility, pre.target)  # what complete_preauth(code) will open
-            # never a stale "teardown_endpoint()"; and WITH the host: an un-catalogued facility resumed without it
-            # resolves to nothing and answers needs_facility_details (review 2026-10-10)
-            app.preauth_resume = f"connect_facility({facility!r}, ssh_host={host!r})"
+            # resumed WITH the host: an un-catalogued facility resumed without it resolves to nothing and answers
+            # needs_facility_details (review 2026-10-10)
+            ask_preauth(app, facility, pre.target, resume=f"connect_facility({facility!r}, ssh_host={host!r})")
         handoff = _needs_preauth_result(facility, pre.target, otp_ok=pre.otp_ok)
         handoff.notice = _then_context(handoff.notice or "", fallback)   # why the endpoint was not used: after it
         return handoff

@@ -45,7 +45,7 @@ def _app(fac=None) -> AppCtx:
 
 async def _connect(app, monkeypatch, entry=None):
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry or fake_mep_entry()]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: app.facility)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: app.facility)
     return await server._connect_facility(app, "globus1")
 
 

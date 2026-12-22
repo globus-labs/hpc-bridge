@@ -184,7 +184,7 @@ def _connect_app(monkeypatch, *, logs_requests=False):
     compute = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="timeout"))
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: (
         compute if (user_endpoint_config or {}).get("compute") else login)
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     return app
 
 

@@ -97,7 +97,7 @@ async def _attached(monkeypatch, canary=None, **entry_kw):
 
     app.runner_factory = factory
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([_entry(**entry_kw)]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: app.facility)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: app.facility)
     res = await server._connect_facility(app, "globus1")
     assert res.phase == "needs_account" and res.reused is True
     return app, runner
@@ -398,7 +398,7 @@ async def test_a_bind_to_another_endpoint_forgets_the_left_blocks(monkeypatch):
     await _stop_endpoint(app)
     assert app.left_blocks and app.worker_user == "hpcbmep"
     other = FakeFacility()
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: other)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: other)
     monkeypatch.setattr("hpc_bridge.warmth._provision", _no_provision)
     await server._connect_facility(app, "globus1")
     assert app.left_blocks == [] and app.worker_user is None
@@ -639,7 +639,7 @@ async def test_a_check_that_answered_after_its_wait_names_its_block(monkeypatch)
     queued = _CanaryFuture(pending=True)
     app.runner_factory = lambda eid, **kw: GlobusRunner(eid, executor_factory=lambda: _QueueExecutor(queued))
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([_entry()]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: app.facility)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: app.facility)
     monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 0.05)
     await server._connect_facility(app, "globus1")
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
@@ -871,7 +871,7 @@ async def test_a_bind_elsewhere_drops_the_marks(monkeypatch, clock):
     assert list(app.billed_to) == [(MEP_UUID, "100")]
     await _reconnect(app)
     assert list(app.billed_to) == [(MEP_UUID, "100")]  # the same endpoint: kept
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: FakeFacility())
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: FakeFacility())
     monkeypatch.setattr("hpc_bridge.warmth._provision", _no_provision)
     await server._connect_facility(app, "globus1")
     assert app.billed_to == {}
@@ -1028,7 +1028,7 @@ async def test_a_job_met_again_after_a_bind_elsewhere_is_not_counted_again_from_
                        display_name="HPC-Bridge other (MEP)")
     facs: dict = {}
 
-    def fac_for(e, *, account):
+    def fac_for(e, *, account, **_):
         if e.id not in facs:
             facs[e.id] = MEPFacility.from_entry(e, client_factory=lambda: _Status("online"))
             facs[e.id].max_idletime_s = IDLE

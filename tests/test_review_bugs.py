@@ -313,7 +313,7 @@ async def test_byo_details_cached_only_after_the_bootstrap_accepts(monkeypatch):
     details = FacilityDetails(ssh_host="h.example.edu", interface="ib0", env_setup="true", scratch_root="/s/{user}", partition="main")
     f = FakeFacility()
     f.workers = 1
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
 
     async def refused(app, shape, **kw):
         raise RuntimeError("seed storage.db (mkdir) failed: u@h: Permission denied (publickey)")
@@ -360,7 +360,7 @@ async def test_rebind_banks_the_warm_interval_instead_of_losing_it(monkeypatch):
     rt.runner = _FakeRunner("eid-1", _Res(0, "", ""))
     other = FakeFacility()
     other.workers = 1
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: other)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: other)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="b", facility_key="x")]))
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""))
     res = await _connect_facility(app, "b")
@@ -394,7 +394,7 @@ async def test_byo_details_cached_only_once_the_login_shape_is_proven_warm(monke
     details = FacilityDetails(ssh_host="h.example.edu", interface="ib0", env_setup="true", scratch_root="/s/{user}", partition="main")
     f = FakeFacility()
     f.workers = 1
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     outcomes = iter(["provisioning", "provisioning", "warm"])
 
     async def provision(app, shape, **kw):
@@ -431,7 +431,7 @@ async def test_unreachable_pinned_login_node_drops_the_pin(monkeypatch, tmp_path
                              ssh_alias="anvil")
     fac = SimpleNamespace(store=store, alias="anvil", profile=SimpleNamespace(endpoint_name="hpc-bridge-anvil", scheduler="slurm"),
                           cli=SimpleNamespace(target=target))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: fac)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
 
     async def unreachable(app, shape, **kw):
@@ -497,7 +497,7 @@ async def test_rebind_to_a_mep_keeps_the_prior_spend_note(monkeypatch):
     rt.warm_since = time.monotonic() - 3600
     rt.runner = _FakeRunner("eid-1", _Res(0, "", ""))
     mep = MEPFacility.from_entry(fake_mep_entry(), account=None)
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: mep)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: mep)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry()]))
     res = await _connect_facility(app, "globus1")
     assert "session spend so far" in (res.notice or "")
@@ -510,7 +510,7 @@ async def test_proven_commit_from_ensure_endpoint_up_and_skipped_on_reuse(monkey
     details = FacilityDetails(ssh_host="h.example.edu", interface="ib0", env_setup="true", scratch_root="/s/{user}", partition="main")
     f = FakeFacility()
     f.workers = 1
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     prov = iter(["provisioning", "warm"])
 
     async def provision(app, shape, **kw):

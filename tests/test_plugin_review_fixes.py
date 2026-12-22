@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from hpc_bridge import binding, connect, preauth, server
+from hpc_bridge.context import PendingPreauth
 from hpc_bridge.cost import _block_nodes, _session_spend, estimate_spend
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.mep import MEPFacility, template_idle_s
@@ -406,7 +407,7 @@ async def test_a_connect_during_teardown_is_refused_and_cannot_retarget_it(monke
     app = _ssh_app(old)
     monkeypatch.setattr("hpc_bridge.commands._run_shell", _released)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="expanse", facility_key="sdsc")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: _New())
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: _New())
     tear = asyncio.create_task(server._teardown_endpoint(app))
     await asyncio.sleep(0.05)
     res = await server._connect_facility(app, "expanse")
@@ -426,7 +427,7 @@ async def test_mep_detach_does_not_wipe_a_connect_that_queued_behind_it(monkeypa
     new = FakeFacility()
     new.workers = 1
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: new)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: new)
     go = asyncio.Event()
 
     async def holder():  # any long locked op in the same tool batch
@@ -453,7 +454,7 @@ async def test_a_resumed_teardown_still_counts_the_released_blocks_spend(monkeyp
     alive = {"v": False}
     monkeypatch.setattr(connect, "_master_alive", lambda t: alive["v"])
     first = await server._teardown_endpoint(app)
-    assert first.status == "up" and app.preauth_resume == "teardown_endpoint()"
+    assert first.status == "up" and [p.resume for p in app.pending_preauth.values()] == ["teardown_endpoint()"]
     assert first.session_spend == pytest.approx(HOUR, rel=0.01)
     alive["v"] = True  # complete_preauth opened the master
     second = await server._teardown_endpoint(app)
@@ -494,7 +495,8 @@ async def test_a_stale_gate_result_is_not_replayed_after_the_code(monkeypatch, t
     assert (await server._teardown_endpoint(app)).status == "tearing_down"
     gate.set()
     await app.teardown_task  # the code request lands with nobody waiting
-    alive["v"], app.pending_preauth, app.preauth_resume = True, None, None  # complete_preauth succeeded
+    alive["v"] = True
+    app.pending_preauth.clear()  # complete_preauth succeeded
     _wait_for_the_ops(monkeypatch)  # the fresh teardown's own end: a thread hop and the record's write, then `down`
     assert (await server._teardown_endpoint(app)).status == "down"
 
@@ -570,23 +572,25 @@ async def test_a_status_check_that_times_out_is_not_reported_as_still_running(tm
     assert res.notice.startswith("TEARDOWN NOT CONFIRMED") and "STILL RUNNING" not in res.notice
 
 
-async def test_a_rebind_drops_the_previous_facilitys_code_handoff(monkeypatch):
+async def test_a_connect_drops_its_own_facilitys_code_handoff_and_no_others(monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile())
-    app.pending_preauth = ("expanse", SshTarget(host="login.expanse.sdsc.edu", user="u"))
-    app.preauth_resume = "teardown_endpoint()"
+    login = SshTarget(host="login.expanse.sdsc.edu", user="u")
+    app.pending_preauth["", "expanse"] = PendingPreauth(login, "teardown_endpoint()")
+    app.pending_preauth["", "anvil"] = PendingPreauth(login, "connect_facility('anvil')")
     f = FakeFacility()
     f.workers = 1
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     await server._connect_facility(app, "anvil")
-    assert app.machine == "anvil" and app.pending_preauth is None and app.preauth_resume is None
-    res = await server._complete_preauth(app, "123456")
-    assert res.phase == "failed" and "no facility is waiting for a code" in (res.notice or "")
+    assert app.machine == "anvil" and list(app.pending_preauth) == [("", "expanse")]
+    res = await server._complete_preauth(app, "123456", "anvil")
+    assert res.phase == "failed" and res.waiting == ["expanse"]
 
 
 async def test_a_byo_proposal_that_needs_a_code_resumes_with_connect(monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile())
-    app.preauth_resume = "teardown_endpoint()"  # stale, from an earlier gate
+    stale = PendingPreauth(SshTarget(host="login.newfac.edu", user="u"), "teardown_endpoint()")   # an earlier gate's
+    app.pending_preauth["", "newfac"] = stale
 
     async def needs_code(target):
         raise NeedsPreauth(target, otp_ok=True)
@@ -597,7 +601,8 @@ async def test_a_byo_proposal_that_needs_a_code_resumes_with_connect(monkeypatch
     monkeypatch.setattr(connect.config, "_control_settings", lambda: (None, 60))
     res = await server._connect_facility(app, "newfac", ssh_host="login.newfac.edu")
     # the resume keeps the probed host: without it the un-catalogued facility resolves to nothing (review 2026-10-10)
-    assert res.phase == "needs_preauth" and app.preauth_resume == "connect_facility('newfac', ssh_host='login.newfac.edu')"
+    assert res.phase == "needs_preauth"
+    assert app.pending_preauth["", "newfac"].resume == "connect_facility('newfac', ssh_host='login.newfac.edu')"
 
 
 # --- low: a changed or revoked host key is never coached like an unknown one -----------------------------------------

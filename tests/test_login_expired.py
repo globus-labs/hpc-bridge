@@ -302,7 +302,7 @@ async def test_connect_on_a_dead_login_names_it(monkeypatch):
     fac = MEPFacility.from_entry(fake_mep_entry(), client_factory=_DeadLoginClient)
     app = AppCtx(facility=fac, profile=Profile())
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry()]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
     res = await server._connect_facility(app, "globus1")
     assert res.phase == "needs_account"  # it still attaches (the MEP's status is best-effort)
     assert DEAD in res.notice and "authenticate(force=True)" in res.notice
@@ -350,7 +350,7 @@ async def test_connect_on_a_dead_stored_login_asks_for_a_login_before_anything(r
 async def _mep_connect(app, monkeypatch):
     fac = MEPFacility.from_entry(fake_mep_entry(), client_factory=_OkClient)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry()]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
     return await server._connect_facility(app, "globus1")
 
 
@@ -500,7 +500,7 @@ async def test_connect_ssh_bootstrap_on_a_login_revoked_within_its_access_token(
     # bootstrap is what stops the copy
     fac = _BootstrapFacility()
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
     app = _app_with(_flow(_StoredApp(fail=_dead_refresh(), valid=True)))
     res = await server._connect_facility(app, "anvil")
     assert res.phase == "failed" and fac.bootstraps == 0

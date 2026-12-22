@@ -13,7 +13,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from hpc_bridge import binding, server
 from hpc_bridge import issue_report as report
-from hpc_bridge.context import AppCtx
+from hpc_bridge.context import AppCtx, PendingPreauth
 from hpc_bridge.facility import remote
 from hpc_bridge.issue_report import Known, Scrubber, clean
 from hpc_bridge.notices.connect import _needs_preauth_result
@@ -185,12 +185,14 @@ def test_p4_a_pending_preauth_and_the_login_node_are_known():
     fac = SimpleNamespace(cli=SimpleNamespace(target=remote.SshTarget(host="fakebox7", user="qzmira"),
                                               login_node="fakelogin3.fakelab.org"))
     app = AppCtx(facility=fac, profile=Profile())
-    app.pending_preauth = ("qzlab", remote.SshTarget(host="fakebox8", user="qzbenji"))
-    app.preauth_resume = "connect_facility('qzlab2', ssh_host='fakebox9')"
+    app.pending_preauth["", "qzlab"] = PendingPreauth(remote.SshTarget(host="fakebox8", user="qzbenji"),
+                                                      "connect_facility('qzlab2', ssh_host='fakebox9')")
     known = report.known_values(app)
     assert {"fakebox8", "fakebox9", "fakelogin3.fakelab.org"} <= known.hosts and "qzbenji" in known.users
     assert {"qzlab", "qzlab2"} <= known.facilities
-    app.pending_preauth = ("aurora", remote.SshTarget(host="aurora.alcf.anl.gov"))   # a registry facility: public
+    app.pending_preauth.clear()
+    app.pending_preauth["", "aurora"] = PendingPreauth(remote.SshTarget(host="aurora.alcf.anl.gov"),
+                                                       "connect_facility('aurora')")   # a registry facility: public
     assert "aurora" not in report.known_values(app).facilities
 
 

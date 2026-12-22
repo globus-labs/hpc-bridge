@@ -373,7 +373,8 @@ async def test_a_repair_that_needs_the_users_login_hands_it_to_their_terminal_th
     assert res.status == "provisioning" and res.preauth_command and "ssh" in res.preauth_command
     assert "OWN terminal" in res.notice and res.preauth_command in res.notice and "REJECTED" not in res.notice
     assert "call ensure_endpoint_up(shape='compute') again" in res.notice
-    assert app.pending_preauth is not None and "ensure_endpoint_up" in str(app.preauth_resume)
+    (pending,) = app.pending_preauth.values()
+    assert "ensure_endpoint_up" in pending.resume
     fac.repair_fails = None   # the user opened the connection
     # …and the next check meets something else (c08: a TRANSIENT conflict): the waiting repair is tried all the same
     transient = CanaryResult(ok=False, error="ComputeAPIError[RESOURCE_CONFLICT]: Endpoint x is already in use")
@@ -809,7 +810,7 @@ async def test_a_web_lookup_that_fails_says_so_and_a_ghost_is_not_adopted_again(
             self.ghosts = set()
     built = []
 
-    def build(entry, *, account):
+    def build(entry, *, account, **_):
         built.append(_Ssh())
         return built[-1]
 
@@ -929,7 +930,7 @@ async def test_a_connect_that_replaces_the_endpoint_settles_its_repair_first(mon
     async def provision(app_, shape, **kw):
         assert events == ["cancelled"], events   # settled before the new binding brings anything up
         return "warm"
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: FakeFacility())
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: FakeFacility())
     monkeypatch.setattr(warmth, "_provision", provision)
     monkeypatch.setattr(_config, "_control_settings", lambda: (None, 60))
     await server._connect_facility(app, "f-new", ssh_host="login", details=FacilityDetails(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from hpc_bridge import binding, config, connect, warmth
+from hpc_bridge.facility_manager import FacilityManager
 from hpc_bridge.models import FacilityDetails
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -162,7 +163,7 @@ async def test_connect_facility_brings_up_login_and_lists_allocations(monkeypatc
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")])
     )
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
 
     res = await server._connect_facility(app, "anvil")
     assert res.phase == "needs_account"
@@ -181,7 +182,7 @@ async def _connect_with_login_result(monkeypatch, res):
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, res)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")])
     )
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     return await server._connect_facility(app, "anvil")
 
 
@@ -233,7 +234,7 @@ async def test_connect_facility_signals_reuse_when_endpoint_already_online(monke
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")])
     )
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
 
     res = await server._connect_facility(app, "anvil")
     assert res.phase == "needs_account"
@@ -254,7 +255,7 @@ async def test_connect_facility_says_when_a_reused_endpoint_runs_its_old_environ
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")])
     )
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
 
     res = await server._connect_facility(app, "anvil")
     assert "was started with a different env_setup" in (res.notice or "")
@@ -274,7 +275,7 @@ async def test_connect_facility_says_when_it_built_the_endpoint_venv(monkeypatch
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")])
     )
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     res = await server._connect_facility(app, "anvil")
     n = res.notice or ""
     assert "built hpc-bridge's endpoint venv /h/u/hpc-bridge/gce-venv-endpoint-4.18.0-py3.13" in n
@@ -309,7 +310,7 @@ async def test_connect_facility_provisioning_when_login_worker_cold(monkeypatch)
     )
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")])
     )
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     res = await server._connect_facility(app, "anvil")
     assert res.phase == "provisioning" and res.allocations == []
 
@@ -364,7 +365,7 @@ async def test_connect_facility_moves_scratch_root_to_the_facility(monkeypatch):
     monkeypatch.delenv("HPC_BRIDGE_SCRATCH", raising=False)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")])
     )
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     await server._connect_facility(app, "anvil")
     assert app.scratch_root == "/anvil/scratch/me/.hpc-bridge"
 
@@ -415,7 +416,7 @@ def _byo_app(monkeypatch, f):
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")])
     )
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     return app
 
 
@@ -470,7 +471,7 @@ async def test_connect_index_error_with_details_proceeds(monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "make_catalog", _no_catalog)  # raises
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     res = await server._connect_facility(app, "frontier", details=_details())
     assert res.phase == "needs_account" and "frontier" in app.session_facilities
 
@@ -558,7 +559,7 @@ async def test_explicit_details_rebuild_overrides_cached_entry(monkeypatch):
     f.workers = 1
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     real = binding._entry_from_written   # what a connect builds its entry with (its directives written once)
     built = []
     monkeypatch.setattr(
@@ -600,7 +601,7 @@ async def test_local_discovery_reuses_cached_config_without_probing(monkeypatch)
 
     f = FakeFacility()
     f.workers = 1
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([]))  # not catalogued
 
     # 1) confirm details -> persists to the cache keyed by ssh_host
@@ -803,16 +804,16 @@ async def test_startup_pin_on_a_mep_entry(monkeypatch):
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry()]))
     monkeypatch.delenv("HPC_BRIDGE_ACCOUNT", raising=False)
     monkeypatch.delenv("HPC_BRIDGE_ENDPOINT_ID", raising=False)
-    assert isinstance(await server._catalog_facility("globus1"), MEPFacility)
+    assert isinstance(await server._catalog_facility("globus1", FacilityManager()), MEPFacility)
     monkeypatch.setenv("HPC_BRIDGE_ENDPOINT_ID", "11111111-2222-3333-4444-555555555555")
     with pytest.raises(RuntimeError, match="conflicts"):
-        await server._catalog_facility("globus1")
+        await server._catalog_facility("globus1", FacilityManager())
     monkeypatch.setenv("HPC_BRIDGE_ENDPOINT_ID", MEP_UUID)  # equal -> fine
-    assert isinstance(await server._catalog_facility("globus1"), MEPFacility)
+    assert isinstance(await server._catalog_facility("globus1", FacilityManager()), MEPFacility)
     # an account-REQUIRED MEP entry still insists on HPC_BRIDGE_ACCOUNT at startup
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry(account_required=True)]))
     with pytest.raises(RuntimeError, match="HPC_BRIDGE_ACCOUNT"):
-        await server._catalog_facility("globus1")
+        await server._catalog_facility("globus1", FacilityManager())
 
 
 async def test_registry_wins_over_a_stale_cached_config_for_a_catalogued_id(monkeypatch):
@@ -826,7 +827,7 @@ async def test_registry_wins_over_a_stale_cached_config_for_a_catalogued_id(monk
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry(id="globus1")]))
     seen = []
 
-    def stop(entry, *, account):
+    def stop(entry, *, account, **_):
         seen.append(entry)
         raise RuntimeError("stop here")
 
@@ -848,7 +849,7 @@ async def test_cached_config_still_serves_when_the_registry_is_unreachable(monke
     monkeypatch.setattr(binding, "make_catalog", down)
     seen = []
 
-    def stop(entry, *, account):
+    def stop(entry, *, account, **_):
         seen.append(entry)
         raise RuntimeError("stop here")
 
@@ -934,7 +935,7 @@ async def test_no_ssh_access_is_explained_not_dumped(monkeypatch):
     f = FakeFacility()
     f.alias = "anvil.rcac.purdue.edu"
     f.cli = SimpleNamespace(target=SimpleNamespace(host="anvil.rcac.purdue.edu", user="hpcbridge-stranger"))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-stranger")
 

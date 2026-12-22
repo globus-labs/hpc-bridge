@@ -197,7 +197,7 @@ async def test_2_cached_facility_password_otp_denial_is_the_terminal_handoff(mon
     assert w.ssh_log() == [(ALIAS, "bringup")]
     assert res.phase == "needs_preauth", res.notice
     assert res.preauth_code_ok is False and res.preauth_command and "-fN" in res.preauth_command  # the terminal handoff
-    assert app.pending_preauth is not None and app.pending_preauth[0] == "perlmutter"
+    assert list(app.pending_preauth) == [("", "perlmutter")]
 
 
 async def test_2_first_contact_with_the_same_denial_is_already_the_terminal_handoff(monkeypatch, tmp_path):
@@ -235,7 +235,8 @@ async def test_3_a_dropped_cached_config_is_read_again_for_its_host_when_the_cal
     _cache_proven_perlmutter()
     app = _app()
     first = await server._connect_facility(app, "nersc", ssh_host=ALIAS)
-    assert first.phase == "needs_preauth" and app.preauth_resume == "connect_facility('nersc')", first.notice
+    assert first.phase == "needs_preauth", first.notice
+    assert app.pending_preauth["", "nersc"].resume == "connect_facility('nersc')"
     again = await server._connect_facility(app, "nersc")
     assert w.ssh_log() == [(ALIAS, "bringup"), (ALIAS, "bringup")] and again.phase == "needs_preauth", again.notice
 

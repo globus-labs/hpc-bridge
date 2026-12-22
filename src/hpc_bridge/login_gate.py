@@ -87,7 +87,7 @@ async def _login_for(app: AppCtx) -> str | None:
     start, status = await _start_login_and_wait(flow)
     if status == "done":
         _forget_identity_verdicts(app)
-        app.login_landed = "Globus login landed" + await _as_identity() + ". "
+        app.call.login_landed = "Globus login landed" + await _as_identity() + ". "
         return None
     return _login_notice(start, flow.error, facility=app.pinned_machine, resume=None,
                          waited_s=config.login_wait_s() if status == "waiting" else None) + (
@@ -98,7 +98,7 @@ def take_landed(app: AppCtx) -> str:
     """What a login that landed in `_login_for`'s wait says ("Globus login landed as …. "), once: "" after. Taken by
     the answer of the call that waited — ensure_endpoint_up's, run_shell's, reset_session's, or run_batch's /
     submit_job's (server `_said_landed`, `_say_env`)."""
-    said, app.login_landed = app.login_landed, ""
+    said, app.call.login_landed = app.call.login_landed, ""
     return said
 
 
