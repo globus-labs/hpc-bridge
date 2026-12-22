@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from hpc_bridge import display, server
 from hpc_bridge.catalog.entry import CatalogSummary, RouteSummary
+from hpc_bridge.core import Core
 from hpc_bridge.display import Call, headline
 from hpc_bridge.models import (
     BatchCounts,
@@ -49,7 +50,7 @@ from hpc_bridge.models import (
     ToolAnswer,
     _OmitsNullReason,
 )
-from tests.support.sessions import _Ctx
+from tests.support.sessions import _Ctx, _unbound_app
 
 # What must never reach a headline: a path, a URL with its query, an address, an opaque string, a command, its output
 SECRET = "hunter2-AbCdEf0123456789AbCdEf0123456789"
@@ -281,7 +282,7 @@ def _server(reach: bool = False, app=None) -> FastMCP:
     """A server as `hpc-bridge` starts one (its tools from `_register_tools`), bound to `app`."""
     @asynccontextmanager
     async def life(_s):
-        yield app if app is not None else SimpleNamespace(swarms={}, ledger=None)
+        yield Core(app if app is not None else _unbound_app())
 
     srv = FastMCP("endpoint", lifespan=life)
     server._register_tools(srv, reach=reach)
@@ -300,7 +301,7 @@ async def test_the_hook_puts_the_headline_first_in_the_answer_once_and_keeps_the
     monkeypatch.setattr("hpc_bridge.commands._poll_task", fake_poll)
     srv = _server()
     tool = srv._tool_manager.get_tool("poll_task")   # the answer as FastMCP converts it, with no hook
-    content, structured = await tool.run({"task_id": "compute-1"}, context=_Ctx(SimpleNamespace()),
+    content, structured = await tool.run({"task_id": "compute-1"}, context=_Ctx(_unbound_app()),
                                          convert_result=True)
     async with create_connected_server_and_client_session(srv._mcp_server) as client:
         got = await client.call_tool("poll_task", {"task_id": "compute-1"})
@@ -345,7 +346,7 @@ async def test_a_call_for_the_raw_answer_passes_straight_through(monkeypatch):
 
     monkeypatch.setattr("hpc_bridge.commands._poll_task", fake_poll)
     srv = _server()
-    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=SimpleNamespace()))
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=Core(_unbound_app())))
     raw = await srv._tool_manager.call_tool("poll_task", {"task_id": "compute-1"}, context=ctx)
     assert isinstance(raw, ShellOutcome) and raw.exit_code == 0
 

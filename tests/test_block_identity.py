@@ -29,6 +29,7 @@ import pytest
 
 from hpc_bridge import scheduler_ops, server, warmth
 from hpc_bridge.context import Block, Reap
+from hpc_bridge.core import Core
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _poll_task, _run_shell
 from tests.support.runners import _FakeRunner, _Res
@@ -42,10 +43,10 @@ _REJECTED = CanaryResult(ok=False, error="Failed to start block 0: sbatch: error
 
 
 class _ToolCtx(_Ctx):
-    """An MCP Context as the tools themselves get one (the boundary, `server._fills_spend`): its session's AppCtx."""
+    """An MCP Context as the tools themselves get one (the boundary): its session."""
 
     def __init__(self, app):
-        self.request_context = SimpleNamespace(lifespan_context=app)
+        self.request_context = SimpleNamespace(lifespan_context=Core(app))
 
 
 def _past_their_ceilings(app) -> None:

@@ -23,6 +23,7 @@ from hpc_bridge import server
 from hpc_bridge.binding import SESSION_KEY
 from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.context import AppCtx, FailedDetails
+from hpc_bridge.core import Core
 from hpc_bridge.issue_report import Known, Scrubber, clean
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeFacility, fake_entry
@@ -380,7 +381,7 @@ def _app(machine: str = "anvil", *, user: str | None = "fakeremote2", host: str 
 def _mcp(app) -> FastMCP:
     @asynccontextmanager
     async def life(_s):
-        yield app
+        yield Core(app)
 
     srv = FastMCP("endpoint", lifespan=life)
     server._register_tools(srv, reach=False)

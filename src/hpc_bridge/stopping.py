@@ -1965,7 +1965,7 @@ def _replayable_teardown(app: AppCtx, task: asyncio.Task) -> bool:
         and app.state.endpoint_id == app.teardown_eid
 
 
-async def _run_teardown(app: AppCtx, fac, machine: str | None, eid: str) -> EndpointStatus:
+async def _run_teardown(app: AppCtx, fac: Any, machine: str | None, eid: str) -> EndpointStatus:
     """The SSH teardown, start to finish, as ONE task on the facility/endpoint snapshotted when it was claimed:
     release the block, stop its spend clock, gate on a one-time code if needed, then the login-node ops. Never
     raises — _await_teardown returns its result to whichever call is waiting."""
@@ -2022,7 +2022,7 @@ def _release_words(app: AppCtx, *, sentence: bool = False) -> str:
     return words[:1].upper() + words[1:] if sentence else words
 
 
-async def _await_teardown(app: AppCtx, task: asyncio.Task) -> EndpointStatus:
+async def _await_teardown(app: AppCtx, task: asyncio.Task[EndpointStatus]) -> EndpointStatus:
     """Wait a bounded time for the in-flight teardown; its result when it finished, else `tearing_down`. Two calls
     may wait on the same task: each gets the result, and only the slot still holding THIS task is cleared. A task
     that finishes with nobody waiting stays in the slot for the next call (`_replayable_teardown` decides)."""
@@ -2041,7 +2041,7 @@ async def _await_teardown(app: AppCtx, task: asyncio.Task) -> EndpointStatus:
     )
 
 
-async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus:
+async def _finish_teardown(app: AppCtx, eid: str, *, fac: Any = None) -> EndpointStatus:
     """The login-node half of teardown (the facility's `teardown()`), then clear ALL shape/state. Runs inside
     `app.teardown_task` so a slow login node cannot hold the MCP call — or be interrupted by its client. `fac` is
     the facility snapshotted when the teardown was claimed, never whatever is bound by the time this runs."""
@@ -2145,7 +2145,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
     )
 
 
-def _teardown_failed(app: AppCtx, eid: str, why: str, *, ssh_denial: bool = False, fac=None,
+def _teardown_failed(app: AppCtx, eid: str, why: str, *, ssh_denial: bool = False, fac: Any = None,
                      unconfirmed: bool = False) -> EndpointStatus:
     """Teardown did NOT happen: the endpoint stays bound (so a retry can finish the job) and the notice says
     what is still there. An SSH denial that offers a second factor becomes the one-time-code handoff, so a
@@ -2184,7 +2184,7 @@ def _raised(what: str, exc: BaseException) -> str:
     return f"{what} raised {type(exc).__name__}: {exc}"[:300]
 
 
-async def _probe_login_node(target) -> tuple[int, str]:
+async def _probe_login_node(target: Any) -> tuple[int, str]:
     """One cheap BatchMode SSH (`true`) to learn whether the login node will take our key right now.
     (rc, stderr): 0 = yes; 255 = ssh failed (the stderr names why: a second factor pending, host down, key
     refused). Used by the teardown gate when no shared connection is open, so the gate rests on EVIDENCE
@@ -2198,7 +2198,7 @@ async def _probe_login_node(target) -> tuple[int, str]:
     return rc, (err or "").strip()
 
 
-async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac=None, machine: str | None = None,
+async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac: Any = None, machine: str | None = None,
                                  ) -> EndpointStatus | None:
     """Teardown is the one post-bootstrap op that MUST SSH the login node (`gce stop` + delete run there).
     On a one-time-code facility with no shared connection open, ask for the code BEFORE any SSH — the same

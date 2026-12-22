@@ -32,6 +32,7 @@ from types import SimpleNamespace
 import pytest
 
 from hpc_bridge import row_engine
+from hpc_bridge.core import Core
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _shape_runtime
@@ -1385,7 +1386,7 @@ async def test_cancel_runs_under_the_heartbeat_and_status_and_cancel_are_bounded
     monkeypatch.setattr(server, "_heartbeat", spy)
     app, _rt, _runner = await _batch_app()
     out = await _start(app, n=4)
-    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=app))
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=Core(app)))
     await server.cancel_tool(ctx, out.batch_id, "drain")
     assert "cancel" in used
 

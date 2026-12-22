@@ -330,10 +330,10 @@ async def test_c_a_single_agents_teardown_with_no_ledger_never_makes_one(monkeyp
 # ---- D. the guard: every list of the kinds covers them all -----------------------------------------------------------
 
 def _answers(fn) -> set[str]:
-    """The answers a call takes: its parameters but the context, the caller, and what is keyword-only (a stop's `t0`, a
+    """The answers a call takes: its parameters but the context, the caller, the facility, and what is keyword-only (a stop's `t0`, a
     teardown's `act`: its own bookkeeping, never an answer)."""
     return {n for n, p in inspect.signature(fn).parameters.items()
-            if p.kind is not inspect.Parameter.KEYWORD_ONLY} - {"app", "ctx", "agent"}
+            if p.kind is not inspect.Parameter.KEYWORD_ONLY} - {"app", "ctx", "agent", "facility"}
 
 
 def _asks(st: EndpointStatus, given=()) -> list[str]:
@@ -376,9 +376,9 @@ def test_d_the_stop_the_teardown_and_their_tools_take_one_answer_per_kind():
     assert _answers(server._stop_endpoint_rest) == _answers(server._teardown_endpoint_rest) == set(KINDS) - {"swarms"}
     assert _answers(server._teardown_endpoint) == _answers(server._teardown_once) == set(KINDS)
     assert _answers(server.teardown_endpoint) == set(KINDS)
-    order = [p for p in inspect.signature(server.stop_endpoint).parameters if p != "ctx"]
+    order = [p for p in inspect.signature(server.stop_endpoint).parameters if p not in ("ctx", "facility")]
     assert list(server._TAKES["stop"]) == list(server._TAKES["teardown"]) == order, order
-    assert [p for p in inspect.signature(server.teardown_endpoint).parameters if p != "ctx"] == order
+    assert order == [p for p in inspect.signature(server.teardown_endpoint).parameters if p not in ("ctx", "facility")]
     # the words each kind is named by in a merged question, and the answers either call refuses by name otherwise
     # (`_bad_answer`): every kind, and every value `_TAKES` names (the branch's review round 1)
     assert set(server._KIND_WORDS) == set(KINDS), server._KIND_WORDS

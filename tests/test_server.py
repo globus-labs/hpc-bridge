@@ -27,6 +27,7 @@ from tests.support.sessions import (
     _skew,
     _ssh_app,
     _stub_scheduler,
+    _unbound_app,
     _wait_for_the_ops,
     _warm_app,
 )
@@ -277,11 +278,7 @@ async def test_poll_task_and_reset_session_tools_hand_the_agent_the_marked_end(m
         return server.ShellOutcome(phase="complete", exit_code=0, stdout=long, block_state="warm")
 
     monkeypatch.setattr(f"hpc_bridge.commands.{impl}", fake)
-    from types import SimpleNamespace
-
-    # what the swarm roles read at reset_session's door on the block's shape (the Aurora pilot, 2026-12-08): no swarm
-    app = SimpleNamespace(swarms={}, ledger=None)
-    out = await getattr(server, tool)(*args, ctx=_Ctx(app))
+    out = await getattr(server, tool)(*args, ctx=_Ctx(_unbound_app()))
     assert out.stdout.startswith("[hpc-bridge: stdout too long") and out.stdout.endswith("row 5000\n")
     assert out.notice and out.notice.startswith("stdout too long for one result")
 
@@ -2464,7 +2461,7 @@ async def test_shutdown_writes_and_flushes_the_record(monkeypatch):
     await warmth._flush_all(app)
     SentCheckStore().remove(eid)                                      # as if its write had been lost
     app.persisted_checks.clear()
-    await server._shutdown(app)
+    await server.Core(app).close()
     assert [r["task_id"] for r in SentCheckStore().load(eid)] == ["check-1"]
 
 
@@ -3454,7 +3451,8 @@ async def test_lifespan_boots_unbound_when_facility_setup_fails(monkeypatch, cap
 
     monkeypatch.delenv("HPC_BRIDGE_MACHINE", raising=False)
     monkeypatch.setenv("HPC_BRIDGE_FACILITY", "anvil")
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.facility.name == "local"
     assert "facility setup failed at startup" in capsys.readouterr().err
 

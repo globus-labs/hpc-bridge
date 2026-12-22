@@ -18,6 +18,7 @@ import pytest
 from markdown_it import MarkdownIt
 
 from hpc_bridge import issue_report as report
+from hpc_bridge.core import Core
 from hpc_bridge.issue_report import Known, Scrubber, clean
 from hpc_bridge.ledger import Ledger, Owner
 
@@ -178,7 +179,7 @@ async def test_a_proposed_byo_facility_and_its_host_are_known(fake_machine):
 
     @asynccontextmanager
     async def life(_s):
-        yield app
+        yield Core(app)
 
     srv = FastMCP("endpoint", lifespan=life)
     server._register_tools(srv, reach=False)

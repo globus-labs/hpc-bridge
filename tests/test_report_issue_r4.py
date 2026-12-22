@@ -14,6 +14,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from hpc_bridge import binding, server
 from hpc_bridge import issue_report as report
 from hpc_bridge.context import AppCtx, PendingPreauth
+from hpc_bridge.core import Core
 from hpc_bridge.facility import remote
 from hpc_bridge.issue_report import Known, Scrubber, clean
 from hpc_bridge.notices.connect import _needs_preauth_result
@@ -118,7 +119,7 @@ async def test_r4_an_env_user_without_a_pin_keeps_the_hostname_and_the_report_sp
 
     @asynccontextmanager
     async def life(_s):
-        yield app
+        yield Core(app)
 
     srv = FastMCP("endpoint", lifespan=life)
     server._register_tools(srv, reach=False)

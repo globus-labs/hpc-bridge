@@ -10,6 +10,7 @@ import requests
 from globus_sdk import AuthAPIError, GlobusAPIError
 
 from hpc_bridge import binding, dispatch, server
+from hpc_bridge.core import Core
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.login import LOGIN_EXPIRED, LoginFlow, login_expired
 from hpc_bridge.notices.outcomes import _cold_outcome, _error_outcome
@@ -455,7 +456,7 @@ def _pinned_app(stored):
 
 class _ToolCtx:
     def __init__(self, app):
-        self.request_context = type("R", (), {"lifespan_context": app})()
+        self.request_context = type("R", (), {"lifespan_context": Core(app)})()
 
     async def report_progress(self, *a, **k):
         pass

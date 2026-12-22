@@ -35,6 +35,8 @@ from invariants import ToolCall, Trace, check_all  # noqa: E402
 from test_batch_scenarios import _connect_answers, _drive, _Server, _stub_sdk  # noqa: E402
 from test_sweep_script import _excluded  # noqa: E402
 
+from hpc_bridge.core import Core  # noqa: E402
+
 CELLS = ("swarm_shared_assign_release", "swarm_guard_rails", "swarm_abort_scoped", "swarm_stop_asks")
 SID = "swm-0123456789ab"
 NATIVE = "1001.pbsserver"
@@ -396,7 +398,7 @@ class _Ctx:
         from mcp.types import RequestParams
 
         self.request_context = SimpleNamespace(
-            lifespan_context=app, meta=None if meta is None else RequestParams.Meta.model_validate(meta))
+            lifespan_context=Core(app), meta=None if meta is None else RequestParams.Meta.model_validate(meta))
 
     async def report_progress(self, *a, **k):
         pass

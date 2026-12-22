@@ -107,7 +107,8 @@ async def test_unpinned_server_holds_the_implicit_local_default(monkeypatch):
         monkeypatch.delenv(v, raising=False)
     fac = await binding.make_facility(FacilityManager())
     assert isinstance(fac, LocalFacility) and fac.implicit is True
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.facility.implicit is True and app.state.endpoint_id is None
 
 
@@ -115,13 +116,15 @@ async def test_a_failed_pin_boots_to_the_implicit_default_too(monkeypatch, capsy
     monkeypatch.delenv("HPC_BRIDGE_ENDPOINT_ID", raising=False)
     monkeypatch.delenv("HPC_BRIDGE_MACHINE", raising=False)
     monkeypatch.setenv("HPC_BRIDGE_FACILITY", "anvil")  # removed variable -> make_facility raises -> boot fallback
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.facility.implicit is True
     assert "starting unbound" in capsys.readouterr().err
 
 
 async def _assert_boots_unbound(capsys):
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         # "starting unbound" is true: no facility AND no endpoint — HPC_BRIDGE_ENDPOINT_ID is not dispatched to
         assert app.facility.implicit is True and app.state.endpoint_id is None
         assert (await _run_shell(app, "hostname")).notice == _no_facility_notice(app)
@@ -162,7 +165,8 @@ async def test_endpoint_id_is_the_local_dev_opt_in(monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_ENDPOINT_ID", "byo-uuid")
     fac = await binding.make_facility(FacilityManager())
     assert isinstance(fac, LocalFacility) and fac.implicit is False
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.facility.implicit is False and app.state.endpoint_id == "byo-uuid"
 
 

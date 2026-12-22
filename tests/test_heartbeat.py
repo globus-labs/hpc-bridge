@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from hpc_bridge import server
+from hpc_bridge.core import Core
+from tests.support.sessions import _unbound_app, _warm_app
 
 
 class _Ctx:
@@ -92,8 +94,7 @@ async def test_run_shell_goes_through_the_heartbeat(monkeypatch):
         return server.ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout=command)
 
     class _Req:
-        # what the swarm roles read at a billed call's door (the Aurora pilot, 2026-12-08): no swarm, no ledger
-        lifespan_context = SimpleNamespace(swarms={}, ledger=None)
+        lifespan_context = Core(_unbound_app())
 
     class _C:
         request_context = _Req()
@@ -137,7 +138,6 @@ async def test_a_state_with_nothing_to_say_or_that_fails_is_the_plain_words(stat
 
 
 def _warm(shape="compute"):
-    from tests.support.sessions import _warm_app
 
     app = _warm_app("ok")
     app.state.endpoint_id = "eid"

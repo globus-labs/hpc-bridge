@@ -3,6 +3,7 @@
 # _ensure_endpoint_up / _run_shell / _stop_endpoint / _teardown_endpoint paths.
 from hpc_bridge import binding, scheduler_ops, server
 from hpc_bridge.facility.mep import MEPFacility
+from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _stop_endpoint, _teardown_endpoint
@@ -235,7 +236,7 @@ async def test_offline_mep_reads_offline_not_allocating(monkeypatch):
     # with the manager OFFLINE, probe short-circuits before any canary; the generic "allocating nodes…"
     # told the agent to wait on a queue that doesn't exist (no login shape -> no #32 pilot query).
     app = _app(_mep(status="offline"))
-    app.state = server.EndpointState(endpoint_id=MEP_UUID, reused=True)  # startup-pinned: no connect ran
+    app.state = EndpointState(endpoint_id=MEP_UUID, reused=True)  # startup-pinned: no connect ran
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert res.status == "provisioning"
     assert "OFFLINE" in res.notice and "facility" in res.notice and "allocating nodes" not in res.notice

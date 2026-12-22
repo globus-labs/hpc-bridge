@@ -300,7 +300,7 @@ def test_run_shell_gains_node_open_swarm_dead_man_minutes_and_the_stops_swarms_n
     for name, required in REQUIRED_PHASE2.items():
         assert sorted(tools[name].inputSchema.get("required", [])) == sorted(required), name
     rs = tools["run_shell"].inputSchema["properties"]
-    assert set(rs) == {"command", "session_id", "shape", "confirm_spend", "node"}
+    assert set(rs) == {"command", "session_id", "shape", "confirm_spend", "node", "facility"}
     assert rs["node"].get("default") is None and rs["session_id"]["default"] == "default"
     assert rs["shape"]["default"] == "compute"                                 # the one-agent default, unchanged
     for stop in ("stop_endpoint", "teardown_endpoint"):
@@ -309,7 +309,7 @@ def test_run_shell_gains_node_open_swarm_dead_man_minutes_and_the_stops_swarms_n
         assert {"cancel", "keep"} <= set(json.dumps(p).replace('"', " ").split())
     osw = tools["open_swarm"].inputSchema["properties"]
     assert set(osw) == {"agents", "walltime", "nodes_per_agent", "queue", "account", "cap",
-                        "deadline_hours", "dead_man_minutes", "swarm_id"}             # one shared job: no mode
+                        "deadline_hours", "dead_man_minutes", "swarm_id", "facility"}   # one shared job: no mode
     assert osw["dead_man_minutes"].get("default") == 60
     assert set(tools["status"].inputSchema["properties"]) == {"id", "detail", "offset", "limit", "wait_s",
                                                               "facility", "active_only"}

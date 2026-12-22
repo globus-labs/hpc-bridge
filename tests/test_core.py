@@ -6,6 +6,7 @@ the patch no longer reaches the code that reads it."""
 from __future__ import annotations
 
 import ast
+import asyncio
 import os
 import re
 import subprocess
@@ -14,9 +15,21 @@ from pathlib import Path
 
 import pytest
 
+from hpc_bridge import core, warmth
+from hpc_bridge.agents import Agent
+from hpc_bridge.context import AppCtx, TaskHandle
+from hpc_bridge.core import Core
+from hpc_bridge.facility_manager import FacilityContext, UnknownFacility
+from hpc_bridge.profile import Profile
+from hpc_bridge.warmth import _shape_runtime
+from tests.fakes import FakeFacility
+from tests.support.runners import _FakeRunner, _PendingFuture, _Res
+from tests.support.sessions import _confirm_slurm, _unbound_app
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "hpc_bridge"
-LAYERS = ("calls", "bring_up", "commands", "stopping", "core")   # bottom to top; server.py is above them all
+LAYERS = ("facility_manager", "reconciler", "calls", "bring_up", "commands", "stopping", "core")   # bottom to top;
+# server.py is above them all
 
 
 def _tree(name: str) -> ast.Module:
@@ -84,3 +97,85 @@ def test_no_patch_is_lost_on_a_name_server_only_re_exports():
             if m.group(1) in own and m.group(2) not in own[m.group(1)][0] | own[m.group(1)][1]:
                 lost.append(f"{p.name}: {m.group(1)}.{m.group(2)}")
     assert not lost, lost
+
+
+# ---- Core: a session, with no MCP server anywhere --------------------------------------------------------------------
+
+
+def _session(*machines: str) -> tuple[Core, dict[str, FacilityContext]]:
+    """A session bound to `machines`, in that order: every one's worker answers, and prints its own name."""
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), machine=machines[0])
+    bound = {machines[0]: app.here}
+    for name in machines[1:]:
+        bound[name] = app.facility_manager.bind(FacilityContext(facility=FakeFacility(), machine=name))
+    for name, context in bound.items():
+        view = app.on(context)
+        view.facility.workers = 1
+        view.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "ok\n", ""))
+        _confirm_slurm(view)
+        assert context.key == name
+    return Core(app), bound
+
+
+async def test_a_session_runs_a_command_with_no_mcp_server():
+    session, _bound = _session("anvil")
+    out = await session.call().run_shell("hostname")
+    assert (out.phase, out.exit_code, out.stdout) == ("complete", 0, "ok\n")
+
+
+def test_a_call_is_for_the_facility_it_names_else_the_one_connected_last():
+    session, bound = _session("anvil", "delta")
+    assert session.call().app.here is bound["delta"]
+    assert session.call(facility="anvil").app.here is bound["anvil"]
+    assert session.call().app.here is bound["delta"]          # naming one never moves the default
+    assert core.current_call().app.here is bound["delta"]
+    core.new_request()
+    assert core.current_call() is None
+
+
+def test_a_call_keeps_its_facility_when_the_default_moves():
+    session, bound = _session("anvil", "delta")
+    call = session.call()
+    session.app.facility_manager.bind(bound["anvil"])
+    assert call.app.here is bound["delta"] and session.call().app.here is bound["anvil"]
+
+
+def test_a_facility_that_is_not_connected_is_refused_before_anything_runs():
+    session, _bound = _session("anvil", "delta")
+    with pytest.raises(UnknownFacility) as told:
+        session.call(facility="polaris")
+    assert (told.value.name, told.value.connected) == ("polaris", ["anvil", "delta"])
+    with pytest.raises(UnknownFacility) as told:              # nothing connected: the local default is no facility
+        Core(_unbound_app()).call(facility="local")
+    assert told.value.connected == []
+
+
+def test_two_calls_have_their_own_notes_and_agent():
+    session, _bound = _session("anvil", "delta")
+    one = session.call(Agent("a1", "root"), "anvil")
+    two = session.call(Agent("a2", "root"), "delta")
+    one.app.call.login_landed = "signed in"
+    assert two.app.call.login_landed != "signed in" and (one.agent.id, two.agent.id) == ("a1", "a2")
+
+
+async def test_close_ends_every_facility_s_work(monkeypatch):
+    session, bound = _session("anvil", "delta")
+    closed, written = [], []
+
+    class Runner:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    monkeypatch.setattr(warmth, "_persist_checks", lambda app, eid: written.append(eid))
+    for name, context in bound.items():
+        context.state.endpoint_id = f"ep-{name}"
+        _shape_runtime(session.app.on(context), "compute").runner = Runner(name)
+        context.tasks["compute-1"] = TaskHandle(future=_PendingFuture(), shape="compute", session_id="default",
+                                                command="sleep 60", submitted_at=0.0, ceiling_s=60.0)
+    ran = session.app.reconciler.start("batch", asyncio.sleep(3600))
+    await session.close()
+    assert sorted(closed) == ["anvil", "delta"] and sorted(written) == ["ep-anvil", "ep-delta"]
+    assert ran.cancelled() and not any(c.tasks for c in bound.values())

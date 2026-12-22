@@ -96,7 +96,9 @@ module = ["hpc_bridge.context", "hpc_bridge.config", "hpc_bridge.cost", "hpc_bri
           "hpc_bridge.shapes", "hpc_bridge.lifecycle", "hpc_bridge.profile", "hpc_bridge.resources",
           "hpc_bridge.template_render", "hpc_bridge.node_install", "hpc_bridge.stewards", "hpc_bridge.display",
           "hpc_bridge.issue_report", "hpc_bridge.uep_template", "hpc_bridge.sched_adapter",
-          "hpc_bridge.facility.base", "hpc_bridge.sched_channel", "hpc_bridge.governance", "hpc_bridge.sched_jobs"]
+          "hpc_bridge.facility.base", "hpc_bridge.sched_channel", "hpc_bridge.governance", "hpc_bridge.sched_jobs",
+          "hpc_bridge.facility_manager", "hpc_bridge.reconciler", "hpc_bridge.calls", "hpc_bridge.bring_up",
+          "hpc_bridge.commands", "hpc_bridge.stopping", "hpc_bridge.core"]
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
 check_untyped_defs = true

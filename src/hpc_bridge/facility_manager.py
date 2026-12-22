@@ -253,6 +253,16 @@ class FacilityContext:
                    or "local")
 
     @property
+    def names(self) -> set[str]:
+        """Every name this facility answers to: its key, the name connect_facility was given, its catalog entry's id and
+        subject, and — one route of a facility with two — the facility's own."""
+        entry = self.bound_entry
+        given = {self.key, self.machine, self.pinned_machine}
+        if entry is not None:
+            given |= {entry.id, entry.subject, *entry.facility_names()}
+        return {name for name in given if name}
+
+    @property
     def implicit(self) -> bool:
         """Nothing chose this facility: the server's local default, before any connect_facility
         (binding._default_local_facility marks it)."""
@@ -270,6 +280,16 @@ class Pin:
     origin: TermsOrigin | None = None      # where its default terms came from
     offer: str | None = None               # the facility id whose personal route it points at (binding.offer_of)
     choice: tuple[str, str] | None = None  # (registry id, route), of a facility with two: the session's choice for it
+
+
+class UnknownFacility(ValueError):
+    """A call named a facility the session is not connected to. Nothing ran."""
+
+    def __init__(self, name: str, connected: list[str]) -> None:
+        self.name, self.connected = name, connected
+        have = f"Connected: {', '.join(connected)}." if connected else "No facility is connected."
+        super().__init__(f"facility={name!r} is not connected, so nothing ran. {have} Call connect_facility({name!r}) "
+                         "first, or leave facility= out for the facility connected last.")
 
 
 class FacilityManager:
@@ -299,6 +319,17 @@ class FacilityManager:
         if default or self._default is None:
             self._default = context
         return context
+
+    def find(self, name: str) -> FacilityContext:
+        """The bound facility a call names: by its key, else by any other name it answers to when only one does (a
+        facility's own name, with one of its two routes bound). Raises UnknownFacility."""
+        connected = {key: c for key, c in self.facilities.items() if not c.implicit}
+        if name in connected:
+            return connected[name]
+        named = [c for c in connected.values() if name in c.names]
+        if len(named) != 1:
+            raise UnknownFacility(name, list(connected))
+        return named[0]
 
     def others(self, context: FacilityContext) -> list[FacilityContext]:
         """The bound facilities beside `context`."""

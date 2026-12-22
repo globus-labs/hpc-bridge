@@ -341,7 +341,8 @@ def test_the_server_reads_the_flag_once_when_it_starts(value, want):
     env["PYTHONPATH"] = str(Path(server.__file__).resolve().parents[1])
     code = ("import asyncio; from hpc_bridge import server\n"
             "async def main():\n"
-            "    async with server.lifespan(server.mcp) as app:\n"
+            "    async with server.lifespan(server.mcp) as session:\n"
+            "        app = session.app\n"
             "        print(server.STEWARDS, app.stewards)\n"
             "asyncio.run(main())")
     p = subprocess.run([sys_executable(), "-c", code], capture_output=True, text=True, env=env, timeout=120)
@@ -365,7 +366,8 @@ def test_stewards_and_telemetry_are_on_by_default_and_each_0_turns_them_off(set_
     env.update(set_, PYTHONPATH=str(Path(server.__file__).resolve().parents[1]))
     code = ("import asyncio; from hpc_bridge import exchange, login, server, telemetry\n"
             "async def main():\n"
-            "    async with server.lifespan(server.mcp) as app:\n"
+            "    async with server.lifespan(server.mcp) as session:\n"
+            "        app = session.app\n"
             "        asks = exchange.exchange_scope()[0] in login.required_scopes()\n"
             "        apart = app.exchange_flow.exchange and app.exchange_flow is not app.login_flow\n"
             "        print(server.STEWARDS, server.TELEMETRY, telemetry.on(app), asks, apart)\n"

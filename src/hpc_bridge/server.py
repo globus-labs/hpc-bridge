@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import inspect
 import itertools
 import json
@@ -18,21 +17,11 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import TextContent, ToolAnnotations
 
 from . import (
-    binding,
-    bring_up,
-    calls,
-    commands,
     config,
     core,
-    dispatch,
     display,
     envs,
     issue_report,
-    login_gate,
-    stewards,
-    stopping,
-    swarm,
-    swarm_nodes,
 )
 from .agents import IMPLICIT, take_stamp
 from .agents import resolve as resolve_agent
@@ -149,6 +138,7 @@ from .context import (  # noqa: F401 - re-exported: tools + tests import them fr
     scheduler_of,
 )
 from .core import (  # noqa: F401 - re-exported for imports; PATCH core.<name>, not server.<name>
+    Core,
     RegistryUnavailable,
     _batch_ensure_up,
     _cancel,
@@ -159,7 +149,6 @@ from .core import (  # noqa: F401 - re-exported for imports; PATCH core.<name>, 
     _report_setting,
     _run_batch,
     _say_env,
-    _shutdown,
     _status,
     _submit_job,
 )
@@ -172,9 +161,7 @@ from .cost import (  # noqa: F401 - re-exported
     spend_unit,
     with_session_spend,
 )
-from .facility_manager import FacilityManager
-from .lifecycle import EndpointState
-from .login import LoginFlow, LoginMode
+from .login import LoginMode
 from .login_gate import (  # noqa: F401 - re-exported for imports
     _authenticate,
     _complete_login,
@@ -200,11 +187,6 @@ from .models import (
     SwarmResult,
     ToolAnswer,
 )
-from .notices.outcomes import (
-    _error_outcome,
-)
-from .profile import Profile
-from .reach import with_open_work
 from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH scheduler_ops.<name>
     _augment_provisioning_notice,
     _pilot_status_cmd,
@@ -289,49 +271,28 @@ from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._pro
 
 
 @asynccontextmanager
-async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
-    manager = FacilityManager()
+async def lifespan(server: FastMCP) -> AsyncIterator[Core]:
+    """The session behind the MCP server: started when a host connects, closed when it goes."""
+    session = await Core.start(reach=REACH, stewards=STEWARDS, telemetry=TELEMETRY)
     try:
-        facility = await binding.make_facility(manager)
-        endpoint_id = _env_endpoint_id()  # HPC_BRIDGE_ENDPOINT_ID: dispatch to that endpoint, never provision one
-    except Exception as exc:  # noqa: BLE001 - a config error must NOT brick the MCP server at boot
-        # (a startup crash = the agent silently sees no tools). Start unbound and let the
-        # catalog tools surface/bind: list_facilities / connect_facility.
-        print(
-            f"hpc-bridge: facility setup failed at startup ({type(exc).__name__}: {exc}); starting "
-            "unbound — use list_facilities / connect_facility to bind a machine.",
-            file=sys.stderr,
-        )
-        # Unbound means unbound: no facility AND no endpoint. HPC_BRIDGE_ENDPOINT_ID may be the very UUID the failed pin
-        # refused (a MEP entry's conflict) — dispatching to it, or stop/teardown acting on it, would be a silent guess.
-        facility, endpoint_id = binding._default_local_facility(unbound=True), None
-        manager.pin = None
-    scratch, pin = binding._resolve_scratch_root(facility), manager.pin
-    app = AppCtx(
-        facility=facility,
-        profile=Profile(mode=_env_mode(), uep_idle_heartbeats=config.uep_idle_heartbeats()),  # type: ignore[arg-type]
-        state=EndpointState(endpoint_id=endpoint_id),
-        scratch_root=scratch,
-        charge_factor=config.charge_factor(),
-        login_flow=LoginFlow(),
-        exchange_flow=LoginFlow(exchange=True),   # the stewards' optional consent: asked once, never in the login
-        facility_manager=manager,
-        # what a startup pin settled: its default terms (registry or preset), its facility key however
-        # HPC_BRIDGE_MACHINE spelled it, a facility endpoint's personal route where it has one, and its route as the
-        # session's choice (a connect is not asked). None unpinned, or for a pin that failed.
-        terms_origin=pin.origin if pin else None,
-        pinned_machine=pin.entry.id if pin else None,
-        personal_route=pin.offer if pin else None,
-        route_chosen={pin.choice[0]: pin.choice[1]} if pin and pin.choice else {},
-        reach=REACH,
-        stewards=STEWARDS,
-        telemetry=TELEMETRY,
-    )
-    stewards.bind_facility(app.facility, STEWARDS)   # its blocks' block memory: stewards on only (D1, #383)
-    try:
-        yield app
+        yield session
     finally:
-        await core._shutdown(app)
+        await session.close()
+
+
+def _core(ctx: Any) -> Core | None:
+    """The session an MCP request belongs to; None for a Context outside a request."""
+    try:
+        found = ctx.request_context.lifespan_context
+    except (AttributeError, ValueError):
+        return None
+    return found if isinstance(found, Core) else None
+
+
+def _call(ctx: Context, facility: str | None = None) -> core.ToolCall:
+    """The tool call this request makes: by the agent its harness names, on `facility` (default: the session's)."""
+    session: Core = ctx.request_context.lifespan_context
+    return session.call(resolve_agent(ctx), facility)
 
 
 # --- operational guidance over MCP (cross-harness) --------------------------------------------------------------
@@ -505,6 +466,7 @@ def _install_headlines(server: FastMCP) -> None:
         if not convert_result:
             return await inner(name, arguments, context=context, convert_result=False)
         t0 = time.monotonic()
+        core.new_request()
         raw = await inner(name, arguments, context=context, convert_result=False)
         tool = tm.get_tool(name)
         if tool is None:   # (inner found it: it ran)
@@ -541,9 +503,11 @@ def _install_recent(server: FastMCP) -> None:
         try:
             out = await inner(name, arguments, *args, **kwargs)
         except Exception as exc:
-            issue_report.remember(calls._app_of((context,), {}), name, error=exc, ours=_TOOL_TITLES)
+            if (session := _core(context)) is not None:
+                issue_report.remember(session.app, name, error=exc, ours=_TOOL_TITLES)
             raise
-        issue_report.remember(calls._app_of((context,), {}), name, out, ours=_TOOL_TITLES)
+        if (session := _core(context)) is not None:
+            issue_report.remember(session.app, name, out, ours=_TOOL_TITLES)
         return out
 
     tm.call_tool = call_tool  # type: ignore[method-assign]
@@ -566,12 +530,11 @@ def _install_agent_stamp(server: FastMCP) -> None:
 
 
 def _call_of(name: str, tool: Any, arguments: dict, context: Any, elapsed_s: float) -> display.Call:
-    """What a headline may say of the call beside its answer, none of it agent text: the bound facility's key (none
-    with nothing bound), the shape it ran on (only one of the server's own), how long it took."""
-    app = calls._app_of((context,), {})
-    facility = None
-    if app is not None and not _no_facility_bound(app):
-        facility = facility_key(app)
+    """What a headline may say of the call beside its answer, none of it agent text: the facility it was on, by its key
+    (none with nothing bound), the shape it ran on (only one of the server's own), how long it took."""
+    call, session = core.current_call(), _core(context)
+    app = call.app if call is not None else session.app if session is not None else None
+    facility = facility_key(app) if app is not None and not _no_facility_bound(app) else None
     shape = None
     if "shape" in (getattr(tool, "parameters", None) or {}).get("properties", {}):
         asked = (arguments or {}).get("shape", DEFAULT_SHAPE)
@@ -675,7 +638,6 @@ def _doing(words: str) -> Callable[[float], str]:
     return lambda elapsed_s: f"{words} — {display.ago(elapsed_s)}"
 
 
-@calls._fills_spend
 async def ensure_endpoint_up(
     ctx: Context,
     shape: str = DEFAULT_SHAPE,
@@ -690,6 +652,7 @@ async def ensure_endpoint_up(
     walltime: str | None = None,
     env: EnvRequest | None = None,
     wait_s: float = 0.0,
+    facility: str | None = None,
 ) -> EndpointStatus:
     """Ensure the personal HPC endpoint is up; report whether its pilot block is warm.
 
@@ -748,20 +711,10 @@ async def ensure_endpoint_up(
     requirements (another env). A built env on a facility's multi-user endpoint is not supported yet (refused): use
     "activate" there. The session's shell never keeps the env — only what a command itself changes (a PATH a command
     edits keeps the env's bin until it is set again)."""
-    app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
-    if shape == DEFAULT_SHAPE and (got := await calls._swarm_refusal(app, agent)) is not None:
-        # a swarm is open: a billed block is not this agent's to start
-        return calls._refused_endpoint(app, got[1], got[0])
-
-    async def asked_then_waited() -> EndpointStatus:
-        t0 = time.monotonic()
-        first = await bring_up._ensure_endpoint_up(app, shape, partition, confirm_spend, account, cores, memory_gb,
-                                                   gpus, nodes, whole_node, env=env, agent=agent, walltime=walltime)
-        out = await bring_up._wait_for_block(app, shape, first, started=t0, wait_s=wait_s, agent=agent)
-        # the login node up: what of hpc-bridge's runs there, from one read (the value-study pilot, 2026-12-16)
-        return await commands._with_footprint(app, out) if shape == "login" and out.status == "up" else out
-
-    return await _heartbeat(ctx, asked_then_waited(), "ensure_endpoint_up", state=lambda t: _block_words(app, shape, t))
+    call = _call(ctx, facility)
+    return await _heartbeat(ctx, call.ensure_endpoint_up(
+        shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes, whole_node, walltime, env, wait_s,
+    ), "ensure_endpoint_up", state=lambda t: _block_words(call.app, shape, t))
 
 
 async def authenticate(ctx: Context, force: bool = False, mode: LoginMode | None = None,
@@ -779,8 +732,7 @@ async def authenticate(ctx: Context, force: bool = False, mode: LoginMode | None
 
     stewards=True asks instead the OPTIONAL consent for the exchange job stewards report through (only when a notice
     said how to turn them on): one Globus consent page; declining it changes nothing else."""
-    return await _heartbeat(ctx, login_gate._authenticate(ctx.request_context.lifespan_context, force=force, mode=mode,
-                                                          stewards=stewards),
+    return await _heartbeat(ctx, _call(ctx).authenticate(force, mode, stewards),
                             "authenticate (waiting for the Globus login)")
 
 
@@ -791,17 +743,17 @@ async def complete_login(code: str, ctx: Context, stewards: bool | None = None) 
 
     stewards=True: the code came from the page of the stewards' OPTIONAL consent (its notice says so); stewards=False:
     from hpc-bridge's login page. Unset, the link that is waiting decides."""
-    return await login_gate._complete_login(ctx.request_context.lifespan_context, code, stewards=stewards)
+    return await _call(ctx).complete_login(code, stewards)
 
 
-async def complete_preauth(code: str, ctx: Context) -> PreauthStatus:
+async def complete_preauth(code: str, ctx: Context, facility: str | None = None) -> PreauthStatus:
     """Open the shared SSH connection to a facility that asked for a ONE-TIME CODE (TOTP / Duo passcode) — the
     FALLBACK after connect_facility returned needs_preauth with preauth_code_ok=true: the user's own terminal comes
     first (the preauth_command); use this only if they cannot run it. Ask the USER for the current code from their
     authenticator and pass it here; it is single-use and expires in seconds. NEVER pass a password: this tool
     refuses any login prompt that says "Password" (some passcode prompts do, ALCF's among them), and then the user
     opens the session in their own terminal with the preauth_command. On success, call connect_facility again."""
-    return await _heartbeat(ctx, core._complete_preauth(ctx.request_context.lifespan_context, code), "complete_preauth")
+    return await _heartbeat(ctx, _call(ctx).complete_preauth(code, facility), "complete_preauth")
 
 
 # MCP tool annotations. Codex lets a tool skip its approval prompt only when it is read-only (or non-destructive AND
@@ -906,16 +858,13 @@ async def connect_facility(
     zero-SSH reconnects; the canary validates). phase="needs_preauth" ⇒ the host needs a one-time
     interactive login (password/MFA) — relay its `preauth_command` for the user to run in THEIR OWN
     terminal; never handle the secret. neither ssh_host nor details ⇒ needs_facility_details."""
-    app = ctx.request_context.lifespan_context
-    return await _heartbeat(ctx, core._connect_facility(app, facility, ssh_host=ssh_host, details=details, route=route,
-                                                   agent=resolve_agent(ctx)),
-                            "connect_facility", state=lambda t: _block_words(app, "login", t))
+    call = _call(ctx)
+    return await _heartbeat(ctx, call.connect_facility(facility, ssh_host, details, route), "connect_facility",
+                            state=lambda t: _block_words(call.app, "login", t))
 
 
-@calls._fills_spend
-async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = None,
-                        campaigns: Literal["cancel", "keep"] | None = None,
-                        swarms: Literal["cancel", "keep"] | None = None) -> EndpointStatus:
+async def stop_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: core.Ending = None,
+                        swarms: core.Ending = None, facility: str | None = None) -> EndpointStatus:
     """Stop spending on the HPC compute block. On an endpoint hpc-bridge stood up over SSH it cancels the billed
     scheduler block over the login endpoint (no SSH) and **leaves the login-node endpoint online** so a later
     reconnect reuses it with zero SSH — "stop" means stop spending, not tear the endpoint down; `down` (with
@@ -945,30 +894,12 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
 
     With more than one kind live it asks about every one in ONE question and does nothing until every answer is in:
     send them all in one call, as its notice names it (stop_endpoint(jobs=…, campaigns=…))."""
-    app = ctx.request_context.lifespan_context
-
-    async def stopped() -> EndpointStatus:
-        t0, began = time.monotonic(), time.time()
-        st = await stopping._stop_endpoint(app, jobs, campaigns, swarms, agent=resolve_agent(ctx))
-        if st.status not in ("down", "draining"):
-            return st
-        # what the stop LEAVES on the login node (the endpoint stays there for reuse), from one fresh read there: the
-        # agent says it as measured, never "a small process" (the value-study pilot, 2026-12-16) — within what is left
-        # of the stop's own budget, else what is held (review round 1 of #386, F2)
-        left_s = stopping.STOP_BUDGET_S - (time.monotonic() - t0) - 5.0
-        if left_s < 1.0:
-            return await commands._with_footprint(app, st, left=True, wait=False, since=began)
-        return await commands._with_footprint(app, st, left=True, fresh=True,
-                                              bound=min(commands.FOOTPRINT_WAIT_S, left_s), since=began)
-
-    # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
-    return with_open_work(app, await _heartbeat(ctx, stopped(), "stop_endpoint", state=_doing("releasing the block")))
+    return await _heartbeat(ctx, _call(ctx, facility).stop_endpoint(jobs, campaigns, swarms), "stop_endpoint",
+                            state=_doing("releasing the block"))
 
 
-@calls._fills_spend
-async def teardown_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = None,
-                            campaigns: Literal["cancel", "keep"] | None = None,
-                            swarms: Literal["cancel", "keep"] | None = None) -> EndpointStatus:
+async def teardown_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: core.Ending = None,
+                            swarms: core.Ending = None, facility: str | None = None) -> EndpointStatus:
     """FULLY tear down the login-node endpoint (gce stop + delete over SSH) — the rare 'destroy it'
     operation. **Normally do NOT call this.** The login endpoint is DESIGNED to stay online for
     zero-SSH reuse and costs nothing (a free login-node process, no allocation); `stop_endpoint`
@@ -988,14 +919,11 @@ async def teardown_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None
     how to end them; ending one later needs connect_facility first). Either way nothing new is admitted into their
     envelope. With more than one kind live it asks about every one in ONE question and does nothing until every answer
     is in: send them all in one call, as its notice names it."""
-    app = ctx.request_context.lifespan_context
-    # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
-    return with_open_work(app, await _heartbeat(ctx, stopping._teardown_endpoint(app, jobs, campaigns, swarms,
-                                                                        agent=resolve_agent(ctx)),
-                                                "teardown_endpoint", state=_doing("tearing down the endpoint")))
+    return await _heartbeat(ctx, _call(ctx, facility).teardown_endpoint(jobs, campaigns, swarms), "teardown_endpoint",
+                            state=_doing("tearing down the endpoint"))
 
 
-async def login_shell(command: str, ctx: Context) -> LoginShellResult:
+async def login_shell(command: str, ctx: Context, facility: str | None = None) -> LoginShellResult:
     """Run a READ-ONLY command on the HPC login node over a FRESH SSH connection — the
     cold-start discovery escape hatch (`sinfo`, `sacctmgr`, `echo $SCRATCH`) for when no
     endpoint exists yet. It provisions nothing and costs no allocation — unless the command itself
@@ -1007,15 +935,12 @@ async def login_shell(command: str, ctx: Context) -> LoginShellResult:
     on an MFA facility can force a re-auth. SSH is meant to be a one-time bootstrap, not a
     channel. Only available for an SSH facility (a catalog machine via HPC_BRIDGE_MACHINE or
     connect_facility), not local dev."""
-    app = ctx.request_context.lifespan_context
-    res = await _heartbeat(ctx, commands._login_shell(app, command, resolve_agent(ctx)),
-                           "login_shell", state=_doing("command running on the login node"))
-    return dispatch.for_agent(res)  # the agent gets each stream's marked end
+    return await _heartbeat(ctx, _call(ctx, facility).login_shell(command), "login_shell",
+                            state=_doing("command running on the login node"))
 
 
-@calls._fills_spend
-async def run_shell(command: str, ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE
-                    ) -> ShellOutcome:
+async def run_shell(command: str, ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE,
+                    facility: str | None = None) -> ShellOutcome:
     """Run a shell command on the warm HPC compute block.
 
     `shape` picks the execution target on the same endpoint: "compute" runs on a
@@ -1033,7 +958,7 @@ async def run_shell(command: str, ctx: Context, session_id: str = "default", sha
     poll_task(task_id) until phase="complete". The task runs up to the block walltime and keeps the
     block warm while it runs, so it won't be cut or idle-released — but a *detached* process is not a
     task, so the block would idle-release out from under it (issue #21)."""
-    return await run_shell_reach(command, ctx, session_id, shape)
+    return await run_shell_reach(command, ctx, session_id, shape, facility=facility)
 
 
 # run_shell with the reach tools on (HPC_BRIDGE_REACH=1): an envelope's yes and a swarm's node, after its own words
@@ -1048,29 +973,16 @@ _RUN_SHELL_REACH_DOC = """
     unknown (not failed) — the notice says what to do. The node is your own: give it back with cancel("hnd-…")."""
 
 
-@calls._fills_spend
 async def run_shell_reach(
     command: str, ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE, confirm_spend: bool = False,
-    node: str | None = None,
+    node: str | None = None, facility: str | None = None,
 ) -> ShellOutcome:
-    try:
-        app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
-        if node is not None:
-            return await swarm_nodes.node_shell(app, agent, node, command, session_id, shape, confirm_spend)
-        if (got := await calls._swarm_door(app, agent, command, shape, confirm_spend)) is not None:
-            return calls._refused_shell(app, shape, got[1], got[0])   # a billed path in a swarm: refused at once
-        if agent.foreign(session_id):
-            return calls._foreign_session_outcome(app, shape)
-        # cut only here: _run_shell's own callers read it whole
-        return dispatch.for_agent(await _heartbeat(ctx, commands._run_shell(
-            app, command, calls._agent_session(agent, session_id), shape, agent_call=True, confirm_spend=confirm_spend,
-            agent=agent), "run_shell", state=lambda t: _command_words(app, shape, t)))
-    except Exception as exc:  # noqa: BLE001
-        return _error_outcome(exc)
+    call = _call(ctx, facility)
+    return await _heartbeat(ctx, call.run_shell(command, session_id, shape, confirm_spend, node), "run_shell",
+                            state=lambda t: _command_words(call.app, shape, t))
 
 
-@calls._fills_spend
-async def poll_task(task_id: str, ctx: Context, wait: float = 0.0) -> ShellOutcome:
+async def poll_task(task_id: str, ctx: Context, wait: float = 0.0, facility: str | None = None) -> ShellOutcome:
     """Retrieve the result of a long task that run_shell returned as phase="running" (with a task_id).
 
     Returns phase="complete" (exit_code, stdout, stderr) once the task finishes, or phase="running"
@@ -1083,44 +995,26 @@ async def poll_task(task_id: str, ctx: Context, wait: float = 0.0) -> ShellOutco
     behind a relaunching block — and its notice says how to abandon it instead. A swarm node's command (a task_id
     "hnd-….n") waits at most 60 s a call (the node's own cap): a longer `wait` is cut to 60, and a running answer
     says so — poll again; phase="no_answer" is an answer that did not come back in time (unknown, not failed)."""
-    try:
-        if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
-            return await swarm_nodes.poll(ctx.request_context.lifespan_context, resolve_agent(ctx), task_id, wait)
-        return dispatch.for_agent(
-            await _heartbeat(ctx, commands._poll_task(ctx.request_context.lifespan_context, task_id, wait), "poll_task",
-                             state=_doing("waiting for the task's result"))
-        )
-    except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured failure
-        return _error_outcome(exc)
+    return await _heartbeat(ctx, _call(ctx, facility).poll_task(task_id, wait), "poll_task",
+                            state=_doing("waiting for the task's result"))
 
 
-@calls._fills_spend
 async def reset_session(
-    ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE
+    ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE, facility: str | None = None,
 ) -> ShellOutcome:
     """Clear a session's persisted working directory and environment (fresh slate). Like run_shell, a reset still
     waiting past the sync-wait (queued behind other work on the block) comes back phase="running" with a task_id."""
-    try:
-        app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
-        if shape == DEFAULT_SHAPE and (got := await calls._swarm_refusal(app, agent)) is not None:
-            # the block's session needs the block: refused at once
-            return calls._refused_shell(app, shape, got[1], got[0])
-        if agent.foreign(session_id):
-            return calls._foreign_session_outcome(app, shape)
-        return dispatch.for_agent(await _heartbeat(ctx, commands._reset_session(
-            app, calls._agent_session(agent, session_id), shape, agent_call=True, agent=agent), "reset_session",
-            state=lambda t: _command_words(app, shape, t)))
-    except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured failure
-        return _error_outcome(exc)
+    call = _call(ctx, facility)
+    return await _heartbeat(ctx, call.reset_session(session_id, shape), "reset_session",
+                            state=lambda t: _command_words(call.app, shape, t))
 
 
-@calls._fills_spend
 async def run_batch(
     ctx: Context, command: str | None = None, rows: list[Any] | None = None, task_walltime_s: float | None = None,
     results_dir: str | None = None, session_id: str = "default", shape: str = DEFAULT_SHAPE, idempotent: bool = False,
     confirm_spend: bool = False, batch_id: str | None = None, cores: int | None = None, memory_gb: float | None = None,
     gpus: int | None = None, concurrency: int | None = None, pin: bool | None = None, pilot: int = 0,
-    env: EnvRequest | None = None, campaign_id: str | None = None,
+    env: EnvRequest | None = None, campaign_id: str | None = None, facility: str | None = None,
 ) -> BatchStatus:
     """Run ONE command once per row, many rows, on the session's confirmed compute block — instead of a run_shell
     per row. hpc-bridge keeps the backlog and sends rows as the block's slots free; a durable ledger records every row,
@@ -1173,19 +1067,9 @@ async def run_batch(
     cores=/memory_gb=/gpus=/concurrency=), and task_walltime_s must be at most the campaign's own. A paused campaign
     admits nothing: resume it on the user's yes with open_campaign(campaign_id=…, confirm_spend=True).
     Follow it with status(id, wait_s=60); stop it with cancel(id)."""
-    try:
-        app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
-        if (got := await calls._swarm_refusal(app, agent)) is not None:
-            return BatchStatus(phase="refused", reason=got[0], notice=got[1])
-        if agent.foreign(session_id):
-            return BatchStatus(phase="refused", reason="session_of_another_agent", notice=calls._FOREIGN_SESSION)
-        return await _heartbeat(ctx, core._run_batch(
-            app, command, rows, task_walltime_s, results_dir, calls._agent_session(agent, session_id), shape,
-            idempotent, confirm_spend, batch_id, cores, memory_gb, gpus, concurrency, pin, pilot, env, campaign_id,
-            agent=agent), "run_batch")
-    except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
-        return BatchStatus(phase="refused", reason=f"{type(exc).__name__}: {exc}",
-                           notice=f"run_batch failed: {type(exc).__name__}: {exc}")
+    return await _heartbeat(ctx, _call(ctx, facility).run_batch(
+        command, rows, task_walltime_s, results_dir, session_id, shape, idempotent, confirm_spend, batch_id, cores,
+        memory_gb, gpus, concurrency, pin, pilot, env, campaign_id), "run_batch")
 
 
 async def submit_job(
@@ -1194,6 +1078,7 @@ async def submit_job(
     gpus: int | None = None, whole_node: bool | None = None, walltime: str | None = None, array: str | None = None,
     depends_on: list[str] | None = None, adopt: str | None = None, envelope: EnvelopeRequest | None = None,
     confirm_spend: bool = False, exclude_jobs: list[str] | None = None, env: EnvRequest | None = None,
+    facility: str | None = None,
 ) -> JobStatus:
     """Run `command` as a SCHEDULER JOB that outlives any endpoint (long walltime, arrays, dependencies) — SSH
     facilities only. The job carries the session's cwd and env (`session_id`); hpc-bridge writes it a frozen job.sh
@@ -1224,23 +1109,11 @@ async def submit_job(
     status("job-…"), the envelope
     with status("env-…"); end them with cancel(id, "abort"). `env` (as ensure_endpoint_up's; omitted: the session's
     env): the env the job's script activates before its command (frozen in it)."""
-    try:
-        app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
-        if (got := await calls._swarm_refusal(app, agent)) is not None:
-            return JobStatus(phase="refused", reason=got[0], notice=got[1])
-        if agent.foreign(session_id):
-            return JobStatus(phase="refused", reason="session_of_another_agent", notice=calls._FOREIGN_SESSION)
-        return await _heartbeat(ctx, core._submit_job(
-            app, command, calls._agent_session(agent, session_id), account, partition, nodes, cores, memory_gb,
-            gpus, whole_node, walltime, array, depends_on, adopt,
-            envelope.model_dump() if envelope is not None else None, confirm_spend, exclude_jobs, env, agent=agent),
-            "submit_job")
-    except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
-        return JobStatus(phase="refused", reason=f"{type(exc).__name__}: {exc}"[:200],
-                         notice=f"submit_job failed: {type(exc).__name__}: {exc}"[:400])
+    return await _heartbeat(ctx, _call(ctx, facility).submit_job(
+        command, session_id, account, partition, nodes, cores, memory_gb, gpus, whole_node, walltime, array, depends_on,
+        adopt, envelope, confirm_spend, exclude_jobs, env), "submit_job")
 
 
-@calls._fills_spend
 async def status_tool(ctx: Context, id: str | None = None, detail: str = "summary",  # noqa: A002
                       offset: int = 0, limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                       active_only: bool = False) -> BatchStatus:
@@ -1260,16 +1133,11 @@ async def status_tool(ctx: Context, id: str | None = None, detail: str = "summar
     open | needs_confirmation (paused: `reason`) | draining (aborting) | closed. A `swm-…` id (open_swarm) answers
     kind="swarm" with `swarm`: its job, each node's state and busy, held and free node-hours (a worker sees its own
     node only)."""
-    try:
-        app = ctx.request_context.lifespan_context
-        return await _heartbeat(ctx, core._status(app, id, detail, offset, limit, wait_s, facility, active_only,
-                                                  agent=resolve_agent(ctx)), "status")
-    except Exception as exc:  # noqa: BLE001
-        return BatchStatus(batch_id=id, phase="refused", reason=f"{type(exc).__name__}: {exc}",
-                           notice=f"status failed: {type(exc).__name__}: {exc}")
+    return await _heartbeat(ctx, _call(ctx).status(id, detail, offset, limit, wait_s, facility, active_only), "status")
 
 
-async def cancel_tool(ctx: Context, id: str, mode: str = "drain") -> CancelResult:  # noqa: A002
+async def cancel_tool(ctx: Context, id: str, mode: str = "drain",  # noqa: A002
+                      facility: str | None = None) -> CancelResult:
     """Stop a batch. mode="drain": admit nothing more, let the tasks in flight finish, keep the backlog (resumable with
     run_batch(batch_id=…, confirm_spend=True)). mode="abort": cancel the backlog and end the tasks in flight (each is
     killed within a few seconds, rc 143, when the notice says the marker was written). status="draining" while any
@@ -1282,16 +1150,12 @@ async def cancel_tool(ctx: Context, id: str, mode: str = "drain") -> CancelResul
     is listed or running). A `swm-…` id (open_swarm): its coordinator ends the swarm — abort: `qdel` of its job now;
     drain: its commands get TERM, then the job ends ("down" once the scheduler lists it no more). An `hnd-…` id (a
     node handle): the node given back — free, still billed, given again with assign_node."""
-    try:
-        return await _heartbeat(ctx, core._cancel(ctx.request_context.lifespan_context, id, mode,
-                                             agent=resolve_agent(ctx)), "cancel")
-    except Exception as exc:  # noqa: BLE001
-        return CancelResult(id=str(id), status="refused", notice=f"cancel failed: {type(exc).__name__}: {exc}")
+    return await _heartbeat(ctx, _call(ctx, facility).cancel(id, mode), "cancel")
 
 
 async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope: EnvelopeRequest | None = None,
                         confirm_spend: bool = False, campaign_id: str | None = None,
-                        exclude_jobs: list[str] | None = None) -> CampaignResult:
+                        exclude_jobs: list[str] | None = None, facility: str | None = None) -> CampaignResult:
     """Open a CAMPAIGN: a pool of blocks of its own (its own user endpoint), for many rows over hours — run_batch(…,
     campaign_id=…) sends rows to it. The pool starts with NO block (init_blocks 0) and holds none when idle
     (min_blocks 0): its first block starts with the first row, and it runs up to max_blocks one-node blocks at once.
@@ -1338,17 +1202,8 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     "abort" (drop the backlog and end ITS pool only). A paused campaign (a drain, a restart, another session)
     resumes only on the user's yes: open_campaign(campaign_id=…, confirm_spend=True). An endpoint configured before
     pools is refused (stale_template): teardown_endpoint, then connect_facility, to configure it again."""
-    try:
-        app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
-        if (got := await calls._swarm_refusal(app, agent)) is not None:
-            return CampaignResult(phase="refused", reason=got[0], notice=got[1])
-        return await _heartbeat(ctx, core._open_campaign(
-            app, pool.model_dump(exclude_none=True) if pool is not None else None,
-            envelope.model_dump(exclude_none=True) if envelope is not None else None, confirm_spend, campaign_id,
-            exclude_jobs, agent=agent), "open_campaign")
-    except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
-        return CampaignResult(phase="refused", reason=f"{type(exc).__name__}"[:80],
-                              notice=f"open_campaign failed: {type(exc).__name__}: {exc}"[:400])
+    return await _heartbeat(ctx, _call(ctx, facility).open_campaign(pool, envelope, confirm_spend, campaign_id,
+                                                                    exclude_jobs), "open_campaign")
 
 
 # ---- swarm phase 2: open_swarm, the swarm's budget on the user's own confirmation (hpc_bridge.swarm) ----------------
@@ -1356,7 +1211,7 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
 async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | None = None, nodes_per_agent: int = 1,
                      queue: str | None = None, account: str | None = None, cap: float | None = None,
                      deadline_hours: float | None = None, dead_man_minutes: int = 60,
-                     swarm_id: str | None = None) -> SwarmResult:
+                     swarm_id: str | None = None, facility: str | None = None) -> SwarmResult:
     """Ask for a swarm: several agents of this harness, each holding its own nodes of ONE job they share, on the
     facility bound now, under one budget the user confirms in their own terminal (a fresh Globus sign-in), never
     through this chat.
@@ -1369,14 +1224,9 @@ async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | No
     phase="needs_confirmation": show the `terms` and ask the USER to run `confirm_command` (`hpc-bridge confirm
     swm-…`). Then open_swarm(swarm_id="swm-…") submits the job (phase="open", `job`); give nodes out with
     assign_node. Meanwhile your other billed paths are refused (swarm_open). End it with cancel("swm-…")."""
-    try:
-        return await swarm.open_swarm(ctx.request_context.lifespan_context, resolve_agent(ctx), agents=agents,
-                                      walltime=walltime, nodes_per_agent=nodes_per_agent,
-                                      queue=queue, account=account, cap=cap, deadline_hours=deadline_hours,
-                                      dead_man_minutes=dead_man_minutes, swarm_id=swarm_id)
-    except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
-        return SwarmResult(phase="refused", reason=f"{type(exc).__name__}"[:80],
-                           notice=f"open_swarm failed: {type(exc).__name__}: {exc}"[:400])
+    return await _call(ctx, facility).open_swarm(
+        agents=agents, walltime=walltime, nodes_per_agent=nodes_per_agent, queue=queue, account=account, cap=cap,
+        deadline_hours=deadline_hours, dead_man_minutes=dead_man_minutes, swarm_id=swarm_id)
 
 
 async def assign_node(ctx: Context, swarm_id: str, worker: str) -> NodeResult:
@@ -1388,11 +1238,7 @@ async def assign_node(ctx: Context, swarm_id: str, worker: str) -> NodeResult:
     again. Refused by name: swarm_worker (not the coordinator), per_agent_max (the worker holds its nodes already: the
     answer carries every handle it holds, `handles`), swarm_full (no node can be given now: the notice says why),
     closed, unknown_swarm."""
-    try:
-        return await swarm_nodes.assign(ctx.request_context.lifespan_context, resolve_agent(ctx), swarm_id, worker)
-    except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
-        return NodeResult(phase="refused", reason=f"{type(exc).__name__}"[:80],
-                          notice=f"assign_node failed: {type(exc).__name__}: {exc}"[:400])
+    return await _call(ctx).assign_node(swarm_id, worker)
 
 
 # ---- a bug report for hpc-bridge itself: report_issue (hpc_bridge.issue_report) -----------------------------------
@@ -1422,18 +1268,9 @@ async def report_issue(ctx: Context, doing: str, expected: str, happened: str, f
     user reviews the whole draft before anything is searched or posted. The body is also written to `body_file`, in
     hpc-bridge's data directory, never in a git work tree; without one, `create_command` reads it from a quoted
     here-document (`--body-file - <<'HPCB_BODY'`), so the shell expands nothing in it."""
-    try:
-        app = ctx.request_context.lifespan_context
-        setting = core._report_setting(app)
-        # what the session knows is read here, on the loop (the ledger's connection is its thread's); the draft — its
-        # patterns, its file — runs in a thread, so no input can hold up the server. Nothing runs a command.
-        known, recent = issue_report.known_values(app, setting), list(app.recent_calls)
-        return await asyncio.to_thread(
-            functools.partial(issue_report.draft, doing=doing, expected=expected, happened=happened, facility=facility,
-                              title=title, include_log_excerpt=include_log_excerpt, setting=setting,
-                              tools=tuple(_TOOL_TITLES), known=known, recent=recent))
-    except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
-        return IssueDraft(phase="refused", notice=f"report_issue failed: {type(exc).__name__}: {exc}"[:400])
+    return await _call(ctx).report_issue(
+        doing=doing, expected=expected, happened=happened, facility=facility, title=title,
+        include_log_excerpt=include_log_excerpt, tools=tuple(_TOOL_TITLES))
 
 
 # ---- the tool surface ---------------------------------------------------------------------------------------------

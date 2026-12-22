@@ -26,6 +26,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from hpc_bridge import batch, config, server, swarm
 from hpc_bridge.agents import Agent
+from hpc_bridge.core import Core
 from hpc_bridge.ledger import Owner
 from hpc_bridge.models import ShellOutcome
 from tests.support.sessions import _Ctx
@@ -52,7 +53,7 @@ def _mcp(app, reach: bool) -> FastMCP:
     """A server as `hpc-bridge` starts one, bound to `app`: an agent's calls go through the MCP layer."""
     @asynccontextmanager
     async def life(_s):
-        yield app
+        yield Core(app)
 
     srv = FastMCP("endpoint", lifespan=life)
     server._register_tools(srv, reach=reach)
@@ -145,7 +146,7 @@ def test_the_server_reads_the_flag_once_when_it_starts(value, count, said):
 async def test_reach_off_run_shell_refuses_node_and_confirm_spend_and_runs_nothing(monkeypatch, world, args):  # noqa: F811
     ran = []
 
-    async def fake(command, ctx, session_id="default", shape="compute", confirm_spend=False, node=None):
+    async def fake(command, ctx, session_id="default", shape="compute", confirm_spend=False, node=None, facility=None):
         ran.append(command)
         return ShellOutcome(phase="complete", block_state="warm", exit_code=0)
 

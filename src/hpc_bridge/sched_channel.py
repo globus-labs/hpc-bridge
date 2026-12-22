@@ -32,9 +32,9 @@ import re
 import secrets
 import shlex
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field, replace
-from typing import Any, assert_never, cast
+from typing import Any, ParamSpec, TypeVar, assert_never, cast
 
 from . import batch, meter, resources
 from .config import SYNC_WAIT_S, _parse_hhmmss
@@ -44,6 +44,9 @@ from .login import LOGIN_EXPIRED, NO_LOGIN, LoginNeededError, login_expired
 from .models import NATIVE_ID, CancelResult, ShellOutcome
 from .notices.phrases import BUSY_IN_CALL_HEAD, BUSY_INTERNAL_HEAD, _hpc_bridge_error
 from .sched_adapter import adapter_for
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 JOB_ID = re.compile(r"^job-[0-9a-f]{12}$")
 ENV_ID = re.compile(r"^env-[0-9a-f]{12}$")
@@ -518,24 +521,28 @@ def counts_in_flight(app: AppCtx, tool: str | None, name: str, endpoint: str | N
         COUNTED.reset(mark)
 
 
-def counts_call(tool: str, waiting: Callable[..., Any], *, binds: bool = False) -> Callable[[Any], Any]:
+def counts_call(tool: str, waiting: Callable[..., Any], *, binds: bool = False,
+                ) -> Callable[[Callable[_P, Awaitable[_R]]], Callable[_P, Awaitable[_R]]]:
     """A server tool entry counted in flight for its WHOLE call (`counts_in_flight`), its prologue included — the
     bootstrap and the earlier-blocks read before submit_job's or open_campaign's bound entry, a stop's question.
-    Refused at its entry while a re-bind is under way or waiting, it answers `waiting(exc, app, *args, **kwargs)`.
+    The tool takes the call's AppCtx first. Refused at its entry while a re-bind is under way or waiting, it answers
+    `waiting(exc, app, *args, **kwargs)`.
     `binds`: with an endpoint bound at its entry, the call is bound to it from there (`bound_call`), so the backstop
     covers the prologue's sends too (review round 2 of #380, F2); with none yet, its prologue brings one up and its
     bound entry binds as before."""
-    def deco(fn: Any) -> Any:
+    def deco(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
         @functools.wraps(fn)
-        async def wrapped(app: AppCtx, *args: Any, **kwargs: Any) -> Any:
+        async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            app = cast(AppCtx, args[0])
             try:
                 with counts_in_flight(app, tool, facility_key(app), app.state.endpoint_id):
                     if binds and app.state.endpoint_id is not None:
                         with bound_call(app, entry=True):
-                            return await fn(app, *args, **kwargs)
-                    return await fn(app, *args, **kwargs)
+                            return await fn(*args, **kwargs)
+                    return await fn(*args, **kwargs)
             except CallInFlight as exc:   # raised only at the entry: nothing of the call ran
-                return waiting(exc, app, *args, **kwargs)
+                refused: _R = waiting(exc, *args, **kwargs)
+                return refused
         return wrapped
     return deco
 
@@ -635,22 +642,26 @@ def call_changed(app: AppCtx) -> EndpointChanged | None:
     return EndpointChanged(app, was) if was is not None and _rebound(app, was.facility, was.endpoint) else None
 
 
-def binds_call_endpoint(busy: Callable[..., Any], *, tool: str, waiting: Callable[..., Any]) -> Callable[[Any], Any]:
+def binds_call_endpoint(busy: Callable[..., Any], *, tool: str, waiting: Callable[..., Any],
+                        ) -> Callable[[Callable[_P, Awaitable[_R]]], Callable[_P, Awaitable[_R]]]:
     """A jobs or pool tool's entry: its sends are bound to the endpoint it started on (`bound_call`), and a refusal no
     nearer caller answered (`EndpointChanged`) is its answer — `busy(exc, app, *args, **kwargs)`, in its own model. It
     is a call in flight of `tool` for the re-bind guard; refused at its entry while a re-bind is under way, it answers
     `waiting(exc, app, *args, **kwargs)` (CallInFlight: nothing of it ran)."""
-    def deco(fn: Any) -> Any:
+    def deco(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
         @functools.wraps(fn)
-        async def wrapped(app: AppCtx, *args: Any, **kwargs: Any) -> Any:
+        async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            answer: _R
             try:
-                with bound_call(app, tool=tool, retake=True):
+                with bound_call(cast(AppCtx, args[0]), tool=tool, retake=True):
                     try:
-                        return await fn(app, *args, **kwargs)
+                        return await fn(*args, **kwargs)
                     except EndpointChanged as exc:
-                        return busy(exc, app, *args, **kwargs)
+                        answer = busy(exc, *args, **kwargs)
+                        return answer
             except CallInFlight as exc:   # raised only at the entry: nothing of the call ran
-                return waiting(exc, app, *args, **kwargs)
+                answer = waiting(exc, *args, **kwargs)
+                return answer
         return wrapped
     return deco
 
@@ -776,12 +787,12 @@ def detached_context() -> contextvars.Context:
     return ctx
 
 
-def says_ssh_rides(fn: Any) -> Any:
+def says_ssh_rides(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
     """A tool's entry (the outermost such call in a tool call): every scheduler read or cancel that went over an SSH
     connection already open while it ran (`_over_users_ssh` → `SSH_RIDES`) is said in its answer's notice, once — the
     stop's question, a proposal, an admission, a cancel by name and its read after it included (review round 1, E)."""
     @functools.wraps(fn)
-    async def wrapped(*args: Any, **kwargs: Any) -> Any:
+    async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         if SSH_RIDES.get() is not None:   # an outer entry's list, or a background task's DETACHED: passed through
             return await fn(*args, **kwargs)
         scope = SSH_RIDES.set([])
@@ -791,7 +802,8 @@ def says_ssh_rides(fn: Any) -> Any:
             rides = list(got) if isinstance(got, list) else []
         finally:
             SSH_RIDES.reset(scope)
-        return with_ssh_rides(out, rides)
+        said: _R = with_ssh_rides(out, rides)
+        return said
     return wrapped
 
 

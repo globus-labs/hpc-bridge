@@ -1104,9 +1104,8 @@ def test_r2_s4_the_loops_a_call_starts_are_detached(monkeypatch):
 
     from hpc_bridge import batch, pool, server, swarm_nodes
 
-    for fn in (batch._start_loop, swarm_nodes.ensure_loop, server._teardown_endpoint_blocks):
+    for fn in (batch._start_loop, pool._start_loop, swarm_nodes.ensure_loop, server._teardown_endpoint_blocks):
         assert "detached_context()" in inspect.getsource(fn), fn
-    assert "create_task(_loop(app, cid), context=sched_channel.detached_context())" in inspect.getsource(pool)
 
 
 async def test_r2_s7_the_run_goes_through_exactly_the_socket_its_check_asked(monkeypatch):

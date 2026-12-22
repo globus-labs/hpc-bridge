@@ -68,6 +68,7 @@ from types import SimpleNamespace
 import pytest
 from mcp.server.fastmcp import Context, FastMCP  # module level: FastMCP resolves a tool's annotations here
 
+from hpc_bridge.core import Core
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fakes import FakeFacility
@@ -103,14 +104,14 @@ def _meta(agent: str, root: str = ROOT) -> dict:
 
 
 class _Ctx:
-    """The slice of an MCP Context a tool reads: the lifespan's AppCtx and the request's `_meta` — the SDK's own
+    """The slice of an MCP Context a tool reads: the lifespan's session and the request's `_meta` — the SDK's own
     RequestParams.Meta, extra keys and all. `with_meta=False`: a context with no `meta` attribute at all (the shape the
     existing tests' contexts have)."""
 
     def __init__(self, app, meta: dict | None = None, *, with_meta: bool = True):
         from mcp.types import RequestParams
 
-        rc = SimpleNamespace(lifespan_context=app)
+        rc = SimpleNamespace(lifespan_context=Core(app))
         if with_meta:
             rc.meta = None if meta is None else RequestParams.Meta.model_validate(meta)
         self.request_context = rc
@@ -804,7 +805,8 @@ def test_open_swarm_is_the_one_new_tool_with_few_flat_arguments():
     schema = tools["open_swarm"].inputSchema
     props = schema["properties"]
     assert set(props) == {"agents", "walltime", "nodes_per_agent", "queue", "account", "cap",
-                          "deadline_hours", "dead_man_minutes", "swarm_id"}, sorted(props)   # phase 3: D19's
+                          "deadline_hours", "dead_man_minutes", "swarm_id",          # phase 3: D19's
+                          "facility"}, sorted(props)          # consolidation Stage 7: on which connected facility
     assert sorted(schema.get("required", [])) == []      # swarm_id alone collects; the rest is checked in the tool
     flat = {"string", "integer", "number", "boolean", "null"}
     for name, p in props.items():

@@ -59,15 +59,12 @@ _Noticed = TypeVar("_Noticed", EndpointStatus, ShellOutcome, BatchStatus, JobSta
 
 
 def _app_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> AppCtx | None:
-    """The session a tool call answers for: its AppCtx (the inner tools' first argument), or its MCP Context's."""
+    """The session a tool call answers for: its AppCtx (the inner tools' first argument), or its ToolCall's
+    (hpc_bridge.core)."""
     for a in (*args, *kwargs.values()):
         if isinstance(a, AppCtx):
             return a
-        try:
-            found = a.request_context.lifespan_context
-        except (AttributeError, ValueError):   # not a Context, or one outside a request
-            continue
-        if isinstance(found, AppCtx):
+        if isinstance(found := getattr(a, "app", None), AppCtx):
             return found
     return None
 
@@ -75,12 +72,12 @@ def _app_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> AppCtx | None:
 def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
     """The tool boundary of every answer that carries `session_spend` (ShellOutcome, EndpointStatus, BatchStatus): the
     figure is filled here, from the session's real total (cost.with_session_spend), never by the answer's builder. On
-    the tools and on the inner `_tool(app, …)` each wraps (what tests and run_batch call); the first fill stands. The
-    signature and annotations are the tool's own: FastMCP builds the tool's schema from them. The clocks of blocks let
-    go of while D9's ran on them are settled first (warmth._settle_left_behind). While D9's clock runs with its earlier
-    work out, the MCP tool's own answer — never an inner helper's, which the login runner and the stops read and quote
-    (review round 5, F1) — says why the block is counted and what would end it (warmth._behind_note)."""
-    @functools.wraps(tool, assigned=(*functools.WRAPPER_ASSIGNMENTS, "__annotations__"))
+    the tools (core.ToolCall) and on the inner `_tool(app, …)` each wraps (what tests and run_batch call); the first
+    fill stands. The clocks of blocks let go of while D9's ran on them are settled first (warmth._settle_left_behind).
+    While D9's clock runs with its earlier work out, the tool's own answer — never an inner helper's, which the login
+    runner and the stops read and quote (review round 5, F1) — says why the block is counted and what would end it
+    (warmth._behind_note)."""
+    @functools.wraps(tool)
     async def answered(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         if (before := _app_of(args, kwargs)) is not None:
             warmth.note_wake(before)   # a sleep since the last call: the result streams are renewed before any send
@@ -90,7 +87,7 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
         if isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus)) and (app := _app_of(args, kwargs)) is not None:
             warmth._settle_left_behind(app)
             with_session_spend(app, out)
-            outer = not any(isinstance(a, AppCtx) for a in (*args, *kwargs.values()))   # called with an MCP Context
+            outer = not any(isinstance(a, AppCtx) for a in (*args, *kwargs.values()))   # a ToolCall's own
             if (outer and (note := warmth._behind_note(app, stop_refused=lambda: _stop_would_refuse(app))) is not None
                     and note not in (out.notice or "")):
                 out.notice = f"{out.notice} {note}" if out.notice else note

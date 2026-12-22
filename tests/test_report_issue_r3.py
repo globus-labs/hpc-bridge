@@ -19,6 +19,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from hpc_bridge import binding, server
 from hpc_bridge import issue_report as report
 from hpc_bridge.context import AppCtx
+from hpc_bridge.core import Core
 from hpc_bridge.facility import remote
 from hpc_bridge.issue_report import Known, Scrubber, clean
 from hpc_bridge.profile import Profile
@@ -61,7 +62,7 @@ def fake_ssh(tmp_path, monkeypatch):
 def _mcp(app) -> FastMCP:
     @asynccontextmanager
     async def life(_s):
-        yield app
+        yield Core(app)
 
     srv = FastMCP("endpoint", lifespan=life)
     server._register_tools(srv, reach=False)

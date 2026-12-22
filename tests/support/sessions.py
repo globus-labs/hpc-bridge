@@ -2,7 +2,9 @@
 (Moved out of tests/test_server.py, consolidation Stage 7.)"""
 import time
 
+from hpc_bridge.binding import _default_local_facility
 from hpc_bridge.context import AppCtx
+from hpc_bridge.core import Core
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -17,12 +19,17 @@ def _confirm_slurm(app):
     _shape_runtime(app, "compute").spend_confirmed = True
 
 
-class _Ctx:  # the slice of an MCP Context a tool wrapper reads
+class _Ctx:  # the slice of an MCP Context a tool wrapper reads: the session the lifespan started
     def __init__(self, app):
-        self.request_context = type("_Req", (), {"lifespan_context": app})()
+        self.request_context = type("_Req", (), {"lifespan_context": Core(app)})()
 
     async def report_progress(self, *a, **k):
         pass
+
+
+def _unbound_app():
+    """A session with no facility bound yet, as a server with no HPC_BRIDGE_MACHINE starts one."""
+    return AppCtx(facility=_default_local_facility(unbound=True), profile=Profile())
 
 
 def _warm_app(stdout, stderr="", rc=0):

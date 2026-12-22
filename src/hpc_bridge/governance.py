@@ -31,7 +31,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from . import batch, earlier, meter, resources, sched_channel
 from . import envs as env_mod
@@ -2037,8 +2037,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
                               notice=(f"Envelope {e['id']} is open, and this block's cost cannot be bounded (its "
                                       "partition's node size or the walltime is not known), so it cannot be admitted "
                                       "against the envelope: name cores=/nodes= and walltime=. Nothing was started."))
-    # (`binds_call_endpoint` is typed loosely — its refusals answer in each tool's own model — so its result is Any)
-    return cast("EndpointStatus | None", await _admit_block(app, shape, e, uec, p, wall))
+    return await _admit_block(app, shape, e, uec, p, wall)
 
 
 @binds_call_endpoint(lambda exc, app, *_a, **_kw: _changed_block(app, exc), tool="ensure_endpoint_up",

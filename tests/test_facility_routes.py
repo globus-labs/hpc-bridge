@@ -556,10 +556,12 @@ async def test_the_pinned_facility_routes_offer_reaches_the_session(monkeypatch)
     from hpc_bridge.server import lifespan, mcp
 
     _pin(monkeypatch)
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.personal_route == "anvil" and app.pinned_machine == "anvil"
     _pin(monkeypatch, route="personal")
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.personal_route is None and app.pinned_machine == "anvil-personal"
 
 
@@ -1135,7 +1137,8 @@ async def test_a_pinned_route_is_the_sessions_choice(monkeypatch, route):
     from hpc_bridge.server import lifespan, mcp
 
     _pin(monkeypatch, route=route)
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.route_chosen == {"anvil": route or "facility"}
         step = await connect._route_step(app, "anvil", None, None)
         assert not hasattr(step, "phase") and step.route == (route or "facility"), step

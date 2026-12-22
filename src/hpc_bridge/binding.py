@@ -18,6 +18,7 @@ import re
 from dataclasses import replace
 
 from . import config
+from .catalog.base import CatalogProvider
 from .catalog.entry import (
     TERMS_WORDS,
     Allocation,
@@ -360,7 +361,7 @@ def registry_outage(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {str(exc).strip()[:240]}" if str(exc).strip() else type(exc).__name__
 
 
-def make_catalog():
+def make_catalog() -> CatalogProvider:
     """The runtime catalog is the PUBLIC REGISTRY — a Globus Search index, read anonymously. The
     plugin ships its id (`PUBLIC_REGISTRY_INDEX`), so `list_facilities()` works out of the box with no
     login and no configuration; HPC_BRIDGE_SEARCH_INDEX overrides it (a private/staging registry).

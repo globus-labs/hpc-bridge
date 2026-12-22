@@ -15,7 +15,7 @@ import uuid
 import pytest
 import requests
 
-from hpc_bridge import binding, login, server, warmth
+from hpc_bridge import binding, core, login, server, warmth
 from hpc_bridge.context import AppCtx
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeCatalog, fake_entry, fake_mep_entry
@@ -78,7 +78,7 @@ def _start(monkeypatch, route: str):
     for v in ("HPC_BRIDGE_MACHINE", "HPC_BRIDGE_ROUTE", "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_PARTITION",
               "HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_ACCOUNT"):
         monkeypatch.delenv(v, raising=False)
-    monkeypatch.setattr(server, "LoginFlow", _no_login_flow)
+    monkeypatch.setattr(core, "LoginFlow", _no_login_flow)
     if route == "local-dev":
         monkeypatch.setenv("HPC_BRIDGE_ENDPOINT_ID", str(uuid.uuid4()))
         return "login"
@@ -96,7 +96,8 @@ ROUTES = ["facility-endpoint", "ssh", "local-dev"]
 @pytest.mark.parametrize("route", ROUTES)
 async def test_a_first_ensure_endpoint_up_asks_for_the_login_and_never_reaches_the_sdk(sdk_login, monkeypatch, route):
     shape = _start(monkeypatch, route)
-    async with server.lifespan(server.mcp) as app:
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
         eid = app.state.endpoint_id   # local dev: the user's own endpoint; a pin: none yet
         st = await server._ensure_endpoint_up(app, shape=shape, confirm_spend=True)
         assert sdk_login == [], sdk_login
@@ -109,7 +110,8 @@ async def test_a_first_ensure_endpoint_up_asks_for_the_login_and_never_reaches_t
 @pytest.mark.parametrize("route", ROUTES)
 async def test_a_first_run_shell_asks_for_the_login_and_never_reaches_the_sdk(sdk_login, monkeypatch, route):
     shape = _start(monkeypatch, route)
-    async with server.lifespan(server.mcp) as app:
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
         if shape == "compute":   # a block the user already said yes to: run_shell goes straight to the endpoint
             warmth._shape_runtime(app, shape).spend_confirmed = True
         out = await server.run_shell("echo hi", _ToolCtx(app), shape=shape)
@@ -121,7 +123,8 @@ async def test_a_first_run_shell_asks_for_the_login_and_never_reaches_the_sdk(sd
 
 async def test_the_link_names_the_pinned_facility_and_how_to_carry_on(sdk_login, monkeypatch):
     _start(monkeypatch, "facility-endpoint")
-    async with server.lifespan(server.mcp) as app:
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
         st = await server._ensure_endpoint_up(app, confirm_spend=True)
     assert "A Globus login is needed before 'globus1' can be reached (first use" in st.notice
     assert "connect_facility" not in st.notice   # nothing to connect: the call itself carries on after the login
@@ -305,7 +308,8 @@ async def test_a_spend_question_needs_no_login(sdk_login, monkeypatch, route, to
     """With no login stored, a billed block's first call without confirm_spend answers needs_confirmation with the
     block's terms, as it always did: it starts nothing and reaches no Globus, so no login is armed or waited for."""
     _start(monkeypatch, route)
-    async with server.lifespan(server.mcp) as app:
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
         ctx = _ToolCtx(app)
         if tool == "ensure_endpoint_up":
             st = await server.ensure_endpoint_up(ctx, shape="compute")
@@ -325,7 +329,8 @@ async def test_a_spend_question_needs_no_login(sdk_login, monkeypatch, route, to
 
 async def test_a_stop_with_no_login_answers_in_structure(sdk_login, monkeypatch):
     _start(monkeypatch, "local-dev")
-    async with server.lifespan(server.mcp) as app:
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
         st = await server.stop_endpoint(_ToolCtx(app))
     assert st.status == "draining" and st.spend_stopped is not True, st
     assert st.notice.startswith("The stop could not release anything: no Globus login is stored"), st.notice
@@ -351,7 +356,8 @@ async def test_a_stop_whose_step_meets_no_login_answers_in_structure(sdk_login, 
 
 async def test_a_teardown_with_no_login_says_it_once_with_no_double_stop(sdk_login, monkeypatch):
     _start(monkeypatch, "local-dev")
-    async with server.lifespan(server.mcp) as app:
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
         st = await server.teardown_endpoint(_ToolCtx(app))
     assert st.notice.count("No Globus login is stored") == 1 and ".." not in st.notice, st.notice
     assert "LoginNeededError" not in st.notice and "Then call teardown_endpoint again" in st.notice
@@ -550,7 +556,8 @@ async def test_a_size_on_a_template_unread_for_want_of_a_login_asks_for_the_logi
     """The facility's template could not be read with no login stored: a size is never refused on what it would say
     ("its published template has no `cores_per_node` setting"): the call asks for the login."""
     _start(monkeypatch, "facility-endpoint")
-    async with server.lifespan(server.mcp) as app:
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
         st = await server._ensure_endpoint_up(app, shape="compute", cores=2, partition="main")
         assert LINK in st.notice and "published template has no" not in st.notice, st
         assert "not readable" not in " ".join(app.facility.template_notes)

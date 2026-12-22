@@ -418,16 +418,16 @@ async def test_the_tool_boundary_checks_for_a_sleep_first_and_says_it_in_the_ans
     seen: list[int] = []
 
     @server._fills_spend
-    async def tool(ctx):
+    async def tool(call):
         seen.append(len(login.renewed))   # the renewal came BEFORE the tool's own work
         return EndpointStatus(status="up", block_state="warm", notice="worker live")
 
-    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=app))
-    await tool(ctx)                         # marks the clocks
-    out = await tool(ctx)                   # 900 s asleep since
+    call = SimpleNamespace(app=app)         # a tool call, as core.ToolCall is one
+    await tool(call)                        # marks the clocks
+    out = await tool(call)                   # 900 s asleep since
     assert seen == [0, 1] and (out.notice or "").startswith("This machine was asleep for about 15 min")
     assert "worker live" in (out.notice or "")
-    again = await tool(ctx)
+    again = await tool(call)
     assert "asleep" not in (again.notice or "")
 
 

@@ -1625,9 +1625,9 @@ class PreauthStatus(ToolAnswer):
 
     phase: Literal["opened", "failed", "needs_terminal"]
     preauth_command: str | None = None  # needs_terminal: the user opens it themselves (a password was asked)
+    notice: str | None = None
     # nothing was sent, since the call did not say which facility the code is for: those waiting for one
     waiting: list[str] | None = None
-    notice: str | None = None
 
 
 # ---- swarm phase 2 (hpc_bridge.swarm; vault `Planned/Agent swarms.md` §7, §13 "Phase 2") ----------------------------

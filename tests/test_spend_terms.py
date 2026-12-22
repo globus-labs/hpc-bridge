@@ -336,7 +336,8 @@ async def test_the_startup_pin_records_its_terms_origin(monkeypatch):
     await binding.make_facility(manager)
     origin = manager.pin.origin
     assert (origin.partition, origin.account_needed, origin.account_hint) == ("env", True, "your Expanse project id")
-    async with server.lifespan(server.mcp) as app:       # the pin's origin is bound with the facility
+    async with server.lifespan(server.mcp) as session:       # the pin's origin is bound with the facility
+        app = session.app
         assert app.terms_origin == origin
 
 

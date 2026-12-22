@@ -162,7 +162,8 @@ async def test_a_startup_pin_by_any_spelling_keys_its_facility_by_its_catalog_id
     monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "abc123")
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry], aliases={"expanse": ["comet-next"]}))
-    async with server.lifespan(server.mcp) as app:
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
         assert app.machine is None and app.facility.name == "expanse"   # the key an SSH pin had before round 2
         assert context.facility_key(app) == "expanse"
 
@@ -178,7 +179,8 @@ async def test_a_startup_pin_of_a_facility_endpoint_is_keyed_by_its_catalog_id_n
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "globus:globus1")
     monkeypatch.delenv("HPC_BRIDGE_ENDPOINT_ID", raising=False)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
-    async with server.lifespan(server.mcp) as app:
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
         assert app.machine is None and app.facility.name == "glabs-gc"
         assert context.facility_key(app) == "globus1"
 
@@ -230,7 +232,8 @@ async def test_a_pin_rewrites_nothing_another_server_recorded(monkeypatch):
     led.add_hand("tok-old", envelope_id="env-old", facility="glabs-gc", session="s", mark_path="/m")
     led.close()
     _globus1_pin(monkeypatch)
-    async with server.lifespan(server.mcp) as app:
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
         led = governance._ledger(app)
         assert context.facility_key(app) == "globus1"
         assert [e["id"] for e in led.envelopes(facility="glabs-gc")] == ["env-old"]        # still the older server's
@@ -252,7 +255,8 @@ async def test_a_pinned_server_whose_ledger_is_locked_still_boots(monkeypatch):
 
     monkeypatch.setattr(batch, "ledger_of", locked)
     _globus1_pin(monkeypatch)
-    async with server.lifespan(server.mcp) as app:
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
         assert context.facility_key(app) == "globus1"
 
 

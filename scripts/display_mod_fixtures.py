@@ -22,6 +22,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from hpc_bridge import server
 from hpc_bridge.catalog.entry import CatalogSummary, RouteSummary
 from hpc_bridge.context import AppCtx
+from hpc_bridge.core import Core
 from hpc_bridge.facility.local import LocalFacility
 from hpc_bridge.models import BlockTerms, ConnectFacilityResult, EndpointStatus, LoginStatus, ShellOutcome
 from hpc_bridge.profile import Profile
@@ -84,7 +85,7 @@ def _app() -> AppCtx:
 def _server(reach: bool, app: AppCtx | None = None) -> FastMCP:
     @asynccontextmanager
     async def life(_s):
-        yield app if app is not None else _app()
+        yield Core(app if app is not None else _app())
 
     srv = FastMCP("endpoint", lifespan=life)
     server._register_tools(srv, reach=reach)
