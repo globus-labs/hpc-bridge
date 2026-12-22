@@ -47,7 +47,7 @@ from typing import Any
 from . import batch, jobs, resources
 from .agents import MAIN_PREFIX, Agent
 from .config import _parse_hhmmss
-from .context import AppCtx, _has_login_shape, _no_facility_bound
+from .context import AppCtx, _no_facility_bound, facility_caps
 from .ledger import SWARM_MAX_HOURS, Ledger
 from .models import JobInfo, SwarmInfo, SwarmResult, SwarmTerms
 from .notices.phrases import personal_route_pointer
@@ -742,7 +742,7 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
             "No facility is connected: connect_facility first, then ask for the swarm again. Nothing was recorded."))
     if not jobs._can_reach(app):   # its counterpart is laid down, and its job submitted and read, over the login shape
         why, then = (("a facility's multi-user endpoint has none", personal_route_pointer(app))
-                     if not _has_login_shape(app) else
+                     if not facility_caps(app).has_login_channel else
                      ("this endpoint's is not up yet", "Or bring it up (connect_facility) and ask again."))
         return SwarmResult(phase="refused", reason="no_login_shape", notice=(
             "A swarm needs the endpoint's free login shape — its counterpart is laid down, and its job submitted and "

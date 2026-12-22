@@ -36,7 +36,7 @@ from .catalog.entry import (
 )
 from .config import _env_endpoint_id, _require_env
 from .endpoint import EndpointCLI
-from .facility.base import Facility
+from .facility.base import Facility, meta_of
 from .facility.local import LocalFacility
 from .models import DefaultSource, FacilityDetails, TermsOrigin, validate_host
 from .state import FacilityStore
@@ -369,7 +369,7 @@ def _resolve_scratch_root(facility) -> str:
     the exact bug a bound facility's scratch is meant to avoid. A `~/`/`$HOME/` root is instead
     expanded on the WORKER by `Session.quoted_state_dir()`, which is also what lets a multi-user
     endpoint (whose local username we can't know client-side) use a `$HOME`-relative scratch."""
-    root = config.scratch() or getattr(facility, "scratch_root", None) or "~/.hpc-bridge"
+    root = config.scratch() or meta_of(facility).scratch_root or "~/.hpc-bridge"
     return os.path.expanduser(root) if isinstance(facility, LocalFacility) else root
 
 def _make_search_client(_app_factory=None):

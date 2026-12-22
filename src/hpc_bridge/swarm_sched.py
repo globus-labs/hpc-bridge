@@ -29,7 +29,7 @@ from typing import Any, NamedTuple
 
 from . import batch, jobs, meter, node_install, row_engine, session_shell
 from .agents import Agent
-from .context import AppCtx
+from .context import AppCtx, facility_meta
 from .exchange import exchange_of, exchange_scope
 from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
 from .models import JobInfo, ShellOutcome, SwarmInfo, SwarmTerms
@@ -279,7 +279,7 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
     head = jobs.facility_directives(app, sched)
     head += [f"#PBS -N hpcb-{sid}"] if sched == "pbs" else [f"#SBATCH --job-name=hpcb-{sid}"]
     head += _directives(sched, t.request)
-    how = getattr(app.facility, "swarm_launch", None) or DEFAULT_LAUNCH.get(sched, "ssh")
+    how = facility_meta(app).swarm_launch or DEFAULT_LAUNCH.get(sched, "ssh")
     hosts = ('awk \'!seen[$0]++\' "$PBS_NODEFILE" > nodes' if sched == "pbs"
              else 'scontrol show hostnames "$SLURM_JOB_NODELIST" > nodes')
     # the job's own scheduler variables for the commands on EVERY node (one reached over ssh has a login's

@@ -9,7 +9,7 @@ from typing import Any, Literal, NamedTuple
 
 from . import config, queues, resources
 from .config import _parse_hhmmss
-from .context import AppCtx, ShapeRuntime, _has_login_shape
+from .context import AppCtx, ShapeRuntime, facility_caps, facility_meta, facility_ssh, facility_uep, sched_of
 from .cost import _block_nodes
 from .models import (
     BLOCK_WALLTIME,
@@ -20,19 +20,19 @@ from .models import (
     SizeSource,
     WalltimeSource,
 )
+from .sched_adapter import scheduler_named
 
 
 def wire_keys(app: AppCtx, uec: dict) -> set[str]:
     """The config keys (hpc-bridge's names) the facility actually receives for `uec`: a facility endpoint renames keys
     (its `key_map`) and drops what its published schema forbids at the wire (`dispatch_uec`), so a value in the runtime
     config may never reach it. Every other facility sends the config as it is."""
-    fac = app.facility
-    wire = getattr(fac, "dispatch_uec", None)
+    uep = facility_uep(app)
     try:
-        sent = wire(dict(uec)) if callable(wire) else uec
+        sent = uep.dispatch_uec(dict(uec))
     except Exception:  # noqa: BLE001 - a facility that cannot say: read the config as sent
         sent = uec
-    kmap = getattr(fac, "key_map", None) or {}
+    kmap = uep.key_map
     return {k for k, v in uec.items() if v not in (None, "") and kmap.get(k, k) in sent}
 
 
@@ -64,11 +64,11 @@ def walltime_refusal(app: AppCtx, uec: Mapping[str, Any], walltime: str) -> str 
       config's first, so that line stands over it."""
     from .notices.phrases import personal_route_pointer
 
-    fac = app.facility
-    if not _has_login_shape(app):
-        takes = getattr(fac, "takes_size_key", None)
-        if not (takes("walltime") if callable(takes) else "walltime" in wire_keys(app, dict(uec))):
-            wire = (getattr(fac, "key_map", None) or {}).get("walltime", "walltime")
+    uep = facility_uep(app)
+    if not facility_caps(app).owns_template:
+        takes = uep.takes_size_key
+        if not (takes("walltime") if takes is not None else "walltime" in wire_keys(app, dict(uec))):
+            wire = uep.key_map.get("walltime", "walltime")
             return (f"this facility's endpoint fixes the block's walltime: its published template has no `{wire}` "
                     f"setting, so walltime={walltime!r} would be dropped on the way and the facility's own walltime "
                     "used. Nothing in this call was set or started: leave walltime= out and send the rest of it again, "
@@ -108,7 +108,7 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
     account_source: AccountSource
     if account is not None:  # a configured default account is only ever the HPC_BRIDGE_ACCOUNT preset
         account_source = chosen("account") or "env"
-    elif origin is not None and origin.account_needed is False and not getattr(app.facility, "account_required", False):
+    elif origin is not None and origin.account_needed is False and not facility_meta(app).account_required:
         account_source = "none_needed"
     else:
         account_source = "none_set"
@@ -142,15 +142,15 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
     else:
         size_source = "facility"
     return BlockTerms(
-        facility=app.machine or config.machine() or getattr(app.facility, "name", None),
+        facility=app.machine or config.machine() or facility_meta(app).name,
         queue=queue, queue_source=queue_source, account=account, account_source=account_source,
-        account_required=bool(getattr(app.facility, "account_required", False)),
+        account_required=facility_meta(app).account_required,
         account_hint=origin.account_hint if origin is not None else None,
         nodes=nodes, walltime=walltime, walltime_source=walltime_source,
         # node-hours (the session spend's unit) up to the cent, never under the hours a block can bill: its walltime
         # and the charge allowance past it
         max_node_hours=resources.cents_up(nodes * billed / 3600) if nodes is not None and secs > 0 else None,
-        compute_only=not _has_login_shape(app),
+        compute_only=not facility_caps(app).has_login_channel,
         whole_node=size.whole_node, cores_per_node=size.cores, memory_gb=size.memory_gb,
         memory_default=size.memory_default,
         # a whole node's: the GPUs it holds and bills (all its node's, where known), not only those asked
@@ -186,7 +186,7 @@ def cost_line(app: AppCtx, cost: tuple[float, str] | None, shape: PartitionShape
     listing's label on a raw figure. None: an empty line."""
     if cost is None:
         return CostLine()
-    units = getattr(app.facility, "allocation_units", None)
+    units = facility_meta(app).allocation_units
     charge_unit = (getattr(app, "charge_unit", None) if units is None else None) or resources.BILLING_UNITS
     name = units.unit_for(shape) if units is not None else None
     if units is not None and name:
@@ -227,8 +227,8 @@ def quick_partition(app: AppCtx, queue: str | None) -> str | None:
     """The queue the bound route keeps for short tests that serves a block on `queue` (queues.quick_lane: the
     registry's, described as a partition), where the block is not already on it and the facility takes a partition —
     a facility endpoint whose template has no partition setting would drop it — else None."""
-    fac = app.facility
-    lane = queues.quick_lane(queue, getattr(fac, "quick_partition", None), getattr(fac, "partitions", None))
+    meta = facility_meta(app)
+    lane = queues.quick_lane(queue, meta.quick_partition, meta.partitions)
     if lane is None or "partition" not in wire_keys(app, {"partition": lane.name, "compute": True}):
         return None
     return lane.name
@@ -250,8 +250,8 @@ def _size_why(size: resources.Size, app: AppCtx) -> str | None:
     if size.why_whole == "unsized":   # a size line of the template's own that nothing here reads (facility/mep.py)
         return ("the facility's template sets a size hpc-bridge does not read — a memory per CPU or GPU, a CPU or task "
                 "count, or a PBS chunk of its own — so it may hold, and bill, the whole node")
-    if size.whole_node is None and not _has_login_shape(app):
-        known = size.cores or size.gpus or size.memory_gb or getattr(app.facility, "partitions", None)
+    if size.whole_node is None and not facility_caps(app).owns_template:
+        known = size.cores or size.gpus or size.memory_gb or facility_meta(app).partitions
         # said where a size is in play (cores sent, a GPU, a partition's cost); a plain node count claims nothing
         return "the facility template's own default — parsl's is the whole node" if known else None
     if size.whole_node is None and size.cores:
@@ -264,15 +264,15 @@ def block_size(app: AppCtx, uec: Mapping[str, Any],
     """What a block of the compute config `uec` gets on the bound facility (resources.effective) and its partition's
     shape: hpc-bridge's own template sizes it by what discovery saw (`SlurmFacility.block_size`); a facility endpoint by
     the keys it actually receives (`sent`, `wire_keys`); anything else only by its node count."""
-    fac = app.facility
-    shape = resources.shape_of(getattr(fac, "partitions", None), uec.get("partition"))
-    size_of = getattr(fac, "block_size", None)
-    if callable(size_of):   # SlurmFacility, MEPFacility: what their wire sends, read back in hpc-bridge's names
+    meta = facility_meta(app)
+    shape = resources.shape_of(meta.partitions, uec.get("partition"))
+    size_of = facility_uep(app).block_size
+    if size_of is not None:   # SlurmFacility, MEPFacility: what their wire sends, read back in hpc-bridge's names
         return size_of(dict(uec)), shape
-    if not _has_login_shape(app):
+    if not facility_caps(app).owns_template:
         keys = wire_keys(app, dict(uec)) if sent is None else set(sent)
         return resources.effective({k: v for k, v in uec.items() if k in keys}, shape, channel="mep",
-                                   scheduler=getattr(fac, "scheduler", None)), shape
+                                   scheduler=meta.scheduler), shape
     return resources.effective(uec, shape, channel="other"), shape
 
 
@@ -282,9 +282,9 @@ def size_key(app: AppCtx, uec: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _size_channel(app: AppCtx) -> resources.Channel:
-    if not _has_login_shape(app):
+    if not facility_caps(app).owns_template:
         return "mep"
-    return "ssh" if callable(getattr(app.facility, "block_size", None)) else "other"
+    return "ssh" if facility_uep(app).block_size is not None else "other"
 
 
 def size_refusal(app: AppCtx, uec: Mapping[str, Any], updates: Mapping[str, Any],
@@ -297,7 +297,7 @@ def size_refusal(app: AppCtx, uec: Mapping[str, Any], updates: Mapping[str, Any]
     - a facility with no scheduler block (local dev): there is nothing to size;
     - what discovery or the registry saw of the partition refuses it (resources.refusal: a slice of a whole-node
       partition, more than a node has, over a QOS per-job cap)."""
-    fac = app.facility
+    uep = facility_uep(app)
     channel = _size_channel(app)
     asked = {k: v for k, v in updates.items() if v is not None}
     if channel == "mep" and (resources._int(asked.get(resources.NODES)) or 1) > 1:
@@ -306,19 +306,19 @@ def size_refusal(app: AppCtx, uec: Mapping[str, Any], updates: Mapping[str, Any]
                 "nodes would be there and does not ask for them. Nothing in this call was set or started: leave nodes= "
                 "out and send the rest of it again.")
     if channel == "ssh" and asked.get(resources.GPUS):
-        own = resources.options_size(getattr(getattr(fac, "profile", None), "scheduler_options", None))
+        own = resources.options_size(facility_ssh(app).scheduler_options)
         if own.gpus:
             return (f"gpus={asked[resources.GPUS]!r}: this facility's own scheduler_options already ask for GPUs "
                     f"({own.line!r}), so the block would ask twice. Nothing in this call was set or started: leave "
                     "gpus= out (the terms count those GPUs), or take that line out of the facility's configuration.")
     if asked and channel == "mep":
-        takes = getattr(fac, "takes_size_key", None)
-        kmap = getattr(fac, "key_map", None) or {}
+        takes = uep.takes_size_key
+        kmap = uep.key_map
         for key in asked:
-            if callable(takes) and not takes(key):
+            if takes is not None and not takes(key):
                 wire = kmap.get(key, key)
                 arg = resources.KEY_ARGS.get(key, key)
-                opts = getattr(fac, "_user_opts", None) or {}
+                opts = uep.user_opts
                 entry_said = (f" (its own default comes from the registry entry: {key}={opts[key]!r})"
                               if key in opts else "")
                 return (f"this facility's endpoint sets the block size: its published template has no `{wire}` "
@@ -327,10 +327,10 @@ def size_refusal(app: AppCtx, uec: Mapping[str, Any], updates: Mapping[str, Any]
                         "the rest of it again, telling the user the facility's template decides that part of the "
                         "block.")
     elif resources.needs_new_template(updates) and channel == "ssh":
-        takes = getattr(fac, "takes_resources", None)
-        if takes is False or (takes is None and app.state.endpoint_id is not None):
-            why = ("was configured before hpc-bridge wrote a block's size into its template" if takes is False else
-                   "has a template hpc-bridge could not read")
+        takes_resources = uep.takes_resources
+        if takes_resources is False or (takes_resources is None and app.state.endpoint_id is not None):
+            why = ("was configured before hpc-bridge wrote a block's size into its template"
+                   if takes_resources is False else "has a template hpc-bridge could not read")
             return (f"this endpoint {why}, so its blocks keep their old size (parsl's default whole node, or the "
                     "registry's "
                     f"default) whatever this call asks. Nothing in this call was set or started. To size blocks: "
@@ -339,14 +339,15 @@ def size_refusal(app: AppCtx, uec: Mapping[str, Any], updates: Mapping[str, Any]
     elif channel == "other" and any(k in asked for k in resources.SLICE_KEYS):
         return ("this facility runs no scheduler block (a local endpoint): there is no slice of a node to ask for. "
                 "Nothing in this call was set or started.")
-    shape = resources.shape_of(getattr(fac, "partitions", None), uec.get("partition"))
+    parts = facility_meta(app).partitions
+    shape = resources.shape_of(parts, uec.get("partition"))
     if channel == "mep" and (gpu_line := gpu_line_refusal(app, uec, shape)) is not None:
         return gpu_line
     chosen = {k for k in resources.SIZE_KEYS if k in app.compute_choice}
     # a size in the config that neither this call nor the session chose: the route's own default (the registry's)
     defaulted = {k for k in resources.SIZE_KEYS if uec.get(k) is not None and k not in app.compute_choice}
     return resources.refusal(uec, shape, named=named, word=queue_word(app),
-                             partitions=getattr(fac, "partitions", None) or (), channel=channel, chosen=chosen,
+                             partitions=parts, channel=channel, chosen=chosen,
                              defaulted=defaulted)
 
 
@@ -362,7 +363,7 @@ def gpu_line_refusal(app: AppCtx, uec: Mapping[str, Any], shape: PartitionShape 
     from .notices.phrases import personal_route_pointer
 
     word = queue_word(app)
-    gpu_parts = [p.name for p in getattr(app.facility, "partitions", None) or () if p.node_gpus]
+    gpu_parts = [p.name for p in facility_meta(app).partitions if p.node_gpus]
     return (f"{word} {shape.name!r} has no GPUs, but this facility's registry entry asks every block for one "
             f"({own.line!r}), which the scheduler refuses there; hpc-bridge cannot take that line out of a facility "
             f"endpoint's block. Nothing in this call was set or started: choose a {word} with GPUs"
@@ -375,15 +376,15 @@ def default_gpus(app: AppCtx, partition: Any) -> int | None:
     set, or a partition whose nodes the registry knows to have none (Delta's `cpu`: a switch there needs no gpus=0). A
     partition it does not describe keeps the route's default. hpc-bridge's own Slurm template sends it as gpus= is."""
     n = _route_gpus(app)
-    shape = resources.shape_of(getattr(app.facility, "partitions", None), partition)
+    shape = resources.shape_of(facility_meta(app).partitions, partition)
     return None if not n or (shape is not None and shape.node_gpus == 0) else n
 
 
 def _route_gpus(app: AppCtx) -> int | None:
     """The bound route's own default GPUs per node (a Slurm SSH route's `MachineProfile.gpus_per_node`), or None."""
-    prof = getattr(app.facility, "profile", None)
-    n = getattr(prof, "gpus_per_node", None)
-    ok = isinstance(n, int) and not isinstance(n, bool) and n > 0 and getattr(prof, "scheduler", None) == "slurm"
+    n = facility_ssh(app).gpus_per_node
+    ad = scheduler_named(facility_meta(app).scheduler)
+    ok = isinstance(n, int) and not isinstance(n, bool) and n > 0 and ad is not None and ad.route_gpus_per_node
     return n if ok else None
 
 
@@ -404,9 +405,7 @@ def with_default_gpus(app: AppCtx, uec: dict[str, Any], *, asked: bool) -> dict[
 
 def queue_word(app: AppCtx) -> str:
     """'queue' on PBS, 'partition' elsewhere — the facility's own word for it."""
-    fac = app.facility
-    sched = getattr(fac, "scheduler", None) or getattr(getattr(fac, "profile", None), "scheduler", None)
-    return "queue" if sched == "pbs" else "partition"
+    return sched_of(app).queue_word
 
 
 def block_key(app: AppCtx | None, rt: ShapeRuntime) -> tuple[Any, ...]:

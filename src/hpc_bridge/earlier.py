@@ -50,9 +50,11 @@ from .context import (
     EarlierView,
     LeftBlock,
     ShapeRuntime,
-    _has_login_shape,
     _no_facility_bound,
+    facility_caps,
     facility_key,
+    facility_meta,
+    facility_uep,
 )
 from .facility.remote import block_number
 from .ledger import Ledger, NetworkFilesystemError, Owner
@@ -169,14 +171,13 @@ def _ledger(app: AppCtx) -> Ledger:
 
 
 def _scheduler(app: AppCtx) -> str | None:
-    return (getattr(getattr(app.facility, "profile", None), "scheduler", None)
-            or getattr(app.facility, "scheduler", None))
+    return facility_meta(app).scheduler
 
 
 def wire_hash(app: AppCtx, uec: dict) -> str:
     """The identity of the user endpoint a block config asks for: the hash of the config as it is SENT
     (`dispatch_uec`) — the same config reaches the same user endpoint, and its block."""
-    sent = getattr(app.facility, "dispatch_uec", lambda d: d)(dict(uec))
+    sent = facility_uep(app).dispatch_uec(dict(uec))
     return hashlib.sha256(json.dumps(sent, sort_keys=True, default=str).encode()).hexdigest()[:24]
 
 
@@ -230,7 +231,7 @@ def record_request(app: AppCtx, rt: ShapeRuntime) -> None:
     try:
         _ledger(app).record_block(
             eid, request, facility=facility_key(app) if named else None, entry=entry,
-            mep=not _has_login_shape(app), scheduler=_scheduler(app), uec_hash=wire_hash(app, uec),
+            mep=facility_caps(app).facility_endpoint, scheduler=_scheduler(app), uec_hash=wire_hash(app, uec),
             partition=uec.get("partition"), account=uec.get("account"),
             walltime_s=config._parse_hhmmss(uec.get("walltime")) or None, session=app.session_token,
             owner_host=me.host, owner_pid=me.pid, owner_start=me.started, owner_ns=_me_ns(),
@@ -399,7 +400,7 @@ async def verify(app: AppCtx, eid: str, run_login: LoginRunner) -> EarlierView:
     named = {str(r["request"]) for r in rows if whose[str(r["request"])] == "earlier"}
     if not rows:
         view = EarlierView(at=now)
-    elif not _has_login_shape(app):
+    elif not facility_caps(app).can_meter_scheduler:
         view = EarlierView(at=now, blocks=tuple(_block(r, verified=False) for r in rows
                                                 if str(r["request"]) in named))
     else:
@@ -475,7 +476,7 @@ async def refresh(app: AppCtx, eid: str | None, run_login: LoginRunner | None, *
     if problem is None and not any(_whose(app, r) in ("earlier", "elsewhere") for r in rows):
         app.earlier[eid] = EarlierView(at=time.monotonic())
         return app.earlier[eid]
-    if run_login is None and _has_login_shape(app):
+    if run_login is None and facility_caps(app).can_meter_scheduler:
         return view
     return await verify(app, eid, run_login or _no_runner)
 
@@ -500,7 +501,7 @@ def _name_unbound(app: AppCtx) -> None:
     """A session's spend question before its endpoint id is known: the records of its facility — by the recorded catalog
     entry's identity, never a facility string (review round 3: a pin of `example:mine` missed a record of `mine`) —
     named unverified."""
-    if not _has_login_shape(app) or _no_facility_bound(app):
+    if facility_caps(app).facility_endpoint or _no_facility_bound(app):
         return
     rows, _problem = _records(app)
     blocks = tuple(_block(r, verified=False) for r in rows if _whose(app, r) == "earlier" and _of_session(app, r))
@@ -543,7 +544,7 @@ def bound_eid(app: AppCtx) -> str | None:
     first block — the facility's own (known before any bring-up)."""
     if app.state.endpoint_id is not None:
         return app.state.endpoint_id
-    eid = getattr(app.facility, "endpoint_id", None) if not _has_login_shape(app) else None
+    eid = facility_meta(app).endpoint_id if facility_caps(app).facility_endpoint else None
     return eid if isinstance(eid, str) else None
 
 
@@ -1030,7 +1031,7 @@ async def _target(app: AppCtx, t: _Target, whose: dict,
         t.scratch = _scratch(app, fac, eid, facility, bound_entry=entry, left_blocks=mep_left)
     held = [r for r in recs if whose[(eid, r["request"])] in ("live", "elsewhere")]
     problem: str | None = None
-    if (held and t.scratch is not None and login_of is not None and _has_login_shape(t.scratch)
+    if (held and t.scratch is not None and login_of is not None and facility_caps(t.scratch).can_meter_scheduler
             and not any(whose[(eid, r["request"])] == "live" for r in held)):
         # another machine's records: read against the scheduler, so one whose block is gone is closed, not left to
         # keep every cold stop draining (review round 2)

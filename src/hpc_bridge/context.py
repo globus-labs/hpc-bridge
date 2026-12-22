@@ -1028,10 +1028,6 @@ def _supported_shapes(app: AppCtx) -> tuple[str, ...]:
     a no-op, every shape is billed."""
     return facility_caps(app).shapes
 
-def _has_login_shape(app: AppCtx) -> bool:
-    """(the readers not yet on `facility_caps`: the next commit moves them and removes this)"""
-    return facility_caps(app).has_login_channel
-
 def scheduler_of(app: AppCtx) -> str:
     """The bound facility's batch scheduler, by one precedence (review 2026-12: two readers had read it in opposite
     orders): its profile's (an SSH facility's; `RemoteFacility.scheduler` reads the same), else the facility's

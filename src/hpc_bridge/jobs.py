@@ -58,7 +58,8 @@ from . import batch, earlier, meter, node_install, queues, resources, row_engine
 from . import envs as env_mod  # block environments
 from .agents import yes_covers
 from .config import SYNC_WAIT_S, _parse_hhmmss
-from .context import AppCtx, _has_login_shape, facility_key, scheduler_of
+from .context import AppCtx, facility_caps, facility_key, facility_meta, facility_ssh, scheduler_of
+from .facility.base import ssh_of
 from .ledger import (
     ENVELOPE_ADMITTING,
     JOB_LIVE,
@@ -117,7 +118,7 @@ def held_rate(app: AppCtx, partition: str | None, nodes: float | None, cpus: flo
     (Slurm's default billing) in billing units. One rule, so a figure in one unit never enters a count in the other
     (review 2026-12, round 1)."""
     if scheduler_of(app) == "pbs":
-        shape = resources.shape_of(getattr(app.facility, "partitions", None), partition)
+        shape = resources.shape_of(facility_meta(app).partitions, partition)
         got = resources.rate_of(resources.Size(nodes=max(1, int(nodes or 1))), shape, "pbs")
         if got is not None:
             per_cpu = float((shape.billing or {}).get("cpu") or 0.0) if shape is not None and got[1] == UNIT else 0.0
@@ -651,7 +652,8 @@ def bound_call(app: AppCtx, *, facility: Any = None, endpoint: str | None = None
         yield held
         return
     call = CallEndpoint(facility if given else app.facility, endpoint if given else app.state.endpoint_id,
-                        name if given and name is not None else facility_key(app), _has_login_shape(app), entry)
+                        name if given and name is not None else facility_key(app),
+                        facility_caps(app).personal_route, entry)
     with counts_in_flight(app, tool, call.name, call.endpoint):
         mark = CALL_ENDPOINT.set(call)
         try:
@@ -906,7 +908,8 @@ def endpoint_changed_words(app: AppCtx, was: CallEndpoint | None, *, done: str =
     if now != was.name:
         return (f"{ENDPOINT_CHANGED}: this call was for {was.name}, and the session is now bound to {now} — {done}. "
                 f"Do not repeat it on {now} without asking the user: their yes was for {was.name}")
-    if _has_login_shape(app) != was.route:   # the other route (a facility endpoint / an endpoint of the user's own)
+    # the other route (a facility endpoint / an endpoint of the user's own)
+    if facility_caps(app).personal_route != was.route:
         return (f"{ENDPOINT_CHANGED}: this call was for {was.name}'s endpoint {was.endpoint}, and the session is now "
                 f"bound to its other route (endpoint {app.state.endpoint_id}) — {done}. Do not repeat it there without "
                 "asking the user: their yes was for the endpoint the call started on")
@@ -921,7 +924,7 @@ class EndpointChanged(JobRefusal):
 
     def __init__(self, app: AppCtx, was: CallEndpoint | None) -> None:
         self.same_facility = (was is not None and app.state.endpoint_id is not None
-                              and facility_key(app) == was.name and _has_login_shape(app) == was.route)
+                              and facility_key(app) == was.name and facility_caps(app).personal_route == was.route)
         super().__init__(endpoint_changed_words(app, was))
 
 
@@ -991,7 +994,7 @@ def _text(out: Any) -> str:
 
 
 def _can_reach(app: AppCtx) -> bool:
-    return _has_login_shape(app) and app.state.endpoint_id is not None and batch.login_runner is not None
+    return facility_caps(app).has_login_channel and app.state.endpoint_id is not None and batch.login_runner is not None
 
 
 # A scheduler command of hpc-bridge's own that outlived its sync-wait (a slow sacct under load) holds the internal login
@@ -1146,7 +1149,7 @@ class ViaSsh:
 
 def _ssh_host(facility: Any) -> str:
     """The name a ride over `facility`'s connection is said with: its target's alias (or host), else "the facility"."""
-    t = getattr(getattr(facility, "cli", None), "target", None)
+    t = ssh_of(facility).target
     return str(getattr(t, "ssh_alias", None) or getattr(t, "host", None) or "the facility")
 
 
@@ -1161,7 +1164,7 @@ async def _over_users_ssh(app: AppCtx, cmd: str, *, kind: str, start: str, marke
     only when `marker` came back; nothing sent only when ssh failed (rc 255) AND the script's `start` marker — printed
     before any scheduler command — never came back (review round 3, T3: the master can die after the qdel ran); anything
     else — a bound that ran out included — may have run."""
-    run = getattr(facility, "over_open_master", None)
+    run = ssh_of(facility).over_open_master
     rides = SSH_RIDES.get()
     if run is None or not isinstance(rides, list):
         return None
@@ -1756,7 +1759,7 @@ def ensure_catch_up(app: AppCtx) -> CatchUp | None:
     if not app.batch_autoloop or eid is None:
         return None
     fac = facility_key(app)
-    if not _has_login_shape(app):
+    if not facility_caps(app).can_meter_scheduler:
         # a facility endpoint (MEP) has no free login channel: its every read rides a billed block, and a catch-up
         # never spends one. Skipped (a later step may read on the first billed block's own reading).
         batch.journal({"event": "meter.catch_up", "facility": fac, "outcome": "skipped: a facility endpoint has no "
@@ -2278,7 +2281,7 @@ def _releasable(app: AppCtx) -> set[str]:
     live block — its job, or the pilot a probe named while it starts. Never one that has ended, nor a facility
     endpoint's (hpc-bridge has no cancel channel there)."""
     rt = app.shapes.get("compute")
-    if rt is None or not rt.spend_confirmed or not _has_login_shape(app):
+    if rt is None or not rt.spend_confirmed or not facility_caps(app).can_cancel_blocks:
         return set()
     if rt.block.job:
         return {_base(rt.block.job)} if rt.reap.why is None else set()
@@ -2443,7 +2446,7 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
             if row is None or not row.get("native_id"):
                 raise JobRefusal(f"depends_on: {d} is not a submitted job in the ledger")
             depends.append(str(row["native_id"]).split(".")[0])
-    shape = resources.shape_of(getattr(app.facility, "partitions", None), part)
+    shape = resources.shape_of(facility_meta(app).partitions, part)
     n = int(nodes or 1)
     # the GPUs asked; none asked: the route's default for this partition (Delta's personal route asks 1 on a GPU
     # partition, which refuses a job that asks none; gpus=0 asks none — review round 2 of the Delta shapes)
@@ -2535,7 +2538,7 @@ def facility_directives(app: AppCtx, sched: str) -> list[str]:
     the terms anyway: an SSH entry's lines that would are dropped at read (`CatalogEntry._no_terms_in_extra`), and
     details= that would are refused (`binding._directive_details`)."""
     prefix = "#PBS" if sched == "pbs" else "#SBATCH"
-    opts = getattr(getattr(app.facility, "profile", None), "scheduler_options", None) or ""
+    opts = facility_ssh(app).scheduler_options or ""
     return [ln.strip() for ln in str(opts).splitlines() if ln.strip().startswith(prefix + " ")]
 
 
@@ -3128,7 +3131,7 @@ async def _fill_squeue_only(app: AppCtx, view: meter.SchedView, skip: set[str]) 
         reqs = await _read_requests(app, bases)
     except Exception:  # noqa: BLE001 - the partition's weights stand in
         reqs = {}
-    parts = getattr(app.facility, "partitions", None)
+    parts = facility_meta(app).partitions
     for b in bases:
         r = reqs.get(b)
         if r is not None:
@@ -3488,7 +3491,7 @@ async def submit_job(app: AppCtx, *, command: Any = None, session_id: str = "def
                      gpus: Any = None, whole_node: Any = None, walltime: Any = None, array: Any = None,
                      depends_on: Any = None, adopt: Any = None, envelope: Any = None, confirm_spend: bool = False,
                      exclude_jobs: Any = None, env: Any = None, agent_id: str = "") -> JobStatus:
-    if not _has_login_shape(app):
+    if not facility_caps(app).supports_direct_jobs:
         return _refused("Jobs mode is SSH-only: a facility multi-user endpoint has no free status or cancel channel "
                         "for a scheduler job, so hpc-bridge could neither meter nor cancel it. Here, many tasks run "
                         "with run_batch on the confirmed block, or in a drain-only campaign (open_campaign). "
@@ -3555,7 +3558,7 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
                        exclude_jobs: Any, agent_id: str = "") -> JobStatus:
     """submit_job, its job checked (and its env resolved): the envelope it goes under, and its admission. `agent_id`
     (swarm phase 2): the caller — this session's envelope admits its job only when the agent's own yes covers it."""
-    if getattr(app.facility, "account_required", False) and not spec.account:
+    if facility_meta(app).account_required and not spec.account:
         return JobStatus(phase="needs_account", reason="account",
                          notice="The facility charges every job to an allocation account and none is set: pass "
                                 "account=… (a LOGIN NAME is not an account). Nothing was submitted.")
@@ -4017,7 +4020,8 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
             f"{_bills_note(einfo, inside=_holds_block(app, e), reserved=_metered_blocks(app, e))}."
             + ("" if einfo.owned else " Another session approved it: admitting more needs the user's yes again.")
             + _unledgered_note(einfo))
-    if not t.ok and (e.get("metered_at") or _has_login_shape(app)):   # (a facility endpoint's is never read)
+    # (a facility endpoint's is never read)
+    if not t.ok and (e.get("metered_at") or facility_caps(app).can_meter_scheduler):
         # its metered_at: the last reading that worked (a failed one never writes it)
         note += (f" (Not read just now: {t.error}; this is the ledger's last view, "
                  f"{_last_read(e.get('metered_at'), _now())}.)")
@@ -4392,7 +4396,7 @@ def _admitted_block_words(app: AppCtx, rows: list[dict[str, Any]]) -> str | None
     job = f" (job {r['native_id']})" if r.get("native_id") else " (its job not known yet)"
     state = ("is still running and billing" if rt.block.since is not None
              else "is still starting, and bills while the scheduler runs it")
-    how = ("stop_endpoint releases it" if _has_login_shape(app)
+    how = ("stop_endpoint releases it" if facility_caps(app).can_cancel_blocks
            else "it ends when it idles out or reaches its walltime (hpc-bridge has no cancel channel there)")
     return f"the session's compute block it admitted{job} {state} — {how}"
 
@@ -4628,7 +4632,7 @@ def _submits(sub: Submission | None) -> bool:
 def gate_envelope(app: AppCtx, sub: Submission | None) -> dict[str, Any] | None:
     """The envelope a recognised hand sbatch / qsub must ask about (D2 (c)): this session's admitting envelope on this
     SSH facility. None: no gate (no envelope here, or the command submits no batch job — #176's advisory stands)."""
-    if not _submits(sub) or not _has_login_shape(app):
+    if not _submits(sub) or not facility_caps(app).supports_direct_jobs:
         return None
     try:
         envs = [e for e in _ledger(app).envelopes(facility=facility_key(app), states=ENVELOPE_ADMITTING)
@@ -4874,7 +4878,7 @@ def _worst(app: AppCtx, r: _Request, rate: float, *, horizon_s: float = 0.0) -> 
     """(a request's worst case — every task, at `rate`, for its walltime and the charge allowance past it, never below
     the queue's minimum charge (review B4; resources.billed_hours); one with no walltime (UNLIMITED, a PBS job without
     one) for `horizon_s` and the allowance —, that minimum)."""
-    shape = resources.shape_of(getattr(app.facility, "partitions", None), r.partition)
+    shape = resources.shape_of(facility_meta(app).partitions, r.partition)
     min_h = shape.min_charge_h if shape is not None else None
     wall = r.walltime_s if r.walltime_s > 0 else horizon_s
     return r.tasks * rate * resources.billed_hours(wall, min_h), min_h
@@ -5333,7 +5337,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     confirmation is admitted again. None: no envelope here (the 0.1.18 floor alone), or it fits."""
     from . import warmth
 
-    if shape != "compute" or not _has_login_shape(app):
+    if shape != "compute" or not facility_caps(app).can_meter_scheduler:
         return None
     rt = app.shapes.get(shape)
     named = partition is not None or account is not None or bool(sizing) or walltime is not None
@@ -5474,7 +5478,7 @@ def _cheaper_blocks(app: AppCtx, e: dict[str, Any], uec: dict[str, Any], p: _Pri
         tries.append(("for a slice of fewer cores", {resources.CORES: 1}))
     allowed = json.loads(e.get("partitions") or "[]")
     here = uec.get("partition")
-    for part in getattr(app.facility, "partitions", None) or []:
+    for part in facility_meta(app).partitions:
         if part.kind == "per_core" and (not allowed or part.name in allowed) and (
                 size.whole_node is not False or part.name != here):
             tries.append((f"for a slice on per-core partition {part.name!r}",   # with its own default memory
