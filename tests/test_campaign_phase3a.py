@@ -885,7 +885,8 @@ def test_open_campaign_is_the_eighteenth_tool_and_says_what_it_binds():
     from hpc_bridge import server
 
     tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
-    assert "open_campaign" in tools and len(tools) == 21, sorted(tools)   # swarm phase 3 adds assign_node; report_issue
+    assert "open_campaign" in tools and len(tools) == 20, sorted(tools)   # swarm phase 3 adds assign_node; report_issue;
+    # consolidation Stage 3 took the endpoint handoff's tool away
     doc = tools["open_campaign"].description or ""
     for word in ("confirm_spend", "init_blocks", "max_blocks", "task_walltime_s", "deadline", "campaign_id"):
         assert word in doc, word

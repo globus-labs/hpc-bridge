@@ -13,7 +13,7 @@
 #   - a demo folder OUTSIDE the repo (~/hpcb-batch-demo), so the repo's own .claude/settings.local.json (which disables
 #     the dev server) does not apply to the session;
 #   - the demo's OWN hpc-bridge state, <demo folder>/state (HPC_BRIDGE_STATE_DIR: the facility cache, the login-node
-#     pins, the batch ledger, sent checks, handoffs, SSH sockets), so `fake` really is a new facility and your
+#     pins, the batch ledger, sent checks, SSH sockets), so `fake` really is a new facility and your
 #     ~/.hpc-bridge is never touched. Your Globus login (~/.globus_compute) is shared, so no new login is asked for.
 #
 # Nothing here is billed: the cluster is local. The endpoint hpc-bridge stands up registers with Globus Compute under
@@ -110,11 +110,7 @@ envelope is open.) I approve. Then show me the adopted job in the envelope's sta
 ## 6. Stop (it asks about running jobs)
 Stop the endpoint. When it asks about the jobs still running, choose cancel.
 
-## 7. Optional: the endpoint handoff (export_handoff)
-Export a handoff for partition `main`, 1 node, max_blocks 1, expiring in 2 hours. Show me the terms first; I approve.
-Then show me the record's release section.
-
-## 8. Clean up
+## 7. Clean up
 Tear down the endpoint.
 EOF
 mkdir -p "$STATE"

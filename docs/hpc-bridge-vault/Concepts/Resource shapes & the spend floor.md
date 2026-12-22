@@ -58,8 +58,7 @@ parsl's launcher `srun` refused at once (`SLURM_CPUS_PER_TASK=9 != SLURM_TRES_PE
 5 s while its terms said 8 cores. Now, wherever an ENFORCED share is known (MaxMemPerCPU — DefMemPerCPU alone adds no CPUs and never raises, round 2), the block ASKS for
 ceil(memory / share) cores, its terms say so ("15.5 GB needs 9 cores' memory share on partition 'shared' (1896 MB each):
 9 cores are billed, and the block asks for 9, not 8") and its cost counts them — on every path that sends a block
-(`ensure_endpoint_up`, a batch's derived block, a Jobs-mode job, N nodes, a facility endpoint's template; an exported
-handoff that crosses is refused). hpc-bridge's own default proposal never exceeds the share (it said "15 GB" for
+(`ensure_endpoint_up`, a batch's derived block, a Jobs-mode job, N nodes, a facility endpoint's template). hpc-bridge's own default proposal never exceeds the share (it said "15 GB" for
 8 × 1896 MB; now 14.8 GB). Where the partition is known to enforce none (Anvil's `gpu`), nothing is added; where it is not known, nothing is
 guessed: the terms say the scheduler may give — and bill — more cores than asked. Rule and paths: [[resources]], "The per-core memory share".
 

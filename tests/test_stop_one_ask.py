@@ -24,7 +24,7 @@ from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _with_rows, world  # noqa: F401 - `world` is the fixture
 from tests.test_restart_block_record import EID, _session_1, _Slurm
 from tests.test_server import _none
-from tests.test_stop_kinds import JID, _a_handoff, _a_job, _a_swarm, _an_envelope, _login, _swarm_ends, _worded
+from tests.test_stop_kinds import JID, _a_job, _a_swarm, _an_envelope, _login, _swarm_ends, _worded
 
 _BASH = shutil.which("bash")
 pytestmark = pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -91,12 +91,12 @@ async def test_red_a_literal_agent_ends_a_stop_with_every_kind_in_two_calls(worl
     """One question, then the call that acts — never one call per kind (the onion's four questions)."""
     app = world.app
     cid, jid, _native = await _campaign_and_job(world)
-    sid, hid = _a_swarm(app, CAMP_EID), _a_handoff(CAMP_EID)
+    sid = _a_swarm(app, CAMP_EID)
     _swarm_ends(monkeypatch)
     sent, last = await _worded(lambda **kw: server._stop_endpoint(app, **kw, agent=Agent(id="coord")))
-    assert sent == [{}, {"jobs": "keep", "handoffs": "keep", "campaigns": "keep", "swarms": "keep"}], sent
+    assert sent == [{}, {"jobs": "keep", "campaigns": "keep", "swarms": "keep"}], sent
     assert last.status == "draining", last
-    assert [j.job_id for j in last.jobs] == [jid] and [h.handoff_id for h in last.handoffs] == [hid], last
+    assert [j.job_id for j in last.jobs] == [jid], last
     assert [s.swarm_id for s in last.swarms] == [sid] and cid in last.notice, last
 
 

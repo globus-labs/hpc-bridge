@@ -164,8 +164,6 @@ instead.
   job asks for a new budget.
 - **Batches:** a stop is refused while a batch's rows are running on the block. Ask the agent to abort the batch, or
   let its rows finish, then stop.
-- **Handoffs:** while an endpoint handoff you exported is unexpired, a stop on an endpoint hpc-bridge set up asks
-  whether to keep the consumer's pool running or cancel it too; on a facility-run endpoint it names the handoff.
 
 A stop is refused while a command of yours is still running on the block, because releasing the block
 would not end it: the endpoint would start another block to finish it. Interrupting a long command

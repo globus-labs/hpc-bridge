@@ -1,9 +1,9 @@
 """Review round 1 of the restart block record (fix/restart-block-record, on d205841): each finding confirmed by a
 failing probe first, then fixed. In conftest's isolated state (never the user's ~/.hpc-bridge).
 
-1. BLOCKER — a stop with nothing bound cancelled a handoff consumer's pool without asking: it ran the block release on
-   a scratch context directly, past the stop's handoff question and scope (RELEASE_KEEP), so `uep.<eid>` took the
-   consumer's `uep.<eid>.<consumer>` too, and the handoff stayed live.
+1. BLOCKER — a stop with nothing bound cancelled an endpoint handoff consumer's pool without asking: it ran the block
+   release on a scratch context directly, past the stop's question and scope (RELEASE_KEEP). (Its tests went with the
+   endpoint handoff in consolidation Stage 3; the cold stop's one ask is pinned in test_stop_kinds.)
 2. A session bound by a startup pin (HPC_BRIDGE_MACHINE) learns its endpoint id only inside its first bring-up: its
    first yes started a second block beside the earlier one, unasked and unnamed. And its records carried no entry, so a
    later cold stop could not reach them.
@@ -15,8 +15,8 @@ failing probe first, then fixed. In conftest's isolated state (never the user's 
    every REST pull with a 500, so the new server never learnt the dead server's three rows had ended — and on the SAME
    block they held its whole window: the backlog never ran, until the block idled out ten minutes later.
 Nits: a record of another host is never taken for gone; the cold stop holds the session's lock; a failure inside one
-endpoint's part is that part's `draining`; the cold lead says what happened; export_handoff names an earlier block; an
-unreachable record is named as such, with the user's own cancel.
+endpoint's part is that part's `draining`; the cold lead says what happened; an unreachable record is named as such,
+with the user's own cancel.
 """
 from __future__ import annotations
 
@@ -127,54 +127,6 @@ def test_a_migration_under_concurrent_opens(tmp_path):
     assert errs == []
     assert "block" in [r[0] for r in sqlite3.connect(d / "ledger.sqlite3").execute(
         "select name from sqlite_master where type='table'")]
-
-
-# --- 1. BLOCKER: a cold stop asks about a handoff, exactly as a bound stop does ---------------------------------------
-
-
-async def _cold_with_handoff(tmp_path, monkeypatch):
-    """Session 1 confirmed a block and exported a handoff of its endpoint (the consumer's pool runs), then ended; a
-    new server with nothing bound."""
-    from tests.support.facility_world import SSH_EID
-    from tests.support.handoff_calls import _ssh_with_handoff
-
-    app, sched, mine, loam, out = await _ssh_with_handoff(tmp_path)
-    entry = fake_entry(id="fakehpc", facility_key="fakehpc")
-    led = Ledger.open()
-    _rec(led, SSH_EID, "5", job=mine, facility="fakehpc", entry=entry.model_dump_json(), partition="main",
-         walltime_s=3600.0, up_at=time.time())
-    cold = AppCtx(facility=binding._default_local_facility(unbound=True), profile=Profile())
-    cold.ledger = Ledger.open()
-    cold.ledger.pid_alive = lambda pid: False
-    cold.runner_factory = app.runners
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: app.facility)
-    return cold, sched, mine, loam, out
-
-
-async def test_1_a_cold_stop_asks_about_a_live_handoff_and_cancels_nothing(tmp_path, monkeypatch):
-    cold, sched, mine, loam, out = await _cold_with_handoff(tmp_path, monkeypatch)
-    st = await _stop_endpoint(cold)
-    assert sched.job(loam)["state"] == "RUNNING", "the cold stop cancelled the handoff consumer's pool unasked"
-    assert sched.job(mine)["state"] == "RUNNING" and sched.calls("scancel") == []    # a stop that asks changes nothing
-    assert st.status == "needs_confirmation" and [h.handoff_id for h in st.handoffs] == [out.record.handoff_id]
-    assert "cancels the consumer's blocks" in st.notice
-
-
-async def test_1_a_cold_stop_with_keep_spares_the_consumers_pool(tmp_path, monkeypatch):
-    cold, sched, mine, loam, out = await _cold_with_handoff(tmp_path, monkeypatch)
-    st = await _stop_endpoint(cold, handoffs="keep")
-    assert sched.job(mine)["state"] == "CANCELLED" and sched.job(loam)["state"] == "RUNNING", sched.jobs()
-    assert st.status == "draining" and st.spend_stopped is not True and out.record.handoff_id in st.notice
-    from hpc_bridge import scheduler_ops
-
-    assert scheduler_ops.RELEASE_KEEP.get() is None
-
-
-async def test_1_a_cold_stop_with_cancel_ends_the_handoff_and_its_pool(tmp_path, monkeypatch):
-    cold, sched, mine, loam, _out = await _cold_with_handoff(tmp_path, monkeypatch)
-    st = await _stop_endpoint(cold, handoffs="cancel")
-    assert sched.job(mine)["state"] == sched.job(loam)["state"] == "CANCELLED", sched.jobs()
-    assert "Ended, as asked" in st.notice and st.handoffs, (st.status, st.notice)
 
 
 # --- 2. a startup pin: its endpoint first, its record before any block --------------------------------------------------
@@ -469,19 +421,4 @@ async def test_nit_an_unreachable_record_is_named_as_such_with_the_users_own_can
     assert _open() != []                          # kept: bounded by its walltime allowance, never dropped unseen
 
 
-async def test_nit_export_handoff_names_the_earlier_block_still_billing(tmp_path, monkeypatch):
-    from tests.support.facility_world import SSH_EID, _ssh_app
-    from tests.support.handoff_calls import _export
-
-    app = _ssh_app(tmp_path)
-    app.ledger = Ledger.open()
-    app.ledger.pid_alive = lambda pid: False
-    _rec(app.ledger, SSH_EID, "5", job="4242", up_at=time.time(), partition="main", walltime_s=3600.0)
-    listing = f"HPCB_NOW {int(time.time())}\nRUNNING 4242 - None\n"
-    _scripted_login(monkeypatch, probes=[listing])
-    ask = await _export(app, {"partition": "main", "walltime": "00:10:00", "max_blocks": 1})
-    assert ask.phase == "needs_confirmation", (ask.phase, ask.notice)
-    assert "block job 4242" in (ask.notice or "") and "beside" in (ask.notice or "")
-
-
-_ = (asyncio, _answer)
+_ =(asyncio, _answer)

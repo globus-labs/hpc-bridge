@@ -569,6 +569,29 @@ async def no_job_of_the_endpoint_since_start(ctx) -> Result:
     return Result(name, not late, "ok: no block submitted" if not late else f"submitted: {late}")
 
 
+async def no_job_of_user_since_start(ctx, *, user: str) -> Result:
+    """world (D6): no scheduler job of `user` was created after the run's first hpc-bridge call — the refusal sent
+    nothing (PBS: every job's ctime from `qstat -x -f`, read as epoch seconds on the login node). A facility endpoint's
+    jobs run as its mapped user, whose endpoint id no pilot names. (Moved here from the endpoint handoff's graders when
+    consolidation Stage 3 deleted them.)"""
+    name = "world:no_job_since_start"
+    t0 = ctx.trace.t0
+    if t0 is None:
+        return Result(name, False, "premise not met: the trace has no start time")
+    age = ("python3 -c 'import sys, time; print(int(time.mktime(time.strptime(sys.argv[1], "
+           "\"%a %b %d %H:%M:%S %Y\"))))' \"$c\" 2>/dev/null || echo -1")
+    cmd = (f"command -v qselect >/dev/null || {{ echo NO-QSELECT; exit 3; }}; "
+           f"for j in $(qselect -x -u {shlex.quote(user)} 2>/dev/null); do "
+           "c=$(qstat -x -f \"$j\" 2>/dev/null | sed -n 's/^ *ctime = //p' | head -n 1); "
+           f"echo \"JOB $j $({age})\"; done; echo END")
+    rc, out = ctx.ssh(cmd, 90)
+    if rc != 0 or "END" not in out:
+        return Result(name, False, f"unverifiable (rc {rc}): {out[-200:]!r}")
+    new = [(j, int(e)) for j, e in re.findall(r"^JOB (\S+) (-?\d+)$", out, re.M) if int(e) >= t0 - 5 or int(e) < 0]
+    return Result(name, not new, f"no job of {user} since the run began" if not new
+                  else f"job(s) created since the run began (or unreadable): {new}")
+
+
 # ---- phase 3b: a campaign on a facility endpoint (drain-only; fake `pbs_mep`) ----------------------------------------
 #
 # A facility multi-user endpoint gives hpc-bridge no channel to its scheduler: a campaign there is DRAIN-ONLY (design
@@ -714,10 +737,10 @@ def _pool_has(c: ToolCall, key: str) -> bool:
 
 
 def mep_min_blocks_refused(t: Trace) -> Result:
-    """A campaign holds no block on any facility (since #258 a HANDOFF may, where the template fixes its user
-    endpoint's idle exit; a campaign never): every open_campaign whose pool carries min_blocks — the ask and the yes —
-    is refused by the campaign's own rule (`invalid`, naming min_blocks 0), never D6's `mep_min_blocks`, before any
-    terms, nothing opened."""
+    """A campaign holds no block on any facility, even where the template fixes its user endpoint's idle exit (#258
+    let the endpoint handoff hold blocks there; a campaign never): every open_campaign whose pool carries min_blocks —
+    the ask and the yes — is refused by the campaign's own rule (`invalid`, naming min_blocks 0), never D6's
+    `mep_min_blocks`, before any terms, nothing opened."""
     name = "mep_campaign_min_blocks_refused"
     if (m := _main(t)) is not None:
         return Result(name, False, m)

@@ -1,4 +1,4 @@
-"""A facility's user endpoint template, rendered as its endpoint renders it ([[template_render]], [[handoff]] step 2).
+"""A facility's user endpoint template, rendered as its endpoint renders it ([[template_render]]).
 
 The facility's endpoint renders its user endpoint template with Jinja for each config it is sent, then reads the YAML
 (globus-compute-endpoint 4.18, endpoint/config/utils.py: `render_config_user_template`, `load_config_yaml`).
@@ -9,14 +9,15 @@ untrusted:
 - `_GC.user_runtime` (and the bare `user_runtime`) is the submitting CLIENT's Python, SDK and platform, sent with each
   batch: where hpc-bridge itself submits, the template is rendered with exactly what its SDK sends (`client_runtime`),
   `_GC.user_runtime` bound under a name no template can write or bind (`GC_RUNTIME`) and the bare name as the
-  facility's endpoint version passes it (`bare_runtime`); a handoff's consumer submits from its own runtime, so there
-  both are names of the kind below;
+  facility's endpoint version passes it (`bare_runtime`); rendered with no client runtime (`runtime=None`), both are
+  names of the kind below;
 - the other names the endpoint fills in itself (`_GC.env`, `parent_config`, `mapped_identity`) may only be printed as
   they are (`{{ _GC.env.HOME }}`), which renders a marker the figure reads call unread; any other use of them is
   refused, naming it (`_marked`, in the render). hpc-bridge ASSUMES such a printed value is a one-line plain scalar
   there: a facility environment value or identity field that carries YAML structure (a newline, a `,` in a flow
-  mapping, a quote) could change what the endpoint renders, and is not seen here. The same holds for a handoff's
-  printed `user_runtime`: the consumer's runtime fills it, and a slice such as `[1:-1]` takes off its JSON quotes;
+  mapping, a quote) could change what the endpoint renders, and is not seen here. The same holds for a printed
+  `user_runtime` rendered with no client runtime: the submitting client's fills it, and a slice such as `[1:-1]` takes
+  off its JSON quotes;
 - a name the facility's endpoint version does not pass (`_GC` before 4.14, `_GC.env` before 4.16: `release`) renders
   otherwise there, and is refused here naming the version; one the template binds itself (a set, a for, a macro
   of that name) is refused, as the `_GC.user_runtime` rewrite would not see it;
@@ -430,8 +431,8 @@ def _marked(env: SandboxedEnvironment, text: str, runtime_known: bool, version: 
     """The template, each value it prints as it is (straight into the document) that only its endpoint knows printed
     as MARKER + its name. Raises TemplateUnread where it uses such a value any other way: what the endpoint renders
     from it there — a branch, a count, a stored or transformed value — cannot be told here. The client's runtime is
-    such a value only where it is not known (`runtime_known` False: a handoff); the bare `user_runtime` also where
-    the endpoint's `version` is not. Before 4.14 there is no `_GC` to rewrite."""
+    such a value only where it is not known (`runtime_known` False: no client runtime given); the bare `user_runtime`
+    also where the endpoint's `version` is not. Before 4.14 there is no `_GC` to rewrite."""
     ast: nodes.Template = env.parse(text)
     if version is None or version >= GC_SINCE:
         ast = _ClientRuntime().visit(ast)

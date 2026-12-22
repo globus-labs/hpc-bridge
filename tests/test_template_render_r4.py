@@ -9,7 +9,8 @@ SF2. A REPL block's terms count the memory, node count and walltime the template
     writes its own `--nodes`, `--time` and `--ntasks-per-node` BEFORE them, and its `--mem` only where mem_per_node is
     set (parsl/providers/slurm/template.py, slurm.py) — so the template's line stands.
 N1, N3–N6. The wrapper's `warn`; the memory-cores words; account_first only where the account is the name missing;
-    "may take"; the handoff fallback's words.
+    "may take"; the words for a key the template needs (the endpoint handoff's refusal, deleted in consolidation Stage
+    3: the cause, as template_render says it, stays pinned).
 """
 from __future__ import annotations
 
@@ -274,7 +275,7 @@ async def _account_first_terms(monkeypatch) -> Any:
     return res.block
 
 
-# ---- N5 / N6. the handoff refusals' words ----------------------------------------------------------------------------
+# ---- N5 / N6. the words of a template that cannot be read for a config -----------------------------------------------
 
 def test_n5_a_directive_parsl_writes_after_the_templates_lines_may_take_over_the_configs():
     """Red on d834f1b: "sbatch takes `--account` over the config's own" — parsl writes its own `--account`,
@@ -291,9 +292,9 @@ def test_n5_a_directive_parsl_writes_after_the_templates_lines_may_take_over_the
     assert "cores or tasks" in ntasks.notice, ntasks.notice
 
 
-def test_n6_a_key_the_template_needs_is_refused_with_one_cause_and_the_way_on():
+def test_n6_a_key_the_template_needs_is_named_as_one_cause():
     """Red on d834f1b: "… for this config — 'qos' is undefined — its endpoint would refuse this config the same way —
-    so …": three dashes, the cause in jinja's words, the way on hedged ("Where that names a key …")."""
+    so …": three dashes, the cause in jinja's words."""
     r = _refusal(P + "    max_blocks: 1\n    queue: {{ qos }}\n", scheduler="slurm")
-    assert r.reason == "template_unknown" and "`qos`" in r.notice and "Send `qos`" in r.notice, r.notice
+    assert r.reason == "template_unknown" and "`qos`" in r.notice, r.notice
     assert "same way" not in r.notice and "is undefined" not in r.notice and r.notice.count("—") <= 1, r.notice

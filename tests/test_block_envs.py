@@ -1,6 +1,7 @@
 """Block environments (PR 3; vault `Planned/Block environments.md`, module `Modules/envs.md`): point work at a software
 environment — one that exists on the facility (`activate`: a shell line) or one built from a requirements list
-(`requirements`) — for interactive commands, batch rows, Jobs-mode jobs and handoffs. Written failing first (a strict
+(`requirements`) — for interactive commands, batch rows and Jobs-mode jobs (and the endpoint handoff, until consolidation
+Stage 3 deleted it). Written failing first (a strict
 xfail module at stage A, 2026-11-05); green with the build.
 
 Where a built env is built, and how it is used (the user's decisions 1-3, 2026-11-04, and the checkpoint's rulings,
@@ -17,8 +18,8 @@ Where a built env is built, and how it is used (the user's decisions 1-3, 2026-1
 
 The surface these tests are written against (the checkpoint fixed it):
 
-- `env` on ensure_endpoint_up, run_batch, submit_job and export_handoff (server `_ensure_endpoint_up(…, env=)`,
-  `_run_batch(…, env=)`, `_submit_job(…, env=)`, `_export_handoff(…, env=)`): `{"activate": "<shell line>"}` |
+- `env` on ensure_endpoint_up, run_batch and submit_job (server `_ensure_endpoint_up(…, env=)`,
+  `_run_batch(…, env=)`, `_submit_job(…, env=)`): `{"activate": "<shell line>"}` |
   `{"requirements": "<requirements.txt text>", "python": "3.11"?, "root": "<dir>"?}`, either with `name` (a label) |
   `{}` (no env) | omitted (keep the session's). The session's env holds for both shapes of the session's user commands
   (never hpc-bridge's internal ones), as a partition does; run_batch's and submit_job's own env is that batch's or job's.
@@ -26,7 +27,7 @@ The surface these tests are written against (the checkpoint fixed it):
   ready|building|failed|unchecked, task_id, cached, lock_sha256, size_mb, new_block, billed, index_lines, warning,
   error} on `EndpointStatus.env`, `BlockTerms.env`, `BatchStatus.env`, `JobInfo.env`, `JobTerms.env`;
   `LedgerEntry.env` (a label); `ShellOutcome.phase` gains `env_building` (nothing ran: the env is being built or
-  rebuilt on the login node); handoff: `HandoffRecord.env`, `HandoffValidation.env_ok`.
+  rebuilt on the login node).
 - `hpc_bridge.envs`: `parse(value) -> EnvSpec | None` (EnvRefusal by name), `EnvSpec(kind, activate, requirements,
   python, root, name)`, `normalize_requirements`, `index_lines`, `default_python()` (the client's major.minor),
   `env_key(spec)` (16 hex: sha256 of "hpcb-env-v1", the Python and the normalized text; the directory on the facility
@@ -39,8 +40,8 @@ The surface these tests are written against (the checkpoint fixed it):
 - `session_shell.wrap(…, env_sh=)`, `row_engine.task_script(…, env_sh=)`: the activation, after the session's own env and
   before the row's slot env; the session never persists what the activation changed. `Ledger.add_batch(…, env=)`.
 
-The world: the facility is this machine's bash (the handoff tests' block: a scheduler's env, HOME in tmp), with a `uv`
-stub first on PATH that makes a venv the real interpreter runs as one (`pyvenv.cfg` home) and "installs" a
+The world: the facility is this machine's bash (tests/support/facility_world's block: a scheduler's env, HOME in tmp),
+with a `uv` stub first on PATH that makes a venv the real interpreter runs as one (`pyvenv.cfg` home) and "installs" a
 requirement as a package dir with its dist-info RECORD; `nosuchpkg` fails as uv's resolver does. Login and compute run
 on the same machine and are told apart by the runner that sent each command (its config's `compute`; a build's runner
 carries `BUILD_UEC_KEY`); a compute node of another architecture is a fake `uname` on that shape's PATH.
@@ -64,7 +65,6 @@ from hpc_bridge import row_engine, server
 from tests.support.facility_world import (
     FAKE_SCHEMA,
     FAKE_TEMPLATE,
-    LOAM_UEC,
     SSH_EID,
     _Block,
     _Out,
@@ -1127,36 +1127,6 @@ async def test_mep_a_built_env_is_refused_by_name_and_changes_nothing(tmp_path, 
     assert out.phase == "refused" and "facility endpoint" in (out.reason or out.notice or ""), out
 
 
-# ---- 9. the handoff --------------------------------------------------------------------------------------------------
-
-async def test_a_handoff_on_ssh_carries_the_env_it_was_validated_with(tmp_path):
-    from tests.support.handoff_calls import _yes
-
-    app = await _ssh(tmp_path)
-    e = (await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})).env
-    _ask, out = await _yes(app, {"partition": "main", "walltime": "00:10:00", "max_blocks": 1},
-                           env={"requirements": REQS})
-    rec = out.record
-    assert out.phase == "exported" and rec.env is not None, out
-    assert (rec.env.key, rec.env.path, rec.env.how) == (e.key, e.path, "login") and rec.validation.env_ok is True
-    assert "requirements" not in rec.user_endpoint_config      # a user env: the consumer activates it, never the worker
-    assert rec.env.bin == f"{e.path}/bin"
-
-
-async def test_a_handoff_on_a_facility_endpoint_carries_an_existing_env_for_the_consumer(tmp_path, monkeypatch):
-    from tests.support.handoff_calls import _yes
-
-    app = await _mep(tmp_path, monkeypatch, template=FAKE_TEMPLATE, schema=FAKE_SCHEMA, confirm=False)
-    line = "export HPCB_TAG=consumer"
-    _ask, out = await _yes(app, dict(LOAM_UEC), env={"activate": line})
-    assert out.phase == "exported", out
-    rec = out.record
-    assert (rec.env.how, rec.env.activate) == ("activate", line) and rec.validation.env_ok is True, rec.env
-    assert "worker_init" not in rec.user_endpoint_config and "requirements" not in rec.user_endpoint_config
-    refused = await server._export_handoff(app, user_endpoint_config=dict(LOAM_UEC), env={"requirements": REQS})
-    assert refused.phase == "refused" and "facility endpoint" in (refused.notice or ""), refused
-
-
 # ---- 10. the ledger and the tools -------------------------------------------------------------------------------------
 
 def test_the_ledger_records_each_batchs_env(tmp_path):
@@ -1176,10 +1146,10 @@ def test_the_ledger_records_each_batchs_env(tmp_path):
     assert led.batch("batch-000000000002")["env"] is None
 
 
-def test_the_four_tools_take_env():
+def test_the_three_tools_take_env():
     import inspect
 
-    for tool in (server.ensure_endpoint_up, server.run_batch, server.submit_job, server.export_handoff):
+    for tool in (server.ensure_endpoint_up, server.run_batch, server.submit_job):
         fn = getattr(tool, "fn", tool)
         assert "env" in inspect.signature(fn).parameters, fn.__name__
         assert "env" in (fn.__doc__ or ""), fn.__name__

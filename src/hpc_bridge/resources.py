@@ -521,10 +521,8 @@ def _whole(nodes: int, shape: PartitionShape | None, gpus: int | None, **kw: Any
 
 
 def effective(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: Channel, takes: bool | None = True,
-              profile_cpus: int | None = None, scheduler: str | None = "slurm", propose: bool = True) -> Size:
-    """What the block `uec` asks for gets, with what is known of its partition (`shape`) — never less than it bills
-    (`propose` False: a config sent as it is, an export_handoff's, which no wire mapping gives D3's proposed slice — on
-    a per-core partition with nothing asked it is parsl's default block):
+              profile_cpus: int | None = None, scheduler: str | None = "slurm") -> Size:
+    """What the block `uec` asks for gets, with what is known of its partition (`shape`) — never less than it bills:
     - whole nodes when asked (`exclusive` True), when the partition hands out only whole nodes, or when the facility's
       own scheduler_options ask for them (`--exclusive`, `--mem=0`, `--core-spec`, `place=excl`);
     - a slice only on all the evidence (review round 2): a partition known to hand out slices (`per_core`), and —
@@ -542,8 +540,7 @@ def effective(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: 
     A node count or a walltime the facility's own scheduler_options set (`options_size`) stands over the config's
     (parsl writes its own lines before them): the most nodes are counted, and the walltime is carried
     (`Size.walltime_s`) for the terms to count the longer."""
-    size = _sized(uec, shape, channel=channel, takes=takes, profile_cpus=profile_cpus, scheduler=scheduler,
-                  propose=propose)
+    size = _sized(uec, shape, channel=channel, takes=takes, profile_cpus=profile_cpus, scheduler=scheduler)
     opts = options_size(uec.get("scheduler_options"))
     if channel == "other" or ((opts.nodes or 0) <= size.nodes and opts.walltime_s is None):
         return size
@@ -551,7 +548,7 @@ def effective(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: 
 
 
 def _sized(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: Channel, takes: bool | None,
-           profile_cpus: int | None, scheduler: str | None, propose: bool) -> Size:
+           profile_cpus: int | None, scheduler: str | None) -> Size:
     """`effective`'s size of one node's worth, and its node count as the config sends it."""
     nodes = _int(uec.get(NODES)) or 1
     cores, mem = _int(uec.get(CORES)), _mem(uec.get(MEM))
@@ -587,7 +584,7 @@ def _sized(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: Cha
         # facility's wire raises them (facility/mep.py `dispatch_uec`: the same `cores_for_memory`)
         return _cover(out, shape) if cores else out
     asked = cores is not None or mem is not None or whole is False
-    if asked or (per_core and takes is True and propose):
+    if asked or (per_core and takes is True):
         proposed = cores is None and per_core and takes is True
         if proposed:
             cores = default_slice_cores(shape, nodes)
@@ -782,7 +779,7 @@ def slurm_wire(uec: Mapping[str, Any], size: Size) -> dict[str, Any]:
     return out
 
 
-# A whole-node PBS request — a job's, a swarm's, a block's, an SSH handoff's — asks this placement: each chunk on a host
+# A whole-node PBS request — a job's, a swarm's, a block's — asks this placement: each chunk on a host
 # of its own (scatter), no other job on it (excl). PBS counts a node's CPUs as it sees them: Polaris's 64 (32 cores × 2
 # threads), Crux's 256 for 128 cores. So a chunk of the catalog's cores is part of a node to it, and `place=excl` alone
 # — or the queue's default placement — packs several chunks on one host: a 10-node job on Polaris's debug-scaling ran
@@ -975,7 +972,7 @@ def node_hours(shape: PartitionShape | None, scheduler: str) -> bool:
 
 
 def rate_of(size: Size, shape: PartitionShape | None, scheduler: str) -> tuple[float, str, str] | None:
-    """THE rate rule — a job's task, a pool's block and a handoff's block are each costed by it, and the meter counts
+    """THE rate rule — a job's task and a pool's block are each costed by it, and the meter counts
     by it (jobs.node_hours): (the billing an hour, its unit, how it is reached).
     1. The partition's charge weights, where they are known (`charge`), in billing units — read exactly: `charge`
        rounds its own figure to cents, which on a rate could read below the bill. Where the weights are known but an

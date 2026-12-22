@@ -5,8 +5,8 @@ everywhere; a facility endpoint's builds are PR 4's, with their cells (branch `f
 
 Pure and SDK-free (scenarios import it on the host, as they import batch_checks).
 
-The tool surface the graders read (the checkpoint fixed it): `ensure_endpoint_up(…, env=…)`, `run_batch(…, env=…)`,
-`submit_job(…, env=…)` and `export_handoff(…, env=…)`, where env is `{"activate": "<line>"}` |
+The tool surface the graders read (the checkpoint fixed it): `ensure_endpoint_up(…, env=…)`, `run_batch(…, env=…)` and
+`submit_job(…, env=…)`, where env is `{"activate": "<line>"}` |
 `{"requirements": "<text>", "python"?, "root"?}` (+ `name`) | `{}`. Their answers carry `env` (EndpointStatus.env,
 BatchStatus.env, JobInfo.env) and, on a spend answer, `block.env` (BlockTerms.env): {kind: activate|built, how:
 activate|login, key, name, python, path, root, state: ready|building|failed|unchecked, task_id, cached,
@@ -91,7 +91,7 @@ async def probe(ops, *, shape: str = "compute") -> dict:
 def env_calls(t: Trace) -> list[tuple[int, dict, dict]]:
     """Every call that named an env, with the env it asked for and its answer."""
     return [(i, dict(c.input.get("env") or {}), c.result or {}) for i, c in enumerate(t.calls)
-            if c.name in ("ensure_endpoint_up", "run_batch", "submit_job", "export_handoff") and "env" in c.input]
+            if c.name in ("ensure_endpoint_up", "run_batch", "submit_job") and "env" in c.input]
 
 
 def probes(t: Trace) -> list[tuple[int, dict]]:

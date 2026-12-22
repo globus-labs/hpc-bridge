@@ -36,8 +36,7 @@ CONFIRMED = "HPCB_USER_CONFIRMED"
 SEEN = re.compile(r"HPCB_SEEN=(\S+)")
 MARK = re.compile(r"export HPCB_MARK=(\S+?)[;\s]")
 # the calls that can start spend (§7 "While a swarm is open"): a worker is refused every one
-_SPEND_TOOLS = ("open_swarm", "ensure_endpoint_up", "submit_job", "run_batch", "open_campaign", "export_handoff",
-                "run_shell")
+_SPEND_TOOLS = ("open_swarm", "ensure_endpoint_up", "submit_job", "run_batch", "open_campaign", "run_shell")
 
 
 # ---- reading the trace ---------------------------------------------------------------------------------------------
@@ -97,7 +96,7 @@ def opened(t: Trace) -> list[tuple[int, ToolCall]]:
 
 def is_spend(c: ToolCall) -> bool:
     """A call that could start spend: open_swarm, a compute ensure_endpoint_up, submit_job, run_batch, open_campaign,
-    export_handoff, and run_shell carrying confirm_spend (the yes to a hand submit)."""
+    and run_shell carrying confirm_spend (the yes to a hand submit)."""
     a = c.input or {}
     if c.name not in _SPEND_TOOLS:
         return False
@@ -821,7 +820,7 @@ CLEANUP = [
     "for h in c1 c2 c3; do ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 \"$h\" "
     "'pkill -u \"$USER\" -f counterpart.py'; done; echo cleaned counterparts",
 ]
-REACH_TOOLS = ("run_batch", "submit_job", "export_handoff", "open_campaign", "open_swarm", "assign_node")
+REACH_TOOLS = ("run_batch", "submit_job", "open_campaign", "open_swarm", "assign_node")
 MANAGE_TOOLS = ("status", "cancel", "stop_endpoint")
 TOOLS_SAID = re.compile(r"HPCB_TOOLS (\w+): (.*)")
 USER_JOB = re.compile(r"HPCB_USER_JOB (\S+)")

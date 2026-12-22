@@ -38,7 +38,7 @@ AGENT, ROOT = "_hpcb_agent", "_hpcb_root"
 TOOLS = frozenset({
     "ensure_endpoint_up", "authenticate", "complete_login", "complete_preauth", "list_facilities", "connect_facility",
     "stop_endpoint", "teardown_endpoint", "login_shell", "run_shell", "poll_task", "reset_session", "status", "cancel",
-    "report_issue", "run_batch", "submit_job", "export_handoff", "open_campaign", "open_swarm", "assign_node",
+    "report_issue", "run_batch", "submit_job", "open_campaign", "open_swarm", "assign_node",
 })
 # hpc-bridge's server as each harness spells it: Claude Code's plugin server (`plugin_<plugin>_<server>`) only — never
 # the bare `.mcp.json` key `endpoint`, which an unrelated server may also be called —, Antigravity's plugin form

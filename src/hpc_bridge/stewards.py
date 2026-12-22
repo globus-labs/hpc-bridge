@@ -1669,7 +1669,7 @@ async def end_blocks(app: AppCtx, eid: str, *, keep: Iterable[int] = (),
                      budget_s: float = STOP_READ_S + STOP_END_S) -> list[str]:
     """A stop's or teardown's `end()` to the stewards of the session's block records on endpoint `eid` (design §9),
     after the drain the caller checked and before its release: never a campaign's (its own record kind) nor a block
-    request the release keeps (`keep`: a handed-off pool's, scheduler_ops.RELEASE_KEEP). Stewards off: nothing (not
+    request the release keeps (`keep`: a kept campaign's, scheduler_ops.RELEASE_KEEP). Stewards off: nothing (not
     even the ledger is read). The release that follows still runs, and its listing alone says `down`; an `end()`
     refused, timed out or answered changes nothing in the answer. Returns the agents whose `end()` was accepted. Never
     raises."""

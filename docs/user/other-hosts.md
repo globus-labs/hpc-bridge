@@ -72,7 +72,7 @@ pi mcp add hpc-bridge --exposure direct -- uvx --python 3.13 --from git+https://
 ```
 
 Then add `"timeout": 300` to the `hpc-bridge` entry in `~/.pi/agent/mcp.json` (Pi's default is 60 s, and the first
-start takes about a minute). `pi mcp list` should show `hpc-bridge: connected, 14 tools` (20 with
+start takes about a minute). `pi mcp list` should show `hpc-bridge: connected, 15 tools` (20 with
 `HPC_BRIDGE_REACH=1`: see [below](#turning-on-the-reach-tools)).
 
 - **`--exposure direct` matters.** Pi's default exposure (`codemode`) keeps MCP tools away from the model.
@@ -109,7 +109,7 @@ login and your SSH config live there).
 
 ## Turning on the reach tools
 
-The tools that start batches, scheduler jobs, campaigns, endpoint handoffs and swarms are off unless the server starts
+The tools that start batches, scheduler jobs, campaigns and swarms are off unless the server starts
 with `HPC_BRIDGE_REACH=1` (the tools that list and end that work are always there). Set it in the server's own
 environment, then restart the host:
 

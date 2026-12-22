@@ -1,11 +1,10 @@
 """The reach tools that START reach work are opt-in: HPC_BRIDGE_REACH=1, read once when the server starts (the user's
 decisions of 2026-12-03 and 2026-12-04, from the 2026-12 code review and its review).
 
-Off, the default: the server does not register the tools that start a batch, a job, a campaign, a handoff or a swarm
-(run_batch, submit_job, export_handoff, open_campaign, open_swarm, assign_node), and run_shell takes neither a swarm's
-`node` nor an envelope's `confirm_spend` — a call that names one is refused, saying why. The tools that MANAGE reach work
-stay, so any session can see and end what bills: status, cancel, and the stop's and teardown's jobs= / handoffs= /
-campaigns= / swarms= answers. Reach work another session left open is named by connect_facility, stop_endpoint and
+Off, the default: the server does not register the tools that start a batch, a job, a campaign or a swarm (run_batch,
+submit_job, open_campaign, open_swarm, assign_node), and run_shell takes neither a swarm's `node` nor an envelope's
+`confirm_spend` — a call that names one is refused, saying why. The tools that MANAGE reach work stay, so any session
+can see and end what bills: status, cancel, and the stop's and teardown's jobs= / campaigns= / swarms= answers. Reach work another session left open is named by connect_facility, stop_endpoint and
 teardown_endpoint, with those tools. On, every tool is as before.
 
 The unit tier's own `server.mcp` starts with reach on (conftest.py); these tests build servers of their own.
@@ -19,18 +18,17 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from hpc_bridge import config, handoff, server, swarm
+from hpc_bridge import config, server, swarm
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Owner
 from hpc_bridge.models import ShellOutcome
 from tests.test_batch_phase2a import _confirmed, _new_session, world  # noqa: F401 - `world` is a fixture
-from tests.test_restart_block_record import MEP_UUID, _connect, _mep_server, _server, _Slurm
+from tests.test_restart_block_record import _connect, _server, _Slurm
 from tests.test_server import _Ctx
 
 REPL = {"ensure_endpoint_up", "authenticate", "complete_login", "complete_preauth", "list_facilities",
@@ -38,7 +36,7 @@ REPL = {"ensure_endpoint_up", "authenticate", "complete_login", "complete_preaut
         "reset_session"}
 MANAGE = {"status", "cancel"}                          # see and end reach work: always there
 REPORT = {"report_issue"}                              # drafts a bug report for hpc-bridge itself: always there
-START = {"run_batch", "submit_job", "export_handoff", "open_campaign", "open_swarm", "assign_node"}
+START = {"run_batch", "submit_job", "open_campaign", "open_swarm", "assign_node"}
 HIDDEN_ARGS = {"confirm_spend", "node"}                # run_shell's: an envelope's yes, a swarm's node
 _FLAG = "HPC_BRIDGE_REACH=1"
 
@@ -84,7 +82,7 @@ async def test_reach_off_leaves_every_other_tool_as_it_is():
     for name in set(off) - {"run_shell"}:
         assert off[name].model_dump() == on[name].model_dump(), name
     stop = set(off["stop_endpoint"].inputSchema["properties"])
-    assert {"jobs", "handoffs", "campaigns", "swarms"} <= stop, stop   # a stop's answers about reach work: always
+    assert {"jobs", "campaigns", "swarms"} <= stop, stop   # a stop's answers about reach work: always
 
 
 async def test_reach_off_saves_most_of_the_reach_tools_words():
@@ -123,7 +121,7 @@ def test_an_invalid_flag_falls_back_to_off_and_says_so(monkeypatch, capsys, valu
     assert "HPC_BRIDGE_REACH" in err and repr(value) in err and "off" in err, err
 
 
-@pytest.mark.parametrize(("value", "count", "said"), [(None, 15, False), ("1", 21, False), ("maybe", 15, True)])
+@pytest.mark.parametrize(("value", "count", "said"), [(None, 15, False), ("1", 20, False), ("maybe", 15, True)])
 def test_the_server_reads_the_flag_once_when_it_starts(value, count, said):
     """The real start: a fresh interpreter imports the server, as `hpc-bridge` does, and lists its tools."""
     env = {k: v for k, v in os.environ.items() if k != "HPC_BRIDGE_REACH"}
@@ -275,23 +273,6 @@ async def test_reach_off_connect_with_no_reach_work_says_nothing_of_reach(monkey
     res, _ = await _connect(_server(monkeypatch, _Slurm()))
     assert res.phase == "needs_account" and "REACH" not in res.notice, res.notice
     assert "Nothing is started or billed yet" in res.notice
-
-
-async def test_reach_off_connect_to_a_facility_endpoint_names_its_handoff(monkeypatch):
-    """The note is read once the facility endpoint is bound: a handoff is the bound endpoint's (handoff.live)."""
-    seen = []
-
-    def live(app, now=None):
-        seen.append(app.state.endpoint_id)
-        if app.state.endpoint_id != MEP_UUID:
-            return []
-        return [SimpleNamespace(ref=SimpleNamespace(handoff_id="hoff-0123456789ab", state="exported"))]
-
-    monkeypatch.setattr(handoff, "live", live)
-    app = _mep_server(monkeypatch)
-    res = await server._connect_facility(app, "globus1")
-    assert res.phase == "needs_account" and MEP_UUID in seen, (res, seen)
-    assert "hoff-0123456789ab" in res.notice and "Nothing is started or billed yet" not in res.notice, res.notice
 
 
 # ---- a swarm's coordinator, refused a billed start, with reach off ------------------------------------------------

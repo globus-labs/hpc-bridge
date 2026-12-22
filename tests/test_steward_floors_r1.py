@@ -308,12 +308,6 @@ async def test_no_other_facility_states_a_block_memory():
                     assert s.block_memory_mb is None, (e.id, route, s.name)
 
 
-async def test_an_export_handoff_sent_as_written_takes_no_block_memory(monkeypatch):
-    fac = await _ssh_facility(monkeypatch, "expanse")
-    size = fac.block_size(_uec(fac, partition="shared", cores_per_node=1), propose=False)
-    assert size.send_mem is None, size
-
-
 @pytest.mark.parametrize("on", [True, False])
 async def test_deltas_facility_route_asks_2_gb_where_it_is_free_and_nothing_on_cpu(on):
     """A facility template takes whole GB: 2 GB on a GPU partition bills the GPU either way; on `cpu`, 2 GB (1024

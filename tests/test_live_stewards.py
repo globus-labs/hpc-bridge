@@ -517,11 +517,10 @@ def test_the_jobs_yes_is_refused_at_run_time_without_its_own_budget_check(monkey
 
 def test_steward_checks_never_names_a_billed_entry_point():
     """live/steward_checks.py reaches hpc-bridge's billed calls only through runs.Billed (the job's yes, the block's
-    commands): no submit_job, ensure_endpoint_up, batch, campaign, swarm or handoff name, no spend confirmation and no
-    compute shape of its own."""
+    commands): no submit_job, ensure_endpoint_up, batch, campaign or swarm name, no spend confirmation and no compute
+    shape of its own."""
     banned = {"submit_job", "_submit_job", "run_batch", "_run_batch", "open_campaign", "_open_campaign", "open_swarm",
-              "_open_swarm", "ensure_endpoint_up", "_ensure_endpoint_up", "_batch_ensure_up", "export_handoff",
-              "_export_handoff"}
+              "_open_swarm", "ensure_endpoint_up", "_ensure_endpoint_up", "_batch_ensure_up"}
     tree = ast.parse((LIVE / "steward_checks.py").read_text())
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):

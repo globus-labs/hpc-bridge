@@ -5,6 +5,36 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+Breaking change to the tool list: `export_handoff` is gone (20 tools with `HPC_BRIDGE_REACH=1`, was 21; 15 without
+it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs=` answer and `EndpointStatus.handoffs`.
+
+### Removed
+
+- **`export_handoff`, the endpoint handoff** (consolidation Stage 3, PR 0b; vault `Planned/Consolidation blueprint
+  2026-12.md`). It was built for loam (batch phase 2b), which is retired. Deleted: `hpc_bridge.handoff` and the tool;
+  the `handoffs=` answer of `stop_endpoint` and `teardown_endpoint`, their handoff question and the stop's last budget
+  share for a handoff's own release (`STOP_HANDOFF_SHARE_S`: the read after the release now has what is left);
+  `EndpointStatus.handoffs` and `HandoffRef`; the handoff's headline (`display._handoff`) and its `hoff-` ids in
+  `display.py` and `hooks/answer.ts`; `export_handoff` in `hooks/agent_stamp.py`; the plumbing only the handoff used
+  (`envs.canary_check`, `MEPFacility.block_size(consumer=)`, `RemoteFacility.block_size(propose=)` and
+  `resources.effective(propose=)`, `AppCtx.handoffs` / `handoff_meta`). A stop or teardown now asks about jobs,
+  campaigns and swarms. Words that named the handoff among other work no longer do: the reach opt-in's refusal ("starts
+  batch, job, campaign or swarm work"), reach's open-work note, a swarm's refusal, the `scope_untold` stop (it names a
+  kept campaign and `stop_endpoint(campaigns="cancel")`). An earlier server's block beside a new campaign is now said
+  as "beside the blocks this campaign's pool starts" (`earlier.campaign_note`; it had said "this handoff's billed
+  canary"). Kept: the SSH login handoffs (`connect._preauth_handoff`, `AppCtx.env_repair_handoff`), the hand-submit
+  adoption (D2), `scheduler_ops._scoped_release_cmd` (campaign pools use it) and `hpc_bridge.uep_template`. No
+  migration: handoff records and pending canaries a server wrote under `<state dir>/handoffs/` are left as they are and
+  never read again (the user's no-backward-compatibility rule); delete that directory if you like. Tests: the handoff's
+  own (`tests/test_handoff_*`, `tests/support/handoff_calls.py`, the handoff tests in other files, among them
+  `test_handoff_rate_with_no_charge_weights_is_its_cpus_on_slurm`) are gone; the template-render tests that read the
+  figures through the handoff now read them through `template_render` and `uep_template` directly. Agentic:
+  `harness/handoff_checks.py`, `test_handoff_scenarios.py` and the scenarios `handoff_polaris_shape`,
+  `handoff_mep_min_blocks_refused` and `handoff_ssh_shape` are gone (155 scenarios); the PBS "no job since the run
+  began" world check moved to `campaign_checks.no_job_of_user_since_start`. Skill: the handoff section of `reach.md`
+  and the handoff stop rule of `SKILL.md`. Vault: `Modules/handoff.md` is gone; the notes that described it as current
+  say what is left.
+
 ### Changed
 
 - **A fast unit-test loop: `python -m pytest -m "not slow" -q -n auto`** (consolidation Stage 1, PR 0.0; vault

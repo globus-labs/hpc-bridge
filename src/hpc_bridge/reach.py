@@ -1,11 +1,11 @@
 """The reach opt-in (HPC_BRIDGE_REACH, `config.reach`): what a server started WITHOUT it says about reach work that is
 still open.
 
-The tools that START reach work (batches, jobs and their envelope, the endpoint handoff, campaigns and swarms) are
-registered only when the server starts with HPC_BRIDGE_REACH=1 (`server._register_tools`); the tools that MANAGE it
-(status, cancel, and the stop's and teardown's answers about it) always are (the user's decision of 2026-12-04). Reach
-work outlives the server that started it, in hpc-bridge's ledger, so a server without the starting tools still meets
-it: a batch, job, envelope, campaign or swarm another session left open, or a handoff of the bound endpoint. Its agent
+The tools that START reach work (batches, jobs and their envelope, campaigns and swarms) are registered only when the
+server starts with HPC_BRIDGE_REACH=1 (`server._register_tools`); the tools that MANAGE it (status, cancel, and the
+stop's and teardown's answers about it) always are (the user's decision of 2026-12-04). Reach work outlives the server
+that started it, in hpc-bridge's ledger, so a server without the starting tools still meets it: a batch, job,
+envelope, campaign or swarm another session left open. Its agent
 may not know such work exists, so connect_facility, stop_endpoint and teardown_endpoint name it, as work that may still
 bill, with the tools that see and end it. A restart with HPC_BRIDGE_REACH=1 is needed only to START new reach work,
 never to stop spend.
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import sys
 
-from . import batch, handoff
+from . import batch
 from .context import AppCtx
 from .ledger import LedgerError, NetworkFilesystemError
 from .models import EndpointStatus
@@ -25,16 +25,14 @@ _SHOWN = 6   # pieces of work named in full; the rest are counted
 def open_work(app: AppCtx) -> tuple[list[str], int]:
     """The reach work still open, each as `<id> (<facility>, <state>)`: the ledger's active batches, jobs, envelopes,
     campaigns and swarms (any facility, as status() lists them: a swarm open or closing is active there, so each is
-    named once — review round 1 of #403, when the swarms were also appended here), and the handoffs of the bound
-    endpoint. Returns the first page of names and how many there are in all. Raises LedgerError."""
+    named once — review round 1 of #403, when the swarms were also appended here). Returns the first page of names and
+    how many there are in all. Raises LedgerError."""
     batch.ledger_of(app)   # opening it is what raises: NetworkFilesystemError where no ledger can be kept
     listed = batch.listing(app, active_only=True, limit=batch.LIST_MAX)
     if listed.phase == "refused":
         raise LedgerError(listed.notice or listed.reason or "the ledger could not be read")
     names = [f"{e.id} ({e.facility or 'facility not recorded'}, {e.state})" for e in listed.entries]
-    handoffs = [f"handoff {it.ref.handoff_id} ({it.ref.state})" for it in handoff.live(app)]
-    total = (listed.total if listed.total is not None else len(names)) + len(handoffs)
-    return names + handoffs, total
+    return names, listed.total if listed.total is not None else len(names)
 
 
 def open_work_note(app: AppCtx) -> str:
@@ -50,17 +48,16 @@ def open_work_note(app: AppCtx) -> str:
     except Exception as exc:  # noqa: BLE001 - never hide spend: an unreadable ledger is said, not taken for empty
         print(f"hpc-bridge: the reach work in the ledger could not be read ({type(exc).__name__}: {exc})",
               file=sys.stderr)
-        return ("hpc-bridge's ledger could not be read, so batch, job, campaign, swarm or handoff work another session "
-                "left may be open and billing: status() reads the ledger again. ")
+        return ("hpc-bridge's ledger could not be read, so batch, job, campaign or swarm work another session left may "
+                "be open and billing: status() reads the ledger again. ")
     if not names:
         return ""
     shown = "; ".join(names[:_SHOWN]) + (f"; and {total - _SHOWN} more" if total > _SHOWN else "")
     return (f"Reach work another session left is still open and may bill: {shown}. Tell the user. status() lists the "
             "batches, jobs, envelopes, campaigns and swarms; status(id) reads one of those, and cancel(id) ends "
-            "one. A handoff takes no id there: stop_endpoint asks about it, and its handoffs=\"cancel\" ends it on an "
-            "endpoint hpc-bridge stood up. stop_endpoint asks about all that can still bill (its jobs=, handoffs=, "
-            "campaigns= and swarms= answers). This server was started without HPC_BRIDGE_REACH=1, which is needed "
-            "only to start new batch, job, campaign, handoff or swarm work. ")
+            "one. stop_endpoint asks about all that can still bill (its jobs=, campaigns= and swarms= answers). This "
+            "server was started without HPC_BRIDGE_REACH=1, which is needed only to start new batch, job, campaign or "
+            "swarm work. ")
 
 
 def with_open_work(app: AppCtx, st: EndpointStatus) -> EndpointStatus:

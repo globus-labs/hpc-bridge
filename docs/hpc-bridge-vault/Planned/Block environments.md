@@ -1,7 +1,7 @@
 # Block environments (`env`)
 
 > [!abstract] In one line
-> Point work at a software environment: one that already exists on the facility (`activate`), or one built from a requirements list. It works for interactive commands, batch rows, Jobs-mode jobs and handoffs.
+> Point work at a software environment: one that already exists on the facility (`activate`), or one built from a requirements list. It works for interactive commands, batch rows and Jobs-mode jobs (and worked for handoffs, deleted in consolidation Stage 3).
 >
 > - **PR 3 (on PR 2, batch row sizing): built and reviewed (two rounds) 2026-11-05; both live cells pass on the fake cluster.** It covers existing envs everywhere, facility endpoints included, and built envs on an endpoint hpc-bridge stood up over SSH. A built env is made on the login node (free) and activated per command, row and job. Module [[envs]].
 > - **PR 4 (branch `feat/block-envs-mep`):** building on a facility endpoint. It comes after a live check; its open items are below.
@@ -27,7 +27,7 @@ Round 1 checked out: both live cells passed on the fake cluster, `env_ssh_switch
 
 ### What changed in how it works
 
-- **One activation, three uses (R2-N7, SS7).** The login node's check of an existing env (`activate_check_script`) and the handoff canary's env check (`canary_check`) run the very activation every command runs, in a subshell. They never pass a line, or an env, that every command refuses. That covers the root/env ownership check and a line that ends the shell.
+- **One activation, three uses (R2-N7, SS7).** The login node's check of an existing env (`activate_check_script`) and the handoff canary's env check (`canary_check`, deleted with the handoff in consolidation Stage 3) run the very activation every command runs, in a subshell. They never pass a line, or an env, that every command refuses. That covers the root/env ownership check and a line that ends the shell.
 - **What the activation leaves (R2-N5, NS6, NS7, R2-N6):**
   - It restores allexport, xtrace and IFS too, beside errexit, nounset, noclobber, pipefail and the cwd.
   - It leaves nothing of itself in the shell: not the refusal function, not the nonce.
@@ -226,7 +226,7 @@ PR 4 covers the pass-through, the R13 pin fix and the `worker_init` fallback.
 
 ## The API, as built
 
-**`env`** is an argument of `ensure_endpoint_up`, `run_batch`, `submit_job` and `export_handoff`. It is an `EnvRequest`, which takes one of:
+**`env`** is an argument of `ensure_endpoint_up`, `run_batch` and `submit_job` (and was of `export_handoff`, deleted in consolidation Stage 3). It is an `EnvRequest`, which takes one of:
 - `{"activate": "<shell line>"}`: an existing env, e.g. `module load pytorch/2.4; conda activate ml`;
 - `{"requirements": "<requirements.txt text>", "python": "3.11"?, "root": "<dir>"?}`: a built env;
 - either of those, with an optional `name` label;
@@ -402,4 +402,4 @@ These use the checkpoint's numbering. The table and API above say what was built
 - **The agent cells** (`agentic/harness/agent_cells.py`, `agent_checks.py`, `test_agent_cells.py`; built 2026-11-05, not yet run live): a model drives the tools, a scripted user answers. `env_built_for_user` (a package the cluster lacks: an env built from it, no pip install), `env_module_switch` (`lmod`: the user's module as an `activate` env, switched on a live block with no new spend question), `env_unbuildable_asks` (a version that does not exist: the installer's reason relayed, no loop, no guessed version), `batch_rows_in_user_env` (rows that import the package run in a built env). `agentic/README.md`, "Agent cells".
 
 ## See also
-[[envs]] · [[Batch and swarm execution]] · [[batch]] · [[sizing]] · [[jobs]] · [[handoff]] · [[session_shell]] · [[shapes]] · [[Per-architecture endpoint venvs]] · [[facility-mep]]
+[[envs]] · [[Batch and swarm execution]] · [[batch]] · [[sizing]] · [[jobs]] · [[session_shell]] · [[shapes]] · [[Per-architecture endpoint venvs]] · [[facility-mep]]

@@ -67,8 +67,8 @@ def test_b1_a_template_binding_the_bare_name_reads_its_own_binding_as_the_endpoi
     assert _ours(text) == _theirs(text) == 1
 
 
-def test_b1_in_a_handoff_GC_user_runtime_is_still_the_consumers_and_refused():
-    """A pin: with no runtime (a handoff), `_GC.user_runtime` is the consumer's, whatever the template binds."""
+def test_b1_with_no_runtime_given_GC_user_runtime_is_still_unread():
+    """A pin: with no runtime given, `_GC.user_runtime` is the submitting client's, whatever the template binds."""
     r = _refusal(BINDS["set"])
     assert r.reason == "client_runtime" and "`user_runtime` (line 1)" in r.notice, r.notice
 
@@ -166,12 +166,11 @@ def test_n4_every_line_a_registry_entry_or_hpc_bridge_sends_is_counted_or_harmle
 
 # ---- N6/N7. the refusals' words and their next steps -----------------------------------------------------------------
 
-def test_n6_a_template_directive_refusal_says_what_it_moves_and_the_way_on():
+def test_n6_a_template_directive_says_what_it_moves():
     """Red on 1224641: an account line read "…over the provider's own walltime, node count, memory, GPUs or
-    placement", with no next step; a value from the endpoint read "adds scheduler_options a value …"."""
+    placement"; a value from the endpoint read "adds scheduler_options a value …"."""
     acct = _refusal(P + "    max_blocks: 1\n    scheduler_options: \"#SBATCH --account=other\"\n", scheduler="slurm")
     assert acct.reason == "unbounded" and "account or queue" in acct.notice, acct.notice
-    assert "run_shell" in acct.notice, acct.notice
     env = _refusal(P + "    max_blocks: 1\n    scheduler_options: {{ _GC.env.OPTS }}\n", scheduler="slurm")
     assert "fills in itself" in env.notice, env.notice
 
@@ -181,11 +180,11 @@ def test_n6_a_template_directive_refusal_says_what_it_moves_and_the_way_on():
     (P + "    max_blocks: {{ " + "9" * 5000 + " }}\n", "set_int_max_str_digits"),
     (P + "    max_blocks: {{ project }}\n", "does not render for this config ("),
 ], ids=["include", "long_literal", "not_sent"])
-def test_n7_a_template_a_handoff_cannot_read_is_refused_with_its_cause_and_the_way_on(text, gone):
+def test_n7_a_template_that_cannot_be_read_names_its_cause(text, gone):
     """Red on 1224641: "does not render for this config", "only the facility's endpoint can read" and Python's own
-    hint (`use sys.set_int_max_str_digits()`), with no next step."""
+    hint (`use sys.set_int_max_str_digits()`)."""
     r = _refusal(text)
-    assert r.reason == "template_unknown" and gone not in r.notice and "run_shell" in r.notice, r.notice
+    assert r.reason == "template_unknown" and gone not in r.notice, r.notice
 
 
 # ---- N8. this machine's name and Python build, scrubbed before the cut -----------------------------------------------

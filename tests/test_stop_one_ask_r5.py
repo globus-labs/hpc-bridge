@@ -9,9 +9,9 @@ B. Past the bound (the session's lock held, or an endpoint's setup slow), every 
    session's, "not reachable from here", with how to release it — a block that another session still running holds,
    or another machine's, included: a stop never releases those, and says whose they are.
 
-C. Three pins the reviewer's mutants showed missing: the stop's own confirmed release ends a handoff whose own cancel
-   failed; a keep that tells nothing apart releases nothing; the swarms of a stop with nothing bound keep the budget
-   after its setup.
+C. Pins the reviewer's mutants showed missing: a keep that tells nothing apart releases nothing; the swarms of a stop
+   with nothing bound keep the budget after its setup. (A third, of the endpoint handoff's cancel, went with it in
+   consolidation Stage 3.)
 
 Each test named red fails on d991a88; a pin holds there and fails under the change it names."""
 from __future__ import annotations
@@ -22,14 +22,12 @@ import time
 
 import pytest
 
-from hpc_bridge import earlier, handoff, scheduler_ops, server
+from hpc_bridge import earlier, scheduler_ops, server
 from hpc_bridge.ledger import Ledger
 from tests.test_campaign_phase3a import EID as CAMP_EID
-from tests.test_campaign_phase3a import world  # noqa: F401 - `world`: the fixture
 from tests.test_restart_block_record import EID, _server, _session_1, _Slurm
-from tests.test_stop_kinds import HID, _a_handoff
 from tests.test_stop_kinds import _login as kinds_login
-from tests.test_stop_one_ask_r4 import _FAILED, _cold, _releases, _session_block
+from tests.test_stop_one_ask_r4 import _cold
 
 _BASH = shutil.which("bash")
 pytestmark = pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -186,40 +184,11 @@ async def test_red_b_a_slow_setup_names_another_servers_block_as_that_servers(mo
 
 # ---- C. pins ------------------------------------------------------------------------------------------------------
 
-async def test_pin_c_the_stops_confirmed_release_ends_a_handoff_whose_own_cancel_failed(world, monkeypatch):  # noqa: F811
-    """Holds on d991a88; fails if only the handoff's own release could end it (M27): the stop's release, confirmed,
-    spared nothing of the consumer's."""
-    app = world.app
-    hid = _a_handoff(CAMP_EID)
-    _releases(monkeypatch, main="released none", scoped=_FAILED)
-    st = await server._stop_endpoint(app, handoffs="cancel")
-    assert f"Ended, as asked: {hid}" in st.notice and "NOT confirmed cancelled" not in st.notice, st.notice
-    assert f"is still listed was not confirmed ({_FAILED})" in st.notice, st.notice
-    assert st.status == "draining" and st.spend_stopped is not True, st
-    again = await server._stop_endpoint(app)          # ended: the next stop asks nothing about it
-    assert again.status != "needs_confirmation" and again.handoffs == [], again
-
-
-async def test_pin_c_a_keep_that_tells_nothing_apart_releases_nothing(world, monkeypatch):  # noqa: F811
-    """Holds on d991a88; fails if a kept handoff the stop has neither a user endpoint id nor a block request for let
-    the release go unscoped (M28): it would cancel the very pool it keeps."""
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")  # no real sleeps in the retry loop
-    app = world.app
-    sess_job, sproc = _session_block(world)
-    _a_handoff(CAMP_EID)
-    rec = handoff.load_record((handoff.handoffs_dir() / f"{HID}.json").read_text())
-    rec.endpoint.uep_id_seen = None
-    rec.user_endpoint_config.pop("hpcb_block")
-    handoff._write(rec)
-    try:
-        cmd = scheduler_ops._release_cmd("slurm", CAMP_EID, keep=((), ()))
-        assert cmd == f'echo "{scheduler_ops.SCOPE_UNTOLD}"', cmd
-        st = await server._stop_endpoint(app, handoffs="keep")
-        assert world.sched.job(sess_job)["state"] == "RUNNING", (st.status, st.notice)
-        assert st.status == "draining" and st.spend_stopped is not True, st
-        assert "nothing was released" in st.notice and HID in st.notice, st.notice
-    finally:
-        sproc.kill()
+def test_pin_c_a_keep_scope_that_tells_nothing_apart_releases_nothing():
+    """Holds on d991a88; fails if a keep scope with neither a user endpoint id nor a block request let the release go
+    unscoped (M28): it would cancel the very pool it keeps."""
+    cmd = scheduler_ops._release_cmd("slurm", CAMP_EID, keep=((), ()))
+    assert cmd == f'echo "{scheduler_ops.SCOPE_UNTOLD}"', cmd
 
 
 async def test_pin_c_a_cold_stops_swarms_keep_the_budget_after_its_setup(monkeypatch):

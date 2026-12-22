@@ -2,7 +2,8 @@
 break: a teardown or a stop acts only on what the user was asked about, on the endpoint it asked about, and says
 exactly what it did.
 
-N1. handoffs="cancel" ended the handoff, then a refusal said "nothing was torn down" and named no handoff.
+N1. handoffs="cancel" ended the endpoint handoff, then a refusal said "nothing was torn down" and named no handoff
+    (the handoff went in consolidation Stage 3: what is left pinned is that a teardown not done tears nothing down).
 N2. A re-bind during the teardown's cancel: the campaign of the endpoint bound NOW was aborted unasked.
 N3. One scancel's answer was given to every id: a refusal for one job was read as gone for both, or failed both.
 N4. A refusal said the block was cold while it was warm.
@@ -20,7 +21,7 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, config, handoff, server, swarm_sched, warmth
+from hpc_bridge import batch, config, server, swarm_sched, warmth
 from hpc_bridge import jobs as jobmode
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Ledger
@@ -29,7 +30,7 @@ from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _with_rows, world  # noqa: F401 - `world` is the fixture
 from tests.test_campaign_phase3b import _polaris
 from tests.test_server import _none
-from tests.test_stop_kinds import JID, _a_handoff, _a_job, _a_swarm, _an_envelope, _swarm_ends
+from tests.test_stop_kinds import JID, _a_job, _a_swarm, _an_envelope, _swarm_ends
 
 _BASH = shutil.which("bash")
 pytestmark = pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -74,42 +75,15 @@ def _then(monkeypatch, mod, name: str, after) -> None:
     monkeypatch.setattr(mod, name, wrapped)
 
 
-def _live_handoffs(app) -> list[str]:
-    return [it.ref.handoff_id for it in handoff.live(app)]
+# ---- N1. a teardown that is not done tears nothing down --------------------------------------------------------------
 
-
-# ---- N1. a handoff is ended only by a teardown that goes, or named as ended ---------------------------------------------
-
-async def test_red_n1_a_teardown_not_done_never_ends_the_handoff(world, monkeypatch):  # noqa: F811
+async def test_red_n1_a_teardown_not_done_tears_nothing_down(world, monkeypatch):  # noqa: F811
     app = world.app
     _running(world)
-    hid = _a_handoff(CAMP_EID)
     _then(monkeypatch, jobmode, "cancel_for_stop", lambda a: _a_swarm(a, CAMP_EID, coordinator="someone-else"))
     claimed = _claims(monkeypatch)
-    st = await server._teardown_endpoint(app, jobs="cancel", handoffs="cancel", agent=Agent(id="coord"))
+    st = await server._teardown_endpoint(app, jobs="cancel", agent=Agent(id="coord"))
     assert claimed == [] and "TEARDOWN NOT DONE" in st.notice, (claimed, st.notice)
-    assert hid in _live_handoffs(app) and not handoff._ended_path(hid).exists(), "ended, and said nothing of it"
-
-
-async def test_red_n1b_a_rebind_at_the_lock_names_the_handoff_it_ended(world, monkeypatch):  # noqa: F811
-    app = world.app
-    hid = _a_handoff(CAMP_EID)
-
-    def rebind(a):
-        a.state.endpoint_id = OTHER
-
-    real = server._teardown_admission
-
-    def admission_then_rebind(a):
-        out = real(a)
-        rebind(a)
-        return out
-
-    monkeypatch.setattr(server, "_teardown_admission", admission_then_rebind)
-    st = await server._teardown_endpoint(app, handoffs="cancel")
-    assert st.status == "up" and "TEARDOWN NOT DONE" in st.notice, st
-    ended = handoff._ended_path(hid).exists()
-    assert not ended or (hid in st.notice and "ended" in st.notice), st.notice   # ended: said so
 
 
 # ---- N2. a re-bind while the teardown acts: nothing of the endpoint bound now is touched ----------------------------

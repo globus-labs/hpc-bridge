@@ -90,7 +90,6 @@ _ALREADY_AT_ONCE = [
     ("run_batch", {"command": "echo {n}", "rows": [{"n": 1}], "task_walltime_s": 60}),
     ("open_campaign", {"pool": {"max_blocks": 1, "walltime": "01:00:00", "task_walltime_s": 300, "partition": "main",
                                 "whole_node": True}}),
-    ("export_handoff", {"user_endpoint_config": {"partition": "main"}}),
 ]
 
 

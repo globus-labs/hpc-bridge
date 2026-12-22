@@ -5,7 +5,7 @@
    partition="debug-scaling")` wrote `select=10:ncpus=32` with `place=excl` alone and ran on 5 hosts, each listed twice,
    while the meter charged 10 × walltime. A whole-node PBS request now asks `place=scatter:excl` — each chunk on its
    own host, no other job there — on every path that writes one: a job (arrays too), a swarm, a block of hpc-bridge's
-   own template on an SSH route, an SSH handoff's config. Nodes asked are then nodes held, and the node-hour terms
+   own template on an SSH route. Nodes asked are then nodes held, and the node-hour terms
    stay right. The catalog's cores stay the physical count. A slice asks what it asked before (a follow-up of its
    own).
 2. A transient "no answer" from the login channel while job.sh is written is `busy` (the same call later, no new yes,
@@ -188,26 +188,6 @@ def test_parsl_writes_the_scattered_select_into_the_submit_script(tmp_path, monk
     assert "#PBS -l select=10:ncpus=32" in script and "#PBS -l place=scatter:excl" in script, script
     assert launcher == "SimpleLauncher"
 
-
-
-async def test_an_ssh_pbs_handoffs_config_asks_one_chunk_per_host_too(tmp_path):
-    """export_handoff on an SSH route: the consumer's pool renders hpc-bridge's own PBS template from the record's config
-    (sent as it is, no wire mapping), so the config carries the placement itself — BEFORE none, and parsl's
-    `select=<nodes>:ncpus=…` could share a host among the chunks while the terms counted every node. The terms are
-    unchanged: N whole nodes, N node-hours an hour."""
-    from tests.support.facility_world import _ssh_app
-    from tests.support.handoff_calls import _export
-
-    app = _ssh_app(tmp_path, scheduler="pbs", partitions=(SCALING,))
-    uec = {"partition": "debug-scaling", "walltime": "00:30:00", "nodes_per_block": 4, "max_blocks": 1}
-    ask = await _export(app, uec)
-    assert ask.phase == "needs_confirmation", ask
-    assert ask.user_endpoint_config["scheduler_options"].endswith("#PBS -l place=scatter:excl"), ask.user_endpoint_config
-    assert ask.terms.nodes_per_block == 4 and ask.terms.unit == "node-hours" and ask.terms.rate == pytest.approx(4.0)
-    slurm = _ssh_app(tmp_path / "s", partitions=(PartitionShape(name="main", kind="whole_node", cores=4,
-                                                                  billing={"cpu": 1.0}),))
-    out = await _export(slurm, {"partition": "main", "walltime": "00:30:00", "nodes_per_block": 2, "max_blocks": 1})
-    assert "place=" not in str(out.user_endpoint_config.get("scheduler_options") or ""), out   # Slurm: untouched
 
 # ---- 2. a write the login channel did not answer is `busy`; one that failed is a refusal ------------------------------
 

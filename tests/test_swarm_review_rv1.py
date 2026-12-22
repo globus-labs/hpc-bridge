@@ -396,7 +396,7 @@ async def test_a_teardown_whose_qdel_failed_never_says_the_swarm_ended(tmp_path,
     monkeypatch.setattr(swarm_sched, "GONE_POLL_S", 0.01)
     _outage(w, "qdel", words="qdel: Server busy").write_text("")   # refused on every try of the teardown's wait
 
-    async def delete(app, jobs=None, handoffs=None, campaigns=None, **kw):
+    async def delete(app, jobs=None, campaigns=None, **kw):
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 
     monkeypatch.setattr(server, "_teardown_endpoint_rest", delete)
@@ -504,7 +504,7 @@ async def test_a_teardown_whose_tries_never_reach_the_login_node_quotes_no_earli
 
     monkeypatch.setattr(swarm_sched, "_login_run", unreachable)
 
-    async def delete(app, jobs=None, handoffs=None, campaigns=None, **kw):
+    async def delete(app, jobs=None, campaigns=None, **kw):
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 
     monkeypatch.setattr(server, "_teardown_endpoint_rest", delete)

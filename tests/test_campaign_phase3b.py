@@ -24,7 +24,7 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
     and rendered) prefixed `true hpcb_pool=<token>; `, else refused (`not_rendered`).
   - `envelope.at_deadline="abort"` is refused (`invalid`): a facility endpoint's campaign can only drain.
   - `min_blocks` (and `init_blocks`, `drain_period`, `hpcb_pool`, `hpcb_block`, `max_workers_per_node`) in the pool is
-    refused `invalid` on every facility, Polaris included where D6 is lifted for handoffs: a campaign holds no block.
+    refused `invalid` on every facility, Polaris included: a campaign holds no block.
 - The terms on a facility endpoint: the rate is the partition's billing where its weights are known, else node-hours
   (1 per node-hour; the envelope in the same unit); the worst case is 3a's with TWO walltimes after the horizon (no
   --deadline reaches a facility's blocks: one straddling it, one more started for rows already out); its basis says
@@ -64,13 +64,11 @@ from tests.fakes import MEP_UUID, FakeFacility
 from tests.support.facility_world import (
     FAKE_SCHEMA,
     FAKE_TEMPLATE,
-    LOAM_UEC,
     _Block,
     _mep_app,
     _pbs_entry,
     _within,
 )
-from tests.support.handoff_calls import _export, _yes
 
 POLARIS = json.loads((Path(__file__).resolve().parent / "mep_fixtures" / "polaris-2026-11-30.json").read_text())
 REAL_TEMPLATE: str = POLARIS["user_config_template"]
@@ -399,13 +397,11 @@ async def test_the_servers_own_keys_are_refused_by_name_on_a_facility_endpoint(t
     assert _ledger_ids(app) == []
 
 
-async def test_min_blocks_is_refused_even_where_d6_is_lifted_for_handoffs(tmp_path, monkeypatch):
-    """Red on main (refused `mep`, not `invalid`). Since #258 a handoff on Polaris may hold blocks (its template fixes
-    the user endpoint's idle exit); a campaign never does — its pool keeps min_blocks 0 on every facility, so the
-    refusal is the campaign's own (`invalid`), never D6's `mep_min_blocks`, and a yes does not lift it."""
+async def test_min_blocks_is_refused_on_polaris_too(tmp_path, monkeypatch):
+    """Red on main (refused `mep`, not `invalid`). Polaris's template fixes the user endpoint's idle exit, yet a
+    campaign never holds a block — its pool keeps min_blocks 0 on every facility, so the refusal is the campaign's own
+    (`invalid`), never D6's `mep_min_blocks`, and a yes does not lift it."""
     app = await _polaris(tmp_path, monkeypatch)
-    held = await _export(app, {**LOAM_UEC, "min_blocks": 1})
-    assert held.phase == "needs_confirmation", held                      # D6, lifted on Polaris (premise)
     for confirm in (False, True):
         out = await _open(app, {**PPOOL, "min_blocks": 1}, confirm_spend=confirm)
         assert out.phase == "refused" and out.reason == "invalid", out
@@ -694,48 +690,6 @@ async def test_the_strict_schemas_bounds_are_refused_by_name(tmp_path, monkeypat
 
 # ---- 5. the texts: a block's idle release is not its sure end (S6) ------------------------------------------------------
 
-async def test_a_handoff_release_on_polaris_says_the_idle_release_or_the_user_endpoints_exit(tmp_path, monkeypatch):
-    """Red on main: the min_blocks-0 release step says "idle-release after 240 s, and the user endpoint itself exits
-    after 300 s idle" — S6 saw a relaunched block held past max_idletime to its user endpoint's exit."""
-    app = await _polaris(tmp_path, monkeypatch, job="12.fakepbs")
-    _ask, out = await _yes(app, {**LOAM_UEC, "available_accelerators": 4})
-    assert out.phase == "exported", out
-    step = next(s for s in out.record.release.steps if "idle-release" in s)
-    assert "240 s" in step, step
-    _says_uep_exit(step, 6)
-
-
-async def test_a_handoff_release_with_no_user_endpoint_exit_names_the_walltime(tmp_path, monkeypatch):
-    """Red on main: on a template that fixes no idle exit for its user endpoints (the fake pbs_mep), the step said only
-    "idle-release after 240 s; … which bills nothing once its blocks are gone" — a block held past its idle release
-    then bills to its walltime."""
-    app = await _fake(tmp_path, monkeypatch)
-    _ask, out = await _yes(app, LOAM_UEC)
-    assert out.phase == "exported", out
-    step = next(s for s in out.record.release.steps if "idle-release" in s)
-    assert "240 s" in step and "00:15:00" in step, step
-    _says_walltime_only(step)
-
-
-async def test_a_held_handoffs_extra_blocks_end_at_the_user_endpoints_exit_at_the_latest(tmp_path, monkeypatch):
-    """Red on main: "any block above min_blocks idle-releases, usually 240 s after its last task" — or, if that is
-    skipped, with the user endpoint's exit."""
-    app = await _polaris(tmp_path, monkeypatch, job="12.fakepbs")
-    _ask, out = await _yes(app, {**LOAM_UEC, "min_blocks": 1, "max_blocks": 2})
-    assert out.phase == "exported", out
-    step = next(s for s in out.record.release.steps if "above min_blocks" in s)
-    assert "240 s" in step and "if that is skipped" in step and "external cancel" in step, step
-
-
-async def test_the_d6_refusal_says_how_min_blocks_0_blocks_end(tmp_path, monkeypatch):
-    """Red on main: "Send min_blocks: 0 — blocks then start on demand and idle-release." On the fake (no idle exit for
-    its user endpoints) that end is after max_idletime, or at the latest at the block's walltime."""
-    app = await _fake(tmp_path, monkeypatch)
-    out = await _export(app, {**LOAM_UEC, "min_blocks": 1})
-    assert out.phase == "refused" and out.reason == "mep_min_blocks", out
-    _says_walltime_only(out.notice or "")
-
-
 def _ssh_fake(*, fresh: bool = True) -> AppCtx:
     f = FakeFacility()
     f.workers = 1
@@ -838,15 +792,13 @@ async def test_an_ssh_campaigns_terms_and_drain_name_the_user_endpoints_exit(tmp
     _says_uep_exit(r.notice or "", 11)
 
 
-def test_the_export_handoff_tool_doc_says_how_a_min_blocks_0_block_ends():
-    """Red on main: the tool's doc says the pool's "blocks idle-release" with no word of S6's case."""
+def test_the_open_campaign_tool_doc_says_a_facility_campaign_drains():
+    """Red on main: the tool's doc said a facility endpoint's campaign was not built yet."""
     import asyncio
 
     from hpc_bridge import server
 
     tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
-    doc = tools["export_handoff"].description or ""
-    assert "max_idletime" in doc and "external cancel" in doc and "walltime" in doc, doc
     camp = tools["open_campaign"].description or ""
     assert "not built yet" not in camp and "drain" in camp and "facility" in camp, camp
 

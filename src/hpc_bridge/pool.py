@@ -228,7 +228,7 @@ def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:
 def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float, min_charge_h: float | None,
                horizon_s: float, drain_s: float | None = None, scheduler: str = "slurm",
                after: int | None = None) -> float:
-    """The most a pool can bill to its deadline — a campaign's and a handoff's alike. Each of its `max_blocks` slots
+    """The most a campaign's pool can bill to its deadline. Each of its `max_blocks` slots
     holds one block at a time (parsl counts a draining block among them), back to back. `rate`: one block's billing
     per hour. A block holds its slot from its submission to its end — its slot time, queued and running — and is
     charged max(its run + A, the queue's minimum), A the charge allowance a facility may bill a job past its end
@@ -245,7 +245,7 @@ def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float
 
         per slot = horizon × max(life + A, minimum) ÷ life + after × max(walltime + A, minimum)
 
-    With no minimum that is the horizon × (1 + A ÷ life) plus `after` × (walltime + A). (The handoff's own bound, with
+    With no minimum that is the horizon × (1 + A ÷ life) plus `after` × (walltime + A). (The pool's own bound, with
     drain_period counted — review 2026-12 — and, the allowance aside, never above round 2's min(n × max(minimum,
     walltime), horizon + after × walltime + n × minimum), n = ⌈horizon ÷ life⌉ + after, which it replaces.)"""
     hours = max(0.0, float(horizon_s)) / 3600

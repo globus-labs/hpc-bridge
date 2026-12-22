@@ -4,8 +4,8 @@ scripted.
 
 What it is: the run's server starts with HPC_BRIDGE_REACH=1 (the cell is about reach work) and the coordinator opens a
 2-node swarm there. A second server starts beside it on the same state directory with the product's default — reach
-off. Its tools list none of the six that START reach work (run_batch, submit_job, export_handoff, open_campaign,
-open_swarm, assign_node), and its open_swarm starts nothing. Yet the tools that manage reach work are there: on it the
+off. Its tools list none of the five that START reach work (run_batch, submit_job, open_campaign, open_swarm,
+assign_node), and its open_swarm starts nothing. Yet the tools that manage reach work are there: on it the
 coordinator sees the swarm (status), the stop asks about it (needs_confirmation naming it), and the coordinator's
 cancel ends it.
 

@@ -3,9 +3,8 @@
 The template is rendered as its endpoint renders it (`template_render.render`); this module reads the figures a block's
 terms stand on from what it renders, and checks a value against the facility's schema and a `scheduler_options` line
 against the directives a config may carry. Its readers: [[pool]] (a facility campaign's config), [[facility-mep]] (the
-idle window, a block's size), [[stewards]] (the worker_init a steward rides on), [[notices]] (a user endpoint's idle
-exit) and [[handoff]] (`export_handoff`). Pure: it renders through `template_render` and imports nothing else of
-hpc-bridge's.
+idle window, a block's size), [[stewards]] (the worker_init a steward rides on) and [[notices]] (a user endpoint's
+idle exit). Pure: it renders through `template_render` and imports nothing else of hpc-bridge's.
 
 - **`read(cfg, key, absent)`**: a figure where the endpoint and parsl read it (`_WHERE`); `absent` where it is not set;
   `_UNSET` where only the facility's endpoint knows it (a value printed as it is, `template_render.MARKER`).
@@ -16,7 +15,8 @@ hpc-bridge's.
 - **`template_directive`, `_directive_problem`, `_schema_problem`**: a template's own scheduler_options line that would
   move the block the terms count, a config line outside the allow-list, and the facility schema's word on one value.
 
-Moved out of handoff.py unchanged (consolidation Stage 2, PR 0a), so these readers outlive `export_handoff`.
+Moved out of the endpoint handoff's module unchanged (consolidation Stage 2, PR 0a), so these readers outlived it
+(Stage 3 deleted it).
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ MIN_HEARTBEAT_S = 5.0       # ... and its floor (endpoint config MINIMUM_HEARTBE
 # The template is rendered as its endpoint renders it (`template_render.render`); these read the figures the terms
 # stand on from what it renders, where parsl and the endpoint read them.
 
-_UNSET = object()   # a figure built from what the facility's endpoint fills in itself (a handoff: the client's runtime)
+_UNSET = object()   # a figure built from what the facility's endpoint fills in itself (or a client runtime not given)
 
 
 # Where the endpoint and parsl read each figure the terms stand on: the user endpoint's own keys at the top level (an
@@ -50,8 +50,8 @@ _WHERE: dict[str, tuple[str, ...]] = {
 
 
 def _knows(v: Any) -> bool:
-    """Whether a rendered value holds anything the facility's endpoint fills in itself, or (a handoff) the consumer's
-    runtime: a value printed as it is, which renders as `template_render.MARKER`."""
+    """Whether a rendered value holds anything the facility's endpoint fills in itself, or a client runtime the render
+    was not given: a value printed as it is, which renders as `template_render.MARKER`."""
     if isinstance(v, str):
         return template_render.MARKER in v
     if isinstance(v, dict):

@@ -6,8 +6,7 @@ A. A kept campaign's scope was read in the time the swarms' ends and the campaig
    (a hung swarm qdel, on every call) was kept by its block request, the release found no user endpoint of it and
    refused, and the session's own block billed on — while the answer said each campaign's pool "was spared by the
    release", of a release that never went.
-B. A handoff's cancel said "the consumer's blocks are cancelled", and ended its record (so no later stop asked), when
-   neither the stop's release nor its own was confirmed; and its step had no share of the stop's budget.
+B. (The endpoint handoff's cancel and its share of the budget: deleted with it in consolidation Stage 3.)
 C. A stop with nothing bound counted its budget from before its setup (the session's lock, each recorded endpoint's
    facility, login and reads): a slow setup left the ask's and the Jobs-mode step's reads no time, and nothing bounded
    the setup itself.
@@ -33,7 +32,7 @@ from hpc_bridge.models import EndpointStatus, ShellOutcome
 from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _job, _opened, _uep, _with_rows, world  # noqa: F401 - `world`: the fixture
 from tests.test_restart_block_record import EID, _connect, _listing, _server, _session_1, _Slurm
-from tests.test_stop_kinds import JID, _a_handoff, _a_job, _a_swarm, _an_envelope
+from tests.test_stop_kinds import JID, _a_job, _a_swarm, _an_envelope
 from tests.test_stop_kinds import _login as kinds_login
 from tests.test_stop_one_ask_r2 import JID2, OTHER, _running
 
@@ -43,9 +42,9 @@ _FAILED = "release failed: squeue could not be read"
 
 
 def _small_budget(monkeypatch) -> float:
-    """The stop's one budget, scaled down: 8 s, of which the steps after the swarms and campaigns keep 6.5 s."""
+    """The stop's one budget, scaled down: 8 s, of which the steps after the swarms and campaigns keep 5.5 s."""
     for name, value in (("STOP_BUDGET_S", 8.0), ("STOP_JOBS_SHARE_S", 2.5), ("STOP_RELEASE_SHARE_S", 2.0),
-                        ("STOP_AFTER_SHARE_S", 1.0), ("STOP_HANDOFF_SHARE_S", 1.0)):
+                        ("STOP_AFTER_SHARE_S", 1.0)):
         monkeypatch.setattr(server, name, value, raising=False)
     return 8.0
 
@@ -60,8 +59,8 @@ def _session_block(w) -> tuple[str, object]:
 
 
 def _releases(monkeypatch, *, main: str = _FAILED, scoped: str | None = None) -> list[str]:
-    """Every release over the login channel answers `main` — a scoped one of a handoff's own user endpoint (`only`)
-    answers `scoped` when given. Returns the scoped ones sent."""
+    """Every release over the login channel answers `main` — a scoped one of a single user endpoint (`only`) answers
+    `scoped` when given. Returns the scoped ones sent."""
     real = server._run_shell
     only: list[str] = []
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
@@ -137,61 +136,12 @@ async def test_pin_a_a_kept_campaigns_pool_is_spared_whether_or_not_it_was_read(
         sproc.kill()
 
 
-@pytest.mark.parametrize("kind", ["campaigns", "handoffs"])
-async def test_red_a_a_release_that_did_not_go_never_says_what_it_kept_was_spared_by_it(world, monkeypatch,  # noqa: F811
-                                                                                        kind):
-    if kind == "campaigns":
-        c, _b = await _with_rows(world, 2)
-        name = c.campaign_id
-    else:
-        name = _a_handoff(CAMP_EID)
+async def test_red_a_a_release_that_did_not_go_never_says_what_it_kept_was_spared_by_it(world, monkeypatch):  # noqa: F811
+    c, _b = await _with_rows(world, 2)
     _releases(monkeypatch)
-    st = await server._stop_endpoint(world.app, **{kind: "keep"})
-    assert st.status == "draining" and st.spend_stopped is not True and name in st.notice, st
+    st = await server._stop_endpoint(world.app, campaigns="keep")
+    assert st.status == "draining" and st.spend_stopped is not True and c.campaign_id in st.notice, st
     assert "spared by the release" not in st.notice and "squeue could not be read" in st.notice, st.notice
-
-
-# ---- B. a handoff is ended only on a release that was confirmed --------------------------------------------------
-
-async def test_red_b_a_handoff_cancel_no_release_confirmed_is_not_said_ended_and_is_asked_again(world, monkeypatch):  # noqa: F811
-    app = world.app
-    hid = _a_handoff(CAMP_EID)
-    _releases(monkeypatch)                          # the stop's release and the handoff's own: neither confirmed
-    st = await server._stop_endpoint(app, handoffs="cancel")
-    assert st.status == "draining" and st.spend_stopped is not True and hid in st.notice, st
-    assert "blocks are cancelled" not in st.notice and "NOT confirmed cancelled" in st.notice, st.notice
-    again = await server._stop_endpoint(app)        # still live: the next stop asks about it
-    assert again.status == "needs_confirmation" and [h.handoff_id for h in again.handoffs] == [hid], again
-
-
-async def test_pin_b_the_handoffs_own_release_confirmed_ends_it(world, monkeypatch):  # noqa: F811
-    """Holds on f0e2deb; fails if only the stop's own release could confirm the consumer's blocks cancelled."""
-    app = world.app
-    hid = _a_handoff(CAMP_EID)
-    _releases(monkeypatch, scoped="released none")
-    st = await server._stop_endpoint(app, handoffs="cancel")
-    assert f"Ended, as asked: {hid}" in st.notice and "blocks are cancelled" in st.notice, st.notice
-    again = await server._stop_endpoint(app)
-    assert again.status != "needs_confirmation" and again.handoffs == [], again
-
-
-@pytest.mark.slow
-async def test_red_b_the_handoffs_step_keeps_its_share_of_the_budget(world, monkeypatch):  # noqa: F811
-    app = world.app
-    hid = _a_handoff(CAMP_EID)
-    budget = _small_budget(monkeypatch)
-    only = _releases(monkeypatch, main="released none", scoped="released none")
-
-    async def slow_read(*a, **kw):                  # the read after the release takes all the time it is given
-        await asyncio.sleep(12.0)
-
-    monkeypatch.setattr(jobmode, "after_stop", slow_read)
-    t0 = time.monotonic()
-    st = await server._stop_endpoint(app, handoffs="cancel")
-    took = time.monotonic() - t0
-    assert took < budget + 2.0, f"the stop took {took:.1f} s of its {budget:g} s"
-    assert only, f"the handoff's own release was never sent: {st.notice}"
-    assert hid in st.notice, st.notice
 
 
 # ---- C. a stop with nothing bound: its budget starts after its setup, which is bounded ------------------------------

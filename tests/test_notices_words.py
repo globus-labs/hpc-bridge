@@ -20,21 +20,20 @@ def _earlier(*jobs: str) -> EarlierBlock:
                         scheduler="slurm", confirmed_at=0.0, jobs=tuple((j, "R", "None", "RUNNING") for j in jobs))
 
 
-def test_an_earlier_block_beside_this_one_and_beside_a_handoff():
+def test_an_earlier_block_beside_this_one_and_beside_a_campaigns_pool():
     assert _earlier_beside_note([_earlier("40")]) == (
         "An earlier hpc-bridge session's block job 40 still bills beside this one: stop_endpoint cancels every block "
         "of this endpoint, both included. ")
     assert _earlier_beside_note([_earlier("40", "41"), _earlier("42")]) == (
         "An earlier hpc-bridge session's block jobs 40, 41, 42 still bill beside this one: stop_endpoint cancels every "
         "block of this endpoint, both included. ")
-    assert _earlier_beside_note([_earlier("40")], handoff=True) == (
-        "An earlier hpc-bridge session's block job 40 still bills on this endpoint, beside the block this handoff's "
-        "billed canary starts: stop_endpoint cancels every block of this endpoint (say it to the user with these "
+    assert _earlier_beside_note([_earlier("40")], pool=True) == (
+        "An earlier hpc-bridge session's block job 40 still bills on this endpoint, beside the blocks this campaign's "
+        "pool starts: stop_endpoint cancels every block of this endpoint (say it to the user with these terms). ")
+    assert _earlier_beside_note([_earlier("40", "41")], pool=True) == (
+        "An earlier hpc-bridge session's block jobs 40, 41 still bill on this endpoint, beside the blocks this "
+        "campaign's pool starts: stop_endpoint cancels every block of this endpoint (say it to the user with these "
         "terms). ")
-    assert _earlier_beside_note([_earlier("40", "41")], handoff=True) == (
-        "An earlier hpc-bridge session's block jobs 40, 41 still bill on this endpoint, beside the block this "
-        "handoff's billed canary starts: stop_endpoint cancels every block of this endpoint (say it to the user with "
-        "these terms). ")
 
 
 def test_run_shells_spend_question_is_ensure_endpoint_ups_but_for_what_ran():

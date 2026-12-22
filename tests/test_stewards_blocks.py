@@ -1073,12 +1073,6 @@ def test_the_install_prunes_what_block_stewards_leave():
     assert '"$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7' in node_install.PRUNE_JOBS
 
 
-def test_a_handoff_never_takes_a_steward_key_from_its_caller():
-    from hpc_bridge import handoff
-
-    assert stewards.KEY in handoff.RESERVED
-
-
 def test_the_templates_are_the_ones_the_snippet_was_checked_against():
     assert "worker_init: {{ worker_init | default(@@WORKER_INIT@@) }}" in remote._SLURM_TEMPLATE
     assert "worker_init: {{ worker_init | default(@@WORKER_INIT@@) }}" in remote._PBS_TEMPLATE

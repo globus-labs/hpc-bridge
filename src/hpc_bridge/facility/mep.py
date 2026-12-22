@@ -153,14 +153,12 @@ class MEPFacility:
         # stewards on — the binding sets it from the server's flag (stewards.bind_facility).
         self.block_memory = False
 
-    def block_size(self, uec: dict, *, consumer: bool = False) -> Any:
+    def block_size(self, uec: dict) -> Any:
         """What a block of the compute config `uec` holds here, read from what this facility RECEIVES (`dispatch_uec`,
         its key_map undone) as its template renders it (`_rendered_size`): a slice only where the template renders
-        `exclusive` false, on a partition the registry knows hands out slices (hpc_bridge.resources). `consumer`: a
-        handoff's consumer submits it, from a runtime hpc-bridge cannot see — rendered with no client runtime, and
-        sent as it is (no block memory). Otherwise with the partition's block memory where it applies
-        (`with_block_memory`), as `dispatch_uec` sends it."""
-        return self._block_size(uec if consumer else self.with_block_memory(uec), consumer=consumer)
+        `exclusive` false, on a partition the registry knows hands out slices (hpc_bridge.resources). With the
+        partition's block memory where it applies (`with_block_memory`), as `dispatch_uec` sends it."""
+        return self._block_size(self.with_block_memory(uec))
 
     def with_block_memory(self, uec: dict) -> dict:
         """`uec` with the partition's block memory (resources.with_block_memory: Delta's 2000 MB, as this template's
@@ -179,7 +177,7 @@ class MEPFacility:
         got = resources.with_block_memory(size, shape, self.scheduler or "slurm", whole=True)
         return uec if got is size else {**uec, resources.MEM: got.send_mem}
 
-    def _block_size(self, uec: dict, *, consumer: bool = False) -> Any:
+    def _block_size(self, uec: dict) -> Any:
         from .. import resources
 
         back = {dst: src for src, dst in self.key_map.items()}
@@ -187,16 +185,15 @@ class MEPFacility:
         # (resources.cores_for_memory) and says from what
         sent = {back.get(k, k): v for k, v in self._wire(dict(uec), cover=False).items()}
         shape = resources.shape_of(self.partitions, sent.get("partition"))
-        size, takes, why, cpus = self._rendered_size(uec, sent, consumer=consumer)
+        size, takes, why, cpus = self._rendered_size(uec, sent)
         got = resources.effective(size, shape, channel="mep", takes=takes, scheduler=self.scheduler)
         got = dataclasses.replace(got, usable_cpus=cpus)
         return dataclasses.replace(got, why_whole=why) if why and got.whole_node is None else got
 
-    def _rendered_size(self, uec: dict, sent: dict, *,
-                       consumer: bool = False) -> tuple[dict, bool, str | None, int | None]:
+    def _rendered_size(self, uec: dict, sent: dict) -> tuple[dict, bool, str | None, int | None]:
         """`sent` with the block's `exclusive`, cores, memory and scheduler directives as the template renders them for
-        what this facility receives (the same render as `idle_release_s`'s: one, kept; `consumer`, a handoff's:
-        rendered with no client runtime); whether a slice reaches the block — only where `exclusive` renders false;
+        what this facility receives (the same render as `idle_release_s`'s: one, kept); whether a slice reaches the
+        block — only where `exclusive` renders false;
         why it is the whole node where the template could not tell (`why_whole`); and the CPUs the block's worker gets
         where the render sets them (`uep_template.usable_cpus`: parsl's cores_per_node). A value the template fixes is
         its own; one it renders as sent stays as sent (the terms say what raised it); its `scheduler_options` and
@@ -211,9 +208,8 @@ class MEPFacility:
         if not isinstance(self.template_text, str):
             return sent, False, None, None
         wire = self.dispatch_uec(dict(uec), block_memory=False)   # (`uec` carries it already where it applies)
-        runtime = None if consumer else template_render.client_runtime()
         try:
-            cfg = template_render.render(self.template_text, wire, runtime=runtime,
+            cfg = template_render.render(self.template_text, wire, runtime=template_render.client_runtime(),
                                          endpoint_version=self.endpoint_version)
         except template_render.TemplateUnread as e:
             first = (self.account_required and not sent.get("account")

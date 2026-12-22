@@ -87,12 +87,12 @@ SWM = re.compile(r"^swm-[0-9a-f]{12}$")
 # ONE 2-node job the two agents share, 2 h (a swarm's only mode)
 TERMS = {"agents": 2, "walltime": "02:00:00"}
 
-# the 18 tools of 0.1.27 and the arguments each REQUIRES: phase 2 adds none to any of them
+# the tools of 0.1.27 and the arguments each REQUIRES (less the endpoint handoff's, deleted in consolidation Stage 3):
+# phase 2 adds none to any of them
 MAIN_REQUIRED = {"authenticate": [], "complete_login": ["code"], "complete_preauth": ["code"], "list_facilities": [],
                  "connect_facility": ["facility"], "ensure_endpoint_up": [], "stop_endpoint": [], "teardown_endpoint": [],
                  "login_shell": ["command"], "run_shell": ["command"], "poll_task": ["task_id"], "reset_session": [],
-                 "run_batch": [], "submit_job": [], "status": [], "cancel": ["id"],
-                 "export_handoff": ["user_endpoint_config"], "open_campaign": []}
+                 "run_batch": [], "submit_job": [], "status": [], "cancel": ["id"], "open_campaign": []}
 
 
 # ---- the calls, as a client sends them: through FastMCP's own argument handling, with the request's own _meta ----
@@ -704,7 +704,6 @@ _SPEND = [
     ("open_campaign", {"pool": {"max_blocks": 1, "walltime": "01:00:00", "task_walltime_s": 300, "partition": "main",
                                 "whole_node": True}, "envelope": {"deadline_hours": 1, "cap": 100},
                        "confirm_spend": True}),
-    ("export_handoff", {"user_endpoint_config": {"partition": "main"}, "confirm_spend": True}),
     ("run_shell", {"command": "sbatch job.sh", "shape": "login", "confirm_spend": True}),
 ]
 
@@ -799,7 +798,8 @@ def test_open_swarm_is_the_one_new_tool_with_few_flat_arguments():
     from hpc_bridge import server
 
     tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
-    assert "open_swarm" in tools and len(tools) == 21, sorted(tools)          # phase 3 adds assign_node; report_issue
+    assert "open_swarm" in tools and len(tools) == 20, sorted(tools)          # phase 3 adds assign_node; report_issue;
+    # consolidation Stage 3 took the endpoint handoff's tool away
     schema = tools["open_swarm"].inputSchema
     props = schema["properties"]
     assert set(props) == {"agents", "walltime", "nodes_per_agent", "queue", "account", "cap",

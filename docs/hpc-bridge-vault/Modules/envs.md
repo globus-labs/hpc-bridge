@@ -96,8 +96,6 @@ The full check reads each RECORD as csv, with the env's own Python (`-I`), so a 
 
 **`activate_check_script(line)`** runs an existing env's line once, on the login node: the very activation, in a subshell (R2-N7), after the endpoint venv's scrub every command has ([[session_shell]] `ENDPOINT_VENV_SCRUB`). A refusal for no module system is said on its answer line (`rc=… nomodule`), and `choose` says it in hpc-bridge's words (`fault` "nomodule", `_activate_words`; review round 1: the check had stripped the hint with the refusal line).
 
-**`canary_check(rec)`** is the handoff canary's env check, which prints `HPCB_ENV_OK 1|0`. It is also the very activation in a subshell (the scrub first), standing alone and never on the left of `&&` (R2-N7, SS7).
-
 ### The state (`AppCtx`)
 
 **The fields:**
@@ -133,7 +131,7 @@ The full check reads each RECORD as csv, with the env's own Python (`-I`), so a 
 - **`recheck(app, since=)`** is quiet, when a block is newly confirmed.
 - **`resume_pending(app)`** sends again a pending env whose build was lost or cancelled, on the next ask (R2-S3).
 - **`believe_refusal(app, k, why)`** is the ONE path for what a node's refusal says — run_shell's, a poll's, a batch row's, a job's (R2-S2, SS2). A `.failed` mark makes the env failed here, so the next ask builds it.
-- **`ready_for_billed(k)`:** a job and a handoff canary go only against an env known ready (SS6).
+- **`ready_for_billed(k)`:** a job goes only against an env known ready (SS6).
 - **`nonce_for(rec, *parts)`:** a batch row's or a job's activation nonce, from the record's own `nonce_key`.
 
 **Choosing, and serving commands:**
@@ -173,4 +171,4 @@ The full check reads each RECORD as csv, with the env's own Python (`-I`), so a 
 - PR 4's facility half is in `tests/test_block_envs_mep.py`, on branch `feat/block-envs-mep`.
 
 ## See also
-[[Block environments]] · [[session_shell]] · [[batch]] · [[jobs]] · [[handoff]] · [[ledger]] · [[server]] · [[shapes]]
+[[Block environments]] · [[session_shell]] · [[batch]] · [[jobs]] · [[ledger]] · [[server]] · [[shapes]]

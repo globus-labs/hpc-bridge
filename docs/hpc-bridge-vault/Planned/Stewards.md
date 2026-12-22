@@ -380,7 +380,7 @@ __hpcb_nh=$HOME/.hpc-bridge/counterpart; __hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID
 
 **`stop_endpoint` and teardown on SSH blocks (step 4, tonight).**
 - **Where:** `server._release_blocks` and `_teardown_endpoint_blocks`, after admission is paused, the config retired and `_busy_block_refusal` passed, right **before** `scheduler_ops._release_blocks_over_login`.
-- **What:** `end()` goes to each `running` steward of the session's own block records on this endpoint. Never a campaign's or a handoff's: their own stop questions cover them (`RELEASE_KEEP`). The calls run concurrently, 10 s in all, inside `config.STOP_CALL_BUDGET_S`.
+- **What:** `end()` goes to each `running` steward of the session's own block records on this endpoint. Never a campaign's (nor a handoff's, until consolidation Stage 3 deleted it): its own stop question covers it (`RELEASE_KEEP`). The calls run concurrently, 10 s in all, inside `config.STOP_CALL_BUDGET_S`.
 - **Then the release runs as today.** Its listing (`released …`) and `_release_until_settled` stay the evidence for `down`. A refused or timed-out `end()` changes nothing in the answer, and neither does an `ending` heard. The answer may quote the `ending` events.
 - **What it buys:** the cancel happens about 0.3 s after the call (A2), and every SSH stop proves `end()` against the scheduler before step 5 relies on it.
 

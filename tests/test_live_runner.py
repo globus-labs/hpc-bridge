@@ -1099,8 +1099,7 @@ def test_the_runner_refuses_a_root_inside_the_maintainers_own_state(tmp_path, mo
 
 
 BILLED_NAMES = {"submit_job", "_submit_job", "run_batch", "_run_batch", "open_campaign", "_open_campaign",
-                "open_swarm", "_open_swarm", "ensure_endpoint_up", "_ensure_endpoint_up", "_batch_ensure_up",
-                "export_handoff", "_export_handoff"}
+                "open_swarm", "_open_swarm", "ensure_endpoint_up", "_ensure_endpoint_up", "_batch_ensure_up"}
 
 
 BLOCK_NAMES = {"ensure_endpoint_up", "_ensure_endpoint_up"}   # the runs level's one block, in live/runs.py alone
@@ -1121,8 +1120,8 @@ def _guarded(fn: ast.AST, *, job: bool = False) -> bool:
 
 
 def test_the_runner_never_names_anything_that_bills():
-    """The second line (the first is the runtime guard in the end-to-end sweeps): no Jobs, batches, campaigns, swarms
-    or handoffs anywhere in live/'s source; no compute shape and no spend confirmation outside live/runs.py; and in
+    """The second line (the first is the runtime guard in the end-to-end sweeps): no Jobs, batches, campaigns or swarms
+    anywhere in live/'s source; no compute shape and no spend confirmation outside live/runs.py; and in
     live/runs.py, every spend confirmation and every compute-shape command sits in a function that first checks the
     budget passed for that app (`_require_approval`). The one exception: the stewards sweep's job, `_submit_job` in
     live/runs.py alone — read for its terms with confirm_spend=False, or confirmed behind the JOB's own check
@@ -1389,9 +1388,9 @@ def sweep_world(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_teardown_endpoint",
                         _guard(violations, "_teardown_endpoint", server._teardown_endpoint, hpcb.teardown,
                                lambda args: "an answer given unasked" if any(
-                                   args.get(k) for k in ("jobs", "handoffs", "campaigns", "swarms")) else None))
+                                   args.get(k) for k in ("jobs", "campaigns", "swarms")) else None))
     for name in ("_ensure_endpoint_up", "_run_batch", "_submit_job", "_open_campaign", "_batch_ensure_up",
-                 "_export_handoff", "_stop_endpoint"):
+                 "_stop_endpoint"):
         monkeypatch.setattr(server, name, _guard(violations, name, getattr(server, name)))
     monkeypatch.setattr(swarm, "open_swarm", _guard(violations, "open_swarm", swarm.open_swarm))
     monkeypatch.setattr(pool, "open_campaign", _guard(violations, "open_campaign", pool.open_campaign))
@@ -3328,7 +3327,7 @@ def runs_world(sweep_world, monkeypatch):
     violations, real = w["violations"], w["real"]
 
     def unasked(args: dict) -> str | None:
-        return "an answer given unasked" if any(args.get(k) for k in ("jobs", "handoffs", "campaigns", "swarms")) \
+        return "an answer given unasked" if any(args.get(k) for k in ("jobs", "campaigns", "swarms")) \
             else None
 
     monkeypatch.setattr(server, "_connect_facility", _guard(violations, "_connect_facility", real["_connect_facility"],

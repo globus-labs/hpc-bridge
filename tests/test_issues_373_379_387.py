@@ -4,8 +4,8 @@ the docstrings say which change fixed what.
 
 - #373: submit_job's whole-node PBS jobs asked `place=excl` without `scatter`, so Polaris put two 32-cpu chunks on each
   64-cpu host (`nodes=10` ran on 5). Fixed on main by #369 (train #374, `resources.WHOLE_NODE_PLACE`). Every whole-node
-  PBS path is pinned here: a job (an array too), a block of the personal route, a campaign pool's block, a swarm's job
-  and an SSH handoff's config.
+  PBS path is pinned here: a job (an array too), a block of the personal route, a campaign pool's block and a swarm's
+  job.
 - #379: the login shape stayed `cold_start` for hours on a login node at load ~336: the canary ran ~7.3 s on the
   worker (cut at its 7 s walltime) and its answer landed just past the 8 s wait. Main's #372 (train #374) learns the
   wait from the node's own answers (`GlobusRunner.check_wait`). That learning lived in the runner, and every
@@ -131,20 +131,6 @@ def test_373_a_swarms_job_asks_one_whole_host_per_chunk():
 
     req = swarm._request_line("pbs", 10, "01:00:00", "debug-scaling", "MyProject")
     assert "-l select=10 -l place=scatter:excl" in req, req
-
-
-@needs_bash
-async def test_373_an_ssh_pbs_handoffs_config_asks_one_chunk_per_host(tmp_path):
-    """export_handoff on an SSH route: the consumer renders hpc-bridge's own PBS template from the record's config as it
-    is, so the config carries the placement itself (on 0.1.35, none: its chunks could share a host)."""
-    from tests.support.facility_world import _ssh_app
-    from tests.support.handoff_calls import _export
-
-    app = _ssh_app(tmp_path, scheduler="pbs", partitions=(SCALING,))
-    ask = await _export(app, {"partition": "debug-scaling", "walltime": "00:30:00", "nodes_per_block": 4,
-                              "max_blocks": 1})
-    assert ask.phase == "needs_confirmation", ask
-    assert str(ask.user_endpoint_config.get("scheduler_options") or "").endswith(SCATTER_EXCL), ask
 
 
 # ==== #379: a loaded login node ========================================================================================

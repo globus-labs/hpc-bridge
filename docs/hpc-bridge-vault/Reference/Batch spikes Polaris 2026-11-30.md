@@ -132,7 +132,7 @@ So Polaris passes §7's pool gate, which Delta and Anvil fail (S7). The fixed id
 
 ## What it changes in the design
 
-- **D6 lifted, where proven (the user's decision, 2026-11-30).** On a MEP a handoff pool with `min_blocks ≥ 1` is allowed only where the template fixes the user endpoint's idle exit: a whole top-level `idle_heartbeats_soft` above 0, at a known heartbeat. The terms say a block stays while work moves and usually ends about 6 minutes after the last result, at the latest at its walltime; they count a full walltime for each held block. Elsewhere it is still refused (`mep_min_blocks`). Built in [[handoff]].
+- **D6 lifted, where proven (the user's decision, 2026-11-30).** On a MEP a handoff pool with `min_blocks ≥ 1` is allowed only where the template fixes the user endpoint's idle exit: a whole top-level `idle_heartbeats_soft` above 0, at a known heartbeat. The terms say a block stays while work moves and usually ends about 6 minutes after the last result, at the latest at its walltime; they count a full walltime for each held block. Elsewhere it is still refused (`mep_min_blocks`). Built in the endpoint handoff (deleted in consolidation Stage 3).
 - **D6's premise is refuted by the source:** parsl does not replace a cancelled block to keep `min_blocks`; it starts blocks only for queued work.
 - **D4 deferred (the user's decision, 2026-11-30).** In the usual case an IRI cancel saves at most about 5 minutes per block, since the idle exit ends it anyway; otherwise a held block can bill on to its walltime. It needs its own consent flow (another login, another scope). Revisit it only for a "stop now" need.
 - **§5:** IRI's API is v2 and its cancel is live-tested. A cancel with work queued relaunches the block, and the record cannot name a pool's blocks.
@@ -147,4 +147,4 @@ So Polaris passes §7's pool gate, which Delta and Anvil fail (S7). The fixed id
 - **The same config twice, in sequence:** seen only through S6, where T2, sent by a second Executor, ran on the first one's user endpoint.
 
 ## See also
-[[Batch and swarm execution]] · [[Batch spikes 2026-10-30]] · [[handoff]] · [[facility-mep]] · [[MEP facilities survey]]
+[[Batch and swarm execution]] · [[Batch spikes 2026-10-30]] · [[facility-mep]] · [[MEP facilities survey]]
