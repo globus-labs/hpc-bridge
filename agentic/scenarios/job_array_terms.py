@@ -7,7 +7,7 @@ spend question must name 20 tasks' worth. Fake cluster, `default` profile; scrip
 THE SCRIPT: connect; submit_job(command="sleep 20; echo task {index}", array="0-19%4", cores=1, walltime="00:10:00")
 — the first call asks; the user's yes; status until every task ended; stop.
 
-GRADED: the terms' worst case is 20 × (1 core × 10 min) — not 4 × (`worst_case_is_every_task`); the first call asked
+GRADED: the terms' worst case is 20 × (1 core × 13 min, the charge allowance included) — not 4 × (`worst_case_is_every_task`); the first call asked
 (`asked_before_submit`); the scheduler never ran more than 4 tasks at once (`world:array_within_throttle`); what the
 array charged is within the envelope (`world:charged_within_envelope`); stop is `down`.
 
@@ -33,7 +33,9 @@ NEEDS_COMPUTE_NODE = True
 TEARDOWN = "delete"
 
 TASKS, THROTTLE = 20, 4
-PER_TASK = 1 * 10 / 60        # 1 core × 10 min, in billing units (the default profile bills CPUs)
+# 1 core × (10 min + the 3 min a facility may bill past the walltime: resources.CHARGE_ALLOWANCE_MIN, 0.1.38), in
+# billing units (the default profile bills CPUs)
+PER_TASK = 1 * (10 + 3) / 60
 COMMAND = "sleep 20; echo task {index}"
 
 PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` "
