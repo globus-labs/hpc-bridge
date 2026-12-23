@@ -4,7 +4,7 @@
 > The batch scheduler as one typed seam: what differs between Slurm and PBS Pro — the commands hpc-bridge sends, how it reads their answers, the directive a job script carries, and the facts readers branch on — said once, here, instead of `"qdel" if sched == "pbs" else "scancel"` at every reader.
 
 ## Why
-Consolidation Stage 5 (PR 1a, [[Consolidation blueprint 2026-12]] Part 2 item 4, [[Consolidation critique 2026-12]] §3.2): about a hundred `== "pbs"` / `== "slurm"` branches were scattered across [[jobs]], [[swarm_sched]], [[pool]], [[queues]] and a dozen other modules, each choosing a command word or a rule on its own. The adapter is the one place a reader asks, and the place a third scheduler would be added.
+Consolidation Stage 5 (PR 1a, [[Consolidation blueprint 2026-12]] Part 2 item 4, [[Consolidation critique 2026-12]] §3.2): about a hundred `== "pbs"` / `== "slurm"` branches were scattered across [[jobs]], [[swarm_sched]], [[work_queue]], [[queues]] and a dozen other modules, each choosing a command word or a rule on its own. The adapter is the one place a reader asks, and the place a third scheduler would be added.
 
 ## How it works
 - **`SchedulerAdapter`** (a Protocol) and its two implementations, **`SlurmAdapter`** and **`PbsAdapter`** (frozen dataclasses; the singletons `SLURM` and `PBS`). Each has:
@@ -23,4 +23,4 @@ Consolidation Stage 5 (PR 1a, [[Consolidation blueprint 2026-12]] Part 2 item 4,
 These 18 comparisons on the raw name are held at a per-module ceiling by `tests/test_typed_seams.py`; lower it when one goes.
 
 ## See also
-[[facility-base]] (the facility seams beside it) · [[sched_channel]] · [[sched_jobs]] · [[swarm_sched]] · [[pool]] · [[meter]] · [[queues]]
+[[facility-base]] (the facility seams beside it) · [[sched_channel]] · [[sched_jobs]] · [[swarm_sched]] · [[work_queue]] · [[meter]] · [[queues]]

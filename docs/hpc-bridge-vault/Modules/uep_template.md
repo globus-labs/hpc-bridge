@@ -21,4 +21,4 @@ These readers were written for `export_handoff` and lived in `handoff.py`; four 
 - **`_schema_problem(key, v, prop)`**: the facility JSON schema's word on one value, the subset its manager's validator would refuse: type (`_TYPES`; a bool is never an integer or a number), `minimum`/`maximum`, `minLength`/`maxLength`, `pattern`, `enum`. [[mep_pool]] checks a campaign's wire with it, [[stewards]] the worker_init a steward sends (Anvil's maxLength).
 
 ## See also
-[[template_render]] · [[pool]] · [[facility-mep]] · [[stewards]] · [[notices]] · [[MEP & templated endpoints]]
+[[template_render]] · [[work_queue]] · [[facility-mep]] · [[stewards]] · [[notices]] · [[MEP & templated endpoints]]

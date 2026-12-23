@@ -22,7 +22,7 @@ How an agent waits at `main` today:
 | What it waits for | How | What each poll costs |
 |---|---|---|
 | A `run_shell` command past the sync-wait | `poll_task(task_id, wait≤600)` | Nothing on the facility: it waits on the Globus Compute future in memory, and the result arrives over AMQP. This is already push. |
-| A batch's rows | `status("batch-…", wait_s≤60)` ([[batch]] `status`, `_wait_for_change`) | The ledger and the Compute results. This is already push. |
+| A batch's rows | `status("batch-…", wait_s≤60)` ([[work_queue|batch]] `status`, `_wait_for_change`) | The ledger and the Compute results. This is already push. |
 | A block coming up | `ensure_endpoint_up(wait_s≤90)` ([[server]] `_wait_for_block`) | An in-memory read of the check it watches. |
 | **A `submit_job` job** | **`status("job-…")` with no wait at all**: `server._status` passes `wait_s` only to batches, and [[sched_jobs]] `status(app, ident)` takes none | One meter read (`governance.tick`: `sacct`/`squeue` or `qstat`, as a task on the login shape's one worker). While PENDING, a second read (`queues.while_queued`: `squeue --start` or `qstat -f`). Then up to 6 s on the steward (`stewards.look`). And one model turn. |
 | A job watched by hand | `run_shell("sleep N; squeue …", shape="login")`, then `poll_task` | The login shape's only worker, held for the whole sleep. In the pilot this made a cancel queue behind the loop (finding 1, branch `fix/pilot-findings`). |
@@ -235,4 +235,4 @@ Hosts without Tasks get level 1. Codex and Hermes can still get the interim wake
 
 ## See also
 
-[[Stewards]] · [[stewards]] · [[Job stewards]] · [[exchange]] · [[counterpart]] · [[jobs]] · [[meter]] · [[queues]] · [[ledger]] · [[server]] · [[batch]] · [[Session continuity]] · [[Cross-harness portability]] · [[Agent patterns in science and infrastructure]] · [[Value hypotheses]]
+[[Stewards]] · [[stewards]] · [[Job stewards]] · [[exchange]] · [[counterpart]] · [[jobs]] · [[meter]] · [[queues]] · [[ledger]] · [[server]] · [[work_queue|batch]] · [[Session continuity]] · [[Cross-harness portability]] · [[Agent patterns in science and infrastructure]] · [[Value hypotheses]]

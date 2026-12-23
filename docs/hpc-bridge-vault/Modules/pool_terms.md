@@ -23,4 +23,4 @@
 - Price a job, a compute block or a swarm: the rate rule is [[resources]] `rate_of`, the cost line [[terms]] `cost_line`.
 
 ## See also
-[[pool]] · [[parsl_pool]] · [[mep_pool]] · [[pool_backend]] · [[pool_tasks]] · [[resources]] · [[terms]] · [[governance]] · [[Cost control]]
+[[work_queue]] · [[parsl_pool]] · [[mep_pool]] · [[pool_backend]] · [[pool_tasks]] · [[resources]] · [[terms]] · [[governance]] · [[Cost control]]

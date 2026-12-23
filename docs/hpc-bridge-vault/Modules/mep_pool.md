@@ -1,7 +1,7 @@
 # mep_pool.py
 
 > [!abstract] Role
-> A campaign's pool on a facility's multi-user endpoint (`MepPool`, a [[pool_backend]]): shaped by what the facility's template renders or fixes, and drain-only unless a steward is in its blocks. The campaign itself (envelope, rows, states) is [[pool]]'s.
+> A campaign's pool on a facility's multi-user endpoint (`MepPool`, a [[pool_backend]]): shaped by what the facility's template renders or fixes, and drain-only unless a steward is in its blocks. The campaign itself (envelope, rows, states) is [[work_queue]]'s.
 
 ## What it is
 
@@ -69,9 +69,9 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   (`_drained_facility`) pauses admission and answers `draining`, never `down`, with `blocks_left` from the rows' own
   reports (`_left_facility`: each job's latest end is its first row's start + the walltime and the 3 min a facility may bill past it, [[resources]] `bill_bound_s`; the user's own
   qdel/scancel — only once nothing is queued or running, in the campaign's own scheduler's words; a block still
-  pending cannot be named) and "draining — reservation held until <deadline>". [[pool]] `_refresh` closes such a campaign at its deadline,
+  pending cannot be named) and "draining — reservation held until <deadline>". [[work_queue]] `_refresh_campaign` closes such a campaign at its deadline,
   by the clock (`over_by_clock`), once nothing of it is out. `stop_endpoint` and `teardown_endpoint` there drain every live campaign
-  with no question ([[pool]] `stop_keep`, `after_stop_drained`, then `stop_answer`, which names them as they are after the pause, with their blocks);
+  with no question ([[work_queue]] `stop_keep`, `after_stop_drained`, then `stop_answer`, which names them as they are after the pause, with their blocks);
   an envelope's cancel drains them too (`sched_jobs.cancel`), `draining` final there. `at_deadline: "abort"` is refused at the open.
 - **Where it is lifted, said (2026-12-08, D4 of [[Facility routes]]).** The terms' `binds` (`plan`) and the
   at_deadline-abort refusal end with [[notices]] `personal_route_pointer`: the facility's personal route, where the
@@ -85,7 +85,7 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
 ## Its stewards
 
 - **A facility pool's steward** (step 5, stewards on): `prepare` fits the pool, then `_place_steward` — `stewards.prepare_pool(…, facility=True)` (`installing` unless this process's last lay-down on that facility home covers the pool's walltime and an hour: a pool sends no task of its own, as an extra task beside its rows could make its user endpoint start one more block), then `fit_facility_pool(…, steward=key)` again (the key in the runtime config, turned into the first line of worker_init by the facility's `dispatch_uec`), kept only where `stewards.adds_only_the_steward` holds — else the pool's config as it was and `not_rendered`, its mailbox discarded.
-- **Its end, through stewards** (`end`, `listing`; [[stewards]]): with stewards on and one placed in its blocks (its mailbox open: `_steward_placed`), `why_no_end` says it can, and the pool is read and ended through them. `end` only once the campaign is drained (no row holds a slot; the last send and the abort `SEND_GRACE_S` old — a queued or in-flight task makes a replacement block, A4), then `end()` to its stewards heard start with no `exit`/`ending`, at most once each; `listing` reads the mailbox (`ok`: the read), `jobs` its block jobs not ended first-hand (stewards up, and `blocks_seen` jobs with no steward), and it is never `quiet` (`unproven`: there is no manager's log to read here), so [[pool]] `_abort_step` never settles `down` on it: silence or the stewards alone never close a campaign. So, with a steward, an abort is not refused by name (step 5): `cancel_campaign(…, "abort")` there answers through `cancel_answer` and `_aborted_facility`: `draining` for good, each block a steward's `end()` was accepted for named first-hand ([[notices]] `_steward_ended`; `Ended.cancelled`), the others with the user's own command; a drain stays `_drained_facility`'s. `end` calls each steward once (`stewards._end_calls(…, once=True)`), so the campaign's loop asking again costs nothing. An aborting facility pool with a steward closes at its deadline by the clock (`over_by_clock`, [[pool]] `_refresh`), as a drained one does.
+- **Its end, through stewards** (`end`, `listing`; [[stewards]]): with stewards on and one placed in its blocks (its mailbox open: `_steward_placed`), `why_no_end` says it can, and the pool is read and ended through them. `end` only once the campaign is drained (no row holds a slot; the last send and the abort `SEND_GRACE_S` old — a queued or in-flight task makes a replacement block, A4), then `end()` to its stewards heard start with no `exit`/`ending`, at most once each; `listing` reads the mailbox (`ok`: the read), `jobs` its block jobs not ended first-hand (stewards up, and `blocks_seen` jobs with no steward), and it is never `quiet` (`unproven`: there is no manager's log to read here), so [[work_queue]] `_abort_step` never settles `down` on it: silence or the stewards alone never close a campaign. So, with a steward, an abort is not refused by name (step 5): `cancel_campaign(…, "abort")` there answers through `cancel_answer` and `_aborted_facility`: `draining` for good, each block a steward's `end()` was accepted for named first-hand ([[notices]] `_steward_ended`; `Ended.cancelled`), the others with the user's own command; a drain stays `_drained_facility`'s. `end` calls each steward once (`stewards._end_calls(…, once=True)`), so the campaign's loop asking again costs nothing. An aborting facility pool with a steward closes at its deadline by the clock (`over_by_clock`, [[work_queue]] `_refresh_campaign`), as a drained one does.
 
 > [!warning] Rules a change must keep
 > - **`proves_end` is False.** Silence, or the stewards alone, never close a campaign or make it `down`: `listing` is never `quiet`.
@@ -99,4 +99,4 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   pinning through hpc-bridge on Polaris (A9 proved `available_accelerators` there with a raw SDK client).
 
 ## See also
-[[pool]] · [[pool_backend]] · [[pool_tasks]] · [[pool_terms]] · [[parsl_pool]] · [[backends]] · [[uep_template]] · [[template_render]] · [[facility-mep]] · [[stewards]] · [[MEP & templated endpoints]] · [[Facility routes]]
+[[work_queue]] · [[pool_backend]] · [[pool_tasks]] · [[pool_terms]] · [[parsl_pool]] · [[backends]] · [[uep_template]] · [[template_render]] · [[facility-mep]] · [[stewards]] · [[MEP & templated endpoints]] · [[Facility routes]]

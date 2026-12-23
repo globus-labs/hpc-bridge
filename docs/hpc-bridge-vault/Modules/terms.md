@@ -1,7 +1,7 @@
 # terms
 
 > [!abstract] Role
-> A block's terms as the bound facility will receive them, worked out but never worded: its queue and account and where each came from, what it holds and the most it may cost (`block_terms` → [[models]] `BlockTerms`), whether a size request is refused (`size_refusal`), the size compared across a switch (`size_key`, `block_key`), and the facility's own word for a queue (`queue_word`). [[notices]] says these; [[warmth]], [[server]], [[pool]] and [[sched_jobs]] read them. Taken out of `notices.py` in the notices split (code review 2026-12).
+> A block's terms as the bound facility will receive them, worked out but never worded: its queue and account and where each came from, what it holds and the most it may cost (`block_terms` → [[models]] `BlockTerms`), whether a size request is refused (`size_refusal`), the size compared across a switch (`size_key`, `block_key`), and the facility's own word for a queue (`queue_word`). [[notices]] says these; [[warmth]], [[server]], [[work_queue]] and [[sched_jobs]] read them. Taken out of `notices.py` in the notices split (code review 2026-12).
 
 ## What it does
 

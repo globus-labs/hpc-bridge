@@ -171,4 +171,4 @@ The full check reads each RECORD as csv, with the env's own Python (`-I`), so a 
 - PR 4's facility half is in `tests/test_block_envs_mep.py`, on branch `feat/block-envs-mep`.
 
 ## See also
-[[Block environments]] · [[session_shell]] · [[batch]] · [[sched_jobs]] · [[ledger]] · [[server]] · [[shapes]]
+[[Block environments]] · [[session_shell]] · [[work_queue]] · [[sched_jobs]] · [[ledger]] · [[server]] · [[shapes]]

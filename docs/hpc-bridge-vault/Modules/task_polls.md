@@ -7,11 +7,11 @@
 
 - **`poll_uuid`, `record_interactive`**: `poll_task` by a Globus task id — a batch row, or an interactive task recorded when it went `running`; once REST cannot answer for an interactive one (no client, unreachable, no result), its rc and tail are read from the session dir over the login shape (`_session_result`; [[session_shell]] `wrap(result_key=…)` writes them). With no `rc` and an `until` past on the facility's clock (a billed command killed at its ceiling, or whose block ended under it), the answer is `failed`, exit code unknown, with the output's last 4 kB as it stood — never "still pending" forever.
 
-For a batch row, this process's own future is collected first (`Collect`), else the ledger's record answers. An interactive result is asked for in the order its places outlive one another: the Globus Compute service (about 30 minutes), then the session dir.
+The task is looked up with [[globus_tasks]] `lookup_client`. For a batch row, this process's own future is collected first (`Collect`), else the ledger's record answers. An interactive result is asked for in the order its places outlive one another: the Globus Compute service (about 30 minutes), then the session dir.
 
 ## What it doesn't do
 - Read a session dir on a facility endpoint (no free channel).
-- Import the queue ([[batch]], [[pool]]).
+- Import the queue ([[work_queue]]).
 
 ## See also
-[[commands]] · [[session_shell]] · [[ledger]] · [[row_engine]] · [[batch]] · [[dispatch]]
+[[commands]] · [[session_shell]] · [[ledger]] · [[row_engine]] · [[globus_tasks]] · [[work_queue]] · [[dispatch]]

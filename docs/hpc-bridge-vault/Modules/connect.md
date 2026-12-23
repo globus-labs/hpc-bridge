@@ -158,7 +158,7 @@ one; everything after the pick sees one route's plain entry (`CatalogEntry.route
   (`catalog.entry.route_limits` of the shapes it serves), and carries the one pointer,
   `notices.phrases.personal_route_pointer` ("Your own endpoint over SSH lifts these limits: …").
 - **Switching routes is a re-bind**, as switching facility is: `connect_facility(…, route=…)` again. A campaign stays
-  on the endpoint it started on, so a facility campaign stays drain-only after a switch ([[pool]]).
+  on the endpoint it started on, so a facility campaign stays drain-only after a switch ([[work_queue]]).
 
 ## After the bind: the facility caught up (2026-12-17)
 Job state is only pulled, so a facility nobody connected to keeps the ledger's last word on its jobs (Crux jobs last

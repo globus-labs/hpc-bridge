@@ -7,7 +7,7 @@
 
 | Tools | Module |
 |---|---|
-| `list_facilities`, `complete_preauth`, `run_batch`, `status`, `cancel`, `submit_job`, `open_campaign`, `report_issue` | [[core]], over [[batch]], [[sched_jobs]], [[pool]], [[issue_report]] |
+| `list_facilities`, `complete_preauth`, `run_batch`, `status`, `cancel`, `submit_job`, `open_campaign`, `report_issue` | [[core]], over [[work_queue]], [[sched_jobs]], [[issue_report]] |
 | `authenticate`, `complete_login` | [[login_gate]] |
 | `connect_facility` | [[connect]] |
 | `ensure_endpoint_up` | [[bring_up]] |

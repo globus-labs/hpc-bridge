@@ -25,4 +25,4 @@
 - The ledger's tables and rules are [[ledger]]'s.
 
 ## See also
-[[ledger]] · [[ledger_listing]] · [[batch]] · [[live_work]] · [[stopping]] · [[swarm]]
+[[ledger]] · [[ledger_listing]] · [[work_queue]] · [[live_work]] · [[stopping]] · [[swarm]]
