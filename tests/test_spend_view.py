@@ -33,7 +33,7 @@ from hpc_bridge import (
     warmth,
 )
 from hpc_bridge.context import FacilityContext, SeenPilots
-from hpc_bridge.ledger import Ledger, LedgerBusy, LedgerError, Owner, job_hold
+from hpc_bridge.ledger import Ledger, LedgerBusy, LedgerError, Owner, envelope_hold, job_hold
 from hpc_bridge.models import AllocationUnits, EndpointStatus, PartitionShape, ShellOutcome
 from tests.fakes import FakeFacility
 from tests.test_batch_phase2a import (  # noqa: F401 - the fixtures
@@ -300,9 +300,10 @@ async def test_a_block_that_ran_with_no_worker_answering_is_never_free(world, mo
         assert said["session_spend_basis"] == "scheduler", said
 
 
-def _pilot(world, *, state: str = "RUNNING", ran_s: int = 900) -> str:  # noqa: F811
-    """A block job of the endpoint's, as Parsl submits it: what a stop's release finds and cancels."""
-    uep = f"/home/u/.globus_compute/uep.{world.app.state.endpoint_id}.0123/submit_scripts"
+def _pilot(world, *, state: str = "RUNNING", ran_s: int = 900, eid: str | None = None) -> str:  # noqa: F811
+    """A block job of the endpoint's (`eid`: the one bound next, where none is now), as Parsl submits it: what a stop's
+    release finds and cancels."""
+    uep = f"/home/u/.globus_compute/uep.{eid or world.app.state.endpoint_id}.0123/submit_scripts"
     return world.sched.add_job(name="parsl.slurm.1", state=state, elapsed=ran_s, timelimit_min=60, billing=4,
                                stdout=f"{uep}/parsl.slurm.1.submit.stdout", script_path=f"{uep}/parsl.slurm.1.submit")
 
@@ -636,6 +637,36 @@ async def test_each_job_one_release_of_a_paused_batch_cancels_is_counted(world):
     assert (out.status, out.session_spend, out.session_spend_basis) == (
         "down", pytest.approx((440 + 90 + 180) / 3600 * 4, abs=2e-3), "scheduler"), out
     assert sorted(r["native_id"] for r in _rows(app)) == sorted([first, *more]), _rows(app)
+
+
+async def test_a_yes_adds_its_own_block_alone_whatever_the_accounting_has_yet_to_say(world):  # noqa: F811
+    """A budget of the session's jobs. Two jobs an ended block's engine started are not in the accounting yet, so each
+    holds its worst case, more than the cap has room for. The next block's yes adds that block's worst case and no
+    more: once they are read, a job still needs a yes of its own."""
+    app = world.app
+    eid = (await _confirmed(app, envelope={"cap": 9})).envelope.envelope_id
+    led = batch.ledger_of(app)
+    await _up_on(world, first := _pilot(world, ran_s=360))
+    warmth._mark_reaped(app, app.shapes["compute"], "its job was cancelled", None)
+    world.sched.set(first, state="CANCELLED", elapsed=360)
+    more = []
+    for _ in range(2):
+        more.append(_pilot(world, ran_s=90))
+        await _a_paused_batchs_release(app)
+    world.sched.knob(hide_sacct=more)
+    await governance.tick(app)                                       # the ended block is read; the two are not listed
+    before = led.envelope(eid)["cap"]
+    assert (await _block(app, yes=False)).envelope.cap == pytest.approx(before)
+    _answers_on(world, _pilot(world, ran_s=0))
+    up = await _block(app)
+    held = envelope_hold(led._con, eid)[0]
+    assert up.status == "up" and led.envelope(eid)["cap"] == pytest.approx(before + 4.2), (up, held)
+    assert led.ceiling_share(led.envelope(eid)) == pytest.approx(held) and held > before + 4.2   # what may be billed
+    world.sched.knob(hide_sacct=[])
+    await governance.tick(app)
+    assert led.envelope(eid)["cap"] == pytest.approx(before + 4.2)
+    out = await _submit(app)
+    assert (out.phase, out.reason) == ("needs_confirmation", "envelope_exhausted"), out
 
 
 @pytest.mark.parametrize("state,billed", [(None, 1.0), ("RUNNING", 1.1), ("PENDING", 1.0)])

@@ -578,7 +578,8 @@ def _beside_a_newer_block(app: AppCtx, st: EndpointStatus, stops: int,
     """The answer `st` of a stop or a teardown, looked at once more as it is given (`stops`: AppCtx.compute_stops as it
     began). Once the compute block is let go of, a confirmed one is a newer yes's: recorded already, or on its way with
     a call (`AppCtx.block_yeses`). It stays, and the answer is never `down`: `draining`, spend not stopped, the newer
-    block named before what became of the one this call was for.
+    block named before what became of the one this call was for. So also where another call has let go of that newer
+    block meanwhile, and no release has been confirmed since (`AppCtx.blocks_left`).
 
     Nothing is awaited here, so nothing changes under it; nor is app.lock waited for: a bring-up can hold it for
     minutes, and the yes it carries is in `block_yeses`."""
@@ -588,7 +589,8 @@ def _beside_a_newer_block(app: AppCtx, st: EndpointStatus, stops: int,
         return st   # nothing was let go of: it speaks of the block as it stands
     rt = app.shapes.get(DEFAULT_SHAPE)
     newer = rt is not None and rt.spend_confirmed
-    if not newer and app.compute_stops not in app.block_yeses:
+    left = st.status == "down" and any(began > stops for began in app.blocks_left.values())
+    if not (newer or left or app.compute_stops in app.block_yeses):
         return st
     job = calls._standing_job(rt) if newer else None
     if st.block_state == "cold" and st.block_job_id is None:   # else they are of the block this call left running

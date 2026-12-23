@@ -385,7 +385,7 @@ NODE_PID=""; NODE_REQ=""
 stop_nodes() {
   if [ -n "$NODE_PID" ]; then kill "$NODE_PID" 2>/dev/null; wait "$NODE_PID" 2>/dev/null || true; fi
   NODE_PID=""
-  [ -z "$NODE_REQ" ] || rm -f "$NODE_REQ" "$NODE_REQ.done" "$NODE_REQ.pid"
+  [ -z "$NODE_REQ" ] || rm -f "$NODE_REQ" "$NODE_REQ.done" "$NODE_REQ.done.new" "$NODE_REQ.pid"
 }
 if [ -n "${HPCB_KNOB_NODE_ACTIONS:-}" ]; then
   [ "$HPCB_T_NAME" = fake ] || { echo "ERROR: scenario '$SCENARIO' declares NODE_ACTIONS: the fake target only"; exit 2; }

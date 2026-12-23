@@ -229,16 +229,22 @@ def _raise_cap(c: sqlite3.Connection, e: dict[str, Any], held: float, worst: flo
                ceiling_unit: str | None) -> float:
     """Inside the caller's transaction: envelope `e`'s cap raised by a compute block's worst case — the user's D2, what
     its question said it adds — or, where only that much more is left under the ceiling, to what the envelope holds
-    plus the block, the least that admits it. Returns the new cap; EnvelopeCeiling when neither fits."""
+    plus the block, the least that admits it. What a block already let go of holds beyond what it was charged (the
+    accounting has yet to say) counts against the ceiling, but raises nothing: once it is read, that room would be no
+    yes's. Returns the new cap, which the envelope may hold more than until then; EnvelopeCeiling when neither fits."""
+    unread = sum(job_hold(dict(r)) - float(r["charged"] or 0.0) for r in c.execute(
+        "select * from job where envelope_id = ? and source = 'pool_block' and released_at is not null "
+        "and state != 'refused'", (e["id"],)))
+
     def check(cap: float) -> float:
-        _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e), cap=cap, unit=str(e["unit"]),
-                       ceiling=ceiling, ceiling_unit=ceiling_unit, except_id=e["id"])
+        _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e), cap=max(cap, held + worst),
+                       unit=str(e["unit"]), ceiling=ceiling, ceiling_unit=ceiling_unit, except_id=e["id"])
         return cap
 
     try:
-        cap = check(max(float(e["cap"]), held) + worst)
+        cap = check(max(float(e["cap"]), held - unread) + worst)
     except EnvelopeCeiling:
-        cap = check(held + worst)
+        cap = check(held - unread + worst)
     c.execute("update envelope set cap = ? where id = ?", (cap, e["id"]))
     c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
               (time.time(), e["id"], "envelope.raise", json.dumps({"cap": cap, "was": e["cap"]})))
@@ -1976,15 +1982,16 @@ class Ledger:
                 raise EnvelopeLimit(f"{tasks} task(s) would make {admitted + tasks}, over the envelope's max_jobs "
                                     f"{int(e['max_jobs'])}")
             cap = float(e["cap"])
+            fits = held + float(worst_case) <= cap + 1e-9   # fails closed: NaN does not fit
             if raise_cap and math.isfinite(held):
-                if held + float(worst_case) > cap + 1e-9:
+                if not fits:
                     raised = _raise_cap(c, e, held, float(worst_case), ceiling=ceiling, ceiling_unit=ceiling_unit)
-                    fields["cap_added"], cap = raised - cap, raised
+                    fields["cap_added"], fits = raised - cap, True
                 elif e["opened_for"] == "block":   # it counts what it holds there, so its room is checked as it is used
                     _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e),
                                    cap=held + float(worst_case), unit=str(e["unit"]), ceiling=ceiling,
                                    ceiling_unit=ceiling_unit, except_id=e["id"])
-            if not held + float(worst_case) <= cap + 1e-9 and not ignore_owner:   # fails closed: NaN does not fit
+            if not fits and not ignore_owner:
                 raise EnvelopeExhausted(f"{held:g} of {cap:g} is held; this job needs {float(worst_case):g}",
                                         held=held, need=float(worst_case), cap=cap)
             if e["state"] == "exhausted" and not ignore_owner:

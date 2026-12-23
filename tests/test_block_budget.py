@@ -659,7 +659,7 @@ async def _let_go(world, monkeypatch, tool: str, reads: str, jobs: str | None = 
     task = asyncio.create_task(getattr(Core(app).call(), tool)(jobs=jobs))
     await asyncio.wait({task, asyncio.create_task(reading.wait())}, timeout=20, return_when=asyncio.FIRST_COMPLETED)
     assert reading.is_set(), task.result()
-    second = _pilot(world, ran_s=0)
+    second = _pilot(world, ran_s=0, eid="fake-eid")
     _answers_on(world, second)
     return task, read, first, second
 
@@ -734,6 +734,47 @@ async def test_a_block_that_comes_up_in_the_last_reads_of_a_stop_or_a_teardown_i
         return
     assert (out.status, st.status, st.spend_stopped) == ("up", "draining", False), (out, st)
     assert (st.block_state, st.block_job_id) == ("warm", second), st
+
+
+@pytest.mark.parametrize("tool,then,ledger", [
+    ("stop_endpoint", "stop", True), ("stop_endpoint", "stop", False), ("stop_endpoint", "switch", True),
+    ("teardown_endpoint", "stop", True), ("stop_endpoint", "confirmed", True)])
+async def test_a_newer_block_let_go_of_in_the_last_reads_keeps_a_stop_from_down_until_it_is_released(
+        tool, then, ledger, world, monkeypatch):  # noqa: F811
+    """The next yes's block comes up while a stop makes its last read, and another call lets go of it before that stop
+    answers: a second stop whose release is not confirmed, or a switch to other terms, which cancels nothing. It may
+    still run, so the first stop does not answer `down` either. Once a release is confirmed, it does."""
+    if not ledger:
+        monkeypatch.setattr(Ledger, "open", _no_ledger)
+    app = world.app
+
+    async def bootstrap(*_a, **_k):
+        return EndpointHandle(endpoint_id="fake-eid", name="fake", reused=False)
+
+    async def not_confirmed(*_a, **_k):
+        return False, "cancel not confirmed"
+
+    monkeypatch.setattr(app.facility, "bootstrap", bootstrap, raising=False)
+    reads, jobs = "close_ended" if tool == "teardown_endpoint" else "_with_footprint", "cancel" if ledger else None
+    end, read, _first, second = await _let_go(world, monkeypatch, tool, reads, jobs)
+    assert (up := await asyncio.wait_for(_block(app), 20)).status == "up", up
+    if then == "switch":
+        other = await _block(app, partition="shared", yes=False)
+    else:
+        with monkeypatch.context() as m:
+            if then == "stop":
+                m.setattr(scheduler_ops, "_release_blocks_over_login", not_confirmed)
+            other = await server._stop_endpoint(app, jobs=jobs)
+    assert other.status == {"stop": "draining", "switch": "needs_confirmation", "confirmed": "down"}[then], other
+    read.set()
+    st = await asyncio.wait_for(end, 20)
+    if then == "confirmed":
+        assert (st.status, world.sched.job(second)["state"]) == ("down", "CANCELLED"), st
+        return
+    assert world.sched.job(second)["state"] == "RUNNING"
+    assert (st.status, st.spend_stopped) == ("draining", False), st
+    st = await server._stop_endpoint(app, jobs=jobs)
+    assert (st.status, st.spend_stopped, world.sched.job(second)["state"]) == ("down", True, "CANCELLED"), st
 
 
 def _accounting_hangs(world, monkeypatch) -> list[Future]:  # noqa: F811

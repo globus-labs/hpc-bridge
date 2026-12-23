@@ -220,6 +220,9 @@ class FacilityContext:
     # …and that count as each call now on its way with a yes to a compute block began (bring_up._on_its_way): one equal
     # to the count now is a yes nothing has spent, which may still start its block (stopping._beside_a_newer_block).
     block_yeses: list[int] = field(default_factory=list)
+    # …and, by endpoint id, that count as the newest block let go of there with no release confirmed since began
+    # (`Block.stops`; cost.end_block, cost.all_gone): it may run on.
+    blocks_left: dict[str | None, int] = field(default_factory=dict)
     # Serializes this facility's provision / runner-swap / teardown, so concurrent tool calls can't race its state.
     # One lock per facility: a call on one never waits for another's bring-up.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)

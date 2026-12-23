@@ -113,7 +113,7 @@ def start_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
     has: its job is then never given to a row of another block (spend_view._no_row)."""
     if reservation is None and (app.ledger is not None or (_state_dir() / "ledger.sqlite3").exists()):
         reservation = f"no-row-{uuid.uuid4().hex}"
-    rt.block.reservation = reservation
+    rt.block.reservation, rt.block.stops = reservation, app.compute_stops
     if reservation is not None:
         app.block_clocks[reservation] = BlockClock(nodes=_block_nodes(rt, app),
                                                    metered=facility_caps(app).can_meter_scheduler,
@@ -150,7 +150,11 @@ def end_block(rt: ShapeRuntime, app: AppCtx, how: str, *, queued: bool = False) 
     worker named — in an answer nobody waited for, too: that block ran — else the pilot its own user endpoint told of.
     A pilot a probe only guessed (`SeenPilots.exact`) may be its own, as may any a release of its endpoint cancels
     (`offer_cancelled`): asked once everything there is gone (`all_gone`). A probe never says that a job had not started
-    (it may have, since): only that one had."""
+    (it may have, since): only that one had. One that may run on ("left") keeps a stop that began before it from
+    answering `down`, until a release there is confirmed (`FacilityContext.blocks_left`)."""
+    eid, began = app.state.endpoint_id, rt.block.stops
+    if how == "left" and began is not None:
+        app.blocks_left[eid] = max(began, app.blocks_left.get(eid, began))
     clock = clock_of(app, rt.block.reservation)
     if clock is not None and clock.ended is None:
         late, pilots = late_answer(rt), rt.pilots
@@ -217,6 +221,7 @@ def all_gone(app: AppCtx, endpoint_id: str, *, queued: bool = False) -> None:
     own there came to can now be said — less, while a check of ours may still be `queued` there (a teardown, before its
     endpoint is deleted), that no block will come of it. A check that ran after its block was let go of ran on a block
     that came up for it: on the job its answer names, else on one nothing here can name."""
+    app.blocks_left.pop(endpoint_id, None)
     for clock in _clocks_on(app, endpoint_id):
         if clock.ended is None:
             continue
