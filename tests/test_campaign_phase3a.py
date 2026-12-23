@@ -311,13 +311,13 @@ def test_drain_period_leaves_every_task_its_whole_bound_before_the_walltime():
     """parsl's manager stops taking tasks `drain_period` seconds after it starts (a block's job starts a little before
     its manager): what is left of the block then is at least a task's whole bound — its rows' span plus one more row's
     task_walltime_s — plus a margin."""
-    from hpc_bridge import batch, pool
+    from hpc_bridge import batch, pool, row_engine
 
-    bound = pool.chunk_bound_s(300)
-    assert bound >= 300 + pool.CHUNK_SPAN_S
+    bound = row_engine.chunk_bound_s(300)
+    assert bound >= 300 + row_engine.CHUNK_SPAN_S
     d = pool.drain_period_s(3600, 300)
     assert isinstance(d, int) and d == int(3600 - bound - pool.POOL_MARGIN_S)
-    assert 3600 - d >= 300 + pool.CHUNK_SPAN_S + batch.MARGIN_S
+    assert 3600 - d >= 300 + row_engine.CHUNK_SPAN_S + batch.MARGIN_S
     with pytest.raises(pool.PoolRefusal, match="walltime"):
         pool.drain_period_s(600, 500)                      # a block of 10 min cannot carry a 500 s row and its margin
 
@@ -629,17 +629,17 @@ def test_a_chunk_starts_no_row_past_its_span_and_says_which_rows_it_never_starte
     """The wrapper of a chunk runs its rows in order, each under its own task_walltime_s, and starts the next only
     while the task is younger than its span: rows it never started are named, never run (safe to send again even for a
     batch that is not idempotent)."""
-    from hpc_bridge import pool
+    from hpc_bridge import row_engine
 
     def chunk(where: Path, command: str, span_s: float, n: int):
         rows = [(i, 1, {"x": i}) for i in range(n)]
-        script = pool.chunk_script(command, rows, results_dir=str(where / "res"), batch_id="batch-0123456789ab",
+        script = row_engine.chunk_script(command, rows, results_dir=str(where / "res"), batch_id="batch-0123456789ab",
                                    task_walltime_s=30, span_s=span_s)
         where.mkdir()
         env = {"PATH": os.environ["PATH"], "HOME": str(where), "TMPDIR": str(where), "SLURM_JOB_ID": "101",
                "SLURM_JOB_END_TIME": str(int(time.time()) + 900)}
         p = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=env, timeout=150)
-        got = pool.parse_chunk(p.stdout)
+        got = row_engine.parse_chunk(p.stdout)
         return got, [r.index for r in got.reports], (p.stdout[-400:], p.stderr[-400:])
 
     # While the task is younger than its span, the next row starts, in order: three quick rows inside a 120 s span (a

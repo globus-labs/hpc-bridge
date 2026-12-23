@@ -190,7 +190,7 @@ _SESS = session_shell.Session("default", "/home/user/.hpc-bridge/scratch")
 def _chunk() -> str:
     """A campaign task: 8 rows of an ~8 KB command (the issue's measure: 164 KB)."""
     cmd = f": {_noise(8000)}; echo row {{index}}"
-    return pool.chunk_script(cmd, [(i, 1, {"x": str(i)}) for i in range(8)], results_dir="/home/user/results",
+    return row_engine.chunk_script(cmd, [(i, 1, {"x": str(i)}) for i in range(8)], results_dir="/home/user/results",
                              batch_id="b-0123456789ab", task_walltime_s=60, session=_SESS, chunk="c0123456789abcdef")
 
 

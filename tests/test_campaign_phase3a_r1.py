@@ -185,7 +185,7 @@ def _simulated(lives_s: list[float], *, horizon_s: float, min_charge_h: float, r
     (3600, 300, 120, 0.0, "pbs"),
 ])
 def test_the_worst_case_bounds_a_simulated_block_cycle(wall, tw, idle, mc, sched):
-    from hpc_bridge import pool
+    from hpc_bridge import pool, row_engine
 
     day = 24 * 3600.0
     d = pool.drain_period_s(wall, tw)
@@ -194,7 +194,7 @@ def test_the_worst_case_bounds_a_simulated_block_cycle(wall, tw, idle, mc, sched
                             horizon_s=day, drain_s=d, scheduler=sched)
     rng = random.Random(7)
     extra = 1 if sched == "pbs" else 0
-    cases = [[shortest], [wall], [shortest, wall], [d + pool.chunk_bound_s(tw)]]
+    cases = [[shortest], [wall], [shortest, wall], [d + row_engine.chunk_bound_s(tw)]]
     cases += [[rng.uniform(shortest, wall) for _ in range(9)] for _ in range(20)]
     worst = max(_simulated(lives, horizon_s=day, min_charge_h=mc, rate=4.0, extra=extra) for lives in cases)
     assert bound >= worst - 1e-6, (bound, worst)

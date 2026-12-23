@@ -28,9 +28,7 @@ Its config is fixed when it opens; its worst case to the deadline is reserved ag
 from __future__ import annotations
 
 import asyncio
-import base64
 import functools
-import gzip
 import hashlib
 import json
 import math
@@ -114,7 +112,6 @@ from .terms import (
 CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
 STATES = ("open", "paused", "aborting", "closed")
 CHUNK_TARGET_S = 60.0          # a task runs about this long once rows are measured
-CHUNK_SPAN_S = 60.0            # a chunk's wrapper starts no row once the task is this old
 CHUNK_MAX = 64                 # rows in one task, at most
 CHUNK_PROBE = 4                # rows measured before chunks grow (at most this many; the window's, if smaller)
 # What one admission pass (`_admit`) sends at most, in scripts (#354): the SDK sends the tasks of one pass as one
@@ -239,21 +236,17 @@ def next_chunk(row_walls: list[float], *, window: int, backlog: int) -> int:
     return max(1, min(k, CHUNK_MAX, max(1, share)))
 
 
-def chunk_bound_s(task_walltime_s: float) -> float:
-    """The most one task (a chunk) runs: its span, then one more row's task_walltime_s, and the wrapper's tail."""
-    return float(task_walltime_s) + CHUNK_SPAN_S + row_engine.WRAPPER_TAIL_S
-
-
 def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:
     """parsl's drain_period for the pool: a manager takes no task this long after it starts, so the block has a whole
     task's bound (and a margin that also covers the manager's start after its job's) left for any task it took."""
-    d = int(float(walltime_s) - chunk_bound_s(task_walltime_s) - POOL_MARGIN_S)
+    d = int(float(walltime_s) - row_engine.chunk_bound_s(task_walltime_s) - POOL_MARGIN_S)
     if d < MIN_DRAIN_S:
-        need = math.ceil(chunk_bound_s(task_walltime_s) + POOL_MARGIN_S + MIN_DRAIN_S)
+        need = math.ceil(row_engine.chunk_bound_s(task_walltime_s) + POOL_MARGIN_S + MIN_DRAIN_S)
         raise PoolRefusal(f"a block's walltime of {int(walltime_s)} s leaves no room for a task of task_walltime_s "
                           f"{float(task_walltime_s):g} s (a task runs at most "
-                          f"{chunk_bound_s(task_walltime_s):g} s, and a block needs a {POOL_MARGIN_S:g} s margin): "
-                          f"ask for a walltime of at least {need} s or a shorter task_walltime_s")
+                          f"{row_engine.chunk_bound_s(task_walltime_s):g} s, and a block needs a "
+                          f"{POOL_MARGIN_S:g} s margin): ask for a walltime of at least {need} s or a shorter "
+                          "task_walltime_s")
     return d
 
 
@@ -425,118 +418,6 @@ def parse_listing(text: str) -> Listing:
     return Listing(True, ids, int(procs.group(1)), "HPCB_POOL_NOUEP" in text, exited=exited)
 
 
-# ---- a chunk's wrapper -----------------------------------------------------------------------------------------------
-
-_DRIVER = r"""umask 077
-echo "HPCB_CHUNK @@CHUNK@@"
-__hc_d=$(mktemp -d "${TMPDIR:-/tmp}/hpcb-chunk-XXXXXX") || { echo "HPCB_CHUNK_FAILED no temporary directory"; exit 75; }
-trap 'rm -rf "$__hc_d"' EXIT
-if ! printf %s @@B64@@ | base64 --decode | gzip -dc > "$__hc_d/rows.sh"; then
-  echo "HPCB_CHUNK_FAILED its rows could not be unpacked"; exit 75
-fi
-. "$__hc_d/rows.sh"
-__hc_t0=$(date +%s)
-__hc_k=0
-for __hc_i in @@IDX@@; do
-  if [ "$__hc_k" -gt 0 ]; then
-    __hc_el=$(( $(date +%s) - __hc_t0 ))
-    if awk -v e="$__hc_el" -v s=@@SPAN@@ 'BEGIN{exit !(e >= s)}' || [ -e @@RD@@/@@CANCEL@@ ]; then
-      echo "HPCB_UNSTARTED $__hc_i"; __hc_k=$((__hc_k + 1)); continue
-    fi
-  fi
-  if [ @@NEED@@ -gt 0 ]; then
-    @@REMAINING@@
-    case "$__hb_rem" in ""|*[!0-9-]*) __hb_rem="";; esac
-    if [ -n "$__hb_rem" ] && [ "$__hb_rem" -lt @@NEED@@ ]; then
-      echo "HPCB_UNSTARTED $__hc_i walltime $__hb_rem ${__hb_j:--}"; __hc_k=$((__hc_k + 1)); continue
-    fi
-  fi
-  bash "$__hc_d/$__hc_k.sh"
-  __hc_k=$((__hc_k + 1))
-done
-exit 0
-"""
-
-
-def chunk_script(command: str, rows: list[tuple[int, int, Any]], *, results_dir: str, batch_id: str,
-                 task_walltime_s: float, span_s: float = CHUNK_SPAN_S, session: session_shell.Session | None = None,
-                 names: set[str] | None = None, env_rec: dict[str, Any] | None = None, chunk: str = "-",
-                 need_left_s: float = 0.0) -> str:
-    """The script one campaign task runs: its rows (index, attempt, row), each under phase 1's own wrapper
-    (`row_engine.task_script`: its attempt claim, its own task_walltime_s, its output files, its HPCB_RESULT line), in
-    order — the next one only while the task is younger than `span_s` and the batch has no CANCELLED marker;
-    `HPCB_UNSTARTED <index>` for each row it never started (no attempt was claimed for it). The rows' wrappers travel
-    gzipped (they are near-identical) and are unpacked into a private temporary directory. `results_dir` is the
-    batch's base: its own directory is `row_engine.batch_dir(results_dir, batch_id)`. Its first line names its `chunk`
-    (the ledger's key for its rows): a restarted server finds a task it never recorded by it. `need_left_s` > 0 (a pool
-    whose facility template renders no drain_period): no row starts while its block has less than that walltime left,
-    read as every row's wrapper reads it (`session_shell.REMAINING_SH`) — `HPCB_UNSTARTED <index> walltime <s left>
-    <job>`, the row back to the backlog unrun. An end that cannot be read starts the row (fix round 1: never bounce
-    forever); its result says so (`remaining_s` unknown) and status names the block."""
-    if not re.fullmatch(r"[-a-z0-9]{1,40}", chunk):
-        raise ValueError(f"not a chunk key: {chunk!r}")
-    rd = row_engine.batch_dir(results_dir, batch_id)
-    if names is None:
-        names = {"index"}
-        for _i, _a, r in rows:
-            names |= set(r) if isinstance(r, dict) else {"row"}
-    tag = secrets.token_hex(8)
-
-    parts = []
-    for k, (index, attempt, row) in enumerate(rows):
-        env_sh = nonce = None
-        if env_rec:
-            nonce = env_mod.nonce_for(env_rec, batch_id, int(index), int(attempt))
-            env_sh = env_mod.activation_sh(env_mod.activation_of(env_rec), nonce)
-        w = row_engine.task_script(row_engine.substitute(command, row, int(index), names), results_dir=rd,
-                                   index=int(index), attempt=int(attempt), task_walltime_s=float(task_walltime_s),
-                                   session=session, fields=row_engine.row_values(row, int(index), names),
-                                   env_sh=env_sh, env_nonce=nonce)
-        parts.append(f"cat > \"$__hc_d/{k}.sh\" <<'__HCEOF_{tag}'\n{w}\n__HCEOF_{tag}\n")
-    blob = base64.b64encode(gzip.compress("".join(parts).encode(), mtime=0)).decode()
-    span = f"{max(0.0, float(span_s)):g}"
-    idx = " ".join(str(int(i)) for i, _a, _r in rows)
-    return (_DRIVER.replace("@@B64@@", shlex.quote(blob)).replace("@@IDX@@", idx)
-            .replace("@@SPAN@@", span).replace("@@RD@@", row_engine.quoted_dir(rd))
-            .replace("@@CANCEL@@", row_engine.CANCEL_MARKER).replace("@@CHUNK@@", chunk)
-            .replace("@@NEED@@", str(max(0, math.ceil(float(need_left_s)))))
-            .replace("@@REMAINING@@", session_shell.REMAINING_SH))
-
-
-@dataclass
-class ChunkResult:
-    reports: list[row_engine.TaskReport] = field(default_factory=list)
-    unstarted: list[int] = field(default_factory=list)
-    late: list[int] = field(default_factory=list)          # unstarted: its block had too little walltime left
-    late_left: int | None = None                           # ...that many seconds
-    late_job: str | None = None                            # ...that block's job
-    failed: str | None = None
-    chunk: str | None = None
-
-
-def parse_chunk(stdout: str | None) -> ChunkResult:
-    """A chunk's output: every row's HPCB_RESULT, the rows it never started, and why it could not run at all."""
-    out = ChunkResult()
-    for line in str(stdout or "").splitlines():
-        if line.startswith(row_engine.RESULT_MARK + " "):
-            rep = row_engine.parse_result(line)
-            if rep is not None:
-                out.reports.append(rep)
-        elif m := re.match(r"^HPCB_UNSTARTED (\d+)(?: walltime (-?\d+) (\S+))?\s*$", line):
-            out.unstarted.append(int(m.group(1)))
-            if m.group(2) is not None:
-                out.late.append(int(m.group(1)))
-                left = int(m.group(2))
-                out.late_left = left if out.late_left is None else min(out.late_left, left)
-                if re.fullmatch(r"[0-9]+(?:\[\d*\])?(?:\.[\w.-]+)?", m.group(3)):
-                    out.late_job = m.group(3)
-        elif line.startswith("HPCB_CHUNK_FAILED"):
-            out.failed = line[len("HPCB_CHUNK_FAILED"):].strip() or "the chunk could not run"
-        elif m2 := re.match(r"^HPCB_CHUNK ([-a-z0-9]{1,40})\s*$", line):
-            out.chunk = m2.group(1)
-    return out
-
-
 # ---- the pool's spec -------------------------------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -700,7 +581,7 @@ def _runner_for(app: AppCtx, camp: dict[str, Any]) -> Any:
     """The pool's runner: for the campaign's OWN endpoint and its recorded config (never the bound endpoint's: a server
     bound elsewhere never sends a campaign's rows — `_elsewhere`)."""
     uec = _uec(camp)
-    ceiling = chunk_bound_s(float(camp["task_walltime_s"])) + 60.0
+    ceiling = row_engine.chunk_bound_s(float(camp["task_walltime_s"])) + 60.0
     return app.runner_factory(str(camp.get("endpoint_id") or ""), user_endpoint_config=uec, walltime=ceiling,
                               timeout=min(30.0, ceiling))
 
@@ -969,7 +850,7 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
 #   walltime (the pool's), nodes_per_block 1, and the idle release (max_idletime; the engine's 120 s where the template
 #   sets none, said so). Fixed at another value: `not_rendered`; computed: `unbounded`.
 # - RENDERED where it is used: drain_period (where the template takes none, each row starts only while its block has
-#   its task_walltime_s left — `chunk_script(need_left_s=)`); max_workers_per_node for workers_per_node; both
+#   its task_walltime_s left — `row_engine.chunk_script(need_left_s=)`); max_workers_per_node for workers_per_node; both
 #   available_accelerators and max_workers_per_node for a pinned pool (`gpus` = one worker per GPU).
 # - THE POOL TOKEN (`hpcb_pool`; S3a: its own user endpoint): an unrendered key on an open schema, else at the
 #   start of worker_init on a strict one (where the schema lists it), else refused.
@@ -1799,7 +1680,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         # that its block has the row's bound left
         check = bool(getattr(_terms_of(camp), "row_walltime_check", False))
         need = float(b["task_walltime_s"]) + row_engine.WRAPPER_TAIL_S + batch.MARGIN_S if check else 0.0
-        build = functools.partial(chunk_script, str(b["command"]), results_dir=str(b["results_dir"]),
+        build = functools.partial(row_engine.chunk_script, str(b["command"]), results_dir=str(b["results_dir"]),
                                   batch_id=b["id"], task_walltime_s=float(b["task_walltime_s"]), session=session,
                                   names=_names_of(led, live, b["id"]), env_rec=env_mod.record_of(b), chunk=chunk,
                                   need_left_s=need)
@@ -1920,7 +1801,7 @@ def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, res: Any, err: 
     if rows:
         bid = rows[0]["batch_id"]
         b = led.batch(bid)
-        got = parse_chunk(row_engine.shell_fields(res)[1]) if res is not None else ChunkResult()
+        got = row_engine.parse_chunk(row_engine.shell_fields(res)[1]) if res is not None else row_engine.ChunkResult()
         if got.failed and not got.reports:
             err = err or f"the chunk could not run: {got.failed}"
         by = {(r["idx"], int(r["attempt"])): r for r in rows}
@@ -2039,7 +1920,7 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
             if r.state == "pending":
                 pending = True
                 continue
-            ch = parse_chunk(row_engine.shell_fields(r.result)[1]).chunk if r.state == "success" else None
+            ch = row_engine.parse_chunk(row_engine.shell_fields(r.result)[1]).chunk if r.state == "success" else None
             if not ch:
                 unplaced.append(r.error or "its task ended with no result the record can place")
                 continue
