@@ -3136,7 +3136,8 @@ def _forget_identity_verdicts(app: AppCtx) -> None:
             rt.runner_stale = True
         envs.drop_runner(on)   # the build runner's Executor too (block environments: review S7)
         if on.steward_local is not None:
-            on.steward_local.token = None   # the previous login's exchange token: never written as the new one's
+            on.steward_local.token = None   # the previous login's exchange token: never written as the new one's…
+            on.steward_local.written.clear()   # …and the one it wrote in a home is due, however long it has left
     for runner in app.swarm_logins.values():   # …and the login runners of the swarms elsewhere: made again when needed
         runner.close()
     app.swarm_logins.clear()

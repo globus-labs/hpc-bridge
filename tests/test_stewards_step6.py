@@ -137,14 +137,20 @@ async def test_a_credential_in_the_home_good_for_longer_is_kept_and_the_rotation
     assert _cred(ssh) == "another-servers" and stewards.local(ssh.app).written[eid] == (ssh.clock.t, later)
 
 
-async def test_a_new_login_drops_the_token_held_for_the_one_before(ssh):
-    """The next token is refreshed from the new login: the old identity's is never written as the new one's."""
+async def test_after_a_new_login_the_rotations_next_look_writes_its_token(ssh, monkeypatch):
+    """The old login's token is never written as the new one's, and the home's is due however long it has left: it may
+    be another identity's, or revoked (why the user signed in again)."""
     from hpc_bridge import warmth
 
-    assert stewards.local(ssh.app).token is not None
-    stewards.local(ssh.app).written["ep-x"] = (1.0, 2.0)
+    out = await _submit(ssh.app, walltime="01:00:00")
+    _login_up(ssh)
+    assert out.job and await stewards.rotate(ssh.app) == "fresh" and _cred(ssh) == TOKEN
     warmth._forget_identity_verdicts(ssh.app)
-    assert stewards.local(ssh.app).token is None and stewards.local(ssh.app).written == {"ep-x": (1.0, 2.0)}
+    assert stewards.local(ssh.app).token is None
+    ssh.clock.advance(60)
+    monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: ("tok-new-login", ssh.clock.t + 48 * HOUR))
+    _login_up(ssh)                                                         # (its runner made again)
+    assert await stewards.rotate(ssh.app) == "rotated" and _cred(ssh) == "tok-new-login"
 
 
 async def test_a_restarted_server_rotates_at_its_first_look(ssh, monkeypatch):

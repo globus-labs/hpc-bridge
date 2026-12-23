@@ -600,8 +600,9 @@ ROTATE_SEND_S = 120.0          # the rotation's write, at most
 
 def rotation_due(app: AppCtx, eid: str, now: float | None = None) -> bool:
     """Is endpoint `eid`'s facility home due a new credential: this process wrote none there yet (a restarted server
-    writes at once), or the one in place after its last write has less than ROTATE_LEFT_S left (its expiry unknown: it
-    is ROTATE_EVERY_S old). The test knob scales both."""
+    writes at once), or none since a new login (the one there may be another identity's, or revoked), or the one in
+    place after its last write has less than ROTATE_LEFT_S left (its expiry unknown: it is ROTATE_EVERY_S old). The test
+    knob scales both."""
     got = local(app).written.get(eid)
     if got is None:
         return True

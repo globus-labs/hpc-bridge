@@ -9,7 +9,8 @@
     counterpart.json           the exchange it reaches, the facility's `node_proxy`, the telemetry period
     credential, credential.exp the exchange token (0600) and its expiry
     credential.for             whose it is, or `refused` once the exchange refused it
-    credential.lock            there only while a writer compares and replaces the credential
+    credential.lock            there while a writer compares and replaces the credential (it stays, empty, where
+                               the filesystem takes no locks)
     node-python                what every launch starts the node program with
     <uname -m>/venv            a link to the build in use on nodes of that architecture: `venv-<id>` beside it
     <uname -m>/venv.log        that architecture's last venv build

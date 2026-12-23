@@ -566,7 +566,44 @@ def test_a_write_cut_short_leaves_the_earlier_token_with_no_expiry_so_the_next_w
     assert lay.cred.read_text() == "tok-new\n"
 
 
-def test_a_filesystem_that_refuses_the_lock_still_compares(lay, monkeypatch):
+@pytest.mark.parametrize("nth", [1, 2, 3])
+def test_a_write_that_fails_for_space_leaves_the_earlier_token_with_its_expiry(lay, monkeypatch, nth):
+    """Every new file is whole on the disk before one in place is touched: a quota met by any of them changes
+    nothing a reader sees, even one that takes no token of unknown age."""
+    import errno
+
+    from hpc_bridge import counterpart
+
+    was, opened, fdopen = _in(20.0), [0], os.fdopen
+    lay("tok-there", was, IDA)
+
+    class Full:
+        def __init__(self, fd):
+            self.fh = fdopen(fd, "w")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.fh.close()
+
+        def write(self, _text):
+            raise OSError(errno.EDQUOT, "disk quota exceeded")
+
+    def full_at_the_nth(fd, *args, **kw):
+        opened[0] += 1
+        return Full(fd) if opened[0] == nth else fdopen(fd, *args, **kw)
+
+    monkeypatch.setattr(os, "fdopen", full_at_the_nth)
+    with pytest.raises(OSError, match="quota"):
+        lay("tok-new", _in(40.0), IDB)
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    assert counterpart.usable_credential(str(lay.cred), need_exp=True) == "tok-there"
+    assert float(_beside(lay.cred, ".exp")) == was and _beside(lay.cred, ".for") == IDA
+    assert not [p for p in lay.cred.parent.rglob("*") if p.name.startswith("new.") or p.suffix == ".lock"]
+
+
+def _no_locks(monkeypatch) -> None:
     import errno
     import fcntl
 
@@ -574,10 +611,32 @@ def test_a_filesystem_that_refuses_the_lock_still_compares(lay, monkeypatch):
         raise OSError(errno.ENOLCK, "no locks available")
 
     monkeypatch.setattr(fcntl, "flock", refuses)
+
+
+def test_a_filesystem_that_refuses_the_lock_still_compares(lay, monkeypatch):
+    _no_locks(monkeypatch)
     lay("tok-there", _in(40.0), IDA)
     assert lay("tok-older", _in(20.0), IDA)["kept"] == "newer"
     assert "kept" not in lay("tok-newer", _in(45.0), IDA)
     assert lay.cred.read_text() == "tok-newer\n"
+
+
+def test_with_no_locks_a_writer_whose_file_another_took_away_first_goes_on(lay, monkeypatch):
+    """Two writers at once each take the old expiry away: the second finds it gone, and still writes."""
+    _no_locks(monkeypatch)
+    lay("tok-there", _in(20.0), IDA)
+    remove, beaten = os.remove, []
+
+    def another_was_first(path, **kw):
+        if str(path).endswith("/credential.exp"):
+            remove(path)
+            beaten.append(path)
+        remove(path, **kw)
+
+    monkeypatch.setattr(os, "remove", another_was_first)
+    until = _in(40.0)
+    lay("tok-new", until, IDA)
+    assert beaten and lay.cred.read_text() == "tok-new\n" and float(_beside(lay.cred, ".exp")) == until
 
 
 def test_a_lock_that_is_never_let_go_of_holds_a_writer_up_only_so_long(tmp_path):
@@ -666,6 +725,49 @@ def test_a_token_the_exchange_refused_is_marked_only_while_it_is_the_one_in_plac
     counterpart.mark_refused(str(cred), "Bearer tok-1")
     assert _beside(cred, ".for") == "refused" and cred.read_text() == "tok-1\n"
     counterpart.mark_refused(str(tmp_path / "none" / "credential"), "Bearer tok-1")   # nothing there: nothing done
+
+
+def test_the_refused_token_written_again_stays_marked_refused(lay):
+    """Else the next one, of a sooner expiry, would be compared with a token no exchange takes, and not written."""
+    from hpc_bridge import counterpart
+
+    lay("tok-1", _in(40.0), IDA)
+    counterpart.mark_refused(str(lay.cred), "Bearer tok-1")
+    lay("tok-1", _in(40.0), IDA)
+    assert _beside(lay.cred, ".for") == "refused" and lay.cred.read_text() == "tok-1\n"
+    assert "kept" not in lay("tok-2", _in(20.0), IDA)
+    assert _beside(lay.cred, ".for") == IDA and lay.cred.read_text() == "tok-2\n"
+
+
+@pytest.mark.parametrize("code", ["EIO", "ESTALE", "EACCES"])
+async def test_a_credential_that_cannot_be_read_at_one_look_is_looked_at_again(tmp_path, monkeypatch, code):
+    """A shared filesystem's passing error: no credential at this look. An agent that is up keeps the one it sends,
+    and one that waits for a newer one waits on."""
+    import errno
+
+    from hpc_bridge import counterpart
+
+    cred = tmp_path / "credential"
+    write = _as_sent(counterpart.write_secret)
+    node_home.at_home(tmp_path, write, "credential", "tok-old", _in(20.0), IDA)
+    watch = counterpart.CredentialWatch(str(cred), {})
+    node_home.at_home(tmp_path, write, "credential", "tok-new", _in(40.0), IDA)
+    failing = [True]
+
+    def flaky(path, *args, **kw):
+        if failing[0] and str(path) == str(cred):
+            raise OSError(getattr(errno, code), "made-up")
+        return open(path, *args, **kw)
+
+    monkeypatch.setattr(counterpart, "open", flaky, raising=False)
+    assert counterpart.usable_credential(str(cred)) is None
+    assert not watch.check() and watch.headers == {"Authorization": "Bearer tok-old"}
+
+    async def meanwhile(_s):
+        failing[0] = False
+
+    assert await counterpart.newer_credential(watch, "Bearer tok-old", lambda: True, sleep=meanwhile)
+    assert watch.headers == {"Authorization": "Bearer tok-new"} and not failing[0]
 
 
 def test_a_reader_never_pairs_a_token_with_another_ones_expiry(tmp_path, monkeypatch):
