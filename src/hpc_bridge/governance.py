@@ -31,7 +31,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -617,12 +617,11 @@ def close_settled(led: Ledger, envelope_ids: set[str], now: float) -> None:
 
 
 def unclaimed(led: Ledger, row: Mapping[str, Any], jobs: Iterable[str]) -> list[str]:
-    """Those of scheduler `jobs` that nothing else in the ledger counts, each once, so they can be block reservation
-    `row`'s: no other row of its facility stands for them, and no campaign's pool started them."""
+    """Those of scheduler `jobs` that nothing in the ledger counts yet, each once, so they can be block reservation
+    `row`'s: no row of its facility stands for them, and no campaign's pool started them."""
     e = led.envelope(str(row["envelope_id"]))
     here = led.envelopes(facility=e["facility"]) if e is not None else []
-    taken = {_base(j["native_id"]) for j in led.jobs(envelope_ids=[x["id"] for x in here])
-             if j.get("native_id") and j["id"] != row["id"]}
+    taken = {_base(j["native_id"]) for j in led.jobs(envelope_ids=[x["id"] for x in here]) if j.get("native_id")}
     for x in here:
         for camp in led.campaigns(envelope_id=x["id"]):
             taken |= {_base(b) for b in json.loads(camp.get("blocks_seen") or "[]")}
@@ -633,15 +632,24 @@ def unclaimed(led: Ledger, row: Mapping[str, Any], jobs: Iterable[str]) -> list[
     return list(free.values())
 
 
-def link_block_jobs(led: Ledger, row: dict[str, Any], jobs: list[str], now: float,
-                    waiting: Collection[str] = ()) -> None:
-    """Scheduler `jobs` (one or more) came of block reservation `row`: the accounting settles each (`ledger`).
-    `waiting`: those last seen still in the queue (`meter.WAITING`)."""
-    ids = [str(row["id"]), *(_new_id("job") for _ in jobs[1:])]
+def others_block_since(app: AppCtx, led: Ledger, endpoint_id: str, since: float) -> bool:
+    """Has another session, live or gone, had a compute block on `endpoint_id` at any time from `since` on: a block
+    record of its, or a row? A release cancels every block of the endpoint, so a job it named may then be that one's."""
+    if any(r.get("session") != app.session_token for r in led.open_blocks(endpoint_id, since=since)):
+        return True
+    of = {e["id"]: e.get("endpoint_id") for e in led.envelopes()}
+    return any(j.get("source") == "pool_block" and j.get("approved_by") != app.session_token
+               and (j.get("endpoint_id") or of.get(j["envelope_id"])) == endpoint_id and j.get("state") != "refused"
+               and (j.get("state") in JOB_LIVE or float(j.get("ended_at") or since) >= since)
+               for j in led.jobs())
+
+
+def link_block_jobs(led: Ledger, row: dict[str, Any], jobs: list[str], now: float) -> None:
+    """Scheduler `jobs` (one or more) came of block reservation `row`: the accounting settles each (`ledger`). The
+    first is the row's own, unless it has its job already: then each gets a row beside it."""
+    rows = [str(row["id"])] if jobs and not row.get("native_id") else []
+    ids = [*rows, *(_new_id("job") for _ in jobs[len(rows):])]
     led.link_block_jobs(str(row["id"]), dict(zip(ids, jobs, strict=True)), released_at=now)
-    for rid, job in zip(ids, jobs, strict=True):
-        if job in waiting:
-            led.update_job(rid, sched_state=meter.WAITING)
 
 
 def take_over(app: AppCtx, led: Ledger, row: Mapping[str, Any], job: str) -> bool:

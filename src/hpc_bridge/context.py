@@ -145,9 +145,11 @@ class BlockClock:
     until: float | None = None   # when its hours end (monotonic): it idled out before anyone looked, say
     endpoint_id: str | None = None   # the endpoint it was asked for on, once known: whose releases may have ended it
     # The scheduler jobs its own may be among: every one a release there has cancelled since the yes, and the pilot a
-    # probe saw there but could not tell for its own (`SeenPilots.exact`)
+    # probe saw there but could not tell for its own (`SeenPilots.exact`). Once its own is known, those its engine may
+    # have started in its place (spend_view._add_replacements)
     maybe: tuple[str, ...] = ()
-    waiting: frozenset[str] = frozenset()   # those last seen waiting to start, by a probe or by the release's listing
+    # The jobs (base ids) the release that cancelled them listed as not started: nothing else says so (cost)
+    waiting: frozenset[str] = frozenset()
     # Something shows that a block of it may have run, and nothing names its job: a release there may have gone out and
     # its answer was lost (it may have cancelled one), or our check ran after the block was let go of
     unread: bool = False

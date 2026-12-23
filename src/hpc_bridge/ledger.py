@@ -1762,12 +1762,14 @@ class Ledger:
             c.execute("update block set held = ? where endpoint_id = ? and request = ? and ended_at is null",
                       (why, endpoint_id, request))
 
-    def open_blocks(self, endpoint_id: str | None = None) -> list[dict[str, Any]]:
-        """The block records not known to have ended (every endpoint's, or one's), oldest first."""
-        q = "select * from block where ended_at is null"
-        args: tuple[Any, ...] = ()
+    def open_blocks(self, endpoint_id: str | None = None, *, since: float | None = None) -> list[dict[str, Any]]:
+        """The block records not known to have ended (every endpoint's, or one's), oldest first. `since`: those that
+        were open at any time from then on, too."""
+        q, args = "select * from block where ended_at is null", tuple[Any, ...]()
+        if since is not None:
+            q, args = "select * from block where (ended_at is null or ended_at >= ?)", (since,)
         if endpoint_id is not None:
-            q, args = q + " and endpoint_id = ?", (endpoint_id,)
+            q, args = q + " and endpoint_id = ?", (*args, endpoint_id)
         return [dict(r) for r in self._con.execute(q + " order by confirmed_at", args).fetchall()]
 
     def end_blocks(self, endpoint_id: str, requests: Iterable[str] | None = None, *, how: str,
@@ -2013,21 +2015,25 @@ class Ledger:
                 c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = ? where id = ?",
                           (time.time(), reason, e["id"]))
 
+    # a block's terms on its row, which the row of a job started in its place takes over; the rest is each job's own
+    _BLOCK_TERMS = ("envelope_id, created_at, source, session_id, approved_by, scheduler, partition, account, nodes, "
+                    "tasks, cores, memory_gb, gpus, walltime_s, rate, min_charge_h, deadline, whole_node, node_gpus, "
+                    "endpoint_id, own_unit, own_rate")
+
     def link_block_jobs(self, job_id: str, jobs: Mapping[str, str], *, released_at: float) -> None:
-        """The scheduler jobs that came of compute block reservation `job_id`, whose block no worker ever named: its row
-        stands for the first, and each other one — a replacement started for a cancelled one — gets a row beside it, so
-        the accounting says what every one billed. `jobs`: row id -> scheduler job, `job_id`'s first. One yes holds one
-        worst case: the rows beside it hold nothing until they are read."""
+        """The scheduler jobs that came of compute block reservation `job_id`. `jobs`: row id -> scheduler job. The one
+        under `job_id` is its row's own, where no worker ever named it; each other one — started in a cancelled one's
+        place — gets a row beside it, so the accounting says what every one billed. One yes holds one worst case: the
+        rows beside it hold nothing until they are read."""
         with self._tx(immediate=True) as c:
             for rid, native in jobs.items():
                 if rid == job_id:
                     c.execute("update job set native_id = ?, released_at = coalesce(released_at, ?) where id = ?",
                               (native, released_at, rid))
                     continue
-                row = dict(c.execute("select * from job where id = ?", (job_id,)).fetchone())
-                row.update(id=rid, native_id=native, worst_case=0.0, cap_added=None)
-                c.execute(f"insert into job ({', '.join(row)}) values ({', '.join('?' * len(row))})",
-                          tuple(row.values()))
+                c.execute(f"insert into job (id, native_id, released_at, worst_case, state, {self._BLOCK_TERMS}) "
+                          f"select ?, ?, ?, 0.0, 'reserved', {self._BLOCK_TERMS} from job where id = ?",
+                          (rid, native, released_at, job_id))
 
     def session_rows(self, session: str, swarms: Iterable[str] = ()) -> list[dict[str, Any]]:
         """Every row the session's own yeses made (its compute blocks, jobs and campaigns) and those of the swarms

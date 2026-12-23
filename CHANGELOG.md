@@ -63,6 +63,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   job whose hours are not known, each row counts in its own unit (the session's figure had turned to node-hours). A
   running row counts the larger of the scheduler's reading and its clock. With no ledger, or one that cannot be read, it
   is the in-memory clock's figure, as before. The plugin's display shows any such unit.
+  - **The jobs an endpoint starts in the place of a killed or cancelled block count too**, once a release cancels them:
+    each gets a row beside its block's. None is added where another session had a block on that endpoint.
+  - **A block cancelled before its job started reads 0** and holds nothing in its budget. Only the release that cancelled
+    it can say so; a job last seen in the queue by a probe may have run since, and keeps its worst case until it is read.
 - **A stop reads one list of what can still bill** (step 5; `hpc_bridge.live_work`): the ledger's live rows, by kind, for
   the stop's and the teardown's question, a stop with nothing bound, and what an answer names on other facilities. The
   answers are the same (`jobs=`, `campaigns=`, `swarms=`). The question now names the session's own compute block as it

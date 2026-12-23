@@ -2763,6 +2763,7 @@ async def _release_old_uep(app: AppCtx, run: _Run) -> None:
     m = re.search(r"HPCB_RELEASED ?(.*)", res.stdout or "")
     jobs = [j for j in (m.group(1).split() if m else []) if session_shell._JOB_ID.fullmatch(j)]
     led = ledger_of(app)
+    cost.offer_cancelled(app, str(app.state.endpoint_id), jobs)   # a block ran there: the session's spend counts it
     for j in jobs:
         led.add_block_seen(run.batch_id, j)
         led.event(run.batch_id, "batch.release", {"job": j, "uep": run.old_uep})

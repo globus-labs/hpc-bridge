@@ -7,6 +7,7 @@ from typing import Any
 
 from . import shapes
 from .context import AppCtx, BlockClock, ShapeRuntime, facility_caps, facility_key
+from .meter import base_id
 from .runner import CanaryResult, answered_job
 
 
@@ -101,6 +102,7 @@ def _block_nodes(rt: ShapeRuntime, app: AppCtx) -> int:
 # free tier (code review 2026-12, #1) — not even when its clock is read, or banked, in the tick it started (a coarse
 # clock, a stop at once). The free login shape never starts a clock, so a session that used only it reads 0.
 _MIN_BILLED_S = 1.0
+_QUEUED = ("PENDING", "Q", "H", "W")   # the words a probe lists a job by that has not started (`SeenPilots.jobs`)
 
 def start_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
     """The block a yes was just recorded for takes the ledger row that yes reserved (governance.block_admission): from
@@ -141,22 +143,25 @@ def end_block(rt: ShapeRuntime, app: AppCtx, how: str, *, queued: bool = False) 
     a block already let go of keeps its first word. Its scheduler job, which the accounting settles it by: the one its
     worker named — in an answer nobody waited for, too: that block ran — else the pilot its own user endpoint told of.
     A pilot a probe only guessed (`SeenPilots.exact`) may be its own, as may any a release of its endpoint cancels
-    (`offer_cancelled`): asked once everything there is gone (`all_gone`)."""
+    (`offer_cancelled`): asked once everything there is gone (`all_gone`). A probe never says that a job had not started
+    (it may have, since): only that one had."""
     clock = clock_of(app, rt.block.reservation)
     if clock is not None and clock.ended is None:
         late, pilots = late_answer(rt), rt.pilots
         clock.ended, clock.queued, clock.until = how, queued, rt.block.clock_stopped_at
         clock.seen = clock.seen or late is not None
         clock.job = rt.block.job or clock.job or (late.worker_job if late is not None else None)
-        if pilots is not None:   # (what a release listed since is newer: `offer_cancelled`)
-            clock.waiting |= {job for job, state, *_ in pilots.jobs if state != "R"} - set(clock.maybe)
+        clock.endpoint_id = clock.endpoint_id or app.state.endpoint_id
         if pilots is not None and pilots.subject and clock.job is None:
             if pilots.exact:
                 clock.job = pilots.subject
             else:
                 clock.maybe = (*clock.maybe, pilots.subject)
+        if pilots is not None and clock.endpoint_id is not None:
+            started = {base_id(job) for job, _, _, word in pilots.jobs if word not in _QUEUED}
+            for other in _clocks_on(app, clock.endpoint_id):
+                other.waiting -= started
         clock.checks = tuple(sent[0] for sent in getattr(rt.runner, "sent_checks", list)())
-        clock.endpoint_id = clock.endpoint_id or app.state.endpoint_id
 
 
 def late_answer(rt: ShapeRuntime) -> CanaryResult | None:
@@ -174,26 +179,30 @@ def place_clocks(app: AppCtx) -> None:
                 clock.endpoint_id = on.state.endpoint_id
 
 
-def _unsettled_on(app: AppCtx, endpoint_id: str) -> list[BlockClock]:
-    """The clocks of the session's blocks on `endpoint_id` whose row does not say yet how they ended."""
+def _clocks_on(app: AppCtx, endpoint_id: str) -> list[BlockClock]:
+    """The clocks of the session's blocks on `endpoint_id`, those whose row says how they ended too: a block's engine
+    may start another in its place after that."""
     place_clocks(app)
-    return [c for c in app.block_clocks.values() if c.endpoint_id == endpoint_id and not c.settled]
+    return [c for c in app.block_clocks.values() if c.endpoint_id == endpoint_id]
 
 
 def offer_cancelled(app: AppCtx, endpoint_id: str, jobs: Iterable[str], *, waiting: Collection[str] = ()) -> None:
     """A release of `endpoint_id` cancelled `jobs`, whatever else became of it. A block there that no worker ever
-    answered on may be one of them: kept on its clock until its row can be settled (spend_view). `waiting`: those that
-    had not started when it listed them."""
+    answered on may be one of them, or one was started in a block's place: kept on the clocks there until a row stands
+    for each (spend_view). `waiting`: those that had not started when it listed them; the last release to list a job
+    says which it was."""
     jobs = list(jobs)
-    for clock in _unsettled_on(app, endpoint_id):
+    listed = {base_id(j) for j in jobs}
+    queued = listed & {base_id(j) for j in waiting}
+    for clock in _clocks_on(app, endpoint_id):
         clock.maybe = tuple(dict.fromkeys((*clock.maybe, *jobs)))
-        clock.waiting = (clock.waiting - set(jobs)) | (set(jobs) & set(waiting))
+        clock.waiting = (clock.waiting - listed) | queued
 
 
 def release_unread(app: AppCtx, endpoint_id: str) -> None:
     """A release of `endpoint_id` may have gone out, and its answer never came: a job it cancelled has no name here, so
     a later one that finds nothing left there does not show that no block came (spend_view)."""
-    for clock in _unsettled_on(app, endpoint_id):
+    for clock in _clocks_on(app, endpoint_id):
         clock.unread = True
 
 
@@ -202,7 +211,7 @@ def all_gone(app: AppCtx, endpoint_id: str, *, queued: bool = False) -> None:
     own there came to can now be said — less, while a check of ours may still be `queued` there (a teardown, before its
     endpoint is deleted), that no block will come of it. A check that ran after its block was let go of ran on a block
     that came up for it: on the job its answer names, else on one nothing here can name."""
-    for clock in _unsettled_on(app, endpoint_id):
+    for clock in _clocks_on(app, endpoint_id):
         if clock.ended is None:
             continue
         clock.gone, clock.queued = True, queued
