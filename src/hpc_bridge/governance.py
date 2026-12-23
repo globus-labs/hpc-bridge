@@ -1224,7 +1224,8 @@ def envelope_spend(app: AppCtx, e: dict[str, Any]) -> tuple[float, float]:
     its job rows (each one's billed figure, and its `job_hold` past that) and the jobs its last reading counted, never
     from the envelope's `spent` / `committed` columns, which only an envelope tick writes: a swarm's loop meters its
     job's row alone, so the listing that read them said a closed swarm's envelope had spent 0.0 (the Aurora S3 run,
-    2026-12-20). Read by `status()` with no id (batch.listing), so the listing never says less than `status(id)`."""
+    2026-12-20). Read by `status()` with no id (ledger_listing.listing), so the listing never says less than
+    `status(id)`."""
     s = _spend_of(app, e, *_envelope_rows(app, e))
     return round(s.spent, 4), round(s.held - s.spent, 4)
 

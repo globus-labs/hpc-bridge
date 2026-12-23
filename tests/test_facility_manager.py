@@ -25,6 +25,7 @@ from hpc_bridge import (
     display,
     earlier,
     elsewhere,
+    ledger_listing,
     ledger_session,
     login_gate,
     pool,
@@ -884,10 +885,10 @@ async def test_a_batch_this_server_runs_on_another_facility_never_looks_abandone
     led, anvil = ledger_session.ledger_of(session.app), session.app.on(bound["anvil"])
     bid = _batch(session.app, "anvil")
     led.retire("ep-anvil", "h", why="stopped")
-    (listed,) = batch.listing(session.app).entries
+    (listed,) = ledger_listing.listing(session.app).entries
     assert "retired" in listed.stale                                          # no server runs it
     batch._adopt(anvil, bid)
-    (listed,) = batch.listing(session.app).entries
+    (listed,) = ledger_listing.listing(session.app).entries
     assert listed.stale is None, listed
 
 

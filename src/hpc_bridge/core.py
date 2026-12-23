@@ -35,6 +35,7 @@ from . import (
     envs,
     governance,
     issue_report,
+    ledger_listing,
     ledger_session,
     login_gate,
     sched_channel,
@@ -303,7 +304,7 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
         # …and, the login node up on an endpoint hpc-bridge stood up over SSH, what of hpc-bridge's runs there (one
         # read on the free login shape, reused for a minute; never brought up for it)
         # (one facility's listing: its own login node, never another's)
-        out = batch.listing(app, offset=offset, limit=limit, facility=facility, active_only=active_only)
+        out = ledger_listing.listing(app, offset=offset, limit=limit, facility=facility, active_only=active_only)
         if facility is not None:
             try:
                 app = app.on(app.facility_manager.find(facility))
