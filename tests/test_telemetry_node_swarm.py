@@ -165,6 +165,22 @@ def test_a_swarm_node_samples_its_own_process_s_cgroup_and_holds_its_node_whole(
     assert n.parent == os.getpid() and n.whole_node is True
 
 
+@pytest.mark.parametrize(("argv", "utils"), [([], [10.0, 20.0, 30.0, 40.0]), (["--no-whole-node"], [20.0, 30.0])],
+                         ids=["whole", "slice"])
+async def test_a_node_of_a_slice_reports_the_gpus_the_scheduler_gave_its_job_and_no_other(tmp_path, argv, utils):
+    """On a shared node whose nvidia-smi lists every GPU: a whole node's are all the job's; a slice's are the two the
+    scheduler named, the others another job's. Its own CPU and memory are read either way."""
+    kw = cp.parse_args(["--swarm", "swm-0123456789ab", "--job", "job-00000000aa01", "--node", "0", "--dir",
+                        str(tmp_path), "--dead-man-s", "3600", "--deadline", "4e9", "--native", "9000001", *argv])
+    n = cp.Node(**kw)
+    s, *_ = _world(tmp_path, me_line=V2_LINE, gpus=FOUR, env={
+        "SLURM_JOB_ID": "9000001", "SLURM_JOB_GPUS": "1,2", "SLURM_GPUS_ON_NODE": "2"})
+    n.parent = JOB_PID
+    got = await cp.sampled(s, n, 60.0)
+    assert [g["util"] for g in got["gpus"]] == utils and got["unknown"] == [], got
+    assert got["job_mem_mb"] is not None and "node_cpu_pct" not in got
+
+
 def _config(tmp_path: Path, period: float | None) -> Path:
     path = tmp_path / "counterpart.json"
     cfg: dict = {"exchange": "https://exchange.example.invalid"}

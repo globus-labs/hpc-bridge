@@ -192,7 +192,7 @@ class Node:
     def __init__(self, *, swarm_id: str, job_id: str, node: int, dir: str, dead_man_s: float,  # noqa: A002
                  deadline: float, native: str, scheduler: str = "pbs", lead: bool = False, host: str = "",
                  proxy: str | None = None, clock: Callable[[], float] = time.time, grace_s: float = GRACE_S,
-                 mailbox: str | None = None, idle_s: float = 0.0) -> None:
+                 mailbox: str | None = None, idle_s: float = 0.0, whole_node: bool = True) -> None:
         self.id = str(uuid.uuid4())
         self.mailbox = mailbox   # the swarm's own, on the exchange: its one "started" message goes there (`started`)
         self.swarm_id, self.job_id, self.node, self.dir = swarm_id, job_id, int(node), dir
@@ -222,13 +222,14 @@ class Node:
         self._stuck_lock = threading.Lock()
         # the telemetry role (`swarm_samples`): its period (counterpart.json's: `telemetry_period`), or none; its
         # messages' seq (its `started` is 1); whose cgroup is its job's — its own process's (the lead runs in job.sh's
-        # foreground, the others under the launcher); and a swarm's job holds its nodes whole (`-l place=scatter:excl`,
-        # `--exclusive`), so every GPU of its node is the job's own (#395)
+        # foreground, the others under the launcher); and whether its job holds its nodes whole (as every swarm's does:
+        # `-l place=scatter:excl`, `--exclusive`), so every GPU of its node is the job's own (#395). A slice's node is
+        # shared: only the GPUs the scheduler gave the job are (`NodeSampler.job_gpus`)
         self.telemetry_s: float | None = None
         self.seq = 1
         self._seq_lock = threading.Lock()   # the samples' seq only: never held across anything that can block
         self.parent: int | None = os.getpid()
-        self.whole_node = True
+        self.whole_node = bool(whole_node)
 
     # ---- its start ------------------------------------------------------------------------------------------------
     def announce(self) -> None:
@@ -739,10 +740,11 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--scheduler", default="pbs")
     p.add_argument("--lead", action="store_true")
     p.add_argument("--idle-s", type=_positive, default=0.0)   # not passed: it never stops for idleness
+    p.add_argument("--no-whole-node", dest="whole_node", action="store_false")   # its job shares its nodes (a slice)
     a = p.parse_args(argv)
     return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
             "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead,
-            "mailbox": a.mailbox, "idle_s": a.idle_s}
+            "mailbox": a.mailbox, "idle_s": a.idle_s, "whole_node": a.whole_node}
 
 
 # ================================================================================================================
@@ -2285,11 +2287,11 @@ async def swarm_samples(node: Node | JobNode, push: Callable[[dict[str, Any]], A
     `telemetry_s` (`path`: the facility home's; read again whenever the file changes, `TelemetrySwitch` — so the
     stewards' opt-out, an install that leaves it out, stops it within a tick; none: no samples, and it looks again
     every TELEMETRY_LOOK_S), at each of the process's ticks (`until_tick`) one bounded sample of its node and its job's
-    cgroup where it can be read (`sampled`, in the process's one round; every GPU of the node is the job's: a swarm
-    holds its nodes whole), its `seq` taken (`Node.sample_event`) and pushed to the swarm's mailbox ONCE (`push`, which
-    the caller bounds), never resent: the next one supersedes it. Nothing is sampled past its wind-down; nothing here
-    holds the counterpart up (the loop ends with `shutdown`), and a sample that fails is said `unknown` or logged,
-    never raised."""
+    cgroup where it can be read (`sampled`, in the process's one round; every GPU of the node is the job's where it
+    holds its nodes whole, as a swarm's does), its `seq` taken (`Node.sample_event`) and pushed to the swarm's mailbox
+    ONCE (`push`, which the caller bounds), never resent: the next one supersedes it. Nothing is sampled past its
+    wind-down; nothing here holds the counterpart up (the loop ends with `shutdown`), and a sample that fails is said
+    `unknown` or logged, never raised."""
     switch = telemetry_switch(node.telemetry_s, path)
     sampler = sampler or node_sampler()
     primed = False

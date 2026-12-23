@@ -725,9 +725,9 @@ async def test_the_swarms_job_script_starts_the_counterpart_from_the_same_place_
 
 
 def _swarm_script(tmp_path: Path, *, nodes: int = 1, request: str | None = None, scheduler: str = "pbs",
-                  **asked) -> str:
+                  options: str | None = None, **asked) -> str:
     """A job's script as `swarm_sched.job_script` writes it, for a job of `nodes` nodes (its request: a swarm's own,
-    whole nodes, unless given)."""
+    whole nodes, unless given; `options`: the facility's own scheduler directives)."""
     from hpc_bridge import swarm, swarm_sched
     from hpc_bridge.models import SwarmTerms
 
@@ -735,7 +735,7 @@ def _swarm_script(tmp_path: Path, *, nodes: int = 1, request: str | None = None,
     terms = SwarmTerms(scheduler=scheduler, coordinator="agent-a", agents=nodes, jobs=1, nodes_per_job=nodes,
                        walltime="01:00:00", queue="workq", request=req, hours_per_agent=1, deadline_hours=1, cap=10,
                        rate=1, worst_case=10)
-    app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler_options=None)),
+    app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler_options=options)),
                           scratch_root=str(tmp_path / "scratch"))
     row = {"id": "swm-0123456789ab", "terms": json.dumps(terms.model_dump(mode="json"))}
     return swarm_sched.job_script(app, row, job_id="job-0123456789ab", envelope_id="env-0123456789ab",
@@ -766,3 +766,19 @@ def test_a_job_of_one_node_may_be_told_to_stop_once_idle_and_one_the_lead_does_n
     assert counterpart.parse_args([*SWARM_ARGV, *args])["idle_s"] == 900.0
     with pytest.raises(ValueError, match="idle"):   # the lead cannot see that another node's agent has work
         _swarm_script(tmp_path, nodes=2, idle_s=900)
+
+
+@pytest.mark.parametrize(("scheduler", "request_line", "options", "whole"), [
+    ("slurm", "sbatch --nodes=1 --exclusive --time=01:00:00", None, True),
+    ("slurm", "sbatch --nodes=1 --cpus-per-task=4 --mem=16G --time=01:00:00", None, False),
+    ("slurm", "sbatch --nodes=1 --cpus-per-task=4 --time=01:00:00", "#SBATCH --exclusive", True),
+    ("pbs", "qsub -l select=1 -l place=scatter:excl -l walltime=01:00:00", None, True),
+    ("pbs", "qsub -l select=1:ncpus=4 -l walltime=01:00:00", "#PBS -l filesystems=home", False),
+])
+def test_a_job_that_shares_its_nodes_says_so_to_its_node_programs(tmp_path, scheduler, request_line, options, whole):
+    """Read from the request the user confirmed (and the facility's own directives beside it), never asked for."""
+    from hpc_bridge import counterpart
+
+    args = _node_args(_swarm_script(tmp_path, scheduler=scheduler, request=request_line, options=options))
+    assert args == ([] if whole else ["--no-whole-node"])
+    assert counterpart.parse_args([*SWARM_ARGV, *args])["whole_node"] is whole

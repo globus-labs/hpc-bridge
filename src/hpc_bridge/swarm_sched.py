@@ -27,7 +27,7 @@ import shlex
 import time
 from typing import Any, NamedTuple, assert_never
 
-from . import batch, governance, meter, node_install, row_engine, sched_channel, sched_jobs, session_shell
+from . import batch, governance, meter, node_install, resources, row_engine, sched_channel, sched_jobs, session_shell
 from .agents import Agent
 from .context import AppCtx, facility_meta, view_of
 from .exchange import exchange_of, exchange_scope
@@ -354,8 +354,10 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
     cmd = (f"'$__hpcb_cp/{node_install.NODE_PYTHON}' '$__hpcb_cp/counterpart.py' --swarm {sid} --job {job_id} "
            f"--dir '$__hpcb_dir' --dead-man-s {dm} --deadline {int(deadline_at)} --mailbox {mailbox} "
            f"--native $__hpcb_job --scheduler {sched}")
-    # said only where asked, so a swarm's job.sh is the one an earlier node program reads too
+    # said only where the job is not as every swarm's (whole nodes, a shell on each, held until its end), so a
+    # swarm's job.sh is the one an earlier node program reads too
     cmd += f" --idle-s {idle_s:g}" if idle_s else ""
+    cmd += "" if resources.options_size("\n".join(head)).whole else " --no-whole-node"
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     return "\n".join([
         "#!/bin/bash", *head,
