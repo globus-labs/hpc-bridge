@@ -143,7 +143,7 @@ class PoolTasks:
         group = getattr(self.runner, "task_group_id", None)
         return SliceFacts(groups=(str(group),) if group else ())
 
-    def measure(self, app: AppCtx) -> BlockMeasure | None:
+    def measure(self, app: AppCtx, rt: ShapeRuntime | None = None) -> BlockMeasure | None:
         return None   # a campaign's rows take their pool's size: they are never sized on their own
 
     def shares_worker(self, rt: ShapeRuntime | None) -> bool:

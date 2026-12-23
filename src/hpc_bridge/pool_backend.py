@@ -197,11 +197,13 @@ class Verdict:
 
 @dataclass(frozen=True)
 class SliceFacts:
-    """What this process knows of the slice now, for the answers. `job`: the block rows run on; `left_s`: its walltime
-    left; `seen_at`: the first evidence that a block started; `groups`: the task groups its sends went out in;
-    `watching`: a block that ended may still start another for a task that was out on it, so the pass goes on."""
+    """What this process knows of the slice now, for the answers. `job`: the block rows run on; `workers`: that block's;
+    `left_s`: its walltime left; `seen_at`: the first evidence that a block started; `groups`: the task groups its
+    sends went out in; `watching`: a block that ended may still start another for a task that was out on it, so the pass
+    goes on."""
 
     job: str | None = None
+    workers: int | None = None
     left_s: float | None = None
     seen_at: float | None = None
     groups: tuple[str, ...] = ()
@@ -406,8 +408,9 @@ class RowBackend(Protocol):
         """What this process knows of the slice now."""
         ...
 
-    def measure(self, app: AppCtx) -> BlockMeasure | None:
-        """The slice's nodes as measured from inside: what the rows' sizes are worked out against."""
+    def measure(self, app: AppCtx, rt: ShapeRuntime | None = None) -> BlockMeasure | None:
+        """The slice's nodes as measured from inside: what the rows' sizes are worked out against. `rt`: the block to
+        measure, where it is not the slice's own (a batch resumed on another)."""
         ...
 
     def shares_worker(self, rt: ShapeRuntime | None) -> bool:

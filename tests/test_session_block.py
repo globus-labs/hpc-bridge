@@ -37,10 +37,10 @@ def _imports(name: str) -> set[str]:
 def test_no_module_under_the_queue_imports_it():
     """RATCHET. `connect`, `commands` and `bring_up` see a batch only through the protocol (`live_work`), so none of
     them imports the queue or the block under it; and neither `pool_backend` nor the block knows who asks."""
-    above = {"batch", "pool", "server", "core", "stopping", "commands", "connect", "bring_up"}
+    above = {"batch", "pool", "backends", "server", "core", "stopping", "commands", "connect", "bring_up"}
     for name in ("pool_backend", "task_polls", "session_block"):
         assert not _imports(name) & above, (name, _imports(name) & above)
-    assert {p.stem for p in SRC.glob("*.py") if "session_block" in _imports(p.stem)} == {"batch"}
+    assert {p.stem for p in SRC.glob("*.py") if "session_block" in _imports(p.stem)} == {"backends"}
     importers = {p.stem for p in SRC.glob("*.py") if "batch" in _imports(p.stem)}
     assert not importers & {"connect", "commands", "bring_up", "live_work", "task_polls", "warmth"}, importers
 

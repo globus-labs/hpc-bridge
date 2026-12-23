@@ -229,7 +229,7 @@ class FacilityContext:
     # Serializes this facility's provision / runner-swap / teardown, so concurrent tool calls can't race its state.
     # One lock per facility: a call on one never waits for another's bring-up.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    # every block derived from a batch's rows whose terms an answer of THIS process quoted (`session_block.quote_key`:
+    # every block derived from a batch's rows whose terms an answer of THIS process quoted (`block_terms.quote_key`:
     # the facility, endpoint, partition, account and size): a yes starts a derived block only when it is one of them — a
     # new sized batch's (review round 2) and a resumed one's (round 1): one call had started a block no answer had
     # shown.

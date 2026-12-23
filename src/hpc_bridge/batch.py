@@ -29,8 +29,17 @@ import sys
 import time
 from typing import Any
 
+from . import (
+    backends,
+    block_terms,
+    ledger_session,
+    live_work,
+    resources,
+    row_engine,
+    session_shell,
+    warmth,
+)
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
-from . import ledger_session, live_work, resources, row_engine, session_block, session_shell, warmth
 from . import sizing as sz
 from .config import _parse_hhmmss
 from .context import (
@@ -228,7 +237,7 @@ async def batch_env(app: AppCtx, env: Any) -> tuple[dict[str, Any] | None, str, 
     return record, env_said, None
 
 
-async def run_batch(app: AppCtx, *, ensure_up: session_block.EnsureUp, command: str | None = None,
+async def run_batch(app: AppCtx, *, ensure_up: block_terms.EnsureUp, command: str | None = None,
                     rows: list[Any] | None = None, task_walltime_s: float | None = None,
                     results_dir: str | None = None, session_id: str = "default", shape: str = "compute",
                     idempotent: bool = False, confirm_spend: bool = False, batch_id: str | None = None,
@@ -278,7 +287,7 @@ async def run_batch(app: AppCtx, *, ensure_up: session_block.EnsureUp, command: 
     derived: sz.DerivedBlock | None = None
     if not approved and not pilot:
         # SIZE FIRST, the sbatch way: with no block, its size comes from the rows, before any spend question
-        shape_ = session_block.partition_shape(app)
+        shape_ = block_terms.partition_shape(app)
         fixed = fixed_workers(app)
         if asked is None:
             return _needs_sizing(rows=len(rows), missing=["cores", "memory_gb", "concurrency"],
@@ -296,8 +305,8 @@ async def run_batch(app: AppCtx, *, ensure_up: session_block.EnsureUp, command: 
     # a yes starts a block derived from the rows only when an answer of this process quoted exactly it (review round
     # 2: an agent's FIRST call, with the yes the user gave to the session's default terms, had started a derived block
     # no answer named — smaller there; 8 cores × 8 at once is 65 CPUs): otherwise this call quotes it, starting nothing.
-    # Exactly it: on this facility, endpoint, partition and account too (`session_block.quote_key`, review round 3)
-    unseen = derived is not None and confirm_spend and session_block.quote_key(app, derived) not in app.batch_quoted
+    # Exactly it: on this facility, endpoint, partition and account too (`block_terms.quote_key`, review round 3)
+    unseen = derived is not None and confirm_spend and block_terms.quote_key(app, derived) not in app.batch_quoted
     st = await ensure_up(app, confirm_spend and not unseen, size=derived)
     if (derived is not None and st.status in ("needs_confirmation", "needs_account")
             and not sz.is_derived(st.block, derived)):
@@ -315,7 +324,7 @@ async def run_batch(app: AppCtx, *, ensure_up: session_block.EnsureUp, command: 
             if out.block is not None:
                 out.block.derived_from = words
                 # these terms are now shown: the next yes starts them
-                app.batch_quoted.add(session_block.quote_key(app, derived))
+                app.batch_quoted.add(block_terms.quote_key(app, derived))
             fixed = fixed_workers(app)
             out.sizing = sz.model_of(asked, derived=True)
             out.sizing.slots = asked.concurrency
@@ -356,9 +365,9 @@ async def run_batch(app: AppCtx, *, ensure_up: session_block.EnsureUp, command: 
                         f"a task needs task_walltime_s + {row_engine.MARGIN_S:g} s of it left to be admitted, so this "
                         f"batch would never start a row. Ask the user for a longer block (ensure_endpoint_up's "
                         f"walltime=), or rows of at most {fits} s.")
-    measure = session_block.measure_of(app, rt)
-    if (why := session_block.multi_node(rt, measure)) is not None:
-        return refused(why, notice=session_block.MULTI_NODE_NOTE)
+    measure = block_terms.measure_of(app, rt)
+    if (why := block_terms.multi_node(rt, measure)) is not None:
+        return refused(why, notice=block_terms.MULTI_NODE_NOTE)
     # the rows' size on an approved block: what the call gave, checked against what the block MEASURED; none given
     # on a CPU-only block: 1 CPU each, pinned, the block's share of memory, as many as fit (said so); a GPU block asks
     defaulted: list[str] = []
@@ -410,16 +419,18 @@ async def run_batch(app: AppCtx, *, ensure_up: session_block.EnsureUp, command: 
                                       "the user's yes — the same call with confirm_spend=True. Nothing was recorded.")
         led.unretire(app.state.endpoint_id, uec_hash(rt))
     owner = ledger_session.owner_of(app)
-    block = session_block.for_batch(app, bid, rt, ensure_up)
-    led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=block.window(), results_dir=rd,
-                  idempotent=idempotent, endpoint_id=app.state.endpoint_id, uec_hash=uec_hash(rt),
-                  session_id=session_id, owner=owner, facility=facility_key(app),   # (the envelopes' key)
+    block = backends.for_batch(app, bid, rt, ensure_up)
+    known = block.facts()
+    led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall,
+                  capacity=block_terms.capacity_for(known.workers), results_dir=rd, idempotent=idempotent,
+                  endpoint_id=app.state.endpoint_id, uec_hash=uec_hash(rt), session_id=session_id, owner=owner,
+                  facility=facility_key(app),   # (the envelopes' key)
                   script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], now=_now(),
                   cores=sized.cores, memory_mb=memory_mb, gpus=sized.gpus, concurrency=sized.concurrency,
                   pin=sized.pin, pilot=pilot, sized=asked is not None or bool(pilot), sizing_defaulted=defaulted,
                   env=env_record)
-    if job := block.facts().job:   # what its first check saw, on the record (a restart's presumption counts from it)
-        led.add_block_seen(bid, job)
+    if known.job:   # what its first check saw, on the record (a restart's presumption counts from it)
+        led.add_block_seen(bid, known.job)
     q = app.batches[bid] = Queue(bid, block)
     async with app.lock:
         admitted = _admit_locked(app, q)
@@ -500,7 +511,7 @@ def _pilot_done_proposal(app: AppCtx, q: Queue, b: dict[str, Any]) -> None:
                                                "concurrency": p.concurrency, "evidence": p.evidence}, default=str))
 
 
-async def _resume(app: AppCtx, bid: str, *, ensure_up: session_block.EnsureUp, confirm_spend: bool,
+async def _resume(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureUp, confirm_spend: bool,
                   resize: dict[str, Any] | None = None) -> BatchStatus:
     if not _ID.match(bid):
         return refused(f"{bid!r} is not a batch id (batch-<12 hex>)", bid=bid)
@@ -548,10 +559,10 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: session_block.EnsureUp, c
         # unconfirmed block's question had dropped it)
         merged = _merged(b, resize)
         old = app.batches.get(bid)
-        m = session_block.measure_of(app, pre, old.backend if old is not None else None)
+        m = old.backend.measure(app, pre) if old is not None else block_terms.measure_of(app, pre)
         if m is not None and pre is not None:
-            if (why := session_block.multi_node(pre, m)) is not None:
-                return refused(why, bid=bid, notice=session_block.MULTI_NODE_NOTE)
+            if (why := block_terms.multi_node(pre, m)) is not None:
+                return refused(why, bid=bid, notice=block_terms.MULTI_NODE_NOTE)
             f = sz.fit(m, merged)
             if f.why_not:
                 return refused(f.why_not, bid=bid, notice=sz.would_need(merged))
@@ -592,9 +603,9 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: session_block.EnsureUp, c
         return out
     # its block gone (no block confirmed in this session: a server restart, a stop), a batch whose rows the user sized
     # asks for the block derived from them again, as size first did — never the session's default (review G2)
-    again = session_block.rederive(app, b, pre)
+    again = block_terms.rederive(app, b, pre)
     derived, sized_as = again if again is not None else (None, None)
-    quoted = derived is not None and session_block.quote_key(app, derived) in app.batch_quoted
+    quoted = derived is not None and block_terms.quote_key(app, derived) in app.batch_quoted
     asked_yes = not confirm_spend and b["state"] == "needs_confirmation" and not resumes
     if derived is not None and sized_as is not None and (asked_yes or (confirm_spend and not quoted)):
         # the yes is asked for THAT block: its terms first, and a yes starts only a block an answer of this process
@@ -604,7 +615,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: session_block.EnsureUp, c
         if st0.block is None or not sz.is_derived(st0.block, derived):
             return refused("the block derived from the batch's rows cannot be asked for here", bid=bid,
                             notice=st0.notice)
-        app.batch_quoted.add(session_block.quote_key(app, derived))
+        app.batch_quoted.add(block_terms.quote_key(app, derived))
         out = _status_of(app, bid)
         out.phase, out.block = "needs_confirmation", st0.block
         out.block.derived_from = derived.words(sized_as)
@@ -666,7 +677,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: session_block.EnsureUp, c
     if confirm_spend:
         led.unretire(app.state.endpoint_id, h)   # the user's yes is consent to this block's config again
     old = app.batches.get(bid)
-    block = session_block.for_batch(app, bid, rt, ensure_up, old.backend if old is not None else None)
+    block = backends.for_batch(app, bid, rt, ensure_up, old.backend if old is not None else None)
     if old is not None and old.backend is block:
         q = old
     else:
@@ -801,7 +812,7 @@ def _adopt(app: AppCtx, bid: str) -> Queue | None:
     if not lease.ok:
         return None
     b = led.batch(bid)
-    q = app.batches[bid] = Queue(bid, session_block.SessionBlock(bid, None), adopted=True)
+    q = app.batches[bid] = Queue(bid, backends.for_batch(app, bid), adopted=True)
     if b["state"] in ("admitting", "needs_sizing"):
         # one waiting for its size owes the yes as well (`pause` keeps it at needs_sizing): a resize alone never
         # resumes it on whatever block this process has confirmed for other work (review R2-I)
@@ -1721,7 +1732,7 @@ def task_result(t: dict[str, Any], b: dict[str, Any] | None = None) -> BatchTask
 
 def _measure(app: AppCtx, q: Queue | None) -> sz.BlockMeasure | None:
     """The block as measured, for an answer: the batch's own, else (another server runs it) the session's."""
-    return q.backend.measure(app) if q is not None else session_block.measure_of(app, app.shapes.get("compute"))
+    return q.backend.measure(app) if q is not None else block_terms.measure_of(app, app.shapes.get("compute"))
 
 
 def gpu_note(app: AppCtx, q: Queue | None, b: dict[str, Any]) -> str:

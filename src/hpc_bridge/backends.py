@@ -2,12 +2,21 @@
 the queue and the stop know none."""
 from __future__ import annotations
 
-from .context import AppCtx, facility_caps
+from . import session_block
+from .block_terms import EnsureUp
+from .context import AppCtx, ShapeRuntime, facility_caps
 from .facility.remote import block_number
 from .mep_pool import MepPool
 from .parsl_pool import ParslPool
-from .pool_backend import PoolBackend, Record
+from .pool_backend import PoolBackend, Record, RowBackend
 from .pool_terms import uec_of
+
+
+def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None = None, ensure_up: EnsureUp | None = None,
+              old: RowBackend | None = None) -> RowBackend:
+    """What a batch outside a campaign runs on: the session's compute block `rt`. None: a batch taken over from a server
+    that is gone, whose block nothing here knows. `old`: what ran it here before a resume."""
+    return session_block.for_batch(app, bid, rt, ensure_up, old)
 
 
 def for_opening(app: AppCtx) -> PoolBackend:

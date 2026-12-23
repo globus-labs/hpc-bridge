@@ -29,11 +29,22 @@ import re
 import shlex
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from . import cost, globus_tasks, ledger_session, live_work, resources, row_engine, runner, session_shell, warmth
+from . import (
+    block_terms,
+    cost,
+    globus_tasks,
+    ledger_session,
+    live_work,
+    resources,
+    row_engine,
+    runner,
+    session_shell,
+    warmth,
+)
 from . import envs as env_mod
 from . import sizing as sz
 from .config import _task_ceiling_s
@@ -44,13 +55,10 @@ from .context import (
     SentCheck,
     ShapeRuntime,
     facility_caps,
-    facility_meta,
-    facility_ssh,
     facility_uep,
-    fixed_workers,
 )
-from .ledger import HOLDING, TERMINAL, LedgerError, window_for
-from .models import BlockLeft, EndpointStatus
+from .ledger import HOLDING, TERMINAL, LedgerError
+from .models import BlockLeft
 from .pool_backend import (
     Answer,
     NextBlock,
@@ -82,131 +90,15 @@ RELEASE_EVERY_S = 15.0
 _ENDED = ("CANCELLED", "TIMEOUT", "FAILED", "COMPLETED", "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY", "BOOT_FAIL",
           "DEADLINE", "F")
 
-# ensure_up(app, confirm_spend, size=None): the compute block's spend floor (core._batch_ensure_up); `size` a block
-# derived from a batch's rows (sizing.DerivedBlock), asked for in the same call
-EnsureUp = Callable[..., Awaitable[EndpointStatus]]
-
 
 def _now() -> float:
     return time.time()
-
-
-# ---- what a block, and one derived from the rows, is -----------------------------------------------------------------
-
-def workers_of(rt: ShapeRuntime) -> int | None:
-    w = rt.user_endpoint_config.get("max_workers_per_node")
-    try:
-        return int(w) if w is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
-def capacity_for(workers: int | None) -> int:
-    """The window: the block's workers less one kept for interactive work; 1 when the count is unknown or 1."""
-    return window_for(workers)
-
-
-def partition_shape(app: AppCtx) -> Any:
-    """What discovery or the registry says of the session's compute partition (models.PartitionShape), or None."""
-    rt = app.shapes.get("compute")
-    uec = rt.user_endpoint_config if rt is not None else warmth._seed_uec(app, "compute")
-    parts = facility_meta(app).partitions or facility_ssh(app).profile_partitions
-    return resources.shape_of(parts, uec.get("partition"))
-
-
-def multi_node(rt: ShapeRuntime, measure: sz.BlockMeasure | None) -> str | None:
-    """Why the block `rt` takes no batch, when it has several nodes; None when it has one."""
-    nodes = rt.user_endpoint_config.get("nodes_per_block")
-    try:
-        n = int(nodes) if nodes is not None else 1
-    except (TypeError, ValueError):
-        n = 1
-    if measure is not None and (measure.nodes or 1) > n:
-        n = int(measure.nodes or 1)
-    if n > 1:
-        return (f"this block has {n} nodes, and a batch runs only on its first node (one worker pool there): its "
-                "other nodes would bill and run nothing")
-    return None
-
-
-MULTI_NODE_NOTE = ("A batch over several nodes is phase 3's campaign pools (not built yet): for now ask for a 1-node "
-                   "block (ensure_endpoint_up(nodes=1)), or run the rows with srun from one shell on this block.")
-
-
-def rederive(app: AppCtx, b: Record, pre: ShapeRuntime | None) -> tuple[sz.DerivedBlock, sz.Sizing] | None:
-    """A batch resumed with no block confirmed in this session (a server restart, a stop): when the user sized its rows
-    with a concurrency, the block derived from them again (`sizing.derive_block`, as size first derives it) and that
-    size — review G2: the yes had confirmed the new session's DEFAULT block, and the batch lost its own. None: the
-    session's confirmed block serves (a reaped one keeps the batch's own config), or nothing to derive from (an unsized
-    batch, a pilot, no concurrency)."""
-    if pre is not None and pre.spend_confirmed:
-        return None
-    if not b.get("sized") or b.get("cores") is None:
-        return None
-    base = json.loads(b.get("pilot_saved") or "null") or b
-    if not base.get("concurrency") or (b.get("pilot") and not b.get("pilot_saved")):
-        return None
-    defaulted = json.loads(b.get("sizing_defaulted") or "[]")
-    s = sz.Sizing(cores=int(base.get("cores") or 1),
-                  memory_mb=None if "memory_gb" in defaulted else base.get("memory_mb"),
-                  gpus=int(base.get("gpus") or 0), concurrency=int(base["concurrency"]), pin=bool(b.get("pin", 1)))
-    try:
-        return sz.derive_block(s, shape=partition_shape(app), workers_fixed=fixed_workers(app),
-                               whole_gb=facility_caps(app).whole_gb_memory), s
-    except sz.SizingRefusal:
-        return None
-
-
-def _derived_key(d: sz.DerivedBlock) -> tuple[Any, ...]:
-    """A derived block's size, comparable (`quote_key`)."""
-    return (d.cores, d.memory_gb, d.gpus, d.workers, d.nodes, d.whole_node)
-
-
-def quote_key(app: AppCtx, d: sz.DerivedBlock) -> tuple[Any, ...]:
-    """The terms a yes to a derived block would start it on, comparable: the facility and the endpoint bound, the
-    partition and account the block goes out with, and its size — what an answer quoted is what a yes starts
-    (`AppCtx.batch_quoted`). Review round 3: keyed by the size alone, a quote outlived its facility, account and
-    partition (a yes after a re-bind started 65 CPUs on another account that no answer of that binding had named)."""
-    rt = app.shapes.get("compute")
-    uec = rt.user_endpoint_config if rt is not None else warmth._seed_uec(app, "compute")
-    return (app.machine or facility_meta(app).name, app.state.endpoint_id, uec.get("partition"),
-            uec.get("account"), *_derived_key(d))
 
 
 def fresh_ok(app: AppCtx) -> bool:
     """A new block can be asked for beside the one in front: an endpoint hpc-bridge stood up, whose each confirmation
     gets its own compute user endpoint (`fresh_ueps`); a facility MEP keeps one user endpoint, max_blocks 1."""
     return facility_caps(app).owns_template and facility_uep(app).fresh_ueps
-
-
-def measure_of(app: AppCtx, rt: ShapeRuntime | None, backend: RowBackend | None = None) -> sz.BlockMeasure | None:
-    """The block `rt` as measured from inside: this batch's note of it (`backend`), else its check's, else the
-    ledger's. A measure that names no worker count (no PARSL_WORKER_COUNT where it ran) takes the one PR 1's window
-    used: a check's or a result's, else the config's `max_workers_per_node` — every row of a batch waits for this
-    measure now (review G3), so its slots are never more than the block's workers less the interactive one."""
-    block = backend if isinstance(backend, SessionBlock) else None
-    m = _measured(app, rt, block)
-    if m is None or m.workers is not None or rt is None:
-        return m
-    w = (block.workers_seen if block is not None else None) or workers_of(rt)
-    return dataclasses.replace(m, workers=w) if w else m
-
-
-def _measured(app: AppCtx, rt: ShapeRuntime | None, block: SessionBlock | None) -> sz.BlockMeasure | None:
-    if block is not None and block.block_measure is not None:
-        return block.block_measure
-    if rt is None:
-        return None
-    c = rt.last_canary
-    if c is not None and c.ok and c.block_measure is not None and (
-            rt.confirmed_at is None or c.answered_at is None or c.answered_at >= rt.confirmed_at):
-        m = c.block_measure
-        return dataclasses.replace(m, workers=c.worker_count) if m.workers is None and c.worker_count else m
-    try:
-        d = ledger_session.ledger_of(app).block_measure(app.state.endpoint_id, uec_hash(rt), rt.block.job)
-    except LedgerError:
-        return None
-    return sz.BlockMeasure.from_dict(d)
 
 
 def _iso(wall: float | None) -> str | None:
@@ -254,7 +146,7 @@ class SessionBlock:
 
     batch_id: str
     rt: ShapeRuntime | None
-    ensure_up: EnsureUp | None = None
+    ensure_up: block_terms.EnsureUp | None = None
     runner: Any = None
     runner_hash: str | None = None     # the block config `runner` sends with (uec_hash at its build)
     old_runners: list[Any] = field(default_factory=list)   # earlier configs' runners, closed once nothing is out
@@ -296,26 +188,25 @@ class SessionBlock:
     def remaining(self) -> float | None:
         return None if self.block_end_at is None else self.block_end_at - _now()
 
-    def window(self) -> int:
-        """How many tasks of a batch that sizes no row may be out at once, as far as the block is known."""
-        workers = self.workers_seen or (workers_of(self.rt) if self.rt is not None else None)
-        return capacity_for(workers)
+    def _workers(self) -> int | None:
+        """The block's workers, as far as it is known."""
+        return self.workers_seen or (block_terms.workers_of(self.rt) if self.rt is not None else None)
 
     def config_hash(self) -> str:
         return uec_hash(self.rt) if self.rt is not None else ""
 
     def facts(self) -> SliceFacts:
         groups = (getattr(r, "task_group_id", None) for r in (self.runner, *self.old_runners) if r is not None)
-        return SliceFacts(job=self.block_job, left_s=self.remaining(), seen_at=self.block_seen_at,
-                          groups=tuple(str(g) for g in groups if g),
+        return SliceFacts(job=self.block_job, workers=self._workers(), left_s=self.remaining(),
+                          seen_at=self.block_seen_at, groups=tuple(str(g) for g in groups if g),
                           watching=bool(self.old_uep) and _now() < self.old_uep_until)
 
-    def measure(self, app: AppCtx) -> sz.BlockMeasure | None:
-        return measure_of(app, self.rt, self)
+    def measure(self, app: AppCtx, rt: ShapeRuntime | None = None) -> sz.BlockMeasure | None:
+        return block_terms.measure_of(app, rt or self.rt, self.block_measure, self.workers_seen)
 
     def shares_worker(self, rt: ShapeRuntime | None) -> bool:
         """Whether an interactive command on `rt` waits behind a task of this batch: the block has one worker."""
-        return rt is not None and self.rt is rt and (self.workers_seen or workers_of(rt) or 1) <= 1
+        return rt is not None and self.rt is rt and (self.workers_seen or block_terms.workers_of(rt) or 1) <= 1
 
     def _note_block(self, app: AppCtx, rt: ShapeRuntime) -> None:
         """What the shape's last check said of the block, from inside it: its job, its remaining walltime (aged by when
@@ -454,7 +345,7 @@ class SessionBlock:
                          f"a new block, which needs the user's yes — run_batch(batch_id='{q.id}', confirm_spend=True)",
                          record=record)
         if rec.get("cores") is None:
-            return Room(self.window(), record=record)
+            return Room(block_terms.capacity_for(self._workers()), record=record)
         measure = self.measure(app)
         if measure is None:
             # sized or not (review G3: an unsized row admitted before the measure ran with no slot and no memory watch):
@@ -485,8 +376,8 @@ class SessionBlock:
         def ask(why: str, proposal: sz.Proposal | None = None) -> Pause:
             return Pause(why, sizing=True, proposal=proposal, record=record)
 
-        if (why := multi_node(rt, measure)) is not None:
-            return ask(f"{why}. {MULTI_NODE_NOTE}")
+        if (why := block_terms.multi_node(rt, measure)) is not None:
+            return ask(f"{why}. {block_terms.MULTI_NODE_NOTE}")
         defaulted = json.loads(rec.get("sizing_defaulted") or "[]")
         if "cores" in defaulted and measure.gpu_ids:
             return ask(f"this block has {len(measure.gpu_ids)} GPU(s): say how many each row takes "
@@ -973,7 +864,7 @@ class SessionBlock:
         rem = self.remaining()
         if rem is None or rem < MARKER_MIN_REMAINING_S:
             return "the block's remaining walltime is unknown or nearly gone"
-        if (self.workers_seen or workers_of(rt) or 1) <= 1:
+        if (self.workers_seen or block_terms.workers_of(rt) or 1) <= 1:
             return ("the block has one worker, which the batch's task holds: a marker task would wait behind the very "
                     "row it is meant to end")
         return None
@@ -1043,11 +934,13 @@ def _sent_with(q: Queue, row: RowRef) -> Sent | None:
     return next((s for s in q.sent.values() if row in s.rows), None)
 
 
-def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime, ensure_up: EnsureUp,
+def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None, ensure_up: block_terms.EnsureUp | None,
               old: RowBackend | None = None) -> SessionBlock:
-    """The session's block `rt` for the batch `bid`. `old`: what ran it here before a resume — itself while it is on
-    that same block; else what it knew of the blocks before `rt` goes on (their runners, whose tasks may still answer;
-    the ones that can still bill)."""
+    """The session's block `rt` for the batch `bid` (`backends.for_batch`). `old`: what ran it here before a resume —
+    itself while it is on that same block; else what it knew of the blocks before `rt` goes on (their runners, whose
+    tasks may still answer; the ones that can still bill)."""
+    if rt is None:
+        return SessionBlock(bid, None)
     if isinstance(old, SessionBlock) and old.rt is rt:
         old.ensure_up = ensure_up
         block = old
