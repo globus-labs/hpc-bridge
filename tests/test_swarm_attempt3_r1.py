@@ -26,6 +26,7 @@ import time
 
 import pytest
 
+from tests.support import node_home
 from tests.support.runners import _PendingFuture
 from tests.swarm_world import pbs_world, swarm_job
 from tests.test_swarm_laydown import INSTALL, _installs
@@ -175,6 +176,7 @@ async def test_an_install_with_no_result_past_its_ceiling_fails_the_submit_namin
 async def test_one_swarms_unanswered_install_never_blocks_the_next_swarms(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
+    node_home.stage(w.home)
     first = (await _ask(w)).swarm.swarm_id
     assert _user_confirms(g, first).ok
     _first_install_never_answers(w, monkeypatch)

@@ -52,6 +52,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
+from tests.support import node_home
 from tests.support.runners import _DoneFuture, _FakeRunner, _Res
 
 BASH = shutil.which("bash")
@@ -136,7 +137,7 @@ class LoginRunner(_FakeRunner):
 _UV = r"""#!/bin/sh
 # a stub uv: `uv venv <dir> …` makes <dir>/bin/python a stub counterpart; `uv pip install …` records and succeeds —
 # unless ~/.pypi_needs_proxy exists (a login node with no direct route to PyPI) and no https_proxy is set
-printf '%s\n' "uv $*" >> "$HOME/uv.calls"
+@UV_VERSION@printf '%s\n' "uv $*" >> "$HOME/uv.calls"
 printf 'https_proxy=%s\n' "${https_proxy:-}" >> "$HOME/uv.env"
 if [ "$1" = pip ] && [ -f "$HOME/.pypi_needs_proxy" ] && [ -z "${https_proxy:-}" ]; then
   echo "error: no route to pypi.org" >&2; exit 2
@@ -196,8 +197,8 @@ exit 99
 def _stubs(root: Path) -> Path:
     d = root / "stubs"
     d.mkdir(parents=True, exist_ok=True)
-    for name, text in (("uv", _UV.replace("$LINGER_S", str(LINGER_S))), ("ssh", _SSH), ("srun", _SRUN),
-                       ("mpiexec", _MPIEXEC), ("flock", _FLOCK)):
+    uv = _UV.replace("$LINGER_S", str(LINGER_S)).replace("@UV_VERSION@", node_home.UV_VERSION)
+    for name, text in (("uv", uv), ("ssh", _SSH), ("srun", _SRUN), ("mpiexec", _MPIEXEC), ("flock", _FLOCK)):
         p = d / name
         p.write_text(text)
         p.chmod(0o755)

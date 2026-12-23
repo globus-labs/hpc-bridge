@@ -132,6 +132,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support import node_home
 from tests.swarm_world import BASH, HOSTS, MINQ, counterpart_dir, pbs_world, read_json, swarm_job
 from tests.test_swarm_phase2 import (
     COORD,
@@ -762,8 +763,8 @@ async def test_the_job_ends_when_its_lead_counterpart_exits(tmp_path, monkeypatc
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     await _open(w, g)
-    py = counterpart_dir(w) / "venv" / "bin" / "python"
-    py.write_text("#!/bin/sh\ncase \" $* \" in *' --lead '*) exit 7;; esac\nexit 0\n")   # the lead fails to start
+    node_home.program(node_home.venv(w.home) / "bin" / "python",               # the lead fails to start
+                      "#!/bin/sh\ncase \" $* \" in *' --lead '*) exit 7;; esac\nexit 0\n")
     job = swarm_job(w)
     nodefile = tmp_path / "nf"
     nodefile.write_text("".join(f"{h}\n" for h in HOSTS))
@@ -821,7 +822,9 @@ async def test_no_secret_is_in_any_shell_text_the_job_script_or_the_config(tmp_p
     cred = counterpart_dir(w) / "credential"
     assert cred.read_text().strip() == tok
     assert cred.stat().st_mode & 0o777 == 0o600 and cred.parent.stat().st_mode & 0o777 == 0o700
-    assert [f[0] for f in w.login.functions] == ["write_secret"]             # a function task, as A9's put_token
+    # function tasks: the files of a first install, and the credential (as A9's put_token)
+    assert [f[0] for f in w.login.functions] == ["lay_down", "write_secret"]
+    assert tok not in repr(w.login.functions[0])
 
 
 async def test_the_counterpart_is_laid_down_once_from_the_shipped_file(tmp_path, monkeypatch):

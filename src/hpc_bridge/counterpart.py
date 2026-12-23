@@ -34,14 +34,15 @@ The sampler role (#395): a multi-node job's script starts one on every node, by 
 scheduler ends it with the job; each samples its node as the steward samples its own, into the job's mailbox, naming
 the steward it stands beside (`JobNode`, `JobEnd`, `run_sampler`). The one on the steward's own node idles.
 
-This file is shipped as it is to the facility (hpc_bridge.node_install) and run with its own venv's Python: the
-standard library only at import, Academy (the exchange client) only in the functions that run on the node. `Node` is
-the whole of the swarm role's behaviour, `Steward` the steward role's, and they are what the tests drive; `main()`
-only wires them to the exchange (JSON only:
-a pickled call is refused before it is read). Each call runs off the event loop (`serve`), so a long poll never holds
-up a renewal. It answers calls, and pushes ONE message: at its start, its id, to the swarm's mailbox on the exchange
-(`started`), so its lease is renewed without the login shape — and, where counterpart.json names a period, a `sample`
-of its node once a period (the telemetry role's, never resent).
+This file is shipped as it is to the facility (hpc_bridge.node_install), uploaded by a function task, so its size is
+bounded by no shell's argument limit. It runs with its own venv's Python, the one built for its node's architecture
+(`node-python`): the standard library only at import, Academy (the exchange client) only in the functions that run on
+the node. `Node` is the whole of the swarm role's behaviour, `Steward` the steward role's, and they are what the tests
+drive; `main()` only wires them to the exchange (JSON only: a pickled call is refused before it is read). Each call
+runs off the event loop (`serve`), so a long poll never holds up a renewal. It answers calls, and pushes ONE message:
+at its start, its id, to the swarm's mailbox on the exchange (`started`), so its lease is renewed without the login
+shape — and, where counterpart.json names a period, a `sample` of its node once a period (the telemetry role's, never
+resent).
 
 Commands run under bash, as run_shell's do. On a node the job reached over ssh (a login's environment), a command
 still sees the job's own scheduler variables ($PBS_JOBID, $PBS_NODEFILE; Slurm's), from the job's `job.env`, so the
@@ -2388,66 +2389,97 @@ def write_secret(rel: str, text: str, expires_at: float | None = None) -> dict[s
     return {"path": path, "mode": "0600"}
 
 
-def lay_down(rel: str, text: str, expires_at: float | None, cmd: str, sha: str = "",
-             laid: str = "", tag: str = "") -> dict[str, str]:
-    """On a facility endpoint's block (no login shape there): what a steward needs on the facility home, by ONE task the
-    user's yes covers (hpc_bridge.stewards.lay_down_soon), sent as its SOURCE (runner.submit_function), the token as
-    its argument — never in a shell's text, an environment variable or the config:
-    - the exchange token into ~/`rel`/credential, 0600 in a 0700 directory, its expiry beside it (credential.exp;
-      `write_secret`'s rules, written out here: the function goes alone). `text` "": no token (an exchange of the
-      user's own with no auth);
-    - the node program's install (`cmd`: hpc_bridge.node_install.install_cmd, python=True) STARTED in the background,
-      its output in install.log, and not waited for: the task returns at once, so it holds a worker for a moment only.
-      The install runs as a child of this worker, so it ends with the block at the latest; an install cut short is
-      done again by the next block's task (the install is idempotent, and locked);
+def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: float | None = None, cmd: str = "",
+             sha: str = "", laid: str = "", tag: str = "", build: bool = True) -> dict[str, str]:
+    """What the node program needs on the facility home, by ONE function task, sent as its SOURCE
+    (runner.submit_function): `files` and the token are its arguments, never in a shell's text, an environment variable
+    or the config. The login shape sends it the files alone (hpc_bridge.node_install.upload, before the install's own
+    command); a facility endpoint's block, which has no login shape, sends the whole of it, by the one task the user's
+    yes covers (hpc_bridge.stewards.lay_down_soon):
+    - `files` ({"<sha256>-<name>": the file, gzip-compressed}: hpc_bridge.node_install.shipped_files) staged in
+      ~/`rel`/staged for the install to put in place, each under the sha256 of what it holds, so two hpc-bridge
+      versions never cross files. One already there and whole is only marked used (its time: the install prunes what
+      is not); one that did not arrive whole raises, and nothing is staged under its name;
+    - the exchange token (`text`) into ~/`rel`/credential, its expiry beside it (credential.exp; `write_secret`'s
+      rules, written out here: the function goes alone). "": no token (an exchange of the user's own with no auth);
+    - the node program's install (`cmd`: hpc_bridge.node_install.install_cmd, python=True; "": none, and the task ends
+      here) STARTED in the background, its output in install.log, and not waited for: the task returns at once, so it
+      holds a worker for a moment only. The install runs as a child of this worker, so it ends with the block at the
+      latest; an install cut short is done again by the next block's task (the install is idempotent, and locked);
     - the lay-down's markers (`laid`), written by that background step only once the install answered READY and the
       counterpart.py in place has the shipped sha256 (`sha`), so after the credential above: THIS block's, in its own
       job directory, ~/`rel`/jobs/<$SLURM_JOB_ID$PBS_JOBID> — the same words as the steward's worker_init line,
       hpc_bridge.stewards.snippet —, which a session block's steward waits for; and the home's, ~/`rel`/`laid`, which
       a facility pool block's steward waits for (a pool sends no task of its own). Nothing here costs the payload a
       worker. A job directory the worker cannot name (neither variable set), or not there, gets none: no steward.
-    Returns what it did (`install`: "ready" — the venv was there already, its `.ready` marker saying it was built for
-    `tag`, the server's node_install.venv_tag(); any other is built again by the install — or "started"; `laid`: the
-    marker's job, or "" when none will be written), never the token."""
+    Every file is 0600 in a 0700 directory, written whole beside its place and then renamed into it: a reader never
+    finds one empty or half written. Returns what it did (`install`: "ready" — this node's architecture's venv was
+    there already, its `.ready` marker saying it was built for `tag`, the server's node_install.venv_tag(); any other
+    is built again by the install — or "started", or, where `build` is false — a block too small to build a venv in —
+    "needs_build": no install started, so no marker either; `laid`: the marker's job, or "" when none will be written),
+    never the token."""
+    import gzip
+    import hashlib
     import os
     import shutil
     import subprocess
     import sys
+    import tempfile
 
     d = os.path.join(os.path.expanduser("~"), rel)
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    os.chmod(d, 0o700)
+    staged = os.path.join(d, "staged")
+    os.makedirs(staged, mode=0o700, exist_ok=True)
+    for made in (d, staged):
+        os.chmod(made, 0o700)
+
+    def put(path: str, body: bytes) -> None:
+        fd, tmp = tempfile.mkstemp(prefix="new.", dir=staged)   # (0600; one left by a killed task is pruned there)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(body)
+            os.replace(tmp, path)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+
+    def held(path: str) -> str:
+        try:
+            with open(path, "rb") as fh:
+                return hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            return ""
+
+    for name, packed in files.items():
+        path, want = os.path.join(staged, name), name.partition("-")[0]
+        if held(path) == want:
+            os.utime(path)
+            continue
+        body = gzip.decompress(packed)
+        if hashlib.sha256(body).hexdigest() != want:
+            raise ValueError(f"{name} did not arrive whole: nothing was staged under its name")
+        put(path, body)
     out = {"dir": d}
     if text:
         path = os.path.join(d, "credential")
-        exp = None if expires_at is None else repr(float(expires_at))
-        for target, body in ((path, text.strip()), (path + ".exp", exp)):
-            if body is None:
-                try:
-                    os.remove(target)
-                except FileNotFoundError:
-                    pass
-                continue
-            tmp = f"{target}.{os.getpid()}.new"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-                os.write(fd, (body + "\n").encode())
-            finally:
-                os.close(fd)
-            os.replace(tmp, target)
+        put(path, (text.strip() + "\n").encode())
+        if expires_at is not None:
+            put(path + ".exp", f"{float(expires_at)!r}\n".encode())
+        elif os.path.lexists(path + ".exp"):
+            os.remove(path + ".exp")
         out["credential"] = "0600"
+    if not cmd:
+        return out
+    venv = os.path.join(d, os.uname().machine, "venv")
     try:   # whole, as the install's `whole` reads it: this build's marker and its python
-        with open(os.path.join(d, "venv", ".ready")) as fh:
+        with open(os.path.join(venv, ".ready")) as fh:
             ready = bool(tag) and fh.read().strip() == tag
-        ready = ready and os.access(os.path.join(d, "venv", "bin", "python"), os.X_OK)
+        ready = ready and os.access(os.path.join(venv, "bin", "python"), os.X_OK)
     except OSError:
         ready = False
+    if not (ready or build):
+        return {**out, "laid": "", "install": "needs_build"}
     script = os.path.join(d, "install.sh")
-    fd = os.open(script + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(cmd + "\n")
-    os.replace(script + ".new", script)
+    put(script, (cmd + "\n").encode())
     plain = bool(laid and sha and "/" not in laid and laid not in (".", ".."))
     job = os.environ.get("SLURM_JOB_ID", "") + os.environ.get("PBS_JOBID", "")   # the snippet's own words
     named = plain and bool(job) and "/" not in job and job not in (".", "..")
@@ -3609,12 +3641,13 @@ def role_of(argv: list[str]) -> tuple[str, list[str]]:
 
 
 def pin_venv() -> None:
-    """This process's imports kept in the venv build it started from. The facility home's `venv` is a link to one build
-    (`venv-<id>`: hpc_bridge.node_install.install_cmd), and Python reaches a venv's packages through the path it was
-    started by (sys.prefix is the link's path): an install that switched the link to a new build would hand this
-    running process's later imports that build's files. So every path under sys.prefix is pinned to the directory the
-    link names now; the install keeps a build for KEEP_BUILD_DAYS after the link leaves it (and the one before the
-    current one always), so a running steward's files stay. Never raises (unpinned, as before)."""
+    """This process's imports kept in the venv build it started from. An architecture's `venv` in the facility home is a
+    link to one build (`venv-<id>` beside it: hpc_bridge.node_install.install_cmd), and Python reaches a venv's
+    packages through the path it was started by (sys.prefix is the link's path): an install that switched the link to a
+    new build would hand this running process's later imports that build's files. So every path under sys.prefix is
+    pinned to the directory the link names now; the install keeps a build for KEEP_BUILD_DAYS after the link leaves it
+    (and the one before the current one always), so a running steward's files stay. Never raises (unpinned, as
+    before)."""
     try:
         pre = sys.prefix
         real = os.path.realpath(pre)

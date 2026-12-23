@@ -23,11 +23,11 @@ The world is tests/test_stewards.py's (a FakeExchange; a token handed in); nothi
 from __future__ import annotations
 
 import asyncio
-import base64
 import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -186,9 +186,8 @@ def test_counterpart_json_names_the_period_only_with_telemetry_and_stewards_on(t
     else:
         assert cfg == {"exchange": "https://exchange.example.invalid/v1"}   # what it was
     # the bytes the install writes as counterpart.json, read back out of its command: off, byte for byte main's file
-    b64 = re.search(r"printf %s '([A-Za-z0-9+/=]+)' \| base64 --decode > \"\$d/counterpart.json\"",
-                    node_install.install_cmd(cfg)).group(1)
-    written = base64.b64decode(b64)
+    quoted = re.search(r"printf %s ('\{[^']*\}') \| put \"\$d/counterpart.json\"", node_install.install_cmd(cfg)).group(1)
+    written = shlex.split(quoted)[0].encode()
     if tflag and stewards_on:
         assert written == b'{"exchange": "https://exchange.example.invalid/v1", "telemetry_s": 60.0}'
     else:

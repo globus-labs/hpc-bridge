@@ -24,7 +24,7 @@ import shlex
 import time
 from typing import Any, Literal, NamedTuple
 
-from . import batch, governance, meter, sched_channel, sched_jobs, scheduler_ops
+from . import batch, governance, meter, node_install, sched_channel, sched_jobs, scheduler_ops
 from .agents import Agent
 from .context import AppCtx
 from .exchange import exchange_of
@@ -92,7 +92,8 @@ TASK = re.compile(r"^(hnd-[0-9a-f]{12})\.(\d+)$")
 
 def accrue(led: Ledger, sid: str, now: float) -> None:
     """Every billed node-second since the last look into exactly one bucket, by the node's state then: busy (a command
-    running), held (assigned, nothing running), free, starting, lost. From the scheduler's start time on."""
+    running), held (assigned, nothing running), free, starting, lost (a refused node's too). From the scheduler's start
+    time on."""
     for n in led.swarm_nodes(sid):
         at = n.get("acct_at")
         if at is None or n["state"] == "ended":
@@ -107,7 +108,7 @@ def accrue(led: Ledger, sid: str, now: float) -> None:
                 h = led.swarm_handle(n["handle"]) or {}
                 led.update_swarm_handle(n["handle"], **{key: float(h.get(key) or 0.0) + dt})
         else:
-            other = {"free": "free_s", "starting": "starting_s", "lost": "lost_s"}.get(st)
+            other = {"free": "free_s", "starting": "starting_s", "lost": "lost_s", "refused": "lost_s"}.get(st)
             if other:
                 fields[other] = float(n.get(other) or 0.0) + dt
         led.update_swarm_node(sid, int(n["idx"]), **fields)
@@ -118,8 +119,8 @@ def _hours(s: Any) -> float:
 
 
 def _node_info(n: dict[str, Any]) -> SwarmNode:
-    return SwarmNode(node=int(n["idx"]), host=n.get("host"), state=n["state"], worker=n.get("worker"),
-                     handle=n.get("handle"), busy_node_hours=_hours(n.get("busy_s")),
+    return SwarmNode(node=int(n["idx"]), host=n.get("host"), state=n["state"], reason=n.get("refused"),
+                     worker=n.get("worker"), handle=n.get("handle"), busy_node_hours=_hours(n.get("busy_s")),
                      held_node_hours=_hours(n.get("held_s")), free_node_hours=_hours(n.get("free_s")),
                      starting_node_hours=_hours(n.get("starting_s")), lost_node_hours=_hours(n.get("lost_s")))
 
@@ -365,6 +366,11 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
         return _shell_refusal("node_submit", f"Refused, nothing was sent: the command runs `{sub}`, and a job "
                                              "submitted from a swarm's node is billed outside the swarm's budget. Ask "
                                              "the coordinator.")
+    if node.get("state") == "refused":
+        return _shell_refusal("node_refused", (
+            f"Nothing was sent: node {node['idx']} could not start: {node.get('refused')}. It takes no command for the "
+            f"rest of its job: give it back with cancel(\"{handle}\") and ask the coordinator for another."),
+            block="cold")
     if node.get("state") in (None, "starting") or not node.get("counterpart"):
         return _cold(row, led)
     session = session_id or "default"
@@ -554,6 +560,7 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
     # a draining node is never said free: assign_node gives only a free node (review round 1 of #405)
     now = (f"draining in swarm {h['swarm_id']}: {_DRAINING_WHY[how].format(grace=int(_grace()))}. It is free to be "
            "given again once nothing of it runs" if draining else
+           f"in swarm {h['swarm_id']}, never given again: it could not start" if node.get("state") == "refused" else
            f"free in swarm {h['swarm_id']}, and it can be given again with assign_node")
     return CancelResult(id=handle, status="draining" if draining else "down", mode=m, blocks_left=left,
                         node=int(h["idx"]), swarm_id=str(h["swarm_id"]), swarm_state="open", notice=(
@@ -749,6 +756,7 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
                            + (f" Closed: {row.get('close_reason')}." if row["state"] == "closed" else "")
                            + (f" Its mailbox on the exchange ({row['mailbox']}) is not removed yet: it holds nothing "
                               "that bills." if row["state"] == "closed" and row.get("mailbox") else "")
+                           + _refused_words(nodes)
                            + _unheard_words(row, led.swarm_nodes(swarm_id), t) if coord else
                            f"Swarm {swarm_id}: your node(s) only.{queued}"))
 
@@ -857,6 +865,11 @@ def _unknown_why(job: dict[str, Any] | None) -> str:
     if job is not None and job.get("ended_at"):
         return "its end was not read; the rest of its worst case stays held in its envelope"
     return "the scheduler has not been read since its job may have started, and no start time was read"
+
+
+def _refused_words(nodes: list[dict[str, Any]]) -> str:
+    return "".join(f" Node {n['idx']} could not start: {n.get('refused')}. No worker gets it, and it is billed with "
+                   "its job until that ends." for n in nodes if n["state"] == "refused")
 
 
 def _unheard(row: dict[str, Any], nodes: list[dict[str, Any]], now: float) -> bool:
@@ -997,7 +1010,7 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
             return
         if got is not None and got[0] == "GONE":
             accrue(led, sid, now)
-            _finished(led, row, j, got)
+            _finished(led, row, j, got, await _refusal(app, row))
             return
         # (its state and bill: the meter's, read from the same listing by `_read_job`)
         if got is not None and got[1] is not None and got[0] in ("R", "RUNNING", "B"):
@@ -1046,7 +1059,8 @@ def _past_its_life(led: Ledger, row: dict[str, Any], now: float) -> bool:
 
 
 def _missing(led: Ledger, sid: str) -> set[int]:
-    return {int(n["idx"]) for n in led.swarm_nodes(sid) if not n.get("counterpart")}
+    """The nodes whose counterpart may still come up: none known, and not refused."""
+    return {int(n["idx"]) for n in led.swarm_nodes(sid) if not n.get("counterpart") and n["state"] != "refused"}
 
 
 async def _hear_started(app: AppCtx, row: dict[str, Any], now: float) -> None:
@@ -1137,13 +1151,37 @@ async def read_box(app: AppCtx, row: dict[str, Any], *, budget_s: float) -> str:
 
 async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
     """The counterparts this owner has no id for, read from the job's directory (each writes counterparts/node<i>.json
-    at its start): the second path, over the login shape, should a "started" message be lost (`_hear_started`)."""
-    led = _led(app)
-    j = led.job(row["job_id"]) or {}
-    if not j.get("script_path") or not _missing(led, row["id"]):
+    at its start): the second path, over the login shape, should a "started" message be lost (`_hear_started`). In the
+    same read, the nodes whose launch refused (`_mark_refused`): no counterpart comes up there, so they are looked for
+    no more."""
+    led, sid = _led(app), row["id"]
+    if not _missing(led, sid) or not (said := await _job_records(app, row, "counterparts/node*.json", REFUSED)):
         return
-    d = shlex.quote(posixpath.join(posixpath.dirname(str(j["script_path"])), "counterparts"))
-    out = await _login_run(app, f"echo HPCB_CP_BEGIN; cat {d}/node*.json 2>/dev/null; echo; echo HPCB_CP_END", row)
+    await _adopt(app, row, said, now)
+    _mark_refused(led, sid, said)
+
+
+REFUSED = "refused.*.json"   # what `node-python` leaves in the job's directory of a node it could start nothing on
+
+
+def _mark_refused(led: Ledger, sid: str, said: list[Any]) -> None:
+    """The nodes whose launch left a record of why it started nothing (node_install.refusal): `refused` from now on,
+    with why, and the host it names (an issue report takes a host out only where it knows it: `swarm_node.host`)."""
+    missing = _missing(led, sid)
+    for r in said:
+        if (why := node_install.refusal(r)) and isinstance(r.get("node"), int) and r["node"] in missing:
+            led.update_swarm_node(sid, r["node"], state="refused", refused=why, host=r["host"])
+
+
+async def _job_records(app: AppCtx, row: dict[str, Any], *names: str) -> list[Any] | None:
+    """The JSON lines in the files `names` (globs of ours) of the swarm's job directory, read over the login shape:
+    data, whoever wrote them. None: the swarm's job has no directory yet."""
+    script = (_led(app).job(row["job_id"]) or {}).get("script_path")
+    if not script:
+        return None
+    d = shlex.quote(posixpath.dirname(str(script)))
+    out = await _login_run(app, f"echo HPCB_CP_BEGIN; cat {' '.join(f'{d}/{n}' for n in names)} 2>/dev/null; "
+                                "echo; echo HPCB_CP_END", row)
     m = re.search(r"HPCB_CP_BEGIN\n(.*?)HPCB_CP_END", out, re.S)
     said = []
     for line in (m.group(1).splitlines() if m else []):
@@ -1151,7 +1189,27 @@ async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
             said.append(json.loads(line))
         except ValueError:
             continue
-    await _adopt(app, row, said, now)
+    return said
+
+
+async def _refusal(app: AppCtx, row: dict[str, Any]) -> str | None:
+    """Why an open swarm's job ended, where its nodes say it themselves (`_mark_refused`): its lead node, whose end is
+    the job's, could not start; or, with none of its counterparts ever heard of, another could not. None: no such word,
+    or not read (its end then reads as any other's)."""
+    led, sid = _led(app), row["id"]
+    if row["state"] != "open" or 0 not in {n["idx"] for n in led.swarm_nodes(sid) if not n.get("counterpart")}:
+        return None
+    try:
+        _mark_refused(led, sid, await _job_records(app, row, REFUSED) or [])
+    except Exception:  # noqa: BLE001 - not read: the swarm is closed all the same
+        pass
+    nodes = led.swarm_nodes(sid)
+    why = {n["idx"]: n["refused"] for n in nodes if n.get("refused")}
+    if 0 in why:
+        return f"its lead node could not start, and the job ended with it: {why[0]}"
+    if why and not any(n.get("counterpart") for n in nodes):
+        return f"its nodes could not start: {next(iter(why.values()))}"
+    return None
 
 
 def _kept(n: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1193,9 +1251,10 @@ async def _adopt(app: AppCtx, row: dict[str, Any], said: list[Any], now: float) 
         n = next((x for x in led.swarm_nodes(sid) if x["idx"] == i), None)
         if n is None or n.get("counterpart"):
             continue
-        state = ("assigned" if n.get("handle") else "free") if n["state"] in ("starting", "lost") else n["state"]
+        cold = n["state"] in ("starting", "lost", "refused")
+        state = ("assigned" if n.get("handle") else "free") if cold else n["state"]
         led.update_swarm_node(sid, i, counterpart=cp, host=recs[(i, cp)].get("host"), last_seen=now, state=state,
-                              said=None)
+                              said=None, refused=None)
         try:   # (an earlier build's counterpart says nothing of it: from now)
             began = min(float(recs[(i, cp)].get("began") or now), now)
         except (TypeError, ValueError):
