@@ -1688,6 +1688,14 @@ def rebuild_record(app: AppCtx, rec: dict[str, Any]) -> bool:
     return True
 
 
+def unusable(rec: dict[str, Any], why: str) -> tuple[dict[str, Any], str]:
+    """A batch's env that cannot be used, and that a yes cannot mend (review S1: never ask for a yes that cannot work):
+    what its record then says (`unbuildable`), and why the batch pauses — its status tells the agent the user must
+    change the env."""
+    return ({"env": json.dumps({**rec, "unbuildable": said(why, 600)})},
+            f"the batch's env {rec.get('key')} cannot be used: {why}")
+
+
 def current_record(app: AppCtx, rec: dict[str, Any]) -> dict[str, Any]:
     """`rec` with what has been learnt since it was recorded (its path, its Python, its lock, its warning, once built)
     — and, the env ready again, without `retried`: the user's one retry is spent only on the failure it was asked for

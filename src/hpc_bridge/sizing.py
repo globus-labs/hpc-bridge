@@ -694,6 +694,12 @@ def would_need(s: Sizing) -> str:
             "(stop_endpoint, then run_batch with this size asks for it; or ensure_endpoint_up(cores=…, memory_gb=…))")
 
 
+def resize_call(bid: str, gpus: int | None) -> str:
+    """The call that sizes the batch's backlog — naming gpus= where its rows have GPUs (a resize keeps what it does not
+    name, but the user should see the GPUs are part of the size)."""
+    return f"run_batch(batch_id='{bid}', cores=…, memory_gb=…" + (", gpus=…" if gpus else "") + ")"
+
+
 def is_derived(block: Any, derived: DerivedBlock) -> bool:
     """The terms are the derived block: a whole node where it is one, else its cores per node (a size the facility
     refused leaves the terms on the block before it) — the cores asked, where its memory raised them to its per-core
@@ -720,6 +726,18 @@ class Proposal:
 def quarter_gb(mb: float) -> float:
     """Rounded up to a quarter GB, at least a quarter."""
     return max(0.25, math.ceil(mb / QUARTER_MB - 1e-9) / 4)
+
+
+def use_of(t: Mapping[str, Any]) -> dict[str, Any]:
+    """A settled row's own use, as the pilot proposal reads it."""
+    return {"index": t.get("idx"), "cpu_s": t.get("cpu_s"), "wall_s": t.get("wall_s"),
+            "peak_rss_kb": t.get("peak_rss_kb"), "nproc": t.get("nproc"), "rc": t.get("rc"), "why": t.get("why")}
+
+
+def restored(saved: Mapping[str, Any]) -> dict[str, Any]:
+    """The pilot is over: the batch's size, as its record has it, is the user's own again (a resize merges over it)."""
+    return {"cores": saved.get("cores"), "memory_mb": saved.get("memory_mb"), "gpus": saved.get("gpus"),
+            "concurrency": saved.get("concurrency"), "pilot_saved": None}
 
 
 def pilot_proposal(evidence: Iterable[Mapping[str, Any]], measure: BlockMeasure, *, gpus: int = 0) -> Proposal:

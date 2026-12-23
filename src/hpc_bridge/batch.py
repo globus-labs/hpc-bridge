@@ -387,18 +387,6 @@ def pause_all(app: AppCtx, reason: str) -> list[str]:
     return out
 
 
-def retire_all(app: AppCtx, rt: ShapeRuntime | None, why: str) -> None:
-    """Retire the block config of every batch this process runs on `rt` (a stop released it, a reap found it gone)."""
-    if rt is None or app.state.endpoint_id is None or not app.batches:
-        return
-    try:
-        ledger_session.ledger_of(app).retire(app.state.endpoint_id, uec_hash(rt), why=why)
-    except LedgerBusy:
-        raise   # never a skipped retire: a released block's config must admit nothing more (RV4 F3)
-    except LedgerError:
-        pass
-
-
 def shared_worker_note(app: AppCtx, rt: ShapeRuntime | None) -> str | None:
     """A one-worker block that a batch task holds: an interactive command waits behind it — named."""
     if rt is None:
@@ -791,12 +779,12 @@ def _pilot_done_proposal(app: AppCtx, run: _Run, b: dict[str, Any]) -> None:
     bid = run.batch_id
     saved = json.loads(b.get("pilot_saved") or "null")
     if saved:
-        _restore_pilot(led, bid, saved)
+        led.update_batch(bid, **sz.restored(saved))
     measure = measure_of(app, run.rt, run)
     ran = [t for t in led.tasks(bid, states=TERMINAL) if int(t.get("attempt") or 0) > 0]
     if measure is None or not ran:
         return
-    p = sz.pilot_proposal([_use_of(t) for t in ran], measure, gpus=int((saved or b).get("gpus") or 0))
+    p = sz.pilot_proposal([sz.use_of(t) for t in ran], measure, gpus=int((saved or b).get("gpus") or 0))
     led.update_batch(bid, proposal=json.dumps({"cores": p.cores, "memory_gb": p.memory_gb, "gpus": p.gpus,
                                                "concurrency": p.concurrency, "evidence": p.evidence}, default=str))
 
@@ -901,9 +889,9 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         # never the size and the yes in one call where the block is not confirmed: the size first — its answer quotes
         # the block it needs — then the user's yes for THAT block (review round 1: the one-call form started a block no
         # answer had shown)
-        both = (f"its size first, {_resize_call(bid, int(b.get('gpus') or 0))} — the answer quotes the block it needs —"
-                f" then the user's yes for that block: run_batch(batch_id='{bid}', confirm_spend=True)" if unconfirmed
-                else _resize_call(bid, int(b.get("gpus") or 0)))
+        size_call = sz.resize_call(bid, int(b.get("gpus") or 0))
+        both = (f"its size first, {size_call} — the answer quotes the block it needs — then the user's yes for that "
+                f"block: run_batch(batch_id='{bid}', confirm_spend=True)" if unconfirmed else size_call)
         out.notice = (f"{bid} waits for its rows' size ({b['pause_reason']}): {both}. " + (out.notice or "")).strip()
         return out
     # its block gone (no block confirmed in this session: a server restart, a stop), a batch whose rows the user sized
@@ -976,7 +964,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         out = _status_of(app, bid)
         out.block = st.block
         out.notice = (f"The block is confirmed; {bid} still waits for its rows' size ({base}): "
-                      f"{_resize_call(bid, int(b.get('gpus') or 0))}. " + (out.notice or "")).strip()
+                      f"{sz.resize_call(bid, int(b.get('gpus') or 0))}. " + (out.notice or "")).strip()
         return out
     h = uec_hash(rt)
     if confirm_spend:
@@ -1647,7 +1635,7 @@ def _sized_now(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any],
         user = sz.Sizing(cores=int(saved.get("cores") or 1), memory_mb=saved.get("memory_mb"),
                          gpus=int(saved.get("gpus") or 0), pin=bool(b.get("pin", 1)))
         if (f := sz.fit(measure, user)).why_not:   # the rows the pilot sizes cannot fit this block at all
-            _restore_pilot(led, bid, saved)
+            led.update_batch(bid, **sz.restored(saved))
             pause_sizing(app, bid, f"{f.why_not}: {sz.would_need(user)}")
             return None
         tasks = led.tasks(bid)
@@ -1655,14 +1643,14 @@ def _sized_now(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any],
         ran = [t for t in tasks if int(t.get("attempt") or 0) > 0 and t["state"] in (*HOLDING, *TERMINAL)]
         settled = [t for t in ran if t["state"] in TERMINAL]
         if len(settled) >= min(pilot, len(tasks)):
-            _restore_pilot(led, bid, saved)
-            p = sz.pilot_proposal([_use_of(t) for t in settled], measure, gpus=user.gpus)
+            led.update_batch(bid, **sz.restored(saved))
+            p = sz.pilot_proposal([sz.use_of(t) for t in settled], measure, gpus=user.gpus)
             cores = (f"{p.cores} CPU(s)" if p.cores is not None else
                      "no CPU count (their CPU-seconds could not be read, or they were killed before their end: "
                      "ask the user for cores=)")
             pause_sizing(app, bid, f"the pilot's {len(settled)} row(s) ran: their use suggests {cores} and "
                                    f"{p.memory_gb:g} GB per row, {p.concurrency} at once on this block — confirm or "
-                                   f"change it with the user, then {_resize_call(bid, user.gpus)}", proposal=p)
+                                   f"change it with the user, then {sz.resize_call(bid, user.gpus)}", proposal=p)
             return None
         # the pilot's rows hold the whole block — its CPUs, its memory, its GPUs — the user's own size kept aside
         whole = (measure.cpus, measure.avail_mb, len(measure.gpu_ids))
@@ -1679,30 +1667,12 @@ def _sized_now(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any],
     f = sz.fit(measure, sized)
     if f.why_not:
         pause_sizing(app, bid, f"{f.why_not}: {sz.would_need(sized)}; or size the rows to fit it: "
-                               f"{_resize_call(bid, sized.gpus)}")
+                               f"{sz.resize_call(bid, sized.gpus)}")
         return None
     if sized.memory_mb is None and f.memory_mb:
         led.update_batch(bid, memory_mb=f.memory_mb)
         sized = dataclasses.replace(sized, memory_mb=f.memory_mb)
     return sized
-
-
-def _restore_pilot(led: Ledger, bid: str, saved: dict[str, Any]) -> None:
-    """The pilot is over: the batch's size is the user's own again (a resize merges over it)."""
-    led.update_batch(bid, cores=saved.get("cores"), memory_mb=saved.get("memory_mb"), gpus=saved.get("gpus"),
-                     concurrency=saved.get("concurrency"), pilot_saved=None)
-
-
-def _resize_call(bid: str, gpus: int | None) -> str:
-    """The call that sizes the batch's backlog — naming gpus= where its rows have GPUs (a resize keeps what it does not
-    name, but the user should see the GPUs are part of the size)."""
-    return f"run_batch(batch_id='{bid}', cores=…, memory_gb=…" + (", gpus=…" if gpus else "") + ")"
-
-
-def _use_of(t: dict[str, Any]) -> dict[str, Any]:
-    """A settled row's own use, as the pilot proposal reads it."""
-    return {"index": t.get("idx"), "cpu_s": t.get("cpu_s"), "wall_s": t.get("wall_s"),
-            "peak_rss_kb": t.get("peak_rss_kb"), "nproc": t.get("nproc"), "rc": t.get("rc"), "why": t.get("why")}
 
 
 def pause_sizing(app: AppCtx, bid: str, reason: str, *, proposal: sz.Proposal | None = None) -> None:
@@ -2038,7 +2008,7 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
                f"({job}) and refused to run there")
         if rt is run.rt and rt.reap.why is None:
             warmth._mark_reaped(app, rt, why, warmth._release_bound(app, "compute", rt), kicked=True)
-        retire_all(app, run.rt, why)
+        live_work.retire_all(app, run.rt, why)
         pause(app, bid, f"the block was reaped — {why}")
         return
     rep = row_engine.parse_result(out)
@@ -2174,9 +2144,9 @@ def _env_refused(app: AppCtx, run: _Run, index: int, attempt: int, rec: dict[str
 def _env_unusable(app: AppCtx, bid: str, rec: dict[str, Any], why: str) -> None:
     """The batch's env cannot be used, and a yes cannot mend it (review S1: never ask for a yes that cannot work): the
     record says so (`unbuildable`), the batch pauses, and its status tells the agent the user must change the env."""
-    led = ledger_session.ledger_of(app)
-    led.update_batch(bid, env=json.dumps({**rec, "unbuildable": env_mod.said(why, 600)}))
-    pause(app, bid, f"the batch's env {rec.get('key')} cannot be used: {why}")
+    record, words = env_mod.unusable(rec, why)
+    ledger_session.ledger_of(app).update_batch(bid, **record)
+    pause(app, bid, words)
 
 
 def _lock_dir_refused(app: AppCtx, run: _Run, index: int, attempt: int, rep: row_engine.TaskReport) -> None:
@@ -2216,7 +2186,7 @@ def _pilot_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any], rep: ro
     led = ledger_session.ledger_of(app)
     bid = run.batch_id
     saved = json.loads(b.get("pilot_saved") or "null") or {}
-    _restore_pilot(led, bid, saved)
+    led.update_batch(bid, **sz.restored(saved))
     gpus = int(saved.get("gpus") or 0)
     whole = f"{int(b['memory_mb']) / 1024:.2f} GB" if b.get("memory_mb") else "all of it"
     again = ("it runs again at the size the user picks" if b.get("idempotent") else
@@ -2224,7 +2194,7 @@ def _pilot_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any], rep: ro
     measure = measure_of(app, run.rt, run)
     if measure is None:
         pause_sizing(app, bid, f"pilot row {index} was killed at its memory, the block's whole ({whole}); {again}. "
-                               f"Size the rows with the user: {_resize_call(bid, gpus)}")
+                               f"Size the rows with the user: {sz.resize_call(bid, gpus)}")
         return
     p = sz.pilot_proposal([_use_of_report(index, rep)], measure, gpus=gpus)
     cores = f"{p.cores} CPU(s)" if p.cores is not None else _NO_CPU
@@ -2232,7 +2202,7 @@ def _pilot_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any], rep: ro
             "none of which fits this block: a bigger block, or rows that need less")
     pause_sizing(app, bid, f"pilot row {index} was killed at its memory, the block's whole ({whole}); {again}. Its use "
                            f"suggests {cores} and {p.memory_gb:g} GB per row, {fits} — confirm or change it with the "
-                           f"user, then {_resize_call(bid, gpus)}", proposal=p)
+                           f"user, then {sz.resize_call(bid, gpus)}", proposal=p)
 
 
 def _default_memory_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any],
@@ -2251,7 +2221,7 @@ def _default_memory_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any]
     pause_sizing(app, run.batch_id, f"row {index} was killed at the default memory ({limit}, the block's share — not "
                                     f"a size the user chose); {again}. Its own use suggests {cores} and "
                                     f"{p.memory_gb:g} GB per row, {p.concurrency} at once on this block — confirm or "
-                                    f"change it with the user, then {_resize_call(run.batch_id, gpus)}",
+                                    f"change it with the user, then {sz.resize_call(run.batch_id, gpus)}",
                  proposal=p)
 
 
@@ -2659,7 +2629,7 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
     if rt is not None and job in (run.block_job, rt.block.job):   # (`run.block_job` may still name the earlier block)
         if app.shapes.get("compute") is rt and rt.reap.why is None:
             warmth._mark_reaped(app, rt, full, warmth._release_bound(app, "compute", rt), kicked=False)
-        retire_all(app, rt, full)
+        live_work.retire_all(app, rt, full)
     if led.batch(run.batch_id)["state"] in PAUSABLE_STATES:
         pause(app, run.batch_id, f"the block was reaped — {full}; its tasks out were settled lost, the backlog is kept")
 
@@ -2757,7 +2727,7 @@ def _over_note(led: Ledger, bid: str, b: dict[str, Any]) -> str:
     if over:
         said = "; ".join(f"{what}: row(s) {rows(idx)}" for what, idx in over.items())
         text += (f" Rows ran over their size ({said}) — each result carries its peak_rss_mb, cpu_s and nproc. "
-                 f"{_resize_call(bid, int(b.get('gpus') or 0))} sizes the rows still in the backlog.")
+                 f"{sz.resize_call(bid, int(b.get('gpus') or 0))} sizes the rows still in the backlog.")
     return text
 
 

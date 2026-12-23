@@ -7,13 +7,14 @@ ledger's live rows. `read` groups them by who ends them: `jobs` (the answer `job
 
 How it works: a live reservation goes to the group its `source` names (`KINDS`). A campaign and a swarm are named by
 their own record, not by their reservation: the record also says what of theirs could still start. A source this table
-does not know is a job's: asked about, never passed over. The ledger is only read, for any session and any facility;
-each caller narrows it to what its answer is about (`LiveWork.campaigns_on`, `swarm_sched.for_stop`,
+does not know is a job's: asked about, never passed over. `read` only reads, for any session and any facility; each
+caller narrows it to what its answer is about (`LiveWork.campaigns_on`, `swarm_sched.for_stop`,
 `sched_jobs.billing_jobs`, which has the meter read this facility's jobs first).
 
 A batch has no reservation: it rides the session's compute block, and may hold it against a stop. What of the batches
 does is said here too, from `app.batches` and the ledger: `in_flight_note` (rows out), `unknown_note` (submits of
-unknown fate) and `at_work` (their ids, for an answer to show).
+unknown fate) and `at_work` (their ids, for an answer to show). `retire_all` is the one write: a block that was
+released or found gone has its config retired here, by whoever released or found it.
 """
 from __future__ import annotations
 
@@ -23,8 +24,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import ledger_session
-from .context import AppCtx, facility_caps
-from .ledger import JOB_LIVE, LedgerError, _busy
+from .context import AppCtx, ShapeRuntime, facility_caps
+from .ledger import JOB_LIVE, LedgerBusy, LedgerError, _busy
+from .pool_backend import uec_hash
 
 Row = dict[str, Any]
 
@@ -158,3 +160,15 @@ def unknown_note(app: AppCtx) -> str | None:
                     f"with nothing queued, they can no longer run: status('{bid}', wait_s=60) looks"
                     if ssh else "On a facility endpoint nothing here can tell when they can no longer run"))
     return "; ".join(parts) or None
+
+
+def retire_all(app: AppCtx, rt: ShapeRuntime | None, why: str) -> None:
+    """Retire the block config of every batch this process runs on `rt` (a stop released it, a reap found it gone)."""
+    if rt is None or app.state.endpoint_id is None or not app.batches:
+        return
+    try:
+        ledger_session.ledger_of(app).retire(app.state.endpoint_id, uec_hash(rt), why=why)
+    except LedgerBusy:
+        raise   # never a skipped retire: a released block's config must admit nothing more (RV4 F3)
+    except LedgerError:
+        pass

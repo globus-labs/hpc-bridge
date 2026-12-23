@@ -118,7 +118,7 @@ async def _stop_mep(app: AppCtx, eid: str | None) -> EndpointStatus:
         if eid is not None:
             if busy := calls._busy_block_refusal(app, eid):  # our work holds the block, and nothing here can end it
                 return busy
-            batch.retire_all(app, app.shapes.get(DEFAULT_SHAPE), "stop_endpoint left this block to drain")
+            live_work.retire_all(app, app.shapes.get(DEFAULT_SHAPE), "stop_endpoint left this block to drain")
             lost = calls._lost_note(app, op="stop")
             rt = app.shapes.get(DEFAULT_SHAPE)
             current = warmth._leave_block(app, DEFAULT_SHAPE, rt, how="stop") if rt is not None else None
@@ -630,7 +630,7 @@ async def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:
         if eid is not None and (busy := calls._busy_block_refusal(app, eid)):
             return busy
         rt = app.shapes.get(DEFAULT_SHAPE)
-        batch.retire_all(app, rt, "stop_endpoint was called; the block's release waits for a Globus login")
+        live_work.retire_all(app, rt, "stop_endpoint was called; the block's release waits for a Globus login")
         state = calls._standing_block(app, DEFAULT_SHAPE)
         job = calls._standing_job(rt)
     where = f"endpoint {eid}" if eid else "this endpoint"
@@ -983,7 +983,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         batch.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
         if busy := calls._busy_block_refusal(app, eid):
             return busy
-        batch.retire_all(app, app.shapes.get(DEFAULT_SHAPE), "stop_endpoint released this block")
+        live_work.retire_all(app, app.shapes.get(DEFAULT_SHAPE), "stop_endpoint released this block")
     finally:
         app.lock.release()
     # the record of our tasks on disk, read off the loop (a hung home directory must not freeze the server) — after this
