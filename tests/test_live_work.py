@@ -4,6 +4,7 @@ and an answer about the session's other facilities read. Written on red: before 
 campaigns and swarms by three readers — and a compute block was named by none of them."""
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import typing
@@ -11,11 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import batch, live_work, pool, reach, sched_jobs, server
+from hpc_bridge import batch, ledger, live_work, pool, reach, sched_jobs, server
 from hpc_bridge.ledger import JOB_LIVE, Ledger, LedgerBusy, LedgerError, Owner
 from hpc_bridge.models import JobInfo
+from tests.fake_sched import FakeSched
 from tests.support.sessions import _scripted_login
-from tests.test_batch_phase2a import _confirmed, world  # noqa: F401 - the fixture
+from tests.test_batch_phase2a import WHOLE, _app, _confirmed, world  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
 from tests.test_block_budget import REACH_ONLY, _block, _no_ledger, _rows
 from tests.test_restart_block_record import EID, _open, _server, _session_1, _Slurm
@@ -116,6 +118,56 @@ def test_a_read_that_fails_is_one_error_whatever_sqlite_calls_it(world, monkeypa
     assert live_work.seen(world.app) == live_work.LiveWork()
 
 
+@contextlib.contextmanager
+def _unread(app, monkeypatch, why: str, *, opened: bool):
+    """The server's ledger file `locked` by another connection, or `damaged`, as SQLite itself meets it: when the server
+    opens the ledger, or (`opened`) at the first read of one it has open. As it was, afterwards."""
+    path = batch.ledger_of(app).path
+    app.ledger.close()
+    app.ledger = None
+    as_it_was = path.read_bytes()
+    with monkeypatch.context() as m, contextlib.closing(sqlite3.connect(path, isolation_level=None)) as other:
+        m.setattr(ledger, "BUSY_TIMEOUT_MS", 50)
+        if why == "locked":
+            other.execute("pragma locking_mode = exclusive")
+            other.execute("select count(*) from job").fetchone()
+        else:
+            path.write_bytes(b"not a database\n" * 100)
+        if opened:
+            con = sqlite3.connect(path, timeout=0.05, isolation_level=None)     # (it reads nothing yet)
+            con.row_factory = sqlite3.Row
+            app.ledger = Ledger(path, con)
+        yield
+        if app.ledger is not None:
+            app.ledger.close()
+            app.ledger = None
+    path.write_bytes(as_it_was)
+
+
+@pytest.mark.parametrize("why", ["locked", "damaged"])
+@pytest.mark.parametrize("op", ["stop", "teardown"])
+@pytest.mark.parametrize("scheduler, cancel, opened", [("slurm", "scancel", False), ("pbs", "qdel", True)])
+async def test_a_stop_names_the_blocks_job_and_tells_a_held_ledger_from_a_damaged_one(
+        scheduler, cancel, opened, op, why, tmp_path, monkeypatch):
+    """The block bills on, so the user gets the command that ends it, with its job. A ledger another process holds is
+    free again soon; one that cannot be read is the user's to know of at once."""
+    sched = FakeSched(tmp_path / "sched", scheduler=scheduler, user="u")
+    app = _app(tmp_path, sched, scheduler=scheduler, partitions=[WHOLE])
+    end = server._stop_endpoint if op == "stop" else server._teardown_endpoint
+    assert (await _block(app)).status == "up"
+    app.shapes["compute"].block.job = "4242"
+    with _unread(app, monkeypatch, why, opened=opened):
+        with pytest.raises(LedgerError) as unread:
+            live_work.read(app)
+        assert isinstance(unread.value, LedgerBusy) is (why == "locked"), unread.value
+        st = await end(app)
+        assert sched.calls(cancel) == [] and app.state.endpoint_id is not None
+    assert st.status == "draining" and st.spend_stopped is False and st.block_job_id == "4242", st
+    assert f"`{cancel} 4242`" in st.notice and "<job>" not in st.notice, st.notice
+    assert ("another hpc-bridge process holds it" in st.notice) is (why == "locked"), st.notice
+    assert (await end(app)).status == "down" and "compute" not in app.shapes
+
+
 @pytest.mark.parametrize("opens", [1, 3, 6, None])
 @pytest.mark.parametrize("op", ["stop", "teardown"])
 async def test_a_stop_that_cannot_open_the_ledger_ends_nothing_and_says_so(op, opens, tmp_path, monkeypatch):
@@ -136,6 +188,7 @@ async def test_a_stop_that_cannot_open_the_ledger_ends_nothing_and_says_so(op, o
             break
         assert st.status == "draining" and st.spend_stopped is not True, st
         assert "ledger" in st.notice and "another hpc-bridge process holds" in st.notice, st.notice
+        assert st.block_job_id is None and "`scancel <job>`" in st.notice, st.notice       # its job is not known yet
         assert len(w.login.commands) == sent and w.sched.calls("scancel") == [], w.login.commands[sent:]
         assert app.state.endpoint_id == eid and app.teardown_task is None
         assert app.shapes["compute"].spend_confirmed and st.block_state == "provisioning", st

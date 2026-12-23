@@ -2993,12 +2993,12 @@ class Ledger:
 
 
 def _busy(exc: BaseException) -> LedgerBusy | None:
-    """The `LedgerBusy` for a wait for the write lock given up — SQLITE_BUSY, any of its extended codes ("database is
-    locked") — else None: every other error goes on as it is."""
+    """The `LedgerBusy` for a wait for the ledger's lock given up — SQLITE_BUSY, any of its extended codes ("database is
+    locked"), in a transaction or a read (`live_work.read`) — else None: every other error goes on as it is."""
     if not (isinstance(exc, sqlite3.OperationalError)
             and (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF == sqlite3.SQLITE_BUSY):
         return None
-    return LedgerBusy(f"hpc-bridge's ledger is busy: another hpc-bridge process was writing to it, and this write "
+    return LedgerBusy(f"hpc-bridge's ledger is busy: another hpc-bridge process was writing to it, and this step "
                       f"gave up after waiting up to {BUSY_TIMEOUT_MS / 1000:g} s ({exc}). Nothing of this step was "
                       "written; call it again.")
 

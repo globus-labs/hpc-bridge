@@ -914,7 +914,8 @@ class EndpointStatus(_OmitsNullReason):
     #     job (`block_job_id`), the latest it can bill until, and the user's own cancel command
     #     (`spend_stopped` False while a block is presumed up or a check of ours is queued).
     #   - hpc-bridge's ledger is there but could not be read (a teardown too): which work is ours is not known, so
-    #     nothing more was released. Call again.
+    #     nothing more was released. The notice says whether another process holds it (call again soon) or it cannot
+    #     be read (the user is told).
     # Never claim "down" while spend may continue — an agent that reads "down" walks away while the
     # block may still burn (issues #24, #178).
     # tearing_down: teardown_endpoint started the login-node ops (gce stop + delete over SSH) and they outlived

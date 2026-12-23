@@ -20,7 +20,7 @@ from typing import Any
 
 from . import batch
 from .context import AppCtx
-from .ledger import JOB_LIVE, LedgerError
+from .ledger import JOB_LIVE, LedgerError, _busy
 
 Row = dict[str, Any]
 
@@ -52,7 +52,7 @@ class LiveWork:
 def read(app: AppCtx) -> LiveWork:
     """Every kind, in one look at the ledger. No ledger (none yet, or none can live on this state dir) means nothing of
     ours: a single agent's stop never makes one to look. Raises LedgerError where there is one that could not be opened
-    or read now (another process holds it): a stop never takes that for no work."""
+    or read now (`LedgerBusy` while another process holds it): a stop never takes that for no work."""
     led = batch.ledger_if_any(app)
     if led is None:
         return LiveWork()
@@ -60,7 +60,7 @@ def read(app: AppCtx) -> LiveWork:
         jobs, campaigns = led.jobs(states=JOB_LIVE), led.campaigns(states=_CAMPAIGN_LIVE)
         swarms = led.swarms(states=_SWARM_LIVE)
     except sqlite3.Error as exc:
-        raise LedgerError(f"it could not be read: {type(exc).__name__}: {exc}") from exc
+        raise _busy(exc) or LedgerError(f"it could not be read: {type(exc).__name__}: {exc}") from exc
     by_kind: dict[str, list[Row]] = {kind: [] for kind in KINDS.values()}
     for row in jobs:
         by_kind[KINDS.get(str(row.get("source")), "jobs")].append(row)
