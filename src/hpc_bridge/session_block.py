@@ -280,6 +280,14 @@ class SessionBlock:
             self.runner, self.runner_hash = _batch_runner(app, rt), h
         return self.runner
 
+    def frees_unknown(self, app: AppCtx) -> str:
+        if facility_caps(app).personal_route:   # `_unknown_evidence`
+            return ("a stop_endpoint (or the block's reap) that retires its config frees it once its user endpoint has "
+                    "exited.")
+        # nothing here can tell when it no longer can run
+        return ("on a facility endpoint it frees only when its result arrives; until then the window stays smaller by "
+                "that row.")
+
     def passed(self, app: AppCtx, q: Queue) -> None:
         """Earlier configs' runners are closed once nothing is out."""
         if q.sent or not self.old_runners:

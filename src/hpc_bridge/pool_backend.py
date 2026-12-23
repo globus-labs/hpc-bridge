@@ -296,13 +296,14 @@ class OpenPool:
 
 @dataclass
 class Ended:
-    """What `end` said: its own words, the pool's user endpoint when it found one, and whether a pid file named a
-    process that was not it. `cancelled`: each job a steward's `end()` was accepted for -> (the agent, when it
-    answered). `went`: "sent", "maybe" (no answer came back, so it may have run) or "none" (it was never sent).
-    `changed`: not sent, since the session's endpoint is not the one the call started on: the refusal."""
+    """What `end` said: its own words, what it found that the campaign's record keeps (`record`), and whether what it
+    was told to end turned out to be something else, left alone (`stale`). `cancelled`: each job a steward's `end()`
+    was accepted for -> (the agent, when it answered). `went`: "sent", "maybe" (no answer came back, so it may have
+    run) or "none" (it was never sent). `changed`: not sent, since the session's endpoint is not the one the call
+    started on: the refusal."""
 
     said: str
-    uep_id: str | None = None
+    record: Mapping[str, Any] = field(default_factory=dict)
     stale: bool = False
     cancelled: dict[str, tuple[str, float]] = field(default_factory=dict)
     changed: Exception | None = None
@@ -313,7 +314,7 @@ class Ended:
 class Listing:
     """What of the pool can still bill, as the slice reads it. `ok`: it was read. `jobs`: its blocks still listed.
     `quiet`: nothing is left that could start another block (never True where nothing here can tell); `unproven`: why
-    not, where its jobs are gone. `busy`: what of it is still there beside its jobs (its user endpoint's process).
+    not, where its jobs are gone. `busy`: what of it is still there beside its jobs (what starts them).
     `said`: why it was not read."""
 
     ok: bool
@@ -327,7 +328,8 @@ class Listing:
 # ---- the protocols ---------------------------------------------------------------------------------------------------
 
 class RowBackend(Protocol):
-    """A slice that runs rows. One instance per `Queue`, with what this process knows of the slice."""
+    """A slice that runs rows. One instance per `Queue`, with what this process knows of the slice. A method with a body
+    is one that only some slices answer: the others inherit it."""
 
     name: ClassVar[str]
     chunks: ClassVar[bool]   # a task may carry several rows (`row_engine.chunk_script`); else one row a task
@@ -387,7 +389,7 @@ class RowBackend(Protocol):
         """Ask for the block the user already said yes to (`Queue.next_block`), once the one in front can take no more
         rows and nothing of ours runs on it. None: nothing was asked for. The background loop's and a resume's, since it
         may take minutes."""
-        ...
+        return None
 
     async def ready(self, app: AppCtx, q: Queue, rec: Record) -> Pause | None:
         """The background loop's alone, since it may take minutes: bring the slice to where rows can run (check a block
@@ -405,20 +407,26 @@ class RowBackend(Protocol):
 
     def facts(self) -> SliceFacts:
         """What this process knows of the slice now."""
-        ...
+        return SliceFacts()
 
     def measure(self, app: AppCtx, rt: ShapeRuntime | None = None) -> BlockMeasure | None:
         """The slice's nodes as measured from inside: what the rows' sizes are worked out against. `rt`: the block to
-        measure, where it is not the slice's own (a batch resumed on another)."""
-        ...
+        measure, where it is not the slice's own (a batch resumed on another). None: the rows take the slice's size,
+        never one of their own."""
+        return None
 
     def shares_worker(self, rt: ShapeRuntime | None) -> bool:
         """Whether its tasks run on the one worker that `rt`'s own commands need."""
-        ...
+        return False
+
+    def frees_unknown(self, app: AppCtx) -> str:
+        """What frees the slot of a row of unknown fate (its submit failed, and it may still run), as a sentence for
+        the batches that share the slice's window with it. "": they share none."""
+        return ""
 
     def passed(self, app: AppCtx, q: Queue) -> None:
         """A pass over the queue is done: what the slice kept only for tasks that were out can go once none is."""
-        ...
+        return
 
     def close(self) -> None:
         """This process is done with the queue. A task not handed to the service yet is never sent."""
@@ -431,6 +439,7 @@ class PoolBackend(RowBackend, Protocol):
     # whether an empty, quiet listing proves the pool is gone. False (a facility endpoint: nothing there reads the
     # scheduler): the campaign is `draining` until its deadline, never `down`
     proves_end: ClassVar[bool]
+    starter: ClassVar[str]   # what starts its blocks, as the answers name it
 
     async def takes_pools(self, app: AppCtx) -> PoolRefusal | None:
         """Whether a pool can run here at all (the endpoint's template was read and carries a pool's keys)."""
@@ -461,8 +470,8 @@ class PoolBackend(RowBackend, Protocol):
         ...
 
     def spared(self, rec: Record) -> tuple[str | None, int | None]:
-        """What the release of the session's own block must leave alone for this pool: its user endpoint's id and its
-        block request. (None, None): that release cannot reach it."""
+        """What the release of the session's own block must leave alone for this pool: the id of what starts its blocks
+        and its block request. (None, None): that release cannot reach it."""
         ...
 
     def over_by_clock(self, app: AppCtx, rec: Record) -> bool:
@@ -480,6 +489,10 @@ class PoolBackend(RowBackend, Protocol):
         """The answer to a cancel where the slice's own differs from the queue's. `ended`: what `end` did; None where
         nothing here could end the pool when the cancel began (an abort of an open campaign is refused then, and nothing
         was changed). None: the queue's."""
+        ...
+
+    def ended_words(self, ended: Ended) -> str:
+        """What ending the pool did, for the queue's own answer to an abort."""
         ...
 
     def stop_answer(self, app: AppCtx, st: EndpointStatus, recs: Sequence[Record],

@@ -14,23 +14,23 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any, ClassVar
 
 from . import globus_tasks, pool_terms, row_engine, stewards
-from .context import AppCtx, ShapeRuntime
+from .context import AppCtx
 from .pool_backend import (
     Answer,
+    Ended,
     NearEnd,
-    NextBlock,
     Pause,
     Queue,
     Record,
     Recovered,
     Room,
+    RowBackend,
     RowRef,
     Sent,
     SliceFacts,
     Verdict,
     Wait,
 )
-from .sizing import BlockMeasure
 
 STEWARD_READ_EVERY_S = 10.0    # how often a campaign's own server reads its stewards' mailbox (hpc_bridge.stewards)
 # …within this: a real read is a round trip, then a 1 s idle listen that says the mailbox is empty, and stewards.read
@@ -46,11 +46,12 @@ def runner_for(app: AppCtx, rec: Record) -> Any:
                               walltime=ceiling, timeout=min(30.0, ceiling))
 
 
-class PoolTasks:
+class PoolTasks(RowBackend):
     """`rec`: the campaign whose pool this is, as recorded when it opened; None: the pool is not open yet, and only
     planned."""
 
     chunks: ClassVar[bool] = True
+    starter: ClassVar[str] = "user endpoint"
 
     def __init__(self, rec: Record | None = None) -> None:
         self.rec = rec
@@ -133,9 +134,6 @@ class PoolTasks:
         except Exception:  # noqa: BLE001 - a read that failed is no evidence of anything: tried again next time
             pass
 
-    async def next_block(self, app: AppCtx, q: Queue, rec: Record) -> NextBlock | None:
-        return None   # parsl starts the pool's next block for the work queued
-
     async def ready(self, app: AppCtx, q: Queue, rec: Record) -> Pause | None:
         return None
 
@@ -143,20 +141,14 @@ class PoolTasks:
         group = getattr(self.runner, "task_group_id", None)
         return SliceFacts(groups=(str(group),) if group else ())
 
-    def measure(self, app: AppCtx, rt: ShapeRuntime | None = None) -> BlockMeasure | None:
-        return None   # a campaign's rows take their pool's size: they are never sized on their own
-
-    def shares_worker(self, rt: ShapeRuntime | None) -> bool:
-        return False   # its blocks are its own
-
-    def passed(self, app: AppCtx, q: Queue) -> None:
-        pass
-
     def close(self) -> None:
         if self.runner is not None:
             self.runner.close()
 
     # ---- how it is said ----
+
+    def ended_words(self, ended: Ended) -> str:
+        return ended.said
 
     def status_words(self, app: AppCtx, rec: Record, listed: Sequence[str]) -> str:
         return f" Still listed by the scheduler: {' '.join(listed)}." if listed else ""

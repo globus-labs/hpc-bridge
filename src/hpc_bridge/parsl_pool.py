@@ -354,8 +354,15 @@ class ParslPool(PoolTasks):
         except Exception as exc:  # noqa: BLE001 - the listing says what is left; whether it went is not known
             said, went = f"{type(exc).__name__}: {exc}", "maybe"
         m = re.search(r"^HPCB_POOL_UEP ([0-9a-fA-F-]{36}) ", said, re.M)
-        return Ended(said, m.group(1) if m else None, bool(re.search(r"^HPCB_POOL_UEP \S+ \S+ stale$", said, re.M)),
+        found = {"uep_id": m.group(1)} if m and not rec.get("uep_id") else {}
+        return Ended(said, found, bool(re.search(r"^HPCB_POOL_UEP \S+ \S+ stale$", said, re.M)),
                      went=went)
+
+    def ended_words(self, ended: Ended) -> str:
+        return ("its user endpoint sent SIGTERM and its jobs cancelled (the session's block, other campaigns and "
+                "Jobs-mode jobs untouched)" + (
+                    "; a daemon.pid named a process that is not its user endpoint, so nothing was signalled there"
+                    if ended.stale else ""))
 
     async def listing(self, app: AppCtx, rec: Record) -> Listing:
         self.listed = []

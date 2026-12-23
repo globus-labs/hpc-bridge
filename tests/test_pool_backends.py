@@ -13,7 +13,7 @@ import pytest
 from hpc_bridge import backends, parsl_pool, pool_backend
 from hpc_bridge.mep_pool import MepPool
 from hpc_bridge.parsl_pool import ParslPool
-from hpc_bridge.pool_backend import PoolBackend
+from hpc_bridge.pool_backend import Ended, PoolBackend
 from tests.support.runners import _Res
 
 SRC = Path(parsl_pool.__file__).parent
@@ -73,11 +73,25 @@ def test_each_pool_answers_everything_the_queue_asks(kind):
         assert list(inspect.signature(have).parameters) == list(inspect.signature(want).parameters), name
         assert (inspect.iscoroutinefunction(have), name) == (inspect.iscoroutinefunction(want), name)
     assert isinstance(pool.name, str) and pool.chunks is True and isinstance(pool.proves_end, bool)
+    assert isinstance(pool.starter, str) and pool.starter
+    # what a pool leaves to the protocol is only what the protocol answers itself
+    left = {name for name, want in asked.items() if getattr(kind, name) is want}
+    assert left == {"next_block", "measure", "shares_worker", "frees_unknown", "passed"}
 
 
 def test_only_the_pool_over_ssh_proves_its_end():
     assert ParslPool.proves_end is True and MepPool.proves_end is False
     assert ParslPool.name != MepPool.name
+
+
+def test_what_an_end_did_is_the_pool_s_to_say():
+    """RATCHET. The queue asks the pool what its end did (`ended_words`) and what frees a row of unknown fate: it names
+    no user endpoint, signal, pid file or log itself, since a pool of another kind has none."""
+    engine = (SRC / "work_queue.py").read_text().lower()
+    for word in ("user endpoint", "sigterm", "daemon.pid", "pid file", "manager's log"):
+        assert word not in engine, word
+    plain, stale = ParslPool().ended_words(Ended("")), ParslPool().ended_words(Ended("", stale=True))
+    assert "SIGTERM" in plain and stale.startswith(plain) and "nothing was signalled" in stale[len(plain):]
 
 
 # ---- which one -------------------------------------------------------------------------------------------------------
