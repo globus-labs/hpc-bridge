@@ -15,17 +15,19 @@ lead, in the script's foreground). It is the node's shell for the agent that hol
 commands in sessions that keep their working directory and environment, reports how they end, and keeps nothing else.
 It hears a lease renewal from hpc-bridge every minute or so; when none has come for the swarm's dead-man time (or the
 swarm's deadline passes), it sends its commands TERM, waits a grace, kills them and stops: on a clock of its own
-(`keep_time`), whatever its agent is doing. The lead stopping ends the job (the job script exits), so the swarm role
-runs no command of the scheduler's.
+(`keep_time`), whatever its agent is doing. The lead stopping ends the job: the job script exits. Told to (`--idle-s`;
+no swarm is), the lead also stops once no command has run for that long, so an idle job gives its allocation back; and
+since that is meant to save the job's hours, it backs its exit with its own job's cancel, should the job still be there
+a minute later (`cancel_if_left`): the one command of the scheduler's the swarm role runs.
 
 The steward role (vault `Planned/Stewards.md` §2, §3): one line of a job script hpc-bridge writes (or a block's
 worker_init) starts it beside the payload, as a direct child of the batch shell, never as a Globus Compute task. It
 witnesses its job and nothing else: events into the record's mailbox (`started`, a `heartbeat` every 30 s, the
 payload's `exit`, and `ending` with a reason), and three actions, `status`, `checkpoint` (a signal to the payload) and
-`end` (its own job's `scancel`/`qdel`, and only its own: `Steward.end_command`). No command shell, no dead-man
-switch: the job's walltime bounds it, and it dies with the job script (PR_SET_PDEATHSIG). A steward that cannot reach
-the exchange costs the job nothing: the payload runs regardless. Step 6 (Stewards.md §15): a JOB's steward is an agent
-of its node's ONE shared steward process (`run_attach`, `_host_main`); a block's keeps a process of its own.
+`end` (its own job's `scancel`/`qdel`, and only its own: `Steward.end_command`, `cancel_command`). No command shell, no
+dead-man switch: the job's walltime bounds it, and it dies with the job script (PR_SET_PDEATHSIG). A steward that cannot
+reach the exchange costs the job nothing: the payload runs regardless. Step 6 (Stewards.md §15): a JOB's steward is an
+agent of its node's ONE shared steward process (`run_attach`, `_host_main`); a block's keeps a process of its own.
 
 The telemetry role (vault `Planned/Node telemetry.md`) rides the steward's own process: where counterpart.json names a
 period (`telemetry_s`), each steward also pushes a bounded `sample` of its node and its job's cgroup (and the GPUs
@@ -87,6 +89,8 @@ SCAN_S = 3.0              # one /proc scan, at most: an environ read can block b
 SETTLE_S = 2.0            # a reset's count of what is left, taken again for up to this (`settled_work`)
 REOPEN_S = 10.0           # a listen stream that could not be opened, opened again after this (`guard_listen`)
 DEADLINE_MARGIN_S = 0.25  # a wait that would end within this of the deadline gives up instead: a sleep wakes late
+IDLE_SCAN_S = 5.0         # a node that may stop for idleness counts what its commands detached this often (`_idle`)
+IDLE_CANCEL_S = 60.0      # and its job, if it is still there this long after it stopped, is cancelled (> SHUTDOWN_S)
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
 SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a session id: a plain name (run_shell's own rule)
 _OWN_VARS = ("HPCB_COUNTERPART_",)   # the counterpart's own settings: never a command's
@@ -188,7 +192,7 @@ class Node:
     def __init__(self, *, swarm_id: str, job_id: str, node: int, dir: str, dead_man_s: float,  # noqa: A002
                  deadline: float, native: str, scheduler: str = "pbs", lead: bool = False, host: str = "",
                  proxy: str | None = None, clock: Callable[[], float] = time.time, grace_s: float = GRACE_S,
-                 mailbox: str | None = None) -> None:
+                 mailbox: str | None = None, idle_s: float = 0.0) -> None:
         self.id = str(uuid.uuid4())
         self.mailbox = mailbox   # the swarm's own, on the exchange: its one "started" message goes there (`started`)
         self.swarm_id, self.job_id, self.node, self.dir = swarm_id, job_id, int(node), dir
@@ -201,6 +205,9 @@ class Node:
         self.last_heard = clock()
         self.began = self.last_heard   # when it came up, seconds into its job: the start hpc-bridge bills from until
         #                                it reads the scheduler's own (`started`)
+        self.idle_s = float(idle_s)    # the lead stops once no command has run for this long (`_idle`); 0: never
+        self._busy_at = self.began     # when a command was last seen running, or came
+        self._looked = self.began      # when `_idle` last counted what the commands detached
         self.stopped = False
         self.winding: tuple[str, float] | None = None   # (why, when the TERM went out)
         self.started_late = self.last_heard >= self.deadline   # it came up past the swarm's deadline
@@ -321,6 +328,7 @@ class Node:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=efh or subprocess.STDOUT,
                                     env=self._env(session), start_new_session=True)
         self.commands[ticket] = _Command(ticket, session, request, proc, out, err)
+        self._busy_at = self.clock()
         if request:
             self.requests[request] = ticket
         return {"ticket": ticket}
@@ -577,16 +585,35 @@ class Node:
         if sig is not None:
             self._signal_marked(sig)
 
-    def tick(self, now: float | None = None) -> None:
+    def _idle(self, t: float) -> bool:
+        """Whether no command has run here for `idle_s`: since its start, or since the last one ended, what they
+        detached counted with them (`work`; seen every IDLE_SCAN_S, so to within that). A process not read in time
+        (`unread`) may be a command's: no sign of idleness. Only the lead asks: no other node can end the job, and it
+        sees its own node's commands only, so a job of several nodes is given `idle_s` only where the lead runs them
+        all (`swarm_sched.job_script`). Never with the lock held."""
+        if not self.idle_s or not self.lead or self.stopped or self.winding is not None:
+            return False
         with self._lock:
-            sig = self._tick(now)
+            busy = bool(self._groups())
+        if not busy and (t - self._looked >= IDLE_SCAN_S or t - self._busy_at >= self.idle_s):
+            self._looked = t
+            busy = any(self.work())
+        with self._lock:
+            if busy:
+                self._busy_at = max(self._busy_at, t)
+        return t - self._busy_at >= self.idle_s
+
+    def tick(self, now: float | None = None) -> None:
+        t = self.clock() if now is None else now
+        idle = self._idle(t)
+        with self._lock:
+            sig = self._tick(t, idle)
         if sig is not None:
             self._signal_marked(sig)
 
-    def _tick(self, now: float | None) -> int | None:
+    def _tick(self, t: float, idle: bool) -> int | None:
         if self.stopped:
             return None
-        t = self.clock() if now is None else now
         if self.started_late:
             return self._stop()
         if self.winding is not None:
@@ -595,6 +622,10 @@ class Node:
             return self._wind_down("deadline", t)
         if t - self.last_heard >= self.dead_man_s:
             return self._wind_down("dead_man", t)
+        if idle and t - self._busy_at >= self.idle_s:   # (no command came since it looked)
+            log.warning("no command for %.0f s: this job gives its allocation back", self.idle_s)
+            self.winding = ("idle", t)
+            return self._stop()   # at once: nothing runs that a grace would serve
         return None
 
     # ---- the actions --------------------------------------------------------------------------------------------
@@ -707,10 +738,11 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--native", required=True)
     p.add_argument("--scheduler", default="pbs")
     p.add_argument("--lead", action="store_true")
+    p.add_argument("--idle-s", type=_positive, default=0.0)   # not passed: it never stops for idleness
     a = p.parse_args(argv)
     return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
             "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead,
-            "mailbox": a.mailbox}
+            "mailbox": a.mailbox, "idle_s": a.idle_s}
 
 
 # ================================================================================================================
@@ -836,10 +868,39 @@ def pid_alive(pid: int | None, start: str | None = None) -> bool:
     return start is None or proc_start(pid) in (None, start)
 
 
+_JOB_ID = re.compile(r"[0-9][A-Za-z0-9._\[\]-]*")   # a job's id: 1001, 1001_3 (an array's task), 1001[3].server
+
+
 def _timer(delay_s: float, fn: Callable[[], None]) -> None:
     t = threading.Timer(delay_s, fn)
     t.daemon = True
     t.start()
+
+
+def cancel_command(scheduler: str | None, native: str | None) -> list[str] | None:
+    """The cancel of the ONE job `native`, the caller's own: `scancel <id>` or `qdel <id>`; never `-u`. None where it
+    is no job id (none, or anything but digits first and an id's characters after: never an option or a second word).
+    The ONLY scheduler commands in this file (tests/test_swarm_phase3.py pins that)."""
+    if not native or not _JOB_ID.fullmatch(native):
+        return None
+    return ["scancel", native] if scheduler == "slurm" else ["qdel", native]
+
+
+def cancel_if_left(scheduler: str, native: str) -> None:
+    """The caller's own job cancelled IDLE_CANCEL_S from now, if it is still there: by a process of its own that the
+    scheduler ends with the job. For a job whose lead has stopped and whose job script does not end all the same (its
+    last write held by a filesystem that does not answer). Where a scheduler leaves the process behind, the job is over
+    and its cancel changes nothing."""
+    cmd = cancel_command(scheduler, native)
+    if cmd is None:
+        log.warning("no job id of its own to cancel, should the job stay: %r", native)
+        return
+    try:
+        subprocess.Popen(["/bin/sh", "-c", 'sleep "$1"; shift; exec "$@"', "sh", f"{IDLE_CANCEL_S:g}", *cmd],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as exc:
+        log.warning("its job's cancel, should the job stay, was not set: %s", exc.strerror or exc)
 
 
 def exit_within(seconds: float) -> None:
@@ -1166,12 +1227,9 @@ class Steward:
             return ()
 
     def end_command(self) -> list[str] | None:
-        """Its own job's cancel, and only its own: `scancel <its cancel id>` (an array task's own `<array>_<task>`) or
-        `qdel <its PBS_JOBID>`. Never `-u`, never another id. None with no job. The ONLY scheduler command in this file
-        (tests/test_swarm_phase3.py pins that)."""
-        if not self.cancel_id:
-            return None
-        return ["scancel", self.cancel_id] if self.scheduler == "slurm" else ["qdel", self.cancel_id]
+        """Its own job's cancel, and only its own (`cancel_command`): by its cancel id (an array task's own
+        `<array>_<task>`) or its PBS_JOBID. None with no job."""
+        return cancel_command(self.scheduler, self.cancel_id)
 
     def _end(self) -> dict[str, Any]:
         """It answers first; END_DELAY_S later it runs its own job's cancel. The SIGTERM that follows is its own
@@ -3009,7 +3067,8 @@ def keep_time(node: Node) -> None:
     so its deadline and its dead-man switch run on whatever its agent is doing: registering, up, or waiting for a newer
     credential. A tick that raises ends the node, as its Runtime ending does. Once the node has stopped, the process
     ends within SHUTDOWN_S: the exchange calls of its agent's shutdown, retried a minute when the exchange is down,
-    never hold the job."""
+    never hold the job. A node that stopped for idleness has its own job cancelled too, should it still be there
+    (`cancel_if_left`)."""
     try:
         while not node.stopped:
             node.tick()
@@ -3019,6 +3078,8 @@ def keep_time(node: Node) -> None:
         node.stop_now()
     finally:
         exit_within(SHUTDOWN_S)
+        if node.winding is not None and node.winding[0] == "idle":
+            cancel_if_left(node.scheduler, node.native)
 
 
 async def _swarm_main(cfg: dict[str, Any], node: Node, watch: CredentialWatch, name: str, *,

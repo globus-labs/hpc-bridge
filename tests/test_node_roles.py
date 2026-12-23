@@ -722,3 +722,47 @@ async def test_the_swarms_job_script_starts_the_counterpart_from_the_same_place_
     cmd = re.search(r'^__hpcb_cmd="(.*)"$', text, re.M).group(1)
     assert cmd.startswith("'$__hpcb_cp/node-python' '$__hpcb_cp/counterpart.py' --swarm "), cmd
     assert "--role" not in text                                    # a missing role: the swarm's, as before
+
+
+def _swarm_script(tmp_path: Path, *, nodes: int = 1, request: str | None = None, scheduler: str = "pbs",
+                  **asked) -> str:
+    """A job's script as `swarm_sched.job_script` writes it, for a job of `nodes` nodes (its request: a swarm's own,
+    whole nodes, unless given)."""
+    from hpc_bridge import swarm, swarm_sched
+    from hpc_bridge.models import SwarmTerms
+
+    req = request or swarm._request_line(scheduler, nodes, "01:00:00", "workq", "MyProject")
+    terms = SwarmTerms(scheduler=scheduler, coordinator="agent-a", agents=nodes, jobs=1, nodes_per_job=nodes,
+                       walltime="01:00:00", queue="workq", request=req, hours_per_agent=1, deadline_hours=1, cap=10,
+                       rate=1, worst_case=10)
+    app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler_options=None)),
+                          scratch_root=str(tmp_path / "scratch"))
+    row = {"id": "swm-0123456789ab", "terms": json.dumps(terms.model_dump(mode="json"))}
+    return swarm_sched.job_script(app, row, job_id="job-0123456789ab", envelope_id="env-0123456789ab",
+                                  mailbox="0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", deadline_at=2e9, **asked)
+
+
+def _node_args(script: str) -> list[str]:
+    """What a script adds to a swarm's node command, after the arguments every one has."""
+    cmd = re.search(r'^__hpcb_cmd="(.*)"$', script, re.M).group(1)
+    every = ("'$__hpcb_cp/node-python' '$__hpcb_cp/counterpart.py' --swarm swm-0123456789ab --job job-0123456789ab "
+             "--dir '$__hpcb_dir' --dead-man-s 3600 --deadline 2000000000 "
+             "--mailbox 0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7 --native $__hpcb_job --scheduler ")
+    assert cmd.startswith(every), cmd
+    return cmd[len(every):].split()[1:]
+
+
+@pytest.mark.parametrize("nodes", [1, 3])
+@pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
+def test_a_swarms_nodes_are_asked_for_nothing_new(tmp_path, scheduler, nodes):
+    assert _node_args(_swarm_script(tmp_path, nodes=nodes, scheduler=scheduler)) == []
+
+
+def test_a_job_of_one_node_may_be_told_to_stop_once_idle_and_one_the_lead_does_not_run_alone_may_not(tmp_path):
+    from hpc_bridge import counterpart
+
+    args = _node_args(_swarm_script(tmp_path, idle_s=900))
+    assert args == ["--idle-s", "900"]
+    assert counterpart.parse_args([*SWARM_ARGV, *args])["idle_s"] == 900.0
+    with pytest.raises(ValueError, match="idle"):   # the lead cannot see that another node's agent has work
+        _swarm_script(tmp_path, nodes=2, idle_s=900)

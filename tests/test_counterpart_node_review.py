@@ -9,7 +9,9 @@
 (6) a run the node cannot start is refused with the reason, never raised out of `act`;
 (7) the tail is the output's last TAIL_CHARS characters, not bytes;
 (8) a command that asks for it (`separate`) keeps its stdout and stderr apart; one that does not has one stream, and
-    `poll` the fields it always had.
+    `poll` the fields it always had;
+(9) a node told to (`idle_s`) gives the job's allocation back once no command has run for that long, and cancels its
+    own job if the job is still there a short while later.
 
 Only the standard library and the node program are imported, so the file also runs in the fake node container
 (`--noconftest`). Synthetic ids and values only.
@@ -17,8 +19,10 @@ Only the standard library and the node program are imported, so the file also ru
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -267,3 +271,169 @@ def test_a_command_that_does_not_ask_has_one_stream_and_todays_fields(tmp_path):
     got = _run(n, "echo one; echo two >&2; echo three")
     assert (got["tail"], got["truncated"]) == ("one\ntwo\nthree\n", False)
     assert set(got) == POLL_FIELDS
+
+
+# ---- (9) an idle job gives its allocation back ------------------------------------------------------------------------
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = time.time()
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _later(n: cp.Node, clock: Clock, s: float, step: float = 1.0) -> bool:
+    """`s` seconds pass, the node's clock ticking every `step`: whether it is still up."""
+    for _ in range(int(s / step)):
+        clock.t += step
+        n.tick()
+    return not n.stopped
+
+
+def _idle_node(tmp_path: Path, **kw) -> tuple[cp.Node, Clock]:
+    """The lead of a job told to stop after 600 s with no command, over a /proc of its own under tmp."""
+    clock = Clock()
+    n = _node(tmp_path, **{"clock": clock, "lead": True, "idle_s": 600.0, **kw})
+    n.proc = str(tmp_path / "proc")
+    os.makedirs(n.proc, exist_ok=True)
+    n.dead_man_s = 86400.0                      # hpc-bridge renews it: its dead-man switch is not what ends it here
+    return n, clock
+
+
+def _detached(n: cp.Node, pid: int = 4_100_001) -> Path:
+    """A process one of its commands detached, in the /proc under tmp (a made-up pid: read, never signalled)."""
+    d = Path(n.proc) / str(pid)
+    d.mkdir()
+    (d / "stat").write_text(f"{pid} (sleep) S 1 {pid} {pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n")
+    (d / "environ").write_bytes(f"{cp.WORK_MARKER}={n.id}/s1".encode() + b"\0")
+    return d
+
+
+def test_a_node_no_command_ever_came_to_is_idle_from_its_start(tmp_path):
+    n, clock = _idle_node(tmp_path)
+    assert _later(n, clock, 599) and n.status()["winding"] is None
+    assert not _later(n, clock, 1)
+    st = n.act("status", {})
+    assert (st["winding"], st["stopped"]) == ("idle", True)      # at once: nothing runs that needs a grace
+    assert "refused" in n.act("run", {"session": "s1", "command": "echo late"})
+
+
+def test_a_node_is_idle_from_its_last_commands_end_and_never_while_one_runs(tmp_path):
+    n, clock = _idle_node(tmp_path)
+    _later(n, clock, 500)
+    go = tmp_path / "go"
+    t = n.act("run", {"session": "s1", "command": f"while [ ! -e {go} ]; do sleep 0.05; done"})["ticket"]
+    assert _later(n, clock, 3000, step=100)
+    go.touch()
+    _done(n, t)
+    n.tick()
+    assert _later(n, clock, 599)
+    _run(n, "echo short")                       # over before the next tick
+    assert _later(n, clock, 599)
+    assert not _later(n, clock, 2) and n.status()["winding"] == "idle"
+
+
+def test_what_a_command_detached_keeps_the_node_until_it_ends(tmp_path):
+    n, clock = _idle_node(tmp_path)
+    _run(n, "echo started it")
+    d = _detached(n)
+    assert _later(n, clock, 3000, step=5)
+    shutil.rmtree(d)
+    assert _later(n, clock, 595, step=5)
+    assert not _later(n, clock, cp.IDLE_SCAN_S + 10, step=5)
+
+
+def test_a_process_that_cannot_be_read_is_no_sign_of_idleness(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp, "SCAN_S", 0.1)
+    n, clock = _idle_node(tmp_path)
+    d, release = _detached(n), threading.Event()
+
+    def hangs(path: str) -> bytes:              # as a read behind a process in D state
+        release.wait(60)
+        return b""
+
+    n.read_environ = hangs
+    assert _later(n, clock, 3000, step=100)
+    assert n.act("status", {})["unread"] == 1
+    release.set()
+    shutil.rmtree(d)
+    assert _later(n, clock, 500, step=100)
+    assert not _later(n, clock, 300, step=100)
+
+
+def test_a_command_that_comes_as_the_node_looks_is_run_and_the_node_stays(tmp_path):
+    n, clock = _idle_node(tmp_path)
+    work, came = n.work, []
+
+    def look() -> tuple[int, int]:
+        got = work()
+        came.append(n.act("run", {"session": "s1", "command": "echo just in time"}))
+        return got
+
+    clock.t += 600
+    n.work = look                               # type: ignore[method-assign]
+    n.tick()
+    n.work = work                               # type: ignore[method-assign]
+    assert not n.stopped and _done(n, came[0]["ticket"])["tail"] == "just in time\n"
+
+
+@pytest.mark.parametrize("kw", [{"idle_s": 0.0}, {"lead": False}], ids=["not-asked", "not-the-lead"])
+def test_a_node_not_told_to_or_with_no_right_to_end_the_job_never_stops_for_idleness(tmp_path, kw):
+    n, clock = _idle_node(tmp_path, **kw)
+    assert _later(n, clock, 3500, step=100) and n.winding is None
+
+
+def test_a_node_winding_down_keeps_its_own_reason_and_grace(tmp_path):
+    n, clock = _idle_node(tmp_path)
+    n.deadline = clock.t + 300
+    assert _later(n, clock, 400) and n.status()["winding"] == "deadline"      # its grace runs, idle or not
+    assert not _later(n, clock, 300, step=10) and n.status()["winding"] == "deadline"
+
+
+@pytest.mark.parametrize(("scheduler", "native", "want"), [
+    ("pbs", "1001.pbsserver", ["qdel", "1001.pbsserver"]),
+    ("pbs", "1001[3].pbsserver", ["qdel", "1001[3].pbsserver"]),
+    ("slurm", "1001", ["scancel", "1001"]),
+    ("slurm", "1001_3", ["scancel", "1001_3"]),
+    ("slurm", "", None), ("slurm", "-u", None), ("pbs", "1001 1002", None), ("pbs", "all", None),
+    ("slurm", "1001;id", None), ("slurm", "1001\n", None),
+])
+def test_the_cancel_is_the_nodes_own_job_and_a_malformed_id_cancels_nothing(scheduler, native, want):
+    assert cp.cancel_command(scheduler, native) == want
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("why", "left", "calls"), [
+    ("idle", True, ["1001.made-up"]),           # the job is still there: its own cancel, once
+    ("idle", False, []),                        # it ended in time, its processes with it
+    ("deadline", True, []), (None, True, []),   # any other end: the lead's exit is all there is
+])
+def test_an_idle_job_still_there_a_short_while_later_is_cancelled_by_its_own_id(tmp_path, monkeypatch, why, left,
+                                                                                 calls):
+    said = tmp_path / "said"
+    (tmp_path / "bin").mkdir()
+    for name in ("qdel", "scancel"):
+        exe = tmp_path / "bin" / name
+        exe.write_text(f"#!/bin/sh\necho {name} \"$@\" >> {said}\n")
+        exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+    monkeypatch.setattr(cp, "IDLE_CANCEL_S", 1.0)
+    monkeypatch.setattr(cp, "exit_within", lambda s: None)
+    n = _node(tmp_path, lead=True)
+    n.native, n.stopped, n.winding = "1001.made-up", True, (why, 0.0) if why else None
+    pids: list[int] = []
+    popen = cp.subprocess.Popen
+
+    def started(*a, **kw):
+        p = popen(*a, **kw)
+        pids.append(p.pid)
+        return p
+
+    monkeypatch.setattr(cp.subprocess, "Popen", started)
+    cp.keep_time(n)
+    assert len(pids) == (why == "idle")
+    if not left:
+        os.killpg(pids[0], 9)                   # as the scheduler does when the job ends
+    time.sleep(2.5)
+    assert (said.read_text().splitlines() if said.exists() else []) == [f"qdel {i}" for i in calls]

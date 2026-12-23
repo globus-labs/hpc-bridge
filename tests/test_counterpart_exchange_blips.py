@@ -800,7 +800,7 @@ def test_the_nodes_clock_ticks_until_the_node_stops_and_a_tick_that_raises_ends_
 
     class Ticked:
         def __init__(self, raises: bool) -> None:
-            self.ticks, self.stopped, self.raises = 0, False, raises
+            self.ticks, self.stopped, self.raises, self.winding = 0, False, raises, None
 
         def tick(self) -> None:
             self.ticks += 1

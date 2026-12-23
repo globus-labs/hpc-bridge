@@ -315,11 +315,17 @@ def _directives(sched: str, request: str) -> list[str]:
 
 
 def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, mailbox: str,
-               deadline_at: float) -> str:
+               deadline_at: float, idle_s: float = 0.0) -> str:
     """The swarm's frozen job script: its directives exactly the confirmed request's (after the facility's own
     scheduler_options lines: `sched_channel.facility_directives`), the job's hosts in order, one counterpart per other
-    host (the launch line), the lead's in the foreground — when it exits, the job ends."""
+    host (the launch line), the lead's in the foreground — when it exits, the job ends.
+
+    `idle_s` (no swarm asks): the lead stops once no command has run for that long, and the job ends (`Node._idle`).
+    Idleness is the whole job's, and the lead sees its own node's commands only: refused (ValueError) for a job whose
+    other nodes run commands of their own."""
     t = _terms(row)
+    if idle_s and t.nodes_per_job > 1:
+        raise ValueError(f"idle_s: the lead of a job of {t.nodes_per_job} nodes cannot tell that the others are idle")
     sched = t.scheduler
     ad = adapter_for(sched)
     sid = row["id"]
@@ -348,6 +354,8 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
     cmd = (f"'$__hpcb_cp/{node_install.NODE_PYTHON}' '$__hpcb_cp/counterpart.py' --swarm {sid} --job {job_id} "
            f"--dir '$__hpcb_dir' --dead-man-s {dm} --deadline {int(deadline_at)} --mailbox {mailbox} "
            f"--native $__hpcb_job --scheduler {sched}")
+    # said only where asked, so a swarm's job.sh is the one an earlier node program reads too
+    cmd += f" --idle-s {idle_s:g}" if idle_s else ""
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     return "\n".join([
         "#!/bin/bash", *head,
