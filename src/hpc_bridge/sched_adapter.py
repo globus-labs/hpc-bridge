@@ -266,8 +266,11 @@ class PbsAdapter:
         return f"qselect -u {user}"
 
     def pick_waiting(self, marker: str) -> str:
-        return ("sed ':a;N;$!ba;s/\\n\\t//g' "   # (unwraps qstat -f's continued lines)
-                f"| awk -v m={marker} 'BEGIN{{RS=\"Job Id: \"}} index($0,m) && /job_state = [QHW]/{{print $1}}'")
+        # A record is a whole job, so each attribute is matched from its line's start (`\n *`): a comment or a variable
+        # may hold the same words. The gsub joins the lines qstat -f broke. A job with a start time has started,
+        # whatever its state is now (held or queued again).
+        return (f"awk -v m={marker} 'BEGIN{{RS=\"Job Id: \"}} {{gsub(/\\n\\t/,\"\")}} index($0,m) "
+                "&& /\\n *job_state = [QHW]/ && !/\\n *stime = /{print $1}'")
 
     def job_name_directive(self, name: str) -> str:
         return f"#PBS -N {name}"

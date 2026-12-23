@@ -98,10 +98,10 @@ def _release_cmd(scheduler: str, eid: str, *, keep: Scope | None = None, only: S
 
 def _waiting_sh(scheduler: str, marker: str) -> str:
     """Shell that says which jobs of a release's listing (`$q`) had not started, before any is cancelled:
-    `HPCB_WAITING <ids>` (`_waiting_jobs`), or nothing. `marker`: the endpoint's, quoted. One of them has billed
+    a line `HPCB_WAITING <id>` for each (`_waiting_jobs`). `marker`: the endpoint's, quoted. One of them has billed
     nothing, and the accounting may never list it (Slurm's lists no job that was never eligible to start)."""
     pick = adapter_for(scheduler).pick_waiting(marker)
-    return f'w=$(printf \'%s\\n\' "$q" | {pick}); [ -z "$w" ] || echo HPCB_WAITING $w; '
+    return f'printf \'%s\\n\' "$q" | {pick} | sed \'s/^/HPCB_WAITING /\'; '
 
 
 def _scoped_release_cmd(scheduler: str, eid: str, *, keep: Scope | None, only: Scope | None) -> str:
