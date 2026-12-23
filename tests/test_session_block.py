@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
-from hpc_bridge import ledger_session, pool_backend, row_engine, session_block, warmth
+from hpc_bridge import batch, ledger_session, pool_backend, row_engine, session_block, warmth
 from hpc_bridge.context import ShapeRuntime
 from hpc_bridge.pool_backend import Pause, Queue, Room, RowRef, Wait
 from hpc_bridge.session_block import SessionBlock
@@ -190,3 +190,17 @@ async def test_closing_it_closes_its_runner_and_stops_nothing():
     block.close()
     assert closed == ["runner"] and q.sent == out                               # the rows' tasks go on without us
     SessionBlock("batch-000000000001", None).close()                            # it never had one
+
+
+async def test_a_runner_that_will_not_close_does_not_fail_the_loop_of_a_batch_that_ended():
+    app, _rt, runner = await _batch_app(workers=3)
+    out = await _start(app, 2)
+    for i in range(2):
+        runner.futures[i].finish(_ok_report(i))
+
+    def refuses() -> None:
+        raise RuntimeError("already shut down")
+
+    runner.close = refuses
+    await asyncio.wait_for(batch._loop(app, out.batch_id), timeout=10)          # returns, and raises nothing
+    assert ledger_session.ledger_of(app).batch(out.batch_id)["state"] == "done"

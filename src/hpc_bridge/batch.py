@@ -925,7 +925,10 @@ async def _loop(app: AppCtx, bid: str) -> None:
         idle = not q.sent and b["state"] != "admitting" and not _still_settling(app, q)
         if idle and b["state"] in ("done", "cancelled", "needs_confirmation", "needs_sizing"):
             if b["state"] in ("done", "cancelled"):
-                q.backend.close()
+                try:
+                    q.backend.close()
+                except Exception:  # noqa: BLE001
+                    pass
             return
         q.wake.clear()
         try:
