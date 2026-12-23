@@ -2722,34 +2722,30 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
         return refused(str(exc), bid=bid)
     if not led.has_batch(bid):
         return refused(f"no batch {bid} in the ledger", bid=bid)
-    if led.batch(bid).get("campaign_id"):   # its campaign's pool runs it
-        return await _status_in_campaign(app, bid, detail=detail, offset=offset, limit=limit, wait_s=wait_s)
-    q = app.batches.get(bid)
-    if q is None:
-        q = _adopt(app, bid)
-    if q is not None:
-        wait = max(0.0, min(float(wait_s or 0.0), MAX_WAIT_S))
-        deadline = time.monotonic() + wait + CALL_BUDGET_S
-        busy = False
-        # the baseline is the batch as the call found it: a change the call's own first pass makes (its last rows
-        # collected, the batch done) ends the wait too (review round 1)
-        before = change_key(led, bid)
-        try:
-            await tick(app, bid, deadline=deadline, lock_wait_s=min(CALL_BUDGET_S, LOCK_WAIT_S))
-        except PassBusy:
-            busy = True
-        ours = app.batches.get(bid) is q
-        if ours:
-            _start_loop(app, q)   # the steps a tool call leaves (a switch, a block check) are the loop's
-            if wait > 0 and not busy:
-                busy = await _wait_for_change(app, q, wait, deadline, before)
+    b = led.batch(bid)
+    qid = str(b.get("campaign_id") or bid)   # the queue that runs it
+    if qid == bid and app.batches.get(bid) is None and _adopt(app, bid) is None:
         out = _status_of(app, bid, detail=detail, offset=offset, limit=limit)
-        if busy:
-            out.notice = (out.notice or "") + _BUSY_NOTE
+        if b["state"] in live_work.ACTIVE_STATES and (why := live_work.runs_elsewhere(app, bid)) is not None:
+            out.notice = f"{out.notice or ''} This is its record; nothing was collected: {why}.".strip()
         return out
+    wait = max(0.0, min(float(wait_s or 0.0), MAX_WAIT_S))
+    # only a batch's pass has steps it leaves to the loop (`_pass`): a campaign's is run whole, with no bound
+    deadline = time.monotonic() + wait + CALL_BUDGET_S if qid == bid else None
+    busy = False
+    # the baseline is the batch as the call found it: a change the call's own first pass makes (its last rows
+    # collected, the batch done) ends the wait too (review round 1)
+    before = change_key(led, bid)
+    try:
+        await tick(app, qid, deadline=deadline, lock_wait_s=min(CALL_BUDGET_S, LOCK_WAIT_S))
+    except PassBusy:
+        busy = True
+    _start_loop(app, _queue(app, qid))   # the steps a tool call leaves (a switch, a block check) are the loop's
+    if wait > 0 and not busy:
+        busy = await _wait_for_change(app, qid, bid, wait, deadline, before)
     out = _status_of(app, bid, detail=detail, offset=offset, limit=limit)
-    if led.batch(bid)["state"] in live_work.ACTIVE_STATES and (why := live_work.runs_elsewhere(app, bid)) is not None:
-        out.notice = f"{out.notice or ''} This is its record; nothing was collected: {why}.".strip()
+    if busy:
+        out.notice = (out.notice or "") + _BUSY_NOTE
     return out
 
 
@@ -2761,58 +2757,45 @@ def change_key(led: Ledger, bid: str) -> tuple[Any, ...]:
     return (led.batch(bid)["state"], *(c.get(k, 0) for k in ("failed", "lost", "presumed_lost", "submit_unknown")))
 
 
-def _settled(led: Ledger, q: Queue) -> bool:
-    """Nothing more can happen without the user: the batch admits nothing (done, cancelled, paused or drained) and
-    nothing of it is out (review round 1: a drained or aborted batch's last rows settle `done` / `cancelled`, which
-    `change_key` does not watch, so its wait slept to the end)."""
-    bid = q.id
-    return led.batch(bid)["state"] != "admitting" and not _out_now(led.counts(bid)) and not q.sent
-
-
-async def _wait_for_change(app: AppCtx, q: Queue, wait: float, deadline: float,
-                           before: tuple[Any, ...] | None = None) -> bool:
-    """Until the phase changes or a row needs the agent (`change_key`, against `before`: the batch as the call found
-    it), or nothing more can happen (`_settled`), or `wait` is up — rows that complete cleanly are reported, never
-    waited on. The background loop does the passes when it runs; otherwise this call does, as the loop would. Returns
-    whether a pass was found busy (the answer says so)."""
+def _settled(app: AppCtx, qid: str, bid: str) -> bool:
+    """Nothing more can happen to the batch without the user: nothing of it is out, and nothing of it is admitted — it
+    is done, cancelled, paused or drained, or its campaign is (review round 1: a drained or aborted batch's last rows
+    settle `done` / `cancelled`, which `change_key` does not watch, so its wait slept to the end)."""
     led = _led(app)
-    bid = q.id
-    if before is None:
-        before = change_key(led, bid)
-    if change_key(led, bid) != before or _settled(led, q):
+    q = _queue(app, qid)
+    if _out_now(led.counts(bid)) or (q is not None and any(r.batch_id == bid for x in q.sent.values() for r in x.rows)):
         return False
+    if led.batch(bid)["state"] != "admitting":
+        return True
+    return qid != bid and (led.campaign(qid) or {}).get("state") != "open"
+
+
+async def _wait_for_change(app: AppCtx, qid: str, bid: str, wait: float, deadline: float | None,
+                           before: tuple[Any, ...]) -> bool:
+    """Until the batch's phase changes or a row of it needs the agent (`change_key`, against `before`: the batch as the
+    call found it), or nothing more can happen (`_settled`), or `wait` is up — rows that complete cleanly are reported,
+    never waited on. The loop of the queue that runs it does the passes when it runs; otherwise this call does, as the
+    loop would. Returns whether a pass was found busy (the answer says so)."""
+    led = _led(app)
     end = time.monotonic() + wait
-    while (left := end - time.monotonic()) > 0 and app.batches.get(bid) is q:
-        looping = q.loop is not None and not q.loop.done()
-        q.wake.clear()
+    while change_key(led, bid) == before and not _settled(app, qid, bid):
+        q = _queue(app, qid)
+        left = end - time.monotonic()
+        if left <= 0 or (q is None and qid == bid):   # (a batch another server took over: the answer is its record)
+            return False
+        looping = q is not None and q.loop is not None and not q.loop.done()
+        wake = q.wake if q is not None else asyncio.Event()   # a campaign another live server holds: its record moves
+        wake.clear()
         try:
-            await asyncio.wait_for(q.wake.wait(), timeout=min(left, 0.5 if looping else TICK_S))
+            await asyncio.wait_for(wake.wait(), timeout=min(left, 0.5 if looping else TICK_S))
         except TimeoutError:
             pass
         if not looping:
             try:
-                await tick(app, bid, deadline=deadline)
+                await tick(app, qid, deadline=deadline)
             except PassBusy:
                 return True
-        if change_key(led, bid) != before or _settled(led, q):
-            return False
     return False
-
-
-async def _status_in_campaign(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 0, limit: int = 50,
-                              wait_s: float = 0.0) -> BatchStatus:
-    """status() of a batch that runs in a campaign: the campaign's pass first (collect, admit), then the batch — waiting
-    up to `wait_s` for a change."""
-    led = _led(app)
-    cid = str(led.batch(bid).get("campaign_id") or "")
-    deadline = time.monotonic() + max(0.0, min(float(wait_s or 0.0), MAX_WAIT_S))
-    before = change_key(led, bid)
-    await tick(app, cid)
-    while time.monotonic() < deadline and change_key(led, bid) == before:
-        await asyncio.sleep(1.0)
-        await tick(app, cid)
-    _start_loop(app, app.campaigns.get(cid))
-    return _status_of(app, bid, detail=detail, offset=offset, limit=limit)
 
 
 def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 0, limit: int = 50) -> BatchStatus:
