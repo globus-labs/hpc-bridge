@@ -44,6 +44,7 @@ from typing import Any, Protocol, assert_never
 
 from . import (
     batch,
+    globus_tasks,
     governance,
     ledger_session,
     live_work,
@@ -1761,7 +1762,8 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
     stray = [t for t in led.campaign_holding(camp["id"]) if t.get("chunk") not in live.futures]
     if not stray or (live.last_rest and _now() - live.last_rest < REST_EVERY_S):
         return
-    client = _rest_client(app, live)
+    who = f"campaign {camp['id']}"
+    client = globus_tasks.reading_client(app, live.runner, who)
     if client is None:
         return
     live.last_rest = _now()
@@ -1769,17 +1771,12 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
     for t in stray:
         if t.get("task_id") and t.get("chunk"):
             by_tid[str(t["task_id"])] = str(t["chunk"])
-    if by_tid:
-        try:
-            got = await asyncio.to_thread(row_engine.collect_rest, client, list(by_tid))
-        except Exception as exc:  # noqa: BLE001 - the service unreachable: the next pass tries again
-            print(f"hpc-bridge: campaign {camp['id']}: REST pull failed ({exc})", file=sys.stderr)
-            got = {}
-        for tid, r in got.items():
-            if r.state == "success":
-                _settle_chunk(app, camp, by_tid[tid], r.result, None)
-            elif r.state == "failed":
-                _settle_chunk(app, camp, by_tid[tid], None, r.error)
+    found = await globus_tasks.recover(client, who, camp["id"], list(by_tid), (), ())
+    for tid, r in (found.known if found is not None else {}).items():
+        if r.state == "success":
+            _settle_chunk(app, camp, by_tid[tid], r.result, None)
+        elif r.state == "failed":
+            _settle_chunk(app, camp, by_tid[tid], None, r.error)
     # rows whose task the record does not name — never recorded, or a duplicate whose first copy's id is unknown —
     # are looked for in the task groups
     unsent = [t for t in led.campaign_holding(camp["id"]) if t.get("chunk") not in live.futures
@@ -1788,28 +1785,25 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
     if not unsent or not groups:
         _finish_batches(app, camp["id"])
         return
-    ids = await row_engine.group_tasks(client, camp["id"], groups)
-    if ids is None:
+    recorded = {str(t["task_id"]) for b in led.campaign_batches(camp["id"]) for t in led.tasks(b["id"])
+                if t.get("task_id")}
+    found = await globus_tasks.recover(client, who, camp["id"], (), groups, recorded)
+    if found is None:
         return
-    known = {str(t["task_id"]) for b in led.campaign_batches(camp["id"]) for t in led.tasks(b["id"])
-             if t.get("task_id")}
-    strays = [i for i in ids if i not in known]
     pending = False
     unplaced: list[str] = []   # a task the service lists, sent, whose answer names no chunk (a failure)
-    if strays:
-        got2 = await asyncio.to_thread(row_engine.collect_rest, client, strays)
-        for tid, r in got2.items():
-            if r.state == "pending":
-                pending = True
-                continue
-            ch = row_engine.parse_chunk(row_engine.shell_fields(r.result)[1]).chunk if r.state == "success" else None
-            if not ch:
-                unplaced.append(r.error or "its task ended with no result the record can place")
-                continue
-            for t in led.chunk_rows(ch):
-                if t["state"] in HOLDING and not t.get("task_id"):
-                    led.set_task_id(t["batch_id"], int(t["idx"]), int(t["attempt"]), tid)
-            _settle_chunk(app, camp, ch, r.result, None)
+    for tid, r in (found.strays or {}).items():
+        if r.state == "pending":
+            pending = True
+            continue
+        ch = row_engine.parse_chunk(row_engine.shell_fields(r.result)[1]).chunk if r.state == "success" else None
+        if not ch:
+            unplaced.append(r.error or "its task ended with no result the record can place")
+            continue
+        for t in led.chunk_rows(ch):
+            if t["state"] in HOLDING and not t.get("task_id"):
+                led.set_task_id(t["batch_id"], int(t["idx"]), int(t["attempt"]), tid)
+        _settle_chunk(app, camp, ch, r.result, None)
     if not pending:
         rest = [t for t in led.campaign_holding(camp["id"])
                 if not t.get("task_id") and t.get("chunk") not in live.futures]
@@ -1838,24 +1832,6 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
                 ledger_session.event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent",
                                      campaign_id=camp["id"])
     _finish_batches(app, camp["id"])
-
-
-def _rest_client(app: AppCtx, live: _Live) -> Any:
-    """A client that reads the service's tasks by id: the pool runner's own (it exists once the runner sent), else one
-    of this server's shapes', else the pool runner's Executor built for it — building one sends nothing, so no block
-    starts (a restarted server reads a paused campaign's chunks before anything of its own was sent)."""
-    client = getattr(live.runner, "task_client", lambda: None)()
-    if client is None:
-        client = batch.lookup_client(app)
-    if client is None and callable(getattr(live.runner, "executor", None)):
-        try:
-            live.runner.executor()
-        except Exception as exc:  # noqa: BLE001 - no client now: the next pass tries again
-            print(f"hpc-bridge: campaign {live.cid}: no client to read its tasks ({type(exc).__name__}: {exc})",
-                  file=sys.stderr)
-            return None
-        client = getattr(live.runner, "task_client", lambda: None)()
-    return client
 
 
 def _finish_batches(app: AppCtx, cid: str) -> None:
