@@ -244,7 +244,7 @@ def _raise_cap(c: sqlite3.Connection, e: dict[str, Any], held: float, worst: flo
     try:
         cap = check(max(float(e["cap"]), held - unread) + worst)
     except EnvelopeCeiling:
-        cap = check(held - unread + worst)
+        cap = check(max(float(e["cap"]), held - unread + worst))
     c.execute("update envelope set cap = ? where id = ?", (cap, e["id"]))
     c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
               (time.time(), e["id"], "envelope.raise", json.dumps({"cap": cap, "was": e["cap"]})))

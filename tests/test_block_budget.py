@@ -200,6 +200,36 @@ async def test_the_question_gives_the_ceilings_room_on_every_account_the_yes_is_
     assert why in asked.notice, (asked.notice, out.notice)
 
 
+@pytest.mark.parametrize("ceiling,cap", [(None, 24.0), (30.0, 24.0), (23.0, 20.0), (22.0, None)])
+def test_what_ended_blocks_may_still_bill_counts_against_the_ceiling_and_never_moves_the_cap(tmp_path, ceiling, cap):
+    """An envelope of 20 with 19 held, 15 of it by ended blocks the accounting has not charged yet. A block of 4 raises
+    the cap by 4; where the ceiling has no room for that, the cap stays: it has room for the block once they are read.
+    Neither is admitted where what may be billed, 23, is over the ceiling."""
+    led = Ledger.open(tmp_path)
+    env = led.add_envelope("env-0123456789ab", facility="f", account="a", unit="billing units", cap=20.0,
+                           deadline=time.time() + 3600, approved_by="s", owner=Owner.here())
+    led.reserve_job(env, "job-0", session="s", worst_case=4.0)
+    for i in (1, 2, 3):
+        led.reserve_job(env, f"job-{i}", session="s", worst_case=5.0, source="pool_block")
+        led.update_job(f"job-{i}", released_at=time.time())
+
+    def block():
+        return led.reserve_job(env, "job-9", session="s", worst_case=4.0, account="a", source="pool_block",
+                               raise_cap=True, ceiling=ceiling, ceiling_unit="billing units" if ceiling else None)
+
+    if cap is None:
+        with pytest.raises(EnvelopeCeiling):
+            block()
+        assert led.envelope(env)["cap"] == 20.0 and led.job("job-9") is None
+        return
+    row = block()
+    assert (led.envelope(env)["cap"], row["cap_added"]) == (cap, cap - 20.0)
+    for i in (1, 2, 3):
+        led.update_job(f"job-{i}", state="cancelled", meter_source="sacct", charged=0.0, committed=0.0)
+    led.update_job("job-9", state="ended", meter_source="sacct", charged=1.0, committed=0.0)
+    assert led.envelope(env)["cap"] == min(cap, 21.0)                 # what the block billed of it is all that stays
+
+
 def test_two_servers_blocks_at_once_never_pass_the_ceiling_together(tmp_path):
     """The ceiling is checked in the transaction that raises the cap: of eight sessions' blocks at once, each fitting
     alone, only as many are admitted as fit together."""
