@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+import uuid
 from collections.abc import Collection, Iterable
 from typing import Any
 
@@ -9,6 +10,7 @@ from . import shapes
 from .context import AppCtx, BlockClock, ShapeRuntime, facility_caps, facility_key
 from .meter import base_id
 from .runner import CanaryResult, answered_job
+from .state import _state_dir
 
 
 def node_hours(elapsed_s: float, nodes: int) -> float:
@@ -106,7 +108,11 @@ _QUEUED = ("PENDING", "Q", "H", "W")   # the words a probe lists a job by that h
 
 def start_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
     """The block a yes was just recorded for takes the ledger row that yes reserved (governance.block_admission): from
-    here its hours are counted there too. None: it has no row (`clock_of`)."""
+    here its hours are counted there too. None: it has no row (the ledger was busy, its walltime is not known), and its
+    hours are the in-memory total's alone. Where there is a ledger it has its clock all the same, under an id no row
+    has: its job is then never given to a row of another block (spend_view._no_row)."""
+    if reservation is None and (app.ledger is not None or (_state_dir() / "ledger.sqlite3").exists()):
+        reservation = f"no-row-{uuid.uuid4().hex}"
     rt.block.reservation = reservation
     if reservation is not None:
         app.block_clocks[reservation] = BlockClock(nodes=_block_nodes(rt, app),
@@ -124,8 +130,8 @@ def unstart_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> Non
 
 
 def clock_of(app: AppCtx, reservation: str | None) -> BlockClock | None:
-    """The clock a block's reservation is counted on (`AppCtx.block_clocks`), or None: the block has none (no ledger
-    could be opened, or its walltime is not known), so its hours are the in-memory total's alone."""
+    """The clock a block's reservation is counted on (`AppCtx.block_clocks`), or None: the block has none (there is no
+    ledger), so its hours are the in-memory total's alone."""
     return app.block_clocks.get(reservation) if reservation is not None else None
 
 

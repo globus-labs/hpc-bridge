@@ -497,7 +497,7 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
         finally:
             stewards.PREPARED.reset(placed)
             if not rt.spend_confirmed:   # what the yes confirmed is not what the block would be: asked again
-                unstart_clock(rt, app, reserved)
+                unstart_clock(rt, app, reserved or rt.block.reservation)
         answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend, agent=agent)
         # the block's config and a read bound to this endpoint, as they stand under the lock (a re-bind after it
         # cannot redirect the read)
