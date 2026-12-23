@@ -28,6 +28,7 @@ from .facility.endpoint_venv import WORKER_SAID
 from .facility.remote import BLOCK_REQUEST_LOG, block_number
 from .models import UUID, ShellOutcome, Submission
 from .runner import _RECEIPT, SubmitAnswer, _scheduler_refused, block_error, cut_tail, submit_answer
+from .sched_adapter import adapter_for
 
 LoginRunner = Callable[[str], Awaitable[ShellOutcome]]
 
@@ -99,11 +100,7 @@ def _waiting_sh(scheduler: str, marker: str) -> str:
     """Shell that says which jobs of a release's listing (`$q`) had not started, before any is cancelled:
     `HPCB_WAITING <ids>` (`_waiting_jobs`), or nothing. `marker`: the endpoint's, quoted. One of them has billed
     nothing, and the accounting may never list it (Slurm's lists no job that was never eligible to start)."""
-    if scheduler == "pbs":
-        pick = ("sed ':a;N;$!ba;s/\\n\\t//g' "
-                f"| awk -v m={marker} 'BEGIN{{RS=\"Job Id: \"}} index($0,m) && /job_state = [QHW]/{{print $1}}'")
-    else:
-        pick = f"awk -v m={marker} 'index($0,m) && $2==\"PENDING\"{{print $1}}'"
+    pick = adapter_for(scheduler).pick_waiting(marker)
     return f'w=$(printf \'%s\\n\' "$q" | {pick}); [ -z "$w" ] || echo HPCB_WAITING $w; '
 
 

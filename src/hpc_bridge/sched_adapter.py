@@ -149,6 +149,11 @@ class SchedulerAdapter(Protocol):
         """The command that lists the user's job ids, one a line (`user`: a shell word, quoted as the caller needs)."""
         ...
 
+    def pick_waiting(self, marker: str) -> str:
+        """The shell filter that picks, from a release's own listing (`scheduler_ops._release_cmd`'s query), the ids of
+        the jobs that carry `marker` (a quoted shell word) and had not started."""
+        ...
+
     def job_name_directive(self, name: str) -> str:
         """The directive line that names a job."""
         ...
@@ -204,6 +209,9 @@ class SlurmAdapter:
     def list_ids(self, user: str) -> str:
         return f"squeue -h -u {user} -o %i"
 
+    def pick_waiting(self, marker: str) -> str:
+        return f"awk -v m={marker} 'index($0,m) && $2==\"PENDING\"{{print $1}}'"
+
     def job_name_directive(self, name: str) -> str:
         return f"#SBATCH --job-name={name}"
 
@@ -256,6 +264,10 @@ class PbsAdapter:
 
     def list_ids(self, user: str) -> str:
         return f"qselect -u {user}"
+
+    def pick_waiting(self, marker: str) -> str:
+        return ("sed ':a;N;$!ba;s/\\n\\t//g' "   # (unwraps qstat -f's continued lines)
+                f"| awk -v m={marker} 'BEGIN{{RS=\"Job Id: \"}} index($0,m) && /job_state = [QHW]/{{print $1}}'")
 
     def job_name_directive(self, name: str) -> str:
         return f"#PBS -N {name}"
