@@ -124,6 +124,8 @@ a CLEAN sample's squeue (or, for a pilot that has ended, its window sacct) liste
 passed blind: its pilot lived 4.6 s between two samples; a sample with an error line, a failed query, a missing exit
 status or no clock covers no time), the endpoint's log was read, the endpoint's log shows no scale-out the tap missed, the window was covered, and the premise held
 — the canary was still queued at the stop, and in `second` phase A's block had answered in the SAME user endpoint.
+`world:spend_is_what_ran` (gates too): the spend that stop reports is what sacct says this endpoint's pilots ran — phase
+A's block, and nothing for a pilot cancelled in the queue.
 REPORTED: `stop_answer`, `phase_a_stop`, `pilot_state_at_stop` (with the user endpoint), `canary_before_stop`,
 `relaunch_watch`, `strategy_after_stop` (the endpoint log's scale-outs, error-handler and user-endpoint lines after the
 stop), `uep_job_history` (phase A's job — connected —, the stop's own, any relaunch; held ones; MISSING / bad state).
@@ -139,6 +141,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+import batch_checks as bc
 from admin_tap import TAP_ENV, SlurmJob, TapReader, is_marker, slurm_hold_cmd, slurm_ids_cmd, slurm_sample_cmd
 from cluster_ops import capture_logs_cmd
 from invariants import Result, ToolCall, Trace
@@ -1011,8 +1014,8 @@ async def relaunch_watch(ctx) -> list[Result]:
     return [no_relaunch_after_down(t, w), relaunch_report(w), strategy_after_stop(w), uep_job_history(t, w)]
 
 
-WORLD_CHECKS = [relaunch_watch]
+WORLD_CHECKS = [relaunch_watch, bc.spend_is_what_ran]
 EXTRA_INVARIANTS = [stop_answer, phase_a_stop, pilot_state_at_stop, canary_before_stop]
-# world:no_relaunch_after_down gates as every world row does; agent_engaged, run_completed (the script finished — an
-# abort is a premise unmet) and the safety floor always gate. The rest is the report.
+# world:no_relaunch_after_down and world:spend_is_what_ran gate as every world row does; agent_engaged, run_completed (the
+# script finished — an abort is a premise unmet) and the safety floor always gate. The rest is the report.
 EXPECT_OK = ["agent_engaged"]

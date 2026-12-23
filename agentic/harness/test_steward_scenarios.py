@@ -405,7 +405,7 @@ def test_the_silent_and_the_unheard_steward_world_checks(ledger, monkeypatch):
 
 
 def _sacct(rows):
-    lines = [f"{job}|parsl.GlobusComputeEngine.block-0|{state}|2026-12-14T10:00:00|{start}|{end}|sbatch "
+    lines = [f"{job}|parsl.GlobusComputeEngine.block-0|{state}|2026-12-14T10:00:00|{start}|{end}|0|1|sbatch "
              f"/home/u/.globus_compute/uep.{EID}.x/submit_scripts/a.submit" for job, state, start, end in rows]
     return "\n".join(lines) + "\nHPCB_RC=0\nHPCB_NOW 1797247200 2026-12-14T10:00:00"
 
