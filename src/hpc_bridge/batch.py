@@ -2760,8 +2760,8 @@ async def _release_old_uep(app: AppCtx, run: _Run) -> None:
         res = await app.login_channel.runner(app)(cmd)
     except Exception:  # noqa: BLE001 - try again next pass
         return
-    m = re.search(r"HPCB_RELEASED ?(.*)", res.stdout or "")
-    jobs = [j for j in (m.group(1).split() if m else []) if session_shell._JOB_ID.fullmatch(j)]
+    _, _, ids = (res.stdout or "").partition("HPCB_RELEASED")   # (squeue's lines: an id on each)
+    jobs = [j for j in ids.split() if session_shell._JOB_ID.fullmatch(j)]
     led = ledger_of(app)
     cost.offer_cancelled(app, str(app.state.endpoint_id), jobs)   # a block ran there: the session's spend counts it
     for j in jobs:

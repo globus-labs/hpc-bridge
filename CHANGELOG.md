@@ -75,6 +75,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
     the budget and `HPC_BRIDGE_ENVELOPE_MAX`. A job that may be a block's own gets no row of its own, since that block is
     counted already; none is added where another session had a block on that endpoint, nor while a block of this session
     there has no row in the ledger and its job is not known.
+  - **A paused batch's release counts every job it cancels**, not only the first one it names: each is in the batch's
+    record, and in the session's spend.
   - **A block that got no row in the ledger** (its walltime is not known, or the ledger was busy) is counted once, by the
     session's own clock.
   - **A job cancelled before it started reads 0** and holds nothing in its budget, a block's own or one started in its

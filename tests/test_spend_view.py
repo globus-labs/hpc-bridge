@@ -622,6 +622,22 @@ async def test_every_block_that_ran_on_the_sessions_yeses_is_in_its_spend(world)
     assert sorted(r["native_id"] for r in _rows(app)) == sorted([first, second, third, fourth]), _rows(app)
 
 
+async def test_each_job_one_release_of_a_paused_batch_cancels_is_counted(world):  # noqa: F811
+    """Two blocks were started in the killed one's place, and one release cancels both: it names each on a line of its
+    own. (Only the first was read, so the other was in no batch's record and no spend.)"""
+    app = world.app
+    first = _pilot(world, ran_s=440)
+    await _up_on(world, first)
+    warmth._mark_reaped(app, app.shapes["compute"], "its job was cancelled", None)
+    world.sched.set(first, state="CANCELLED", elapsed=440)
+    more = [_pilot(world, ran_s=90), _pilot(world, ran_s=180)]
+    await _a_paused_batchs_release(app)
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.status, out.session_spend, out.session_spend_basis) == (
+        "down", pytest.approx((440 + 90 + 180) / 3600 * 4, abs=2e-3), "scheduler"), out
+    assert sorted(r["native_id"] for r in _rows(app)) == sorted([first, *more]), _rows(app)
+
+
 @pytest.mark.parametrize("state,billed", [(None, 1.0), ("RUNNING", 1.1), ("PENDING", 1.0)])
 async def test_a_replacement_cancelled_after_its_blocks_row_settled(world, monkeypatch, state, billed):  # noqa: F811
     """The block's own job is known and its row waits for the accounting alone. Whatever the next release cancels
