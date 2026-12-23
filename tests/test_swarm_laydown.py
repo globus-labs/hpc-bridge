@@ -370,6 +370,27 @@ async def test_a_node_that_could_not_start_is_refused_in_the_swarms_status_and_b
     assert (again.phase, again.reason) == ("refused", "swarm_full"), again
 
 
+async def test_nodes_that_could_not_start_are_no_sign_that_hpc_bridge_hears_nothing(tmp_path, monkeypatch):
+    """None of a swarm's nodes confirmed, though its job has run a while, has hpc-bridge build its exchange client again
+    (every other job's too): not when each of them said that it could not start."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g)).swarm.swarm_id
+    w.exchange.start(w, skip=(0, 1, 2, 3))
+    for node in range(4):
+        _refused(w, node)
+    for _ in range(3):
+        await swarm_nodes.tick(w.app)
+        w.clock.advance(swarm_nodes.CONFIRM_GRACE_S)
+    assert {n["state"] for n in _ledger().swarm_nodes(sid)} == {"refused"} and _ledger().swarm(sid)["started_at"]
+    assert w.exchange.reconnects == 0
+    assert not [c for c in w.exchange.calls if c[1] == "renew"]
+
+
 async def test_a_swarm_whose_lead_node_could_not_start_closes_with_why_though_its_others_ran(tmp_path, monkeypatch):
     """The job ends with its lead node: where only that one refused, the close names it, not a job that just ended."""
     from hpc_bridge import swarm_nodes
