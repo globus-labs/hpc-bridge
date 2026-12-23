@@ -388,6 +388,29 @@ def test_a_launch_where_the_venvs_python_is_not_on_this_node_says_so_not_that_th
 
 
 @needs_bash
+def test_a_refusals_record_is_under_its_name_only_once_it_is_whole(tmp_path):
+    """The server reads the job's directory while its other nodes may still be writing there: a record cut short before
+    its rename (here: `mv` ends at once) is under no name the server reads."""
+    from hpc_bridge import node_install, swarm_nodes
+
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    node_home.uname_stub(stubs, "x86_64")
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    node_home.uname_stub(stubs, "aarch64")
+    job = tmp_path / "job"
+    job.mkdir()
+    cp = node_home.root(home)
+    launch = f'"{cp}/node-python" "{cp}/counterpart.py" --swarm swm-1 --dir "$1" --node 3'
+    node_home.program(stubs / "mv", "#!/bin/sh\nexit 1\n")
+    assert _sh(launch, home, stubs, str(job)).returncode == node_install.NO_VENV_EXIT
+    assert list(job.glob(swarm_nodes.REFUSED)) == []
+    (stubs / "mv").unlink()
+    assert _sh(launch, home, stubs, str(job)).returncode == node_install.NO_VENV_EXIT
+    assert [json.loads(f.read_text())["refused"] for f in job.glob(swarm_nodes.REFUSED)] == ["no_venv"]
+
+
+@needs_bash
 @pytest.mark.parametrize("python", [False, True], ids=["login", "compute-node"])
 def test_a_uv_that_does_not_run_on_this_machine_is_never_used(tmp_path, python):
     """The home's `uv` was installed on another architecture. A login node says so; a compute node's install builds
