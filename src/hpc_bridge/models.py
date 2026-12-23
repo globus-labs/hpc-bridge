@@ -1211,10 +1211,10 @@ class CancelResult(ToolAnswer):
     swarm_id: str | None = None
     swarm_state: Literal["open", "closing", "closed"] | None = None
     notice: str | None = None
-    # Internal, never serialized: what became of this campaign cancel's end, in the three states (pool.Ended.went):
-    # "sent" (its end marker came back, or a steward accepted it), "maybe" (it may have run: no answer came back),
-    # "none" (positive evidence it was never sent). An envelope's cancel says its campaigns "were sent their abort"
-    # only on "sent" (sched_jobs.cancel; the follow-up PR's review rounds 4–6)
+    # Internal, never serialized: what became of this campaign cancel's end, in the three states
+    # (pool_backend.Ended.went): "sent" (its end marker came back, or a steward accepted it), "maybe" (it may have run:
+    # no answer came back), "none" (positive evidence it was never sent). An envelope's cancel says its campaigns "were
+    # sent their abort" only on "sent" (sched_jobs.cancel; the follow-up PR's review rounds 4–6)
     _went: str = PrivateAttr(default="none")
 
     @model_serializer(mode="wrap")

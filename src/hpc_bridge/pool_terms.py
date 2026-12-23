@@ -12,9 +12,9 @@ import time
 from collections.abc import Collection, Sequence
 from typing import Any, Literal
 
-from . import resources, row_engine
+from . import ledger_session, resources, row_engine
 from .context import AppCtx, facility_meta
-from .facility.remote import BLOCK_MAX
+from .facility.remote import BLOCK_MAX, block_number
 from .models import CampaignTerms, CancelResult
 from .pool_backend import PoolRefusal, PoolSpec, Record
 from .sched_adapter import adapter_for
@@ -27,6 +27,17 @@ ENGINE_IDLE_S = 120.0          # GlobusComputeEngine's job_status_kwargs max_idl
 LATE_IDLE_MARGIN_S = 30.0      # a block's idle release comes up to parsl's strategy period after max_idletime
 SEND_GRACE_S = 60.0            # an abort is `down` only this long after the last send and the abort (S5: a stray
                                # submit revived a user endpoint and a block in ~18 s)
+# the keys of a pool's config that hpc-bridge sets itself, and what is said to a caller that names one
+OWN_KEYS = {
+    "hpcb_block": "the pool's block request is hpc-bridge's own (it makes the pool's user endpoint its own): never "
+                  "the caller's",
+    "min_blocks": "a campaign's pool holds no block: it is sent min_blocks 0 on every facility",
+    "hpcb_pool": "the pool's own token is hpc-bridge's (it makes the pool's user endpoint its own): never the caller's",
+    "init_blocks": "a pool starts with no block (init_blocks 0): its first block starts with its first row",
+    "drain_period": "hpc-bridge sets drain_period itself, from walltime and task_walltime_s",
+    "max_workers_per_node": "use workers_per_node",
+}
+NO_BLOCK_YET = "init_blocks 0 (no block starts before a row is admitted), min_blocks 0"
 NO_CHANNEL = ("no channel here can read or end this pool's blocks (a facility endpoint, or another endpoint than the "
               "bound one): its blocks idle-release on their own — or, if that is skipped (as after an external "
               "cancel), at the latest at their walltime")
@@ -163,6 +174,16 @@ def drain_words(drain_s: int) -> str:
         return f"drain_period {drain_s} s: a block takes no new row that long after it starts"
     return ("no drain_period (the template renders none), so each row checks its block's remaining walltime: it starts "
             "only while its block has the row's task_walltime_s left")
+
+
+def taken(app: AppCtx) -> frozenset[int]:
+    """The block requests a new pool must not draw: every campaign's, and the session's own block's."""
+    used = {int(c["token"]) for c in ledger_session.ledger_of(app).campaigns()}
+    rt = app.shapes.get("compute")
+    own = block_number(rt.user_endpoint_config.get("hpcb_block")) if rt is not None else None
+    if own is not None:
+        used.add(own)
+    return frozenset(used)
 
 
 def draw_token(taken: Collection[int]) -> int:

@@ -907,7 +907,7 @@ async def test_a_live_steward_on_a_node_whose_clock_runs_behind_is_still_current
         assert stewards.current(led, "block", f"{EID}/{n}") == [sw.agent], behind
 
 
-# ---- campaigns: the key at open, the reads, StewardChannel -------------------------------------------------------------
+# ---- campaigns: the key at open, the reads, a facility pool's stop -------------------------------------------------------------
 
 def _campaign_world(tmp_path):
     from tests.test_campaign_phase3a import _world

@@ -1061,7 +1061,7 @@ async def test_a_refused_end_changes_nothing_in_the_answer(monkeypatch, hub, no_
     assert st.notice.startswith("NO CANCEL WAS ISSUED") and YOURSELF in st.notice
 
 
-# ---- a facility pool: StewardChannel is its stop ------------------------------------------------------------------------
+# ---- a facility pool: its stewards are its stop ------------------------------------------------------------------------
 
 def _facility_campaign(app: AppCtx, *, abort_at: float = 0.0, state: str = "open", blocks_seen=("501",)) -> dict:
     led = ledger_session.ledger_of(app)

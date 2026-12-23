@@ -46,7 +46,7 @@ This module, for Jobs-mode jobs on SSH routes:
 - `lay_down_soon`: the credential and the install by ONE function task the user's yes covers, on the block itself,
   once its first worker answered, sent only at an idle moment decided under app.lock at the send; it returns at once.
 - `end_facility`: a facility stop's `end()` (stopping._stop_mep, once drained) to each record's newest steward only; a
-  facility pool's stop is `pool.StewardChannel`.
+  facility pool's stop is `mep_pool.MepPool.end`.
 
 …and step 6 (vault `Planned/Stewards.md` §15):
 - `rotate` / `ensure_rotation` / `rotate_soon`: while a record that carries a steward is open, or a swarm's job is up

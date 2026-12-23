@@ -1,19 +1,18 @@
-"""Batch phase 3a: campaign pools on an endpoint hpc-bridge stood up over SSH (vault `Planned/Batch and swarm
-execution.md` §0, §3, §5, §7, §10 "Phase 3", "Phase 3a, stage A").
+"""Batch phase 3a: campaigns, each a pool of blocks of its own (vault `Planned/Batch and swarm execution.md` §0, §3, §5,
+§7, §10 "Phase 3", "Phase 3a, stage A").
 
-A campaign is a pool of its own: its own user endpoint (a block request of its own, `hpcb_block` — the same line of
-hpc-bridge's template that names the session's blocks in their user endpoints' logs), `init_blocks: 0` (nothing starts
-before a row is admitted), `min_blocks: 0` (the template's literal), up to `max_blocks` one-node blocks, a
-`drain_period` that leaves every task its whole bound before the block's walltime, and the pool's own `max_idletime`.
-Its config is fixed when it opens; its worst case to the deadline is reserved against the session's budget envelope
-(phase 2a) for its whole life.
+Nothing of a pool starts before a row is admitted; up to `max_blocks` one-node blocks run at once, each idle-released
+after the pool's own `max_idletime`, and a block takes no task it has not the walltime left for. Its config is fixed
+when it opens; its worst case to the deadline is reserved against the session's budget envelope (phase 2a) for its
+whole life. This module is the campaign's queue: its records and states, what goes out and in what size, what became
+of each row, and what the user is told.
 
 - **The window** is `max_blocks × nodes × workers` tasks, one worker per block until a result reports the block's
   `PARSL_WORKER_COUNT`. No worker is kept back: interactive work runs on the session's own block.
 - **Chunks.** One row per task until a few rows have been measured, then ⌈60 s ÷ the median row⌉ rows per task (at
   most CHUNK_MAX, at most the backlog's share of the window). A chunk's wrapper starts no row once it is CHUNK_SPAN_S
-  old, so a task runs at most CHUNK_SPAN_S + task_walltime_s (+ the wrapper's tail): `drain_period` is the walltime
-  less that and a margin. The rows a chunk never started go back to the backlog unrun.
+  old, so a task runs at most CHUNK_SPAN_S + task_walltime_s (+ the wrapper's tail): the pool's drain period is the
+  walltime less that and a margin. The rows a chunk never started go back to the backlog unrun.
 - **The stop is the campaign's.** An abort retires the pool's config first, drops the backlog, then has the pool's
   backend end it and read what is left (hpc_bridge.pool_backend). Other campaigns, Jobs-mode jobs and the session's own
   block are never touched.
@@ -58,7 +57,6 @@ from .context import (
     facility_key,
     scheduler_of,
 )
-from .facility.remote import block_number
 from .ledger import (
     ENVELOPE_ADMITTING,
     HOLDING,
@@ -126,15 +124,6 @@ REST_EVERY_S = 10.0            # how often a restarted server pulls the chunks i
 PHASE = {"open": "open", "paused": "needs_confirmation", "aborting": "draining", "closed": "closed"}
 _KEYS = frozenset({"max_blocks", "walltime", "task_walltime_s", "partition", "account", "nodes", "cores", "memory_gb",
                    "gpus", "whole_node", "workers_per_node", "max_idletime"})
-_SERVERS = {
-    "hpcb_block": "the pool's block request is hpc-bridge's own (it makes the pool's user endpoint its own): never "
-                  "the caller's",
-    "min_blocks": "a campaign's pool holds no block: it is sent min_blocks 0 on every facility",
-    "hpcb_pool": "the pool's own token is hpc-bridge's (it makes the pool's user endpoint its own): never the caller's",
-    "init_blocks": "a pool starts with no block (init_blocks 0): its first block starts with its first row",
-    "drain_period": "hpc-bridge sets drain_period itself, from walltime and task_walltime_s",
-    "max_workers_per_node": "use workers_per_node",
-}
 
 
 class PoolStateError(ValueError):
@@ -217,7 +206,7 @@ def parse_pool(raw: Any) -> PoolSpec:
         raise PoolRefusal("pool is required: {max_blocks, walltime, task_walltime_s, …}")
     for k in raw:
         if k not in _KEYS:
-            why = _SERVERS.get(str(k), "a key a campaign's pool does not take")
+            why = pool_terms.OWN_KEYS.get(str(k), "a key a campaign's pool does not take")
             raise PoolRefusal(f"pool key {k!r}: {why}. A pool takes {', '.join(sorted(_KEYS))}")
     mb = raw.get("max_blocks")
     if mb is None:
@@ -590,9 +579,9 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                                   + f"This campaign needs the user's yes to a budget envelope first — nothing was "
                                   f"opened or started. The pool: {plan.terms.basis} = at most "
                                   f"{sched_channel.fig_up(plan.terms.worst_case)} {plan.unit}"
-                                  f"{cost_words(plan.terms, plan.unit)}; init_blocks 0 (no block starts "
-                                  f"before a row is admitted), min_blocks 0, up to {spec.max_blocks} block(s) of "
-                                  f"{spec.walltime}; {plan.life}. It would send {_shown(plan.shown)}, "
+                                  f"{cost_words(plan.terms, plan.unit)}; {pool_terms.NO_BLOCK_YET}, up to "
+                                  f"{spec.max_blocks} block(s) of {spec.walltime}; {plan.life}. It would send "
+                                  f"{_shown(plan.shown)}, "
                                   f"and {plan.own} on the yes. The envelope: a cap of "
                                   f"{sched_channel.fig_up(p.cap)} {plan.unit}, deadline {p.info.deadline}, site "
                                   f"backstop {req.site_backstop or 'none'}.{p.note} "
@@ -636,8 +625,7 @@ async def _open_in(app: AppCtx, b: PoolBackend, e: dict[str, Any], plan: PoolPla
     pool's scheduler can be read, only once what else the user runs has been read into it (`governance.first_reading`),
     and once the backend has made the pool ready (`prepare`); either not done just now answers `busy`, the yes kept on
     the open envelope — then record the campaign with its own block request and build its pool's runner. No task is
-    sent: init_blocks 0."""
-    led = _led(app)
+    sent, so no block starts."""
     if b.proves_end:   # else nothing reads its scheduler (no channel): its envelope said so
         try:
             e, wait, _read = await governance.first_reading(app, e, call="open_campaign", done="opened")
@@ -652,13 +640,9 @@ async def _open_in(app: AppCtx, b: PoolBackend, e: dict[str, Any], plan: PoolPla
         return _refused("envelope_unit",
                         f"Refused: the campaign: {why}. Nothing was opened.{governance.close_words(e)}",
                         terms=plan.terms, envelope=governance.envelope_info(app, e))
-    used = {int(c["token"]) for c in led.campaigns()}
-    rt = app.shapes.get("compute")
-    if rt is not None and block_number(rt.user_endpoint_config.get("hpcb_block")) is not None:
-        used.add(int(rt.user_endpoint_config["hpcb_block"]))
     cid = "camp-" + secrets.token_hex(6)
     try:
-        ready = await b.prepare(app, plan, cid, frozenset(used))
+        ready = await b.prepare(app, plan, cid, pool_terms.taken(app))
     except PoolRefusal as exc:
         return _plan_refused(exc)
     except PoolBusy as exc:
@@ -1455,11 +1439,10 @@ def _short_words(app: AppCtx, camp: dict[str, Any], bid: str | None = None) -> s
     saw at its start (`nproc`) against its share of the terms' CPUs, ⌊CPUs ÷ its block's workers⌋ — a template that
     pins each worker to its own CPUs (Polaris's cpu_affinity) gives a row only its share, which is no shortfall. Read
     as one aggregate per call (`Ledger.nproc_by_block`), never the rows. A block is named only while it may still run —
-    a row of it started less than the pool's walltime ago, as `_held_until` counts a healthy block; one with no start
-    on record is named — so a block that has ended stops being named (review round 2). Not named: workers sharing a
-    step bound below its --cpus-per-task (a launcher override), each of which sees more than its share. The Anvil field
-    report of 2026-12-09: terms of 128 workers and 128 cores, a block of 1 worker on 1 CPU, nothing said while two
-    blocks billed."""
+    a row of it started less than the pool's walltime ago; one with no start on record is named — so a block that has
+    ended stops being named (review round 2). Not named: workers sharing a step bound below its --cpus-per-task (a
+    launcher override), each of which sees more than its share. The Anvil field report of 2026-12-09: terms of 128
+    workers and 128 cores, a block of 1 worker on 1 CPU, nothing said while two blocks billed."""
     t = terms_of(camp)
     if t is None:
         return ""
@@ -1563,9 +1546,9 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
     if camp["state"] == "aborting":
         camp, lst, ended = await _abort_step(app, camp, pool)
     elif mode == "abort" and camp["state"] == "closed" and can and not pool.proves_end:
-        # its last row's return closed it past its deadline, and a block of it may still be up, idle until the facility
-        # releases it (the Anvil live check, 2026-12-14): its steward is the one channel that ends it, as an open
-        # campaign's abort would, under the same drained rule (`MepPool.end`); the campaign stays closed
+        # its last row's return closed it past its deadline, and a block of it may still be up, idle until it is
+        # released (the Anvil live check, 2026-12-14): the pool ends it as an open campaign's abort would, under the
+        # same rule (its backend's `end`); the campaign stays closed
         ended = await pool.end(app, camp)
         lst = await pool.listing(app, camp)
     else:
