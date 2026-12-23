@@ -3193,7 +3193,8 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
         out.append((float(e["created_at"]), LedgerEntry(
             id=e["id"], kind="envelope", facility=e.get("facility"), state=str(e["state"]), active=active,
             created_at=_iso(float(e["created_at"])) or "", spent=spent, committed=committed, cap=float(e["cap"]),
-            unit=e.get("unit"), stale="; ".join(why) or None)))
+            unit=e.get("unit"), stale="; ".join(why) or None,
+            command=_preview("budget for a session's compute blocks only") if is_block_budget(e) else None)))
     for cp in led.campaigns():
         cc = led.campaign_counts(cp["id"])
         held_c = sum(cc.get(k, 0) for k in HOLDING)

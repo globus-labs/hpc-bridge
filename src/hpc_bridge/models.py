@@ -914,7 +914,8 @@ class EndpointStatus(_OmitsNullReason):
     #     job (`block_job_id`), the latest it can bill until, and the user's own cancel command
     #     (`spend_stopped` False while a block is presumed up or a check of ours is queued).
     #   - hpc-bridge's ledger is there but could not be read (a teardown too): which work is ours is not known, so
-    #     nothing more was released. Call again.
+    #     nothing more was released. The notice says whether another process holds it (call again soon) or it cannot
+    #     be read (the user is told).
     # Never claim "down" while spend may continue — an agent that reads "down" walks away while the
     # block may still burn (issues #24, #178).
     # tearing_down: teardown_endpoint started the login-node ops (gce stop + delete over SSH) and they outlived
@@ -1097,8 +1098,10 @@ class LedgerEntry(BaseModel):
     """One record of the ledger, as status() with no id lists it — read from the ledger alone (nothing is ticked or
     collected). `counts`: a batch's rows (done, failed, cancelled, in_flight), a job's array tasks by state, a swarm's
     nodes by state (starting, free, assigned, draining, lost, ended). An envelope's `spent` / `committed` / `cap` are
-    its meter's last reading. `stale`: why an ACTIVE record looks abandoned (its server gone, its block's config
-    retired, its last reading old) — status(id) or cancel(id) acts on it."""
+    its meter's last reading. `command`: a record's command or what it is made of, in a few words; an envelope has one
+    when it is the budget of a session's compute blocks, and none when jobs and campaigns run in it. `stale`: why an
+    ACTIVE record looks abandoned (its server gone, its block's config retired, its last reading old) — status(id) or
+    cancel(id) acts on it."""
 
     id: str
     kind: Literal["batch", "job", "envelope", "campaign", "swarm"]

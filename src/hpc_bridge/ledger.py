@@ -185,12 +185,18 @@ def unit_clash(envs: Iterable[dict[str, Any]], *, accounts: Iterable[str], unit:
     return None
 
 
-def _cap_not_finite(envelope_id: str) -> str:
+def close_step(e: Mapping[str, Any]) -> str:
+    """The call that closes envelope `e`, and what becomes of what it holds. `cancel` refuses a compute block's budget:
+    the stop that releases its block closes it."""
+    return ("stop_endpoint, which releases the compute block it counts" if e.get("opened_for") == "block" else
+            f"cancel('{e['id']}', 'drain'): what it holds runs on")
+
+
+def _cap_not_finite(e: Mapping[str, Any]) -> str:
     """Why an envelope whose stored cap is not a finite number admits nothing and is not taken over at it: on main a
     yes raising an open envelope's cap to inf stored it, and it then admitted every job (review round 1 of 2816d9c)."""
-    return (f"envelope {envelope_id}'s cap is not a finite number (an earlier version could store one), so it admits "
-            f"nothing: close it with cancel('{envelope_id}', 'drain') — what it holds runs on — and approve a new "
-            "envelope")
+    return (f"envelope {e['id']}'s cap is not a finite number (an earlier version could store one), so it admits "
+            f"nothing: close it — {close_step(e)} — and approve a new envelope")
 
 
 def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Iterable[str], cap: float, unit: str,
@@ -267,16 +273,17 @@ def ceiling_share(c: sqlite3.Connection, e: dict[str, Any]) -> float:
     """What an envelope not yet closed counts against HPC_BRIDGE_ENVELOPE_MAX: its cap — or what it holds, when more (a
     hand submit's jobs are reserved past the cap, and one with no time limit bills on past a drain's deadline). A
     `draining` one counts what it holds alone: it admits nothing more and never reopens, so what is left of its cap is
-    never spent (G2, the user's decision of 2026-12-22). So does a compute block's budget (`opened_for`): the room left
-    in it is no one's to spend without another yes, and `reserve_job` checks the ceiling at every one. A stored cap that
-    is not a finite number fails closed in any state (inf). What it holds is read from its jobs on `c`
-    (`envelope_hold`), never the spent / committed columns only a tick writes: a hand submit's adoption reserves after
-    its tick (review 2026-12, round 1)."""
+    never spent (G2, the user's decision of 2026-12-22); and so does one past its deadline that no tick has drained yet,
+    for the same reason. So does a compute block's budget (`opened_for`): the room left in it is no one's to spend
+    without another yes, and `reserve_job` checks the ceiling at every one. A stored cap that is not a finite number
+    fails closed in any state (inf). What it holds is read from its jobs on `c` (`envelope_hold`), never the spent /
+    committed columns only a tick writes: a hand submit's adoption reserves after its tick (review 2026-12, round 1)."""
     cap = float(e["cap"])
     if not math.isfinite(cap):
         return math.inf
     held = envelope_hold(c, e["id"])[0]
-    return held if e["state"] == "draining" or e["opened_for"] == "block" else max(cap, held)
+    admits = e["state"] != "draining" and float(e["deadline"]) > time.time()
+    return max(cap, held) if admits and e["opened_for"] != "block" else held
 
 
 def envelope_hold(c: sqlite3.Connection, envelope_id: str) -> tuple[float, int]:
@@ -1871,9 +1878,9 @@ class Ledger:
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             if cap is None:   # taken over at its own cap: never at one that is not a finite number
-                r = c.execute("select cap from envelope where id = ?", (envelope_id,)).fetchone()
-                if r is not None and not math.isfinite(float(r[0])):
-                    raise EnvelopeClosed(_cap_not_finite(envelope_id))
+                r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
+                if r is not None and not math.isfinite(float(r["cap"])):
+                    raise EnvelopeClosed(_cap_not_finite(dict(r)))
             if cap is not None:
                 r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
                 if r is not None:
@@ -1945,7 +1952,7 @@ class Ledger:
                 if float(e["deadline"]) <= at:
                     raise EnvelopeClosed(f"envelope {envelope_id} is past its deadline")
                 if not math.isfinite(float(e["cap"])):   # main's cap-raise yes could store inf: it bounds nothing
-                    raise EnvelopeClosed(_cap_not_finite(envelope_id))
+                    raise EnvelopeClosed(_cap_not_finite(e))
             accounts = json.loads(e.get("accounts") or "[]")
             partitions = json.loads(e.get("partitions") or "[]")
             if accounts and (account or "") not in accounts and not ignore_owner:
@@ -2999,12 +3006,12 @@ class Ledger:
 
 
 def _busy(exc: BaseException) -> LedgerBusy | None:
-    """The `LedgerBusy` for a wait for the write lock given up — SQLITE_BUSY, any of its extended codes ("database is
-    locked") — else None: every other error goes on as it is."""
+    """The `LedgerBusy` for a wait for the ledger's lock given up — SQLITE_BUSY, any of its extended codes ("database is
+    locked"), in a transaction or a read (`live_work.read`) — else None: every other error goes on as it is."""
     if not (isinstance(exc, sqlite3.OperationalError)
             and (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF == sqlite3.SQLITE_BUSY):
         return None
-    return LedgerBusy(f"hpc-bridge's ledger is busy: another hpc-bridge process was writing to it, and this write "
+    return LedgerBusy(f"hpc-bridge's ledger is busy: another hpc-bridge process was writing to it, and this step "
                       f"gave up after waiting up to {BUSY_TIMEOUT_MS / 1000:g} s ({exc}). Nothing of this step was "
                       "written; call it again.")
 

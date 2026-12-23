@@ -27,17 +27,22 @@ def _failed_release_notice(failure: str, *, queued: bool) -> str:
             "endpoint stays online for reuse.")
 
 
-def _ledger_unread_notice(app: AppCtx, op: Literal["stop", "teardown"], exc: BaseException) -> str:
+def _ledger_unread_notice(app: AppCtx, op: Literal["stop", "teardown"], exc: BaseException, *, busy: bool,
+                          job: str | None) -> str:
     """A stop or a teardown that could not read hpc-bridge's ledger. The ledger says which jobs, campaigns and swarms
     are ours and still live: without it a release could end one the user was never asked about, so it goes no
-    further."""
+    further. `busy`: another process holds it, and the same call soon works; else calling again does not help and the
+    user is told at once. `job`: the compute block's scheduler job, where this process knows it."""
     cancel, _check, by_user = _scheduler_cmds(facility_meta(app).scheduler)
+    why = ("could not be read: another hpc-bridge process holds it" if busy else
+           f"could not be opened or read ({type(exc).__name__}: {str(exc).rstrip('.')})")
+    then = (f"Call {op}_endpoint again in a few seconds. If it is still held after a few tries, tell the user:" if busy
+            else f"Tell the user now: {op}_endpoint can end nothing until the ledger can be read again. Meanwhile")
     return (f"The {op} is not done: hpc-bridge's ledger, its own record of the jobs, campaigns and swarms it started, "
-            f"could not be read ({type(exc).__name__}: {str(exc).rstrip('.')}). Without it the {op} cannot tell whose "
-            "work it would end, so it went no further, and spend is NOT confirmed stopped: what was up can still bill. "
-            f"Call {op}_endpoint again. If the ledger still cannot be read, tell the user: they can see what is "
-            f"running with `{by_user.format(user='$USER')}` and end hpc-bridge's jobs with "
-            f"`{cancel.format(job='<job>')}`.")
+            f"{why}. Without it the {op} cannot tell whose work it would end, so it went no further, and spend is NOT "
+            f"confirmed stopped: what was up can still bill. {then} they can see what is running with "
+            f"`{by_user.format(user='$USER')}` and end {'the compute block' if job else 'a job of hpc-bridge'} with "
+            f"`{cancel.format(job=job or '<job>')}`.")
 
 
 def _still_starting_notice(op: Literal["stop", "teardown"]) -> str:
