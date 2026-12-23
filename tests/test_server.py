@@ -1174,19 +1174,19 @@ async def test_an_offline_stop_with_our_record_unreadable_is_not_down(monkeypatc
 
 async def test_an_offline_stop_with_a_batch_submit_of_unknown_fate_is_not_down(monkeypatch):
     # …and a batch submit of unknown fate, which the service may have queued: never `down` while one holds a stop
-    # (batch.unknown_note), the confirmed release's rule, now on the offline endpoint too.
-    from hpc_bridge import batch
+    # (live_work.unknown_note), the confirmed release's rule, now on the offline endpoint too.
+    from hpc_bridge import live_work
     from hpc_bridge.server import _stop_endpoint
 
     app = _restarted_app(monkeypatch, "fake-eid", None)
-    monkeypatch.setattr(batch, "unknown_note", lambda _app: "batch-1 has 3 submit(s) of unknown fate (row(s) 0, 1, 2)")
+    monkeypatch.setattr(live_work, "unknown_note", lambda _app: "batch-1 has 3 submit(s) of unknown fate (row(s) 0, 1, 2)")
     app.facility.manager_up = False
     _scripted_login(monkeypatch, releases=[None] * 3)
     st = await _stop_endpoint(app)
     assert st.status == "draining" and st.spend_stopped is None, st   # may have queued: unknown, not false
     assert "reads OFFLINE" in (st.notice or "") and "batch-1 has 3 submit(s) of unknown fate" in (st.notice or "")
     assert "nothing starts a block for them" in (st.notice or "") and "for it," not in (st.notice or ""), st.notice
-    monkeypatch.setattr(batch, "unknown_note", lambda _app: None)      # nothing of ours queued: `down`, as before
+    monkeypatch.setattr(live_work, "unknown_note", lambda _app: None)      # nothing of ours queued: `down`, as before
     _scripted_login(monkeypatch, releases=[None] * 3)
     st = await _stop_endpoint(app)
     assert st.status == "down" and "ORPHANED" in (st.notice or "") and st.spend_stopped is not False, st

@@ -10,6 +10,10 @@ their own record, not by their reservation: the record also says what of theirs 
 does not know is a job's: asked about, never passed over. The ledger is only read, for any session and any facility;
 each caller narrows it to what its answer is about (`LiveWork.campaigns_on`, `swarm_sched.for_stop`,
 `sched_jobs.billing_jobs`, which has the meter read this facility's jobs first).
+
+A batch has no reservation: it rides the session's compute block, and may hold it against a stop. What of the batches
+does is said here too, from `app.batches` and the ledger: `in_flight_note` (rows out), `unknown_note` (submits of
+unknown fate) and `at_work` (their ids, for an answer to show).
 """
 from __future__ import annotations
 
@@ -19,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import ledger_session
-from .context import AppCtx
+from .context import AppCtx, facility_caps
 from .ledger import JOB_LIVE, LedgerError, _busy
 
 Row = dict[str, Any]
@@ -29,6 +33,10 @@ KINDS: Mapping[str, str] = {"submit_job": "jobs", "adopt": "jobs", "campaign": "
                             "pool_block": "blocks"}
 _CAMPAIGN_LIVE = ("open", "paused", "aborting")
 _SWARM_LIVE = ("open", "closing")
+# A batch's states that may still have rows out on a block (a stop, the unknown-submit note and the status of a batch
+# that runs elsewhere read these): `needs_sizing` too — a batch paused for its size (a pilot's proposal, a kill at a
+# default memory) lets the rows it had out run on (review F3: a stop by a later server released the block under them).
+ACTIVE_STATES = ("admitting", "needs_confirmation", "needs_sizing", "cancelled")
 
 
 @dataclass(frozen=True)
@@ -74,3 +82,79 @@ def seen(app: AppCtx) -> LiveWork:
         return read(app)
     except LedgerError:
         return LiveWork()
+
+
+# ---- the batches on the compute block --------------------------------------------------------------------------------
+
+def in_flight_note(app: AppCtx, *, then: str = "call stop_endpoint again", paused: bool = True) -> str | None:
+    """What of the batches this process runs holds the compute block, and how to end it — for stop_endpoint's busy
+    refusal, and a block switch's (`then`: what to do once they are done; `paused`: whether the caller paused their
+    admission, as a stop does). None when nothing does. The ledger's batches on this endpoint count too, not only this
+    process's: tasks a killed server sent run on (status(id) collects them here), and releasing the block under them
+    would have the endpoint relaunch one for them."""
+    parts = []
+    for bid in _ledger_batch_ids(app):
+        run = app.batches.get(bid)
+        try:
+            c = ledger_session.ledger_of(app).counts(bid)
+        except LedgerError:
+            continue
+        out = c.get("in_flight", 0)   # the ledger's: a presumed-lost row keeps its future, never the stop
+        if out:
+            mine = "" if run is not None else " (sent by an earlier hpc-bridge server: status first collects them here)"
+            held = (f" (admission is now paused; {c.get('backlog', 0)} row(s) wait in its backlog)" if paused else
+                    f" ({c.get('backlog', 0)} row(s) wait in its backlog)")
+            parts.append(f"{bid} has {out} task(s) in flight on the block{mine}{held} — end them with "
+                         f"cancel('{bid}', 'abort'), or wait for them (status('{bid}', wait_s=60)) and then {then}")
+    return "; ".join(parts) or None
+
+
+def at_work(app: AppCtx) -> list[str]:
+    """The batches on this facility's block that admit rows or have some out, for an answer to show: none where the
+    ledger will not open now."""
+    if (led := ledger_session.ledger_if_it_opens(app)) is None:
+        return []
+    out = []
+    for bid in _ledger_batch_ids(app):
+        try:
+            if led.batch(bid)["state"] == "admitting" or led.counts(bid).get("in_flight", 0):
+                out.append(bid)
+        except LedgerError:
+            continue
+    return out
+
+
+def _ledger_batch_ids(app: AppCtx) -> list[str]:
+    ids = list(app.batches)
+    if app.state.endpoint_id is not None:
+        try:
+            ids += [b["id"] for b in ledger_session.ledger_of(app).batches(endpoint_id=app.state.endpoint_id,
+                                                                           states=ACTIVE_STATES)
+                    if b["id"] not in app.batches and not b.get("campaign_id")]   # a campaign's: its own stop
+        except LedgerError:
+            pass
+    return ids
+
+
+def unknown_note(app: AppCtx) -> str | None:
+    """The batches with a submit of unknown fate: its POST may have reached the service — in a task group the client
+    never learnt — so the task may be queued, and the endpoint can start a block to run it. A row holds the stop from
+    its failure until evidence says where the task could run (`batch._unknown_evidence`: on SSH, its config retired and
+    its user endpoint gone with nothing queued) or its copy's result came back; absence from the groups we know is no
+    evidence. A stop is never `down` while one holds it — this names them. None when there is none."""
+    parts = []
+    ssh = facility_caps(app).can_meter_scheduler
+    for bid in _ledger_batch_ids(app):
+        try:
+            rows = ledger_session.ledger_of(app).unknown_holding(bid)
+        except LedgerError:
+            continue
+        if rows:
+            idx = ", ".join(str(r["idx"]) for r in rows[:10]) + ("…" if len(rows) > 10 else "")
+            parts.append(
+                f"{bid} has {len(rows)} submit(s) of unknown fate (row(s) {idx}): the service may have queued them, "
+                "and the endpoint can start a block to run them. " + (
+                    f"Once this block's config is retired (stop_endpoint does that) and its user endpoint has exited "
+                    f"with nothing queued, they can no longer run: status('{bid}', wait_s=60) looks"
+                    if ssh else "On a facility endpoint nothing here can tell when they can no longer run"))
+    return "; ".join(parts) or None

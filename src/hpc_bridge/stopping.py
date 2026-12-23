@@ -149,7 +149,7 @@ def _mep_stop_answer(app: AppCtx, eid: str | None, current: LeftBlock | None, lo
     """`_stop_mep`'s answer (`draining`, final): what is left billing, and — `ended` — the jobs a steward's `end()` was
     accepted for. Callers hold app.lock."""
     out = _left_blocks_status(app, eid, current, lost, op="stop", ended=ended)
-    if (unknown_batch := batch.unknown_note(app)) is not None:  # a batch submit the service may have queued
+    if (unknown_batch := live_work.unknown_note(app)) is not None:  # a batch submit the service may have queued
         out.notice = f"{out.notice or ''} Also: {unknown_batch}.".strip()
     return out
 
@@ -163,7 +163,7 @@ def _facility_drained(app: AppCtx, eid: str, current: LeftBlock | None, lost: st
     replacement block within a minute (A4). Callers hold app.lock."""
     if current is None or current.kind != "block" or current.check_queued or current.held or lost:
         return False
-    if batch.unknown_note(app) is not None:
+    if live_work.unknown_note(app) is not None:
         return False
     if any(b.kind != "block" or b.check_queued or b.held for b in warmth._prune_left(app) if b.endpoint_id == eid):
         return False
@@ -943,7 +943,7 @@ def _drained(app: AppCtx, checks: list[SentCheck], problem: str | None) -> bool:
     every task of ours there known resolved (its own future, or a lookup of this session), the record of them trusted,
     no batch submit of unknown fate. (Our own work on the block refused the stop before this.) The drain a steward's
     `end()` waits for: a queued task makes a replacement block within a minute (A4)."""
-    return (problem is None and batch.unknown_note(app) is None
+    return (problem is None and live_work.unknown_note(app) is None
             and all(warmth._locally_resolved(c) or warmth._check_key(c) in app.resolved_checks for c in checks))
 
 
@@ -1089,7 +1089,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
             if st == "lost" and (ev := evidence.get(warmth._check_key(c))) is not None]
     if confirmed and not pending and store_problem:  # fail closed: a task we cannot see may still be queued
         return _draining(app, eid, _unconfirmed_notice("record_unread", detail=detail, problem=store_problem))
-    if confirmed and not pending and (unknown_batch := batch.unknown_note(app)) is not None:
+    if confirmed and not pending and (unknown_batch := live_work.unknown_note(app)) is not None:
         # a batch submit of unknown fate may be queued at the service: the endpoint can start a block for it
         return _draining(app, eid, _unconfirmed_notice("batch_unknown", detail=detail, batch=unknown_batch))
     if confirmed and not pending:
@@ -1497,12 +1497,13 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
 
     So `down` only as a confirmed release's is: no task of ours `pending` (not known resolved; `unknown`: one's state
     could not be read), the record of them trusted (`store_problem`) and no batch submit of unknown fate
-    (`batch.unknown_note`). Otherwise `draining` (`offline_queued`): what may still start a block, that nothing starts
-    one while the endpoint is offline and a restart of it (connect_facility) is what would, that teardown_endpoint ends
-    it now (over SSH), and how the user finds such a block and ends it by its job id once the endpoint is back. `job`:
-    the bound block's scheduler job, read before the release dropped its shape — named once, with the user's own check
-    and cancel of it, as `_offline_with_commands` names it. `spend_stopped` false while a task of ours is pending there
-    (its state unread included: the side that errs high), else None (the record or a batch submit leaves it unknown).
+    (`live_work.unknown_note`). Otherwise `draining` (`offline_queued`): what may still start a block, that nothing
+    starts one while the endpoint is offline and a restart of it (connect_facility) is what would, that
+    teardown_endpoint ends it now (over SSH), and how the user finds such a block and ends it by its job id once the
+    endpoint is back. `job`: the bound block's scheduler job, read before the release dropped its shape — named once,
+    with the user's own check and cancel of it, as `_offline_with_commands` names it. `spend_stopped` false while a
+    task of ours is pending there (its state unread included: the side that errs high), else None (the record or a
+    batch submit leaves it unknown).
     Follow-ups 2026-12-06: it answered `down` with a check of ours queued on the offline endpoint."""
     queued: list[str] = []
     plural = False
@@ -1515,7 +1516,7 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
     if store_problem:
         queued.append(f"hpc-bridge's record of the checks it sent to this endpoint cannot be trusted — {store_problem} "
                       "— so a check of an earlier session may still be queued there")
-    if (unknown_batch := batch.unknown_note(app)) is not None:
+    if (unknown_batch := live_work.unknown_note(app)) is not None:
         queued.append(unknown_batch)
     rows_only = len(queued) == 1 and bool(pending) and all(c.what == "row" for c in pending)
     if not queued:
@@ -2147,7 +2148,7 @@ async def _teardown_steward_end(app: AppCtx, eid: str) -> None:
         disk = await warmth._read_checks(eid, 5.0)
         async with app.lock:
             rt = app.shapes.get(DEFAULT_SHAPE)
-            drained = (warmth._unresolved_count(app, eid, disk) == 0 and batch.in_flight_note(app) is None
+            drained = (warmth._unresolved_count(app, eid, disk) == 0 and live_work.in_flight_note(app) is None
                        and calls._block_work(app, then="teardown_endpoint") is None
                        and _drained(app, warmth._current_checks(app, rt), None))
         if drained:

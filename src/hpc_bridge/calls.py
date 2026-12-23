@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal, ParamSpec, TypeVar
 
 from . import (
-    batch,
+    live_work,
     login_gate,
     sched_channel,
     swarm,
@@ -232,7 +232,7 @@ def _busy_block_refusal(app: AppCtx, eid: str, *, op: Literal["stop", "detach"] 
     shape would lose the result and leave the block billing behind a 'down'/'draining'. Callers hold app.lock, so a
     dispatch holding it (provisioning, its canary) has been counted before the look. None = nothing holds the block."""
     rt = app.shapes.get(DEFAULT_SHAPE)
-    if (held := batch.in_flight_note(app)) is not None:
+    if (held := live_work.in_flight_note(app)) is not None:
         return EndpointStatus(
             status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
             block_job_id=rt.block.job if rt is not None else None, spend_stopped=False,

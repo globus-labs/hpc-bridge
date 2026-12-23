@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import time
 
-from . import batch, calls, earlier, live_work, warmth
+from . import calls, earlier, live_work, warmth
 from .context import DEFAULT_SHAPE, AppCtx, facility_key
 from .models import Elsewhere, EndpointStatus
 
@@ -29,7 +29,7 @@ def _may_start_one(app: AppCtx, eid: str | None) -> bool:
     """Whether endpoint `eid` may still hold a task of ours it would start a block for, after a stop that could not say
     `down`: a check or a command not known to have ended, or a batch row the service may have queued."""
     return eid is not None and (warmth._unresolved_count(app, eid, ([], None)) > 0
-                                or batch.unknown_note(app) is not None)
+                                or live_work.unknown_note(app) is not None)
 
 
 def _held(app: AppCtx, work: live_work.LiveWork) -> Elsewhere | None:
@@ -56,7 +56,7 @@ def _held(app: AppCtx, work: live_work.LiveWork) -> Elsewhere | None:
         state = "provisioning"
     commands = len(warmth._live_task_handles(app, DEFAULT_SHAPE))
     commands += sum(r.inflight for r in ([rt] if rt is not None else []) + warmth._released_waiting(app))
-    batches = batch.at_work(app)
+    batches = live_work.at_work(app)
     campaigns = [str(c["id"]) for c in work.campaigns_on(eid)]
     before = earlier.left_here(app)
     swarms = [str(r["id"]) for r in work.swarms_on(eid)]

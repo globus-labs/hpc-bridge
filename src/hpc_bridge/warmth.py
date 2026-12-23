@@ -37,7 +37,7 @@ from typing import Any, Literal, TypeGuard
 
 from globus_compute_sdk.errors import SerdeError, TaskExecutionFailed
 
-from . import dispatch, display, earlier, envs, resources, session_shell
+from . import dispatch, display, earlier, envs, live_work, resources, session_shell
 from .config import (
     CANARY_TTL_S,
     SYNC_WAIT_S,
@@ -2662,13 +2662,12 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
 
 def _batch_rows_refusal(app: AppCtx, shape: str, what: str) -> str | None:
     """A block switch (`what`: the change, said) refused while batch rows are in flight on the compute block, naming
-    them and how to end them, as stop_endpoint is (batch.in_flight_note): the run_shell task handles do not count them,
-    and on SSH the old block idles out only after them — two blocks billing (review R2-H). None: nothing holds it."""
+    them and how to end them, as stop_endpoint is (live_work.in_flight_note): the run_shell task handles do not count
+    them, and on SSH the old block idles out only after them — two blocks billing (review R2-H). None: nothing holds
+    it."""
     if shape != "compute":
         return None
-    from . import batch  # batch imports this module
-
-    held = batch.in_flight_note(app, then="ask for the new block again", paused=False)
+    held = live_work.in_flight_note(app, then="ask for the new block again", paused=False)
     return None if held is None else f"can't change {what}: {held}."
 
 def _apply_partition(app: AppCtx, shape: str, rt: ShapeRuntime, partition: str | None) -> str | None:

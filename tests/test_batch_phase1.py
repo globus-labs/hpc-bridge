@@ -1206,7 +1206,7 @@ async def test_a_stop_with_an_unknown_submit_is_draining_and_names_it(monkeypatc
     """S3. A submit error leaves the row submit_unknown: the POST may have reached the service (S4), so the task may be
     queued, and the endpoint can start a block for it. The stop is never `down` while one exists: `draining`, naming
     the batch and what settles it."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import batch, live_work, server
     from hpc_bridge.models import ShellOutcome
 
     app, _rt, runner = await _batch_app(workers=3)
@@ -1214,7 +1214,7 @@ async def test_a_stop_with_an_unknown_submit_is_draining_and_names_it(monkeypatc
     out = await _start(app, n=1)
     await batch.tick(app, out.batch_id)
     assert app.ledger.counts(out.batch_id)["submit_unknown"] == 1
-    note = batch.unknown_note(app)
+    note = live_work.unknown_note(app)
     assert note is not None and out.batch_id in note
 
     async def fake_run_shell(a, command, session_id="default", shape="compute", **_kw):
@@ -1240,7 +1240,7 @@ async def test_a_non_idempotent_unknown_submit_is_never_resent_nor_called_lost_o
     """S3, as corrected in review round 2: the groups the client learnt listing no task for a failed submit is NO
     evidence (its POST may have minted a group of its own). The row stays submit_unknown, is never sent again, and
     keeps holding the stop."""
-    from hpc_bridge import batch
+    from hpc_bridge import batch, live_work
 
     clock = [1000.0]
     monkeypatch.setattr(batch, "_now", lambda: clock[0])
@@ -1255,7 +1255,7 @@ async def test_a_non_idempotent_unknown_submit_is_never_resent_nor_called_lost_o
     t = app.ledger.task(out.batch_id, 0)
     assert t["state"] == "submit_unknown" and t["unheld"] is None, t
     assert _sends(runner.commands, 0) == 1
-    assert batch.unknown_note(app) is not None
+    assert live_work.unknown_note(app) is not None
 
 
 async def test_reap_release_never_cancels_the_new_confirmed_block_on_the_same_user_endpoint(monkeypatch):
@@ -1732,7 +1732,7 @@ def test_braces_that_are_no_placeholder_are_left_as_written():
 async def test_mep_restart_presumption_still_runs_so_stop_is_not_refused_forever(monkeypatch):
     """L4. After a restart on a MEP, the presumption counts from the ledger's record that a block was seen (this process
     never saw one): the rows in flight are presumed lost in time, and a stop is no longer refused for good."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import batch, live_work, server
 
     clock = [1000.0]
     monkeypatch.setattr(batch, "_now", lambda: clock[0])
@@ -1745,7 +1745,7 @@ async def test_mep_restart_presumption_still_runs_so_stop_is_not_refused_forever
     for _ in range(3):
         clock[0] += 60
         await batch.tick(app2, out.batch_id)
-    assert batch.in_flight_note(app2) is None, app2.ledger.counts(out.batch_id)
+    assert live_work.in_flight_note(app2) is None, app2.ledger.counts(out.batch_id)
 
 
 class _NoIdYet(_BatchRunner):
@@ -1765,7 +1765,7 @@ class _NoIdYet(_BatchRunner):
 async def test_ssh_restart_before_the_first_answer_does_not_wedge_rows_in_flight(monkeypatch):
     """L4. The server died before the service's first answer: no task id, no task group. Those rows still have a path —
     presumed lost once task_walltime_s + the grace have passed since a block was seen."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import batch, live_work, server
 
     cmds: list[str] = []
     _login_through(monkeypatch, _login_fake(cmds, sacct="RUNNING"))
@@ -1779,7 +1779,7 @@ async def test_ssh_restart_before_the_first_answer_does_not_wedge_rows_in_flight
     for _ in range(4):
         clock[0] += 3600
         await server._status(app2, out.batch_id)                        # as the stop's refusal says: status collects
-    assert batch.in_flight_note(app2) is None, app2.ledger.counts(out.batch_id)
+    assert live_work.in_flight_note(app2) is None, app2.ledger.counts(out.batch_id)
     assert app2.ledger.counts(out.batch_id)["presumed_lost"] == 2 and app2.ledger.batch(out.batch_id)["state"] == \
         "cancelled"
 
@@ -2107,7 +2107,7 @@ class _MintsOnFirstPost(_BatchRunner):
 async def test_an_unknown_submit_queued_in_the_group_its_own_post_minted_is_not_settled_lost(monkeypatch):
     """2, the reviewer's: the groups the client learnt cannot list a task its failed POST queued in a group of its own,
     so absence is no evidence: the row stays submit_unknown and keeps holding the stop."""
-    from hpc_bridge import batch
+    from hpc_bridge import batch, live_work
 
     clock = [1000.0]
     monkeypatch.setattr(batch, "_now", lambda: clock[0])
@@ -2123,7 +2123,7 @@ async def test_an_unknown_submit_queued_in_the_group_its_own_post_minted_is_not_
         await batch.tick(app, out.batch_id)
     t = app.ledger.task(out.batch_id, 0)
     assert t["state"] == "submit_unknown", f"settled {t['state']} while its task is queued at the service"
-    assert batch.unknown_note(app) is not None, "a stop can now answer down while that task may start a block"
+    assert live_work.unknown_note(app) is not None, "a stop can now answer down while that task may start a block"
 
 
 async def _ssh_unknown_after_a_stop(monkeypatch, *, ps: str = "0 0", queued: str = "0"):
@@ -2161,7 +2161,7 @@ async def test_an_ssh_unknown_submit_stops_holding_once_its_user_endpoint_is_gon
     """2. On SSH the evidence that ends the stop's `draining`: the config the submit went out with is retired, and the
     user endpoint it targets has exited with no pilot queued (two looks). The row stays submit_unknown in the ledger,
     with that evidence; it no longer holds the stop. Counted from the failure."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import batch, live_work, server
 
     app, out, clock, cmds = await _ssh_unknown_after_a_stop(monkeypatch)
     await batch.tick(app, out.batch_id)
@@ -2171,18 +2171,18 @@ async def test_an_ssh_unknown_submit_stops_holding_once_its_user_endpoint_is_gon
     assert any("HPCB_UEPX" in c and "-j 101" in c for c in cmds)
     t = app.ledger.task(out.batch_id, 0)
     assert t["state"] == "submit_unknown" and "has exited" in (t["unheld"] or ""), t
-    assert batch.unknown_note(app) is None
+    assert live_work.unknown_note(app) is None
     st = await server._stop_endpoint(app)
     assert st.status == "down", st
 
 
 async def test_an_ssh_unknown_submit_whose_user_endpoint_still_runs_keeps_holding(monkeypatch):
-    from hpc_bridge import batch
+    from hpc_bridge import batch, live_work
 
     app, out, clock, _cmds = await _ssh_unknown_after_a_stop(monkeypatch, ps="1 1")
     clock[0] += batch.UNKNOWN_SETTLE_S + 1
     await batch.tick(app, out.batch_id)
-    assert app.ledger.task(out.batch_id, 0)["unheld"] is None and batch.unknown_note(app) is not None
+    assert app.ledger.task(out.batch_id, 0)["unheld"] is None and live_work.unknown_note(app) is not None
 
 
 async def test_an_unknown_submit_is_never_presumed_away(monkeypatch):

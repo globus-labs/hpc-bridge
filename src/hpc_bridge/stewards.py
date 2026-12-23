@@ -81,7 +81,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import batch, exchange, ledger_session, login, node_install, telemetry
+from . import exchange, ledger_session, live_work, login, node_install, telemetry
 from .config import _parse_hhmmss
 from .context import AppCtx, facility_caps, facility_meta, facility_uep
 from .facility.base import UepContract, uep_of
@@ -1444,7 +1444,7 @@ def _idle(app: AppCtx, shape: str, rt: Any) -> bool:
     from .warmth import _live_task_handles
 
     try:
-        return not (_live_task_handles(app, shape) or rt.inflight or batch.in_flight_note(app) is not None)
+        return not (_live_task_handles(app, shape) or rt.inflight or live_work.in_flight_note(app) is not None)
     except Exception:  # noqa: BLE001 - not known to be idle: not now
         return False
 

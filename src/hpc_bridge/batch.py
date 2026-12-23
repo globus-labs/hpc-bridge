@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
-from . import cost, dispatch, ledger_session, resources, row_engine, runner, session_shell, warmth
+from . import cost, dispatch, ledger_session, live_work, resources, row_engine, runner, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
@@ -100,11 +100,7 @@ UNKNOWN_SETTLE_S = 120.0              # an unknown submit's POST is long over th
 CALL_BUDGET_S = 100.0                  # one status / cancel call's passes, past its wait_s (under every client timeout)
 MARKER_WAIT_S = 30.0                   # how long a MEP cancel waits for its marker task to answer
 MARKER_MIN_REMAINING_S = 60.0          # a MEP block with less walltime left gets no marker task (it may be ending)
-# A batch's states that may still have rows out on a block (a stop, the unknown-submit note and the stale listing read
-# these): `needs_sizing` too — a batch paused for its size (a pilot's proposal, a kill at a default memory) lets the
-# rows it had out run on (review F3: a stop by a later server released the block under them).
-ACTIVE_STATES = ("admitting", "needs_confirmation", "needs_sizing", "cancelled")
-# ...and those a reap of its block pauses at needs_confirmation, naming the reap
+# The states a batch is in when a reap of its block pauses it at needs_confirmation, naming the reap
 PAUSABLE_STATES = ("admitting", "needs_confirmation", "needs_sizing")
 SLOT_BUSY_BACKOFF_S = 15.0             # a row a busy slot sent back waits this long × the block's busy streak
 SLOT_BUSY_PAUSE = 3                    # consecutive busy rows on the block: the batch pauses, naming why
@@ -415,80 +411,6 @@ def retire_all(app: AppCtx, rt: ShapeRuntime | None, why: str) -> None:
         raise   # never a skipped retire: a released block's config must admit nothing more (RV4 F3)
     except LedgerError:
         pass
-
-
-def in_flight_note(app: AppCtx, *, then: str = "call stop_endpoint again", paused: bool = True) -> str | None:
-    """What of the batches this process runs holds the compute block, and how to end it — for stop_endpoint's busy
-    refusal, and a block switch's (`then`: what to do once they are done; `paused`: whether the caller paused their
-    admission, as a stop does). None when nothing does. The ledger's batches on this endpoint count too, not only this
-    process's: tasks a killed server sent run on (status(id) collects them here), and releasing the block under them
-    would have the endpoint relaunch one for them."""
-    parts = []
-    for bid in _ledger_batch_ids(app):
-        run = app.batches.get(bid)
-        try:
-            c = _counts(ledger_session.ledger_of(app), bid)
-        except LedgerError:
-            continue
-        out = c.get("in_flight", 0)   # the ledger's: a presumed-lost row keeps its future, never the stop
-        if out:
-            mine = "" if run is not None else " (sent by an earlier hpc-bridge server: status first collects them here)"
-            held = (f" (admission is now paused; {c.get('backlog', 0)} row(s) wait in its backlog)" if paused else
-                    f" ({c.get('backlog', 0)} row(s) wait in its backlog)")
-            parts.append(f"{bid} has {out} task(s) in flight on the block{mine}{held} — end them with "
-                         f"cancel('{bid}', 'abort'), or wait for them (status('{bid}', wait_s=60)) and then {then}")
-    return "; ".join(parts) or None
-
-
-def at_work(app: AppCtx) -> list[str]:
-    """The batches on this facility's block that admit rows or have some out, for an answer to show: none where the
-    ledger will not open now."""
-    if (led := ledger_session.ledger_if_it_opens(app)) is None:
-        return []
-    out = []
-    for bid in _ledger_batch_ids(app):
-        try:
-            if led.batch(bid)["state"] == "admitting" or _counts(led, bid).get("in_flight", 0):
-                out.append(bid)
-        except LedgerError:
-            continue
-    return out
-
-
-def _ledger_batch_ids(app: AppCtx) -> list[str]:
-    ids = list(app.batches)
-    if app.state.endpoint_id is not None:
-        try:
-            ids += [b["id"] for b in ledger_session.ledger_of(app).batches(endpoint_id=app.state.endpoint_id,
-                                                                           states=ACTIVE_STATES)
-                    if b["id"] not in app.batches and not b.get("campaign_id")]   # a campaign's: its own stop
-        except LedgerError:
-            pass
-    return ids
-
-
-def unknown_note(app: AppCtx) -> str | None:
-    """The batches with a submit of unknown fate: its POST may have reached the service — in a task group the client
-    never learnt — so the task may be queued, and the endpoint can start a block to run it. A row holds the stop from
-    its failure until evidence says where the task could run (`_unknown_evidence`: on SSH, its config retired and its
-    user endpoint gone with nothing queued) or its copy's result came back; absence from the groups we know is no
-    evidence. A stop is never `down` while one holds it — this names them. None when there is none."""
-    parts = []
-    ssh = facility_caps(app).can_meter_scheduler
-    for bid in _ledger_batch_ids(app):
-        try:
-            rows = ledger_session.ledger_of(app).unknown_holding(bid)
-        except LedgerError:
-            continue
-        if rows:
-            idx = ", ".join(str(r["idx"]) for r in rows[:10]) + ("…" if len(rows) > 10 else "")
-            parts.append(
-                f"{bid} has {len(rows)} submit(s) of unknown fate (row(s) {idx}): the service may have queued them, "
-                "and the endpoint can start a block to run them. " + (
-                    f"Once this block's config is retired (stop_endpoint does that) and its user endpoint has exited "
-                    f"with nothing queued, they can no longer run: status('{bid}', wait_s=60) looks"
-                    if ssh else "On a facility endpoint nothing here can tell when they can no longer run"))
-    return "; ".join(parts) or None
 
 
 def shared_worker_note(app: AppCtx, rt: ShapeRuntime | None) -> str | None:
@@ -1262,7 +1184,7 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
             out.notice = (out.notice or "") + _BUSY_NOTE
         return out
     out = _status_of(app, bid, detail=detail, offset=offset, limit=limit)
-    if led.batch(bid)["state"] in ACTIVE_STATES and (why := _elsewhere(app, bid)) is not None:
+    if led.batch(bid)["state"] in live_work.ACTIVE_STATES and (why := _elsewhere(app, bid)) is not None:
         out.notice = f"{out.notice or ''} This is its record; nothing was collected: {why}.".strip()
     return out
 

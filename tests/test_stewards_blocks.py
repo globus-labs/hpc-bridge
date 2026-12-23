@@ -35,7 +35,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import batch, earlier, ledger_session, login, node_install, pool, server, stewards, warmth
+from hpc_bridge import earlier, ledger_session, live_work, login, node_install, pool, server, stewards, warmth
 from hpc_bridge.config import _parse_hhmmss
 from hpc_bridge.context import SentCheck
 from hpc_bridge.facility import remote
@@ -781,7 +781,7 @@ def test_drained_reads_every_check_and_the_batch_record(monkeypatch):
         from tests.fakes import FakeFacility
 
         app = AppCtx(facility=FakeFacility(), profile=Profile())
-        monkeypatch.setattr(batch, "unknown_note", lambda a: None)
+        monkeypatch.setattr(live_work, "unknown_note", lambda a: None)
         done = loop.create_future()
         done.set_result({"ok": True})
         open_ = loop.create_future()
@@ -791,7 +791,7 @@ def test_drained_reads_every_check_and_the_batch_record(monkeypatch):
         app.resolved_checks["t2"] = "ok"                              # a lookup of this session found it ended
         assert server._drained(app, [ok, waiting], None)
         assert not server._drained(app, [ok], "the record cannot be read")
-        monkeypatch.setattr(batch, "unknown_note", lambda a: "a batch submit of unknown fate")
+        monkeypatch.setattr(live_work, "unknown_note", lambda a: "a batch submit of unknown fate")
         assert not server._drained(app, [ok], None)
     finally:
         loop.close()
