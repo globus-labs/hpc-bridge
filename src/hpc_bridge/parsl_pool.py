@@ -13,7 +13,7 @@ import shlex
 from collections.abc import Sequence
 from typing import Any, ClassVar, Literal, assert_never
 
-from . import governance, pool_terms, resources, sched_channel, stewards, warmth
+from . import governance, pool_terms, resources, row_engine, sched_channel, stewards, warmth
 from .context import AppCtx, facility_caps, facility_key, facility_uep, sched_of, scheduler_of
 from .facility.remote import BLOCK_REQUEST_LOG, block_number
 from .models import UUID, BlockLeft, CampaignTerms, CancelResult, EndpointStatus
@@ -217,6 +217,7 @@ class ParslPool(PoolTasks):
     (`abort_cmd`); read what is left (`listing_cmd`). Its blocks' stewards never stand in for that: their `end()` ends
     a block, not the user endpoint that would start the next."""
 
+    name: ClassVar[str] = "parsl"
     proves_end: ClassVar[bool] = True
 
     def __init__(self, rec: Record | None = None) -> None:
@@ -321,6 +322,16 @@ class ParslPool(PoolTasks):
             stewards.set_key(runtime, stewards.key_of(prep.placement.mailbox, campaign_id))
         return OpenPool(facility_uep(app).dispatch_uec(runtime), token, prep)
 
+    async def stop_rows(self, app: AppCtx, q: Queue, results_dir: str, deadline: float | None) -> str | None:
+        if not facility_caps(app).has_login_channel:
+            return "no login shape is bound here"
+        d = row_engine.quoted_dir(results_dir)
+        try:
+            await _login(app, f"umask 077; mkdir -p {d} && : > {d}/{row_engine.CANCEL_MARKER}")
+        except Exception as exc:  # noqa: BLE001 - its rows run to their own end then: the queue's answer says so
+            return f"{type(exc).__name__}: {exc}"
+        return None
+
     def why_no_end(self, app: AppCtx, rec: Record) -> str | None:
         """The login shape of the endpoint it runs on ends and reads it, when that endpoint is the bound one and has
         one."""
@@ -358,7 +369,7 @@ class ParslPool(PoolTasks):
         self.listed = out.jobs
         return out
 
-    def blocks_left(self, app: AppCtx, q: Queue | None, rec: Record) -> list[BlockLeft]:
+    def blocks_left(self, app: AppCtx, q: Queue, rec: Record) -> list[BlockLeft]:
         """Its jobs the last listing found: none where nothing here can list them."""
         if self.why_no_end(app, rec) is not None:
             return []

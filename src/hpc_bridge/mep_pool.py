@@ -30,10 +30,25 @@ from .config import _parse_hhmmss
 from .context import AppCtx, facility_caps, facility_key, facility_meta, facility_uep, scheduler_of
 from .models import BlockLeft, CampaignTerms, CancelResult, EndpointStatus
 from .notices.phrases import _skipped_end, more_cpus_clause, personal_route_pointer
-from .pool_backend import Ended, Listing, OpenPool, PoolPlan, PoolRefusal, PoolSpec, Queue, Record
+from .pool_backend import (
+    Answer,
+    Ended,
+    Listing,
+    OpenPool,
+    Pause,
+    PoolPlan,
+    PoolRefusal,
+    PoolSpec,
+    Queue,
+    Record,
+    Room,
+    Sent,
+    Wait,
+)
 from .pool_tasks import PoolTasks
 from .pool_terms import (
     ENGINE_IDLE_S,
+    LATE_IDLE_MARGIN_S,
     drain_words,
     draw_token,
     shortest_life_s,
@@ -394,12 +409,28 @@ def _drained_facility(app: AppCtx, rec: Record, holding: int, mode: str = "drain
                         blocks_left=_left_facility(app, rec), notice=f"{cid} {what}. {_facility_ends(app, rec)}")
 
 
+def _checks_left(rec: Record) -> bool:
+    """Whether each row checks its block's remaining walltime itself (the terms': the template renders no drain_period
+    to leave a row its bound)."""
+    return bool(getattr(pool_terms.terms_of(rec), "row_walltime_check", False))
+
+
 class MepPool(PoolTasks):
     """The facility endpoint's pool: planned by reading the facility's own template back. No login shape reaches its
     scheduler, so it is ended and read through its blocks' stewards, where one is placed in them (hpc_bridge.stewards;
-    vault `Planned/Stewards.md` §9), and only drained where none is."""
+    vault `Planned/Stewards.md` §9), and only drained where none is.
 
+    Its template may render no drain_period (the terms' `row_walltime_check`): each row's wrapper then checks that its
+    block has the row's bound left, and a chunk whose block had too little sends its rows back. Nothing goes out while
+    every block is that near its end (`_held_until`)."""
+
+    name: ClassVar[str] = "mep"
     proves_end: ClassVar[bool] = False
+
+    def __init__(self, rec: Record | None = None) -> None:
+        super().__init__(rec)
+        # blocks too near their end that sent a chunk's rows back: job -> (when it has ended or idle-released, s left)
+        self.near_end: dict[str, tuple[float, float]] = {}
 
     async def takes_pools(self, app: AppCtx) -> PoolRefusal | None:
         """Any facility endpoint may: its template, read here if it was not yet, decides pool by pool (`plan`)."""
@@ -493,6 +524,61 @@ class MepPool(PoolTasks):
         wire, prep = await _place_steward(app, plan, token, campaign_id, fitted)
         return OpenPool(wire, token, prep)
 
+    def room(self, app: AppCtx, q: Queue, rec: Record) -> Room | Wait | Pause:
+        if self._held_until(app, rec) is not None:
+            return Wait()
+        return Room(pool_terms.window_of(rec), check_left=_checks_left(rec))
+
+    def learn(self, app: AppCtx, q: Queue, sent: Sent | None, answer: Answer) -> None:
+        if answer.near_end is None or answer.reports or self.rec is None:
+            return
+        # its block was too near its end for any of them: send nothing until it ends (the time it reported left) or
+        # idle-releases with nothing sent (the pool's idle release and parsl's strategy margin), whichever is first
+        # — so it goes, and new work gets a fresh block (fix round 1: a 30 s hold kept it busy, never released)
+        left = answer.near_end.left_s
+        idle = float(self.rec.get("max_idletime_s") or ENGINE_IDLE_S) + LATE_IDLE_MARGIN_S
+        self.near_end[answer.near_end.job or "?"] = (pool_terms._now() + min(left, idle), left)
+
+    def _held_until(self, app: AppCtx, rec: Record) -> float | None:
+        """Until when the pool sends nothing: only while EVERY block it knows of is too near its end for a row (fix
+        round 2: a hold for one near-end block starved a healthy one, which idled out) — the blocks its rows ran on
+        still inside their walltime, and the near-end ones that sent rows back. Then until the first of those ends or
+        idle-releases, so new work gets a fresh block; None: send."""
+        now = pool_terms._now()
+        near = {job: until for job, (until, _left) in self.near_end.items() if until > now}
+        if not near:
+            return None
+        wall = float(rec.get("walltime_s") or 0.0)
+        led = ledger_session.ledger_of(app)
+        healthy = {str(t["job_id"]) for b in led.campaign_batches(rec["id"]) for t in led.tasks(b["id"])
+                   if t.get("job_id") and isinstance(t.get("started_at"), int | float)
+                   and float(t["started_at"]) + wall > now} - set(near)
+        return None if healthy else min(near.values())
+
+    def _row_check_words(self, app: AppCtx, rec: Record) -> str:
+        """What each row's check of its block's remaining walltime did, said plainly: a block too near its end that
+        sent rows back, and until when nothing is sent; blocks whose end could not be read (their rows started
+        unchecked)."""
+        if not _checks_left(rec):
+            return ""
+        out = ""
+        for job, (until, left) in self.near_end.items():
+            if until > pool_terms._now():
+                out += f" Block {job} had {left:.0f} s left — too near its end for a row: its rows went back unrun."
+        if (held := self._held_until(app, rec)) is not None:
+            out += (f" Every block of the pool is that near its end, so it sends nothing before {iso_utc(held)} "
+                    "(by then one has ended or idle-released, and new work gets a fresh block).")
+        led = ledger_session.ledger_of(app)
+        unknown = sorted({str(t["job_id"]) for b in led.campaign_batches(rec["id"]) for t in led.tasks(b["id"])
+                          if t.get("job_id") and t.get("started_at") and t.get("remaining_s") is None})
+        if unknown:
+            out += (f" Block(s) {', '.join(unknown)}: the end is not known (the scheduler did not say), so their rows "
+                    "started without the walltime check, and one may be cut at the block's walltime (settled as such).")
+        return out
+
+    async def stop_rows(self, app: AppCtx, q: Queue, results_dir: str, deadline: float | None) -> str | None:
+        return "nothing here writes in its blocks' file system (a facility endpoint has no login shape)"
+
     def why_no_end(self, app: AppCtx, rec: Record) -> str | None:
         """Its blocks' stewards end and read it, with stewards on and one placed in them (its mailbox open)."""
         return None if app.stewards and _steward_placed(app, rec) else pool_terms.NO_CHANNEL
@@ -534,7 +620,7 @@ class MepPool(PoolTasks):
         return Listing(ok, jobs=jobs_, unproven="the manager's log could not be read",   # it has none here
                        said="" if ok else "its stewards' mailbox could not be read")
 
-    def blocks_left(self, app: AppCtx, q: Queue | None, rec: Record) -> list[BlockLeft]:
+    def blocks_left(self, app: AppCtx, q: Queue, rec: Record) -> list[BlockLeft]:
         return _left_facility(app, rec)
 
     def over_by_clock(self, app: AppCtx, rec: Record) -> bool:
@@ -548,7 +634,7 @@ class MepPool(PoolTasks):
 
     def status_words(self, app: AppCtx, rec: Record, listed: Sequence[str]) -> str:
         ends = f" {_facility_ends(app, rec)}" if rec["state"] == "paused" else ""
-        return ends + super().status_words(app, rec, listed)
+        return ends + super().status_words(app, rec, listed) + self._row_check_words(app, rec)
 
     def cancel_answer(self, app: AppCtx, rec: Record, mode: str, holding: int, dropped: int,
                       ended: Ended | None) -> CancelResult | None:

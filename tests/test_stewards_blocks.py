@@ -44,6 +44,7 @@ from hpc_bridge import (
     mep_pool,
     node_install,
     pool,
+    pool_tasks,
     pool_terms,
     server,
     stewards,
@@ -1026,19 +1027,19 @@ async def test_a_campaigns_stewards_are_read_by_its_own_server_at_most_every_ten
     camp = _campaign_row(w.app, state="open")
     m = hub.new_mailbox("campaign")
     ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
-    live = pool._Live(camp["id"], None, "h")
-    await pool._read_stewards(w.app, camp, live)
-    await pool._read_stewards(w.app, camp, live)
+    live = mep_pool.MepPool(camp)
+    await live._read_stewards(w.app, camp)
+    await live._read_stewards(w.app, camp)
     assert hub.reads == [m]
-    live.steward_read -= pool.STEWARD_READ_EVERY_S
-    await pool._read_stewards(w.app, camp, live)
+    live.steward_read -= pool_tasks.STEWARD_READ_EVERY_S
+    await live._read_stewards(w.app, camp)
     assert hub.reads == [m, m]
     w.app.stewards = False
     live.steward_read = 0.0
-    await pool._read_stewards(w.app, camp, live)
+    await live._read_stewards(w.app, camp)
     assert hub.reads == [m, m]                                        # stewards off: no read
     w.app.stewards = True
-    await pool._read_stewards(w.app, {**camp, "session": "another"}, live)
+    await live._read_stewards(w.app, {**camp, "session": "another"})
     assert hub.reads == [m, m]                                        # another session's campaign: not read here
 
 
@@ -1069,11 +1070,11 @@ async def test_a_campaigns_periodic_read_succeeds_on_an_empty_mailbox_within_its
     led = ledger_session.ledger_of(w.app)
     led.add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     t0 = time.monotonic()
-    await pool._read_stewards(w.app, camp, pool._Live(camp["id"], None, "h"))
+    await mep_pool.MepPool(camp)._read_stewards(w.app, camp)
     took = time.monotonic() - t0
     box = led.steward_box("campaign", camp["id"])
     assert box["read_at"] is not None and box["read_error"] is None   # (at 1 s it could never succeed: review P1)
-    assert took <= pool.STEWARD_READ_S + 0.5                          # what a tick spends on it, at most
+    assert took <= pool_tasks.STEWARD_READ_S + 0.5                    # what a tick spends on it, at most
 
 
 def test_the_install_prunes_what_block_stewards_leave():

@@ -15,7 +15,7 @@ from typing import Any, Literal
 from . import resources, row_engine
 from .context import AppCtx, facility_meta
 from .facility.remote import BLOCK_MAX
-from .models import CancelResult
+from .models import CampaignTerms, CancelResult
 from .pool_backend import PoolRefusal, PoolSpec, Record
 from .sched_adapter import adapter_for
 from .terms import queue_word
@@ -43,6 +43,14 @@ def uec_of(rec: Record) -> dict[str, Any]:
     except ValueError:
         return {}
     return out if isinstance(out, dict) else {}
+
+
+def terms_of(rec: Record) -> CampaignTerms | None:
+    """The terms a campaign was opened on, as its record keeps them; None where they cannot be read."""
+    try:
+        return CampaignTerms(**json.loads(rec.get("terms") or "{}"))
+    except (ValueError, TypeError):
+        return None
 
 
 def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:

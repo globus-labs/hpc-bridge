@@ -840,9 +840,12 @@ class Core:
             view.tasks.clear()  # drop any live poll handles — their blocks are going away with the process
         held = [rt.runner for view in bound for rt in view.shapes.values()]
         held += [*(view.env_runner for view in bound), *app.swarm_logins.values()]
-        held += [work.runner for view in bound for work in (*view.batches.values(), *view.campaigns.values())]
+        held += [work.runner for view in bound for work in view.batches.values()]
         for runner in held:
             if runner is not None:
                 runner.close()
+        for view in bound:
+            for q in view.campaigns.values():
+                q.backend.close()
         if app.ledger is not None:
             app.ledger.close()

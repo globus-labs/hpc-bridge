@@ -261,12 +261,12 @@ async def test_a_resume_bound_to_another_endpoint_is_refused_and_sends_nothing(w
 
 
 def test_the_pools_runner_is_built_for_its_own_endpoint(world):
-    from hpc_bridge import pool
+    from hpc_bridge import pool_tasks
 
     camp = {"id": "camp-000000000001", "endpoint_id": EID, "uec": json.dumps({"compute": True, "hpcb_block": 5}),
             "task_walltime_s": 60.0, "uec_hash": "x"}
     world.app.state.endpoint_id = "11111111-2222-4333-8444-555555555555"
-    r = pool._runner_for(world.app, camp)
+    r = pool_tasks.runner_for(world.app, camp)
     assert r.endpoint_id == EID
 
 
