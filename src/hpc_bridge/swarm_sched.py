@@ -315,16 +315,20 @@ def _directives(sched: str, request: str) -> list[str]:
 
 
 def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, mailbox: str,
-               deadline_at: float, idle_s: float = 0.0) -> str:
+               deadline_at: float, idle_s: float = 0.0, lead_only: bool = False) -> str:
     """The swarm's frozen job script: its directives exactly the confirmed request's (after the facility's own
     scheduler_options lines: `sched_channel.facility_directives`), the job's hosts in order, one counterpart per other
     host (the launch line), the lead's in the foreground — when it exits, the job ends.
 
-    `idle_s` (no swarm asks): the lead stops once no command has run for that long, and the job ends (`Node._idle`).
-    Idleness is the whole job's, and the lead sees its own node's commands only: refused (ValueError) for a job whose
-    other nodes run commands of their own."""
+    Two that no swarm asks. `lead_only`, for a job that one agent holds: its one shell is the lead's; the other nodes'
+    programs are started as ever, for their samples, and run no commands (the agent reaches them by srun or mpiexec).
+    `idle_s`: the lead stops once no command has run for that long, and the job ends (`Node._idle`). Idleness is the
+    whole job's, and the lead sees its own node's commands only: refused (ValueError) for a job whose other nodes run
+    commands of their own."""
     t = _terms(row)
-    if idle_s and t.nodes_per_job > 1:
+    if lead_only and t.nodes_per_job > t.nodes_per_agent:
+        raise ValueError(f"lead_only: this job's {t.nodes_per_job} nodes are not one agent's")
+    if idle_s and t.nodes_per_job > 1 and not lead_only:
         raise ValueError(f"idle_s: the lead of a job of {t.nodes_per_job} nodes cannot tell that the others are idle")
     sched = t.scheduler
     ad = adapter_for(sched)
@@ -358,6 +362,7 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
     # swarm's job.sh is the one an earlier node program reads too
     cmd += f" --idle-s {idle_s:g}" if idle_s else ""
     cmd += "" if resources.options_size("\n".join(head)).whole else " --no-whole-node"
+    cmd += " --lead-only" if lead_only else ""
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     return "\n".join([
         "#!/bin/bash", *head,

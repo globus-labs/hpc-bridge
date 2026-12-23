@@ -725,16 +725,16 @@ async def test_the_swarms_job_script_starts_the_counterpart_from_the_same_place_
 
 
 def _swarm_script(tmp_path: Path, *, nodes: int = 1, request: str | None = None, scheduler: str = "pbs",
-                  options: str | None = None, **asked) -> str:
+                  options: str | None = None, nodes_per_agent: int = 1, **asked) -> str:
     """A job's script as `swarm_sched.job_script` writes it, for a job of `nodes` nodes (its request: a swarm's own,
     whole nodes, unless given; `options`: the facility's own scheduler directives)."""
     from hpc_bridge import swarm, swarm_sched
     from hpc_bridge.models import SwarmTerms
 
     req = request or swarm._request_line(scheduler, nodes, "01:00:00", "workq", "MyProject")
-    terms = SwarmTerms(scheduler=scheduler, coordinator="agent-a", agents=nodes, jobs=1, nodes_per_job=nodes,
-                       walltime="01:00:00", queue="workq", request=req, hours_per_agent=1, deadline_hours=1, cap=10,
-                       rate=1, worst_case=10)
+    terms = SwarmTerms(scheduler=scheduler, coordinator="agent-a", agents=nodes // nodes_per_agent, jobs=1,
+                       nodes_per_agent=nodes_per_agent, nodes_per_job=nodes, walltime="01:00:00", queue="workq",
+                       request=req, hours_per_agent=1, deadline_hours=1, cap=10, rate=1, worst_case=10)
     app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler_options=options)),
                           scratch_root=str(tmp_path / "scratch"))
     row = {"id": "swm-0123456789ab", "terms": json.dumps(terms.model_dump(mode="json"))}
@@ -782,3 +782,49 @@ def test_a_job_that_shares_its_nodes_says_so_to_its_node_programs(tmp_path, sche
     args = _node_args(_swarm_script(tmp_path, scheduler=scheduler, request=request_line, options=options))
     assert args == ([] if whole else ["--no-whole-node"])
     assert counterpart.parse_args([*SWARM_ARGV, *args])["whole_node"] is whole
+
+
+# ---- one shell for a job of several nodes (--lead-only) ---------------------------------------------------------------
+
+def _job_node(tmp_path: Path, *argv: str):
+    """The node program of a job, told what its job script says (`argv`)."""
+    from hpc_bridge import counterpart
+
+    base = [*SWARM_ARGV]
+    base[base.index("--dir") + 1] = str(tmp_path)
+    base[base.index("--deadline") + 1] = str(time.time() + 3600)
+    return counterpart.Node(**counterpart.parse_args([*base, *argv]))
+
+
+@pytest.mark.slow
+def test_only_the_lead_of_a_lead_only_job_has_a_shell_and_the_other_nodes_are_still_there(tmp_path):
+    lead, other = _job_node(tmp_path, "--node", "0", "--lead", "--lead-only"), _job_node(tmp_path, "--lead-only")
+    got = other.act("run", {"session": "a", "command": "echo here"})
+    assert got == {"refused": "lead_only"} and not (tmp_path / "node1").exists()
+    assert other.act("status", {})["shell"] is False
+    assert "lease_until" in other.act("renew", {})                               # its lease, and its samples, go on
+    assert other.sample_event({"period_s": 60.0})["node"] == 1
+    ticket = lead.act("run", {"session": "a", "command": "echo here"})["ticket"]
+    assert lead.act("poll", {"ticket": ticket, "wait_s": 10})["tail"] == "here\n"
+    assert "shell" not in lead.act("status", {})
+
+
+@pytest.mark.slow
+def test_without_the_word_every_node_has_a_shell_as_a_swarms_agents_do(tmp_path):
+    n = _job_node(tmp_path)
+    ticket = n.act("run", {"session": "a", "command": "echo here"})["ticket"]
+    assert n.act("poll", {"ticket": ticket, "wait_s": 10})["tail"] == "here\n" and "shell" not in n.act("status", {})
+
+
+def test_a_job_whose_one_agent_works_from_the_lead_says_so_and_may_then_stop_once_idle(tmp_path):
+    """One agent's job of 3 nodes: every node's program is still started, by today's lines; the lead runs every command,
+    so its idleness is the job's. Never a job whose other nodes are other agents'."""
+    one = {"nodes": 3, "nodes_per_agent": 3}
+    today, asked = _swarm_script(tmp_path, **one), _swarm_script(tmp_path, lead_only=True, **one)
+    assert _node_args(today) == [] and _node_args(asked) == ["--lead-only"]
+    assert asked.replace(" --lead-only", "") == today
+    assert _node_args(_swarm_script(tmp_path, lead_only=True, idle_s=900, **one)) == ["--idle-s", "900", "--lead-only"]
+    with pytest.raises(ValueError, match="idle"):
+        _swarm_script(tmp_path, idle_s=900, **one)
+    with pytest.raises(ValueError, match="lead_only"):
+        _swarm_script(tmp_path, nodes=3, lead_only=True)

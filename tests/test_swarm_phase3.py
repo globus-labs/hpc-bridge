@@ -714,7 +714,7 @@ def test_parse_args_reads_what_the_job_script_passes():
     assert counterpart.parse_args(argv) == {
         "swarm_id": "swm-0123456789ab", "job_id": "job-0123456789ab", "node": 2, "dir": "/x/jobs/job-0123456789ab",
         "dead_man_s": 3600.0, "deadline": 1796260000.0, "native": "1001.pbsserver", "scheduler": "pbs",
-        "lead": False, "mailbox": None, "idle_s": 0.0, "whole_node": True}
+        "lead": False, "mailbox": None, "idle_s": 0.0, "whole_node": True, "lead_only": False}
     assert counterpart.parse_args([*argv, "--lead"])["lead"] is True
     # the swarm's mailbox, for its one "started" message (every build's job.sh passes it)
     box = "0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7"

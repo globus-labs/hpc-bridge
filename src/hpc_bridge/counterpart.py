@@ -13,6 +13,8 @@ credential the exchange refuses waiting for a newer one, then run again as the s
 The swarm role (swarm phase 3): the swarm's job script starts one counterpart on each of its nodes (the first one, the
 lead, in the script's foreground). It is the node's shell for the agent that holds the node: it runs the agent's
 commands in sessions that keep their working directory and environment, reports how they end, and keeps nothing else.
+(In a job whose one agent works from the lead, `--lead-only`, the other nodes' programs have no shell: they keep their
+leases and sample their nodes, which the agent reaches from the lead by srun or mpiexec.)
 It hears a lease renewal from hpc-bridge every minute or so; when none has come for the swarm's dead-man time (or the
 swarm's deadline passes), it sends its commands TERM, waits a grace, kills them and stops: on a clock of its own
 (`keep_time`), whatever its agent is doing. The lead stopping ends the job: the job script exits. Told to (`--idle-s`;
@@ -192,12 +194,14 @@ class Node:
     def __init__(self, *, swarm_id: str, job_id: str, node: int, dir: str, dead_man_s: float,  # noqa: A002
                  deadline: float, native: str, scheduler: str = "pbs", lead: bool = False, host: str = "",
                  proxy: str | None = None, clock: Callable[[], float] = time.time, grace_s: float = GRACE_S,
-                 mailbox: str | None = None, idle_s: float = 0.0, whole_node: bool = True) -> None:
+                 mailbox: str | None = None, idle_s: float = 0.0, whole_node: bool = True,
+                 lead_only: bool = False) -> None:
         self.id = str(uuid.uuid4())
         self.mailbox = mailbox   # the swarm's own, on the exchange: its one "started" message goes there (`started`)
         self.swarm_id, self.job_id, self.node, self.dir = swarm_id, job_id, int(node), dir
         self.dead_man_s, self.deadline = float(dead_man_s), float(deadline)
         self.native, self.scheduler, self.lead, self.host = native, scheduler, bool(lead), host
+        self.shell = self.lead or not lead_only   # it runs commands (`lead_only`: only the lead does)
         self.proxy = proxy   # for the counterpart's own traffic to the exchange only
         self.own_env_keys: set[str] = set()   # variables main() set for its own client: never a command's
         self.clock = clock
@@ -591,7 +595,8 @@ class Node:
         detached counted with them (`work`; seen every IDLE_SCAN_S, so to within that). A process not read in time
         (`unread`) may be a command's: no sign of idleness. Only the lead asks: no other node can end the job, and it
         sees its own node's commands only, so a job of several nodes is given `idle_s` only where the lead runs them
-        all (`swarm_sched.job_script`). Never with the lock held."""
+        all (`swarm_sched.job_script`): an srun or mpiexec that waits for its ranks is work here, a process left behind
+        on another node is not. Never with the lock held."""
         if not self.idle_s or not self.lead or self.stopped or self.winding is not None:
             return False
         with self._lock:
@@ -639,7 +644,8 @@ class Node:
                 s["running"].append(c.ticket)
         return {"node": self.node, "host": self.host, "lead": self.lead, "swarm": self.swarm_id,
                 "lease_left_s": round(self.last_heard + self.dead_man_s - now, 3),
-                "sessions": sessions, "stopped": self.stopped, "winding": self.winding[0] if self.winding else None}
+                "sessions": sessions, "stopped": self.stopped, "winding": self.winding[0] if self.winding else None,
+                **({} if self.shell else {"shell": False})}
 
     def act(self, action: Any, args: Any) -> dict[str, Any]:
         """Every call the exchange delivers: JSON in, JSON out. An unknown action, or arguments that are not an
@@ -699,6 +705,8 @@ class Node:
             self.last_heard = self.clock()          # its own clock: never the caller's times
             return {"lease_until": self.last_heard + self.dead_man_s}   # its count: `_unlocked`, with the lock released
         if action == "run":
+            if not self.shell:
+                return {"refused": "lead_only"}
             if self.stopped or self.winding is not None:
                 return {"refused": "this counterpart is stopping: no new command"}
             session, command = self._session_of(a), a.get("command")
@@ -741,10 +749,12 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--lead", action="store_true")
     p.add_argument("--idle-s", type=_positive, default=0.0)   # not passed: it never stops for idleness
     p.add_argument("--no-whole-node", dest="whole_node", action="store_false")   # its job shares its nodes (a slice)
+    p.add_argument("--lead-only", action="store_true")   # the job's one shell is the lead's (every node is told)
     a = p.parse_args(argv)
     return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
             "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead,
-            "mailbox": a.mailbox, "idle_s": a.idle_s, "whole_node": a.whole_node}
+            "mailbox": a.mailbox, "idle_s": a.idle_s, "whole_node": a.whole_node,
+            "lead_only": a.lead_only}
 
 
 # ================================================================================================================
