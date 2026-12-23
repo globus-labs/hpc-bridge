@@ -1070,7 +1070,7 @@ async def offer_again(app: AppCtx, e: dict[str, Any], *, need: float, basis: str
     e = _ledger(app).envelope(e["id"]) or e
     info = envelope_info(app, e)
     if math.isfinite(float(e["cap"])):
-        left = (f"It has {fig_down(info.remaining)} of {fig_up(info.cap)} {info.unit} left (spent {fig(info.spent)}, "
+        left = (f"It has {_room_left(info)} of {fig_up(info.cap)} {info.unit} left (spent {fig(info.spent)}, "
                 f"committed {fig(info.committed)})")
         yes = f"On the user's yes call {call} again with confirm_spend=True."
     else:   # a cap-raise yes on main could store inf: never taken over at it (review round 1 of 2816d9c)
@@ -1181,7 +1181,7 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
             return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=info,
                              notice=f"{unreadable_hold(e)} Nothing was submitted.")
         ended_hold = sum(job_hold(j) - float(j.get("charged") or 0.0) for j in led.jobs(envelope_id=e["id"])
-                         if j.get("state") == "ended")
+                         if j.get("state") == "ended" or j.get("released_at") is not None)   # (a block let go of)
         ask = ("Ask the user: raise the cap (submit_job(…, envelope={cap: …}, confirm_spend=True)) or wait for jobs to "
                "end — never split the work to fit.")
         if ended_hold > 0 and exc.held - ended_hold + exc.need <= exc.cap + 1e-9:
@@ -1191,10 +1191,12 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
                    f"job would fit without that: wait for a reading (status('{e['id']}') shortly), then call "
                    "submit_job again — ask the user to raise the cap only if it still does not fit. Never split the "
                    "work to fit.")
+        unread = (f" (up to {fig_up(ended_hold)} of it by ended jobs the accounting has yet to list)"
+                  if ended_hold > 0 else "")
         return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=info,
                          notice=(f"Envelope {e['id']} is exhausted for this job: {fig_up(exc.held)} of {fig(exc.cap)} "
-                                 f"{info.unit} is held and this job needs {fig_up(exc.need)} ({spec.basis}); "
-                                 f"{fig_down(info.remaining)} is left, so the cap would have to be at least "
+                                 f"{info.unit} is held{unread} and this job needs {fig_up(exc.need)} ({spec.basis}); "
+                                 f"{_room_left(info)} is left, so the cap would have to be at least "
                                  f"{fig_up(exc.held + exc.need)}. What still bills: "
                                  f"{_bills_note(info, inside=_holds_block(app, e), reserved=_metered_blocks(app, e))}. "
                                  f"Nothing was submitted. {ask}"
@@ -1313,7 +1315,7 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
                      notice=(f"{job_id} submitted as scheduler job {native} ({spec.basis}, at most "
                              f"{fig_up(spec.worst_case)} {spec.unit}{cost_words(terms, spec.unit)}); "
                              f"envelope {e['id']}: "
-                             f"{fig_down(info.remaining)} of {fig(info.cap)} left, deadline {info.deadline}. "
+                             f"{_room_left(info)} of {fig(info.cap)} left, deadline {info.deadline}. "
                              f"Script: {path}. Follow it with status('{job_id}'); end it with "
                              f"cancel('{job_id}', 'abort').")
                      + _unledgered_note(info))
@@ -1414,7 +1416,7 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
     e = led.envelope(ident) or e
     einfo = envelope_info(app, e)
     note = (f"{ident}: {einfo.state}; {fig(einfo.spent)} spent + {fig(einfo.committed)} committed of "
-            f"{fig(einfo.cap)} {einfo.unit} ({fig_down(einfo.remaining)} left), deadline {einfo.deadline}. "
+            f"{fig(einfo.cap)} {einfo.unit} ({_room_left(einfo)} left), deadline {einfo.deadline}. "
             + spent_words(einfo, e, led.jobs(envelope_id=ident)) + "What still bills: "
             f"{_bills_note(einfo, inside=_holds_block(app, e), reserved=_metered_blocks(app, e))}."
             + ("" if einfo.owned else " Another session approved it: admitting more needs the user's yes again.")
@@ -1852,7 +1854,7 @@ def gated_outcome(app: AppCtx, e: dict[str, Any], sub: Submission) -> ShellOutco
     return ShellOutcome(
         phase="needs_confirmation", block_state="cold", envelope=info,
         notice=(f"This command submits a scheduler job by hand (`{which}`) while envelope {e['id']} is open "
-                f"({fig_down(info.remaining)} of {fig(info.cap)} {info.unit} left, deadline {info.deadline}): "
+                f"({_room_left(info)} of {fig(info.cap)} {info.unit} left, deadline {info.deadline}): "
                 "hpc-bridge asks first — NOTHING ran. Ask the user. On their yes, call run_shell again with the "
                 "same command and confirm_spend=True: it runs as it is, and the jobs of the user's that appear "
                 "while it runs are adopted after the fact — ledgered as job- ids, counted against the envelope at "
@@ -2431,6 +2433,12 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = Tru
                 or now < float(dl) + float(j.get("walltime_s") or 0.0)):
             out.append(j)
     return out
+
+
+def _room_left(info: EnvelopeInfo) -> str:
+    """The room an envelope has left, as a figure. None where it holds more than its cap (a hand submit's jobs, a block
+    the accounting has yet to charge), never a negative one."""
+    return fig_down(max(info.remaining, 0.0))
 
 
 def _jobs_words(app: AppCtx, rows: list[dict[str, Any]]) -> str:

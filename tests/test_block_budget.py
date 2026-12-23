@@ -807,6 +807,75 @@ async def test_a_newer_block_let_go_of_in_the_last_reads_keeps_a_stop_from_down_
     assert (st.status, st.spend_stopped, world.sched.job(second)["state"]) == ("down", True, "CANCELLED"), st
 
 
+@pytest.mark.parametrize("then", ["stop", "switch"])
+async def test_a_block_that_comes_up_while_a_stops_own_release_is_out_is_not_covered_by_it(
+        then, world, monkeypatch):  # noqa: F811
+    """The stop's release has listed and cancelled its block, and its answer is on the way. A yes to another queue
+    brings up the next block, and another call lets go of that one with nothing cancelled. That release says nothing of
+    it, so the stop does not answer `down`; the next one does, once it has cancelled it."""
+    from tests.test_spend_view import _answers_on, _not_confirmed, _pilot, _up_on
+
+    app = world.app
+    monkeypatch.setenv("HPC_BRIDGE_STOP_CHECK_WAIT_S", "0")
+    await _up_on(world, _pilot(world, ran_s=60))
+    listed, go, real, first = asyncio.Event(), asyncio.Event(), scheduler_ops._release_blocks_over_login, [True]
+
+    async def held(*a, **k):
+        mine, out = bool(first and first.pop()), await real(*a, **k)
+        if mine:
+            listed.set()
+            await go.wait()
+        return out
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", held)
+    stop = asyncio.create_task(server._stop_endpoint(app, jobs="cancel"))
+    await asyncio.wait_for(listed.wait(), 20)
+    warmth._retire_runner(app, app.shapes["compute"])
+    app.shapes["compute"].runner = None
+    _answers_on(world, second := _pilot(world, ran_s=0))
+    for _ in range(2):                                               # (the first call asks about the other queue)
+        up = await asyncio.wait_for(_block(app, partition="shared"), 20)
+    assert (up.status, up.block_job_id) == ("up", second), up
+    if then == "switch":
+        assert (await _block(app, partition="main", yes=False)).status == "needs_confirmation"
+    else:
+        with monkeypatch.context() as m:
+            m.setattr(scheduler_ops, "_release_blocks_over_login", _not_confirmed)
+            assert (await server._stop_endpoint(app, jobs="cancel")).status == "draining"
+    go.set()
+    st = await asyncio.wait_for(stop, 25)
+    assert (st.status, st.spend_stopped, world.sched.job(second)["state"]) == ("draining", False, "RUNNING"), st
+    st = await server._stop_endpoint(app, jobs="cancel")
+    assert (st.status, st.spend_stopped, world.sched.job(second)["state"]) == ("down", True, "CANCELLED"), st
+
+
+async def test_a_newer_block_whose_check_is_still_queued_keeps_a_stop_from_down(world, monkeypatch):  # noqa: F811
+    """A stop is in its last read; a yes sends its check, which waits at the service. A second stop finds nothing there
+    to cancel, but the check can still start a block, so it answers `draining`. So does the first."""
+    from tests.test_spend_view import _asked
+
+    app = world.app
+    monkeypatch.setenv("HPC_BRIDGE_STOP_CHECK_WAIT_S", "0")
+    end, read, _first, _second = await _let_go(world, monkeypatch, "stop_endpoint", "_with_footprint")
+    await _asked(world, fate={"pending": True, "status": "waiting-for-nodes"})
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "draining"
+    read.set()
+    st = await asyncio.wait_for(end, 20)
+    assert (st.status, st.spend_stopped) == ("draining", False), st
+
+
+async def test_a_yes_that_started_nothing_does_not_keep_a_stop_from_down(world, monkeypatch):  # noqa: F811
+    """The stop is in its last read; the scheduler refuses the block another call's yes asks for. No block came of it."""
+    app = world.app
+    end, read, _first, _second = await _let_go(world, monkeypatch, "stop_endpoint", "_with_footprint")
+    app.test_runner._canary = _REJECTED
+    app.runner_factory = lambda *_a, **_k: app.test_runner
+    out = await asyncio.wait_for(_block(app), 20)
+    read.set()
+    st = await asyncio.wait_for(end, 20)
+    assert (out.status, st.status) == ("down", "down"), (out, st)
+
+
 def _accounting_hangs(world, monkeypatch) -> list[Future]:  # noqa: F811
     """The login node answers everything but the meter's read of the accounting: those reads, each never answered."""
     runner, reads = world.app.test_runner, []

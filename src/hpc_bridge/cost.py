@@ -113,7 +113,10 @@ def start_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
     has: its job is then never given to a row of another block (spend_view._no_row)."""
     if reservation is None and (app.ledger is not None or (_state_dir() / "ledger.sqlite3").exists()):
         reservation = f"no-row-{uuid.uuid4().hex}"
-    rt.block.reservation, rt.block.stops = reservation, app.compute_stops
+    rt.block.reservation = reservation
+    app.blocks_asked += 1
+    rt.block.number = app.blocks_asked
+    app.blocks_open[rt.block.number] = app.state.endpoint_id
     if reservation is not None:
         app.block_clocks[reservation] = BlockClock(nodes=_block_nodes(rt, app),
                                                    metered=facility_caps(app).can_meter_scheduler,
@@ -123,7 +126,10 @@ def start_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
 def unstart_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
     """The yes `reservation` was made for did not stand: nothing was asked for on it, so the block gives it back (the
     caller drops the row). A block it was taken by and let go of since keeps it: that one was asked for."""
-    if (clock := clock_of(app, reservation)) is not None and clock.ended is None:
+    clock = clock_of(app, reservation)
+    if rt.block.reservation == reservation and (clock is None or clock.ended is None):
+        app.blocks_open.pop(rt.block.number, None)
+    if clock is not None and clock.ended is None:
         del app.block_clocks[str(reservation)]
         if rt.block.reservation == reservation:
             rt.block.reservation = None
@@ -150,11 +156,9 @@ def end_block(rt: ShapeRuntime, app: AppCtx, how: str, *, queued: bool = False) 
     worker named — in an answer nobody waited for, too: that block ran — else the pilot its own user endpoint told of.
     A pilot a probe only guessed (`SeenPilots.exact`) may be its own, as may any a release of its endpoint cancels
     (`offer_cancelled`): asked once everything there is gone (`all_gone`). A probe never says that a job had not started
-    (it may have, since): only that one had. One that may run on ("left") keeps a stop that began before it from
-    answering `down`, until a release there is confirmed (`FacilityContext.blocks_left`)."""
-    eid, began = app.state.endpoint_id, rt.block.stops
-    if how == "left" and began is not None:
-        app.blocks_left[eid] = max(began, app.blocks_left.get(eid, began))
+    (it may have, since): only that one had."""
+    if how == "refused":
+        app.blocks_open.pop(rt.block.number, None)
     clock = clock_of(app, rt.block.reservation)
     if clock is not None and clock.ended is None:
         late, pilots = late_answer(rt), rt.pilots
@@ -216,12 +220,16 @@ def release_unread(app: AppCtx, endpoint_id: str) -> None:
         clock.unread = True
 
 
-def all_gone(app: AppCtx, endpoint_id: str, *, queued: bool = False) -> None:
+def all_gone(app: AppCtx, endpoint_id: str, *, asked: int | None = None, queued: bool = False) -> None:
     """No block of `endpoint_id` is left: a confirmed stop, a teardown's confirmed release. What each of the session's
     own there came to can now be said — less, while a check of ours may still be `queued` there (a teardown, before its
     endpoint is deleted), that no block will come of it. A check that ran after its block was let go of ran on a block
-    that came up for it: on the job its answer names, else on one nothing here can name."""
-    app.blocks_left.pop(endpoint_id, None)
+    that came up for it: on the job its answer names, else on one nothing here can name. `asked`: `AppCtx.blocks_asked`
+    before that release began, which says nothing of a block asked for since (None: none could be, a teardown)."""
+    if not queued:
+        for n, on in list(app.blocks_open.items()):
+            if (asked is None or n <= asked) and (on or app.state.endpoint_id) == endpoint_id:
+                del app.blocks_open[n]
     for clock in _clocks_on(app, endpoint_id):
         if clock.ended is None:
             continue

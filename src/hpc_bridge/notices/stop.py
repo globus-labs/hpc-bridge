@@ -45,9 +45,14 @@ def _ledger_unread_notice(app: AppCtx, op: Literal["stop", "teardown"], exc: Bas
             f"`{cancel.format(job=job or '<job>')}`.")
 
 
-def _newer_block_notice(op: Literal["stop", "teardown"], job: str | None) -> str:
+def _newer_block_notice(op: Literal["stop", "teardown"], job: str | None, *, let_go: bool) -> str:
     """A stop or a teardown beside another call's confirmed bring-up of a block it was not asked to end. `job`: that
-    block's scheduler job, where it is known. What became of the block this call was for follows, in its own words."""
+    block's scheduler job, where it is known. `let_go`: a third call has let go of that block since, and no release has
+    shown it gone. What became of the block this call was for follows, in its own words."""
+    if let_go:
+        return (f"Spend is NOT confirmed stopped: while this {op} ran, another call had the user's yes to a new "
+                "compute block. hpc-bridge has let go of that block since, but nothing confirms that it is gone: it "
+                f"may still run, or start. Call {op}_endpoint again. The rest speaks only of what this {op} was for:")
     named = f" (scheduler job {job})" if job else ""
     return (f"Spend is NOT confirmed stopped: while this {op} ran, another call had the user's yes to a new compute "
             f"block{named}, and this {op} leaves that block as it is. Once that call has answered, call {op}_endpoint "

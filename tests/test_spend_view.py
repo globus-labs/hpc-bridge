@@ -662,6 +662,9 @@ async def test_a_yes_adds_its_own_block_alone_whatever_the_accounting_has_yet_to
     held = envelope_hold(led._con, eid)[0]
     assert up.status == "up" and led.envelope(eid)["cap"] == pytest.approx(before + 4.2), (up, held)
     assert led.ceiling_share(led.envelope(eid)) == pytest.approx(held) and held > before + 4.2   # what may be billed
+    out = await _submit(app)
+    assert out.reason == "envelope_exhausted" and "8.4 of it by ended jobs" in out.notice and "-" not in re.findall(
+        r"; (\S+) is left", out.notice)[0], out.notice
     world.sched.knob(hide_sacct=[])
     await governance.tick(app)
     assert led.envelope(eid)["cap"] == pytest.approx(before + 4.2)

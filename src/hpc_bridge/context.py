@@ -82,9 +82,8 @@ class Block:
     # rejection or a switch starts a fresh Block, so a reservation never stands for a later block (review round 3 of the
     # 2026-12-06 sweep fix: a closed envelope's was moved onto one).
     reservation: str | None = None
-    # AppCtx.compute_stops as the yes to this block was recorded (cost.start_clock): a stop that began at a lower count,
-    # and has let go of its own block since, was not for this one (stopping._beside_a_newer_block). None: no yes yet.
-    stops: int | None = None
+    # Its number among the blocks the user's yeses asked for here (cost.start_clock, `AppCtx.blocks_open`). 0: no yes
+    number: int = 0
     # Our work out on THIS block: calls still inside their sync-wait (`waiting`, counted with ShapeRuntime.inflight)
     # and batch rows (`rows`, with ShapeRuntime.batch_inflight). Only these vouch for it without a check
     # (warmth._confirm_worker); the runtime's counts beyond them went out on an earlier block

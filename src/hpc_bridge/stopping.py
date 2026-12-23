@@ -558,7 +558,7 @@ async def _stop_endpoint(app: AppCtx, jobs: str | None = None, campaigns: str | 
     where it was (`_ledger_unread`). `then`: what the tool reads after the stop, for its answer (core.ToolCall). Last,
     with nothing awaited after it: whether another call has the user's yes to a newer block
     (`_beside_a_newer_block`)."""
-    stops = app.compute_stops
+    stops, asked = app.compute_stops, app.blocks_asked
     try:
         st = await _stop_once(app, jobs, campaigns, swarms, agent=agent)
     except LoginNeededError:
@@ -570,16 +570,18 @@ async def _stop_endpoint(app: AppCtx, jobs: str | None = None, campaigns: str | 
         st = _whole_call(st, "stop", {"jobs": jobs, "campaigns": campaigns, "swarms": swarms})
     if then is not None:
         st = await then(st)
-    return _beside_a_newer_block(app, st, stops, "stop")
+    return _beside_a_newer_block(app, st, stops, asked, "stop")
 
 
-def _beside_a_newer_block(app: AppCtx, st: EndpointStatus, stops: int,
+def _beside_a_newer_block(app: AppCtx, st: EndpointStatus, stops: int, asked: int,
                           op: Literal["stop", "teardown"]) -> EndpointStatus:
-    """The answer `st` of a stop or a teardown, looked at once more as it is given (`stops`: AppCtx.compute_stops as it
-    began). Once the compute block is let go of, a confirmed one is a newer yes's: recorded already, or on its way with
-    a call (`AppCtx.block_yeses`). It stays, and the answer is never `down`: `draining`, spend not stopped, the newer
-    block named before what became of the one this call was for. So also where another call has let go of that newer
-    block meanwhile, and no release has been confirmed since (`AppCtx.blocks_left`).
+    """The answer `st` of a stop or a teardown, looked at once more as it is given (`stops`, `asked`:
+    AppCtx.compute_stops and AppCtx.blocks_asked as it began). Once the compute block is let go of, a confirmed one is a
+    newer yes's: recorded already, or on its way with a call (`AppCtx.block_yeses`). It stays, and the answer is never
+    `down`: `draining`, spend not stopped, the newer block named before what became of the one this call was for. Nor is
+    it `down` once another call has let go of that newer block: `down` needs every block asked for since this call began
+    to be cleared, by a release that began after its yes and was confirmed (`AppCtx.blocks_open`). The next call begins
+    after all of them, and clears them itself.
 
     Nothing is awaited here, so nothing changes under it; nor is app.lock waited for: a bring-up can hold it for
     minutes, and the yes it carries is in `block_yeses`."""
@@ -589,14 +591,14 @@ def _beside_a_newer_block(app: AppCtx, st: EndpointStatus, stops: int,
         return st   # nothing was let go of: it speaks of the block as it stands
     rt = app.shapes.get(DEFAULT_SHAPE)
     newer = rt is not None and rt.spend_confirmed
-    left = st.status == "down" and any(began > stops for began in app.blocks_left.values())
-    if not (newer or left or app.compute_stops in app.block_yeses):
+    under_way = newer or app.compute_stops in app.block_yeses
+    if not under_way and (st.status != "down" or all(n <= asked for n in app.blocks_open)):
         return st
     job = calls._standing_job(rt) if newer else None
     if st.block_state == "cold" and st.block_job_id is None:   # else they are of the block this call left running
         st.block_state, st.block_job_id = calls._standing_block(app, DEFAULT_SHAPE), job
     st.status, st.spend_stopped = "draining", False
-    st.notice = f"{_newer_block_notice(op, job)} {st.notice or ''}".strip()
+    st.notice = f"{_newer_block_notice(op, job, let_go=not under_way)} {st.notice or ''}".strip()
     return st
 
 
@@ -1003,6 +1005,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # `down` needs the release confirmed AND every one resolved (or never sent), whatever the shape's own state
         # says. (Our own commands with a live handle are the busy refusal's: a stop never releases under them.)
         checks, store_problem = warmth._our_checks(app, eid, rt_pre, disk)
+        asked = app.blocks_asked   # the blocks the release below speaks of: a later yes's is none of them
         # On a fresh compute user endpoint (warmth._fresh_block) a cancelled or dead first pilot makes parsl give our
         # check up (bad state) within one scheduler status poll: worth waiting for, so one call usually ends `down`. An
         # endpoint of an earlier plugin keeps one user endpoint, where a cancel is followed by another block instead.
@@ -1093,7 +1096,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # earlier server's included, which the answer names
         theirs = earlier.released_note(app, eid, detail)
         earlier.end_endpoint(app, eid, "stop")
-        cost.all_gone(app, eid)
+        cost.all_gone(app, eid, asked=asked)
         governance.end_gone_blocks(app, eid)
         return EndpointStatus(
             status="down",  # the cancel CONFIRMED, and no task of ours is left that could start a block
@@ -1548,7 +1551,7 @@ async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, campaigns: st
     not counted: one that outlives its call's wait (`tearing_down`) clears the endpoint later, after the guard is
     released. A ledger that is there but could not be read ends the teardown where it was (`_ledger_unread`). Last, as a
     stop's: whether another call has the user's yes to a newer block (`_beside_a_newer_block`)."""
-    stops = app.compute_stops
+    stops, asked = app.compute_stops, app.blocks_asked
     try:
         if _awaits_teardown(app):
             st = await _teardown_once(app, jobs, campaigns, swarms, agent=agent)
@@ -1563,7 +1566,7 @@ async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, campaigns: st
         return _ledger_unread(app, "teardown", exc)
     await stewards.close_ended(app, budget_s=calls.STEWARD_CLOSE_S)   # what the teardown ended: its stewards' mailboxes
     st = _whole_call(st, "teardown", {"jobs": jobs, "campaigns": campaigns, "swarms": swarms})
-    return _beside_a_newer_block(app, st, stops, "teardown")
+    return _beside_a_newer_block(app, st, stops, asked, "teardown")
 
 
 def _torn_down(app: AppCtx) -> None:
