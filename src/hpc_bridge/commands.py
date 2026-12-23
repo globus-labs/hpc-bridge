@@ -24,6 +24,7 @@ from . import (
     scheduler_ops,
     session_shell,
     stewards,
+    task_polls,
     warmth,
 )
 from .agents import IMPLICIT, Agent
@@ -472,8 +473,8 @@ async def _dispatch_counted(
                     gid = getattr(fut, "task_id", None)
                     if isinstance(gid, str) and ledger_session.is_task_uuid(gid):
                         out.globus_task_id = gid
-                        batch.record_interactive(app, gid, shape=shape, session_id=session_id,
-                                                 result_key=result_key, handle=task_id)
+                        task_polls.record_interactive(app, gid, shape=shape, session_id=session_id,
+                                                      result_key=result_key, handle=task_id)
                     if released:  # released under the call: tracked, but don't revive the shape
                         return _released_under_outcome(app, out, runner.walltime)
                     if not ended:
@@ -872,9 +873,11 @@ async def _reset_session(
 
 
 @calls._fills_spend
-async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutcome:
+async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0,
+                     collect: task_polls.Collect | None = None) -> ShellOutcome:
     """Retrieve a running task's result (or report it still running). Optionally block up to `wait`
-    seconds for it OFF the lock, then re-check under the lock.
+    seconds for it OFF the lock, then re-check under the lock. `collect`: what brings a batch's own row in, for a
+    batch row's Globus task id (`task_polls.poll_uuid`).
 
     A pending future is only 'running' if something can still resolve it. If the endpoint behind the
     task is offline/gone (torn down by us or by someone else, a facility outage), the future never
@@ -891,7 +894,7 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
         handle_id = next((tid for tid, h in app.tasks.items() if getattr(h.future, "task_id", None) == task_id), None)
         if handle_id is not None:
             task_id = handle_id
-        elif (by_uuid := await batch.poll_uuid(app, task_id)) is not None:
+        elif (by_uuid := await task_polls.poll_uuid(app, task_id, collect)) is not None:
             return by_uuid
     # a stop of its command still on its way (a client-cancelled login-shape call): its verdict first, so whichever
     # answer claims the result says what the stop did

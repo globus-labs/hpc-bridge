@@ -631,13 +631,13 @@ async def test_restart_resumes_only_with_confirm_spend(tmp_path):
 async def test_poll_task_resolves_a_globus_uuid_from_the_ledger():
     """`poll_task` accepts a Globus task UUID: a task the ledger knows (a batch row, or an interactive task recorded
     when sent) is answered after a restart, when the handle (`compute-3`) means nothing to the new process."""
-    from hpc_bridge import server
+    from hpc_bridge import batch, server
 
     app, _rt, runner = await _batch_app()
     await _start(app, n=1)
     tid = runner.futures[0].task_id
     runner.futures[0].finish(_ok_report(0, rc=3))
-    got = await server._poll_task(app, tid)
+    got = await server._poll_task(app, tid, collect=batch.collect_now)
     assert got.phase == "complete" and got.exit_code == 3
 
 

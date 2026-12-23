@@ -632,7 +632,7 @@ class ToolCall:
             app = self._on(task_id)
             if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
                 return await swarm_nodes.poll(app, self.agent, task_id, wait)
-            return dispatch.for_agent(await commands._poll_task(app, task_id, wait))
+            return dispatch.for_agent(await commands._poll_task(app, task_id, wait, batch.collect_now))
         except Exception as exc:  # noqa: BLE001
             return self._shell_failure("poll_task", exc)
 
