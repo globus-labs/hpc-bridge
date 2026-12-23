@@ -16,11 +16,12 @@ import re
 import sqlite3
 import threading
 import time
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import batch, earlier, governance, server, spend_view, warmth
+from hpc_bridge import batch, earlier, governance, meter, scheduler_ops, server, spend_view, stopping, warmth
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import SeenPilots
 from hpc_bridge.facility.base import EndpointHandle
@@ -633,6 +634,203 @@ async def test_a_stop_never_ends_the_block_a_yes_is_asking_for(world, monkeypatc
     row = _rows(app)[-1]
     assert (out.status, out.block.queue) == ("needs_confirmation", "shared"), out
     assert (row["partition"], row["state"]) == ("shared", "refused") and not row["charged"], _rows(app)
+
+
+async def _let_go(world, monkeypatch, tool: str, reads: str, jobs: str | None = "cancel"):  # noqa: F811
+    """The tool `stop_endpoint` or `teardown_endpoint`, held once it has let go of the session's block, in one of the
+    reads that follow: (its task, let it read, the block's job, the job the next yes's block runs on)."""
+    from hpc_bridge import commands, sched_jobs, stewards
+    from hpc_bridge.core import Core
+    from tests.test_spend_view import _answers_on, _pilot, _up_on
+
+    app, reading, read = world.app, asyncio.Event(), asyncio.Event()
+    first = _pilot(world, ran_s=360)                                 # 0.1 h, at 4 billing units an hour
+    await _up_on(world, first)
+    where = {"billing_jobs": sched_jobs, "close_ended": stewards, "_with_footprint": commands}[reads]
+    real = getattr(where, reads)
+
+    async def held(a, *args, **k):
+        if "compute" not in app.shapes and not reading.is_set():
+            reading.set()
+            await read.wait()
+        return await real(a, *args, **k)
+
+    monkeypatch.setattr(where, reads, held)
+    task = asyncio.create_task(getattr(Core(app).call(), tool)(jobs=jobs))
+    await asyncio.wait({task, asyncio.create_task(reading.wait())}, timeout=20, return_when=asyncio.FIRST_COMPLETED)
+    assert reading.is_set(), task.result()
+    second = _pilot(world, ran_s=0)
+    _answers_on(world, second)
+    return task, read, first, second
+
+
+@pytest.mark.parametrize("reads,yes_at", [("billing_jobs", "answered"), ("billing_jobs", "_prepare_steward"),
+                                          ("_with_footprint", "warm_template_reads")])
+async def test_a_yes_given_after_a_stops_release_keeps_its_block_and_its_budget(
+        reads, yes_at, world, monkeypatch):  # noqa: F811
+    """The stop reads the accounting, then the login node, once its block is released. A yes given then is for the next
+    block: up when the stop answers, or still on its way there (off the session's lock, or holding it). The stop leaves
+    that block and its budget as they are, and does not answer `down`; the next stop releases the block."""
+    from hpc_bridge import bring_up
+
+    app = world.app
+    stop, read, first, second = await _let_go(world, monkeypatch, "stop_endpoint", reads)
+    assert world.sched.job(first)["state"] == "CANCELLED"
+    on_its_way, go = asyncio.Event(), asyncio.Event()
+    if yes_at == "answered":
+        go.set()
+    else:
+        where = warmth if yes_at == "warm_template_reads" else bring_up
+        real = getattr(where, yes_at)
+
+        async def slow(*a, **k):
+            on_its_way.set()
+            await go.wait()
+            return await real(*a, **k)
+
+        monkeypatch.setattr(where, yes_at, slow)
+    yes = asyncio.create_task(_block(app))
+    await asyncio.wait({yes, asyncio.create_task(on_its_way.wait())}, timeout=20, return_when=asyncio.FIRST_COMPLETED)
+    read.set()
+    st = await asyncio.wait_for(stop, 20)
+    assert (st.status, st.spend_stopped) == ("draining", False), st
+    assert st.session_spend == pytest.approx(0.4, abs=0.02), st      # the released block's, to its cancel
+    if yes_at == "answered":
+        assert (st.block_state, st.block_job_id) == ("warm", second), st
+    go.set()
+    up = await asyncio.wait_for(yes, 20)
+    assert (up.status, up.block_job_id) == ("up", second) and app.shapes["compute"].spend_confirmed, up
+    assert world.sched.job(second)["state"] == "RUNNING"
+    assert [e["state"] for e in _envelopes(app) if e["id"] == up.envelope.envelope_id] == ["open"], _envelopes(app)
+    st = await server._stop_endpoint(app, jobs="cancel")
+    assert (st.status, st.spend_stopped, st.block_state) == ("down", True, "cold"), st
+    assert world.sched.job(second)["state"] == "CANCELLED" and "compute" not in app.shapes
+
+
+@pytest.mark.parametrize("tool,reads,ledger", [
+    ("teardown_endpoint", "billing_jobs", True),
+    *(((tool, reads, ledger) for ledger in (True, False) for tool, reads in (
+        ("stop_endpoint", "_with_footprint"), ("teardown_endpoint", "close_ended"))))])
+async def test_a_block_that_comes_up_in_the_last_reads_of_a_stop_or_a_teardown_is_in_its_answer(
+        tool, reads, ledger, world, monkeypatch):  # noqa: F811
+    """What the stop leaves on the login node, or the mailboxes of what the teardown ended, are read last: a yes given
+    then brings the next block up, and the answer is not `down`. While a teardown still ends things, the yes is told to
+    wait (`busy`) and starts nothing."""
+    if not ledger:
+        monkeypatch.setattr(Ledger, "open", _no_ledger)
+    app = world.app
+
+    async def bootstrap(*_a, **_k):
+        return EndpointHandle(endpoint_id="fake-eid", name="fake", reused=False)
+
+    monkeypatch.setattr(app.facility, "bootstrap", bootstrap, raising=False)
+    end, read, _first, second = await _let_go(world, monkeypatch, tool, reads, "cancel" if ledger else None)
+    out = await asyncio.wait_for(_block(app), 20)
+    read.set()
+    st = await asyncio.wait_for(end, 20)
+    if reads == "billing_jobs":
+        assert (out.status, out.reason, st.status) == ("busy", "call_in_flight", "down"), (out, st)
+        assert not app.shapes["compute"].spend_confirmed
+        return
+    assert (out.status, st.status, st.spend_stopped) == ("up", "draining", False), (out, st)
+    assert (st.block_state, st.block_job_id) == ("warm", second), st
+
+
+def _accounting_hangs(world, monkeypatch) -> list[Future]:  # noqa: F811
+    """The login node answers everything but the meter's read of the accounting: those reads, each never answered."""
+    runner, reads = world.app.test_runner, []
+    real = runner.submit
+
+    def submit(command):
+        done = real(command)
+        if meter.END_MARK not in done.result().stdout:
+            return done
+        reads.append(Future())
+        return reads[-1]
+
+    monkeypatch.setattr(runner, "submit", submit)
+    monkeypatch.setattr(runner, "timeout", 120.0)                    # its sync-wait: longer than what waits on it
+    monkeypatch.setattr(stopping, "STOP_AFTER_S", 0.1)
+    monkeypatch.setattr(stopping, "TEARDOWN_READ_S", 0.1)
+    return reads
+
+
+@pytest.mark.parametrize("tool,answered", [("stop", True), ("stop", False), ("teardown", False)])
+async def test_a_confirmed_stop_of_a_block_alone_is_down_though_the_accounting_does_not_answer(
+        tool, answered, world, monkeypatch):  # noqa: F811
+    """A loaded login node: the release is confirmed, and the one read after it never comes back. Whether anything else
+    of ours can bill is in the ledger, so the answer is `down`. What the block billed is then its clock's, or its worst
+    case; `status` of its budget has the scheduler's figure once the login node answers."""
+    from tests.test_spend_view import _asked, _pilot, _said, _up_on
+
+    app = world.app
+    job = _pilot(world, ran_s=360)                                   # 0.1 h, at 4 billing units an hour
+    if answered:
+        await _up_on(world, job)
+        _age(app.shapes["compute"], 360)
+    else:
+        await _asked(world)
+    with monkeypatch.context() as m:
+        reads = _accounting_hangs(world, m)
+        out = await getattr(server, f"_{tool}_endpoint")(app, jobs="cancel")
+    # (a teardown that ends `down` says so by its status alone)
+    assert (out.status, out.spend_stopped, len(reads)) == ("down", True if tool == "stop" else None, 1), out
+    assert world.sched.job(job)["state"] == "CANCELLED"
+    spend = (0.4, "clock") if answered else (4.2, "worst_case")
+    assert (out.session_spend, out.session_spend_basis) == (pytest.approx(spend[0], abs=0.02), spend[1]), out
+    if tool == "teardown":
+        return
+    (row,), (env,) = _rows(app), _envelopes(app)
+    assert row["native_id"] == job and env["id"] in out.notice and not REACH_ONLY.search(out.notice), out
+    await server._status(app, env["id"])
+    said = _said(app)
+    assert (said["session_spend"], said["session_spend_basis"]) == (pytest.approx(0.4, abs=0.01), "scheduler"), said
+    assert (_rows(app)[0]["state"], _envelopes(app)[0]["state"]) == ("cancelled", "closed"), (_rows(app), _envelopes(app))
+
+
+@pytest.mark.parametrize("beside", ["submit_job", "campaign", "hand", "another endpoint", "another facility", "a yes"])
+async def test_what_the_ledger_holds_beside_the_block_decides_a_stop_whose_last_read_hangs(
+        beside, world, monkeypatch):  # noqa: F811
+    """Recorded while the stop released the block: work of ours here that can still bill keeps it from `down`, another
+    facility's is named beside it, and a newer yes's block is said as after any other stop."""
+    from tests.test_spend_view import _answers_on, _pilot, _up_on
+
+    app, led = world.app, batch.ledger_of(world.app)
+    await _up_on(world, _pilot(world))
+    reads, real = _accounting_hangs(world, monkeypatch), scheduler_ops._release_blocks_over_login
+
+    async def released(*a, **k):
+        done = await real(*a, **k)
+        if beside == "a yes":
+            return done
+        elsewhere, block = beside == "another facility", beside == "another endpoint"
+        led.add_envelope("env-0123456789ab", facility="elsewhere" if elsewhere else app.machine, account=None,
+                         unit="billing units", cap=10.0, deadline=time.time() + 86400, approved_by=app.session_token,
+                         owner=Owner.here(), endpoint_id="other-eid" if elsewhere or block else "fake-eid")
+        if beside == "hand":
+            led.add_hand("0123456789ab", envelope_id="env-0123456789ab", facility=app.machine,
+                         session=app.session_token, mark_path=str(world.tmp / "mark"))
+        else:
+            led.reserve_job("env-0123456789ab", "job-0123456789ab", session=app.session_token, worst_case=4.0,
+                            source="pool_block" if block else "campaign" if beside == "campaign" else "submit_job",
+                            native_id="901", state="queued", walltime_s=3600.0, rate=4.0)
+        return done
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", released)
+    stop = asyncio.create_task(server._stop_endpoint(app, jobs="cancel"))
+    if beside == "a yes":
+        while not reads and not stop.done():
+            await asyncio.sleep(0.01)
+        _answers_on(world, second := _pilot(world, ran_s=0))
+        up = await asyncio.wait_for(_block(app), 20)
+        assert (up.status, up.block_job_id) == ("up", second), up
+    out = await asyncio.wait_for(stop, 20)
+    assert reads, out
+    assert (out.status, out.spend_stopped) == {"another facility": ("down", True), "a yes": ("draining", False)}.get(
+        beside, ("draining", None)), out
+    assert len(out.jobs_elsewhere or []) == (beside == "another facility"), out
+    if beside == "a yes":
+        assert out.block_job_id == second and [e["state"] for e in _envelopes(app)][-1] == "open", _envelopes(app)
 
 
 async def test_an_earlier_servers_block_never_makes_a_yes_wait(world, monkeypatch):  # noqa: F811

@@ -217,6 +217,9 @@ class FacilityContext:
     # How many stops, teardowns and re-binds let go of the compute block here, or found none up: a yes that was waiting
     # while one did is spent (bring_up._Yes, warmth.check_not_let_go).
     compute_stops: int = 0
+    # …and that count as each call now on its way with a yes to a compute block began (bring_up._on_its_way): one equal
+    # to the count now is a yes nothing has spent, which may still start its block (stopping._beside_a_newer_block).
+    block_yeses: list[int] = field(default_factory=list)
     # Serializes this facility's provision / runner-swap / teardown, so concurrent tool calls can't race its state.
     # One lock per facility: a call on one never waits for another's bring-up.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)

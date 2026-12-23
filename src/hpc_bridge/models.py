@@ -901,7 +901,7 @@ class EndpointStatus(_OmitsNullReason):
     # acknowledgement — nothing was provisioned; re-call with confirm_spend=True to proceed. (reason
     # endpoint_changed: the session's endpoint changed while the block's envelope was read — nothing started, the yes
     # asked again on the endpoint bound now.)
-    # draining: stop_endpoint did NOT confirm that spend stopped. Three cases, which the notice and
+    # draining: stop_endpoint did NOT confirm that spend stopped. The cases, which the notice and
     # `spend_stopped` tell apart:
     #   - an endpoint hpc-bridge stood up over SSH: the block cancel was sent but not confirmed (the
     #     login release channel was cold or busy, the pilot had not landed yet, or a dispatch reached
@@ -916,6 +916,8 @@ class EndpointStatus(_OmitsNullReason):
     #   - hpc-bridge's ledger is there but could not be read (a teardown too): which work is ours is not known, so
     #     nothing more was released. The notice says whether another process holds it (call again soon) or it cannot
     #     be read (the user is told).
+    #   - another call had the user's yes to a new block while this one ran (a teardown too): that block is left as it
+    #     is, whatever became of the one this call was for (`spend_stopped` False). Call again for it.
     # Never claim "down" while spend may continue — an agent that reads "down" walks away while the
     # block may still burn (issues #24, #178).
     # tearing_down: teardown_endpoint started the login-node ops (gce stop + delete over SSH) and they outlived
@@ -949,12 +951,14 @@ class EndpointStatus(_OmitsNullReason):
     # The scheduler job id of the billed block this result is about, when hpc-bridge knows it: from the block's check
     # once it is up; while it provisions on an SSH endpoint, the newest pilot job the scheduler lists for the endpoint
     # (the one the notice's pilot verdict names — queued, HELD or starting); on a stop or a detach of a facility
-    # endpoint, the block left running (the notice names the command that ends it). None: unknown, or no block.
+    # endpoint, the block left running (the notice names the command that ends it); on a stop or a teardown that left
+    # none of its own running, the new block another call confirmed meanwhile. None: unknown, or no block.
     block_job_id: str | None = None
     # stop_endpoint / teardown_endpoint: is the spend stopped? True ONLY when an SSH stop's cancel was confirmed
     # (`down`) — on the facility stopped: another facility's jobs of ours are `jobs_elsewhere`, still counted (#368).
     # False: a block may still bill — a facility endpoint left one running or a check of ours queued there
-    # (never True on a facility endpoint: nothing here can cancel its block), the stop was refused, a command of
+    # (never True on a facility endpoint: nothing here can cancel its block), another call had the user's yes to a new
+    # block meanwhile, the stop was refused, a command of
     # ours is still out on an endpoint that reads offline (`draining`, nothing released: it may still run on a block
     # already submitted), or a check or command of ours is still pending on an endpoint that reads offline (its state
     # unread included: it can start a block once that endpoint runs again). None: not known either way (an unconfirmed

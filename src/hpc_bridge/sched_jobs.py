@@ -25,6 +25,7 @@ Built on `sched_channel` and `governance`.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -53,7 +54,7 @@ from . import (
 )
 from . import envs as env_mod
 from .config import _parse_hhmmss
-from .context import AppCtx, facility_caps, facility_key, facility_meta, sched_of, scheduler_of
+from .context import DEFAULT_SHAPE, AppCtx, facility_caps, facility_key, facility_meta, sched_of, scheduler_of
 from .governance import (
     BINDS,
     MAX_CAP,
@@ -2702,7 +2703,7 @@ def keep_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> None:
 
 
 async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel: StopCancel | None,
-                     notes: list[str] | None = None) -> EndpointStatus:
+                     notes: list[str] | None = None, *, within: float) -> EndpointStatus:
     """The stop's answer, honest about our jobs, each that can still bill named by what became of it (the branch's
     review round 2: a stop had said "call stop_endpoint(jobs="cancel") again until it says down" of a job no cancel
     from here can reach, which no call ever ends). `cancel`: what jobs="cancel" did (`cancel_for_stop`). One the cancel
@@ -2715,15 +2716,32 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     review round 1, D7 again). Never down while one bills, or while an approved hand submit is unaccounted for.
     Another facility's jobs are not this stop's: named in `jobs_elsewhere` as still counted, they never keep it from
     `down` (`_said_elsewhere`, #368) — a job of this facility on a facility endpoint, which no cancel reaches either,
-    still does. `notes`: what the adoptions said — never thrown away."""
+    still does. `notes`: what the adoptions said — never thrown away.
+
+    `within`: how long the scheduler's accounting is waited for. Past it a confirmed release stays `down` where the
+    ledger has nothing of ours here but the released endpoint's own blocks (`_blocks_alone`); else `unconfirmed`."""
     spend_view.write_clocks(app)   # the block just released: its row says so, and names its job, before the read
-    # always read again: a job admitted while the stop ran is one that can bill
-    still = await billing_jobs(app, blocks=True)
+    unread: list[str] = []         # the budgets whose blocks that read was to settle, when it did not come back
+    try:   # always read again: a job admitted while the stop ran is one that can bill
+        still = await asyncio.wait_for(billing_jobs(app, blocks=True), within)
+    except TimeoutError:
+        still = await billing_jobs(app, fresh=False)
+        blocks = _blocks_alone(app, st.endpoint_id)
+        if st.status != "down" or call_changed(app) is not None or blocks is None:
+            return unconfirmed(st, "what of ours can still bill was not read again after the release")
+        unread = sorted({str(j["envelope_id"]) for j in blocks
+                         if j.get("native_id") and j.get("released_at") is not None})
     still = unlisted_ended(app, cancel, still)   # one the cancel's own read listed no more has ended
     away = elsewhere(app, still)   # another facility's: named and counted, never this stop's to end or say (#368)
     still = [j for j in still if j not in away]
-    close_admission(app)
+    # one still confirmed is a newer yes's, given during that read: its budget stays (one the release could not let go
+    # of had its budget closed before the release)
+    block = app.shapes.get(DEFAULT_SHAPE)
+    close_admission(app, newer=block.block.reservation if block is not None and block.spend_confirmed else None)
     led = _ledger(app)
+    if unread:
+        st.notice = (f"{st.notice or ''} The scheduler's figure for what the block billed was not read yet: "
+                     f"{' or '.join(f'status({e!r})' for e in unread)} reads it.").strip()
     if notes:
         st.notice = f"{st.notice or ''} {' '.join(notes)}".strip()
     try:
@@ -2787,6 +2805,21 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     st.spend_stopped = False if (kept or refused or beyond) else None
     st.notice = f"{prefix}{st.notice or ''} {' '.join(words)}".strip()
     return _said_elsewhere(app, st, away)
+
+
+def _blocks_alone(app: AppCtx, endpoint_id: str | None) -> list[dict[str, Any]] | None:
+    """The live rows of `endpoint_id`'s compute blocks, when the ledger has nothing else of ours here that can still
+    bill; None when it has: a job, a campaign's or a swarm's reservation, another endpoint's block, an approved hand
+    submit still open. No scheduler is asked: a row is written before any submit."""
+    led = _ledger(app)
+    rows = led.jobs(states=JOB_LIVE)
+    away = elsewhere(app, rows)
+    of = {e["id"]: e.get("endpoint_id") for e in led.envelopes()}
+    here = [j for j in rows if j not in away]
+    alone = not led.hands(facility=facility_key(app)) and all(
+        j.get("source") == "pool_block" and (j.get("endpoint_id") or of.get(j["envelope_id"])) == endpoint_id
+        for j in here)
+    return here if alone else None
 
 
 def elsewhere(app: AppCtx, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
