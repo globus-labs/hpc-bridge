@@ -2713,6 +2713,27 @@ def test_the_release_says_a_failed_scheduler_command_never_released_none(tmp_pat
     assert _bash(cmd, env).strip() == f"release failed: {cancel} refused {first}; cancelled: {second}"
 
 
+@pytest.mark.parametrize("scheduler,query,cancel", [("slurm", "squeue", "scancel"), ("pbs", "qstat", "qdel")])
+@pytest.mark.parametrize("keep", [None, ((), (4242,))])
+def test_the_release_says_which_jobs_had_not_started(tmp_path, scheduler, query, cancel, keep):
+    """Before the line every caller reads, and only this endpoint's: one of them has billed nothing."""
+    from hpc_bridge.scheduler_ops import _release_cmd, _waiting_jobs
+
+    eid = "0c0c0c0c-0000-4000-8000-000000000001"
+    jobs = (("41", eid, "PENDING", "Q"), ("43", eid, "RUNNING", "R"), ("44", eid, "PENDING", "H"),
+            ("42", "other", "PENDING", "Q"))
+    if scheduler == "slurm":
+        listed = "".join(f"{j:<30}{state:<12}/h/uep.{e}.a/x.stdout\n" for j, e, state, _ in jobs)
+    else:
+        listed = "".join(f"Job Id: {j}.pbs\n    job_state = {s}\n    Output_Path = login:/h/uep.{e}.a/x.stdout\n"
+                         for j, e, _, s in jobs)
+    env = {**_stub_scheduler(tmp_path, **{query: (listed, 0), cancel: ("", 0)}), "HOME": str(tmp_path)}
+    lines = _bash(_release_cmd(scheduler, eid, keep=keep), env).strip().splitlines()
+    dot = "" if scheduler == "slurm" else ".pbs"
+    assert _waiting_jobs(lines) == {f"41{dot}", f"44{dot}"}, lines
+    assert lines[-1] == f"released 41{dot} 43{dot} 44{dot}", lines
+
+
 @pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
 def test_the_pilot_probe_says_a_failed_scheduler_query_and_when_each_finished_pilot_was_submitted(tmp_path, scheduler):
     from hpc_bridge.scheduler_ops import _pilot_status_cmd

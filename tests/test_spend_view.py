@@ -509,6 +509,38 @@ async def test_a_job_last_seen_in_the_queue_has_billed_nothing(world, monkeypatc
     assert [(r["native_id"], r["sched_state"]) for r in _rows(app)] == [(job, "PENDING")], _rows(app)
 
 
+async def test_a_job_that_started_after_a_probe_saw_it_waiting_is_never_free(world, monkeypatch):  # noqa: F811
+    """The release lists it running, a moment before it cancels it: until the accounting is read, its worst case."""
+    app = world.app
+    await _asked(world)
+    job = _pilot(world, ran_s=30)
+    app.shapes["compute"].pilots = SeenPilots(jobs=((job, "P", "Priority", "PENDING"),), at=time.monotonic(),
+                                              subject=job)
+
+    async def lists_nothing(*_a, **_k):
+        return governance.Tick(True)
+
+    monkeypatch.setattr(sched_jobs, "tick", lists_nothing)
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.session_spend, out.session_spend_basis) == (pytest.approx(4.2), "worst_case"), out
+
+
+async def test_a_block_cancelled_before_it_started_has_billed_nothing(world, monkeypatch):  # noqa: F811
+    """No probe looked before the stop: its release is the first to list the job, still waiting, and the accounting
+    never does. (The stop had answered the worst case for a block that never left the queue: sweep of 2026-12-23.)"""
+    app = world.app
+    await _asked(world)
+    job = _pilot(world, state="PENDING", ran_s=0)
+
+    async def lists_nothing(*_a, **_k):
+        return governance.Tick(True)
+
+    monkeypatch.setattr(sched_jobs, "tick", lists_nothing)
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", 0.0, None), out
+    assert [(r["native_id"], r["sched_state"]) for r in _rows(app)] == [(job, "PENDING")], _rows(app)
+
+
 async def test_a_refused_block_takes_no_other_blocks_job(world, monkeypatch):  # noqa: F811
     """The scheduler refused the first block's submission: no job of it ever was, whatever a later release cancels or
     leaves unanswered."""

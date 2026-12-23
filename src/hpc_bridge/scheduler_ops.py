@@ -79,7 +79,7 @@ def _release_cmd(scheduler: str, eid: str, *, keep: Scope | None = None, only: S
         pick = ("sed ':a;N;$!ba;s/\\n\\t//g' "
                 f"| awk -v m={m} 'BEGIN{{RS=\"Job Id: \"}} index($0,m){{print $1}}'")
     else:
-        query, cancel = 'squeue -u "$USER" -h -O "JobID:30,StdOut:1024"', "scancel"
+        query, cancel = 'squeue -u "$USER" -h -O "JobID:30,State:12,StdOut:1024"', "scancel"
         pick = f"awk -v m={m} 'index($0,m){{print $1}}'"
     # A scheduler command that FAILS (slurmctld / pbs_server unreachable, a refused cancel) says so in its own line —
     # never the "released none" an empty listing piped through `2>/dev/null` used to print, which read as a confirmed
@@ -87,12 +87,24 @@ def _release_cmd(scheduler: str, eid: str, *, keep: Scope | None = None, only: S
     # one call for all of them fails as a whole when one is refused — PBS refuses a job already EXITING (`E`, still in
     # `qstat -f`) while it deletes the rest — and its exit code cannot say which. So the line names both: what was
     # cancelled and what was not (`_released_jobs`, `_release_failure`).
-    return (f'if q=$({query} 2>/dev/null); then ids=$(printf \'%s\\n\' "$q" | {pick}); '
+    return (f'if q=$({query} 2>/dev/null); then ids=$(printf \'%s\\n\' "$q" | {pick}); {_waiting_sh(scheduler, m)}'
             'if [ -z "$ids" ]; then echo "released none"; else ok=""; bad=""; '
             f'for j in $ids; do if {cancel} "$j"; then ok="$ok $j"; else bad="$bad $j"; fi; done; '
             'if [ -z "$bad" ]; then echo "released$ok"; '
             f'else echo "release failed: {cancel} refused$bad; cancelled:${{ok:- none}}"; fi; fi; '
             f'else echo "release failed: {query.split()[0]} could not be read"; fi')
+
+
+def _waiting_sh(scheduler: str, marker: str) -> str:
+    """Shell that says which jobs of a release's listing (`$q`) had not started, before any is cancelled:
+    `HPCB_WAITING <ids>` (`_waiting_jobs`), or nothing. `marker`: the endpoint's, quoted. One of them has billed
+    nothing, and the accounting may never list it (Slurm's lists no job that was never eligible to start)."""
+    if scheduler == "pbs":
+        pick = ("sed ':a;N;$!ba;s/\\n\\t//g' "
+                f"| awk -v m={marker} 'BEGIN{{RS=\"Job Id: \"}} index($0,m) && /job_state = [QHW]/{{print $1}}'")
+    else:
+        pick = f"awk -v m={marker} 'index($0,m) && $2==\"PENDING\"{{print $1}}'"
+    return f'w=$(printf \'%s\\n\' "$q" | {pick}); [ -z "$w" ] || echo HPCB_WAITING $w; '
 
 
 def _scoped_release_cmd(scheduler: str, eid: str, *, keep: Scope | None, only: Scope | None) -> str:
@@ -108,10 +120,11 @@ def _scoped_release_cmd(scheduler: str, eid: str, *, keep: Scope | None, only: S
         prog = 'BEGIN{RS="Job Id: "; n=split(x,X," ")} ' + body
         pick = f"sed ':a;N;$!ba;s/\\n\\t//g' | awk -v m={m} -v x=\"$x\" {shlex.quote(prog)}"
     else:
-        query, cancel = 'squeue -u "$USER" -h -O "JobID:30,StdOut:1024"', "scancel"
+        query, cancel = 'squeue -u "$USER" -h -O "JobID:30,State:12,StdOut:1024"', "scancel"
         prog = 'BEGIN{n=split(x,X," ")} ' + body
         pick = f"awk -v m={m} -v x=\"$x\" {shlex.quote(prog)}"
-    run = (f'if q=$({query} 2>/dev/null); then ids=$(printf \'%s\\n\' "$q" | {pick}); '
+    say = _waiting_sh(scheduler, m) if only is None else ""   # (a campaign's abort reads its own answer: pool)
+    run = (f'if q=$({query} 2>/dev/null); then ids=$(printf \'%s\\n\' "$q" | {pick}); {say}'
            'if [ -z "$ids" ]; then echo "released none"; else ok=""; bad=""; '
            f'for j in $ids; do if {cancel} "$j"; then ok="$ok $j"; else bad="$bad $j"; fi; done; '
            'if [ -z "$bad" ]; then echo "released$ok"; '
@@ -174,7 +187,7 @@ async def _release_blocks_over_login(app: AppCtx, eid: str, run_login: LoginRunn
         if out.phase == "complete" and out.exit_code == 0:
             lines = (out.stdout or "").strip().splitlines()
             last = (lines[-1] if lines else "").strip()
-            cost.offer_cancelled(app, eid, _released_jobs(last))
+            cost.offer_cancelled(app, eid, _released_jobs(last), waiting=_waiting_jobs(lines))
             if last.startswith("released "):
                 return True, last  # cancelled what was there, or nothing was: the scheduler holds none of ours now
             detail = last or "the release printed nothing"  # a scheduler command failed (the line says which)
@@ -185,6 +198,11 @@ async def _release_blocks_over_login(app: AppCtx, eid: str, run_login: LoginRunn
         if i + 1 < attempts and backoff > 0:
             await asyncio.sleep(backoff)  # let the woken login worker register / the sbatch land, then re-confirm
     return False, f"cancel not confirmed ({detail})"  # (idle-release is a backstop only with nothing of ours queued)
+
+
+def _waiting_jobs(lines: list[str]) -> set[str]:
+    """The jobs a release's own listing showed still waiting to start (`_waiting_sh`)."""
+    return {j for line in lines if line.startswith("HPCB_WAITING ") for j in line.split()[1:]}
 
 
 def _released_jobs(detail: str) -> list[str]:

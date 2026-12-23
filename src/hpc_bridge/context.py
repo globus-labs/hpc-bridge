@@ -147,7 +147,7 @@ class BlockClock:
     # The scheduler jobs its own may be among: every one a release there has cancelled since the yes, and the pilot a
     # probe saw there but could not tell for its own (`SeenPilots.exact`)
     maybe: tuple[str, ...] = ()
-    waiting: frozenset[str] = frozenset()   # those a probe last saw waiting in the queue, never running
+    waiting: frozenset[str] = frozenset()   # those last seen waiting to start, by a probe or by the release's listing
     # Something shows that a block of it may have run, and nothing names its job: a release there may have gone out and
     # its answer was lost (it may have cancelled one), or our check ran after the block was let go of
     unread: bool = False

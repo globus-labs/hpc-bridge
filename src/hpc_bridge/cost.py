@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import Any
 
 from . import shapes
@@ -148,13 +148,13 @@ def end_block(rt: ShapeRuntime, app: AppCtx, how: str, *, queued: bool = False) 
         clock.ended, clock.queued, clock.until = how, queued, rt.block.clock_stopped_at
         clock.seen = clock.seen or late is not None
         clock.job = rt.block.job or clock.job or (late.worker_job if late is not None else None)
+        if pilots is not None:   # (what a release listed since is newer: `offer_cancelled`)
+            clock.waiting |= {job for job, state, *_ in pilots.jobs if state != "R"} - set(clock.maybe)
         if pilots is not None and pilots.subject and clock.job is None:
             if pilots.exact:
                 clock.job = pilots.subject
             else:
                 clock.maybe = (*clock.maybe, pilots.subject)
-        if pilots is not None:
-            clock.waiting = frozenset(job for job, state, *_ in pilots.jobs if state != "R")
         clock.checks = tuple(sent[0] for sent in getattr(rt.runner, "sent_checks", list)())
         clock.endpoint_id = clock.endpoint_id or app.state.endpoint_id
 
@@ -180,12 +180,14 @@ def _unsettled_on(app: AppCtx, endpoint_id: str) -> list[BlockClock]:
     return [c for c in app.block_clocks.values() if c.endpoint_id == endpoint_id and not c.settled]
 
 
-def offer_cancelled(app: AppCtx, endpoint_id: str, jobs: Iterable[str]) -> None:
+def offer_cancelled(app: AppCtx, endpoint_id: str, jobs: Iterable[str], *, waiting: Collection[str] = ()) -> None:
     """A release of `endpoint_id` cancelled `jobs`, whatever else became of it. A block there that no worker ever
-    answered on may be one of them: kept on its clock until its row can be settled (spend_view)."""
+    answered on may be one of them: kept on its clock until its row can be settled (spend_view). `waiting`: those that
+    had not started when it listed them."""
     jobs = list(jobs)
     for clock in _unsettled_on(app, endpoint_id):
         clock.maybe = tuple(dict.fromkeys((*clock.maybe, *jobs)))
+        clock.waiting = (clock.waiting - set(jobs)) | (set(jobs) & set(waiting))
 
 
 def release_unread(app: AppCtx, endpoint_id: str) -> None:

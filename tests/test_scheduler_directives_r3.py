@@ -273,7 +273,7 @@ def test_a_pbs_pilot_with_its_own_output_file_is_still_found_and_cancelled(tmp_p
     assert "H 7.pbsserver - held by the site" in out and f"HPCB_DIR 7.pbsserver {UEP_A}" in out
     rel = subprocess.run(["bash", "-c", scheduler_ops._release_cmd("pbs", EID)], env=env, capture_output=True,
                          text=True, check=False).stdout
-    assert rel.strip() == "released 7.pbsserver" and (tmp_path / "qdel.log").read_text() == "7.pbsserver\n"
+    assert rel.splitlines() == ["HPCB_WAITING 7.pbsserver", "released 7.pbsserver"] and (tmp_path / "qdel.log").read_text() == "7.pbsserver\n"
 
 
 # --- 4. a pilot of another block request is never this one's, in every branch -------------------------------------------
