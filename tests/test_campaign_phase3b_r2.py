@@ -69,11 +69,12 @@ async def test_the_stop_answer_is_composed_not_patched(tmp_path, monkeypatch):
 
 async def test_a_closed_facility_campaigns_cancel_reads_in_sentences(tmp_path, monkeypatch):
     """Red on fd2a5ea: "…closed at its deadline. its reservation ended at its deadline: …"."""
-    from hpc_bridge import ledger_session, pool, server
+    from hpc_bridge import ledger_session, pool, pool_terms, server
 
     app, cid = await _with_block_seen(tmp_path, monkeypatch)
     later = ledger_session.ledger_of(app).campaign(cid)["deadline"] + 1
-    monkeypatch.setattr(pool, "_now", lambda: later)
+    for clock in (pool, pool_terms):   # the queue's own, and what the pools' backends read
+        monkeypatch.setattr(clock, "_now", lambda: later)
     st = await server._status(app, cid)
     assert st.campaign.state == "closed", st
     r = await server._cancel(app, cid, "drain")

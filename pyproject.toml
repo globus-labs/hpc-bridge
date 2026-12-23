@@ -101,7 +101,8 @@ module = ["hpc_bridge.context", "hpc_bridge.config", "hpc_bridge.cost", "hpc_bri
           "hpc_bridge.bring_up",
           "hpc_bridge.commands", "hpc_bridge.stopping", "hpc_bridge.core", "hpc_bridge.spend_view",
           "hpc_bridge.live_work", "hpc_bridge.ledger_session", "hpc_bridge.ledger_listing",
-          "hpc_bridge.tool_titles", "hpc_bridge.pool_backend", "hpc_bridge.pool_terms", "hpc_bridge.globus_tasks"]
+          "hpc_bridge.tool_titles", "hpc_bridge.pool_backend", "hpc_bridge.pool_terms", "hpc_bridge.globus_tasks",
+          "hpc_bridge.parsl_pool", "hpc_bridge.mep_pool", "hpc_bridge.backends"]
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
 check_untyped_defs = true

@@ -404,7 +404,7 @@ async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
                   token: tuple[str, float | None] | None = None, facility: bool = False, rendered: bool = True,
                   needs_landed: bool = False, builds: bool = True) -> Placement:
     """`place`'s answer, with no row written: for a record whose ref is not known yet — a block's request, drawn
-    under app.lock (`use_block` writes its row), a campaign's id (pool._open_in writes it). Stewards off:
+    under app.lock (`use_block` writes its row), a campaign's id (pool._record_open writes it). Stewards off:
     `Placement()`, nothing reached. Bounded at PLACE_BUDGET_S; never call it under app.lock.
 
     `facility`: a facility endpoint's block or pool (no login shape there). `rendered` False: its template cannot carry
@@ -1070,13 +1070,13 @@ def use_block(app: AppCtx, uec: dict[str, Any], request: int) -> None:
 
 async def prepare_pool(app: AppCtx, uec: Mapping[str, Any], *, walltime_s: float,
                        facility: bool = False) -> Prepared | None:
-    """The placement for a campaign's pool blocks (pool._open_in, off app.lock): one mailbox for the campaign, every
-    pool block's steward sending there. `uec`: the pool's runtime config (the footprint is read from it). None with
-    stewards off. `facility`: a facility endpoint's pool, which sends no lay-down task of its own (an extra task beside
-    its rows could make its user endpoint start one more block): its stewards use the install and the credential the
-    session's block laid down on the facility home, so it gets one only once this process's last lay-down there covers
-    its walltime and an hour (`installing` otherwise). Whether its template carries the steward is the caller's check
-    (pool._facility_steward)."""
+    """The placement for a campaign's pool blocks (its backend's `prepare`, off app.lock): one mailbox for the
+    campaign, every pool block's steward sending there. `uec`: the pool's runtime config (the footprint is read from
+    it). None with stewards off. `facility`: a facility endpoint's pool, which sends no lay-down task of its own (an
+    extra task beside its rows could make its user endpoint start one more block): its stewards use the install and the
+    credential the session's block laid down on the facility home, so it gets one only once this process's last
+    lay-down there covers its walltime and an hour (`installing` otherwise). Whether its template carries the steward
+    is the caller's check (mep_pool._place_steward)."""
     if not app.stewards:
         return None
     got = await prepare(app, "campaign", walltime_s=walltime_s, footprint_ok=block_footprint(app, uec),

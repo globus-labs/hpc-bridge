@@ -71,10 +71,11 @@ def _ran(w, runner, rest: dict) -> None:
 
 
 def _later(monkeypatch, seconds: float) -> None:
-    from hpc_bridge import pool
+    from hpc_bridge import pool, pool_terms
 
     real = time.time
-    monkeypatch.setattr(pool, "_now", lambda: real() + seconds)
+    for clock in (pool, pool_terms):   # the queue's own, and what the pools' backends read
+        monkeypatch.setattr(clock, "_now", lambda: real() + seconds)
 
 
 # ---- 1. a paused or aborting campaign collects after a restart -------------------------------------------------------

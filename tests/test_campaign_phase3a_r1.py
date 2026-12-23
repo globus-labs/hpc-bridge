@@ -411,10 +411,11 @@ def _manager(home: Path, uep: str, *, exited: bool) -> None:
 
 
 def _later(monkeypatch, seconds: float) -> None:
-    from hpc_bridge import pool
+    from hpc_bridge import pool, pool_terms
 
     real = time.time
-    monkeypatch.setattr(pool, "_now", lambda: real() + seconds)
+    for clock in (pool, pool_terms):   # the queue's own, and what the pools' backends read
+        monkeypatch.setattr(clock, "_now", lambda: real() + seconds)
 
 
 async def test_an_idled_out_user_endpoint_and_a_send_just_now_is_not_down(world):

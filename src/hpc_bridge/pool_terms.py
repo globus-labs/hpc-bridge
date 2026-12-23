@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import secrets
+import time
 from collections.abc import Collection
 from typing import Any, Literal
 
@@ -22,6 +23,10 @@ POOL_IDLE_S = 120.0            # a pool block's idle release on SSH (§7)
 MIN_DRAIN_S = 60               # a block that drains sooner than this after it starts carries almost nothing
 ENGINE_IDLE_S = 120.0          # GlobusComputeEngine's job_status_kwargs max_idletime, where a template sets none (S7)
 LATE_IDLE_MARGIN_S = 30.0      # a block's idle release comes up to parsl's strategy period after max_idletime
+
+
+def _now() -> float:
+    return time.time()
 
 
 def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:

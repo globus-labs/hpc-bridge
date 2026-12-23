@@ -580,7 +580,7 @@ async def test_a_drained_facility_campaign_holds_its_reservation_until_its_deadl
     """The checkpoint's ruling 4 (the user's choice, 2026-12-02): a drained campaign on a facility endpoint holds its
     reservation until its deadline, said plainly — "draining — reservation held until <deadline>" — and closes then,
     by the clock (nothing can read its blocks there), its reservation ended at its worst case."""
-    from hpc_bridge import ledger_session, pool, server
+    from hpc_bridge import ledger_session, pool, pool_terms, server
 
     app = await _polaris(tmp_path, monkeypatch)
     _ask, out = await _opened(app)
@@ -594,7 +594,8 @@ async def test_a_drained_facility_campaign_holds_its_reservation_until_its_deadl
     st = await server._status(app, cid)
     assert st.campaign.state == "paused" and "reservation held until" in (st.notice or ""), st
     later = led.campaign(cid)["deadline"] + 1
-    monkeypatch.setattr(pool, "_now", lambda: later)
+    for clock in (pool, pool_terms):   # the queue's own, and what the pools' backends read
+        monkeypatch.setattr(clock, "_now", lambda: later)
     st = await server._status(app, cid)
     assert st.campaign.state == "closed", st
     job = led.job(led.campaign(cid)["job_id"])

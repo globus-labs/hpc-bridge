@@ -664,7 +664,7 @@ def test_a_job_s_a_campaign_s_and_a_swarm_s_terms_say_their_worst_case_in_the_al
     (GPU-hours on a GPU partition, core-hours on `cpu`: billing ÷ 1000, rounded up to the cent, the billing in the
     basis), as a block's terms already did. Words only: the envelope still counts `worst_case` in billing units. Red on
     6e32375 (no such fields: only billing units)."""
-    from hpc_bridge import pool, pool_backend, sched_jobs, swarm
+    from hpc_bridge import parsl_pool, pool_backend, sched_jobs, swarm
     from hpc_bridge.terms import cost_words
 
     app = _ssh_app("delta", DELTA_ACCOUNT)
@@ -678,7 +678,7 @@ def test_a_job_s_a_campaign_s_and_a_swarm_s_terms_say_their_worst_case_in_the_al
     assert (cpu.worst_case, cpu.max_charge, cpu.charge_unit) == (4200.0, 4.2, "core-hours"), cpu
     spec = pool_backend.PoolSpec(max_blocks=1, walltime="00:30:00", walltime_s=1800.0, task_walltime_s=60.0,
                          drain_period_s=60, account=DELTA_ACCOUNT, partition="gpuA100x4")
-    camp = pool._plan(app, spec, time.time() + 3600, None).terms
+    camp = parsl_pool.ParslPool().plan(app, spec, time.time() + 3600, None).terms
     assert camp.unit == "billing units" and camp.charge_unit == "GPU-hours", camp
     assert camp.max_charge == math.ceil(camp.worst_case / 1000 * 100 - 1e-9) / 100, camp
     assert (camp.charge_basis or "").startswith(camp.basis), camp.charge_basis

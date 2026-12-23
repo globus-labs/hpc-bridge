@@ -39,7 +39,7 @@ import uuid
 
 import pytest
 
-from hpc_bridge import counterpart, earlier, ledger_session, login, node_install, pool, stewards, warmth
+from hpc_bridge import counterpart, earlier, ledger_session, login, mep_pool, node_install, pool, stewards, warmth
 from hpc_bridge.config import _parse_hhmmss
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.ledger import Ledger
@@ -1161,9 +1161,9 @@ async def test_a_facility_pools_placement_needs_a_landed_lay_down(monkeypatch, h
 async def test_a_facility_pools_wire_carries_its_steward_only_as_an_added_line(monkeypatch, hub, no_login):
     app = await _mep(monkeypatch, hub, on=True)
     spec = pool.parse_pool({"max_blocks": 1, "walltime": "00:10:00", "task_walltime_s": 60, "account": ACCOUNT})
-    bare = pool.fit_facility_pool(app, spec, pool_token=7)
+    bare = mep_pool.fit_facility_pool(app, spec, pool_token=7)
     key = stewards.key_of(MAILBOX, "camp-0123456789ab")
-    keyed = pool.fit_facility_pool(app, spec, pool_token=7, steward=key)
+    keyed = mep_pool.fit_facility_pool(app, spec, pool_token=7, steward=key)
     text = stewards.snippet(MAILBOX, "camp-0123456789ab", spec.walltime_s, wait=True)
     assert keyed.wire["worker_init"].startswith(text)
     assert {k: v for k, v in keyed.wire.items() if k != "worker_init"} == {k: v for k, v in bare.wire.items()

@@ -487,18 +487,18 @@ def test_q1_a_campaign_on_the_personal_route_gets_the_routes_gpu_where_its_parti
     quoted (500); on `cpu`, none (8000: its 8 cores); a pool's own gpus= stands."""
     import time
 
-    from hpc_bridge import pool
+    from hpc_bridge import parsl_pool
 
     app = _delta_personal()
-    plan = pool._plan(app, _pool_spec(), time.time() + 3600, None)
-    assert plan.uec.get("gpus_per_node") == 1 and plan.terms.gpus_per_node == 1, plan.uec
+    plan = parsl_pool.ParslPool().plan(app, _pool_spec(), time.time() + 3600, None)
+    assert plan.config.get("gpus_per_node") == 1 and plan.terms.gpus_per_node == 1, plan.config
     assert plan.rate == 500.0, plan.terms.basis
-    assert "#SBATCH --gpus-per-node=1" in (app.facility.dispatch_uec(plan.uec).get("scheduler_options") or "")
-    cpu = pool._plan(app, _pool_spec(partition="cpu"), time.time() + 3600, None)
-    assert "gpus_per_node" not in cpu.uec and not cpu.terms.gpus_per_node, cpu.uec
+    assert "#SBATCH --gpus-per-node=1" in (app.facility.dispatch_uec(plan.config).get("scheduler_options") or "")
+    cpu = parsl_pool.ParslPool().plan(app, _pool_spec(partition="cpu"), time.time() + 3600, None)
+    assert "gpus_per_node" not in cpu.config and not cpu.terms.gpus_per_node, cpu.config
     assert cpu.rate == 8000.0, cpu.terms.basis
-    own = pool._plan(app, _pool_spec(gpus=2), time.time() + 3600, None)
-    assert own.uec.get("gpus_per_node") == 2 and own.rate == 1000.0, own.terms.basis
+    own = parsl_pool.ParslPool().plan(app, _pool_spec(gpus=2), time.time() + 3600, None)
+    assert own.config.get("gpus_per_node") == 2 and own.rate == 1000.0, own.terms.basis
 
 
 def test_q1_a_job_on_the_personal_route_gets_the_routes_gpu_where_its_partition_has_gpus():
