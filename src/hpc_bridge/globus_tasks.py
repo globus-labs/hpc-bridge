@@ -58,6 +58,16 @@ def client_side(exc: BaseException) -> bool:
     return not (type(exc).__name__ == "TaskExecutionFailed" or LOST_WORKER.search(str(exc)))
 
 
+def close_all(runners: list[Any]) -> None:
+    """Runners of an earlier config or a channel that failed, once nothing waits on them; `runners` is empty after."""
+    for r in runners:
+        try:
+            r.close()
+        except Exception:  # noqa: BLE001 - it is done with either way
+            pass
+    runners.clear()
+
+
 async def recover(client: Any, who: str, q: Queue, known: Mapping[str, str], groups: Sequence[str],
                   recorded: Collection[str], *, read: Callable[[Any], Answer],
                   names_its_rows: Callable[[Answer], bool]) -> Recovered:

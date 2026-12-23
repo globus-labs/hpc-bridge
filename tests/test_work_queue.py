@@ -5,13 +5,17 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 
 import pytest
+from globus_compute_sdk.errors import TaskExecutionFailed
 
 from tests.test_campaign_phase3a import (  # noqa: F401 - `world` is a fixture
     POOL,
+    _BlockRunner,
     _opened,
     _pool_runners,
+    _Res,
     _rows,
     _with_rows,
     world,
@@ -94,3 +98,58 @@ async def test_the_wait_goes_on_while_the_campaign_still_admits(world, loops):  
         if q.loop is not None:
             q.loop.cancel()
     assert st.phase == "admitting" and st.counts.done and took >= 5, (st, took)
+
+
+# ---- a result channel that fails here --------------------------------------------------------------------------------
+
+
+def _ran(w, script: str) -> _Res:
+    """What a chunk's script gives on a block."""
+    out: list[_Res] = []
+    fut = SimpleNamespace(done=lambda: False, finish=out.append)
+    _BlockRunner.run_queued(SimpleNamespace(futures=[fut], commands=[script]), w)
+    return out[0]
+
+
+@pytest.mark.parametrize("idempotent", [False, True])
+async def test_a_campaigns_task_outlives_the_result_channel_that_failed_here(world, idempotent):  # noqa: F811
+    """The SDK's watcher quits (a laptop asleep) and fails every future, while the tasks run on in the pool: each keeps
+    its slot — nothing is lost, and nothing sent twice — and its result is read by REST."""
+    from hpc_bridge import server
+
+    c = (await _opened(world.app)).campaign
+    b = await _rows(world.app, c.campaign_id, 10, idempotent=idempotent)
+    [runner] = _pool_runners(world, c.token)
+    sent, out = list(runner.commands), [f.task_id for f in runner.futures]
+    for fut in runner.futures:
+        fut.fail(RuntimeError("SDK thread quit unexpectedly."))
+    st = await server._status(world.app, b.batch_id)
+    assert (st.counts.in_flight, st.counts.lost, st.counts.backlog) == (len(out), 0, 10 - len(out)), st.counts
+    assert sum(len(r.commands) for r in _pool_runners(world, c.token)) == len(out)
+
+    q = world.app.campaigns[c.campaign_id]
+    assert q.backend.runner is not runner                          # its channel is dead: what goes out next has another
+    for tid, script in zip(out, sent, strict=True):
+        q.backend.runner.rest[tid] = ("success", _ran(world, script))
+    q.last_recover = 0.0
+    st = await server._status(world.app, b.batch_id)
+    assert st.counts.done == len(out) and st.counts.lost == 0 and st.counts.in_flight, st.counts
+    assert {t["attempt"] for t in world.app.ledger.tasks(b.batch_id) if t["state"] == "done"} == {1}
+
+
+@pytest.mark.parametrize("sent, exc", [
+    (True, TaskExecutionFailed("parsl.executors.high_throughput.errors.ManagerLost: lost", "0")),
+    (False, ConnectionError("the response to the batch_run POST was lost"))])
+async def test_a_campaigns_task_that_failed_is_not_waited_for(world, sent, exc):  # noqa: F811
+    """The service's own word on the task, and a submit that never got an id to read a result by."""
+    from hpc_bridge import server
+
+    c, b = await _with_rows(world, 10)
+    [runner] = _pool_runners(world, c.token)
+    if not sent:
+        for t in world.app.ledger.tasks(b.batch_id, states=("in_flight",)):
+            world.app.ledger.set_task_id(b.batch_id, t["idx"], t["attempt"], "")
+        runner.futures[0].task_id = None
+    runner.futures[0].fail(exc)
+    st = await server._status(world.app, b.batch_id)
+    assert st.counts.lost == 1, st.counts

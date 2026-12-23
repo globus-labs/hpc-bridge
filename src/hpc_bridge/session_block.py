@@ -290,14 +290,8 @@ class SessionBlock:
 
     def passed(self, app: AppCtx, q: Queue) -> None:
         """Earlier configs' runners are closed once nothing is out."""
-        if q.sent or not self.old_runners:
-            return
-        for r in self.old_runners:
-            try:
-                r.close()
-            except Exception:  # noqa: BLE001
-                pass
-        self.old_runners.clear()
+        if not q.sent:
+            globus_tasks.close_all(self.old_runners)
 
     # ---- what may go out now ----
 

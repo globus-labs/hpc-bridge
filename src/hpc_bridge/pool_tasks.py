@@ -10,6 +10,7 @@ comes back and is found again the same way on both:
 - **Its stewards' mailbox** is read on the pass, by the campaign's own session alone (`look`)."""
 from __future__ import annotations
 
+import sys
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any, ClassVar
 
@@ -56,6 +57,7 @@ class PoolTasks(RowBackend):
     def __init__(self, rec: Record | None = None) -> None:
         self.rec = rec
         self.runner: Any = None           # the pool's own, built at its first use (`_runner`)
+        self.old_runners: list[Any] = []  # those whose result channel failed, closed once nothing is out
         self.steward_read: float = 0.0    # when its stewards' mailbox was last read
 
     def _runner(self, app: AppCtx) -> Any:
@@ -95,6 +97,15 @@ class PoolTasks(RowBackend):
                       error=f"the chunk could not run: {got.failed}" if got.failed and not got.reports else None)
 
     def failure(self, exc: BaseException) -> Answer | None:
+        if globus_tasks.client_side(exc):
+            # the SDK's result watcher quit (a laptop asleep, a network down), not the task, which runs on in the pool:
+            # its chunk keeps its slot, the next one gets a runner of its own, and `recover` reads its result by REST
+            if self.runner is not None:
+                print(f"hpc-bridge: a pool's result channel failed ({type(exc).__name__}: {exc}); rebuilding its "
+                      "runner, results by REST", file=sys.stderr)
+                self.old_runners.append(self.runner)
+                self.runner = None
+            return None
         return Answer(error=f"{type(exc).__name__}: {exc}")   # the endpoint's verdict on the whole task
 
     def learn(self, app: AppCtx, q: Queue, sent: Sent | None, answer: Answer) -> None:
@@ -138,12 +149,17 @@ class PoolTasks(RowBackend):
         return None
 
     def facts(self) -> SliceFacts:
-        group = getattr(self.runner, "task_group_id", None)
-        return SliceFacts(groups=(str(group),) if group else ())
+        groups = (getattr(r, "task_group_id", None) for r in (self.runner, *self.old_runners) if r is not None)
+        return SliceFacts(groups=tuple(str(g) for g in groups if g))
+
+    def passed(self, app: AppCtx, q: Queue) -> None:
+        if not q.sent:
+            globus_tasks.close_all(self.old_runners)
 
     def close(self) -> None:
         if self.runner is not None:
             self.runner.close()
+        globus_tasks.close_all(self.old_runners)
 
     # ---- how it is said ----
 

@@ -7,8 +7,10 @@ import ast
 import inspect
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from globus_compute_sdk.errors import TaskExecutionFailed
 
 from hpc_bridge import backends, parsl_pool, pool_backend
 from hpc_bridge.mep_pool import MepPool
@@ -76,7 +78,7 @@ def test_each_pool_answers_everything_the_queue_asks(kind):
     assert isinstance(pool.starter, str) and pool.starter
     # what a pool leaves to the protocol is only what the protocol answers itself
     left = {name for name, want in asked.items() if getattr(kind, name) is want}
-    assert left == {"next_block", "measure", "shares_worker", "frees_unknown", "passed"}
+    assert left == {"next_block", "measure", "shares_worker", "frees_unknown"}
 
 
 def test_only_the_pool_over_ssh_proves_its_end():
@@ -116,8 +118,21 @@ def test_a_campaign_s_pool_is_the_kind_its_record_was_opened_with(uec, kind):
 
 @pytest.mark.parametrize("kind", [ParslPool, MepPool])
 def test_a_failed_task_is_answered_with_the_service_s_own_word(kind):
-    answer = kind(_rec({})).failure(RuntimeError("worker lost"))
-    assert answer.error == "RuntimeError: worker lost" and not answer.reports and not answer.unstarted
+    answer = kind(_rec({})).failure(TaskExecutionFailed("worker lost", "0"))
+    assert answer.error.startswith("TaskExecutionFailed") and "worker lost" in answer.error
+    assert not answer.reports and not answer.unstarted
+
+
+@pytest.mark.parametrize("kind", [ParslPool, MepPool])
+def test_a_result_channel_that_failed_here_is_no_answer_and_the_next_task_gets_another(kind):
+    pool, closed = kind(_rec({})), []
+    pool.runner = old = SimpleNamespace(close=lambda: closed.append("old"), task_group_id="g1")
+    assert pool.failure(RuntimeError("SDK thread quit unexpectedly.")) is None
+    assert pool.runner is None and pool.facts().groups == ("g1",)              # its tasks are still in its group
+    pool.passed(None, SimpleNamespace(sent={"c1": object()}))
+    assert pool.old_runners == [old] and not closed
+    pool.passed(None, SimpleNamespace(sent={}))
+    assert pool.old_runners == [] and closed == ["old"]
 
 
 def test_a_chunk_a_block_near_its_end_sent_back_holds_that_block_alone():

@@ -2124,6 +2124,8 @@ def _came_back(app: AppCtx, q: Queue, sent: Sent) -> Answer | None:
         if not _is_campaign(q) and (sent.handle.cancelled() or _id_of(sent) is None):
             _never_got_an_id(app, q, sent, exc)
             return None
+        if _id_of(sent) is None:   # a campaign's submit that failed: no id to find its result by
+            return Answer(error=f"{type(exc).__name__}: {exc}")
         answer = q.backend.failure(exc)
         if answer is None:
             q.last_recover = 0.0   # now
