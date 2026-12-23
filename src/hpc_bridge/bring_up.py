@@ -78,6 +78,7 @@ from .notices.spend import (
     _rejected_switch_note,
     _switch_receipt,
     _terms_line,
+    _yes_spent_notice,
 )
 from .resources import NODE_HOURS
 from .runner import (
@@ -90,9 +91,11 @@ from .terms import (
     block_terms,
     size_key,
     size_refusal,
+    terms_key,
     walltime_arg,
     walltime_refusal,
     with_default_gpus,
+    with_terms,
 )
 from .warmth import (
     _apply_account,
@@ -176,19 +179,29 @@ async def _ensure_endpoint_up(
                 return refused
     rt0 = app.shapes.get(shape)
     before = (rt0, rt0.spend_confirmed, rt0.block_epoch) if rt0 is not None else None
-    st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
-                               whole_node, recheck=recheck, workers=workers, walltime=walltime, agent=agent)
-    if (unread := app.shapes.get(shape)) is not None and unread.earlier_unread:
-        # the bring-up learnt an endpoint whose record no read of this process covers: read now (off the lock), and
-        # this yes decided again — reused, asked about, or a fresh block (hpc_bridge.earlier.unread)
-        unread.earlier_unread = False
-        await earlier.refresh(app, app.state.endpoint_id,
-                              app.login_channel.runner(app) if facility_caps(app).has_login_channel else None,
-                              force=True)
+    yes = _Yes()
+    try:
         st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
-                                   whole_node, recheck=recheck, workers=workers, walltime=walltime, agent=agent)
-        if (again := app.shapes.get(shape)) is not None:
-            again.earlier_unread = False   # (once: a second miss answers as it stands — nothing started)
+                                   whole_node, recheck=recheck, workers=workers, walltime=walltime, agent=agent,
+                                   yes=yes)
+        if (unread := app.shapes.get(shape)) is not None and unread.earlier_unread:
+            # the bring-up learnt an endpoint whose record no read of this process covers: read now (off the lock), and
+            # this yes decided again — reused, asked about, or a fresh block (hpc_bridge.earlier.unread)
+            unread.earlier_unread = False
+            await earlier.refresh(app, app.state.endpoint_id,
+                                  app.login_channel.runner(app) if facility_caps(app).has_login_channel else None,
+                                  force=True)
+            st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
+                                       whole_node, recheck=recheck, workers=workers, walltime=walltime, agent=agent,
+                                       yes=yes)
+            if (again := app.shapes.get(shape)) is not None:
+                again.earlier_unread = False   # (once: a second miss answers as it stands — nothing started)
+    except _YesSpent as exc:   # the same call with no yes: the block as it is now, or the question about it
+        st = await _ensure_endpoint_up(app, shape, partition, False, account, cores, memory_gb, gpus, nodes, whole_node,
+                                       recheck=recheck, workers=workers, env=env, say_env=say_env, agent=agent,
+                                       walltime=walltime)
+        st.notice = f"{_yes_spent_notice(str(exc))} {st.notice or ''}".strip()
+        return st
     chosen: envs.Chosen | None = None
     if spec is not None:
         if st._nothing_set:
@@ -269,10 +282,13 @@ async def _ensure_up_once(
     workers: int | None = None,
     walltime: str | None = None,
     agent: Agent = IMPLICIT,
+    yes: _Yes,
 ) -> EndpointStatus:
     """ensure_endpoint_up, in four steps: the call's arguments checked (`_checked_args`: nothing is set unless all of
     them hold), the terms applied to the shape (`_apply_terms`), the block provisioned behind the spend and account
     floors (`warmth._provision`), and the answer shaped (`_block_answer` under the lock, `_finish_answer` off it).
+    `yes`: what this call's confirm_spend covers, kept over its passes; raises `_YesSpent` where that is not the block
+    that would start.
     `recheck` (the tool's own call): a check is sent even when one passed moments ago — a status probe re-verifies the
     worker. A caller about to send work there (run_batch) passes False: a check that passed within the canary TTL is
     trusted, as run_shell trusts it — its work carries the wrong-block guard. `workers` (run_batch's derived block): the
@@ -286,13 +302,13 @@ async def _ensure_up_once(
     Client built then would run the SDK's own login on stdin (facility-routes review, 2026-12-08) — on the shape's
     standing state (`_login_status`)."""
     async def one_pass() -> EndpointStatus | _NeedsLogin:
-        # a yes whose block went before it was recorded is admitted again (`_YesUnreserved`); met twice, it is asked
-        # for: no block ever starts on a yes that reserved nothing for it
-        for yes in (confirm_spend, confirm_spend, False):
+        # a yes that reserved nothing for the block it would start is admitted again (`_YesUnreserved`), as if this call
+        # had come after the one that got in between; met twice, it is asked for
+        for confirming in (confirm_spend, confirm_spend, False):
             try:
-                return await _ensure_up_pass(app, shape, partition=partition, confirm_spend=yes, account=account,
+                return await _ensure_up_pass(app, shape, partition=partition, confirm_spend=confirming, account=account,
                                              cores=cores, memory_gb=memory_gb, gpus=gpus, nodes=nodes,
-                                             whole_node=whole_node, recheck=recheck, workers=workers,
+                                             whole_node=whole_node, recheck=recheck, workers=workers, yes=yes,
                                              walltime=walltime, agent=agent)
             except _YesUnreserved:
                 continue
@@ -341,23 +357,55 @@ class _NeedsLogin(NamedTuple):
     applied: _Applied | None
 
 
+@dataclasses.dataclass
+class _Yes:
+    """What this call's yes covers: the block it was first admitted for, and nothing else. Set at that admission, off
+    the lock, kept over every pass the call makes, and compared under the lock with the block that would start
+    (`_check_yes`)."""
+
+    block: dict[str, Any] | None = None   # that block's config (terms.with_terms); None: not admitted yet
+    stops: int = 0                        # AppCtx.compute_stops then
+
+
+class _YesSpent(Exception):
+    """This call's yes covers another block than the one that would start now: a stop ended its block while the yes
+    waited, or another call changed terms the yes did not name. It starts nothing (`_ensure_endpoint_up` answers the
+    call as one with no yes); the message says which."""
+
+
 class _YesUnreserved(Exception):
-    """This call's yes found its block already confirmed, so it reserved nothing in the budget — and by the time it held
-    the lock that block was gone (its submission refused, a stop): recorded now, it would start a block no budget and no
-    ceiling counts."""
+    """This call's yes covers the block that would start, but reserved nothing for it: the block was up when the yes was
+    admitted, and is not now (its submission was refused, or another call switched to other terms). Recorded as it is,
+    it would start a block no budget and no ceiling counts, so it is admitted again."""
+
+
+def _check_yes(app: AppCtx, rt: ShapeRuntime, asked: _Asked, yes: _Yes) -> None:
+    """A yes covers the block it was admitted for, and nothing else: raises where what this call would now start is
+    another block (`_YesSpent`), or one it holds no reservation for (`_YesUnreserved`). Read before the call's terms are
+    applied, so a yes refused here leaves a block that is up as it is. Callers hold app.lock."""
+    now = rt.user_endpoint_config
+    would = with_terms(app, now, partition=asked.partition, account=asked.account, walltime=asked.walltime,
+                       sizing=asked.sizing)
+    if app.compute_stops != yes.stops:
+        raise _YesSpent("a stop ended the block it was for")
+    if yes.block is not None and terms_key(app, would) != terms_key(app, yes.block):
+        raise _YesSpent("another call changed the block's terms")
+    if asked.confirmed_already and not (rt.spend_confirmed and terms_key(app, now) == terms_key(app, would)):
+        raise _YesUnreserved
 
 
 async def _ensure_up_pass(
     app: AppCtx, shape: str, *, partition: str | None, confirm_spend: bool, account: str | None, cores: int | None,
     memory_gb: float | None, gpus: int | None, nodes: int | None, whole_node: bool | None, recheck: bool,
-    workers: int | None, walltime: str | None = None, agent: Agent = IMPLICIT,
+    workers: int | None, yes: _Yes, walltime: str | None = None, agent: Agent = IMPLICIT,
 ) -> EndpointStatus | _NeedsLogin:
     """One pass of `_ensure_up_once`: its four steps, or `_NeedsLogin` when the block step would reach Globus with no
     login stored — or the size or walltime it names needs a facility template unread for want of one
     (`_template_refusal`)."""
     try:
         asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
-                                    confirm_spend=confirm_spend, workers=workers, walltime=walltime, agent=agent)
+                                    confirm_spend=confirm_spend, workers=workers, yes=yes, walltime=walltime,
+                                    agent=agent)
     except LoginNeededError:   # (raised before an envelope's admission: no reservation was made)
         return _NeedsLogin(None, None)
     reserved = app.block_reserved.pop(shape, None)   # the ledger's reservation this confirmation made, if any
@@ -370,14 +418,14 @@ async def _ensure_up_pass(
         # terminated (hpc_bridge.stewards; stewards off: nothing, and no await)
         prep = await _prepare_steward(app, shape, asked, confirm_spend=confirm_spend)
         return await _ensure_up_steps(app, shape, asked, reserved, confirm_spend=confirm_spend, recheck=recheck,
-                                      prep=prep, agent=agent)
+                                      prep=prep, agent=agent, yes=yes)
     finally:
+        app.block_confirming.discard(reserved)   # first, whatever the rest does: held on, every later yes would wait
         if reserved is not None and reserved not in app.block_clocks:
             # no block took it — the yes was not recorded (a reap told first, an earlier server's block to ask about, a
-            # login to make, an account to name), or what it confirmed turned out not to be what the user saw: it holds
+            # login to make, an account to name), or it covers another block than the one that would start: it holds
             # nothing, and the budget is as it was (a pass made again reserves once more: one per block)
             governance.drop_block_reservation(app, reserved, "no block was asked for on it")
-        app.block_confirming.discard(reserved)
         await stewards.discard(app, prep)
 
 
@@ -394,15 +442,8 @@ async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
         return None
     rt = app.shapes.get(shape)
     now = dict(rt.user_endpoint_config) if rt is not None else warmth._seed_uec(app, shape)
-    after = dict(now)
-    for key, value in (("partition", asked.partition), ("account", asked.account), ("walltime", asked.walltime)):
-        if value is not None:
-            after[key] = value
-    for key, value in asked.sizing.items():
-        if value is None:
-            after.pop(key, None)
-        else:
-            after[key] = value
+    after = with_terms(app, now, partition=asked.partition, account=asked.account, walltime=asked.walltime,
+                       sizing=asked.sizing)
     if rt is not None and rt.spend_confirmed and after == now:
         return None   # no new block request may be drawn (as prepare_block reads it): nothing more to ask
     if facility_meta(app).account_required and not after.get("account"):
@@ -415,8 +456,8 @@ async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
 
 
 async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any, *, confirm_spend: bool,
-                           recheck: bool, prep: stewards.Prepared | None,
-                           agent: Agent) -> EndpointStatus | _NeedsLogin:
+                           recheck: bool, prep: stewards.Prepared | None, agent: Agent,
+                           yes: _Yes) -> EndpointStatus | _NeedsLogin:
     """`_ensure_up_pass` once its arguments are checked: the earlier blocks read, the terms applied, the block
     provisioned under the lock (`prep`, the call's prepared steward placement, rides that locked step:
     stewards.PREPARED), and the answer shaped."""
@@ -432,8 +473,8 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
             # a wait's look, after a stop, a teardown, a connect or a rebuild: nothing is created, bootstrapped or sent
             raise warmth.WatchMoved
         rt = _shape_runtime(app, shape)
-        if asked.confirmed_already and not rt.spend_confirmed:
-            raise _YesUnreserved
+        if confirm_spend and shape == DEFAULT_SHAPE:
+            _check_yes(app, rt, asked, yes)
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
             return applied
@@ -488,7 +529,7 @@ class _Asked(NamedTuple):
 async def _checked_args(
     app: AppCtx, shape: str, partition: str | None, account: str | None, cores: int | None, memory_gb: float | None,
     gpus: int | None, nodes: int | None, whole_node: bool | None, *, confirm_spend: bool, workers: int | None,
-    walltime: str | None = None, agent: Agent = IMPLICIT,
+    yes: _Yes, walltime: str | None = None, agent: Agent = IMPLICIT,
 ) -> _Asked | EndpointStatus:
     """An ensure_endpoint_up's arguments, checked before anything is set: a facility bound and a shape it serves, a
     well-formed partition, account and walltime, a well-formed size, terms the facility sends and a size the partition
@@ -538,7 +579,13 @@ async def _checked_args(
                                                     walltime=walltime))):
         async with app.lock:
             return calls._set_nothing(_dropped_term_status(app, shape, dropped))
+    already = False
     if confirm_spend and shape == DEFAULT_SHAPE:
+        rt = app.shapes.get(shape)
+        would = with_terms(app, rt.user_endpoint_config if rt is not None else warmth._seed_uec(app, shape),
+                           partition=partition, account=account, walltime=walltime, sizing=sizing)
+        if yes.block is None:   # (a pass made again keeps the first one's: what the user said yes to)
+            yes.block, yes.stops = would, app.compute_stops
         # batch phase 2a: while this session's envelope is open, a block it confirms is admitted against it (read off
         # the lock: the meter rides the login shape)
         refused = await governance.block_admission(app, shape, partition=partition, account=account,
@@ -549,10 +596,11 @@ async def _checked_args(
             if refused.reason == sched_channel.CALL_IN_FLIGHT:
                 refused.block_state = calls._standing_block(app, shape)
             return calls._set_nothing(refused)
+        up = app.shapes.get(shape)
+        already = (shape not in app.block_reserved and up is not None and up.spend_confirmed
+                   and terms_key(app, up.user_endpoint_config) == terms_key(app, would))
     named = [a for a, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus), ("nodes", nodes),
                             ("whole_node", whole_node)) if v is not None]
-    already = (confirm_spend and shape == DEFAULT_SHAPE and shape not in app.block_reserved
-               and getattr(app.shapes.get(shape), "spend_confirmed", False))
     return _Asked(partition, account, sizing, named, walltime, already)
 
 

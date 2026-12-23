@@ -30,6 +30,7 @@ from .context import (
 from .cost import _billable
 from .models import (
     BatchStatus,
+    BlockTerms,
     EndpointStatus,
     JobStatus,
     ShellOutcome,
@@ -306,9 +307,10 @@ def _refused_endpoint(app: AppCtx, why: str, reason: str = "swarm_worker") -> En
 
 
 async def _swarm_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
-    """Whether a spend path is refused while a swarm is open (swarm_worker | swarm_open). A swarm's owed end is the
-    loop's (swarm_sched.run_stops), never this call's to wait on. A billed path asks this at its door, before any spend
-    question: it is refused at once, never asked first and refused at the yes (the Aurora pilot, 2026-12-08)."""
+    """Whether a spend path is refused while a swarm is open (swarm_worker | swarm_open), or because the ledger that
+    says so could not be read (ledger_unreadable). A swarm's owed end is the loop's (swarm_sched.run_stops), never this
+    call's to wait on. A billed path asks this at its door, before any spend question: it is refused at once, never
+    asked first and refused at the yes (the Aurora pilot, 2026-12-08)."""
     return swarm.spend_refusal(app, agent)
 
 
@@ -333,23 +335,27 @@ async def _swarm_door(app: AppCtx, agent: Agent, command: str, shape: str,
     return got if confirm_spend else None
 
 
+def _another_agents_yes_notice(app: AppCtx, terms: BlockTerms) -> str:
+    """The question about a block another conversation's yes started. It says nothing of the session's budget: the block
+    is reserved there already, and one more yes to it adds nothing."""
+    return _terms_line(app, terms) + _ANOTHER_AGENTS_YES
+
+
 def _another_agents_yes_status(app: AppCtx, rt: ShapeRuntime) -> EndpointStatus:
     terms = block_terms(app, rt)
     uec = rt.user_endpoint_config
     return EndpointStatus(status="needs_confirmation", block_state=_block_word(app, DEFAULT_SHAPE),
                           endpoint_id=app.state.endpoint_id,
                           partition=uec.get("partition"), account=uec.get("account"), block=terms,
-                          notice=_terms_line(app, terms) + _ANOTHER_AGENTS_YES)
+                          notice=_another_agents_yes_notice(app, terms))
 
 
 def _another_agents_yes_outcome(app: AppCtx, shape: str, rt: ShapeRuntime, agent: Agent) -> ShellOutcome:
     """A command on a block whose yes does not cover the caller (another conversation's): a worker of an open swarm
     is refused by role; any other caller is asked for its own yes. Nothing is sent."""
-    if (why := swarm.worker_refusal(app, agent)) is not None:
-        return _refused_shell(app, shape, why)
-    out = _needs_confirmation_outcome(app, rt, agent.consent)
-    out.notice = _ANOTHER_AGENTS_YES + (out.notice or "")
-    return out
+    if (got := swarm.worker_refusal(app, agent)) is not None:
+        return _refused_shell(app, shape, got[1], got[0])
+    return _needs_confirmation_outcome(app, rt, notice=_another_agents_yes_notice(app, block_terms(app, rt)))
 _INTERNAL_SESSION = f"{_RESERVED_SESSION_PREFIX}-internal"
 
 

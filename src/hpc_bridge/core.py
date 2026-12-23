@@ -432,7 +432,7 @@ def _home_of(app: AppCtx, ident: str) -> FacilityContext | None:
     for view in app.views():
         if ident in view.tasks or any(getattr(h.future, "task_id", None) == ident for h in view.tasks.values()):
             return view.here
-    led = batch.ledger_if_any(app)
+    led = batch.ledger_if_it_opens(app)
     if led is None:
         return None
     try:

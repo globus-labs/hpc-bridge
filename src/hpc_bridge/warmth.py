@@ -3116,6 +3116,7 @@ async def _drop_compute_shape(app: AppCtx, *, released: bool = True) -> float:
     Returns the spend the dropped shape had accrued; it is ALSO folded into `app.released_spend`, which
     _total_session_spend() counts — so callers must not add the return value again (0.1.18)."""
     async with app.lock:
+        app.compute_stops += 1
         return _drop_compute_shape_locked(app, released=released)
 
 def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:

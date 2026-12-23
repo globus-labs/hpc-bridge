@@ -4,16 +4,21 @@ and an answer about the session's other facilities read. Written on red: before 
 campaigns and swarms by three readers — and a compute block was named by none of them."""
 from __future__ import annotations
 
+import os
+import sqlite3
 import typing
+from pathlib import Path
 
 import pytest
 
-from hpc_bridge import batch, live_work, reach, sched_jobs, server
-from hpc_bridge.ledger import JOB_LIVE, Ledger, LedgerError, Owner
+from hpc_bridge import batch, live_work, pool, reach, sched_jobs, server
+from hpc_bridge.ledger import JOB_LIVE, Ledger, LedgerBusy, LedgerError, Owner
 from hpc_bridge.models import JobInfo
+from tests.support.sessions import _scripted_login
 from tests.test_batch_phase2a import _confirmed, world  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
-from tests.test_block_budget import REACH_ONLY, _block, _rows
+from tests.test_block_budget import REACH_ONLY, _block, _no_ledger, _rows
+from tests.test_restart_block_record import EID, _open, _server, _session_1, _Slurm
 
 pytestmark = _phase2a_marks
 
@@ -57,6 +62,143 @@ def test_no_ledger_is_no_work_and_a_busy_one_is_never_taken_for_none(world, monk
     with pytest.raises(LedgerError):
         live_work.read(world.app)                                       # a stop never says "nothing" on this
     assert live_work.seen(world.app) == live_work.LiveWork()            # an answer naming what is elsewhere goes on
+
+
+# ---- a ledger that is there and will not open: never "nothing recorded" ----------------------------------------------
+
+def _will_not_open(monkeypatch, app, *, opens: int | None = None) -> None:
+    """The server started again beside a ledger another process holds: it opens the ledger afresh, and cannot — ever, or
+    the first `opens` times it tries."""
+    real, tried = Ledger.open, []
+
+    def open_(*a, **k):
+        tried.append(1)
+        if opens is None or len(tried) <= opens:
+            raise LedgerBusy("another hpc-bridge process holds the ledger")
+        return real(*a, **k)
+
+    batch.ledger_of(app).close()
+    app.ledger = None
+    monkeypatch.setattr(Ledger, "open", open_)
+
+
+def test_only_a_ledger_that_is_not_there_is_none(world, monkeypatch, tmp_path):  # noqa: F811
+    app = world.app
+    assert batch.ledger_if_any(app) is None and app.ledger is None                     # no file: none, and none is made
+    batch.ledger_of(app).close()
+    app.ledger = None
+    with monkeypatch.context() as m:
+        m.setattr(Ledger, "open", _no_ledger)                                          # none can be kept here
+        assert batch.ledger_if_any(app) is None and live_work.read(app) == live_work.LiveWork()
+    path = Path(os.environ["HPC_BRIDGE_STATE_DIR"]) / "ledger.sqlite3"
+    kept = tmp_path / "ledger-as-it-was"
+    path.rename(kept)
+    path.write_text("not a database\n" * 100)                                          # there, and damaged
+    with pytest.raises(LedgerError):
+        batch.ledger_if_any(app)
+    path.unlink()
+    kept.rename(path)
+    _will_not_open(monkeypatch, app)                                                   # there, and another process has it
+    for look in (batch.ledger_if_any, live_work.read, pool.live):
+        with pytest.raises(LedgerError):
+            look(app)
+
+
+def test_a_read_that_fails_is_one_error_whatever_sqlite_calls_it(world, monkeypatch):  # noqa: F811
+    led = batch.ledger_of(world.app)
+
+    def fails(*_a, **_k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(led, "jobs", fails)
+    with pytest.raises(LedgerError):
+        live_work.read(world.app)
+    assert live_work.seen(world.app) == live_work.LiveWork()
+
+
+@pytest.mark.parametrize("opens", [1, 3, 6, None])
+@pytest.mark.parametrize("op", ["stop", "teardown"])
+async def test_a_stop_that_cannot_open_the_ledger_ends_nothing_and_says_so(op, opens, tmp_path, monkeypatch):
+    """A campaign is recorded there. The stop cannot know it, so it neither asks nor acts: nothing is released or
+    cancelled, and it is never `down`. Once the ledger opens, the same call asks about the campaign."""
+    from tests.test_campaign_phase3a import _opened, _world
+
+    w = _world(tmp_path)
+    app, end = w.app, server._stop_endpoint if op == "stop" else server._teardown_endpoint
+    cid = (await _opened(app)).campaign.campaign_id
+    app.shapes["compute"] = rt = server._shape_runtime(app, "compute")
+    rt.spend_confirmed = True
+    eid, sent = app.state.endpoint_id, len(w.login.commands)
+    _will_not_open(monkeypatch, app, opens=opens)
+    for _ in range(opens or 3):
+        st = await end(app)
+        if st.status == "needs_confirmation":
+            break
+        assert st.status == "draining" and st.spend_stopped is not True, st
+        assert "ledger" in st.notice and "another hpc-bridge process holds" in st.notice, st.notice
+        assert len(w.login.commands) == sent and w.sched.calls("scancel") == [], w.login.commands[sent:]
+        assert app.state.endpoint_id == eid and app.teardown_task is None
+        assert app.shapes["compute"].spend_confirmed and st.block_state == "provisioning", st
+    if opens is None:
+        monkeypatch.undo()
+        return
+    ask = st if st.status == "needs_confirmation" else await end(app)
+    assert ask.status == "needs_confirmation" and cid in ask.notice, ask
+    assert batch.ledger_of(app).campaign(cid)["state"] == "open"
+
+
+async def test_a_stop_with_nothing_bound_that_cannot_open_the_ledger_ends_nothing(monkeypatch):
+    """A fresh server's first call. Only the record knows the block an earlier server left."""
+    fac = _Slurm()
+    await _session_1(monkeypatch, fac)
+    app = _server(monkeypatch, fac, bound=False)
+    log = _scripted_login(monkeypatch, releases=["released 40\n"])
+    with monkeypatch.context() as m:
+        _will_not_open(m, app)
+        for end in (server._stop_endpoint, server._teardown_endpoint):
+            st = await end(app)
+            assert st.status == "draining" and st.spend_stopped is not True and "ledger" in st.notice, st
+    assert log == [] and len(_open(EID)) == 1
+    batch.ledger_of(app).pid_alive = lambda pid: False                       # opened afresh: the earlier server is gone
+    st = await server._stop_endpoint(app)
+    assert st.status == "down" and log and _open() == [], st
+
+
+@pytest.mark.parametrize("tool", ["ensure_endpoint_up", "run_shell", "run_batch", "submit_job", "open_campaign", "open_swarm"])
+async def test_a_swarms_worker_is_never_let_spend_for_a_ledger_that_will_not_open(tool, tmp_path, monkeypatch):
+    """Whether a swarm is open, and whose, is in the ledger: while it cannot be read, no call here starts spend."""
+    from tests.swarm_world import pbs_world
+    from tests.test_swarm_phase2 import W1, _fake_globus
+    from tests.test_swarm_phase3 import _as
+    from tests.test_swarm_phase3 import _open as _open_swarm
+
+    g, w = _fake_globus(monkeypatch), pbs_world(tmp_path)
+    await _open_swarm(w, g)
+    app, billed = w.app, {
+        "ensure_endpoint_up": {"confirm_spend": True}, "run_shell": {"command": "hostname", "confirm_spend": True},
+        "run_batch": {"command": "echo {x}", "rows": [{"x": 1}], "task_walltime_s": 60, "confirm_spend": True},
+        "submit_job": {"command": "hostname", "walltime": "00:10:00", "confirm_spend": True},
+        "open_campaign": {"pool": {"walltime": "01:00:00"}, "envelope": {"cap": 5, "deadline_hours": 1},
+                          "confirm_spend": True},
+        "open_swarm": {"agents": 2, "walltime": "00:30:00"}}[tool]
+    app.swarms.clear()                                       # a restarted server: only the ledger says a swarm is open
+    qsubs = len(w.sched.calls("qsub"))
+    with monkeypatch.context() as m:
+        _will_not_open(m, app)
+        out = await _as(app, W1, tool, **billed)
+    state = getattr(out, "phase", None) or out.status
+    assert state == "refused" and out.reason == "ledger_unreadable", out
+    assert len(w.sched.calls("qsub")) == qsubs and "compute" not in app.shapes, app.shapes
+
+
+async def test_what_is_only_read_still_answers_beside_a_ledger_that_will_not_open(world, monkeypatch):  # noqa: F811
+    app = world.app
+    await _block(app)
+    _will_not_open(monkeypatch, app)
+    listed = await server._status(app)
+    assert listed.phase == "refused" and "ledger" in listed.notice, listed
+    out = await server._run_shell(app, "hostname", shape="login")
+    assert out.phase == "complete" and out.session_spend is not None, out
 
 
 async def test_a_stops_question_covers_the_job_and_names_the_block_it_releases(world):  # noqa: F811

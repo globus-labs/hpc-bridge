@@ -1635,7 +1635,7 @@ async def _end_calls(app: AppCtx, kind: str, refs: Iterable[str], *, budget_s: f
     facility pool's abort, by its loop every few seconds — or a facility stop): a steward whose `end()` this process saw
     accepted is never called again (`Local.ended`: its job is being cancelled, which kills it with no `ending` on Slurm,
     so a repeat would only wait on it)."""
-    led = batch.ledger_if_any(app)
+    led = batch.ledger_if_it_opens(app)
     if led is None or budget_s <= 0.1:
         return []
     boxes = [led.steward_box(kind, r) for r in refs]
@@ -1776,7 +1776,7 @@ async def _read(app: AppCtx, kind: str, ref: str, *, budget_s: float) -> str:
     under READ_FAIR_S — what was left of its caller's time: a telemetry pass's limit, a slow token refresh —, which
     proves nothing of the mailbox: nothing recorded), or "none" (no open mailbox to read). A read cancelled from
     outside records nothing either (the cancel goes on)."""
-    led = batch.ledger_if_any(app)
+    led = batch.ledger_if_it_opens(app)
     if led is None:
         return "none"
     box = led.steward_box(kind, ref)
@@ -1835,7 +1835,7 @@ async def ask(app: AppCtx, kind: str, ref: str, *, budget_s: float | None = None
     say (a read after a gap hands over old heartbeats at read time). No answer in time, or an error: absent. Only its
     `host`, `rc` and `ending` are ever read from an answer (`evidence`)."""
     budget = ASK_S if budget_s is None else budget_s
-    led = batch.ledger_if_any(app)
+    led = batch.ledger_if_it_opens(app)
     if led is None:
         return {}
     box = led.steward_box(kind, ref)
@@ -2106,7 +2106,7 @@ async def look(app: AppCtx, kind: str, ref: str, *, live: bool, running: bool, b
         return deadline - time.monotonic()
 
     answers: Answers = {}
-    led = batch.ledger_if_any(app)
+    led = batch.ledger_if_it_opens(app)
     if app.stewards and live and led is not None and led.steward_box(kind, ref) is not None:
         try:
             await asyncio.wait_for(read(app, kind, ref, budget_s=min(READ_S, left())), max(0.1, left()))
@@ -2131,7 +2131,7 @@ async def close_ended(app: AppCtx, *, budget_s: float = CLOSE_BUDGET_S) -> int:
     left: a box whose last read or terminate failed, or was cut off, waits for the next sweep, as does what the budget
     did not reach. Idempotent, and safe after a restart: it reads only the ledger and the exchange. Returns how many it
     closed."""
-    led = batch.ledger_if_any(app)
+    led = batch.ledger_if_it_opens(app)
     if led is None or budget_s <= 0:
         return 0
     try:

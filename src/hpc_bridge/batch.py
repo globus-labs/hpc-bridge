@@ -63,6 +63,7 @@ from .ledger import (
     Ledger,
     LedgerBusy,
     LedgerError,
+    NoLedgerHere,
     NotLeaseHolder,
     Owner,
     RetiredConfig,
@@ -229,9 +230,10 @@ def ledger_of(app: AppCtx) -> Ledger:
 
 
 def ledger_if_any(app: AppCtx) -> Ledger | None:
-    """The ledger, only to LOOK in it (is a swarm open?): the app's own, else the state dir's when it exists. None when
-    there is none (it is never created just to look) or it cannot be used here (a network filesystem: `Ledger.open`
-    refuses it) — then nothing can have been recorded in it."""
+    """The ledger, only to LOOK in it (is a swarm open?): the app's own, else the state dir's when it exists. None means
+    nothing was recorded: there is none (it is never created just to look), or none can be kept here (`NoLedgerHere`: a
+    network filesystem). Raises LedgerError where one is there but will not open (another process holds it, the file is
+    damaged): what it holds is not known, and the caller must not take that for nothing."""
     if app.ledger is not None:
         return app.ledger
     from .state import _state_dir
@@ -240,6 +242,15 @@ def ledger_if_any(app: AppCtx) -> Ledger | None:
         return None
     try:
         return ledger_of(app)
+    except NoLedgerHere:
+        return None
+
+
+def ledger_if_it_opens(app: AppCtx) -> Ledger | None:
+    """`ledger_if_any`, for what an answer only adds (a steward's mailbox, a hint, a list to show): None too where the
+    ledger will not open now. Never for a decision about spend, or about what of ours a stop would end."""
+    try:
+        return ledger_if_any(app)
     except LedgerError:
         return None
 
@@ -489,8 +500,9 @@ def in_flight_note(app: AppCtx, *, then: str = "call stop_endpoint again", pause
 
 
 def at_work(app: AppCtx) -> list[str]:
-    """The batches on this facility's block that admit rows or have some out."""
-    if (led := ledger_if_any(app)) is None:
+    """The batches on this facility's block that admit rows or have some out, for an answer to show: none where the
+    ledger will not open now."""
+    if (led := ledger_if_it_opens(app)) is None:
         return []
     out = []
     for bid in _ledger_batch_ids(app):

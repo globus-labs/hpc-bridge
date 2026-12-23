@@ -13,6 +13,7 @@ each caller narrows it to what its answer is about (`LiveWork.campaigns_on`, `sw
 """
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -50,16 +51,21 @@ class LiveWork:
 
 def read(app: AppCtx) -> LiveWork:
     """Every kind, in one look at the ledger. No ledger (none yet, or none can live on this state dir) means nothing of
-    ours: a single agent's stop never makes one to look. Raises LedgerError where there is one that could not be read
-    now (another process holds it): a stop never takes that for no work."""
+    ours: a single agent's stop never makes one to look. Raises LedgerError where there is one that could not be opened
+    or read now (another process holds it): a stop never takes that for no work."""
     led = batch.ledger_if_any(app)
     if led is None:
         return LiveWork()
+    try:
+        jobs, campaigns = led.jobs(states=JOB_LIVE), led.campaigns(states=_CAMPAIGN_LIVE)
+        swarms = led.swarms(states=_SWARM_LIVE)
+    except sqlite3.Error as exc:
+        raise LedgerError(f"it could not be read: {type(exc).__name__}: {exc}") from exc
     by_kind: dict[str, list[Row]] = {kind: [] for kind in KINDS.values()}
-    for row in led.jobs(states=JOB_LIVE):
+    for row in jobs:
         by_kind[KINDS.get(str(row.get("source")), "jobs")].append(row)
-    return LiveWork(jobs=by_kind["jobs"], blocks=by_kind["blocks"], campaigns=led.campaigns(states=_CAMPAIGN_LIVE),
-                    swarms=[s for s in led.swarms(states=_SWARM_LIVE) if s.get("job_id")])
+    return LiveWork(jobs=by_kind["jobs"], blocks=by_kind["blocks"], campaigns=campaigns,
+                    swarms=[s for s in swarms if s.get("job_id")])
 
 
 def seen(app: AppCtx) -> LiveWork:

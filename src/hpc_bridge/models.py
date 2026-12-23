@@ -745,7 +745,8 @@ class ShellOutcome(_OmitsNullReason):
     # env_building (block environments): NOTHING ran — the session's env is being built, or rebuilt after a purge, on
     # the login node (free); the same command can be sent again once it is ready.
     # refused (swarm phase 2): nothing ran — `reason` says why (swarm_worker: a swarm is open and this call's
-    # confirm_spend is a spend only its coordinator may start).
+    # confirm_spend is a spend only its coordinator may start; ledger_unreadable: whether a swarm is open could not
+    # be read).
     # no_answer (a swarm node's command): its counterpart did not answer in time, so what the command did is unknown —
     # not a failure; `notice` says what is known and what to do (poll it again; or send the same command to the same
     # node, which runs it once).
@@ -900,7 +901,7 @@ class EndpointStatus(_OmitsNullReason):
     # acknowledgement — nothing was provisioned; re-call with confirm_spend=True to proceed. (reason
     # endpoint_changed: the session's endpoint changed while the block's envelope was read — nothing started, the yes
     # asked again on the endpoint bound now.)
-    # draining: stop_endpoint did NOT confirm that spend stopped. Two cases, which the notice and
+    # draining: stop_endpoint did NOT confirm that spend stopped. Three cases, which the notice and
     # `spend_stopped` tell apart:
     #   - an endpoint hpc-bridge stood up over SSH: the block cancel was sent but not confirmed (the
     #     login release channel was cold or busy, the pilot had not landed yet, or a dispatch reached
@@ -912,6 +913,8 @@ class EndpointStatus(_OmitsNullReason):
     #     walltime. FINAL: calling again never yields "down". The notice names the block's scheduler
     #     job (`block_job_id`), the latest it can bill until, and the user's own cancel command
     #     (`spend_stopped` False while a block is presumed up or a check of ours is queued).
+    #   - hpc-bridge's ledger is there but could not be read (a teardown too): which work is ours is not known, so
+    #     nothing more was released. Call again.
     # Never claim "down" while spend may continue — an agent that reads "down" walks away while the
     # block may still burn (issues #24, #178).
     # tearing_down: teardown_endpoint started the login-node ops (gce stop + delete over SSH) and they outlived
@@ -920,8 +923,8 @@ class EndpointStatus(_OmitsNullReason):
     # needs_account: the facility requires an allocation account for every block and none is set — nothing was
     # provisioned; re-call with account=… (a LOGIN NAME is not an account) and confirm_spend=True to proceed.
     # refused (swarm phase 2): nothing was set or started — `reason` says why (swarm_worker: a swarm is open and a
-    # billed block is a spend only its coordinator may start; envelope_unit: a job the meter counts in this session's
-    # open envelope bills in another unit than it).
+    # billed block is a spend only its coordinator may start; ledger_unreadable: whether a swarm is open could not be
+    # read; envelope_unit: a job the meter counts in this session's open envelope bills in another unit than it).
     # busy: nothing was done — `reason` call_in_flight: teardown_endpoint while another counted tool call is still
     # running (its tool, age and the most it can still block named: call again when it ends); or a block's admission
     # while a connect_facility or a teardown of its facility is under way or waiting, a stop while one is under way
@@ -1737,10 +1740,10 @@ class SwarmResult(_OmitsNullReason):
     """open_swarm's answer. phase: needs_confirmation (nothing is open or started: `terms`, their `digest`, and the
     `confirm_command` the USER runs in their own terminal; `reason` out_of_band — no confirmation yet — or
     confirmation_invalid — one was found that does not prove the user's fresh yes to these terms) | open (`swarm`,
-    and its `job`: the one scheduler job the swarm's nodes are) | refused (`reason`: swarm_worker, invalid,
-    no_facility, no_login_shape, no_login, unknown_swarm, one_agent, other_facility, envelope_ceiling, no_exchange,
-    submit_failed, not_submitted — a step before its qsub failed: nothing reached the scheduler, the swarm stays open
-    and the next open_swarm(swarm_id=…) submits it, until its deadline —, closed).
+    and its `job`: the one scheduler job the swarm's nodes are) | refused (`reason`: swarm_worker, ledger_unreadable,
+    invalid, no_facility, no_login_shape, no_login, unknown_swarm, one_agent, other_facility, envelope_ceiling,
+    no_exchange, submit_failed, not_submitted — a step before its qsub failed: nothing reached the scheduler, the
+    swarm stays open and the next open_swarm(swarm_id=…) submits it, until its deadline —, closed).
     `notice` says what to do next."""
 
     phase: Literal["needs_confirmation", "open", "refused"]

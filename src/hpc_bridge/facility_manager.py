@@ -211,6 +211,12 @@ class FacilityContext:
     # …and every reservation of a call still on its way to its block (governance._admit_block to the end of
     # bring_up._ensure_up_pass): a second yes meanwhile waits for it, and a stop never takes it for a block gone.
     block_confirming: set[str] = field(default_factory=set)
+    # …and those no block came of that the ledger could not be written to give back, with why: tried again at the next
+    # yes or stop (governance._drop_owed).
+    block_drops_owed: dict[str, str] = field(default_factory=dict)
+    # How many stops and teardowns let go of the compute block here, or found none up: a yes that was waiting while one
+    # did is spent (bring_up._Yes).
+    compute_stops: int = 0
     # Serializes this facility's provision / runner-swap / teardown, so concurrent tool calls can't race its state.
     # One lock per facility: a call on one never waits for another's bring-up.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
