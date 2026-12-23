@@ -818,6 +818,46 @@ def test_the_nodes_clock_ticks_until_the_node_stops_and_a_tick_that_raises_ends_
     assert ended == [counterpart.SHUTDOWN_S] * 2   # and then the process never outlasts its node by more
 
 
+@pytest.mark.parametrize("hung", [False, True], ids=["slow", "hung"])
+def test_the_process_ends_once_what_its_commands_detached_is_killed_or_the_bound_is_up(monkeypatch, tmp_path, hung):
+    """The node reads as stopped before its clock's thread has found and killed what the commands detached, and its
+    agent may be over by then: the process waits for that thread, SHUTDOWN_S at most."""
+    import threading
+
+    from hpc_bridge import counterpart
+
+    killing, let_go, killed = threading.Event(), threading.Event(), []
+
+    def scan_and_kill(_node, sig, session=None):
+        killing.set()
+        let_go.wait(30 if hung else 0.5)
+        killed.append(sig)
+        return 1
+
+    async def agent(_cfg, node, *_args, **_kw):   # its agent sees the node stopped, and is over at once
+        while not (node.stopped and killing.is_set()):
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(counterpart.Node, "_signal_marked", scan_and_kill)
+    monkeypatch.setattr(counterpart, "_swarm_main", agent)
+    monkeypatch.setattr(counterpart, "exit_within", lambda s: None)
+    monkeypatch.setattr(counterpart, "SHUTDOWN_S", 0.3 if hung else 10.0)
+    for name in ("catch_hangups", "guard_listen"):   # (this process's signals, and Academy's client, left alone)
+        monkeypatch.setattr(counterpart, name, lambda **kw: None)
+    monkeypatch.setattr(counterpart, "read_config", dict)
+    monkeypatch.setattr(counterpart, "credential_path", lambda: str(tmp_path / "credential"))
+    before, t0 = set(threading.enumerate()), time.monotonic()
+    try:
+        counterpart.run_swarm(["--swarm", SWARM, "--job", "job-0123456789ab", "--node", "0", "--dir", str(tmp_path),
+                               "--dead-man-s", "900", "--deadline", "1", "--native", "1001.pbsserver"])
+        assert killed == ([] if hung else [signal.SIGKILL])
+        assert time.monotonic() - t0 < 9
+    finally:
+        let_go.set()
+        for t in set(threading.enumerate()) - before:
+            t.join(5)
+
+
 async def test_only_a_heartbeat_task_that_died_of_an_error_is_started_again():
     import types
 

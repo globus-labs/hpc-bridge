@@ -1232,8 +1232,9 @@ class CredentialWatch:
     """The exchange credential (A7): read now, then looked at every CRED_POLL_S and read again when the file is
     rewritten (a later placement refreshes it), into `headers` — the very dict the exchange client's factory holds, so
     the session Academy opens after a 403 sends the new token, with no restart. A file others can read is refused
-    (`read_credential`): never sent, and a token already held is kept. A file missing or blank is "not yet" (an earlier
-    build's writer truncates before it writes): the token held is kept, and the file is looked at again."""
+    (`read_credential`): never sent, and a token already held is kept. A file missing, blank (an earlier build's writer
+    truncates before it writes) or unreadable at this look is "not yet": the token held is kept, and the file is looked
+    at again."""
 
     def __init__(self, path: str, headers: dict[str, str]) -> None:
         self.path, self.headers = path, headers
@@ -1254,7 +1255,7 @@ class CredentialWatch:
             if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO) or st.st_uid != os.getuid():
                 self.seen = sig
                 log.warning("the credential %s is readable by others or not this user's: refused", self.path)
-            return False   # blank: being written; looked at again
+            return False   # blank (being written), or not read this time: looked at again
         self.seen = sig
         if self.headers.get("Authorization") == f"Bearer {tok}":
             return False
@@ -2259,16 +2260,20 @@ async def serve(node: Node | Steward | JobNode, action: Any, args: Any) -> dict[
 # ---- the credential (A7): a private file, never an environment variable or an argument -----------------------------
 
 def read_credential(path: str) -> str | None:
-    """The exchange token in a 0600 file of the user's own; None when it is missing, or anyone else could read it.
-    Every token read is kept for `redact`: no log line of this process ever shows it."""
+    """The exchange token in a 0600 file of the user's own; None when it is missing, anyone else could read it, or it
+    cannot be read now (a shared filesystem's passing error: its reader looks again). Every token read is kept for
+    `redact`: no log line of this process ever shows it."""
     try:
         st = os.stat(path)
     except OSError:
         return None
     if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO) or st.st_uid != os.getuid():
         return None
-    with open(path) as fh:
-        tok = fh.read().strip() or None
+    try:
+        with open(path) as fh:
+            tok = fh.read().strip() or None
+    except (OSError, ValueError):
+        return None
     if tok is not None:
         _SECRETS.add(tok)
     return tok
@@ -2368,12 +2373,12 @@ def redact_logs() -> None:
 
 
 def lock_credential(path: str, wait_s: float = 10.0) -> int | None:
-    """The credential file at `path` taken for one writer: an exclusive `flock` on `<path>.lock` beside it, a file that
-    is there only while one holds it (so one just locked is taken only if it is still the one in the directory).
+    """The credential file at `path` taken for one writer: an exclusive `flock` on `<path>.lock` beside it, a file its
+    holder removes as it lets go (so one just locked is taken only if it is still the one in the directory).
     Returns its descriptor, for `unlock_credential`. None: a lock that another writer still holds after `wait_s`, or
-    that the filesystem refuses, is gone on without; the write is as whole, and only two writers at the very same
-    moment may then each compare with what the other is about to replace. Self-contained: it is sent with
-    `write_secret`."""
+    that the filesystem refuses (the empty lock file then stays there), is gone on without. Each file is then still
+    written whole, but two writers at the very same moment may each compare with what the other is about to replace, or
+    leave one's token beside the other's expiry. Self-contained: it is sent with `write_secret`."""
     import errno
     import fcntl
     import os
@@ -2422,12 +2427,16 @@ def write_secret(rel: str, text: str, expires_at: float | None = None, whose: st
       stated, or none that can be read, is written over;
     - it is for the same identity on the same exchange, as far as both are known: another's says nothing about this
       one, however long it lives;
-    - the exchange has not refused it.
+    - the exchange has not refused it (the refused one written again stays marked so).
     A new one whose expiry is not known is taken as good for an hour: written unless the one in place has longer, so a
     home is never left with a credential that is about to lapse.
 
-    Each file is written whole and renamed into place, the expiry taken away first and written last: a token never
-    stands beside another's expiry, and a write cut short leaves one with no expiry, which the next writes over.
+    Every new file is first written whole beside its place, and only then are they put in it. What a reader sees:
+    1. while they are written, and after a write that fails (no space, a quota): the earlier token with its expiry;
+    2. the expiry taken away: the earlier token, of unknown age;
+    3. the token renamed into place (`.for` just before it, a writer's to read): the new one, of unknown age;
+    4. the expiry renamed into place: the new one with its expiry.
+    So a token never stands beside another's expiry, and what is cut short at 2 or 3 the next writes over.
     Returns where, and for one kept `kept` ("newer") and `expires` (its expiry); never a token.
 
     A function task: it is sent as its SOURCE, after the lock's two (hpc_bridge.runner.function_source), the token
@@ -2452,19 +2461,11 @@ def write_secret(rel: str, text: str, expires_at: float | None = None, whose: st
         except (OSError, ValueError):
             return ""
 
-    def put(suffix: str, body: str) -> None:
-        if not body:
-            if os.path.lexists(path + suffix):
-                os.remove(path + suffix)
-            return
-        fd, tmp = tempfile.mkstemp(prefix="new.", dir=beside)   # (0600)
+    def take_away(suffix: str) -> None:
         try:
-            with os.fdopen(fd, "w") as fh:
-                fh.write(body + "\n")
-            os.replace(tmp, path + suffix)
-        except BaseException:
-            os.unlink(tmp)
-            raise
+            os.remove(path + suffix)
+        except FileNotFoundError:   # none; or, with no lock, another writer's doing just now
+            pass
 
     def in_place_until() -> float:
         """The expiry of the one in place, where a reader would use it and this one may be compared with it; else 0."""
@@ -2478,17 +2479,31 @@ def write_secret(rel: str, text: str, expires_at: float | None = None, whose: st
         private = st.st_uid == os.getuid() and not st.st_mode & 0o077
         return until if same and private and read("") and until - time.time() >= USABLE_S else 0.0
 
+    new: dict[str, str] = {}   # each file to put in place, by its suffix: where it is written first
     lock = lock_credential(path)
     try:
         there = in_place_until()
         if there > (time.time() + UNKNOWN_S if expires_at is None else float(expires_at)):
             return {"path": path, "mode": "0600", "kept": "newer", "expires": repr(there)}
-        put(".exp", "")
-        put(".for", whose)
-        put("", text.strip())
-        put(".exp", "" if expires_at is None else repr(float(expires_at)))
+        if read(".for") == "refused" and read("") == text.strip():
+            whose = "refused"
+        bodies = {".for": whose, "": text.strip(), ".exp": "" if expires_at is None else repr(float(expires_at))}
+        for suffix, body in bodies.items():
+            if body:
+                fd, new[suffix] = tempfile.mkstemp(prefix="new.", dir=beside)   # (0600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(body + "\n")
+        take_away(".exp")
+        for suffix in bodies:
+            if suffix in new:
+                os.replace(new[suffix], path + suffix)
+                del new[suffix]
+            else:
+                take_away(suffix)
     finally:
         unlock_credential(path, lock)
+        for tmp in new.values():   # (it failed: what was not put in place)
+            os.unlink(tmp)
     return {"path": path, "mode": "0600"}
 
 
@@ -3007,8 +3022,10 @@ async def _swarm_main(cfg: dict[str, Any], node: Node, watch: CredentialWatch, n
                       hosted: bool) -> None:   # pragma: no cover - runs with academy
     """The swarm role's agent, registered as `name` and run until the node is over: through refused credentials
     (`run_through_refusals`), `node` untouched between two runs — its commands go on, and its tickets, requests and
-    sessions are there when it answers again. While it waits it hears no renewal, so its dead-man switch ends it after
-    `dead_man_s` of that. With the hosted exchange and no usable credential yet it waits for one first. However it
+    sessions are there when it answers again. While it waits it hears no renewal, so its dead-man switch ends it
+    `dead_man_s` after the last one it handled. Those sent meanwhile are in its mailbox: running again, it handles them
+    then, and each counts from then, so a swarm hpc-bridge has let go of may live up to one more dead-man time (its
+    deadline still bounds it). With the hosted exchange and no usable credential yet it waits for one first. However it
     ends, its commands are killed, once (`Node.stop_now`)."""
     from academy.runtime import Runtime, RuntimeConfig
     from academy.serialize import SerializationStrategy
@@ -3074,7 +3091,8 @@ async def _swarm_main(cfg: dict[str, Any], node: Node, watch: CredentialWatch, n
 def run_swarm(argv: list[str]) -> None:   # pragma: no cover
     """The swarm role: its signals (`catch_hangups`), its settings (`parse_args`), its `Node` with its clock
     (`keep_time`), and its agent (`_swarm_main`), run as `hpcb-<swarm>-<node>`. Neither an exchange outage nor a
-    refused credential shorter than its dead-man time ends it (D19)."""
+    refused credential shorter than its dead-man time ends it (D19). The process ends after its clock has: what the
+    commands detached is killed by then, or SHUTDOWN_S is up."""
     import socket
 
     from academy.exchange.cloud.client import DEFAULT_EXCHANGE_URL
@@ -3086,9 +3104,14 @@ def run_swarm(argv: list[str]) -> None:   # pragma: no cover
     node.telemetry_s = telemetry_period(cfg)   # the telemetry role's period (none: no samples, looked at again)
     watch = CredentialWatch(credential_path(), {})
     guard_listen(reopen=True)
-    threading.Thread(target=keep_time, args=(node,), name="keep_time", daemon=True).start()
-    asyncio.run(_swarm_main(cfg, node, watch, f"hpcb-{kw['swarm_id']}-{kw['node']}",
-                            hosted=cfg.get("exchange") == DEFAULT_EXCHANGE_URL))
+    clock = threading.Thread(target=keep_time, args=(node,), name="keep_time", daemon=True)
+    clock.start()
+    try:
+        asyncio.run(_swarm_main(cfg, node, watch, f"hpcb-{kw['swarm_id']}-{kw['node']}",
+                                hosted=cfg.get("exchange") == DEFAULT_EXCHANGE_URL))
+    finally:
+        # its last tick may still be finding and killing what the commands detached: that would end with the process
+        clock.join(SHUTDOWN_S)
 
 
 # ---- on the node: the steward role's agent --------------------------------------------------------------------------
