@@ -2546,16 +2546,19 @@ def _reserve_block(app: AppCtx, e: dict[str, Any] | None, uec: dict[str, Any], b
     return rid
 
 
-def close_admission(app: AppCtx) -> None:
+def close_admission(app: AppCtx, *, newer: str | None = None) -> None:
     """After any stop nothing more is admitted: this facility's admitting envelopes close (draining while anything of
     theirs can still bill). A block of this session's is settled by its own clock and the meter, once the stop has let
-    go of it (spend_view.write_clocks): its row stands until then. Inside a bound call whose endpoint is no longer the
+    go of it (spend_view.write_clocks): its row stands until then. `newer`: the reservation of a block confirmed since
+    the stop let go of its own, whose budget is left as it is. Inside a bound call whose endpoint is no longer the
     session's, nothing: the facility bound now is not the one the stop was for (review round 3)."""
     if call_changed(app) is not None:
         return
     _drop_owed(app)
     led, now = _ledger(app), sched_channel._now()
     asking = app.block_confirming - set(app.block_clocks)   # a yes on its way to its block: none a stop can have ended
+    if newer is not None:
+        asking.add(newer)
     try:
         for e in led.envelopes(facility=facility_key(app), states=(*ENVELOPE_ADMITTING, "draining")):
             if is_block_budget(e) and e.get("approved_by") != app.session_token and _owner_alive(app, e):

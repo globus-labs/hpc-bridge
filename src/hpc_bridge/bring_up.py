@@ -3,9 +3,11 @@ consolidation Stage 7)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import inspect
 import time
+from collections.abc import Iterator
 from typing import Any, Literal, NamedTuple
 
 from . import (
@@ -181,21 +183,22 @@ async def _ensure_endpoint_up(
     before = (rt0, rt0.spend_confirmed, rt0.block_epoch) if rt0 is not None else None
     yes = _Yes(stops=app.compute_stops)
     try:
-        st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
-                                   whole_node, recheck=recheck, workers=workers, walltime=walltime, agent=agent,
-                                   yes=yes)
-        if (unread := app.shapes.get(shape)) is not None and unread.earlier_unread:
-            # the bring-up learnt an endpoint whose record no read of this process covers: read now (off the lock), and
-            # this yes decided again — reused, asked about, or a fresh block (hpc_bridge.earlier.unread)
-            unread.earlier_unread = False
-            await earlier.refresh(app, app.state.endpoint_id,
-                                  app.login_channel.runner(app) if facility_caps(app).has_login_channel else None,
-                                  force=True)
+        with _on_its_way(app, yes, carried=confirm_spend and shape == DEFAULT_SHAPE):
             st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
                                        whole_node, recheck=recheck, workers=workers, walltime=walltime, agent=agent,
                                        yes=yes)
-            if (again := app.shapes.get(shape)) is not None:
-                again.earlier_unread = False   # (once: a second miss answers as it stands — nothing started)
+            if (unread := app.shapes.get(shape)) is not None and unread.earlier_unread:
+                # the bring-up learnt an endpoint whose record no read of this process covers: read now (off the lock),
+                # and this yes decided again — reused, asked about, or a fresh block (hpc_bridge.earlier.unread)
+                unread.earlier_unread = False
+                await earlier.refresh(app, app.state.endpoint_id,
+                                      app.login_channel.runner(app) if facility_caps(app).has_login_channel else None,
+                                      force=True)
+                st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
+                                           whole_node, recheck=recheck, workers=workers, walltime=walltime, agent=agent,
+                                           yes=yes)
+                if (again := app.shapes.get(shape)) is not None:
+                    again.earlier_unread = False   # (once: a second miss answers as it stands — nothing started)
     except warmth.YesSpent as exc:   # the same call with no yes: the block as it is now, or the question about it
         rt = app.shapes.get(shape)
         kept = rt is not None and rt.spend_confirmed
@@ -369,6 +372,20 @@ class _Yes:
 
     stops: int                            # AppCtx.compute_stops as the call began
     block: dict[str, Any] | None = None   # that block's config (terms.with_terms), set as it is admitted; None: not yet
+
+
+@contextlib.contextmanager
+def _on_its_way(app: AppCtx, yes: _Yes, *, carried: bool) -> Iterator[None]:
+    """While this call may start a compute block on its yes (`carried`), a stop beside it can see that
+    (`AppCtx.block_yeses`), before anything of the block is recorded."""
+    yeses = app.block_yeses   # this facility's, whatever is bound at the end
+    if carried:
+        yeses.append(yes.stops)
+    try:
+        yield
+    finally:
+        if carried:
+            yeses.remove(yes.stops)
 
 
 class _YesUnreserved(Exception):

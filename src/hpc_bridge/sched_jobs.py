@@ -53,7 +53,7 @@ from . import (
 )
 from . import envs as env_mod
 from .config import _parse_hhmmss
-from .context import AppCtx, facility_caps, facility_key, facility_meta, sched_of, scheduler_of
+from .context import DEFAULT_SHAPE, AppCtx, facility_caps, facility_key, facility_meta, sched_of, scheduler_of
 from .governance import (
     BINDS,
     MAX_CAP,
@@ -2722,7 +2722,10 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     still = unlisted_ended(app, cancel, still)   # one the cancel's own read listed no more has ended
     away = elsewhere(app, still)   # another facility's: named and counted, never this stop's to end or say (#368)
     still = [j for j in still if j not in away]
-    close_admission(app)
+    # one still confirmed is a newer yes's, given during that read: its budget stays (one the release could not let go
+    # of had its budget closed before the release)
+    block = app.shapes.get(DEFAULT_SHAPE)
+    close_admission(app, newer=block.block.reservation if block is not None and block.spend_confirmed else None)
     led = _ledger(app)
     if notes:
         st.notice = f"{st.notice or ''} {' '.join(notes)}".strip()
