@@ -5,7 +5,7 @@
 
 ## The three classes
 
-- **`Core`** — one session. `Core.start(reach=, stewards=, telemetry=)` binds what the environment pins, or nothing (a config error never stops the server: it starts unbound and says why on stderr). `Core.call(agent, facility)` is the entry of every tool call. `Core.close()` writes down what may still be queued, ends the background tasks ([[reconciler]]) and closes the runners; what was sent runs on, and the next server collects it from the [[ledger]].
+- **`Core`** — one session. `Core.start(reach=, stewards=, telemetry=)` binds what the environment pins, or nothing (a config error never stops the server: it starts unbound and says why on stderr). `Core.call(agent, facility)` is the entry of every tool call. `Core.close()` writes down what may still be queued, ends the background tasks ([[reconciler]]) and closes the runners (the env builds' and the swarms' login runners too); what was sent runs on, and the next server collects it from the [[ledger]].
 - **`ToolCall`** — one tool call: who makes it (`agent`), and the session as the call sees it (`app`, a view fixed to one facility). One method per tool, each answering the tool's result model from [[models]]. A failure is an answer too.
 - **`SessionState` / `FacilityContext`** — the state both work on ([[context]], [[facility_manager]]).
 
@@ -15,8 +15,8 @@ A test, or another front end, drives hpc-bridge with no MCP at all: `Core.start(
 
 `Core.call` settles it once, at the entry, and the call keeps it to its end:
 1. `facility=` names it (`FacilityManager.find`; a name that is not connected raises `UnknownFacility`, and nothing runs).
-2. Else an id does: `ToolCall._on` sends `poll_task`, `status`, `cancel`, and the calls that take a batch, campaign or swarm id to the facility that id is on (`_home_of`: a task, by our id or Globus's, by its handle; the rest, and a task no handle holds, by the ledger's record and `context.view_of`).
-3. Else the facility of this agent's calls (`context.default_facility`): the one it connected last. Another agent's connect never moves it.
+2. Else an id does: `ToolCall._on` sends `poll_task`, `status`, `cancel`, and the calls that take a batch, campaign, swarm or swarm node id to the facility that id is on (`_home_of`: a task, by our id or Globus's, by its handle; the rest, and a task no handle holds, by the ledger's record and `context.view_of`). A call that names another facility than its id's is refused before anything runs (`OtherFacility`, reason `other_facility`).
+3. Else the facility of this agent's calls (`context.default_facility`): the one it connected last, or the one its first call ran on (`_on` keeps it: a sign-in, a connect that bound nothing and a call an id took elsewhere ran on none). Another agent's connect never moves it.
 
 `_says_its_facility` ends a notice with "This is about X: give each call it suggests facility='X'." when the call was for a facility other than its agent's default: a notice writes the next call without `facility=`, and a `confirm_spend=True` copied from it would otherwise go to the wrong machine. The whole picture: [[Several facilities at once]].
 

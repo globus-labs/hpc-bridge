@@ -7,7 +7,7 @@
   - `key` — the facility's one name for envelopes, spend and `facility=`: the bound entry's catalog id, else the startup pin's (`pinned_machine`), else the facility's own name, else its endpoint id.
   - `names` — every name it answers to (its key, the name the user typed, the entry's subject, and the facility's own id where a route has one of its own: `anvil-personal` also answers to `anvil`).
   - `implicit` — nothing chose it: the local default a server holds before the first connect.
-- **`FacilityManager`** — the session's contexts in the order they were bound. `bind` adds one, `find(name)` answers the one a call names (by key first; by another name only when exactly one answers to it), `drop` takes one out, and `default` is the last one bound. A name that is not connected raises **`UnknownFacility`**, whose words are the tool's error: nothing ran, what is connected, and the call to make.
+- **`FacilityManager`** — the session's contexts in the order they were bound. `bind` adds one, `find(name)` answers the one a call names (by key first; by another name only when exactly one answers to it), `drop` takes one out, and `default` is the last one bound. A name that is not connected raises **`UnknownFacility`**, whose words are the tool's error: nothing ran, what is connected, and the call to make. A call whose id is on another facility than the one it names raises **`OtherFacility`**: nothing ran, and where the id is.
 - **`Pin`** — what `HPC_BRIDGE_MACHINE` resolved to at the start ([[binding]] `make_facility` fills `FacilityManager.pin`): the variable's value, the ONE route's entry, where its default terms came from, the personal route it points at, and the route as the session's choice. `None`: no pin, or one that failed.
 
 ## See also
