@@ -244,7 +244,7 @@ _NOT_PRIVATE: dict[str, str] = {
         "steward.ref steward_box.ref node_sample.ref meta.key"),
     "Globus, Academy and harness UUIDs (the uuid rule scrubs any UUID; the bound endpoint's is a known value)": (
         "batch.endpoint_id batch.task_group_id block.endpoint_id block_measure.endpoint_id block_workers.endpoint_id "
-        "campaign.endpoint_id campaign.uep_id envelope.endpoint_id itask.task_id itask.endpoint_id "
+        "campaign.endpoint_id campaign.uep_id envelope.endpoint_id itask.task_id itask.endpoint_id job.endpoint_id "
         "retired.endpoint_id slot_token.endpoint_id steward_home.endpoint swarm.endpoint_id swarm.root_id "
         "swarm.coordinator swarm.mailbox swarm_handle.agent_id steward.agent steward_box.mailbox node_sample.agent "
         "task.task_id tgroup.group_id swarm_node.counterpart"),
