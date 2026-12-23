@@ -2969,8 +2969,9 @@ async def cancel_batch(app: AppCtx, bid: str, mode: str = "drain") -> CancelResu
 # ---- the stop (stop_endpoint / teardown_endpoint) --------------------------------------------------------------------
 
 def live(app: AppCtx) -> list[dict[str, Any]]:
-    """The bound endpoint's campaigns that can still bill (not closed); none where the ledger cannot be read now."""
-    return live_work.seen(app).campaigns_on(app.state.endpoint_id)
+    """The bound endpoint's campaigns that can still bill (not closed). Raises LedgerError where the ledger is there
+    and cannot be read now."""
+    return live_work.read(app).campaigns_on(app.state.endpoint_id)
 
 
 def _named(camps: list[dict[str, Any]]) -> str:

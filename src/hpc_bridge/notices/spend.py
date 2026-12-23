@@ -279,6 +279,12 @@ def _needs_confirmation_notice(app: AppCtx, rt: ShapeRuntime, terms: BlockTerms 
             + budget)
 
 
+def _yes_spent_notice(why: str) -> str:
+    """What an answer opens with when its call's yes started nothing (bring_up._YesSpent): `why`, what changed while it
+    waited."""
+    return f"This call's confirm_spend started nothing: {why} while it waited, and a yes covers only its own block."
+
+
 def _budget_clause(app: AppCtx, uec: dict[str, Any], agent_id: str | None = None) -> str:
     """What the user's yes to a block of config `uec` does to the session's budget here (governance.budget_words), for
     the conversation asked: `agent_id`'s, else that of the call being answered. It decides which budget the yes adds to,

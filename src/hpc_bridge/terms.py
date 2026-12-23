@@ -447,6 +447,35 @@ def block_key(app: AppCtx | None, rt: ShapeRuntime) -> tuple[Any, ...]:
             uec.get("walltime"))
 
 
+def terms_key(app: AppCtx, uec: Mapping[str, Any]) -> tuple[Any, ...]:
+    """The terms of a block of config `uec`, comparable: whatever its worst case is worked out from, so two blocks with
+    one key are the same block to a yes. Its partition, its account, what it holds (`size_key`), its walltime (in
+    seconds: a respelt one is the same) and a derived block's worker count."""
+    return (uec.get("partition"), uec.get("account"), size_key(app, uec), _parse_hhmmss(uec.get("walltime")),
+            uec.get(resources.WORKERS))
+
+
+def with_terms(app: AppCtx, uec: Mapping[str, Any], *, partition: str | None, account: str | None,
+               walltime: str | None, sizing: Mapping[str, Any]) -> dict[str, Any]:
+    """The compute config `uec` as a call naming these terms leaves it (a None in `sizing` clears that key), nothing
+    set: what warmth._repoint makes of it under the lock. Another block than `uec`'s has the route's default GPUs for
+    its partition, and no derived block's worker count but the one the call names."""
+    after = dict(uec)
+    for key, value in (("partition", partition), ("account", account), ("walltime", walltime)):
+        if value is not None:
+            after[key] = value
+    for key, value in sizing.items():
+        if value is None:
+            after.pop(key, None)
+        else:
+            after[key] = value
+    if terms_key(app, after) != terms_key(app, uec):
+        if resources.WORKERS not in sizing:
+            after.pop(resources.WORKERS, None)
+        with_default_gpus(app, after, asked=resources.GPUS in sizing or resources.GPUS in app.compute_choice)
+    return after
+
+
 def size_moved(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime) -> bool:
     size = old[2] if len(old) > 2 else None
     return app is not None and size is not None and size != size_key(app, rt.user_endpoint_config)

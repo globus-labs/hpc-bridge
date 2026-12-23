@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Collection
+from typing import Literal
 
 from ..context import AppCtx, LeftBlock, Rejection, SentCheck, _left_state, facility_meta
 from ..resources import ALLOWANCE_WORDS
@@ -24,6 +25,19 @@ def _failed_release_notice(failure: str, *, queued: bool) -> str:
             "little while; if the same command keeps failing, the facility's scheduler may be down or refusing: tell "
             "the user, who can check and cancel the jobs on the facility (squeue / scancel, qstat / qdel). The login "
             "endpoint stays online for reuse.")
+
+
+def _ledger_unread_notice(app: AppCtx, op: Literal["stop", "teardown"], exc: BaseException) -> str:
+    """A stop or a teardown that could not read hpc-bridge's ledger. The ledger says which jobs, campaigns and swarms
+    are ours and still live: without it a release could end one the user was never asked about, so it goes no
+    further."""
+    cancel, _check, by_user = _scheduler_cmds(facility_meta(app).scheduler)
+    return (f"The {op} is not done: hpc-bridge's ledger, its own record of the jobs, campaigns and swarms it started, "
+            f"could not be read ({type(exc).__name__}: {str(exc).rstrip('.')}). Without it the {op} cannot tell whose "
+            "work it would end, so it went no further, and spend is NOT confirmed stopped: what was up can still bill. "
+            f"Call {op}_endpoint again. If the ledger still cannot be read, tell the user: they can see what is "
+            f"running with `{by_user.format(user='$USER')}` and end hpc-bridge's jobs with "
+            f"`{cancel.format(job='<job>')}`.")
 
 
 _STOP_ONLINE = " The login endpoint stays online for reuse (reconnecting is zero-SSH)."

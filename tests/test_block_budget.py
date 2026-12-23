@@ -12,14 +12,15 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 import threading
 import time
 
 import pytest
 
-from hpc_bridge import batch, governance, server, spend_view
+from hpc_bridge import batch, earlier, governance, server, spend_view
 from hpc_bridge.agents import Agent
-from hpc_bridge.ledger import EnvelopeCeiling, Ledger, Owner
+from hpc_bridge.ledger import EnvelopeCeiling, Ledger, NetworkFilesystemError, Owner
 from tests.test_batch_phase2a import _app, _confirmed, _submit, world  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
 from tests.test_block_identity import _REJECTED
@@ -46,6 +47,10 @@ def _rows(app) -> list[dict]:
 
 def _envelopes(app) -> list[dict]:
     return batch.ledger_of(app).envelopes()
+
+
+def _no_ledger(*_a, **_k):
+    raise NetworkFilesystemError("the state dir is on a network filesystem")
 
 
 async def _on(kind: str, world, monkeypatch):  # noqa: F811
@@ -97,12 +102,7 @@ async def test_a_job_still_asks_for_a_budget_of_its_own_beside_the_blocks(world)
 async def test_no_ledger_no_budget_and_the_block_still_starts(world, monkeypatch):  # noqa: F811
     """The state dir cannot hold a ledger (a network filesystem) and no ceiling is set: the block's own yes is enough,
     as it always was, and its hours are the in-memory clock's."""
-    from hpc_bridge.ledger import NetworkFilesystemError
-
-    def none(*_a, **_k):
-        raise NetworkFilesystemError("the state dir is on a network filesystem")
-
-    monkeypatch.setattr(Ledger, "open", none)
+    monkeypatch.setattr(Ledger, "open", _no_ledger)
     asked = await _block(world.app, yes=False)
     assert asked.status == "needs_confirmation" and asked.envelope is None, asked
     up = await _block(world.app)
@@ -127,16 +127,24 @@ async def test_the_ceiling_refuses_a_block_over_it_and_nothing_is_left_open(
     assert not app.shapes["compute"].spend_confirmed
 
 
-async def test_a_ceiling_with_no_ledger_to_hold_it_in_starts_no_block(world, monkeypatch):  # noqa: F811
-    from hpc_bridge.ledger import NetworkFilesystemError
-
-    def none(*_a, **_k):
-        raise NetworkFilesystemError("the state dir is on a network filesystem")
-
+@pytest.mark.parametrize("missing", ["ledger", "walltime"])
+async def test_a_ceiling_that_cannot_be_held_starts_no_block_and_the_question_says_so(
+        missing, world, monkeypatch):  # noqa: F811
+    """No ledger to hold the ceiling in, or a walltime nobody knows (nothing bounds what the block bills): the yes is
+    refused, and the question before it says so, for the very reason the refusal then gives."""
+    app = world.app
     monkeypatch.setenv(CEILING, "100")
-    monkeypatch.setattr(Ledger, "open", none)
-    out = await _block(world.app)
+    if missing == "ledger":
+        monkeypatch.setattr(Ledger, "open", _no_ledger)
+    wall = "01:00:00" if missing == "ledger" else ""
+    asked = await _block(app, yes=False, wall=wall)
+    out = await _block(app, wall=wall)
     assert (out.status, out.reason) == ("refused", "envelope_ceiling"), out
+    assert not app.shapes["compute"].spend_confirmed and app.block_reserved == {}, out
+    why = out.notice.removeprefix("Refused: ").removesuffix(" Nothing was started.")
+    assert why.startswith(CEILING), why
+    assert asked.status == "needs_confirmation" and asked.envelope is None, asked
+    assert f"A yes would be refused: {why}" in asked.notice, asked.notice
 
 
 # ---- D2: a block that does not fit adds its worst case ------------------------------------------------------------------
@@ -278,8 +286,9 @@ async def test_a_yes_reads_the_ended_block_where_the_question_said_it_would(worl
     assert (await _block(app)).status == "up"
 
 
-async def _failed_bring_up(app, monkeypatch) -> None:
-    """The user's yes went to a block whose bring-up failed before anything was sent: its hold is kept for a retry."""
+async def _failed_bring_up(app, monkeypatch, *, rows: bool = True) -> None:
+    """The user's yes went to a block whose bring-up failed before anything was sent: its hold is kept for a retry
+    (`rows`: there is a ledger to hold it in)."""
     async def fails(*_a, **_k):
         raise RuntimeError("the login node refused the connection")
 
@@ -287,7 +296,7 @@ async def _failed_bring_up(app, monkeypatch) -> None:
     with monkeypatch.context() as m:
         m.setattr(app.facility, "bootstrap", fails, raising=False)
         assert (await _block(app)).status == "down"
-    assert [r["state"] for r in _rows(app)] == ["reserved"]
+    assert not rows or [r["state"] for r in _rows(app)] == ["reserved"]
 
 
 async def test_a_bring_up_that_failed_holds_nothing_once_other_terms_are_chosen(world, monkeypatch):  # noqa: F811
@@ -319,6 +328,68 @@ async def test_a_bring_up_that_failed_holds_nothing_after_a_stop(world, monkeypa
     end = server._stop_endpoint if how == "stop" else server._teardown_endpoint
     assert (await end(app, jobs="cancel")).status == "down"
     assert [r["state"] for r in _rows(app)] == ["refused"] and not app.shapes["compute"].spend_confirmed, _rows(app)
+
+
+@pytest.mark.parametrize("how", ["stop", "teardown"])
+async def test_a_stop_ends_a_yes_that_no_ledger_holds(world, monkeypatch, how):  # noqa: F811
+    """With no ledger the block has no reservation, and the yes to it ends with the stop all the same: the next command
+    asks (it had started the billed block)."""
+    app = world.app
+    monkeypatch.setattr(Ledger, "open", _no_ledger)
+    await _failed_bring_up(app, monkeypatch, rows=False)
+    end = server._stop_endpoint if how == "stop" else server._teardown_endpoint
+    assert (await end(app)).status == "down"
+    assert not app.shapes["compute"].spend_confirmed
+    ran = await server._run_shell(app, "true")
+    assert ran.phase == "needs_confirmation" and not app.shapes["compute"].spend_confirmed, ran
+
+
+def _cannot_write(*_a, **_k):
+    raise sqlite3.OperationalError("disk I/O error")
+
+
+async def _yes_that_starts_nothing(app, monkeypatch):
+    """A yes that is not recorded (an earlier block is asked about first), its hold not given back: the ledger cannot
+    be written then."""
+    with monkeypatch.context() as m:
+        m.setattr(earlier, "must_ask", lambda *_a: True)
+        m.setattr(Ledger, "drop_reservation", _cannot_write)
+        out = await _block(app)
+    assert out.status == "needs_confirmation" and app.block_confirming == set(), out
+    assert [r["state"] for r in _rows(app)] == ["reserved"], _rows(app)
+
+
+async def test_a_hold_the_ledger_could_not_give_back_ends_at_the_next_yes(world, monkeypatch):  # noqa: F811
+    """It had made every later yes wait for a call that was over (`busy`), for the life of the server."""
+    app = world.app
+    monkeypatch.setenv(CEILING, "5")
+    await _yes_that_starts_nothing(app, monkeypatch)
+    out = await _block(app)
+    assert out.status == "up", out
+    assert [r["state"] for r in _rows(app)] == ["refused", "reserved"], _rows(app)
+
+
+async def test_a_hold_the_ledger_could_not_give_back_ends_at_a_stop(world, monkeypatch):  # noqa: F811
+    app = world.app
+    monkeypatch.setenv(CEILING, "5")
+    await _yes_that_starts_nothing(app, monkeypatch)
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "down"
+    assert [(r["state"], r["charged"] or 0) for r in _rows(app)] == [("refused", 0)], _rows(app)   # never billed
+    assert [e["state"] for e in _envelopes(app)] == ["closed"]
+    assert (await _block(app)).status == "up"
+
+
+@pytest.mark.parametrize("how", ["stop", "teardown"])
+async def test_a_stop_answers_when_the_ledger_cannot_give_a_hold_back(world, monkeypatch, how):  # noqa: F811
+    app = world.app
+    await _failed_bring_up(app, monkeypatch)
+    end = server._stop_endpoint if how == "stop" else server._teardown_endpoint
+    with monkeypatch.context() as m:
+        m.setattr(Ledger, "drop_reservation", _cannot_write)
+        assert (await end(app, jobs="cancel")).status == "down"
+    assert not app.shapes["compute"].spend_confirmed and list(app.block_drops_owed) == [r["id"] for r in _rows(app)]
+    assert (await end(app, jobs="cancel")).status == "down"
+    assert [r["state"] for r in _rows(app)] == ["refused"] and not app.block_drops_owed, _rows(app)
 
 
 @pytest.mark.parametrize("kind", ["ssh", "mep"])
@@ -363,7 +434,8 @@ async def test_a_yes_that_waited_for_a_refused_block_reserves_its_own(world, mon
 
 async def test_a_stop_never_ends_the_block_a_yes_is_asking_for(world, monkeypatch):  # noqa: F811
     """A yes given while a stop runs has reserved its block, and not asked for it yet: nothing the stop released can
-    have been that block, whose hours are to be counted."""
+    have been that block, so the stop ends nothing of it. The stop spent the yes, though: the block is asked about
+    again, and what it held is given back."""
     from hpc_bridge import bring_up, scheduler_ops
 
     app = world.app
@@ -388,12 +460,15 @@ async def test_a_stop_never_ends_the_block_a_yes_is_asking_for(world, monkeypatc
     yes = asyncio.create_task(_block(app, partition="shared"))
     await asyncio.wait_for(preparing.wait(), 20)
     release.set()
-    await stop
-    prepare.set()
-    up = await yes
+    assert (await stop).status == "down"
     spend_view.write_clocks(app)
     row = _rows(app)[-1]
-    assert up.status == "up" and (row["partition"], row["state"]) == ("shared", "reserved"), _rows(app)
+    assert (row["partition"], row["state"], row["released_at"]) == ("shared", "reserved", None), _rows(app)
+    prepare.set()
+    out = await yes
+    row = _rows(app)[-1]
+    assert (out.status, out.block.queue) == ("needs_confirmation", "shared"), out
+    assert (row["partition"], row["state"]) == ("shared", "refused") and not row["charged"], _rows(app)
 
 
 async def test_an_earlier_servers_block_never_makes_a_yes_wait(world, monkeypatch):  # noqa: F811
@@ -449,6 +524,22 @@ async def test_run_shells_question_names_the_budget_its_conversation_has(world):
     server._shape_runtime(app, "compute").user_endpoint_config.update(walltime="01:00:00", partition="main")
     asked = await server._run_shell(app, "true", agent=a)
     assert asked.phase == "needs_confirmation" and "counts in this session's budget" in asked.notice, asked.notice
+
+
+@pytest.mark.parametrize("ceiling", [None, "5"])
+async def test_run_shells_question_on_another_conversations_block_says_nothing_of_a_budget(
+        ceiling, world, monkeypatch):  # noqa: F811
+    """The block is reserved already, by the yes that started it: one more yes to it adds nothing and meets no ceiling.
+    run_shell asks in the words ensure_endpoint_up uses."""
+    if ceiling is not None:
+        monkeypatch.setenv(CEILING, ceiling)
+    app, a, b = world.app, Agent(id="", root="conversation-1", main=True), Agent(id="", root="conversation-2", main=True)
+    assert (await _block(app, agent=a)).status == "up"
+    asked = await server._run_shell(app, "true", agent=b)
+    assert asked.phase == "needs_confirmation" and asked.block is not None, asked
+    assert asked.notice == (await _block(app, yes=False, agent=b)).notice, asked.notice
+    assert "budget" not in asked.notice and CEILING not in asked.notice, asked.notice
+    assert (await _block(app, agent=b)).status == "up" and [e["cap"] for e in _envelopes(app)] == [4.2]
 
 
 async def test_a_block_is_not_held_up_by_a_campaigns_budget_past_its_deadline(tmp_path, monkeypatch):
@@ -556,3 +647,143 @@ async def test_a_gone_servers_block_budget_frees_the_ceiling(world, monkeypatch)
     out = await _block(app2)
     assert out.status == "up", out
     assert [e["state"] for e in _envelopes(app2)] == ["closed", "open"], _envelopes(app2)
+
+
+# ---- a yes covers the block it was admitted for, and nothing else -------------------------------------------------------
+
+async def _waits(monkeypatch, app, **ask):
+    """A yes given now that is admitted and then waits for the session's lock (as it does while a steward is placed):
+    (its call, what lets it go on)."""
+    from hpc_bridge import bring_up
+
+    admitted, go, real = asyncio.Event(), asyncio.Event(), bring_up._prepare_steward
+
+    async def placed(*a, **k):
+        if k["confirm_spend"] and not admitted.is_set():
+            admitted.set()
+            await go.wait()
+        return await real(*a, **k)
+
+    monkeypatch.setattr(bring_up, "_prepare_steward", placed)
+    yes = asyncio.create_task(_block(app, wall=None, **ask))
+    await asyncio.wait_for(admitted.wait(), 20)
+    return yes, go
+
+
+@pytest.mark.parametrize("ceiling,status,reason", [("9", "refused", "envelope_ceiling"), (None, "up", None)])
+async def test_a_yes_that_names_its_block_is_admitted_again_after_a_siblings_switch(
+        ceiling, status, reason, world, monkeypatch):  # noqa: F811
+    """`main` is up, so a yes to `main` reserves nothing; a sibling's yes then moves the session to `shared`. The first
+    one now asks for a new block: answered as if it had come second, never started on no reservation."""
+    app = world.app
+    if ceiling is not None:
+        monkeypatch.setenv(CEILING, ceiling)
+    await _block(app)
+    yes, go = await _waits(monkeypatch, app)
+    assert (await _block(app, partition="shared")).status == "up"
+    go.set()
+    out = await yes
+    spend_view.write_clocks(app)
+    assert (out.status, out.reason) == (status, reason), out
+    rt, rows = app.shapes["compute"], _rows(app)
+    assert [r["partition"] for r in rows] == (["main", "shared"] if ceiling else ["main", "shared", "main"]), rows
+    assert rt.spend_confirmed and rt.block.reservation == rows[-1]["id"], rt.block
+    assert rt.user_endpoint_config["partition"] == rows[-1]["partition"]
+
+
+def _terms(st) -> tuple:
+    b = st.block
+    return b.queue, b.account, b.nodes, b.cores_per_node, b.walltime, b.max_charge
+
+
+@pytest.mark.parametrize("up", [False, True])
+@pytest.mark.parametrize("moved,partition", [({"nodes": 2}, "main"), ({"walltime": "02:00:00"}, "main"),
+                                             ({"partition": "shared"}, None)])
+async def test_a_yes_never_starts_the_block_a_parallel_question_moved_it_to(
+        moved, partition, up, world, monkeypatch):  # noqa: F811
+    """The yes names nothing of what the question changed, so its user never saw that block: it is asked about, and
+    nothing is started or held for it — whether the yes was for a new block or for the one already up."""
+    app = world.app
+    if up:
+        await _block(app)
+    else:
+        server._shape_runtime(app, "compute").user_endpoint_config.update(partition="main", walltime="01:00:00")
+    yes, go = await _waits(monkeypatch, app, partition=partition)
+    asked = await _block(app, yes=False, **{"partition": None, "wall": None, **moved})
+    assert asked.status == "needs_confirmation", asked
+    go.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and _terms(out) == _terms(asked), (out, asked)
+    rt = app.shapes["compute"]
+    assert not rt.spend_confirmed and rt.block.reservation is None and app.block_confirming == set(), rt.block
+    spend_view.write_clocks(app)
+    assert [r["state"] for r in _rows(app)] == (["ended"] if up else ["refused"]), _rows(app)   # (the question ended it)
+
+
+async def test_a_yes_is_spent_by_a_stop_that_ended_its_block(world, monkeypatch):  # noqa: F811
+    """A call that polls the block carries the yes it was started with. The stop answered `down` while it waited: a new
+    block then is a new question."""
+    app = world.app
+    await _block(app)
+    yes, go = await _waits(monkeypatch, app)
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "down"
+    go.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and not app.shapes["compute"].spend_confirmed, out
+    assert len(_rows(app)) == 1, _rows(app)
+    assert (await _block(app)).status == "up"                                       # the user's yes to that question
+
+
+async def test_a_yes_is_spent_by_a_teardown_under_way(world, monkeypatch):  # noqa: F811
+    """A teardown answered `tearing_down` runs on, and drops the block while a yes to another one waits: that yes
+    starts nothing on the endpoint being removed, and gives back what it held."""
+    from hpc_bridge import config, scheduler_ops, stopping
+
+    app = world.app
+    await _block(app)
+    releasing, release, real = asyncio.Event(), asyncio.Event(), scheduler_ops._release_blocks_over_login
+
+    async def slow_release(*a, **k):
+        releasing.set()
+        await release.wait()
+        return await real(*a, **k)
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", slow_release)
+    monkeypatch.setattr(config, "teardown_wait_s", lambda: 0.2)
+    assert (await server._teardown_endpoint(app, jobs="cancel")).status == "tearing_down" and releasing.is_set()
+    yes, go = await _waits(monkeypatch, app, partition="shared")
+    gate = stopping._teardown_preauth_gate
+
+    async def after_the_block(*a, **k):                              # the block is dropped, the endpoint not yet
+        go.set()
+        await asyncio.wait({yes}, timeout=20)
+        return await gate(*a, **k)
+
+    monkeypatch.setattr(stopping, "_teardown_preauth_gate", after_the_block)
+    release.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and app.block_confirming == set(), out
+    await asyncio.wait_for(asyncio.shield(app.teardown_task), 20)
+    assert [r["state"] for r in _rows(app)] == ["ended", "refused"], _rows(app)
+
+
+async def test_a_poll_that_waited_beside_an_unchanged_block_is_still_a_poll(world, monkeypatch):  # noqa: F811
+    app = world.app
+    await _block(app)
+    yes, go = await _waits(monkeypatch, app)
+    assert (await _block(app, yes=False)).status == "up"
+    go.set()
+    assert (await yes).status == "up" and len(_rows(app)) == 1, _rows(app)
+
+
+async def test_a_spent_yes_covers_no_block_its_conversation_did_not_see(world, monkeypatch):  # noqa: F811
+    """Another conversation's yes, spent while it waited, is not taken for one to the block now up."""
+    app = world.app
+    a, b = Agent(id="a", root="a"), Agent(id="b", root="b")
+    await _block(app, agent=a)
+    yes, go = await _waits(monkeypatch, app, agent=b)
+    assert (await _block(app, agent=a, nodes=2)).status == "up"
+    go.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and out.block.nodes == 2, out
+    assert app.shapes["compute"].confirmed_by == {a.consent}

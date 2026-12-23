@@ -38,7 +38,6 @@ from typing import Any, Literal
 from . import batch, earlier, meter, resources, sched_channel, shapes
 from . import envs as env_mod
 from .agents import yes_covers
-from .config import _parse_hhmmss
 from .context import AppCtx, facility_caps, facility_key, facility_meta, scheduler_of
 from .ledger import (
     ENVELOPE_ADMITTING,
@@ -95,7 +94,7 @@ from .sched_channel import (
     fig_up,
     iso_utc,
 )
-from .terms import block_size, block_wall_s, own_columns, own_unit, size_key, wire_keys
+from .terms import block_size, block_wall_s, own_columns, own_unit, terms_key, wire_keys, with_terms
 
 DEFAULT_DEADLINE_H = 24.0
 MAX_DEADLINE_H = 168.0
@@ -639,10 +638,20 @@ def link_block_jobs(led: Ledger, row: dict[str, Any], jobs: list[str], now: floa
 def drop_block_reservation(app: AppCtx, rid: str, why: str) -> None:
     """A block reservation (`pool_block`) whose confirmation was not recorded, so no block stands behind it: refused,
     `why` said, so its envelope holds no worst case for a block never asked for (bring_up._ensure_up_pass: the
-    confirmation met no stored Globus login; a pass made again reserves once more)."""
+    confirmation met no stored Globus login; a pass made again reserves once more). Never raises: where the ledger
+    cannot be written now, it is given back at the next yes or stop (`_drop_owed`)."""
+    app.block_drops_owed[rid] = why
+    _drop_owed(app)
+
+
+def _drop_owed(app: AppCtx) -> None:
+    """Give back every block reservation `drop_block_reservation` was asked to and has not yet: tried again before a
+    block is admitted and at a stop, so one no block came of never holds the budget for good."""
     try:
-        _ledger(app).drop_reservation(rid, reason=why)
-    except LedgerError:
+        for rid, why in list(app.block_drops_owed.items()):
+            _ledger(app).drop_reservation(rid, reason=why)
+            del app.block_drops_owed[rid]
+    except (LedgerError, sqlite3.Error):
         pass
 
 
@@ -943,9 +952,9 @@ def _stale_envelopes(led: Ledger, fac: str, now: float) -> list[dict[str, Any]]:
 
 def ensure_catch_up(app: AppCtx) -> CatchUp | None:
     """At a bind (core._connect_facility): the bound facility's catch-up started in the background, or None — none
-    due (one running or read within CATCH_UP_EVERY_S here, or nothing stale), no endpoint, no ledger, the loops off
-    (`batch_autoloop`: tests drive `catch_up`), or a facility endpoint. Synchronous and local: the bind's answer and its
-    latency are what they were."""
+    due (one running or read within CATCH_UP_EVERY_S here, or nothing stale), no endpoint, no ledger or one that will
+    not open now, the loops off (`batch_autoloop`: tests drive `catch_up`), or a facility endpoint. Synchronous and
+    local: the bind's answer and its latency are what they were."""
     eid = app.state.endpoint_id
     if not app.batch_autoloop or eid is None:
         return None
@@ -960,7 +969,7 @@ def ensure_catch_up(app: AppCtx) -> CatchUp | None:
     if last is not None and ((last.task is not None and not last.task.done())
                              or (last.read_at is not None and time.monotonic() - last.read_at < CATCH_UP_EVERY_S)):
         return None
-    led = batch.ledger_if_any(app)
+    led = batch.ledger_if_it_opens(app)
     stale = _stale_envelopes(led, fac, sched_channel._now()) if led is not None else []
     if not stale:
         return None
@@ -2109,6 +2118,22 @@ def _block_envelopes(app: AppCtx, account: str | None, agent_id: str) -> list[di
     return sorted(mine, key=is_block_budget)
 
 
+def _general_envelope(app: AppCtx, uec: dict[str, Any], agent_id: str) -> dict[str, Any] | None:
+    """The envelope approved for the session's jobs or campaigns that a block of config `uec` would be reserved in, or
+    None. (Its blocks' own budget is not one.)"""
+    return next((e for e in _block_envelopes(app, uec.get("account"), agent_id) if not is_block_budget(e)), None)
+
+
+# Why a block is refused under HPC_BRIDGE_ENVELOPE_MAX where the ceiling cannot be applied to it: said by the refusal
+# (`block_admission`) and by the question before it (`budget_words`).
+_BLOCK_UNBOUNDED = ("HPC_BRIDGE_ENVELOPE_MAX is set, and nothing bounds what this block could bill (its walltime is "
+                    "not known): name walltime=.")
+
+
+def _ceiling_unheld(exc: LedgerError) -> str:
+    return f"HPC_BRIDGE_ENVELOPE_MAX is set, and the ledger that holds it cannot be used ({exc})."
+
+
 def block_budget(app: AppCtx, uec: dict[str, Any], agent_id: str) -> BlockBudget | None:
     """What a yes of `agent_id`'s conversation to a compute block of config `uec` does to this session's budget here —
     read from the ledger alone, for the spend question as for its admission — or None: nothing bounds what the block can
@@ -2130,17 +2155,19 @@ def block_budget(app: AppCtx, uec: dict[str, Any], agent_id: str) -> BlockBudget
 
 def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str) -> tuple[EnvelopeInfo | None, str]:
     """What a spend question to `agent_id`'s conversation says of the session's budget: the envelope as it stands — or,
-    `proposed`, the one the yes would open — and one clause. (None, "") where the block has none (`block_budget`), or
-    the ledger cannot be read: the question's terms stand on their own."""
+    `proposed`, the one the yes would open — and one clause. No envelope where the block can have none (`block_budget`)
+    or the ledger cannot be read: the question's terms then stand on their own, or, where the operator set a ceiling,
+    the clause says the yes would be refused under it and why, in the refusal's own words (`block_admission`)."""
     try:
         if (why := ceiling_unreadable()) is not None:
             return None, f" A yes would be refused: {why}."
         retire_block_budgets(app)
         b = block_budget(app, uec, agent_id)
-    except LedgerError:
-        return None, ""
-    if b is None:
-        return None, ""
+        general = _general_envelope(app, uec, agent_id)
+    except LedgerError as exc:
+        return None, f" A yes would be refused: {_ceiling_unheld(exc)}" if ceiling() is not None else ""
+    if b is None:   # (in a general envelope the yes is turned away for the envelope, whatever the ceiling)
+        return None, f" A yes would be refused: {_BLOCK_UNBOUNDED}" if ceiling() is not None and general is None else ""
     worst = b.said(b.price.worst)
     e, account = b.envelope, uec.get("account")
     if e is None:
@@ -2300,43 +2327,32 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     if shape != "compute":
         return None
     rt = app.shapes.get(shape)
-    uec = dict(rt.user_endpoint_config) if rt is not None else warmth._seed_uec(app, shape)
-    before = _block_terms_key(app, uec)
-    if partition:
-        uec["partition"] = partition
-    if account:
-        uec["account"] = account
-    if walltime:
-        uec["walltime"] = walltime
-    for k, v in (sizing or {}).items():
-        if v is None:
-            uec.pop(k, None)
-        else:
-            uec[k] = v
+    now = rt.user_endpoint_config if rt is not None else warmth._seed_uec(app, shape)
+    uec = with_terms(app, now, partition=partition, account=account, walltime=walltime, sizing=sizing or {})
     if not uec.get("compute") or not shapes.billable(uec):
         return None
-    if rt is not None and rt.spend_confirmed and _block_terms_key(app, uec) == before:
+    if rt is not None and rt.spend_confirmed and terms_key(app, uec) == terms_key(app, now):
         return None
-    capped = os.environ.get("HPC_BRIDGE_ENVELOPE_MAX", "").strip() != ""
     if (why := ceiling_unreadable()) is not None:
         return _block_refused(app, "envelope_ceiling", f"{why}.")
+    capped = ceiling() is not None
+    _drop_owed(app)
     try:
         retire_block_budgets(app)
         b = block_budget(app, uec, agent_id)
-        general = next((e for e in _block_envelopes(app, uec.get("account"), agent_id) if not is_block_budget(e)), None)
+        general = _general_envelope(app, uec, agent_id)
     except LedgerError as exc:
-        return _block_refused(app, "envelope_ceiling", "HPC_BRIDGE_ENVELOPE_MAX is set, and the ledger that holds it "
-                              f"cannot be used ({exc}).") if capped else None
+        return _block_refused(app, "envelope_ceiling", _ceiling_unheld(exc)) if capped else None
     if b is None and general is not None:
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=(f"Envelope {general['id']} is open, and this block's cost cannot be bounded (its "
                                       "partition's node size or the walltime is not known), so it cannot be admitted "
                                       "against the envelope: name cores=/nodes= and walltime=. Nothing was started."))
     if b is None:
-        return _block_refused(app, "envelope_ceiling", "HPC_BRIDGE_ENVELOPE_MAX is set, and nothing bounds what this "
-                              "block could bill (its walltime is not known): name walltime=.") if capped else None
+        return _block_refused(app, "envelope_ceiling", _BLOCK_UNBOUNDED) if capped else None
     out = await _admit_block(app, shape, uec, b)
     if (out is not None and out.reason == "envelope_ceiling" and not app.lock.locked()
+            and rt is not None and rt.block.reservation is not None   # (it holds what the ceiling lacks)
             and withdraw_unasked(app, shape, "its bring-up failed, and the user chose other terms")
             and (b := block_budget(app, uec, agent_id)) is not None
             and (out := await _admit_block(app, shape, uec, b)) is not None):
@@ -2347,24 +2363,20 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
 
 def withdraw_unasked(app: AppCtx, shape: str, why: str) -> bool:
     """The user's yes went to a block whose bring-up failed before anything was sent: that yes is given up, and what it
-    held with it (its terms are asked about again). Done where they choose other terms the operator's ceiling has no
-    room for beside it, and at a stop or teardown that finds no endpoint. False: there is no such block. Nobody else
-    may hold the shape: the caller has app.lock, or saw it free with no await since."""
+    held with it, if a ledger holds it (its terms are asked about again). Done where they choose other terms the
+    operator's ceiling has no room for beside it, and at a stop or teardown that finds no endpoint. False: there is no
+    such block. Never raises. Nobody else may hold the shape: the caller has app.lock, or saw it free with no await
+    since."""
     from . import cost, warmth
 
     rt = app.shapes.get(shape)
-    if rt is None or not rt.spend_confirmed or not warmth.never_asked(rt) or (rid := rt.block.reservation) is None:
+    if rt is None or not rt.spend_confirmed or not warmth.never_asked(rt):
         return False
     rt.spend_confirmed = False
-    cost.unstart_clock(rt, app, rid)
-    drop_block_reservation(app, rid, why)
+    if (rid := rt.block.reservation) is not None:
+        cost.unstart_clock(rt, app, rid)
+        drop_block_reservation(app, rid, why)
     return True
-
-
-def _block_terms_key(app: AppCtx, uec: dict[str, Any]) -> tuple[Any, ...]:
-    """A block's terms, comparable (terms.block_key's: partition, account, what it holds, walltime — in seconds, so a
-    respelt walltime is the same block)."""
-    return uec.get("partition"), uec.get("account"), size_key(app, uec), _parse_hhmmss(uec.get("walltime"))
 
 
 @binds_call_endpoint(lambda exc, app, *_a, **_kw: _changed_block(app, exc), tool="ensure_endpoint_up",
@@ -2392,7 +2404,7 @@ async def _admit_block(app: AppCtx, shape: str, uec: dict[str, Any], b: BlockBud
     except EnvelopeCeiling as exc:
         rt = app.shapes.get(shape)
         if rt is not None and rt.spend_confirmed and (
-                _block_terms_key(app, rt.user_endpoint_config) == _block_terms_key(app, uec)):
+                terms_key(app, rt.user_endpoint_config) == terms_key(app, uec)):
             return None   # another call's yes to this very block was recorded meanwhile: it is reserved already
         if _being_confirmed(app):
             return EndpointStatus(status="busy", reason=CALL_IN_FLIGHT, block_state="cold",
@@ -2483,6 +2495,7 @@ def close_admission(app: AppCtx) -> None:
     session's, nothing: the facility bound now is not the one the stop was for (review round 3)."""
     if call_changed(app) is not None:
         return
+    _drop_owed(app)
     led, now = _ledger(app), sched_channel._now()
     asking = app.block_confirming - set(app.block_clocks)   # a yes on its way to its block: none a stop can have ended
     try:

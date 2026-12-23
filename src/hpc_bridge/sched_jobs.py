@@ -2487,7 +2487,7 @@ def _block_left(app: AppCtx, eid: str) -> str | None:
     if lb := [b for b in app.left_blocks if b.endpoint_id == eid and b.kind == "block" and b.job
               and (b.ends_by is None or b.ends_by > now)]:
         return lb[-1].job
-    led = batch.ledger_if_any(app)
+    led = batch.ledger_if_it_opens(app)
     try:
         recs = [r for r in led.open_blocks(eid) if r.get("job") and earlier._whose(app, r) in ("mine", "earlier")
                 ] if led is not None else []
@@ -2507,7 +2507,7 @@ def reachable(app: AppCtx) -> bool:
 def open_hands(app: AppCtx) -> int:
     """How many approved hand submits of this facility are still open (a command still running, or not read since),
     from the ledger alone — no read of the login node, no await. 0 with no ledger, or one that cannot be read."""
-    led = batch.ledger_if_any(app)
+    led = batch.ledger_if_it_opens(app)
     if led is None:
         return 0
     try:
